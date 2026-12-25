@@ -135,9 +135,16 @@ func (e *Executor) resizeBox(ctx context.Context, job *apiclient.Job) (any, erro
 		DiskSizeGB: payload.DiskSizeGB,
 	})
 	if err != nil {
+		if current, queryErr := resizer.Resize(ctx, job.ResourceId, boxlite.ResizeOptions{}); queryErr == nil {
+			return resizeResultMetadata(current), err
+		}
 		return nil, err
 	}
 
+	return resizeResultMetadata(res), nil
+}
+
+func resizeResultMetadata(res boxlite.BoxResources) map[string]any {
 	metadata := map[string]any{
 		"disk_size_gb": res.DiskSizeGB,
 		"effective_at": time.Now().UTC().Format(time.RFC3339Nano),
@@ -148,7 +155,7 @@ func (e *Executor) resizeBox(ctx context.Context, job *apiclient.Job) (any, erro
 	if res.MemoryMiB != nil {
 		metadata["memory_mib"] = *res.MemoryMiB
 	}
-	return metadata, nil
+	return metadata
 }
 
 func (e *Executor) mountVolume(ctx context.Context, job *apiclient.Job) (any, error) {

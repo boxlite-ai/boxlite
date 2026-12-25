@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { posix as posixPath } from 'node:path'
 import {
   BadRequestException,
   ConflictException,
@@ -51,11 +52,15 @@ const OPERATION_WAIT_TIMEOUT_MS = 90_000
 
 function normalizeMountTarget(target: string): string {
   const trimmed = target.trim()
-  let end = trimmed.length
-  while (end > 1 && trimmed.charCodeAt(end - 1) === 47) {
+  if (!trimmed.startsWith('/')) {
+    return trimmed
+  }
+  const normalized = posixPath.normalize(trimmed)
+  let end = normalized.length
+  while (end > 1 && normalized.charCodeAt(end - 1) === 47) {
     end -= 1
   }
-  return trimmed.slice(0, end)
+  return normalized.slice(0, end)
 }
 
 function toMountInfo(volume: BoxVolume, boxState: BoxState): MountInfoDto {

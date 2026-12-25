@@ -602,7 +602,7 @@ export class JobStateHandlerService {
           WHERE j."resourceId" = :id
             AND j."resourceType" = :resourceType
             AND j.id <> :jobId
-            AND (j.status IN (:...activeStatuses) OR j."createdAt" > :jobCreatedAt)
+            AND j.status IN (:...activeStatuses)
         )`,
         {
           id: box.id,
@@ -610,7 +610,6 @@ export class JobStateHandlerService {
           resourceType: ResourceType.BOX,
           jobId: job.id,
           activeStatuses: [JobStatus.PENDING, JobStatus.IN_PROGRESS],
-          jobCreatedAt: job.createdAt,
         },
       )
       .returning('*')
@@ -645,13 +644,11 @@ export class JobStateHandlerService {
         return
       }
 
-      if (job.status === JobStatus.FAILED) {
-        await this.clearBoxOperationPending(box, job)
-        return
-      }
-
       const metadata = job.getResultMetadata() ?? {}
-      const payload = job.getPayload<{ cpus?: number; memoryMib?: number; diskSizeGb?: number }>() ?? {}
+      const payload =
+        job.status === JobStatus.FAILED
+          ? {}
+          : (job.getPayload<{ cpus?: number; memoryMib?: number; diskSizeGb?: number }>() ?? {})
       const nextCpu = typeof metadata.cpus === 'number' ? metadata.cpus : payload.cpus
       const nextMemoryMib = typeof metadata.memory_mib === 'number' ? metadata.memory_mib : payload.memoryMib
       const nextDisk = typeof metadata.disk_size_gb === 'number' ? metadata.disk_size_gb : payload.diskSizeGb

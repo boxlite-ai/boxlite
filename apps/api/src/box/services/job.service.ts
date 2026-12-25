@@ -36,7 +36,7 @@ import { Redis } from 'ioredis'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { JobStateHandlerService } from './job-state-handler.service'
 import { requiresVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
-import { isBoxOperationJobType, requiredBoxOperationCapability } from '../utils/runner-box-operations'
+import { requiredBoxOperationCapability } from '../utils/runner-box-operations'
 import { propagation, context as otelContext, ROOT_CONTEXT } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { DEFAULT_STALE_TIMEOUT_MINUTES, STALE_JOB_ERROR_REASON } from '../constants/box.constants'
@@ -928,9 +928,7 @@ export class JobService implements OnModuleDestroy {
       if (status !== JobStatus.COMPLETED && status !== JobStatus.FAILED) continue
       const previousStatus = previousStatusById.get(jobId)
       const exemptFromSameStatusGate =
-        updatedJob.type === JobType.CREATE_BOX ||
-        updatedJob.type === JobType.EXPORT_CHECKPOINT ||
-        isBoxOperationJobType(updatedJob.type)
+        updatedJob.type === JobType.CREATE_BOX || updatedJob.type === JobType.EXPORT_CHECKPOINT
       if (previousStatus === status && !exemptFromSameStatusGate) {
         continue
       }

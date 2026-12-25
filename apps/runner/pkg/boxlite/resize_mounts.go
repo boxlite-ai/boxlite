@@ -6,6 +6,7 @@ package boxlite
 import (
 	"context"
 	"fmt"
+	"path"
 	"strings"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
@@ -66,43 +67,48 @@ func (c *Client) MountVolume(ctx context.Context, boxId string, vol dto.VolumeDT
 	return info, nil
 }
 
-// confirmNativeMountAbsent verifies whether the native runtime holds no mount
-// entry at mountPath, attempting one native Remove if an entry remains so host
-// ownership is only rolled back once native absence is confirmed.
-func (c *Client) confirmNativeMountAbsent(ctx context.Context, bx *boxlite.Box, mountPath string) bool {
-	target := strings.TrimRight(mountPath, "/")
-	if target == "" {
-		target = "/"
+// normalizeNativeMountTarget mirrors Rust's native mount target normalization:
+// requires an absolute POSIX path without `..` segments, collapses repeated
+// separators and `.` segments, and drops trailing slashes (except `/`).
+func normalizeNativeMountTarget(raw string) (string, bool) {
+	if raw == "" || !strings.HasPrefix(raw, "/") {
+		return "", false
 	}
-	isPresent := func() (present bool, ok bool) {
-		mounts, err := bx.Mount().List(ctx)
-		if err != nil {
-			return false, false
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return "", false
 		}
-		for _, entry := range mounts {
-			normalized := strings.TrimRight(entry.Target, "/")
-			if normalized == "" {
-				normalized = "/"
-			}
-			if normalized == target {
-				return true, true
-			}
-		}
-		return false, true
 	}
+	cleaned := path.Clean(raw)
+	if !strings.HasPrefix(cleaned, "/") {
+		return "", false
+	}
+	return cleaned, true
+}
 
-	present, ok := isPresent()
+// confirmNativeMountAbsent verifies that the native runtime holds no mount
+// entry at mountPath so host ownership is only rolled back once native absence
+// is established. It never removes an existing mount (which could belong to an
+// earlier request whose target was already occupied).
+func (c *Client) confirmNativeMountAbsent(ctx context.Context, bx *boxlite.Box, mountPath string) bool {
+	target, ok := normalizeNativeMountTarget(mountPath)
 	if !ok {
 		return false
 	}
-	if !present {
-		return true
-	}
-	if err := bx.Mount().Remove(ctx, mountPath); err != nil {
+	mounts, err := bx.Mount().List(ctx)
+	if err != nil {
 		return false
 	}
-	present, ok = isPresent()
-	return ok && !present
+	for _, entry := range mounts {
+		normalized, valid := normalizeNativeMountTarget(entry.Target)
+		if !valid {
+			return false
+		}
+		if normalized == target {
+			return false
+		}
+	}
+	return true
 }
 
 // UnmountVolume detaches a mounted volume target (whether attached dynamically
