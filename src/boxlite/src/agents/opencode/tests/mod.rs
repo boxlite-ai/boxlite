@@ -5,7 +5,7 @@ mod history;
 
 use super::http::EventParser;
 use super::*;
-use crate::agents::{Agent, AgentWaitOptions};
+use crate::agents::{Agent, AgentItemStatus, AgentWaitOptions};
 use crate::litebox::{BoxConnection, BoxTunnel, TunnelOptions};
 use base64::Engine;
 use std::collections::VecDeque;
@@ -1197,6 +1197,197 @@ fn a_background_report_never_reopens_a_finished_turn() {
 
     assert_eq!(observed.status, AgentTurnStatus::Completed);
     assert_eq!(observed.result.unwrap().text.as_deref(), Some("started it"));
+}
+
+/// The step OpenCode 2.2.2 records when the user declines its tool call. It
+/// takes the interrupt for a shutdown, so no idle marker follows.
+fn declined_step(id: &str) -> Value {
+    let mut step = assistant(id, "let me try", Some("error"));
+    step["error"] = json!({ "type": "aborted", "message": "Step interrupted" });
+    step["time"] = json!({ "created": 11.0, "completed": 12.0 });
+    let tool = json!({
+        "type": "tool", "id": "call_1", "name": "shell", "executed": false,
+        "state": { "status": "error", "input": { "command": "touch /tmp/x" },
+                   "error": { "type": "aborted", "message": "The user declined this tool call" } },
+    });
+    step["content"].as_array_mut().unwrap().push(tool);
+    step
+}
+
+/// `msg_1` as the adapter reads it with these messages after it, oldest first.
+async fn read_turn(later: &[Value]) -> AgentTurnState {
+    let mut messages = vec![earlier_idle(), user("msg_1", 10.0)];
+    messages.extend_from_slice(later);
+    messages.reverse();
+    let (session, _) = scripted_session(vec![empty(), history(messages), empty(), empty()]);
+    session.turn("msg_1").await.unwrap()
+}
+
+#[tokio::test]
+async fn a_declined_tool_call_cancels_the_turn_without_an_idle_marker() {
+    let next_prompt = [
+        declined_step("msg_2"),
+        user("msg_3", 20.0),
+        assistant("msg_4", "ok", Some("stop")),
+        idle("succeeded"),
+    ];
+    // The second input was steered into the run that the decline ended.
+    let steered = [
+        assistant("msg_2", "let me try", Some("tool-calls")),
+        user("msg_3", 20.0),
+        declined_step("msg_4"),
+        user("msg_5", 30.0),
+        assistant("msg_6", "ok", Some("stop")),
+        idle("succeeded"),
+    ];
+    for later in [
+        &next_prompt[..1],
+        &next_prompt[..2],
+        &next_prompt[..],
+        &steered[..3],
+        &steered[..],
+    ] {
+        let turn = read_turn(later).await;
+
+        assert_eq!(turn.status, AgentTurnStatus::Cancelled, "{later:?}");
+        let result = turn.result.unwrap();
+        assert_eq!(
+            (result.status, result.text.as_deref(), result.error),
+            (AgentTurnStatus::Cancelled, Some("let me try"), None)
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_a_settled_decline_that_nothing_follows_cancels_the_turn() {
+    let changed = |change: fn(&mut Value)| {
+        let mut step = declined_step("msg_2");
+        change(&mut step);
+        vec![step]
+    };
+    let followed_by = |later: &[Value]| [&[declined_step("msg_2")], later].concat();
+    let running = AgentTurnStatus::Running;
+    for (case, later, status) in [
+        (
+            "the step has not completed",
+            changed(|step| step["time"]["completed"] = Value::Null),
+            running,
+        ),
+        (
+            "the step failed for another reason",
+            changed(|step| step["error"]["type"] = json!("provider.internal")),
+            running,
+        ),
+        (
+            "the service shut down",
+            changed(|step| {
+                step["content"][1]["state"]["error"]["message"] =
+                    json!("Interaction cancelled because the location shut down");
+            }),
+            running,
+        ),
+        (
+            "another tool call has not settled",
+            changed(|step| {
+                let sibling =
+                    json!({ "type": "tool", "id": "call_2", "state": { "status": "running" } });
+                step["content"].as_array_mut().unwrap().push(sibling);
+            }),
+            running,
+        ),
+        ("a restart resumes it", followed_by(&[synthetic()]), running),
+        (
+            "a later step runs",
+            followed_by(&[assistant("msg_3", "on it", None)]),
+            running,
+        ),
+        (
+            "the resumed run finished",
+            followed_by(&[
+                synthetic(),
+                assistant("msg_3", "done", Some("stop")),
+                idle("succeeded"),
+            ]),
+            AgentTurnStatus::Completed,
+        ),
+        (
+            "an idle marker records another outcome",
+            followed_by(&[idle("failed")]),
+            AgentTurnStatus::Failed,
+        ),
+    ] {
+        assert_eq!(read_turn(&later).await.status, status, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_whose_only_turn_was_declined_is_ready() {
+    let page = history(vec![
+        declined_step("msg_2"),
+        user("msg_1", 10.0),
+        earlier_idle(),
+    ]);
+    let (session, _) = scripted_session(vec![empty(), page, empty(), empty()]);
+
+    let state = session.get_state().await.unwrap();
+
+    assert_eq!(
+        (state.status, state.active_turn_id),
+        (AgentStatus::Ready, None)
+    );
+}
+
+#[tokio::test]
+async fn a_declined_step_reads_as_its_own_items_only() {
+    let page = || history(vec![declined_step("msg_2"), user("msg_1", 10.0)]);
+    // The walk to the start of history reads a last, empty page.
+    let (session, _) = scripted_session(vec![page(), empty()]);
+
+    let items = session
+        .items(&AgentPageOptions::default())
+        .await
+        .unwrap()
+        .items;
+
+    let listed: Vec<_> = items
+        .iter()
+        .map(|item| (item.id.as_str(), item.status))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("msg_2:error", AgentItemStatus::Failed),
+            ("msg_2:call_1", AgentItemStatus::Failed),
+            ("msg_2:text:0", AgentItemStatus::Completed),
+            ("msg_1", AgentItemStatus::Completed),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_reply_is_matched_to_its_turn_in_linear_time() {
+    // The server in the Box chooses the page; it holds 20,000 running inputs.
+    let inputs: Vec<Value> = (0..20_000)
+        .map(|index| user(&format!("msg_u{index}"), 20_000.0 - f64::from(index)))
+        .collect();
+    let request =
+        json!({ "id": "per_own", "sessionID": "ses_test", "source": { "messageID": "msg_x" } });
+    let (session, requests) = scripted_session(vec![
+        ok(json!({ "data": [request] })),
+        ok(json!({ "data": inputs })),
+    ]);
+    let approve = AgentResponse::Permission { approved: true };
+
+    let started = std::time::Instant::now();
+    let error = Agent::new(session)
+        .respond("per_own", approve, AgentControlOptions::default())
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, BoxliteError::NotFound(_)), "{error}");
+    let elapsed = started.elapsed();
+    assert!(elapsed.as_secs() < 5, "{elapsed:?}");
+    assert_eq!(request_lines(&requests).len(), 2, "no reply is sent");
 }
 
 #[test]

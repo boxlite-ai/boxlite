@@ -324,7 +324,7 @@ read receives it. Plain `next()` has no per-read cancellation.
 | `agents.create` | Starts OpenCode's managed service on first use and creates a session. Only `cwd` and `config.model` (`provider/model`) are accepted |
 | `agents.get` | Reads a session by its `ses_…` ID, starting the service again after a Box restart |
 | `agent.send` | Admits the text with `queue` delivery under a BoxLite-chosen `msg_…` ID. A lost response is retried once with that ID; a second failure is a `Network` error naming the ID to read with `get_turn` |
-| `agent.get_turn`, `turn.state` | `get_turn` reads the turn now, among the newest 1,000 messages of the session (older turns, and IDs of messages that are not inputs, are `NotFound`); `turn.state` returns the snapshot taken when the handle was obtained. A turn is `queued` in the inbox; `running` or `waiting_input` until its run records an outcome; `completed`, `failed` or `cancelled` from that outcome; `unknown` when its execution was cut off and a later run took the next input |
+| `agent.get_turn`, `turn.state` | `get_turn` reads the turn now, among the newest 1,000 messages of the session (older turns, and IDs of messages that are not inputs, are `NotFound`); `turn.state` returns the snapshot taken when the handle was obtained. A turn is `queued` in the inbox; `running` or `waiting_input` until its run records an outcome; `completed`, `failed` or `cancelled` from that outcome; `unknown` when its execution was cut off and a later run took the next input. A [declined tool call](#declined-tool-calls) also reads `cancelled` |
 | `turn.wait` | Polls every 500 ms. A timeout, an `unknown` turn, or a completed, cancelled or failed turn without a recorded result returns `InvalidState`; it never interrupts |
 | `agent.get_state` | Reads the session's state now. `queued_turn_ids` are the inputs still in the inbox. `active_turn_id` is the oldest input still running since the last idle marker, so a steered input leaves the turn it joined active. `requests` are the questions and permissions that block any input still running, each under its own `turn_id`. Status is `busy` with an active or queued turn, else `ready`; `cursor` is `None`. It reads at most the newest 1,000 messages and changes nothing. A run with no idle marker and no input in that window reads `ready`. A read that must look up more than 1,000 subagent sessions, parents included, fails with `ResourceExhausted`, as it does for `agent.get_turn`. `agent.state` stays unsupported |
 | `agent.items` | Reads the session's messages newest first; see [conversation reads](#conversation-reads). An item's `turn_id` is the nearest earlier input, or `None` when that lies more than 1,000 messages back. IDs are the message ID for inputs and start with it for the parts of a step, because providers reuse tool call IDs. `edit` and `patch` calls report `changes`; a `write` call has only its `input` |
@@ -333,7 +333,7 @@ read receives it. Plain `next()` has no per-read cancellation.
 | `agent.close` | Deletes the OpenCode session, its child sessions, and their history |
 | `turn.steer` | Submits an input to the session. The receipt confirms admission only |
 | `turn.interrupt` | Stops the session's current execution. An idle interruption succeeds |
-| `agent.respond` | Replies to a pending question or permission request. Permission approval applies once |
+| `agent.respond` | Replies to a pending question or permission request. Permission approval applies once. It looks for the request's turn among the newest 1,000 messages, and fails with `Network` before replying when that takes over 60 s |
 | `agent.config`, `agent.capabilities` | The session model; the operations above, with unknown limits as `None` |
 
 BoxLite runs OpenCode's own managed service, the `opencode serve --service`
@@ -360,6 +360,20 @@ process that `opencode service start` launches, so OpenCode's recovery applies:
   It resumes an interrupted turn, then delivers queued inputs, at least once: a
   tool call may run twice. Background shells end cancelled. A clone of a Box with a
   turn in flight resumes its own copy of that turn.
+
+#### Declined tool calls
+
+Declining a permission ends the turn, and the turn reads `cancelled`. OpenCode
+2.2.2 records no outcome for it, so BoxLite recognizes the declined step in the
+history on every read.
+
+- **After a Box restart,** OpenCode 2.2.2 may resume the declined turn. It then
+  reads `running` until it ends. [OpenCode 2.5.0](https://github.com/anomalyco/opencode/pull/68079)
+  no longer resumes it, but BoxLite does not support that version yet.
+- **In a subagent,** a declined call ends the subagent. OpenCode 2.2.2 may not tell
+  the turn that started it, which can then stay `running` until you interrupt it.
+
+#### Session scope
 
 Sessions deny reading `.env` and `.env.*` files (`.env.example` stays readable).
 A turn waiting on a question or permission lists it in its snapshot. A subagent's

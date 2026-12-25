@@ -332,19 +332,10 @@ impl AgentBackend for Session {
         check_control_options("agent.respond", options)?;
         let kind =
             RequestKind::from_id(request_id).ok_or_else(|| self.missing_request(request_id))?;
-        let native = self.list_pending(kind).await?;
-        let request = native["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|request| request["id"] == request_id)
-            .ok_or_else(|| self.missing_request(request_id))?;
-        let owner = request["sessionID"]
-            .as_str()
-            .filter(|id| is_session_id(id))
-            .ok_or_else(|| self.missing_request(request_id))?;
-        let turn_id = self.request_turn(kind, request, owner).await?;
-        let body = kind.reply_body(request, response)?;
+        let lookup = self.pending_request(kind, request_id);
+        let (request, turn_id) = super::within_deadline("agent.respond", lookup).await?;
+        let owner = request["sessionID"].as_str().unwrap_or_default();
+        let body = kind.reply_body(&request, response)?;
         self.server
             .client
             .post(&kind.reply_path(owner, request_id), &body)
@@ -548,50 +539,56 @@ impl Session {
             .await
     }
 
-    /// Find the running root turn that owns this request. The same step and
-    /// child attribution used in turn snapshots applies before any write.
-    async fn request_turn(
+    /// The pending request with this ID, and the running root turn that owns it.
+    async fn pending_request(
         &self,
         kind: RequestKind,
-        request: &Value,
-        owner: &str,
-    ) -> BoxliteResult<String> {
-        let mut cursor = None;
+        request_id: &str,
+    ) -> BoxliteResult<(Value, String)> {
+        let mut native = self.list_pending(kind).await?;
+        let request = native["data"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .find(|request| request["id"] == request_id)
+            .map(Value::take)
+            .ok_or_else(|| self.missing_request(request_id))?;
+        let owner = request["sessionID"]
+            .as_str()
+            .filter(|id| is_session_id(id))
+            .ok_or_else(|| self.missing_request(request_id))?;
+        let turn_id = self
+            .request_turn((owner, kind.source_message(&request)))
+            .await?
+            .ok_or_else(|| self.missing_request(request_id))?;
+        Ok((request, turn_id))
+    }
+
+    /// Find the running root turn that a request from this session and message
+    /// blocks. The same step and child attribution used in turn snapshots
+    /// applies before any write.
+    async fn request_turn(&self, source: (&str, &Value)) -> BoxliteResult<Option<String>> {
+        let mut walk = HistoryWalk::new(self, None);
         let mut newer = Vec::new();
         let mut owners = SubagentOwners::default();
-        let request_id = request["id"].as_str().unwrap_or_default();
-        for _ in 0..HISTORY_MAX_PAGES {
-            let page = self.history_page(cursor.as_deref()).await?;
-            let Some(messages) = page["data"].as_array().filter(|items| !items.is_empty()) else {
+        while let Some(message) = walk.next().await? {
+            if message["type"] == "idle" {
                 break;
-            };
-            for input in messages {
-                if input["type"] == "idle" {
-                    return Err(self.missing_request(request_id));
-                }
-                if let Some(turn_id) = input_id(input) {
-                    newer.reverse();
-                    let observed = observe(turn_id, &newer);
-                    newer.reverse();
-                    let turn = RunningTurn::new(turn_id, input, &observed);
-                    let source = (owner, kind.source_message(request));
-                    if observed.status == AgentTurnStatus::Running
-                        && owners.request_blocks_turn(self, source, turn).await?
-                    {
-                        return Ok(turn_id.to_owned());
-                    }
-                }
-                newer.push(input.clone());
             }
-            let Some(next) = page["cursor"]["next"]
-                .as_str()
-                .filter(|next| is_url_safe(next))
-            else {
-                break;
-            };
-            cursor = Some(next.to_owned());
+            if let Some(turn_id) = input_id(&message) {
+                newer.reverse();
+                let observed = observe(turn_id, &newer);
+                newer.reverse();
+                let turn = RunningTurn::new(turn_id, &message, &observed);
+                if observed.status == AgentTurnStatus::Running
+                    && owners.request_blocks_turn(self, source, turn).await?
+                {
+                    return Ok(Some(turn_id.to_owned()));
+                }
+            }
+            newer.push(message);
         }
-        Err(self.missing_request(request_id))
+        Ok(None)
     }
 
     fn missing_request(&self, request_id: &str) -> BoxliteError {
