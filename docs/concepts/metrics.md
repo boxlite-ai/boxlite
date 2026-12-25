@@ -58,9 +58,9 @@ On Linux, the host checks that the recorded PID belongs to the Box cgroup
 and reads its cumulative `cpu.stat` usage. This includes vCPU execution and
 work charged to shim and device threads in that group. I/O wait and work
 charged elsewhere do not count. The denominator uses `cpu.max` when finite
-and the configured CPU count otherwise. Missing Box accounting yields `N/A`.
+and the Box's current CPU allocation otherwise. Missing Box accounting yields `N/A`.
 On macOS, the host reads the shim process's user and system CPU time and
-uses the configured CPU count.
+uses the Box's current CPU allocation, which follows live CPU resizes.
 
 Each live Box shares a baseline across callers. The first read after start,
 reattachment or resume establishes the baseline and returns no percentage.
