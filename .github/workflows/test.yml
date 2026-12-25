@@ -1339,16 +1339,70 @@ jobs:
         run: |
           createdb -h 127.0.0.1 -U postgres secret_list_test
           make test:apps:secret-server:secret-list-api
+      # Jest transpiles each file alone, so this is the only check of types in API specs.
+      - name: Type-check the API and its specs
+        working-directory: .
+        run: make typecheck:apps:api
       - name: Run API unit tests
         run: "yarn nx run api:test --coverage --skip-nx-cache"
-      - name: Run shared and standalone CI Listener tests
-        working-directory: .
-        run: make coverage:ci-listener coverage:github-ci-runner
 
       - name: Upload API coverage to Codecov
         uses: codecov/codecov-action@v5
         with:
-          files: target/coverage/api/lcov.info,target/coverage/ci-listener/lcov.info,target/coverage/github-ci-runner/lcov.info
+          files: target/coverage/api/lcov.info
+          flags: api
+          use_oidc: true
+          disable_search: true
+          fail_ci_if_error: true
+
+  # The API filter selects these suites because the API embeds the shared listener.
+  ci-listener:
+    name: CI Listener Tests
+    needs: changes
+    if: ${{ needs.changes.outputs.api == 'true' }}
+    runs-on: ubuntu-latest
+    permissions: # Read source; OIDC authenticates the coverage upload.
+      contents: read
+      id-token: write
+    services:
+      postgres: # Shared state and journal contracts run against a real database.
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: boxlite
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env: # Service connection values are non-secret CI-local defaults.
+      DB_HOST: localhost
+      DB_PORT: 5432
+      DB_USERNAME: postgres
+      DB_PASSWORD: postgres
+      DB_DATABASE: boxlite
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Enable Corepack
+        run: corepack enable
+      - uses: actions/setup-node@v4
+        with: # Match the apps workspace toolchain and cache key.
+          node-version: '22'
+          cache: yarn
+          cache-dependency-path: apps/yarn.lock
+      - name: Install app dependencies
+        working-directory: apps
+        run: yarn install --immutable
+      - name: Run shared and standalone CI Listener tests
+        run: make coverage:ci-listener coverage:github-ci-runner
+      - name: Upload CI Listener coverage to Codecov
+        uses: codecov/codecov-action@v5
+        with:
+          files: target/coverage/ci-listener/lcov.info,target/coverage/github-ci-runner/lcov.info
           flags: api
           use_oidc: true
           disable_search: true
@@ -1509,6 +1563,7 @@ jobs:
       - secret-server-postgres
       - setup
       - api
+      - ci-listener
       - dashboard
       - plugins
       - guest_artifacts

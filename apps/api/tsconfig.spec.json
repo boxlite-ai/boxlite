@@ -18,6 +18,7 @@
       "@visulima/disposable-email-domains/edge": ["node_modules/@visulima/disposable-email-domains/dist/edge.d.ts"]
     },
     "resolveJsonModule": true,
+    "isolatedModules": true,
     "types": ["jest", "node"]
   },
   "include": ["src/**/*.test.ts", "src/**/*.spec.ts", "src/**/*.d.ts"]

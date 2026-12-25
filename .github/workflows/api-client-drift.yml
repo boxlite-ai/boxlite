@@ -62,8 +62,9 @@ jobs:
       - uses: actions/checkout@v5
 
       - uses: ./.github/actions/setup-boxlite-runner
-      - name: Install native Node build dependencies
-        run: sudo apt-get install -y --no-install-recommends build-essential python3
+      # Ubuntu's own Java 21 runs openapi-generator without another download service.
+      - name: Install native Node build dependencies and Java
+        run: sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends build-essential python3 openjdk-21-jre-headless
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -84,11 +85,6 @@ jobs:
           node-version: 22
           cache: yarn
           cache-dependency-path: apps/yarn.lock
-
-      - uses: actions/setup-java@v4
-        with:
-          java-version: 21
-          distribution: temurin
 
       - name: Install dependencies
         env:
