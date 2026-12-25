@@ -907,20 +907,30 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-fn ensure_private_dir(dir: &Path, label: &str) -> BoxliteResult<()> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if !meta.file_type().is_dir() => {
-            return Err(BoxliteError::Engine(format!(
-                "{label} {} must be a real directory, not a symlink or file",
+fn check_existing_private_dir(dir: &Path, meta: &fs::Metadata, label: &str) -> BoxliteResult<()> {
+    if !meta.file_type().is_dir() {
+        return Err(BoxliteError::Engine(format!(
+            "{label} {} must be a real directory, not a symlink or file",
+            dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(BoxliteError::Config(format!(
+                "{label} {} must have private permissions with no group or other access (e.g. 0700); found {mode:04o}",
                 dir.display()
             )));
         }
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir).map_err(|error| {
-                BoxliteError::Engine(format!("cannot create {label} {}: {error}", dir.display()))
-            })?;
-        }
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(dir: &Path, label: &str) -> BoxliteResult<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => return check_existing_private_dir(dir, &meta, label),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(BoxliteError::Engine(format!(
                 "cannot stat {label} {}: {error}",
@@ -928,13 +938,46 @@ fn ensure_private_dir(dir: &Path, label: &str) -> BoxliteResult<()> {
             )));
         }
     }
-    set_mode(dir, 0o700).map_err(|error| {
-        BoxliteError::Engine(format!(
-            "cannot set private mode on {label} {}: {error}",
+
+    // Create missing parent directories first, then create `dir` itself so we
+    // only chmod a directory created by this call (never an existing directory
+    // created concurrently by another process or user).
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|error| {
+            BoxliteError::Engine(format!(
+                "cannot create parent directory for {label} {}: {error}",
+                dir.display()
+            ))
+        })?;
+    }
+
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+
+    match builder.create(dir) {
+        Ok(()) => set_mode(dir, 0o700).map_err(|error| {
+            BoxliteError::Engine(format!(
+                "cannot set private mode on {label} {}: {error}",
+                dir.display()
+            ))
+        }),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(dir).map_err(|error| {
+                BoxliteError::Engine(format!("cannot stat {label} {}: {error}", dir.display()))
+            })?;
+            check_existing_private_dir(dir, &meta, label)
+        }
+        Err(error) => Err(BoxliteError::Engine(format!(
+            "cannot create {label} {}: {error}",
             dir.display()
-        ))
-    })?;
-    Ok(())
+        ))),
+    }
 }
 
 fn ensure_private_template_root(root: &Path) -> BoxliteResult<()> {

@@ -326,7 +326,8 @@ async fn compute_expected_template_key_inner(
 }
 
 /// Bounded retry policy for removing a temporary builder box when a concurrent
-/// GC or operation temporarily holds a disk or lifecycle lock.
+/// GC or operation temporarily holds a disk or lifecycle lock. Sized above the
+/// 2s VM stop window so fallback drop cleanup does not give up mid-stop.
 #[cfg_attr(
     not(any(
         test,
@@ -334,7 +335,7 @@ async fn compute_expected_template_key_inner(
     )),
     allow(dead_code)
 )]
-const BUILDER_REMOVE_MAX_ATTEMPTS: usize = 20;
+const BUILDER_REMOVE_MAX_ATTEMPTS: usize = 60;
 #[cfg_attr(
     not(any(
         test,
@@ -421,15 +422,85 @@ where
     })?
 }
 
-/// Run the capture step inside an independent task that keeps ownership of
-/// `builder_box` and [`BuilderBoxCleanupGuard`] until capture returns (and any
-/// `op_guard` held inside capture has been released).
+/// Run a builder lifecycle step inside an independent task that keeps ownership
+/// of `builder_box` and [`BuilderBoxCleanupGuard`] until the step returns (and
+/// any `op_guard` held inside it has been released).
 ///
-/// If the caller is cancelled mid-capture, the receiver is dropped; once the
-/// capture future completes and releases `op_guard`, the task sees `tx.send`
-/// fail, performs a best-effort stop (unless fenced as `Paused`), drops the
-/// box handle, and drops the cleanup guard so removal runs against an unlocked
+/// If the caller is cancelled mid-step, the receiver is dropped; once the step
+/// future completes and releases `op_guard`, the task sees `tx.send` fail,
+/// performs a best-effort stop (unless fenced as `Paused`), drops the box
+/// handle, and drops the cleanup guard so removal runs against an unlocked
 /// lifecycle lock instead of exhausting bounded retries.
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native", target_os = "linux", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+async fn run_guarded_builder_op<T, F, Fut>(
+    step_name: &'static str,
+    builder_box: crate::litebox::SharedBoxImpl,
+    cleanup: BuilderBoxCleanupGuard,
+    op: F,
+) -> BoxliteResult<(
+    BoxliteResult<T>,
+    crate::litebox::SharedBoxImpl,
+    BuilderBoxCleanupGuard,
+)>
+where
+    T: Send + 'static,
+    F: FnOnce(crate::litebox::SharedBoxImpl) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = BoxliteResult<T>> + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let op_result = op(Arc::clone(&builder_box)).await;
+        if let Err((_result, builder_box, cleanup)) = tx.send((op_result, builder_box, cleanup)) {
+            let _rollback = cleanup.runtime.begin_rollback();
+            if builder_box.state.read().status != crate::runtime::types::BoxStatus::Paused {
+                let _ = builder_box.stop().await;
+            }
+            drop(builder_box);
+            drop(cleanup);
+        }
+    });
+    rx.await.map_err(|_| {
+        BoxliteError::Internal(format!(
+            "app snapshot builder box {step_name} task exited unexpectedly"
+        ))
+    })
+}
+
+/// Run the cold-start step inside a guarded task so caller cancellation waits
+/// for startup (or its rollback) to release the lifecycle lock before stopping
+/// and removing the builder box.
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native", target_os = "linux", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+async fn run_guarded_builder_start<F, Fut>(
+    builder_box: crate::litebox::SharedBoxImpl,
+    cleanup: BuilderBoxCleanupGuard,
+    start: F,
+) -> BoxliteResult<(
+    BoxliteResult<()>,
+    crate::litebox::SharedBoxImpl,
+    BuilderBoxCleanupGuard,
+)>
+where
+    F: FnOnce(crate::litebox::SharedBoxImpl) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = BoxliteResult<()>> + Send + 'static,
+{
+    run_guarded_builder_op("start", builder_box, cleanup, start).await
+}
+
+/// Run the capture step inside a guarded task so caller cancellation waits for
+/// capture to release the lifecycle lock before stopping and removing the
+/// builder box.
 #[cfg_attr(
     not(any(
         test,
@@ -451,22 +522,53 @@ where
     F: FnOnce(crate::litebox::SharedBoxImpl) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = BoxliteResult<T>> + Send + 'static,
 {
+    run_guarded_builder_op("capture", builder_box, cleanup, capture).await
+}
+
+/// Stop and remove the builder box inside an independent task holding
+/// `builder_box`, [`BuilderBoxCleanupGuard`], and a pending-rollback guard so
+/// caller cancellation during `stop()` still completes teardown before removal.
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native", target_os = "linux", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+async fn run_guarded_builder_stop<F, Fut>(
+    builder_box: crate::litebox::SharedBoxImpl,
+    mut cleanup: BuilderBoxCleanupGuard,
+    stop: F,
+) -> BoxliteResult<()>
+where
+    F: FnOnce(crate::litebox::SharedBoxImpl) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let capture_result = capture(Arc::clone(&builder_box)).await;
-        if let Err((_result, builder_box, cleanup)) =
-            tx.send((capture_result, builder_box, cleanup))
-        {
-            if builder_box.state.read().status != crate::runtime::types::BoxStatus::Paused {
-                let _ = builder_box.stop().await;
-            }
-            drop(builder_box);
-            drop(cleanup);
-        }
+        let rollback = cleanup.runtime.begin_rollback();
+        stop(Arc::clone(&builder_box)).await;
+        drop(builder_box);
+        let remove_rt = Arc::clone(&cleanup.runtime);
+        let box_id = cleanup.box_id.clone();
+        let remove_id = box_id.clone();
+        cleanup.disarm();
+        let remove_result = tokio::task::spawn_blocking(move || {
+            let _rollback = rollback;
+            remove_builder_box_with_retry(&remove_rt, &remove_id)
+        })
+        .await
+        .map_err(|err| {
+            BoxliteError::Internal(format!(
+                "app snapshot builder box removal task failed for {box_id}: {err}"
+            ))
+        })
+        .and_then(|res| res);
+        let _ = tx.send(remove_result);
     });
     rx.await.map_err(|_| {
-        BoxliteError::Internal("app snapshot builder box capture task exited unexpectedly".into())
-    })
+        BoxliteError::Internal("app snapshot builder box stop task exited unexpectedly".into())
+    })?
 }
 
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
@@ -654,8 +756,14 @@ async fn prepare_single_profile(
     let (builder_box, cleanup) = create_builder_box_guarded(runtime, builder_options).await?;
     let box_id = builder_box.id().clone();
 
+    let (start_result, builder_box, cleanup) =
+        run_guarded_builder_start(builder_box, cleanup, |bx| async move {
+            bx.start_cold_without_app_snapshot().await
+        })
+        .await?;
+
     let pre_capture_result: BoxliteResult<()> = async {
-        builder_box.start_cold_without_app_snapshot().await?;
+        start_result?;
 
         let actual_digest = builder_box
             .state
@@ -678,7 +786,7 @@ async fn prepare_single_profile(
     }
     .await;
 
-    let (primary_result, builder_box, mut cleanup) = match pre_capture_result {
+    let (primary_result, builder_box, cleanup) = match pre_capture_result {
         Ok(()) => {
             let target = AppSnapshotCaptureTarget {
                 key: expected_key.clone(),
@@ -695,26 +803,12 @@ async fn prepare_single_profile(
         Err(err) => (Err(err), builder_box, cleanup),
     };
 
-    // Explicit teardown always runs on normal completion (Ok or Err). Keep the
-    // guard armed across stop() so cancellation during stop still triggers drop cleanup.
-    let _ = builder_box.stop().await;
-    drop(builder_box);
-    cleanup.disarm();
-
-    let remove_rt = Arc::clone(runtime);
-    let remove_id = box_id.clone();
-    let rollback = remove_rt.begin_rollback();
-    let remove_result = tokio::task::spawn_blocking(move || {
-        let _rollback = rollback;
-        remove_builder_box_with_retry(&remove_rt, &remove_id)
+    // Explicit teardown runs inside a guarded task so cancellation during stop()
+    // still finishes stop and removes the builder box without leaking records.
+    let remove_result = run_guarded_builder_stop(builder_box, cleanup, |bx| async move {
+        let _ = bx.stop().await;
     })
-    .await
-    .map_err(|err| {
-        BoxliteError::Internal(format!(
-            "app snapshot builder box removal task failed for {box_id}: {err}"
-        ))
-    })
-    .and_then(|res| res);
+    .await;
 
     match (primary_result, remove_result) {
         (Ok(_meta), Ok(())) => Ok(PreparedAppSnapshot {
@@ -1635,9 +1729,9 @@ mod tests {
         let started_bg = Arc::clone(&started);
         let released_bg = Arc::clone(&released);
 
-        let hold_duration = Duration::from_millis(1200);
         let retry_window =
             BUILDER_REMOVE_RETRY_DELAY * u32::try_from(BUILDER_REMOVE_MAX_ATTEMPTS - 1).unwrap();
+        let hold_duration = retry_window + Duration::from_millis(150);
         assert!(
             hold_duration > retry_window,
             "hold_duration ({hold_duration:?}) must exceed retry window ({retry_window:?})"
@@ -1666,7 +1760,7 @@ mod tests {
                     .remove_box(&box_id, true)
                     .expect_err("remove_box must fail while op_guard is held");
                 assert!(is_lock_busy_remove_error(&busy_err), "unexpected error: {busy_err:?}");
-                // Cancel the caller at 50ms while capture continues holding op_guard for 1200ms.
+                // Cancel the caller at 50ms while capture continues holding op_guard beyond retry_window.
                 tokio::time::timeout(Duration::from_millis(50), &mut capture_fut).await
             }
             res = &mut capture_fut => Ok(res),
@@ -1677,7 +1771,7 @@ mod tests {
         );
         drop(capture_fut);
 
-        tokio::time::timeout(Duration::from_secs(5), released.notified())
+        tokio::time::timeout(hold_duration + Duration::from_secs(5), released.notified())
             .await
             .expect("capture task must release op_guard");
 
@@ -1709,6 +1803,182 @@ mod tests {
         crate::runtime::BoxliteRuntime::drain_pending_rollbacks(Some(5))
             .await
             .expect("drain rollbacks");
+        assert!(rt.box_manager.box_by_id(&box_id).unwrap().is_none());
+        assert!(!box_dir.exists());
+        assert!(matches!(
+            rt.lock_manager.retrieve(lock_id),
+            Err(BoxliteError::NotFound(_))
+        ));
+        assert!(matches!(
+            rt.disk_lock_manager.retrieve(lock_id),
+            Err(BoxliteError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_guarded_builder_start_cleans_up_after_cancel_beyond_retry_window() {
+        use std::time::Duration;
+
+        let (rt, _dir) = make_runtime(None, ExperimentalFeatures::default());
+        let bx = rt
+            .create_box_impl(BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:latest".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("create builder box");
+        let box_id = bx.id().clone();
+        let box_dir = bx.layout.root().to_path_buf();
+        let lock_id = bx.state.read().lock_id.expect("lock_id");
+        std::fs::create_dir_all(&box_dir).expect("create box dir");
+
+        let locker = rt.lock_manager.retrieve(lock_id).expect("lifecycle lock");
+        let op_guard = crate::lock::OwnedLockGuard::new_async(locker).await;
+        let cleanup = BuilderBoxCleanupGuard::new(Arc::clone(&rt), box_id.clone());
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let released = Arc::new(tokio::sync::Notify::new());
+        let started_bg = Arc::clone(&started);
+        let released_bg = Arc::clone(&released);
+
+        let retry_window =
+            BUILDER_REMOVE_RETRY_DELAY * u32::try_from(BUILDER_REMOVE_MAX_ATTEMPTS - 1).unwrap();
+        let hold_duration = retry_window + Duration::from_millis(150);
+        assert!(hold_duration > Duration::from_secs(1));
+
+        let mut start_fut = Box::pin(run_guarded_builder_start(
+            bx,
+            cleanup,
+            move |_bx| async move {
+                let _op_guard = op_guard;
+                started_bg.notify_one();
+                tokio::time::sleep(hold_duration).await;
+                drop(_op_guard);
+                released_bg.notify_one();
+                Err(BoxliteError::Engine("simulated start rollback".into()))
+            },
+        ));
+
+        let started_wait = started.notified();
+        tokio::pin!(started_wait);
+        let timeout_res = tokio::select! {
+            _ = &mut started_wait => {
+                let busy_err = rt
+                    .remove_box(&box_id, true)
+                    .expect_err("remove_box must fail while start rollback holds op_guard");
+                assert!(is_lock_busy_remove_error(&busy_err), "unexpected error: {busy_err:?}");
+                tokio::time::timeout(Duration::from_millis(50), &mut start_fut).await
+            }
+            res = &mut start_fut => Ok(res),
+        };
+        assert!(
+            timeout_res.is_err(),
+            "caller future must time out while start rollback holds op_guard"
+        );
+        drop(start_fut);
+
+        tokio::time::timeout(hold_duration + Duration::from_secs(5), released.notified())
+            .await
+            .expect("start task must finish rollback and release op_guard");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if rt.box_manager.box_by_id(&box_id).unwrap().is_none()
+                    && !box_dir.exists()
+                    && matches!(
+                        rt.lock_manager.retrieve(lock_id),
+                        Err(BoxliteError::NotFound(_))
+                    )
+                    && matches!(
+                        rt.disk_lock_manager.retrieve(lock_id),
+                        Err(BoxliteError::NotFound(_))
+                    )
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect(
+            "builder box DB record, directory, and locks must be cleared after cancelled start",
+        );
+
+        crate::runtime::BoxliteRuntime::drain_pending_rollbacks(Some(5))
+            .await
+            .expect("drain rollbacks");
+        assert!(rt.box_manager.box_by_id(&box_id).unwrap().is_none());
+        assert!(!box_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn run_guarded_builder_stop_cleans_up_after_cancel_beyond_retry_window() {
+        use std::time::Duration;
+
+        let (rt, _dir) = make_runtime(None, ExperimentalFeatures::default());
+        let bx = rt
+            .create_box_impl(BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:latest".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("create builder box");
+        let box_id = bx.id().clone();
+        let box_dir = bx.layout.root().to_path_buf();
+        let lock_id = bx.state.read().lock_id.expect("lock_id");
+        std::fs::create_dir_all(&box_dir).expect("create box dir");
+
+        let locker = rt.lock_manager.retrieve(lock_id).expect("lifecycle lock");
+        let op_guard = crate::lock::OwnedLockGuard::new_async(locker).await;
+        let cleanup = BuilderBoxCleanupGuard::new(Arc::clone(&rt), box_id.clone());
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let released = Arc::new(tokio::sync::Notify::new());
+        let started_bg = Arc::clone(&started);
+        let released_bg = Arc::clone(&released);
+
+        let retry_window =
+            BUILDER_REMOVE_RETRY_DELAY * u32::try_from(BUILDER_REMOVE_MAX_ATTEMPTS - 1).unwrap();
+        let hold_duration = retry_window + Duration::from_millis(150);
+        assert!(hold_duration > Duration::from_secs(1));
+
+        let mut stop_fut = Box::pin(run_guarded_builder_stop(
+            bx,
+            cleanup,
+            move |_bx| async move {
+                let _op_guard = op_guard;
+                started_bg.notify_one();
+                tokio::time::sleep(hold_duration).await;
+                drop(_op_guard);
+                released_bg.notify_one();
+            },
+        ));
+
+        let started_wait = started.notified();
+        tokio::pin!(started_wait);
+        let timeout_res = tokio::select! {
+            _ = &mut started_wait => {
+                let busy_err = rt
+                    .remove_box(&box_id, true)
+                    .expect_err("remove_box must fail while stop holds op_guard");
+                assert!(is_lock_busy_remove_error(&busy_err), "unexpected error: {busy_err:?}");
+                tokio::time::timeout(Duration::from_millis(50), &mut stop_fut).await
+            }
+            res = &mut stop_fut => Ok(res),
+        };
+        assert!(
+            timeout_res.is_err(),
+            "caller future must time out while stop holds op_guard"
+        );
+        drop(stop_fut);
+
+        tokio::time::timeout(hold_duration + Duration::from_secs(5), released.notified())
+            .await
+            .expect("stop task must finish and release op_guard");
+
+        crate::runtime::BoxliteRuntime::drain_pending_rollbacks(Some(10))
+            .await
+            .expect("drain rollbacks must wait for cancelled stop+remove");
         assert!(rt.box_manager.box_by_id(&box_id).unwrap().is_none());
         assert!(!box_dir.exists());
         assert!(matches!(

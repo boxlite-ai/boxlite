@@ -1306,6 +1306,7 @@ fn publish_replaces_corrupt_target_and_rejects_invalid_inputs_cleanly() {
         let fx = PublishFixture::new();
         let target = fx.root.join(&key);
         fs::create_dir_all(&target).unwrap();
+        set_mode(&fx.root, 0o700).unwrap();
         fs::write(target.join("stale"), b"garbage").unwrap();
 
         let meta = fx.publish(&key).unwrap();
@@ -1511,6 +1512,47 @@ fn validate_template_key_rejects_reserved_roots_name() {
         validate_template_key(TEMPLATE_ROOTS_DIR),
         Err(BoxliteError::InvalidArgument(_))
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn ensure_private_dir_rejects_shared_existing_dir_without_modifying_mode() {
+    let dir = tempfile::tempdir().unwrap();
+
+    for shared_mode in [0o755, 0o770] {
+        let shared = dir.path().join(format!("shared-{shared_mode:o}"));
+        fs::create_dir(&shared).unwrap();
+        set_mode(&shared, shared_mode).unwrap();
+
+        let err = ensure_private_dir(&shared, "snapshot template dir")
+            .expect_err("existing shared dir must be rejected");
+        assert!(
+            matches!(err, BoxliteError::Config(_)),
+            "expected Config error for shared dir mode {shared_mode:04o}, got {err:?}"
+        );
+        let actual_mode = fs::metadata(&shared).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            actual_mode, shared_mode,
+            "existing directory mode must remain unchanged"
+        );
+    }
+
+    let private = dir.path().join("existing-private");
+    fs::create_dir(&private).unwrap();
+    set_mode(&private, 0o700).unwrap();
+    ensure_private_dir(&private, "snapshot template dir")
+        .expect("existing 0700 dir must be accepted");
+    assert_eq!(
+        fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    let created = dir.path().join("nested").join("new-private");
+    ensure_private_dir(&created, "snapshot template dir").expect("new dir must be created");
+    assert_eq!(
+        fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
 }
 
 #[tokio::test]

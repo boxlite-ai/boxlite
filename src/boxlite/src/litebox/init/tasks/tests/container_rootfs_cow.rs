@@ -177,7 +177,6 @@ async fn run_container_rootfs_offloads_cow_disk_creation() {
         None,
         None,
         false,
-        false,
     )
     .await
     .unwrap();

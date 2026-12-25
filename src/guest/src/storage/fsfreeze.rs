@@ -51,29 +51,50 @@ const SKIP_FS_TYPES: &[&str] = &[
     "overlay",
 ];
 
-/// Freeze all writable filesystems.
+/// Freeze all writable filesystems and merge newly frozen mount points into
+/// `stored`, returning the total number of tracked frozen mount points.
 ///
 /// Parses `/proc/mounts` to find writable, non-virtual filesystems,
 /// deduplicates bind mounts by device ID (`st_dev`), and calls FIFREEZE once
-/// per superblock. Returns the list of mount points that this call froze.
-pub fn freeze_filesystems() -> Vec<PathBuf> {
+/// per superblock. Existing entries in `stored` are always preserved so a
+/// repeated quiesce (for example after a host timeout before thaw) never loses
+/// track of already-frozen filesystems.
+pub fn freeze_filesystems_into(stored: &mut Vec<PathBuf>) -> u32 {
     let mounts = match std::fs::read_to_string("/proc/mounts") {
         Ok(content) => content,
         Err(e) => {
             warn!("Failed to read /proc/mounts: {}", e);
-            return Vec::new();
+            return stored.len() as u32;
         }
     };
 
     let candidates = parse_freezable_mounts(&mounts);
-    let frozen = freeze_mounts_with(
+    let newly_frozen = freeze_mounts_into_with(
+        stored,
         candidates,
         |path| std::fs::metadata(path).ok().map(|meta| meta.dev()),
         |path| do_fsfreeze(&path.to_string_lossy()),
     );
 
-    info!(count = frozen.len(), "Filesystems frozen");
-    frozen
+    info!(
+        newly_frozen,
+        total_frozen = stored.len(),
+        "Filesystems frozen"
+    );
+    stored.len() as u32
+}
+
+/// Merge `newly_frozen` mount points into `stored`, deduplicating by path while
+/// preserving every previously tracked entry.
+pub(crate) fn merge_frozen_mounts(stored: &mut Vec<PathBuf>, newly_frozen: Vec<PathBuf>) -> usize {
+    let mut added = 0usize;
+    for mount_point in newly_frozen {
+        if !stored.contains(&mount_point) {
+            stored.push(mount_point);
+            added += 1;
+        }
+    }
+    added
 }
 
 fn parse_freezable_mounts(mounts: &str) -> Vec<PathBuf> {
@@ -103,9 +124,40 @@ fn parse_freezable_mounts(mounts: &str) -> Vec<PathBuf> {
     candidates
 }
 
+fn freeze_mounts_into_with<D, F>(
+    stored: &mut Vec<PathBuf>,
+    candidates: Vec<PathBuf>,
+    mut device_id: D,
+    freeze_one: F,
+) -> usize
+where
+    D: FnMut(&Path) -> Option<u64>,
+    F: FnMut(&Path) -> io::Result<()>,
+{
+    let mut seen_devs: HashSet<u64> = stored.iter().filter_map(|p| device_id(p)).collect();
+    let newly_frozen =
+        freeze_mounts_with_seen(candidates, &mut seen_devs, &mut device_id, freeze_one);
+    merge_frozen_mounts(stored, newly_frozen)
+}
+
+#[cfg(test)]
 fn freeze_mounts_with<D, F>(
     candidates: Vec<PathBuf>,
     mut device_id: D,
+    freeze_one: F,
+) -> Vec<PathBuf>
+where
+    D: FnMut(&Path) -> Option<u64>,
+    F: FnMut(&Path) -> io::Result<()>,
+{
+    let mut seen_devs = HashSet::new();
+    freeze_mounts_with_seen(candidates, &mut seen_devs, &mut device_id, freeze_one)
+}
+
+fn freeze_mounts_with_seen<D, F>(
+    candidates: Vec<PathBuf>,
+    seen_devs: &mut HashSet<u64>,
+    device_id: &mut D,
     mut freeze_one: F,
 ) -> Vec<PathBuf>
 where
@@ -113,7 +165,6 @@ where
     F: FnMut(&Path) -> io::Result<()>,
 {
     let mut frozen = Vec::new();
-    let mut seen_devs = HashSet::new();
 
     for mount_point in candidates {
         let dev = device_id(&mount_point);
@@ -308,5 +359,71 @@ overlay /merged overlay rw,relatime 0 0
         assert_eq!(calls, vec![first, second.clone()]);
         assert_eq!(frozen.len(), 1);
         assert_eq!(frozen, vec![second]);
+    }
+
+    #[test]
+    fn repeated_quiesce_with_ebusy_preserves_stored_mounts_for_thaw() {
+        let root = PathBuf::from("/mnt/root");
+        let root_bind = PathBuf::from("/mnt/root-bind");
+        let data = PathBuf::from("/mnt/data");
+        let mut stored = Vec::new();
+
+        // First quiesce freezes /mnt/root (dev unknown so second call hits EBUSY
+        // directly) and deduplicates nothing yet.
+        let added_first = freeze_mounts_into_with(
+            &mut stored,
+            vec![root.clone()],
+            |_| None,
+            |path| {
+                assert_eq!(path, root);
+                Ok(())
+            },
+        );
+        assert_eq!(added_first, 1);
+        assert_eq!(stored, vec![root.clone()]);
+
+        // Second quiesce receives EBUSY for /mnt/root and must retain it with a
+        // non-zero total count so a subsequent thaw still unfreezes it.
+        let added_second = freeze_mounts_into_with(
+            &mut stored,
+            vec![root.clone()],
+            |_| None,
+            |path| {
+                assert_eq!(path, root);
+                Err(io::Error::from_raw_os_error(libc::EBUSY))
+            },
+        );
+        assert_eq!(added_second, 0);
+        assert_eq!(stored, vec![root.clone()]);
+        assert_eq!(stored.len(), 1);
+
+        // A third quiesce with known device IDs skips already-tracked bind mounts
+        // and merges newly frozen filesystems without dropping existing entries.
+        let mut calls = Vec::new();
+        let added_third = freeze_mounts_into_with(
+            &mut stored,
+            vec![root_bind, data.clone()],
+            |path| match path.to_str() {
+                Some("/mnt/root" | "/mnt/root-bind") => Some(100),
+                Some("/mnt/data") => Some(200),
+                _ => None,
+            },
+            |path| {
+                calls.push(path.to_path_buf());
+                Ok(())
+            },
+        );
+        assert_eq!(calls, vec![data.clone()]);
+        assert_eq!(added_third, 1);
+        assert_eq!(stored, vec![root.clone(), data.clone()]);
+
+        // Merging a duplicate path keeps count unchanged.
+        assert_eq!(merge_frozen_mounts(&mut stored, vec![root]), 0);
+        assert_eq!(stored.len(), 2);
+
+        // Simulated thaw sees both mount points once each and clears the list.
+        let thawed: Vec<PathBuf> = std::mem::take(&mut stored);
+        assert_eq!(thawed, vec![PathBuf::from("/mnt/root"), data]);
+        assert!(stored.is_empty());
     }
 }
