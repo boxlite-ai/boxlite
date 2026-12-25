@@ -12,7 +12,6 @@ from typing import Any
 
 import cloudpickle
 
-from .._usage import record, usage
 from ..simplebox import SimpleBox
 
 logger = logging.getLogger("boxlite.orchestration")
@@ -41,7 +40,6 @@ class ManagedBox:
     def name(self) -> str:
         return self._name
 
-    @usage("sdk.orchestration.start")
     async def start(self) -> "ManagedBox":
         if self._box:
             return self
@@ -50,7 +48,6 @@ class ManagedBox:
             name=f"managed-{self._name}",
             **self._kwargs,
         )
-        self._runtime._client = self._box._runtime
         await self._box.start()
         await self._inject_sdk()
         return self
@@ -87,7 +84,6 @@ class ManagedBox:
 
         return decorator
 
-    @usage("sdk.orchestration.run")
     async def run(self, env: dict[str, str] | None = None) -> None:
         """Run with registered task and/or handlers."""
         if (
@@ -112,12 +108,6 @@ class ManagedBox:
         self._stdin = self._execution.stdin()
         self._stdout = self._execution.stdout()
         self._pump_task = asyncio.create_task(self._message_pump())
-        if self._task_func:
-            record(self, "opt.orchestration.task")
-        if self._message_handlers:
-            record(self, "opt.orchestration.message_handler")
-        if self._event_handlers:
-            record(self, "opt.orchestration.event_handler")
 
     def _generate_code(self) -> str:
         data = {
@@ -222,7 +212,6 @@ if _d["message_handlers"] or _d["event_handlers"]: run_forever()
             self._pending.pop(request_id, None)
             raise RuntimeError(f"Timeout waiting for {self._name}")
 
-    @usage("sdk.orchestration.wait")
     async def wait(self) -> int:
         if not self._execution:
             return 0
@@ -237,7 +226,6 @@ if _d["message_handlers"] or _d["event_handlers"]: run_forever()
                 except asyncio.CancelledError:
                     pass
 
-    @usage("sdk.orchestration.stop")
     async def stop(self) -> None:
         if self._execution:
             try:
@@ -260,14 +248,9 @@ class BoxRuntime:
     """Multi-box orchestration runtime with auto Python version detection."""
 
     def __init__(self):
-        self._client = None
         self._boxes: dict[str, ManagedBox] = {}
         self._python_version = f"{sys.version_info.major}.{sys.version_info.minor}"
         self._image = f"python:{self._python_version}-slim"
-
-    def _record_usage(self, key: str) -> None:
-        if self._client is not None:
-            record(self._client, key)
 
     async def __aenter__(self) -> "BoxRuntime":  # noqa: PYI034 - typing.Self needs 3.11+; project supports 3.10+
         return self
@@ -275,7 +258,6 @@ class BoxRuntime:
     async def __aexit__(self, *_):
         await self.shutdown()
 
-    @usage("sdk.orchestration.create")
     async def create_box(
         self, name: str, *, auto_start: bool = True, **kwargs
     ) -> ManagedBox:
@@ -289,10 +271,8 @@ class BoxRuntime:
 
     def list_boxes(self) -> list[str]:
         """Get list of all box names."""
-        record(self, "sdk.orchestration.list")
         return list(self._boxes.keys())
 
-    @usage("sdk.orchestration.wait_all")
     async def wait_all(self, timeout: float | None = None) -> list[int]:
         if not self._boxes:
             return []
@@ -305,13 +285,11 @@ class BoxRuntime:
             results = await asyncio.gather(*tasks, return_exceptions=True)
         return [-1 if isinstance(r, Exception) else r for r in results]
 
-    @usage("sdk.orchestration.stop_all")
     async def stop_all(self) -> None:
         await asyncio.gather(
             *[box.stop() for box in self._boxes.values()], return_exceptions=True
         )
 
-    @usage("sdk.orchestration.shutdown")
     async def shutdown(self) -> None:
         await self.stop_all()
         self._boxes.clear()

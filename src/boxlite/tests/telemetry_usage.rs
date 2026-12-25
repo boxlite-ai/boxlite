@@ -198,7 +198,7 @@ fn query_only_clients_report_activity_once_and_in_the_delta() {
     const NAME: &str = "query_only_clients_report_activity_once_and_in_the_delta";
     if env::var_os("BOXLITE_QUERY_CHILD").is_some() {
         Usage::new(Sdk::Python, None).count(&["box.list"]);
-        Usage::new(Sdk::Cli, None).count(&["cli.list"]);
+        Usage::new(Sdk::Cli, None).count(&["box.list"]);
         return;
     }
     let (_tmp, root, listener, state) = package_client();
@@ -232,12 +232,8 @@ fn query_only_clients_report_activity_once_and_in_the_delta() {
     let rows = delta["pending_days"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["backend"], "local");
-    for key in ["box.list", "cli.list"] {
-        assert!(
-            rows.iter()
-                .any(|row| row["counts"][key] == 2 && row["has_activity"] == true)
-        );
-    }
+    assert_eq!(rows[0]["counts"], serde_json::json!({"box.list": 4}));
+    assert_eq!(rows[0]["has_activity"], true);
     assert!(listener.accept().is_err());
 }
 

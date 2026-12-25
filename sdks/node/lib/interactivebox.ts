@@ -4,7 +4,6 @@
  * Provides automatic PTY-based interactive sessions, similar to `docker exec -it`.
  */
 
-import { usage } from "./usage.js";
 import { SimpleBox, SimpleBoxOptions } from "./simplebox.js";
 import type {
   JsExecution,
@@ -121,7 +120,6 @@ export class InteractiveBox extends SimpleBox {
    * await box.start();
    * ```
    */
-  @usage("sdk.interactivebox.open")
   async start(): Promise<void> {
     // Ensure box is created (inherited from SimpleBox)
     const box = await this._ensureBox();
@@ -183,7 +181,6 @@ export class InteractiveBox extends SimpleBox {
    * await box.wait();  // Blocks until shell exits
    * ```
    */
-  @usage("sdk.interactivebox.wait")
   async wait(): Promise<void> {
     await Promise.all(this._ioTasks);
   }

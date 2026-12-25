@@ -1172,7 +1172,6 @@ test\:telemetry: test\:telemetry\:client test\:telemetry\:cli
 
 PHONY_TARGETS += test\:telemetry\:cli
 test\:telemetry\:cli:
-	@cargo test -p boxlite-cli --bin boxlite telemetry_command_keys
 	@cargo test -p boxlite-cli --test telemetry
 
 PHONY_TARGETS += test\:telemetry\:client

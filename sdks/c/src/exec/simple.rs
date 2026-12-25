@@ -150,7 +150,6 @@ unsafe fn runner_new(
 
         match result {
             Ok((handle, box_id)) => {
-                runtime.record_sdk_feature("sdk.c.simple_open");
                 let runner = Box::new(BoxRunner::new(runtime, handle, box_id, tokio_rt));
                 *out_runner = Box::into_raw(runner);
                 BoxliteErrorCode::Ok
@@ -282,7 +281,6 @@ unsafe fn runner_exec(
                     stdout_text: stdout_c,
                     stderr_text: stderr_c,
                 });
-                runner_ref.runtime.record_sdk_feature("sdk.c.simple_run");
                 *out_result = Box::into_raw(exec_result);
                 BoxliteErrorCode::Ok
             }

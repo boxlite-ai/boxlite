@@ -214,7 +214,7 @@ reports Python Cloud activity. Two more requests deliver earlier local data.
         "box.create": 1, "opt.create.bind": 1,
         "execution.start": 5, "opt.exec.async": 5,
         "file.upload": 1, "snapshot.create": 1,
-        "sdk.codebox.run_script": 2, "box.list": 3
+        "execution.start": 2, "box.list": 3
       }
     }
   ]
@@ -477,14 +477,10 @@ once even when the guest command later exits with a nonzero code.
 Resource handles retain the originating client. Opening an event stream
 counts one subscription. Reading messages does not increment it.
 
-Python and Node.js count a successful outer wrapper call separately
-from native work. For example, run_script delegates to run but only
-increments the script wrapper. Orchestration uses the underlying client
-once a managed box has supplied one.
-
-CLI command counts include direct App and API requests. Aliases resolve
-to the canonical command. Help, completion and reporting preferences do
-not count as activity.
+SDK wrappers and CLI commands contribute the common Rust operations they
+invoke. For example, a CLI list and a Python list add two to `box.list` on
+the same backend. Each client still has its own daily marker. A command
+that bypasses those APIs, such as listing local profiles, does not count.
 
 Option keys describe input presence, selected modes and enabled policies.
 Several bindings materialize defaults before calling Rust. These counters

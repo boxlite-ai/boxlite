@@ -22,10 +22,6 @@ pub(crate) struct PyBoxlite {
 
 #[pymethods]
 impl PyBoxlite {
-    fn _record_usage(&self, key: &str) {
-        self.runtime.record_sdk_feature(key);
-    }
-
     #[new]
     #[pyo3(signature = (options, *, experimental_features = ""))]
     fn new(options: PyOptions, experimental_features: &str) -> PyResult<Self> {

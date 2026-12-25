@@ -9,7 +9,6 @@ import logging
 from enum import IntEnum
 from typing import TYPE_CHECKING, Optional
 
-from ._usage import record, usage
 from .agents import Agents
 from .exec import ExecResult, _close_exec_stdin
 
@@ -270,8 +269,6 @@ class SimpleBox:
             self._created = True
         await self._box.__aenter__()
         self._started = True
-        if type(self) is SimpleBox:
-            record(self, "sdk.simplebox.open")
         return self
 
     async def start(self):
@@ -338,7 +335,6 @@ class SimpleBox:
             self._executions = Executions(self)
         return self._executions
 
-    @usage("sdk.simplebox.exec")
     async def exec(
         self,
         cmd: str,
@@ -506,7 +502,6 @@ class SimpleBox:
             )
         return await self._box.metrics()
 
-    @usage("sdk.simplebox.stop")
     async def stop(self):
         """
         Stop the box and release resources.

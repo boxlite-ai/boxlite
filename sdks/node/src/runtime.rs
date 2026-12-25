@@ -28,11 +28,6 @@ pub struct JsBoxlite {
 
 #[napi]
 impl JsBoxlite {
-    #[napi(js_name = "_recordUsage")]
-    pub fn record_usage(&self, key: String) {
-        self.runtime.record_sdk_feature(&key);
-    }
-
     /// Create a new runtime with custom options.
     ///
     /// # Arguments

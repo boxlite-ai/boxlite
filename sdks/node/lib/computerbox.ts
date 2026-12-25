@@ -5,7 +5,6 @@
  * that can be viewed from a browser, with full GUI automation support.
  */
 
-import { usage } from "./usage.js";
 import { SimpleBox, type SimpleBoxOptions } from "./simplebox.js";
 import { ExecError, TimeoutError, ParseError } from "./errors.js";
 import * as constants from "./constants.js";
@@ -86,10 +85,6 @@ export interface Screenshot {
  * ```
  */
 export class ComputerBox extends SimpleBox {
-  protected override get openFeature() {
-    return "sdk.computerbox.open";
-  }
-
   /**
    * Create and auto-start a desktop environment.
    *
@@ -184,7 +179,6 @@ export class ComputerBox extends SimpleBox {
    * }
    * ```
    */
-  @usage("sdk.computerbox.wait_ready")
   async waitUntilReady(
     timeout: number = constants.DESKTOP_READY_TIMEOUT,
   ): Promise<void> {
@@ -240,7 +234,6 @@ export class ComputerBox extends SimpleBox {
    * }
    * ```
    */
-  @usage("sdk.computerbox.screenshot")
   async screenshot(): Promise<Screenshot> {
     const pythonCode = `
 from PIL import ImageGrab
@@ -416,7 +409,6 @@ print(base64.b64encode(buffer.getvalue()).decode("utf-8"))
    * console.log(`Cursor at: ${x}, ${y}`);
    * ```
    */
-  @usage("sdk.computerbox.cursor_position")
   async cursorPosition(): Promise<[number, number]> {
     const result = await this.execOrThrow(
       "cursorPosition()",
@@ -529,7 +521,6 @@ print(base64.b64encode(buffer.getvalue()).decode("utf-8"))
    * console.log(`Screen: ${width}x${height}`);
    * ```
    */
-  @usage("sdk.computerbox.screen_size")
   async getScreenSize(): Promise<[number, number]> {
     const result = await this.execOrThrow(
       "getScreenSize()",

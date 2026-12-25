@@ -4,7 +4,6 @@
  * Provides a simple, secure environment for running untrusted Python code.
  */
 
-import { usage } from "./usage.js";
 import { SimpleBox, type SimpleBoxOptions } from "./simplebox.js";
 import { ExecError } from "./errors.js";
 
@@ -90,7 +89,6 @@ export class CodeBox extends SimpleBox {
    * const result = await codebox.exec('/path/to/python', '-c', code);
    * ```
    */
-  @usage("sdk.codebox.run")
   async run(code: string): Promise<string> {
     const result = await this.exec("/usr/local/bin/python", "-c", code);
     if (result.exitCode !== 0) {
@@ -117,7 +115,6 @@ export class CodeBox extends SimpleBox {
    * }
    * ```
    */
-  @usage("sdk.codebox.run_script")
   async runScript(scriptPath: string): Promise<string> {
     const fs = await import("fs/promises");
     const code = await fs.readFile(scriptPath, "utf-8");
@@ -144,7 +141,6 @@ export class CodeBox extends SimpleBox {
    * }
    * ```
    */
-  @usage("sdk.codebox.install_package")
   async installPackage(packageName: string): Promise<string> {
     const result = await this.exec("pip", "install", packageName);
     if (result.exitCode !== 0) {
@@ -176,7 +172,6 @@ export class CodeBox extends SimpleBox {
    * }
    * ```
    */
-  @usage("sdk.codebox.install_packages")
   async installPackages(...packages: string[]): Promise<string> {
     const result = await this.exec("pip", "install", ...packages);
     if (result.exitCode !== 0) {

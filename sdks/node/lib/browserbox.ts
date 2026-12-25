@@ -6,7 +6,6 @@
  * chromium, firefox, and webkit.
  */
 
-import { usage } from "./usage.js";
 import { SimpleBox, type SimpleBoxOptions } from "./simplebox.js";
 import { BoxliteError, TimeoutError } from "./errors.js";
 import * as constants from "./constants.js";
@@ -158,7 +157,6 @@ export class BrowserBox extends SimpleBox {
    * @param timeout - Maximum time to wait for server to start in seconds (default: 60)
    * @throws {TimeoutError} If server doesn't start within timeout
    */
-  @usage("sdk.browserbox.open")
   async start(timeout: number = 60): Promise<void> {
     await this._startPlaywrightServer(timeout);
   }
@@ -457,7 +455,6 @@ export class BrowserBox extends SimpleBox {
    * const browser = await chromium.connect(ws);
    * ```
    */
-  @usage("sdk.browserbox.playwright_endpoint")
   async playwrightEndpoint(timeout?: number): Promise<string> {
     await this._ensurePlaywrightStarted(timeout);
     return `ws://localhost:${this._hostPort}/`;
@@ -493,7 +490,6 @@ export class BrowserBox extends SimpleBox {
    * const page = (await browser.pages())[0];
    * ```
    */
-  @usage("sdk.browserbox.endpoint")
   async endpoint(timeout?: number): Promise<string> {
     await this._ensureCdpStarted(timeout);
 
@@ -550,7 +546,6 @@ export class BrowserBox extends SimpleBox {
    * await page.goto('https://example.com');
    * ```
    */
-  @usage("sdk.browserbox.connect")
   async connect(options?: { timeout?: number }): Promise<unknown> {
     const ws = await this.playwrightEndpoint(options?.timeout);
 

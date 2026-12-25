@@ -7,7 +7,6 @@ Provides a simple, secure environment for running untrusted Python code.
 import asyncio
 from typing import TYPE_CHECKING, Optional
 
-from ._usage import usage
 from .simplebox import SimpleBox
 
 if TYPE_CHECKING:
@@ -53,7 +52,6 @@ class CodeBox(SimpleBox):
             image=image, memory_mib=memory_mib, cpus=cpus, runtime=runtime, **kwargs
         )
 
-    @usage("sdk.codebox.run")
     async def run(self, code: str, timeout: float | None = None) -> str:
         """
         Execute Python code in the secure container.
@@ -84,7 +82,6 @@ class CodeBox(SimpleBox):
         result = await self.exec("/usr/local/bin/python", "-c", code, timeout=timeout)
         return result.stdout
 
-    @usage("sdk.codebox.run_script")
     async def run_script(self, script_path: str) -> str:
         """
         Execute a Python script file in the container.
@@ -98,7 +95,6 @@ class CodeBox(SimpleBox):
         code = await asyncio.to_thread(_read_text_file, script_path)
         return await self.run(code)
 
-    @usage("sdk.codebox.install_package")
     async def install_package(self, package: str) -> str:
         """
         Install a Python package in the container using pip.
@@ -117,7 +113,6 @@ class CodeBox(SimpleBox):
         result = await self.exec("pip", "install", package)
         return result.stdout + result.stderr
 
-    @usage("sdk.codebox.install_packages")
     async def install_packages(self, *packages: str) -> str:
         """
         Install multiple Python packages.

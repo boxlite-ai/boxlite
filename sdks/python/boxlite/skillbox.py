@@ -16,7 +16,6 @@ import time
 from typing import TYPE_CHECKING
 
 from . import constants as const
-from ._usage import usage
 from .errors import TimeoutError
 from .simplebox import SimpleBox
 
@@ -182,7 +181,6 @@ class SkillBox(SimpleBox):
         self._session_id: str = "default"
         self._setup_complete: bool = False
 
-    @usage("sdk.skillbox.open")
     async def __aenter__(self) -> SkillBox:  # noqa: PYI034 - typing.Self needs 3.11+; project supports 3.10+
         """Enter context - creates/reuses box but defers setup to first call()."""
         if not self._oauth_token:
@@ -198,7 +196,6 @@ class SkillBox(SimpleBox):
         await self._stop_claude()
         return await super().__aexit__(exc_type, exc_val, exc_tb)
 
-    @usage("sdk.skillbox.wait_ready")
     async def wait_until_ready(self, timeout: int = const.DESKTOP_READY_TIMEOUT):
         """
         Wait until the desktop environment is fully loaded and ready.
@@ -252,7 +249,6 @@ class SkillBox(SimpleBox):
                 logger.debug(f"Desktop not ready: {e}, retrying...")
                 await asyncio.sleep(const.DESKTOP_READY_RETRY_DELAY)
 
-    @usage("sdk.skillbox.call")
     async def call(self, prompt: str) -> str:
         """
         Send a prompt to Claude and return the response.
@@ -291,7 +287,6 @@ class SkillBox(SimpleBox):
         response_text, self._session_id = await self._send_message(prompt)
         return response_text
 
-    @usage("sdk.skillbox.install")
     async def install_skill(self, skill_id: str) -> bool:
         """
         Install a skill from skills.sh.

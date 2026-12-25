@@ -2246,7 +2246,6 @@ pub async fn execute(args: ServeArgs, global: &GlobalFlags) -> anyhow::Result<()
 
     // Graceful shutdown on ctrl-c
     let shutdown_state = state.clone();
-    crate::usage::record(global, "cli.serve");
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
