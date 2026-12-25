@@ -29,8 +29,8 @@ Three GET routes read a conversation from the agent's own store:
 `items` and the list accept `pageSize` (1 to 100) and `pageToken`. An unknown,
 repeated or empty parameter returns 400 before the Box lookup.
 
-The cloud proxy calls these routes only for a running Box. Called directly, they
-start a stopped one, as the other Agent routes do.
+These routes answer 409 with `invalid_state` unless the Box is running. The other
+Agent routes start a stopped one.
 
 Agent POST routes accept up to 2 MiB of JSON, including whitespace.
 Requests that exceed the limit return HTTP 413 with `resource_exhausted`.

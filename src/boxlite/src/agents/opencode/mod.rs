@@ -48,6 +48,7 @@ use crate::litebox::BoxCommand;
 use crate::runtime::backend::{BoxBackend, BoxNetworkBackend};
 use crate::{BoxID, BoxliteError, BoxliteResult};
 use history::HistoryWalk;
+pub(super) use history::ListRequest;
 use http::Client;
 
 /// Implementation name accepted by `agents.create`.
@@ -71,6 +72,8 @@ const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// History page size, and how many pages `turn` reads before giving up.
 const HISTORY_PAGE: usize = 50;
 const HISTORY_MAX_PAGES: usize = 20;
+/// How often one state read may start over because its inbox changed.
+const STATE_ATTEMPTS: usize = 3;
 /// Subagent sessions one event stream follows, and one read of pending
 /// requests looks up. The server in the Box chooses their IDs, so both sets
 /// stay bounded.
@@ -329,19 +332,10 @@ impl AgentBackend for Session {
         check_control_options("agent.respond", options)?;
         let kind =
             RequestKind::from_id(request_id).ok_or_else(|| self.missing_request(request_id))?;
-        let native = self.list_pending(kind).await?;
-        let request = native["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|request| request["id"] == request_id)
-            .ok_or_else(|| self.missing_request(request_id))?;
-        let owner = request["sessionID"]
-            .as_str()
-            .filter(|id| is_session_id(id))
-            .ok_or_else(|| self.missing_request(request_id))?;
-        let turn_id = self.request_turn(kind, request, owner).await?;
-        let body = kind.reply_body(request, response)?;
+        let lookup = self.pending_request(kind, request_id);
+        let (request, turn_id) = super::within_deadline("agent.respond", lookup).await?;
+        let owner = request["sessionID"].as_str().unwrap_or_default();
+        let body = kind.reply_body(&request, response)?;
         self.server
             .client
             .post(&kind.reply_path(owner, request_id), &body)
@@ -392,14 +386,10 @@ impl AgentBackend for Session {
         let observed = observe(turn_id, &later);
         match observed.status {
             AgentTurnStatus::Running => {
-                let window = TurnWindow {
-                    started: input["time"]["created"].as_f64().unwrap_or(f64::MAX),
-                    next_input: observed.next_input,
-                    continued: &observed.continued,
-                };
+                let turn = RunningTurn::new(turn_id, &input, &observed);
                 let requests = PendingRequests::read(self)
                     .await?
-                    .claim(self, turn_id, &observed.steps, window)
+                    .claim(self, &[turn])
                     .await?;
                 let status = if requests.is_empty() {
                     AgentTurnStatus::Running
@@ -453,42 +443,21 @@ impl Session {
     /// steered input belongs to that input. The request lists are read once
     /// however many inputs run, so the server in the Box cannot multiply reads.
     async fn read_state(&self) -> BoxliteResult<AgentState> {
-        let inbox = self
-            .server
-            .client
-            .get(&format!("/api/session/{}/inbox", self.id))
-            .await?;
-        let busy_period = self.history_since_idle().await?.messages;
-        // Delivery moves an input from the inbox into history between the two
-        // reads, so an input already in history is not queued.
-        let is_delivered = |id: &str| busy_period.iter().any(|message| message["id"] == id);
-        let queued_turn_ids: Vec<String> = inbox["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|item| item["type"] == "user")
-            .filter_map(|item| item["id"].as_str())
-            .filter(|id| !is_delivered(id))
-            .map(str::to_owned)
-            .collect();
+        let (queued_turn_ids, busy_period) = self.queue_and_busy_period().await?;
         let running = running_inputs(&busy_period);
         let active_turn_id = running.first().map(|(_, turn_id, _)| (*turn_id).to_owned());
-        let mut requests = Vec::new();
-        if !running.is_empty() {
-            let mut pending = PendingRequests::read(self).await?;
-            for (input, turn_id, observed) in &running {
-                let window = TurnWindow {
-                    started: input["time"]["created"].as_f64().unwrap_or(f64::MAX),
-                    next_input: observed.next_input,
-                    continued: &observed.continued,
-                };
-                requests.extend(
-                    pending
-                        .claim(self, turn_id, &observed.steps, window)
-                        .await?,
-                );
-            }
-        }
+        let turns: Vec<_> = running
+            .iter()
+            .map(|(input, turn_id, observed)| RunningTurn::new(turn_id, input, observed))
+            .collect();
+        let requests = if turns.is_empty() {
+            Vec::new()
+        } else {
+            PendingRequests::read(self)
+                .await?
+                .claim(self, &turns)
+                .await?
+        };
         let status = if active_turn_id.is_some() || !queued_turn_ids.is_empty() {
             AgentStatus::Busy
         } else {
@@ -503,6 +472,43 @@ impl Session {
             requests,
             steering: Vec::new(),
         })
+    }
+
+    /// The inputs still queued, and the messages since the last idle marker.
+    ///
+    /// Delivery moves an input from the inbox into history between the two
+    /// reads. One found in the busy period is not queued. One that also
+    /// finished lies behind a newer idle marker, so the inbox is read again
+    /// and a change there starts over.
+    async fn queue_and_busy_period(&self) -> BoxliteResult<(Vec<String>, Vec<Value>)> {
+        let mut queued = self.inbox_inputs().await?;
+        let mut attempt = 1;
+        loop {
+            let busy_period = self.history_since_idle().await?.messages;
+            // The server in the Box chooses both lists, so compare them as sets.
+            let delivered: HashSet<&str> = busy_period
+                .iter()
+                .filter_map(|message| message["id"].as_str())
+                .collect();
+            queued.retain(|id| !delivered.contains(id.as_str()));
+            if queued.is_empty() || attempt == STATE_ATTEMPTS {
+                return Ok((queued, busy_period));
+            }
+            let inbox = self.inbox_inputs().await?;
+            let waiting: HashSet<&String> = inbox.iter().collect();
+            if queued.iter().all(|id| waiting.contains(id)) {
+                return Ok((queued, busy_period));
+            }
+            queued = inbox;
+            attempt += 1;
+        }
+    }
+
+    async fn inbox_inputs(&self) -> BoxliteResult<Vec<String>> {
+        let path = format!("/api/session/{}/inbox", self.id);
+        let inbox = self.server.client.get(&path).await?;
+        let items = inbox["data"].as_array().into_iter().flatten();
+        Ok(items.filter_map(input_id).map(str::to_owned).collect())
     }
 
     /// The turn's input message and the history after it, oldest first. Pages
@@ -533,60 +539,56 @@ impl Session {
             .await
     }
 
-    /// Find the running root turn that owns this request. The same step and
-    /// child attribution used in turn snapshots applies before any write.
-    async fn request_turn(
+    /// The pending request with this ID, and the running root turn that owns it.
+    async fn pending_request(
         &self,
         kind: RequestKind,
-        request: &Value,
-        owner: &str,
-    ) -> BoxliteResult<String> {
-        let mut cursor = None;
+        request_id: &str,
+    ) -> BoxliteResult<(Value, String)> {
+        let mut native = self.list_pending(kind).await?;
+        let request = native["data"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .find(|request| request["id"] == request_id)
+            .map(Value::take)
+            .ok_or_else(|| self.missing_request(request_id))?;
+        let owner = request["sessionID"]
+            .as_str()
+            .filter(|id| is_session_id(id))
+            .ok_or_else(|| self.missing_request(request_id))?;
+        let turn_id = self
+            .request_turn((owner, kind.source_message(&request)))
+            .await?
+            .ok_or_else(|| self.missing_request(request_id))?;
+        Ok((request, turn_id))
+    }
+
+    /// Find the running root turn that a request from this session and message
+    /// blocks. The same step and child attribution used in turn snapshots
+    /// applies before any write.
+    async fn request_turn(&self, source: (&str, &Value)) -> BoxliteResult<Option<String>> {
+        let mut walk = HistoryWalk::new(self, None);
         let mut newer = Vec::new();
         let mut owners = SubagentOwners::default();
-        let request_id = request["id"].as_str().unwrap_or_default();
-        for _ in 0..HISTORY_MAX_PAGES {
-            let page = self.history_page(cursor.as_deref()).await?;
-            let Some(messages) = page["data"].as_array().filter(|items| !items.is_empty()) else {
+        while let Some(message) = walk.next().await? {
+            if message["type"] == "idle" {
                 break;
-            };
-            for input in messages {
-                if input["type"] == "idle" {
-                    return Err(self.missing_request(request_id));
-                }
-                if let Some(turn_id) = input["id"].as_str().filter(|_| input["type"] == "user") {
-                    newer.reverse();
-                    let observed = observe(turn_id, &newer);
-                    newer.reverse();
-                    let window = TurnWindow {
-                        started: input["time"]["created"].as_f64().unwrap_or(f64::MAX),
-                        next_input: observed.next_input,
-                        continued: &observed.continued,
-                    };
-                    if observed.status == AgentTurnStatus::Running
-                        && owners
-                            .request_blocks_turn(
-                                self,
-                                (owner, kind.source_message(request)),
-                                &observed.steps,
-                                window,
-                            )
-                            .await?
-                    {
-                        return Ok(turn_id.to_owned());
-                    }
-                }
-                newer.push(input.clone());
             }
-            let Some(next) = page["cursor"]["next"]
-                .as_str()
-                .filter(|next| is_url_safe(next))
-            else {
-                break;
-            };
-            cursor = Some(next.to_owned());
+            if let Some(turn_id) = input_id(&message) {
+                newer.reverse();
+                let observed = observe(turn_id, &newer);
+                newer.reverse();
+                let turn = RunningTurn::new(turn_id, &message, &observed);
+                if observed.status == AgentTurnStatus::Running
+                    && owners.request_blocks_turn(self, source, turn).await?
+                {
+                    return Ok(Some(turn_id.to_owned()));
+                }
+            }
+            newer.push(message);
         }
-        Err(self.missing_request(request_id))
+        Ok(None)
     }
 
     fn missing_request(&self, request_id: &str) -> BoxliteError {
@@ -641,8 +643,7 @@ impl Session {
 /// The pending permissions and questions of the session's project, read once
 /// and handed to the turns they block. A request goes to at most one turn.
 struct PendingRequests {
-    unclaimed: Vec<(Value, RequestKind)>,
-    owners: SubagentOwners,
+    listed: Vec<(Value, RequestKind)>,
 }
 
 impl PendingRequests {
@@ -654,54 +655,113 @@ impl PendingRequests {
             requests.into_iter().map(move |request| (request, kind))
         };
         Ok(Self {
-            unclaimed: of_kind(&permissions, RequestKind::Permission)
+            listed: of_kind(&permissions, RequestKind::Permission)
                 .chain(of_kind(&forms, RequestKind::Question))
                 .collect(),
-            owners: SubagentOwners::default(),
         })
     }
 
-    /// Take the requests that block this turn: those naming one of its steps,
-    /// and those in subagent sessions the turn claims.
+    /// The requests that block these turns, in turn order: those naming one of
+    /// a turn's steps, and those in subagent sessions a turn claims.
     async fn claim(
-        &mut self,
+        self,
         session: &Session,
-        turn_id: &str,
-        steps: &[String],
-        window: TurnWindow<'_>,
+        turns: &[RunningTurn<'_>],
     ) -> BoxliteResult<Vec<AgentRequest>> {
+        let mut index = TurnIndex::new(turns);
+        let mut owners = SubagentOwners::default();
         let mut claimed = Vec::new();
-        let mut unclaimed = Vec::with_capacity(self.unclaimed.len());
-        for (native, kind) in std::mem::take(&mut self.unclaimed) {
-            let blocks_turn = match native["sessionID"].as_str() {
-                Some(owner) => {
-                    let source = (owner, kind.source_message(&native));
-                    self.owners
-                        .request_blocks_turn(session, source, steps, window)
-                        .await?
-                }
-                None => false,
+        for (native, kind) in &self.listed {
+            let Some(owner) = native["sessionID"].as_str() else {
+                continue;
             };
-            if blocks_turn {
-                claimed.push(kind.request(turn_id, &native));
+            let turn = if owner == session.id {
+                let step = kind.source_message(native).as_str();
+                step.and_then(|step| index.by_step.get(step).copied())
             } else {
-                unclaimed.push((native, kind));
+                let child = owners.child_above(session, owner).await?;
+                child.and_then(|child| index.of_child(&child))
+            };
+            if let Some(turn) = turn {
+                claimed.push((turn, kind.request(turns[turn].id, native)));
             }
         }
-        self.unclaimed = unclaimed;
-        Ok(claimed)
+        claimed.sort_by_key(|(turn, _)| *turn);
+        Ok(claimed.into_iter().map(|(_, request)| request).collect())
     }
 }
 
-/// Which children a turn claims: those its running `subagent` calls continue,
-/// and those created while it owned the session, from its input until the
-/// next input. Stored lineage decides, not when an event arrives, so a child
-/// of an earlier turn that restarts or asks later still belongs to that turn.
+/// A running turn and what it claims. Of the subagent sessions, it claims
+/// those its running `subagent` calls continue, and those created while it
+/// owned the session, from its input until the next input. Stored lineage
+/// decides, not when an event arrives, so a child of an earlier turn that
+/// restarts or asks later still belongs to that turn.
 #[derive(Clone, Copy, Debug)]
-struct TurnWindow<'a> {
+struct RunningTurn<'a> {
+    id: &'a str,
+    steps: &'a [String],
     started: f64,
     next_input: Option<f64>,
     continued: &'a [String],
+}
+
+impl<'a> RunningTurn<'a> {
+    fn new(id: &'a str, input: &Value, observed: &'a Observed) -> Self {
+        Self {
+            id,
+            steps: &observed.steps,
+            started: input["time"]["created"].as_f64().unwrap_or(f64::MAX),
+            next_input: observed.next_input,
+            continued: &observed.continued,
+        }
+    }
+
+    fn is_creator_of(&self, child: &AgentChild) -> bool {
+        let created = child.created.unwrap_or(f64::MIN);
+        created >= self.started && self.next_input.is_none_or(|next| created < next)
+    }
+}
+
+/// Finds the first turn that claims a step or child. The server in the Box
+/// chooses how many requests, turns and children there are, so matching each
+/// request against each turn could take minutes.
+struct TurnIndex<'a> {
+    turns: &'a [RunningTurn<'a>],
+    by_step: HashMap<&'a str, usize>,
+    by_continued: HashMap<&'a str, usize>,
+    /// Children already looked up; `SubagentOwners` bounds how many there are.
+    by_child: HashMap<String, Option<usize>>,
+}
+
+impl<'a> TurnIndex<'a> {
+    fn new(turns: &'a [RunningTurn<'a>]) -> Self {
+        let first_by = |ids: fn(&RunningTurn<'a>) -> &'a [String]| {
+            let mut first = HashMap::new();
+            for (index, turn) in turns.iter().enumerate() {
+                for id in ids(turn) {
+                    first.entry(id.as_str()).or_insert(index);
+                }
+            }
+            first
+        };
+        Self {
+            turns,
+            by_step: first_by(|turn| turn.steps),
+            by_continued: first_by(|turn| turn.continued),
+            by_child: HashMap::new(),
+        }
+    }
+
+    fn of_child(&mut self, child: &AgentChild) -> Option<usize> {
+        if let Some(known) = self.by_child.get(&child.id) {
+            return *known;
+        }
+        let continued = self.by_continued.get(child.id.as_str()).copied();
+        let created = self.turns.iter().position(|turn| turn.is_creator_of(child));
+        let turn = continued.into_iter().chain(created).min();
+        self.by_child.insert(child.id.clone(), turn);
+        turn
+    }
 }
 
 /// The agent's own child session that a subagent session descends from.
@@ -725,31 +785,16 @@ impl SubagentOwners {
         &mut self,
         agent: &Session,
         (session_id, message_id): (&str, &Value),
-        steps: &[String],
-        window: TurnWindow<'_>,
+        turn: RunningTurn<'_>,
     ) -> BoxliteResult<bool> {
         if session_id == agent.id {
             return Ok(message_id
                 .as_str()
-                .is_some_and(|id| steps.iter().any(|step| step == id)));
+                .is_some_and(|id| turn.steps.iter().any(|step| step == id)));
         }
-        self.claimed_by(agent, session_id, window).await
-    }
-
-    async fn claimed_by(
-        &mut self,
-        agent: &Session,
-        session_id: &str,
-        window: TurnWindow<'_>,
-    ) -> BoxliteResult<bool> {
-        let Some(child) = self.child_above(agent, session_id).await? else {
-            return Ok(false);
-        };
-        if window.continued.contains(&child.id) {
-            return Ok(true);
-        }
-        let created = child.created.unwrap_or(f64::MIN);
-        Ok(created >= window.started && window.next_input.is_none_or(|next| created < next))
+        let child = self.child_above(agent, session_id).await?;
+        Ok(child
+            .is_some_and(|child| turn.continued.contains(&child.id) || turn.is_creator_of(&child)))
     }
 
     /// Walks parents from `session_id` up to the agent's own child. OpenCode's
@@ -1079,6 +1124,13 @@ fn observe(turn_id: &str, later: &[Value]) -> Observed {
     }
 }
 
+/// The turn ID of a user input. The server in the Box chooses it, and every
+/// request of the turn repeats it, so only a native ID counts.
+fn input_id(message: &Value) -> Option<&str> {
+    let id = message["id"].as_str().filter(|id| is_message_id(id))?;
+    (message["type"] == "user").then_some(id)
+}
+
 /// The inputs of a busy period that are still running, oldest first, each
 /// with its ID and what the history after it shows. An input missing here
 /// ended where a later input took over, or was cut off.
@@ -1086,9 +1138,8 @@ fn running_inputs(busy_period: &[Value]) -> Vec<(&Value, &str, Observed)> {
     busy_period
         .iter()
         .enumerate()
-        .filter(|(_, message)| message["type"] == "user")
         .filter_map(|(index, input)| {
-            let turn_id = input["id"].as_str()?;
+            let turn_id = input_id(input)?;
             let observed = observe(turn_id, &busy_period[index + 1..]);
             (observed.status == AgentTurnStatus::Running).then_some((input, turn_id, observed))
         })

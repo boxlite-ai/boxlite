@@ -256,9 +256,8 @@ impl Agents {
             }
             opencode::IMPLEMENTATION => {
                 self.require_local_runtime()?;
-                // Refuse bad paging before starting the service.
-                options.size()?;
-                self.opencode_server().await?.list(&options).await
+                let request = opencode::ListRequest::new(&options)?;
+                self.opencode_server().await?.list(request).await
             }
             _ => Err(unknown_implementation(agent)),
         }

@@ -27,6 +27,8 @@ const PORT: u16 = 47098;
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// A history read may be slow without retiring the connection others share.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// A whole-thread read has no size bound of its own, so it gets longer.
+const WHOLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const LIMIT: usize = 64;
 const RECENT_COMPLETIONS: usize = 64;
 const MAX_MESSAGE_BYTES: usize = 64 << 20;
@@ -196,7 +198,23 @@ impl Client {
     /// Call a read-only method. A timeout fails this call alone: nothing it
     /// did needs settling, so the connection and its event streams stay open.
     pub(super) async fn read(&self, method: &'static str, params: Value) -> BoxliteResult<Value> {
-        match timeout(READ_TIMEOUT, self.submit(method, params)?).await {
+        self.read_within(READ_TIMEOUT, method, params).await
+    }
+
+    /// Read a thread with all its turns, for one Codex cannot page.
+    pub(super) async fn read_whole_thread(&self, thread: &str) -> BoxliteResult<Value> {
+        let params = json!({"threadId":thread,"includeTurns":true});
+        self.read_within(WHOLE_READ_TIMEOUT, "thread/read", params)
+            .await
+    }
+
+    async fn read_within(
+        &self,
+        limit: Duration,
+        method: &'static str,
+        params: Value,
+    ) -> BoxliteResult<Value> {
+        match timeout(limit, self.submit(method, params)?).await {
             Ok(reply) => reply.map_err(|_| disconnected())?,
             Err(_) => Err(invalid(&format!("{method}: timed out"))),
         }
