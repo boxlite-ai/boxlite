@@ -51,10 +51,11 @@ const OPERATION_WAIT_TIMEOUT_MS = 90_000
 
 function normalizeMountTarget(target: string): string {
   const trimmed = target.trim()
-  if (trimmed.length > 1 && trimmed.endsWith('/')) {
-    return trimmed.replace(/\/+$/, '') || '/'
+  let end = trimmed.length
+  while (end > 1 && trimmed.charCodeAt(end - 1) === 47) {
+    end -= 1
   }
-  return trimmed
+  return trimmed.slice(0, end)
 }
 
 function toMountInfo(volume: BoxVolume, boxState: BoxState): MountInfoDto {

@@ -35,6 +35,7 @@ pub struct ResizeOptions {
 }
 
 impl ResizeOptions {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
     pub(crate) fn is_empty(&self) -> bool {
         self.disk_size_gb.is_none() && self.memory_mib.is_none() && self.cpus.is_none()
     }
