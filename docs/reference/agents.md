@@ -107,15 +107,27 @@ To follow a turn, read again on a timer:
 2. Replace your items from there to the newest with the ones just read. An item
    keeps its `id`, so nothing appears twice. If that item is not found, replace
    the whole list.
-3. Read the state. When it stops naming an active turn, read once more back to
-   the newest item that was final before the turn began.
+3. Read the state. Keep reading while `status` is `busy` or `unknown`, even when
+   `active_turn_id` is null. When it turns `ready`, read once more back to the
+   newest item that was final before the turn began.
 
 Text appears when the agent saves it, not token by token. An unfinished item
 whose turn has ended reads as `failed`.
 
-Sizes are bounded, because the agent in the Box controls the content. A string
-field holds at most 64 KiB, an item 512 KiB and a page 2 MiB. An item
-read, or a state read from OpenCode, fails with `Network` after 60 s.
+`ready` can come early for one case: an OpenCode turn that has added more than
+1,000 messages. Read on more slowly while the conversation is on screen.
+
+On a hosted Box, only the three reads leave a stopped Box alone. `agents.get`
+counts as activity and can resume the Box, so get the handle once and keep it
+while you poll. Each `boxlite agent` command gets it again.
+
+Sizes are bounded, because the agent in the Box controls the content:
+
+- A string field holds at most 64 KiB, an item 512 KiB and a page 2 MiB.
+- An item, turn or parent ID over 1 KiB reads as its SHA-256 hash, so it stays
+  stable and unique.
+
+An item read, or a state read from OpenCode, fails with `Network` after 60 s.
 
 `truncated` marks an item that lost content: its last patches go first and read as null, then
 its longest text is shortened.
@@ -127,7 +139,8 @@ Codex differs in four ways:
 - `agent.get_state` never lists requests, because these agents never wait for
   approval. `queued_turn_ids` is empty too: a queued send waits in BoxLite.
 - `active_turn_id` is null for a thread that Codex cannot page. `agent.items`
-  then reads the whole thread, up to 64 MiB.
+  then reads the whole thread, up to 64 MiB. A larger one ends the connection
+  that the agent's event streams share.
 
 ### Failure contract
 

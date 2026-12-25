@@ -1616,6 +1616,24 @@ async fn an_input_delivered_between_the_two_reads_is_not_also_queued() {
 }
 
 #[tokio::test]
+async fn an_input_that_finished_between_the_two_reads_is_not_queued() {
+    let inbox = ok(json!({ "data": [{ "id": "msg_1", "type": "user", "delivery": "queue" }] }));
+    let finished = || {
+        history(vec![
+            idle("succeeded"),
+            assistant("msg_2", "done", Some("stop")),
+            user("msg_1", 10.0),
+        ])
+    };
+    let (session, _) = scripted_session(vec![inbox, finished(), empty(), finished()]);
+
+    let state = session.get_state().await.unwrap();
+
+    assert_eq!(state.status, AgentStatus::Ready);
+    assert!(state.queued_turn_ids.is_empty());
+}
+
+#[tokio::test]
 async fn a_cut_off_input_is_not_the_active_turn() {
     let page = history(vec![
         assistant("msg_4", "again", None),
@@ -1639,7 +1657,7 @@ async fn inputs_still_in_the_inbox_are_queued_turns() {
         { "id": "msg_9", "type": "user", "delivery": "queue" },
     ] }));
     let page = history(vec![idle("succeeded"), user("msg_1", 10.0)]);
-    let (session, _) = scripted_session(vec![inbox, page]);
+    let (session, _) = scripted_session(vec![inbox.clone(), page, inbox]);
 
     let state = session.get_state().await.unwrap();
 

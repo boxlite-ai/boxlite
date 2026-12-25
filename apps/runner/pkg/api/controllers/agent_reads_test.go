@@ -21,7 +21,8 @@ func TestAgentReadsForwarding(t *testing.T) {
 	const list = `{"agents":[{"id":"ses_1","agent":"opencode","title":null}],"next_page_token":"more"}`
 	const items = `{"items":[{"id":"msg_2:c","turn_id":"msg_1","parent_id":null,"type":"tool_call","status":"in_progress","text":null,"tool":{"name":"edit","kind":"edit","title":"a<b","input":{"n":9007199254740993},"output":null,"changes":[{"kind":"modify","path":"a","old_path":null,"patch":"@@"}]},"plan":null,"error":null,"truncated":false},{"id":"msg_2:p","turn_id":null,"parent_id":null,"type":"plan","status":"failed","text":null,"tool":null,"plan":[{"content":"x","status":"pending"}],"error":{"message":"m"},"truncated":true}],"next_page_token":null}`
 	upstream := map[string]string{
-		box: sdkBoxRecord, member: resource, member + "/state": state,
+		box:    strings.Replace(sdkBoxRecord, `"configured"`, `"running"`, 1),
+		member: resource, member + "/state": state,
 		agents + "?agent=opencode&pageSize=2&pageToken=a%2Bb": list,
 		member + "/items?pageSize=100":                        items,
 	}
@@ -47,6 +48,31 @@ func TestAgentReadsForwarding(t *testing.T) {
 				t.Fatalf("status %d: %s", out.Code, out.Body)
 			}
 			checkAgentJSON(t, out.Body.String(), want)
+		})
+	}
+}
+
+// The cloud proxy admits a running Box, which can stop before the read arrives.
+func TestAgentReadsNeverReachAStoppedBox(t *testing.T) {
+	const box = "/v1/boxes/box1"
+	const codex = "/agents/codex_01950123-4567-7890-aaaa-0123456789ab"
+	for _, path := range []string{
+		"/agents?agent=opencode", "/agents?agent=codex", "/agents/ses_1/state", "/agents/ses_1/items",
+		codex + "/state", codex + "/items",
+	} {
+		t.Run(path, func(t *testing.T) {
+			router, group, lookup, _ := agentSDKTestGroup(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != box {
+					t.Errorf("a stopped Box received %s %s", r.Method, r.URL)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, strings.Replace(sdkBoxRecord, `"configured"`, `"stopped"`, 1))
+			})
+			registerAgentRoutes(group, t.Context(), lookup)
+			out := agentRead(router, box+path)
+			if out.Code != http.StatusConflict || !strings.Contains(out.Body.String(), "not running") {
+				t.Fatalf("status %d: %s", out.Code, out.Body)
+			}
 		})
 	}
 }

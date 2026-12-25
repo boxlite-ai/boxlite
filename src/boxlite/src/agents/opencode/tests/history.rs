@@ -294,6 +294,8 @@ async fn every_builtin_tool_has_its_kind_and_file_changes() {
     });
     let mut content: Vec<_> = named.collect();
     content.push(tool("patch", "patch", patch));
+    let build = json!({ "description": "Build it", "command": "make" });
+    content.push(tool("build", "shell", done(build)));
     content.push(tool("todos", "todowrite", todos));
     let (session, _) = scripted_session(vec![last_page(vec![
         idle("succeeded"),
@@ -312,6 +314,7 @@ async fn every_builtin_tool_has_its_kind_and_file_changes() {
         assert_eq!(call(name).title, Some(format!("use {name}")));
         assert!(call(name).changes.is_empty(), "{name}");
     }
+    assert_eq!(call("build").title.as_deref(), Some("make"));
     assert_eq!(call("patch").kind, AgentToolKind::Edit);
     let changes = call("patch").changes.iter();
     let changes: Vec<_> = changes.map(|change| (change.kind, &*change.path)).collect();
@@ -349,7 +352,7 @@ async fn a_token_cannot_put_text_in_the_query() {
         page_size: None,
         page_token: Some("x&directory=/".into()),
     };
-    let error = session.server.list(&options).await.unwrap_err();
+    let error = ListRequest::new(&options).unwrap_err();
     assert!(matches!(error, BoxliteError::InvalidArgument(_)), "{error}");
     assert!(request_lines(&requests).is_empty());
 }
@@ -367,11 +370,14 @@ async fn the_list_holds_root_sessions_and_pages_with_the_native_cursor() {
     });
     let (session, requests) =
         scripted_session(vec![ok(native), ok(json!({ "data": [], "cursor": {} }))]);
-    let options = |page_token| AgentPageOptions {
-        page_size: Some(4),
-        page_token,
+    let request = |page_token| {
+        let options = AgentPageOptions {
+            page_size: Some(4),
+            page_token,
+        };
+        ListRequest::new(&options).unwrap()
     };
-    let page = session.server.list(&options(None)).await.unwrap();
+    let page = session.server.list(request(None)).await.unwrap();
     let listed: Vec<_> = page
         .agents
         .iter()
@@ -380,7 +386,7 @@ async fn the_list_holds_root_sessions_and_pages_with_the_native_cursor() {
     assert_eq!(listed, [("ses_b", Some("Second")), ("ses_a", None)]);
     let last = session
         .server
-        .list(&options(page.next_page_token))
+        .list(request(page.next_page_token))
         .await
         .unwrap();
     assert!(last.agents.is_empty() && last.next_page_token.is_none());

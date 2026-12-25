@@ -281,6 +281,20 @@ async fn a_running_call_stays_open_and_a_cut_off_one_fails() {
     .await;
     assert_eq!(result.unwrap().items[0].status, AgentItemStatus::InProgress);
 
+    // Items shorten a long turn ID; it still names the running turn.
+    let long = "t".repeat(2000);
+    let entries = vec![entry(&long, command("c", "inProgress"))];
+    let (result, _) = items_of(
+        vec![
+            ("thread/items/list", page(entries, None)),
+            ("thread/read", thread("active")),
+            ("thread/turns/list", turns(&long, "inProgress")),
+        ],
+        Default::default(),
+    )
+    .await;
+    assert_eq!(result.unwrap().items[0].status, AgentItemStatus::InProgress);
+
     // Idle: the page is read again before anything is called cut off.
     let (result, _) = items_of(
         vec![
@@ -395,6 +409,65 @@ async fn a_thread_codex_cannot_page_is_read_whole() {
     )
     .await;
     assert!(page.unwrap().items.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_whole_thread_read_leaves_the_connection_and_its_events_open() {
+    let (client, mut socket) = pair().await;
+    let agent = session(client);
+    let mut events = agent.events(Default::default()).await.unwrap();
+    let error = tokio::select! {
+        result = agent.items(Default::default()) => result.unwrap_err(),
+        _ = async {
+            let request = receive(&mut socket, "thread/items/list").await;
+            let refusal = json!({"code":-32600,"message":"legacy"});
+            write(&mut socket, json!({"id":request["id"],"error":refusal})).await;
+            receive(&mut socket, "thread/read").await;
+            std::future::pending::<()>().await
+        } => unreachable!(),
+    };
+    assert!(error.to_string().contains("timed out"), "{error}");
+    let turn = json!({"id":"u","status":"inProgress"});
+    let started = json!({"method":"turn/started","params":{"threadId":THREAD,"turn":turn}});
+    write(&mut socket, started).await;
+    assert_eq!(events.next().await.unwrap().unwrap().kind, "turn/started");
+}
+
+#[tokio::test]
+async fn a_page_token_continues_with_a_smaller_page_size() {
+    // Codex answers with as many entries as each request asks for.
+    let read = |options: AgentPageOptions| async move {
+        let (client, mut socket) = pair().await;
+        let agent = session_for_lookup(client);
+        let server = async {
+            loop {
+                let request = receive(&mut socket, "thread/items/list").await;
+                let params = &request["params"];
+                let start: usize = params["cursor"].as_str().map_or(0, |c| c.parse().unwrap());
+                let end = 40.min(start + params["limit"].as_u64().unwrap() as usize);
+                let entries = (start..end)
+                    .map(|n| entry("t", json!({"type":"plan","id":format!("i{n}"),"text":"x"})))
+                    .collect();
+                let next = (end < 40).then(|| end.to_string());
+                let result = page(entries, next.as_deref()).unwrap();
+                write(&mut socket, json!({"id":request["id"],"result":result})).await;
+            }
+        };
+        tokio::select! {
+            result = agent.items(options) => result,
+            () = server => unreachable!(),
+        }
+    };
+    let first = read(AgentPageOptions {
+        page_size: Some(30),
+        page_token: None,
+    });
+    let first = first.await.unwrap();
+    let second = read(AgentPageOptions {
+        page_size: Some(1),
+        page_token: first.next_page_token,
+    });
+    assert_eq!(second.await.unwrap().items[0].id, "i30");
 }
 
 #[tokio::test]

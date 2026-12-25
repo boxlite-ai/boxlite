@@ -48,6 +48,7 @@ use crate::litebox::BoxCommand;
 use crate::runtime::backend::{BoxBackend, BoxNetworkBackend};
 use crate::{BoxID, BoxliteError, BoxliteResult};
 use history::HistoryWalk;
+pub(super) use history::ListRequest;
 use http::Client;
 
 /// Implementation name accepted by `agents.create`.
@@ -71,6 +72,8 @@ const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// History page size, and how many pages `turn` reads before giving up.
 const HISTORY_PAGE: usize = 50;
 const HISTORY_MAX_PAGES: usize = 20;
+/// How often one state read may start over because its inbox changed.
+const STATE_ATTEMPTS: usize = 3;
 /// Subagent sessions one event stream follows, and one read of pending
 /// requests looks up. The server in the Box chooses their IDs, so both sets
 /// stay bounded.
@@ -453,24 +456,7 @@ impl Session {
     /// steered input belongs to that input. The request lists are read once
     /// however many inputs run, so the server in the Box cannot multiply reads.
     async fn read_state(&self) -> BoxliteResult<AgentState> {
-        let inbox = self
-            .server
-            .client
-            .get(&format!("/api/session/{}/inbox", self.id))
-            .await?;
-        let busy_period = self.history_since_idle().await?.messages;
-        // Delivery moves an input from the inbox into history between the two
-        // reads, so an input already in history is not queued.
-        let is_delivered = |id: &str| busy_period.iter().any(|message| message["id"] == id);
-        let queued_turn_ids: Vec<String> = inbox["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|item| item["type"] == "user")
-            .filter_map(|item| item["id"].as_str())
-            .filter(|id| !is_delivered(id))
-            .map(str::to_owned)
-            .collect();
+        let (queued_turn_ids, busy_period) = self.queue_and_busy_period().await?;
         let running = running_inputs(&busy_period);
         let active_turn_id = running.first().map(|(_, turn_id, _)| (*turn_id).to_owned());
         let mut requests = Vec::new();
@@ -503,6 +489,43 @@ impl Session {
             requests,
             steering: Vec::new(),
         })
+    }
+
+    /// The inputs still queued, and the messages since the last idle marker.
+    ///
+    /// Delivery moves an input from the inbox into history between the two
+    /// reads. One found in the busy period is not queued. One that also
+    /// finished lies behind a newer idle marker, so the inbox is read again
+    /// and a change there starts over.
+    async fn queue_and_busy_period(&self) -> BoxliteResult<(Vec<String>, Vec<Value>)> {
+        let mut queued = self.inbox_inputs().await?;
+        let mut attempt = 1;
+        loop {
+            let busy_period = self.history_since_idle().await?.messages;
+            queued.retain(|id| !busy_period.iter().any(|message| message["id"] == **id));
+            if queued.is_empty() || attempt == STATE_ATTEMPTS {
+                return Ok((queued, busy_period));
+            }
+            let inbox = self.inbox_inputs().await?;
+            if queued.iter().all(|id| inbox.contains(id)) {
+                return Ok((queued, busy_period));
+            }
+            queued = inbox;
+            attempt += 1;
+        }
+    }
+
+    async fn inbox_inputs(&self) -> BoxliteResult<Vec<String>> {
+        let path = format!("/api/session/{}/inbox", self.id);
+        let inbox = self.server.client.get(&path).await?;
+        Ok(inbox["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["type"] == "user")
+            .filter_map(|item| item["id"].as_str())
+            .map(str::to_owned)
+            .collect())
     }
 
     /// The turn's input message and the history after it, oldest first. Pages

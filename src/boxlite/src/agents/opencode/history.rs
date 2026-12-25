@@ -164,12 +164,16 @@ impl Session {
     }
 }
 
-impl Server {
-    /// List root sessions, newest first. The native cursor carries the filter.
-    pub(in crate::agents) async fn list(
-        &self,
-        options: &AgentPageOptions,
-    ) -> BoxliteResult<AgentPage> {
+/// One page of the session list, checked before anything touches the Box.
+#[derive(Debug)]
+pub(in crate::agents) struct ListRequest {
+    limit: usize,
+    path: String,
+}
+
+impl ListRequest {
+    /// Root sessions, newest first. The native cursor carries the filter.
+    pub(in crate::agents) fn new(options: &AgentPageOptions) -> BoxliteResult<Self> {
         let limit = options.size()?;
         let cursor = match options.page_token.as_deref() {
             None => String::new(),
@@ -179,13 +183,19 @@ impl Server {
             Some(_) => return Err(invalid_page_token()),
         };
         let path = format!("/api/session?parentID=null&order=desc&limit={limit}{cursor}");
-        let page = self.client.get(&path).await?;
+        Ok(Self { limit, path })
+    }
+}
+
+impl Server {
+    pub(in crate::agents) async fn list(&self, request: ListRequest) -> BoxliteResult<AgentPage> {
+        let page = self.client.get(&request.path).await?;
         let sessions = page["data"]
             .as_array()
             .ok_or_else(|| BoxliteError::Internal(format!("{ADAPTER}: malformed session list")))?;
         let agents = sessions
             .iter()
-            .take(limit)
+            .take(request.limit)
             .filter(|session| session["parentID"].is_null())
             .filter_map(|session| {
                 let id = session["id"].as_str().filter(|id| is_session_id(id))?;

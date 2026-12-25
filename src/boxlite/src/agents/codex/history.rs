@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::transport::Client;
 use super::{IMPLEMENTATION, Session, invalid, protocol};
-use crate::agents::items::{PageBuilder, carried_cursor, invalid_page_token};
+use crate::agents::items::{PageBuilder, bounded_id, carried_cursor, invalid_page_token};
 use crate::agents::{
     AgentFileChange, AgentFileChangeKind, AgentItem, AgentItemError, AgentItemKind, AgentItemPage,
     AgentItemStatus, AgentPage, AgentPageOptions, AgentState, AgentStatus, AgentSummary,
@@ -23,6 +23,9 @@ use crate::{BoxliteError, BoxliteResult};
 /// Native pages one `items` read may take when Codex returns records that
 /// carry no item.
 const MAX_NATIVE_PAGES: usize = 20;
+/// Records per native page. It is fixed, so a page token still finds its
+/// record when the next read asks for another page size.
+const NATIVE_PAGE: usize = 50;
 /// Root conversations, however they were started. Without a filter Codex lists
 /// interactive sources only.
 const ROOT_SOURCES: [&str; 5] = ["cli", "vscode", "exec", "appServer", "unknown"];
@@ -91,7 +94,7 @@ impl Session {
         }
         let state = self.read_state().await?;
         match (state.status, state.active_turn_id) {
-            (_, Some(active)) => ended.retain(|turn| *turn != active),
+            (_, Some(active)) => ended.retain(|turn| *turn != bounded_id(&active)),
             (AgentStatus::Ready, None) => {}
             // Busy or unknown without a turn: nothing proves these turns ended.
             _ => return Ok(page),
@@ -118,15 +121,14 @@ impl Session {
         let mut cursor = page.start_cursor().map(str::to_owned);
         for _ in 0..MAX_NATIVE_PAGES {
             let params = json!({
-                "threadId": self.thread, "cursor": cursor, "limit": options.size()?,
+                "threadId": self.thread, "cursor": cursor, "limit": NATIVE_PAGE,
                 "sortDirection": "desc",
             });
             let reply = self.client.read("thread/items/list", params).await?;
             let entries = reply["data"]
                 .as_array()
                 .ok_or_else(|| invalid("missing item page"))?;
-            // Codex chooses the page; keep only the size asked for.
-            for (index, entry) in entries.iter().take(options.size()?).enumerate() {
+            for (index, entry) in entries.iter().enumerate() {
                 let turn = protocol::field(entry, "turnId")?;
                 offer(&mut page, cursor.as_deref(), turn, &entry["item"])?;
                 if page.is_full() {
@@ -148,8 +150,7 @@ impl Session {
         if page.start_cursor().is_some() {
             return Err(invalid_page_token());
         }
-        let params = json!({"threadId":self.thread,"includeTurns":true});
-        let reply = self.client.call("thread/read", params).await?;
+        let reply = self.client.read_whole_thread(&self.thread).await?;
         let turns = reply["thread"]["turns"]
             .as_array()
             .ok_or_else(|| invalid("missing turns"))?;
