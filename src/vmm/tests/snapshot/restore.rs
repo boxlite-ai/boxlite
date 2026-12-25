@@ -478,6 +478,32 @@ fn stop_wins_over_a_later_platform_restore_failure() {
 }
 
 #[test]
+fn failed_restore_of_a_parked_cpu_prevents_granted_cpu_entry() {
+    let (backend, observed) = backend(Failure::RestoreRegs);
+    let entries = backend.inner.entries();
+    let mut state = machine(2);
+    state.granted = 1;
+    let mut vm = Vm::with_restored_ram(ram(), state, || Ok(backend)).unwrap();
+    assert!(matches!(
+        vm.run(),
+        Err(Error::Hypervisor(
+            boxlite_hypervisor::Error::ConfigureVcpu {
+                id: 1,
+                operation: "restore CPU state",
+                ..
+            }
+        ))
+    ));
+    assert!(entries.lock().unwrap().is_empty());
+    assert!(
+        !observed
+            .try_iter()
+            .any(|event| { matches!(event, Install::Entry | Install::AfterVcpus(_)) })
+    );
+    assert!(matches!(vm.run(), Err(Error::AlreadyRan)));
+}
+
+#[test]
 fn run_reports_install_failures_wakes_pause_waiters_and_joins_every_started_vcpu() {
     use boxlite_hypervisor::Error as HostError;
 
@@ -3371,6 +3397,7 @@ fn build_virtio_mem_v3_snapshot_with_hotplug(
         &mut state,
         &mut memory,
         1,
+        m.version(),
         &m.encode().unwrap(),
         &ram,
         Some(&hp_snap),
@@ -3619,6 +3646,13 @@ fn virtio_mem_restore_supports_queues_in_hotplug_memory_and_gates_controls() {
 #[test]
 #[ignore = "requires Linux x86_64 KVM, a virtio-mem VMM_KERNEL and VMM_HOTPLUG_INIT"]
 fn kvm_linux_virtio_mem_snapshot_restore_and_grow_shrink() {
+    for max_vcpus in [1, 4] {
+        restore_and_resize_memory(max_vcpus);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn restore_and_resize_memory(max_vcpus: u8) {
     struct StopOnDrop(VmControl);
     impl Drop for StopOnDrop {
         fn drop(&mut self) {
@@ -3674,7 +3708,7 @@ fn kvm_linux_virtio_mem_snapshot_restore_and_grow_shrink() {
     let log = SerialSink::default();
     let config = VmConfig {
         vcpu_count: 1,
-        max_vcpus: 1,
+        max_vcpus,
         memory_mib: 256,
         kernel: std::env::var_os("VMM_KERNEL")
             .expect("run make vmm:boot:host and set VMM_KERNEL to its vmlinux")
@@ -3776,6 +3810,11 @@ fn kvm_linux_virtio_mem_snapshot_restore_and_grow_shrink() {
         assert_eq!(status.requested_mib, 512);
         assert_eq!(status.plugged_mib, 512);
         assert_eq!(status.mapped_mib, 512);
+        assert_eq!(r_ctl.granted_vcpus().unwrap(), 1);
+        if max_vcpus > 1 {
+            assert_eq!(r_ctl.set_online_vcpus(max_vcpus).unwrap(), max_vcpus);
+            assert_eq!(r_ctl.set_online_vcpus(1).unwrap(), 1);
+        }
         r_ctl.set_memory_target_mib(768, timeout).unwrap();
         wait_for_marker(&log_dst, "HOTPLUG_USED", phase_wait);
         wait_for_status(&r_ctl, phase_wait, |s| {
@@ -3905,6 +3944,7 @@ fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
             &mut bytes,
             &mut Vec::new(),
             2,
+            m.version(),
             &m.encode().unwrap(),
             &ram(),
             None,

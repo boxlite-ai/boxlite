@@ -25,8 +25,8 @@ use crate::{
     },
 };
 use boxlite_hypervisor::{
-    IoCompletion, MemoryRegion, Vcpu, VcpuExit, X86BootRegisters, X86IrqchipState, X86Vcpu,
-    X86VcpuState, X86Vm, X86VmState,
+    IoCompletion, MemoryRegion, Vcpu, VcpuExit, X86BootRegisters, X86DetachedVcpu, X86IrqchipState,
+    X86Vcpu, X86VcpuState, X86Vm, X86VmState,
 };
 use vm_memory::{Bytes, GuestAddress};
 
@@ -75,20 +75,23 @@ struct Backend {
     observed: mpsc::Sender<Capture>,
     gates: Vec<Mutex<mpsc::Receiver<()>>>,
     fail_cpu: bool,
-    fail_cpu_once: bool,
+    fail_cpu_once: Option<u32>,
     fail_platform: bool,
     platform_gate: Option<Mutex<mpsc::Receiver<()>>>,
 }
 struct Cpu {
     inner: MockVcpu,
-    id: u32,
     owner: ThreadId,
+    capture: CpuCapture,
+    // Only the owner may use a bound CPU.
+    local: PhantomData<Rc<()>>,
+}
+struct CpuCapture {
+    id: u32,
     observed: mpsc::Sender<Capture>,
     gate: mpsc::Receiver<()>,
     fail: bool,
     fail_once: bool,
-    // Enforce the backend contract: only its owning thread may access the CPU.
-    local: PhantomData<Rc<()>>,
 }
 impl boxlite_hypervisor::Vm for Backend {
     type Vcpu = Cpu;
@@ -107,12 +110,14 @@ impl boxlite_hypervisor::Vm for Backend {
         let gate = std::mem::replace(&mut *self.gates[id as usize].lock().unwrap(), empty);
         Ok(Cpu {
             inner: self.inner.create_vcpu(id)?,
-            id,
             owner: thread::current().id(),
-            observed: self.observed.clone(),
-            gate,
-            fail: self.fail_cpu && id == 0,
-            fail_once: self.fail_cpu_once && id == 0,
+            capture: CpuCapture {
+                id,
+                observed: self.observed.clone(),
+                gate,
+                fail: self.fail_cpu && id == 0,
+                fail_once: self.fail_cpu_once == Some(id),
+            },
             local: PhantomData,
         })
     }
@@ -150,7 +155,7 @@ impl Vcpu for Cpu {
 }
 impl X86Vcpu for Cpu {
     fn detach(self) -> boxlite_hypervisor::VcpuDetach<Self> {
-        panic!("unexpected vCPU detach")
+        Ok(Box::new(self.capture))
     }
 
     fn set_cpu_features(
@@ -165,8 +170,24 @@ impl X86Vcpu for Cpu {
     }
     fn save_state(&mut self) -> boxlite_hypervisor::Result<X86VcpuState> {
         assert_eq!(thread::current().id(), self.owner);
+        self.capture.save_state()
+    }
+}
+
+impl X86DetachedVcpu for CpuCapture {
+    type Vcpu = Cpu;
+
+    fn bind(self: Box<Self>) -> boxlite_hypervisor::Result<Cpu> {
+        panic!("capture must never bind parked CPUs")
+    }
+
+    fn is_quiescent(&self) -> boxlite_hypervisor::Result<bool> {
+        Ok(true)
+    }
+
+    fn save_state(&mut self) -> boxlite_hypervisor::Result<X86VcpuState> {
         self.observed
-            .send(Capture::Cpu(self.id, self.owner))
+            .send(Capture::Cpu(self.id, thread::current().id()))
             .unwrap();
         self.gate.recv_timeout(WAIT).unwrap();
         if self.fail || std::mem::take(&mut self.fail_once) {
@@ -217,7 +238,7 @@ fn backend(
             observed,
             gates,
             fail_cpu,
-            fail_cpu_once: false,
+            fail_cpu_once: None,
             fail_platform,
             platform_gate: None,
         },
@@ -226,8 +247,15 @@ fn backend(
     )
 }
 fn machine(backend: Backend) -> Vm<Backend> {
+    machine_with_grant(backend, 3)
+}
+
+fn machine_with_grant(backend: Backend, granted: u8) -> Vm<Backend> {
     Vm::with_backend(
-        config(),
+        crate::VmConfig {
+            vcpu_count: granted,
+            ..config()
+        },
         || Ok(backend),
         |ram, _| {
             ram.boot_memory()
@@ -549,13 +577,43 @@ fn stop_interrupts_capture_before_a_blocked_vcpu_replies() {
 }
 
 #[test]
+fn stop_during_a_parked_read_skips_remaining_cpus_and_files() {
+    let (backend, releases, observed) = backend(false, false);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let memory = dir.path().join("memory");
+    with_paused(machine_with_grant(backend, 1), |control, _, driver| {
+        thread::scope(|scope| {
+            releases[0].send(()).unwrap();
+            let export = scope.spawn(|| control.export(&state, &memory));
+            let next = || observed.recv_timeout(WAIT).unwrap();
+            assert!(matches!(next(), Capture::Platform(owner) if owner == driver));
+            assert!(matches!(next(), Capture::Cpu(0, owner) if owner != driver));
+            assert!(matches!(next(), Capture::Done(0)));
+            assert!(matches!(next(), Capture::Cpu(1, owner) if owner == driver));
+            control.stop();
+            releases[1].send(()).unwrap();
+            expect_export_error(export.join().unwrap(), ControlReason::TerminalOutcome);
+            assert!(matches!(next(), Capture::Done(1)));
+        });
+    });
+    assert!(observed.try_recv().is_err());
+    assert!(!state.exists() && !memory.exists());
+}
+
+#[test]
 fn retry_export_succeeds_in_same_pause_epoch_after_capture_failure() {
+    retry_after_failure(3, 0);
+    retry_after_failure(1, 2);
+}
+
+fn retry_after_failure(granted: u8, failed_id: u32) {
     let (mut backend, releases, _observed) = backend(false, false);
-    backend.fail_cpu_once = true;
+    backend.fail_cpu_once = Some(failed_id);
     let dir = tempfile::tempdir().unwrap();
     let state_path = dir.path().join("state");
     let memory_path = dir.path().join("memory");
-    with_paused(machine(backend), |control, _, _| {
+    with_paused(machine_with_grant(backend, granted), |control, _, _| {
         for release in &releases {
             release.send(()).unwrap();
         }
@@ -575,6 +633,7 @@ fn retry_export_succeeds_in_same_pause_epoch_after_capture_failure() {
     let memory = fs::read(&memory_path).unwrap();
     let (header, state) = decode(&fs::read(&state_path).unwrap(), &memory);
     assert_eq!(header.vcpus, 3);
+    assert_eq!(state.granted, granted);
     assert_eq!(header.ram_len, 1 << 20);
     assert_eq!(&memory[..9], b"guest RAM");
     assert_eq!(
@@ -779,7 +838,7 @@ fn file_export_refuses_existing_target_and_unstarted_or_terminal_vm() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 #[ignore = "requires Linux x86_64 with access to /dev/kvm"]
-fn kvm_export_requires_all_possible_vcpus_in_the_current_pause() {
+fn kvm_export_preserves_parked_vcpus_and_grant() {
     const PROGRAM: [u8; 2] = [0xeb, 0xfe];
     let dir = tempfile::tempdir().unwrap();
     let state_path = dir.path().join("state");
@@ -815,11 +874,7 @@ fn kvm_export_requires_all_possible_vcpus_in_the_current_pause() {
         assert_eq!(control.set_online_vcpus(2).unwrap(), 2);
         control.request_pause().unwrap();
         control.wait_paused(WAIT).unwrap();
-        expect_export_error(
-            export(&partial_state, &partial_memory),
-            ControlReason::InvalidState,
-        );
-        assert!(!partial_state.exists() && !partial_memory.exists());
+        export(&partial_state, &partial_memory).unwrap();
 
         control.resume().unwrap();
         assert_eq!(control.set_online_vcpus(4).unwrap(), 4);
@@ -839,6 +894,13 @@ fn kvm_export_requires_all_possible_vcpus_in_the_current_pause() {
                 .collect::<Vec<_>>(),
             [0, 1, 2, 3]
         );
+    });
+
+    let partial = Vm::from_state_device_less(&partial_state, &partial_memory).unwrap();
+    with_paused(partial, |control, _, _| {
+        control.resume().unwrap();
+        assert_eq!(control.granted_vcpus().unwrap(), 2);
+        assert_eq!(control.set_online_vcpus(4).unwrap(), 4);
     });
 
     let restored = Vm::from_state_device_less(&state_path, &memory_path).unwrap();

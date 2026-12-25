@@ -1,8 +1,9 @@
 // Copyright 2026 BoxLite Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Version 2 pairs a framed machine state file with a raw packed boot RAM file;
-//! version 3 appends plugged virtio-mem blocks in ascending `(slot, block)` order.
+//! V2 pairs framed machine state with packed boot RAM. V3 appends plugged
+//! virtio-mem blocks in ascending `(slot, block)` order. V4 records a partial
+//! vCPU grant and uses the corresponding RAM layout with or without virtio-mem.
 
 use std::{
     fs::{File, OpenOptions},
@@ -24,6 +25,7 @@ use crate::{
 pub(super) const MAGIC: &[u8; 8] = b"BXLVMST1";
 pub(crate) const VERSION_V2: u32 = 2;
 pub(crate) const VERSION_V3: u32 = 3;
+pub(crate) const VERSION_V4: u32 = 4;
 pub(super) const HEADER_LEN: usize = 32;
 pub(super) const CHUNK: usize = 1 << 20;
 // Bound allocation before decoding, with room for 64 vCPUs at the decoder's
@@ -42,7 +44,7 @@ impl Header {
         let mut bytes = [0; HEADER_LEN];
         reader.read_exact(&mut bytes).map_err(Error::Snapshot)?;
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        if &bytes[..8] != MAGIC || !matches!(version, VERSION_V2 | VERSION_V3) {
+        if &bytes[..8] != MAGIC || !matches!(version, VERSION_V2 | VERSION_V3 | VERSION_V4) {
             return Err(invalid_data("unknown snapshot magic or version"));
         }
         let header = Self {
@@ -87,15 +89,11 @@ pub(crate) fn write_to(
     state_writer: &mut dyn Write,
     memory_writer: &mut dyn Write,
     count: u32,
+    version: u32,
     machine: &[u8],
     ram: &GuestRam,
     hotplug: Option<&HotplugSnapshot>,
 ) -> Result<()> {
-    let version = if hotplug.is_some() {
-        VERSION_V3
-    } else {
-        VERSION_V2
-    };
     let header = Header {
         version,
         vcpus: count,

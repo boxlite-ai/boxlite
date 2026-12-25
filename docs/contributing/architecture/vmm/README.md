@@ -750,19 +750,32 @@ setup. Its empty disk registry makes `resize_disk()` return `InvalidInput`.
 paused, snapshot-capable VM on Linux x86_64. While export is pending or active,
 `request_pause`, `resume`, and another `export` are rejected.
 
-Export requires all possible vCPUs to participate in the pause. A partial
-grant returns `InvalidState` before device capture or file creation.
+For a grant of G out of N vCPUs, the paused and attached workers must both
+cover IDs 0 through G−1. The driver must own a detached descriptor for each
+remaining ID. A mismatch or a failed retirement that closed resizing returns
+`InvalidState` before device capture or file creation.
 
 Legacy devices, reporting balloon, virtio-blk, virtio-console, virtio-net,
-vsock and active virtio-fs support snapshots. Virtio-mem remains unsupported.
+vsock, active virtio-fs and virtio-mem support snapshots.
 
 Pause parks vCPUs after pending I/O, pauses workers and quiesces devices.
 The driver captures device states, then VM platform state. If capture fails,
 the driver releases the slot and returns the error without dispatching vCPU capture.
 
-On success, each vCPU saves its state on its owning thread.
-The driver collects all replies, including failures. It writes platform state,
-device snapshots and ID-ordered vCPU records only if every capture succeeds.
+On success, each paused worker saves its own vCPU. The driver collects all
+replies, including failures. If they all succeed it reads parked descriptors
+in ID order outside the lifecycle lock.
+
+Each CPU uses the same VM clock
+anchor. The driver verifies all N records before writing either file.
+
+```text
+After shrinking from four CPUs to two
+Driver       save devices and clock → request worker state
+Workers 0–1                           save in parallel → reply
+Driver                                                  read CPUs 2–3 → write files
+Restore      configure CPUs 0–3 → park 2–3 → restore IRQ chips and PIT → release 0–1
+```
 
 Following `boxlite-hypervisor`'s capture exclusions, x86 machine state excludes
 nested virtualization, Hyper-V SynIC, and guest-debug state. Pausing stops vCPUs
@@ -771,26 +784,33 @@ capture is non-atomic. PIT restore loses sub-tick phase and can re-arm one-shot
 modes (0, 1, and 4).
 
 The state file has a 32-byte little-endian header with eight-byte magic
-`BXLVMST1` and `u32` version `2`. Remaining fields are `u32` vCPU count, `u64`
-RAM length, and `u64` machine-state length. Postcard encodes the vCPU, platform
-and named device states.
+`BXLVMST1` and a `u32` version. Remaining fields are `u32` capacity N, `u64`
+boot RAM length and `u64` machine-state length. Postcard encodes the vCPU,
+platform and named device states.
+
+Full grants (G = N) use V2 or, with virtio-mem, V3 with a required hotplug
+record. V4 appends an optional hotplug record and a `u8` grant.
+It requires 1 ≤ G < N ≤ 64.
 
 MMIO permits 4096 bytes plus each device's payload bound, including 64 MiB for
 fs. The complete `MachineState` encoding is capped at 32 MiB on write and read.
 Oversized exports fail before creating either file.
 
 The memory file contains raw RAM from offset zero in `ram.ranges()` order,
-skipping `[3 GiB, 4 GiB)`. Its length equals the header's RAM length.
+skipping `[3 GiB, 4 GiB)`. Plugged virtio-mem blocks follow the boot RAM
+in ascending slot and block order.
 
 The driver creates both files exclusively with `create_new` and mode `0600`
 (subject to the process `umask`) and writes them synchronously without
 interruption by stop requests. Relative paths are resolved against the current
 working directory when the export is admitted. The driver handles a stop after
-an in-flight platform `save_state` or file writeout finishes. If stop is requested
-during a vCPU's `save_state`, the driver abandons the capture request so
-`export()` returns `TerminalOutcome` without waiting, but `run()` still waits
-for the vCPU thread to exit. `finish_export` releases the control slot and
-returns `TerminalOutcome` if the VM is terminal. The driver skips `fsync`, and
+an in-flight platform read, parked vCPU read or file writeout finishes.
+
+During worker capture, a stop lets the driver abandon outstanding replies.
+`finish_export` releases the control slot and returns `TerminalOutcome` if the
+VM is terminal. `run()` still waits for the workers to exit.
+
+The driver skips `fsync`, and
 dropping the files ignores delayed `close(2)` errors. `Ok(())` provides no
 guarantee of power-loss durability.
 
@@ -804,15 +824,17 @@ by exporting into a temporary directory and atomically renaming it on success.
 
 On Linux x86_64,
 `Vm::from_state(state_path, memory_path, config: RestoreConfig, console)` opens
-the two files produced by `VmControl::export`. It validates the v2 header,
+the two files produced by `VmControl::export`. It validates the header, grant,
 vCPU and IRQ chip order, device configuration, RAM layout, and KVM GPA limit.
 Each file must end at its declared payload boundary.
 
 The constructor checks that `memory_path` is a regular file matching the
-header's `ram_len` and maps it read-only with `MAP_PRIVATE`
-(`PROT_READ | PROT_WRITE`) on demand, so multiple restored VMs share clean
-file pages while guest writes stay isolated via copy-on-write without modifying
-the snapshot file. It then creates the host VM, registers RAM, and restores
+header's `ram_len` plus the plugged blocks. It reads those blocks into
+anonymous memory and maps boot RAM from the read-only file with `MAP_PRIVATE`
+(`PROT_READ | PROT_WRITE`). Restored VMs share clean pages on demand and
+isolate writes through copy-on-write.
+
+The constructor creates the host VM, registers RAM, and restores
 devices with worker dispatch paused. A successful import returns a VM in
 `Created`.
 
@@ -839,7 +861,8 @@ configuration lists them as shares too.
    starts the vCPU threads.
 2. Each vCPU owner creates its vCPU, calls `restore_state` with the saved CPU
    state, and calls `notify_guest_stopped` to notify the guest clock. It then
-   waits for `Lifecycle` to release it.
+   waits for release if granted. The driver joins other owners after they
+   detach their CPUs and exit.
 3. The driver handles queued terminal events first. Once every vCPU is ready,
    if the stop latch is clear, the driver calls `restore_after_vcpus` to restore
    the IRQ chips and PIT. The driver resumes devices and workers before opening

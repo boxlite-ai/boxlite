@@ -17,6 +17,8 @@ use std::{
 use boxlite_hypervisor::{VcpuHandle, X86Vm};
 
 use super::{Detached, Kick, WorkerOutput, Workers};
+#[cfg(target_os = "linux")]
+use crate::snapshot::state::VcpuRecord;
 use crate::{
     Error, Result,
     config::cpu_mask,
@@ -173,10 +175,7 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             }
         }
 
-        if self.slots[usize::from(self.vcpus.boot_count)..]
-            .iter()
-            .all(|slot| matches!(slot, Slot::Detached(_)))
-        {
+        if self.all_parked_from(self.vcpus.boot_count) {
             before_entry()?;
             self.vcpus.lifecycle.finish_startup();
         }
@@ -315,6 +314,38 @@ impl<'scope, 'env: 'scope, H: X86Vm> VcpuRun<'scope, 'env, H> {
             WorkerOutput::Stopped => Err(Error::VcpuNotRunning { vcpu: id.into() }),
             WorkerOutput::Failed(error) => Err(error),
         }
+    }
+
+    fn all_parked_from(&self, first: u8) -> bool {
+        self.slots[usize::from(first)..]
+            .iter()
+            .all(|slot| matches!(slot, Slot::Detached(_)))
+    }
+
+    /// A count can represent the grant only if the workers cover exactly the
+    /// lowest IDs. The export command keeps this partition fixed across replies.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn can_capture(&self, paused: u64) -> bool {
+        paused == cpu_mask(self.current)
+            && paused == self.attached_mask()
+            && self.all_parked_from(self.current)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture_parked(&mut self, records: &mut Vec<VcpuRecord>) -> Result<()> {
+        for id in self.current..self.vcpus.max_vcpus {
+            if self.vcpus.sender.is_stopping() {
+                return Err(crate::lifecycle::export_terminated());
+            }
+            let Slot::Detached(cpu) = &mut self.slots[usize::from(id)] else {
+                return Err(Error::VcpuNotParked { vcpu: id.into() });
+            };
+            records.push(VcpuRecord {
+                id,
+                state: cpu.save_state()?,
+            });
+        }
+        Ok(())
     }
 
     fn attached_mask(&self) -> u64 {
