@@ -53,15 +53,21 @@ func peekClientHelloSNI(br *bufio.Reader) string {
 	return sni
 }
 
-func inspectName(br *bufio.Reader) observedName {
+func inspectName(br *bufio.Reader, filter *AllowNetFilter) observedName {
 	first, err := br.Peek(1)
 	if err != nil {
 		return observedName{}
 	}
-	if first[0] == 0x16 {
-		return observedName{name: outboundObservedName(peekClientHelloSNI(br)), tls: true}
+	// Match the parser that stored the allowlist, including historical
+	// names such as api_internal.example. Both parsers reject IP literals.
+	normalize := outboundObservedName
+	if filter != nil && filter.policy == nil {
+		normalize = canonicalHostname
 	}
-	return observedName{name: outboundObservedName(peekHTTPHost(br))}
+	if first[0] == 0x16 {
+		return observedName{name: normalize(peekClientHelloSNI(br)), tls: true}
+	}
+	return observedName{name: normalize(peekHTTPHost(br))}
 }
 
 // peekHTTPHost extracts the Host header from an HTTP/1.x request

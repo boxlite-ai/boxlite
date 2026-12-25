@@ -309,7 +309,7 @@ func inspectAndForward(r *tcp.ForwarderRequest, target egressTarget,
 		guestConn.Close()
 		return
 	}
-	observed := inspectName(br)
+	observed := inspectName(br, filter)
 	if err := guestConn.SetReadDeadline(time.Time{}); err != nil {
 		guestConn.Close()
 		return

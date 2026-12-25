@@ -197,14 +197,14 @@ func TestOutboundUDPPortAndNameDenies(t *testing.T) {
 
 func TestOutboundHTTPAuthority(t *testing.T) {
 	for _, raw := range []string{"", "\x16", "\x16\x03\x01\x00\x00", "\x16\x03\x01\x00\x02x", "GET / HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n"} {
-		if n := inspectName(bufio.NewReader(strings.NewReader(raw))); n.name != "" {
+		if n := inspectName(bufio.NewReader(strings.NewReader(raw)), nil); n.name != "" {
 			t.Errorf("unexpected authority %q for %q", n.name, raw)
 		}
 	}
 	const req = "GET / HTTP/1.1\r\nHost: Api.Example.com:443\r\n"
 	for _, raw := range []string{req, req + "Host: api.example.com\r\n\r\n", req + "Host: other.example\r\n\r\n", strings.Replace(req, "/", "http://other.example/", 1) + "\r\n", strings.Replace(req, "443", "bad", 1) + "\r\n", req + "X: " + strings.Repeat("a", 4096) + "\r\n\r\n", req + "\r\nbody"} {
 		br := bufio.NewReader(strings.NewReader(raw))
-		n := inspectName(br)
+		n := inspectName(br, nil)
 		if (n.name == "api.example.com") != (raw == req+"\r\nbody") || n.tls {
 			t.Errorf("name %+v for %.60s", n, raw)
 		}
@@ -217,7 +217,7 @@ func TestOutboundHTTPAuthority(t *testing.T) {
 	defer w.Close()
 	_ = r.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 	go func() { _, _ = io.WriteString(w, req) }()
-	if n := inspectName(bufio.NewReader(r)); n.name != "" {
+	if n := inspectName(bufio.NewReader(r), nil); n.name != "" {
 		t.Fatal("accepted incomplete request after timeout")
 	}
 }
