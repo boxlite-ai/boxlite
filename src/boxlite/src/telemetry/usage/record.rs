@@ -1,4 +1,4 @@
-use super::{TelemetryProducer, Usage, counts, launcher, state::State};
+use super::{Operation, TelemetryProducer, Usage, counts, launcher, state::State};
 use crate::{
     BoxID,
     telemetry::{Kind, config, event::Event},
@@ -15,15 +15,30 @@ pub(super) struct Series {
     page: counts::Page,
 }
 
-enum Record<'a> {
-    Count(chrono::DateTime<Utc>, &'a [&'a str]),
-    Trace(Event),
+struct Record<'a> {
+    keys: &'a [&'a str],
+    operation: Option<&'a Operation<'a>>,
+    now: chrono::DateTime<Utc>,
 }
 
 impl TelemetryProducer {
-    // Only keep bounded, namespace-scoped digests in memory.
+    // Consume a known digest on removal so reusing a name cannot revive it.
+    fn forget(&self, id: Uuid) -> bool {
+        let Ok(mut ids) = self.recent.lock() else {
+            return false;
+        };
+        let Some(pos) = ids.iter().position(|item| *item == id) else {
+            return false;
+        };
+        ids.remove(pos);
+        true
+    }
+
     fn remember(&self, id: Uuid) {
-        if let Ok(mut ids) = self.recent.try_lock() {
+        if let Ok(mut ids) = self.recent.lock() {
+            if let Some(pos) = ids.iter().position(|item| *item == id) {
+                ids.remove(pos);
+            }
             if ids.len() == 256 {
                 ids.pop_front();
             }
@@ -31,8 +46,32 @@ impl TelemetryProducer {
         }
     }
 
-    fn observed(&self, id: Uuid) -> bool {
-        self.recent.try_lock().is_ok_and(|ids| ids.contains(&id))
+    fn append(
+        &self,
+        state: &State,
+        endpoint: &str,
+        kind: Kind,
+        id: &BoxID,
+        now: chrono::DateTime<Utc>,
+    ) -> io::Result<()> {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::new()
+            .chain_update(self.namespace.as_bytes())
+            .chain_update([0])
+            .chain_update(id.as_str().as_bytes())
+            .finalize();
+        let reference = Uuid::from_slice(&digest[..16]).map_err(io::Error::other)?;
+        // The delete argument may be an alias. Only link an ID this client has seen.
+        if kind == Kind::Remove && !self.forget(reference) {
+            return Ok(());
+        }
+        let box_ref = state.reference("client", &reference.to_string())?;
+        let event = Event::new(kind, box_ref, now);
+        state.append(endpoint, &self.context, event)?;
+        if kind != Kind::Remove {
+            self.remember(reference);
+        }
+        Ok(())
     }
 
     fn submit(&self, record: Record) -> io::Result<()> {
@@ -59,14 +98,12 @@ impl TelemetryProducer {
         record: &Record,
         cache: &mut Option<Series>,
     ) -> io::Result<bool> {
-        let (now, keys) = match record {
-            Record::Count(now, keys) => (*now, *keys),
-            Record::Trace(event) => (event.timestamp, [].as_slice()),
-        };
+        let keys = record.keys;
+        let now = record.now;
         let endpoint = settings.endpoint.as_str();
         // An opt-out invalidates old cached deadlines even after re-enabling.
         let generation = crate::telemetry::GENERATION.load(Ordering::Relaxed);
-        if !keys.is_empty()
+        if record.operation.is_none()
             && let Some(series) = cache.as_ref()
             && series.generation == generation
             && series.endpoint == endpoint
@@ -80,32 +117,19 @@ impl TelemetryProducer {
         if !still_allowed(&self.root, settings)? {
             return Ok(false);
         }
-        let page = match record {
-            Record::Trace(event) => {
-                state.identity()?;
-                let record_ref = event.box_ref;
-                let mut event = event.clone();
-                if let Some(id) = event.box_ref {
-                    event.box_ref = Some(state.reference("client", &id.to_string())?);
+        let page = state.increment(endpoint, now.date_naive(), &self.context, keys)?;
+        if let Some(operation) = record.operation {
+            operation.for_each_box(|kind, id| {
+                if let Err(err) = self.append(&state, endpoint, kind, id, now) {
+                    tracing::debug!(kind = ?err.kind(), "trace not appended");
                 }
-                // A full journal must still let this call start a due uploader.
-                if state.append(endpoint, &self.context, event).is_err() {
-                    tracing::debug!("trace not appended");
-                } else if let Some(reference) = record_ref {
-                    self.remember(reference);
-                }
-                None
-            }
-            Record::Count(..) => {
-                Some(state.increment(endpoint, now.date_naive(), &self.context, keys)?)
-            }
-        };
+            });
+        }
         let active = keys.iter().any(|key| counts::active(key));
         let mut schedule = state.schedule(now, settings.interval_hours)?;
         let launch =
             schedule.register(&state, endpoint, &self.context, &self.target, now, active)?;
-        if let Some(page) = page
-            && schedule.known(&self.context)
+        if schedule.known(&self.context)
             && let Some(next) = schedule.deadline(endpoint)
         {
             *cache = Some(Series {
@@ -128,6 +152,14 @@ fn still_allowed(root: &Path, settings: &config::Settings) -> io::Result<bool> {
 
 impl Usage {
     pub fn count(&self, keys: &[&str]) {
+        self.record(keys, None);
+    }
+
+    pub(crate) fn operation(&self, operation: Operation<'_>) {
+        self.record(operation.keys(), Some(&operation));
+    }
+
+    fn record(&self, keys: &[&str], operation: Option<&Operation<'_>>) {
         let Some(producer) = &self.0 else {
             return;
         };
@@ -137,42 +169,13 @@ impl Usage {
         {
             return;
         }
-        let record = Record::Count(Utc::now(), keys);
-        if producer.submit(record).is_err() {
-            tracing::debug!("usage not recorded");
-        }
-    }
-
-    pub(crate) fn remote(&self) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|o| o.context.backend != counts::Backend::Local)
-    }
-
-    pub(crate) fn trace(&self, kind: Kind, id: &BoxID) {
-        let Some(producer) = &self.0 else {
-            return;
+        let record = Record {
+            keys,
+            operation,
+            now: Utc::now(),
         };
-        if !config::process_allowed() {
-            return;
-        }
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::new()
-            .chain_update(producer.namespace.as_bytes())
-            .chain_update([0])
-            .chain_update(id.as_str().as_bytes())
-            .finalize();
-        let Ok(reference) = Uuid::from_slice(&digest[..16]) else {
-            return;
-        };
-        // The remove API accepts both names and IDs. Parsing a name as an
-        // opaque ID would incorrectly join unrelated boxes across reuses.
-        if kind == Kind::Remove && !producer.observed(reference) {
-            return;
-        }
-        let event = Event::new(kind, reference);
-        if producer.submit(Record::Trace(event)).is_err() {
-            tracing::debug!("trace not recorded");
+        if let Err(err) = producer.submit(record) {
+            tracing::debug!(kind = ?err.kind(), "usage not recorded");
         }
     }
 
@@ -222,13 +225,35 @@ mod tests {
     }
 
     #[test]
+    fn broken_journal_keeps_the_operation_count_and_daily_activity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let usage = Usage::test(tmp.path(), Sdk::Rust);
+        let producer = usage.0.as_ref().unwrap();
+        let state = State::acquire(&producer.root).unwrap();
+        std::fs::write(producer.root.join("salt.json"), b"corrupt").unwrap();
+        drop(state);
+
+        usage.operation(Operation::Start(&crate::BoxIDMint::mint()));
+        assert_eq!(usage.recorded_count("box.start"), 1);
+        let now = Utc::now();
+        let state = State::acquire(&producer.root).unwrap();
+        assert!(state.schedule(now, 24).unwrap().known(&producer.context));
+        assert!(
+            !state
+                .day_dir(ENDPOINT, now.date_naive())
+                .join("active.jsonl")
+                .exists()
+        );
+    }
+
+    #[test]
     fn telemetry_namespaces_isolate_the_same_id_in_one_user_journal() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("state");
         let id = crate::BoxIDMint::mint();
         for scope in ["/private/one", "/private/two", "/private/one"] {
             let usage = Usage::producer(root.clone(), Sdk::Rust, None, scope.as_bytes());
-            usage.trace(Kind::Create, &id);
+            usage.operation(Operation::Create(&id, &["box.create"]));
         }
         let state = State::acquire(&root).unwrap();
         let journal = state
@@ -259,7 +284,11 @@ mod tests {
         let settings = config::allowed(&root).unwrap().unwrap();
         let mut cache = None;
         let mut increment = || {
-            let record = Record::Count(Utc::now(), &["execution.start"]);
+            let record = Record {
+                now: Utc::now(),
+                keys: &["execution.start"],
+                operation: None,
+            };
             usage
                 .0
                 .as_ref()

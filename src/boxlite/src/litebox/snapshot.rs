@@ -41,8 +41,8 @@ impl SnapshotHandle {
             .create(options, name)
             .await
             .inspect(|_| {
-                self.usage.count(&["snapshot.create"]);
-                self.usage.trace(crate::telemetry::Kind::Snapshot, &self.id);
+                self.usage
+                    .operation(crate::telemetry::usage::Operation::Snapshot(&self.id));
             })
     }
 

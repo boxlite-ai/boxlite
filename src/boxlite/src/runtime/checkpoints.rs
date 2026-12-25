@@ -160,23 +160,16 @@ impl CheckpointHandle {
                 "unknown checkpoint kind".into(),
             ));
         }
-        let mut keys = vec!["checkpoint.create"];
-        if let Some(kind) = &options.kind {
-            keys.push(if kind.is_disk() {
-                "opt.checkpoint.disk"
-            } else {
-                "opt.checkpoint.full"
-            });
-        }
+        let kind = options.kind;
         self.backend()?
             .create(source, name, options)
             .await
             .inspect(|info| {
-                self.usage.count(&keys);
-                // The caller can supply an alias. Only the response identifies the source Box.
-                if let Some(id) = crate::BoxID::parse(&info.source_box_id) {
-                    self.usage.trace(crate::telemetry::Kind::Checkpoint, &id);
-                }
+                self.usage
+                    .operation(crate::telemetry::usage::Operation::Checkpoint {
+                        source: &info.source_box_id,
+                        kind,
+                    });
             })
     }
 

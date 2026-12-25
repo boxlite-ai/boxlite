@@ -18,7 +18,10 @@ use crate::runtime::secrets::{SecretBackend, SecretHandle};
 use crate::runtime::signal_handler::install_signal_handler;
 use crate::runtime::types::BoxInfo;
 use crate::runtime::volumes::VolumeBackend;
-use crate::telemetry::{Kind, Sdk, usage::Usage};
+use crate::telemetry::{
+    Sdk,
+    usage::{Operation, Usage},
+};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 #[cfg(feature = "rest")]
@@ -393,15 +396,10 @@ impl BoxliteRuntime {
         // Reject incompatible option combinations at the create boundary (fail
         // here, not at start), uniformly for the local and REST backends.
         let options = options.into_entries();
-        let keys = crate::telemetry::usage::options::create(
-            &options,
-            name.is_some(),
-            !self.usage.remote(),
-        );
         options.sanitize_create()?;
+        let keys = self.usage.create_keys(&options, name.is_some());
         let bx = self.backend.create(options, name).await?;
-        self.usage.count(&keys);
-        self.usage.trace(Kind::Create, bx.id());
+        self.usage.operation(Operation::Create(bx.id(), &keys));
         Ok(bx.with_usage(&self.usage))
     }
 
@@ -430,16 +428,11 @@ impl BoxliteRuntime {
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)> {
         let options = options.into_entries();
-        let keys = crate::telemetry::usage::options::create(
-            &options,
-            name.is_some(),
-            !self.usage.remote(),
-        );
         options.sanitize_create()?;
+        let keys = self.usage.create_keys(&options, name.is_some());
         let (bx, created) = self.backend.get_or_create(options, name).await?;
         if created {
-            self.usage.count(&keys);
-            self.usage.trace(Kind::Create, bx.id());
+            self.usage.operation(Operation::Create(bx.id(), &keys));
         } else {
             self.usage.count(&["box.reuse"]);
         }
@@ -494,13 +487,9 @@ impl BoxliteRuntime {
     /// Remove a box completely by ID or name.
     pub async fn remove(&self, id_or_name: &str, force: bool) -> BoxliteResult<()> {
         self.backend.remove(id_or_name, force).await?;
-        if let Some(id) = crate::BoxID::parse(id_or_name) {
-            self.usage.trace(Kind::Remove, &id);
-        }
-        self.usage.count(if force {
-            &["box.delete", "opt.delete.force"]
-        } else {
-            &["box.delete"]
+        self.usage.operation(Operation::Remove {
+            key: id_or_name,
+            force,
         });
         Ok(())
     }
@@ -779,6 +768,31 @@ mod tests {
             LocalRuntime(local),
             receiver.start(home.path(), Sdk::Python),
         )
+    }
+
+    #[tokio::test]
+    async fn telemetry_batch_counts_one_call_and_records_each_result() {
+        let home = TempDir::new_in("/tmp").unwrap();
+        let receiver = crate::telemetry::receiver::Receiver::bind().await;
+        let runtime = reporting_runtime(&home, &receiver);
+        let options = || BoxOptions {
+            rootfs: crate::RootfsSpec::Image("private-image:latest".into()),
+            ..Default::default()
+        };
+        let boxes = [
+            runtime.create(options(), None).await.unwrap(),
+            runtime.create(options(), None).await.unwrap(),
+        ];
+        receiver.next().await;
+        runtime.usage.operation(Operation::CloneBatch(&boxes));
+        assert_eq!(runtime.usage.recorded_count("box.clone_batch"), 1);
+        let body = receiver.next().await.body;
+        let events = body["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e["event"] == "box.clone"));
+        assert_ne!(events[0]["box_ref"], events[1]["box_ref"]);
+        assert_eq!(events[0]["timestamp"], events[1]["timestamp"]);
+        runtime.shutdown(None).await.unwrap();
     }
 
     #[tokio::test]

@@ -19,7 +19,10 @@ fn environment_controls_override_saved_settings_before_storage() {
         assert_eq!(config.disabled_by, Some(name.as_str()));
         assert_eq!(config.interval_hours, 6);
         let client = usage::Usage::test(home, Sdk::Python);
-        client.trace(Kind::Create, &BoxIDMint::mint());
+        client.operation(usage::Operation::Create(
+            &BoxIDMint::mint(),
+            &["box.create"],
+        ));
         assert!(!home.join("test-state").exists());
         assert_eq!(std::fs::read_dir(state).unwrap().count(), 1);
         return;

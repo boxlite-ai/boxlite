@@ -4,7 +4,7 @@
 
 pub(crate) mod archive;
 mod attach;
-use crate::telemetry::usage::options as usage_options;
+use crate::telemetry::usage::{Operation, options as usage_options};
 pub(crate) mod box_impl;
 pub(crate) mod checkpoint;
 mod clone_export;
@@ -153,8 +153,7 @@ impl LiteBox {
     /// Also called implicitly by exec() if the box is not running.
     pub async fn start(&self) -> BoxliteResult<()> {
         self.box_backend.start().await?;
-        self.usage.count(&["box.start"]);
-        self.usage.trace(crate::telemetry::Kind::Start, &self.id);
+        self.usage.operation(Operation::Start(&self.id));
         Ok(())
     }
 
@@ -274,8 +273,7 @@ impl LiteBox {
 
     pub async fn stop(&self) -> BoxliteResult<()> {
         self.box_backend.stop().await?;
-        self.usage.count(&["box.stop"]);
-        self.usage.trace(crate::telemetry::Kind::Stop, &self.id);
+        self.usage.operation(Operation::Stop(&self.id));
         Ok(())
     }
 
@@ -391,8 +389,8 @@ impl LiteBox {
         name: Option<String>,
     ) -> BoxliteResult<LiteBox> {
         let bx = self.box_backend.clone_box(options, name).await?;
-        self.usage.count(&["box.clone"]);
-        Ok(self.track_clone(bx))
+        self.usage.operation(Operation::Clone(bx.id()));
+        Ok(bx.with_usage(&self.usage))
     }
 
     /// Batch clone: create N clones sharing a single base disk copy.
@@ -406,13 +404,11 @@ impl LiteBox {
         names: Vec<String>,
     ) -> BoxliteResult<Vec<LiteBox>> {
         let boxes = self.box_backend.clone_boxes(options, count, names).await?;
-        self.usage.count(&["box.clone_batch"]);
-        Ok(boxes.into_iter().map(|bx| self.track_clone(bx)).collect())
-    }
-
-    fn track_clone(&self, bx: LiteBox) -> LiteBox {
-        self.usage.trace(crate::telemetry::Kind::Clone, bx.id());
-        bx.with_usage(&self.usage)
+        self.usage.operation(Operation::CloneBatch(&boxes));
+        Ok(boxes
+            .into_iter()
+            .map(|bx| bx.with_usage(&self.usage))
+            .collect())
     }
 
     /// Export this box as a portable `.boxlite` archive.

@@ -3,6 +3,8 @@ mod budget;
 mod counts;
 mod events;
 mod launcher;
+mod operation;
+pub(crate) use operation::Operation;
 pub(crate) mod options;
 mod record;
 mod rotation;

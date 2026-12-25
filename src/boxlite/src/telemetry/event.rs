@@ -37,10 +37,10 @@ fn millis<S: Serializer>(value: &DateTime<Utc>, serializer: S) -> Result<S::Ok, 
 }
 
 impl Event {
-    pub fn new(event: Kind, box_ref: Uuid) -> Self {
+    pub fn new(event: Kind, box_ref: Uuid, timestamp: DateTime<Utc>) -> Self {
         Self {
             event_id: Uuid::new_v4(),
-            timestamp: Utc::now(),
+            timestamp,
             event,
             success: true,
             box_ref: Some(box_ref),

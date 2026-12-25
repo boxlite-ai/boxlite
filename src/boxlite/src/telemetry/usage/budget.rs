@@ -128,7 +128,7 @@ mod tests {
         let state = State::acquire(&root).unwrap();
         fs::create_dir_all(state.destination("url")).unwrap();
         let barrier = std::sync::Barrier::new(2);
-        let event = Event::new(Kind::Start, uuid::Uuid::new_v4());
+        let event = Event::new(Kind::Start, uuid::Uuid::new_v4(), chrono::Utc::now());
         let sdk = Context::new(Sdk::Python, Backend::Cloud).unwrap();
         let cli = Context::new(Sdk::Cli, Backend::Local).unwrap();
         let mut yesterday = event.clone();

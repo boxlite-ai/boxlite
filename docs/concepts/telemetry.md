@@ -256,6 +256,10 @@ The producer checks client-specific keys before merging counts.
 The uploader validates registered names and positive values.
 It sets `has_activity` if any increment in that batch is class A or Q.
 
+Each public operation submits its counters and any sampled events together.
+They use the same UTC timestamp and one scheduling decision. A journal
+failure does not cancel the counters or daily activity.
+
 Events never activate a user. Deduplicate them by UUID and event ID.
 
 Only successful public calls produce events. Runtime-internal auto-start,
@@ -264,6 +268,12 @@ public start or stop API still counts those calls.
 
 Only `box.create`, `box.start`, `box.stop`, `box.remove`, `box.snapshot.create`,
 `box.checkpoint.create` and `box.clone` can produce traces.
+
+Deletion accepts a name or an ID. Each runtime remembers up to 256 distinct
+Box ID digests from its most recent recorded operations. A delete call
+always counts on success. It produces a trace only if its argument matches
+a remembered ID. Deletion consumes that digest. Names and IDs outside this
+window, including those from a previous process, usually yield counts only.
 
 Checkpoint creation records REST acceptance, including a response in the
 `creating` state. The client derives the Box reference from the returned
@@ -529,9 +539,7 @@ do not acquire that lock. Check `boxlite telemetry status` for a local gap
 indicator. Disabling via CLI clears it and the
 pending data. It preserves the user identity and attempted daily slots.
 
-A delete always counts on success. To avoid treating names as IDs, it
-can join a trace only when this runtime recognizes the exact ID from a
-recent event. Only the last 256 digests are retained in memory. Runtime versions supply the version label for bindings
+Runtime versions supply the version label for bindings
 built together. Independent SDK package versions are not detected.
 
 The sender owns the event names and feature registry. Adding or retiring

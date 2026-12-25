@@ -1202,7 +1202,7 @@ mod tests {
 
     #[tokio::test]
     async fn telemetry_checkpoint_uses_the_resolved_source_box() {
-        use crate::telemetry::{Kind, Sdk, receiver::Receiver};
+        use crate::telemetry::{Sdk, receiver::Receiver, usage::Operation};
 
         const INVALID_SOURCE: &str = r#"{"id":"disk","name":"backup","source_box_id":"bad/id","created_at":"2026-01-01T00:00:00Z","size_bytes":512}"#;
         let (port, server) = exchange_server(vec![
@@ -1222,7 +1222,7 @@ mod tests {
         runtime.usage = receiver.start(home.path(), Sdk::Rust);
         runtime
             .usage
-            .trace(Kind::Start, &crate::BoxID::parse("source").unwrap());
+            .operation(Operation::Start(&crate::BoxID::parse("source").unwrap()));
         let checkpoints = runtime.checkpoints();
         checkpoints.create("alias", None).await.unwrap();
         checkpoints
@@ -1232,6 +1232,7 @@ mod tests {
         checkpoints.create("alias", None).await.unwrap();
         assert!(checkpoints.create("alias", None).await.is_err());
         assert_eq!(server.await.unwrap().len(), 5);
+        assert_eq!(runtime.usage.recorded_count("checkpoint.create"), 3);
         let body = receiver.next().await.body;
         let events = body["events"].as_array().unwrap();
         assert_eq!(events.len(), 3);

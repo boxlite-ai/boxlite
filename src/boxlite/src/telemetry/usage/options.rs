@@ -154,6 +154,15 @@ pub(crate) fn copy(o: &CopyOptions, upload: bool, stream: bool) -> Keys {
     )
 }
 
+pub(super) fn checkpoint(kind: Option<crate::runtime::CheckpointKind>) -> &'static [&'static str] {
+    use crate::runtime::CheckpointKind;
+    match kind {
+        Some(CheckpointKind::Disk) => &["checkpoint.create", "opt.checkpoint.disk"],
+        Some(CheckpointKind::Full) => &["checkpoint.create", "opt.checkpoint.full"],
+        Some(CheckpointKind::Unknown) | None => &["checkpoint.create"],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
