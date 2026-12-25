@@ -422,6 +422,112 @@ describe("copyInStream", () => {
       process.off("uncaughtException", onUncaught);
     }
   });
+
+  test("handles Readable with async _destroy(err) without unhandled error or listener leak", async () => {
+    const unhandled: unknown[] = [];
+    const onUncaught = (err: unknown) => unhandled.push(err);
+    process.on("uncaughtException", onUncaught);
+
+    const readable = new Readable({
+      read() {},
+      destroy(err, callback) {
+        setTimeout(() => callback(err), 30);
+      },
+    });
+    readable.destroy(new Error("delayed-boom"));
+
+    const box = new SimpleBox({ image: "alpine:latest" });
+    try {
+      await expect(
+        box.copyInStream(readable, "/root/delayed-destroy"),
+      ).rejects.toThrow("delayed-boom");
+      await new Promise<void>((resolve) => setTimeout(resolve, 80));
+      expect(unhandled).toHaveLength(0);
+      expect(readable.listenerCount("error")).toBe(0);
+      expect(readable.listenerCount("close")).toBe(0);
+      expect(mocks.openCopyIn).not.toHaveBeenCalled();
+    } finally {
+      process.off("uncaughtException", onUncaught);
+    }
+  });
+
+  test("aborts writer and rejects with source error when Readable destroys during backpressured write", async () => {
+    const unhandled: unknown[] = [];
+    const onUncaught = (err: unknown) => unhandled.push(err);
+    process.on("uncaughtException", onUncaught);
+
+    let rejectWrite!: (err: unknown) => void;
+    let writeStarted!: () => void;
+    const writeStartedPromise = new Promise<void>((resolve) => {
+      writeStarted = resolve;
+    });
+
+    const writer: JsCopyInWriter = {
+      write: vi.fn(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectWrite = reject;
+            writeStarted();
+          }),
+      ),
+      close: vi.fn(async () => {}),
+      abort: vi.fn(async () => {
+        rejectWrite?.(new Error("invalid state: copy-in writer is aborted"));
+      }),
+    };
+    mocks.openCopyIn.mockResolvedValueOnce(writer);
+
+    const readable = new Readable({ read() {} });
+    readable.push(Buffer.from("chunk-1"));
+
+    const promise = copyInStream(
+      { openCopyIn: mocks.openCopyIn },
+      readable,
+      "/root/backpressure-err",
+    );
+    const outcome = promise.then(
+      () => ({ ok: true as const }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+
+    try {
+      await writeStartedPromise;
+      readable.destroy(new Error("mid-backpressure-boom"));
+
+      const result = await Promise.race([
+        outcome,
+        new Promise<never>((_, reject) =>
+          setTimeout(
+            () => reject(new Error("copyInStream hung during backpressure")),
+            500,
+          ),
+        ),
+      ]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(unhandled).toHaveLength(0);
+      expect(writer.abort).toHaveBeenCalledTimes(1);
+      expect(writer.close).not.toHaveBeenCalled();
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect((result.error as Error).message).toContain(
+          "mid-backpressure-boom",
+        );
+      }
+      // Verify our early-error guard removed both listeners (Node's async
+      // iterator may retain its own internal lowercase `onerror` listener
+      // after `return()` on a destroyed stream).
+      expect(
+        readable.listeners("error").filter((fn) => fn.name === "onError"),
+      ).toHaveLength(0);
+      expect(
+        readable.listeners("close").filter((fn) => fn.name === "onClose"),
+      ).toHaveLength(0);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      rejectWrite?.(new Error("cleanup"));
+    }
+  });
 });
 
 describe("copyOutStream", () => {
