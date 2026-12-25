@@ -245,6 +245,9 @@ If a Codex protocol request times out after 30 seconds, the adapter closes
 the connection and its event streams. A shorter caller-side wait timeout
 leaves the connection open.
 
+`get_state`, `items` and `list` reads that time out fail alone and leave the
+connection open.
+
 - If `thread/start` times out during `box.agents.create("codex")`, creation
   may have succeeded. The SDK received no Agent ID, so it cannot reopen
   that thread by ID. Retrying Create may create a second thread.

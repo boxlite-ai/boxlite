@@ -14,6 +14,8 @@ import (
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	managed "github.com/boxlite-ai/runner/pkg/boxlite"
+	"github.com/boxlite-ai/runner/pkg/models"
+	"github.com/boxlite-ai/runner/pkg/models/enums"
 	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
 )
@@ -35,6 +37,30 @@ func lookupAgentBox(ctx context.Context, boxID string) (*boxlite.Box, error) {
 	return r.Boxlite.GetBox(ctx, boxID)
 }
 
+func agentBoxInfo(ctx context.Context, boxID string) (models.BoxInfo, error) {
+	r, err := runner.GetInstance(nil)
+	if err != nil {
+		return models.BoxInfo{}, err
+	}
+	return r.Boxlite.GetBoxInfo(ctx, boxID)
+}
+
+var errAgentBoxNotRunning = &boxlite.Error{Code: boxlite.ErrInvalidState, Message: "Box is not running; start it first"}
+
+// refuseStoppedBox answers a read from the Box's recorded state. The Runner
+// makes a new handle for every lookup of a stopped Box and never frees it, so
+// polling one must not reach the lookup. A failed state read, or an unknown
+// state, is left for the lookup to report.
+func refuseStoppedBox(boxInfo func(context.Context, string) (models.BoxInfo, error)) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		info, err := boxInfo(c.Request.Context(), c.Param("boxId"))
+		if err == nil && info.BoxState != enums.BoxStateStarted && info.BoxState != enums.BoxStateUnknown {
+			c.Abort()
+			writeAgentError(c, errAgentBoxNotRunning)
+		}
+	}
+}
+
 // whileRunning refuses a Box that is not running, because agent work starts a
 // stopped one. The Runner's cached handle cannot boot its Box again, so a stop
 // after this check fails the read. Only a Box the Runner has not used since it
@@ -51,7 +77,7 @@ func (lookup agentBoxLookup) whileRunning() agentBoxLookup {
 			return nil, err
 		}
 		if info.State != boxlite.StateRunning && info.State != boxlite.StatePaused {
-			return nil, &boxlite.Error{Code: boxlite.ErrInvalidState, Message: "Box is not running; start it first"}
+			return nil, errAgentBoxNotRunning
 		}
 		return box, nil
 	}
@@ -76,10 +102,11 @@ func (lookup agentBoxLookup) resolve(ctx context.Context, boxID, agentID string)
 
 // RegisterAgentRoutes mounts the Agent API on the authenticated Box routes.
 func RegisterAgentRoutes(group *gin.RouterGroup, shutdown context.Context) {
-	registerAgentRoutes(group, shutdown, lookupAgentBox)
+	registerAgentRoutes(group, shutdown, lookupAgentBox, refuseStoppedBox(agentBoxInfo))
 }
 
-func registerAgentRoutes(group *gin.RouterGroup, shutdown context.Context, lookup agentBoxLookup) {
+// registerAgentRoutes runs readGuards before each read that needs a running Box.
+func registerAgentRoutes(group *gin.RouterGroup, shutdown context.Context, lookup agentBoxLookup, readGuards ...gin.HandlerFunc) {
 	group.Use(func(ctx *gin.Context) {
 		if strings.ContainsRune(ctx.Param("boxId"), 0) {
 			ctx.Abort()
@@ -89,8 +116,10 @@ func registerAgentRoutes(group *gin.RouterGroup, shutdown context.Context, looku
 	agentResources().register(group, lookup)
 	const agent = "/:boxId/agents/:agentId"
 	const turn = agent + "/turns/:turnId"
-	group.GET(agent+"/state", lookup.whileRunning().getState)
-	group.GET(agent+"/items", lookup.whileRunning().items)
+	reads, running := group.Group("", readGuards...), lookup.whileRunning()
+	reads.GET("/:boxId/agents", running.list)
+	reads.GET(agent+"/state", running.getState)
+	reads.GET(agent+"/items", running.items)
 	group.GET(agent+"/status", agentPreview)
 	group.GET(agent+"/turns", agentPreview)
 	group.GET(turn+"/items", agentPreview)

@@ -470,6 +470,21 @@ async fn a_page_token_continues_with_a_smaller_page_size() {
     assert_eq!(second.await.unwrap().items[0].id, "i30");
 }
 
+/// A smaller page keeps the reply under the frame limit, which ends the
+/// connection that every reader of the Box shares.
+#[tokio::test]
+async fn a_small_page_asks_codex_for_few_records() {
+    for (page_size, limit) in [(Some(1), 1), (Some(30), 30), (None, 50), (Some(100), 50)] {
+        let options = AgentPageOptions {
+            page_size,
+            page_token: None,
+        };
+        let script = vec![("thread/items/list", page(vec![], None))];
+        let (_, params) = items_of(script, options).await;
+        assert_eq!(params[0]["limit"], limit, "{page_size:?}");
+    }
+}
+
 #[tokio::test]
 async fn state_and_items_shorten_a_long_turn_id_alike() {
     let long = "t".repeat(2000);

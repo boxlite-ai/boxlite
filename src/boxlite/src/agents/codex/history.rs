@@ -20,12 +20,13 @@ use crate::agents::{
 };
 use crate::{BoxliteError, BoxliteResult};
 
-/// Native pages one `items` read may take when Codex returns records that
-/// carry no item.
-const MAX_NATIVE_PAGES: usize = 20;
-/// Records per native page. It is fixed, so a page token still finds its
-/// record when the next read asks for another page size.
+/// Largest native page. One item can take megabytes, and a reply over the
+/// frame limit ends the shared connection, so a smaller page size asks for less.
 const NATIVE_PAGE: usize = 50;
+/// Native records one `items` read may ask for. It counts records, not pages,
+/// so a read with a small page size still finds the record its token names, and
+/// passes records that carry no item.
+const MAX_NATIVE_RECORDS: usize = 1000;
 /// Root conversations, however they were started. Without a filter Codex lists
 /// interactive sources only.
 const ROOT_SOURCES: [&str; 5] = ["cli", "vscode", "exec", "appServer", "unknown"];
@@ -123,9 +124,10 @@ impl Session {
     async fn read_paged_items(&self, options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
         let mut page = PageBuilder::new(options)?;
         let mut cursor = page.start_cursor().map(str::to_owned);
-        for _ in 0..MAX_NATIVE_PAGES {
+        let limit = options.size()?.min(NATIVE_PAGE);
+        for _ in 0..MAX_NATIVE_RECORDS.div_ceil(limit) {
             let params = json!({
-                "threadId": self.thread, "cursor": cursor, "limit": NATIVE_PAGE,
+                "threadId": self.thread, "cursor": cursor, "limit": limit,
                 "sortDirection": "desc",
             });
             let reply = self.client.read("thread/items/list", params).await?;
