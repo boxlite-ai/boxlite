@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { Evaluator, Lexer, Parser, data } from '@actions/expressions'
 import { load } from 'js-yaml'
 
 const root = new URL('../../../../', import.meta.url)
@@ -48,11 +49,12 @@ const suiteResult = (total: number, failed: number) => {
 
 test('the report passes only when every box became ready', () => {
   const sha = 'a'.repeat(40)
-  const healthy = report(suiteResult(100, 0), { DEPLOYED_SHA: sha })
+  const healthy = report(suiteResult(100, 0), { DEPLOYED_SHA: sha, STAGE: 'prod' })
   assert.equal(healthy.status, 0)
   assert.match(healthy.stdout, /\| Boxes ready \| 100 \/ 100 \|/)
   assert.match(healthy.stdout, /\| Slowest \(untrimmed\) \| 599 ms \|/)
   assert.ok(healthy.stdout.includes(sha))
+  assert.match(healthy.stdout, /TTI on prod/)
 
   const oneFailed = report(suiteResult(100, 1))
   assert.equal(oneFailed.status, 1)
@@ -81,14 +83,60 @@ test('a missing, short or foreign result fails with its reason', () => {
   }
 })
 
-test('the benchmark queues with Stage cloud E2E and never replaces a waiting run', () => {
+const STAGES = ['dev', 'stage', 'prod']
+const KEYS = STAGES.map((stage) => `BOXLITE_${stage.toUpperCase()}_API_KEY`)
+const sweep = step('Remove boxes an earlier run left')
+
+/** Evaluate one `${{ }}` expression the way Actions does. */
+const evaluate = (source: string, stage: string, secrets: Record<string, string>, vars: Record<string, string> = {}) => {
+  const context = (values: Record<string, string>) =>
+    new data.Dictionary(...Object.entries(values).map(([key, value]) => ({ key, value: new data.StringData(value) })))
+  const tokens = new Lexer(source.trim().slice(3, -2)).lex().tokens
+  const contexts = new data.Dictionary(
+    { key: 'inputs', value: context({ stage }) },
+    { key: 'secrets', value: context(secrets) },
+    { key: 'vars', value: context(vars) },
+  )
+  return new Evaluator(new Parser(tokens, ['inputs', 'secrets', 'vars'], []).parse(), contexts).evaluate().coerceString()
+}
+
+test('each stage gets only its own key and URL', () => {
+  assert.deepEqual(workflow.on.workflow_dispatch.inputs.stage.options, STAGES)
+  assert.equal(workflow.on.workflow_dispatch.inputs.stage.default, 'dev')
+  const secrets = Object.fromEntries(KEYS.map((name) => [name, `value-of-${name}`]))
+  const urls = ['https://api.dev.boxlite.ai', 'https://api.stage.boxlite.ai', 'https://api.boxlite.ai']
+  STAGES.forEach((stage, index) => {
+    const own = KEYS[index]!
+    for (const key of [sweep.env.BOXLITE_E2E_API_KEY, step('Run the TTI case').env.BOXLITE_API_KEY]) {
+      assert.equal(evaluate(key, stage, secrets), `value-of-${own}`)
+      // A missing key must not fall through to another stage's.
+      assert.equal(evaluate(key, stage, { ...secrets, [own]: '' }), '')
+    }
+    assert.equal(evaluate(workflow.env.API_URL, stage, {}), urls[index])
+    const override = { [`BOXLITE_${stage.toUpperCase()}_API_URL`]: 'https://configured.example.test' }
+    assert.equal(evaluate(workflow.env.API_URL, stage, {}, override), 'https://configured.example.test')
+  })
+})
+
+test('a missing key stops the run before any box is created', () => {
+  const { status, stdout } = spawnSync('bash', ['-eo', 'pipefail', '-c', sweep.run], {
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH, STAGE: 'prod', BOXLITE_E2E_API_KEY: '' },
+  })
+  assert.equal(status, 1)
+  assert.match(stdout, /BOXLITE_PROD_API_KEY is not set/)
+  assert.ok(steps.indexOf(sweep) < steps.indexOf(step('Run the TTI case')))
+})
+
+test('the benchmark queues with cloud E2E for its stage and never replaces a waiting run', () => {
   const e2e = load(read('.github/workflows/e2e-cloud.yml')) as any
-  assert.equal(e2e.concurrency.group.replace("${{ inputs.stage || 'dev' }}", 'stage'), workflow.concurrency.group)
+  assert.equal(workflow.concurrency.group, 'e2e-cloud-${{ inputs.stage }}')
+  assert.equal(e2e.concurrency.group.replace(" || 'dev'", ''), workflow.concurrency.group)
   assert.equal(workflow.concurrency['cancel-in-progress'], false)
   assert.equal(workflow.concurrency.queue, e2e.concurrency.queue)
 })
 
-test('only the benchmark and sweep steps receive the Stage key', () => {
+test('only the benchmark and sweep steps receive a key', () => {
   const holders = steps.filter((candidate) => JSON.stringify(candidate).includes('secrets.')).map(({ name }) => name)
   assert.deepEqual(holders, ['Remove boxes an earlier run left', 'Run the TTI case', 'Remove boxes this run left'])
   assert.ok(!JSON.stringify([workflow.env, workflow.jobs.tti.env ?? {}]).includes('secrets.'))

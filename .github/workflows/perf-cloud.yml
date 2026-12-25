@@ -1,35 +1,51 @@
-# Runs ComputeSDK's sandbox TTI case against Stage: 100 boxes created at once,
-# each timed until `node -v` succeeds. See apps/e2e/README.md.
+# Runs ComputeSDK's sandbox TTI case against a deployed stage: 100 boxes created
+# at once, each timed until `node -v` succeeds. See apps/e2e/README.md.
+#
+# A prod run is a deliberate exception to e2e-cloud.yml's rule of one box at a
+# time and no sweep there: it uses customer capacity for one short burst.
 #
 # Logs, summary and artifact are public, like every run in this repository.
 name: Perf cloud
-run-name: ComputeSDK TTI against stage${{ inputs.deployed_sha && format(' at {0}', inputs.deployed_sha) || '' }}
+run-name: ComputeSDK TTI against ${{ inputs.stage }}${{ inputs.deployed_sha && format(' at {0}', inputs.deployed_sha) || '' }}
 
 on:
   workflow_dispatch:
     inputs:
+      stage:
+        description: Stage to benchmark. Prod uses customer capacity.
+        required: true
+        default: dev
+        type: choice
+        options:
+          - dev
+          - stage
+          - prod
       deployed_sha:
-        description: Full commit SHA deployed on Stage. Labels the report; not verified.
+        description: Full commit SHA deployed on that stage. Labels the report; not verified.
         required: false
         type: string
 
 permissions:
   contents: read
 
-# The group e2e-cloud.yml uses for Stage. Both create boxes in one organization,
-# so they wait for each other. `queue: max` keeps every waiting run.
+# The group e2e-cloud.yml uses for the same stage. Both create boxes there, so
+# they wait for each other. `queue: max` keeps every waiting run.
 concurrency:
-  group: e2e-cloud-stage
+  group: e2e-cloud-${{ inputs.stage }}
   cancel-in-progress: false
   queue: max
 
 env:
   BOXES: '100'
-  STAGE_API_URL: ${{ vars.BOXLITE_STAGE_API_URL || 'https://api.stage.boxlite.ai' }}
+  STAGE: ${{ inputs.stage }}
+  API_URL: >-
+    ${{ (inputs.stage == 'dev' && (vars.BOXLITE_DEV_API_URL || 'https://api.dev.boxlite.ai'))
+        || (inputs.stage == 'stage' && (vars.BOXLITE_STAGE_API_URL || 'https://api.stage.boxlite.ai'))
+        || (inputs.stage == 'prod' && (vars.BOXLITE_PROD_API_URL || 'https://api.boxlite.ai')) }}
 
 jobs:
   tti:
-    name: ComputeSDK TTI (stage)
+    name: ComputeSDK TTI (${{ inputs.stage }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -45,15 +61,23 @@ jobs:
           persist-credentials: false
 
       - name: Probe API health
-        run: curl -fsS --retry 6 --retry-delay 5 --retry-all-errors --max-time 10 -o /dev/null "$STAGE_API_URL/health"
+        run: curl -fsS --retry 6 --retry-delay 5 --retry-all-errors --max-time 10 -o /dev/null "$API_URL/health"
 
       # A killed job leaves its boxes for this step. One minute is safe because
       # the concurrency group allows no other benchmark run.
       - name: Remove boxes an earlier run left
         env: &sweep-env
-          BOXLITE_E2E_API_URL: ${{ env.STAGE_API_URL }}
-          BOXLITE_E2E_API_KEY: ${{ secrets.BOXLITE_STAGE_API_KEY }}
-        run: python3 apps/e2e/sweep.py --name-prefix perf-cloud- --idle-minutes 1 --apply
+          BOXLITE_E2E_API_URL: ${{ env.API_URL }}
+          # Only the selected stage's key reaches the run.
+          BOXLITE_E2E_API_KEY: &stage-key >-
+            ${{ (inputs.stage == 'dev' && secrets.BOXLITE_DEV_API_KEY)
+                || (inputs.stage == 'stage' && secrets.BOXLITE_STAGE_API_KEY)
+                || (inputs.stage == 'prod' && secrets.BOXLITE_PROD_API_KEY)
+                || '' }}
+        run: |
+          [[ -n "$BOXLITE_E2E_API_KEY" ]] ||
+            { echo "::error::Repository secret BOXLITE_${STAGE^^}_API_KEY is not set"; exit 1; }
+          python3 apps/e2e/sweep.py --name-prefix perf-cloud- --idle-minutes 1 --apply
 
       - name: Check out the pinned ComputeSDK suite
         uses: actions/checkout@v5
@@ -75,13 +99,13 @@ jobs:
           cd computesdk
           npm ci --ignore-scripts --no-audit --no-fund
 
-      # --no-ingest keeps Stage runs out of ComputeSDK's rankings.
+      # --no-ingest keeps these runs out of ComputeSDK's rankings.
       - name: Run the TTI case
         id: benchmark
         working-directory: computesdk
         env:
-          BOXLITE_API_URL: ${{ env.STAGE_API_URL }}
-          BOXLITE_API_KEY: ${{ secrets.BOXLITE_STAGE_API_KEY }}
+          BOXLITE_API_URL: ${{ env.API_URL }}
+          BOXLITE_API_KEY: *stage-key
         run: |
           node_modules/.bin/tsx node_modules/.bin/bench run benchmarks/sandbox/tti.bench.ts \
             --provider boxlite --iterations "$BOXES" --concurrency "$BOXES" --no-ingest
@@ -96,7 +120,7 @@ jobs:
         if: always() && steps.benchmark.outcome != 'skipped'
         uses: actions/upload-artifact@v4
         with:
-          name: computesdk-tti-stage-${{ github.run_attempt }}
+          name: computesdk-tti-${{ inputs.stage }}-${{ github.run_attempt }}
           path: computesdk/results/burst_tti/latest.json
           if-no-files-found: warn
 

@@ -659,7 +659,7 @@ organization through `/v1/me` and reads its stored permission names through
 | dev | `BOXLITE_DEV_API_KEY` | `p1` | Existing main suite and sweep; foreign identity for p2 boxes |
 | dev | `BOXLITE_DEV_P2_API_KEY` | `p2` | Owns identity and catalog boxes in a different organization from p1 |
 | dev | `BOXLITE_DEV_P2_READONLY_API_KEY` | `p2_readonly` | Reads p2's private previews; cannot manage their network |
-| prod | `BOXLITE_PROD_API_KEY` | `p1` | Smoke suite only |
+| prod | `BOXLITE_PROD_API_KEY` | `p1` | Smoke suite; also the [startup benchmark](#computesdk-startup-benchmark) |
 
 Both dev owner keys need `write:boxes` and `delete:boxes`; p2 also needs
 `read:images` and `delete:images` for catalog inspection and cleanup. The readonly key
@@ -1058,16 +1058,18 @@ shared-subdomain fixture. Production still runs the single-profile smoke suite.
 
 ### ComputeSDK startup benchmark
 
-`.github/workflows/perf-cloud.yml` runs ComputeSDK's sandbox TTI case against Stage.
-It creates 100 boxes at once and times each from the create request until
+`.github/workflows/perf-cloud.yml` runs ComputeSDK's sandbox TTI case against `dev`,
+`stage` or `prod`. It creates 100 boxes at once and times each from the create request until
 `node -v` succeeds. The run fails unless all 100 succeed.
 
 ```bash
-gh workflow run perf-cloud.yml --ref main -f deployed_sha=<full-sha-on-stage>
+gh workflow run perf-cloud.yml --ref main -f stage=stage -f deployed_sha=<full-sha>
 ```
 
-`deployed_sha` is optional and only labels the report. The summary shows the ready
-count, median, p95, p99 and slowest box; the raw JSON is kept as an artifact.
+`stage` defaults to `dev`. `deployed_sha` is optional and only labels the report.
+
+The summary shows the ready count, median, p95, p99 and slowest box. The raw JSON is
+kept as an artifact.
 **Logs and results are public**, because this repository is public.
 
 The case comes unmodified from a pinned
@@ -1084,15 +1086,30 @@ To update the pinned suite:
 The suite exits 0 even when every box fails, so `computesdk/report.mjs` decides the
 result. Its percentiles cover successful boxes only and drop 5% from each end.
 
-The workflow uses `BOXLITE_STAGE_API_KEY` and optional `BOXLITE_STAGE_API_URL`, and
-queues with Stage cloud E2E. The key's organization must allow 100 more boxes.
+Each run gets only the key and URL of its stage, under the names cloud E2E uses:
+
+| `stage` | Repository secret | Default API |
+| --- | --- | --- |
+| `dev` | `BOXLITE_DEV_API_KEY` | `api.dev.boxlite.ai` |
+| `stage` | `BOXLITE_STAGE_API_KEY` | `api.stage.boxlite.ai` |
+| `prod` | `BOXLITE_PROD_API_KEY` | `api.boxlite.ai` |
+
+A missing key stops the run before it creates a box. The key's organization must
+allow 100 more boxes. Runs queue with cloud E2E for the same stage.
+
+A `prod` run is a deliberate exception to the rule that prod gets one box at a time
+and no sweep. Its burst competes with customers for capacity.
+Prefer a prod key from an organization that holds only benchmark boxes:
+
+- The sweep deletes every box there whose name starts with `perf-cloud-`.
+- Pinned third-party packages run with that key.
 
 Boxes are named `perf-cloud-<uuid>`, and the workflow sweeps that prefix before and
 after each run. If a job was killed and no run will follow, check that no benchmark
 is active, then remove them by hand:
 
 ```bash
-BOXLITE_E2E_API_URL=https://api.stage.boxlite.ai BOXLITE_E2E_API_KEY=<stage-key> \
+BOXLITE_E2E_API_URL=<selected-api-url> BOXLITE_E2E_API_KEY=<selected-api-key> \
   python3 apps/e2e/sweep.py --name-prefix perf-cloud- --idle-minutes 1 --apply
 ```
 

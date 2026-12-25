@@ -29,7 +29,7 @@ const ms = (value) => (times.length && value > 0 ? `${Math.round(value)} ms` : '
 const tti = result?.summary?.ttiMs
 const sha = process.env.DEPLOYED_SHA
 const lines = [
-  '### ComputeSDK TTI on Stage',
+  `### ComputeSDK TTI on ${process.env.STAGE || 'an unnamed stage'}`,
   '',
   '| Measure | Value |',
   '| --- | --- |',
