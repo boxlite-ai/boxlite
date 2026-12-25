@@ -197,15 +197,13 @@ impl GuestEntrypointBuilder {
 
     /// Redact a value for safe logging, preventing secret leakage.
     fn redact_for_log(value: &str) -> String {
-        if value.len() <= 8 {
+        let char_count = value.chars().count();
+        if char_count <= 8 {
             "***".to_string()
         } else {
-            format!(
-                "{}...{} ({} chars)",
-                &value[..4],
-                &value[value.len() - 4..],
-                value.len()
-            )
+            let prefix: String = value.chars().take(4).collect();
+            let suffix: String = value.chars().skip(char_count - 4).collect();
+            format!("{prefix}...{suffix} ({char_count} chars)")
         }
     }
 }
@@ -248,5 +246,81 @@ mod tests {
         }
 
         assert_eq!(builder.build().env.len(), 7);
+    }
+
+    #[test]
+    fn with_env_skips_non_ascii_values_without_panicking() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let mut builder = GuestEntrypointBuilder::new("/boxlite-guest".into());
+
+            for value in [
+                "안녕하세요",
+                "abc안녕하세요",
+                "abcdefghij안녕",
+                "สวัสดีครับ",
+                "你好世界你好",
+                "안녕",
+                "😀😀😀😀",
+                "a😀😀😀",
+            ] {
+                assert!(
+                    !builder.with_env("NON_ASCII_ENV", value),
+                    "non-ASCII env value must be skipped without panicking: {value:?}"
+                );
+            }
+
+            assert!(builder.with_env("ASCII_ENV", "hello world"));
+            assert_eq!(
+                builder.build().env,
+                vec![("ASCII_ENV".to_string(), "hello world".to_string())]
+            );
+        });
+    }
+
+    #[test]
+    fn redact_for_log_handles_multibyte_utf8_and_boundaries() {
+        // <= 8 chars (including values > 8 UTF-8 bytes) stay fully masked
+        for value in [
+            "",
+            "12345678",
+            "안녕",
+            "😀😀😀😀",
+            "a😀😀😀",
+            "안녕하세요",
+            "你好世界你好",
+            "abc안녕하세요",
+        ] {
+            assert_eq!(
+                GuestEntrypointBuilder::redact_for_log(value),
+                "***",
+                "value <= 8 chars should redact to ***: {value:?}"
+            );
+        }
+
+        // > 8 chars keep first 4 and last 4 Unicode scalar values with char count
+        assert_eq!(
+            GuestEntrypointBuilder::redact_for_log("123456789"),
+            "1234...6789 (9 chars)"
+        );
+        assert_eq!(
+            GuestEntrypointBuilder::redact_for_log("hello world"),
+            "hell...orld (11 chars)"
+        );
+        assert_eq!(
+            GuestEntrypointBuilder::redact_for_log("abcdefghij안녕"),
+            "abcd...ij안녕 (12 chars)"
+        );
+        assert_eq!(
+            GuestEntrypointBuilder::redact_for_log("สวัสดีครับ"),
+            "สวัส...ครับ (10 chars)"
+        );
+        assert_eq!(
+            GuestEntrypointBuilder::redact_for_log("你好世界你好世界你好"),
+            "你好世界...世界你好 (10 chars)"
+        );
     }
 }

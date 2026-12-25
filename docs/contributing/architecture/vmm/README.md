@@ -1060,6 +1060,10 @@ As PID 1, `boxlite-guest` takes on these duties in M2:
     (`src/boxlite/src/litebox/init/tasks/guest_entrypoint.rs:36-41`).
   - It also caps the number of boot environment entries: 32 under libkrunfw's
     `CONFIG_INIT_ENV_ARG_LIMIT`.
+  - Non-ASCII or oversized boot environment entries are skipped from the kernel
+    command line with character-boundary-safe redaction in warning logs
+    (`src/boxlite/src/litebox/init/tasks/guest_entrypoint.rs`), while the full
+    container environment still arrives over gRPC.
   - Everything else keeps arriving over gRPC.
 
 These three boot/runtime integration patch groups come from BoxLite's pinned
