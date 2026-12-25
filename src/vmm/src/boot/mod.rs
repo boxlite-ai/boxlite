@@ -13,7 +13,7 @@ use boxlite_hypervisor::X86BootRegisters;
 use vm_memory::GuestAddress;
 
 use crate::{
-    config::VmConfig,
+    config::{BootBlob, VmConfig},
     error::{Error, Result},
     memory::{GuestMemoryMmap, GuestRam},
     x86_boot_layout::{self, CheckedBootLeaf, PageSize},
@@ -81,17 +81,34 @@ pub(crate) fn prepare(
     let memory = ram.boot_memory().as_ref();
     let ranges: Vec<(GuestAddress, usize)> = ram.ranges().collect();
     let load_kernel = |source: io::Error| Error::LoadKernel {
-        path: config.kernel.clone(),
+        artifact: config.kernel.clone(),
         source,
     };
-    let mut kernel = File::open(&config.kernel).map_err(load_kernel)?;
-    let kernel = elf::load_elf(memory, &mut kernel).map_err(load_kernel)?;
+    let kernel = match &config.kernel {
+        BootBlob::Path(path) => {
+            let mut file = File::open(path).map_err(load_kernel)?;
+            elf::load_elf(memory, &mut file).map_err(load_kernel)?
+        }
+        BootBlob::Bytes(bytes) => elf::load_elf_bytes(memory, bytes).map_err(load_kernel)?,
+    };
     let initramfs = config
         .initramfs
         .as_ref()
-        .map(|path| {
-            load_initramfs_file(memory, &ranges, path).map_err(|source| Error::LoadInitramfs {
-                path: path.clone(),
+        .map(|blob| {
+            let result = match blob {
+                BootBlob::Path(path) => {
+                    load_initramfs_file(memory, &ranges, (kernel.start, kernel.end), path)
+                }
+                BootBlob::Bytes(bytes) => initramfs::load_initramfs_bytes(
+                    memory,
+                    &ranges,
+                    (kernel.start, kernel.end),
+                    bytes,
+                )
+                .map(|start| (start, bytes.len())),
+            };
+            result.map_err(|source| Error::LoadInitramfs {
+                artifact: blob.clone(),
                 source,
             })
         })
@@ -129,11 +146,12 @@ pub(crate) fn prepare(
 fn load_initramfs_file(
     memory: &GuestMemoryMmap,
     ranges: &[(GuestAddress, usize)],
+    kernel: (u64, u64),
     path: &Path,
 ) -> io::Result<(GuestAddress, usize)> {
     let mut file = File::open(path)?;
     let size = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
-    let start = initramfs::load_initramfs(memory, ranges, &mut file, size)?;
+    let start = initramfs::load_initramfs(memory, ranges, kernel, &mut file, size)?;
     Ok((start, size))
 }
 

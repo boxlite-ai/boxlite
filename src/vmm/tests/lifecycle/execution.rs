@@ -29,7 +29,7 @@ pub(super) fn config(vcpu_count: u8) -> VmConfig {
         vcpu_count,
         max_vcpus: vcpu_count,
         memory_mib: 1,
-        kernel: "unused".into(),
+        kernel: std::path::PathBuf::from("unused").into(),
         cmdline: String::new(),
         initramfs: None,
         disks: vec![],

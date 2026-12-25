@@ -248,6 +248,7 @@ impl BoxStore {
         }
 
         state.pending_memory_restore = false;
+        state.pending_memory_restore_guest_rootfs = None;
         state.set_pid(Some(shim_pid));
         state.started_at = None;
         state.rootfs_initialized = Some(true);

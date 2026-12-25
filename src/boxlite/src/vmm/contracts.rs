@@ -35,15 +35,24 @@ impl InstanceSpec {
         if self.nested_virtualization && !caps.nested_virtualization {
             return Err(VmmError::Unsupported("nested virtualization"));
         }
-        match self.guest_rootfs.strategy {
-            Strategy::Disk { .. } if caps.disk_rootfs => Ok(()),
-            Strategy::Disk { .. } => Err(VmmError::Unsupported("disk rootfs")),
-            _ if caps.shared_rootfs => Ok(()),
-            _ if !caps.builtin_kernel && self.kernel.is_none() => Err(VmmError::Unsupported(
-                "booting without advanced.kernel and a virtio-fs root",
-            )),
-            _ => Err(VmmError::Unsupported("shared rootfs")),
+        let is_restore = self.checkpoint_restore.is_some();
+        match self.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy) {
+            Some(Strategy::Disk { .. }) if caps.disk_rootfs || is_restore => {}
+            Some(Strategy::Disk { .. }) => return Err(VmmError::Unsupported("disk rootfs")),
+            Some(_) if caps.shared_rootfs => {}
+            Some(_) if !caps.builtin_kernel && self.kernel.is_none() => {
+                return Err(VmmError::Unsupported(
+                    "booting without advanced.kernel and a virtio-fs root",
+                ));
+            }
+            Some(_) => return Err(VmmError::Unsupported("shared rootfs")),
+            None if caps.builtin_initramfs => {}
+            None => return Err(VmmError::Unsupported("builtin initramfs")),
         }
+        if self.kernel.is_none() && !caps.builtin_kernel {
+            return Err(VmmError::Unsupported("builtin kernel"));
+        }
+        Ok(())
     }
 
     pub fn network(&self) -> NetworkIntent<'_> {
@@ -60,6 +69,7 @@ impl InstanceSpec {
 pub struct EngineCapabilities {
     pub builtin_kernel: bool,
     pub disk_rootfs: bool,
+    pub builtin_initramfs: bool,
     pub shared_rootfs: bool,
     /// Stop requests can be sent over the shim's `vmm.sock` control listener.
     pub control_stop: bool,
@@ -92,8 +102,9 @@ impl EngineCapabilities {
                 ..Self::default()
             },
             VmmKind::Native => Self {
-                disk_rootfs: linux_x86,
+                builtin_kernel: linux_x86,
                 control_stop: true,
+                builtin_initramfs: linux_x86,
                 clock_sync: linux_x86,
                 aggregate_mounts: linux_x86,
                 persisted_mounts: linux_x86,

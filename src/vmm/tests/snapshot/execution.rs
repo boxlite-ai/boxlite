@@ -187,7 +187,7 @@ fn config() -> crate::VmConfig {
         vcpu_count: 3,
         max_vcpus: 3,
         memory_mib: 1,
-        kernel: "unused".into(),
+        kernel: std::path::PathBuf::from("unused").into(),
         cmdline: String::new(),
         initramfs: None,
         disks: vec![],

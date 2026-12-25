@@ -38,8 +38,11 @@ pub struct MemoryCheckpointMetadata {
     pub state_size_bytes: u64,
     /// Canonical sparse SHA-256 checksum of `memory` (`sparse-sha256:<hex>`).
     pub memory_checksum: String,
-    /// SHA-256 checksum of `guest-rootfs.ext4` (`sha256:<hex>`).
-    pub guest_rootfs_checksum: String,
+    /// SHA-256 checksum of `guest-rootfs.ext4` (`sha256:<hex>`), when the
+    /// checkpoint carries a disk-backed guest rootfs. Omitted for initramfs
+    /// native checkpoints whose rootfs resides in guest memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_rootfs_checksum: Option<String>,
     /// Preserve a runtime egress block without removing the saved NIC. An empty
     /// `box_options.network` allowlist alone would allow all outbound traffic.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -176,19 +179,17 @@ pub(crate) fn build_full_archive(
     container_disk: &Path,
     state_path: &Path,
     memory_path: &Path,
-    guest_rootfs_path: &Path,
+    guest_rootfs_path: Option<&Path>,
     compression_level: i32,
 ) -> BoxliteResult<()> {
     let manifest_bytes = manifest.to_json_bytes()?;
-    build_zstd_tar_archive(
-        output_path,
-        &manifest_bytes,
-        &[
-            (container_disk, disk_filenames::CONTAINER_DISK),
-            (state_path, STATE_FILENAME),
-            (memory_path, MEMORY_FILENAME),
-            (guest_rootfs_path, GUEST_ROOTFS_FILENAME),
-        ],
-        compression_level,
-    )
+    let mut members = vec![
+        (container_disk, disk_filenames::CONTAINER_DISK),
+        (state_path, STATE_FILENAME),
+        (memory_path, MEMORY_FILENAME),
+    ];
+    if let Some(guest_rootfs_path) = guest_rootfs_path {
+        members.push((guest_rootfs_path, GUEST_ROOTFS_FILENAME));
+    }
+    build_zstd_tar_archive(output_path, &manifest_bytes, &members, compression_level)
 }

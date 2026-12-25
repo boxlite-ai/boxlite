@@ -55,7 +55,7 @@ fn config(vcpu_count: u8, memory_mib: u32) -> VmConfig {
         vcpu_count,
         max_vcpus: vcpu_count,
         memory_mib,
-        kernel: "vmlinux".into(),
+        kernel: std::path::PathBuf::from("vmlinux").into(),
         cmdline: "console=ttyS0".into(),
         initramfs: None,
         disks: Vec::new(),
@@ -1931,7 +1931,11 @@ fn new_names_a_kernel_it_cannot_load() {
     let error = Vm::new(config(1, 16), Box::new(io::sink())).expect_err("no kernel file");
 
     assert!(
-        matches!(&error, Error::LoadKernel { path, .. } if path.as_os_str() == "vmlinux"),
+        matches!(
+            &error,
+            Error::LoadKernel { artifact, .. }
+                if artifact.as_path() == Some(std::path::Path::new("vmlinux"))
+        ),
         "{error:?}"
     );
 }
@@ -1946,7 +1950,7 @@ fn new_device_less_stops_before_run_and_rejects_a_second_run() {
     let kernel = directory.path().join("kernel.elf");
     std::fs::write(&kernel, crate::boot::elf::tests::fixture()).unwrap();
     let mut configuration = config(1, 16);
-    configuration.kernel = kernel;
+    configuration.kernel = kernel.into();
 
     let mut vm = Vm::new_device_less(configuration).unwrap();
     let control = vm.control();
@@ -2040,7 +2044,7 @@ fn rtc_coexists_with_max_disks_balloon_and_aggregate_filesystem() {
         })
         .collect();
     let mut configuration = config(1, 2);
-    configuration.kernel = kernel;
+    configuration.kernel = kernel.into();
     configuration.cmdline = "console=ttyS0".into();
     configuration.disks = disks;
     configuration.filesystem = Some(crate::FsConfig {

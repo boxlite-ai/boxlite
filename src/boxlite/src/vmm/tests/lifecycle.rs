@@ -17,10 +17,7 @@ fn spec() -> InstanceSpec {
     spec.engine = ENGINE;
     if NATIVE {
         spec.nested_virtualization = true;
-        spec.guest_rootfs.strategy = crate::rootfs::guest::Strategy::Disk {
-            disk_path: "root.ext4".into(),
-            device_path: None,
-        };
+        spec.guest_rootfs = None;
     }
     spec
 }

@@ -619,7 +619,7 @@ fn flat_config(vcpu_count: u8, memory_mib: u32) -> VmConfig {
         vcpu_count,
         max_vcpus: vcpu_count,
         memory_mib,
-        kernel: "unused".into(),
+        kernel: std::path::PathBuf::from("unused").into(),
         cmdline: String::new(),
         initramfs: None,
         disks: vec![],
@@ -1295,11 +1295,13 @@ fn kvm_linux_device_less_export_destroy_restore_resume_makes_progress() {
         vcpu_count: 1,
         max_vcpus: 1,
         memory_mib: 256,
-        kernel: std::env::var_os("VMM_KERNEL")
-            .expect("run make vmm:boot:host and set VMM_KERNEL to its vmlinux")
-            .into(),
+        kernel: std::path::PathBuf::from(
+            std::env::var_os("VMM_KERNEL")
+                .expect("run make vmm:boot:host and set VMM_KERNEL to its vmlinux"),
+        )
+        .into(),
         cmdline: "console=null panic=0".into(),
-        initramfs: Some(initramfs),
+        initramfs: Some(initramfs.into()),
         disks: vec![],
         filesystem: None,
         vsock: None,
@@ -1477,12 +1479,13 @@ fn console_e2e_vm(dir: &Path, sink: SerialSink) -> Vm<KvmVm> {
             vcpu_count: 1,
             max_vcpus: 1,
             memory_mib: 256,
-            kernel: std::env::var_os("VMM_KERNEL")
-                .expect("set VMM_KERNEL to vmlinux")
-                .into(),
+            kernel: std::path::PathBuf::from(
+                std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL to vmlinux"),
+            )
+            .into(),
             // Every line the guest prints crosses the virtio-console TX queue.
             cmdline: "console=hvc0 quiet panic=0".into(),
-            initramfs: Some(initramfs),
+            initramfs: Some(initramfs.into()),
             disks: vec![],
             filesystem: None,
             vsock: None,
@@ -1562,11 +1565,12 @@ fn net_e2e_vm(dir: &Path, network: crate::NetConfig, port: u16, sink: SerialSink
             vcpu_count: 1,
             max_vcpus: 1,
             memory_mib: 256,
-            kernel: std::env::var_os("VMM_KERNEL")
-                .expect("set VMM_KERNEL to vmlinux")
-                .into(),
+            kernel: std::path::PathBuf::from(
+                std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL to vmlinux"),
+            )
+            .into(),
             cmdline: format!("console=ttyS0,115200n8 quiet panic=0 boxlite.port={port}"),
-            initramfs: Some(initramfs),
+            initramfs: Some(initramfs.into()),
             disks: vec![],
             filesystem: None,
             vsock: None,
@@ -1679,11 +1683,12 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
             vcpu_count: 1,
             max_vcpus: 1,
             memory_mib: 256,
-            kernel: std::env::var_os("VMM_KERNEL")
-                .expect("set VMM_KERNEL to vmlinux")
-                .into(),
+            kernel: std::path::PathBuf::from(
+                std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL to vmlinux"),
+            )
+            .into(),
             cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
-            initramfs: Some(initramfs_path),
+            initramfs: Some(initramfs_path.into()),
             disks: vec![crate::DiskConfig {
                 block_id: "root".into(),
                 path: disk_src.clone(),
@@ -2087,11 +2092,12 @@ fn vsock_e2e_vm(dir: &Path, vsock: crate::VsockConfig, sink: SerialSink) -> Vm<K
     fs::write(&initramfs, linux_initramfs::newc_archive("init", &init_bin)).unwrap();
     Vm::new(
         VmConfig {
-            kernel: std::env::var_os("VMM_KERNEL")
-                .expect("set VMM_KERNEL to vmlinux")
-                .into(),
+            kernel: std::path::PathBuf::from(
+                std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL to vmlinux"),
+            )
+            .into(),
             cmdline: "console=ttyS0,115200n8 quiet panic=0".into(),
-            initramfs: Some(initramfs),
+            initramfs: Some(initramfs.into()),
             vsock: Some(vsock),
             ..flat_config(1, 256)
         },
@@ -2382,11 +2388,12 @@ fn run_fs_snapshot_e2e(rebind_fs_roots: bool) {
             vcpu_count: 1,
             max_vcpus: 1,
             memory_mib: 256,
-            kernel: std::env::var_os("VMM_KERNEL")
-                .expect("set VMM_KERNEL to vmlinux")
-                .into(),
+            kernel: std::path::PathBuf::from(
+                std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL to vmlinux"),
+            )
+            .into(),
             cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
-            initramfs: Some(initramfs_path.clone()),
+            initramfs: Some(initramfs_path.clone().into()),
             disks: vec![],
             filesystem: Some(filesystem),
             vsock: None,
@@ -2654,11 +2661,12 @@ fn kvm_linux_virtio_balloon_pause_export_resume_and_import() {
             vcpu_count: 1,
             max_vcpus: 1,
             memory_mib: 256,
-            kernel: std::env::var_os("VMM_KERNEL")
-                .expect("set VMM_KERNEL to vmlinux")
-                .into(),
+            kernel: std::path::PathBuf::from(
+                std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL to vmlinux"),
+            )
+            .into(),
             cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
-            initramfs: Some(initramfs_path),
+            initramfs: Some(initramfs_path.into()),
             disks: vec![],
             filesystem: None,
             vsock: None,
@@ -2896,11 +2904,12 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
             vcpu_count: 2,
             max_vcpus: 2,
             memory_mib: 256,
-            kernel: std::env::var_os("VMM_KERNEL")
-                .expect("set VMM_KERNEL to vmlinux")
-                .into(),
+            kernel: std::path::PathBuf::from(
+                std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL to vmlinux"),
+            )
+            .into(),
             cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
-            initramfs: Some(initramfs_path),
+            initramfs: Some(initramfs_path.into()),
             disks: vec![crate::DiskConfig {
                 block_id: "root".into(),
                 path: disk_src.clone(),
@@ -3133,7 +3142,7 @@ fn device_resume_failure_terminates_vm_and_fails_resume_caller() {
             vcpu_count: 1,
             max_vcpus: 1,
             memory_mib: 1,
-            kernel: "unused".into(),
+            kernel: std::path::PathBuf::from("unused").into(),
             cmdline: String::new(),
             initramfs: None,
             disks: vec![],
@@ -3676,11 +3685,13 @@ fn kvm_linux_virtio_mem_snapshot_restore_and_grow_shrink() {
         vcpu_count: 1,
         max_vcpus: 1,
         memory_mib: 256,
-        kernel: std::env::var_os("VMM_KERNEL")
-            .expect("run make vmm:boot:host and set VMM_KERNEL to its vmlinux")
-            .into(),
+        kernel: std::path::PathBuf::from(
+            std::env::var_os("VMM_KERNEL")
+                .expect("run make vmm:boot:host and set VMM_KERNEL to its vmlinux"),
+        )
+        .into(),
         cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 panic=-1 -- --hotplug-snapshot-test".into(),
-        initramfs: Some(initramfs),
+        initramfs: Some(initramfs.into()),
         disks: vec![],
         filesystem: None,
         vsock: None,

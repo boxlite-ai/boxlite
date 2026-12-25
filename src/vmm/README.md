@@ -82,9 +82,24 @@ mounted export.
 Guest LOOKUP and accepted READDIRPLUS entries retain root inodes independently
 of open handles. FORGET releases those references; rejected READDIRPLUS entries
 and plain READDIR create no persistent lookup ownership.
-Disk order remains `vda` (container) then
-`vdb` (read-only guest root). The guest runs as PID 1, reports readiness over
-vsock and receives aggregate mount instructions before container startup.
+Disk order attaches `vda` (container) and, for disk-backed guest roots,
+`vdb` (read-only guest root); diskless native boots (`InstanceSpec.guest_rootfs`
+is `None`) attach only `vda`, load the uncompressed `newc` cpio initramfs
+embedded into `boxlite-shim`'s `.rodata` at compile time via `include_bytes!`
+(unless overridden by `kernel.initramfs`), and boot the guest directly from the
+initramfs via `rdinit=` (omitted when a custom `kernel.initramfs` is supplied
+without an explicit `rdinit=`). On Linux x86_64, `boxlite-shim` also embeds the
+pinned ELF64 guest kernel (sourced at build time from `VMM_KERNEL` or
+`target/vmm/boot/x86_64/vmlinux`) directly into its `.rodata` via
+`include_bytes!`; neither asset is written as a sidecar file in `runtime/` or
+`shim_cache`, and neither is duplicated into `libboxlite`. When
+`advanced.kernel` is unset, `vmm/native` uses the embedded kernel, and an
+explicit `advanced.kernel` always overrides it. `EngineCapabilities` reports
+`builtin_kernel` and `builtin_initramfs` as `true` for Native on Linux x86_64
+and leaves Libkrun unchanged. The guest
+runs as PID 1, promotes the initramfs root and remounts both the initial and
+promoted root mounts read-only, reports readiness over vsock, and receives
+aggregate mount instructions before container startup.
 Linux arm64 and macOS arm64 remain separate M2 qualification gates; x86_64
 results alone do not establish complete M2 acceptance.
 Neither new crate depends on `boxlite-shared`; the release workflow publishes
@@ -444,15 +459,14 @@ SIPI; on KVM each waiting vCPU's `run` returns `Interrupted` once, for the
 
 ## Initramfs
 
-`boot::initramfs::load_initramfs(ram, image, size)` reads the archive into the
-highest 4 KiB-aligned slot of the RAM region at 0, as Firecracker and
-cloud-hypervisor do, and returns its start. An empty archive, or one larger
-than that region, fails with `InvalidInput` before anything is written.
-
-Like those VMMs, it does not check that the slot stays clear of the kernel.
-Only tests boot an initramfs; production boots from a disk. Their inputs are
-fixed, and the KVM boot test below fails if the archive overwrites the kernel.
-Accepting an initramfs from production configuration would need that check.
+`boot::initramfs::load_initramfs(ram, ranges, kernel, image, size)` reads the
+archive into the highest 4 KiB-aligned slot of the RAM region at 0, as
+Firecracker and cloud-hypervisor do, and returns its start. Before writing any
+bytes to guest RAM, it delegates to `x86_boot_layout::initramfs_slot(ranges,
+kernel, size)`, which rejects an empty or oversized archive, any slot that
+would enter reserved low memory below `HIGH_RAM_START` or overlap the loaded
+`kernel` interval, or any slot exceeding the 32-bit `boot_params` ramdisk
+fields with `InvalidInput`.
 
 Linux ignores `initrd_addr_max`, so
 the archive may sit anywhere in RAM; it must be uncompressed newc, since the

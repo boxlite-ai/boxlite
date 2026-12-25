@@ -623,7 +623,8 @@ REST full export returns `Unsupported` without sending a request.
 (`FullCheckpointManifest::FORMAT_VERSION = 1`) and `MemoryCheckpointMetadata`
 (carrying `memory_size_bytes`, `engine` (`"native"`), `platform`,
 `container_id`, `state_checksum` using `sha256:`, `state_size_bytes`,
-`memory_checksum` using `sparse-sha256:`, `guest_rootfs_checksum`, and optional
+`memory_checksum` using `sparse-sha256:`, optional `guest_rootfs_checksum`
+(omitted for initramfs native checkpoints), and optional
 `outbound_disabled`) are separate types for full memory checkpoint manifests;
 all three are exported at the crate root.
 Disk-only import rejects `format: "full"`

@@ -1235,6 +1235,7 @@ impl BoxImpl {
                     } else {
                         crate::runtime::rt_impl::record_main_command_exit(&mut state, &exit_file);
                         state.pending_memory_restore = false;
+                        state.pending_memory_restore_guest_rootfs = None;
                     }
                 }
                 StopReason::Exited { health_checked } => {
@@ -1256,6 +1257,7 @@ impl BoxImpl {
             let remove_checkpoint = !state.status.is_configured();
             if remove_checkpoint {
                 state.pending_memory_restore = false;
+                state.pending_memory_restore_guest_rootfs = None;
             }
 
             let row_exists = if was_persisted {
@@ -1988,6 +1990,7 @@ impl BoxImpl {
             next_state.error_reason = None;
             if restoring_checkpoint {
                 next_state.pending_memory_restore = false;
+                next_state.pending_memory_restore_guest_rootfs = None;
             }
             // A box entering Running publishes its PID, status, and `started_at`
             // timestamp atomically. An adopted Running box is the same lifecycle,
@@ -2129,7 +2132,7 @@ pub(crate) struct CapturedFullCheckpoint {
     pub(crate) disk_path: std::path::PathBuf,
     pub(crate) state_path: std::path::PathBuf,
     pub(crate) memory_path: std::path::PathBuf,
-    pub(crate) guest_rootfs_path: std::path::PathBuf,
+    pub(crate) guest_rootfs_path: Option<std::path::PathBuf>,
     pub(crate) state_size_bytes: u64,
     pub(crate) memory_size_bytes: u64,
     pub(crate) container_id: String,
@@ -2216,7 +2219,7 @@ impl BoxImpl {
         platform: &'static str,
     ) -> BoxliteResult<CapturedFullCheckpoint> {
         use crate::disk::constants::filenames as disk_filenames;
-        use crate::litebox::archive::{GUEST_ROOTFS_FILENAME, MEMORY_FILENAME, STATE_FILENAME};
+        use crate::litebox::archive::{MEMORY_FILENAME, STATE_FILENAME};
         use crate::runtime::options::NetworkMode;
 
         let disk_locker = self.disk_locker()?;
@@ -2331,12 +2334,11 @@ impl BoxImpl {
                 });
                 return Err(paused_fence_error(error, &box_id, fence_persisted));
             }
-            result?;
+            let guest_rootfs_path = result?;
 
             let disk_path = staging_dir.path().join(disk_filenames::CONTAINER_DISK);
             let state_path = staging_dir.path().join(STATE_FILENAME);
             let memory_path = staging_dir.path().join(MEMORY_FILENAME);
-            let guest_rootfs_path = staging_dir.path().join(GUEST_ROOTFS_FILENAME);
             let state_size_bytes = std::fs::metadata(&state_path)?.len();
             let memory_size_bytes = std::fs::metadata(&memory_path)?.len();
             if state_size_bytes == 0 {

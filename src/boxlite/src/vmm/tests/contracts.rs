@@ -603,3 +603,106 @@ async fn stop_by_signal_with_guard_retains_guard_until_worker_exits_and_drops_on
     assert!(!crate::util::is_process_alive(pid));
     layout.cleanup().unwrap();
 }
+
+#[test]
+fn vm_contract_validate_capabilities_checks_builtin_initramfs() {
+    let supported = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+
+    let mut native_spec = spec();
+    native_spec.engine = VmmKind::Native;
+    native_spec.guest_rootfs = None;
+    if supported {
+        native_spec.validate_capabilities().unwrap();
+    } else {
+        assert!(matches!(
+            native_spec.validate_capabilities(),
+            Err(VmmError::Unsupported("builtin initramfs"))
+        ));
+    }
+
+    let mut krun_spec = spec();
+    krun_spec.engine = VmmKind::Libkrun;
+    krun_spec.guest_rootfs = None;
+    assert!(matches!(
+        krun_spec.validate_capabilities(),
+        Err(VmmError::Unsupported("builtin initramfs"))
+    ));
+
+    let mut fc_spec = spec();
+    fc_spec.engine = VmmKind::Firecracker;
+    fc_spec.guest_rootfs = None;
+    assert!(matches!(
+        fc_spec.validate_capabilities(),
+        Err(VmmError::Unsupported("builtin initramfs"))
+    ));
+}
+
+#[test]
+fn vm_contract_validate_capabilities_checks_builtin_kernel() {
+    use crate::experimental::custom_kernel::KernelFormat;
+    use crate::rootfs::guest::{GuestRootfs, Strategy};
+    use crate::vmm::PreparedKernel;
+
+    let supported = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    let disk_rootfs = || {
+        Some(GuestRootfs {
+            path: PathBuf::new(),
+            strategy: Strategy::Disk {
+                disk_path: PathBuf::from("guest.ext4"),
+                device_path: Some("/dev/vdb".to_string()),
+            },
+            kernel: None,
+            initrd: None,
+            env: Vec::new(),
+        })
+    };
+    let custom_kernel = || {
+        Some(PreparedKernel {
+            path: PathBuf::from("vmlinux"),
+            format: KernelFormat::Elf,
+            initramfs: None,
+            command_line: None,
+        })
+    };
+
+    for kernel in [None, custom_kernel()] {
+        let mut native_spec = spec();
+        native_spec.engine = VmmKind::Native;
+        native_spec.guest_rootfs = disk_rootfs();
+        native_spec.kernel = kernel.clone();
+        assert!(matches!(
+            native_spec.validate_capabilities(),
+            Err(VmmError::Unsupported("disk rootfs"))
+        ));
+
+        let mut krun_spec = spec();
+        krun_spec.engine = VmmKind::Libkrun;
+        krun_spec.guest_rootfs = disk_rootfs();
+        krun_spec.kernel = kernel.clone();
+        krun_spec.validate_capabilities().unwrap();
+
+        let mut fc_spec = spec();
+        fc_spec.engine = VmmKind::Firecracker;
+        fc_spec.guest_rootfs = disk_rootfs();
+        fc_spec.kernel = kernel.clone();
+        assert!(matches!(
+            fc_spec.validate_capabilities(),
+            Err(VmmError::Unsupported("disk rootfs"))
+        ));
+
+        // Native boots disklessly (guest_rootfs: None) on Linux x86_64 with
+        // either the built-in kernel or a custom kernel override.
+        let mut native_diskless = spec();
+        native_diskless.engine = VmmKind::Native;
+        native_diskless.guest_rootfs = None;
+        native_diskless.kernel = kernel;
+        if supported {
+            native_diskless.validate_capabilities().unwrap();
+        } else {
+            assert!(matches!(
+                native_diskless.validate_capabilities(),
+                Err(VmmError::Unsupported("builtin initramfs"))
+            ));
+        }
+    }
+}
