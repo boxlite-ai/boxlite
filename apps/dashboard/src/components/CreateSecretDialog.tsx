@@ -3,26 +3,11 @@ import { useState, type FormEvent } from 'react'
 import { BoxliteError } from '@/api/errors'
 import type { SecretSpec } from '@/api/secret-types'
 import { AsciiButton } from './ascii'
+import { secretPresets } from './secretPresets'
 import { Dialog, DialogDescription, DialogTitle } from './ui/dialog'
 import { FormDialogBody, FormDialogContent, FormDialogFooter, FormDialogHeader } from './ui/form-dialog'
 import { Input } from './ui/input'
 import { Textarea } from './ui/textarea'
-
-const presets = [
-  ['OpenAI', 'api.openai.com', 'https://platform.openai.com/api-keys'],
-  ['Anthropic', 'api.anthropic.com', 'https://platform.claude.com/settings/keys', 'x-api-key'],
-  ['Gemini', 'generativelanguage.googleapis.com', 'https://aistudio.google.com/apikey', 'x-goog-api-key'],
-  ['DeepSeek', 'api.deepseek.com', 'https://platform.deepseek.com/api_keys'],
-  ['OpenRouter', 'openrouter.ai', 'https://openrouter.ai/settings/keys'],
-  ['GitHub', 'api.github.com', 'https://github.com/settings/tokens'],
-].map(([provider, host, url, header]) => ({
-  provider,
-  name: provider.toLowerCase(),
-  host,
-  url,
-  header: header || 'Authorization',
-  template: header ? '{value}' : 'Bearer {value}',
-}))
 
 export function creationError(error: unknown) {
   const messages: Record<number, string> = {
@@ -48,8 +33,8 @@ export function CreateSecretDialog({ onClose, onCreate, fromBox, busy, error }: 
   const [provider, setProvider] = useState('')
   const [search, setSearch] = useState('')
   const [submitted, setSubmitted] = useState(false)
-  const matches = presets.filter((item) => item.name.includes(search.trim().toLowerCase()))
-  const preset = presets.find((item) => item.provider === provider)
+  const matches = secretPresets.filter((item) => item.name.includes(search.trim().toLowerCase()))
+  const preset = secretPresets.find((item) => item.provider === provider)
   const [headerRows, setHeaderRows] = useState([0])
   const [validation, setValidation] = useState('')
   function submit(event: FormEvent<HTMLFormElement>) {

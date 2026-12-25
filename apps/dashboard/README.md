@@ -15,7 +15,7 @@ On phones, select a Box to fill the workspace and close it to return to the same
 | Goal | Action |
 | --- | --- |
 | Find a Box | Press `/` and enter a name prefix or an exact UUID |
-| Turn off the shortcut | Uncheck **Use / to search Boxes** in the profile menu. This browser remembers your choice |
+| Turn off the shortcut | Uncheck **Use / to search Boxes and Secrets** in the profile menu. This browser remembers your choice |
 | Narrow the results | Choose one or more statuses in **Filter**. Starting includes image pulls and restores |
 | Recover from zero matches | Choose **Clear filter** to clear both search and statuses |
 | Inspect another Box | Select a row or card, or use the arrows in the panel to move through the current page |
@@ -2321,8 +2321,11 @@ Owners can cancel from Billing Overview or the Plans current-plan card using one
 ## Organization secrets
 
 Open **Infrastructure → Secrets** to manage credentials for the selected organization.
-Members with `read:secrets` can page through names and allowed hosts. Expand a row for
-its immutable ID, request header templates and guest placeholder. System
+Members with `read:secrets` can see names, allowed hosts and request header names.
+Press **/** to search the current page by name or any allowed host. The search
+stays active when you change pages. A provider icon identifies a single matching
+host. Select a row to see all hosts, the immutable ID, request header templates
+and guest placeholder. System
 administrators can manage organization secrets with the same access as the API.
 
 With `write:secrets`, choose **Create secret** and select OpenAI, Anthropic,
@@ -2347,7 +2350,7 @@ Each template takes one literal `{value}`.
 Closing the form, creating the secret or
 switching organizations clears the draft. Saved records show routing metadata.
 
-To remove a secret, choose **Delete** on its row and confirm the name.
+To remove a secret, open the row menu, choose **Delete** and confirm the name.
 A Box that references the secret prevents removal, even while stopped. Destroy the
 referencing Box before retrying.
 
