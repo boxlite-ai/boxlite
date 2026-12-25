@@ -85,6 +85,21 @@ pub struct LiteBox {
 }
 
 impl LiteBox {
+    /// Host-only control over the assigned native Box. No forwarding to REST.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub async fn runner_proxy(&self, request: &str) -> BoxliteResult<String> {
+        let local = Arc::clone(&self.box_backend)
+            .as_any_arc()
+            .downcast::<box_impl::BoxImpl>()
+            .map_err(|_| {
+                boxlite_shared::BoxliteError::Unsupported(
+                    "Proxy control requires a native Box".into(),
+                )
+            })?;
+        local.runner_proxy(request).await
+    }
+
     /// Check host-only restore provenance against this exact native identity.
     #[cfg(feature = "runner-internal")]
     #[doc(hidden)]

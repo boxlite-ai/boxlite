@@ -1,6 +1,7 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
+import { captureBinding } from '../outbound-proxy/proxy-disk'
 import { billingAdmission } from './billing-admission'
 import {
   BadRequestException,
@@ -178,6 +179,7 @@ export class CheckpointService {
           archive: null,
           errorReason: null,
         })
+        await captureBinding(manager, box, runner, checkpoint)
         const job = await this.jobs.createJob(manager, JobType.EXPORT_CHECKPOINT, runner.id, ResourceType.BOX, box.id, {
           ...outboundJobFields(box),
           checkpointId: id,

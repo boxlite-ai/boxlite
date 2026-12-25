@@ -1,6 +1,8 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
+import { stoppedBinding } from '../outbound-proxy/proxy-disk'
+import { readyForProxy, supportsProxy } from '../utils/proxy-runner'
 import { Injectable, Logger, OnApplicationShutdown } from '@nestjs/common'
 import { OnEvent } from '@nestjs/event-emitter'
 import { BoxEvents } from '../constants/box-events.constants'
@@ -284,6 +286,11 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       m.state = State.PENDING_ROLLBACK
       return null
     }
+    const pin = await stoppedBinding(em, box)
+    if (pin && !supportsProxy(source)) {
+      m.blockReason = 'Source runner cannot verify proxy ownership'
+      return null
+    }
     if (m.state === State.PENDING_EXPORT) {
       // A rejected source retains the failed capture ID after cleanup.
       // Only a source change or cancellation releases this operation.
@@ -305,6 +312,11 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       m.state = State.PENDING_ROLLBACK
       return null
     }
+    if (pin && !m.runnerId && candidates.length) {
+      const eligible = await em.findBy(Runner, { id: In(candidates) })
+      const ids = new Set(eligible.filter(readyForProxy).map((r) => r.id))
+      candidates = candidates.filter((id) => ids.has(id))
+    }
     let pinned = m.runnerId ?? candidates[0]
     let probe = false
     let expiresAt: number | undefined
@@ -317,7 +329,7 @@ export class BoxMigrationManager implements TrackableJobExecutions, OnApplicatio
       if (check.state === 'ready') expiresAt = check.expiresAt
     }
     const target = pinned && (await em.findOne(Runner, { where: { id: pinned }, lock: { mode: 'pessimistic_read' } }))
-    if (!canReceive(box, target || null)) {
+    if (!canReceive(box, target || null) || (pin && (!target || !readyForProxy(target)))) {
       if (m.runnerId) m.state = State.PENDING_ROLLBACK
       m.blockReason = NO_TARGET
       return null

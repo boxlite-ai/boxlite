@@ -416,3 +416,30 @@ The switch checks the expected current writer under lock, and each write checks 
 
 Retain older keys while records or rollback candidates require them. Never reuse retired key material under a new ID.
 The registry tracks usage by key ID and cannot recognize reused material after retirement.
+
+## V2 proxy ownership
+
+Only V2 Runners advertising `outbound-proxy-v2` understand the operation and release receipts.
+Extended rules also require `extended-outbound` and native IPv6 needs `extended_dual_stack`.
+Verify both old and new rules before dispatch and preserve the denial marker when restoring a disk.
+A regular rule replacement still uses the existing Box row and Runtime locks.
+A binding change also checks the active boot and the rules seen by the Runner against the locked row.
+
+The pending reference contains the organization, assigned Runner, boot epoch, operation ID and pinned registration revision.
+A Runner can recover the same operation by polling the primary after losing a notification.
+The retry time controls scheduling only. Credentials travel on the authenticated host connection and stay outside the reference.
+
+A boot starts with forwarding closed. The Runtime checks the bridge receipt and saves the installation before requesting a release.
+An unbind keeps new direct traffic closed until the primary confirms it.
+The same ordering protects a new UDP relay, whose release must also match its generation.
+
+An expired boot cannot publish a running Box. Match the allocation before removing its native Box and volume records.
+The Runner saves cleanup progress under the existing target lease so a retry can finish volume cleanup without repeating removal.
+
+### Stopped disks
+
+Capture a bound Box only as a stopped disk. Keep the registration ID, exact revision and UDP preference with the trusted checkpoint metadata.
+A full checkpoint and a pending binding cannot own the Box at the same time.
+
+Migration uses the existing public Box ID and job sequence. Commit the new Runner and the stopped reference in the same transaction.
+Before the first boot, match the native ID and restore key on the target. A failed restart retains the stopped disk and its original pin.

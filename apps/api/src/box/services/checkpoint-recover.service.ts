@@ -1,6 +1,7 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
+import { PROXY_CAPABILITY, readyForProxy } from '../utils/proxy-runner'
 import { billingAdmission } from './billing-admission'
 import {
   BadRequestException,
@@ -76,12 +77,14 @@ export class CheckpointRecoverService {
       boxClass: selected.environment.class,
       requiresPrivileged: selected.environment.privileged,
       ...placement(selected.environment),
+      ...(selected.environment.outboundProxy ? { requiredCapability: PROXY_CAPABILITY } : {}),
       ...(selected.kind === 'full' ? { requiredCapability: 'memory_checkpoint' } : {}),
     })
     if (runner.apiVersion !== '2') {
       throw new ServiceUnavailableException('Checkpoint creation requires a v2 runner')
     }
-    const box = Object.assign(new Box(selected.environment.region, name), selected.environment, {
+    const { outboundProxy: _pin, ...environment } = selected.environment
+    const box = Object.assign(new Box(selected.environment.region, name), environment, {
       memoryMib: memoryMibOf(selected.environment),
       organizationId: organization.id,
       runnerId: runner.id,
@@ -145,6 +148,8 @@ export class CheckpointRecoverService {
     if (checkpoint.kind === 'full') this.checkpoints.assertMemoryEnabled()
     if (checkpoint.state !== 'ready') throw new ConflictException('Checkpoint is not ready')
     this.assertCheckpointMetadata(checkpoint)
+    if (checkpoint.environment.outboundProxy && checkpoint.kind !== 'disk')
+      throw new ConflictException('Proxy restore requires a disk checkpoint')
     const limits = await this.limits.resolve(organization, { forCreation: true })
     assertWithinPerBoxLimits(
       checkpoint.environment.cpu,
@@ -171,6 +176,7 @@ export class CheckpointRecoverService {
     const env = checkpoint.environment
     if (
       !runner ||
+      (env.outboundProxy && (checkpoint.kind !== 'disk' || !readyForProxy(runner))) ||
       runner.state !== RunnerState.READY ||
       runner.apiVersion !== '2' ||
       (requiresExtendedOutbound(env) && (!supportsExtendedOutbound(runner, env) || checkpoint.kind === 'full')) ||
@@ -197,6 +203,7 @@ export class CheckpointRecoverService {
     box: Box,
     checkpointState: BoxCheckpointState,
   ): Promise<Job> {
+    const { outboundProxy: _pin, ...environment } = checkpoint.environment
     const operation = manager.create(CheckpointOperation, {
       id: randomUUID(),
       organizationId: box.organizationId,
@@ -205,7 +212,7 @@ export class CheckpointRecoverService {
       runnerId: box.runnerId,
       sequence: checkpointState.sequence + 1,
       mode: 'create',
-      environment: checkpoint.environment,
+      environment,
       platformEnv: {
         BOXLITE_BOX_ID: box.id,
         BOXLITE_ORGANIZATION_ID: box.organizationId,

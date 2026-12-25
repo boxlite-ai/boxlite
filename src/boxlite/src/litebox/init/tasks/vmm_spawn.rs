@@ -122,9 +122,14 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         let box_id = task_start(&ctx, task_name).await;
 
         // Gather all inputs from previous tasks, and the declared directories of this start
-        let (inputs, declared) = {
+        let (inputs, declared, boot, pin) = {
             let mut ctx = ctx.lock().await;
-            (VmmSpawnInputs::from_context(&ctx)?, ctx.declared.take())
+            (
+                VmmSpawnInputs::from_context(&ctx)?,
+                ctx.declared.take(),
+                ctx.proxy_boot.take(),
+                ctx.proxy_pin.take(),
+            )
         };
 
         if inputs.checkpoint_restore && !inputs.container_disk_path.exists() {
@@ -212,6 +217,23 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
                     pid,
                     &mut ctx.guard,
                 )
+            })
+            .await
+            .map_err(BoxliteError::from)
+            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+            (vm, ctx)
+        } else if let Some(boot) = boot {
+            let controller = build_controller(&box_id, &inputs)?;
+            let ctx = ctx.lock().await;
+            let vm = VmHandle::start_managed(&controller, instance_spec, &boot.launch, |pid| {
+                if let Some(pending) = pin.as_ref() {
+                    inputs.runtime.box_manager.store().record_proxy_child(
+                        box_id.as_str(),
+                        pending,
+                        pid,
+                    )?;
+                }
+                Ok(())
             })
             .await
             .map_err(BoxliteError::from)
