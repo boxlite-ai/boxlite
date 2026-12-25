@@ -42,7 +42,7 @@
 - High-cohesion facade (the shared Design rule's exemplar here): [`ImageManager`](src/boxlite/src/images/manager.rs) exposes `new`/`pull`/`list`/`load_from_local` and hides `Arc<ImageStore>`, blob sources, and manifest handling.
 - Facade exception — stateless utilities: [`jailer/common/`](src/boxlite/src/jailer/common/) async-signal-safe helpers.
 
-<!-- agent-tooling:guidance:begin rev=32781e098fd0 sha256=0f0a3871796c -->
+<!-- agent-tooling:guidance:begin rev=d230a10eaf64 sha256=93b233839c70 -->
 
 > Managed by **boxlite-ai/agent-tooling** — do not edit between the markers. Change `plugins/boxlite-agent-tooling/guidance/workflow.md` there, then rerun `./.agent-tooling/install.sh` here.
 
@@ -63,7 +63,7 @@ A passed or overruled design starts coding; finished code that passes its checks
 
 Pause only when:
 
-- A gate asks for a human choice: a stopped audit loop, an API compatibility decision, or a disclosure approval.
+- A gate asks for a human choice: a stopped audit loop or an API compatibility decision.
 - A recorded advice item would change the design's approach or scope.
 - The next action is destructive or cannot be undone, unless an unanswered ordinary question applied it after 5 minutes.
 - The request cannot answer a requirement that changes the result.
@@ -145,7 +145,7 @@ OpenAPI files matching `*openapi*.yaml` require the installed plugin's `guidance
 ### Cross-cutting (apply at every phase)
 
 - Never create temporary files in the repository, even in ignored directories. Use a private temporary directory outside the repository for one-off scripts, tests, logs, and drafts.
-- Never create, stage, or commit investigation Markdown, before/after screenshots, recordings, or other review evidence in the repository, even under `docs/`. Summarize findings in the PR body within disclosure limits.
+- Never create, stage, or commit investigation Markdown, before/after screenshots, recordings, or other review evidence in the repository, even under `docs/`. Summarize findings in the PR body.
 - Verify external findings against the working tree with `git grep` and `git diff` before acting; reviews, lint, and PR comments may reference stale code.
 - Fix every evidenced site of the same defect in one pass; do not speculate.
 - Different nearby defects are adjacent work; one site does not resolve a systemic bug.
@@ -156,15 +156,6 @@ Scope:
 
 - Stay inside the ask: do and discuss only what the request needs; "drop X" means drop X.
 - File adjacent bugs, cleanup, or topics in a GitHub/Linear issue or docs note; mention them in one closing line, never a change or section.
-
-### Disclosure
-
-- Run required design, commit and push reviews without a disclosure prompt. Configured auditors, advisors and referees may receive their assigned inputs, including retries.
-- Public artifacts and other delegates need public evidence or disclosure approval for the exact content and destination.
-- This covers private messages, memory citations, local paths, internal context, and paraphrases.
-- Omit uncertain material.
-- Edits invalidate approval, except revisions a typed gate choice covers as its message states; task authorization and hook passes grant none.
-- Exception: ledger issues the post-push hook files in the audited repository need no per-post approval; the hook posts only privacy-scanned text linking pushed code.
 
 ### Communication
 
