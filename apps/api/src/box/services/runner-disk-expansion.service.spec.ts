@@ -369,6 +369,154 @@ describe('performanceTarget', () => {
   })
 })
 
+describe('runner disk expansion decision logs', () => {
+  const round = new Date('2026-11-09T12:00:00Z')
+
+  function sample(hoursAgo: number, usedGiB: number): RunnerDiskUsageSample {
+    return Object.assign(new RunnerDiskUsageSample(), {
+      bucketAt: new Date(round.getTime() - hoursAgo * HOUR),
+      usedGiB,
+    })
+  }
+
+  beforeEach(() => {
+    jest.useFakeTimers({ now: round })
+  })
+
+  afterEach(() => {
+    jest.restoreAllMocks()
+    jest.useRealTimers()
+  })
+
+  it.each([
+    ['requested', undefined],
+    ['not_accepted', new Error('rejected')],
+    [
+      'rate_limited',
+      GoogleError.parseHttpError({ error: { code: 429, message: 'rate', status: 'RESOURCE_EXHAUSTED' } }),
+    ],
+  ] as const)('preserves the winning growth pair and evaluation inputs on %s', async (result, resizeError) => {
+    const log = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => {})
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => {})
+    const runner = gcpRunner({
+      currentAllocatedDiskGiB: 140,
+      currentDiskUsagePercentage: 70.25,
+      lastChecked: new Date('2026-11-09T12:00:01.250Z'),
+    })
+    // Both the strict comparison with 60 free and ceil(260 + epsilon) depend on the fractional increase.
+    const peak = 130.0000001
+    const growth = peak - 100
+    const samples = [sample(10, 100), sample(9, peak), sample(8, peak), sample(1, 135), sample(0, 140)]
+    const { service, samplesRepository, gcpDiskClient, expansions } = makeService({
+      readyRunners: [runner],
+      samples,
+      expansion: { triggerPercentage: 15, stepPercentage: 22, headroomFloorGiB: 12, growthWindowHours: 3 },
+      hasRecentPerformance: true,
+      resizeError,
+    })
+    samplesRepository.find.mockImplementationOnce(async () => {
+      jest.setSystemTime(new Date('2026-11-09T12:00:03Z'))
+      return samples
+    })
+    expansions.update.mockImplementationOnce(async () => {
+      jest.setSystemTime(new Date('2026-11-09T12:00:08Z'))
+      return { affected: 1, raw: [], generatedMaps: [] }
+    })
+
+    await service.evaluateAndConfirm()
+
+    expect(samplesRepository.find).toHaveBeenCalledTimes(1)
+    expect(gcpDiskClient.getDisk).not.toHaveBeenCalled()
+    expect(gcpDiskClient.resizeDisk).toHaveBeenCalledTimes(1)
+    expect(gcpDiskClient.resizeDisk).toHaveBeenCalledWith(ref, 261)
+    expect(log.mock.calls.length + error.mock.calls.length).toBe(1)
+    const attributes = (resizeError ? error : log).mock.calls[0][1]
+    expect(attributes).toMatchObject({
+      'event.name': 'runner.disk_expansion',
+      'runner.id': runner.id,
+      'runner.name': runner.name,
+      'disk.expansion_result': result,
+      'disk.from_gib': 200,
+      'disk.to_gib': 261,
+      'disk.used_gib': 140,
+      'disk.free_gib': 60,
+      'disk.usage_percent': 70.25,
+      'disk.evaluated_at': '2026-11-09T12:00:03.000Z',
+      'disk.heartbeat_at': '2026-11-09T12:00:01.250Z',
+      'disk.heartbeat_age_ms': 1750,
+      'disk.growth_gib': growth,
+      'disk.growth_start_at': '2026-11-09T02:00:00.000Z',
+      'disk.growth_start_gib': 100,
+      'disk.growth_end_at': '2026-11-09T03:00:00.000Z',
+      'disk.growth_end_gib': peak,
+      'disk.headroom_gib': growth * 2,
+      'disk.trigger_threshold_gib': growth * 2,
+      'disk.trigger_reason': 'headroom',
+      'disk.step_gib': growth * 2,
+      'disk.cap_gib': 4096,
+      'disk.trigger_percent': 15,
+      'disk.headroom_floor_gib': 12,
+      'disk.safety_factor': 2,
+      'disk.step_percent': 22,
+      'disk.growth_window_hours': 3,
+      'disk.sample_interval_min': 10,
+      'disk.sample_retention_hours': 48,
+    })
+  })
+
+  it.each([
+    ['percentage', 20, [sample(0, 185)]],
+    ['both', 10, [sample(1, 190), sample(0, 185)]],
+  ] as const)(
+    'logs the uncapped step and omits missing evidence for %s',
+    async (reason, triggerPercentage, samples) => {
+      const log = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => {})
+      const { service, gcpDiskClient } = makeService({
+        readyRunners: [gcpRunner({ currentAllocatedDiskGiB: 185 })],
+        samples: [...samples],
+        expansion: { triggerPercentage, capGiB: undefined },
+        minFromGiB: 116.25,
+        hasRecentPerformance: true,
+      })
+
+      await service.evaluateAndConfirm()
+
+      expect(gcpDiskClient.resizeDisk).toHaveBeenCalledWith(ref, 233)
+      expect(log).toHaveBeenCalledTimes(1)
+      const attributes = log.mock.calls[0][1]
+      expect(attributes).toMatchObject({
+        'disk.from_gib': 200,
+        'disk.free_gib': 15,
+        'disk.growth_gib': 0,
+        'disk.headroom_gib': 20,
+        'disk.trigger_reason': reason,
+        'disk.trigger_threshold_gib': triggerPercentage * 2,
+        'disk.step_gib': 50,
+        'disk.cap_gib': 232.5,
+        'disk.to_gib': 233,
+      })
+      for (const key of [
+        'growth_start_at',
+        'growth_start_gib',
+        'growth_end_at',
+        'growth_end_gib',
+        'heartbeat_at',
+        'heartbeat_age_ms',
+      ]) {
+        expect(attributes).not.toHaveProperty([`disk.${key}`])
+      }
+    },
+  )
+
+  it('does not issue or log a request at the exact threshold', async () => {
+    const log = jest.spyOn(Logger.prototype, 'log')
+    const { service, gcpDiskClient } = makeService({ readyRunners: [gcpRunner({ currentAllocatedDiskGiB: 160 })] })
+    await service.evaluateAndConfirm()
+    expect(gcpDiskClient.resizeDisk).not.toHaveBeenCalled()
+    expect(log).not.toHaveBeenCalled()
+  })
+})
+
 describe('RunnerDiskExpansionService round', () => {
   it('stays dormant while disabled', async () => {
     const { service, expansions, redisLockProvider } = makeService({ expansion: { enabled: false } })
