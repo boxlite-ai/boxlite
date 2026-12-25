@@ -2384,6 +2384,11 @@ Until it does, starting an agent and **Agent accounts** report an error, so keep
 
 The Dashboard never receives an account's token. The person signs in on the provider's own page.
 
+The server must enforce two rules when these routes ship. They keep one person's sign-in out of another person's Box:
+
+- `GET /agents` may return `account` only to the person who started the agent. Without it the page never asks for a sign-in.
+- `POST /boxes/{boxId}/agent-account` must refuse anyone else.
+
 ### Radix versions
 
 assistant-ui brings its own, newer Radix packages. `apps/package.json` therefore lists `react-focus-scope`,

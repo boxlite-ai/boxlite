@@ -381,13 +381,28 @@ it('carries on with a start after a reload', async () => {
 })
 
 /** Serves one agent as `state` describes it, and returns every change the page asks for. */
-function serveAgent({ box = 'started', status = 'running', requests = [] as object[], queue = [] as object[] }) {
+function serveAgent({
+  box = 'started',
+  status = 'running',
+  requests = [] as object[],
+  queue = [] as object[],
+  account = undefined as string | undefined,
+  provider = 'opencode',
+}) {
   const asked: [string, unknown][] = []
   server.use(
     http.get(url('/agents'), () =>
       HttpResponse.json({
         items: [
-          { box_id: 'b', box_name: 'quiet-fox', box_state: box, agent_id: 'a', provider: 'opencode', title: 'Docs' },
+          {
+            box_id: 'b',
+            box_name: 'quiet-fox',
+            box_state: box,
+            agent_id: 'a',
+            provider,
+            title: 'Docs',
+            account,
+          },
         ],
       }),
     ),
@@ -412,6 +427,49 @@ it('stops the turn that is running', async () => {
   await click('Stop')
   await until(() => expect(asked).toEqual([['/agents/a/turns/t/interrupt', undefined]]))
   expect(button('Stopping…')).toHaveProperty('disabled', true)
+})
+
+const press = (key: string) =>
+  act(async () =>
+    document
+      .querySelector('textarea[aria-label="Message"]')
+      ?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })),
+  )
+
+it.each(['opencode', 'codex'])('sends %s nothing for the turn before the one a message starts', async (provider) => {
+  const asked = serveAgent({ status: 'completed', provider })
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Then add docs')
+  await click('Send')
+  await until(() => expect(button('Stop')).toHaveProperty('disabled', true))
+  await type('Message', 'In English')
+  expect(button('Send now')).toHaveProperty('disabled', true)
+  await press('Escape')
+  if (provider === 'codex') await press('Enter')
+  await act(() => delay(100))
+  expect(asked).toEqual([['/agents/a/turns', { text: 'Then add docs' }]])
+  expect(field('Message')).toBe('In English')
+})
+
+it('cannot stop or steer an agent before it has read the turn', async () => {
+  const asked = serveAgent({ provider: 'codex' })
+  let reads = 0
+  server.use(
+    http.get(url('/boxes/b/agents/a/status'), async () => {
+      // The list reads it first. The page of the agent then reads it again.
+      if (reads++) await delay('infinite')
+      return HttpResponse.json({ id: 't', status: 'running' })
+    }),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Stop')).toHaveProperty('disabled', true))
+  await type('Message', 'In English')
+  expect(button('Send now')).toHaveProperty('disabled', true)
+  await press('Escape')
+  await press('Enter')
+  await act(() => delay(100))
+  expect(asked).toEqual([])
 })
 
 it('moves a queued message into the running turn', async () => {
@@ -671,6 +729,38 @@ it('offers to sign in again when the account of an agent expired', async () => {
   await sees('Your ChatGPT sign-in expired.')
   await click('Sign in')
   await sees('MOCK-CODE')
+})
+
+/** The person's own ChatGPT sign-in has expired until they connect it again. */
+function expireAccount() {
+  let status = 'expired'
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [{ provider: 'chatgpt', status, models: {} }] })),
+    http.post(url('/agent-accounts/chatgpt/connect'), () => {
+      status = 'connected'
+      return HttpResponse.json({ url: 'https://provider.test/approve' })
+    }),
+  )
+}
+
+it('gives a running agent the renewed sign-in', async () => {
+  const asked = serveAgent({ account: 'chatgpt' })
+  expireAccount()
+  await open(AGENT)
+  await click('Sign in')
+  await sees('Connected.')
+  expect(asked).toEqual([])
+  await act(() => delay(1200))
+  await until(() => expect(asked).toEqual([['/agent-account', { provider: 'chatgpt' }]]))
+})
+
+it('asks for no sign-in when the server does not name the account, as for an agent of a teammate', async () => {
+  serveAgent({})
+  expireAccount()
+  await open(AGENT)
+  await until(() => expect(button('Stop')).toBeTruthy())
+  await until(() => expect(client.isFetching({ queryKey: ['agent-accounts'] })).toBe(0))
+  expect(button('Sign in')).toBeUndefined()
 })
 
 it('asks to try again when the models of an account could not be loaded', async () => {

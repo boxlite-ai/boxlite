@@ -33,12 +33,14 @@ const SEND_NOW = 'The agent reads this at its next step, without waiting for the
 
 function Composer({
   working,
+  reachable,
   stopping,
   queues,
   queue,
   actions,
 }: {
   working: boolean
+  reachable?: boolean
   stopping?: boolean
   queues: boolean
   queue: QueuedMessage[]
@@ -76,7 +78,7 @@ function Composer({
       <ComposerPrimitive.Root
         onSubmit={(event: FormEvent) => {
           event.preventDefault()
-          if (!empty) aui.composer().send({ steer: joins })
+          if (!empty && (!joins || reachable)) aui.composer().send({ steer: joins })
         }}
         className="rounded-surface border border-border bg-card p-3 focus-within:border-border-selected"
       >
@@ -95,7 +97,7 @@ function Composer({
                 variant="outline"
                 size="sm"
                 className="mr-auto"
-                disabled={stopping}
+                disabled={stopping || !reachable}
                 onClick={() => actions.stop()}
               >
                 {stopping ? 'Stopping…' : 'Stop'}
@@ -105,7 +107,7 @@ function Composer({
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={empty}
+                  disabled={empty || !reachable}
                   title={SEND_NOW}
                   onClick={() => aui.composer().send({ steer: true })}
                 >
@@ -114,7 +116,12 @@ function Composer({
               )}
             </>
           )}
-          <Button type="submit" size="sm" disabled={empty} title={joins ? SEND_NOW : undefined}>
+          <Button
+            type="submit"
+            size="sm"
+            disabled={empty || (joins && !reachable)}
+            title={joins ? SEND_NOW : undefined}
+          >
             {joins ? 'Send now' : working ? 'Queue' : 'Send'}
           </Button>
         </div>
@@ -128,6 +135,7 @@ export function AgentChat({
   queues = true,
   queue,
   working,
+  reachable,
   stopping,
   progress,
   actions,
@@ -140,6 +148,8 @@ export function AgentChat({
   queues?: boolean
   queue: QueuedMessage[]
   working: boolean
+  /** Whether the page knows which turn is running, so that Stop and Send now can reach it. */
+  reachable?: boolean
   stopping?: boolean
   /** What the agent is doing now, shown under the last message. */
   progress?: string
@@ -208,9 +218,7 @@ export function AgentChat({
             </Button>
           </ThreadPrimitive.ScrollToBottom>
           {notice}
-          {!readOnly && (
-            <Composer queues={queues} working={working} stopping={stopping} queue={queue} actions={actions} />
-          )}
+          {!readOnly && <Composer {...{ queues, working, reachable, stopping, queue, actions }} />}
         </div>
       </ThreadPrimitive.Root>
     </AssistantRuntimeProvider>

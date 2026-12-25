@@ -172,6 +172,8 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   const { status } = turn.data ? agentStatus(agent.box_state, turn.data) : agent
   const active = status === 'working' || status === 'needs_input'
   const current = turn.data?.id ?? ''
+  /** The turn that Stop and Send now act on. Unknown until the status names one that is running. */
+  const running = active ? turn.data?.id : undefined
   // An agent can accept a message seconds before it saves it. A turn that ended has saved all it will.
   const over = !act.isPending && !active && (sent?.as !== 'message' || sent.turn !== current)
   const sending = sent && !over && !hasArrived(sent, messages, saved) ? sent : undefined
@@ -198,11 +200,15 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
         if (!awake) await api.wake(boxId)
         await api.send(boxId, agentId, text)
       }),
-    steer: (text) => deliver(text, 'steering', () => api.steer(boxId, agentId, current, text)),
+    steer: async (text) => {
+      if (!running) throw new Error('No turn is running')
+      await deliver(text, 'steering', () => api.steer(boxId, agentId, running, text))
+    },
     promote: (id) => act.mutate(() => api.promote(boxId, agentId, id)),
     stop: async () => {
-      setStopped(current)
-      act.mutate(() => api.interrupt(boxId, agentId, current), { onError: () => setStopped(undefined) })
+      if (!running) return
+      setStopped(running)
+      act.mutate(() => api.interrupt(boxId, agentId, running), { onError: () => setStopped(undefined) })
     },
   }
 
@@ -282,7 +288,8 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
             queues={harness(agent.provider).queues}
             queue={queue}
             working={active || working}
-            stopping={active && stopped === current}
+            reachable={!!running}
+            stopping={!!running && stopped === running}
             progress={progress}
             actions={actions}
             before={

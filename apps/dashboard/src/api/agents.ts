@@ -12,6 +12,7 @@ export type AgentEntry = {
   title: string | null
   turn_id: string | null
   updated_at: string
+  /** Set only for the person who started the agent, so nobody is asked to sign in to the agent of someone else. */
   account?: string | null
   repository?: string | null
 }
