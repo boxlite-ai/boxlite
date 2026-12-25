@@ -203,6 +203,14 @@ BoxLite's sandbox policy is split into multiple files:
 | `seatbelt_network_policy.sbpl` | Network access (optional) |
 | `seatbelt.rs` | Dynamic policy assembly (binary, volumes, box_dir) |
 
+### Checking shim network settings
+
+If the shim starts with an unexpected network configuration, inspect the
+command returned by `Jail::try_command` before checking Seatbelt denials.
+The `sandbox-exec` wrapper must preserve the launcher's explicit environment
+changes. For `BOXLITE_SHIM_NETWORK`, expect the generated value for a managed
+launch and an explicit removal otherwise, even when the parent sets a value.
+
 ### Viewing generated policy
 
 The full runtime policy is assembled in `boxlite/src/jailer/sandbox/seatbelt.rs` by `build_sandbox_policy()` and passed directly via `sandbox-exec -p`.

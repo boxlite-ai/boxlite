@@ -113,6 +113,18 @@ impl BoxImpl {
         operation()
     }
 
+    // The watcher may have waited for admission while the shim record changed.
+    pub(super) fn check_exit_identity(&self, run: BoxRun) -> BoxliteResult<()> {
+        if let Some(expected) = self.runtime.watchers.verified_shim(self.id(), run)
+            && crate::util::PidFileReader::at(self.layout.pid_file_path()).read()? != expected
+        {
+            return Err(BoxliteError::InvalidState(
+                "shim identity changed before cleanup".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn apply_observation(
         &self,
         run: BoxRun,
@@ -131,6 +143,24 @@ impl BoxImpl {
                     || (current.status.is_active() && current.pid != Some(run.pid))
                 {
                     return Ok(None);
+                }
+                if current.status.is_active() {
+                    self.check_exit_identity(run)?;
+                }
+                if cfg!(target_os = "linux")
+                    && current.status.is_active()
+                    && self.config.options.detach
+                    && self.config.options.advanced.security.jailer_enabled
+                {
+                    crate::jailer::reap_box_and_verify_empty_if_available(
+                        self.id(),
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await?;
+                    self.check_exit_identity(run)?;
+                    if self.runtime.shutdown_token.is_cancelled() {
+                        return Ok(None);
+                    }
                 }
                 let commit = self.finish_stop(StopReason::Exited { health_checked })?;
                 if current.status.is_active() {

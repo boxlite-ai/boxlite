@@ -478,3 +478,177 @@ async fn detached_box_stop_reaps_whole_tree_and_keeps_box() {
 
     runtime.remove(&box_id, false).await.unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn detached_launcher_exit_waits_for_guest_before_restart() {
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let runtime = BoxliteRuntime::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = runtime
+        .create(
+            boxlite::runtime::options::BoxOptions {
+                detach: true,
+                ..common::alpine_opts()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let id = handle.id().to_string();
+    let marker = handle
+        .exec(BoxCommand::new("touch").args(["/proof"]))
+        .await
+        .unwrap();
+    assert_eq!(marker.wait().await.unwrap().exit_code, 0);
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let launcher = PidFileReader::at(pid_file_path(&home.path, &id))
+        .read()
+        .unwrap();
+    let pid = launcher.pid;
+    let path = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    let suffix = format!("boxlite/{id}");
+    let Some(group) = path
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .filter(|group| *group == suffix || group.ends_with(&format!("/{suffix}")))
+    else {
+        // A non-delegated host cannot run the owned-group teardown scenario.
+        handle.stop().await.unwrap();
+        runtime.remove(&id, false).await.unwrap();
+        eprintln!("requires a delegated Box cgroup, run under systemd-run --user --scope");
+        return;
+    };
+    let group = Path::new("/sys/fs/cgroup").join(group);
+    let members = std::fs::read_to_string(group.join("cgroup.procs")).unwrap();
+    assert!(
+        members.lines().count() >= 3,
+        "test requires a detached process tree"
+    );
+    // SAFETY: flags are zero. A successful call gives us a new owned descriptor.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    assert!(raw >= 0);
+    let fd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+    assert!(launcher.start_time.is_some());
+    assert_eq!(launcher.start_time, boxlite::util::process_start_time(pid));
+    // SAFETY: the verified launcher is pinned and no siginfo is supplied.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    assert_eq!(result, 0);
+    eprintln!("terminated launcher {pid} in test group {id}");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while runtime.get_info(&id).await.unwrap().unwrap().status != BoxStatus::Stopped {
+        if tokio::time::Instant::now() >= deadline {
+            let retry = handle.stop().await;
+            let _ = std::fs::write(group.join("cgroup.kill"), "1");
+            panic!("watcher did not settle the run: {retry:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    let survivors = box_proc_count(&id);
+    if survivors != 0 {
+        // A failing assertion must not strand the test VM in its own cgroup.
+        let _ = std::fs::write(group.join("cgroup.kill"), "1");
+    }
+    assert_eq!(survivors, 0, "stopped while detached processes were live");
+    if group.exists() {
+        assert!(
+            std::fs::read_to_string(group.join("cgroup.procs"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let restarted = runtime.get(&id).await.unwrap().unwrap();
+    restarted.start().await.unwrap();
+    let check = restarted
+        .exec(BoxCommand::new("test").args(["-e", "/proof"]))
+        .await
+        .unwrap();
+    assert_eq!(check.wait().await.unwrap().exit_code, 0);
+    runtime.remove(&id, true).await.unwrap();
+}
+
+#[tokio::test]
+async fn ipv4_detached_stop_after_dual_stack_opt_in() {
+    const REOPEN: &str = "BOXLITE_TEST_REOPEN_IPV4";
+    let open = |home_dir| {
+        BoxliteRuntime::new(BoxliteOptions {
+            home_dir,
+            image_registries: common::test_registries(),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    if let Ok(request) = std::env::var(REOPEN) {
+        let (path, id): (PathBuf, String) = serde_json::from_str(&request).unwrap();
+        let runtime = open(path);
+        let handle = runtime.get(&id).await.unwrap().unwrap();
+        let denied = handle.exec(BoxCommand::new("true")).await.err();
+        handle
+            .stop()
+            .await
+            .expect("stop must still reach the verified IPv4 shim");
+        assert!(
+            matches!(denied, Some(BoxliteError::Network(_))),
+            "{denied:?}"
+        );
+        assert_eq!(
+            runtime.get_info(&id).await.unwrap().unwrap().status,
+            BoxStatus::Stopped
+        );
+        return;
+    }
+    if std::env::var_os("BOXLITE_GCP_NETWORK").is_some()
+        || std::env::var("BOXLITE_GUEST_DUAL_STACK").as_deref() == Ok("1")
+    {
+        return;
+    }
+    let home = boxlite_test_utils::home::PerTestBoxHome::new();
+    let id = {
+        let runtime = open(home.path.clone());
+        let handle = runtime
+            .create(
+                boxlite::runtime::options::BoxOptions {
+                    detach: true,
+                    ..common::alpine_opts()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        handle.start().await.unwrap();
+        handle.id().to_string()
+    };
+    // A separate host process changes scope without racing other tests' environment.
+    let result = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "ipv4_detached_stop_after_dual_stack_opt_in",
+            "--nocapture",
+        ])
+        .env(REOPEN, serde_json::to_string(&(&home.path, &id)).unwrap())
+        .env("BOXLITE_GUEST_DUAL_STACK", "1")
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    let runtime = open(home.path.clone());
+    runtime.remove(&id, true).await.unwrap();
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

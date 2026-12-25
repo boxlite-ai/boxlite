@@ -280,18 +280,26 @@ async fn recovered_exit_does_not_wait_for_a_reused_pid() {
     .await
     .unwrap();
     drop(shim);
-    // Redirect OS lookups while keeping the original database run and verified start time.
+    // Model PID reuse consistently: all stored identities refer to the same
+    // numeric PID with the old start time. Only the OS sees the newer process.
+    let reused = crate::util::PidRecord {
+        pid: replacement.id().unwrap(),
+        ..record
+    };
+    crate::util::PidFileWriter::at(&layout.pid_file_path())
+        .unwrap()
+        .write_shim(&crate::util::ShimPidRecord::with_runtime_port_control(
+            reused,
+        ))
+        .unwrap();
+    {
+        let mut state = bx.state.write();
+        state.pid = Some(reused.pid);
+        runtime.box_manager.save_box(&config.id, &state).unwrap();
+    }
     runtime
         .watchers
-        .arm(
-            &bx,
-            &bx.state.read(),
-            None,
-            Some(crate::util::PidRecord {
-                pid: replacement.id().unwrap(),
-                ..record
-            }),
-        )
+        .arm(&bx, &bx.state.read(), None, Some(reused))
         .unwrap();
     wait_until(|| !runtime.watchers.is_watching(&config.id)).await;
     let row = runtime.list_info().await.unwrap().pop().unwrap();

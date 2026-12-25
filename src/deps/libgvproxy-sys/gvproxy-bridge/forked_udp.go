@@ -2,10 +2,8 @@ package main
 
 // forked_udp.go — UDP forwarding gated by the allow_net allowlist.
 //
-// Unlike the TCP path, this is not a fork of upstream's forwarder. The policy
-// check runs at the protocol-handler level, before upstream's forwarder
-// creates an endpoint, and allowed datagrams are handed to that forwarder
-// untouched — same shape as Tailscale's wrapUDPProtocolHandler.
+// Local IPv4 uses the upstream forwarder. Managed and native flows use
+// a bounded relay with a checked, connected peer.
 //
 // Traffic that never reaches here: upstream's DNS server (bound to
 // GatewayIP:53, services.go:62) and DHCP (bound to :67, dhcp.go:93) are
@@ -15,7 +13,9 @@ package main
 // In enabled mode, DNS stays outside allow_net destination matching.
 
 import (
+	"context"
 	"net"
+	"net/netip"
 	"sync"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
@@ -25,10 +25,9 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-// UDPWithFilter returns a UDP protocol handler that drops datagrams whose
-// destination is outside the allowlist and forwards the rest through
-// upstream's forwarder. Enabled snapshots without an allowlist delegate to
-// that forwarder; disabled snapshots consume the packet without forwarding.
+// UDPWithFilter delegates permitted local IPv4 traffic to the upstream
+// forwarder. Managed and IPv6 traffic must pass the relay's peer checks.
+// Disabled snapshots consume packets without opening a socket.
 func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 	natLock *sync.Mutex, snapshot snapshotSource) func(stack.TransportEndpointID, *stack.PacketBuffer) bool {
 
@@ -40,6 +39,23 @@ func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 			return true
 		}
 		filter := current.filter
+		dialer := current.dialer
+		if id.LocalAddress.Len() == 16 || (dialer != nil && dialer.guard.cloud) {
+			if dialer == nil || dialer.flows == nil || !udpDestinationAllowed(id.LocalAddress, id.LocalPort, filter) {
+				return true
+			}
+			ip, translated := resolveTCPDestination(id.LocalAddress, nat, natLock)
+			original, _ := netip.AddrFromSlice(ip)
+			peer, _ := netip.AddrFromSlice(translated.AsSlice())
+			target := egressTarget{PolicyIP: original.Unmap(), ConnectionIP: peer.Unmap(), Port: id.LocalPort, Protocol: "udp"}
+			if dialer.guard.denies(target.PolicyIP) || dialer.guard.denies(target.ConnectionIP) {
+				return true
+			}
+			dialer.flows.admit(s, id, pkt, target, func(ctx context.Context, destination egressTarget) (net.Conn, error) {
+				return dialer.dialTarget(ctx, "udp", destination)
+			})
+			return true
+		}
 		if filter == nil {
 			return upstream.HandlePacket(id, pkt)
 		}
@@ -69,8 +85,7 @@ func udpDestinationAllowed(dest tcpip.Address, port uint16, filter *AllowNetFilt
 	if linkLocalSubnet.Contains(dest) || dest == header.IPv4Broadcast {
 		return false
 	}
-	addr4 := dest.As4()
-	ip := net.IP(addr4[:])
+	ip := net.IP(dest.AsSlice())
 	return !filter.requiresName(port) && !filter.deniesAddress(ip, port) && filter.admitsAddress(ip, port)
 }
 
