@@ -1,0 +1,526 @@
+// Copyright 2026 BoxLite AI
+// SPDX-License-Identifier: AGPL-3.0
+
+import { exportJWK, generateKeyPair, SignJWT } from 'jose'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { DataSource } from 'typeorm'
+import { SealingKeys } from '../common/utils/sealed'
+import type { TypedConfigService } from '../config/typed-config.service'
+import { AddAgentAccounts1798203600000 } from '../migrations/pre-deploy/1798203600000-add-agent-accounts-migration'
+import { OrganizationUserRemovedEvent } from '../organization/events/organization-user-removed.event'
+import { AccountNotConnected, AgentAccountsService, type Person } from './agent-accounts.service'
+import { OPENAI_API, OpenAiClient } from './openai.client'
+
+const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
+const schema = `agent_accounts_${process.pid}_${randomUUID().replaceAll('-', '')}`
+const REDIRECT = 'http://127.0.0.1:3001/api/agent-accounts/chatgpt/callback'
+
+/** OpenAI's side: every code and refresh token works once, and `requests` records what it was sent. */
+class FakeOpenAi {
+  server!: Server
+  url!: string
+  private keys!: Awaited<ReturnType<typeof generateKeyPair>>
+  requests: { path: string; form: URLSearchParams; bearer?: string }[] = []
+  codes = new Map<string, { challenge: string; nonce: string; subject: string }>()
+  live = new Set<string>()
+  valid = new Set<string>()
+  scope = 'openid chatgpt.tokens.use.direct'
+  audience?: string
+  onRefresh: 'answer' | 'hang up' | 503 = 'answer'
+  onRevoke = 200
+  /** What `/models` answers to every credential, a renewed one too. */
+  refusal?: 401 | 403
+  hold?: Promise<void>
+
+  async start() {
+    this.keys = await generateKeyPair('RS256')
+    const jwk = { ...(await exportJWK(this.keys.publicKey)), kid: 'k', alg: 'RS256' }
+    this.server = createServer(async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(chunk as Buffer)
+      const form = new URLSearchParams(Buffer.concat(chunks).toString())
+      const path = String(req.url)
+      const bearer = req.headers.authorization?.replace('Bearer ', '')
+      this.requests.push({ path, form, bearer })
+      const answer = (status: number, body: unknown) =>
+        res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+      if (path.endsWith('/jwks.json')) return answer(200, { keys: [jwk] })
+      if (path.endsWith('/revoke')) return answer(this.onRevoke, {})
+      if (path === '/models') {
+        if (this.refusal) return answer(this.refusal, {})
+        if (!this.valid.has(bearer ?? '')) return answer(401, { detail: 'no' })
+        return answer(
+          200,
+          bearer?.startsWith('sk-')
+            ? { data: [{ id: 'gpt-6' }] }
+            : {
+                models: [
+                  { slug: 'gpt-6.2-sol', visibility: 'list' },
+                  { slug: 'gpt-secret', visibility: 'hide' },
+                ],
+              },
+        )
+      }
+      if (form.get('grant_type') === 'refresh_token') {
+        await this.hold
+        if (this.onRefresh === 503) return answer(503, {})
+        if (!this.live.delete(form.get('refresh_token') ?? '')) return answer(400, { error: 'refresh_token_reused' })
+        if (this.onRefresh === 'hang up') return res.destroy()
+        return answer(200, await this.tokens(form.get('client_id') ?? '', '', 'ana@openai'))
+      }
+      const code = this.codes.get(form.get('code') ?? '')
+      this.codes.delete(form.get('code') ?? '')
+      const challenge = createHash('sha256')
+        .update(form.get('code_verifier') ?? '')
+        .digest('base64url')
+      if (code?.challenge !== challenge) return answer(400, { error: 'invalid_grant' })
+      return answer(200, await this.tokens(form.get('client_id') ?? '', code.nonce, code.subject))
+    })
+    await new Promise<void>((done) => this.server.listen(0, '127.0.0.1', done))
+    this.url = `http://127.0.0.1:${(this.server.address() as AddressInfo).port}`
+  }
+  /** The person approves in the browser, and OpenAI sends back a code. */
+  approve(signInUrl: string, subject = 'ana@openai') {
+    const sent = Object.fromEntries(new URL(signInUrl).searchParams)
+    const code = randomBytes(8).toString('hex')
+    this.codes.set(code, { challenge: sent.code_challenge, nonce: sent.nonce, subject })
+    return { code, state: sent.state, clientId: 'oaiapp_ana' }
+  }
+  private async tokens(clientId: string, nonce: string, subject: string) {
+    const access = `access-${randomBytes(6).toString('hex')}`
+    const refresh = `refresh-${randomBytes(6).toString('hex')}`
+    this.valid.add(access)
+    this.live.add(refresh)
+    const idToken = await new SignJWT({ nonce })
+      .setProtectedHeader({ alg: 'RS256', kid: 'k' })
+      .setSubject(subject)
+      .setIssuer(this.url)
+      .setAudience(this.audience ?? clientId)
+      .setExpirationTime('1h')
+      .sign(this.keys.privateKey)
+    return { access_token: access, refresh_token: refresh, id_token: idToken, expires_in: 3600, scope: this.scope }
+  }
+  sent = (path: string, field: string) =>
+    this.requests.filter((r) => r.path.endsWith(path) && r.form.get(field)).map((r) => r.form.get(field))
+}
+
+describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', () => {
+  let db: DataSource
+  let openai: FakeOpenAi
+  let service: AgentAccountsService
+  const org = randomUUID()
+  const ana: Person = { organizationId: org, userId: 'ana' }
+  const ben: Person = { organizationId: org, userId: 'ben' }
+  const key = randomBytes(32).toString('base64')
+
+  /** One API instance. */
+  const instance = (settings: Record<string, string | undefined> = {}) => {
+    const values: Record<string, string | undefined> = {
+      'agentAccounts.encryptionKeys': key,
+      'agentAccounts.openaiRedirectUri': REDIRECT,
+      'agentAccounts.openaiApiUrl': openai.url,
+      ...settings,
+    }
+    const read = (name: string) => values[name]
+    const made = new AgentAccountsService(
+      db,
+      { get: read, getOrThrow: read } as unknown as TypedConfigService,
+      Object.assign(new OpenAiClient(), { auth: openai.url }),
+    )
+    // ChatGPT tokens only go to OpenAI's real address, which this test must not call.
+    jest.spyOn(made as unknown as { api: () => string }, 'api').mockReturnValue(openai.url)
+    return made
+  }
+  const signIn = async (who = ana) => service.completeSignIn(who, openai.approve(await service.startSignIn(who)))
+  const expireSoon = () => db.query('UPDATE agent_account SET renew_at = now()')
+  const chatgpt = async (who = ana) => (await service.list(who)).find((account) => account.provider === 'chatgpt')
+  const refused = { status: 409 }
+
+  beforeAll(async () => {
+    openai = new FakeOpenAi()
+    await openai.start()
+    db = await new DataSource({
+      type: 'postgres',
+      host: process.env.DB_HOST,
+      port: Number(process.env.DB_PORT || 5432),
+      username: process.env.DB_USERNAME,
+      password: process.env.DB_PASSWORD,
+      database: process.env.DB_DATABASE,
+      extra: { options: `-c search_path=${schema}` },
+    }).initialize()
+    await db.query(`CREATE SCHEMA "${schema}"`)
+    await db.query('CREATE TABLE organization (id uuid PRIMARY KEY)')
+    await db.query('INSERT INTO organization VALUES ($1)', [org])
+    await db.query('CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar)')
+    const runner = db.createQueryRunner()
+    await new AddAgentAccounts1798203600000().up(runner)
+    await runner.release()
+  })
+  afterAll(async () => {
+    openai?.server.closeAllConnections()
+    openai?.server.close()
+    if (!db?.isInitialized) return
+    await db.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
+    await db.destroy()
+  })
+  beforeEach(async () => {
+    await db.query('TRUNCATE agent_account, agent_account_attempt, organization_user')
+    await db.query(`INSERT INTO organization_user VALUES ($1, 'ana'), ($1, 'ben')`, [org])
+    Object.assign(openai, { requests: [], scope: 'openid chatgpt.tokens.use.direct', audience: undefined })
+    Object.assign(openai, { onRefresh: 'answer', onRevoke: 200, hold: undefined, refusal: undefined })
+    openai.live.clear()
+    openai.valid.clear()
+    service = instance()
+  })
+
+  it('connects ChatGPT for one person, and never shows or stores a readable token', async () => {
+    const url = new URL(await service.startSignIn(ana))
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({
+      client_id: 'dynamic_agent_client',
+      agent_name_hint: 'BoxLite',
+      redirect_uri: REDIRECT,
+      resource: OPENAI_API,
+      code_challenge_method: 'S256',
+      ext_agent_host_id: expect.stringMatching(/^urn:uuid:[0-9a-f-]{36}$/),
+    })
+    await service.completeSignIn(ana, openai.approve(url.href))
+    expect(await chatgpt()).toEqual({
+      provider: 'chatgpt',
+      status: 'connected',
+      connected_at: expect.any(String),
+      expires_at: expect.any(String),
+      models: { codex: ['gpt-6.2-sol'], opencode: ['openai/gpt-6.2-sol'] },
+    })
+    expect(await chatgpt(ben)).toMatchObject({ status: 'none' })
+    const { token } = await service.credential(ana, 'chatgpt')
+    const shown = JSON.stringify([await service.list(ana), await db.query('SELECT * FROM agent_account')])
+    for (const secret of [token, ...openai.live]) expect(shown).not.toContain(secret)
+  })
+
+  it('completes a sign-in once, in time, and only for the person who started it', async () => {
+    const answer = openai.approve(await service.startSignIn(ana))
+    await expect(service.completeSignIn(ben, answer)).rejects.toMatchObject(refused)
+    await expect(service.completeSignIn({ ...ana, organizationId: randomUUID() }, answer)).rejects.toMatchObject(
+      refused,
+    )
+    expect(openai.requests).toEqual([])
+    await service.completeSignIn(ana, answer)
+    await expect(service.completeSignIn(ana, answer)).rejects.toMatchObject(refused)
+
+    await db.query('TRUNCATE agent_account')
+    const late = openai.approve(await service.startSignIn(ana))
+    await db.query('UPDATE agent_account_attempt SET expires_at = now()')
+    await expect(service.completeSignIn(ana, late)).rejects.toMatchObject(refused)
+    expect(await chatgpt()).toMatchObject({ status: 'none' })
+  })
+
+  it.each([
+    ['an ID token for another application', () => (openai.audience = 'oaiapp_other'), {}],
+    ['a sign-in that does not allow plan use', () => (openai.scope = 'openid'), {}],
+    ['an answer without the issued client ID', () => undefined, { clientId: undefined }],
+    ['an answer to another attempt', () => undefined, { code: 'other' }],
+  ])('refuses %s', async (_, prepare, change) => {
+    const answer = openai.approve(await service.startSignIn(ana))
+    prepare()
+    await expect(service.completeSignIn(ana, { ...answer, ...change })).rejects.toMatchObject(refused)
+    expect(await chatgpt()).toMatchObject({ status: 'none' })
+  })
+
+  it('refuses an ID token made for another sign-in', async () => {
+    const answer = openai.approve(await service.startSignIn(ana))
+    Object.assign(openai.codes.get(answer.code) ?? {}, { nonce: 'other' })
+    await expect(service.completeSignIn(ana, answer)).rejects.toMatchObject(refused)
+  })
+
+  it('renews a token once for requests that wait on two API instances', async () => {
+    await signIn()
+    const old = await service.credential(ana, 'chatgpt')
+    await expireSoon()
+    const other = instance()
+    const tokens = await Promise.all(
+      [service, service, other, other].map(async (api) => (await api.credential(ana, 'chatgpt')).token),
+    )
+    expect(new Set(tokens).size).toBe(1)
+    expect(tokens[0]).not.toBe(old.token)
+    // A provider that refuses the old token early leads to the same new one.
+    expect((await other.credential(ana, 'chatgpt', old.token)).token).toBe(tokens[0])
+    expect(openai.sent('/token', 'refresh_token')).toHaveLength(1)
+  })
+
+  it('renews once when two instances see the same token refused', async () => {
+    await signIn()
+    const { token } = await service.credential(ana, 'chatgpt')
+    const [a, b] = await Promise.all([service, instance()].map((api) => api.credential(ana, 'chatgpt', token)))
+    expect(a.token).toBe(b.token)
+    expect(a.token).not.toBe(token)
+    expect(openai.sent('/token', 'refresh_token')).toHaveLength(1)
+  })
+
+  it('asks for a new sign-in when the new token was lost, and never repeats the old one', async () => {
+    await signIn()
+    await expireSoon()
+    openai.onRefresh = 'hang up'
+    await expect(service.credential(ana, 'chatgpt')).rejects.toBeInstanceOf(AccountNotConnected)
+    openai.onRefresh = 'answer'
+    await expect(instance().credential(ana, 'chatgpt')).rejects.toBeInstanceOf(AccountNotConnected)
+    expect(openai.sent('/token', 'refresh_token')).toHaveLength(1)
+    expect(await chatgpt()).toMatchObject({ status: 'expired' })
+
+    // The next sign-in is for the same installation, and must be the same ChatGPT account.
+    const url = await service.startSignIn(ana)
+    expect(new URL(url).searchParams.get('client_id')).toBe('oaiapp_ana')
+    expect(new URL(url).searchParams.get('id_token_hint')).toBeTruthy()
+    await expect(service.completeSignIn(ana, openai.approve(url, 'someone@openai'))).rejects.toThrow('different')
+    expect(openai.sent('/revoke', 'token')).toHaveLength(1)
+    await signIn()
+    expect(await chatgpt()).toMatchObject({ status: 'connected' })
+  })
+
+  it('keeps the account while OpenAI is down', async () => {
+    await signIn()
+    await expireSoon()
+    openai.onRefresh = 503
+    await expect(service.credential(ana, 'chatgpt')).rejects.toMatchObject({ status: 503 })
+    openai.onRefresh = 'answer'
+    await expect(service.credential(ana, 'chatgpt')).resolves.toBeDefined()
+  })
+
+  it('asks for a new sign-in, and ends the session, when OpenAI refuses the renewed token too', async () => {
+    await signIn()
+    openai.refusal = 401
+    for (let i = 0; i < 3; i++) await expect(service.test(ana, 'chatgpt')).rejects.toBeInstanceOf(AccountNotConnected)
+    expect(await chatgpt()).toMatchObject({ status: 'expired', models: { codex: [] } })
+    expect(openai.sent('/token', 'refresh_token')).toHaveLength(1)
+    expect(openai.sent('/revoke', 'token')).toEqual([...openai.live])
+  })
+
+  it('keeps an account that a newer sign-in replaced while the old token was refused', async () => {
+    await signIn()
+    const { token } = await service.credential(ana, 'chatgpt')
+    await signIn()
+    await service.giveUp(ana, 'chatgpt', token)
+    expect(await chatgpt()).toMatchObject({ status: 'connected' })
+    expect(openai.sent('/revoke', 'token')).toEqual([])
+  })
+
+  it.each(['chatgpt', 'openai'] as const)('keeps a %s account that a policy or a region blocks', async (provider) => {
+    await signIn()
+    openai.valid.add('sk-right')
+    await service.connectKey(ana, 'sk-right')
+    openai.refusal = 403
+    for (let i = 0; i < 3; i++)
+      await expect(service.test(ana, provider)).rejects.toMatchObject({
+        status: 409,
+        message: 'The model provider does not let this account list its models.',
+      })
+    openai.refusal = undefined
+    await service.test(ana, provider)
+    expect((await service.list(ana)).find((one) => one.provider === provider)).toMatchObject({ status: 'connected' })
+    expect(openai.sent('/token', 'refresh_token')).toEqual([])
+  })
+
+  it('stays removed when a renewal was running, and ends the newest session', async () => {
+    await signIn()
+    await expireSoon()
+    let release = () => undefined as void
+    openai.hold = new Promise((done) => (release = done))
+    const renewal = service.credential(ana, 'chatgpt').catch(() => undefined)
+    while (!openai.sent('/token', 'refresh_token').length) await new Promise((next) => setTimeout(next, 5))
+    const removal = service.remove(ana, 'chatgpt')
+    release()
+    await renewal
+    expect(await removal).toBe(true)
+    expect(openai.sent('/revoke', 'token')).toEqual([...openai.live])
+    expect(await chatgpt()).toMatchObject({ status: 'none' })
+    await expect(service.credential(ana, 'chatgpt')).rejects.toBeInstanceOf(AccountNotConnected)
+  })
+
+  it('deletes the account and says so when OpenAI did not confirm', async () => {
+    await signIn()
+    openai.onRevoke = 500
+    expect(await service.remove(ana, 'chatgpt')).toBe(false)
+    expect(await db.query('SELECT 1 FROM agent_account')).toEqual([])
+  })
+
+  it('takes an API key that works, and drops it once it is refused', async () => {
+    await expect(service.connectKey(ana, 'sk-wrong')).rejects.toMatchObject({ status: 400 })
+    openai.valid.add('sk-right')
+    await service.connectKey(ana, 'sk-right')
+    const account = async () => (await service.list(ana)).find(({ provider }) => provider === 'openai')
+    expect(await account()).toMatchObject({ status: 'connected', models: { opencode: ['openai/gpt-6'] } })
+    expect(JSON.stringify(await db.query('SELECT * FROM agent_account'))).not.toContain('sk-right')
+    openai.valid.clear()
+    await expect(service.test(ana, 'openai')).rejects.toBeInstanceOf(AccountNotConnected)
+    expect(await account()).toMatchObject({ status: 'expired', models: { opencode: [] } })
+  })
+
+  it('cannot be used by copying the row to another person', async () => {
+    await signIn()
+    await db.query(`INSERT INTO agent_account SELECT org_id, 'ben', provider, credential, status FROM agent_account`)
+    await expect(service.credential(ben, 'chatgpt')).rejects.toBeInstanceOf(AccountNotConnected)
+    expect(await chatgpt(ben)).toMatchObject({ status: 'expired' })
+  })
+
+  describe('replacing the encryption key', () => {
+    const next = randomBytes(32).toString('base64')
+    const using = (...keys: string[]) => instance({ 'agentAccounts.encryptionKeys': keys.join(',') })
+    const stored = () => db.query('SELECT provider, credential FROM agent_account ORDER BY provider')
+
+    it('keeps every account while the key changes, and then needs the old key no more', async () => {
+      await signIn()
+      openai.valid.add('sk-right')
+      await service.connectKey(ana, 'sk-right')
+      const { token } = await service.credential(ana, 'chatgpt')
+
+      const both = using(next, key)
+      expect((await both.credential(ana, 'chatgpt')).token).toBe(token)
+      await expect(using(next).credential(ana, 'chatgpt')).rejects.toBeInstanceOf(AccountNotConnected)
+
+      await both.reseal()
+      const resealed = await stored()
+      for (const other of [using(next), using(key, next)]) {
+        expect((await other.credential(ana, 'chatgpt')).token).toBe(token)
+        expect((await other.credential(ana, 'openai')).token).toBe('sk-right')
+      }
+      await expect(service.credential(ana, 'chatgpt')).rejects.toBeInstanceOf(AccountNotConnected)
+      await both.reseal()
+      expect(await stored()).toEqual(resealed)
+    })
+
+    it('does not bring back a token that a renewal replaced meanwhile', async () => {
+      await signIn()
+      const both = using(next, key)
+      const query = db.query.bind(db)
+      // The renewal happens after the job has read the row, and before it writes.
+      const read = jest.spyOn(db, 'query').mockImplementationOnce(async (sql: string, values?: unknown[]) => {
+        const rows = await query(sql, values)
+        await query('UPDATE agent_account SET renew_at = now()')
+        await service.credential(ana, 'chatgpt')
+        return rows
+      })
+      await both.reseal()
+      read.mockRestore()
+      expect(openai.sent('/token', 'refresh_token')).toHaveLength(1)
+      // The refresh token still works only when the row holds the newest one.
+      await expireSoon()
+      const { token } = await both.credential(ana, 'chatgpt')
+      expect(openai.valid.has(token)).toBe(true)
+      expect(openai.sent('/token', 'refresh_token')).toHaveLength(2)
+    })
+
+    it('leaves an account alone when no key opens it', async () => {
+      await signIn()
+      const before = await stored()
+      await using(next).reseal()
+      expect(await stored()).toEqual(before)
+    })
+
+    it('stays the same host to OpenAI', async () => {
+      const host = async (by: AgentAccountsService, who = ana) =>
+        new URL(await by.startSignIn(who)).searchParams.get('ext_agent_host_id')
+      const first = await host(service)
+      expect(first).toMatch(/^urn:uuid:[0-9a-f-]{36}$/)
+      expect(await host(using(next), ben)).toBe(first)
+    })
+
+    it.each(['', 'short', `${key},`, `${key},short`])('refuses the list %j', (list) => {
+      expect(() => new SealingKeys(list, 'KEYS')).toThrow('KEYS must be')
+    })
+  })
+
+  it('is not saved for a person who left during the sign-in, and ends that session', async () => {
+    const answer = openai.approve(await service.startSignIn(ana))
+    openai.valid.add('sk-right')
+    const leaving = db.createQueryRunner()
+    await leaving.startTransaction()
+    await leaving.query(`DELETE FROM organization_user WHERE "userId" = 'ana'`)
+    const outcome = (attempt: Promise<void>) =>
+      attempt.then(
+        () => 'saved',
+        (error) => error.message,
+      )
+    const attempts = [service.completeSignIn(ana, answer), service.connectKey(ana, 'sk-right')].map(outcome)
+    // Both saves have to wait until the removal ends.
+    const waiting = () =>
+      db.query(`SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%INTO agent_account %'`)
+    const deadline = Date.now() + 2000
+    while ((await waiting()).length < 2 && Date.now() < deadline) await new Promise((next) => setTimeout(next, 10))
+    await leaving.commitTransaction()
+    await leaving.release()
+    const gone = 'You are not a member of this organization any more.'
+    expect(await Promise.all(attempts)).toEqual([gone, gone])
+    expect(await db.query('SELECT 1 FROM agent_account')).toEqual([])
+    expect(openai.sent('/revoke', 'token')).toEqual([...openai.live])
+  })
+
+  it('goes away with the membership, and only after that is saved', async () => {
+    await signIn()
+    await db.transaction(async (tx) => {
+      const event = new OrganizationUserRemovedEvent(tx, org, 'ana')
+      await service.handleUserRemoved(event)
+      expect(openai.sent('/revoke', 'token')).toEqual([])
+      await event.runAfterCommitTasks()
+    })
+    expect(openai.sent('/revoke', 'token')).toHaveLength(1)
+    expect(await chatgpt()).toMatchObject({ status: 'none' })
+  })
+})
+
+describe('which accounts are offered', () => {
+  const offered = async (settings: Record<string, string>) => {
+    const read = (name: string) => settings[name.replace('agentAccounts.', '')]
+    const config = { get: read, getOrThrow: read } as unknown as TypedConfigService
+    const db = { query: async () => [] } as unknown as DataSource
+    const accounts = await new AgentAccountsService(db, config, new OpenAiClient()).list({
+      organizationId: 'org',
+      userId: 'ana',
+    })
+    return Object.fromEntries(accounts.map(({ provider, status }) => [provider, status]))
+  }
+  const encryptionKeys = randomBytes(32).toString('base64')
+
+  it.each([
+    ['nothing without an encryption key', {}, 'unavailable', 'unavailable'],
+    ['API keys only without a sign-in address', { encryptionKeys }, 'unavailable', 'none'],
+    ['ChatGPT on the same computer', { encryptionKeys, openaiRedirectUri: REDIRECT }, 'none', 'none'],
+    [
+      'no ChatGPT on a hosted address that OpenAI has not approved',
+      { encryptionKeys, openaiRedirectUri: 'https://app.example.com/api/agent-accounts/chatgpt/callback' },
+      'unavailable',
+      'none',
+    ],
+    [
+      'no ChatGPT on a name that only looks local',
+      { encryptionKeys, openaiRedirectUri: 'http://127.0.0.1.example.com/callback' },
+      'unavailable',
+      'none',
+    ],
+    [
+      'ChatGPT on an approved hosted address',
+      { encryptionKeys, openaiRedirectUri: 'https://app.example.com/callback', openaiClientId: 'oaiapp_boxlite' },
+      'none',
+      'none',
+    ],
+  ])('offers %s', async (_, settings, chatgpt, openai) => {
+    expect(await offered(settings as Record<string, string>)).toEqual({
+      chatgpt,
+      openai,
+      claude: 'unavailable',
+      copilot: 'unavailable',
+    })
+  })
+
+  it('sends a ChatGPT token to OpenAI only, and a key to the server the operator chose', () => {
+    const read = () => 'http://127.0.0.1:11434/v1'
+    const service = new AgentAccountsService(
+      {} as DataSource,
+      { get: read } as unknown as TypedConfigService,
+      {} as never,
+    )
+    const { api } = service as unknown as { api: (provider: string) => string }
+    expect(api.call(service, 'chatgpt')).toBe(OPENAI_API)
+    expect(api.call(service, 'openai')).toBe(read())
+  })
+})

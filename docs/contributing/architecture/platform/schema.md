@@ -225,10 +225,10 @@ Every edge that crosses a plane boundary — including `box.organizationId`,
 the most widely joined column in the system — is a bare `uuid` or
 `character varying` column with no constraint behind it.
 
-The practical consequence: deleting an `organization` row cascades its roles,
-users, invitations, and role assignments, and leaves its boxes, API
-keys, audit entries, regions, volumes, usage history, and the organizations it
-referred pointing at an id that no longer resolves.
+Deleting an `organization` row cascades its roles, users, invitations, role
+assignments, and agent accounts. Its boxes, API keys, audit entries, regions,
+volumes, and usage history stay, and so do the organizations it referred. They
+then point at an id that no longer resolves.
 
 | From                                     | Column(s)                    | To                             | Enforcement | On delete |
 | ---------------------------------------- | ---------------------------- | ------------------------------ | ----------- | --------- |
@@ -469,6 +469,27 @@ because TypeORM clears its primary columns during removal.
 | `expiresAt`      | `timestamp`         | nullable                         |
 
 **Index:** `api_key_org_user_idx (organizationId, userId)`.
+
+### `agent_account`
+
+A model account that one person connected for their own agents in one organization. See
+[Agent accounts](../../../../apps/api/README.md#agent-accounts).
+
+| Column | Type | Notes |
+| ------ | ---- | ----- |
+| `org_id` | `uuid` | references `organization`, cascades |
+| `user_id` | `character varying` | the person; the key is (`org_id`, `user_id`, `provider`) |
+| `provider` | `text` | `chatgpt` \| `openai` |
+| `credential` | `text` | encrypted; starts with the ID of the key that encrypted it |
+| `status` | `text` | `connected` \| `expired` |
+| `connected_at` | `timestamptz` | default `now()` |
+| `renew_at` | `timestamptz` | nullable; when the access token is due for renewal |
+| `expires_at` | `timestamptz` | nullable; when the person has to sign in again |
+
+Two small tables serve the ChatGPT sign-in:
+
+- `agent_account_attempt` holds a sign-in under way: `state_hash` (key), `org_id`, `user_id`, the encrypted `attempt` and `expires_at`.
+- `agent_account_host` holds one row, the `id` by which OpenAI knows this installation.
 
 ### `audit_log`
 

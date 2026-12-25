@@ -1053,6 +1053,13 @@ const configuration = {
     // if legitimate startups ever get closed out ahead of their own callback.
     startConfirmationStallSeconds: parseInt(process.env.BOX_SYNC_START_CONFIRMATION_STALL_SECONDS || '60', 10),
   },
+  agentAccounts: {
+    encryptionKeys: process.env.AGENT_ACCOUNT_ENCRYPTION_KEYS,
+    // Where an API key is used. A local stack can name any server that speaks OpenAI's Responses API.
+    openaiApiUrl: process.env.OPENAI_API_URL || undefined,
+    openaiClientId: process.env.OPENAI_SIGN_IN_CLIENT_ID || undefined,
+    openaiRedirectUri: process.env.OPENAI_SIGN_IN_REDIRECT_URI || undefined,
+  },
   ci: {
     schedulerGeneration: process.env.CI_SCHEDULER_GENERATION,
     workerGroup: process.env.CI_WORKER_GROUP_NAME || 'boxlite-ci-runner',

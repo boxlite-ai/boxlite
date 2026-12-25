@@ -328,6 +328,44 @@ schema and drops it afterward; it skips without `DB_HOST`. Authentication guards
 and enrichment dependencies are replaced in this harness, so it does not establish
 credential-policy enforcement or deployed infrastructure behavior.
 
+## Agent accounts
+
+A person connects their own ChatGPT subscription or OpenAI API key once, and only their agents use it.
+The routes exist while `AGENTS_CONSOLE_ENABLED=true`.
+
+| Route under `/v1/{organizationId}` | Result |
+| --- | --- |
+| `GET /agent-accounts` | The caller's accounts, their state and the models each agent can run |
+| `POST /agent-accounts/chatgpt/connect` | `{url}`, where the person signs in |
+| `POST /agent-accounts/chatgpt/complete` | Takes `code`, `state` and `client_id` from the caller's own browser |
+| `POST /agent-accounts/openai/connect` | Takes `{key}`, tries it, then saves it |
+| `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | Test, and remove. `{revoked: false}` means OpenAI did not confirm the end of the session |
+
+No response or log contains a credential. For example, Ana's list shows `"status": "connected"`, and Ben's shows `"none"`.
+
+| Setting | Use |
+| --- | --- |
+| `AGENT_ACCOUNT_ENCRYPTION_KEYS` | Comma-separated keys, each the base64 of 32 random bytes. The first encrypts, and all of them decrypt. Without one no account is available |
+| `OPENAI_SIGN_IN_REDIRECT_URI` | This API's `/api/agent-accounts/chatgpt/callback`. Without it only API keys are available |
+| `OPENAI_SIGN_IN_CLIENT_ID` | The client ID OpenAI approved. Needed unless the redirect address is `http://127.0.0.1` |
+| `OPENAI_API_URL` | Where API keys are used, by default `https://api.openai.com/v1`. A ChatGPT token always goes to OpenAI |
+
+- **Sign-in:** a sign-in works once, for 15 minutes, and only for the person who started it.
+- **Storage:** each credential is encrypted for one person, organization and provider, so a copied row does not open.
+- **Renewal:** `credential()` locks the row, because each refresh token works once. If OpenAI's answer is lost, the account becomes `expired`.
+- **Refusal:** after a `401` the token is renewed once. If the new one is refused too, the account becomes `expired`. A `403` is a policy or region limit, so the account stays.
+- **Leaving:** a person who leaves the organization loses the account in the same transaction. A sign-in that was still running is not saved.
+- **Audit:** connecting and removing an account are recorded as `create` and `delete` of an `agent_account`.
+
+To replace the encryption key without asking anyone to connect again:
+
+1. Set `AGENT_ACCOUNT_ENCRYPTION_KEYS=OLD,NEW` and deploy, so every API instance can read both.
+2. Set it to `NEW,OLD` and deploy. An hourly job then encrypts the stored accounts with `NEW`.
+3. Wait for its log line `Sealed … accounts with the first key`, then for an hour without one. If the line keeps saying `no key opens 2`, those two accounts were lost earlier and do not hold you up.
+4. Set it to `NEW` and deploy. An account whose key is gone has to be connected again.
+
+To try it with a local model, set `OPENAI_API_URL=http://127.0.0.1:11434/v1` for Ollama and connect any key.
+
 ## Box lookup cache and exec admission snapshots
 
 Box lookups by ID, name and auth token are served through TypeORM query-result
