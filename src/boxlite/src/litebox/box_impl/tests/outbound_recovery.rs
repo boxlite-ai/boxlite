@@ -875,6 +875,56 @@ async fn outbound_cancel_during_put_keeps_lock_until_saved() {
 }
 
 #[tokio::test]
+async fn outbound_detached_writer_keeps_home_locked() {
+    use crate::runtime::lock::RuntimeLock;
+    for stage in ["put", "save", "rollback"] {
+        let (mut fixture, backend) = recording_box().await;
+        assert!(fixture.box_impl.config.options.detach);
+        let home = std::mem::replace(&mut fixture._temp_dir, tempfile::tempdir().unwrap());
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        if stage == "put" {
+            backend.0.lock().unwrap().applied = Some(barrier.clone());
+        } else {
+            Arc::get_mut(&mut fixture.box_impl)
+                .unwrap()
+                .outbound_before_persist = Some(barrier.clone());
+        }
+        if stage == "rollback" {
+            reject_save(&fixture.box_impl);
+        }
+        let bx = fixture.box_impl.clone();
+        let caller = tokio::spawn(async move { bx.update_outbound(disabled()).await });
+        let wait = || tokio::time::timeout(Duration::from_secs(5), barrier.wait());
+        wait().await.unwrap();
+        if stage == "rollback" {
+            backend.0.lock().unwrap().applied = Some(barrier.clone());
+            wait().await.unwrap();
+            wait().await.unwrap();
+        }
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        drop(fixture);
+        assert!(
+            matches!(RuntimeLock::acquire(home.path()), Err(BoxliteError::Internal(message))
+            if message.contains("already using directory")),
+            "home released during {stage}"
+        );
+        wait().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while RuntimeLock::acquire(home.path()).is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            backend.0.lock().unwrap().writes.len(),
+            if stage == "rollback" { 2 } else { 1 }
+        );
+    }
+}
+
+#[tokio::test]
 async fn outbound_cancel_during_put_queues_both_stop_and_replacement() {
     let (fixture, backend) = recording_box().await;
     let bx = &fixture.box_impl;
