@@ -806,16 +806,20 @@ it('does not show the text of a stopped turn as the reply to the next message', 
   expect(page()).not.toContain('Half a reply')
 })
 
-it('shows the stopped turn again when the next message could not be sent', async () => {
+it.each([
+  ['shows the stopped turn again', 'Half a reply', 'New text'],
+  ['shows the new reply that began all the same', 'New text', 'Half a reply'],
+])('%s when the next message could not be sent', async (_, shown, hidden) => {
   serveAgent({ provider: 'codex' })
-  let status = 'running'
+  let turn = { id: 't', status: 'running' }
   let connections = 0
   const answer = Promise.withResolvers<void>()
   server.use(
-    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json({ id: 't', status })),
+    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json(turn)),
     http.get(url('/boxes/b/agents/a/events'), async () => {
-      if (connections++) await delay('infinite')
-      const data = JSON.stringify({ kind: 'item/agentMessage/delta', data: { itemId: 'm', delta: 'Half a reply' } })
+      const delta = connections++ ? 'New text' : 'Half a reply'
+      if (connections > 1 && delta === hidden) await delay('infinite')
+      const data = JSON.stringify({ kind: 'item/agentMessage/delta', data: { itemId: delta, delta } })
       return new HttpResponse(
         new ReadableStream({ start: (out) => out.enqueue(new TextEncoder().encode(`data: ${data}\n\n`)) }),
       )
@@ -827,16 +831,21 @@ it('shows the stopped turn again when the next message could not be sent', async
   )
   await open(AGENT)
   await sees('Half a reply')
-  status = 'cancelled'
+  turn = { id: 't', status: 'cancelled' }
   await act(async () => void client.invalidateQueries())
   await until(() => expect(button('Send')).toBeTruthy())
   await type('Message', 'Then add docs')
   await click('Send')
   await until(() => expect(connections).toBe(2))
   expect(page()).not.toContain('Half a reply')
+  if (shown === 'New text') {
+    turn = { id: 't2', status: 'running' }
+    await sees(shown)
+  }
   answer.resolve()
   await until(() => expect(field('Message')).toBe('Then add docs'))
-  await sees('Half a reply')
+  await sees(shown)
+  expect(page()).not.toContain(hidden)
 })
 
 it('gives a message back when it could not be sent', async () => {
@@ -1152,6 +1161,21 @@ it('can close a new public link while the settings of the Box are still being re
   expect(button('Opening…')).toHaveProperty('disabled', true)
   await click('Stop sharing')
   await until(() => expect(mocks.revokeBoxTunnel).toHaveBeenCalledOnce())
+})
+
+it('does not say it is opening a link when inbound access is turned off later', async () => {
+  serveApp()
+  await open(OPENCODE)
+  await click('Preview')
+  await click('Make a public link')
+  await until(() => expect(button('Stop sharing')).toBeTruthy())
+  mocks.getBox.mockResolvedValue(inbound('disabled'))
+  await act(async () => void client.invalidateQueries())
+  await sees('This also turns on inbound access for the Box.')
+  mocks.getBox.mockReturnValue(new Promise(() => undefined))
+  await act(async () => void client.invalidateQueries())
+  expect(button('Opening…')).toBeFalsy()
+  expect(button('Make a public link')).toHaveProperty('disabled', false)
 })
 
 it('does not say that no link is open after a later one failed', async () => {

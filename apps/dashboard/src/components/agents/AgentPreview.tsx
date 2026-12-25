@@ -64,12 +64,13 @@ export function AgentPreview({ boxId, active, working }: { boxId: string; active
         if (!agreed) return
         await client.setBoxInboundMode(org, boxId, NetworkMode.ENABLED)
       }
-      return (await client.prepareBoxTunnel(org, boxId, port, true)).uri
+      const { uri } = await client.prepareBoxTunnel(org, boxId, port, true)
+      return { uri, at: Date.now() }
     },
     onMutate: () => {
       stop.reset()
     },
-    onSuccess: (uri, { port }) => uri && setLinks({ ...links, [port]: uri }),
+    onSuccess: (made, { port }) => made && setLinks({ ...links, [port]: made.uri }),
     // Inbound access can be on even when making the link failed. The link can be closed before this read ends.
     onSettled: () => void box.refetch(),
   })
@@ -82,8 +83,9 @@ export function AgentPreview({ boxId, active, working }: { boxId: string; active
   })
   // One at a time: a click for another port would lose track of the link this one makes or closes.
   const busy = share.isPending || stop.isPending
-  /** A new link shows once the page has read that inbound access is on. */
-  const opening = share.isPending || (!!share.data && !!closed && box.isFetching)
+  /** A new link shows once the page has read, after making it, that inbound access is on. */
+  const unread = !!share.data && box.dataUpdatedAt <= share.data.at
+  const opening = share.isPending || (unread && !!closed && box.isFetching)
   const port = ports.data?.find((item) => item === picked) ?? ports.data?.[0]
   const failure = share.error ?? stop.error ?? (ports.data ? null : ports.error) ?? (box.data ? null : box.error)
   const alert = failure && (
