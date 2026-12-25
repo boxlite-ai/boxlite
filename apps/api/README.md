@@ -231,12 +231,13 @@ previous key's holder through that window. `ENABLE_RUNNER_AUTH_CACHE=false` bypa
 without a redeploy.
 
 Box creation reads the [organization VMM and nesting policies](../../docs/contributing/architecture/platform/api.md#native-vmm-rollout-by-organization)
-together before checking warm-pool eligibility and again at dispatch. Reads
-queued for the same organization and stage can share a query until SQL starts.
-An earlier query cannot supply stale flags to a later admission.
+together before checking warm-pool eligibility and again at dispatch. Within
+one API process, concurrent requests for the same organization and stage share
+one query until it completes.
 
-Policy reads bypass the module cache, including when `ENABLE_API_MODULE_CACHE`
-enables caching for region lookups.
+Admission caches both flags for 60 seconds by default. Set `ENABLE_API_MODULE_CACHE=false`
+to disable this cache and region caching. Dispatch always bypasses the admission
+cache. Both stages still share concurrent reads when caching is disabled.
 
 ## Registration configuration
 

@@ -3,6 +3,7 @@ import { Reflector } from '@nestjs/core'
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger'
 import { Test } from '@nestjs/testing'
 import type { AddressInfo } from 'node:net'
+import { makeOrganizationService } from '../../../test/organization-service'
 import { AuditInterceptor } from '../../audit/interceptors/audit.interceptor'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { ReplayValidationPipe } from '../../common/replay-validation.pipe'
@@ -21,10 +22,7 @@ describe('Admin organization Native VMM over HTTP', () => {
     }),
   }
   const redis = { eval: jest.fn(async () => 1) }
-  const service = Object.assign(Object.create(OrganizationService.prototype), {
-    organizationRepository: repository,
-    redis,
-  })
+  const service = makeOrganizationService(repository, redis)
   const audit = { createLog: jest.fn().mockResolvedValue({ id: 'audit' }), updateLog: jest.fn() }
   let app: INestApplication
   let base: string

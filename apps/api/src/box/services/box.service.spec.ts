@@ -4,6 +4,7 @@
  */
 
 import { boxApiFailure } from '../../../test/http-failure'
+import { makeOrganizationService } from '../../../test/organization-service'
 import * as networkPolicy from '../runner-adapter/network-policy'
 import { ForbiddenException, NotFoundException } from '@nestjs/common'
 import { plainToInstance } from 'class-transformer'
@@ -31,7 +32,6 @@ import { RegistryCredentialService } from '../../registry/services/registry-cred
 import { CreateBoxDto as RestCreateBoxDto } from '../../boxlite-rest/dto/create-box.dto'
 import { createBoxToCreateBox } from '../../boxlite-rest/mappers/box-to-box.mapper'
 import { Context } from '../../common/context/context'
-import { OrganizationService } from '../../organization/services/organization.service'
 import { CreateBoxDto } from '../dto/create-box.dto'
 import { Organization } from '../../organization/entities/organization.entity'
 import { SecretServerClient } from './secret-server-client'
@@ -1413,13 +1413,8 @@ describe('BoxService inbound defaults', () => {
         const organizationRepository = {
           findOne: failure instanceof Error ? jest.fn().mockRejectedValue(failure) : jest.fn().mockResolvedValue(null),
         }
-        const organizationService = Object.create(OrganizationService.prototype)
-        Object.assign(organizationService, {
-          organizationRepository,
-          assertOrganizationIsNotSuspended: jest.fn(),
-          configService: { get: () => undefined },
-          pendingBoxPolicies: new Map(),
-        })
+        const organizationService = makeOrganizationService(organizationRepository)
+        organizationService.assertOrganizationIsNotSuspended = jest.fn()
         const { service, boxRepository } = makeCreateService({ organizationService })
         const creating = service.create(
           { name: 'missing-policy', image: 'alpine' },
@@ -1442,13 +1437,8 @@ describe('BoxService inbound defaults', () => {
       const organizationRepository = {
         findOne: jest.fn().mockResolvedValue({ id: organization.id, [flag]: enabled }),
       }
-      const organizationService = Object.create(OrganizationService.prototype)
-      Object.assign(organizationService, {
-        organizationRepository,
-        assertOrganizationIsNotSuspended: jest.fn(),
-        configService: { get: () => undefined },
-        pendingBoxPolicies: new Map(),
-      })
+      const organizationService = makeOrganizationService(organizationRepository)
+      organizationService.assertOrganizationIsNotSuspended = jest.fn()
       const { service, boxRepository, warmPoolService } = makeCreateService({
         organizationService,
         runnerService: { getRandomAvailableRunner: jest.fn().mockResolvedValue({ id: 'runner-1', apiVersion: '0' }) },

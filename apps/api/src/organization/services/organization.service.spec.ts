@@ -52,25 +52,37 @@ const makeService = (found: Organization | null) => {
 }
 
 describe('OrganizationService Box creation policy', () => {
-  it.each(['admission', 'dispatch'] as const)(
-    'reads the current flags at %s even with caching enabled',
-    async (stage) => {
-      const { service, organizationRepository, configService } = makeService(organization())
-      configService.get.mockReturnValue(true)
-      await expect(service.readBoxCreationPolicy('org-1', stage)).resolves.toEqual({
-        nativeVmmEnabled: false,
-        nestedVirtualizationEnabled: false,
-      })
-      organizationRepository.findOne.mockResolvedValue(organization({ nativeVmmEnabled: true }))
-      await expect(service.readBoxCreationPolicy('org-1', stage)).resolves.toEqual({
-        nativeVmmEnabled: true,
-        nestedVirtualizationEnabled: false,
-      })
-      expect(organizationRepository.findOne).toHaveBeenCalledTimes(2)
-    },
-  )
+  const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve))
 
-  it('batches only pending reads for the same organization and stage', async () => {
+  it.each([
+    ['admission', true],
+    ['admission', false],
+    ['dispatch', true],
+    ['dispatch', false],
+  ] as const)('shares an active %s query across callbacks with caching %s', async (stage, enabled) => {
+    const { service, organizationRepository, configService } = makeService(organization())
+    configService.get.mockReturnValue(enabled)
+    let release!: (row: Organization) => void
+    organizationRepository.findOne.mockReturnValueOnce(new Promise<Organization>((resolve) => (release = resolve)))
+
+    const reads = [service.readBoxCreationPolicy('org-1', stage)]
+    for (let i = 1; i < 24; i++) {
+      await nextTurn()
+      reads.push(service.readBoxCreationPolicy('ORG-1', stage))
+    }
+    release(organization({ nestedVirtualizationEnabled: true }))
+    const policies = await Promise.all(reads)
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(1)
+    expect(policies.every((policy) => policy.nestedVirtualizationEnabled)).toBe(true)
+
+    if (stage === 'dispatch' || !enabled) {
+      const next = await service.readBoxCreationPolicy('org-1', stage)
+      expect(next.nestedVirtualizationEnabled).toBe(false)
+      expect(organizationRepository.findOne).toHaveBeenCalledTimes(2)
+    }
+  })
+
+  it('shares queries only within the same organization and stage', async () => {
     const { service, organizationRepository } = makeService(organization())
     await Promise.all([
       service.readBoxCreationPolicy('org-1', 'admission'),
@@ -81,17 +93,57 @@ describe('OrganizationService Box creation policy', () => {
     expect(organizationRepository.findOne).toHaveBeenCalledTimes(3)
   })
 
-  it('does not join a query started before another replica enabled Native', async () => {
-    const { service, organizationRepository } = makeService(organization({ nativeVmmEnabled: true }))
+  it('caches admission for 60 seconds while dispatch reads independently without refreshing admission', async () => {
+    const { service, organizationRepository, configService } = makeService(organization())
+    configService.get.mockReturnValue(true)
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(0)
+    try {
+      const admission = () => service.readBoxCreationPolicy('org-1', 'admission')
+      await expect(admission()).resolves.toHaveProperty('nativeVmmEnabled', false)
+      const updated = { nativeVmmEnabled: true, nestedVirtualizationEnabled: true }
+      organizationRepository.findOne.mockResolvedValue(organization(updated))
+      clock.mockReturnValue(59_999)
+      await expect(service.readBoxCreationPolicy('org-1', 'dispatch')).resolves.toEqual(updated)
+      await expect(admission()).resolves.toEqual({ nativeVmmEnabled: false, nestedVirtualizationEnabled: false })
+      clock.mockReturnValue(60_000)
+      await expect(admission()).resolves.toEqual(updated)
+      expect(organizationRepository.findOne).toHaveBeenCalledTimes(3)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it.each([
+    ['setNativeVmmEnabled', 'nativeVmmEnabled'],
+    ['setNestedVirtualizationEnabled', 'nestedVirtualizationEnabled'],
+  ] as const)('evicts cached admission on %s and prevents late reads from refilling it', async (setFlag, flag) => {
+    const { service, organizationRepository, configService } = makeService(organization())
+    configService.get.mockReturnValue(true)
+    const admission = () => service.readBoxCreationPolicy('org-1', 'admission')
+    await expect(admission()).resolves.toHaveProperty(flag, false)
+    await service[setFlag]('ORG-1', true)
     let release!: (row: Organization) => void
     organizationRepository.findOne.mockReturnValueOnce(new Promise<Organization>((resolve) => (release = resolve)))
-    const before = service.readBoxCreationPolicy('org-1', 'admission')
-    await Promise.resolve()
-    expect(organizationRepository.findOne).toHaveBeenCalledTimes(1)
-    const after = service.readBoxCreationPolicy('org-1', 'admission')
-    release(organization())
-    await expect(before).resolves.toHaveProperty('nativeVmmEnabled', false)
-    await expect(after).resolves.toHaveProperty('nativeVmmEnabled', true)
+    const pending = admission()
+    await nextTurn()
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(2)
+    await service[setFlag]('ORG-1', false)
+    await expect(admission()).resolves.toHaveProperty(flag, false)
+    release(organization({ [flag]: true }))
+    await expect(pending).resolves.toHaveProperty(flag, true)
+    await expect(admission()).resolves.toHaveProperty(flag, false)
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(3)
+  })
+
+  it.each(['admission', 'dispatch'] as const)('retries %s after a shared read fails', async (stage) => {
+    const { service, organizationRepository, configService } = makeService(organization())
+    configService.get.mockReturnValue(true)
+    const read = () => service.readBoxCreationPolicy('org-1', stage)
+    const failure = new Error('database unavailable')
+    organizationRepository.findOne.mockRejectedValueOnce(failure)
+    await Promise.all([expect(read()).rejects.toBe(failure), expect(read()).rejects.toBe(failure)])
+    await expect(read()).resolves.toHaveProperty('nativeVmmEnabled', false)
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(2)
   })
 })
 

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { DataSource, Repository } from 'typeorm'
+import { makeOrganizationService } from '../../test/organization-service'
 import { CustomNamingStrategy } from '../common/utils/naming-strategy.util'
 import { Organization } from '../organization/entities/organization.entity'
 import { OrganizationRole } from '../organization/entities/organization-role.entity'
@@ -53,16 +54,7 @@ describeWithDatabase('Organization Box creation policies (real PostgreSQL)', () 
     } finally {
       await runner.release()
     }
-    service = Object.create(OrganizationService.prototype)
-    // The writers under test invalidate the access caches after they save; the
-    // service holds those collaborators as instance fields that `Object.create` skips.
-    Object.assign(service, {
-      organizationRepository: organizations,
-      activeJobs: new Set(),
-      configService: { get: () => undefined },
-      pendingBoxPolicies: new Map(),
-      redis: { eval: async () => 1 },
-    })
+    service = makeOrganizationService(organizations, { eval: async () => 1 })
   })
   beforeEach(async () => {
     organizationId = (await organizations.save({ name: randomUUID(), createdBy: 'owner' })).id

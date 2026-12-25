@@ -24,10 +24,18 @@ log, and leaves nested virtualization unchanged. Unknown organizations return 40
 | Repeated create for an existing Box | Use the saved VMM, even if the organization setting changed. |
 | Stop and start | Keep the saved configuration. |
 
-Each stage reads PostgreSQL directly. A failed policy read aborts that stage.
+Within one API process, concurrent requests for the same organization share a
+PostgreSQL query until it completes. Admission and dispatch use separate queries.
+A failed read aborts that stage and the next request can retry.
 
-An admission that started reading before a policy update can finish under its
-earlier decision. A fresh admission after the update sees the new value on every replica.
+Admission caches both flags for 60 seconds unless `ENABLE_API_MODULE_CACHE=false`.
+Updating either flag evicts the local entry and prevents new local requests from
+joining earlier reads. Other replicas can still claim a warm libkrun Box until
+their cached admission expires.
+
+Dispatch bypasses the admission cache. If another replica disables nesting while
+a dispatch query is in flight, requests joining that query can still receive the
+earlier permission. The next independent query sees the change.
 
 ### Deployment and rollback
 
@@ -69,10 +77,10 @@ permission. PUT requires a strict boolean and rejects unknown properties.
 Unknown organizations return 404; audit records identify the target organization
 and administrator. Other organization writers update only their owned fields.
 
-At actual create dispatch, including UNKNOWN-state creation replay, the API reads
-current uncached organization policy and checks the selected Runner under the
-health deadline. Failed organization reads remain errors; capability discovery
-failures leave nesting off without affecting the VMM. Allowlisted creates bypass ordinary warm VMs.
+At create dispatch, including UNKNOWN-state creation replay, the API uses the
+[shared dispatch query](#native-vmm-rollout-by-organization) and checks the selected
+Runner under the health deadline. Failed organization reads remain errors.
+Capability discovery failures leave nesting off without affecting the VMM.
 
 V0 reads live `/info`; V2 reads the uncached authenticated heartbeat and requires
 READY state with a report at most 60 seconds old. Runner rechecks authorization
@@ -87,7 +95,7 @@ compatibility rules remain unchanged.
 Start takes no new options or nesting parameter. It uses the saved Box configuration
 without querying organization policy. For example, enabling the organization does
 not upgrade an existing ordinary Box on stop/start; disabling it does not downgrade
-an existing nested Box. Future creates use the new policy. A previously nested Box
+an existing nested Box. A previously nested Box
 may fail to start if its assigned host later cannot provide the saved capability.
 
 The C start ABI, Rust default start, Go Start(ctx), CLI and other SDKs retain their

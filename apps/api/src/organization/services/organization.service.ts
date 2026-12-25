@@ -44,6 +44,8 @@ import { setTimeout } from 'timers/promises'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { Singleflight } from '../../common/utils/singleflight.util'
+import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { RegionService } from '../../region/services/region.service'
 import { Region } from '../../region/entities/region.entity'
 import { RegionType } from '../../region/enums/region-type.enum'
@@ -76,7 +78,9 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
   private readonly logger = new Logger(OrganizationService.name)
   @InjectRedis() private readonly redis: Redis
   private defaultBoxLimitedNetworkEgress: boolean
-  private readonly pendingBoxPolicies = new Map<string, Promise<BoxCreationPolicy>>()
+  private readonly boxAdmissionCache = new TtlLruCache<string, BoxCreationPolicy>(1_000, 60_000)
+  private readonly boxPolicyReads = new Singleflight()
+  private boxPolicyGeneration = 0
   private organizationAccessCache?: OrganizationAccessCache
 
   constructor(
@@ -183,18 +187,21 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     if (!result.affected) {
       throw new NotFoundException(`Organization with ID ${organizationId} not found`)
     }
+    // Reads started before this write must neither serve new callers nor refill the cache.
+    this.boxPolicyGeneration++
+    this.boxAdmissionCache.delete(canonicalOrganizationId(organizationId))
     await invalidateOrganizationAccessCache(this.redis, organizationId)
   }
 
   @WithInstrumentation('organization.box_creation_policy')
   readBoxCreationPolicy(organizationId: string, stage: 'admission' | 'dispatch'): Promise<BoxCreationPolicy> {
-    const key = stage + ':' + canonicalOrganizationId(organizationId)
-    const pending = this.pendingBoxPolicies.get(key)
-    if (pending) return pending
+    const id = canonicalOrganizationId(organizationId)
+    const cacheEnabled = stage === 'admission' && this.configService.get('apiModuleCache.enabled') === true
+    const cached = cacheEnabled ? this.boxAdmissionCache.get(id) : undefined
+    if (cached) return Promise.resolve(cached)
 
-    // Share only queued reads. A create after an admin update must never join an older SQL query.
-    const read = Promise.resolve().then(async () => {
-      this.pendingBoxPolicies.delete(key)
+    const generation = this.boxPolicyGeneration
+    return this.boxPolicyReads.run(`${stage}:${generation}:${id}`, async () => {
       const organization = await this.organizationRepository.findOne({
         where: { id: organizationId },
         select: { id: true, nestedVirtualizationEnabled: true, nativeVmmEnabled: true },
@@ -206,13 +213,13 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
           code: 'internal',
         })
       }
-      return {
+      const policy = {
         nestedVirtualizationEnabled: organization.nestedVirtualizationEnabled === true,
         nativeVmmEnabled: organization.nativeVmmEnabled === true,
       }
+      if (cacheEnabled && generation === this.boxPolicyGeneration) this.boxAdmissionCache.set(id, policy)
+      return policy
     })
-    this.pendingBoxPolicies.set(key, read)
-    return read
   }
 
   async findByIds(organizationIds: string[]): Promise<Organization[]> {
