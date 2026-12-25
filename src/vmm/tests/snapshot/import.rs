@@ -63,14 +63,19 @@ fn machine(count: u8) -> MachineState {
         },
         devices: vec![],
         hotplug: None,
+        granted: count,
     }
 }
 
 fn snapshot(count: u32, payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    framed_snapshot(count, image::VERSION_V2, payload)
+}
+
+fn framed_snapshot(count: u32, version: u32, payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let ram = GuestRam::new(&[(GuestAddress(0), PAGE)]).unwrap();
     let mut state = Vec::new();
     let mut memory = Vec::new();
-    image::write_to(&mut state, &mut memory, count, payload, &ram, None).unwrap();
+    image::write_to(&mut state, &mut memory, count, version, payload, &ram, None).unwrap();
     (state, memory)
 }
 
@@ -183,7 +188,7 @@ fn malformed_headers_and_machine_records_fail_before_host_preparation() {
     for (offset, value) in [
         (0, 0),   // magic
         (8, 1),   // legacy v1 version rejected
-        (8, 4),   // unknown future version
+        (8, 5),   // unknown future version
         (12, 0),  // zero vCPUs
         (12, 65), // too many vCPUs
         (12, 1),  // count disagrees with Postcard
@@ -233,6 +238,49 @@ fn malformed_headers_and_machine_records_fail_before_host_preparation() {
             io::ErrorKind::InvalidData
         );
     }
+}
+
+#[test]
+fn v4_keeps_each_cpu_record_and_a_strictly_partial_grant() {
+    for (count, granted) in [(2, 1), (64, 1), (64, 63)] {
+        let mut source = machine(count);
+        source.granted = granted;
+        let payload = source.encode().unwrap();
+        let (state, _) = framed_snapshot(count.into(), source.version(), &payload);
+        let mut reader = state.as_slice();
+        let header = image::Header::read(&mut reader).unwrap();
+        assert_eq!(header.version, image::VERSION_V4);
+        let restored = header.read_machine(&mut reader).unwrap();
+        assert_eq!(restored.granted, granted);
+        assert_eq!(restored.vcpus.len(), usize::from(count));
+        for record in restored.vcpus {
+            assert_eq!(record.state.regs.rax, u64::from(record.id) + 10);
+        }
+    }
+}
+
+#[test]
+fn v4_rejects_invalid_grants_and_records_before_host_preparation() {
+    let mut source = machine(4);
+    source.granted = 2;
+    let payload = source.encode().unwrap();
+    let reject = |bytes: &[u8]| {
+        let (state, _) = framed_snapshot(4, image::VERSION_V4, bytes);
+        let error = reject_before_host_prepare(state.as_slice());
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        error.to_string()
+    };
+    for invalid in [0, 4, 5, u8::MAX] {
+        let mut corrupt = payload.clone();
+        *corrupt.last_mut().unwrap() = invalid;
+        assert!(reject(&corrupt).contains("vCPU grant"));
+    }
+    reject(&payload[..payload.len() - 1]);
+    let mut trailing = payload;
+    trailing.push(0);
+    assert!(reject(&trailing).contains("trailing bytes"));
+    source.vcpus[3].id = 2;
+    assert!(reject(&source.encode().unwrap()).contains("contiguous and ordered"));
 }
 
 #[test]
@@ -608,8 +656,10 @@ fn hotplug_cross_validation_and_v3_header_rules_fail_before_prepare() {
     };
 
     // v3 without hotplug is rejected directly by v3 metadata validation.
-    let (mut s_v3, _) = snapshot(1, &postcard::to_allocvec(&machine(1)).unwrap());
-    s_v3[8..12].copy_from_slice(&3u32.to_le_bytes());
+    let v3_bytes = |m: &MachineState| {
+        postcard::to_allocvec(&(&m.vcpus, &m.platform, &m.devices, &m.hotplug)).unwrap()
+    };
+    let (s_v3, _) = framed_snapshot(1, image::VERSION_V3, &v3_bytes(&machine(1)));
     let err = reject_before_host_prepare(s_v3.as_slice());
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(
@@ -631,8 +681,7 @@ fn hotplug_cross_validation_and_v3_header_rules_fail_before_prepare() {
     // v3 with hotplug but without virtio-mem device is rejected by Header::read_machine.
     let mut m_orphan_hp = machine(1);
     m_orphan_hp.hotplug = Some(valid_hp.clone());
-    let (mut s_orphan, _) = snapshot(1, &m_orphan_hp.encode().unwrap());
-    s_orphan[8..12].copy_from_slice(&3u32.to_le_bytes());
+    let (s_orphan, _) = framed_snapshot(1, m_orphan_hp.version(), &m_orphan_hp.encode().unwrap());
     let orphan_header = image::Header::read(&mut s_orphan.as_slice()).unwrap();
     let err = orphan_header
         .read_machine(&mut &s_orphan[image::HEADER_LEN..])
@@ -655,14 +704,43 @@ fn hotplug_cross_validation_and_v3_header_rules_fail_before_prepare() {
     .unwrap_err();
     assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidData));
 
-    // MachineState::decode accepts v3 and rejects unknown snapshot versions explicitly.
-    let mut m_valid_v3 = machine(1);
-    m_valid_v3.devices.push(dummy_mem_dev);
-    m_valid_v3.hotplug = Some(valid_hp);
-    let encoded_v3 = m_valid_v3.encode().unwrap();
-    assert!(state::MachineState::decode(&encoded_v3, 1, image::VERSION_V3).is_ok());
-    let err = state::MachineState::decode(&encoded_v3, 1, 4).unwrap_err();
+    // Full grants retain the V2 and V3 bytes, including the V3 option tag.
+    let mut m = machine(2);
+    let v2 = m.encode().unwrap();
+    assert_eq!(m.version(), image::VERSION_V2);
+    assert_eq!(
+        v2,
+        postcard::to_allocvec(&(&m.vcpus, &m.platform, &m.devices)).unwrap()
+    );
+    assert_eq!(
+        MachineState::decode(&v2, 2, m.version()).unwrap().granted,
+        2
+    );
+    m.devices.push(dummy_mem_dev);
+    m.hotplug = Some(valid_hp);
+    let v3 = m.encode().unwrap();
+    assert_eq!(m.version(), image::VERSION_V3);
+    assert_eq!(v3, v3_bytes(&m));
+    assert_eq!(
+        MachineState::decode(&v3, 2, m.version()).unwrap().granted,
+        2
+    );
+    let err = MachineState::decode(&v3, 2, 5).unwrap_err();
     assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidData));
+
+    m.granted = 1;
+    let v4 = m.encode().unwrap();
+    assert_eq!(m.version(), image::VERSION_V4);
+    let restored = MachineState::decode(&v4, 2, m.version()).unwrap();
+    assert_eq!(restored.granted, 1);
+    assert_eq!(restored.hotplug.unwrap().slot_bitmaps, [1]);
+    m.hotplug = None;
+    let (invalid, _) = framed_snapshot(2, m.version(), &m.encode().unwrap());
+    assert!(
+        reject_before_host_prepare(invalid.as_slice())
+            .to_string()
+            .contains("virtio-mem device presence")
+    );
 }
 
 #[test]

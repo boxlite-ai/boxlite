@@ -76,7 +76,8 @@ pub struct X86RestoreOptions {
 pub trait X86Vm: Vm<Vcpu: X86Vcpu> {
     /// Captures VM-global state and starts a snapshot round with all vCPUs and
     /// IRQ producers stopped. Complete pending userspace I/O first, then save
-    /// the VM and call [`X86Vcpu::save_state`] once per vCPU in the round.
+    /// the VM and call [`X86Vcpu::save_state`] or [`X86DetachedVcpu::save_state`]
+    /// once per vCPU in the round.
     /// Non-snapshot backends report Unsupported.
     #[cfg(target_os = "linux")]
     fn save_state(&self) -> Result<X86VmState> {
@@ -763,6 +764,17 @@ pub trait X86DetachedVcpu: Send {
     /// Whether the backend reports a halt or a state waiting for startup.
     /// Use the guest CPU operation to confirm the CPU's online state.
     fn is_quiescent(&self) -> Result<bool>;
+
+    /// Capture this parked CPU in the same [`X86Vm::save_state`] round as
+    /// the bound CPUs. Keep it detached and never enter the guest.
+    #[cfg(target_os = "linux")]
+    fn save_state(&mut self) -> Result<X86VcpuState> {
+        Err(crate::Error::ConfigureVcpu {
+            id: 0,
+            operation: "save CPU state (unsupported backend)",
+            source: std::io::Error::from(std::io::ErrorKind::Unsupported),
+        })
+    }
 
     /// Binds the vCPU to the calling thread, preserving pending startup events.
     fn bind(self: Box<Self>) -> Result<Self::Vcpu>;

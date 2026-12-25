@@ -490,7 +490,7 @@ impl crate::X86Vm for KvmVm {
 mod clock_capability;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::ptr::NonNull;
     use std::sync::{
         Barrier,
@@ -508,7 +508,7 @@ mod tests {
     use super::*;
     use crate::{VcpuExit, VcpuHandle, X86Msr};
 
-    pub(super) fn snapshot_cpuid(vm: &KvmVm) -> Vec<crate::X86CpuidEntry> {
+    pub(in crate::kvm) fn snapshot_cpuid(vm: &KvmVm) -> Vec<crate::X86CpuidEntry> {
         let mut cpuid = vm.supported_cpuid().to_vec();
         for entry in &mut cpuid {
             if entry.leaf == 7 && (!entry.subleaf_required || entry.subleaf == 0) {
@@ -831,9 +831,9 @@ mod tests {
                     };
                     let mut second = vm.create_vcpu(1).unwrap();
                     second.set_cpu_features(&snapshot_cpuid(vm), &[]).unwrap();
-                    assert!(second.has_tsc_offset().unwrap());
-                    assert!(second.set_tsc_offset(offset).unwrap());
-                    assert_eq!(second.get_tsc_offset().unwrap(), Some(offset));
+                    assert!(second.fd.has_tsc_offset().unwrap());
+                    assert!(second.fd.set_tsc_offset(offset).unwrap());
+                    assert_eq!(second.fd.get_tsc_offset().unwrap(), Some(offset));
                     ready.send(()).unwrap();
                     if wait_for_capture.recv().is_ok() {
                         if matches!(order, CaptureOrder::NoopIoCompletion) {
@@ -845,8 +845,8 @@ mod tests {
                 let capture_first = move || {
                     let mut first = vm.create_vcpu(0).unwrap();
                     first.set_cpu_features(&snapshot_cpuid(vm), &[]).unwrap();
-                    first.has_tsc_offset().unwrap();
-                    let offset = first.get_tsc_offset().unwrap()?;
+                    first.fd.has_tsc_offset().unwrap();
+                    let offset = first.fd.get_tsc_offset().unwrap()?;
                     let skew = u64::from(first.fd.get_tsc_khz().unwrap()) * skew_ms;
                     send_offset.send(offset.wrapping_add(skew)).unwrap();
                     prepared.recv().unwrap();
@@ -893,7 +893,7 @@ mod tests {
             let restore_offset = |id, state: &crate::X86VcpuState| {
                 let mut cpu = destination.create_vcpu(id).unwrap();
                 cpu.restore_state(state).unwrap();
-                cpu.get_tsc_offset().unwrap().unwrap()
+                cpu.fd.get_tsc_offset().unwrap().unwrap()
             };
             let (first_offset, second_offset) = thread::scope(|scope| {
                 let (restored_first, wait_for_first) = mpsc::channel();
@@ -923,7 +923,7 @@ mod tests {
         let vm = KvmVm::new().unwrap();
         let mut cpu = vm.create_vcpu(0).unwrap();
         cpu.set_cpu_features(&snapshot_cpuid(&vm), &[]).unwrap();
-        if !cpu.has_tsc_offset().unwrap() {
+        if !cpu.fd.has_tsc_offset().unwrap() {
             eprintln!("skipping clock correlation test: KVM does not expose TSC offset controls");
             return;
         }
@@ -957,8 +957,8 @@ mod tests {
             scope.spawn(move || {
                 let mut cpu = vm.create_vcpu(1).unwrap();
                 cpu.set_cpu_features(&snapshot_cpuid(vm), &[]).unwrap();
-                cpu.has_tsc_offset().unwrap();
-                ready.send(cpu.get_tsc_offset().unwrap()).unwrap();
+                cpu.fd.has_tsc_offset().unwrap();
+                ready.send(cpu.fd.get_tsc_offset().unwrap()).unwrap();
                 for () in wait_for_capture {
                     saved.send(cpu.save_state().unwrap()).unwrap();
                 }
@@ -970,9 +970,9 @@ mod tests {
                 first.save_state().unwrap_err(),
                 "save VM state before saving vCPU state",
             );
-            first.has_tsc_offset().unwrap();
+            first.fd.has_tsc_offset().unwrap();
             let (Some(first_offset), Some(second_offset)) =
-                (first.get_tsc_offset().unwrap(), second_offset)
+                (first.fd.get_tsc_offset().unwrap(), second_offset)
             else {
                 eprintln!(
                     "skipping clock correlation test: KVM does not expose TSC offset controls"
@@ -1022,7 +1022,7 @@ mod tests {
         let vm = KvmVm::new().unwrap();
         let mut cpu = vm.create_vcpu(0).unwrap();
         cpu.set_cpu_features(&snapshot_cpuid(&vm), &[]).unwrap();
-        if !cpu.has_tsc_offset().unwrap() {
+        if !cpu.fd.has_tsc_offset().unwrap() {
             eprintln!("skipping clock correlation test: KVM does not expose TSC offset controls");
             return;
         }

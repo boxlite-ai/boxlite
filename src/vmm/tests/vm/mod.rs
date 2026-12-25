@@ -2581,6 +2581,34 @@ mod vcpu_control {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn export_rejects_a_lost_slot_or_failed_retirement_before_capture() {
+        use crate::{ControlReason, mock_vm::MockMpState};
+
+        for (backend, boot, target) in [
+            (MockVm::failing_bind_of(2), 2, 3),
+            (MockVm::new().with_mp_state(MockMpState::ReadFailed), 3, 2),
+        ] {
+            let vm = Running::start_with(backend, boot, 3);
+            assert!(vm.answer(target).is_err());
+            vm.control.request_pause().unwrap();
+            vm.control.wait_paused(Duration::from_secs(5)).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("state");
+            let memory = dir.path().join("memory");
+            assert!(matches!(
+                vm.control.export(&state, &memory),
+                Err(Error::Control {
+                    operation: "export",
+                    reason: ControlReason::InvalidState
+                })
+            ));
+            assert!(!state.exists() && !memory.exists());
+            assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+        }
+    }
+
+    #[test]
     fn stop_replies_while_a_resize_worker_is_still_busy() {
         use crate::mock_vm::{CpuOperation, CpuPause};
 

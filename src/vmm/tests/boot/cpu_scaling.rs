@@ -8,18 +8,19 @@
 use std::{
     fs,
     io::Write as _,
-    os::unix::net::UnixListener,
+    os::unix::net::{UnixListener, UnixStream},
+    path::Path,
     thread,
     time::{Duration, Instant},
 };
 
-use super::{CONSOLE_CMDLINE, SerialLog, TempFile, linux_config, newc_archive, run_with_watchdog};
-use crate::{VmConfig, VmExit, VsockConfig};
+use super::{CONSOLE_CMDLINE, SerialLog, linux_config, newc_archive, run_with_watchdog};
+use crate::{RestoreConfig, Vm, VmConfig, VmControl, VmExit, VsockConfig};
 
 /// Enough for two 10-second refused onlines plus the boot.
 const TIMEOUT: Duration = Duration::from_secs(90);
-const REVOKE_ACK_PORT: u32 = 2700;
-const REVOKE_ACK: u8 = b'R';
+const ACK_PORT: u32 = 2700;
+const ACK: u8 = b'R';
 
 /// What the host saw at each step of the guest's script.
 #[derive(Debug, Default)]
@@ -47,7 +48,10 @@ fn vcpu_threads() -> usize {
 fn wait_for(log: &SerialLog, marker: &str, deadline: Instant) -> bool {
     while Instant::now() < deadline {
         let text = log.text();
-        if text.contains(marker) {
+        if text
+            .rsplit_once('\n')
+            .is_some_and(|(done, _)| done.contains(marker))
+        {
             return true;
         }
         if text.contains("CPU_SCALING_FAIL") {
@@ -58,9 +62,17 @@ fn wait_for(log: &SerialLog, marker: &str, deadline: Instant) -> bool {
     false
 }
 
+// The guest connects before it prints each marker that requires an ACK.
+fn accept(listener: &UnixListener) -> UnixStream {
+    let (peer, _) = listener.accept().expect("accept guest ACK socket");
+    peer.set_write_timeout(Some(Duration::from_secs(2)))
+        .expect("set ACK write timeout");
+    peer
+}
+
 /// Answers the guest's markers: grant every vCPU when it waits, revoke two
 /// once it has offlined them, and count vCPU threads after each step.
-fn drive(log: &SerialLog, control: &crate::VmControl, ack_listener: UnixListener) -> HostSteps {
+fn drive(log: &SerialLog, control: &VmControl, ack_listener: UnixListener) -> HostSteps {
     let deadline = Instant::now() + TIMEOUT;
     let mut steps = HostSteps::default();
     if !wait_for(log, "CPU_BOOT", deadline) {
@@ -77,6 +89,11 @@ fn drive(log: &SerialLog, control: &crate::VmControl, ack_listener: UnixListener
     let started = Instant::now();
     steps.grant = Some((control.set_online_vcpus(4), started.elapsed()));
     steps.threads_after_grant = vcpu_threads();
+    if matches!(steps.grant, Some((Ok(4), _))) {
+        accept(&ack_listener)
+            .write_all(&[ACK])
+            .expect("send grant ACK");
+    }
     if !wait_for(log, "CPU_OFFLINED", deadline) {
         return steps;
     }
@@ -90,15 +107,12 @@ fn drive(log: &SerialLog, control: &crate::VmControl, ack_listener: UnixListener
         "guest tried to online CPU 3 before the host started revoke:\n{}",
         log.text()
     );
-    // The guest establishes the connection before it prints CPU_OFFLINED.
-    let (mut peer, _) = ack_listener.accept().expect("accept revoke ACK socket");
-    peer.set_write_timeout(Some(Duration::from_secs(2)))
-        .expect("set revoke ACK write timeout");
+    let mut peer = accept(&ack_listener);
     let started = Instant::now();
     steps.revoke = Some((control.set_online_vcpus(2), started.elapsed()));
     steps.threads_after_revoke = vcpu_threads();
     if matches!(steps.revoke, Some((Ok(2), _))) {
-        peer.write_all(&[REVOKE_ACK]).expect("send revoke ACK");
+        peer.write_all(&[ACK]).expect("send revoke ACK");
     }
     steps
 }
@@ -120,30 +134,36 @@ fn refusal(log: &str, marker: &str) -> (i64, u64) {
     (errno, millis)
 }
 
-#[test]
-#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_CPU_SCALING_INIT"]
-fn grants_and_revokes_vcpus_while_a_real_guest_onlines_and_offlines_them() {
+fn cpu_guest(dir: &Path, cmdline: &str) -> (VmConfig, UnixListener) {
     let init = fs::read(
         std::env::var_os("VMM_CPU_SCALING_INIT")
             .expect("use make test:integration:vmm:linux for the guest init"),
     )
     .unwrap();
-    let initramfs = TempFile::new("cpu-scaling.cpio", &newc_archive("init", &init));
-    let socket_dir = tempfile::tempdir().unwrap();
-    let ack_path = socket_dir.path().join("revoke.sock");
+    let initramfs = dir.join("cpu-scaling.cpio");
+    fs::write(&initramfs, newc_archive("init", &init)).unwrap();
+    let ack_path = dir.join("ack.sock");
     let ack_listener = UnixListener::bind(&ack_path).unwrap();
     ack_listener.set_nonblocking(true).unwrap();
-    let log = SerialLog::default();
     let config = VmConfig {
         max_vcpus: 4,
         vsock: Some(VsockConfig {
             cid: 3,
             listen: Vec::new(),
-            connect: vec![(REVOKE_ACK_PORT, ack_path)],
+            connect: vec![(ACK_PORT, ack_path)],
         }),
-        ..linux_config(1, CONSOLE_CMDLINE, Some(initramfs.0.clone()))
+        ..linux_config(1, cmdline, Some(initramfs))
     };
-    let mut vm = crate::Vm::new(config, Box::new(log.clone())).unwrap();
+    (config, ack_listener)
+}
+
+#[test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_CPU_SCALING_INIT"]
+fn grants_and_revokes_vcpus_while_a_real_guest_onlines_and_offlines_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, ack_listener) = cpu_guest(dir.path(), CONSOLE_CMDLINE);
+    let log = SerialLog::default();
+    let mut vm = Vm::new(config, Box::new(log.clone())).unwrap();
     let host = {
         let (log, control) = (log.clone(), vm.control());
         thread::spawn(move || drive(&log, &control, ack_listener))
@@ -189,4 +209,117 @@ fn grants_and_revokes_vcpus_while_a_real_guest_onlines_and_offlines_them() {
 
     let (errno, _) = refusal(&log, "CPU_BYPASS_REVOKED");
     assert_eq!(errno, -5, "a revoked vCPU cannot be onlined again: {log}");
+}
+
+fn assert_workers(control: &VmControl, count: u8) {
+    assert_eq!(control.granted_vcpus().unwrap(), count);
+    assert_eq!(vcpu_threads(), usize::from(count));
+}
+
+fn resize(control: &VmControl, count: u8) {
+    assert_eq!(control.set_online_vcpus(count).unwrap(), count);
+    assert_workers(control, count);
+}
+
+#[test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_CPU_SCALING_INIT"]
+fn restores_parked_cpus_before_and_after_linux_hotplug() {
+    let dir = tempfile::tempdir().unwrap();
+    let cmdline = format!("{CONSOLE_CMDLINE} -- --cpu-snapshot-test");
+    let (config, listener) = cpu_guest(dir.path(), &cmdline);
+    let state = |name: &str| dir.path().join(format!("{name}.state"));
+    let ram = |name: &str| dir.path().join(format!("{name}.ram"));
+    let restore = RestoreConfig {
+        vsock: config.vsock.clone(),
+        ..Default::default()
+    };
+
+    // Stop the runner even if a host assertion fails.
+    struct Stop(VmControl);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.stop();
+        }
+    }
+    let run = |from: Option<&str>, step: &dyn Fn(&VmControl, &SerialLog) -> UnixStream| {
+        let log = SerialLog::default();
+        let sink = Box::new(log.clone());
+        let mut vm = match from {
+            None => Vm::new(config.clone(), sink),
+            Some(name) => Vm::from_state(state(name), ram(name), restore.clone(), sink),
+        }
+        .unwrap();
+        thread::scope(|scope| {
+            let control = vm.control();
+            let runner = scope.spawn(|| run_with_watchdog(&mut vm, TIMEOUT));
+            let stop = Stop(control);
+            // Keep the socket open until exit so this VM cannot reconnect to the next run.
+            let _peer = step(&stop.0, &log);
+            drop(stop);
+            assert_eq!(runner.join().unwrap().0.unwrap(), VmExit::StopRequested);
+        });
+    };
+    let wait = |log: &SerialLog, marker: &str, online: &str| {
+        assert!(
+            wait_for(log, marker, Instant::now() + TIMEOUT),
+            "{}",
+            log.text()
+        );
+        assert_eq!(after(&log.text(), marker), online);
+        accept(&listener)
+    };
+    let save = |control: &VmControl, names: &[&str]| {
+        let count = control.granted_vcpus().unwrap();
+        control.pause(Duration::from_secs(5)).unwrap();
+        for name in names {
+            control.export(state(name), ram(name)).unwrap();
+            assert_eq!(vcpu_threads(), usize::from(count));
+        }
+    };
+
+    // Withhold the ACK across export. Linux reconnects on restore and reports sysfs again.
+    run(None, &|control, log| {
+        let peer = wait(log, "CPU_BOOT", "0");
+        assert_workers(control, 1);
+        save(control, &["boot"]);
+        peer
+    });
+    run(Some("boot"), &|control, log| {
+        let mut peer = wait(log, "CPU_BOOT", "0");
+        assert_workers(control, 1);
+        resize(control, 4);
+        peer.write_all(&[ACK]).unwrap();
+        let peer = wait(log, "CPU_OFFLINED", "0-1");
+        assert_eq!(after(&log.text(), "CPU_GROWN"), "0-3");
+        resize(control, 2);
+        save(control, &["first", "second"]);
+        peer
+    });
+    run(Some("first"), &|control, log| {
+        let peer = wait(log, "CPU_OFFLINED", "0-1");
+        assert_workers(control, 2);
+        resize(control, 3);
+        save(control, &["spare"]);
+        peer
+    });
+    run(Some("spare"), &|control, log| {
+        let peer = wait(log, "CPU_OFFLINED", "0-1");
+        assert_workers(control, 3);
+        resize(control, 4);
+        peer
+    });
+    run(Some("second"), &|control, log| {
+        let mut peer = wait(log, "CPU_OFFLINED", "0-1");
+        assert_workers(control, 2);
+        peer.write_all(&[ACK]).unwrap();
+        let mut peer = wait(log, "CPU_STILL_TWO", "0-1");
+        assert_eq!(refusal(&log.text(), "CPU_BYPASS_REVOKED").0, -5);
+        assert_workers(control, 2);
+        resize(control, 4);
+        peer.write_all(&[ACK]).unwrap();
+        let peer = wait(log, "CPU_SHRUNK", "0");
+        assert_eq!(after(&log.text(), "CPU_GROWN"), "0-3");
+        resize(control, 1);
+        peer
+    });
 }
