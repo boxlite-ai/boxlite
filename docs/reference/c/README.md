@@ -1457,9 +1457,9 @@ BoxliteErrorCode boxlite_runtime_metrics(
 
 #### boxlite_box_metrics
 
-Get per-box metrics. Returns `CBoxMetrics` with `valid_mask` bits
-(`CBOX_METRICS_VALID_*`) and guest memory/disk fields to distinguish missing
-(`N/A`) values from genuine `0` readings.
+Get per-box metrics, including guest memory capacity
+(`memory_total_bytes`) and Disk rootfs usage (`disk_used_bytes`,
+`disk_total_bytes`). Unavailable readings are reported as `0`.
 
 ```c
 BoxliteErrorCode boxlite_box_metrics(

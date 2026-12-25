@@ -8,112 +8,45 @@ use crate::event_queue::{CBoxMetricsCb, CRuntimeMetricsCb, RuntimeEvent, push_ev
 use crate::runtime::RuntimeHandle;
 use crate::{CBoxHandle, CBoxliteError, CBoxliteRuntime};
 
-pub const CBOX_METRICS_VALID_CPU_PERCENT: u64 = 1u64 << 0;
-pub const CBOX_METRICS_VALID_MEMORY_BYTES: u64 = 1u64 << 1;
-pub const CBOX_METRICS_VALID_MEMORY_TOTAL_BYTES: u64 = 1u64 << 2;
-pub const CBOX_METRICS_VALID_DISK_USED_BYTES: u64 = 1u64 << 3;
-pub const CBOX_METRICS_VALID_DISK_TOTAL_BYTES: u64 = 1u64 << 4;
-pub const CBOX_METRICS_VALID_CREATE_DURATION_MS: u64 = 1u64 << 5;
-pub const CBOX_METRICS_VALID_BOOT_DURATION_MS: u64 = 1u64 << 6;
-pub const CBOX_METRICS_VALID_NETWORK_BYTES_SENT: u64 = 1u64 << 7;
-pub const CBOX_METRICS_VALID_NETWORK_BYTES_RECEIVED: u64 = 1u64 << 8;
-pub const CBOX_METRICS_VALID_NETWORK_TCP_CONNECTIONS: u64 = 1u64 << 9;
-pub const CBOX_METRICS_VALID_NETWORK_TCP_ERRORS: u64 = 1u64 << 10;
-
-/// Per-box metrics struct that distinguishes missing (`N/A`) values
-/// from real zero readings via `valid_mask` (`CBOX_METRICS_VALID_*` bits).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy)]
 pub struct CBoxMetrics {
-    pub valid_mask: u64,
     pub cpu_percent: f64,
-    pub memory_bytes: u64,
-    pub memory_total_bytes: u64,
-    pub disk_used_bytes: u64,
-    pub disk_total_bytes: u64,
-    pub commands_executed: u64,
-    pub exec_errors: u64,
-    pub bytes_sent: u64,
-    pub bytes_received: u64,
-    pub create_duration_ms: u64,
-    pub boot_duration_ms: u64,
-    pub network_bytes_sent: u64,
-    pub network_bytes_received: u64,
-    pub network_tcp_connections: u64,
-    pub network_tcp_errors: u64,
+    pub memory_bytes: i64,
+    pub commands_executed: c_int,
+    pub exec_errors: c_int,
+    pub bytes_sent: i64,
+    pub bytes_received: i64,
+    pub create_duration_ms: i64,
+    pub boot_duration_ms: i64,
+    pub network_bytes_sent: i64,
+    pub network_bytes_received: i64,
+    pub network_tcp_connections: c_int,
+    pub network_tcp_errors: c_int,
+    pub memory_total_bytes: i64,
+    pub disk_used_bytes: i64,
+    pub disk_total_bytes: i64,
 }
 
+/// Unavailable readings are reported as zero.
 impl From<&boxlite::metrics::BoxMetrics> for CBoxMetrics {
     fn from(m: &boxlite::metrics::BoxMetrics) -> Self {
-        fn value<T: Default>(sample: Option<T>, mask: &mut u64, bit: u64) -> T {
-            if sample.is_some() {
-                *mask |= bit;
-            }
-            sample.unwrap_or_default()
-        }
-
-        let mut valid_mask = 0;
         Self {
-            cpu_percent: value(
-                m.cpu_percent,
-                &mut valid_mask,
-                CBOX_METRICS_VALID_CPU_PERCENT,
-            ) as f64,
-            memory_bytes: value(
-                m.memory_bytes,
-                &mut valid_mask,
-                CBOX_METRICS_VALID_MEMORY_BYTES,
-            ),
-            memory_total_bytes: value(
-                m.memory_total_bytes,
-                &mut valid_mask,
-                CBOX_METRICS_VALID_MEMORY_TOTAL_BYTES,
-            ),
-            disk_used_bytes: value(
-                m.disk_used_bytes,
-                &mut valid_mask,
-                CBOX_METRICS_VALID_DISK_USED_BYTES,
-            ),
-            disk_total_bytes: value(
-                m.disk_total_bytes,
-                &mut valid_mask,
-                CBOX_METRICS_VALID_DISK_TOTAL_BYTES,
-            ),
-            commands_executed: m.commands_executed_total,
-            exec_errors: m.exec_errors_total,
-            bytes_sent: m.bytes_sent_total,
-            bytes_received: m.bytes_received_total,
-            create_duration_ms: value(
-                m.total_create_duration_ms,
-                &mut valid_mask,
-                CBOX_METRICS_VALID_CREATE_DURATION_MS,
-            ) as u64,
-            boot_duration_ms: value(
-                m.guest_boot_duration_ms,
-                &mut valid_mask,
-                CBOX_METRICS_VALID_BOOT_DURATION_MS,
-            ) as u64,
-            network_bytes_sent: value(
-                m.network_bytes_sent,
-                &mut valid_mask,
-                CBOX_METRICS_VALID_NETWORK_BYTES_SENT,
-            ),
-            network_bytes_received: value(
-                m.network_bytes_received,
-                &mut valid_mask,
-                CBOX_METRICS_VALID_NETWORK_BYTES_RECEIVED,
-            ),
-            network_tcp_connections: value(
-                m.network_tcp_connections,
-                &mut valid_mask,
-                CBOX_METRICS_VALID_NETWORK_TCP_CONNECTIONS,
-            ),
-            network_tcp_errors: value(
-                m.network_tcp_errors,
-                &mut valid_mask,
-                CBOX_METRICS_VALID_NETWORK_TCP_ERRORS,
-            ),
-            valid_mask,
+            cpu_percent: m.cpu_percent.unwrap_or(0.0) as f64,
+            memory_bytes: m.memory_bytes.unwrap_or(0) as i64,
+            commands_executed: m.commands_executed_total as c_int,
+            exec_errors: m.exec_errors_total as c_int,
+            bytes_sent: m.bytes_sent_total as i64,
+            bytes_received: m.bytes_received_total as i64,
+            create_duration_ms: m.total_create_duration_ms.unwrap_or(0) as i64,
+            boot_duration_ms: m.guest_boot_duration_ms.unwrap_or(0) as i64,
+            network_bytes_sent: m.network_bytes_sent.unwrap_or(0) as i64,
+            network_bytes_received: m.network_bytes_received.unwrap_or(0) as i64,
+            network_tcp_connections: m.network_tcp_connections.unwrap_or(0) as c_int,
+            network_tcp_errors: m.network_tcp_errors.unwrap_or(0) as c_int,
+            memory_total_bytes: m.memory_total_bytes.unwrap_or(0) as i64,
+            disk_used_bytes: m.disk_used_bytes.unwrap_or(0) as i64,
+            disk_total_bytes: m.disk_total_bytes.unwrap_or(0) as i64,
         }
     }
 }
@@ -229,28 +162,23 @@ mod tests {
     use super::*;
     use boxlite::metrics::BoxMetrics;
 
-    fn sample_metrics(
-        cpu_percent: Option<f32>,
-        memory_bytes: Option<u64>,
-        disk: Option<(u64, u64)>,
-        net: Option<(u64, u64, u64, u64)>,
-    ) -> BoxMetrics {
+    fn sample(guest: Option<u64>) -> BoxMetrics {
         BoxMetrics {
             commands_executed_total: 4,
             exec_errors_total: 1,
             bytes_sent_total: 10,
             bytes_received_total: 20,
-            total_create_duration_ms: Some(0),
+            total_create_duration_ms: None,
             guest_boot_duration_ms: None,
-            cpu_percent,
-            memory_bytes,
-            memory_total_bytes: memory_bytes.map(|v| v.saturating_mul(2)),
-            disk_used_bytes: disk.map(|d| d.0),
-            disk_total_bytes: disk.map(|d| d.1),
-            network_bytes_sent: net.map(|n| n.0),
-            network_bytes_received: net.map(|n| n.1),
-            network_tcp_connections: net.map(|n| n.2),
-            network_tcp_errors: net.map(|n| n.3),
+            cpu_percent: None,
+            memory_bytes: guest,
+            memory_total_bytes: guest.map(|v| v * 2),
+            disk_used_bytes: guest.map(|v| v * 3),
+            disk_total_bytes: guest.map(|v| v * 4),
+            network_bytes_sent: None,
+            network_bytes_received: None,
+            network_tcp_connections: None,
+            network_tcp_errors: None,
             stage_filesystem_setup_ms: None,
             stage_image_prepare_ms: None,
             stage_guest_rootfs_ms: None,
@@ -261,52 +189,19 @@ mod tests {
     }
 
     #[test]
-    fn metrics_distinguishes_missing_zero_and_positive_values() {
-        let missing = CBoxMetrics::from(&sample_metrics(None, None, None, None));
-        assert_eq!(missing.valid_mask, CBOX_METRICS_VALID_CREATE_DURATION_MS);
-        assert_eq!(missing.commands_executed, 4);
-        assert_eq!(missing.exec_errors, 1);
+    fn metrics_copies_guest_capacity_and_zeroes_missing_values() {
+        let populated = CBoxMetrics::from(&sample(Some(100)));
+        assert_eq!(populated.memory_bytes, 100);
+        assert_eq!(populated.memory_total_bytes, 200);
+        assert_eq!(populated.disk_used_bytes, 300);
+        assert_eq!(populated.disk_total_bytes, 400);
+        assert_eq!(populated.commands_executed, 4);
 
-        let zeros = CBoxMetrics::from(&sample_metrics(
-            Some(0.0),
-            Some(0),
-            Some((0, 0)),
-            Some((0, 0, 0, 0)),
-        ));
-        let expected_mask = CBOX_METRICS_VALID_CPU_PERCENT
-            | CBOX_METRICS_VALID_MEMORY_BYTES
-            | CBOX_METRICS_VALID_MEMORY_TOTAL_BYTES
-            | CBOX_METRICS_VALID_DISK_USED_BYTES
-            | CBOX_METRICS_VALID_DISK_TOTAL_BYTES
-            | CBOX_METRICS_VALID_CREATE_DURATION_MS
-            | CBOX_METRICS_VALID_NETWORK_BYTES_SENT
-            | CBOX_METRICS_VALID_NETWORK_BYTES_RECEIVED
-            | CBOX_METRICS_VALID_NETWORK_TCP_CONNECTIONS
-            | CBOX_METRICS_VALID_NETWORK_TCP_ERRORS;
-        assert_eq!(zeros.valid_mask, expected_mask);
-        assert_eq!(zeros.cpu_percent, 0.0);
-        assert_eq!(zeros.memory_bytes, 0);
-        assert_eq!(zeros.memory_total_bytes, 0);
-        assert_eq!(zeros.disk_used_bytes, 0);
-        assert_eq!(zeros.network_bytes_sent, 0);
-        assert_eq!(zeros.network_tcp_errors, 0);
-
-        let populated = CBoxMetrics::from(&sample_metrics(
-            Some(42.5),
-            Some(1024),
-            Some((100, 1000)),
-            Some((11, 22, 3, 4)),
-        ));
-        assert_eq!(populated.valid_mask, expected_mask);
-        assert!((populated.cpu_percent - 42.5).abs() < 1e-6);
-        assert_eq!(populated.memory_bytes, 1024);
-        assert_eq!(populated.memory_total_bytes, 2048);
-        assert_eq!(populated.disk_used_bytes, 100);
-        assert_eq!(populated.disk_total_bytes, 1000);
-        assert_eq!(populated.network_bytes_sent, 11);
-        assert_eq!(populated.network_bytes_received, 22);
-        assert_eq!(populated.network_tcp_connections, 3);
-        assert_eq!(populated.network_tcp_errors, 4);
+        let missing = CBoxMetrics::from(&sample(None));
+        assert_eq!(missing.memory_total_bytes, 0);
+        assert_eq!(missing.disk_used_bytes, 0);
+        assert_eq!(missing.disk_total_bytes, 0);
+        assert_eq!(missing.cpu_percent, 0.0);
     }
 
     #[test]
