@@ -282,7 +282,15 @@ transfer of acceptance, or storage of document text. New API callers receive
 `403 registration_required` with the configured console URL and a retry hint.
 Automatic browser handoff in the CLI is separate work.
 
-Apply the additive migration and deploy the API and consent-capable console
+When linking creates a primary identity with legal enabled, the adoption transaction
+marks it as pending registration. A user row alone cannot distinguish this case
+from an exempt account. JWT requests keep returning `403 registration_required`
+until the primary submits its own acceptance. Registration verifies the configured
+challenge, records consent and clears the marker atomically, returning `200`
+with the existing account. The inherited organization stays in place. Linking
+to an existing primary or creating one with legal disabled adds no requirement.
+
+Apply the additive migrations and deploy the API and consent-capable console
 before setting these variables. Enforcement starts per instance when it
 restarts. During that first rollout window, an instance still using the old
 configuration can create a user without consent. After the rollout, check for
@@ -655,7 +663,7 @@ With protection enabled, new OIDC identities register through `POST /api/auth/re
 using an API-audience Access Token. When Turnstile is enabled, include a
 `turnstileToken` string of 1–2048 characters.
 Ordinary JWT-authenticated requests then return `403 registration_required` until that
-account exists. Database-account email verification remains an Auth0 Action responsibility.
+registration is complete. Database-account email verification remains an Auth0 Action responsibility.
 The API's registration email policy requires an email address for a new local user.
 `UserService.create` trims and lowercases each non-empty email, validates its syntax,
 then rejects disposable domains before persisting the user or creating a default organization.
@@ -1081,7 +1089,7 @@ primary-key constraints receive this duplicate-ID handling.
 
 When protection is enabled, registration verifies the challenge server-side, including its hostname and `signup`
 action, before inserting the user and creating their default organization in one
-transaction. A new account returns `201 UserDto`; an existing identity returns `200`
+transaction. A new account returns `201 UserDto`; a previously registered identity returns `200`
 without validating the challenge again. Both require a valid JWT and request body.
 
 Challenge rejection returns `403 turnstile_verification_failed`; verification service

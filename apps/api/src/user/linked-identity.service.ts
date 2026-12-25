@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { TypedConfigService } from '../config/typed-config.service'
 import { analyticsConsentCacheKey } from '../analytics/services/analytics-consent.service'
 import { Injectable, Logger } from '@nestjs/common'
 import { InjectRedis } from '@nestjs-modules/ioredis'
@@ -62,6 +63,7 @@ export class LinkedIdentityService {
   constructor(
     private readonly dataSource: DataSource,
     @InjectRedis() private readonly redis: Redis,
+    private readonly config: TypedConfigService,
   ) {}
 
   /**
@@ -217,6 +219,7 @@ export class LinkedIdentityService {
     await em.insert(User, {
       id: primaryUserId,
       name: secondary.name,
+      registrationConsentPending: Boolean(this.config.get('legal')),
       email: secondary.email,
       emailVerified: secondary.emailVerified,
       publicKeys: secondary.publicKeys,

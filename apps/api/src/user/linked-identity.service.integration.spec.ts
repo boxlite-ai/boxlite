@@ -31,6 +31,8 @@ const schemaName = `linked_identity_${process.pid}_${randomUUID().replaceAll('-'
 const PRIMARY = 'auth0|primary'
 const SOCIAL = 'google-oauth2|103'
 
+const withoutLegal = { get: () => undefined } as unknown as TypedConfigService
+
 describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', () => {
   let dataSource: DataSource
   let service: LinkedIdentityService
@@ -57,7 +59,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
     }).initialize()
     await dataSource.query(`CREATE SCHEMA "${schemaName}"`)
     await dataSource.synchronize()
-    service = new LinkedIdentityService(dataSource, redis as unknown as Redis)
+    service = new LinkedIdentityService(dataSource, redis as unknown as Redis, withoutLegal)
   })
 
   afterAll(async () => {
@@ -192,7 +194,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
       const subjects = { users: [], organizations: [org] }
       const send = jest.fn(async () => {})
       expect(await consent.dispatch(subjects, new Date(), send)).toBe(true)
-      await new LinkedIdentityService(dataSource, client).adopt(PRIMARY, SOCIAL)
+      await new LinkedIdentityService(dataSource, client, withoutLegal).adopt(PRIMARY, SOCIAL)
       expect(await consent.dispatch(subjects, new Date(), send)).toBe(false)
       expect(send).toHaveBeenCalledTimes(1)
     } finally {
@@ -360,7 +362,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
       await client.set(apiKeyValidationCacheKey(own), ownEntry)
       await client.set(apiKeyValidationCacheKey(moved), staleEntry)
 
-      await new LinkedIdentityService(dataSource, client).adopt(PRIMARY, SOCIAL)
+      await new LinkedIdentityService(dataSource, client, withoutLegal).adopt(PRIMARY, SOCIAL)
 
       expect(await client.get(apiKeyValidationCacheKey(own))).toBe(ownEntry)
       const reseededJson = await client.get(apiKeyValidationCacheKey(moved))
@@ -399,7 +401,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
       })
       await client.set(apiKeyValidationCacheKey(keyHash), fresh)
 
-      await new LinkedIdentityService(dataSource, client).adopt(PRIMARY, SOCIAL)
+      await new LinkedIdentityService(dataSource, client, withoutLegal).adopt(PRIMARY, SOCIAL)
 
       expect(await client.get(apiKeyValidationCacheKey(keyHash))).toBe(fresh)
     } finally {
