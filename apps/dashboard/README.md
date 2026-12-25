@@ -2405,9 +2405,33 @@ Run the [cloud smoke test](../e2e/README.md#agents-console-rollout) to verify
 the organization list as well.
 
 
-With Box write access, open **Agents → New agent**, choose a running Box
-with model credentials and select OpenCode. Send “Run pwd and report the path”.
-Check the reply, rename the session and reopen it.
+### Sign in and choose a model
+
+With Box write access, open **Agents → New agent**. Choose a running Box or
+select **Create new Box** to start from the official agent image. Review
+resources and optional provider Secrets before creating it. The dialog selects
+the new Box when it starts. If a custom image lacks dependencies, create a
+Box from the official image.
+
+Use a trusted Box. Other users with write access can use its login and may
+see a device code in replayed execution output. Sign in only when you
+initiated the request. Existing provider credentials work without a managed
+Secret. See [Agent credentials and environment](../../docs/reference/agents.md#codex-on-a-provisioned-runner).
+
+- **Codex** — Select **Sign in with ChatGPT**, open the verification link and
+  enter the displayed code. Stay in the dialog until authorization completes.
+  If device login is unavailable, use **Open terminal** or follow **Use an API key**.
+- **OpenCode** — Run `opencode auth login` in **Open terminal**, then
+  return and select **Refresh models**.
+
+Model discovery runs a temporary command through Box Exec. A listed model
+does not guarantee quota or access. Choose **Agent default** to omit the model
+override, including when discovery fails. An explicit model and any supported
+Codex reasoning effort apply to the new session only. Closing the dialog or
+changing the Box or agent cancels setup.
+
+Send “Run pwd and report the path”. Check the reply, rename the session and
+reopen it to see the model when the agent reports one.
 
 ### Guide a task
 

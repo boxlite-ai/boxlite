@@ -8,7 +8,32 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Agents from './Agents'
 
 const http = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), patch: vi.fn() }))
-vi.mock('@/hooks/useApi', () => ({ useApi: () => ({ axiosInstance: http }) }))
+const api = vi.hoisted(() => ({ axiosInstance: http }))
+vi.mock('@/hooks/useApi', () => ({ useApi: () => api }))
+vi.mock('@/api/agent-setup', () => ({
+  agentSetup: vi.fn(async () => [{ id: 'test-model', name: 'Test model', efforts: ['medium', 'high'] }]),
+}))
+vi.mock('@/components/Box/CreateBoxDialog', () => ({
+  CreateBoxDialog: ({
+    onCreated,
+    onOpenChange,
+  }: {
+    onCreated: (box: { id: string }) => void
+    onOpenChange: (v: boolean) => void
+  }) => (
+    <button
+      onClick={() => {
+        onCreated({ id: 'new' })
+        onOpenChange(false)
+      }}
+    >
+      Confirm creation
+    </button>
+  ),
+}))
+vi.mock('@/hooks/queries/useBoxQuery', () => ({
+  useBoxQuery: (id: string) => ({ data: id ? { id, name: 'New workspace', state: 'started' } : undefined }),
+}))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({ selectedOrganization: { id: 'org' } }),
 }))
@@ -133,17 +158,33 @@ describe('Agents workspace workflows', () => {
     await renderList()
     await click('New agent')
     const dialog = within(screen.getByRole('dialog'))
-    expect(dialog.getAllByRole('option').map((o) => o.textContent)).toEqual(['Dev', 'OpenCode', 'Codex'])
+    expect(
+      within(dialog.getByLabelText('Box'))
+        .getAllByRole('option')
+        .map((o) => o.textContent),
+    ).toEqual(['Dev'])
     await fill('Agent', 'codex')
     await fill('Working directory', ' /work ')
-    await fill('Model', ' test-model ')
+    await fill('Model', 'test-model')
+    await fill('Reasoning effort', 'high')
     await click('Create agent')
     expect(http.post).toHaveBeenCalledExactlyOnceWith('/v1/org/boxes/box/agents', {
       agent: 'codex',
-      options: { cwd: '/work', config: { model: 'test-model' } },
+      options: { cwd: '/work', config: { model: 'test-model', reasoning: 'high' } },
     })
     await until(() => expect(screen.getByRole('heading', { name: 'Codex · ses_1' })).toBeTruthy())
     expect(screen.queryByRole('dialog')).toBeNull()
+  })
+  it('selects the new Box and clears the previous Box model without losing the directory', async () => {
+    await renderList()
+    await click('New agent')
+    await fill('Working directory', '/work')
+    await fill('Model', 'test-model')
+    await click('Create new Box')
+    await click('Confirm creation')
+    expect((screen.getByLabelText('Box') as HTMLSelectElement).value).toBe('new')
+    expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe('')
+    expect((screen.getByLabelText('Working directory') as HTMLInputElement).value).toBe('/work')
   })
   it('keeps the form open on an ambiguous create error and never retries automatically', async () => {
     http.post.mockRejectedValueOnce(Error('Timeout'))

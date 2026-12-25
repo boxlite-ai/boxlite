@@ -560,6 +560,7 @@ export const CreateBoxDialog = ({
   open: controlledOpen,
   onOpenChange,
   onCreated,
+  navigateOnCreate = true,
   prefillVolume,
   prefillImage,
 }: {
@@ -573,6 +574,7 @@ export const CreateBoxDialog = ({
   open?: boolean
   onOpenChange?: (open: boolean) => void
   onCreated?: (box: Box) => void
+  navigateOnCreate?: boolean
   /**
    * Volume id to pre-mount at /data. The API takes a name too and resolves
    * either to the canonical id, but a name is only unique within one
@@ -831,7 +833,7 @@ export const CreateBoxDialog = ({
       toast.success('Box created')
       setOpen(false)
       const boxId = getBoxRouteId(box)
-      if (boxId) {
+      if (boxId && navigateOnCreate) {
         navigate(generatePath(RoutePath.BOX_DETAILS, { boxId }))
       }
     } catch (error) {

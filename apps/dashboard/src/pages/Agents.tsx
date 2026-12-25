@@ -22,6 +22,10 @@ import { Textarea } from '@/components/ui/textarea'
 import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog'
 import { useApi } from '@/hooks/useApi'
+import { AgentSetup } from '@/components/AgentSetup'
+import { CreateBoxDialog } from '@/components/Box/CreateBoxDialog'
+import { useBoxQuery } from '@/hooks/queries/useBoxQuery'
+import { ListBoxesPaginatedStatesEnum } from '@boxlite-ai/api-client'
 import { getBoxesQueryKey, useBoxes } from '@/hooks/useBoxes'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { usePageTitle } from '@/hooks/usePageTitle'
@@ -276,9 +280,23 @@ function Workspace({ org }: { org: string }) {
 
 function NewAgent({ org, close, opened }: { org: string; close: () => void; opened: (e: Entry) => void }) {
   const { axiosInstance: http } = useApi()
-  const params = { page: 1, pageSize: 100 }
+  const [page, setPage] = useState(1)
+  const [creating, create] = useState(false)
+  const [created, track] = useState('')
+  const [selected, select] = useState('')
+  const [agent, choose] = useState<'codex' | 'opencode'>('opencode')
+  const [authorizing, signingIn] = useState(false)
+  function changePage(next: number) {
+    select('')
+    setPage(next)
+  }
+  const pending = useBoxQuery(created)
+  const params = { page, pageSize: 100, filters: { states: [ListBoxesPaginatedStatesEnum.STARTED] } }
   const boxes = useBoxes(getBoxesQueryKey(org, params), params)
   const running = boxes.data?.items.filter((b) => b.state === 'started') ?? []
+  if (pending.data?.state === 'started' && !running.some((b) => b.id === created)) running.unshift(pending.data)
+  const boxId = selected || running[0]?.id || ''
+  const ready = running.some((b) => b.id === boxId)
   const [error, report] = useState('')
   const [busy, setBusy] = useState(false)
   return (
@@ -288,27 +306,35 @@ function NewAgent({ org, close, opened }: { org: string; close: () => void; open
         if (!v && !busy) close()
       }}
     >
-      <DialogContent>
+      <DialogContent className="max-h-[90svh] overflow-y-auto">
         <DialogTitle>New agent</DialogTitle>
         <DialogDescription>
-          Choose a running Box with model credentials configured. Send your first instruction after the session opens.
+          Choose a running Box or create one. Send your first instruction after the session opens.
         </DialogDescription>
         <form
           className="grid gap-4"
+          inert={busy}
           onSubmit={async (e) => {
             e.preventDefault()
             const data = new FormData(e.currentTarget)
             const box = running.find((b) => b.id === data.get('box'))
-            if (!box || busy) return
+            if (!box || busy || authorizing) return
             setBusy(true)
             report('')
             const provider = String(data.get('provider'))
             const cwd = String(data.get('cwd')).trim(),
-              model = String(data.get('model')).trim()
+              model = String(data.get('model') ?? '').trim()
+            const reasoning = data.get('reasoning')
             try {
               const { data: agent } = await http.post<{ id: string }>(
                 '/v1/' + encodeURIComponent(org) + '/boxes/' + encodeURIComponent(box.id) + '/agents',
-                { agent: provider, options: { ...(cwd ? { cwd } : {}), ...(model ? { config: { model } } : {}) } },
+                {
+                  agent: provider,
+                  options: {
+                    ...(cwd ? { cwd } : {}),
+                    ...(model ? { config: { model, ...(reasoning ? { reasoning } : {}) } } : {}),
+                  },
+                },
               )
               opened({
                 agent_id: agent.id,
@@ -321,14 +347,26 @@ function NewAgent({ org, close, opened }: { org: string; close: () => void; open
                 updated_at: new Date().toISOString(),
               })
             } catch (err) {
-              report(problem(err) + ' Check the list before retrying.')
+              const message = problem(err)
+              report(
+                /missing (?:required )?dependencies|executable file not found|no such file or directory.*\/opt\/boxlite\/agents/i.test(
+                  message,
+                )
+                  ? 'This Box is missing agent dependencies. Create a new Box with the official agent image.'
+                  : message + ' Check the list before retrying.',
+              )
               setBusy(false)
             }
           }}
         >
           <label>
             Box
-            <select className={field} name="box" required>
+            <select className={field} name="box" required value={boxId} onChange={(e) => select(e.target.value)}>
+              {!ready && (
+                <option value={boxId}>
+                  {created && boxId === created ? 'Waiting for new Box…' : 'Select a running Box'}
+                </option>
+              )}
               {running.map((b) => (
                 <option key={b.id} value={b.id}>
                   {b.name}
@@ -336,18 +374,43 @@ function NewAgent({ org, close, opened }: { org: string; close: () => void; open
               ))}
             </select>
           </label>
-          {!running.length && (
-            <p role="status">
-              {boxes.isLoading
-                ? 'Loading Boxes…'
-                : boxes.error
-                  ? problem(boxes.error)
-                  : 'Start a Box from Boxes first.'}
-            </p>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={() => create(true)}>
+              Create new Box
+            </Button>
+            {page > 1 && (
+              <Button type="button" variant="quiet" size="sm" onClick={() => changePage(page - 1)}>
+                Previous Boxes
+              </Button>
+            )}
+            {page < (boxes.data?.totalPages ?? 0) && (
+              <Button type="button" variant="quiet" size="sm" onClick={() => changePage(page + 1)}>
+                More Boxes
+              </Button>
+            )}
+          </div>
+          {created && !ready && (pending.error || pending.data?.state === 'error') ? (
+            <p role="alert">Could not open the new Box. Check its status in Boxes.</p>
+          ) : (
+            !running.length &&
+            !created && (
+              <p role="status">
+                {boxes.isLoading
+                  ? 'Loading Boxes…'
+                  : boxes.error
+                    ? problem(boxes.error)
+                    : 'Create a Box to start your first session.'}
+              </p>
+            )
           )}
           <label>
             Agent
-            <select className={field} name="provider">
+            <select
+              className={field}
+              name="provider"
+              value={agent}
+              onChange={(e) => choose(e.target.value === 'codex' ? 'codex' : 'opencode')}
+            >
               <option value="opencode">OpenCode</option>
               <option value="codex">Codex</option>
             </select>
@@ -356,13 +419,32 @@ function NewAgent({ org, close, opened }: { org: string; close: () => void; open
             Working directory
             <Input name="cwd" placeholder="Box default" />
           </label>
-          <label>
-            Model
-            <Input name="model" placeholder="Use configured default" />
-          </label>
+          {ready && (
+            <AgentSetup
+              key={JSON.stringify([org, boxId, agent])}
+              org={org}
+              box={boxId}
+              agent={agent}
+              field={field}
+              signingIn={signingIn}
+            />
+          )}
           {error && <p role="alert">{error}</p>}
-          <Button disabled={!running.length || busy}>{busy ? 'Starting…' : 'Create agent'}</Button>
+          <Button disabled={!ready || busy || authorizing}>{busy ? 'Starting…' : 'Create agent'}</Button>
         </form>
+        {creating && (
+          <CreateBoxDialog
+            open
+            onOpenChange={create}
+            navigateOnCreate={false}
+            prefillImage="ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0"
+            onCreated={(box) => {
+              track(box.id)
+              select(box.id)
+              report('')
+            }}
+          />
+        )}
       </DialogContent>
     </Dialog>
   )
@@ -427,6 +509,15 @@ function Conversation({
   const cache = useQueryClient()
   const path = agentPath(org, entry)
   const running = entry.box_state === 'started'
+  const { data: model } = useQuery({
+    queryKey: ['agent-model', path],
+    enabled: running,
+    retry: false,
+    queryFn: async ({ signal }) => {
+      const { data } = await http.get<{ config?: { model?: string } }>(path, { signal })
+      return typeof data.config?.model === 'string' ? data.config.model : null
+    },
+  })
   const native = entry.provider === 'opencode'
   const [text, write] = useState('')
   const [last, setLast] = useState<Turn>()
@@ -618,7 +709,8 @@ function Conversation({
             </div>
           )}
           <p className="truncate text-meta text-muted-foreground" title={entry.agent_id}>
-            {entry.box_name} · {providerLabel(entry)} <span className="hidden xl:inline">· {entry.agent_id}</span>
+            {entry.box_name} · {providerLabel(entry)} {model && ' · ' + model}{' '}
+            <span className="hidden xl:inline">· {entry.agent_id}</span>
           </p>
         </div>
         {running && (
