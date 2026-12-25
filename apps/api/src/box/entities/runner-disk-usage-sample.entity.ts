@@ -4,12 +4,12 @@
  */
 
 import { Column, Entity, PrimaryColumn } from 'typeorm'
+import type { DiskReading } from '../services/runner-disk-expansion-policy'
 
 /**
  * One usage sample of a runner's data disk, bucketed by the expansion cron's
- * sampling interval. Each bucket keeps the maximum usage seen in it, so a
- * short spike between rounds survives into the growth calculation. The growth
- * scan (worst window of `used` over the retention period) reads these rows.
+ * sampling interval. The peak supports historical inspection. Only the
+ * ordered minute readings can establish continuity for expansion.
  */
 @Entity()
 export class RunnerDiskUsageSample {
@@ -27,4 +27,7 @@ export class RunnerDiskUsageSample {
   /** Filesystem total (diskGiB) at the time of the sample. */
   @Column('double precision')
   capacityGiB: number
+
+  @Column({ type: 'jsonb', nullable: true })
+  recent: DiskReading[] | null
 }

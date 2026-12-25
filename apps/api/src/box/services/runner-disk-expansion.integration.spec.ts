@@ -4,6 +4,9 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { createInterface } from 'node:readline'
 import Redis from 'ioredis'
 import { DataSource, Repository } from 'typeorm'
 import { EventEmitter2 } from '@nestjs/event-emitter'
@@ -27,6 +30,7 @@ import {
 import { GcpDiskClientLike } from './gcp-disk-client'
 import { runnerDiskConfig } from '../../config/configuration'
 import { TypedConfigService } from '../../config/typed-config.service'
+import { AddRunnerDiskReadings1798200000000 } from '../../migrations/pre-deploy/1798200000000-add-runner-disk-readings-migration'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 
@@ -100,7 +104,7 @@ describeIfDatabase('RunnerDiskExpansionService (integration, real Postgres)', ()
     return { getOrThrow: (key: string) => values[key] } as unknown as TypedConfigService
   }
 
-  function makeService(expansion: Record<string, unknown> = {}) {
+  function makeService(expansion: Record<string, unknown> = {}, client?: GcpDiskClientLike) {
     const gcpDiskClient: GcpDiskClientLike = {
       resizeDisk: resizeDisk,
       getDisk: getDisk,
@@ -110,7 +114,7 @@ describeIfDatabase('RunnerDiskExpansionService (integration, real Postgres)', ()
       expansions,
       samples,
       runners,
-      gcpDiskClient,
+      client ?? gcpDiskClient,
       lockProvider,
       configServiceWith(expansion),
       dataSource,
@@ -132,18 +136,63 @@ describeIfDatabase('RunnerDiskExpansionService (integration, real Postgres)', ()
     runner.state = RunnerState.READY
     runner.availabilityScore = 100
     runner.lastChecked = new Date()
+    runner.diskMetricsAt = runner.lastChecked
     runner.dataDiskRef = { ...ref }
     Object.assign(runner, overrides)
     return runners.save(runner)
   }
 
-  // A runner whose free space sits below the water level: it wants to grow.
+  // Critical free space permits an immediate resize.
   function thirstyRunner(overrides: Partial<Runner> = {}): Promise<Runner> {
     return saveRunner({
       currentAllocatedDiskGiB: 190,
       currentDiskUsagePercentage: 95,
       ...overrides,
     })
+  }
+
+  // Advance wall time without stalling the real Postgres and Redis clients.
+  function at(timeMs: number) {
+    jest.useFakeTimers({
+      now: timeMs,
+      doNotFake: [
+        'nextTick',
+        'queueMicrotask',
+        'setImmediate',
+        'clearImmediate',
+        'setTimeout',
+        'clearTimeout',
+        'setInterval',
+        'clearInterval',
+        'hrtime',
+        'performance',
+      ],
+    })
+  }
+
+  async function report(runner: Runner, used: number, capacity = 200, identity = ref) {
+    await runnerService.updateRunnerHealth(
+      runner.id,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        currentAllocatedDiskGiB: used,
+        diskGiB: capacity,
+        currentDiskUsagePercentage: (100 * used) / capacity,
+      },
+      undefined,
+      undefined,
+      undefined,
+      identity,
+    )
+  }
+
+  async function nextRound(runner: Runner, used: number) {
+    at(Date.now() + 60_000)
+    await report(runner, used)
+    await service.evaluateAndConfirm()
   }
 
   beforeAll(async () => {
@@ -206,6 +255,10 @@ describeIfDatabase('RunnerDiskExpansionService (integration, real Postgres)', ()
   // leak into later rounds' call counts. Cascades take the expansion and
   // sample rows with the runner rows.
   afterEach(async () => {
+    jest.useRealTimers()
+    jest.restoreAllMocks()
+    resizeDisk?.mockClear()
+    getDisk?.mockReset().mockResolvedValue({})
     await runners?.clear()
     await redis?.del(CRON_LEASE_KEY)
   })
@@ -259,6 +312,126 @@ describeIfDatabase('RunnerDiskExpansionService (integration, real Postgres)', ()
   })
 
   describe('usage samples', () => {
+    it('migrates populated tables in both directions without inventing evidence', async () => {
+      const migration = new AddRunnerDiskReadings1798200000000()
+      const runner = await saveRunner()
+      await samples.save({ runnerId: runner.id, bucketAt: new Date(), capacityGiB: 200, usedGiB: 123 })
+      await dataSource.transaction(async (manager) => {
+        const connection = manager.queryRunner!
+        await migration.down(connection)
+        await migration.up(connection)
+        expect(await manager.findOneByOrFail(Runner, { id: runner.id })).toMatchObject({ diskMetricsAt: null })
+        expect(await manager.findOneByOrFail(RunnerDiskUsageSample, { runnerId: runner.id })).toMatchObject({
+          recent: null,
+          usedGiB: 123,
+        })
+      })
+    })
+
+    it('keeps a five-round tail across a bucket boundary and normalizes disk type', async () => {
+      at(Date.parse('2026-12-01T12:04:00Z'))
+      const runner = await saveRunner()
+      for (const u of [150, 151, 152, 153, 161, 161, 161, 161]) await nextRound(runner, u)
+      expect(resizeDisk).not.toHaveBeenCalled()
+      at(Date.now() + 60_000)
+      await report(runner, 161, 200, { ...ref, diskType: 'hyperdisk_balanced' })
+      await service.evaluateAndConfirm()
+      expect(resizeDisk).toHaveBeenCalledWith({ ...ref, diskType: 'hyperdisk_balanced' }, 250)
+      const rows = await samples.find({ where: { runnerId: runner.id }, order: { bucketAt: 'ASC' } })
+      expect(rows.map((row) => row.recent?.map((p) => p.usedGiB))).toEqual([
+        [150, 151, 152, 153, 161],
+        [161, 161, 161, 161],
+      ])
+    })
+
+    it('keeps one candidate per round and only the last five while preserving the peak', async () => {
+      at(Date.parse('2026-12-01T12:00:00Z'))
+      const runner = await saveRunner()
+      for (const used of [150, 149, 148, 147, 146, 145, 144]) await nextRound(runner, used)
+      await report(runner, 155)
+      await service.evaluateAndConfirm()
+      const [row] = await samples.findBy({ runnerId: runner.id })
+      expect(row.usedGiB).toBe(155)
+      expect(row.recent?.map((point) => point.usedGiB)).toEqual([148, 147, 146, 145, 144])
+      expect(resizeDisk).not.toHaveBeenCalled()
+    })
+
+    it('preserves one reading and the maximum for concurrent writes in the same minute', async () => {
+      const runner = await saveRunner()
+      const now = new Date()
+      const roundMinute = Math.floor(now.getTime() / 60_000)
+      const write = (usedGiB: number) =>
+        service['upsertSample'](Object.assign(new Runner(runner), runner, { currentAllocatedDiskGiB: usedGiB }), now, {
+          roundMinute,
+          observedAtMs: now.getTime(),
+          diskKey: 'test',
+          capacityGiB: 200,
+          usedGiB,
+        })
+      await Promise.all([write(140), write(155), write(150)])
+      const [row] = await samples.findBy({ runnerId: runner.id })
+      expect(row.usedGiB).toBe(155)
+      expect(row.recent).toHaveLength(1)
+      expect([140, 155, 150]).toContain(row.recent?.[0].usedGiB)
+    })
+
+    it.each([60_000, 60_001, 65_000])('uses a middle reading aged %d ms only while fresh', async (age) => {
+      at(Date.parse('2026-12-01T12:00:00Z'))
+      const runner = await saveRunner()
+      await nextRound(runner, 144)
+      at(Date.now() + 60_000)
+      await report(runner, 150)
+      const find = samples.find.bind(samples)
+      jest.spyOn(samples, 'find').mockImplementationOnce(async (options) => {
+        const result = await find(options)
+        jest.setSystemTime(Date.now() + age)
+        return result
+      })
+      await service.evaluateAndConfirm()
+      await report(runner, 158)
+      await service.evaluateAndConfirm()
+      const [row] = await samples.findBy({ runnerId: runner.id })
+      expect(row.recent?.map((p) => p.usedGiB)).toEqual(age === 60_000 ? [144, 150, 158] : [144, 158])
+      expect(resizeDisk).toHaveBeenCalledTimes(age === 60_000 ? 1 : 0)
+    })
+
+    it('does not count a repeated report even after its first round leaves the window', async () => {
+      at(Date.parse('2026-12-01T12:08:00Z'))
+      const runner = await saveRunner()
+      await nextRound(runner, 161)
+      at(Date.now() + 60_000)
+      await service.evaluateAndConfirm()
+      for (let i = 0; i < 4; i++) await nextRound(runner, 161)
+      expect(resizeDisk).not.toHaveBeenCalled()
+      await nextRound(runner, 161)
+      expect(resizeDisk).toHaveBeenCalledTimes(1)
+    })
+
+    it('clears evidence on missing identity and starts over after replacement or growth', async () => {
+      const runner = await saveRunner()
+      await nextRound(runner, 144)
+      await nextRound(runner, 150)
+      at(Date.now() + 60_000)
+      await runnerService.updateRunnerHealth(runner.id, undefined, undefined, undefined, undefined, {
+        diskGiB: 200,
+        currentAllocatedDiskGiB: 190,
+      })
+      expect(await runners.findOneByOrFail({ id: runner.id })).toMatchObject({ dataDiskRef: ref, diskMetricsAt: null })
+      await service.evaluateAndConfirm()
+      for (const [used, capacity, diskName] of [
+        [144, 200, 'a'],
+        [150, 200, 'a'],
+        [156, 200, 'b'],
+        [162, 200, 'b'],
+        [168, 201, 'b'],
+      ] as const) {
+        at(Date.now() + 60_000)
+        await report(runner, used, capacity, { ...ref, diskName })
+        await service.evaluateAndConfirm()
+      }
+      expect(resizeDisk).not.toHaveBeenCalled()
+    })
+
     it('keeps the max inside a bucket and rolls into a new bucket', async () => {
       const runner = await saveRunner()
       const bucket = sampleBucketAt(new Date(), 10)
@@ -347,6 +520,121 @@ describeIfDatabase('RunnerDiskExpansionService (integration, real Postgres)', ()
   })
 
   describe('round behavior', () => {
+    const container = process.env.BOXLITE_LOOP_TEST_CONTAINER
+    const loopTest = container ? it : it.skip
+    loopTest(
+      'drives mounted ext4 through two cloud purchases and delayed Runner confirmation',
+      async () => {
+        if (!container || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(container)) throw new Error('invalid test container')
+        const child = spawn(
+          'docker',
+          ['exec', '-i', container, '/loop.test', '-test.run=^TestLoopForAPI$', '-test.timeout=45s'],
+          { stdio: ['pipe', 'pipe', 'inherit'] },
+        )
+        const exit = once(child, 'close')
+        const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
+        async function command(text: string): Promise<{ device: number; capacity: number; used: number }> {
+          child.stdin.write(`${text}\n`)
+          const line = await lines.next()
+          if (line.done) throw new Error(`loop fixture exited at ${text}`)
+          return JSON.parse(line.value)
+        }
+        try {
+          const runner = await saveRunner()
+          let disk = await command('start')
+          expect(disk.device).toBe(2)
+          const grow = jest.fn(async (_ref: RunnerDataDiskRef, size: number) => {
+            disk = await command(`grow ${size}`)
+            return { operation: `grow-${size}` }
+          })
+          const controller = makeService(
+            { headroomFloorGiB: 1 },
+            {
+              resizeDisk: grow,
+              getDisk: async () => ({ sizeGb: String(disk.device) }),
+              getZoneOperation: async () => ({ status: 'DONE' }),
+            },
+          )
+          async function round(action?: string) {
+            if (action) disk = await command(action)
+            at(Date.now() + 60_000)
+            await report(runner, disk.used, disk.capacity)
+            await controller.evaluateAndConfirm()
+          }
+          await round('fill 1100')
+          await round('release')
+          expect(grow).not.toHaveBeenCalled()
+          // At this scale the 1 GiB floor dominates the ordinary threshold.
+          await round('fill 1100')
+          for (let i = 0; i < 3; i++) await round()
+          expect(grow).not.toHaveBeenCalled()
+          await round()
+          expect(grow).toHaveBeenCalledWith(ref, 3)
+          expect(disk.device).toBe(3)
+          expect(disk.capacity).toBeLessThan(2)
+          await round('missing-tool')
+          expect(disk.capacity).toBeLessThan(2)
+          expect(grow).toHaveBeenCalledTimes(1)
+          expect(await expansions.countBy({ runnerId: runner.id, status: RunnerDiskExpansionStatus.PENDING })).toBe(1)
+          await round('tick')
+          expect(disk.capacity).toBeGreaterThan(3 * 0.975)
+          expect(await expansions.countBy({ runnerId: runner.id, status: RunnerDiskExpansionStatus.CONFIRMED })).toBe(1)
+          await round('fill 2700')
+          expect(grow).toHaveBeenLastCalledWith(ref, 4)
+          await round('tick')
+          expect(disk.capacity).toBeGreaterThan(4 * 0.975)
+          expect(await expansions.countBy({ runnerId: runner.id, status: RunnerDiskExpansionStatus.CONFIRMED })).toBe(2)
+          expect((await runners.findOneByOrFail({ id: runner.id })).unschedulableReason).toBe(
+            RunnerUnschedulableReason.DISK_EXPAND_EXHAUSTED,
+          )
+          expect(grow).toHaveBeenCalledTimes(2)
+        } finally {
+          child.stdin.end()
+          const [code] = await exit
+          expect(code).toBe(0)
+        }
+      },
+      60_000,
+    )
+
+    it.each([
+      [195.8027, 103, 'the #3882 replay'],
+      [200, 161, 'a single small crossing'],
+    ] as const)('holds at %d GiB with %d used during %s', async (diskGiB, currentAllocatedDiskGiB, _case) => {
+      resizeDisk.mockClear()
+      const runner = await thirstyRunner({ diskGiB, currentAllocatedDiskGiB })
+      await samples.save({
+        runnerId: runner.id,
+        bucketAt: sampleBucketAt(new Date(Date.now() - 2 * 3600_000), 10),
+        capacityGiB: diskGiB,
+        usedGiB: 55.5362,
+      })
+      await service.evaluateAndConfirm()
+      expect(resizeDisk).not.toHaveBeenCalled()
+      expect(await expansions.countBy({ runnerId: runner.id })).toBe(0)
+    })
+
+    it('does not buy extra capacity for an old peak during a critical resize', async () => {
+      resizeDisk.mockClear()
+      const runner = await thirstyRunner()
+      await samples.save({
+        runnerId: runner.id,
+        bucketAt: sampleBucketAt(new Date(Date.now() - 2 * 3600_000), 10),
+        capacityGiB: 200,
+        usedGiB: 100,
+      })
+      await service.evaluateAndConfirm()
+      expect(resizeDisk).toHaveBeenCalledWith(runner.dataDiskRef, 250)
+    })
+
+    it('does not act on critical usage after a heartbeat without metrics', async () => {
+      resizeDisk.mockClear()
+      const runner = await thirstyRunner()
+      await runnerService.updateRunnerHealth(runner.id)
+      await service.evaluateAndConfirm()
+      expect(resizeDisk).not.toHaveBeenCalled()
+    })
+
     it('is serialized by the lease', async () => {
       const lease = await lockProvider.acquireLease(CRON_LEASE_KEY, 60)
       if (!lease) {
@@ -438,7 +726,7 @@ describeIfDatabase('RunnerDiskExpansionService (integration, real Postgres)', ()
       )
       resizeDisk.mockClear()
 
-      await service.evaluateAndConfirm()
+      await nextRound(runner, 190)
 
       expect(resizeDisk).toHaveBeenCalledTimes(1)
       expect(resizeDisk).toHaveBeenCalledWith(runner.dataDiskRef, 250)
@@ -464,7 +752,7 @@ describeIfDatabase('RunnerDiskExpansionService (integration, real Postgres)', ()
       expect(rejected).toMatchObject({ status: RunnerDiskExpansionStatus.FAILED, performanceUpdated: true })
 
       resizeDisk.mockClear()
-      await service.evaluateAndConfirm()
+      await nextRound(runner, 190)
 
       expect(resizeDisk).toHaveBeenCalledTimes(1)
       expect(resizeDisk).toHaveBeenCalledWith(runner.dataDiskRef, 250)

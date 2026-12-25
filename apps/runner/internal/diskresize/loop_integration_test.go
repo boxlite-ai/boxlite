@@ -32,7 +32,9 @@
 package diskresize
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -204,6 +206,138 @@ func tryMount(t *testing.T, device string) (string, func()) {
 
 // --- the tests ----------------------------------------------------------
 
+func TestMountedLoopRepeatedGrowth(t *testing.T) {
+	disk := requireLoopTools(t)
+	disk.makeExt4(t)
+	dir, unmount := tryMount(t, disk.device)
+	if dir == "" {
+		t.Skip("online growth needs mount privileges")
+	}
+	defer unmount()
+	path := filepath.Join(dir, "payload")
+	if err := os.WriteFile(path, []byte("retained"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	ticker := New(Config{DevicePath: disk.device})
+	ticker.tick(ctx)
+	for _, size := range []int64{96, 128, 192} {
+		before := fsBytes(t, disk.device, dir)
+		disk.grow(t, size)
+		if got := fsBytes(t, disk.device, dir); got != before {
+			t.Fatalf("filesystem grew before resize2fs: %d -> %d", before, got)
+		}
+		ticker.tick(ctx)
+		grown := fsBytes(t, disk.device, dir)
+		if grown <= before {
+			t.Fatalf("filesystem stayed at %d after device reached %d MiB", grown, size)
+		}
+		ticker.tick(ctx)
+		if fsBytes(t, disk.device, dir) != grown {
+			t.Fatal("steady tick changed capacity")
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != "retained" {
+			t.Fatalf("lost mounted payload after resize: %q, %v", data, err)
+		}
+	}
+}
+
+// TestLoopForAPI is the Linux fixture for the API integration spec. The
+// test binary receives commands on stdin; ordinary go test supplies EOF.
+// Only a newly attached temporary device can be formatted or resized.
+func TestLoopForAPI(t *testing.T) {
+	input := bufio.NewScanner(os.Stdin)
+	if !input.Scan() {
+		t.Skip("requires the API controller fixture")
+	}
+	if input.Text() != "start" {
+		t.Fatal("missing start command")
+	}
+	disk, err := newLoopDisk(t, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep ext4 overhead within the controller's 2.5% tolerance at test scale.
+	if out, err := exec.Command("mkfs.ext4", "-q", "-F", "-m", "0", "-i", "65536", "-J", "size=8", disk.device).CombinedOutput(); err != nil {
+		t.Fatalf("mkfs: %s: %v", out, err)
+	}
+	dir, unmount := tryMount(t, disk.device)
+	if dir == "" {
+		t.Fatal("mounted filesystem required")
+	}
+	defer unmount()
+	file, err := os.Create(filepath.Join(dir, "load"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	ticker := New(Config{DevicePath: disk.device, Logger: slog.New(slog.DiscardHandler)})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	out := json.NewEncoder(os.Stdout)
+	for {
+		var n int64
+		switch cmd := input.Text(); {
+		case cmd == "start" || cmd == "tick":
+			ticker.tick(ctx)
+		case cmd == "missing-tool":
+			// Hide resize2fs for one tick, then let the real ticker retry.
+			path := os.Getenv("PATH")
+			t.Setenv("PATH", t.TempDir())
+			before := ticker.failures
+			ticker.tick(ctx)
+			t.Setenv("PATH", path)
+			if ticker.failures != before+1 {
+				t.Fatal("expected resize2fs invocation to fail")
+			}
+		case cmd == "release":
+			if err := file.Truncate(0); err != nil {
+				t.Fatal(err)
+			}
+		case strings.HasPrefix(cmd, "fill "):
+			if _, err := fmt.Sscanf(cmd, "fill %d", &n); err != nil || n <= 0 || n > 4096 {
+				t.Fatal("invalid fill MiB")
+			}
+			if err := syscall.Fallocate(int(file.Fd()), 0, 0, n<<20); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := file.WriteAt([]byte("load"), 0); err != nil {
+				t.Fatal(err)
+			}
+		case strings.HasPrefix(cmd, "grow "):
+			if _, err := fmt.Sscanf(cmd, "grow %d", &n); err != nil || n < 3 || n > 5 {
+				t.Fatal("invalid device GiB")
+			}
+			disk.grow(t, n*1024)
+		default:
+			t.Fatal("unknown loop command")
+		}
+		var fs syscall.Statfs_t
+		if err := syscall.Statfs(dir, &fs); err != nil {
+			t.Fatal(err)
+		}
+		device, err := defaultReadDeviceSize(ctx, disk.device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		block := float64(fs.Bsize) / (1 << 30)
+		if err := out.Encode(map[string]float64{
+			"capacity": float64(fs.Blocks) * block,
+			"used":     float64(fs.Blocks-fs.Bfree) * block,
+			"device":   float64(device) / (1 << 30),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !input.Scan() {
+			break
+		}
+	}
+	if err := input.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // The device-capacity step of the expansion chain: after the backing store
 // grows and the loop device refreshes, sysfs reports the new size and the
 // production reader sees it — the host-kernel equivalent of a GCP NVMe device
@@ -316,16 +450,23 @@ func TestNonBlockDeviceIsRejected(t *testing.T) {
 	}
 }
 
-// After the loop device detaches, its path stops existing: the production
-// reader must classify that as the permanent ErrDeviceMissing the ticker
-// treats as a skip, not as a transient failure.
+// Linux can retain /dev/loopN after detach. Exercise disappearance of the
+// by-id path the Runner actually watches, without modifying shared /dev.
 func TestMissingDeviceMapsToErrDeviceMissing(t *testing.T) {
 	disk := requireLoopTools(t)
-	device := disk.device
-	disk.detach()
+	device := filepath.Join(t.TempDir(), "google-boxlite-data")
+	if err := os.Symlink(disk.device, device); err != nil {
+		t.Fatal(err)
+	}
+	if size, err := defaultReadDeviceSize(t.Context(), device); err != nil || size == 0 {
+		t.Fatalf("attached device: size=%d err=%v", size, err)
+	}
+	if err := os.Remove(device); err != nil {
+		t.Fatal(err)
+	}
 
 	_, err := defaultReadDeviceSize(context.Background(), device)
 	if !errors.Is(err, ErrDeviceMissing) {
-		t.Fatalf("detached device error = %v, want ErrDeviceMissing", err)
+		t.Fatalf("missing device error = %v, want ErrDeviceMissing", err)
 	}
 }

@@ -6,7 +6,7 @@
 import { Inject, Injectable, Logger } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
-import { DataSource, LessThan, MoreThan, Not, Repository } from 'typeorm'
+import { Between, DataSource, LessThan, MoreThan, Not, Repository } from 'typeorm'
 import { EventEmitter2 } from '@nestjs/event-emitter'
 import { Counter, metrics } from '@opentelemetry/api'
 import { Runner } from '../entities/runner.entity'
@@ -32,43 +32,23 @@ import {
   toExpansionClientError,
 } from './gcp-disk-client'
 import { runnerDiskConfig } from '../../config/configuration'
+import {
+  CONFIRMATION_ROUNDS,
+  deviceReachedGiB,
+  DiskReading,
+  ExpansionDecision,
+  freshReading,
+  MINUTE_MS,
+  RunnerDiskExpansionPolicy,
+} from './runner-disk-expansion-policy'
+
+export { CONFIRM_TOLERANCE_RATIO, deviceReachedGiB } from './runner-disk-expansion-policy'
 
 /** Fixed behaviors, deliberately not configurable (misconfiguration surface). */
 /** How long a GCP throttle rejection (RESOURCE_EXHAUSTED) keeps the runner out of new attempts. */
 export const RATE_LIMIT_COOLDOWN_MS = 30 * 60 * 1000
-/** Fewer samples (or a span shorter than this) means no growth history: H falls back to its floor. */
-export const MIN_GROWTH_SAMPLES = 2
-export const MIN_GROWTH_SPAN_MS = 30 * 60 * 1000
 /** Per round, cap on runners actually sent to GCP; the rest wait for the next round. */
 export const MAX_PATCHES_PER_ROUND = 20
-/**
- * ext4 metadata keeps the filesystem ~2.1% below the block device (measured:
- * 4.18 GiB on a 200 GiB disk), so the runner's reported diskGiB (a filesystem
- * total) never matches a device size exactly. Every comparison of a reported
- * filesystem figure against a device size goes through deviceReachedGiB:
- * resize confirmation, the exhaustion cap gate, and the exhaustion-lift gate.
- * The remaining margin is deliberate: if real overhead ever exceeds it,
- * confirmation times out loudly instead of passing silently.
- */
-export const CONFIRM_TOLERANCE_RATIO = 0.975
-
-/**
- * Whether a reported filesystem size counts as a device having reached
- * `targetDeviceGiB`.
- *
- * Decision history: the cap is a device size while the report is the
- * filesystem total, so comparing the two raw left the cap gates open forever
- * at a device parked on the cap — every round re-requested the device's
- * current size, drawing a GCP 400 ("new size must be larger") with an ERROR
- * log each minute, and the runner never became exhausted. Having the runner
- * report the device size was rejected as the heavy fix: it changes the
- * runner reporting contract, and this tolerance already exists for exactly
- * this gap. Accepted cost: a device within ~0.4% below the cap reads as
- * at-cap — ceiling semantics, not a boundary.
- */
-export function deviceReachedGiB(reportedFsGiB: number, targetDeviceGiB: number): boolean {
-  return reportedFsGiB >= targetDeviceGiB * CONFIRM_TOLERANCE_RATIO
-}
 
 /** Relative cap default multiplier: one default-ceiling generation per 100% growth. */
 export const CAP_DEFAULT_MULTIPLIER = 2
@@ -99,94 +79,12 @@ function perfCeilingCounter(): Counter {
   }))
 }
 
-export interface GrowthSample {
-  bucketAt: Date
-  usedGiB: number
-}
-
 type RunnerDiskSettings = ReturnType<typeof runnerDiskConfig>
 type ExpansionSettings = RunnerDiskSettings['expansion']
-
-/**
- * Worst usage growth inside any window of `windowMs` across the retained
- * samples: max over all sample pairs whose timestamps span at most the window.
- *
- * "Any" window, not just the trailing one: a spike five hours ago has already
- * left a trailing 4h window, but it is exactly the growth a resize must be
- * sized for, so pairs anywhere in the retention period count. O(n²) over at
- * most 288 samples is negligible.
- *
- * Too little history (fewer than two samples, or the oldest sample younger
- * than MIN_GROWTH_SPAN_MS) yields 0 — the caller's headroom then degenerates
- * to its floor, which is the conservative answer for a new or cold disk.
- */
-export function maxGrowthWithinWindow(samples: GrowthSample[], windowMs: number, now: Date): number {
-  const sorted = [...samples].sort((a, b) => a.bucketAt.getTime() - b.bucketAt.getTime())
-  return scanGrowth(sorted, windowMs, now).growthGiB
-}
-
-/** The service query already orders buckets. Keep the first winning pair without copying the rows. */
-function scanGrowth(sorted: GrowthSample[], windowMs: number, now: Date) {
-  let start: GrowthSample | undefined
-  let end: GrowthSample | undefined
-  if (sorted.length < MIN_GROWTH_SAMPLES || now.getTime() - sorted[0].bucketAt.getTime() < MIN_GROWTH_SPAN_MS) {
-    return { growthGiB: 0, start, end }
-  }
-  let max = 0
-  for (let i = 0; i < sorted.length; i++) {
-    for (let j = i + 1; j < sorted.length; j++) {
-      if (sorted[j].bucketAt.getTime() - sorted[i].bucketAt.getTime() > windowMs) {
-        break
-      }
-      const increase = sorted[j].usedGiB - sorted[i].usedGiB
-      if (increase > max) {
-        start = sorted[i]
-        end = sorted[j]
-      }
-      max = Math.max(max, increase)
-    }
-  }
-  return { growthGiB: max, start, end }
-}
-
-/** Headroom target H: worst-window growth times the safety factor, never below the floor. */
-export function headroomGiB(growthGiB: number, safetyFactor: number, floorGiB: number): number {
-  return Math.max(growthGiB * safetyFactor, floorGiB)
-}
 
 /** The expansion cap, or undefined when neither config key is set — a configuration gap the caller must surface. */
 export function resolveCapGiB(capGiB: number | undefined, expandLimitGiB: number | undefined): number | undefined {
   return capGiB ?? expandLimitGiB
-}
-
-/**
- * Trigger when free space falls below the larger of the percentage line and
- * the headroom target.
- *
- * The comparison is deliberately insensitive to float error: both sides sit at
- * whole-GiB scale (the headroom floor, a percentage of capacity), while double
- * storage round-trips exactly and the runner's float32 reporting quantizes
- * below ~1e-4 GiB even at multi-TiB sizes — orders of magnitude from any
- * decision boundary. Keep it that way: no float equality, and never tighten
- * the threshold gap to sub-GiB.
- */
-export function shouldTrigger(
-  freeGiB: number,
-  capacityGiB: number,
-  headroomGiB: number,
-  triggerPercentage: number,
-): boolean {
-  return expansionTrigger(freeGiB, capacityGiB, headroomGiB, triggerPercentage) !== undefined
-}
-
-function expansionTrigger(freeGiB: number, capacityGiB: number, headroomGiB: number, triggerPercentage: number) {
-  const percentageLine = (capacityGiB * triggerPercentage) / 100
-  const threshold = Math.max(percentageLine, headroomGiB)
-  if (freeGiB < threshold) {
-    const reason = headroomGiB > percentageLine ? 'headroom' : headroomGiB < percentageLine ? 'percentage' : 'both'
-    return { threshold, reason }
-  }
-  return undefined
 }
 
 /** Hyperdisk Balanced's ceiling per GCP docs (64 TiB); the relative cap default clamps to it. */
@@ -217,16 +115,6 @@ export function resolveEffectiveCapGiB(
   if (explicit !== undefined) return explicit
   if (!Number.isFinite(baselineGiB) || baselineGiB <= 0) return undefined
   return Math.min(HYPERDISK_BALANCED_MAX_GIB, baselineGiB * CAP_DEFAULT_MULTIPLIER)
-}
-
-/** New size: capacity plus the larger of headroom and the step share, clamped to the cap, rounded up to whole GiB. */
-export function nextSizeGiB(capacityGiB: number, headroomGiB: number, stepPercentage: number, capGiB: number): number {
-  return expansionSize(capacityGiB, headroomGiB, stepPercentage, capGiB).toGiB
-}
-
-function expansionSize(capacityGiB: number, headroomGiB: number, stepPercentage: number, capGiB: number) {
-  const step = Math.max(headroomGiB, (capacityGiB * stepPercentage) / 100)
-  return { step, toGiB: Math.ceil(Math.min(capGiB, capacityGiB + step)) }
 }
 
 /**
@@ -357,13 +245,13 @@ export function sampleBucketAt(now: Date, intervalMinutes: number): Date {
 }
 
 /**
- * Grows a runner's cloud data disk when free space crosses the water level.
+ * Grows a runner's cloud data disk on persistent or urgent pressure.
  *
  * One cron round does, in order: resolve pending expansions (poll the zone
  * operation, confirm via the runner's reported diskGiB), then evaluate every
  * READY runner that reports a GCP disk: lift stale exhaustion marks, record a
  * usage sample, and where gates allow (no pending attempt, no rate-limit
- * cooldown, budget remaining, under the cap, water level crossed) issue one
+ * cooldown, budget remaining, under the cap, policy requests growth) issue one
  * `disks.update` that carries the capacity change and — when the per-disk
  * performance cooldown (4h + margin, see PERFORMANCE_COOLDOWN_MS) allows and
  * the disk's measured baseline supports it — provisioned IOPS/throughput
@@ -567,8 +455,7 @@ export class RunnerDiskExpansionService {
   private async evaluateRunners(signal: AbortSignal, now: Date): Promise<void> {
     const expansion = this.configService.getOrThrow('runnerDisk.expansion')
     const { expandLimitGiB } = this.configService.getOrThrow('runnerDisk')
-    const windowMs = expansion.growthWindowHours * 3600_000
-    const retentionCutoff = new Date(now.getTime() - expansion.sampleRetentionHours * 3600_000)
+    const policy = new RunnerDiskExpansionPolicy(expansion)
 
     const ready = await this.runnerRepository.find({ where: { state: RunnerState.READY } })
     this.gaugeValues.missingRef = ready.filter((r) => !isDiskCapacityExpandable(r.dataDiskRef)).length
@@ -588,8 +475,7 @@ export class RunnerDiskExpansionService {
         const patched = await this.evaluateRunner(runner, {
           expansion,
           expandLimitGiB,
-          windowMs,
-          retentionCutoff,
+          policy,
           now,
           dataDiskRef,
         })
@@ -600,19 +486,18 @@ export class RunnerDiskExpansionService {
     }
   }
 
-  /** One runner through lift → sample → gates → resize. Returns whether a PATCH was issued. */
+  /** Sample even when gated; persist this round before issuing its resize. */
   private async evaluateRunner(
     runner: Runner,
     ctx: {
       expansion: ExpansionSettings
       expandLimitGiB: number | undefined
-      windowMs: number
-      retentionCutoff: Date
+      policy: RunnerDiskExpansionPolicy
       now: Date
       dataDiskRef: RunnerDataDiskRef
     },
   ): Promise<boolean> {
-    const { expansion, expandLimitGiB, windowMs, retentionCutoff, now } = ctx
+    const { expansion, expandLimitGiB, policy, now, dataDiskRef } = ctx
     const budgetWindowStart = new Date(now.getTime() - expansion.growthWindowHours * 3600_000)
     // Lift and cap gates share the effective cap: explicit cap, admission
     // limit, or the per-runner relative default anchored to the disk's first
@@ -637,9 +522,73 @@ export class RunnerDiskExpansionService {
       }
     }
 
-    // 1) Record this round's usage sample (bucket max upsert).
-    await this.upsertSample(runner, now)
+    const { provider, project, zone, diskName, diskType } = dataDiskRef
+    const current: DiskReading = {
+      roundMinute: Math.floor(now.getTime() / MINUTE_MS),
+      observedAtMs: runner.diskMetricsAt?.getTime() ?? NaN,
+      diskKey: JSON.stringify([provider, project, zone, diskName, diskType || 'hyperdisk_balanced']),
+      capacityGiB: runner.diskGiB,
+      usedGiB: runner.currentAllocatedDiskGiB,
+    }
+    // Older API writers change lastChecked without touching diskMetricsAt.
+    const complete = current.observedAtMs === runner.lastChecked?.getTime()
+    let evaluatedAt: Date | undefined
+    let decision: ExpansionDecision
+    try {
+      if (
+        !(await this.canExpand(runner, budgetWindowStart, cap, now, expansion.maxExpansionsPerWindow)) ||
+        cap === undefined
+      )
+        return false
+      if (!complete || !freshReading(current, Date.now())) return false
+      const interval = expansion.sampleIntervalMinutes
+      const since = new Date(now.getTime() - CONFIRMATION_ROUNDS * MINUTE_MS)
+      const buckets = await this.samplesRepository.find({
+        where: {
+          runnerId: runner.id,
+          bucketAt: Between(sampleBucketAt(since, interval), sampleBucketAt(now, interval)),
+        },
+        select: ['recent'],
+        order: { bucketAt: 'ASC' },
+      })
+      const previous = buckets.flatMap((bucket) => bucket.recent ?? [])
+      evaluatedAt = new Date()
+      decision = policy.decide({ current, previous, nowMs: evaluatedAt.getTime(), capGiB: cap })
+    } finally {
+      const sampledAt = evaluatedAt?.getTime() ?? Date.now()
+      await this.upsertSample(runner, now, complete && freshReading(current, sampledAt) ? current : undefined)
+    }
+    if (decision.action === 'hold') return false
 
+    await this.initiate(runner, dataDiskRef, decision.toGiB, now, {
+      'disk.used_gib': current.usedGiB,
+      'disk.free_gib': current.capacityGiB - current.usedGiB,
+      'disk.usage_percent': runner.currentDiskUsagePercentage,
+      'disk.evaluated_at': evaluatedAt.toISOString(),
+      'disk.heartbeat_at': new Date(current.observedAtMs).toISOString(),
+      'disk.heartbeat_age_ms': evaluatedAt.getTime() - current.observedAtMs,
+      'disk.readings': JSON.stringify(decision.readings.map((p) => [p.roundMinute, p.observedAtMs, p.usedGiB])),
+      'disk.trigger_threshold_gib': decision.threshold,
+      'disk.trigger_reason': decision.reason,
+      'disk.step_gib': decision.step,
+      'disk.cap_gib': cap,
+      'disk.trigger_percent': expansion.triggerPercentage,
+      'disk.headroom_floor_gib': expansion.headroomFloorGiB,
+      'disk.step_percent': expansion.stepPercentage,
+      'disk.growth_window_hours': expansion.growthWindowHours,
+      'disk.sample_interval_min': expansion.sampleIntervalMinutes,
+      'disk.sample_retention_hours': expansion.sampleRetentionHours,
+    })
+    return true
+  }
+
+  private async canExpand(
+    runner: Runner,
+    budgetWindowStart: Date,
+    cap: number | undefined,
+    now: Date,
+    maxExpansionsPerWindow: number,
+  ): Promise<boolean> {
     // 2) A pending attempt owns the next word: no new request until it resolves.
     if (await this.expansions.exist({ where: { runnerId: runner.id, status: RunnerDiskExpansionStatus.PENDING } })) {
       return false
@@ -658,7 +607,7 @@ export class RunnerDiskExpansionService {
     const accepted = await this.expansions.count({
       where: { runnerId: runner.id, accepted: true, requestedAt: MoreThan(budgetWindowStart) },
     })
-    if (accepted >= expansion.maxExpansionsPerWindow) {
+    if (accepted >= maxExpansionsPerWindow) {
       await this.markExhausted(runner, 'budget exhausted')
       return false
     }
@@ -675,56 +624,6 @@ export class RunnerDiskExpansionService {
       return false
     }
 
-    // 5) Water level from retained samples.
-    const samples = await this.samplesRepository.find({
-      where: { runnerId: runner.id, bucketAt: MoreThan(retentionCutoff) },
-      select: ['bucketAt', 'usedGiB'],
-      order: { bucketAt: 'ASC' },
-    })
-    const { growthGiB, start, end } = scanGrowth(samples, windowMs, now)
-    const headroom = headroomGiB(growthGiB, expansion.safetyFactor, expansion.headroomFloorGiB)
-    const freeGiB = runner.diskGiB - runner.currentAllocatedDiskGiB
-    const trigger = expansionTrigger(freeGiB, runner.diskGiB, headroom, expansion.triggerPercentage)
-    if (!trigger) {
-      return false
-    }
-
-    // 6) One PATCH per runner per round.
-    const { step, toGiB } = expansionSize(runner.diskGiB, headroom, expansion.stepPercentage, cap)
-    // A heartbeat may arrive after the round started. Measure freshness before any resize work.
-    const evaluatedAt = new Date()
-    const heartbeat = runner.lastChecked
-    const heartbeatAt = heartbeat instanceof Date ? heartbeat.toJSON() : undefined
-    await this.initiate(runner, ctx.dataDiskRef, toGiB, now, {
-      'disk.used_gib': runner.currentAllocatedDiskGiB,
-      'disk.free_gib': freeGiB,
-      'disk.usage_percent': runner.currentDiskUsagePercentage,
-      'disk.evaluated_at': evaluatedAt.toISOString(),
-      ...(heartbeatAt && {
-        'disk.heartbeat_at': heartbeatAt,
-        'disk.heartbeat_age_ms': evaluatedAt.getTime() - heartbeat.getTime(),
-      }),
-      'disk.growth_gib': growthGiB,
-      ...(start &&
-        end && {
-          'disk.growth_start_at': start.bucketAt.toISOString(),
-          'disk.growth_start_gib': start.usedGiB,
-          'disk.growth_end_at': end.bucketAt.toISOString(),
-          'disk.growth_end_gib': end.usedGiB,
-        }),
-      'disk.headroom_gib': headroom,
-      'disk.trigger_threshold_gib': trigger.threshold,
-      'disk.trigger_reason': trigger.reason,
-      'disk.step_gib': step,
-      'disk.cap_gib': cap,
-      'disk.trigger_percent': expansion.triggerPercentage,
-      'disk.headroom_floor_gib': expansion.headroomFloorGiB,
-      'disk.safety_factor': expansion.safetyFactor,
-      'disk.step_percent': expansion.stepPercentage,
-      'disk.growth_window_hours': expansion.growthWindowHours,
-      'disk.sample_interval_min': expansion.sampleIntervalMinutes,
-      'disk.sample_retention_hours': expansion.sampleRetentionHours,
-    })
     return true
   }
 
@@ -932,19 +831,35 @@ export class RunnerDiskExpansionService {
     }
   }
 
-  private async upsertSample(runner: Runner, now: Date): Promise<void> {
+  private async upsertSample(runner: Runner, now: Date, point?: DiskReading): Promise<void> {
     const intervalMinutes = this.configService.getOrThrow('runnerDisk.expansion.sampleIntervalMinutes')
     const bucketAt = sampleBucketAt(now, intervalMinutes)
     // The raw upsert is the whole point: TypeORM's upsert() cannot express
     // GREATEST(), and read-then-write would lose the max under the (rare)
     // concurrent round another instance runs before taking the lease.
     await this.dataSource.query(
-      `INSERT INTO "runner_disk_usage_sample" ("runnerId", "bucketAt", "usedGiB", "capacityGiB")
-       VALUES ($1, $2, $3, $4)
+      `INSERT INTO "runner_disk_usage_sample" AS bucket ("runnerId", "bucketAt", "usedGiB", "capacityGiB", recent)
+       VALUES ($1, $2, $3, $4, $5::jsonb)
        ON CONFLICT ("runnerId", "bucketAt") DO UPDATE
-       SET "usedGiB" = GREATEST("runner_disk_usage_sample"."usedGiB", EXCLUDED."usedGiB"),
-           "capacityGiB" = EXCLUDED."capacityGiB"`,
-      [runner.id, bucketAt, runner.currentAllocatedDiskGiB, runner.diskGiB],
+       SET "usedGiB" = GREATEST(bucket."usedGiB", EXCLUDED."usedGiB"),
+           "capacityGiB" = EXCLUDED."capacityGiB",
+           recent = CASE
+             WHEN EXCLUDED.recent IS NULL THEN bucket.recent
+             WHEN bucket.recent IS NULL THEN EXCLUDED.recent
+             WHEN bucket.recent -> -1 -> 'roundMinute' >= EXCLUDED.recent -> 0 -> 'roundMinute' THEN bucket.recent
+             WHEN bucket.recent -> -1 -> 'diskKey' <> EXCLUDED.recent -> 0 -> 'diskKey'
+               OR bucket.recent -> -1 -> 'capacityGiB' <> EXCLUDED.recent -> 0 -> 'capacityGiB' THEN EXCLUDED.recent
+             WHEN jsonb_array_length(bucket.recent) >= $6 THEN (bucket.recent - 0) || EXCLUDED.recent
+             ELSE bucket.recent || EXCLUDED.recent
+           END`,
+      [
+        runner.id,
+        bucketAt,
+        runner.currentAllocatedDiskGiB,
+        runner.diskGiB,
+        point ? JSON.stringify([point]) : null,
+        CONFIRMATION_ROUNDS,
+      ],
     )
   }
 

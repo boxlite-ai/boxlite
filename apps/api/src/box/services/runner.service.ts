@@ -63,7 +63,8 @@ import {
   MOUNT_BLOCK,
 } from '../utils/runner-migration'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
-import { RunnerDataDiskRef } from '../common/runner-data-disk-ref'
+import { isDiskCapacityExpandable, RunnerDataDiskRef } from '../common/runner-data-disk-ref'
+import { validUsage } from './runner-disk-expansion-policy'
 import { Singleflight } from '../../common/utils/singleflight.util'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { copyEntity } from '../../common/utils/entity-copy.util'
@@ -531,6 +532,7 @@ export class RunnerService {
     },
     dataDiskRef?: RunnerDataDiskRef,
   ): Promise<void> {
+    const receivedAt = new Date()
     const runner = await this.findOne(runnerId)
     // A timed-out attempt can resume here after its retry has committed.
     context?.signal?.throwIfAborted()
@@ -546,7 +548,14 @@ export class RunnerService {
 
     const updateData: Partial<Runner> = {
       state: RunnerState.READY,
-      lastChecked: new Date(),
+      lastChecked: receivedAt,
+      diskMetricsAt:
+        isDiskCapacityExpandable(dataDiskRef) &&
+        metrics?.diskGiB !== undefined &&
+        metrics.currentAllocatedDiskGiB !== undefined &&
+        validUsage(metrics.diskGiB, metrics.currentAllocatedDiskGiB)
+          ? receivedAt
+          : null,
     }
 
     if (!context?.infoFailed) {

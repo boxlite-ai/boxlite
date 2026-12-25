@@ -1323,28 +1323,75 @@ The following fields use the `disk.` prefix.
 
 1. **Check the heartbeat.** `evaluated_at` is the time of this runner's decision,
    before the cloud request. `heartbeat_at` is the API's receipt time (`lastChecked`).
-   Their difference is `heartbeat_age_ms`. Both heartbeat fields are absent when
-   the receipt time is unavailable. Timestamps use UTC.
+   Their difference, `heartbeat_age_ms`, must be between 0 and 60,000 inclusive.
+   The same heartbeat must identify the disk and report both capacity and usage.
 2. **Check free space.** `free_gib = from_gib - used_gib` uses the filesystem
    capacity and usage from the runner. `usage_percent` is the reported percentage;
    the comparison uses the GiB values directly.
-3. **Check growth.** `growth_start_at` and `growth_end_at` are **bucket start times**.
-   `growth_start_gib` and `growth_end_gib` are the maximum usage readings in those
-   `sample_interval_min` buckets. `growth_gib` is the largest positive increase
-   across pairs at most `growth_window_hours` apart within `sample_retention_hours`.
-   The first pair wins ties. With fewer than two samples, an oldest sample under
-   30 minutes old at round start, or no qualifying increase, growth is zero.
-   The four pair fields are absent and headroom falls back to the floor.
-4. **Check the trigger.** `headroom_gib = max(growth_gib × safety_factor, headroom_floor_gib)`.
-   Free space must be strictly below `trigger_threshold_gib`, the larger of
-   `headroom_gib` and `from_gib × trigger_percent / 100`. `trigger_reason` names
-   the larger threshold (`headroom` or `percentage`), or `both` for a tie.
-5. **Reproduce the requested device size.** `step_gib = max(headroom_gib, from_gib × step_percent / 100)`.
+3. **Read the evidence.** `readings` encodes up to five JSON triples:
+   `[evaluation minute since Unix epoch, heartbeat epoch milliseconds, used GiB]`.
+   Only the first round using a heartbeat counts. Missing rounds, repeated reports,
+   a disk or capacity change, and heartbeat gaps outside `(0, 90]` seconds break
+   the sequence. The controller reads the preceding five evaluation minutes,
+   including the extra minute needed to recognize a repeat at the left edge.
+4. **Check `trigger_reason`.** Let `W = max(from_gib × trigger_percent / 100, headroom_floor_gib)`.
+   The first matching rule supplies `trigger_threshold_gib`:
+   - `critical`: free space is at most `min(W / 2, 20 GiB)`.
+   - `deadline`: both latest intervals last at least 30 seconds and usage rises
+     in both. Take the slower rate `v` in GiB/min. Free space is at most
+     `v × (7 + 1 + heartbeat_age_ms / 60000)`. Seven minutes estimates resize
+     latency; one more minute allows for the next evaluation.
+   - `sustained`: five consecutive readings span at least 210 seconds, each with
+     usage strictly above `from_gib - W`. Defer each round that frees at least 1%
+     of capacity. Recovery to the line resets confirmation.
+5. **Reproduce the requested device size.** `step_gib = max(headroom_floor_gib, from_gib × step_percent / 100)`.
    Apply the effective cap before rounding: `to_gib = ceil(min(cap_gib, from_gib + step_gib))`.
 
-For example, a 200 GiB filesystem with 55 GiB free and 60.5 GiB of headroom
-triggers at 60.5 GiB with `trigger_percent = 20`. With `step_percent = 25`
-and `cap_gib = 400`, the request is `ceil(200 + 60.5) = 261` GiB.
+With defaults on a 200 GiB filesystem, 150 → 161 → 150 GiB used costs nothing.
+Five minute readings at 161 GiB request 250 GiB, assuming a cap of at least 250.
+At 144 → 150 → 156 GiB, one minute apart, the deadline rule already applies:
+44 GiB free covers less than eight minutes at 6 GiB/min. The target is still
+250 GiB. A fast burst can still trigger a purchase just before cleanup.
+
+`growth_window_hours` governs the accepted-request budget. The API still validates
+`RUNNER_DISK_EXPANSION_SAFETY_FACTOR` for configuration compatibility and ignores
+it when deciding whether or how much to buy. Apply migration `1798200000000`
+before rolling out the API. A writer that updates `lastChecked` without a matching
+`diskMetricsAt` cannot supply evidence. Existing peak samples need no backfill.
+
+Pending attempts, cooldowns, budget and cap checks still allow sampling without
+reading history. The round ends after 20 resize requests. Runners beyond that
+limit miss a sample, so their next evaluation starts a new sequence. A fresh
+critical reading can still trigger immediately.
+
+### Test the controller with a mounted Linux loop device
+
+Use a disposable Docker host with loop support and a trusted image containing
+`losetup`, `mkfs.ext4`, `mount` and `resize2fs`. The container needs privileges
+to mount a fresh sparse image. From the repository root, with `DB_HOST`, `DB_PORT`,
+`DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD`, `REDIS_HOST` and `REDIS_PORT` pointing
+to isolated test services (the database user needs `CREATEDB`):
+
+```bash
+(
+  set -eu
+  fixture=$(mktemp -d)
+  trap 'rm -f "$fixture/loop.test"; rmdir "$fixture"' EXIT
+  arch=$(docker version --format '{{.Server.Arch}}')
+  (cd apps/runner && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go test -c -o "$fixture/loop.test" ./internal/diskresize)
+  container=$(docker run -d --rm --network none --privileged rust:1-bookworm tail -f /dev/null)
+  trap 'docker stop "$container"; rm -f "$fixture/loop.test"; rmdir "$fixture"' EXIT
+  docker cp "$fixture/loop.test" "$container:/loop.test"
+  docker exec "$container" /loop.test -test.v -test.skip '^TestLoopForAPI$'
+  BOXLITE_LOOP_TEST_CONTAINER="$container" NX_SKIP_NX_CACHE=true \
+    make test:apps:api TEST_FILES='runner-disk-expansion'
+)
+```
+
+The API test runs `TestLoopForAPI` over stdin, using a 1 GiB floor for the
+2 GiB fixture. Mock GCP grows the device to 3 and then 4 GiB. The test withholds
+`resize2fs` for one tick and checks that confirmation waits for mounted ext4 to
+grow. Without the container variable, the API suite skips this privileged test.
 
 ## Registry credential rotation
 
