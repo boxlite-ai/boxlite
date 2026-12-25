@@ -56,7 +56,7 @@ pub fn receive(listener: &TcpListener, status: &str) -> Value {
     );
     assert!(
         body.get("active_today").is_some()
-            || ["pending_days", "events"]
+            || ["usage_counts", "events"]
                 .iter()
                 .any(|key| body[*key].as_array().is_some_and(|rows| !rows.is_empty()))
     );

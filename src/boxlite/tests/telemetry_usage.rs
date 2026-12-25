@@ -229,7 +229,7 @@ fn query_only_clients_report_activity_once_and_in_the_delta() {
         .unwrap();
     let delta = receive(&listener, "204 No Content");
     assert!(uploader.wait().unwrap().success());
-    let rows = delta["pending_days"].as_array().unwrap();
+    let rows = delta["usage_counts"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["backend"], "local");
     assert_eq!(rows[0]["counts"], serde_json::json!({"box.list": 4}));
@@ -296,7 +296,7 @@ fn detached_upload() {
     let counts = receive(&listener, "204 No Content");
     assert!(counts.get("active_today").is_none());
     assert_eq!(first["installation_id"], counts["installation_id"]);
-    let rows = counts["pending_days"].as_array().unwrap();
+    let rows = counts["usage_counts"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     let row = rows.iter().find(|r| r["backend"] == "local").unwrap();
     assert_eq!(row["counts"]["execution.start"], 102);
@@ -335,7 +335,7 @@ fn detached_upload() {
     assert_eq!(backfill["installation_id"], first["installation_id"]);
     let history = receive(&listener, "204 No Content");
     assert_eq!(history["installation_id"], first["installation_id"]);
-    let rows = history["pending_days"].as_array().unwrap();
+    let rows = history["usage_counts"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["day"], old.to_string());
     assert_eq!(rows[0]["counts"]["execution.start"], 1);
@@ -400,7 +400,7 @@ fn failed_component_retries_without_resending_the_acknowledged_component() {
         let events = receive(&listener, status(!fail_counts));
         assert!(!sender.wait().unwrap().success());
         assert_eq!(counts["installation_id"], marker["installation_id"]);
-        assert_eq!(counts["pending_days"][0]["counts"]["execution.start"], 1);
+        assert_eq!(counts["usage_counts"][0]["counts"]["execution.start"], 1);
         assert_eq!(events["events"][0]["event_id"], trace["event_id"]);
         assert_eq!(dir.join("sealed.jsonl").exists(), !fail_counts);
         let mut sender = upload();
@@ -515,7 +515,7 @@ fn client_backend_matrix() {
         assert!(upload.wait().unwrap().success());
         assert_eq!(body["installation_id"], user.unwrap());
         assert!(body.get("active_today").is_none());
-        let rows = body["pending_days"].as_array().unwrap();
+        let rows = body["usage_counts"].as_array().unwrap();
         assert_eq!(rows.len(), BACKENDS.len());
         for (_, backend) in BACKENDS {
             let row = rows.iter().find(|row| row["backend"] == backend).unwrap();
@@ -570,7 +570,7 @@ fn recording_does_not_wait_for_the_uploaders_state_lock() {
             .success()
     );
     let body = receive(&listener, "204 No Content");
-    assert_eq!(body["pending_days"][0]["counts"]["execution.start"], 2);
+    assert_eq!(body["usage_counts"][0]["counts"]["execution.start"], 2);
 }
 
 // Keep the wall-clock budget separate from shared CI test runners.
@@ -693,7 +693,7 @@ fn latency_budget() {
     assert_eq!(next["active_today"]["sdk"], "rust");
     let history = receive(&listener, "204 No Content");
     assert_eq!(
-        history["pending_days"][0]["counts"]["execution.start"],
+        history["usage_counts"][0]["counts"]["execution.start"],
         WORKERS
     );
     until(|| (!dest.join(old.to_string()).exists()).then_some(()));
@@ -721,7 +721,7 @@ fn latency_budget() {
     let body = receive(&listener, "204 No Content");
     assert!(upload.wait().unwrap().success());
     assert!(body.get("active_today").is_none());
-    let row = body["pending_days"]
+    let row = body["usage_counts"]
         .as_array()
         .unwrap()
         .iter()
@@ -757,7 +757,7 @@ fn retry_freezes_delta_while_short_clients_keep_counting() {
             .unwrap();
         let body = receive(&listener, status);
         assert_eq!(sender.wait().unwrap().success(), status == "204 No Content");
-        body["pending_days"][0].clone()
+        body["usage_counts"][0].clone()
     };
     count();
     receive(&listener, "204 No Content");
@@ -800,7 +800,7 @@ fn overdue_period_survives_daily_reset_without_another_user_action() {
     assert_eq!(marker["installation_id"], id);
     assert_eq!(marker["active_today"]["sdk"], "python");
     let counts = receive(&listener, "204 No Content");
-    assert_eq!(counts["pending_days"][0]["counts"]["execution.start"], 2);
+    assert_eq!(counts["usage_counts"][0]["counts"]["execution.start"], 2);
 }
 
 #[test]
@@ -862,6 +862,6 @@ fn idle_client_waits_for_next_record_after_deadline() {
     fs::write(stop, []).unwrap();
     assert!(proc.wait().unwrap().success());
     let counts = receive(&listener, "204 No Content");
-    assert_eq!(counts["pending_days"][0]["counts"]["execution.start"], 3);
+    assert_eq!(counts["usage_counts"][0]["counts"]["execution.start"], 3);
     assert!(listener.accept().is_err());
 }

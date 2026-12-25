@@ -129,7 +129,7 @@ async fn user_config_controls_existing_and_future_runtimes_and_detached_uploads(
     let body = receive(&listener, "204 No Content");
     assert!(sender.wait().unwrap().success());
     assert_eq!(body["installation_id"], marker["installation_id"]);
-    assert_eq!(body["pending_days"][0]["counts"]["box.list"], 2);
+    assert_eq!(body["usage_counts"][0]["counts"]["box.list"], 2);
     assert!(!body.to_string().contains(root.to_str().unwrap()));
 }
 
@@ -190,5 +190,5 @@ async fn opt_in_invalidates_cached_deadline() {
     fs::write(root.join("resume"), []).unwrap();
     assert!(proc.wait().unwrap().success());
     let counts = receive(&listener, "204 No Content");
-    assert_eq!(counts["pending_days"][0]["counts"]["box.list"], 2);
+    assert_eq!(counts["usage_counts"][0]["counts"]["box.list"], 2);
 }

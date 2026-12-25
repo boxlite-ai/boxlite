@@ -171,6 +171,10 @@ mod origin_tests {
                 Backend::SelfHosted,
             ),
             (Some("http://api.boxlite.ai"), Backend::SelfHosted),
+            (Some("http://127.0.0.1:8080"), Backend::SelfHosted),
+            (Some("https://api.boxlite.ai:8443"), Backend::SelfHosted),
+            (Some("file:///tmp/test"), Backend::Unknown),
+            (Some("invalid"), Backend::Unknown),
         ] {
             let producer = Usage::producer("/tmp".into(), Sdk::Go, url, &[]).0.unwrap();
             assert_eq!(producer.context.backend, backend);

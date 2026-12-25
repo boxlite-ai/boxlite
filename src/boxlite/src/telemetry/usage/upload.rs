@@ -93,7 +93,7 @@ impl<'a> TryFrom<&'a Batch> for CountReport<'a> {
 #[serde(rename_all = "snake_case")]
 enum Payload<'a> {
     ActiveToday(Marker<'a>),
-    PendingDays(Vec<CountReport<'a>>),
+    UsageCounts(Vec<CountReport<'a>>),
     Events(&'a [Trace]),
 }
 
@@ -164,7 +164,7 @@ impl Sender<'_> {
             if pending.series.is_empty() {
                 break;
             }
-            self.post(Payload::PendingDays(
+            self.post(Payload::UsageCounts(
                 pending
                     .series
                     .iter()

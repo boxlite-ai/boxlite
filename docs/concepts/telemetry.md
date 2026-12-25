@@ -150,7 +150,7 @@ after commit. Changing the URL alone cannot translate between the two.
 
 ```text
 first active call  ──► POST active_today ──► 204
-counter delta      ──► POST pending_days ──► 204 ──► acknowledge counters
+counter delta      ──► POST usage_counts ──► 204 ──► acknowledge counters
 sampled operations ──► POST events ─────────► 204 ──► remove sealed journal
 ```
 
@@ -187,7 +187,33 @@ Any defined `CI` variable, including `CI=false`, sets it to `yes`.
 An absent variable sets it to `no`.
 
 The label neither disables collection nor changes daily deduplication.
-Count batches omit client, version and CI labels.
+
+### Backend classification
+
+`backend` describes the runtime used by a successful client API call.
+The sender sets it on each daily marker, count row and trace event.
+The telemetry destination, client language and network location do not
+determine this value.
+
+| Value | How the client runs | Example |
+| --- | --- | --- |
+| `local` | Embedded runtime with no REST endpoint | Python creates a Box in process |
+| `self_hosted` | HTTP(S) REST endpoint outside the Cloud origin | `http://127.0.0.1:8080` or a custom domain |
+| `cloud` | REST origin matches `https://api.boxlite.ai` | `https://api.boxlite.ai:443/v1` |
+| `unknown` | Fallback for an unparseable or non-HTTP(S) endpoint | Unclassified input to the telemetry classifier |
+
+The CLI default REST URL and the Cloud classifier share `CLOUD_API_ORIGIN`.
+The Cloud check compares scheme, host and effective port. Paths do not
+affect it.
+
+A local `boxlite serve` reached over HTTP counts as
+`self_hosted`. The sender reports the label only, keeping the URL private.
+
+One user lists boxes once through Python and once through the CLI on the same backend and UTC day.
+These first calls produce two daily markers and a combined `box.list` total of two.
+
+A count row carries no client, version or CI
+breakdown. Separate uploads on the same day can contain different deltas.
 
 Each array element below is a separate POST to the same URL. The first
 reports Python Cloud activity. Two more requests deliver earlier local data.
@@ -205,7 +231,7 @@ reports Python Cloud activity. Two more requests deliver earlier local data.
 }, {
   "v": 1,
   "installation_id": "919b7c32fa584bfeb3ed90f5cf3f07ee",
-  "pending_days": [
+  "usage_counts": [
     {
       "day": "2026-01-01",
       "batch_id": "bc7896a249eb413993deb4535af0e5fc",
@@ -215,7 +241,7 @@ reports Python Cloud activity. Two more requests deliver earlier local data.
         "box.create": 1, "opt.create.bind": 1,
         "execution.start": 5, "opt.exec.async": 5,
         "file.upload": 1, "snapshot.create": 1,
-        "execution.start": 2, "box.list": 3
+        "execution.wait": 2, "box.list": 3
       }
     }
   ]
@@ -242,15 +268,19 @@ include the current day. Each nonempty component has its own POST and
 acknowledgement, so a rejected count upload still allows trace delivery.
 The receiver records each request's trusted ingress location separately.
 
-Each of up to 128 rows in `pending_days` reports positive increments for
+Each of up to 128 rows in `usage_counts` reports positive increments for
 one UTC day and backend. A new `batch_id` identifies
-each frozen delta. Store it once per installation and sum batches. A retry
+each frozen delta. Store it once per installation and sum batches.
+
+A retry
 reuses the same ID and contents, including the operation day. The first
 accepted request fixes each marker or batch's receipt time and location.
 
-Use exactly one of `active_today`, `pending_days` and `events` per request.
+Use exactly one of `active_today`, `usage_counts` and `events` per request.
 Count rows require a UUID v4 `batch_id`. A replay with changed dimensions,
-day, activity flag or counts rejects the whole request with HTTP 400. The receiver must
+day, activity flag or counts rejects the whole request with HTTP 400.
+
+The receiver must
 accept this format before clients start uploading.
 
 The producer resolves all keys against the shared registry before opening
@@ -478,14 +508,6 @@ later extract a second copy of the uploader.
 Concurrent clients can publish together. Cleanup takes an exclusive lock
 and uses the runtime cache expiry rules. If the cleaner still holds the
 lock after a 1 ms retry budget, the client leaves the upload pending.
-
-The client extracts the origin from the configured backend URL. Only
-`https://api.boxlite.ai` matches Cloud, including the default port 443
-and any path. All other HTTP(S) origins, including custom domains,
-are classified as self-hosted.
-
-The CLI default REST URL and the Cloud classifier share the constant
-`CLOUD_API_ORIGIN`. Changing the telemetry receiver URL does not change the backend.
 
 A streamed download counts once when the backend returns a stream.
 Failure to open it does not count. Dropping the stream or encountering
