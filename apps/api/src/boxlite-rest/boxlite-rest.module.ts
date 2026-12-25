@@ -47,6 +47,9 @@ import { RunnerProxyAgents } from './runner-proxy-agents'
 import { SpeculativeCreateAdmissionService } from './speculative-create-admission.service'
 
 import { AgentConsoleController, AgentIndex } from './agent-console'
+import { AgentAccountCallbackController, AgentAccountsController } from '../agent-accounts/agent-accounts.controller'
+import { AgentAccountsService } from '../agent-accounts/agent-accounts.service'
+import { OpenAiClient } from '../agent-accounts/openai.client'
 
 @Module({
   imports: [
@@ -63,6 +66,8 @@ import { AgentConsoleController, AgentIndex } from './agent-console'
   ],
   controllers: [
     AgentConsoleController,
+    AgentAccountsController,
+    AgentAccountCallbackController,
     BoxliteCheckpointController,
     // Canonical domain paths must precede legacy /v1/:prefix resource routes.
     BoxliteDomainController,
@@ -83,6 +88,8 @@ import { AgentConsoleController, AgentIndex } from './agent-console'
   ],
   providers: [
     AgentIndex,
+    AgentAccountsService,
+    OpenAiClient,
     RunnerProxyAgents,
     BoxReadinessInterceptor,
     BoxliteWsProxyService,

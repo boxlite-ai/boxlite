@@ -984,6 +984,10 @@ scopes are `box:delete` and `volume:delete`, corresponding to `delete:boxes` and
 
 </details>
 
+[Agent accounts](../../../../apps/api/README.md#agent-accounts) add `/v1/{prefix}/agent-accounts` for the Dashboard. Each
+person manages only their own accounts, and the routes require `write:boxes`.
+They are left out of the OpenAPI document and answer 404 unless `AGENTS_CONSOLE_ENABLED=true`.
+
 The twelve [hosted Agent operations](../../../reference/agents.md#hosted-api)
 use the same Box lookup and runner credentials. Each requires `write:boxes`.
 
