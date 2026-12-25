@@ -1121,6 +1121,13 @@ read-only mount cannot create the volume directory.
   refusal, then PENDING_DELETE until the manager lands the row DELETED (the
   name is released by the same `name-deleted` rename). The NFS data
   directory itself is left in place for ops cleanup.
+- Mount records are the reclaim's only ownership proof, so a record whose Box
+  no longer exists would wedge the instance's reclaim forever. Startup removes
+  that state once, before the runner can dispatch anything: records naming no
+  local Box are pruned and the orphan cleanup that follows reclaims the mounts
+  they kept mounted. A refused runtime listing keeps every record, and the
+  prune never runs mid-flight, where a record could belong to a create that
+  has not reached the runtime yet.
 
 ### Runner/API version skew
 

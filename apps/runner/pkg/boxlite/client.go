@@ -74,7 +74,12 @@ type Client struct {
 	// it to fail one specific record write without touching the filesystem.
 	// nil means the real write runs — every production path lands there
 	// because NewClient sets none of the seams.
-	writeRecordSeam      func(ctx context.Context, boxID string, record boxVolumeMountRecord) error
+	writeRecordSeam func(ctx context.Context, boxID string, record boxVolumeMountRecord) error
+	// testLocalBoxes replaces the runtime listing RecoverVolumeMounts consults;
+	// the box-directory union in localVolumeBoxIDs always applies. nil means
+	// the runtime answers — every production path lands there because
+	// NewClient sets none of the seams.
+	testLocalBoxes       func(ctx context.Context) (map[string]bool, error)
 	prepareRunner        func(dataDir string) error
 	clearPublishedRunner func() error
 	volumeMutexes        map[string]*sync.Mutex
