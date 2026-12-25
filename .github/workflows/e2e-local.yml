@@ -104,13 +104,13 @@ permissions:
   contents: read
 
 env:
-  GCP_PROJECT: example-ultra
+  GCP_PROJECT: ${{ vars.E2E_GCP_PROJECT }}
   GCP_ZONE: us-east5-a
   GCP_INSTANCE: ci-gha-e2e-1
   GCP_FALLBACK_ZONE: us-east4-a
   GCP_FALLBACK_INSTANCE: ci-gha-e2e-2
-  GCP_WORKLOAD_IDENTITY_PROVIDER: projects/123456789012/locations/global/workloadIdentityPools/ci-gha-e2e/providers/github
-  GCP_SERVICE_ACCOUNT: ci-gha-e2e-ctl@example-ultra.iam.gserviceaccount.com
+  GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.E2E_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+  GCP_SERVICE_ACCOUNT: ${{ vars.E2E_GCP_SERVICE_ACCOUNT }}
   RUNNER_LABEL: gcp-e2e
 
 jobs:

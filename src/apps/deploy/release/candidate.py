@@ -17,10 +17,10 @@ CONFIG = {
 IMAGE = r"[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}"
 TAG = r"[a-z0-9][a-z0-9.-]{0,127}"
 HASH = r"[a-f0-9]{64}"
-ULTRA_PROJECT = "example-ultra"
+ULTRA_PROJECT = os.getenv("CP_ULTRA_PROJECT", "")
 MOCK_BUCKET = r"ultra-mock-[a-z0-9][a-z0-9-]*"
-MOCK_REGISTRY = r"[a-z0-9-]+-docker\.pkg\.dev/example-ultra/ultra-mock-[a-z0-9-]+"
-MOCK_DISK = "projects/example-ultra/global/images/ultra-mock-"
+MOCK_REGISTRY = rf"[a-z0-9-]+-docker\.pkg\.dev/{ULTRA_PROJECT}/ultra-mock-[a-z0-9-]+"
+MOCK_DISK = f"projects/{ULTRA_PROJECT}/global/images/ultra-mock-"
 
 
 def match(pattern, text):
@@ -70,6 +70,8 @@ def parse(raw, tag, sha256):
 
 def check_channel(manifest, environment, bucket):
     """Reject mismatches between the trusted release scope and any test artifact."""
+    if environment == "ultra":
+        match(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", ULTRA_PROJECT)
     mock = manifest["tag"].startswith("mock-")
     runner = manifest["runner_next"]
     if mock:
@@ -93,7 +95,7 @@ def check_channel(manifest, environment, bucket):
         raise ValueError("ultra requires its own artifact bucket")
     if environment == "ultra" and not mock:
         for kind in ("system_image", "data_image"):
-            match("projects/example-ultra/global/images/ultra-[a-z0-9-]+", runner[kind]["path"])
+            match(f"projects/{ULTRA_PROJECT}/global/images/ultra-[a-z0-9-]+", runner[kind]["path"])
     return mock
 
 

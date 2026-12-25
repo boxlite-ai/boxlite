@@ -2,6 +2,7 @@ CP_MANIFEST := --manifest-path src/apps/Cargo.toml --locked
 CP_PACKAGES := $(if $(CRATE),-p $(CRATE),--workspace)
 
 .PHONY: cp-test cp-fmt cp-lint cp-build cp-run
+cp-test cp-release-test cp-ops-bench: export CP_ULTRA_PROJECT := example-ultra
 cp-test:
 	cargo test $(CP_MANIFEST) $(CP_PACKAGES) $(CP_TEST_ARGS)
 cp-build:

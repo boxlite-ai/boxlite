@@ -22,7 +22,7 @@ const roles: Record<WorkloadRole, string> = {
 const networkFor = (stage: string, appShort = declared.appShort) => {
   const placements: Record<string, string> = {}
   const resources = recordServices(declared.app, stage, () => {
-    const network = gcpNetworkProvider({ project: 'boxlite-dev-project', region: 'us-east5', appShort })({
+    const network = gcpNetworkProvider({ project: 'example-ultra', region: 'us-east5', appShort })({
       internetEgress: true,
     })
     for (const role of Object.keys(roles) as WorkloadRole[]) {

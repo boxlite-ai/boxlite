@@ -129,7 +129,7 @@ test('a refresh reaches the engine as a refresh, not as the preview it resembles
   await pulumiDeploy({
     intent: 'refresh',
     config: { root: '/repo/apps/infra' } as any,
-    scope: scope({ home: 'gcp', project: 'boxlite-dev-project' }),
+    scope: scope({ home: 'gcp', project: 'example-ultra' }),
     identity: identity('gcp') as any,
     state: { bucket: 'boxlite-state' },
     stageEnvironment: { PULUMI_CONFIG_PASSPHRASE: 'passphrase' },
@@ -162,7 +162,7 @@ const applying = ({ held, intent = 'deploy' as const }: { held: { name: string; 
       pulumiDeploy({
         intent,
         config: { root: '/repo/apps/infra' } as any,
-        scope: scope({ home: 'gcp', project: 'boxlite-dev-project' }),
+        scope: scope({ home: 'gcp', project: 'example-ultra' }),
         identity: identity('gcp') as any,
         state: { bucket: 'boxlite-state' },
         stageEnvironment: {
@@ -214,7 +214,7 @@ test("the engine's progress spinner does not reach the log", async () => {
   await pulumiDeploy({
     intent: 'diff',
     config: { root: '/repo/apps/infra' } as any,
-    scope: scope({ home: 'gcp', project: 'boxlite-dev-project' }),
+    scope: scope({ home: 'gcp', project: 'example-ultra' }),
     identity: identity('gcp') as any,
     state: { bucket: 'boxlite-state' },
     stageEnvironment: {

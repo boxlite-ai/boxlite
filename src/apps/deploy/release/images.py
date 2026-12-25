@@ -7,7 +7,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from release.candidate import APPS, HASH, digest, match
+from release.candidate import APPS, HASH, ULTRA_PROJECT, digest, match
 
 SOURCE = APPS / "deploy/runner-image"
 
@@ -77,6 +77,9 @@ def build(binary, folder, spec, tag, sha):
         for name in ("runner-next.service", "runner-metadata"):
             shutil.copyfile(SOURCE / name, raw.parent / name)
         if mock:
+            if project != match(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", ULTRA_PROJECT):
+                raise ValueError("unexpected mock image project")
+            (raw.parent / "ultra-project").write_text(project)
             shutil.copyfile(SOURCE / "mock-runner-env", raw.parent / "mock-runner-env")
         shutil.copyfile(SOURCE.parent / "scripts/install-runner-next", raw.parent / "install-runner-next")
         execute("guestfish", "--rw", "-a", "disk.raw", "-i", cwd=work, input="""mkdir-p /opt/boxlite/bin
@@ -90,7 +93,8 @@ chmod 0755 /opt/boxlite/bin/runner-metadata
 chmod 0755 /opt/boxlite/bin/install-runner-next
 upload runner-next.service /etc/systemd/system/runner-next.service
 ln-sf /etc/systemd/system/runner-next.service /etc/systemd/system/multi-user.target.wants/runner-next.service
-""" + ("""upload mock-runner-env /opt/boxlite/bin/mock-runner-env
+""" + ("""upload ultra-project /opt/boxlite/ultra-project
+upload mock-runner-env /opt/boxlite/bin/mock-runner-env
 chmod 0755 /opt/boxlite/bin/mock-runner-env
 """ if mock else "") + "sync\n")
         execute("guestfish", "--ro", "-a", "disk.raw", "-i", "download",

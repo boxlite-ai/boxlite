@@ -31,7 +31,7 @@ AlloyDB probe and `REDISCLI_AUTH` for the maintenance probe. The corresponding
 manual process gets only its scoped `CP_SCALER_TOKEN` and `CP_DATABASE_URL`.
 For a read-only session supply read-only provider credentials.
 
-Set `CP_ENVIRONMENT=ultra`, `CP_REGION`, `CP_GCP_PROJECT=example-ultra`,
+Set `CP_ENVIRONMENT=ultra`, `CP_REGION`, `CP_GCP_PROJECT=${CP_ULTRA_PROJECT}`,
 the matching release or infra identity and the endpoint variables below.
 Mount the same protected `$CP_STATE_ROOT/ultra` on all hosts at a canonical
 absolute path. Provision a unique UUID in both its `.state-id` and the
@@ -193,7 +193,7 @@ pause. Preview is read-only and independent of the writer lock.
 
 ## Isolated ultra tests
 
-The shared project is `example-ultra`. The environment, writer
+Set `CP_ULTRA_PROJECT` independently in protected build, release and infrastructure settings. The target `CP_GCP_PROJECT` must match it. The environment, writer
 concurrency group, runner environment label, GKE cluster, namespace, VPC
 and subnet are all named `ultra`. Use the normal `cp-release` or `cp-infra`
 role label alongside `ultra`. The corresponding federated identities are

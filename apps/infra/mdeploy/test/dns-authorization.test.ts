@@ -24,7 +24,7 @@ import {
 import { spawnWith } from '../src/upgrade-runners.ts'
 import { certificateNameFor, internalAuthorizationNameFor } from '../stack/providers/gcp/certificate-name.ts'
 
-const STAGE = { app: 'boxlite-app', stage: 'dev', project: 'boxlite-dev-project' }
+const STAGE = { app: 'boxlite-app', stage: 'dev', project: 'example-ultra' }
 const API_HOST = 'api.dev.boxlite.ai'
 const PROXY_DOMAIN = 'proxy.dev.boxlite.ai'
 const APP_DOMAIN = 'apps.example'

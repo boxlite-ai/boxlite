@@ -87,7 +87,7 @@ runner, and Filestore volumes reject `subpath` rather than silently ignoring it.
 The design changes the variable in place instead of adding another compatibility form:
 
 ```bash
-FILESTORE_INSTANCES='[{"instance":"boxlite-dev-shared","project_id":"boxlite-dev-project","zone":"us-east5-a"}]'
+FILESTORE_INSTANCES='[{"instance":"boxlite-dev-shared","project_id":"example-ultra","zone":"us-east5-a"}]'
 ```
 
 `FILESTORE_INSTANCES` is a JSON list. Each entry carries `instance`, `project_id`, and
@@ -112,7 +112,7 @@ instances without considering capacity, region locality, or current utilization.
 The API validates each instance, project ID, and zone at startup, but does not call GCP at
 startup. An explicit empty `FILESTORE_INSTANCES` remains valid; it only means the deployment
 cannot accept a Filestore create. Until the temporary stage rollout is removed, an unset
-variable defaults to `boxlite-dev-shared` in `boxlite-dev-project`, zone `us-east5-a`.
+variable defaults to `boxlite-dev-shared` in `example-ultra`, zone `us-east5-a`.
 Stage deployments default to `boxlite-filestore-stage`, zone `us-east4-a`.
 
 The old comma-separated list plus deployment-wide project/location variables is removed.

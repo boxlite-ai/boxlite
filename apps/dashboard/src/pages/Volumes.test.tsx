@@ -520,7 +520,7 @@ describe('Volumes storage selection', () => {
   it('shows the detailed Filestore lookup error returned by the API', async () => {
     state.capabilities = { object_storage_enabled: true, filestore_enabled: true }
     state.createError = new BoxliteError(
-      "Could not look up Filestore instance 'projects/boxlite-dev-project/locations/us-east5-a/instances/boxlite-dev-shared': GCP PERMISSION_DENIED: file.instances.get denied",
+      "Could not look up Filestore instance 'projects/example-ultra/locations/us-east5-a/instances/boxlite-dev-shared': GCP PERMISSION_DENIED: file.instances.get denied",
     )
     renderPage()
     await act(async () => rowAction('New Volume')!.click())

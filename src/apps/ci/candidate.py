@@ -86,6 +86,7 @@ def build(args):
         raise ValueError("mock tag and builder must agree")
     if mock:
         candidate.match(candidate.MOCK_BUCKET, spec["bucket"])
+        candidate.match(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", candidate.ULTRA_PROJECT)
         candidate.match(candidate.MOCK_REGISTRY, spec["registry"])
         if spec["image_project"] != candidate.ULTRA_PROJECT or spec.get("data_image") or args.previous:
             raise ValueError("mock builds must produce both disks in the isolated project scope")

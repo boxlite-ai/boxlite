@@ -17,7 +17,7 @@ const customDomainApi = (stage: string, apiEnvironment: Record<string, string> =
     }
     const providers = gcpStackProviders({
       stage,
-      project: 'boxlite-dev-project',
+      project: 'example-ultra',
       region: 'us-east5',
       zone: 'us-east5-a',
       appShort: 'bl-app',
@@ -70,7 +70,7 @@ test('GCP supplies its certificate resources and IAM without stored custom-domai
     envs.find((entry: { name: string }) => entry.name === 'CUSTOM_DOMAIN_GCP_PROJECT'),
     {
       name: 'CUSTOM_DOMAIN_GCP_PROJECT',
-      value: 'boxlite-dev-project',
+      value: 'example-ultra',
     },
   )
   assert.deepEqual(
@@ -86,18 +86,18 @@ test('GCP supplies its certificate resources and IAM without stored custom-domai
   assert.deepEqual(container.ports, { name: 'http1', containerPort: 3000 })
   const role = resources.find((resource) => resource.logical === 'CustomDomainRuntimeRole')!
   const grant = resources.find((resource) => resource.logical === 'CustomDomainRuntimeGrant')!
-  assert.equal(role.args.project, 'boxlite-dev-project')
+  assert.equal(role.args.project, 'example-ultra')
   assert.equal(role.args.roleId, 'boxlite_app_stage_custom_domains')
   assert.ok(role.args.permissions.includes('certificatemanager.certs.create'))
   assert.equal(role.args.permissions.includes('resourcemanager.projects.get'), false)
   assert.equal(role.args.permissions.includes('certificatemanager.operations.get'), false)
   assert.equal(role.args.permissions.includes('certificatemanager.certmaps.update'), false)
-  assert.equal(grant.args.project, 'boxlite-dev-project')
+  assert.equal(grant.args.project, 'example-ultra')
   assert.equal(String(grant.args.member), 'serviceAccount:api@example.com')
   assert.equal(String(grant.args.role), 'CustomDomainRuntimeRole')
   assert.deepEqual(
     String(grant.args.condition.expression).split(' || '),
-    ['boxlite-dev-project', '123456789012'].flatMap((project) =>
+    ['example-ultra', '123456789012'].flatMap((project) =>
       [
         'certificates/byo-',
         'dnsAuthorizations/byo-',
@@ -108,7 +108,7 @@ test('GCP supplies its certificate resources and IAM without stored custom-domai
   const queryRole = resources.find((resource) => resource.logical === 'CustomDomainQueryRole')!
   const queryGrant = resources.find((resource) => resource.logical === 'CustomDomainQueryGrant')!
   assert.deepEqual(queryRole.args.permissions, ['resourcemanager.projects.get', 'certificatemanager.operations.get'])
-  assert.equal(queryGrant.args.project, 'boxlite-dev-project')
+  assert.equal(queryGrant.args.project, 'example-ultra')
   assert.equal(String(queryGrant.args.member), 'serviceAccount:api@example.com')
   assert.equal(String(queryGrant.args.role), 'CustomDomainQueryRole')
   assert.equal(queryGrant.args.condition, undefined)

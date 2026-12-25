@@ -3,7 +3,7 @@ import os
 import re
 
 ENV = "ultra"
-PROJECT = "example-ultra"
+PROJECT = os.getenv("CP_ULTRA_PROJECT", "")
 DOMAIN = f"@{PROJECT}.iam.gserviceaccount.com"
 
 
@@ -12,7 +12,7 @@ def namespace(env):
 
 
 def require_project():
-    if os.environ["CP_GCP_PROJECT"] != PROJECT:
+    if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", PROJECT) or os.environ["CP_GCP_PROJECT"] != PROJECT:
         raise ValueError("ultra must use its declared shared project")
 
 

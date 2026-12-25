@@ -87,6 +87,11 @@ def resources(request, manifest, stacks):
             {"name": "CP_VALKEY_URL", "value": f"redis://envoy.{ns}.svc:6379"},
             {"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": f"http://otel-collector.{ns}.svc:4318"},
         ]
+        if env == "ultra" and (component == "autoscaler" or mock):
+            from release.candidate import ULTRA_PROJECT
+            if not ULTRA_PROJECT or stacks["gke"]["project"] != ULTRA_PROJECT:
+                raise ValueError("unexpected ultra project")
+            container["env"].append({"name": "CP_ULTRA_PROJECT", "value": ULTRA_PROJECT})
         ready = {"httpGet": {"port": 8080, "path": "/ready"}}
         live = {"httpGet": {"port": 8080, "path": "/live"}}
         if component == "autoscaler":

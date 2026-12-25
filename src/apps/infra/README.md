@@ -72,14 +72,14 @@ repository root. This uses an in-process monitor and synthetic project data.
 
 ## Ultra in the shared project
 
-`ultra` uses `example-ultra` and its own GitHub environment. The VPC,
+`ultra` requires a protected `CP_ULTRA_PROJECT` matching `CP_GCP_PROJECT` and its own GitHub environment. The VPC,
 subnet, private DNS zone, GKE cluster and namespace use the name `ultra`.
 Pulumi stack names follow `<org>/cp-<module>/ultra`. The provider uses
-`ultra-<module>@example-ultra.iam.gserviceaccount.com` for each
+`ultra-<module>@${CP_ULTRA_PROJECT}.iam.gserviceaccount.com` for each
 module. The release workflow must bind its own identity and backend state.
 Review and authorize costs, IAM and network allocation before any cloud run.
 
-* Use `CP_INFRA_IDENTITY=ultra-infra@example-ultra.iam.gserviceaccount.com`
+* Use `CP_INFRA_IDENTITY=ultra-infra@${CP_ULTRA_PROJECT}.iam.gserviceaccount.com`
   with separate workload identity federation and a dedicated state volume.
   Limit impersonation to the ultra module identities. The CLI checks the
   expected identity string. Verify effective grants and WIF claims separately.
@@ -91,7 +91,7 @@ Review and authorize costs, IAM and network allocation before any cloud run.
   `ultra-runner`, and Runner reads to the dedicated release bucket and
   required secret versions. Only grant access to the `ultra-mock-runner`
   secret for the test channel. Grant snapshot access only to the dedicated
-  `ultra-example-ultra-snapshots` bucket after provisioning.
+  `ultra-${CP_ULTRA_PROJECT}-snapshots` bucket after provisioning.
 * Verify actual resource restrictions on the module, Autoscaler and release
   identities. Reserve the namespace and service account subjects across any
   clusters using the same workload identity pool. Scope deployment access

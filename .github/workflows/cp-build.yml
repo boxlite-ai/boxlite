@@ -16,6 +16,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && github.repository == 'boxlite-ai/boxlite' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes')
     environment: ${{ inputs.ultra_mock && 'ultra-build' || 'cp-build' }}
     runs-on: [self-hosted, linux, x64, "${{ inputs.ultra_mock && 'ultra-build' || 'cp-build' }}"]
+    env:
+      CP_ULTRA_PROJECT: ${{ vars.CP_ULTRA_PROJECT }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
@@ -27,7 +29,9 @@ jobs:
         if: inputs.ultra_mock
         env:
           IDENTITY: ${{ vars.CP_BUILDER }}
-        run: test "$IDENTITY" = ultra-build@example-ultra.iam.gserviceaccount.com
+        run: |
+          [[ "$CP_ULTRA_PROJECT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]
+          test "$IDENTITY" = "ultra-build@${CP_ULTRA_PROJECT}.iam.gserviceaccount.com"
       - uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.CP_WIF }}

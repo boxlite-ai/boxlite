@@ -3,10 +3,14 @@
  * Copyright (c) 2026 BoxLite AI
  */
 
+import { execFileSync } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http, { type Server } from 'node:http'
 import https from 'node:https'
 import type { AddressInfo, Socket } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { rootCertificates } from 'node:tls'
 import { WebSocket, WebSocketServer } from 'ws'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
@@ -17,75 +21,30 @@ jest.mock('http-proxy-middleware', () =>
   process.getBuiltinModule('node:module').createRequire(__filename)('http-proxy-middleware'),
 )
 
-// A throwaway CA and a leaf it signed for 127.0.0.1, so the HTTPS cases prove
-// verification against a trusted CA instead of disabling it.
-const TEST_CA = `-----BEGIN CERTIFICATE-----
-MIIC6DCCAdCgAwIBAgIJAMhaYYpko+cRMA0GCSqGSIb3DQEBCwUAMCExHzAdBgNV
-BAMMFkJveExpdGUgUnVubmVyIFRlc3QgQ0EwHhcNMjYxMjA0MDExNTUyWhcNMzYx
-MjAxMDExNTUyWjAhMR8wHQYDVQQDDBZCb3hMaXRlIFJ1bm5lciBUZXN0IENBMIIB
-IjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAp/7rsK8hNSylWbZZoVt5FQtg
-dDlh1NB/R6bJ0nl8KuolOr7L+epk83eT/2RPQPvUEFtPkzNCsO7kfm59ZaHI/GIO
-Z3yXcQbdah2jXduXHTfpPBq/ahavguEEu8dApzpNc9rhIb1R5cLaSBsW/n0K3DqN
-XRCN+t9GGf6DGrChoQ74dIhkWwtxW89W5j5SmbWWYwh3sE50erLYkUxZubXg5pdf
-RPcEXhBYXhtGbp01lG1hO5vD5pgDGabP6JxH5zqsIvDac1Il4AtK/odzp9jJbiIw
-bL+tPhl1aMyZpy7olDovYGYwjPY7tD0MSL7u8EhyInQWpMab1epslXHmtIQ4kwID
-AQABoyMwITAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjANBgkqhkiG
-9w0BAQsFAAOCAQEAkcyJEyiS39yB9L47TB+eYtHp3BOfbSqGE8dX216hfQceTxF1
-ea1O+akCVjgwIUUWoIin/jiMBFqvzO1nAKJbcRp2wyd5Iix2XUMjTXDwCxg1LZmS
-b8AzGIm6wPFQz+fgmU78ew/iKjCnHck93ugJ0jRmzwRQpe+eBIxTEx7ljQQwVigJ
-SjXd37rb9Wb0pDTE9J+YEiUmvGmx3s0ur4+LnIgkuWvIJrjR82UrDClhcdJ2QdA/
-IfoDBFuC5nTWhy9dgjVBVy7T0ysOf2fgpIiL/qrufvbprNUJfBWRnbtr1E7HMUL5
-kqQVN4T9B0kXew/Z3tEME0JXOm8+oxum6wkSQw==
------END CERTIFICATE-----`
+// Exercise real chain and hostname verification without publishing a reusable key.
+function loopbackTls() {
+  const cwd = mkdtempSync(join(tmpdir(), 'runner-proxy-'))
+  const openssl = (...args: string[]) => execFileSync('openssl', args, { cwd, stdio: 'pipe' })
+  try {
+    const key = ['-newkey', 'rsa:2048', '-nodes']
+    openssl('req', '-x509', ...key, '-days', '1', '-subj', '/CN=Test CA', '-keyout', 'ca.key', '-out', 'ca.crt')
+    openssl('req', '-new', ...key, '-subj', '/CN=127.0.0.1', '-keyout', 'leaf.key', '-out', 'leaf.csr')
+    writeFileSync(join(cwd, 'leaf.ext'), 'subjectAltName=IP:127.0.0.1,DNS:localhost\\nextendedKeyUsage=serverAuth\\n')
+    const cert = openssl(
+      'x509', '-req', '-in', 'leaf.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key',
+      '-set_serial', '1', '-days', '1', '-extfile', 'leaf.ext',
+    )
+    return {
+      TEST_CA: readFileSync(join(cwd, 'ca.crt'), 'utf8'),
+      TEST_KEY: readFileSync(join(cwd, 'leaf.key')),
+      TEST_CERT: cert,
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+}
 
-const TEST_KEY = `-----BEGIN PRIVATE KEY-----
-MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDTLKcGqleiOyFW
-kzwB0v+yWBkHdbQ9HQOsrSQQGtItR6Gc3Kgx+ussEDCpDaJUiLoSSVKoOp1Hmq1P
-x0GSHUldEIOyA97wT6kcf6QbT6LMJ+YvJJCbtL7GfMOnalwr83v0vyXOW8/JfiU3
-PkhLe9JVauR78kdluq4t2bZL3qRfqAAT7ZZl8bdqdcVQWj6S1D+/n8I1clm/ZzOB
-E+v5ATaNR+NygeMX+YyqRVTW8XyPttPylyHUUWVV8r+6XVekPkS5EmjRsiutXHbh
-TjKNl0V3t3rRLVLawlAFwQTH0IzN69nxXR9xxkdtbwHv3iHdG4SJErK17dh5LGsy
-YwgdpL4FAgMBAAECggEBALfZmzz5VrxeIINAQjEQYx8BBiFxf07pkMZoIwqGX0+e
-mnx3u1NwMgi1u7eisB5Kvzyma3kdNssdRiA7yMGOD84fT5jPN+weXov6MIS6i3CU
-mBmZCvEUpjcmbiy2M7LsE5IcTKzhUAELexkid0yIa7GEE5I5d6GAqp4uekCJgK/p
-fTqI57g/yirXzLAfdsmNbwiUE4B9L3yGpPJv/RsL8+8IBy9ELtKsl2ZGLeJuhnd9
-EWJp246+vCgwJCXQQfBWapxrDzgWTTqYPTk6nCox0TnAoNDImxZwdZrBs6J4dDbJ
-Uknvl9igRULeWNLsJcGVFKziRnEDVFSstzPMBIZiVKECgYEA9uEQMpOHEeHzRat9
-qsqGVpvqATl8q2rGEe5HrWQMRkctOd7G7fVGV0q/FORIK4CPT8zy/WZGnYX+VteP
-/jyJ0cTeVdU0a6yPaBnltGRBv94EUDuz4zzxPC6+7PK847Bz7/PjoNrwLwQODtFv
-hdgdNJ3iTGUtPxFY/gZvG9An5G0CgYEA2vnmiYlrZN85o/k2MP0ifWiFy3Hb9EDV
-VQ70iZYospzVQYvRix1PQcwrEvKXne0Nf4csQbdyyJtYqhiwyapJWcsDGl7tkAt5
-DaRF873r64g4Xb1nix/d77GXhIy+4pI86bzbaN0JDBu97OGPgfdZltvV7XRtbU4s
-yz4udKTb0PkCgYBRq0JgeM1F7Sk88u4vga/PFuTiYtILItdDN0Ae6+njlcgwTLIi
-JfGPDvsHPj1hprXCAFqh2SOjGKB6ufS4de5hpm6mllExDXSjS23hrwjRH/DtWdK4
-aYCkGBKw79vstoKj7lpu6/5ojz7XSBFMhaGjtlcWTqIZKvP1lMtMuB96QQKBgQCP
-BcwapwPbBaXLQLmxc5R0XrGMuNhWB4aPIM59kvMP/jmXry/08fbTXfwASyzWPH+l
-fO9eGOjCuBxINQo7HZr9KAjlz3zQqX2ueE4sLi8KTpWqPEyF5RF7Pf5d1+PRbnyU
-mgKg0kXXf8MkFgs6cwkz7HAkwPe7/eRp9zo2e3sLWQKBgCwWSnxUik1HdPdQv+2M
-0iMtFDqWpKiWJ88AF6f7N5oQuIsw+dAogr0tvshG9WW1aagMnOiHH8Bze8ImfU6F
-Xr6fMgGklOEhz1j8rLkb28s5Bx9rYAvx47bJEGQwAU0EaclKtzEOdALbPoBZzrZo
-rjbFtZwd1Z1w4i8Rog6WueBN
------END PRIVATE KEY-----`
-
-const TEST_CERT = `-----BEGIN CERTIFICATE-----
-MIIDBjCCAe6gAwIBAgIJAOc0iCk3DGNZMA0GCSqGSIb3DQEBCwUAMCExHzAdBgNV
-BAMMFkJveExpdGUgUnVubmVyIFRlc3QgQ0EwHhcNMjYxMjA0MDExNTUyWhcNMzYx
-MjAxMDExNTUyWjAUMRIwEAYDVQQDDAkxMjcuMC4wLjEwggEiMA0GCSqGSIb3DQEB
-AQUAA4IBDwAwggEKAoIBAQDTLKcGqleiOyFWkzwB0v+yWBkHdbQ9HQOsrSQQGtIt
-R6Gc3Kgx+ussEDCpDaJUiLoSSVKoOp1Hmq1Px0GSHUldEIOyA97wT6kcf6QbT6LM
-J+YvJJCbtL7GfMOnalwr83v0vyXOW8/JfiU3PkhLe9JVauR78kdluq4t2bZL3qRf
-qAAT7ZZl8bdqdcVQWj6S1D+/n8I1clm/ZzOBE+v5ATaNR+NygeMX+YyqRVTW8XyP
-ttPylyHUUWVV8r+6XVekPkS5EmjRsiutXHbhTjKNl0V3t3rRLVLawlAFwQTH0IzN
-69nxXR9xxkdtbwHv3iHdG4SJErK17dh5LGsyYwgdpL4FAgMBAAGjTjBMMBoGA1Ud
-EQQTMBGHBH8AAAGCCWxvY2FsaG9zdDAJBgNVHRMEAjAAMA4GA1UdDwEB/wQEAwIF
-oDATBgNVHSUEDDAKBggrBgEFBQcDATANBgkqhkiG9w0BAQsFAAOCAQEAmLfFOWEP
-qYhQia1h7GF5a+sln/o3NVhxzzsm8IyHhpSFRKjhvUWehBZ+5JtKQQtoyeSTA4of
-YPPjyhLkPr3XZ2/XvgDwHXQyL5Qyu2YgaO3lkqRf8Xe+mj6FJ09IAHT3zQh9CCfw
-/F/CZ9g/xsGv6VnpH0Ogu5TzTCS7KbbmEa36bltw74flHb/UKPV5QiG+LblwBmHs
-0AVOcD/pXifqkT6hczKdLPZGxDH52Ed+H9J0BwCCoWPArLXCKueRSiNem0EjoOCg
-p09ilefP67v8ZpoagBN7MAyXjFBl0ldqMZ6vdVbvTpGpWWn54e7at9aAA8rWHNh/
-t5Lifn0mzCOM8g==
------END CERTIFICATE-----`
+const { TEST_CA, TEST_KEY, TEST_CERT } = loopbackTls()
 
 type TestAgentPool = RunnerProxyAgents
 

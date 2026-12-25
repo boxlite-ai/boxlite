@@ -17,7 +17,7 @@ export const platformServices = (stage: string) =>
       egressSubnetwork: 'egress',
     }
     gcpApiProvider({
-      project: 'boxlite-dev-project',
+      project: 'example-ultra',
       region: 'us-east5',
       zone: 'us-east5-a',
       domain: 'stage.boxlite.ai',
@@ -55,14 +55,14 @@ export const platformServices = (stage: string) =>
       } as any,
     })({ image: 'api:sha', port: 3000, environment: {}, secrets: {}, capabilities: [] } as any)
     gcpCollectorProvider({
-      project: 'boxlite-dev-project',
+      project: 'example-ultra',
       region: 'us-east5',
       placement,
       clickhouse: { active: false },
       dependsOn: [],
     } as any)({ image: 'collector:sha', exporters: '[boxlite_exporter]', environment: {}, secrets: {} })
     gcpRegistryProxyProvider({
-      project: 'boxlite-dev-project',
+      project: 'example-ultra',
       region: 'us-east5',
       placement,
       registryCredentials: { active: false },

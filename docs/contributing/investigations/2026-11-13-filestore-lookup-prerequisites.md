@@ -10,7 +10,7 @@ changing the client error contract.
 The resolver diagnostics, effective-configuration, and service-enablement slices
 are implemented. The `roles/file.viewer` deployment wiring is tracked separately
 in #2731. The default `FILESTORE_INSTANCES` entry is
-`boxlite-dev-shared` in `boxlite-dev-project`, zone `us-east5-a`; stage deployments
+`boxlite-dev-shared` in `example-ultra`, zone `us-east5-a`; stage deployments
 use `boxlite-filestore-stage`, zone `us-east4-a`.
 
 ## Context and evidence
@@ -18,7 +18,7 @@ use `boxlite-filestore-stage`, zone `us-east4-a`.
 A Filestore volume create currently fails with:
 
 ```text
-Could not look up Filestore instance 'projects/boxlite-dev-project/locations/us-east5-a/instances/boxlite-dev-shared'
+Could not look up Filestore instance 'projects/example-ultra/locations/us-east5-a/instances/boxlite-dev-shared'
 ```
 
 `FilestoreInstanceResolver.lookup` emits this message only when `getInstance`
@@ -140,7 +140,7 @@ An external Filestore project needs a one-time onboarding step before
 deployment: enable Service Usage and Filestore, and allow the deployment
 identity to manage the API service account's IAM binding. This is an explicit
 cross-project trust decision, not something the stage bootstrap should infer.
-The normal same-project path, including `boxlite-dev-project`, remains fully
+The normal same-project path, including `example-ultra`, remains fully
 automatic.
 
 The API revision does not need a startup discovery probe. Readiness must not

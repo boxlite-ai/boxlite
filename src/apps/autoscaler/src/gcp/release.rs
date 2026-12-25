@@ -92,9 +92,10 @@ impl Cloud {
                 let component = image.path.rsplit('/').next().unwrap_or_default();
                 component.starts_with("ultra-mock-") != mock
                     || mock
-                        && !image
-                            .path
-                            .starts_with("projects/example-ultra/global/images/ultra-mock-")
+                        && !image.path.starts_with(&format!(
+                            "projects/{}/global/images/ultra-mock-",
+                            c.project
+                        ))
             })
             || mock
                 != a.package_uri

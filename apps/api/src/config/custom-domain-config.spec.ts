@@ -4,7 +4,7 @@ import { customDomainConfig } from './custom-domain-config'
 
 describe('custom domain deployment configuration', () => {
   const valid = {
-    CUSTOM_DOMAIN_GCP_PROJECT: 'boxlite-dev-project',
+    CUSTOM_DOMAIN_GCP_PROJECT: 'example-ultra',
     CUSTOM_DOMAIN_GCP_CERTIFICATE_MAP: 'boxlite-app-dev-proxy',
     PROXY_DOMAIN: 'proxy.example.com:443',
   }

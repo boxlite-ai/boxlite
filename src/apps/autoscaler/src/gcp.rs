@@ -124,14 +124,14 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         if self.environment == "ultra" {
-            if self.project != "example-ultra"
+            if std::env::var("CP_ULTRA_PROJECT").as_deref() != Ok(self.project.as_str())
                 || self.network != "ultra"
                 || self.subnet != "ultra"
                 || self.template != format!("ultra-runner-{}", self.template_version)
                 || !name(&self.bucket)
                 || !self.bucket.starts_with("ultra-")
             {
-                return Err("ultra requires its own network, template and release bucket in example-ultra".into());
+                return Err("ultra requires its own network, template and release bucket in the configured project".into());
             }
         } else if self.bucket.starts_with("ultra-") || self.template.starts_with("ultra-runner-") {
             return Err("ultra resources outside ultra".into());

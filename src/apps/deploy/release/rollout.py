@@ -584,7 +584,7 @@ def main(tool="rollout"):
     c = Clients(args.env, name(args.project), name(args.region), args.release_id)
     if args.env == "ultra" and release:
         require(os.environ.get("CP_RELEASE_IDENTITY") ==
-                "ultra-release@example-ultra.iam.gserviceaccount.com",
+                f"ultra-release@{args.project}.iam.gserviceaccount.com",
                 "Unexpected OS Config identity")
     if tool == "discover-runners":
         hosts = c.discover(fixed=False)

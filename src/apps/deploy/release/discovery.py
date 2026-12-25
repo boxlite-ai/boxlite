@@ -67,7 +67,8 @@ def bind_disks(get, path, hosts):
 def discover(get, project, region, env, *, fixed=True):
     """Never filter on boxlite-host, including on the first GCE page."""
     if env == "ultra":
-        require(project == "example-ultra", "Wrong ultra project")
+        from release.candidate import ULTRA_PROJECT
+        require(ULTRA_PROJECT and project == ULTRA_PROJECT, "Wrong ultra project")
     prefix = "ultra-next-" if env == "ultra" else "next-"
     region_path = f"compute/v1/projects/{name(project)}/regions/{name(region)}"
     zones = get(region_path)["zones"]

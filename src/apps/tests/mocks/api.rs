@@ -46,13 +46,14 @@ struct Api {
     receipts: BTreeMap<String, (Value, Value)>,
 }
 
-fn config(region: &str) -> Result<(PoolConfig, String)> {
+fn config(region: &str, project: &str) -> Result<(PoolConfig, String)> {
     let cfg: Value = serde_json::from_slice(&std::fs::read(env::var("CP_SCALER_CONFIG")?)?)?;
     let pool: PoolConfig = serde_json::from_value(cfg["pool"].clone())?;
     pool.validate()?;
     ensure(
         cfg["gcp"]["environment"] == "ultra"
-            && cfg["gcp"]["project"] == "example-ultra"
+            && !project.is_empty()
+            && cfg["gcp"]["project"] == project
             && cfg["gcp"]["region"] == region
             && cfg["gcp"]["network"] == "ultra"
             && cfg["gcp"]["subnet"] == "ultra"
@@ -95,8 +96,9 @@ impl Api {
             ),
             "ultra" => {
                 let region = env::var("CP_REGION")?;
-                let (pool, slice) = config(&region)?;
-                ("example-ultra".into(), region, pool, slice)
+                let project = env::var("CP_ULTRA_PROJECT")?;
+                let (pool, slice) = config(&region, &project)?;
+                (project, region, pool, slice)
             }
             _ => return Err("unsupported mock environment".into()),
         };
@@ -136,7 +138,7 @@ impl Api {
 
     fn refresh(&mut self) -> Result<()> {
         if self.env == "ultra" {
-            let (pool, slice) = config(&self.region)?;
+            let (pool, slice) = config(&self.region, &self.project)?;
             pool.accept_after(&self.pool)?;
             ensure(
                 self.cache

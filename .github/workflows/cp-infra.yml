@@ -31,6 +31,8 @@ jobs:
       inputs.component != 'clickhouse' && (inputs.action == 'preview' || inputs.action == 'apply')))
     environment: ${{ inputs.environment }}
     runs-on: [self-hosted, linux, x64, cp-infra, "${{ inputs.environment == 'ultra' && 'ultra' || format('cp-{0}', inputs.environment) }}"]
+    env:
+      CP_ULTRA_PROJECT: ${{ vars.CP_ULTRA_PROJECT }}
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v5
@@ -46,8 +48,9 @@ jobs:
           IDENTITY: ${{ vars.CP_INFRA_IDENTITY }}
           CP_OPS_SHA256: ${{ vars.CP_OPS_SHA256 }}
         run: |
-          test "$PROJECT" = example-ultra
-          test "$IDENTITY" = ultra-infra@example-ultra.iam.gserviceaccount.com
+          [[ "$CP_ULTRA_PROJECT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]
+          test "$PROJECT" = "$CP_ULTRA_PROJECT"
+          test "$IDENTITY" = "ultra-infra@${CP_ULTRA_PROJECT}.iam.gserviceaccount.com"
           make cp-ops-bundle cp-ops-verify
       - uses: google-github-actions/auth@v3
         with:

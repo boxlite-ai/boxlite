@@ -92,7 +92,7 @@ debugging. Each VM keeps its own caches, so the first backup run has a cold buil
 
 | Property | Value |
 |---|---|
-| VMs | Primary `ci-gha-e2e-1` in `us-east5-a`; backup `ci-gha-e2e-2` in `us-east4-a`; project `boxlite-dev-project` |
+| VMs | Primary `ci-gha-e2e-1` in `us-east5-a`; backup `ci-gha-e2e-2` in `us-east4-a`; project `<project-id>` |
 | Machine type | Both use `c3-highcpu-4` (4 vCPU, 8 GB), with nested virtualization enabled |
 | Disk / image | 100 GB `pd-balanced`, Ubuntu 24.04 LTS |
 | Runner | Each instance name is its runner name and label, alongside the shared `gcp-e2e` label |
@@ -129,11 +129,14 @@ Authentication uses no long-lived cloud secrets, and every identity is scoped to
 
 ## One-time setup
 
+Set the repository variables `E2E_GCP_PROJECT`, `E2E_GCP_WORKLOAD_IDENTITY_PROVIDER`
+and `E2E_GCP_SERVICE_ACCOUNT` to the project ID, full provider path and service account email.
+
 These resources were created by hand with `gcloud` (a project owner or someone with
 `roles/iam.roleAdmin` must create the custom role). Re-creating them follows the same steps:
 
 ```bash
-P=boxlite-dev-project
+P="${E2E_GCP_PROJECT:?}"
 gcloud compute networks create ci-gha-e2e --project $P --subnet-mode custom
 gcloud compute networks subnets create ci-gha-e2e-us-east5 --project $P \
   --network ci-gha-e2e --region us-east5 --range 10.250.0.0/24
@@ -164,7 +167,7 @@ gcloud iam workload-identity-pools providers create-oidc github --project $P --l
   --attribute-condition "assertion.repository_owner_id == '244449675' && assertion.repository_id == '1111937658' && assertion.workflow_ref.startsWith('boxlite-ai/boxlite/.github/workflows/e2e-local.yml@')"
 gcloud iam service-accounts add-iam-policy-binding ci-gha-e2e-ctl@$P.iam.gserviceaccount.com --project $P \
   --role roles/iam.workloadIdentityUser \
-  --member "principalSet://iam.googleapis.com/projects/929248348760/locations/global/workloadIdentityPools/ci-gha-e2e/attribute.repository_id/1111937658"
+  --member "principalSet://iam.googleapis.com/projects/<project-number>/locations/global/workloadIdentityPools/ci-gha-e2e/attribute.repository_id/1111937658"
 ```
 
 ### Add the us-east4 backup
@@ -174,7 +177,7 @@ account, and workload identity federation are shared. The second subnet uses a d
 CIDR; both persistent disks and regional NAT resources incur costs between test runs.
 
 ```bash
-P=boxlite-dev-project
+P="${E2E_GCP_PROJECT:?}"
 gcloud compute networks subnets create ci-gha-e2e-us-east4 --project "$P" \
   --network ci-gha-e2e --region us-east4 --range 10.250.1.0/24
 gcloud compute routers create ci-gha-e2e-router-us-east4 --project "$P" \
@@ -200,9 +203,9 @@ Before enabling the workflow, update the primary startup metadata too, so its ne
 registers the instance-name label. Apply startup-script updates to both VMs:
 
 ```bash
-gcloud compute instances add-metadata ci-gha-e2e-1 --project boxlite-dev-project \
+gcloud compute instances add-metadata ci-gha-e2e-1 --project "$P" \
   --zone us-east5-a --metadata-from-file startup-script=scripts/ci/gcp-e2e-startup.sh
-gcloud compute instances add-metadata ci-gha-e2e-2 --project boxlite-dev-project \
+gcloud compute instances add-metadata ci-gha-e2e-2 --project "$P" \
   --zone us-east4-a --metadata-from-file startup-script=scripts/ci/gcp-e2e-startup.sh
 ```
 
@@ -222,7 +225,7 @@ gh workflow run e2e-local.yml
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `Federate a GCP identity` fails | the run's workflow is not `e2e-local.yml` in this repository, or the pool/provider changed | check the provider condition above; reusable or renamed workflows need the condition updated |
-| `start-runner` times out waiting for the runner to come online | the startup script failed | read the VM's serial port output (`gcloud compute instances get-serial-port-output ci-gha-e2e-1 --project boxlite-dev-project --zone us-east5-a`) and search for `startup-script` |
+| `start-runner` times out waiting for the runner to come online | the startup script failed | read the VM's serial port output (`gcloud compute instances get-serial-port-output ci-gha-e2e-1 --project "$P" --zone us-east5-a`) and search for `startup-script` |
 | Primary logs `rejected the primary start; trying us-east4-a` | Explicit capacity error or a first start that remained `TERMINATED` | The job tries `ci-gha-e2e-2`; explicit capacity errors skip the observation delay |
 | Backup logs `could not start ci-gha-e2e-2 after 6 attempts` | Primary rejected its first start and backup exhausted its retry budget | Inspect both zones; retry when capacity is available |
 | `e2e-tests` fails on low disk | Allowed cache eviction could not restore headroom | cleanup targets below 70% use and at least 50 GiB free before builds and after tests; inspect remaining usage or grow the disk |

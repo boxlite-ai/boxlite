@@ -9,9 +9,9 @@
 #
 # This file is the source of truth; the VM runs the copy in its
 # `startup-script` metadata. After editing, update it with:
-#   gcloud compute instances add-metadata ci-gha-e2e-1 --project boxlite-dev-project \
+#   gcloud compute instances add-metadata ci-gha-e2e-1 --project "$E2E_GCP_PROJECT" \
 #     --zone us-east5-a --metadata-from-file startup-script=scripts/ci/gcp-e2e-startup.sh
-#   gcloud compute instances add-metadata ci-gha-e2e-2 --project boxlite-dev-project \
+#   gcloud compute instances add-metadata ci-gha-e2e-2 --project "$E2E_GCP_PROJECT" \
 #     --zone us-east4-a --metadata-from-file startup-script=scripts/ci/gcp-e2e-startup.sh
 set -euo pipefail
 
