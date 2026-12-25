@@ -87,6 +87,22 @@ describeIfDatabase('AddBoxOwner1798200000000 real PostgreSQL', () => {
 
     await expect(revert()).rejects.toThrow('Delete every private Box')
     await runner.query('DELETE FROM "box" WHERE "id" = $1', [secret.id])
+
+    // A start that is still saving its private Box when the check runs.
+    const start = db.createQueryRunner()
+    try {
+      await start.startTransaction()
+      await start.manager.save(Object.assign(new Box('us', 'late'), secret, { id: 'late', name: 'late' }))
+      const reverting = expect(revert()).rejects.toThrow('Delete every private Box')
+      const waiting = () =>
+        db.query(`SELECT 1 FROM pg_locks WHERE NOT granted AND relation = to_regclass($1)`, [`"${schema}"."box"`])
+      while (!(await waiting()).length) await new Promise((resolve) => setTimeout(resolve, 20))
+      await start.commitTransaction()
+      await reverting
+    } finally {
+      await start.release()
+    }
+    await runner.query(`DELETE FROM "box" WHERE "id" = 'late'`)
     await revert()
     const columns = await runner.query(
       `SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'box' AND column_name = 'owner_id'`,

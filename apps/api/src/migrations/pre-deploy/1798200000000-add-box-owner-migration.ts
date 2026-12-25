@@ -16,7 +16,9 @@ export class AddBoxOwner1798200000000 implements MigrationInterface {
 
   public async down(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query("SET LOCAL lock_timeout = '5s'")
-    // Without its owner a private Box would open to the whole organization.
+    // Without its owner a private Box would open to the whole organization. The lock keeps one from
+    // being saved between the check and the change.
+    await queryRunner.query('LOCK TABLE "box" IN ACCESS EXCLUSIVE MODE')
     await queryRunner.query(`DO $$ BEGIN
       IF EXISTS (SELECT 1 FROM "box" WHERE "owner_id" IS NOT NULL AND "state" <> 'destroyed') THEN
         RAISE EXCEPTION 'Delete every private Box before removing its owner';

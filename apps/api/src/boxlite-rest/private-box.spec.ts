@@ -185,6 +185,14 @@ describe('a private Box', () => {
     },
   )
 
+  it.each(routes.filter(({ method }) => method === 'GET').map((route) => [route.name, route] as const))(
+    'is as hidden from a teammate by HEAD as by GET through %s',
+    async (_, route) => {
+      const hidden = async (method: string) => (await call(as('ben'), method, fill(route))).status === 404
+      expect(await hidden('HEAD')).toBe(await hidden('GET'))
+    },
+  )
+
   it('stays hidden from a platform administrator who is signed in as a member', async () => {
     const { status } = await call(as('ben', { role: 'admin' }), 'POST', `/v1/org/boxes/${box.id}/stop`)
     expect(status).toBe(404)

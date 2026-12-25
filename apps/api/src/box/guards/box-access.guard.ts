@@ -60,7 +60,7 @@ export class BoxAccessGuard implements CanActivate {
           const orgAuthContext = authContext as OrganizationAuthContext
           const activity = Reflect.getMetadata(ACTIVITY_BOX, context.getHandler()) === true
           const box =
-            activity || request.method !== 'GET'
+            activity || !['GET', 'HEAD'].includes(request.method)
               ? await this.boxService.findOneByIdOrName(boxIdOrName, orgAuthContext.organizationId)
               : undefined
           const boxOrganizationId =
