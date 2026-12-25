@@ -363,6 +363,133 @@ pub(crate) fn ensure_guest_version(version: &str, minimum: GuestVersion) -> Boxl
     )))
 }
 
+/// Configuration for guest initialization.
+#[derive(Debug)]
+pub struct GuestInitConfig {
+    /// Volumes to mount (virtiofs + block devices)
+    pub volumes: Vec<VolumeConfig>,
+    /// Network configuration (optional)
+    pub network: Option<NetworkInitConfig>,
+}
+
+/// Volume configuration.
+#[derive(Debug, Clone)]
+pub enum VolumeConfig {
+    /// Virtiofs mount
+    Virtiofs {
+        /// Virtiofs tag
+        tag: String,
+        /// Aggregate device tag and export key; empty for legacy mounts.
+        device_tag: String,
+        export_key: String,
+        /// Mount point in guest
+        mount_point: String,
+        read_only: bool,
+        /// Optional container_id for convention-based paths
+        container_id: Option<String>,
+    },
+    /// Block device mount
+    BlockDevice {
+        /// Device path (e.g., "/dev/vda")
+        device: String,
+        /// Mount point in guest
+        mount_point: String,
+        /// Filesystem type
+        filesystem: Filesystem,
+        /// If true, format device before mounting
+        need_format: bool,
+        /// If true, resize filesystem after mounting to fill disk
+        need_resize: bool,
+    },
+}
+
+impl VolumeConfig {
+    /// Create virtiofs volume config.
+    pub fn virtiofs(
+        tag: impl Into<String>,
+        mount_point: impl Into<String>,
+        read_only: bool,
+        container_id: Option<String>,
+    ) -> Self {
+        Self::Virtiofs {
+            tag: tag.into(),
+            device_tag: String::new(),
+            export_key: String::new(),
+            mount_point: mount_point.into(),
+            read_only,
+            container_id,
+        }
+    }
+
+    /// Create block device volume config.
+    pub fn block_device(
+        device: impl Into<String>,
+        mount_point: impl Into<String>,
+        filesystem: Filesystem,
+        need_format: bool,
+        need_resize: bool,
+    ) -> Self {
+        Self::BlockDevice {
+            device: device.into(),
+            mount_point: mount_point.into(),
+            filesystem,
+            need_format,
+            need_resize,
+        }
+    }
+
+    fn into_proto(self) -> Volume {
+        match self {
+            VolumeConfig::Virtiofs {
+                tag,
+                device_tag,
+                export_key,
+                mount_point,
+                read_only,
+                container_id,
+            } => Volume {
+                mount_point,
+                source: Some(boxlite_shared::volume::Source::Virtiofs(VirtiofsSource {
+                    tag,
+                    read_only,
+                    device_tag,
+                    export_key,
+                })),
+                container_id: container_id.unwrap_or_default(),
+            },
+            VolumeConfig::BlockDevice {
+                device,
+                mount_point,
+                filesystem,
+                need_format,
+                need_resize,
+            } => Volume {
+                mount_point,
+                source: Some(boxlite_shared::volume::Source::BlockDevice(
+                    BlockDeviceSource {
+                        device,
+                        filesystem: filesystem.into(),
+                        need_format,
+                        need_resize,
+                    },
+                )),
+                container_id: String::new(),
+            },
+        }
+    }
+}
+
+/// Network initialization configuration.
+#[derive(Debug)]
+pub struct NetworkInitConfig {
+    /// Interface name (e.g., "eth0")
+    pub interface: String,
+    /// IP address with prefix (e.g., "192.168.127.2/24")
+    pub ip: Option<String>,
+    /// Gateway address (e.g., "192.168.127.1")
+    pub gateway: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,131 +870,4 @@ mod tests {
 
         server.abort();
     }
-}
-
-/// Configuration for guest initialization.
-#[derive(Debug)]
-pub struct GuestInitConfig {
-    /// Volumes to mount (virtiofs + block devices)
-    pub volumes: Vec<VolumeConfig>,
-    /// Network configuration (optional)
-    pub network: Option<NetworkInitConfig>,
-}
-
-/// Volume configuration.
-#[derive(Debug, Clone)]
-pub enum VolumeConfig {
-    /// Virtiofs mount
-    Virtiofs {
-        /// Virtiofs tag
-        tag: String,
-        /// Aggregate device tag and export key; empty for legacy mounts.
-        device_tag: String,
-        export_key: String,
-        /// Mount point in guest
-        mount_point: String,
-        read_only: bool,
-        /// Optional container_id for convention-based paths
-        container_id: Option<String>,
-    },
-    /// Block device mount
-    BlockDevice {
-        /// Device path (e.g., "/dev/vda")
-        device: String,
-        /// Mount point in guest
-        mount_point: String,
-        /// Filesystem type
-        filesystem: Filesystem,
-        /// If true, format device before mounting
-        need_format: bool,
-        /// If true, resize filesystem after mounting to fill disk
-        need_resize: bool,
-    },
-}
-
-impl VolumeConfig {
-    /// Create virtiofs volume config.
-    pub fn virtiofs(
-        tag: impl Into<String>,
-        mount_point: impl Into<String>,
-        read_only: bool,
-        container_id: Option<String>,
-    ) -> Self {
-        Self::Virtiofs {
-            tag: tag.into(),
-            device_tag: String::new(),
-            export_key: String::new(),
-            mount_point: mount_point.into(),
-            read_only,
-            container_id,
-        }
-    }
-
-    /// Create block device volume config.
-    pub fn block_device(
-        device: impl Into<String>,
-        mount_point: impl Into<String>,
-        filesystem: Filesystem,
-        need_format: bool,
-        need_resize: bool,
-    ) -> Self {
-        Self::BlockDevice {
-            device: device.into(),
-            mount_point: mount_point.into(),
-            filesystem,
-            need_format,
-            need_resize,
-        }
-    }
-
-    fn into_proto(self) -> Volume {
-        match self {
-            VolumeConfig::Virtiofs {
-                tag,
-                device_tag,
-                export_key,
-                mount_point,
-                read_only,
-                container_id,
-            } => Volume {
-                mount_point,
-                source: Some(boxlite_shared::volume::Source::Virtiofs(VirtiofsSource {
-                    tag,
-                    read_only,
-                    device_tag,
-                    export_key,
-                })),
-                container_id: container_id.unwrap_or_default(),
-            },
-            VolumeConfig::BlockDevice {
-                device,
-                mount_point,
-                filesystem,
-                need_format,
-                need_resize,
-            } => Volume {
-                mount_point,
-                source: Some(boxlite_shared::volume::Source::BlockDevice(
-                    BlockDeviceSource {
-                        device,
-                        filesystem: filesystem.into(),
-                        need_format,
-                        need_resize,
-                    },
-                )),
-                container_id: String::new(),
-            },
-        }
-    }
-}
-
-/// Network initialization configuration.
-#[derive(Debug)]
-pub struct NetworkInitConfig {
-    /// Interface name (e.g., "eth0")
-    pub interface: String,
-    /// IP address with prefix (e.g., "192.168.127.2/24")
-    pub ip: Option<String>,
-    /// Gateway address (e.g., "192.168.127.1")
-    pub gateway: Option<String>,
 }
