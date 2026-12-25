@@ -23,6 +23,21 @@ Node's native loader to exercise the published ESM package and its bundled domai
 The API test configuration repeats the shared CI Listener aliases alongside that
 dependency's type mapping because TypeScript replaces inherited `paths` as a whole.
 
+### Test compilation
+
+Jest compiles each API file on its own (`isolatedModules` in
+[`tsconfig.spec.json`](tsconfig.spec.json)), so workers do not each type-check the
+whole program. `make test:apps:api` therefore passes on code with type errors. Run
+`make typecheck:apps:api` to check the API and its specs; `API Tests` does so in CI.
+
+Compiling a file alone makes TypeScript add a run-time guard around every decorator
+type it imports. [`test/jest-transformer.cjs`](test/jest-transformer.cjs) wraps
+`ts-jest` and hides those guards from Istanbul, because Codecov would report each one
+as a partly covered line. If a TypeScript upgrade changes the guard's text,
+`src/jest-transformer.spec.ts` fails; update the pattern in the wrapper.
+
+### Test fixtures
+
 Account-link flow tests load the Auth0 Action template with every deployment placeholder filled.
 Their SPA fixtures leave the optional MCP resource URL empty, matching the deployment default.
 

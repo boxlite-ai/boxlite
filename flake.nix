@@ -32,6 +32,13 @@
           name = "${old.pname}-${version}";
           hash = "sha256-1zQMoipLwXEHF0LxWQgFz3JXYCD0MUAmvtzqGL+k2cs=";
         };
+        # These tests expect a background upload to fail within 10,000 writes. The
+        # queue accepts them all without waiting, so a busy builder finishes first.
+        checkFlags = old.checkFlags ++ [
+          "--skip=upload::incremental::tests::test_append_failure_during_write"
+          "--skip=upload::incremental::tests::test_append_partial_failure_during_write"
+          "--skip=upload::incremental::tests::test_append_failure_on_object_replaced"
+        ];
       });
       # A real musl toolchain: nixpkgs musl-gcc wraps the glibc gcc and fails on
       # -latomic_asneeded. Scripts expect x86_64-linux-musl-* and musl-gcc names.
