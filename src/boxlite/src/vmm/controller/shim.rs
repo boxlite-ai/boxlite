@@ -627,6 +627,7 @@ fn build_serializable_config(
         exit_file: config.exit_file.clone(),
         detach: config.detach,
         checkpoint_restore: config.checkpoint_restore.clone(),
+        signal_ready_on_restore: config.signal_ready_on_restore,
     }
 }
 

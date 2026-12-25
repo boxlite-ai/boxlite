@@ -497,6 +497,88 @@ Proxy for image pulls, with `http_proxy`, `https_proxy`, and `no_proxy` fields. 
 
 See [Pull proxy](../guides/image-registry-configuration.md#pull-proxy) for the full behavior.
 
+### `app_snapshots`
+
+Optional pre-configuration enabling explicit template preparation and read-only fast restore of application-level snapshots for matching Linux x86_64 Native VMM boxes. Available on Rust `BoxliteOptions` (`Option<AppSnapshotConfig>`), in the CLI `--config` file, and via [`BOXLITE_APP_SNAPSHOT_CONFIG`](#boxlite_app_snapshot_config).
+
+Re-exported Rust symbols at the crate root (`boxlite::`):
+- `AppSnapshotConfig`
+- `AppSnapshotProfile`
+- `PrepareAppSnapshotsOptions`
+- `PreparedAppSnapshot`
+- `DEFAULT_WARMUP_TIMEOUT_SECS` (`60`)
+
+**Default:** `None` (omitted when serializing `BoxliteOptions`; falls back to `BOXLITE_APP_SNAPSHOT_CONFIG` when set)
+
+Both `AppSnapshotConfig` and `AppSnapshotProfile` use `#[serde(deny_unknown_fields)]`, so unrecognized keys fail validation with `BoxliteError::Config`.
+
+**`AppSnapshotConfig` fields:**
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | `bool` | `false` | Enables explicit preparation via `prepare_app_snapshots*()` and read-only restore for matching business boxes |
+| `dir` | `PathBuf \| null` | `null` | Optional absolute directory for published templates; defaults to `{BOXLITE_HOME}/app-snapshots` (`FilesystemLayout::app_snapshots_dir()`) |
+| `profiles` | `AppSnapshotProfile[]` | `[]` | Allowlist of fixed image and resource profiles; must be non-empty when `enabled` is `true` |
+
+**`AppSnapshotProfile` fields:**
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `image` | `String` | required | Non-empty OCI image reference matched against `RootfsSpec::Image` |
+| `cpus` | `float` | required | CPU core count validated as `CpuCount` (millicpu precision); matched strictly against effective `options.cpus.unwrap_or(1.0)` |
+| `memory_mib` | `int` | required | Memory allocation in MiB (`> 0`); matched strictly against effective `options.memory_mib.unwrap_or(1024)` |
+| `disk_size_gb` | `int \| null` | `null` | Optional virtual disk capacity in GiB (`> 0` when set); matched strictly against `options.disk_size_gb` (`None` matches only `None`, `Some(v)` matches only `Some(v)`) |
+| `network_enabled` | `bool` | `false` | Outbound network enablement matched strictly against `matches!(options.network, NetworkSpec::Enabled { .. })` |
+| `warmup_cmd` | `String[] \| null` | `null` | Preparation-only command run inside the temporary builder box before capture; excluded from matching, included in template key hashing; rejects empty list or blank program name (`cmd[0].trim().is_empty()`) |
+| `warmup_timeout_secs` | `int \| null` | `null` (`60`) | Optional timeout in seconds for `warmup_cmd` (defaults to `DEFAULT_WARMUP_TIMEOUT_SECS = 60`, rejects `0`); excluded from matching and template key hashing |
+
+**Profile matching and uniqueness rules:**
+- `enabled` must be `true` and the box must use `RootfsSpec::Image(_)`; `RootfsSpec::RootfsPath(_)` never matches.
+- Each profile represents one fixed specification (no omitted-field matching). `image` matches first by trimmed exact string, then by normalized OCI reference candidates produced from the runtime's configured search registries (`ImageRegistry.search = true`, deduplicated from `BoxliteOptions.image_registries`). With no custom search registries, `"alpine"`, `"alpine:latest"`, and `"docker.io/library/alpine:latest"` match each other; when custom search registries are configured, unqualified names resolve strictly against those hosts.
+- `AppSnapshotConfig::validate_unique_profiles` runs during `RuntimeImpl::initialize` (before `layout.prepare()`) and rejects duplicate profiles sharing the same normalized `(image, CpuCount(cpus), memory_mib, disk_size_gb, network_enabled)` tuple so each matching box maps 1:1 to a single profile and `warmup_cmd`.
+- Container-level overrides never match a pre-warmed template. Both `AppSnapshotConfig::find_matching_profile` / `matches_box` and `match_eligible_app_snapshot_profile_core` reject any box setting any of the following 8 fields:
+  1. `options.cmd` (`is_some()`, including `Some(vec![])`)
+  2. `options.entrypoint` (`is_some()`, including `Some(vec![])`)
+  3. `options.env` (non-empty)
+  4. `options.working_dir` (`is_some()`)
+  5. `options.user` (`is_some()`)
+  6. `options.tty` (`true`)
+  7. `options.advanced.privileged` (`true`)
+  8. `options.advanced.capabilities` (non-empty)
+- Validation failures (relative `dir`, `dir` overlapping `{BOXLITE_HOME}/tmp` or `{BOXLITE_HOME}/boxes`, empty `profiles` when `enabled = true`, empty `image`, invalid `cpus`, zero `memory_mib` / `disk_size_gb` / `warmup_timeout_secs`, empty or blank `warmup_cmd`, or duplicate profiles) return `BoxliteError::Config` before the runtime creates directories under `home_dir`.
+- `app_snapshots.dir` overlap checks normalize `..` segments and canonicalize existing ancestor symlinks so that neither `layout.temp_dir()` (`{BOXLITE_HOME}/tmp`) nor `layout.boxes_dir()` (`{BOXLITE_HOME}/boxes`) contains or is contained by `dir`.
+
+**Example (`BoxliteOptions` / CLI `--config` JSON):**
+```json
+{
+  "home_dir": "/var/lib/boxlite",
+  "app_snapshots": {
+    "enabled": true,
+    "dir": "/var/cache/boxlite/app-snapshots",
+    "profiles": [
+      {
+        "image": "alpine:latest",
+        "cpus": 1,
+        "memory_mib": 1024
+      },
+      {
+        "image": "python:3.12-slim",
+        "cpus": 1.5,
+        "memory_mib": 1024,
+        "disk_size_gb": 10,
+        "network_enabled": false,
+        "warmup_cmd": ["python3", "-c", "import json"],
+        "warmup_timeout_secs": 30
+      }
+    ]
+  }
+}
+```
+
+For the standalone `AppSnapshotConfig` JSON schema accepted by `BOXLITE_APP_SNAPSHOT_CONFIG`, omit the outer `app_snapshots` wrapper; see [BOXLITE_APP_SNAPSHOT_CONFIG](#boxlite_app_snapshot_config) below.
+
+See [File formats](file-formats.md#application-snapshot-templates) for the on-disk layout and [Native VMM engine](../guides/native-vmm.md#application-level-snapshot-fast-create) for explicit preparation, restore, and fallback behavior.
+
 ## Environment variables
 
 ### `BOXLITE_HOME`
@@ -527,6 +609,26 @@ RUST_LOG=trace python script.py
 
 # Module-specific logging
 RUST_LOG=boxlite::runtime=debug python script.py
+```
+
+### `BOXLITE_APP_SNAPSHOT_CONFIG`
+
+Configures [`BoxliteOptions.app_snapshots`](#app_snapshots) from the environment when `options.app_snapshots` is `None`.
+
+**Accepted values:**
+- **Unset or blank**: leaves application snapshots disabled.
+- **Inline JSON** (trimmed value starting with `{`): parsed directly as `AppSnapshotConfig`.
+- **JSON file path**: reads the file and parses its contents as `AppSnapshotConfig`.
+
+**Precedence:** an explicit `BoxliteOptions.app_snapshots = Some(...)` always takes priority and skips reading `BOXLITE_APP_SNAPSHOT_CONFIG`. Invalid UTF-8, unreadable paths, malformed JSON, unknown fields, `dir` overlapping `{BOXLITE_HOME}/tmp` or `{BOXLITE_HOME}/boxes`, or invalid field values fail runtime initialization with `BoxliteError::Config`.
+
+**Examples (`AppSnapshotConfig` JSON):**
+```bash
+# Inline JSON
+export BOXLITE_APP_SNAPSHOT_CONFIG='{"enabled":true,"profiles":[{"image":"alpine:latest","cpus":1,"memory_mib":1024}]}'
+
+# JSON file path (contents use the AppSnapshotConfig object directly, without BoxliteOptions)
+export BOXLITE_APP_SNAPSHOT_CONFIG=/etc/boxlite/app-snapshots.json
 ```
 
 ### `BOXLITE_TMPDIR`

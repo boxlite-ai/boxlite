@@ -19,7 +19,10 @@ pub(crate) mod virtio_console;
 pub(crate) mod x86_64;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use self::{console::ConsoleWriter, x86_64::add_legacy_devices};
@@ -27,6 +30,7 @@ use self::{console::ConsoleWriter, x86_64::add_legacy_devices};
 use crate::{
     chipset::ChipsetBuilder,
     config::{DiskConfig, FsConfig, NetConfig, VmConfig, VsockConfig},
+    control::OpenedDisk,
     error::Result,
     hotplug::{HotplugMemory, HotplugWindow},
     memory::ReclaimPolicy,
@@ -56,6 +60,10 @@ pub(crate) enum Filesystem<'a> {
 /// devices, disks, reporting balloon, optional virtio-fs, vsock and virtio-net.
 /// Boot and cold restore share this order so MMIO base addresses and GSIs match.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Explicitly passes device configs and pre-opened disks for restore slot ordering."
+)]
 pub(crate) fn add_restorable_devices(
     chipset: &mut ChipsetBuilder,
     ctx: &mut DeviceContext<'_>,
@@ -64,14 +72,16 @@ pub(crate) fn add_restorable_devices(
     console: ConsoleWriter,
     vsock: Option<&VsockConfig>,
     network: Option<&NetConfig>,
+    opened_disks: &mut HashMap<String, OpenedDisk>,
 ) -> Result<(Slots, Vec<Slot>)> {
     add_legacy_devices(chipset, console, Box::new(cmos::host_clock))?;
 
     let mut slots = Slots::new();
     let mut used = Vec::new();
     for (index, disk) in disks.iter().enumerate() {
+        let opened = opened_disks.remove(&disk.block_id);
         add_slot_device(&mut slots, &mut used, |slot| {
-            blk::add_disk(chipset, ctx, disk, index, slot)
+            blk::add_disk_with_opened(chipset, ctx, disk, index, slot, opened)
         })?;
     }
     // The balloon follows the disks so it never renumbers them: the guest
@@ -120,6 +130,7 @@ pub(crate) fn add_all<H: boxlite_hypervisor::Vm + Send + Sync + 'static>(
     host_vm: &Arc<H>,
     hotplug_window: Option<HotplugWindow>,
 ) -> Result<()> {
+    let mut no_opened_disks = HashMap::new();
     let (mut slots, mut used) = add_restorable_devices(
         chipset,
         &mut ctx,
@@ -128,6 +139,7 @@ pub(crate) fn add_all<H: boxlite_hypervisor::Vm + Send + Sync + 'static>(
         console.clone(),
         config.vsock.as_ref(),
         config.network.as_ref(),
+        &mut no_opened_disks,
     )?;
     if config.virtio_console {
         add_slot_device(&mut slots, &mut used, |slot| {

@@ -2,6 +2,7 @@
 //!
 //! Provides lazy initialization and execution capabilities for isolated boxes.
 
+pub(crate) mod app_snapshot_capture;
 pub(crate) mod archive;
 mod attach;
 pub(crate) mod box_impl;
@@ -12,7 +13,7 @@ pub mod copy;
 mod crash_report;
 mod exec;
 mod executions;
-mod init;
+pub(crate) mod init;
 pub(crate) mod local_snapshot;
 mod manager;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

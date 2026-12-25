@@ -356,6 +356,9 @@ pub enum ContainerRootfsPrepResult {
 #[derive(Clone, Debug, Default)]
 pub struct PreparedBootAssets {
     pub kernel: Option<PreparedKernel>,
+    /// `true` when `BootAssetsTask` validated an app-snapshot-eligible ELF
+    /// kernel and deferred per-box staging until cold boot or fallback.
+    pub deferred_stage: bool,
 }
 
 /// RAII guard for cleanup on initialization failure.
@@ -397,6 +400,10 @@ pub struct CleanupGuard {
     armed: bool,
     /// Set inside `BeforeWrite` once the durable DB restore latch is consumed.
     checkpoint_restore_spawned: bool,
+    /// Set for non-checkpoint restore paths (such as app snapshot fast restore)
+    /// so rollback preserves an unstopped VM's PID and `Paused` state without
+    /// granting permission to delete shared restore files.
+    preserve_unstopped_vm_on_stop_failure: bool,
     pub(crate) checkpoint_disks: Option<crate::litebox::checkpoint::RunningDisks>,
     /// Captured cause for the eventual `Failed` state. Populated by the init
     /// pipeline caller via `set_last_error()` before the error propagates.
@@ -486,6 +493,7 @@ struct CleanupPayload {
     resolved_image: Option<crate::images::ResolvedImage>,
     rootfs_initialized: bool,
     checkpoint_restore_spawned: bool,
+    preserve_unstopped_vm_on_stop_failure: bool,
     #[cfg(target_os = "linux")]
     bind_mount: Option<BindMountHandle>,
     post_stop_drop: Option<Box<dyn Send>>,
@@ -538,7 +546,9 @@ impl CleanupPayload {
                     state.pending_memory_restore = false;
                     state.pending_memory_restore_guest_rootfs = None;
                 }
-                if self.checkpoint_restore_spawned && !stopped {
+                if (self.checkpoint_restore_spawned || self.preserve_unstopped_vm_on_stop_failure)
+                    && !stopped
+                {
                     state.set_status(crate::runtime::types::BoxStatus::Paused);
                     state.set_pid(paused_pid);
                     state.error_reason = Some(reason.to_owned());
@@ -601,6 +611,7 @@ impl CleanupPayload {
             resolved_image: self.resolved_image.take(),
             rootfs_initialized: self.rootfs_initialized,
             checkpoint_restore_spawned: self.checkpoint_restore_spawned,
+            preserve_unstopped_vm_on_stop_failure: self.preserve_unstopped_vm_on_stop_failure,
             #[cfg(target_os = "linux")]
             bind_mount: self.bind_mount.take(),
             post_stop_drop: self.post_stop_drop.take(),
@@ -627,6 +638,8 @@ impl CleanupPayload {
     ) -> Option<crate::lock::OwnedLockGuard> {
         self.completed = true;
 
+        let isolate_unstopped_vm =
+            self.checkpoint_restore_spawned || self.preserve_unstopped_vm_on_stop_failure;
         let target_pid = self.target.as_ref().and_then(RollbackTarget::pid);
         let (stopped, paused_pid) = if let Some(target) = self.target.take() {
             let vm_stopped = target
@@ -635,7 +648,7 @@ impl CleanupPayload {
                     tracing::warn!("Failed to stop VM during cleanup: {}", e);
                 })
                 .is_ok();
-            if self.checkpoint_restore_spawned {
+            if isolate_unstopped_vm {
                 let live = self.layout.as_ref().and_then(|layout| {
                     crate::util::PidFileReader::at(layout.pid_file_path()).live_shim()
                 });
@@ -649,7 +662,7 @@ impl CleanupPayload {
             } else {
                 (vm_stopped, target_pid)
             }
-        } else if self.checkpoint_restore_spawned {
+        } else if isolate_unstopped_vm {
             match self
                 .layout
                 .as_ref()
@@ -801,6 +814,7 @@ impl Drop for CleanupPayload {
             resolved_image: self.resolved_image.take(),
             rootfs_initialized: self.rootfs_initialized,
             checkpoint_restore_spawned: self.checkpoint_restore_spawned,
+            preserve_unstopped_vm_on_stop_failure: self.preserve_unstopped_vm_on_stop_failure,
             #[cfg(target_os = "linux")]
             bind_mount: self.bind_mount.take(),
             post_stop_drop: self.post_stop_drop.take(),
@@ -853,6 +867,7 @@ impl CleanupGuard {
             rootfs_initialized: false,
             armed: true,
             checkpoint_restore_spawned: false,
+            preserve_unstopped_vm_on_stop_failure: false,
             checkpoint_disks: None,
             last_error: None,
         }
@@ -884,6 +899,17 @@ impl CleanupGuard {
 
     pub(crate) fn is_checkpoint_restore_spawned(&self) -> bool {
         self.checkpoint_restore_spawned
+    }
+
+    /// Preserve an unstopped VM's PID and `Paused` state when rollback stop
+    /// fails, without enabling formal checkpoint directory cleanup.
+    pub fn mark_preserve_unstopped_vm_on_stop_failure(&mut self) {
+        self.preserve_unstopped_vm_on_stop_failure = true;
+    }
+
+    /// Clear unstopped-VM isolation once a restore VM has been confirmed stopped.
+    pub fn clear_preserve_unstopped_vm_on_stop_failure(&mut self) {
+        self.preserve_unstopped_vm_on_stop_failure = false;
     }
 
     /// Register the owning box's cached state so cleanup can sync `Failed` after DB save.
@@ -921,6 +947,11 @@ impl CleanupGuard {
     /// The VM this start created, while the guard still holds rollback authority.
     pub fn vm(&self) -> Option<&VmHandle> {
         self.vm.as_ref()
+    }
+
+    /// Reclaim the registered VM after a failed attempt was confirmed stopped.
+    pub fn take_vm(&mut self) -> Option<VmHandle> {
+        self.vm.take()
     }
 
     /// Attach a Linux bind-mount handle so rollback unmounts it in the
@@ -997,6 +1028,7 @@ impl CleanupGuard {
             resolved_image: self.resolved_image.take(),
             rootfs_initialized: self.rootfs_initialized,
             checkpoint_restore_spawned: self.checkpoint_restore_spawned,
+            preserve_unstopped_vm_on_stop_failure: self.preserve_unstopped_vm_on_stop_failure,
             #[cfg(target_os = "linux")]
             bind_mount: self.bind_mount.take(),
             #[cfg(test)]
@@ -1089,6 +1121,16 @@ impl Drop for CleanupGuard {
     }
 }
 
+/// Base ext4 disk metadata when per-box COW disk creation is deferred until
+/// `VmmSpawnTask` checks for a matching app-level snapshot template.
+#[derive(Debug, Clone)]
+pub struct ContainerBaseDisk {
+    pub base_disk_path: PathBuf,
+    pub disk_virtual_size: u64,
+    pub image_manifest_digest: String,
+    pub resolved_image: Option<crate::images::ResolvedImage>,
+}
+
 /// Initialization pipeline context.
 ///
 /// Contains all inputs and outputs for pipeline tasks.
@@ -1098,10 +1140,23 @@ pub struct InitPipelineContext {
     pub config: BoxConfig,
     pub runtime: SharedRuntimeImpl,
     pub reuse_rootfs: bool,
+    /// Whether `GuestInitTask` should auto-start the container during Bootstrap.
+    pub auto_start: bool,
     /// Whether this box has never reached `Running` (`state.started_at.is_none()`).
     pub never_started: bool,
     /// Skip waiting for guest ready signal (for reattach to running box).
     pub skip_guest_wait: bool,
+    /// Skip waiting on `ready.sock` in `GuestConnectTask` because `VmmSpawnTask`
+    /// already confirmed readiness on an app-level snapshot restore.
+    pub skip_ready_wait: bool,
+    /// Skip `Guest.Bootstrap` in `GuestInitTask` because the VM restored from
+    /// an already-bootstrapped app-level snapshot template.
+    pub skip_guest_init: bool,
+    /// Restored container ID overriding `config.container.id` for app-level
+    /// snapshot boxes and their reattached handles.
+    pub app_snapshot_container_id: Option<crate::runtime::types::ContainerID>,
+    /// Skip app-level snapshot lookup/fast-restore (used by explicit prepare builder boxes).
+    pub skip_app_snapshot: bool,
     pub verified_shim: Option<crate::util::PidRecord>,
     /// Restore from box-staged memory checkpoint artifacts instead of cold booting.
     pub checkpoint_restore: bool,
@@ -1122,6 +1177,9 @@ pub struct InitPipelineContext {
     /// a disk from a registry image, and for one older than the record.
     pub built_from: Option<crate::images::ResolvedImage>,
     pub container_disk: Option<Disk>,
+    /// Populated by `ContainerRootfsTask` when per-box COW disk creation is
+    /// deferred to `VmmSpawnTask` for app-level snapshot lookup.
+    pub container_base_disk: Option<ContainerBaseDisk>,
     pub guest_disk: Option<Disk>,
     pub volume_mgr: Option<GuestVolumeManager>,
     pub rootfs_init: Option<ContainerRootfsInitConfig>,
@@ -1168,8 +1226,13 @@ impl InitPipelineContext {
             config,
             runtime,
             reuse_rootfs,
+            auto_start: false,
             never_started: false,
             skip_guest_wait,
+            skip_ready_wait: false,
+            skip_guest_init: false,
+            app_snapshot_container_id: None,
+            skip_app_snapshot: false,
             verified_shim: None,
             checkpoint_restore: false,
             checkpoint_restore_guest_rootfs: None,
@@ -1179,6 +1242,7 @@ impl InitPipelineContext {
             resolved_image: None,
             built_from,
             container_disk: None,
+            container_base_disk: None,
             guest_disk: None,
             volume_mgr: None,
             rootfs_init: None,
@@ -1629,5 +1693,113 @@ mod tests {
         .expect_err("a timed-out cloud probe must fail");
 
         assert!(error.to_string().contains("VOLUME_PROBE_TIMEOUT"));
+    }
+
+    struct FailingStopHandler {
+        pid: u32,
+    }
+
+    impl crate::vmm::controller::VmmHandler for FailingStopHandler {
+        fn stop(&mut self) -> BoxliteResult<()> {
+            Err(BoxliteError::Engine("simulated stop failure".into()))
+        }
+
+        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
+            Ok(crate::vmm::controller::VmmMetrics::default())
+        }
+
+        fn is_running(&self) -> bool {
+            true
+        }
+
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+    }
+
+    #[tokio::test]
+    async fn app_snapshot_stop_failure_isolates_live_pid_without_deleting_templates() {
+        use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
+        use crate::runtime::id::BoxID;
+        use crate::runtime::options::{BoxOptions, BoxliteOptions, RootfsSpec};
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use crate::runtime::types::{BoxState, BoxStatus, ContainerID};
+        use crate::vmm::VmmKind;
+        use boxlite_test_utils::home::PerTestBoxHome;
+        use chrono::Utc;
+
+        let home = PerTestBoxHome::isolated_in("/tmp");
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home.path.clone(),
+            image_registries: vec![],
+            ..Default::default()
+        })
+        .expect("create runtime");
+
+        let box_id = BoxID::parse("01HJK4TNRPQSXYZ8WM6NCVT9CG2").unwrap();
+        let config = BoxConfig {
+            id: box_id.clone(),
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions {
+                rootfs: RootfsSpec::Image("test:latest".to_string()),
+                ..Default::default()
+            },
+            engine_kind: VmmKind::Libkrun,
+            box_home: home.path.join("boxes").join(box_id.as_str()),
+        };
+        let mut initial_state = BoxState::new();
+        initial_state.pending_memory_restore = true;
+        runtime
+            .box_manager
+            .add_box(&config, &initial_state)
+            .expect("seed box");
+
+        let box_layout = runtime
+            .layout
+            .box_layout(box_id.as_str(), false)
+            .expect("box layout");
+        std::fs::create_dir_all(box_layout.checkpoint_dir()).unwrap();
+        let checkpoint_marker = box_layout.checkpoint_dir().join("state");
+        std::fs::write(&checkpoint_marker, b"keep-me").unwrap();
+
+        let template_dir = runtime.layout.app_snapshots_dir().join("app-v1-shared");
+        std::fs::create_dir_all(&template_dir).unwrap();
+        let template_marker = template_dir.join("state");
+        std::fs::write(&template_marker, b"shared-template").unwrap();
+
+        let (mut child, _vm) =
+            crate::vmm::controller::stand_in_shim(&box_layout, &box_id, VmmKind::Libkrun);
+        let child_pid = child.id();
+
+        let err = BoxliteError::Engine("app snapshot restore stop failed".into());
+        let mut guard = CleanupGuard::new(runtime.clone(), box_id.clone());
+        guard.set_layout(box_layout.clone());
+        guard.set_handler(Box::new(FailingStopHandler { pid: child_pid }));
+        guard.mark_preserve_unstopped_vm_on_stop_failure();
+        guard.set_last_error(&err);
+        assert!(!guard.is_checkpoint_restore_spawned());
+
+        let _ = guard.cleanup().await;
+
+        let persisted = runtime.box_manager.update_box(&box_id).unwrap();
+        assert_eq!(persisted.status, BoxStatus::Paused);
+        assert_eq!(persisted.pid, Some(child_pid));
+        assert!(persisted.pending_memory_restore);
+        assert!(
+            persisted
+                .error_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("app snapshot restore stop failed"))
+        );
+        assert!(checkpoint_marker.is_file());
+        assert!(template_marker.is_file());
+        assert!(box_layout.pid_file_path().is_file());
+
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

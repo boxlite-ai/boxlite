@@ -85,6 +85,15 @@ pub(crate) trait RuntimeBackend: Send + Sync {
         ))
     }
 
+    async fn prepare_app_snapshots(
+        &self,
+        _options: crate::runtime::app_snapshot::PrepareAppSnapshotsOptions,
+    ) -> BoxliteResult<Vec<crate::runtime::app_snapshot::PreparedAppSnapshot>> {
+        Err(BoxliteError::Unsupported(
+            "Preparing application snapshots requires a local runtime".to_string(),
+        ))
+    }
+
     /// Synchronous shutdown for atexit/Drop contexts.
     /// Default no-op (REST backend doesn't manage local processes).
     fn shutdown_sync(&self) {}

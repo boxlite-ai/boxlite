@@ -1,4 +1,5 @@
 pub mod advanced_options;
+pub mod app_snapshot;
 pub mod auth;
 pub(crate) mod backend;
 pub mod checkpoints;
@@ -15,6 +16,7 @@ pub(crate) mod signal_handler;
 pub mod types;
 pub mod volumes;
 
+mod app_snapshot_prepare;
 mod core;
 #[cfg(feature = "embedded-runtime")]
 pub(crate) mod embedded;

@@ -294,6 +294,42 @@ pub(crate) fn is_all_zero(bytes: &[u8]) -> bool {
     chunks.iter().all(|c| u128::from_ne_bytes(*c) == 0) && remainder.iter().all(|&b| b == 0)
 }
 
+/// Environment variable opting cold anonymous guest RAM into `MADV_HUGEPAGE`.
+#[cfg(target_os = "linux")]
+const VMM_USE_THP_ENV: &str = "BOXLITE_VMM_USE_THP";
+
+/// Returns `true` only when `BOXLITE_VMM_USE_THP` is explicitly set to `"1"`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn parse_vmm_use_thp(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+#[cfg(target_os = "linux")]
+fn advise_cold_ram_hugepage(memory: &GuestMemoryMmap) {
+    if !parse_vmm_use_thp(std::env::var_os(VMM_USE_THP_ENV).as_deref()) {
+        return;
+    }
+    for region in memory.iter() {
+        let len = region.len() as usize;
+        if len == 0 {
+            continue;
+        }
+        // SAFETY: `region` is a freshly allocated, owned, private anonymous
+        // mapping created by `GuestMemoryMmap::from_ranges` in `GuestRam::new`.
+        // `MADV_HUGEPAGE` only hints the kernel on page backing for this live
+        // mapping and forms no Rust references to guest bytes.
+        let result = unsafe { libc::madvise(region.as_ptr().cast(), len, libc::MADV_HUGEPAGE) };
+        if result != 0 {
+            tracing::warn!(
+                guest_addr = region.start_addr().0,
+                len,
+                error = %io::Error::last_os_error(),
+                "failed to apply MADV_HUGEPAGE to cold guest RAM"
+            );
+        }
+    }
+}
+
 /// Guest RAM owned by the VMM.
 #[derive(Debug)]
 pub(crate) struct GuestRam {
@@ -311,7 +347,9 @@ impl GuestRam {
     /// ascending and non-overlapping. Nothing is registered yet.
     /// `GuestMemoryMmap::from_ranges` calls `MmapRegion::new` separately for
     /// each region: fresh owned `MAP_PRIVATE | MAP_ANONYMOUS` mappings, without
-    /// files, raw pointers or hugetlb. Distinct live allocations have disjoint
+    /// files, raw pointers or hugetlb. On Linux, when `BOXLITE_VMM_USE_THP=1`,
+    /// this applies best-effort `MADV_HUGEPAGE` to each newly allocated
+    /// anonymous region. Distinct live allocations have disjoint
     /// host virtual ranges; this constructor creates no second GPA/HVA view of
     /// one allocation. Snapshots retain the same mapping. Kernel zero-page
     /// sharing or COW does not create another VMM mapping. Reporting accepts
@@ -324,6 +362,8 @@ impl GuestRam {
                 bytes,
                 source: io::Error::other(source),
             })?;
+        #[cfg(target_os = "linux")]
+        advise_cold_ram_hugepage(&memory);
         let boot_memory = Arc::new(memory);
         Ok(Self {
             memory: GuestMemoryView::from(Arc::clone(&boot_memory)),

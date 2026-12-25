@@ -9,7 +9,9 @@ use std::{error::Error as _, io, sync::Arc};
 use boxlite_hypervisor::{Error as HypervisorError, Vm};
 use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend};
 
-use super::{ARM64_LAYOUT, GuestRam, RAM_START, X86_LAYOUT, check_ram_end, ram_ranges};
+use super::{
+    ARM64_LAYOUT, GuestRam, RAM_START, X86_LAYOUT, check_ram_end, parse_vmm_use_thp, ram_ranges,
+};
 use crate::{
     error::Error,
     mock_vm::{Call, MockVm},
@@ -45,6 +47,26 @@ fn seed_second_registration(ram: &GuestRam, vm: &MockVm) {
 fn ram_ranges_place_one_mib_aligned_region_at_the_architecture_start() {
     assert_eq!(ram_ranges(1), [(GuestAddress(RAM_START), MIB)]);
     assert_eq!(RAM_START % MIB as u64, 0);
+}
+
+#[test]
+fn parse_vmm_use_thp_accepts_only_explicit_one() {
+    use std::ffi::OsStr;
+
+    assert!(parse_vmm_use_thp(Some(OsStr::new("1"))));
+    for disabled in [
+        None,
+        Some(OsStr::new("")),
+        Some(OsStr::new("0")),
+        Some(OsStr::new("true")),
+        Some(OsStr::new(" 1 ")),
+        Some(OsStr::new("1\n")),
+    ] {
+        assert!(
+            !parse_vmm_use_thp(disabled),
+            "expected BOXLITE_VMM_USE_THP={disabled:?} to be disabled"
+        );
+    }
 }
 
 // Each case lists the requested MiB and the expected (start GPA, length in MiB).

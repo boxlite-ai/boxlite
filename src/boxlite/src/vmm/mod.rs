@@ -393,6 +393,10 @@ pub struct InstanceSpec {
     /// Optional dual-file checkpoint paths to restore from instead of cold booting.
     #[serde(default)]
     pub checkpoint_restore: Option<CheckpointFiles>,
+    /// When restoring from a checkpoint, signal `ready_transport` right after
+    /// the guest gate opens so `GuestConnectTask` wakes immediately.
+    #[serde(default)]
+    pub signal_ready_on_restore: bool,
 }
 
 /// Entrypoint configuration that the guest should run.
@@ -445,6 +449,7 @@ pub(crate) mod tests {
             home_dir,
             detach: true,
             checkpoint_restore: None,
+            signal_ready_on_restore: false,
         }
     }
 

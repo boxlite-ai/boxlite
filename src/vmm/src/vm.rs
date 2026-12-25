@@ -78,6 +78,8 @@ pub struct Vm<H: HostVm> {
     boot_regs: BootRegisters,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     restore: Option<Box<MachineState>>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    post_gate_release_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     vcpu_count: u8,
     lifecycle: Arc<Lifecycle>,
     devices_paused: bool,
@@ -143,6 +145,24 @@ impl Vm<boxlite_hypervisor::KvmVm> {
         console: Box<dyn std::io::Write + Send>,
     ) -> Result<Self> {
         restore::from_paths(state_path.as_ref(), memory_path.as_ref(), config, console)
+    }
+
+    /// Imports a snapshot into a VM in `Created`, injecting pre-opened disk
+    /// backends keyed by `DiskConfig::block_id` instead of opening paths.
+    pub fn from_state_with_opened_disks(
+        state_path: impl AsRef<Path>,
+        memory_path: impl AsRef<Path>,
+        config: RestoreConfig,
+        console: Box<dyn std::io::Write + Send>,
+        opened_disks: std::collections::HashMap<String, crate::OpenedDisk>,
+    ) -> Result<Self> {
+        restore::from_paths_with_opened_disks(
+            state_path.as_ref(),
+            memory_path.as_ref(),
+            config,
+            console,
+            opened_disks,
+        )
     }
 
     /// Test-only counterpart to [`Self::new_device_less`] for device-less
@@ -472,11 +492,23 @@ impl<H: HostVm> Vm<H> {
             boot_regs: BootRegisters::default(),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             restore: None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            post_gate_release_hook: Mutex::new(None),
             vcpu_count,
             fresh_vm,
             host_vm: Some(host_vm),
             ram,
         })
+    }
+
+    /// Registers a one-shot hook executed immediately after snapshot restore
+    /// completes startup and releases the vCPU entry gate.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn set_post_gate_release_hook(&mut self, hook: Box<dyn FnOnce() + Send>) {
+        *self
+            .post_gate_release_hook
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
 
     /// A handle that stops this VM from another thread, even before
@@ -561,7 +593,7 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
                 {
                     break Ok::<_, Error>(event);
                 }
-                match workers.drive(scope, || {
+                let action = workers.drive(scope, || {
                     #[cfg(target_os = "linux")]
                     if let Startup::Restore(machine) = vcpus.startup {
                         install_platform(|| host_vm.restore_after_vcpus(&machine.platform))?;
@@ -572,7 +604,19 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
                         }
                     }
                     Ok(())
-                }) {
+                });
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if matches!(vcpus.startup, Startup::Restore(_))
+                    && self.lifecycle.startup_phase() == crate::lifecycle::StartupPhase::Checkpoint
+                    && let Some(hook) = self
+                        .post_gate_release_hook
+                        .get_mut()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                {
+                    hook();
+                }
+                match action {
                     DriveAction::Idle | DriveAction::KickVcpus => {}
                     DriveAction::PauseDevices(epoch) => {
                         let workers = self.workers.as_ref().expect("live VM has virtio workers");

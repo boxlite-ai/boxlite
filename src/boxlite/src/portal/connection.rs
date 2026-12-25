@@ -16,7 +16,7 @@ use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 
 const INITIAL_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(1);
-const MAX_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const MAX_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(5);
 
 /// Lazy connection to guest.
 ///

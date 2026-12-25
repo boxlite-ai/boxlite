@@ -292,6 +292,10 @@ impl BwrapSandbox {
             bwrap_cmd.setenv("RUST_BACKTRACE", rust_backtrace);
         }
         apply_thp_env(&mut bwrap_cmd, std::env::var_os("KRUN_USE_THP").as_deref());
+        bwrap::apply_vmm_thp_env(
+            &mut bwrap_cmd,
+            std::env::var_os("BOXLITE_VMM_USE_THP").as_deref(),
+        );
         apply_shim_timing_env(
             &mut bwrap_cmd,
             std::env::var_os("BOXLITE_SHIM_TIMING").as_deref(),

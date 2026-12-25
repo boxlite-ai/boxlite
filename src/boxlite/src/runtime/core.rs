@@ -432,6 +432,42 @@ impl BoxliteRuntime {
         self.backend.import_box(archive, name).await
     }
 
+    /// Explicitly prepare all configured application snapshot templates.
+    ///
+    /// On local runtimes, returns `Ok(Vec::new())` when `app_snapshots.enabled`
+    /// is `false`, and returns `BoxliteError::Unsupported` only when
+    /// `app_snapshots.enabled` is `true` on non-Linux-x86_64 hosts or builds
+    /// without the `native` feature. REST runtimes always return
+    /// `BoxliteError::Unsupported`. When enabled on local Linux x86_64 `native`
+    /// runtimes, current builds require an explicit ELF kernel path via
+    /// `prepare_app_snapshots_with_options(PrepareAppSnapshotsOptions::default().with_kernel(...))`,
+    /// so this no-argument method returns `BoxliteError::Config`.
+    pub async fn prepare_app_snapshots(
+        &self,
+    ) -> BoxliteResult<Vec<crate::runtime::app_snapshot::PreparedAppSnapshot>> {
+        self.prepare_app_snapshots_with_options(
+            crate::runtime::app_snapshot::PrepareAppSnapshotsOptions::default(),
+        )
+        .await
+    }
+
+    /// Explicitly prepare all configured application snapshot templates using
+    /// the supplied builder kernel and security options.
+    ///
+    /// On local runtimes, returns `Ok(Vec::new())` when `app_snapshots.enabled`
+    /// is `false`, and returns `BoxliteError::Unsupported` only when
+    /// `app_snapshots.enabled` is `true` on non-Linux-x86_64 hosts or builds
+    /// without the `native` feature. REST runtimes always return
+    /// `BoxliteError::Unsupported`. When enabled on local Linux x86_64 `native`
+    /// runtimes, pass an ELF kernel path via
+    /// `PrepareAppSnapshotsOptions::with_kernel(...)`.
+    pub async fn prepare_app_snapshots_with_options(
+        &self,
+        options: crate::runtime::app_snapshot::PrepareAppSnapshotsOptions,
+    ) -> BoxliteResult<Vec<crate::runtime::app_snapshot::PreparedAppSnapshot>> {
+        self.backend.prepare_app_snapshots(options).await
+    }
+
     /// REST-managed disk checkpoints. Operations return Unsupported on local runtimes.
     pub fn checkpoints(&self) -> CheckpointHandle {
         CheckpointHandle::new(self.checkpoint_backend.as_ref().map(Arc::clone))

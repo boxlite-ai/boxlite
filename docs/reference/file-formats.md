@@ -28,6 +28,14 @@ BoxLite keeps boxes, images, and its database under its home directory, `~/.boxl
 │       ├── libkrunfw.*        # Bundled firmware loaded from beside the shim
 │       └── .complete         # BoxLite version and build profile on separate lines
 ├── bases/                     # Immutable clone bases and guest rootfs cache
+├── app-snapshots/             # Application snapshot templates (default root)
+│   ├── .{key}.lock            # Cross-process flock lock for explicit preparation
+│   ├── roots/                 # Immutable per-generation backing disks, mode 0700
+│   │   └── {key}-{gen_uuid}.qcow2 # mode 0400, template container COW disk
+│   └── {key}/                 # key = "app-v1-<sha256[..32]>", mode 0700
+│       ├── state              # mode 0400, serialized VMM device and CPU state
+│       ├── memory             # mode 0400, raw guest RAM (MAP_PRIVATE mapping)
+│       └── meta.json          # mode 0400, template metadata and root_qcow2_file
 ├── images/                    # OCI image cache
 │   ├── layers/                # Layer blobs
 │   ├── manifests/             # Image manifests
@@ -70,6 +78,55 @@ expire after one hour. Jailed box startup attempts to remove any legacy
 
 The embedded runtime lives outside the home directory, in `boxlite/runtimes/` under the platform's
 local data directory: `~/Library/Application Support` on macOS, `~/.local/share` on Linux.
+
+## Application snapshot templates
+
+When application snapshots are enabled (see
+[Configuration](configuration.md#app_snapshots)), templates are published
+exclusively by explicit
+`BoxliteRuntime::prepare_app_snapshots()` or
+`BoxliteRuntime::prepare_app_snapshots_with_options(...)` calls (using the
+built-in embedded kernel and initramfs by default, or an optional ELF kernel
+override via `PrepareAppSnapshotsOptions::with_kernel(...)`) and stored under
+`{BOXLITE_HOME}/app-snapshots` by default, or under
+the absolute path set in `AppSnapshotConfig.dir`. Business box startup opens published templates
+read-only and never acquires `.{key}.lock` or writes to this directory.
+
+Each template directory is named `app-v1-<sha256[..32]>` and created with mode
+`0700`. The key hashes the effective boot, image, resource, environment
+(`RUST_LOG`, `RUST_BACKTRACE`, `isolate_mounts`), and `warmup_cmd` inputs;
+`warmup_timeout_secs` is excluded from the key. Changing `warmup_cmd` produces
+a new key directory while leaving existing templates and `roots/` generation
+files intact.
+
+Concurrent preparation calls for the same key serialize on `.{key}.lock` (an
+in-process mutex plus cross-process `flock`) and double-check template validity
+after acquiring the lock, reusing a valid template published by another caller
+instead of rebuilding.
+
+Its three metadata/snapshot files are published atomically from a temporary
+`.{key}.tmp.*` staging directory via `rename(2)` with mode `0400`, while its
+immutable per-generation container backing disk lives separately under `roots/`
+(directory mode `0700`, file mode `0400`):
+
+| Path | Mode | Contents |
+| --- | --- | --- |
+| `{key}/state` | `0400` | Serialized VMM device and CPU state |
+| `{key}/memory` | `0400` | Raw guest RAM file opened read-only and mapped `PROT_READ \| PROT_WRITE` with `MAP_PRIVATE` |
+| `{key}/meta.json` | `0400` | Template metadata, key, file lengths, `root_qcow2_file`, container ID, and optional guest rootfs reference (omitted for diskless native templates) |
+| `roots/{key}-{gen_uuid}.qcow2` | `0400` | Immutable per-generation template container QCOW2 disk backed by `images/disk-images/*.ext4` |
+
+Published template files and `roots/` disks are never modified in place, so
+concurrent restored boxes share `memory` as demand-paged `MAP_PRIVATE` mappings
+and layer their own private `boxes/{box-id}/disks/disk.qcow2` on top of the
+generation disk named by `meta.json`'s `root_qcow2_file`. Replacing a corrupted
+`{key}/` template directory or changing `warmup_cmd` never deletes prior
+generation files in `roots/`, so existing stopped boxes referencing an older
+generation remain restartable. Diskless native templates omit
+`guest_rootfs_path` and `guest_rootfs_bytes` because they boot from the
+built-in initramfs inside `boxlite-shim`. See
+[Storage](../concepts/storage.md#application-snapshot-cow-chains) for the full
+backing chain.
 
 ## QCOW2 disk images
 

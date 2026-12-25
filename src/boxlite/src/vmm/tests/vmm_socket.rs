@@ -1362,3 +1362,193 @@ fn http_memory_reaches_the_handler_and_rejects_invalid_bodies() {
         );
     }
 }
+
+#[test]
+fn encode_control_op_selects_route_payload_and_limit() {
+    let (route, body, max_body) = encode_control_op(ControlOp::ResizeDisk {
+        block_id: "vda".into(),
+        bytes: 8192,
+    })
+    .unwrap();
+    assert_eq!(route, RESIZE_PATH);
+    assert_eq!(max_body, MAX_BODY);
+    assert_eq!(body, br#"{"block_id":"vda","bytes":8192}"#);
+
+    for (command, expected_body) in [
+        (VmCommand::Pause, br#"{"op":"pause"}"#.as_slice()),
+        (VmCommand::Save, br#"{"op":"save"}"#.as_slice()),
+        (VmCommand::Resume, br#"{"op":"resume"}"#.as_slice()),
+    ] {
+        let (route, body, max_body) = encode_control_op(ControlOp::Vm { command }).unwrap();
+        assert_eq!(route, CHECKPOINT_PATH);
+        assert_eq!(max_body, MAX_CHECKPOINT_BODY);
+        assert_eq!(body, expected_body);
+    }
+}
+
+#[test]
+fn map_control_error_preserves_all_variants() {
+    assert!(matches!(
+        map_control_error(ControlError::Unsupported("u".into())),
+        BoxliteError::Unsupported(msg) if msg == "u"
+    ));
+    assert!(matches!(
+        map_control_error(ControlError::InvalidInput("i".into())),
+        BoxliteError::InvalidArgument(msg) if msg == "i"
+    ));
+    assert!(matches!(
+        map_control_error(ControlError::InvalidState("s".into())),
+        BoxliteError::InvalidState(msg) if msg == "s"
+    ));
+    assert!(matches!(
+        map_control_error(ControlError::TimedOut("t".into())),
+        BoxliteError::Engine(msg) if msg == "timed out: t"
+    ));
+    assert!(matches!(
+        map_control_error(ControlError::PauseCancelled("p".into())),
+        BoxliteError::Engine(msg) if msg == "p"
+    ));
+    assert!(matches!(
+        map_control_error(ControlError::Failed("f".into())),
+        BoxliteError::Engine(msg) if msg == "f"
+    ));
+    assert!(matches!(
+        map_control_error(ControlError::ShimShutdown("d".into())),
+        BoxliteError::Engine(msg) if msg == "d"
+    ));
+}
+
+#[test]
+fn snapshot_save_timeout_scales_with_memory_floor_and_overhead() {
+    assert_eq!(snapshot_save_timeout(0), Duration::from_secs(30));
+    assert_eq!(snapshot_save_timeout(80), Duration::from_secs(30));
+    assert_eq!(snapshot_save_timeout(512), Duration::from_secs(84));
+    assert_eq!(snapshot_save_timeout(8192), Duration::from_secs(1044));
+}
+
+#[test]
+fn exchange_retry_recovers_from_not_found_and_connection_refused() {
+    for start_refused in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vmm.sock");
+        if start_refused {
+            drop(UnixListener::bind(&path).unwrap());
+            assert_eq!(
+                UnixStream::connect(&path).unwrap_err().kind(),
+                io::ErrorKind::ConnectionRefused
+            );
+        } else {
+            assert_eq!(
+                UnixStream::connect(&path).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server_path = path.clone();
+        let binder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(12));
+            if server_path.exists() {
+                std::fs::remove_file(&server_path).unwrap();
+            }
+            serve(&server_path, |op, _| match op {
+                ControlOp::Vm {
+                    command: VmCommand::Pause,
+                } => Ok(ControlReply::Vm(VmReply::Paused)),
+                other => panic!("unexpected op: {other:?}"),
+            })
+            .unwrap();
+            let _ = done_rx.recv();
+        });
+
+        let response = exchange_retry(
+            &path,
+            ControlOp::Vm {
+                command: VmCommand::Pause,
+            },
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        drop(done_tx);
+        assert_eq!(response, Ok(ControlReply::Vm(VmReply::Paused)));
+        binder.join().unwrap();
+    }
+}
+
+#[test]
+fn exchange_retry_obeys_deadline_and_fails_fast_on_non_retryable_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.sock");
+    let started = std::time::Instant::now();
+    let err = exchange_retry(
+        &missing,
+        ControlOp::Vm {
+            command: VmCommand::Pause,
+        },
+        None,
+        Duration::from_millis(25),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(started.elapsed() >= Duration::from_millis(20));
+
+    let file = dir.path().join("not-a-dir");
+    std::fs::write(&file, b"").unwrap();
+    let started = std::time::Instant::now();
+    let err = exchange_retry(
+        &file.join("vmm.sock"),
+        ControlOp::Vm {
+            command: VmCommand::Pause,
+        },
+        None,
+        Duration::from_secs(2),
+    )
+    .unwrap_err();
+    assert_ne!(err.kind(), io::ErrorKind::NotFound);
+    assert_ne!(err.kind(), io::ErrorKind::ConnectionRefused);
+    assert!(started.elapsed() < Duration::from_millis(200));
+}
+
+#[tokio::test]
+async fn pause_save_resume_round_trip_and_reject_bad_timeout_or_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    serve(&path, |op, _| match op {
+        ControlOp::Vm {
+            command: VmCommand::Pause,
+        } => Ok(ControlReply::Vm(VmReply::Paused)),
+        ControlOp::Vm {
+            command: VmCommand::Save,
+        } => Ok(ControlReply::Vm(VmReply::Saved)),
+        ControlOp::Vm {
+            command: VmCommand::Resume,
+        } => Ok(ControlReply::Vm(VmReply::Resumed)),
+        other => panic!("unexpected op: {other:?}"),
+    })
+    .unwrap();
+
+    pause(&path, TEST_TIMEOUT).await.unwrap();
+    save(&path, TEST_TIMEOUT).await.unwrap();
+    resume(&path, TEST_TIMEOUT).await.unwrap();
+
+    let err = pause(&path, Duration::ZERO).await.unwrap_err();
+    assert!(matches!(err, BoxliteError::InvalidArgument(_)), "{err:?}");
+
+    let wrong_path = dir.path().join("wrong.sock");
+    serve(&wrong_path, |_, _| Ok(ControlReply::Vm(VmReply::Resumed))).unwrap();
+    assert!(matches!(
+        pause(&wrong_path, TEST_TIMEOUT).await,
+        Err(BoxliteError::Engine(msg)) if msg.contains("unexpected shim reply for pause")
+    ));
+    assert!(matches!(
+        save(&wrong_path, TEST_TIMEOUT).await,
+        Err(BoxliteError::Engine(msg)) if msg.contains("unexpected shim reply for save")
+    ));
+    let wrong_resume = dir.path().join("wrong-resume.sock");
+    serve(&wrong_resume, |_, _| Ok(ControlReply::Vm(VmReply::Paused))).unwrap();
+    assert!(matches!(
+        resume(&wrong_resume, TEST_TIMEOUT).await,
+        Err(BoxliteError::Engine(msg)) if msg.contains("unexpected shim reply for resume")
+    ));
+}

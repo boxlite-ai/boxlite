@@ -3269,6 +3269,7 @@ fn build_virtio_mem_v3_snapshot_with_hotplug(
             workers: &workers,
             controls: &mut controls,
         };
+        let mut no_opened_disks = std::collections::HashMap::new();
         let (mut slots, mut used) = add_restorable_devices(
             &mut chipset_builder,
             &mut ctx,
@@ -3277,6 +3278,7 @@ fn build_virtio_mem_v3_snapshot_with_hotplug(
             writer,
             None,
             None,
+            &mut no_opened_disks,
         )
         .unwrap();
         add_hotplug_device(
@@ -4089,4 +4091,78 @@ fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
             "expected vCPU 1 {expected} ({kind:?}), got {err:?}"
         );
     }
+}
+
+#[test]
+fn restore_rejects_unexpected_preopened_disk_block_id() {
+    use std::collections::HashMap;
+
+    use crate::{
+        DiskFormat, OpenedDisk, RestoreConfig, snapshot::restore::from_readers_with_opened_disks,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let disk_path = dir.path().join("extra.raw");
+    File::create(&disk_path).unwrap().set_len(1 << 20).unwrap();
+    let opened = OpenedDisk::open(&disk_path, DiskFormat::Raw, true).unwrap();
+    let mut opened_disks = HashMap::new();
+    opened_disks.insert("unused-disk".to_owned(), opened);
+
+    let (state, memory) = build_virtio_mem_v3_snapshot(1 << 32, true, true, false);
+    let cfg = RestoreConfig::default();
+    let host = MockVm::new();
+    let err = from_readers_with_opened_disks(
+        &mut state.as_slice(),
+        &mut memory.as_slice(),
+        Some(memory.len() as u64),
+        &cfg,
+        Box::new(io::sink()),
+        opened_disks,
+        |_, _| Ok(move || Ok(host)),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Snapshot(ref source)
+                if source.kind() == io::ErrorKind::InvalidInput
+                    && source.to_string().contains("unexpected pre-opened disk")
+                    && source.to_string().contains("unused-disk")
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn post_gate_release_hook_runs_once_after_restore_checkpoint() {
+    let (ok_backend, observed) = backend(Failure::None);
+    let after_vcpus_done = Arc::clone(&ok_backend.after_vcpus_done);
+    let mut vm = Vm::with_restored_ram(ram(), machine(COUNT), || Ok(ok_backend)).unwrap();
+    let fired = Arc::new(AtomicUsize::new(0));
+    let (done_tx, done_rx) = mpsc::channel();
+    let fired_clone = Arc::clone(&fired);
+    vm.set_post_gate_release_hook(Box::new(move || {
+        assert!(after_vcpus_done.load(Ordering::SeqCst));
+        fired_clone.fetch_add(1, Ordering::SeqCst);
+        let _ = done_tx.send(());
+    }));
+    assert_eq!(fired.load(Ordering::SeqCst), 0);
+
+    drive(&mut vm, false, |_control, _driver| {
+        done_rx.recv_timeout(WAIT).unwrap();
+    });
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    drop(observed);
+
+    // Must not fire when platform restore fails before releasing the gate.
+    let (failing_backend, _observed) = backend(Failure::AfterVcpus);
+    let mut failing_vm =
+        Vm::with_restored_ram(ram(), machine(COUNT), || Ok(failing_backend)).unwrap();
+    let failed_fired = Arc::new(AtomicUsize::new(0));
+    let failed_fired_clone = Arc::clone(&failed_fired);
+    failing_vm.set_post_gate_release_hook(Box::new(move || {
+        failed_fired_clone.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert!(failing_vm.run().is_err());
+    assert_eq!(failed_fired.load(Ordering::SeqCst), 0);
 }

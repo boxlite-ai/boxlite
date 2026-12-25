@@ -5,7 +5,14 @@
 //! registers its control object and runs it until the guest resets, powers off,
 //! or a stop request ends it.
 
-use std::{fs::File, io, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use crate::experimental::custom_kernel::KernelFormat;
 use crate::rootfs::guest::Strategy;
@@ -54,6 +61,8 @@ pub(super) struct NativeVmmInstance {
     mode: LaunchMode,
     console: Option<PathBuf>,
     release_builtin_assets: bool,
+    signal_ready_on_restore: bool,
+    ready_socket_path: Option<PathBuf>,
 }
 
 impl NativeVmmInstance {
@@ -61,6 +70,15 @@ impl NativeVmmInstance {
         spec: InstanceSpec,
         builtin_boot_assets: BuiltinBootAssets,
     ) -> VmmResult<Self> {
+        let signal_ready_on_restore = spec.signal_ready_on_restore;
+        let ready_socket_path = if signal_ready_on_restore {
+            match &spec.ready_transport {
+                boxlite_shared::BoxTransport::Unix { socket_path } => Some(socket_path.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let (mode, release_builtin_assets) = match spec.checkpoint_restore.clone() {
             Some(files) => {
                 let config = build_restore_config(&spec)?;
@@ -90,6 +108,8 @@ impl NativeVmmInstance {
             mode,
             console: spec.console_output,
             release_builtin_assets,
+            signal_ready_on_restore,
+            ready_socket_path,
         })
     }
 }
@@ -104,6 +124,8 @@ impl VmInstance for NativeVmmInstance {
             mode,
             console,
             release_builtin_assets,
+            signal_ready_on_restore,
+            ready_socket_path,
         } = *self;
         let sink: Box<dyn io::Write + Send> = match &console {
             Some(path) => Box::new(File::create(path).map_err(|error| {
@@ -138,8 +160,32 @@ impl VmInstance for NativeVmmInstance {
             }
             LaunchMode::Restore { files, config } => {
                 let has_vsock = config.vsock.is_some();
-                let vm = Vm::from_state(&files.state_path, &files.memory_path, config, sink)
-                    .map_err(map_vmm_error)?;
+                let opened_disks = preopen_restore_disks(&config)?;
+                let mut vm = Vm::from_state_with_opened_disks(
+                    &files.state_path,
+                    &files.memory_path,
+                    config,
+                    sink,
+                    opened_disks,
+                )
+                .map_err(map_vmm_error)?;
+                if signal_ready_on_restore {
+                    if let Some(ready_path) = ready_socket_path {
+                        vm.set_post_gate_release_hook(Box::new(move || {
+                            if let Err(error) = signal_ready_nonblocking(&ready_path) {
+                                tracing::warn!(
+                                    ready_socket = %ready_path.display(),
+                                    %error,
+                                    "failed to signal ready socket after restore gate release"
+                                );
+                            }
+                        }));
+                    } else {
+                        tracing::warn!(
+                            "signal_ready_on_restore is set without a Unix ready_transport; skipping hook"
+                        );
+                    }
+                }
                 (vm, has_vsock)
             }
         };
@@ -469,6 +515,78 @@ pub(crate) fn build_config_with(
         virtio_console: true,
         hotplug_mib: spec.hotplug_mib,
     })
+}
+
+/// Sends a best-effort ready notification to a Unix stream listener without
+/// blocking the VM driver thread when the accept backlog is full.
+pub(super) fn signal_ready_nonblocking(ready_path: &Path) -> io::Result<()> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixStream;
+
+    let bytes = ready_path.as_os_str().as_bytes();
+    // SAFETY: a zeroed sockaddr_un provides a NUL-terminated pathname buffer.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= address.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid ready socket path",
+        ));
+    }
+    address.sun_family = libc::AF_UNIX as _;
+    for (destination, source) in address.sun_path.iter_mut().zip(bytes) {
+        *destination = *source as libc::c_char;
+    }
+    let length =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+
+    // SAFETY: socket() takes scalar arguments and returns a fresh fd or -1.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `stream` takes sole ownership of the fresh socket fd.
+    let _stream = unsafe { UnixStream::from_raw_fd(fd) };
+
+    // SAFETY: `address` is initialized and covers `length` bytes including trailing NUL.
+    let rc = unsafe { libc::connect(fd, (&address as *const libc::sockaddr_un).cast(), length) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(libc::EINPROGRESS)
+    {
+        return Ok(());
+    }
+    Err(error)
+}
+
+/// Pre-opens every configured disk for in-process injection into
+/// [`Vm::from_state_with_opened_disks`].
+pub(super) fn preopen_restore_disks(
+    config: &RestoreConfig,
+) -> BoxliteResult<HashMap<String, boxlite_vmm::OpenedDisk>> {
+    let mut opened_disks = HashMap::with_capacity(config.disks.len());
+    for disk in &config.disks {
+        if disk.path.as_os_str().is_empty() {
+            continue;
+        }
+        let opened = boxlite_vmm::OpenedDisk::open(&disk.path, disk.format, disk.read_only)
+            .map_err(|source| {
+                map_vmm_error(boxlite_vmm::Error::OpenDisk {
+                    path: disk.path.clone(),
+                    source,
+                })
+            })?;
+        opened_disks.insert(disk.block_id.clone(), opened);
+    }
+    Ok(opened_disks)
 }
 
 /// Translates a restore `InstanceSpec` into `RestoreConfig`.

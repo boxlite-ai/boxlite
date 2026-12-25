@@ -7,6 +7,7 @@ use crate::litebox::{BoxManager, LiteBox, LocalSnapshotBackend, SharedBoxImpl};
 use crate::lock::{LockGuard, LockManager, Locker};
 use crate::metrics::{RuntimeMetrics, RuntimeMetricsStorage};
 use crate::rootfs::guest::{GuestRootfs, GuestRootfsManager};
+use crate::runtime::app_snapshot::AppSnapshotConfig;
 use crate::runtime::id::{BoxID, BoxIDMint};
 use crate::runtime::layout::{BoxFilesystemLayout, FilesystemLayout, FsLayoutConfig};
 use crate::runtime::lock::RuntimeLock;
@@ -442,6 +443,11 @@ pub struct RuntimeImpl {
     /// Immutable release-candidate capability opt-ins for this runtime.
     pub(crate) experimental_features: ExperimentalFeatures,
 
+    /// Resolved application snapshot pre-configuration (immutable after init).
+    pub(crate) app_snapshots: AppSnapshotConfig,
+    /// Search registry hosts extracted from `BoxliteOptions::image_registries`.
+    pub(crate) app_snapshot_search_registries: Vec<String>,
+
     /// Base disk manager for clone base lifecycle and ref-count tracking.
     pub(crate) base_disk_mgr: crate::disk::BaseDiskManager,
 
@@ -536,6 +542,14 @@ pub(crate) struct CloneDependency {
 }
 
 impl RuntimeImpl {
+    pub(crate) fn app_snapshots(&self) -> &AppSnapshotConfig {
+        &self.app_snapshots
+    }
+
+    pub(crate) fn app_snapshot_search_registries(&self) -> &[String] {
+        &self.app_snapshot_search_registries
+    }
+
     fn cleanup_handle(
         &self,
         config: &BoxConfig,
@@ -618,10 +632,18 @@ impl RuntimeImpl {
                 options.home_dir.display()
             )));
         }
-        // Before the home exists, so a bad proxy leaves nothing behind.
+        // Before the home exists, so a bad proxy or snapshot config leaves nothing behind.
         if let Some(proxy) = &options.image_registry_proxy {
             crate::images::image_registry_proxy::validate(proxy)?;
         }
+        let app_snapshots = AppSnapshotConfig::resolve(options.app_snapshots)?;
+        let mut app_snapshot_search_registries: Vec<String> = Vec::new();
+        for registry in options.image_registries.iter().filter(|r| r.search) {
+            if !app_snapshot_search_registries.contains(&registry.host) {
+                app_snapshot_search_registries.push(registry.host.clone());
+            }
+        }
+        app_snapshots.validate_unique_profiles(&app_snapshot_search_registries)?;
 
         // Configure bind mount support based on platform
         #[cfg(target_os = "linux")]
@@ -630,6 +652,7 @@ impl RuntimeImpl {
         let fs_config = FsLayoutConfig::without_bind_mount();
 
         let layout = FilesystemLayout::new(options.home_dir.clone(), fs_config);
+        app_snapshots.validate_against_layout(&layout)?;
 
         layout.prepare().map_err(|e| {
             BoxliteError::Storage(format!(
@@ -749,6 +772,8 @@ impl RuntimeImpl {
             guest_rootfs: Arc::new(OnceCell::new()),
             runtime_metrics: RuntimeMetricsStorage::new(),
             experimental_features,
+            app_snapshots,
+            app_snapshot_search_registries,
             base_disk_mgr,
             snapshot_mgr,
             lock_manager,
@@ -846,6 +871,21 @@ impl RuntimeImpl {
         super::import::import_box(self, archive, name).await
     }
 
+    /// Create an unnamed local box and return its internal `BoxImpl` handle.
+    #[cfg_attr(
+        not(all(feature = "native", target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
+    pub(crate) async fn create_box_impl(
+        self: &Arc<Self>,
+        options: BoxOptions,
+    ) -> BoxliteResult<SharedBoxImpl> {
+        let (box_impl, _created) = self
+            .create_box_impl_inner(options, None, false, None, |_| std::future::ready(()))
+            .await?;
+        Ok(box_impl)
+    }
+
     /// Inner create logic shared by `create()` and `get_or_create()`.
     ///
     /// When `reuse_existing` is false, returns an error if a box with the same
@@ -857,8 +897,26 @@ impl RuntimeImpl {
         name: Option<String>,
         reuse_existing: bool,
         restore_key: Option<String>,
-        mut post_persist: F,
+        post_persist: F,
     ) -> BoxliteResult<(LiteBox, bool)>
+    where
+        F: FnMut(&BoxID) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let (box_impl, created) = self
+            .create_box_impl_inner(options, name, reuse_existing, restore_key, post_persist)
+            .await?;
+        Ok((litebox_from_impl(box_impl)?, created))
+    }
+
+    async fn create_box_impl_inner<F, Fut>(
+        self: &Arc<Self>,
+        options: BoxOptions,
+        name: Option<String>,
+        reuse_existing: bool,
+        restore_key: Option<String>,
+        mut post_persist: F,
+    ) -> BoxliteResult<(SharedBoxImpl, bool)>
     where
         F: FnMut(&BoxID) -> Fut,
         Fut: std::future::Future<Output = ()>,
@@ -883,7 +941,7 @@ impl RuntimeImpl {
                 let observed_epoch = self.sync_state.read().unwrap().removal_epoch;
                 if let Some((config, state)) = self.box_manager.box_by_name(name)? {
                     if reuse_existing {
-                        let Some(adopted) = self.adopt_existing_box_if_epoch(
+                        let Some(adopted) = self.adopt_existing_box_impl_if_epoch(
                             &options,
                             config,
                             state,
@@ -928,7 +986,7 @@ impl RuntimeImpl {
                 if reuse_existing && let Some(name) = &name {
                     let observed_epoch = self.sync_state.read().unwrap().removal_epoch;
                     if let Some((config, state)) = self.box_manager.box_by_name(name)? {
-                        let Some(adopted) = self.adopt_existing_box_if_epoch(
+                        let Some(adopted) = self.adopt_existing_box_impl_if_epoch(
                             &options,
                             config,
                             state,
@@ -982,26 +1040,26 @@ impl RuntimeImpl {
                 .boxes_created
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-            return Ok((litebox_from_impl(box_impl)?, true));
+            return Ok((box_impl, true));
         }
     }
 
     /// Adopt a box found either by the initial lookup or duplicate-create recovery
     /// when no removal completed since the DB lookup.
-    fn adopt_existing_box_if_epoch(
+    fn adopt_existing_box_impl_if_epoch(
         self: &Arc<Self>,
         requested: &BoxOptions,
         config: BoxConfig,
         state: BoxState,
         expected_epoch: u64,
-    ) -> BoxliteResult<Option<(LiteBox, bool)>> {
+    ) -> BoxliteResult<Option<(SharedBoxImpl, bool)>> {
         Self::check_options_compatibility(requested, &config)?;
         let Some((box_impl, _)) =
             self.try_get_or_create_box_impl_if_epoch(config, state, expected_epoch)
         else {
             return Ok(None);
         };
-        Ok(Some((litebox_from_impl(box_impl)?, false)))
+        Ok(Some((box_impl, false)))
     }
 
     /// Reject reuse when the request disagrees with the box's stored options.
@@ -1793,10 +1851,13 @@ impl RuntimeImpl {
             // `recover_boxes` could not backfill it afterwards (its branch only
             // fires on a box still marked Running). `inspect .State.ExitCode`
             // answered 0 for a command that exited 23.
-            record_main_command_exit(
-                &mut state,
-                &box_layout.container_exit_file(config.container.id.as_str()),
+            let exit_file = box_layout.container_exit_file(
+                state
+                    .container_id
+                    .as_ref()
+                    .map_or(config.container.id.as_str(), ContainerID::as_str),
             );
+            record_main_command_exit(&mut state, &exit_file);
             let _ = self.box_manager.save_box(&config.id, &state);
 
             let _ = std::fs::remove_file(box_layout.pid_file_path());
@@ -3135,12 +3196,15 @@ impl RuntimeImpl {
                     // — this process was not running at the time. Take the
                     // exit code from the record the guest left behind.
                     //
-                    // The container id lives in the box *config*
-                    // (BoxState.container_id is never persisted).
-                    record_main_command_exit(
-                        &mut state,
-                        &box_layout.container_exit_file(config.container.id.as_str()),
+                    // App-snapshot restored boxes persist their active container id in
+                    // BoxState.container_id; cold-booted boxes fall back to config.
+                    let exit_file = box_layout.container_exit_file(
+                        state
+                            .container_id
+                            .as_ref()
+                            .map_or(config.container.id.as_str(), ContainerID::as_str),
                     );
+                    record_main_command_exit(&mut state, &exit_file);
                     retire_checkpoint = true;
                     tracing::warn!(
                         box_id = %box_id,
@@ -3504,7 +3568,7 @@ fn reject_local_unsupported_options(options: &BoxOptions) -> BoxliteResult<()> {
     Ok(())
 }
 
-async fn sanitize_local_options(
+pub(crate) async fn sanitize_local_options(
     features: &ExperimentalFeatures,
     options: BoxOptions,
 ) -> BoxliteResult<BoxOptions> {
@@ -3595,6 +3659,13 @@ impl super::backend::RuntimeBackend for LocalRuntime {
         name: Option<String>,
     ) -> BoxliteResult<LiteBox> {
         self.0.import_box(archive, name).await
+    }
+
+    async fn prepare_app_snapshots(
+        &self,
+        options: crate::runtime::app_snapshot::PrepareAppSnapshotsOptions,
+    ) -> BoxliteResult<Vec<crate::runtime::app_snapshot::PreparedAppSnapshot>> {
+        super::app_snapshot_prepare::prepare_app_snapshots_with_options(&self.0, options).await
     }
 
     fn shutdown_sync(&self) {
