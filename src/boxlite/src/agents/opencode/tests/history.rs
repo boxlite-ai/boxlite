@@ -263,6 +263,77 @@ async fn failed_steps_and_shell_and_compaction_records_are_items() {
 }
 
 #[tokio::test]
+async fn every_builtin_tool_has_its_kind_and_file_changes() {
+    let done = |input: Value| json!({ "status": "completed", "input": input });
+    let mut patch = done(json!({ "patchText": "*** Begin Patch" }));
+    patch["metadata"] = json!({ "files": [
+        { "file": "new.rs", "patch": "+x", "status": "added" },
+        { "file": "old.rs", "patch": "-x", "status": "deleted" },
+        { "file": "odd.rs", "patch": "", "status": "unheard-of" },
+    ] });
+    let todos = done(json!({ "todos": [
+        { "content": "next", "status": "pending" },
+        { "content": "over", "status": "completed" },
+    ] }));
+    let kinds = [
+        ("shell", AgentToolKind::Execute),
+        ("execute", AgentToolKind::Execute),
+        ("read", AgentToolKind::Read),
+        ("edit", AgentToolKind::Edit),
+        ("write", AgentToolKind::Edit),
+        ("glob", AgentToolKind::Search),
+        ("grep", AgentToolKind::Search),
+        ("webfetch", AgentToolKind::Fetch),
+        ("websearch", AgentToolKind::Fetch),
+        ("subagent", AgentToolKind::Think),
+        ("gh_search", AgentToolKind::Other),
+    ];
+    let named = kinds.iter().map(|(name, _)| {
+        let input = json!({ "description": format!("use {name}") });
+        tool(name, name, done(input))
+    });
+    let mut content: Vec<_> = named.collect();
+    content.push(tool("patch", "patch", patch));
+    content.push(tool("todos", "todowrite", todos));
+    let (session, _) = scripted_session(vec![last_page(vec![
+        idle("succeeded"),
+        step("msg_2", Some("tool-calls"), content),
+        user("msg_1", 1.0),
+    ])]);
+    let page = session.read_items(&Default::default()).await.unwrap();
+    let item = |id: &str| {
+        let id = format!("msg_2:{id}");
+        page.items.iter().find(|item| item.id == id).unwrap()
+    };
+    let call = |id: &str| item(id).tool.as_ref().unwrap();
+
+    for (name, kind) in kinds {
+        assert_eq!(call(name).kind, kind, "{name}");
+        assert_eq!(call(name).title, Some(format!("use {name}")));
+        assert!(call(name).changes.is_empty(), "{name}");
+    }
+    assert_eq!(call("patch").kind, AgentToolKind::Edit);
+    let changes = call("patch").changes.iter();
+    let changes: Vec<_> = changes.map(|change| (change.kind, &*change.path)).collect();
+    assert_eq!(
+        changes,
+        [
+            (AgentFileChangeKind::Add, "new.rs"),
+            (AgentFileChangeKind::Delete, "old.rs"),
+        ]
+    );
+    let plan = item("todos").plan.as_ref().unwrap().iter();
+    let plan: Vec<_> = plan.map(|entry| (&*entry.content, entry.status)).collect();
+    assert_eq!(
+        plan,
+        [
+            ("next", AgentPlanStatus::Pending),
+            ("over", AgentPlanStatus::Completed),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_token_cannot_put_text_in_the_query() {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let position = json!({ "c": "x&limit=200", "r": "msg_1", "n": 0 });

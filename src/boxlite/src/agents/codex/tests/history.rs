@@ -192,6 +192,82 @@ async fn items_map_only_documented_fields_newest_first() {
 }
 
 #[tokio::test]
+async fn every_codex_tool_reads_as_its_kind_status_and_fields() {
+    let shell = |id: &str, status: &str, actions: &[&str]| {
+        let mut item = command(id, status);
+        let actions = actions
+            .iter()
+            .map(|kind| json!({"type":kind,"command":"x"}));
+        item["commandActions"] = actions.collect();
+        item
+    };
+    let natives = vec![
+        shell("read", "completed", &["read", "read"]),
+        shell("search", "completed", &["search", "listFiles"]),
+        shell("mixed", "declined", &["read", "search"]),
+        json!({"type":"fileChange","id":"rm","status":"completed","changes":[
+            {"path":"a.rs","kind":{"type":"delete"},"diff":"-x"}]}),
+        json!({"type":"dynamicToolCall","id":"dynamic","tool":"lookup","status":"completed",
+            "arguments":{"k":1},"contentItems":[
+                {"type":"inputText","text":"found"},
+                {"type":"inputImage","imageUrl":"data:private"}]}),
+        json!({"type":"collabAgentToolCall","id":"collab","tool":"spawnAgent",
+            "status":"interrupted","prompt":"review","senderThreadId":"private",
+            "receiverThreadIds":["private"],"agentsStates":{}}),
+        json!({"type":"webSearch","id":"web","query":"rust"}),
+        json!({"type":"imageView","id":"image","path":"/work/a.png"}),
+        json!({"type":"reasoning","id":"raw","summary":[],"content":["because"]}),
+        json!({"type":"contextCompaction","id":"compact"}),
+    ];
+    let entries = natives.into_iter().map(|item| entry("t", item)).collect();
+    let (result, _) = items_of(
+        vec![("thread/items/list", page(entries, None))],
+        Default::default(),
+    )
+    .await;
+    let wire = records::items(&result.unwrap());
+    assert!(!wire.to_string().contains("private"), "{wire}");
+
+    let calls: Vec<_> = wire["items"].as_array().unwrap()[..8]
+        .iter()
+        .map(|item| {
+            let field = |value: &Value| value.as_str().unwrap().to_owned();
+            let tool = &item["tool"];
+            [
+                field(&item["id"]),
+                field(&tool["name"]),
+                field(&tool["kind"]),
+                field(&item["status"]),
+            ]
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ["read", "shell", "read", "completed"],
+            ["search", "shell", "search", "completed"],
+            ["mixed", "shell", "execute", "failed"],
+            ["rm", "apply_patch", "delete", "completed"],
+            ["dynamic", "lookup", "other", "completed"],
+            ["collab", "spawnAgent", "think", "failed"],
+            ["web", "web_search", "fetch", "completed"],
+            ["image", "view_image", "read", "completed"],
+        ]
+    );
+    let item = |index: usize| &wire["items"][index];
+    assert_eq!(item(2)["error"]["message"], "Codex declined this call");
+    assert_eq!(item(3)["tool"]["changes"][0]["kind"], "delete");
+    assert_eq!(item(4)["tool"]["input"], json!({"k":1}));
+    assert_eq!(item(4)["tool"]["output"], "found");
+    assert_eq!(item(5)["error"]["message"], "Codex call interrupted");
+    assert_eq!(item(5)["tool"]["input"], json!({"prompt":"review"}));
+    assert_eq!(item(6)["tool"]["title"], "rust");
+    assert_eq!(item(7)["tool"]["title"], "/work/a.png");
+    assert_eq!(item(8)["text"], "because");
+    assert_eq!(item(9)["type"], "compaction");
+}
+
+#[tokio::test]
 async fn a_running_call_stays_open_and_a_cut_off_one_fails() {
     let running = || page(vec![entry("live", command("c", "inProgress"))], None);
     let (result, _) = items_of(
