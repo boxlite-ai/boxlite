@@ -110,28 +110,6 @@ fn still_allowed(root: &Path, settings: &config::Settings) -> io::Result<bool> {
 }
 
 impl Usage {
-    /// Reaching a clean EOF is the only success signal for a streamed download.
-    pub(crate) fn download(
-        self,
-        mut stream: boxlite_shared::BoxByteStream,
-        keys: Vec<&'static str>,
-    ) -> boxlite_shared::BoxByteStream {
-        use std::task::Poll;
-        let mut clean = true;
-        Box::pin(futures::stream::poll_fn(move |cx| {
-            let next = stream.as_mut().poll_next(cx);
-            match &next {
-                Poll::Ready(Some(Err(_))) => clean = false,
-                Poll::Ready(None) if clean => {
-                    clean = false;
-                    self.count(&keys);
-                }
-                _ => {}
-            }
-            next
-        }))
-    }
-
     pub fn count(&self, keys: &[&str]) {
         let Some(producer) = &self.0 else {
             return;
@@ -176,6 +154,16 @@ impl Usage {
         }
     }
 
+    #[cfg(all(test, feature = "rest"))]
+    pub(crate) fn recorded_count(&self, key: &str) -> u64 {
+        let producer = self.0.as_ref().unwrap();
+        let state = State::acquire(&producer.root).unwrap();
+        let day = Utc::now().date_naive();
+        let dir = state.day_dir(crate::telemetry::ENDPOINT, day);
+        let snapshot = state.snapshot(day, &dir, producer.context.backend).unwrap();
+        snapshot.counts.get(key).copied().unwrap_or_default()
+    }
+
     #[cfg(test)]
     pub(crate) fn test(home: &std::path::Path, sdk: crate::telemetry::Sdk) -> Self {
         Self::producer(
@@ -191,7 +179,6 @@ impl Usage {
 mod tests {
     use super::*;
     use crate::telemetry::{ENDPOINT, Sdk};
-    use futures::StreamExt;
 
     #[test]
     fn producer_rejects_another_clients_keys_even_with_a_cached_page() {
@@ -240,30 +227,6 @@ mod tests {
         assert_eq!(refs.len(), 3);
         assert_eq!(refs[0], refs[2]);
         assert_ne!(refs[0], refs[1]);
-    }
-
-    #[tokio::test]
-    async fn streamed_download_counts_only_clean_eof_once() {
-        let tmp = tempfile::tempdir().unwrap();
-        let usage = Usage::test(tmp.path(), Sdk::Go);
-        let stream = || Box::pin(futures::stream::iter([Ok(vec![1u8])]));
-        let mut cancelled = usage.clone().download(stream(), vec!["file.download"]);
-        assert!(cancelled.next().await.unwrap().is_ok());
-        drop(cancelled);
-        let mut failed = usage.clone().download(
-            Box::pin(futures::stream::iter([Err(io::Error::other("cancelled"))])),
-            vec!["file.download"],
-        );
-        assert!(failed.next().await.unwrap().is_err());
-        assert!(failed.next().await.is_none());
-        assert!(!tmp.path().join("test-state").exists());
-        let mut valid = usage.download(stream(), vec!["file.download"]);
-        assert!(valid.next().await.unwrap().is_ok());
-        assert!(valid.next().await.is_none());
-        assert!(valid.next().await.is_none());
-        let state = State::acquire(&tmp.path().join("test-state")).unwrap();
-        let batch = state.pending(ENDPOINT, Utc::now().date_naive()).unwrap();
-        assert_eq!(batch.series[0].counts["file.download"], 1);
     }
 
     #[test]

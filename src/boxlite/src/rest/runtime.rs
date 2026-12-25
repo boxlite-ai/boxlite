@@ -1168,6 +1168,39 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn telemetry_counts_stream_open_even_if_the_caller_drops_the_body() {
+        let (port, server) = exchange_server(vec![
+            (200, BOX_RESPONSE),
+            (404, r#"{"message":"missing"}"#),
+            (200, "first body"),
+            (200, "second body"),
+        ])
+        .await;
+        let mut runtime = crate::BoxliteRuntime::rest(BoxliteRestOptions::new(format!(
+            "http://127.0.0.1:{port}"
+        )))
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        runtime.usage =
+            crate::telemetry::usage::Usage::test(home.path(), crate::telemetry::Sdk::Rust);
+        let bx = runtime.get("named").await.unwrap().unwrap();
+        let download = || bx.copy_out_stream("/data", Default::default());
+        assert!(download().await.is_err());
+        assert_eq!(runtime.usage.recorded_count("file.download"), 0);
+        drop(download().await.unwrap());
+        assert_eq!(runtime.usage.recorded_count("file.download"), 1);
+        let mut body = download().await.unwrap();
+        assert_eq!(runtime.usage.recorded_count("file.download"), 2);
+        use futures::StreamExt;
+        while let Some(chunk) = body.next().await {
+            chunk.unwrap();
+        }
+        assert_eq!(runtime.usage.recorded_count("file.download"), 2);
+        assert_eq!(runtime.usage.recorded_count("opt.copy.stream"), 2);
+        assert_eq!(server.await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
     async fn telemetry_checkpoint_uses_the_resolved_source_box() {
         use crate::telemetry::{Kind, Sdk, receiver::Receiver};
 

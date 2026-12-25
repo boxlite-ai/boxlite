@@ -469,8 +469,9 @@ are classified as self-hosted.
 The CLI default REST URL and the Cloud classifier share the constant
 `CLOUD_API_ORIGIN`. Changing the telemetry receiver URL does not change the backend.
 
-A streamed download counts once at clean EOF. Dropping the stream early
-or observing an error prevents counting. An accepted execution counts
+A streamed download counts once when the backend returns a stream.
+Failure to open it does not count. Dropping the stream or encountering
+a later read error does not change the count. An accepted execution counts
 once even when the guest command later exits with a nonzero code.
 
 Resource handles retain the originating client. Opening an event stream

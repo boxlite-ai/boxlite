@@ -362,8 +362,10 @@ impl LiteBox {
         let usage = self.usage.clone();
         Box::pin(async move {
             let keys = usage_options::copy(&opts, false, true);
-            let stream = backend.copy_out_stream(src, opts).await?;
-            Ok(usage.download(stream, keys))
+            backend
+                .copy_out_stream(src, opts)
+                .await
+                .inspect(|_| usage.count(&keys))
         })
     }
 
