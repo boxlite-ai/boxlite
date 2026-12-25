@@ -6,8 +6,9 @@ use boxlite::{BoxByteStream, BoxliteError, BoxliteResult, CopyOptions, LiteBox};
 use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
 use pyo3::{buffer::PyBuffer, exceptions::PyStopAsyncIteration, prelude::*, types::PyBytes};
 use pyo3_async_runtimes::tokio::future_into_py;
+use tokio::select;
 use tokio::sync::{Mutex, mpsc, watch};
-use tokio::{select, task::JoinHandle};
+use tokio::task::AbortHandle;
 
 use crate::util::map_err;
 
@@ -15,11 +16,9 @@ const MAX_CHUNK_BYTES: usize = 1024 * 1024;
 const ABORT_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
 enum State {
-    Open(
-        mpsc::Sender<io::Result<Vec<u8>>>,
-        JoinHandle<BoxliteResult<()>>,
-    ),
-    Closing(JoinHandle<BoxliteResult<()>>),
+    Open(mpsc::Sender<io::Result<Vec<u8>>>),
+    Closing,
+    Failing,
     Closed,
     Aborted,
     Failed,
@@ -34,6 +33,9 @@ enum FinishMode {
 
 struct Inner {
     cancel: watch::Sender<bool>,
+    done: watch::Receiver<bool>,
+    result: Arc<std::sync::Mutex<Option<BoxliteResult<()>>>>,
+    abort_handle: AbortHandle,
     state: Mutex<State>,
     abort_grace: Duration,
 }
@@ -41,43 +43,38 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         match self.state.get_mut() {
-            State::Open(..) => {
+            State::Open(_) => {
                 self.cancel.send_replace(true);
             }
-            State::Closing(task) => {
+            State::Closing | State::Failing => {
                 self.cancel.send_replace(true);
-                task.abort();
+                self.abort_handle.abort();
             }
             State::Closed | State::Aborted | State::Failed => {}
         }
     }
 }
 
-struct AbortOnDrop<T>(Option<JoinHandle<T>>);
+struct AbortHandleOnDrop(Option<AbortHandle>);
 
-impl<T> AbortOnDrop<T> {
-    async fn finish(mut self, grace: Option<Duration>) {
-        let Some(handle) = self.0.as_mut() else {
-            return;
-        };
-        if let Some(grace) = grace
-            && tokio::time::timeout(grace, &mut *handle).await.is_ok()
-        {
-            self.0 = None;
-            return;
-        }
-        handle.abort();
-        let _ = handle.await;
-        self.0 = None;
-    }
-}
-
-impl<T> Drop for AbortOnDrop<T> {
+impl Drop for AbortHandleOnDrop {
     fn drop(&mut self) {
         if let Some(handle) = self.0.take() {
             handle.abort();
         }
     }
+}
+
+async fn wait_done(done_rx: &mut watch::Receiver<bool>) -> bool {
+    if *done_rx.borrow() {
+        return true;
+    }
+    while done_rx.changed().await.is_ok() {
+        if *done_rx.borrow() {
+            return true;
+        }
+    }
+    *done_rx.borrow()
 }
 
 #[pyclass(name = "CopyInWriter")]
@@ -91,23 +88,6 @@ fn int_err(err: impl ToString) -> BoxliteError {
 }
 fn pipe_err() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "copy-in aborted")
-}
-fn finish_failed(
-    guard: &mut State,
-    res: Result<BoxliteResult<()>, tokio::task::JoinError>,
-    early_msg: &str,
-) -> BoxliteError {
-    *guard = State::Failed;
-    match res.map_err(int_err) {
-        Ok(Err(err)) | Err(err) => err,
-        Ok(Ok(())) => int_err(early_msg),
-    }
-}
-async fn fail_open_task(guard: &mut State, early_msg: &str) -> BoxliteError {
-    let State::Open(_, task) = std::mem::replace(guard, State::Failed) else {
-        unreachable!()
-    };
-    finish_failed(guard, task.await, early_msg)
 }
 
 impl PyCopyInWriter {
@@ -128,6 +108,10 @@ impl PyCopyInWriter {
     {
         let (tx, rx) = mpsc::channel(4);
         let (cancel, cancel_rx) = watch::channel(false);
+        let (done_tx, done) = watch::channel(false);
+        let result: Arc<std::sync::Mutex<Option<BoxliteResult<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let result_slot = Arc::clone(&result);
         let stream = futures::stream::unfold(
             (rx, cancel_rx, false),
             |(mut rx, mut cancel_rx, done)| async move {
@@ -147,33 +131,78 @@ impl PyCopyInWriter {
                 }
             },
         );
-        let task = tokio::spawn(runner(Box::pin(stream)));
+        let fut = runner(Box::pin(stream));
+        let task = tokio::spawn(async move {
+            let res = fut.await;
+            *result_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+            done_tx.send_replace(true);
+        });
+        let abort_handle = task.abort_handle();
         Self(Arc::new(Inner {
             cancel,
-            state: Mutex::new(State::Open(tx, task)),
+            done,
+            result,
+            abort_handle,
+            state: Mutex::new(State::Open(tx)),
             abort_grace,
         }))
     }
 }
 
 impl Inner {
+    fn take_result(&self) -> Option<BoxliteResult<()>> {
+        self.result.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    async fn fail_open_task_unlocked(&self, early_msg: &str) -> BoxliteError {
+        let mut cancel_rx = self.cancel.subscribe();
+        let mut done_rx = self.done.clone();
+        let mut abort_guard = AbortHandleOnDrop(Some(self.abort_handle.clone()));
+        if *cancel_rx.borrow() {
+            abort_guard.0 = None;
+            return inv("copy-in aborted");
+        }
+        let aborted = select! {
+            biased;
+            _ = cancel_rx.changed() => true,
+            _ = wait_done(&mut done_rx) => false,
+        };
+        abort_guard.0 = None;
+        if aborted {
+            return inv("copy-in aborted");
+        }
+        let mut guard = self.state.lock().await;
+        let err = match self.take_result() {
+            Some(Err(err)) => err,
+            Some(Ok(())) => int_err(early_msg),
+            None => int_err("copy-in task aborted or failed"),
+        };
+        if matches!(*guard, State::Failing) {
+            *guard = State::Failed;
+        }
+        err
+    }
+
     async fn write(&self, bytes: Vec<u8>) -> BoxliteResult<()> {
         let mut cancel_rx = self.cancel.subscribe();
+        let mut done_rx = self.done.clone();
         let mut guard = self.state.lock().await;
         if *cancel_rx.borrow() {
             return Err(inv("copy-in aborted"));
         }
-        let State::Open(tx, task) = &mut *guard else {
-            return Err(inv("copy-in writer is not open"));
+        let tx = match &*guard {
+            State::Open(tx) => tx.clone(),
+            _ => return Err(inv("copy-in writer is not open")),
         };
         if bytes.is_empty() {
-            return if task.is_finished() {
-                Err(fail_open_task(&mut guard, "upload exited early").await)
+            return if *done_rx.borrow() {
+                *guard = State::Failing;
+                drop(guard);
+                Err(self.fail_open_task_unlocked("upload exited early").await)
             } else {
                 Ok(())
             };
         }
-        let tx = tx.clone();
         let (mut single, buf) = if bytes.len() <= MAX_CHUNK_BYTES {
             (Some(bytes), Vec::new())
         } else {
@@ -187,16 +216,21 @@ impl Inner {
                 offset = end;
                 slice
             });
-            let State::Open(_, task) = &mut *guard else {
-                unreachable!()
-            };
             select! {
                 biased;
                 _ = cancel_rx.changed() => return Err(inv("copy-in aborted")),
-                res = task => return Err(finish_failed(&mut guard, res, "upload exited early")),
+                _ = wait_done(&mut done_rx) => {
+                    *guard = State::Failing;
+                    drop(guard);
+                    return Err(self.fail_open_task_unlocked("upload exited early").await);
+                }
                 res = tx.reserve() => match res {
                     Ok(permit) => permit.send(Ok(chunk)),
-                    Err(_) => return Err(fail_open_task(&mut guard, "upload stream closed").await),
+                    Err(_) => {
+                        *guard = State::Failing;
+                        drop(guard);
+                        return Err(self.fail_open_task_unlocked("upload stream closed").await);
+                    }
                 },
             }
         }
@@ -206,67 +240,100 @@ impl Inner {
     async fn finish(&self, mode: FinishMode) -> BoxliteResult<()> {
         if matches!(mode, FinishMode::Abort) {
             self.cancel.send_replace(true);
-            let pending = {
+            let allow_grace = {
                 let mut guard = self.state.lock().await;
                 match std::mem::replace(&mut *guard, State::Aborted) {
-                    State::Open(_, task) => Some((AbortOnDrop(Some(task)), true)),
-                    State::Closing(task) => Some((AbortOnDrop(Some(task)), false)),
+                    State::Open(_) | State::Failing => Some(true),
+                    State::Closing => Some(false),
                     other => {
                         *guard = other;
                         None
                     }
                 }
             };
-            if let Some((task, allow_grace)) = pending {
-                task.finish(allow_grace.then_some(self.abort_grace)).await;
+            if let Some(allow_grace) = allow_grace {
+                let mut done_rx = self.done.clone();
+                let mut abort_guard = AbortHandleOnDrop(Some(self.abort_handle.clone()));
+                if allow_grace
+                    && tokio::time::timeout(self.abort_grace, wait_done(&mut done_rx))
+                        .await
+                        .is_ok()
+                {
+                    abort_guard.0 = None;
+                    return Ok(());
+                }
+                self.abort_handle.abort();
+                abort_guard.0 = None;
+                let _ = wait_done(&mut done_rx).await;
             }
             return Ok(());
         }
-        let mut cancel_rx = self.cancel.subscribe();
-        let mut guard = self.state.lock().await;
-        if matches!(&*guard, State::Open(..))
-            && let State::Open(_, task) = std::mem::replace(&mut *guard, State::Failed)
         {
-            *guard = State::Closing(task);
-        }
-        match &mut *guard {
-            State::Closing(task) => {
-                let pre_aborted = *cancel_rx.borrow();
-                let outcome = if pre_aborted {
-                    None
-                } else {
-                    select! {
-                        biased;
-                        _ = cancel_rx.changed() => None,
-                        res = &mut *task => Some(res),
-                    }
-                };
-                match outcome {
-                    None => {
-                        task.abort();
-                        *guard = State::Aborted;
-                        if pre_aborted && matches!(mode, FinishMode::CloseIfOpen) {
-                            Ok(())
-                        } else {
-                            Err(inv("copy-in aborted"))
-                        }
-                    }
-                    Some(res) => match res.map_err(int_err) {
-                        Ok(Ok(())) => {
-                            *guard = State::Closed;
-                            Ok(())
-                        }
-                        Ok(Err(err)) | Err(err) => {
-                            *guard = State::Failed;
-                            Err(err)
-                        }
-                    },
+            let mut guard = self.state.lock().await;
+            match &*guard {
+                State::Open(_) => *guard = State::Closing,
+                State::Closing => {}
+                State::Closed => return Ok(()),
+                State::Failing | State::Aborted | State::Failed
+                    if matches!(mode, FinishMode::CloseIfOpen) =>
+                {
+                    return Ok(());
+                }
+                State::Failing | State::Aborted | State::Failed => {
+                    return Err(inv("copy-in writer is aborted or failed"));
                 }
             }
+        }
+        let mut cancel_rx = self.cancel.subscribe();
+        let mut done_rx = self.done.clone();
+        let pre_aborted = *cancel_rx.borrow();
+        let aborted = if pre_aborted {
+            true
+        } else {
+            select! {
+                biased;
+                _ = cancel_rx.changed() => true,
+                _ = wait_done(&mut done_rx) => false,
+            }
+        };
+        if aborted {
+            self.abort_handle.abort();
+            let mut guard = self.state.lock().await;
+            if matches!(*guard, State::Closing) {
+                *guard = State::Aborted;
+            }
+            return if pre_aborted && matches!(mode, FinishMode::CloseIfOpen) {
+                Ok(())
+            } else {
+                Err(inv("copy-in aborted"))
+            };
+        }
+        let mut guard = self.state.lock().await;
+        match &*guard {
+            State::Closing => match self.take_result() {
+                Some(Ok(())) => {
+                    *guard = State::Closed;
+                    Ok(())
+                }
+                Some(Err(err)) => {
+                    *guard = State::Failed;
+                    Err(err)
+                }
+                None => {
+                    *guard = State::Failed;
+                    Err(int_err("copy-in task aborted or failed"))
+                }
+            },
             State::Closed => Ok(()),
-            State::Aborted | State::Failed if matches!(mode, FinishMode::CloseIfOpen) => Ok(()),
-            State::Aborted | State::Failed => Err(inv("copy-in writer is aborted or failed")),
-            State::Open(..) => unreachable!(),
+            State::Failing | State::Aborted | State::Failed
+                if matches!(mode, FinishMode::CloseIfOpen) =>
+            {
+                Ok(())
+            }
+            State::Failing | State::Aborted | State::Failed => {
+                Err(inv("copy-in writer is aborted or failed"))
+            }
+            State::Open(_) => Err(inv("copy-in writer is not open")),
         }
     }
 }
@@ -735,6 +802,75 @@ mod tests {
             assert!(idle_drop_rx.try_recv().is_ok());
             idle.0.close().await;
             assert_eq!(idle.0.next_chunk().await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn abort_interrupts_stalled_fail_open_task_within_grace() {
+        pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+            let (in_fail_wait_tx, in_fail_wait_rx) = oneshot::channel();
+            let (dropped_tx, mut dropped_rx) = oneshot::channel();
+            let writer = test_writer_with_grace(
+                move |stream| async move {
+                    let _guard = OnDrop(Some(dropped_tx));
+                    // Drop stream so write() sees channel closed and enters fail_open_task().
+                    drop(stream);
+                    let _ = in_fail_wait_tx.send(());
+                    std::future::pending::<()>().await;
+                    Ok(())
+                },
+                Duration::from_millis(50),
+            );
+
+            in_fail_wait_rx.await.unwrap();
+            let write_inner = Arc::clone(&writer.0);
+            let write_task = tokio::spawn(async move { write_inner.write(vec![1]).await });
+            // Give write() a moment to enter fail_open_task() waiting on the stalled task.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            let abort_res = tokio::time::timeout(
+                Duration::from_millis(300),
+                writer.0.finish(FinishMode::Abort),
+            )
+            .await;
+            assert!(
+                abort_res.is_ok(),
+                "abort() blocked on state lock held by fail_open_task()"
+            );
+            abort_res.unwrap().unwrap();
+            assert!(
+                dropped_rx.try_recv().is_ok(),
+                "stalled upload task should be aborted before abort() returns"
+            );
+            let write_res = tokio::time::timeout(Duration::from_millis(300), write_task).await;
+            assert!(write_res.is_ok(), "write() did not wake up on abort()");
+            assert!(write_res.unwrap().unwrap().is_err());
+
+            // Cancelling write() while waiting in fail_open_task() must not leak the task.
+            let (in_fail2_tx, in_fail2_rx) = oneshot::channel();
+            let (dropped2_tx, dropped2_rx) = oneshot::channel();
+            let writer2 = test_writer_with_grace(
+                move |stream| async move {
+                    let _guard = OnDrop(Some(dropped2_tx));
+                    drop(stream);
+                    let _ = in_fail2_tx.send(());
+                    std::future::pending::<()>().await;
+                    Ok(())
+                },
+                Duration::from_secs(10),
+            );
+            in_fail2_rx.await.unwrap();
+            let w2 = Arc::clone(&writer2.0);
+            let wt2 = tokio::spawn(async move { w2.write(vec![2]).await });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            wt2.abort();
+            let _ = wt2.await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), dropped2_rx)
+                    .await
+                    .is_ok(),
+                "cancelling write() during fail_open_task() leaked upload task"
+            );
         });
     }
 }
