@@ -1,421 +1,112 @@
-//! Exercise packaged and embedded helpers with short-lived, isolated clients.
-//! All HTTP stays on loopback. No guest is booted.
+//! Exercise recording, the exit flush and the daily upload with short-lived,
+//! isolated client processes. All HTTP stays on loopback. No guest is booted.
 #[path = "common/telemetry.rs"]
 mod support;
 
 use boxlite::telemetry::{Sdk, usage::Usage};
-use chrono::Utc;
 use serde_json::Value;
 use std::{
     env, fs,
     io::{BufRead, BufReader},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    net::TcpListener,
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
-use support::{advance_deadline, child, package_client, receive, until};
+use support::{advance_deadline, child, only, package_client, receive_all, until, upload};
 
-fn data_dir(root: &Path) -> std::path::PathBuf {
-    if cfg!(target_os = "macos") {
-        root.join("Library/Application Support")
-    } else {
-        root.join(".local/share")
-    }
+const OK: &str = "204 No Content";
+
+fn client(root: &Path, listener: &TcpListener, test: &str, role: &str) -> Command {
+    let mut client = child(root, listener, test);
+    client.env(role, "1");
+    client
 }
 
-#[cfg(feature = "embedded-runtime")]
-#[test]
-#[ignore = "requires a release runtime with the uploader embedded"]
-fn embedded_uploader_leaves_vm_assets_packed() {
-    if env::var_os("BOXLITE_TEST_DISCOVER_VM").is_some() {
-        let _finder = boxlite::util::RuntimeBinaryFinder::from_env();
-        return;
-    }
-    let (_tmp, root, listener, _) = package_client();
-    let name = "boxlite-telemetry-upload";
-    fs::remove_file(root.join(name)).unwrap();
-    let data = data_dir(&root);
-    let status = child(&root, &listener, "detached_upload")
-        .env("BOXLITE_TEST_USAGE_CHILD", "cloud")
-        .env("XDG_DATA_HOME", &data)
-        .status()
-        .unwrap();
+/// A client whose exit only flushes, since no upload is due.
+fn run(root: &Path, listener: &TcpListener, test: &str, role: &str) {
+    let status = client(root, listener, test, role).status().unwrap();
     assert!(status.success());
-    assert_eq!(
-        receive(&listener, "204 No Content")["active_today"]["backend"],
-        "cloud"
-    );
+    assert!(listener.accept().is_err());
+}
 
-    let storage = data.join("boxlite");
-    if let Ok(dirs) = fs::read_dir(storage.join("runtimes")) {
-        for dir in dirs.flatten() {
-            assert!(
-                !dir.path().join("boxlite-guest").exists(),
-                "telemetry extracted a guest"
-            );
+/// The counts flushed and not yet claimed by an upload, summed over days and backends.
+fn pending_count(state: &Path, key: &str) -> u64 {
+    let Ok(receivers) = fs::read_dir(state.join("spool")) else {
+        return 0;
+    };
+    let mut total = 0;
+    for receiver in receivers {
+        let path = receiver.unwrap().path().join("pending/counts.json");
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        let file: Value = serde_json::from_slice(&bytes).expect("counts.json is one JSON object");
+        for row in file["counts"].as_array().unwrap() {
+            total += row["counts"][key].as_u64().unwrap_or(0);
         }
     }
-    let mut dirs = fs::read_dir(storage.join("uploaders")).unwrap();
-    let cache = dirs.next().unwrap().unwrap().path();
-    assert!(dirs.next().is_none());
-    let mut files: Vec<_> = fs::read_dir(&cache)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    files.sort();
-    assert_eq!(files, [".complete", name]);
-    let mode = fs::metadata(cache.join(name)).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o700);
-    if let Some(expected) = env::var_os("BOXLITE_TEST_UPLOADER") {
-        assert!(
-            fs::read(cache.join(name)).unwrap() == fs::read(expected).unwrap(),
-            "embedded uploader differs from the telemetry profile build"
-        );
-    }
-
-    // Disjoint caches let subsequent VM discovery publish its full manifest.
-    let status = child(
-        &root,
-        &listener,
-        "embedded_uploader_leaves_vm_assets_packed",
-    )
-    .arg("--ignored")
-    .env("BOXLITE_TEST_DISCOVER_VM", "1")
-    .env("XDG_DATA_HOME", &data)
-    .status()
-    .unwrap();
-    assert!(status.success());
-    let full = storage.join("runtimes").join(cache.file_name().unwrap());
-    for file in [".complete", "boxlite-guest", "boxlite-shim", name] {
-        assert!(full.join(file).is_file(), "missing {file}");
-    }
-    fs::remove_dir_all(&cache).unwrap();
-    let upload = |sdk| {
-        assert!(
-            child(&root, &listener, "detached_upload")
-                .env("BOXLITE_TEST_USAGE_CHILD", sdk)
-                .env("XDG_DATA_HOME", &data)
-                .status()
-                .unwrap()
-                .success()
-        );
-        receive(&listener, "204 No Content")
-    };
-    assert_eq!(upload("go")["active_today"]["sdk"], "go");
-    assert!(!cache.exists(), "full cache should supply the helper");
-    fs::remove_file(full.join(name)).unwrap();
-    assert_eq!(upload("cli")["active_today"]["source"], "cli");
-    assert!(cache.join(name).is_file());
-    assert!(!full.join(name).exists());
+    total
 }
 
-#[cfg(all(feature = "embedded-runtime", target_os = "linux"))]
-#[test]
-#[ignore = "requires a release runtime with the uploader embedded"]
-fn embedded_uploader_rechecks_the_cache_between_processes() {
-    use std::os::unix::fs::symlink;
-
-    let (_tmp, root, listener, _) = package_client();
-    let name = "boxlite-telemetry-upload";
-    fs::remove_file(root.join(name)).unwrap();
-    let parent = data_dir(&root).join("boxlite/uploaders");
-    let launch = |id: &str| {
-        let state = root.join(id);
-        let mut process = child(&root, &listener, "detached_upload")
-            .env("BOXLITE_TEST_USAGE_CHILD", "cloud")
-            .env("XDG_STATE_HOME", &state)
-            .spawn()
-            .unwrap();
-        assert!(until(|| process.try_wait().unwrap()).success());
-        assert!(state.join("boxlite/telemetry/pending").is_dir());
+fn spool_entries(state: &Path, name: &str) -> usize {
+    let Ok(receivers) = fs::read_dir(state.join("spool")) else {
+        return 0;
     };
-    let upload = |id| {
-        launch(id);
-        assert_eq!(
-            receive(&listener, "204 No Content")["active_today"]["sdk"],
-            "python"
-        );
-    };
-    upload("cold");
-    let cache = fs::read_dir(&parent)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let helper = cache.join(name);
-    let original = fs::read(&helper).unwrap();
-
-    // The client must return even when a cleaner is paused.
-    let guard = fs::File::open(&parent).unwrap();
-    guard.lock().unwrap();
-    launch("busy");
-    guard.unlock().unwrap();
-    assert!(listener.accept().is_err());
-
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o722)).unwrap();
-    launch("unsafe");
-    assert_eq!(
-        fs::metadata(&helper).unwrap().permissions().mode() & 0o777,
-        0o722
-    );
-    fs::rename(&helper, root.join("target")).unwrap();
-    symlink(root.join("target"), &helper).unwrap();
-    launch("link");
-    assert!(helper.is_symlink());
-    assert!(listener.accept().is_err());
-
-    fs::remove_file(&helper).unwrap();
-    let orphan = cache.join(".partial-abandoned");
-    fs::write(&orphan, b"partial").unwrap();
-    upload("missing");
-    assert!(!orphan.exists());
-    assert!(fs::read(&helper).unwrap() == original);
-    fs::remove_file(&helper).unwrap();
-    fs::write(&helper, b"partial").unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
-    upload("truncated");
-    assert!(fs::read(&helper).unwrap() == original);
+    receivers
+        .filter(|receiver| receiver.as_ref().unwrap().path().join(name).exists())
+        .count()
 }
 
 #[test]
-fn relative_client_finds_its_packaged_uploader() {
-    let (_tmp, root, listener, _state) = package_client();
-    let status = child(&root, &listener, "detached_upload")
-        .current_dir(&root)
-        .arg0("./client")
-        .env("BOXLITE_TEST_USAGE_CHILD", "python")
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let body = receive(&listener, "204 No Content");
-    assert_eq!(body["active_today"]["sdk"], "python");
-}
-
-#[test]
-fn query_only_clients_report_activity_once_and_in_the_delta() {
-    const NAME: &str = "query_only_clients_report_activity_once_and_in_the_delta";
+fn exit_flushes_and_one_upload_per_interval_sends_the_sum() {
+    const NAME: &str = "exit_flushes_and_one_upload_per_interval_sends_the_sum";
     if env::var_os("BOXLITE_QUERY_CHILD").is_some() {
-        Usage::new(Sdk::Python, None).count(&["box.list"]);
-        Usage::new(Sdk::Cli, None).count(&["box.list"]);
+        // Both clients stay open, so the process flushes once, when they close.
+        let clients = [Usage::new(Sdk::Python, None), Usage::new(Sdk::Cli, None)];
+        for client in &clients {
+            client.count(&["box.list"]);
+        }
         return;
     }
     let (_tmp, root, listener, state) = package_client();
-    let launch = || {
-        let status = child(&root, &listener, NAME)
-            .env("BOXLITE_QUERY_CHILD", "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
-    };
+    let launch = || run(&root, &listener, NAME, "BOXLITE_QUERY_CHILD");
+    let uploading = || client(&root, &listener, NAME, "BOXLITE_QUERY_CHILD");
+
+    // A new installation uploads at its first flush.
+    let first = upload(uploading(), &listener, 3, OK);
+    let markers: Vec<_> = first.iter().filter_map(|b| b.get("active_today")).collect();
+    assert_eq!(markers.len(), 2);
+    assert!(markers.iter().any(|m| m["sdk"] == "python"));
+    assert!(markers.iter().any(|m| m["source"] == "cli"));
+    assert!(
+        first
+            .iter()
+            .all(|b| b["installation_id"] == first[0]["installation_id"])
+    );
+    let rows = only(&first, "usage_counts").as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["counts"], serde_json::json!({"box.list": 2}));
+
+    // Until the interval passes, later processes only add to the shared file.
     launch();
-    let sdk = receive(&listener, "204 No Content");
-    let cli = receive(&listener, "204 No Content");
-    assert_eq!(sdk["active_today"]["sdk"], "python");
-    assert_eq!(cli["active_today"]["source"], "cli");
-    assert_eq!(sdk["installation_id"], cli["installation_id"]);
     launch();
+    assert_eq!(pending_count(&state, "box.list"), 4);
+
     advance_deadline(&state);
-    let mut uploader = Command::new(root.join("boxlite-telemetry-upload"))
-        .env_clear()
-        .env("HOME", &root)
-        .env("XDG_STATE_HOME", &root)
-        .env(
-            "BOXLITE_TELEMETRY_URL",
-            format!("http://{}/v1/sdk-usage", listener.local_addr().unwrap()),
-        )
-        .spawn()
-        .unwrap();
-    let delta = receive(&listener, "204 No Content");
-    assert!(uploader.wait().unwrap().success());
-    let rows = delta["usage_counts"].as_array().unwrap();
+    let later = upload(uploading(), &listener, 1, OK);
+    let rows = only(&later, "usage_counts").as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["backend"], "local");
-    assert_eq!(rows[0]["counts"], serde_json::json!({"box.list": 4}));
+    assert_eq!(rows[0]["counts"], serde_json::json!({"box.list": 6}));
     assert_eq!(rows[0]["has_activity"], true);
+    assert_eq!(later[0]["installation_id"], first[0]["installation_id"]);
+    // Both clients already sent today's marker.
     assert!(listener.accept().is_err());
+    assert_eq!(pending_count(&state, "box.list"), 0);
+    assert_eq!(spool_entries(&state, "sending"), 0);
 }
 
-#[test]
-fn detached_upload() {
-    if let Some(kind) = env::var_os("BOXLITE_TEST_USAGE_CHILD") {
-        let (sdk, backend) = match kind.to_str().unwrap() {
-            "python" => (Sdk::Python, None),
-            "cloud" => (Sdk::Python, Some("https://api.boxlite.ai")),
-            "cli" => (Sdk::Cli, None),
-            "go" => (Sdk::Go, Some("http://localhost:8080")),
-            _ => unreachable!(),
-        };
-        let client = Usage::new(sdk, backend);
-        client.count(&["execution.start"]);
-        return;
-    }
-    let (_tmp, root, listener, state) = package_client();
-    let launch = |kind: &str| {
-        let mut cmd = child(&root, &listener, "detached_upload");
-        cmd.env("BOXLITE_TEST_USAGE_CHILD", kind);
-        cmd
-    };
-    assert!(
-        launch("python")
-            .env("DO_NOT_TRACK", "1")
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(!state.exists());
-    assert!(launch("cloud").status().unwrap().success());
-    until(|| state.join("schedule.json").is_file().then_some(()));
-    let first = receive(&listener, "503 Unavailable");
-    assert_eq!(first["active_today"]["backend"], "cloud");
-    // Simulate a concurrent fsync under the user lock and a burst of writers.
-    let lock = fs::File::open(state.join("state.lock")).unwrap();
-    lock.lock().unwrap();
-    let mut workers: Vec<_> = (0..32).map(|_| launch("python").spawn().unwrap()).collect();
-    std::thread::sleep(Duration::from_millis(80));
-    lock.unlock().unwrap();
-    for worker in &mut workers {
-        assert!(worker.wait().unwrap().success());
-    }
-    let local = receive(&listener, "204 No Content");
-    assert_eq!(local["active_today"]["backend"], "local");
-    assert_eq!(local["installation_id"], first["installation_id"]);
-    for _ in 32..100 {
-        assert!(launch("python").status().unwrap().success());
-    }
-    assert!(launch("cli").status().unwrap().success());
-    let cli = receive(&listener, "204 No Content");
-    assert_eq!(cli["active_today"]["source"], "cli");
-    assert_eq!(first["installation_id"], cli["installation_id"]);
-
-    // Advance the persisted deadline without waiting an hour. The next client
-    // observes all increments, including the user whose marker failed.
-    advance_deadline(&state);
-    assert!(launch("python").status().unwrap().success());
-    let counts = receive(&listener, "204 No Content");
-    assert!(counts.get("active_today").is_none());
-    assert_eq!(first["installation_id"], counts["installation_id"]);
-    let rows = counts["usage_counts"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
-    let row = rows.iter().find(|r| r["backend"] == "local").unwrap();
-    assert_eq!(row["counts"]["execution.start"], 102);
-    assert_eq!(row["has_activity"], true);
-    let dest = fs::read_dir(state.join("pending"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let today = dest.join(Utc::now().date_naive().to_string());
-    until(|| {
-        (fs::read_dir(&today)
-            .ok()?
-            .flatten()
-            .filter(|e| e.path().extension().is_some_and(|v| v == "ack"))
-            .count()
-            == 2)
-            .then_some(())
-    });
-    assert!(listener.accept().is_err());
-
-    // Stage a real unconfirmed increment as a four-day-old journal.
-    assert!(launch("python").status().unwrap().success());
-    let old = Utc::now().date_naive() - chrono::Duration::days(4);
-    let old_dir = dest.join(old.to_string());
-    fs::rename(&today, &old_dir).unwrap();
-    // A bulk upload can still own the journal when a different pair activates.
-    let busy = fs::File::open(state.join("sender.lock")).unwrap();
-    busy.lock().unwrap();
-    assert!(launch("go").status().unwrap().success());
-    let backfill = receive(&listener, "503 Unavailable");
-    busy.unlock().unwrap();
-    assert_eq!(backfill["active_today"]["sdk"], "go");
-    assert_eq!(backfill["active_today"]["backend"], "self_hosted");
-    assert_eq!(backfill["installation_id"], first["installation_id"]);
-    let history = receive(&listener, "204 No Content");
-    assert_eq!(history["installation_id"], first["installation_id"]);
-    let rows = history["usage_counts"].as_array().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["day"], old.to_string());
-    assert_eq!(rows[0]["counts"]["execution.start"], 1);
-    until(|| (!old_dir.exists()).then_some(()));
-}
-
-#[test]
-fn failed_component_is_discarded_without_affecting_the_other() {
-    for fail_counts in [true, false] {
-        let (_tmp, root, listener, state) = package_client();
-        assert!(
-            child(&root, &listener, "detached_upload")
-                .env("BOXLITE_TEST_USAGE_CHILD", "python")
-                .status()
-                .unwrap()
-                .success()
-        );
-        let marker = receive(&listener, "204 No Content");
-        let dest = fs::read_dir(state.join("pending"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let dir = dest.join(Utc::now().date_naive().to_string());
-        let trace = serde_json::json!({
-            "event_id": uuid::Uuid::new_v4(),
-            "box_ref": uuid::Uuid::new_v4(),
-            "event": "box.start",
-            "timestamp": Utc::now(),
-            "success": true,
-            "source": "sdk",
-            "sdk": "python",
-            "sdk_version": marker["active_today"]["sdk_version"],
-            "runtime_version": marker["active_today"]["runtime_version"],
-            "backend": "local",
-            "ci": "no"
-        });
-        fs::write(dir.join("active.jsonl"), format!("{trace}\n")).unwrap();
-        let upload = || {
-            advance_deadline(&state);
-            Command::new(root.join("boxlite-telemetry-upload"))
-                .env_clear()
-                .env("HOME", &root)
-                .env("XDG_STATE_HOME", &root)
-                .env(
-                    "BOXLITE_TELEMETRY_URL",
-                    format!("http://{}/v1/sdk-usage", listener.local_addr().unwrap()),
-                )
-                .spawn()
-                .unwrap()
-        };
-        let mut sender = upload();
-        let status = |failed| {
-            if failed {
-                "503 Unavailable"
-            } else {
-                "204 No Content"
-            }
-        };
-        let counts = receive(&listener, status(fail_counts));
-        let events = receive(&listener, status(!fail_counts));
-        assert!(!sender.wait().unwrap().success());
-        assert_eq!(counts["installation_id"], marker["installation_id"]);
-        assert_eq!(counts["usage_counts"][0]["counts"]["execution.start"], 1);
-        assert_eq!(events["events"][0]["event_id"], trace["event_id"]);
-        // One attempt closes both components. Nothing is left to resend.
-        assert!(!dir.join("sealed.jsonl").exists());
-        assert!(
-            fs::read_dir(&dir)
-                .unwrap()
-                .flatten()
-                .all(|e| e.path().extension().is_none_or(|v| v != "pending"))
-        );
-        assert!(upload().wait().unwrap().success());
-        assert!(listener.accept().is_err());
-    }
-}
-
-// The URLs select telemetry dimensions. No box API requests leave this test.
 #[test]
 fn client_backend_matrix() {
     const CLIENTS: [(Sdk, &str); 6] = [
@@ -433,435 +124,312 @@ fn client_backend_matrix() {
     ];
     if let Ok(index) = env::var("BOXLITE_MATRIX_CLIENT") {
         let (sdk, _) = CLIENTS[index.parse::<usize>().unwrap()];
-        let first: usize = env::var("BOXLITE_MATRIX_FIRST").unwrap().parse().unwrap();
-        for offset in 0..BACKENDS.len() {
-            let (url, _) = BACKENDS[(first + offset) % BACKENDS.len()];
-            Usage::new(sdk, url).count(&["box.create"]);
+        let clients = BACKENDS.map(|(url, _)| Usage::new(sdk, url));
+        for client in &clients {
+            client.count(&["box.create"]);
         }
         return;
     }
 
-    for first in 0..BACKENDS.len() {
-        let (_tmp, root, listener, state) = package_client();
-        let mut user = None;
-        for (i, (_, name)) in CLIENTS.iter().enumerate() {
-            assert!(
-                child(&root, &listener, "client_backend_matrix")
-                    .env("BOXLITE_MATRIX_CLIENT", i.to_string())
-                    .env("BOXLITE_MATRIX_FIRST", first.to_string())
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-            for offset in 0..BACKENDS.len() {
-                let body = receive(&listener, "204 No Content");
-                let marker = &body["active_today"];
-                let expected_user = user.get_or_insert_with(|| body["installation_id"].clone());
-                assert!(expected_user.is_string());
-                assert_eq!(&body["installation_id"], expected_user);
-                assert_eq!(
-                    marker["backend"],
-                    BACKENDS[(first + offset) % BACKENDS.len()].1
-                );
-                assert_eq!(marker["sdk"].as_str().unwrap_or("cli"), *name);
-                assert_eq!(marker["source"], if *name == "cli" { "cli" } else { "sdk" });
-                assert_eq!(marker["os"], std::env::consts::OS);
-                assert_eq!(marker["arch"], std::env::consts::ARCH);
-                if let Ok(zone) = iana_time_zone::get_timezone() {
-                    assert_eq!(marker["timezone"], zone);
-                }
-            }
+    let (_tmp, root, listener, state) = package_client();
+    let mut user = None;
+    for (i, (_, name)) in CLIENTS.iter().enumerate() {
+        if i > 0 {
+            advance_deadline(&state);
         }
-
-        let files: Vec<_> = fs::read_dir(&state)
-            .unwrap()
-            .map(|file| file.unwrap().file_name())
-            .collect();
-        assert!(files.iter().all(|file| {
-            let name = file.to_string_lossy();
-            !["register-", "first-", "periodic-"]
+        let mut matrix = child(&root, &listener, "client_backend_matrix");
+        matrix.env("BOXLITE_MATRIX_CLIENT", i.to_string());
+        // The last client of the process to close uploads for all three.
+        let bodies = upload(matrix, &listener, BACKENDS.len() + 1, OK);
+        for body in &bodies {
+            let expected = user.get_or_insert_with(|| body["installation_id"].clone());
+            assert!(expected.is_string());
+            assert_eq!(&body["installation_id"], expected);
+        }
+        for (_, backend) in BACKENDS {
+            let mut markers = bodies
                 .iter()
-                .any(|prefix| name.starts_with(prefix))
-        }));
-        let destination = fs::read_dir(state.join("pending"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let day = destination.join(Utc::now().date_naive().to_string());
-        assert_eq!(fs::read_dir(&day).unwrap().count(), 3);
-        for (_, backend) in BACKENDS {
-            assert_eq!(
-                fs::metadata(day.join(format!("{backend}.v3.mmap")))
-                    .unwrap()
-                    .len(),
-                4096
-            );
-        }
-        advance_deadline(&state);
-        let mut sender = Command::new(root.join("boxlite-telemetry-upload"));
-        let mut upload = sender
-            .env_clear()
-            .env("HOME", &root)
-            .env("XDG_STATE_HOME", &root)
-            .env(
-                "BOXLITE_TELEMETRY_URL",
-                format!("http://{}/v1/sdk-usage", listener.local_addr().unwrap()),
-            )
-            .spawn()
-            .unwrap();
-        let body = receive(&listener, "204 No Content");
-        assert!(upload.wait().unwrap().success());
-        assert_eq!(body["installation_id"], user.unwrap());
-        assert!(body.get("active_today").is_none());
-        let rows = body["usage_counts"].as_array().unwrap();
-        assert_eq!(rows.len(), BACKENDS.len());
-        for (_, backend) in BACKENDS {
-            let row = rows.iter().find(|row| row["backend"] == backend).unwrap();
-            assert_eq!(row["counts"]["box.create"], CLIENTS.len());
-            for key in [
-                "source",
-                "sdk",
-                "sdk_version",
-                "cli_version",
-                "runtime_version",
-                "ci",
-                "os",
-                "arch",
-                "timezone",
-                "wsl2",
-            ] {
-                assert!(row.get(key).is_none());
+                .filter_map(|body| body.get("active_today"))
+                .filter(|marker| marker["backend"] == backend);
+            let marker = markers.next().unwrap();
+            assert!(markers.next().is_none());
+            assert_eq!(marker["sdk"].as_str().unwrap_or("cli"), *name);
+            assert_eq!(marker["source"], if *name == "cli" { "cli" } else { "sdk" });
+            assert_eq!(marker["os"], std::env::consts::OS);
+            assert_eq!(marker["arch"], std::env::consts::ARCH);
+            if let Ok(zone) = iana_time_zone::get_timezone() {
+                assert_eq!(marker["timezone"], zone);
             }
+            assert_eq!(marker["ci"], "no");
+            assert!(marker.get("installation_id").is_none());
+        }
+        let rows = only(&bodies, "usage_counts").as_array().unwrap();
+        assert_eq!(rows.len(), BACKENDS.len());
+        for row in rows {
+            assert_eq!(row["counts"], serde_json::json!({"box.create": 1}));
+            assert!(row["batch_id"].is_string());
         }
         assert!(listener.accept().is_err());
     }
 }
 
 #[test]
-fn recording_does_not_wait_for_the_uploaders_state_lock() {
-    let (_tmp, root, listener, state) = package_client();
-    fs::create_dir_all(&state).unwrap();
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    let lock = fs::File::create(state.join("state.lock")).unwrap();
-    lock.lock().unwrap();
-    assert!(
-        child(&root, &listener, "detached_upload")
-            .env("BOXLITE_TEST_USAGE_CHILD", "python")
-            .status()
-            .unwrap()
-            .success()
-    );
-    let recorded = state.join("pending").exists();
-    lock.unlock().unwrap();
-    assert!(
-        recorded,
-        "the producer dropped its count behind an uploader"
-    );
-    let body = receive(&listener, "204 No Content");
-    assert_eq!(body["active_today"]["sdk"], "python");
-    advance_deadline(&state);
-    assert!(
-        child(&root, &listener, "detached_upload")
-            .env("BOXLITE_TEST_USAGE_CHILD", "python")
-            .status()
-            .unwrap()
-            .success()
-    );
-    let body = receive(&listener, "204 No Content");
-    assert_eq!(body["usage_counts"][0]["counts"]["execution.start"], 2);
-}
-
-// Keep the wall-clock budget separate from shared CI test runners.
-#[test]
-#[ignore = "run with make test:telemetry:latency on an idle host"]
-fn latency_budget() {
-    use std::process::Stdio;
-    const WORKERS: usize = 100;
-    if let Ok(home) = env::var("BOXLITE_BENCH_HOME") {
-        let gate = fs::File::open(Path::new(&home).join("start")).unwrap();
-        println!("READY");
-        gate.lock_shared().unwrap();
-        let start = Instant::now();
-        Usage::new(Sdk::Rust, None).count(&["execution.start"]);
-        let elapsed = start.elapsed().as_nanos();
-        println!("elapsed={elapsed}");
+fn a_refused_upload_is_not_retried_and_later_data_is_kept() {
+    const NAME: &str = "a_refused_upload_is_not_retried_and_later_data_is_kept";
+    if env::var_os("BOXLITE_REFUSED_CHILD").is_some() {
+        Usage::new(Sdk::Go, None).count(&["box.create"]);
         return;
     }
     let (_tmp, root, listener, state) = package_client();
-    let sibling = root.join("boxlite-telemetry-upload");
-    let embedded = env::var_os("BOXLITE_TEST_EMBEDDED_UPLOAD").is_some();
-    if embedded {
-        fs::remove_file(&sibling).unwrap();
+    let launch = || run(&root, &listener, NAME, "BOXLITE_REFUSED_CHILD");
+    let uploading = || client(&root, &listener, NAME, "BOXLITE_REFUSED_CHILD");
+    upload(uploading(), &listener, 2, "503 Service Unavailable");
+    assert_eq!(spool_entries(&state, "sending"), 0);
+    assert_eq!(pending_count(&state, "box.create"), 0);
+
+    // The mark was set by the refused attempt.
+    launch();
+    assert_eq!(pending_count(&state, "box.create"), 1);
+
+    advance_deadline(&state);
+    let bodies = upload(uploading(), &listener, 1, OK);
+    let rows = only(&bodies, "usage_counts").as_array().unwrap();
+    assert_eq!(rows[0]["counts"], serde_json::json!({"box.create": 2}));
+    assert!(listener.accept().is_err());
+}
+
+#[test]
+fn many_processes_share_one_counts_object_and_one_of_them_uploads() {
+    const NAME: &str = "many_processes_share_one_counts_object_and_one_of_them_uploads";
+    const PROCESSES: u64 = 5;
+    const THREADS: u64 = 20;
+    const CALLS: u64 = 50;
+    if env::var_os("BOXLITE_BURST_CHILD").is_some() {
+        let usage = Usage::new(Sdk::Rust, None);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    for _ in 0..CALLS {
+                        usage.count(&["box.create"]);
+                    }
+                });
+            }
+        });
+        return;
     }
-    let gate = fs::File::create(root.join("start")).unwrap();
-    let burst = |name| {
-        gate.lock().unwrap();
-        let mut workers: Vec<_> = (0..WORKERS)
+    let (_tmp, root, listener, state) = package_client();
+    let burst = |requests| {
+        let children: Vec<_> = (0..PROCESSES)
             .map(|_| {
-                child(&root, &listener, "latency_budget")
-                    .args(["--ignored", "--nocapture"])
-                    .env("BOXLITE_BENCH_HOME", &root)
-                    .env_remove("BOXLITE_TELEMETRY_INTERVAL")
-                    .stdout(Stdio::piped())
+                client(&root, &listener, NAME, "BOXLITE_BURST_CHILD")
                     .spawn()
                     .unwrap()
             })
             .collect();
-        let mut pipes = Vec::new();
-        for worker in &mut workers {
-            let mut lines = BufReader::new(worker.stdout.take().unwrap()).lines();
-            assert!(lines.by_ref().any(|s| s.unwrap().ends_with("READY")));
-            pipes.push(lines);
+        let bodies = receive_all(&listener, requests, OK);
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
         }
-        assert!(workers.iter_mut().all(|p| p.try_wait().unwrap().is_none()));
-        gate.unlock().unwrap();
-        let mut times = Vec::new();
-        for (mut proc, lines) in workers.into_iter().zip(pipes) {
-            times.push(
-                lines
-                    .filter_map(|s| s.unwrap().strip_prefix("elapsed=")?.parse::<u64>().ok())
-                    .last()
-                    .unwrap(),
-            );
-            assert!(proc.wait().unwrap().success());
-        }
-        times.sort_unstable();
-        let over = times.iter().filter(|&&n| n >= 5_000_000).count();
-        println!(
-            "{name} n={WORKERS} p50={} ns p99={} ns max={} ns >=5ms={over}",
-            times[49], times[98], times[99]
-        );
-        over
+        bodies
     };
-    let mut over = burst("install");
-    let first = receive(&listener, "204 No Content");
-    assert_eq!(first["active_today"]["sdk"], "rust");
-    let helper = if embedded {
-        let cache = data_dir(&root).join("boxlite");
-        assert!(
-            fs::read_dir(cache.join("runtimes"))
-                .unwrap()
-                .next()
-                .is_none()
-        );
-        let version = fs::read_dir(cache.join("uploaders"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
-        version.path().join("boxlite-telemetry-upload")
-    } else {
-        sibling
-    };
-    assert!(helper.is_file());
-    // Finish the first uploader's history scan before simulating the next day.
-    // No measured child is running during this barrier.
-    #[cfg(target_os = "linux")]
-    until(|| {
-        if !state.join("sender.lock").exists() {
-            return None;
-        }
-        let running = fs::read_dir("/proc")
-            .unwrap()
-            .flatten()
-            .any(|e| fs::read_link(e.path().join("exe")).is_ok_and(|exe| exe == helper));
-        (!running).then_some(())
-    });
+    let each = THREADS * CALLS;
+
+    // Whichever process flushes first uploads. The others find the mark set.
+    let bodies = burst(2);
+    assert_eq!(only(&bodies, "active_today")["sdk"], "rust");
+    let rows = only(&bodies, "usage_counts").as_array().unwrap();
+    let sent = rows[0]["counts"]["box.create"].as_u64().unwrap();
+    assert!(sent >= each && sent.is_multiple_of(each), "{sent}");
     assert!(listener.accept().is_err());
+    assert_eq!(sent + pending_count(&state, "box.create"), PROCESSES * each);
 
-    let old = Utc::now().date_naive() - chrono::Duration::days(1);
-    let dest = fs::read_dir(state.join("pending"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let schedule = state.join("schedule.json");
-    let mut data: Value = serde_json::from_slice(&fs::read(&schedule).unwrap()).unwrap();
-    fs::rename(
-        dest.join(data["day"].as_str().unwrap()),
-        dest.join(old.to_string()),
-    )
-    .unwrap();
-    data["day"] = old.to_string().into();
-    fs::write(schedule, serde_json::to_vec(&data).unwrap()).unwrap();
-    over += burst("next day");
-    let next = receive(&listener, "204 No Content");
-    assert_eq!(next["installation_id"], first["installation_id"]);
-    assert_eq!(next["active_today"]["sdk"], "rust");
-    let history = receive(&listener, "204 No Content");
+    burst(0);
+    assert!(listener.accept().is_err());
     assert_eq!(
-        history["usage_counts"][0]["counts"]["execution.start"],
-        WORKERS
+        sent + pending_count(&state, "box.create"),
+        2 * PROCESSES * each
     );
-    until(|| (!dest.join(old.to_string()).exists()).then_some(()));
-    over += burst("same day");
-    advance_deadline(&state);
-    assert!(
-        child(&root, &listener, "detached_upload")
-            .env("BOXLITE_TEST_USAGE_CHILD", "python")
+}
+
+#[test]
+fn an_exit_waits_for_a_silent_receiver_only_within_its_bound() {
+    const NAME: &str = "an_exit_waits_for_a_silent_receiver_only_within_its_bound";
+    if env::var_os("BOXLITE_SILENT_CHILD").is_some() {
+        let clients = [Sdk::Python, Sdk::Node, Sdk::Go, Sdk::Rust].map(|sdk| Usage::new(sdk, None));
+        for client in &clients {
+            client.count(&["box.create"]);
+        }
+        return;
+    }
+    // Connections queue on the listener and are never answered.
+    let (_tmp, root, listener, state) = package_client();
+    let silent = || {
+        let status = client(&root, &listener, NAME, "BOXLITE_SILENT_CHILD")
             .status()
-            .unwrap()
-            .success()
-    );
-    let marker = receive(&listener, "204 No Content");
-    assert_eq!(marker["active_today"]["sdk"], "python");
-    let mut upload = Command::new(&helper)
-        .env_clear()
-        .env("HOME", &root)
-        .env("XDG_STATE_HOME", &root)
-        .env(
-            "BOXLITE_TELEMETRY_URL",
-            format!("http://{}/v1/sdk-usage", listener.local_addr().unwrap()),
-        )
-        .spawn()
-        .unwrap();
-    let body = receive(&listener, "204 No Content");
-    assert!(upload.wait().unwrap().success());
-    assert!(body.get("active_today").is_none());
-    let row = body["usage_counts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["backend"] == "local")
-        .unwrap();
-    assert_eq!(row["counts"]["execution.start"], WORKERS * 2 + 1);
-    assert_eq!(over, 0, "producer calls exceeded the wall-clock budget");
-}
-
-#[test]
-fn failed_upload_discards_its_delta_while_clients_keep_counting() {
-    let (_tmp, root, listener, state) = package_client();
-    let count = || {
-        assert!(
-            child(&root, &listener, "detached_upload")
-                .env("BOXLITE_TEST_USAGE_CHILD", "python")
-                .status()
-                .unwrap()
-                .success()
-        );
-    };
-    let upload = |status| {
-        advance_deadline(&state);
-        let mut sender = Command::new(root.join("boxlite-telemetry-upload"))
-            .env_clear()
-            .env("HOME", &root)
-            .env("XDG_STATE_HOME", &root)
-            .env(
-                "BOXLITE_TELEMETRY_URL",
-                format!("http://{}/v1/sdk-usage", listener.local_addr().unwrap()),
-            )
-            .spawn()
             .unwrap();
-        let body = receive(&listener, status);
-        assert_eq!(sender.wait().unwrap().success(), status == "204 No Content");
-        body["usage_counts"][0].clone()
+        assert!(status.success());
     };
-    count();
-    receive(&listener, "204 No Content");
-    let first = upload("503 Unavailable");
-    assert!(first["batch_id"].is_string());
-    assert!(first.get("series_id").is_none());
-    assert_eq!(first["counts"]["execution.start"], 1);
-    count();
-    count();
-    // The refused increment is gone. Only later calls are reported.
-    let second = upload("204 No Content");
-    assert_ne!(second["batch_id"], first["batch_id"]);
-    assert_eq!(second["counts"]["execution.start"], 2);
+    let started = Instant::now();
+    silent();
+    let waited = started.elapsed();
+    assert!(
+        waited > Duration::from_secs(2),
+        "the exit did not wait: {waited:?}"
+    );
+    assert!(waited < Duration::from_secs(10), "{waited:?}");
+    assert!(state.join("upload.json").exists());
+    assert_eq!(spool_entries(&state, "sending"), 0);
+
+    // The attempt is marked, so the next process neither waits nor sends.
+    let started = Instant::now();
+    silent();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(pending_count(&state, "box.create"), 4);
 }
 
 #[test]
-fn overdue_period_survives_daily_reset_without_another_user_action() {
-    let (_tmp, root, listener, state) = package_client();
-    let launch = || {
-        assert!(
-            child(&root, &listener, "detached_upload")
-                .env_remove("BOXLITE_TELEMETRY_INTERVAL")
-                .env("BOXLITE_TEST_USAGE_CHILD", "python")
-                .status()
-                .unwrap()
-                .success()
-        );
-    };
-    launch();
-    let id = receive(&listener, "204 No Content")["installation_id"].clone();
-    advance_deadline(&state);
-    let path = state.join("schedule.json");
-    let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    data["day"] = (Utc::now().date_naive() - chrono::Duration::days(1))
-        .to_string()
-        .into();
-    fs::write(path, serde_json::to_vec(&data).unwrap()).unwrap();
-    launch();
-    let marker = receive(&listener, "204 No Content");
-    assert_eq!(marker["installation_id"], id);
-    assert_eq!(marker["active_today"]["sdk"], "python");
-    let counts = receive(&listener, "204 No Content");
-    assert_eq!(counts["usage_counts"][0]["counts"]["execution.start"], 2);
-}
-
-#[test]
-fn idle_client_waits_for_next_record_after_deadline() {
-    const IDLE: &str = "BOXLITE_IDLE_TEST";
-    if let Some(stop) = env::var_os(IDLE) {
+fn a_user_opt_out_discards_unflushed_calls_and_stored_data() {
+    const NAME: &str = "a_user_opt_out_discards_unflushed_calls_and_stored_data";
+    if env::var_os("BOXLITE_OPTOUT_CHILD").is_some() {
         let usage = Usage::new(Sdk::Python, None);
-        usage.count(&["execution.start"]);
-        fs::write(Path::new(&stop).with_extension("ready"), []).unwrap();
-        until(|| Path::new(&stop).exists().then_some(()));
-        usage.count(&["execution.start"]);
-        drop(usage);
+        usage.count(&["box.create"]);
+        if env::var_os("BOXLITE_OPTOUT_NOW").is_some() {
+            boxlite::telemetry::usage::set_user_preference(false).unwrap();
+        }
         return;
     }
     let (_tmp, root, listener, state) = package_client();
-    assert!(
-        child(&root, &listener, "detached_upload")
-            .env("BOXLITE_TEST_USAGE_CHILD", "python")
+    let first = client(&root, &listener, NAME, "BOXLITE_OPTOUT_CHILD");
+    upload(first, &listener, 2, OK);
+    run(&root, &listener, NAME, "BOXLITE_OPTOUT_CHILD");
+    assert_eq!(pending_count(&state, "box.create"), 1);
+
+    let status = child(&root, &listener, NAME)
+        .env("BOXLITE_OPTOUT_CHILD", "1")
+        .env("BOXLITE_OPTOUT_NOW", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(!state.join("spool").exists());
+    assert!(state.join("identity.json").exists());
+    advance_deadline(&state);
+    run(&root, &listener, NAME, "BOXLITE_OPTOUT_CHILD");
+    assert!(!state.join("spool").exists());
+}
+
+#[test]
+fn an_environment_opt_out_creates_no_state() {
+    const NAME: &str = "an_environment_opt_out_creates_no_state";
+    if env::var_os("BOXLITE_ENV_CHILD").is_some() {
+        Usage::new(Sdk::Python, None).count(&["box.create"]);
+        return;
+    }
+    for (name, value) in [("DO_NOT_TRACK", "1"), ("BOXLITE_TELEMETRY", "off")] {
+        let (_tmp, root, listener, state) = package_client();
+        let status = child(&root, &listener, NAME)
+            .env("BOXLITE_ENV_CHILD", "1")
+            .env(name, value)
             .status()
-            .unwrap()
-            .success()
-    );
-    receive(&listener, "204 No Content");
-    let path = state.join("schedule.json");
-    let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let due = Utc::now() + chrono::Duration::seconds(2);
-    data["periods"]
-        .as_object_mut()
-        .unwrap()
-        .values_mut()
-        .next()
-        .unwrap()["next"] = serde_json::json!(due);
-    fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
-    let stop = root.join("done");
-    let mut proc = child(
+            .unwrap();
+        assert!(status.success());
+        assert!(!state.exists());
+        assert!(listener.accept().is_err());
+    }
+}
+
+/// The cost a public call pays for recording, with every process and thread
+/// calling at the same instant.
+#[test]
+#[ignore = "run with make test:telemetry:latency on an idle host"]
+fn latency_budget() {
+    const NAME: &str = "latency_budget";
+    const PROCESSES: usize = 5;
+    const THREADS: usize = 20;
+    const CALLS: usize = 50;
+    if let Ok(home) = env::var("BOXLITE_BENCH_HOME") {
+        let usage = Usage::new(Sdk::Rust, None);
+        let gate = fs::File::open(Path::new(&home).join("start")).unwrap();
+        println!("READY");
+        gate.lock_shared().unwrap();
+        let samples: Vec<u128> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..CALLS)
+                            .map(|_| {
+                                let start = Instant::now();
+                                usage.count(&["box.create"]);
+                                start.elapsed().as_nanos()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect()
+        });
+        for sample in samples {
+            println!("elapsed={sample}");
+        }
+        return;
+    }
+    let (_tmp, root, listener, state) = package_client();
+    // Set the mark first, so the measured processes only flush at exit.
+    let first = client(
         &root,
         &listener,
-        "idle_client_waits_for_next_record_after_deadline",
-    )
-    .env(IDLE, &stop)
-    .spawn()
-    .unwrap();
-    until(|| stop.with_extension("ready").exists().then_some(()));
-    assert!(Utc::now() < due);
-    let after = due + chrono::Duration::seconds(2);
-    while Utc::now() < after {
-        assert!(proc.try_wait().unwrap().is_none());
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(listener.accept().is_err());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
-        data
+        "an_environment_opt_out_creates_no_state",
+        "BOXLITE_ENV_CHILD",
     );
-    fs::write(stop, []).unwrap();
-    assert!(proc.wait().unwrap().success());
-    let counts = receive(&listener, "204 No Content");
-    assert_eq!(counts["usage_counts"][0]["counts"]["execution.start"], 3);
-    assert!(listener.accept().is_err());
+    upload(first, &listener, 2, OK);
+
+    let gate = fs::File::create(root.join("start")).unwrap();
+    gate.lock().unwrap();
+    let mut children: Vec<_> = (0..PROCESSES)
+        .map(|_| {
+            child(&root, &listener, NAME)
+                .args(["--ignored", "--nocapture"])
+                .env("BOXLITE_BENCH_HOME", &root)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let mut outputs: Vec<_> = children
+        .iter_mut()
+        .map(|child| BufReader::new(child.stdout.take().unwrap()).lines())
+        .collect();
+    for output in &mut outputs {
+        until(|| {
+            output
+                .next()
+                .and_then(Result::ok)
+                .filter(|l| l.contains("READY"))
+        });
+    }
+    gate.unlock().unwrap();
+    let mut micros: Vec<f64> = outputs
+        .into_iter()
+        .flat_map(|output| output.map_while(Result::ok).collect::<Vec<_>>())
+        .filter_map(|line| line.rsplit_once("elapsed=")?.1.parse::<f64>().ok())
+        .map(|nanos| nanos / 1000.0)
+        .collect();
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    let total = PROCESSES * THREADS * CALLS;
+    assert_eq!(micros.len(), total);
+    micros.sort_by(f64::total_cmp);
+    let at = |quantile: f64| micros[((total as f64 * quantile) as usize).min(total - 1)];
+    println!(
+        "record call, {PROCESSES} processes x {THREADS} threads x {CALLS} calls: \
+         p50={:.1}us p99={:.1}us max={:.1}us",
+        at(0.50),
+        at(0.99),
+        at(1.0)
+    );
+    assert!(at(0.99) < 1000.0, "p99 above 1 ms");
+    assert_eq!(pending_count(&state, "box.create"), total as u64);
 }

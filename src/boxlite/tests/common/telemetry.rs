@@ -1,4 +1,4 @@
-//! Isolated clients, private state and a loopback receiver for sender tests.
+//! Isolated client processes, private state and a loopback receiver.
 use chrono::Utc;
 use serde_json::Value;
 use std::{
@@ -19,7 +19,7 @@ pub fn until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
         }
         assert!(
             start.elapsed() < Duration::from_secs(10),
-            "timed out waiting for uploader"
+            "timed out waiting for the client"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -76,10 +76,6 @@ pub fn package_client() -> (tempfile::TempDir, PathBuf, TcpListener, PathBuf) {
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     let client = root.join("client");
     package(&env::current_exe().unwrap(), &client);
-    package(
-        Path::new(env!("CARGO_BIN_EXE_boxlite-telemetry-upload")),
-        &root.join("boxlite-telemetry-upload"),
-    );
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let state = if cfg!(target_os = "macos") {
@@ -105,15 +101,38 @@ pub fn child(root: &Path, listener: &TcpListener, test: &str) -> Command {
     cmd
 }
 
+/// Make the next upload due without touching the markers already sent.
 pub fn advance_deadline(state: &Path) {
-    let path = state.join("schedule.json");
-    let mut schedule: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let period = schedule["periods"]
-        .as_object_mut()
-        .unwrap()
-        .values_mut()
-        .next()
-        .unwrap();
-    period["next"] = serde_json::json!(Utc::now() - chrono::Duration::days(1));
-    fs::write(path, serde_json::to_vec(&schedule).unwrap()).unwrap();
+    let path = state.join("upload.json");
+    let mut marks: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for mark in marks.as_object_mut().unwrap().values_mut() {
+        mark["next"] = serde_json::json!(Utc::now() - chrono::Duration::days(1));
+    }
+    fs::write(path, serde_json::to_vec(&marks).unwrap()).unwrap();
+}
+
+/// One upload sends its requests together, in no fixed order.
+pub fn receive_all(listener: &TcpListener, count: usize, status: &str) -> Vec<Value> {
+    (0..count).map(|_| receive(listener, status)).collect()
+}
+
+/// Run a client to its exit while answering the upload it waits for.
+pub fn upload(
+    mut client: Command,
+    listener: &TcpListener,
+    count: usize,
+    status: &str,
+) -> Vec<Value> {
+    let mut client = client.spawn().unwrap();
+    let bodies = receive_all(listener, count, status);
+    assert!(client.wait().unwrap().success());
+    bodies
+}
+
+/// The single request of one upload that carries `key`.
+pub fn only<'a>(bodies: &'a [Value], key: &str) -> &'a Value {
+    let mut found = bodies.iter().filter(|body| body.get(key).is_some());
+    let body = found.next().unwrap_or_else(|| panic!("no {key} request"));
+    assert!(found.next().is_none(), "more than one {key} request");
+    &body[key]
 }

@@ -42,8 +42,5 @@ pub fn execute(action: Action) -> anyhow::Result<()> {
     }
     println!("Endpoint: {} ({})", settings.endpoint, settings.source);
     println!("Usage interval: {}h", settings.interval_hours);
-    if dir.join("dropped").is_file() {
-        println!("Usage gap detected (storage limit or lock timeout)");
-    }
     Ok(())
 }

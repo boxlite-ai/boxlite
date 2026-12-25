@@ -1,4 +1,4 @@
-//! The CLI, producers and detached helpers read the same private user file.
+//! The CLI and every client process read the same private user file.
 use std::{env, ffi::OsString, fs, io, os::unix::fs::OpenOptionsExt, path::Path, sync::OnceLock};
 
 use reqwest::Url;
@@ -87,26 +87,7 @@ pub(super) struct Environment {
     telemetry_off: bool,
     endpoint: Option<OsString>,
     interval: Option<OsString>,
-    /// The variables a detached uploader inherits.
-    pub uploader: Vec<(&'static str, OsString)>,
 }
-
-const UPLOADER_VARIABLES: [&str; 14] = [
-    "HOME",
-    "XDG_STATE_HOME",
-    "BOXLITE_TELEMETRY_URL",
-    "BOXLITE_TELEMETRY",
-    "DO_NOT_TRACK",
-    "BOXLITE_TELEMETRY_INTERVAL",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "HTTPS_PROXY",
-    "HTTP_PROXY",
-    "NO_PROXY",
-    "https_proxy",
-    "http_proxy",
-    "no_proxy",
-];
 
 pub(super) fn environment() -> &'static Environment {
     static ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
@@ -115,10 +96,6 @@ pub(super) fn environment() -> &'static Environment {
         telemetry_off: env::var("BOXLITE_TELEMETRY").is_ok_and(|s| s.eq_ignore_ascii_case("off")),
         endpoint: env::var_os(ENV),
         interval: env::var_os(INTERVAL),
-        uploader: UPLOADER_VARIABLES
-            .into_iter()
-            .filter_map(|key| Some((key, env::var_os(key)?)))
-            .collect(),
     })
 }
 
@@ -127,7 +104,7 @@ fn process_disabled_by() -> Option<&'static str> {
         Some("DO_NOT_TRACK")
     } else if environment().telemetry_off {
         Some("BOXLITE_TELEMETRY")
-    } else if !process_allowed() {
+    } else if !super::PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
         Some("process setting")
     } else {
         None
@@ -146,8 +123,9 @@ pub fn settings() -> io::Result<Settings> {
     resolve(&usage::directory()?, process_disabled_by())
 }
 
+/// Whether a call may record at all. Reads memory only.
 pub(super) fn process_allowed() -> bool {
-    super::PROCESS.load(std::sync::atomic::Ordering::Relaxed)
+    process_disabled_by().is_none()
 }
 
 pub(super) fn allowed(root: &Path) -> io::Result<Option<Settings>> {

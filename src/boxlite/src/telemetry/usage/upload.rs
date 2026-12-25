@@ -1,17 +1,22 @@
-//! The standalone uploader owns the network request. Its separate sender
-//! lock excludes competing uploads but never blocks a client-side increment.
+//! One upload per interval and receiver for all of a user's processes. The
+//! winner of `upload.lock` claims the spool and writes the mark before any
+//! network work, so an attempt is never repeated. Claimed data is deleted
+//! afterwards, delivered or not.
 use super::{
-    counts,
+    counts::{self, Backend, digest},
     events::{self, Trace},
-    rotation::{Batch, Pending},
-    schedule::{Active, Due},
-    state::{self, State},
+    spool::{Active, Claim, DayCounts, Spool},
+    state,
 };
-use crate::telemetry::{USAGE_VERSION, config, http};
-use chrono::Utc;
-use serde::Serialize;
-use std::{io, path::Path};
+use crate::telemetry::{Sdk, USAGE_VERSION, config, http};
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, io, path::Path, time::Duration};
 use uuid::Uuid;
+
+/// All requests of one upload share this budget, so a closing process that
+/// waits for it still exits in time.
+const BUDGET: Duration = Duration::from_secs(8);
 
 #[derive(Serialize)]
 struct Marker<'a> {
@@ -69,22 +74,22 @@ impl<'a> Marker<'a> {
 
 #[derive(Serialize)]
 struct CountReport<'a> {
-    day: chrono::NaiveDate,
+    day: NaiveDate,
     batch_id: Uuid,
     has_activity: bool,
-    backend: counts::Backend,
-    counts: &'a std::collections::BTreeMap<String, u64>,
+    backend: Backend,
+    counts: &'a BTreeMap<String, u64>,
 }
 
-impl<'a> TryFrom<&'a Batch> for CountReport<'a> {
+impl<'a> TryFrom<&'a DayCounts> for CountReport<'a> {
     type Error = io::Error;
-    fn try_from(batch: &'a Batch) -> io::Result<Self> {
+    fn try_from(item: &'a DayCounts) -> io::Result<Self> {
         Ok(Self {
-            has_activity: counts::classify(&batch.counts)?,
-            day: batch.end.day,
-            batch_id: batch.batch_id,
-            backend: batch.end.backend,
-            counts: &batch.counts,
+            has_activity: counts::classify(&item.counts)?,
+            day: item.day,
+            batch_id: Uuid::new_v4(),
+            backend: item.backend,
+            counts: &item.counts,
         })
     }
 }
@@ -105,210 +110,402 @@ struct Request<'a> {
     payload: Payload<'a>,
 }
 
-async fn sender_lock(path: &Path) -> io::Result<std::fs::File> {
-    let sender = state::open_private(path)?;
-    let start = std::time::Instant::now();
-    loop {
-        match sender.try_lock() {
-            Ok(()) => return Ok(sender),
-            Err(std::fs::TryLockError::WouldBlock) if start.elapsed().as_secs() < 5 => {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await
-            }
-            Err(e) => return Err(e.into()),
+/// One `active_today` already handed to an upload.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Sent {
+    day: NaiveDate,
+    source: String,
+    sdk: Option<Sdk>,
+    backend: Backend,
+}
+
+impl From<&Active> for Sent {
+    fn from(active: &Active) -> Self {
+        Self {
+            day: active.day,
+            source: active.context.source.clone(),
+            sdk: active.context.sdk,
+            backend: active.context.backend,
         }
     }
 }
 
-struct Sender<'a> {
-    root: &'a Path,
-    endpoint: &'a str,
-    id: Uuid,
-    client: reqwest::Client,
+#[derive(Serialize, Deserialize)]
+struct Mark {
+    next: DateTime<Utc>,
+    sent: Vec<Sent>,
 }
 
-impl Sender<'_> {
-    fn checked_state(&self) -> io::Result<State> {
-        let state = State::acquire(self.root)?;
-        if config::allowed(self.root)?.is_none_or(|s| s.endpoint.as_str() != self.endpoint)
-            || state.identity()? != self.id
-        {
-            return Err(io::Error::other("telemetry settings changed"));
-        }
-        Ok(state)
-    }
+// Keyed by receiver. A damaged file counts as no mark.
+type Marks = BTreeMap<String, Mark>;
 
-    // Fails before anything leaves the client, so the data stays pending.
-    fn request(&self, payload: Payload<'_>) -> io::Result<Vec<u8>> {
-        let body = serde_json::to_vec(&Request {
-            v: USAGE_VERSION,
-            installation_id: self.id,
-            payload,
-        })?;
-        drop(self.checked_state()?);
-        Ok(body)
-    }
-
-    async fn deliver(&self, body: Vec<u8>) -> io::Result<()> {
-        let response = self
-            .client
-            .post(self.endpoint)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|_| io::Error::other("usage upload failed"))?;
-        if response.status() != reqwest::StatusCode::NO_CONTENT {
-            return Err(io::Error::other("usage was not acknowledged"));
-        }
-        Ok(())
-    }
-
-    async fn post(&self, payload: Payload<'_>) -> io::Result<()> {
-        let body = self.request(payload)?;
-        self.deliver(body).await
-    }
-
-    // One attempt settles a batch, delivered or not: a refused batch would be
-    // refused again and hold back every later one.
-    async fn counts(&self, mut pending: Pending) -> io::Result<()> {
-        // Allow one follow-up for increments made after a historical batch froze.
-        for _ in 0..2 {
-            if pending.series.is_empty() {
-                break;
-            }
-            // A batch that fails validation is settled unsent.
-            let reports: Vec<_> = pending
-                .series
-                .iter()
-                .filter_map(|batch| CountReport::try_from(batch).ok())
-                .collect();
-            let delivered = if reports.is_empty() {
-                Ok(())
-            } else {
-                let body = self.request(Payload::UsageCounts(reports))?;
-                self.deliver(body).await
-            };
-            pending.series =
-                self.checked_state()?
-                    .settle(self.endpoint, &pending, Utc::now().date_naive())?;
-            delivered?;
-        }
-        Ok(())
-    }
-
-    async fn traces(&self, pending: &Pending) -> io::Result<()> {
-        if pending.journals.is_empty() {
-            return Ok(());
-        }
-        let traces = events::sample(&pending.journals, events::LIMIT)?;
-        // A sealed segment with no eligible samples is settled unsent.
-        let delivered = if traces.is_empty() {
-            Ok(())
-        } else {
-            let body = self.request(Payload::Events(&traces))?;
-            self.deliver(body).await
-        };
-        self.checked_state()?
-            .settle(self.endpoint, pending, Utc::now().date_naive())?;
-        delivered
-    }
-
-    async fn flush(&self, through: chrono::NaiveDate) -> io::Result<()> {
-        let _lock = sender_lock(&self.root.join("sender.lock")).await?;
-        let mut counts = self.checked_state()?.pending(self.endpoint, through)?;
-        let traces = Pending {
-            series: vec![],
-            journals: std::mem::take(&mut counts.journals),
-        };
-        // Each request settles only its own data, so one failure cannot discard the other's.
-        let count_result = self.counts(counts).await;
-        let trace_result = self.traces(&traces).await;
-        count_result.and(trace_result)
-    }
+fn marks(path: &Path) -> Marks {
+    state::read(path).ok().flatten().unwrap_or_default()
 }
 
-pub async fn send() -> io::Result<()> {
-    let root = state::directory()?;
-    let Some(settings) = config::allowed(&root)? else {
-        return Ok(());
-    };
-    if !root.is_dir() {
-        return Ok(());
-    }
+/// Upload if the interval has passed and no other thread is uploading.
+pub(super) fn run(root: &Path, settings: &config::Settings) -> io::Result<()> {
     let endpoint = settings.endpoint.as_str();
+    let receiver = digest(endpoint.as_bytes())[..16].to_string();
+    let path = root.join("upload.json");
+    let now = Utc::now();
+    let due = |marks: &Marks| marks.get(&receiver).is_none_or(|mark| mark.next <= now);
+    if !due(&marks(&path)) {
+        return Ok(());
+    }
+    state::prepare(root)?;
+    let lock = state::open_private(&root.join("upload.lock"))?;
+    if lock.try_lock().is_err() {
+        return Ok(());
+    }
+    let mut all = marks(&path);
+    if !due(&all) {
+        return Ok(());
+    }
+    let spool = Spool::new(root, endpoint);
+    let mut claim = spool.claim()?;
+    let mut sent = all
+        .remove(&receiver)
+        .map(|mark| mark.sent)
+        .unwrap_or_default();
+    claim.counts.active.retain(|active| {
+        let key = Sent::from(active);
+        let new = !sent.contains(&key);
+        if new {
+            sent.push(key);
+        }
+        new
+    });
+    sent.retain(|item| item.day + chrono::Duration::days(2) >= now.date_naive());
+    let next = now + chrono::Duration::hours(settings.interval_hours.into());
+    all.insert(receiver, Mark { next, sent });
+    state::replace(&path, &all)?;
+    let delivered = send(root, endpoint, claim);
+    spool.discard()?;
+    delivered
+}
+
+fn send(root: &Path, endpoint: &str, claim: Claim) -> io::Result<()> {
+    // The user may have opted out since the flush that made this upload due.
+    if config::allowed(root)?.is_none_or(|now| now.endpoint.as_str() != endpoint) {
+        return Ok(());
+    }
+    let id = state::identity(root)?;
+    let body = |payload| {
+        serde_json::to_vec(&Request {
+            v: USAGE_VERSION,
+            installation_id: id,
+            payload,
+        })
+    };
+    let mut bodies = Vec::new();
+    for active in &claim.counts.active {
+        let marker = Marker::new(active);
+        if marker.valid() {
+            bodies.push(body(Payload::ActiveToday(marker))?);
+        }
+    }
+    // An entry that fails validation is dropped without holding back the rest.
+    let reports: Vec<_> = claim
+        .counts
+        .counts
+        .iter()
+        .filter_map(|item| CountReport::try_from(item).ok())
+        .collect();
+    if !reports.is_empty() {
+        bodies.push(body(Payload::UsageCounts(reports))?);
+    }
+    let traces = events::sample(claim.traces, events::LIMIT)?;
+    if !traces.is_empty() {
+        bodies.push(body(Payload::Events(&traces))?);
+    }
+    if bodies.is_empty() {
+        return Ok(());
+    }
     let client = http::client_builder().build().map_err(io::Error::other)?;
-    // Markers can proceed while another uploader is sending a large journal.
-    let marker_lock = sender_lock(&root.join("marker.lock")).await?;
-    let (id, due, through) = {
-        let state = State::acquire(&root)?;
-        if config::allowed(&root)?.is_none_or(|s| s.endpoint != settings.endpoint) {
-            return Ok(());
-        }
-        let guard = state.lock_schedule()?;
-        let now = Utc::now();
-        let mut schedule = state.schedule(now, settings.interval_hours)?;
-        let today = now.date_naive();
-        let through = if schedule.deadline(endpoint).is_some_and(|next| next <= now) {
-            today
-        } else {
-            today - chrono::Duration::days(1)
-        };
-        let Some(due) = schedule.claim(&state, now, endpoint)? else {
-            return Ok(());
-        };
-        drop(guard);
-        std::fs::File::open(root.join("schedule.json"))?.sync_all()?;
-        std::fs::File::open(&root)?.sync_all()?;
-        (state.identity()?, due, through)
-    };
-    let sender = Sender {
-        root: &root,
-        endpoint,
-        id,
-        client,
-    };
-    let marker = match due {
-        Due::First(active) => {
-            let marker = Marker::new(&active);
-            if marker.valid() {
-                sender.post(Payload::ActiveToday(marker)).await
-            } else {
-                Err(io::Error::other("invalid telemetry marker"))
-            }
-        }
-        Due::Periodic => Ok(()),
-    };
-    drop(marker_lock);
-    let history = sender.flush(through).await;
-    marker.and(history)
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let requests = bodies
+        .into_iter()
+        .map(|body| deliver(&client, endpoint, body));
+    let all = futures::future::join_all(requests);
+    runtime
+        .block_on(async { tokio::time::timeout(BUDGET, all).await })
+        .map_err(|_| io::Error::other("usage upload ran out of time"))?
+        .into_iter()
+        .collect()
+}
+
+async fn deliver(client: &reqwest::Client, endpoint: &str, body: Vec<u8>) -> io::Result<()> {
+    let response = client
+        .post(endpoint)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| io::Error::other("usage upload failed"))?;
+    if response.status() != reqwest::StatusCode::NO_CONTENT {
+        return Err(io::Error::other("usage was not acknowledged"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::telemetry::{
-        Sdk,
-        usage::counts::{Backend, Context},
+        Kind,
+        event::Event,
+        usage::{
+            counts::Context,
+            spool::{Counts, Target},
+        },
+    };
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        sync::mpsc::{Receiver, channel},
     };
 
+    /// A loopback receiver answering every request with `status`, or never.
+    fn receiver(status: Option<&'static str>) -> (String, Receiver<serde_json::Value>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/sdk-usage", listener.local_addr().unwrap());
+        let (bodies, received) = channel();
+        std::thread::spawn(move || {
+            let mut silent = Vec::new();
+            for conn in listener.incoming() {
+                let mut conn = conn.unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut length = 0;
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap().to_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.strip_prefix("content-length: ") {
+                        length = n.parse().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                if bodies
+                    .send(serde_json::from_slice(&bytes).unwrap())
+                    .is_err()
+                {
+                    return;
+                }
+                match status {
+                    Some(status) => write!(
+                        conn,
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap(),
+                    None => silent.push(conn),
+                }
+            }
+        });
+        (url, received)
+    }
+
+    fn client(root: &Path, url: &str) -> config::Settings {
+        state::prepare(root).unwrap();
+        let config = serde_json::json!({ "endpoint": url });
+        std::fs::write(root.join("config.json"), config.to_string()).unwrap();
+        config::allowed(root).unwrap().unwrap()
+    }
+
+    fn flush(root: &Path, settings: &config::Settings, clients: &[Sdk]) {
+        let day = Utc::now().date_naive();
+        let mut counts = Counts::default();
+        counts.add(day, Backend::Local, "box.create", 2);
+        let mut traces = Vec::new();
+        for sdk in clients {
+            let context = Context::new(*sdk, Backend::Local).unwrap();
+            counts.activate(&Active {
+                day,
+                context: context.clone(),
+                target: Some(Target::current()),
+            });
+            traces.push(Trace {
+                context,
+                event: Event::new(Kind::Create, Uuid::new_v4(), Utc::now()),
+            });
+        }
+        Spool::new(root, settings.endpoint.as_str())
+            .write(|| true, &counts, &traces)
+            .unwrap();
+    }
+
+    fn kinds(received: &Receiver<serde_json::Value>) -> Vec<String> {
+        let mut kinds: Vec<_> = received
+            .try_iter()
+            .map(|body| {
+                assert_eq!(body["v"], 1);
+                assert_eq!(body.as_object().unwrap().len(), 3);
+                let keys = ["active_today", "usage_counts", "events"];
+                keys.into_iter()
+                    .find(|key| body.get(key).is_some())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        kinds.sort();
+        kinds
+    }
+
+    // Make the next upload due without touching the markers already sent.
+    fn expire(root: &Path) {
+        let path = root.join("upload.json");
+        let mut all = marks(&path);
+        for mark in all.values_mut() {
+            mark.next = Utc::now() - chrono::Duration::seconds(1);
+        }
+        state::replace(&path, &all).unwrap();
+    }
+
+    fn spool_dirs(root: &Path) -> Vec<String> {
+        let Ok(receivers) = std::fs::read_dir(root.join("spool")) else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for receiver in receivers {
+            for entry in std::fs::read_dir(receiver.unwrap().path()).unwrap() {
+                names.push(entry.unwrap().file_name().into_string().unwrap());
+            }
+        }
+        names
+    }
+
     #[test]
-    fn activity_uses_only_this_delta_and_validates_all_keys() {
-        let mut batch = Batch {
-            end: super::super::counts::Snapshot {
-                day: Utc::now().date_naive(),
-                series_id: Uuid::new_v4(),
-                backend: Backend::Cloud,
-                counts: [("execution.start".into(), 10)].into(),
-            },
-            batch_id: Uuid::new_v4(),
+    fn one_upload_per_interval_sends_everything_and_one_marker_per_day() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = &tmp.path().join("state");
+        let (url, received) = receiver(Some("204 No Content"));
+        let settings = client(root, &url);
+        flush(root, &settings, &[Sdk::Python, Sdk::Cli]);
+        run(root, &settings).unwrap();
+        assert_eq!(
+            kinds(&received),
+            ["active_today", "active_today", "events", "usage_counts"]
+        );
+        assert!(spool_dirs(root).is_empty());
+
+        // The mark holds back the next flush until the interval has passed.
+        flush(root, &settings, &[Sdk::Python]);
+        run(root, &settings).unwrap();
+        assert!(kinds(&received).is_empty());
+        assert_eq!(spool_dirs(root), ["pending"]);
+
+        expire(root);
+        run(root, &settings).unwrap();
+        assert_eq!(kinds(&received), ["events", "usage_counts"]);
+    }
+
+    #[test]
+    fn a_refused_upload_is_marked_and_its_data_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = &tmp.path().join("state");
+        let (url, received) = receiver(Some("503 Service Unavailable"));
+        let settings = client(root, &url);
+        flush(root, &settings, &[Sdk::Python]);
+        assert!(run(root, &settings).is_err());
+        assert_eq!(kinds(&received).len(), 3);
+        assert!(spool_dirs(root).is_empty());
+        run(root, &settings).unwrap();
+        assert!(kinds(&received).is_empty());
+    }
+
+    #[test]
+    fn the_mark_is_written_before_a_receiver_that_never_answers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = &tmp.path().join("state");
+        let (url, received) = receiver(None);
+        let settings = client(root, &url);
+        flush(
+            root,
+            &settings,
+            &[Sdk::Python, Sdk::Cli, Sdk::Go, Sdk::Node],
+        );
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let upload = scope.spawn(|| run(root, &settings));
+            // Every request is in flight together, and the mark is already set.
+            let mut arrived = 0;
+            while arrived < 6 {
+                received.recv_timeout(Duration::from_secs(5)).unwrap();
+                arrived += 1;
+            }
+            let all = marks(&root.join("upload.json"));
+            assert!(all.values().all(|mark| mark.next > Utc::now()));
+            assert_eq!(all.values().next().unwrap().sent.len(), 4);
+            assert!(upload.join().unwrap().is_err());
+        });
+        assert!(started.elapsed() < BUDGET);
+        assert!(spool_dirs(root).is_empty());
+    }
+
+    #[test]
+    fn only_the_holder_of_the_upload_lock_uploads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = &tmp.path().join("state");
+        let (url, received) = receiver(Some("204 No Content"));
+        let settings = client(root, &url);
+        flush(root, &settings, &[Sdk::Python]);
+        let holder = state::open_private(&root.join("upload.lock")).unwrap();
+        holder.lock().unwrap();
+        run(root, &settings).unwrap();
+        assert!(kinds(&received).is_empty());
+        assert_eq!(spool_dirs(root), ["pending"]);
+        holder.unlock().unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| run(root, &settings).unwrap());
+            }
+        });
+        assert_eq!(kinds(&received), ["active_today", "events", "usage_counts"]);
+    }
+
+    #[test]
+    fn data_of_an_interrupted_upload_is_deleted_unsent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = &tmp.path().join("state");
+        let (url, received) = receiver(Some("204 No Content"));
+        let settings = client(root, &url);
+        flush(root, &settings, &[Sdk::Python]);
+        // An uploader that was killed after its claim.
+        Spool::new(root, &url).claim().unwrap();
+        assert_eq!(spool_dirs(root), ["sending"]);
+        run(root, &settings).unwrap();
+        assert!(kinds(&received).is_empty());
+        assert!(spool_dirs(root).is_empty());
+    }
+
+    #[test]
+    fn an_opt_out_after_the_claim_sends_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = &tmp.path().join("state");
+        let (url, received) = receiver(Some("204 No Content"));
+        let settings = client(root, &url);
+        flush(root, &settings, &[Sdk::Python]);
+        let config = serde_json::json!({ "endpoint": url, "enabled": false });
+        std::fs::write(root.join("config.json"), config.to_string()).unwrap();
+        run(root, &settings).unwrap();
+        assert!(kinds(&received).is_empty());
+        assert!(spool_dirs(root).is_empty());
+    }
+
+    #[test]
+    fn activity_uses_only_these_counts_and_validates_all_keys() {
+        let mut item = DayCounts {
+            day: Utc::now().date_naive(),
+            backend: Backend::Cloud,
             counts: [("opt.exec.async".into(), 1)].into(),
         };
-        assert!(!CountReport::try_from(&batch).unwrap().has_activity);
-        batch.counts.insert("execution.wait".into(), 1);
-        assert!(CountReport::try_from(&batch).unwrap().has_activity);
-        batch.counts.remove("execution.wait");
-        batch.counts.insert("execution.start".into(), 1);
-        assert!(CountReport::try_from(&batch).unwrap().has_activity);
+        assert!(!CountReport::try_from(&item).unwrap().has_activity);
+        item.counts.insert("execution.wait".into(), 1);
+        assert!(CountReport::try_from(&item).unwrap().has_activity);
         for (key, n) in [
             ("unknown", 1),
             ("cli.exec", 1),
@@ -317,9 +514,9 @@ mod tests {
             ("file.upload", 0),
             ("file.upload", u64::MAX),
         ] {
-            batch.counts.insert(key.into(), n);
-            assert!(CountReport::try_from(&batch).is_err());
-            batch.counts.remove(key);
+            item.counts.insert(key.into(), n);
+            assert!(CountReport::try_from(&item).is_err());
+            item.counts.remove(key);
         }
     }
 
@@ -341,8 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn marker_rechecks_persisted_context_and_host_labels() {
-        use crate::telemetry::usage::schedule::Target;
+    fn marker_rechecks_flushed_context_and_host_labels() {
         let mut active = Active {
             day: Utc::now().date_naive(),
             context: Context::new(Sdk::Python, Backend::Cloud).unwrap(),
@@ -357,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn existing_daily_slots_without_target_still_emit_pure_markers() {
+    fn a_marker_without_target_carries_no_host_labels() {
         let id = Uuid::new_v4();
         let active = Active {
             day: Utc::now().date_naive(),

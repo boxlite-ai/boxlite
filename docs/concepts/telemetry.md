@@ -5,7 +5,7 @@ Cloud backends. Server-side operations under `boxlite serve` are excluded.
 The receiver gets a persistent user UUID, client and runtime versions,
 backend, CI classification, daily usage and sampled lifecycle events.
 Daily activity includes the client OS, architecture, system time zone
-when available and a flag when the uploader detects WSL2.
+when available and a flag when the client detects WSL2.
 
 The hosted receiver can retain full exit IP, country, subdivision, city
 and city coordinates without a fixed expiry. Each location describes the
@@ -13,14 +13,14 @@ network exit at upload time. A backfill retains its original operation dates.
 
 ## Choose the scope
 
-One OS user shares a [telemetry directory](#user-state), UUID, schedule and pending data across
+One OS user shares a [telemetry directory](#user-state), UUID, upload mark and pending data across
 the CLI and all SDKs. Local, self-hosted and Cloud clients use the same settings.
 Runtime options such as `--home`, `--config` and `BOXLITE_HOME` do not select a telemetry directory.
 
 ```text
-CLI preferences ──► config.json ──► client ──► local user state
-                        │                          │
-                        └────────► uploader ◄──────┘
+CLI preferences ──► config.json ──► client memory ──► local user state ──► receiver
+                        │                 flush              upload
+                        └── checked again at each flush and upload
 ```
 
 Reporting requires all three controls to allow it.
@@ -45,7 +45,7 @@ boxlite telemetry enable
 
 `status` prints the effective state, any disable reason, the user directory, receiver URL and source, and interval.
 
-`disable` clears unconfirmed data and keeps the user UUID. `enable` changes only the saved user preference.
+`disable` deletes data not yet uploaded and keeps the user UUID. `enable` changes only the saved user preference.
 Neither command saves environment overrides.
 
 The CLI updates `config.json` atomically. Missing fields and a missing file use the defaults below.
@@ -77,11 +77,11 @@ runtimes, including the default runtime used by `SimpleBox`.
 | C | `boxlite_set_telemetry_enabled(0)` | `boxlite_set_telemetry_enabled(1)` |
 
 The SDK switch defaults to enabled and never writes a preference.
-Disabling it stops new records and upload launches in this process.
+Disabling it stops new records in this process and discards calls not yet flushed.
 
-Work already started can finish. Other clients can continue to use the
-shared queue. Re-enabling checks the schedule on the next record and
-skips activities during the pause.
+An upload already started can finish. Other processes continue to use the
+shared files. Re-enabling records from the next call and skips activities
+during the pause.
 
 ## Choose the receiver
 
@@ -93,7 +93,7 @@ The CLI, local and remote SDKs use the first configured destination in this orde
 | 2 | `endpoint` in the user telemetry directory’s `config.json` | All clients sharing that directory |
 | 3 | `https://telemetry.boxlite.ai/v1/sdk-usage` | Default when both overrides are absent |
 
-The client checks reporting settings before recording and sending. To change the receiver for
+The client checks reporting settings before each flush and each upload. To change the receiver for
 one shell session, run the following before creating a runtime.
 
 ```sh
@@ -139,15 +139,15 @@ Switching from HTTPS to HTTP also changes the destination.
 
 ## Delivery and retention
 
-The client retains pending counts through idle days. Each frozen count batch
-and each sealed journal gets one upload attempt.
+Flushed counts and events wait in the user directory through idle days.
+Each upload attempt takes everything flushed so far and is made once.
 
 A timeout, lost response or non-204 status discards that data. A client that
 is offline or blocked from the receiver therefore under-reports.
 
-Storage errors, an
-unavailable helper, a full disk or never using the client again can also leave
-data unreported. The client does not migrate old SQLite event queues.
+Calls still in memory are lost when a process is killed or crashes, up to one
+minute of them. Storage errors, a full disk or never using the client again
+can also leave data unreported. The client does not migrate old SQLite event queues.
 
 ## Usage protocol v1
 
@@ -155,31 +155,30 @@ Send `POST /v1/sdk-usage` with the required JSON field `"v": 1`.
 The receiver rejects missing, non-integer and unsupported versions with
 HTTP 400. The user identifier remains a UUID v4. The event-only endpoint
 `POST /v1/events` expects a different body and returns a 202 receipt with
-accepted, duplicate and filtered totals. The usage sender requires 204
+accepted, duplicate and filtered totals. The usage client expects 204
 after commit. Changing the URL alone cannot translate between the two.
 
 ```text
-first active call  ──► POST active_today ──► 204
-counter delta      ──► POST usage_counts ──► 204 ──► acknowledge counters
-sampled operations ──► POST events ─────────► 204 ──► remove sealed journal
+active clients     ──► POST active_today ──► 204
+summed counts      ──► POST usage_counts ──► 204
+sampled operations ──► POST events ─────────► 204
 ```
 
 The [feature registry](../../src/boxlite/src/telemetry/usage/features.tsv)
 defines 150 shared keys. There are 49 actions, 36 queries and 65 options.
-Within a counter layout each line number is permanent. Append new rows
-only. A change in slot order requires a distinct file name and layout tag.
+Counts are stored and sent by name, so the order of rows carries no meaning.
 
 Actions (A) and queries (Q) both activate daily usage. Options (O) describe
 successful calls and cannot activate a day by themselves.
 Registering a key does not enable collection.
 
-A system user shares one random UUID across backends. On each UTC day the
-first active call for each client and backend pair triggers its own
-`active_today` upload. Python, Node.js, Go, Rust, C and CLI each track
+A system user shares one random UUID across backends. On each UTC day each
+client and backend pair with an active call gets its own
+`active_today` request, sent with the next upload. Python, Node.js, Go, Rust, C and CLI each track
 `local`, `self_hosted` and `cloud` independently. A Go call through C
-belongs to Go. Processes sharing the user state share the same daily slots.
+belongs to Go. Processes sharing the user state share the same daily markers.
 Changing versions or switching between two self-hosted URLs does not
-create another slot. For example, the first successful `box.list` counts
+create another marker. For example, the first successful `box.list` counts
 as activity even if that client never creates a Box.
 
 CLI uses `source=cli` and `cli_version`, omitting
@@ -188,7 +187,7 @@ SDK fields. The service counts distinct UUIDs in each requested dimension.
 Only `active_today` reports the client environment, including for remote
 backends. The client supplies the build target OS (`linux`, `macos`,
 `windows` or `unknown`) and architecture (`x86_64`, `aarch64` or `unknown`).
-The detached uploader adds the system IANA time zone when available and
+The uploading process adds the system IANA time zone when available and
 `wsl2: true` only when it detects WSL2 on Linux. Time zone does not change
 the UTC day or determine location.
 
@@ -201,7 +200,7 @@ The label neither disables collection nor changes daily deduplication.
 ### Backend classification
 
 `backend` describes the runtime used by a successful client API call.
-The sender sets it on each daily marker, count row and trace event.
+The client sets it on each daily marker, count row and trace event.
 The telemetry destination, client language and network location do not
 determine this value.
 
@@ -217,7 +216,7 @@ The Cloud check compares scheme, host and effective port. Paths do not
 affect it.
 
 A local `boxlite serve` reached over HTTP counts as
-`self_hosted`. The sender reports the label only, keeping the URL private.
+`self_hosted`. The client reports the label only, keeping the URL private.
 
 One user lists boxes once through Python and once through the CLI on the same backend and UTC day.
 These first calls produce two daily markers and a combined `box.list` total of two.
@@ -272,18 +271,17 @@ reports Python Cloud activity. Two more requests deliver earlier local data.
 }]
 ```
 
-The first-use marker goes out before the helper opens the backlog.
-After that attempt the helper checks previous UTC days. Periodic uploads
-include the current day. Each nonempty component has its own POST and
-acknowledgement, so a rejected count upload still allows trace delivery.
+One upload sends its requests together: a marker per client and backend
+not yet reported that day, one count request and one event request.
+Each nonempty component has its own POST and acknowledgement, so a rejected
+count upload still allows trace delivery.
 The receiver records each request's trusted ingress location separately.
 
-Each of up to 128 rows in `usage_counts` reports positive increments for
+Each row in `usage_counts` reports positive increments for
 one UTC day and backend. A new `batch_id` identifies
-each frozen delta. Store it once per installation and sum batches.
+each row. Store it once per installation and sum batches.
 
-A client sends each batch once. Only an uploader interrupted before the
-response sends it again, with the same ID and contents, including the operation day. The first
+A client sends each batch once and never repeats it. The first
 accepted request fixes each marker or batch's receipt time and location.
 
 Use exactly one of `active_today`, `usage_counts` and `events` per request.
@@ -293,14 +291,15 @@ day, activity flag or counts rejects the whole request with HTTP 400.
 The receiver must
 accept this format before clients start uploading.
 
-The producer resolves all keys against the shared registry before opening
-or updating a counter page. One unknown key skips the entire call.
-The uploader validates registered names and positive values.
+A call resolves all keys against the shared registry before recording any
+of them. One unknown key skips the entire call.
+
+The upload validates registered names and positive values again.
 It sets `has_activity` if any increment in that batch is class A or Q.
 
 Each public operation submits its counters and any sampled events together.
-They use the same UTC timestamp and one scheduling decision. A journal
-failure does not cancel the counters or daily activity.
+They use the same UTC timestamp. A failure to store events
+does not cancel the counters or daily activity.
 
 Events never activate a user. Deduplicate them by UUID and event ID.
 
@@ -323,12 +322,11 @@ source Box ID. It skips the trace if that ID is invalid.
 
 Command execution contributes counters
 such as `execution.start` and `execution.wait`. The client omits individual
-execution records, durations and exit codes, including when reading pending
-journals.
+execution records, durations and exit codes.
 Limit the uncompressed UTF-8 events array including punctuation to
 4,194,304 bytes.
 
-Sample whole Box groups within a snapshot using random
+Sample whole Box groups within an upload using random
 local references. Omit oversized groups. Count successful calls regardless
 of sampling.
 
@@ -344,195 +342,128 @@ on a local filesystem with working locks.
 Keep this directory across SDK upgrades. Exclude it from machine images
 to avoid copying one user's UUID to other machines.
 
-Each destination stores one 4 KiB mmap file per UTC day and backend.
-The files are `local.v3.mmap`, `self_hosted.v3.mmap` and `cloud.v3.mmap`.
-Unclassified backends use `unknown.v3.mmap`. The `BLCOUNT3` header and
-matching file names such as `local.v3.pending` and `local.v3.ack` keep
-counter layouts separate. The HTTP protocol stays at version 1.
+The directory holds these files.
+
+| File | Content | Written by |
+| --- | --- | --- |
+| `config.json` | The saved preference, receiver and interval | The CLI |
+| `identity.json` | The user UUID | The first flush or upload |
+| `salt.json` | The private seed for Box references | The first flush with an event |
+| `spool/<receiver>/pending/counts.json` | One JSON object: summed counts per UTC day and backend, and that day's active clients | Every flush |
+| `spool/<receiver>/pending/trace.jsonl` | One Box event per line, at most 4 MiB | Every flush with events |
+| `spool/<receiver>/sending/` | The data one upload attempt claimed | The uploading process |
+| `upload.json` | Per receiver: the next upload time and the daily markers already sent | The uploading process |
+| `spool.lock`, `upload.lock` | Lock files, see [Sharing between processes](#sharing-between-processes) | Flushes and uploads |
+| `notice.json` | The CLI notice was shown | The interactive CLI |
+
+`<receiver>` is a digest of the receiver URL. `counts.json` looks like this.
+
+```json
+{
+  "counts": [
+    {"day": "2026-12-25", "backend": "cloud", "counts": {"box.create": 2, "box.list": 5}}
+  ],
+  "active": [
+    {"day": "2026-12-25", "source": "sdk", "sdk": "python", "sdk_version": "0.17",
+     "runtime_version": "0.17", "backend": "cloud", "ci": "no", "os": "linux", "arch": "x86_64"}
+  ]
+}
+```
 
 For example, Python and CLI each create one Cloud Box.
-Both increment `box.create` in the same file, yielding a total of two.
-They share one acknowledgement, so generic counts cannot distinguish the clients.
+Both add to `box.create` in the same row, yielding a total of two.
+Generic counts cannot distinguish the clients.
 
-Producers increment registered counters atomically. The sender reads each counter
-atomically, so a call that changes several counters can straddle two
-snapshots. The next upload covers any increments after each counter was read.
+A Box event carries a reference derived from the private seed, the client's
+resource namespace and the Box ID. The namespace comes from the local
+resource directory, or the remote URL and routing prefix. These values and
+the raw ID stay on the machine.
 
-Each producer can reuse its counter mapping for up to one second. Each call
-checks the reporting controls, destination and UTC day. Counter writes also
-check the mapping's link count.
+### Recording, flushing and uploading
 
-The periodic deadline expires the cache.
-Disabling collection from the CLI unlinks pending files.
-
-The trace journal uses a private random seed to derive a stable Box
-reference within a resource namespace. All clients and backends append to one
-`active.jsonl` per destination and UTC day. Each line carries its own dimensions.
-
-For each destination, producers share a 4 MiB trace budget per reporting
-period. The client reserves one byte for the opening JSON array bracket.
-Both the active file and total new lines in a period are limited to
-4,194,303 bytes.
-
-The locked `trace.bytes` counter tracks reservations across
-processes, midnight and file rotation. A failed write can consume its reservation.
-
-Only a claim that advances the periodic deadline resets the budget, even if
-the upload later fails. A daily marker alone or an acknowledgement does not.
-
-Once full, the client drops new trace lines and continues counting and checking
-deadlines. Unsent files from earlier periods still count toward the
-[user storage budget](#local-limits-and-release-checks).
-
-Each writer locks the file and
-checks that it still names the active journal before appending. The sender
-seals it as `sealed.jsonl`.
-
-Later writes go to a new active journal while
-the sender processes the sealed file. Recovery skips incomplete lines.
-
-At UTC midnight the next write selects a new series. Pending days remain
-eligible regardless of time offline. Each `*.mmap` file has a random
-identifier that binds its local snapshots to that mapping. The identifier
-stays on the client. Only the batch UUID identifies uploaded increments.
-
-The uploader holds `sender.lock` and subtracts each confirmed `.ack` value
-from the mapped total. Before POST it saves the difference, batch UUID and
-ending snapshot to `.pending`. After the response, whatever its status, it saves that snapshot to `.ack`
-before deleting `.pending`. An uploader interrupted before the response reuses the saved batch. If the ack
-already matches the saved end, cleanup resumes without resending.
-
-For example, reading 100 with 60 confirmed sends 40. If the live value
-reaches 120 before the response, the next delta is 20. An accepted historical upload
-can send that remainder immediately in a second request. A settled
-historical file with unchanged totals is removed. Upload times can slip
-while clients are idle, so deltas describe actual snapshots, not fixed
-hourly windows.
-
-First use requests bypass the interval. With a six-hour period, Python
-embedded at 09:00, Python Cloud at 09:30 and CLI Cloud at 10:00 each
-trigger a request. The next shared snapshot is due at 15:00 UTC.
-
-The uploader claims the daily slot before HTTP. A failed attempt discards
-the counts it carried. Later increments go out with the next upload.
-
-A batch with `has_activity` can recover activity for the UUID, UTC day
-and backend only. It cannot identify which client missed a marker.
-
-### Shared scheduling
-
-Each client checks whether an upload is due when recording usage. Clients
-share a persisted deadline and use short leases to avoid redundant launches.
-
-Each daily slot and receiver deadline stores its launch timestamp in `schedule.json`.
-Two Python Cloud processes share the same first-use lease.
-On the same UTC day it suppresses repeat launches for ten seconds, even if startup fails.
+A recording call only adds to memory under a mutex. It reads no file, takes
+no file lock and makes no network request.
 
 ```text
-Time    Python A                Python B                  Uploader
-0 s     lock, stamp, unlock
-        launch ─────────────────────────────────────────► exits before claim
-1 s                             see stamp, skip
-10 s                            lock, stamp, unlock
-                                launch ─────────────────► claim in schedule.json
-                                                          POST active_today
-11 s    see attempted slot, skip
+ process A                         process B
+ caller threads                    caller threads
+   │ count / operation               │
+   ▼ memory only                     ▼
+ ┌───────────┐                     ┌───────────┐
+ │ recorder  │                     │ recorder  │
+ └─────┬─────┘                     └─────┬─────┘
+       │ flush thread: 60 s, full queue, close, exit
+       ▼                                 ▼
+   spool.lock ─► check opt-out, merge counts.json, append trace.jsonl
+                              │
+                 upload due?  │  upload.lock: one winner
+                              ▼
+   1  rename pending/ to sending/, deleting an older sending/
+   2  write upload.json
+   3  check opt-out, send all requests together, 8 s in total
+   4  delete sending/, accepted or not
 ```
 
-| Coordination file | What it protects |
+Each process has one recorder per telemetry directory, shared by all its
+runtimes and resource handles. The first recorded call starts one thread
+named `boxlite-telemetry`. Creating a runtime starts none.
+
+The thread flushes memory to the spool when one of these happens.
+
+| Trigger | Detail |
 | --- | --- |
-| `writers.lock`, `state.lock` | Preference changes exclude ordinary writers and uploader bookkeeping during cleanup |
-| `init.lock` | Initialize counter files and salt |
-| `schedule.lock` | Serialize registration, launch leases, claims and deadline updates |
-| `marker.lock`, `sender.lock` | Serialize marker requests separately from count and trace uploads |
-| `active.jsonl`, `trace.bytes` | Coordinate appends with sealing and enforce the shared period budget |
+| Timer | Every 60 seconds |
+| Full queue | Queued events reach 4 MiB. Events that do not fit are dropped; their counts are kept |
+| Close | The last runtime or handle of the process using this recorder is dropped |
+| Exit | A process exit hook runs. Go programs skip such hooks, so close the runtime |
 
-A recording call never waits indefinitely for these files. The uploader and
-the CLI wait without the limits below.
+A flush merges its counts into `counts.json` with a temporary file and a
+rename, so the file is always one complete JSON object. An unreadable
+`counts.json` is replaced by the new increments. Event lines are appended only while
+`trace.jsonl` stays within 4 MiB, and the rest are dropped.
 
-| File | A recording call waits | On timeout |
-| --- | --- | --- |
-| `init.lock` | Until 4 ms after the public call began | Creates the counter file or salt itself; the count is kept |
-| `active.jsonl`, `trace.bytes` | Until 4 ms after the public call began | Drops the trace line; the count is kept |
-| `schedule.lock` | Up to 250 ms, because a missed registration delays a daily marker | Skips registration and does not wait for this lock for 30 seconds |
+After each flush the thread uploads if `upload.json` has no entry for the
+receiver or its next time has passed. A new installation therefore uploads at
+its first flush. The default interval is 24 hours.
 
-A `schedule.json` that cannot be parsed is treated as missing and replaced by
-the next registration. This can repeat one daily marker.
+The upload writes `upload.json` before any network request. A failed,
+timed-out or interrupted upload is therefore not repeated, and its data is deleted.
+The data left by an interrupted upload is deleted unsent by the next one.
 
-The interactive CLI publishes its notice marker atomically without a separate lock file.
-Creating a runtime adds no timer thread. If a deadline passes during idle
-time, delivery waits for the next record, even if the process stays open.
-
-```text
-SDKs and CLI ──► mmap counters and JSONL
-      │                       │
-      └─► schedule.json       │
-              │               │
-              └─► Uploader ◄──┘
-                     │
-                     └─► HTTP receiver
-```
-
-The schedule keeps a deadline per destination digest, separate from daily
-activity. For example, first use at 23:00 UTC sets a 24-hour deadline at
-23:00 the following day. Midnight resets only the daily activity slots.
-
-If the deadline coincides with first use, the sender sends the daily marker
-first, then includes today's increments in separate data requests.
-
-The next client checks the persisted deadline and catches up once, even
-after several idle days. The next period starts when the sender claims it.
-Changing the interval recalculates the deadline from the same starting time.
-
-### What happens before a call returns
-
-Each enabled client writes to the local user directory on the calling
-thread. Contention and slow storage can affect the call's latency.
-
-Clients
-derive a namespace from the local resource directory or the remote URL and
-routing prefix. They apply a user-specific salt to the Box reference before
-appending it. These paths and routing values stay local.
-
-The client starts a detached sender when needed and uses a short-lived
-thread to wait for that child. The calling thread does not wait for HTTP.
-
-Local writes are best effort across a crash. The sender syncs its claim
-before HTTP and saves acknowledgements separately.
-
-The sender checks the destination and opt-out again before sending.
+Each request has a 3-second timeout and the whole upload has 8 seconds.
 Redirects and automatic HTTP retries are disabled.
+The upload checks the destination and opt-out again before sending.
 
-A timeout, lost
-response or non-204 status discards the affected counts or traces.
-A refused batch would be refused again and hold back every later one.
-An attempted marker consumes its daily slot even on failure.
+A client or backend first used after that day's upload gets its marker
+with the next upload, carrying its own UTC day. Its counts carry
+`has_activity` for that day. A batch with `has_activity` can recover activity
+for the UUID, UTC day and backend only.
 
-Build the debug helper with `make build:telemetry`. For releases,
-`make build:telemetry PROFILE=release` builds
-`target/telemetry/boxlite-telemetry-upload`. Runtime packages and single-file
-clients use this size-optimized helper. Its Cargo profile aborts on panic
-and applies only to the uploader build. The CLI and SDKs keep their normal
-release settings.
+A closing client and an exiting process wait for the thread, for at most 10
+seconds. The wait is a few milliseconds unless an upload is due. With an
+unreachable receiver it is about 3 seconds, once per interval.
 
-A missing helper leaves pending records on disk.
-It never re-executes a host Python, Node.js or Go program.
-For a client invoked as `./client`, a relative image path must resolve to
-the running executable before the launcher can use its absolute directory.
-The directory and helper must still pass ownership and permission checks.
-A single-file release needs no separate uploader installation. The launcher
-prefers a trusted sibling or a helper under `runtime/`, then reuses a
-complete VM cache if it contains the matching uploader.
+A forked child inherits the parent's memory but not its thread. Handles
+inherited from the parent record nothing in the child, and the child's exit
+does not wait. A runtime created in the child records normally.
 
-With no usable copy, the client extracts only the embedded uploader into
-`boxlite/uploaders/<version-commit-hash>/` under the local data directory.
-The client closes its private temporary file before publishing it by atomic
-rename. VM discovery uses a separate `boxlite/runtimes/` cache and may
-later extract a second copy of the uploader.
+### Sharing between processes
 
-Concurrent clients can publish together. Cleanup takes an exclusive lock
-and uses the runtime cache expiry rules. If the cleaner still holds the
-lock after a 1 ms retry budget, the client leaves the upload pending.
+| Lock file | Held by | For how long |
+| --- | --- | --- |
+| `spool.lock` | A flush, an upload's rename, and `boxlite telemetry disable` | One local file update |
+| `upload.lock` | The one uploading thread on the machine | One upload, at most 8 seconds |
+
+No recording call takes either lock. A flush waits for `spool.lock`, and
+a thread that finds `upload.lock` taken skips the upload.
+
+`boxlite telemetry disable` saves the preference, then deletes `spool/`
+under `spool.lock`. A flush reads the preference under the same lock, so
+nothing is written afterwards. A request already in flight is not recalled.
+
+The interactive CLI publishes its notice marker atomically without a lock file.
+
+### What a call counts
 
 A streamed download counts once when the backend returns a stream.
 Failure to open it does not count. Dropping the stream or encountering
@@ -560,62 +491,50 @@ Make test and coverage targets export `BOXLITE_TELEMETRY=off`. CLI fixtures
 that clear the environment restore this opt-out.
 
 Rust library unit tests
-compile out normal producers and use explicit temporary writers. Telemetry
+compile out normal producers and uploads, and use explicit temporary directories. Telemetry
 integration tests run their clients with isolated user directories and
 loopback receivers. When running other tests directly, set
 `BOXLITE_TELEMETRY=off` in the test environment.
 
 ## Measuring the cost of recording
 
-Run `make test:telemetry:latency` on an idle host. The release test waits
-for 100 separate processes to be ready before releasing each group. It
-measures elapsed time in the calling thread from constructing the Rust
-usage handle through recording one successful execution. The target is
-under 5 ms for every sample. It excludes process startup, process exit,
-the execution itself and the detached upload.
+Run `make test:telemetry:latency` on an idle host. The release test starts
+5 processes with 20 threads each and releases them together. Each thread
+records 50 calls and measures every call in the calling thread.
 
-The test starts with empty user state, moves the first day's files and
-schedule back one UTC day, then repeats with an existing daily marker.
-A loopback receiver checks the user ID, daily markers, backfill and totals.
-Run the test several times. Report the maximum and number over budget
-alongside percentiles. Filesystem stalls and OS preemption count toward
-the measured latency.
+The target is a 99th percentile under 1 ms. The test also checks that
+every one of the 5,000 counts reaches `counts.json`. It excludes process
+startup, the flush and the upload.
+
+Run the test several times and report the maximum alongside percentiles.
+OS preemption counts toward the measured latency.
 
 ## Local limits and release checks
 
-The client reserves journal space in 256 KiB chunks. It stops allocating
-journal chunks at a 64 MiB user budget and reserves another 16 MiB for
-counters, frozen batches and acknowledgements. These are admission thresholds. File
-system metadata and temporary files can affect actual disk usage. The
-uploader gives up after 250 ms of contention on its state lock. Producers
-do not acquire that lock. Check `boxlite telemetry status` for a local gap
-indicator. Disabling via CLI clears it and the
-pending data. It preserves the user identity and attempted daily slots.
+One process queues at most 4 MiB of events between flushes. One user stores
+at most 4 MiB of events per receiver between uploads, and one upload sends
+at most 4 MiB. Counts are not limited: they are one small object per receiver.
+
+Disabling via CLI deletes the pending data. It preserves the user identity
+and the upload mark.
 
 Runtime versions supply the version label for bindings
 built together. Independent SDK package versions are not detected.
 
-The sender owns the event names and feature registry. Adding or retiring
-a name requires no receiver release. Keep existing counter slots in place.
+The client owns the event names and feature registry. Adding or retiring
+a name requires no receiver release.
 Test an isolated package with a loopback
-receiver, verify its uploader is executable and cannot be replaced by
-other users, and confirm opt-out before enabling wider rollout.
+receiver and confirm opt-out before enabling wider rollout.
 
 The client matrix exercises Python, Node.js, Go, Rust, C and CLI tags
 against three backend settings. Embedded clients report `local`. REST
 clients report `self_hosted` or `cloud` according to the configured origin.
-For one user on one UTC day, the matrix expects 18 first-use markers,
-three count series and one distinct user. The client test selects origins
+For one user on one UTC day, the matrix expects 18 daily markers,
+three count rows per upload and one distinct user. The client test selects origins
 without calling a Cloud account.
-
-Run `make test:telemetry:embedded` to check a single-file release without
-a sibling helper. It verifies remote reporting, subsequent VM discovery
-and reuse of the complete cache. Run `make test:telemetry:embedded:latency`
-to include first extraction in the 100-process measurement. The regular
-`make test:telemetry:latency` target uses a packaged sibling.
 
 Run `make test:telemetry` for both the client and CLI suites. They use
 loopback listeners and require no database or external service. Run
 `make test:unit:rust FILTER=telemetry` for the Rust unit tests. Also
 check each language distribution on its supported platforms. For rollback
-pause collection with `BOXLITE_TELEMETRY=off` and preserve the local queue.
+pause collection with `BOXLITE_TELEMETRY=off` and preserve the local files.

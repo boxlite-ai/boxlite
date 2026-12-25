@@ -79,8 +79,6 @@ pub mod vm_defaults {
 
 /// File naming patterns
 pub mod filenames {
-    pub(crate) const TELEMETRY_UPLOADER: &str = "boxlite-telemetry-upload";
-
     /// Lock file name
     pub const LOCK_FILE: &str = ".lock";
 }

@@ -1,18 +1,15 @@
 //! User-scoped daily usage, independent of the runtime's BoxLite home.
-mod budget;
 mod counts;
 mod events;
-mod launcher;
 mod operation;
 pub(crate) use operation::Operation;
 pub(crate) mod options;
 mod record;
-mod rotation;
-mod schedule;
+mod recorder;
+mod spool;
 mod state;
 mod upload;
 pub use state::directory;
-pub use upload::send;
 
 impl std::fmt::Debug for Usage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -20,21 +17,15 @@ impl std::fmt::Debug for Usage {
     }
 }
 
+/// Save the user's choice. Disabling also deletes everything not yet uploaded.
 pub fn set_user_preference(enabled: bool) -> std::io::Result<()> {
-    let state = state::State::acquire(&directory()?)?;
-    let _pause = state.pause_writers()?;
-    let preference = config::updated(&state.root, enabled)?;
-    state::save(&state.root.join(config::FILE), &preference)?;
-    let pending = state.root.join("pending");
+    let root = directory()?;
+    state::prepare(&root)?;
+    let preference = config::updated(&root, enabled)?;
+    state::save(&root.join(config::FILE), &preference)?;
     if !enabled {
-        if pending.try_exists()? {
-            std::fs::remove_dir_all(pending)?;
-        }
-        state.cancel_unclaimed()?;
-        let path = state.root.join("dropped");
-        if path.try_exists()? {
-            std::fs::remove_file(path)?;
-        }
+        // A flush checks the saved choice under the lock this takes.
+        spool::Spool::clear(&root)?;
     }
     Ok(())
 }
@@ -49,9 +40,8 @@ fn claim_notice_at(root: &std::path::Path) -> std::io::Result<bool> {
     if config::allowed(root)?.is_none() {
         return Ok(false);
     }
-    let now = std::time::Instant::now();
-    let state = state::State::producer(root, now, now)?;
-    let path = state.root.join("notice.json");
+    state::prepare(root)?;
+    let path = root.join("notice.json");
     if path.try_exists()? {
         return Ok(false);
     }
@@ -61,6 +51,7 @@ fn claim_notice_at(root: &std::path::Path) -> std::io::Result<bool> {
 use super::{Sdk, config};
 pub use counts::Backend;
 use counts::Context;
+use recorder::Recorder;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -72,14 +63,17 @@ pub struct Usage(Option<Arc<TelemetryProducer>>);
 /// The client that produced a record, shared by its runtime and resource handles.
 /// The backend URL's origin is only used to classify the client at construction.
 struct TelemetryProducer {
-    root: PathBuf,
+    recorder: Arc<Recorder>,
     context: Context,
-    target: schedule::Target,
+    target: spool::Target,
     namespace: String,
     recent: std::sync::Mutex<std::collections::VecDeque<uuid::Uuid>>,
-    series: std::sync::Mutex<Option<record::Series>>,
-    // Set when registration last timed out. Until then calls do not wait for it.
-    registration_retry: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl Drop for TelemetryProducer {
+    fn drop(&mut self) {
+        self.recorder.leave();
+    }
 }
 
 impl Usage {
@@ -115,7 +109,7 @@ impl Usage {
 
     fn producer(root: PathBuf, sdk: Sdk, url: Option<&str>, resources: &[u8]) -> Self {
         // Read the environment controls while the caller constructs its client,
-        // before any recording thread can need them.
+        // before the flush thread can need them.
         config::environment();
         let backend = match url {
             None => Backend::Local,
@@ -130,17 +124,19 @@ impl Usage {
                 _ => Backend::Unknown,
             },
         };
-        Self(Context::new(sdk, backend).map(|context| {
-            Arc::new(TelemetryProducer {
-                namespace: counts::digest(resources),
-                recent: Default::default(),
-                series: Default::default(),
-                registration_retry: Default::default(),
-                root,
-                context,
-                target: schedule::Target::current(),
-            })
-        }))
+        let Some(context) = Context::new(sdk, backend) else {
+            return Self::default();
+        };
+        let Some(recorder) = Recorder::shared(&root) else {
+            return Self::default();
+        };
+        Self(Some(Arc::new(TelemetryProducer {
+            namespace: counts::digest(resources),
+            recent: Default::default(),
+            recorder,
+            context,
+            target: spool::Target::current(),
+        })))
     }
 }
 
@@ -183,7 +179,8 @@ mod origin_tests {
             (Some("file:///tmp/test"), Backend::Unknown),
             (Some("invalid"), Backend::Unknown),
         ] {
-            let producer = Usage::producer("/tmp".into(), Sdk::Go, url, &[]).0.unwrap();
+            let usage = Usage::producer("/tmp".into(), Sdk::Go, url, &[]);
+            let producer = usage.0.as_ref().unwrap();
             assert_eq!(producer.context.backend, backend);
             assert_eq!(producer.context.sdk, Some(Sdk::Go));
         }

@@ -124,7 +124,3 @@ build\:apps\:cloud-app-supervisor:
 build\:apps\:cloud-app-artifacts:
 	@$(MAKE) build:apps:cloud-app-supervisor
 	@cp apps/api/src/cloud-app/agent/*.md apps/dist/apps/cloud-app-artifacts/
-
-PHONY_TARGETS += build\:telemetry
-build\:telemetry:
-	@cargo build -p boxlite --no-default-features --bin boxlite-telemetry-upload $(if $(filter release,$(PROFILE)),--profile telemetry)

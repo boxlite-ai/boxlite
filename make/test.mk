@@ -1179,16 +1179,6 @@ PHONY_TARGETS += test\:telemetry\:client
 test\:telemetry\:client:
 	@cargo test -p boxlite --no-default-features --features rest --test telemetry_usage --test telemetry_runtime
 
-PHONY_TARGETS += test\:telemetry\:embedded
-test\:telemetry\:embedded: runtime
-	@cmp target/telemetry/boxlite-telemetry-upload target/release/runtime/boxlite-telemetry-upload
-	@BOXLITE_TEST_UPLOADER="$(CURDIR)/target/telemetry/boxlite-telemetry-upload" \
-		cargo test --release -p boxlite --features rest --test telemetry_usage -- --ignored embedded_uploader_
-
-PHONY_TARGETS += test\:telemetry\:embedded\:latency
-test\:telemetry\:embedded\:latency: runtime
-	@BOXLITE_TEST_EMBEDDED_UPLOAD=1 cargo test --release -p boxlite --features rest --test telemetry_usage -- --ignored --exact latency_budget --nocapture
-
 PHONY_TARGETS += test\:telemetry\:latency
 test\:telemetry\:latency:
 	@BOXLITE_DEPS_STUB=1 cargo test --release -p boxlite --no-default-features --features rest --test telemetry_usage -- --ignored --exact latency_budget --nocapture

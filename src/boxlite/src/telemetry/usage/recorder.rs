@@ -1,0 +1,486 @@
+//! One per process and telemetry directory. Calls add to memory under a mutex.
+//! One thread moves memory to the shared spool every minute, when the trace
+//! queue is full, and when asked to drain, then uploads if an upload is due.
+use chrono::{DateTime, Utc};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, Once,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use super::{
+    counts::{Context, Slots},
+    events::{LIMIT, Trace},
+    spool::{Active, Counts, Spool, Target},
+    state, upload,
+};
+use crate::telemetry::{GENERATION, config, event::Event};
+
+const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+/// The longest a closing client or an exiting process waits for the thread.
+pub(super) const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct Memory {
+    counts: Counts,
+    // `box_ref` holds the client's own reference until a flush salts it.
+    traces: Vec<Trace>,
+    trace_bytes: usize,
+    // Set when an event did not fit, so the thread flushes at once.
+    full: bool,
+    // Data recorded before an in-process opt-out is never flushed.
+    generation: u64,
+    running: bool,
+    draining: bool,
+}
+
+impl Memory {
+    fn is_empty(&self) -> bool {
+        self.counts.is_empty() && self.traces.is_empty()
+    }
+
+    fn discard_if_disabled(&mut self) {
+        let generation = GENERATION.load(Ordering::Relaxed);
+        if self.generation != generation {
+            self.take();
+            self.generation = generation;
+        }
+    }
+
+    fn take(&mut self) -> (Counts, Vec<Trace>) {
+        self.trace_bytes = 0;
+        self.full = false;
+        (
+            std::mem::take(&mut self.counts),
+            std::mem::take(&mut self.traces),
+        )
+    }
+}
+
+pub(super) struct Recorder {
+    root: PathBuf,
+    // A forked child inherits this memory but not the thread.
+    owner: u32,
+    interval: Duration,
+    memory: Mutex<Memory>,
+    wake: Condvar,
+    drained: Condvar,
+    clients: AtomicUsize,
+}
+
+static RECORDERS: Mutex<Vec<Arc<Recorder>>> = Mutex::new(Vec::new());
+static REGISTRY_OWNER: AtomicU32 = AtomicU32::new(0);
+
+// Another thread may have held the registry when this process was forked.
+fn registry() -> Option<MutexGuard<'static, Vec<Arc<Recorder>>>> {
+    let pid = std::process::id();
+    let guard = if REGISTRY_OWNER.load(Ordering::Relaxed) == pid {
+        RECORDERS.lock().ok()?
+    } else {
+        let guard = RECORDERS.try_lock().ok()?;
+        REGISTRY_OWNER.store(pid, Ordering::Relaxed);
+        guard
+    };
+    Some(guard)
+}
+
+extern "C" fn drain_at_exit() {
+    let deadline = Instant::now() + SHUTDOWN_WAIT;
+    let Some(recorders) = RECORDERS.try_lock().ok().map(|list| list.clone()) else {
+        return;
+    };
+    for recorder in recorders {
+        recorder.drain(deadline);
+    }
+}
+
+impl Recorder {
+    fn new(root: &Path, interval: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            root: root.to_owned(),
+            owner: std::process::id(),
+            interval,
+            memory: Default::default(),
+            wake: Condvar::new(),
+            drained: Condvar::new(),
+            clients: AtomicUsize::new(0),
+        })
+    }
+
+    /// The recorder of this process for `root`, joined as one more client.
+    pub fn shared(root: &Path) -> Option<Arc<Self>> {
+        let mut recorders = registry()?;
+        let pid = std::process::id();
+        let position = recorders
+            .iter()
+            .position(|item| item.owner == pid && item.root == root);
+        let recorder = match position {
+            Some(position) => recorders[position].clone(),
+            None => {
+                let recorder = Self::new(root, FLUSH_INTERVAL);
+                recorders.push(recorder.clone());
+                recorder
+            }
+        };
+        recorder.clients.fetch_add(1, Ordering::Relaxed);
+        Some(recorder)
+    }
+
+    /// A client closed. The last one flushes, since a host such as Go exits
+    /// without running exit hooks.
+    pub fn leave(&self) {
+        if self.clients.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.drain(Instant::now() + SHUTDOWN_WAIT);
+        }
+    }
+
+    pub fn record(
+        self: &Arc<Self>,
+        context: &Context,
+        target: &Target,
+        slots: &Slots,
+        events: Vec<Event>,
+        now: DateTime<Utc>,
+    ) {
+        if self.owner != std::process::id() {
+            return;
+        }
+        let Ok(mut memory) = self.memory.lock() else {
+            return;
+        };
+        memory.discard_if_disabled();
+        let day = now.date_naive();
+        for key in slots.keys() {
+            memory.counts.add(day, context.backend, key, 1);
+        }
+        let known = |item: &Active| item.day == day && item.context == *context;
+        if slots.active() && !memory.counts.active.iter().any(known) {
+            memory.counts.active.push(Active {
+                day,
+                context: context.clone(),
+                target: Some(target.clone()),
+            });
+        }
+        for event in events {
+            let trace = Trace {
+                context: context.clone(),
+                event,
+            };
+            let size = serde_json::to_vec(&trace).map_or(usize::MAX, |line| line.len() + 1);
+            if memory.trace_bytes.saturating_add(size) > LIMIT {
+                memory.full = true;
+                continue;
+            }
+            memory.trace_bytes += size;
+            memory.traces.push(trace);
+        }
+        if !memory.running {
+            memory.running = self.start();
+        }
+        if memory.full {
+            self.wake.notify_one();
+        }
+    }
+
+    fn start(self: &Arc<Self>) -> bool {
+        static EXIT_HOOK: Once = Once::new();
+        // SAFETY: the hook is a plain function that takes no arguments.
+        EXIT_HOOK.call_once(|| unsafe {
+            libc::atexit(drain_at_exit);
+        });
+        let recorder = self.clone();
+        std::thread::Builder::new()
+            .name("boxlite-telemetry".into())
+            .spawn(move || recorder.run())
+            .is_ok()
+    }
+
+    fn run(&self) {
+        loop {
+            let (counts, traces) = {
+                let Ok(memory) = self.memory.lock() else {
+                    return;
+                };
+                let waiting = |memory: &mut Memory| !memory.draining && !memory.full;
+                let Ok((mut memory, _)) =
+                    self.wake.wait_timeout_while(memory, self.interval, waiting)
+                else {
+                    return;
+                };
+                memory.discard_if_disabled();
+                memory.take()
+            };
+            if let Err(err) = self.flush(counts, traces) {
+                tracing::debug!(kind = ?err.kind(), "usage not flushed");
+            }
+            let Ok(mut memory) = self.memory.lock() else {
+                return;
+            };
+            if memory.draining {
+                memory.draining = false;
+                // Calls that arrived during the flush keep the thread alive.
+                memory.running = !memory.is_empty();
+                self.drained.notify_all();
+                if !memory.running {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn flush(&self, counts: Counts, mut traces: Vec<Trace>) -> io::Result<()> {
+        let Some(settings) = config::allowed(&self.root)? else {
+            return Ok(());
+        };
+        if !counts.is_empty() || !traces.is_empty() {
+            state::prepare(&self.root)?;
+            // Counts and daily activity survive a missing or damaged seed.
+            match state::Salt::load(&self.root) {
+                Ok(salt) => {
+                    for trace in &mut traces {
+                        let own = trace.event.box_ref.take();
+                        trace.event.box_ref =
+                            own.map(|id| salt.reference("client", &id.to_string()));
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(kind = ?err.kind(), "traces not flushed");
+                    traces.clear();
+                }
+            }
+            let endpoint = settings.endpoint.as_str();
+            let allowed = || {
+                config::allowed(&self.root)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|now| now.endpoint == settings.endpoint)
+            };
+            Spool::new(&self.root, endpoint).write(allowed, &counts, &traces)?;
+        }
+        if cfg!(test) {
+            return Ok(());
+        }
+        upload::run(&self.root, &settings)
+    }
+
+    /// Ask the thread to flush now and wait until it has, or until `deadline`.
+    pub fn drain(&self, deadline: Instant) {
+        if self.owner != std::process::id() {
+            return;
+        }
+        let Ok(mut memory) = self.memory.lock() else {
+            return;
+        };
+        if !memory.running {
+            return;
+        }
+        memory.draining = true;
+        self.wake.notify_one();
+        while memory.draining {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return;
+            };
+            let Ok((guard, _)) = self.drained.wait_timeout(memory, left) else {
+                return;
+            };
+            memory = guard;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telemetry::{ENDPOINT, Kind, Sdk, usage::counts::Backend};
+    use uuid::Uuid;
+
+    fn record(recorder: &Arc<Recorder>, keys: &[&str], events: usize) {
+        let context = Context::new(Sdk::Rust, Backend::Local).unwrap();
+        let now = Utc::now();
+        let events = (0..events)
+            .map(|_| Event::new(Kind::Create, Uuid::new_v4(), now))
+            .collect();
+        recorder.record(
+            &context,
+            &Target::current(),
+            &Slots::resolve(keys).unwrap(),
+            events,
+            now,
+        );
+    }
+
+    fn spool(recorder: &Recorder) -> Spool {
+        Spool::new(recorder.root(), ENDPOINT)
+    }
+
+    fn drain(recorder: &Recorder) {
+        recorder.drain(Instant::now() + SHUTDOWN_WAIT);
+    }
+
+    #[test]
+    fn a_call_only_writes_memory_and_a_drain_flushes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        let recorder = Recorder::new(&root, FLUSH_INTERVAL);
+        for _ in 0..3 {
+            record(&recorder, &["box.create"], 1);
+        }
+        assert!(!root.exists());
+        drain(&recorder);
+        let flushed = spool(&recorder).flushed();
+        assert_eq!(flushed.counts.counts[0].counts["box.create"], 3);
+        assert_eq!(flushed.counts.active.len(), 1);
+        assert_eq!(flushed.traces.len(), 3);
+        // The thread ended with nothing left, and the next call starts another.
+        assert!(!recorder.memory.lock().unwrap().running);
+        record(&recorder, &["box.create"], 0);
+        drain(&recorder);
+        assert_eq!(
+            spool(&recorder).flushed().counts.counts[0].counts["box.create"],
+            4
+        );
+    }
+
+    #[test]
+    fn the_timer_flushes_without_a_drain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recorder = Recorder::new(&tmp.path().join("state"), Duration::from_millis(20));
+        record(&recorder, &["box.list"], 0);
+        let started = Instant::now();
+        while spool(&recorder).flushed().counts.is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drain(&recorder);
+    }
+
+    #[test]
+    fn a_full_trace_queue_flushes_at_once_and_drops_the_overflow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recorder = Recorder::new(&tmp.path().join("state"), FLUSH_INTERVAL);
+        let context = Context::new(Sdk::Rust, Backend::Local).unwrap();
+        let line = serde_json::to_vec(&Trace {
+            context,
+            event: Event::new(Kind::Create, Uuid::new_v4(), Utc::now()),
+        })
+        .unwrap()
+        .len()
+            + 1;
+        let fits = LIMIT / line;
+        // One call past the limit: its count is kept and its event is dropped.
+        record(&recorder, &["box.create"], fits + 1);
+        let started = Instant::now();
+        while spool(&recorder).flushed().traces.is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "no early flush"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drain(&recorder);
+        let flushed = spool(&recorder).flushed();
+        assert_eq!(flushed.traces.len(), fits);
+        assert_eq!(flushed.counts.counts[0].counts["box.create"], 1);
+    }
+
+    #[test]
+    fn an_opt_out_before_the_flush_discards_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        let recorder = Recorder::new(&root, FLUSH_INTERVAL);
+        record(&recorder, &["box.create"], 1);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("config.json"), br#"{"enabled":false}"#).unwrap();
+        drain(&recorder);
+        assert!(!root.join("spool").exists());
+        assert!(!root.join("salt.json").exists());
+    }
+
+    #[test]
+    fn a_damaged_seed_keeps_counts_and_daily_activity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        state::prepare(&root).unwrap();
+        std::fs::write(root.join("salt.json"), b"corrupt").unwrap();
+        let recorder = Recorder::new(&root, FLUSH_INTERVAL);
+        record(&recorder, &["box.start"], 1);
+        drain(&recorder);
+        let flushed = spool(&recorder).flushed();
+        assert_eq!(flushed.counts.counts[0].counts["box.start"], 1);
+        assert_eq!(flushed.counts.active.len(), 1);
+        assert!(flushed.traces.is_empty());
+    }
+
+    #[test]
+    fn concurrent_calls_keep_every_count_and_event() {
+        const THREADS: usize = 20;
+        const CALLS: usize = 50;
+        let tmp = tempfile::tempdir().unwrap();
+        let recorder = Recorder::new(&tmp.path().join("state"), FLUSH_INTERVAL);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    for _ in 0..CALLS {
+                        record(&recorder, &["box.create"], 1);
+                    }
+                });
+            }
+        });
+        drain(&recorder);
+        let flushed = spool(&recorder).flushed();
+        assert_eq!(
+            flushed.counts.counts[0].counts["box.create"],
+            (THREADS * CALLS) as u64
+        );
+        assert_eq!(flushed.traces.len(), THREADS * CALLS);
+    }
+
+    #[test]
+    fn a_forked_child_neither_records_nor_waits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recorder = Recorder::new(&tmp.path().join("state"), FLUSH_INTERVAL);
+        record(&recorder, &["box.create"], 1);
+        // Hold the memory lock across the fork, as another thread could.
+        let held = recorder.memory.lock().unwrap();
+        // SAFETY: the child only calls the code under test and `_exit`.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            record(&recorder, &["box.create"], 1);
+            recorder.drain(Instant::now() + SHUTDOWN_WAIT);
+            recorder.leave();
+            // SAFETY: leave without running the parent's exit hooks.
+            unsafe { libc::_exit(0) };
+        }
+        drop(held);
+        let started = Instant::now();
+        let mut status = 0;
+        loop {
+            // SAFETY: `status` is a valid out pointer for this child.
+            let done = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if done == pid {
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                // SAFETY: the child is ours and still running.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                panic!("the forked child waited on the parent's recorder");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        drain(&recorder);
+        assert_eq!(
+            spool(&recorder).flushed().counts.counts[0].counts["box.create"],
+            1
+        );
+    }
+}

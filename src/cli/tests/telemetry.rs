@@ -339,10 +339,13 @@ fn telemetry_disable_preserves_identity_and_discards_pending_data() {
     cli(&home).arg("enable").assert().success();
     let uuid = r#""599dfba6-6874-4f83-b22c-61b1d6a5ffbf""#;
     fs::write(root.join("identity.json"), uuid).unwrap();
-    fs::create_dir(root.join("pending")).unwrap();
-    fs::write(root.join("pending/active.jsonl"), "pending").unwrap();
+    for dir in ["pending", "sending"] {
+        let dir = root.join("spool/receiver").join(dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("trace.jsonl"), "pending").unwrap();
+    }
     cli(&home).arg("disable").assert().success();
-    assert!(!root.join("pending").exists());
+    assert!(!root.join("spool").exists());
     assert_eq!(
         fs::read_to_string(root.join("identity.json")).unwrap(),
         uuid
