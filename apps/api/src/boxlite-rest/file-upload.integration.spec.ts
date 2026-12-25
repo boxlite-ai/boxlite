@@ -52,6 +52,7 @@ describe('Hosted file upload sessions', () => {
   let app: INestApplication
   let base: string
   let enabled: boolean
+  let suspended: boolean
   let oldRunner: boolean
   let createResponse: ((response: ServerResponse) => void) | undefined
   let patchResponse: ((response: ServerResponse) => void) | undefined
@@ -82,7 +83,11 @@ describe('Hosted file upload sessions', () => {
         }
       } else if (request.method === 'GET' || request.method === 'HEAD') {
         response
-          .writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+          .writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            ...(request.method === 'HEAD' ? { 'Upload-Offset': '3' } : {}),
+          })
           .end(request.method === 'HEAD' ? undefined : JSON.stringify({ state: 'receiving', next_offset: 3 }))
       } else if (request.method === 'PATCH' && patchResponse) {
         patchResponse(response)
@@ -106,7 +111,13 @@ describe('Hosted file upload sessions', () => {
         { provide: TunnelService, useValue: {} },
         RunnerProxyAgents,
         { provide: TypedConfigService, useValue: { get: () => enabled } },
-        { provide: OrganizationService, useValue: { findOne: async (id: string) => ({ id }) } },
+        {
+          provide: OrganizationService,
+          useValue: {
+            findOne: async (id: string) => ({ id, suspended }),
+            assertOrganizationIsNotSuspended: OrganizationService.prototype.assertOrganizationIsNotSuspended,
+          },
+        },
         {
           provide: OrganizationUserService,
           useValue: {
@@ -129,6 +140,7 @@ describe('Hosted file upload sessions', () => {
           if (credential !== 'Bearer caller' && credential !== 'Bearer reader') return false
           req.user = {
             organizationId: 'org-1',
+            organization: { id: 'org-1', suspended },
             userId: 'user-1',
             role: 'user',
             apiKey: {
@@ -155,6 +167,7 @@ describe('Hosted file upload sessions', () => {
 
   beforeEach(() => {
     enabled = true
+    suspended = false
     oldRunner = false
     createResponse = undefined
     patchResponse = undefined
@@ -515,6 +528,9 @@ describe('Hosted file upload sessions', () => {
       headers: { Authorization: 'Bearer caller' },
     })
     expect(head.status).toBe(200)
+    expect(head.headers.get('cache-control')).toBe('no-store')
+    expect(head.headers.get('upload-offset')).toBe('3')
+    expect(await head.text()).toBe('')
     expect(updateLastActivityAt).not.toHaveBeenCalled()
 
     received.length = 0
@@ -604,6 +620,65 @@ describe('Hosted file upload sessions', () => {
     const blockedMidReadiness = await create({})
     expect(blockedMidReadiness.status).toBe(403)
     expect(received).toHaveLength(0)
+  })
+
+  it('rejects suspended organizations on create, chunk append, and complete while keeping GET, HEAD, and DELETE available', async () => {
+    suspended = true
+    findBox.mockResolvedValueOnce({
+      id: 'box-id',
+      organizationId: 'org-1',
+      runnerId: 'runner-id',
+      autoResume: false,
+      state: 'started',
+      desiredState: 'started',
+    })
+
+    const created = await create({})
+    expect(created.status).toBe(403)
+    expect(await created.json()).toMatchObject({ code: 'permission_denied', message: 'Organization is suspended' })
+
+    const patched = await fetch(`${base}${canonicalRoot}/${uploadId}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: 'Bearer caller',
+        'Content-Type': 'application/octet-stream',
+        'Upload-Offset': '0',
+      },
+      body: Buffer.from([1, 2, 3]),
+    })
+    expect(patched.status).toBe(403)
+    expect(await patched.json()).toMatchObject({ code: 'permission_denied', message: 'Organization is suspended' })
+
+    const completed = await fetch(`${base}${canonicalRoot}/${uploadId}/complete`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer caller', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ total_bytes: 3 }),
+    })
+    expect(completed.status).toBe(403)
+    expect(await completed.json()).toMatchObject({ code: 'permission_denied', message: 'Organization is suspended' })
+    expect(received).toHaveLength(0)
+    expect(updateLastActivityAt).not.toHaveBeenCalled()
+
+    const status = await fetch(`${base}${canonicalRoot}/${uploadId}`, {
+      method: 'GET',
+      headers: { Authorization: 'Bearer caller' },
+    })
+    expect(status.status).toBe(200)
+
+    const head = await fetch(`${base}${canonicalRoot}/${uploadId}`, {
+      method: 'HEAD',
+      headers: { Authorization: 'Bearer caller' },
+    })
+    expect(head.status).toBe(200)
+    expect(head.headers.get('cache-control')).toBe('no-store')
+    expect(head.headers.get('upload-offset')).toBe('3')
+    expect(await head.text()).toBe('')
+
+    const cancelled = await fetch(`${base}${canonicalRoot}/${uploadId}`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer caller' },
+    })
+    expect(cancelled.status).toBe(204)
   })
 
   it('sanitizes runner 401 platform credential rejections to 502 on create and Expect: 100-continue PATCH', async () => {

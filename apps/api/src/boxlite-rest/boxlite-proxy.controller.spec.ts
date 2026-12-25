@@ -1121,7 +1121,7 @@ describe('BoxliteProxyController business events', () => {
         undefined,
         config as never,
       )
-      return { controller, boxService, runnerHandler, uploadCreateHandler, proxyAgents, config }
+      return { controller, boxService, organizationService, runnerHandler, uploadCreateHandler, proxyAgents, config }
     }
 
     afterEach(() => jest.useRealTimers())
@@ -1360,6 +1360,63 @@ describe('BoxliteProxyController business events', () => {
       res.emit('close')
       jest.advanceTimersByTime(10_000)
       expect(boxService.updateLastActivityAt).toHaveBeenCalledTimes(2)
+    })
+
+    it('checks organization suspension on create, chunk append, and complete but not on GET, HEAD, or DELETE', async () => {
+      const { controller, boxService, organizationService, runnerHandler, uploadCreateHandler } = makeUploadHarness()
+      organizationService.assertOrganizationIsNotSuspended.mockImplementation(() => {
+        throw new ForbiddenException('Organization is suspended')
+      })
+      boxService.findOneByIdOrName.mockResolvedValue({
+        id: 'box-uuid',
+        runnerId: 'runner-1',
+        autoResume: false,
+        state: 'started',
+        desiredState: 'started',
+      })
+      const auth = { ...activeAuth, userId: 'user-1', organization: { id: 'org-1', suspended: true } }
+      const createReq = { method: 'POST', params: { boxId: 'mybox' }, headers: {} }
+      const chunkReq = {
+        method: 'PATCH',
+        params: { boxId: 'mybox', uploadId: validUploadId },
+        headers: { 'upload-offset': '0', 'content-length': '4', 'content-type': 'application/octet-stream' },
+        rawHeaders: ['Upload-Offset', '0', 'Content-Length', '4', 'Content-Type', 'application/octet-stream'],
+      }
+      const completeReq = { method: 'POST', params: { boxId: 'mybox', uploadId: validUploadId }, headers: {} }
+
+      expect(() =>
+        controller.createFileUpload(auth as never, createReq as never, new EventEmitter() as never, jest.fn()),
+      ).toThrow(ForbiddenException)
+      expect(() =>
+        controller.appendFileUploadChunk(auth as never, chunkReq as never, new EventEmitter() as never, jest.fn()),
+      ).toThrow(ForbiddenException)
+      expect(() =>
+        controller.completeFileUpload(auth as never, completeReq as never, new EventEmitter() as never, jest.fn()),
+      ).toThrow(ForbiddenException)
+      expect(boxService.findOneByIdOrName).not.toHaveBeenCalled()
+      expect(boxService.updateLastActivityAt).not.toHaveBeenCalled()
+      expect(uploadCreateHandler).not.toHaveBeenCalled()
+      expect(runnerHandler).not.toHaveBeenCalled()
+
+      await controller.getFileUpload(
+        auth as never,
+        { method: 'GET', params: { boxId: 'mybox', uploadId: validUploadId }, headers: {} } as never,
+        new EventEmitter() as never,
+        jest.fn(),
+      )
+      await controller.getFileUpload(
+        auth as never,
+        { method: 'HEAD', params: { boxId: 'mybox', uploadId: validUploadId }, headers: {} } as never,
+        new EventEmitter() as never,
+        jest.fn(),
+      )
+      await controller.cancelFileUpload(
+        auth as never,
+        { method: 'DELETE', params: { boxId: 'mybox', uploadId: validUploadId }, headers: {} } as never,
+        new EventEmitter() as never,
+        jest.fn(),
+      )
+      expect(runnerHandler).toHaveBeenCalledTimes(3)
     })
   })
 })

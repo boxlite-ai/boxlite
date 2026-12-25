@@ -830,6 +830,7 @@ a feature.
 | `GET` | `/v1/boxes/:boxId/files?path=<src>` | `BoxliteFileDownload` | Stream guest tar as `application/x-tar` |
 | `POST` | `/v1/boxes/:boxId/file-uploads` | `FileUploadSessions` | Create a chunked upload session for a running box |
 | `GET` | `/v1/boxes/:boxId/file-uploads/:uploadId` | `FileUploadSessions` | Query session offset, state, and terminal error |
+| `HEAD` | `/v1/boxes/:boxId/file-uploads/:uploadId` | `FileUploadSessions` | Return `Cache-Control: no-store` and `Upload-Offset` without a body |
 | `PATCH` | `/v1/boxes/:boxId/file-uploads/:uploadId` | `FileUploadSessions` | Append one ordered binary chunk at `Upload-Offset` |
 | `POST` | `/v1/boxes/:boxId/file-uploads/:uploadId/complete` | `FileUploadSessions` | Finalize an upload session with `total_bytes` |
 | `DELETE` | `/v1/boxes/:boxId/file-uploads/:uploadId` | `FileUploadSessions` | Cancel an active upload session |
@@ -907,7 +908,7 @@ a bounded `4 × 1 MiB` queue (`fileUploadSlots = 4`, `fileUploadChunkBytes = 1 M
 #### Upload session handlers
 
 [`NewFileUploadSessions`](pkg/api/controllers/boxlite_file_upload_sessions.go)
-registers the five chunked upload routes on the authenticated `/v1/boxes` group
+registers the chunked upload routes on the authenticated `/v1/boxes` group
 in [`server.go`](pkg/api/server.go) using `PrepareBoxliteFileUpload`. When
 request logging is enabled, `PreserveFileUploadReadWriter` runs before
 `sloggin.New` so the underlying `gin.ResponseWriter` stays accessible for
@@ -926,8 +927,7 @@ a session is canceled or expires.
   (`upload_timeout`), by session cancellation or box stop returns `409`
   (`upload_state_conflict`), and by a truncated body returns `400`
   (`incomplete_upload_chunk`). `POST .../complete` accepts a single JSON object (`<= 8 KiB`)
-  with positive `total_bytes`. Successful `GET` status responses include
-  `Cache-Control: no-store`, and `429` (`upload_capacity`) responses include `Retry-After: 5`.
+  with positive `total_bytes`. Successful `GET` status responses include `Cache-Control: no-store`, `HEAD` returns `Cache-Control: no-store` and `Upload-Offset` with an empty body, and `429` (`upload_capacity`) responses include `Retry-After: 5`.
 - **Quota pre-reservation:** Before calling `PrepareBoxliteFileUpload` to lock
   the box or probe the guest, `create` acquires `FileUploadSessions.mu` and
   counts in-flight reservations (`pendingAll`, `pendingOrg`) together with
@@ -1754,6 +1754,7 @@ the Swagger UI (development only).
 | `GET`    | `/v1/boxes/:boxId/files?path=<src>`          | Download tar                                                                        |
 | `POST`   | `/v1/boxes/:boxId/file-uploads`              | Create chunked upload session for a running box                                     |
 | `GET`    | `/v1/boxes/:boxId/file-uploads/:uploadId`    | Query upload session offset, state, and terminal error                              |
+| `HEAD`   | `/v1/boxes/:boxId/file-uploads/:uploadId`    | Return `Cache-Control: no-store` and `Upload-Offset` without a body                 |
 | `PATCH`  | `/v1/boxes/:boxId/file-uploads/:uploadId`    | Append ordered binary chunk at `Upload-Offset`                                      |
 | `POST`   | `/v1/boxes/:boxId/file-uploads/:uploadId/complete` | Finalize upload session with `total_bytes`                                    |
 | `DELETE` | `/v1/boxes/:boxId/file-uploads/:uploadId`    | Cancel active upload session                                                        |

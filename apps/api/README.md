@@ -814,24 +814,47 @@ Coverage runs bypass the cache.
 
 The hosted REST API accepts ordered, binary upload chunks when
 `FILE_UPLOAD_CHUNKS_ENABLED=true`. Enable it after the serving API revisions and
-Runner fleet support upload sessions. Creation checks the live Guest's streaming
-version and cancellation capability before accepting data.
+Runner fleet support upload sessions. Session creation verifies that the Runner
+accepts upload admissions and that the target Box is currently running; it does
+not probe the live Guest's streaming version or cancellation capability.
 
 `GET /api/v1/config` advertises the switch as `capabilities.file_upload_chunks_enabled`.
 Turning it off stops new sessions while existing sessions can finish.
 
-Create a session under `/api/v1/boxes/{box_id}/file-uploads`. Send each chunk to
-the returned `upload_url` with `Content-Length` and `Upload-Offset`. For example,
-a five-byte chunk at offset zero returns `Upload-Offset: 5`.
+Create a session with `POST /api/v1/boxes/{box_id}/file-uploads` and a JSON body
+containing a non-empty `path` (no NUL bytes) and optional boolean `overwrite`
+(default `true`). The `201` response returns `upload_id`, `chunk_size_bytes`
+(up to `1 MiB` / `1,048,576` bytes), and the canonical `upload_url` (also sent in
+`Location`).
 
-After an interrupted append, query the session and check both `state` and
-`next_offset` before sending more bytes. Complete the session with the final
-tar byte count and wait for the Guest extraction result.
+Send each chunk via `PATCH` to the returned `upload_url` with:
+
+- `Content-Type: application/octet-stream` (optional `Content-Encoding: identity`
+  only; other types or encodings return `415`)
+- a positive `Content-Length` without `Transfer-Encoding`, at most `1 MiB`
+  (`413` above the limit)
+- a single decimal `Upload-Offset` matching the session's next expected byte
+
+For example, a five-byte chunk at offset zero returns `204` with
+`Upload-Offset: 5`.
+
+After an interrupted append, query the session with `GET` (checking both `state`
+and `next_offset` to confirm the session is still `receiving` rather than in a
+terminal state) or `HEAD` (which returns `Cache-Control: no-store` and
+`Upload-Offset` with an empty body when only the offset is needed) before
+sending more bytes. Complete the session with `POST .../complete` and a JSON body
+containing positive `total_bytes`, then wait for the Guest extraction result.
+
+Suspended organizations are rejected on `POST` session creation, `PATCH` chunk
+append, and `POST .../complete` even when auto-resume is disabled or skipped;
+`GET`, `HEAD`, and cancel `DELETE` remain available. Upstream Runner `401`
+rejections are sanitized to `502 Bad Gateway` (`code: "upstream_unavailable"`).
 
 `POST /api/v1/boxes/{box_id}/file-uploads` records `UPLOAD_FILES` audit events
-using the same standard `@Audit` hook as `PUT /files`, without adding new Redis
-state. CORS exposes the `Upload-Offset`, `Location`, and `Retry-After` response
-headers. This REST upload path is outside the MCP catalog.
+on session creation (not extraction completion) using the same standard `@Audit`
+hook as `PUT /files`, without adding new Redis state. CORS exposes the
+`Upload-Offset`, `Location`, and `Retry-After` response headers. This REST
+upload path is outside the MCP catalog.
 
 ```mermaid
 flowchart LR

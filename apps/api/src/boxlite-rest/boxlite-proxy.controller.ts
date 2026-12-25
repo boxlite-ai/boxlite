@@ -840,6 +840,10 @@ export class BoxliteProxyController {
     if (upload !== 'create' && !UPLOAD_ID.test(uploadId)) throw new NotFoundException('Upload session not found')
     const session = upload === 'create' ? '' : `/${uploadId}${suffix}`
     const isGuestWrite = upload === 'create' || upload === 'chunk' || suffix === '/complete'
+    if (isGuestWrite) {
+      // Create skips auto-resume when box.autoResume is false, and chunk/complete always skip it.
+      this.organizationService.assertOrganizationIsNotSuspended(auth.organization)
+    }
     const policy: ProxyActivityPolicy =
       upload === 'create'
         ? GUEST_WORK

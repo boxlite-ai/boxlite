@@ -1507,3 +1507,59 @@ func TestFileUploadExpireReclaimsTerminalSession(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 }
+
+func TestFileUploadHeadStatusReturnsHeadersWithoutBody(t *testing.T) {
+	router, session := uploadRouteFixture(t, func(_ context.Context, r io.Reader) error {
+		_, err := io.Copy(io.Discard, r)
+		return err
+	})
+	session.mu.Lock()
+	session.offset = 42
+	session.mu.Unlock()
+
+	rec := uploadTestResponse(router, newUploadTestRequest(http.MethodHead, "", ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("recorder status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", rec.Header().Get("Cache-Control"))
+	}
+	if rec.Header().Get(uploadOffsetHeader) != "42" {
+		t.Fatalf("Upload-Offset = %q, want 42", rec.Header().Get(uploadOffsetHeader))
+	}
+	if !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("Content-Type = %q, want application/json", rec.Header().Get("Content-Type"))
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("recorder HEAD body = %q, want empty", rec.Body.String())
+	}
+
+	server := httptest.NewServer(router)
+	defer server.Close()
+	req, err := http.NewRequest(http.MethodHead, server.URL+testUploadPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(uploadOrganizationHeader, "org")
+	req.Header.Set(uploadPrincipalHeader, "user")
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || len(body) != 0 ||
+		resp.Header.Get("Cache-Control") != "no-store" ||
+		resp.Header.Get(uploadOffsetHeader) != "42" ||
+		!strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("server HEAD status=%d headers=%v body=%q", resp.StatusCode, resp.Header, body)
+	}
+
+	missing := uploadTestResponse(router, newUploadTestRequest(http.MethodHead, "-missing", ""))
+	if missing.Code != http.StatusNotFound {
+		t.Fatalf("missing HEAD status = %d, want 404", missing.Code)
+	}
+}
