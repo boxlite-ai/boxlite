@@ -42,7 +42,7 @@
 - High-cohesion facade (the shared Design rule's exemplar here): [`ImageManager`](src/boxlite/src/images/manager.rs) exposes `new`/`pull`/`list`/`load_from_local` and hides `Arc<ImageStore>`, blob sources, and manifest handling.
 - Facade exception — stateless utilities: [`jailer/common/`](src/boxlite/src/jailer/common/) async-signal-safe helpers.
 
-<!-- agent-tooling:guidance:begin rev=759f2639c0ed sha256=8c36ece65108 -->
+<!-- agent-tooling:guidance:begin rev=32781e098fd0 sha256=0f0a3871796c -->
 
 > Managed by **boxlite-ai/agent-tooling** — do not edit between the markers. Change `plugins/boxlite-agent-tooling/guidance/workflow.md` there, then rerun `./.agent-tooling/install.sh` here.
 
@@ -59,21 +59,14 @@ MANDATORY: File all agent-tooling issues from any consumer in [upstream GitHub I
 
 A passed stage starts the next one; never ask whether to continue.
 
-| When | Next, without asking |
-| --- | --- |
-| The edit gate requires a design | Research, write, register and audit it |
-| The design audit records PASS and advice is recorded | Start implementing |
-| Implementation is finished and its checks pass | Commit and push |
-| The commit and push audits record PASS and the push succeeds | Open a draft PR |
+A passed or overruled design starts coding; finished code that passes its checks is committed and pushed; a push gets a draft PR.
 
 Pause only when:
 
 - A gate asks for a human choice: a stopped audit loop, an API compatibility decision, or a disclosure approval.
 - A recorded advice item would change the design's approach or scope.
-- The next action is destructive or cannot be undone.
+- The next action is destructive or cannot be undone, unless an unanswered ordinary question applied it after 5 minutes.
 - The request cannot answer a requirement that changes the result.
-
-Report design advisories and advice in the final reply and the PR; adopt an item only after the human accepts it.
 
 ### Understand
 
@@ -105,13 +98,10 @@ Apply the `boxlite-design-doc` skill before implementation.
 | Case | Rule |
 | --- | --- |
 | Target | Prefer 100–200 added code lines; 400 is a guideline, including drafts |
-| Measure | Estimate before coding; measure against the intended base before every PR creation/update |
+| Measure | Estimate before coding |
 | Count | Source, scripts, configuration, generated code, and unfamiliar files |
 | Exclude | `*.spec.ts`, `*_test.go`, `tests` directories, recognized documentation, data/assets, and lockfiles |
-| Above 400 | Decide yourself by the size gate's rules: keep the PR whole or split it; an explicit user instruction wins |
-| Keep whole | Retry the same command; for a new PR, first state the reason in its description |
 | Split | Tested PRs under one tracking issue, native GitHub stacks for dependencies; follow the installed plugin's `.agents/prompts/pr/split-pr-tracking-issue.md` |
-| Cannot decide | Ask once only when instructions conflict or a missing requirement decides it; keep the PR whole as a draft without waiting |
 
 ### Test
 
@@ -141,8 +131,7 @@ For each test added with a fix, run these steps manually, in order:
 
 #### API contracts
 
-- OpenAPI files matching `*openapi*.yaml` require the installed plugin's `guidance/api-compatibility.md`; new optional SDK parameters need local before/after request tests.
-- For those files, explain breaking/default changes, recommend GitHub issue discussion, and require explicit user confirmation to skip the gate.
+OpenAPI files matching `*openapi*.yaml` require the installed plugin's `guidance/api-compatibility.md`; new optional SDK parameters need local before/after request tests.
 
 #### Test rules
 
@@ -167,7 +156,6 @@ Scope:
 
 - Stay inside the ask: do and discuss only what the request needs; "drop X" means drop X.
 - File adjacent bugs, cleanup, or topics in a GitHub/Linear issue or docs note; mention them in one closing line, never a change or section.
-- If SessionStart supplies a follow-up queue, record verified unresolved findings there. Acknowledge the exact pending revisions before Stop, including an empty list.
 
 ### Disclosure
 
