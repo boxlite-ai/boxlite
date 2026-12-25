@@ -18,13 +18,13 @@ type RuntimeMetrics struct {
 	TotalExecErrors       int
 }
 
-// BoxMetrics holds per-box metrics.
-//
-// Unavailable scalar readings default to zero. Guest capacity and disk fields
-// are nil when unavailable.
+// BoxMetrics holds per-box metrics. Unavailable readings are zero.
 type BoxMetrics struct {
 	CPUPercent           float64
 	MemoryBytes          int64
+	MemoryTotalBytes     int64
+	DiskUsedBytes        int64
+	DiskTotalBytes       int64
 	CommandsExecuted     int
 	ExecErrors           int
 	BytesSent            int64
@@ -35,15 +35,6 @@ type BoxMetrics struct {
 	NetworkBytesReceived int64
 	NetworkTCPConns      int
 	NetworkTCPErrors     int
-
-	validMask uint64 // Preserve native presence for Runner responses.
-
-	// Guest total memory in bytes (MemTotal from /proc/meminfo; nil when unavailable).
-	MemoryTotalBytes *uint64
-
-	// Container root disk metrics (Disk rootfs strategy only; nil when unavailable).
-	DiskUsedBytes  *uint64
-	DiskTotalBytes *uint64
 }
 
 // Metrics returns aggregate runtime metrics.
@@ -112,22 +103,13 @@ func (b *Box) Metrics(ctx context.Context) (*BoxMetrics, error) {
 
 type nativeBoxMetrics = C.CBoxMetrics
 
-func metricValue[T any](mask, bit uint64, value T) *T {
-	if mask&bit == 0 {
-		return nil
-	}
-	return &value
-}
-
 func cBoxMetricsToGo(cm *nativeBoxMetrics) BoxMetrics {
-	mask := uint64(cm.valid_mask)
 	return BoxMetrics{
-		validMask:            mask,
 		CPUPercent:           float64(cm.cpu_percent),
 		MemoryBytes:          int64(cm.memory_bytes),
-		MemoryTotalBytes:     metricValue(mask, C.CBOX_METRICS_VALID_MEMORY_TOTAL_BYTES, uint64(cm.memory_total_bytes)),
-		DiskUsedBytes:        metricValue(mask, C.CBOX_METRICS_VALID_DISK_USED_BYTES, uint64(cm.disk_used_bytes)),
-		DiskTotalBytes:       metricValue(mask, C.CBOX_METRICS_VALID_DISK_TOTAL_BYTES, uint64(cm.disk_total_bytes)),
+		MemoryTotalBytes:     int64(cm.memory_total_bytes),
+		DiskUsedBytes:        int64(cm.disk_used_bytes),
+		DiskTotalBytes:       int64(cm.disk_total_bytes),
 		CommandsExecuted:     int(cm.commands_executed),
 		ExecErrors:           int(cm.exec_errors),
 		BytesSent:            int64(cm.bytes_sent),

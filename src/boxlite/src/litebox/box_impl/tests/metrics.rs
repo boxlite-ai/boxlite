@@ -257,6 +257,21 @@ fn make_box_impl(
 }
 
 #[tokio::test]
+async fn metrics_cpu_budget_follows_live_cpu_resize() {
+    let tmp = TempDir::new_in("/tmp").unwrap();
+    let options = BoxOptions {
+        cpus: Some(2.0),
+        ..Default::default()
+    };
+    let bx = make_box_impl(&tmp, BoxStatus::Running, options, None);
+    assert_eq!(bx.cpu_budget_cores(), 2.0);
+
+    // A live resize records the new allocation in state, not in the creation options.
+    bx.state.write().cpu_allocation = Some(crate::runtime::cpu_count::CpuCount::new(4.0).unwrap());
+    assert_eq!(bx.cpu_budget_cores(), 4.0);
+}
+
+#[tokio::test]
 async fn metrics_refuses_non_running_boxes_without_waking() {
     for status in [BoxStatus::Configured, BoxStatus::Stopped, BoxStatus::Paused] {
         let tmp = TempDir::new_in("/tmp").unwrap();

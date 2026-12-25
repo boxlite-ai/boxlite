@@ -139,7 +139,7 @@ func collect(ctx context.Context, src Source, queue chan<- []byte) {
 				results <- nil
 				return
 			}
-			results <- encode(box.Name, reading.RunnerResponse(), time.Now())
+			results <- encode(box.Name, reading, time.Now())
 		}()
 	}
 	for pending > 0 {
@@ -148,7 +148,8 @@ func collect(ctx context.Context, src Source, queue chan<- []byte) {
 	flush()
 }
 
-func encode(id string, m sdk.BoxMetricsResponse, at time.Time) *metrics.ResourceMetrics {
+// encode writes every resource reading; the SDK reports unavailable readings as zero.
+func encode(id string, m *sdk.BoxMetrics, at time.Time) *metrics.ResourceMetrics {
 	scope := &metrics.ScopeMetrics{Scope: &common.InstrumentationScope{Name: "boxlite.runner.box_metric.v1"}}
 	add := func(name string, p *metrics.NumberDataPoint, counter bool) {
 		p.TimeUnixNano = uint64(at.UnixNano())
@@ -161,24 +162,17 @@ func encode(id string, m sdk.BoxMetricsResponse, at time.Time) *metrics.Resource
 		}
 		scope.Metrics = append(scope.Metrics, metric)
 	}
-	if m.CPUPercent != nil {
-		add("cpu_percent", &metrics.NumberDataPoint{Value: &metrics.NumberDataPoint_AsDouble{AsDouble: *m.CPUPercent}}, false)
-	}
+	add("cpu_percent", &metrics.NumberDataPoint{Value: &metrics.NumberDataPoint_AsDouble{AsDouble: m.CPUPercent}}, false)
 	for _, f := range []struct {
 		name    string
-		value   *uint64
+		value   int64
 		counter bool
 	}{
 		{"memory_bytes", m.MemoryBytes, false}, {"memory_total_bytes", m.MemoryTotalBytes, false},
 		{"disk_used_bytes", m.DiskUsedBytes, false}, {"disk_total_bytes", m.DiskTotalBytes, false},
-		{"network_bytes_sent", m.NetworkBytesSent, true}, {"network_bytes_received", m.NetworkBytesRecv, true},
+		{"network_bytes_sent", m.NetworkBytesSent, true}, {"network_bytes_received", m.NetworkBytesReceived, true},
 	} {
-		if f.value != nil && *f.value <= 1<<63-1 {
-			add(f.name, &metrics.NumberDataPoint{Value: &metrics.NumberDataPoint_AsInt{AsInt: int64(*f.value)}}, f.counter)
-		}
-	}
-	if len(scope.Metrics) == 0 {
-		return nil
+		add(f.name, &metrics.NumberDataPoint{Value: &metrics.NumberDataPoint_AsInt{AsInt: f.value}}, f.counter)
 	}
 	return &metrics.ResourceMetrics{
 		Resource:     &resource.Resource{Attributes: []*common.KeyValue{{Key: "box.id", Value: &common.AnyValue{Value: &common.AnyValue_StringValue{StringValue: id}}}}},

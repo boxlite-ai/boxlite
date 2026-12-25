@@ -182,7 +182,7 @@ ID from the control plane. The ClickHouse insert waits for async flush.
 The table uses the existing `otel` reader and writer grants. Each row contains
 organization, Box, UTC sample time, host CPU budget utilization, Guest memory
 used and total, Guest root disk used and total, and two cumulative network
-byte counters. Unavailable fields stay null. A live CPU query can shorten
+byte counters. The Runner writes unavailable readings as `0`. A live CPU query can shorten
 the next sample's window. Treat these measurements as monitoring data.
 
 The [history query](../../api/src/assets/box-metric-history.sql) excludes

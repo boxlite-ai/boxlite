@@ -13,28 +13,6 @@
 // Maximum number of buffered events before producer tasks yield.
 #define QUEUE_CAPACITY 4096
 
-#define CBOX_METRICS_VALID_CPU_PERCENT (1ull << 0)
-
-#define CBOX_METRICS_VALID_MEMORY_BYTES (1ull << 1)
-
-#define CBOX_METRICS_VALID_MEMORY_TOTAL_BYTES (1ull << 2)
-
-#define CBOX_METRICS_VALID_DISK_USED_BYTES (1ull << 3)
-
-#define CBOX_METRICS_VALID_DISK_TOTAL_BYTES (1ull << 4)
-
-#define CBOX_METRICS_VALID_CREATE_DURATION_MS (1ull << 5)
-
-#define CBOX_METRICS_VALID_BOOT_DURATION_MS (1ull << 6)
-
-#define CBOX_METRICS_VALID_NETWORK_BYTES_SENT (1ull << 7)
-
-#define CBOX_METRICS_VALID_NETWORK_BYTES_RECEIVED (1ull << 8)
-
-#define CBOX_METRICS_VALID_NETWORK_TCP_CONNECTIONS (1ull << 9)
-
-#define CBOX_METRICS_VALID_NETWORK_TCP_ERRORS (1ull << 10)
-
 // Error codes returned by BoxLite C API functions.
 //
 // These codes map directly to Rust's BoxliteError variants,
@@ -741,25 +719,22 @@ typedef struct CBoxInfoList {
 // Box info list completion.
 typedef void (*CBoxInfoListCb)(struct CBoxInfoList*, CBoxliteError*, void*);
 
-// Per-box metrics struct that distinguishes missing (`N/A`) values
-// from real zero readings via `valid_mask` (`CBOX_METRICS_VALID_*` bits).
 typedef struct CBoxMetrics {
-  uint64_t valid_mask;
   double cpu_percent;
-  uint64_t memory_bytes;
-  uint64_t memory_total_bytes;
-  uint64_t disk_used_bytes;
-  uint64_t disk_total_bytes;
-  uint64_t commands_executed;
-  uint64_t exec_errors;
-  uint64_t bytes_sent;
-  uint64_t bytes_received;
-  uint64_t create_duration_ms;
-  uint64_t boot_duration_ms;
-  uint64_t network_bytes_sent;
-  uint64_t network_bytes_received;
-  uint64_t network_tcp_connections;
-  uint64_t network_tcp_errors;
+  int64_t memory_bytes;
+  int commands_executed;
+  int exec_errors;
+  int64_t bytes_sent;
+  int64_t bytes_received;
+  int64_t create_duration_ms;
+  int64_t boot_duration_ms;
+  int64_t network_bytes_sent;
+  int64_t network_bytes_received;
+  int network_tcp_connections;
+  int network_tcp_errors;
+  int64_t memory_total_bytes;
+  int64_t disk_used_bytes;
+  int64_t disk_total_bytes;
 } CBoxMetrics;
 
 // Per-box metrics completion.

@@ -946,10 +946,11 @@ Run the focused handler tests with
 ### 5. Per-box metrics
 
 `GET /v1/boxes/:boxId/metrics` returns the JSON shape in
-[`BoxMetricsResponse`](../../sdks/go/runner_metrics.go):
+[`pkg/api/controllers/boxlite_metrics.go`](pkg/api/controllers/boxlite_metrics.go):
 CPU %, memory and root disk usage and totals, exec counts (`commands_executed_total`,
 `exec_errors_total`), bytes shipped over `/attach`, VM create + boot
-durations, and network counters. All values come from
+durations, and network counters. Unavailable readings are reported as `0`.
+A Box that is not running returns `409`. All values come from
 `r.Boxlite.BoxMetrics(ctx, boxId)` and are not aggregated by the runner.
 
 With `BOX_METRICS_ENDPOINT` set, the Runner also samples running Boxes every
