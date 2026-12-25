@@ -118,19 +118,29 @@ impl Vm<boxlite_hypervisor::KvmVm> {
     /// `config.vsock` must repeat the source's CID and connect
     /// mappings; its listen paths must be free, so a restore beside the running
     /// source needs different ones.
-    /// Import maps `memory_path` read-only with `MAP_PRIVATE` (demand-paged,
-    /// sharing read-only file pages across VMs and isolating guest writes via
-    /// copy-on-write without modifying the snapshot file). `memory_path` must
-    /// be a regular file whose length matches the snapshot header's `ram_len`
-    /// plus any plugged virtio-mem blocks in V3 or V4 snapshots. Any virtio-mem
-    /// device in the snapshot is restored automatically with its original
-    /// hotplug window and plugged blocks (loaded into private anonymous slots).
-    /// Because boot RAM pages are faulted on demand rather than pre-read, underlying
-    /// I/O errors during later page faults occur at access time instead of
-    /// being returned by `Vm::from_state`. The backing inode must not be
-    /// modified in place or truncated while any restored VM or any retained
-    /// guest memory mapping remains live in the process address space (for
-    /// example, if `unmap` fails or virtio worker shutdown times out and
+    /// By default (or when host THP is inactive/unavailable), import opens
+    /// `memory_path` read-only and maps its boot RAM prefix with `MAP_PRIVATE`
+    /// (`PROT_READ | PROT_WRITE`, demand-paged, sharing clean file pages across
+    /// VMs and isolating guest writes via copy-on-write without modifying the
+    /// snapshot file). On Linux, when `BOXLITE_VMM_USE_THP=1` and
+    /// `/sys/kernel/mm/transparent_hugepage/enabled` is readable with active
+    /// mode `[always]` or `[madvise]`, import instead allocates private
+    /// anonymous memory, applies `MADV_HUGEPAGE`, and sparsely copies non-hole
+    /// data extents in 2 MiB chunks eagerly during construction. (When `bwrap`
+    /// forwards `BOXLITE_VMM_USE_THP=1`, it also read-only bind-mounts that
+    /// status file into the sandbox; the VMM fails closed to `MAP_PRIVATE` when
+    /// the file is unreadable or `[never]`.) `memory_path` must be a regular file
+    /// whose length matches the snapshot header's `ram_len` plus any plugged
+    /// virtio-mem blocks in V3 or V4 snapshots. Any virtio-mem device in the
+    /// snapshot is restored automatically with its original hotplug window and
+    /// plugged blocks (loaded into private anonymous slots). In `MAP_PRIVATE`
+    /// file-backed mode, because boot RAM pages are faulted on demand rather
+    /// than pre-read, underlying I/O errors during later page faults occur at
+    /// access time instead of being returned by `Vm::from_state`, and the
+    /// backing inode must not be modified in place or truncated while any
+    /// restored VM or any retained guest memory mapping remains live in the
+    /// process address space (for example, if `unmap` fails or virtio worker
+    /// shutdown times out and
     /// `Vm::drop` returns early); remove with `unlink` and replace with
     /// `rename`, otherwise unfaulted reads may observe corrupted data or raise
     /// `SIGBUS`.
@@ -173,6 +183,22 @@ impl Vm<boxlite_hypervisor::KvmVm> {
         memory_path: impl AsRef<Path>,
     ) -> Result<Self> {
         restore::from_paths_device_less(state_path.as_ref(), memory_path.as_ref())
+    }
+
+    /// Test-only counterpart to [`Self::from_state_device_less`] pinning the
+    /// restore backing mode so tests stay deterministic regardless of
+    /// `BOXLITE_VMM_USE_THP`.
+    #[cfg(test)]
+    pub(crate) fn from_state_device_less_in_mode(
+        state_path: impl AsRef<Path>,
+        memory_path: impl AsRef<Path>,
+        backing_mode: crate::memory::RestoreBackingMode,
+    ) -> Result<Self> {
+        restore::from_paths_device_less_in_mode(
+            state_path.as_ref(),
+            memory_path.as_ref(),
+            backing_mode,
+        )
     }
 
     /// Builds a KVM VM with an empty chipset and no console worker.

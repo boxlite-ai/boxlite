@@ -1039,8 +1039,18 @@ fn kvm_restored_vms_share_read_only_memory_file_with_cow() {
     let canonical_memory = fs::canonicalize(&files.memory).unwrap();
     let expected_path = canonical_memory.to_string_lossy();
 
-    let mut vm1 = Vm::from_state_device_less(&files.state, &files.memory).unwrap();
-    let mut vm2 = Vm::from_state_device_less(&files.state, &files.memory).unwrap();
+    let mut vm1 = Vm::from_state_device_less_in_mode(
+        &files.state,
+        &files.memory,
+        crate::memory::RestoreBackingMode::FilePrivate,
+    )
+    .unwrap();
+    let mut vm2 = Vm::from_state_device_less_in_mode(
+        &files.state,
+        &files.memory,
+        crate::memory::RestoreBackingMode::FilePrivate,
+    )
+    .unwrap();
 
     let region1 = vm1.ram().regions().next().unwrap();
     let region2 = vm2.ram().regions().next().unwrap();

@@ -732,10 +732,20 @@ impl BoxImpl {
             listener.on_exec_started(&self.config.id, &command.command, &command.args);
         }
 
+        let t_connect = Instant::now();
         let mut exec_interface = live.guest_session.execution().await?;
+        let execution_connect_ms = t_connect.elapsed().as_millis() as u64;
+        let t_rpc = Instant::now();
         let result = exec_interface
             .exec(command, self.exec_shutdown_token.clone())
             .await;
+        let exec_rpc_ms = t_rpc.elapsed().as_millis() as u64;
+        tracing::debug!(
+            box_id = %self.config.id,
+            execution_connect_ms,
+            exec_rpc_ms,
+            "exec: guest execution interface and RPC completed"
+        );
 
         // Instrument metrics
         live.metrics.increment_commands_executed();

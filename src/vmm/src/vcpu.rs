@@ -68,7 +68,13 @@ pub(crate) struct Workers<'a, H: X86Vm> {
 
 #[cfg(target_arch = "x86_64")]
 impl<H: X86Vm> Workers<'_, H> {
-    fn boot(&self, id: u8, ready: SyncSender<Kick<H>>, retire: &AtomicBool) -> WorkerOutput<H> {
+    fn boot(
+        &self,
+        id: u8,
+        ready: SyncSender<Kick<H>>,
+        retire: &AtomicBool,
+        detached_done: Option<&AtomicBool>,
+    ) -> WorkerOutput<H> {
         let vcpu = match catch_panic(id, || self.configure(id)) {
             Ok(vcpu) => vcpu,
             Err(error) => return self.terminal(Event::VcpuFailed(error)),
@@ -83,10 +89,15 @@ impl<H: X86Vm> Workers<'_, H> {
             return WorkerOutput::Stopped;
         }
         if surplus {
-            match catch_panic(id, || self.detach(vcpu, id, false)) {
+            let output = match catch_panic(id, || self.detach(vcpu, id, false)) {
                 Ok(output) => output,
                 Err(error) => self.terminal(Event::VcpuFailed(error)),
+            };
+            if let Some(done) = detached_done {
+                done.store(true, Ordering::Release);
             }
+            self.sender.wake();
+            output
         } else {
             self.execute(vcpu, id, retire)
         }

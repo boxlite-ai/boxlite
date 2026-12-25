@@ -493,6 +493,25 @@ fn parse_smaps_kb(vma: &VmaBlock, key: &str) -> u64 {
         .unwrap_or_else(|e| panic!("invalid kB value in {line:?}: {e}"))
 }
 
+fn thp_restore_expected() -> bool {
+    if std::env::var_os("BOXLITE_VMM_USE_THP").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return false;
+    }
+    let Ok(content) = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled") else {
+        return false;
+    };
+    let mut active = None;
+    for token in content.split_whitespace() {
+        if let Some(mode) = token.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if active.is_some() {
+                return false;
+            }
+            active = Some(mode);
+        }
+    }
+    matches!(active, Some("always" | "madvise"))
+}
+
 fn verify_private_no_thp_and_print_smaps(
     home: &PerTestBoxHome,
     box_id: &str,
@@ -502,11 +521,19 @@ fn verify_private_no_thp_and_print_smaps(
     let pid = read_shim_pid(home, box_id);
     let memory_path = template_dir.join("memory");
     let vmas = parse_smaps_memory_vmas(pid, &memory_path);
-    assert!(
-        !vmas.is_empty(),
-        "expected at least one VMA mapping {} for {label} (shim pid {pid})",
-        memory_path.display()
-    );
+    if thp_restore_expected() {
+        assert!(
+            vmas.is_empty(),
+            "expected no file-backed VMA for {} when BOXLITE_VMM_USE_THP=1 and host THP is active (shim pid {pid})",
+            memory_path.display()
+        );
+    } else {
+        assert!(
+            !vmas.is_empty(),
+            "expected at least one VMA mapping {} for {label} (shim pid {pid})",
+            memory_path.display()
+        );
+    }
 
     println!("[app_snapshot_e2e] smaps for {label} (box={box_id}, shim_pid={pid}):");
     for vma in &vmas {

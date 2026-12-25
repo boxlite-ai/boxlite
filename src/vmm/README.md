@@ -974,20 +974,30 @@ The constructor validates both file lengths, machine state, disk and filesystem
 layout, and KVM GPA and slot limits. Before mapping RAM, V4 requires
 `1 ≤ granted < max_vcpus ≤ 64`.
 
-`memory_path` must be a regular file of exactly `ram_len` bytes plus the
-plugged hotplug bytes. The constructor opens it read-only and maps boot RAM
-with `MAP_PRIVATE` (`PROT_READ | PROT_WRITE`). Restored VMs share clean pages
-and isolate writes through copy-on-write.
+`memory_path` must be a regular file of exactly `ram_len` bytes plus any
+plugged hotplug bytes in V3 or V4 snapshots. By default (or when host THP is
+inactive/unavailable), the constructor opens `memory_path` read-only and maps
+its boot RAM prefix with `MAP_PRIVATE` (`PROT_READ | PROT_WRITE`) on demand so
+restored VMs share clean pages and isolate writes through copy-on-write. On
+Linux, when `BOXLITE_VMM_USE_THP=1` and
+`/sys/kernel/mm/transparent_hugepage/enabled` is readable with active mode
+`[always]` or `[madvise]`, it instead allocates private anonymous memory,
+applies `MADV_HUGEPAGE`, and sparsely copies non-hole data extents in 2 MiB
+chunks eagerly during construction. When `bwrap` forwards
+`BOXLITE_VMM_USE_THP=1`, it also read-only bind-mounts that single status file
+into the sandbox; the VMM treats it as the single source of truth and fails
+closed to `MAP_PRIVATE` if it is unreadable or `[never]`.
 
-Boot RAM faults can report I/O errors at access time. The constructor reads
-plugged blocks into private anonymous slots immediately and reports read
-errors before returning. It publishes those slots in `GuestMemoryView` before
-`chipset.restore_state` validates virtqueues in hotplug memory.
+In `MAP_PRIVATE` file-backed mode, boot RAM faults can report I/O errors at
+access time. In both modes, the constructor reads plugged blocks into private
+anonymous slots immediately and reports read errors before returning. It
+publishes those slots in `GuestMemoryView` before `chipset.restore_state`
+validates virtqueues in hotplug memory.
 
-Keep the backing inode intact while a restored VM or retained mapping exists.
-Even after `Vm::drop`, failed unmaps and worker shutdown timeouts can leave
-mappings live. Use `unlink` or `rename` because in-place changes and truncation
-can corrupt reads or cause `SIGBUS`.
+In `MAP_PRIVATE` file-backed mode, keep the backing inode intact while a
+restored VM or retained mapping exists. Even after `Vm::drop`, failed unmaps
+and worker shutdown timeouts can leave mappings live. Use `unlink` or `rename`
+because in-place changes and truncation can corrupt reads or cause `SIGBUS`.
 
 Balloon free-page reporting uses `MADV_DONTNEED` on private file-backed
 mappings to discard COW dirty pages without modifying the snapshot file.

@@ -303,8 +303,15 @@ omitting `with_kernel(...)` uses the built-in embedded kernel and initramfs
    - It prepares the per-box `shared/containers/{restored_cid}` directory,
      creates a private `disks/disk.qcow2` backed by
      `roots/{root_qcow2_file}`, preopens `vda`, and opens the
-     template `memory` file read-only, mapping it `PROT_READ | PROT_WRITE` with
-     `MAP_PRIVATE` (copy-on-write private isolation).
+     template `memory` file read-only. By default it maps the file
+     `PROT_READ | PROT_WRITE` with `MAP_PRIVATE` (copy-on-write private
+     isolation). On Linux, when `BOXLITE_VMM_USE_THP=1` and host THP is active
+     (`[always]` or `[madvise]` in
+     `/sys/kernel/mm/transparent_hugepage/enabled`), it allocates private
+     anonymous memory, applies `MADV_HUGEPAGE`, and sparsely copies non-hole
+     extents in 2 MiB chunks. When `bwrap` forwards `BOXLITE_VMM_USE_THP=1`, it
+     also read-only bind-mounts that single status file into the sandbox; the
+     VMM fails closed to `MAP_PRIVATE` if it is unreadable or `[never]`.
    - Once the restored shim signals `ready.sock`, BoxLite skips redundant
      guest bootstrap and connects the guest session directly.
 3. **Business box miss (plain cold boot):**
@@ -341,10 +348,15 @@ builder box, and returns an error without publishing a template.
   `boxes/{box-id}/disks/disk.qcow2` layered on top of the immutable
   `app-snapshots/roots/{key}-{gen_uuid}.qcow2` (see
   [Storage](../concepts/storage.md#application-snapshot-cow-chains)).
-- **Memory:** published `memory` files are never modified in place; each box
-  opens the file read-only and maps it `PROT_READ | PROT_WRITE` with
-  `MAP_PRIVATE`, giving every box private copy-on-write pages without
-  cross-instance leakage.
+- **Memory:** published `memory` files are exported sparsely (4 KiB blocks,
+  skipping all-zero blocks while preserving the exact logical size) and are
+  never modified in place. By default each restored box opens the file
+  read-only and maps it `PROT_READ | PROT_WRITE` with `MAP_PRIVATE` for
+  demand-paged clean-page sharing and higher density; on Linux with
+  `BOXLITE_VMM_USE_THP=1` and host THP active (`[always]` or `[madvise]`),
+  each box instead allocates private anonymous memory with `MADV_HUGEPAGE` and
+  sparsely copies non-hole extents for lower concurrent restore latency. Both
+  modes isolate guest writes per box.
 - **virtio-fs:** each box keeps its own host `shared/` directory rebound to the
   restored container root via `rebind_fs_roots`, so guest writes and
   `exit.json` reporting remain isolated per box.

@@ -34,7 +34,7 @@ BoxLite keeps boxes, images, and its database under its home directory, `~/.boxl
 │   │   └── {key}-{gen_uuid}.qcow2 # mode 0400, template container COW disk
 │   └── {key}/                 # key = "app-v1-<sha256[..32]>", mode 0700
 │       ├── state              # mode 0400, serialized VMM device and CPU state
-│       ├── memory             # mode 0400, raw guest RAM (MAP_PRIVATE mapping)
+│       ├── memory             # mode 0400, sparse raw guest RAM (MAP_PRIVATE or anon-THP restore)
 │       └── meta.json          # mode 0400, template metadata and root_qcow2_file
 ├── images/                    # OCI image cache
 │   ├── layers/                # Layer blobs
@@ -112,12 +112,15 @@ immutable per-generation container backing disk lives separately under `roots/`
 | Path | Mode | Contents |
 | --- | --- | --- |
 | `{key}/state` | `0400` | Serialized VMM device and CPU state |
-| `{key}/memory` | `0400` | Raw guest RAM file opened read-only and mapped `PROT_READ \| PROT_WRITE` with `MAP_PRIVATE` |
+| `{key}/memory` | `0400` | Sparse raw guest RAM file preserving exact logical length (4 KiB zero blocks skipped); opened read-only for `MAP_PRIVATE` mapping by default, or sparse anonymous `MADV_HUGEPAGE` copy when `BOXLITE_VMM_USE_THP=1` and host THP is active |
 | `{key}/meta.json` | `0400` | Template metadata, key, file lengths, `root_qcow2_file`, container ID, and optional guest rootfs reference (omitted for diskless native templates) |
 | `roots/{key}-{gen_uuid}.qcow2` | `0400` | Immutable per-generation template container QCOW2 disk backed by `images/disk-images/*.ext4` |
 
 Published template files and `roots/` disks are never modified in place, so
 concurrent restored boxes share `memory` as demand-paged `MAP_PRIVATE` mappings
+by default (or copy non-hole extents into private anonymous `MADV_HUGEPAGE`
+memory on Linux when `BOXLITE_VMM_USE_THP=1` and host THP is `[always]` or
+`[madvise]`)
 and layer their own private `boxes/{box-id}/disks/disk.qcow2` on top of the
 generation disk named by `meta.json`'s `root_qcow2_file`. Replacing a corrupted
 `{key}/` template directory or changing `warmup_cmd` never deletes prior

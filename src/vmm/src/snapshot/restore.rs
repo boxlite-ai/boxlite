@@ -24,7 +24,7 @@ use crate::{
         virtio_console,
     },
     hotplug::{HotplugSnapshot, HotplugWindow, RestoredHotplug},
-    memory::{GuestRam, X86_LAYOUT},
+    memory::{GuestRam, RestoreBackingMode, X86_LAYOUT},
 };
 
 fn open_snapshot(state_path: &Path, memory_path: &Path) -> Result<(Header, File, File, u64)> {
@@ -71,20 +71,37 @@ pub(crate) fn from_paths_device_less(state_path: &Path, memory_path: &Path) -> R
 }
 
 #[cfg(test)]
-pub(super) fn from_paths_with<H, C>(
+pub(crate) fn from_paths_device_less_in_mode(
     state_path: &Path,
     memory_path: &Path,
+    backing_mode: RestoreBackingMode,
+) -> Result<Vm<KvmVm>> {
+    from_paths_with_devices_in_mode(
+        state_path,
+        memory_path,
+        prepare_kvm,
+        None,
+        Some(backing_mode),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn from_paths_with_mode<H, C>(
+    state_path: &Path,
+    memory_path: &Path,
+    backing_mode: RestoreBackingMode,
     prepare: impl FnOnce(&[(GuestAddress, usize)]) -> Result<C>,
 ) -> Result<Vm<H>>
 where
     H: X86Vm + 'static,
     C: FnOnce() -> boxlite_hypervisor::Result<H>,
 {
-    from_paths_with_devices(
+    from_paths_with_devices_in_mode(
         state_path,
         memory_path,
         |ranges, _, _| prepare(ranges),
         None,
+        Some(backing_mode),
     )
 }
 
@@ -104,6 +121,20 @@ where
     H: X86Vm + 'static,
     C: FnOnce() -> boxlite_hypervisor::Result<H>,
 {
+    from_paths_with_devices_in_mode(state_path, memory_path, prepare, devices, None)
+}
+
+fn from_paths_with_devices_in_mode<H, C>(
+    state_path: &Path,
+    memory_path: &Path,
+    prepare: impl FnOnce(&[(GuestAddress, usize)], Option<&HotplugSnapshot>, &[VcpuRecord]) -> Result<C>,
+    devices: Option<RestoreDevices<'_>>,
+    backing_mode: Option<RestoreBackingMode>,
+) -> Result<Vm<H>>
+where
+    H: X86Vm + 'static,
+    C: FnOnce() -> boxlite_hypervisor::Result<H>,
+{
     let (header, mut state, memory, memory_len) = open_snapshot(state_path, memory_path)?;
     from_header_with_devices(
         header,
@@ -115,7 +146,15 @@ where
                 .map(|_| memory.try_clone())
                 .transpose()
                 .map_err(Error::Snapshot)?;
-            let ram = GuestRam::from_file_with_len(ranges, memory, expected_file_len)?;
+            let ram = match backing_mode {
+                #[cfg(test)]
+                Some(mode) => {
+                    GuestRam::from_file_with_len_in_mode(ranges, memory, expected_file_len, mode)?
+                }
+                #[cfg(not(test))]
+                Some(_) => unreachable!("production restore never overrides backing mode"),
+                None => GuestRam::from_file_with_len(ranges, memory, expected_file_len)?,
+            };
             let restored_hotplug = match (hotplug, hotplug_file.as_mut()) {
                 (Some(hp), Some(file)) => {
                     file.seek(SeekFrom::Start(ram_len))

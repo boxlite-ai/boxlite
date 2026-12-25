@@ -1,6 +1,8 @@
 //! Pure-Rust resident `BoxliteRuntime` ComputeSDK Burst TTI benchmark.
 //!
-//! Compares Cold boot vs Warm app-snapshot (`MAP_PRIVATE`, zero-THP) restore
+//! Compares Cold boot vs Warm app-snapshot restore (`MAP_PRIVATE` file-backed
+//! by default, or sparse anon-THP when `BOXLITE_VMM_USE_THP=1` and host THP is
+//! active)
 //! with zero HTTP / `boxlite serve` overhead, aligned with production defaults:
 //! `NetworkSpec::Enabled { allow_net: [] }`, `SecurityOptions::default()`
 //! (`jailer_enabled: true`), `disk_size_gb: None`, and no container overrides.
@@ -456,9 +458,142 @@ fn parse_smaps_rollup(content: &str) -> Option<SmapsRollup> {
     saw_any.then_some(rollup)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_children(content: &str) -> Vec<u32> {
+    content
+        .split_whitespace()
+        .filter_map(|tok| tok.parse::<u32>().ok())
+        .collect()
+}
+
+/// Parses `(pid, comm, ppid)` from a `/proc/<pid>/stat` line.
+/// Handles spaces and nested parentheses inside `(<comm>)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_stat_ppid(content: &str) -> Option<(u32, &str, u32)> {
+    let open = content.find('(')?;
+    let close = content.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let pid = content[..open].trim().parse::<u32>().ok()?;
+    let comm = &content[open + 1..close];
+    let mut rest = content[close + 1..].split_whitespace();
+    let _state = rest.next()?;
+    let ppid = rest.next()?.parse::<u32>().ok()?;
+    Some((pid, comm, ppid))
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_comm(pid: u32) -> Option<String> {
+    let content = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    Some(content.trim().to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn find_descendant_comm_via_children(root_pid: u32, target_comm: &str) -> Option<u32> {
+    use std::collections::{HashSet, VecDeque};
+
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+
+    while let Some(pid) = queue.pop_front() {
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let children_path = task.path().join("children");
+            let Ok(content) = std::fs::read_to_string(children_path) else {
+                continue;
+            };
+            for child in parse_proc_children(&content) {
+                if !visited.insert(child) {
+                    continue;
+                }
+                if read_proc_comm(child).as_deref() == Some(target_comm) {
+                    return Some(child);
+                }
+                queue.push_back(child);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_descendant_comm_via_stat(root_pid: u32, target_comm: &str) -> Option<u32> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let mut children_by_ppid: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some((parsed_pid, comm, ppid)) = parse_proc_stat_ppid(&stat)
+            && parsed_pid == pid
+        {
+            children_by_ppid
+                .entry(ppid)
+                .or_default()
+                .push((pid, comm.to_string()));
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+
+    while let Some(pid) = queue.pop_front() {
+        let Some(children) = children_by_ppid.get(&pid) else {
+            continue;
+        };
+        for (child_pid, comm) in children {
+            if !visited.insert(*child_pid) {
+                continue;
+            }
+            if comm == target_comm {
+                return Some(*child_pid);
+            }
+            queue.push_back(*child_pid);
+        }
+    }
+    None
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn resolve_smaps_pid_with(
+    root_pid: u32,
+    read_comm: impl FnOnce(u32) -> Option<String>,
+    find_shim: impl FnOnce(u32) -> Option<u32>,
+) -> Option<u32> {
+    if read_comm(root_pid).as_deref() != Some("bwrap") {
+        return Some(root_pid);
+    }
+    find_shim(root_pid)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_smaps_pid(root_pid: u32) -> Option<u32> {
+    resolve_smaps_pid_with(root_pid, read_proc_comm, |pid| {
+        find_descendant_comm_via_children(pid, "boxlite-shim")
+            .or_else(|| find_descendant_comm_via_stat(pid, "boxlite-shim"))
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn read_smaps_rollup(pid: u32) -> Option<SmapsRollup> {
-    let path = format!("/proc/{pid}/smaps_rollup");
+    let target_pid = resolve_smaps_pid(pid)?;
+    let path = format!("/proc/{target_pid}/smaps_rollup");
     let content = std::fs::read_to_string(path).ok()?;
     parse_smaps_rollup(&content)
 }
@@ -851,6 +986,20 @@ fn print_metric_stats(label: &str, values: &[Option<f64>]) {
     }
 }
 
+fn warm_smaps_check_label(thp_nonzero: usize, use_thp: bool) -> &'static str {
+    if use_thp {
+        if thp_nonzero > 0 {
+            "OK (AnonHugePages > 0 expected with BOXLITE_VMM_USE_THP=1)"
+        } else {
+            "INFO (AnonHugePages == 0; host THP may be [never] or pages uncollapsed)"
+        }
+    } else if thp_nonzero == 0 {
+        "OK (AnonHugePages == 0 on all samples)"
+    } else {
+        "WARNING (AnonHugePages > 0 detected!)"
+    }
+}
+
 fn print_smaps_summary(group: Group, samples: &[Sample]) {
     let rollups: Vec<&SmapsRollup> = samples.iter().filter_map(|s| s.smaps.as_ref()).collect();
     if rollups.is_empty() {
@@ -870,6 +1019,8 @@ fn print_smaps_summary(group: Group, samples: &[Sample]) {
         .map(|r| r.anon_huge_pages_kb)
         .max()
         .unwrap_or(0);
+    let use_thp =
+        std::env::var_os("BOXLITE_VMM_USE_THP").as_deref() == Some(std::ffi::OsStr::new("1"));
     let check = match group {
         Group::Cold => {
             if thp_nonzero > 0 {
@@ -878,13 +1029,7 @@ fn print_smaps_summary(group: Group, samples: &[Sample]) {
                 "AnonHugePages == 0"
             }
         }
-        Group::Warm => {
-            if thp_nonzero == 0 {
-                "OK (AnonHugePages == 0 on all samples)"
-            } else {
-                "WARNING (AnonHugePages > 0 detected!)"
-            }
-        }
+        Group::Warm => warm_smaps_check_label(thp_nonzero, use_thp),
     };
     println!(
         "  smaps_rollup (n={}): avg Rss={:.0} kB Pss={:.0} kB Private_Clean={:.0} kB Private_Dirty={:.0} kB AnonHugePages={:.0} kB (max={} kB, >0: {}/{}) [{}]",
@@ -1723,5 +1868,52 @@ AnonHugePages:      2048 kB
             }
         );
         assert!(parse_smaps_rollup("").is_none());
+    }
+
+    #[test]
+    fn parse_proc_children_and_stat_ppid_extract_descendant_metadata() {
+        assert_eq!(parse_proc_children("123 456\n789 "), vec![123, 456, 789]);
+        assert!(parse_proc_children("").is_empty());
+
+        let normal = "4242 (boxlite-shim) S 1000 1000 1000 0 -1 4194560 123 0";
+        assert_eq!(
+            parse_proc_stat_ppid(normal),
+            Some((4242, "boxlite-shim", 1000))
+        );
+
+        let tricky = "55 (weird (name)) R 4242 4242 1 0 -1 0";
+        assert_eq!(
+            parse_proc_stat_ppid(tricky),
+            Some((55, "weird (name)", 4242))
+        );
+        assert_eq!(parse_proc_stat_ppid("invalid"), None);
+    }
+
+    #[test]
+    fn resolve_smaps_pid_skips_bwrap_without_shim() {
+        assert_eq!(
+            resolve_smaps_pid_with(
+                100,
+                |_| Some("boxlite-shim".into()),
+                |_| { panic!("non-bwrap root must not search for shim descendant") }
+            ),
+            Some(100)
+        );
+        assert_eq!(
+            resolve_smaps_pid_with(200, |_| Some("bwrap".into()), |_| Some(201)),
+            Some(201)
+        );
+        assert_eq!(
+            resolve_smaps_pid_with(300, |_| Some("bwrap".into()), |_| None),
+            None
+        );
+    }
+
+    #[test]
+    fn warm_smaps_check_label_respects_vmm_use_thp() {
+        assert!(warm_smaps_check_label(0, false).starts_with("OK"));
+        assert!(warm_smaps_check_label(2, false).starts_with("WARNING"));
+        assert!(warm_smaps_check_label(2, true).starts_with("OK"));
+        assert!(warm_smaps_check_label(0, true).starts_with("INFO"));
     }
 }
