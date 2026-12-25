@@ -341,6 +341,7 @@ The routes exist while `AGENTS_CONSOLE_ENABLED=true`.
 | `POST /agent-accounts/openai/connect` | Takes `{key}`, tries it, then saves it |
 | `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | Test, and remove. `{revoked: false}` means OpenAI did not confirm the end of the session |
 
+Connecting and removing need a person who is signed in to the Dashboard: an API key gets `403`.
 No response or log contains a credential. For example, Ana's list shows `"status": "connected"`, and Ben's shows `"none"`.
 
 | Setting | Use |

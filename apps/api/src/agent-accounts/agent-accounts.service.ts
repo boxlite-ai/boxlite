@@ -141,25 +141,25 @@ export class AgentAccountsService {
       if (!answer.clientId || answer.clientId === FIRST_CLIENT_ID) throw refused()
       attempt.clientId = answer.clientId
     } else if (answer.clientId && answer.clientId !== attempt.clientId) throw refused()
-    const tokens = await this.openai.exchange(attempt, answer.code).catch((error) => {
+    // From here on OpenAI has a session. Every way out that does not save it has to end it.
+    let session: string | undefined
+    try {
+      const tokens = await this.openai.exchange(attempt, answer.code)
+      const { access, refresh, idToken, subject, expiresIn } = tokens
+      session = refresh
+      const row = await this.find(this.db, who, 'chatgpt')
+      const current = row && this.open<ChatGpt>(who, 'chatgpt', row)
+      if (current && current.subject !== subject)
+        throw new ConflictException('This is a different ChatGPT account. Remove the current one first.')
+      const credential = { clientId: attempt.clientId, subject, idToken, access, refresh }
+      await this.save(who, 'chatgpt', credential, expiresIn, REFRESH_TOKEN_DAYS)
+    } catch (error) {
+      if (error instanceof CredentialRefused) session = error.issued
+      if (session) await this.openai.revoke(attempt.clientId, session)
       if (!(error instanceof CredentialRefused)) throw error
       this.logger.warn(`ChatGPT sign-in refused: ${error.message}`)
       throw refused()
-    })
-    const row = await this.find(this.db, who, 'chatgpt')
-    const current = row && this.open<ChatGpt>(who, 'chatgpt', row)
-    if (current && current.subject !== tokens.subject) {
-      await this.openai.revoke(attempt.clientId, tokens.refresh)
-      throw new ConflictException('This is a different ChatGPT account. Remove the current one first.')
     }
-    const { access, refresh, idToken, subject, expiresIn } = tokens
-    await this.save(
-      who,
-      'chatgpt',
-      { clientId: attempt.clientId, subject, idToken, access, refresh },
-      expiresIn,
-      REFRESH_TOKEN_DAYS,
-    )
   }
 
   /** Asks the provider now, so a wrong or withdrawn credential shows. */
@@ -181,6 +181,11 @@ export class AgentAccountsService {
   async handleUserRemoved(event: OrganizationUserRemovedEvent): Promise<void> {
     const who = { organizationId: event.organizationId, userId: event.userId }
     const people = [who.organizationId, who.userId]
+    // The membership may still be there. The lock makes a sign-in that ends now wait, and then find it gone.
+    await event.entityManager.query(
+      'SELECT 1 FROM organization_user WHERE "organizationId" = $1 AND "userId" = $2 FOR UPDATE',
+      people,
+    )
     await event.entityManager.query('DELETE FROM agent_account_attempt WHERE org_id = $1 AND user_id = $2', people)
     const [rows] = await event.entityManager.query(
       'DELETE FROM agent_account WHERE org_id = $1 AND user_id = $2 RETURNING *',
@@ -273,6 +278,8 @@ export class AgentAccountsService {
 
   /** The row stays locked during the exchange, because a refresh token works once. */
   private async renew(who: Person, provider: Provider, refused?: string): Promise<string> {
+    // What OpenAI issued and no committed row holds yet.
+    let unsaved: { clientId: string; refresh: string } | undefined
     const token = await this.db
       .transaction(async (tx) => {
         await tx.query("SET LOCAL lock_timeout = '12s'")
@@ -284,6 +291,7 @@ export class AgentAccountsService {
         if (held.access && held.access !== refused && !isDue(row)) return held.access
         try {
           const tokens = await this.openai.refresh(held.clientId, held.refresh ?? '')
+          unsaved = { clientId: held.clientId, refresh: tokens.refresh }
           const next = {
             ...held,
             access: tokens.access,
@@ -305,17 +313,20 @@ export class AgentAccountsService {
           return tokens.access
         } catch (error) {
           if (!(error instanceof CredentialRefused)) throw error
+          if (error.issued) unsaved = { clientId: held.clientId, refresh: error.issued }
           this.logger.warn(`Renewing a ${provider} account failed: ${error.message}`)
           await this.expire(tx, who, provider, row, held)
           return null
         }
       })
-      .catch((error) => {
+      .catch(async (error) => {
+        if (unsaved) await this.openai.revoke(unsaved.clientId, unsaved.refresh)
         if (error?.code === '55P03') throw new ServiceUnavailableException('The account is being renewed. Try again.')
         throw error
       })
-    if (!token) throw new AccountNotConnected()
-    return token
+    if (token) return token
+    if (unsaved) await this.openai.revoke(unsaved.clientId, unsaved.refresh)
+    throw new AccountNotConnected()
   }
 
   private async find(
@@ -356,9 +367,7 @@ export class AgentAccountsService {
         days,
       ],
     )
-    if (saved.length) return
-    if ('refresh' in credential && credential.refresh) await this.openai.revoke(credential.clientId, credential.refresh)
-    throw new ConflictException('You are not a member of this organization any more.')
+    if (!saved.length) throw new ConflictException('You are not a member of this organization any more.')
   }
 
   /** Forgets what no longer works, and answers whether it did. A new credential may have replaced it meanwhile. */

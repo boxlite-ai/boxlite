@@ -28,11 +28,12 @@ describe('agent account routes', () => {
   const audit = { createLog: jest.fn().mockResolvedValue({ id: 'log' }), updateLog: jest.fn() }
   let app: INestApplication
   let base: string
+  let apiKey: object | undefined
 
   beforeAll(async () => {
     const signedIn = {
       canActivate(context: { switchToHttp: () => { getRequest: () => Record<string, unknown> } }) {
-        context.switchToHttp().getRequest().user = { organizationId: 'org', userId: 'ana' }
+        context.switchToHttp().getRequest().user = { organizationId: 'org', userId: 'ana', apiKey }
         return true
       },
     }
@@ -60,6 +61,7 @@ describe('agent account routes', () => {
   beforeEach(() => {
     process.env.AGENTS_CONSOLE_ENABLED = 'true'
     jest.clearAllMocks()
+    apiKey = undefined
   })
   afterAll(async () => {
     if (before === undefined) delete process.env.AGENTS_CONSOLE_ENABLED
@@ -91,6 +93,24 @@ describe('agent account routes', () => {
     expect(await call('POST', '/openai/test')).toMatchObject({ status: 204 })
     expect(await call('DELETE', '/openai')).toEqual({ status: 200, body: { revoked: false } })
     expect(accounts.remove).toHaveBeenCalledWith(who, 'openai')
+  })
+
+  it('lets an API key see and test the accounts of its owner, but not change them', async () => {
+    apiKey = { permissions: ['write:boxes'] }
+    expect(await call('GET', '')).toMatchObject({ status: 200 })
+    expect(await call('POST', '/openai/test')).toMatchObject({ status: 204 })
+    for (const [method, path, body] of [
+      ['POST', '/chatgpt/connect', {}],
+      ['POST', '/chatgpt/complete', { code: 'c', state: 's' }],
+      ['POST', '/openai/connect', { key: 'sk-other' }],
+      ['DELETE', '/openai'],
+    ] as const)
+      expect(await call(method, path, body)).toMatchObject({
+        status: 403,
+        body: { message: 'Sign in to the Dashboard to connect or remove an account.' },
+      })
+    for (const change of ['startSignIn', 'completeSignIn', 'connectKey', 'remove'] as const)
+      expect(accounts[change]).not.toHaveBeenCalled()
   })
 
   it.each([
