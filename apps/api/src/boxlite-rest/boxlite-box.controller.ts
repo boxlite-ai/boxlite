@@ -65,6 +65,7 @@ import { BoxPageQuery } from './dto/box-page-query.dto'
 import { ObserveBoxReadiness, ON_BOX_STARTED } from '../box/interceptors/box-readiness.interceptor'
 import { runTimedOperation, WithInstrumentation } from '../common/decorators/otel.decorator'
 import { SpeculativeCreateAdmissionService } from './speculative-create-admission.service'
+import { assertCanUseBox } from '../box/utils/box-owner.util'
 
 const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
@@ -612,7 +613,7 @@ export class BoxliteBoxController {
     @UserContext() ctx: Context,
     @Req() request?: Request,
   ): Promise<BoxResponseDto> {
-    let box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+    let box = await this.findUsableBox(authContext, boxId)
     if (request) request[AUDIT_TARGET_ID] = box.id
 
     // Before the in-progress fast path too: a speculative Box still pending
@@ -672,7 +673,7 @@ export class BoxliteBoxController {
     @UserContext() ctx: Context,
     @Req() request?: Request,
   ): Promise<BoxResponseDto> {
-    const found = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+    const found = await this.findUsableBox(authContext, boxId)
     if (request) request[AUDIT_TARGET_ID] = found.id
     const box = await runTimedOperation('box.stop', { component: 'BoxService', method: 'stop' }, () =>
       this.boxService.stop(found.id, authContext.organizationId, ctx, undefined, 'id'),
@@ -702,7 +703,8 @@ export class BoxliteBoxController {
     @Param('boxId') boxId: string,
     @Body() dto: InboundNetworkSpecDto,
   ): Promise<InboundNetworkSpecDto> {
-    const box = await this.boxService.updateInboundEnabled(boxId, dto.mode === 'enabled', authContext.organizationId)
+    const { id } = await this.findUsableBox(authContext, boxId)
+    const box = await this.boxService.updateInboundEnabled(id, dto.mode === 'enabled', authContext.organizationId)
     return { mode: box.inboundEnabled ? 'enabled' : 'disabled' }
   }
 
@@ -732,12 +734,19 @@ export class BoxliteBoxController {
     @Param('boxId') boxId: string,
     @Body() dto: OutboundNetworkSpecDto,
   ): Promise<OutboundNetworkSpecDto> {
+    const { id } = await this.findUsableBox(authContext, boxId)
     const box = await this.boxService.setOutboundNetwork(
-      boxId,
+      id,
       { mode: dto.mode, allow_net: dto.allow_net ?? [] },
       authContext.organizationId,
     )
     return { mode: box.outboundEnabled ? 'enabled' : 'disabled', allow_net: box.outboundAllowNet ?? [] }
+  }
+
+  private async findUsableBox(authContext: OrganizationAuthContext, boxId: string): Promise<Box> {
+    const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+    assertCanUseBox(box, authContext.userId, boxId)
+    return box
   }
 
   private isStartAlreadyInProgress(box: Box): boolean {

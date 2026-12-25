@@ -254,6 +254,17 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
     return box
   }
 
+  it('makes no checkpoint of a private Box, and tells only its owner that it exists', async () => {
+    const box = await source()
+    await boxes.update(box.id, { ownerId: 'ana' })
+    const capture = (userId?: string) => service.create(organizationId, box.id, undefined, 'disk', userId)
+    await expect(capture('ana')).rejects.toMatchObject({ status: 409, response: { code: 'unsupported' } })
+    await expect(capture('ben')).rejects.toMatchObject({ status: 404 })
+    await expect(capture()).rejects.toMatchObject({ status: 404 })
+    expect(await checkpoints.count()).toBe(0)
+    expect(await jobs.count()).toBe(0)
+  })
+
   it.each(['disk', 'full'] as const)(
     'blocks a %s checkpoint without a job and preserves resource ownership',
     async (kind) => {

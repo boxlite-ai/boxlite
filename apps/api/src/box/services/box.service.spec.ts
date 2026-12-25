@@ -2151,6 +2151,25 @@ describe('BoxService inbound defaults', () => {
     })
   })
 
+  it.each([
+    ['ana', 'ana'],
+    [undefined, null],
+  ])('sets owner %s in the same write that claims a warm-pool Box', async (ownerId, expected) => {
+    const warmPoolBox = { id: 'warm-box', runnerId: 'runner-1', name: 'warm-box' } as any
+    const update = jest.fn().mockResolvedValue(warmPoolBox)
+    const service = Object.assign(Object.create(BoxService.prototype), {
+      boxRepository: { update },
+      boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
+      eventEmitter: { emit: jest.fn() },
+      toBoxDto: jest.fn((box) => box),
+    })
+
+    await service.assignWarmPoolBox(warmPoolBox, { name: 'agent' }, { id: 'org-1' }, {}, { ownerId })
+
+    expect(update).toHaveBeenCalledTimes(1)
+    expect(update.mock.calls[0][1].updateData).toMatchObject({ organizationId: 'org-1', ownerId: expected })
+  })
+
   it('pins pool identity on the generated-name fallback that re-reads the row', async () => {
     // The generated-name path omits `entity` so each attempt re-reads the row;
     // the CAS expectation must therefore come from the pool identity, not from

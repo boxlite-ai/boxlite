@@ -13,6 +13,7 @@ import { isRunnerContext, RunnerContext } from '../../common/interfaces/runner-c
 import { SystemRole } from '../../user/enums/system-role.enum'
 import { isProxyContext } from '../../common/interfaces/proxy-context.interface'
 import { isRegionProxyContext, RegionProxyContext } from '../../common/interfaces/region-proxy.interface'
+import { assertCanUseBox } from '../utils/box-owner.util'
 
 export const ACTIVITY_BOX = Symbol('activityBox')
 export type ActivityRequest = Request & { [ACTIVITY_BOX]?: Pick<Box, 'organizationId' | 'autoStop' | 'autoDelete'> }
@@ -58,15 +59,17 @@ export class BoxAccessGuard implements CanActivate {
           // For user/organization authentication, check organization access
           const orgAuthContext = authContext as OrganizationAuthContext
           const activity = Reflect.getMetadata(ACTIVITY_BOX, context.getHandler()) === true
-          const box = activity
-            ? await this.boxService.findOneByIdOrName(boxIdOrName, orgAuthContext.organizationId)
-            : undefined
+          const box =
+            activity || request.method !== 'GET'
+              ? await this.boxService.findOneByIdOrName(boxIdOrName, orgAuthContext.organizationId)
+              : undefined
           const boxOrganizationId =
             box?.organizationId ?? (await this.boxService.getOrganizationId(boxIdOrName, orgAuthContext.organizationId))
-          if (box) request[ACTIVITY_BOX] = box
+          if (activity) request[ACTIVITY_BOX] = box
           if (orgAuthContext.role !== SystemRole.ADMIN && boxOrganizationId !== orgAuthContext.organizationId) {
             throw new ForbiddenException('Request organization ID does not match resource organization ID')
           }
+          if (box) assertCanUseBox(box, orgAuthContext.userId, boxIdOrName)
         }
       }
       return true

@@ -546,6 +546,7 @@ create, start, checkpoint restore, stop, destroy — holds the soft delete off).
 | `organizationId` | `uuid` | |
 | `app_id` | `text` | nullable owning Cloud App; null for standalone Boxes |
 | `environment_id` | `text` | nullable provisioning environment; paired with `app_id` |
+| `owner_id` | `character varying` | nullable; the one person who can use a [private Box](../../../../apps/api/README.md#private-boxes). Null means shared by the organization |
 | `name` | `character varying` | unique per organization |
 | `region` | `character varying` | holds `region.id` |
 | `image` | `character varying` | nullable |

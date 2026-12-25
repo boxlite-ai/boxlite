@@ -190,6 +190,8 @@ export type BoxCreationOptions = {
   onPersist?: (manager: EntityManager, box: Box) => Promise<void>
   /** Trusted Cloud App provisioning context, supplied independently of the public DTO. */
   appEnvironmentId?: string
+  /** Makes the Box private to this person. Never accepted from a public DTO. */
+  ownerId?: string
 }
 
 export type ProxyAdmission = (box: Box, boxId: string) => void
@@ -617,6 +619,7 @@ export class BoxService {
       box.organizationId = organization.id
       box.appId = appId
       box.environmentId = options.appEnvironmentId ?? null
+      box.ownerId = options.ownerId ?? null
 
       //  TODO: make configurable
       box.class = boxClass
@@ -800,6 +803,7 @@ export class BoxService {
       inboundEnabled: createBoxDto.inboundEnabled ?? false,
       labels: createBoxDto.labels || {},
       organizationId: organization.id,
+      ownerId: options.ownerId ?? null,
       createdAt: now,
       ...(speculative ? { creationAdmission: BoxCreationAdmission.ADMITTED, creationAdmissionUpdatedAt: now } : {}),
     }

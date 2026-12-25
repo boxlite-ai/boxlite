@@ -234,6 +234,7 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
       request('/v1/boxes/target-id/network/outbound', 'checkpoint-write-key', { mode: 'enabled' }, 'PUT', headers)
     const completed = '550e8400-e29b-41d4-a716-446655440000'
     const saved = { mode: 'enabled', allow_net: [] }
+    boxes.findOneByIdOrName.mockResolvedValue({ id: 'target-id' })
     boxes.setOutboundNetwork.mockResolvedValue({ outboundEnabled: true })
     expect((await put({ 'Idempotency-Key': completed })).status).toBe(200)
     replay.session.mockClear().mockResolvedValue({ response: { status: 200, body: JSON.stringify(saved) } })
@@ -428,7 +429,7 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
       })
     }
     expect(checkpoints.create.mock.calls).toEqual(
-      Array.from({ length: 3 }, () => [organizationId, 'source-id', 'base', 'disk']),
+      Array.from({ length: 3 }, () => [organizationId, 'source-id', 'base', 'disk', 'owner']),
     )
   })
 
@@ -439,7 +440,7 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
     })
     expect(result.status).toBe(201)
     expect(await result.json()).toMatchObject({ id: record.id, kind: 'disk' })
-    expect(checkpoints.create).toHaveBeenCalledWith(organizationId, 'source-id', undefined, 'disk')
+    expect(checkpoints.create).toHaveBeenCalledWith(organizationId, 'source-id', undefined, 'disk', 'owner')
   })
 
   it('preserves the invalid_state code from a checkpoint source state conflict', async () => {
@@ -474,7 +475,7 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
     })
     expect(result.status).toBe(400)
     expect(await result.json()).toMatchObject({ code: 'unsupported' })
-    expect(checkpoints.create).toHaveBeenCalledWith(organizationId, 'source-id', undefined, 'full')
+    expect(checkpoints.create).toHaveBeenCalledWith(organizationId, 'source-id', undefined, 'full', 'owner')
   })
 
   it.each([0, 42])(

@@ -420,6 +420,15 @@ describe('BoxliteWsProxyService', () => {
     expect(h.runnerService.findOne).not.toHaveBeenCalled()
   })
 
+  it('hides a private Box from everyone but its owner', async () => {
+    const h = buildAuthHarness()
+    admitWriteKey(h)
+    h.boxService.findOneByIdOrName.mockResolvedValue({ id: 'box-uuid', runnerId: 'runner-1', ownerId: 'someone-else' })
+    await expectUpgradeRefusal(h, 404, 'not_found')
+    expect(h.boxService.updateLastActivityAt).not.toHaveBeenCalled()
+    expect(h.runnerService.findOne).not.toHaveBeenCalled()
+  })
+
   it('authenticates API key bearer tokens for websocket attach', async () => {
     const { service, apiKeyService, organizationUserService, jwtStrategy } = buildAuthHarness()
     apiKeyService.getApiKeyByValue.mockResolvedValue({

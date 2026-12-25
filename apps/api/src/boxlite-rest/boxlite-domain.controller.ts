@@ -38,6 +38,7 @@ import { HeldDomain, HeldDomains, DomainService } from '../box/services/domain.s
 import { DomainTargetDto } from './dto/domain-target.dto'
 import { ClaimDomainDto } from './dto/claim-domain.dto'
 import { ReplayValidationPipe } from '../common/replay-validation.pipe'
+import { assertCanUseBox } from '../box/utils/box-owner.util'
 
 type RestDomain = HeldDomain
 
@@ -133,7 +134,9 @@ export class BoxliteDomainController {
     this.requireAny(authContext, OrganizationResourcePermission.WRITE_BOXES)
     await this.requireCurrentTargetPermission(authContext, domain)
     // findOneByIdOrName already 404s for a missing/destroyed box.
-    const box = await this.boxService.findOneByIdOrName(target.box!, authContext.organizationId)
+    const boxIdOrName = target.box!
+    const box = await this.boxService.findOneByIdOrName(boxIdOrName, authContext.organizationId)
+    assertCanUseBox(box, authContext.userId, boxIdOrName)
     return this.domainService.bind(box, target.port!, domain)
   }
 

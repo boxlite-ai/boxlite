@@ -48,6 +48,7 @@ export type ExecAdmissionSnapshot = Pick<
   | 'autoResume'
   | 'autoStop'
   | 'creationAdmission'
+  | 'ownerId'
 > & { updatedAt: number }
 
 type InvalidateBoxLookupCacheArgs =
@@ -73,6 +74,8 @@ type InvalidateBoxLookupCacheArgs =
       // the box-admission.util.ts convention; an explicit pending/rejected
       // value is rejected on read.
       creationAdmission?: BoxCreationAdmission
+      // A snapshot without it never serves exec, because the Box could be private.
+      ownerId?: string | null
       updatedAt?: Date
     }
   | {
@@ -153,6 +156,7 @@ export class BoxLookupCacheInvalidationService {
         // (the box-admission.util.ts legacy-undefined convention); a snapshot
         // stamped pending/rejected by its own committed write never serves exec.
         (snapshot.creationAdmission !== undefined && snapshot.creationAdmission !== BoxCreationAdmission.ADMITTED) ||
+        (snapshot.ownerId !== null && typeof snapshot.ownerId !== 'string') ||
         !Number.isFinite(snapshot.updatedAt)
       ) {
         return null
@@ -215,6 +219,7 @@ export class BoxLookupCacheInvalidationService {
           autoResume: args.autoResume!,
           autoStop: args.autoStop!,
           creationAdmission: args.creationAdmission!,
+          ownerId: args.ownerId,
           updatedAt: args.updatedAt.getTime(),
         }
         const pipeline = this.redis.pipeline()

@@ -333,6 +333,31 @@ schema and drops it afterward; it skips without `DB_HOST`. Authentication guards
 and enrichment dependencies are replaced in this harness, so it does not establish
 credential-policy enforcement or deployed infrastructure behavior.
 
+## Private Boxes
+
+`box.owner_id` makes a Box private to one person. It is empty for every Box made through a public
+route, and those stay shared by the organization.
+
+Server code sets it with `BoxCreationOptions.ownerId`, in the same write that creates the Box or
+claims it from the warm pool. It never changes.
+
+| Caller                                          | List, read, usage, delete | Everything else, such as exec, files, agents, tunnels and start |
+| ----------------------------------------------- | ------------------------- | --------------------------------------------------------------- |
+| The owner, or their API key                     | Allowed                   | Allowed                                                         |
+| Another member, including an organization owner | Allowed                   | `404`, as if the Box did not exist                              |
+
+For example, when Ana owns `cozy-otter`, Ben sees it in the list, but `POST /v1/{org}/boxes/cozy-otter/exec` answers `404`.
+
+- `assertCanUseBox` holds the rule. Call it wherever a route resolves the caller's Box. MCP tools run the same routes.
+- `private-box.spec.ts` calls every route of `BoxModule` and `BoxliteRestModule` that names a Box as another member. A new route there fails until it checks.
+- `GET /agents` leaves out agents in another person's private Box.
+- A private Box cannot be checkpointed: a Box made from the checkpoint would have no owner. Its owner gets `409`.
+- A public tunnel or domain that the owner opened stays public.
+- A domain name belongs to the organization. A member who may write Boxes can still take it off a private Box.
+
+Deploy this version everywhere before any code sets an owner, because older API instances ignore the column.
+Reverting the migration fails while a private Box exists.
+
 ## Box lookup cache and exec admission snapshots
 
 Box lookups by ID, name and auth token are served through TypeORM query-result
@@ -350,27 +375,32 @@ invalidation fire-and-forget, where a stale entry self-heals within the TTL.
 
 Committed Box writes also write through a STARTED exec-admission snapshot to
 Redis under `box:exec-snapshot:v1:<boxId>`. An admission commit
-(`PENDING -> ADMITTED`) rides the same write-through with the admitted
-projection and its DB-monotonic stamp, so the first exec after the create
-response reads the admitted snapshot instead of a stale pre-commit cache row.
-The snapshot is an intentionally
-partial projection (id, organizationId, name, runnerId, state, desiredState,
-pending, autoResume, autoStop, updatedAt). Every committed Box write stamps
-`updatedAt` from one DB-side monotonic source
+(`PENDING -> ADMITTED`) rides the same write-through with the admitted projection and its
+DB-monotonic stamp, so the first exec after the create response reads the
+admitted snapshot instead of a stale pre-commit cache row.
+
+The snapshot is an intentionally partial projection (id, organizationId, name,
+runnerId, state, desiredState, pending, autoResume, autoStop, ownerId,
+updatedAt). A snapshot without `ownerId` is not used, because the Box could be
+[private](#private-boxes).
+
+Every committed Box write stamps `updatedAt` from one DB-side monotonic source
 (`GREATEST(clock_timestamp(), "updatedAt" + interval '1 millisecond')`, see
 `box-monotonic-updated-at.ts`) and returns it for the write-through, so the
 snapshot guard rejects strictly older projections in every direction — an
-out-of-order STOP, pending or STARTED callback can neither overwrite newer
-state nor lower the watermark for a later stale ready write. Equal timestamps
-(artifacts from rows written before the monotonic stamp) conservatively keep
-the non-ready projection. Checkpoint and checkpoint-job paths pass an explicit
-projection; they never invalidate through a full `Box` entity. If the Redis
-pipeline fails, the snapshot key is deleted so admission falls back to the
-database (fail-closed). The ordering fence itself outlives the projection:
-each write-through also maintains `box:exec-snapshot-wm:v1:<boxId>` (last
-accepted timestamp, one hour TTL), so a projection expiring or being deleted
-cannot reset the ordering history and let a delayed stale write-through
-through.
+out-of-order STOP, pending or STARTED callback can neither overwrite newer state
+nor lower the watermark for a later stale ready write. Equal timestamps
+(artifacts from rows written before the monotonic stamp) conservatively keep the
+non-ready projection.
+
+Checkpoint and checkpoint-job paths pass an explicit projection; they never
+invalidate through a full `Box` entity. If the Redis pipeline fails, the
+snapshot key is deleted so admission falls back to the database (fail-closed).
+
+The ordering fence itself outlives the projection: each write-through also
+maintains `box:exec-snapshot-wm:v1:<boxId>` (last accepted timestamp, one hour
+TTL), so a projection expiring or being deleted cannot reset the ordering
+history and let a delayed stale write-through through.
 
 `POST` exec admits STARTED Boxes from one Redis GET through
 `BoxService.findStartedExecAdmissionById` and falls back to the full

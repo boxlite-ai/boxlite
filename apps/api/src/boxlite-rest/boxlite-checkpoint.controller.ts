@@ -53,6 +53,7 @@ export class BoxliteCheckpointController {
         request.source_box_id,
         request.name ?? undefined,
         request.kind ?? 'disk',
+        auth.userId,
       ),
     )
   }

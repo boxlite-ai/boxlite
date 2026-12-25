@@ -53,6 +53,7 @@ import { Request } from 'express'
 import { AuthContextType, isAuthContext } from '../../common/interfaces/auth-context.interface'
 import { TunnelAccessDto, TunnelHandoffDto } from '../dto/tunnel.dto'
 import { UserService } from '../../user/user.service'
+import { assertCanUseBox } from '../utils/box-owner.util'
 
 const INBOUND_CACHE_TTL_SECONDS = 3
 // Sentinel for "no such box", distinct from both modes.
@@ -300,7 +301,8 @@ export class PreviewController {
     ) {
       throw new NotFoundException(`Box with ID ${boxId} not found`)
     }
-    // Reaching a tunnel needs membership only; declaring one needs write:boxes.
+    assertCanUseBox(box, subject.userId, boxId)
+    // Reaching a tunnel needs membership, and of a private Box its owner; declaring one needs write:boxes.
     // Not cached, so a removed member loses access on the next request.
     if (!(await this.organizationUserService.exists(box.organizationId, subject.userId))) {
       throw new NotFoundException(`Box with ID ${boxId} not found`)

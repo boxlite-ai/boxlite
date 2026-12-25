@@ -35,6 +35,7 @@ import { AddAppBoxOwnership1794500000000 } from '../../migrations/pre-deploy/179
 import { AddBoxCreationAdmission1796083200000 } from '../../migrations/pre-deploy/1796083200000-add-box-creation-admission-migration'
 import { AddBoxRunnerReported1796688000000 } from '../../migrations/pre-deploy/1796688000000-add-box-runner-reported-migration'
 import { AddBoxFailureCode1796860800000 } from '../../migrations/pre-deploy/1796860800000-add-box-failure-code-migration'
+import { AddBoxOwner1798200000000 } from '../../migrations/pre-deploy/1798200000000-add-box-owner-migration'
 import { BoxService } from '../../box/services/box.service'
 import { BoxUsagePeriod } from '../entities/box-usage-period.entity'
 import { BoxUsagePeriodArchive } from '../entities/box-usage-period-archive.entity'
@@ -308,6 +309,7 @@ describeIfDatabase('UsageService (integration, real Postgres + Redis)', () => {
         // Adds `box.runnerReported` and `box.failureCode`, which the Box entity SELECTs.
         await new AddBoxRunnerReported1796688000000().up(queryRunner)
         await new AddBoxFailureCode1796860800000().up(queryRunner)
+        await new AddBoxOwner1798200000000().up(queryRunner)
         await queryRunner.commitTransaction()
       } catch (error) {
         await queryRunner.rollbackTransaction()

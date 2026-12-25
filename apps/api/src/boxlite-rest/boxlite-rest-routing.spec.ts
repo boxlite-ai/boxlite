@@ -79,6 +79,7 @@ describe('BoxLite REST routing', () => {
           useValue: {
             findInventory: jest.fn().mockResolvedValue([]),
             toBoxDtos: jest.fn().mockResolvedValue([]),
+            findOneByIdOrName: jest.fn(async (id: string) => ({ id })),
             updateInboundEnabled,
             setOutboundNetwork,
           },

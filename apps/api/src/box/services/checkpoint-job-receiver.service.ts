@@ -206,6 +206,7 @@ export class CheckpointJobReceiver {
         autoResume: source.autoResume,
         autoStop: source.autoStop,
         creationAdmission: source.creationAdmission,
+        ownerId: source.ownerId,
         updatedAt: source.updatedAt,
       })
     }
@@ -368,6 +369,7 @@ export class CheckpointJobReceiver {
         autoResume: changed.box.autoResume,
         autoStop: changed.box.autoStop,
         creationAdmission: changed.box.creationAdmission,
+        ownerId: changed.box.ownerId,
         updatedAt: changed.box.updatedAt,
       })
       if (changed.previousState !== changed.box.state)

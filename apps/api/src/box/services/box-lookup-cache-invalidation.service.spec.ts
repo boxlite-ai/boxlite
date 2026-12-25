@@ -29,6 +29,7 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
     autoResume: true,
     autoStop: 0,
     creationAdmission: BoxCreationAdmission.ADMITTED,
+    ownerId: null,
     updatedAt: Date.parse('2026-12-05T00:00:00Z'),
     ...overrides,
   })
@@ -142,6 +143,21 @@ describe('BoxLookupCacheInvalidationService exec snapshots', () => {
     get.mockResolvedValue(JSON.stringify(legacy))
 
     await expect(service.getStartedExecSnapshot('box-1', 'org-1')).resolves.toEqual(legacy)
+  })
+
+  it('keeps the owner of a private Box, so exec can refuse everyone else', async () => {
+    const { service, pipeline, get } = makeSnapshotService()
+    await service.invalidateAndWait({ ...snapshot({ ownerId: 'ana' }), updatedAt: new Date(snapshot().updatedAt) })
+    get.mockResolvedValue(pipeline.eval.mock.calls[0][4])
+
+    await expect(service.getStartedExecSnapshot('box-1', 'org-1')).resolves.toMatchObject({ ownerId: 'ana' })
+  })
+
+  it('does not use a snapshot that does not say who owns the Box', async () => {
+    const { service, get } = makeSnapshotService()
+    get.mockResolvedValue(JSON.stringify(snapshot({ ownerId: undefined })))
+
+    await expect(service.getStartedExecSnapshot('box-1', 'org-1')).resolves.toBeNull()
   })
 
   it('gates a pending snapshot it wrote through itself', async () => {

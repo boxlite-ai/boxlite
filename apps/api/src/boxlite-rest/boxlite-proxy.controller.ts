@@ -84,6 +84,7 @@ import {
 } from '../exceptions/dependency-outage.exception'
 import { respondToUploadCreation, unavailableFileUpload, UPLOAD_ID, validateFileUploadChunk } from './file-upload-http'
 import { TypedConfigService } from '../config/typed-config.service'
+import { assertCanUseBox } from '../box/utils/box-owner.util'
 
 const RUNNER_ROUTE = Symbol('runnerRoute')
 const EXECUTION_RUNNER_PATH = /^\/v1\/boxes\/[^/]+\/(?:exec|executions)(?:\/|$)/
@@ -1040,6 +1041,7 @@ export class BoxliteProxyController {
   ) {
     // findOneByIdOrName already 404s for a missing/destroyed box.
     const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+    assertCanUseBox(box, authContext.userId, boxId)
     if (request) request[AUDIT_TARGET_ID] = box.id
     return recordOutcomes(
       { name: 'tunnel.create', correlationId: box.id, organizationId: box.organizationId, ctx },
@@ -1101,6 +1103,7 @@ export class BoxliteProxyController {
     @Req() request?: Request,
   ): Promise<void> {
     const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+    assertCanUseBox(box, authContext.userId, boxId)
     if (request) request[AUDIT_TARGET_ID] = box.id
     await this.tunnelService.revoke(box.id, port)
   }
@@ -1231,6 +1234,7 @@ export class BoxliteProxyController {
     if (!box) {
       throw new NotFoundException(`Box ${boxId} not found`)
     }
+    assertCanUseBox(box, authContext.userId, boxId)
     // Before resume or dispatch: the refusal is no effect, so a keyed request
     // can retry once the Box is admitted.
     if (!isBoxCommerciallyAdmitted(box)) {

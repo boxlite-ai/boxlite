@@ -26,6 +26,7 @@ describeIfRedis('BoxLookupCacheInvalidationService write-through (real Redis)', 
     pending: false,
     autoResume: true,
     autoStop: 0,
+    ownerId: null,
   })
   const stopping = (boxId: string, at: string) => ({
     ...base(boxId),

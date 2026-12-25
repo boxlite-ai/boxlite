@@ -269,6 +269,10 @@ export class Box {
   @Column({ type: 'timestamptz', nullable: true })
   creationAdmissionUpdatedAt?: Date | null
 
+  /** The only person who can use this Box. Empty for a Box the organization shares. Set once, at creation. */
+  @Column({ name: 'owner_id', type: 'character varying', nullable: true })
+  ownerId?: string | null
+
   @Column({ type: 'character varying' })
   authToken = nanoid(32).toLowerCase()
 

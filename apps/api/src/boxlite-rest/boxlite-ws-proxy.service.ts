@@ -64,6 +64,7 @@ import {
   TimedOperation,
 } from '../common/decorators/otel.decorator'
 import { startRunnerConnectionInstrumentation } from './runner-connection-telemetry'
+import { assertCanUseBox } from '../box/utils/box-owner.util'
 
 const CANONICAL_ATTACH_ROUTE = '/api/v1/boxes/:boxId/executions/:execId/attach'
 
@@ -610,6 +611,7 @@ export class BoxliteWsProxyService {
       )
       if (socket.destroyed) return
       if (!box) throw new NotFoundException('Box not found')
+      assertCanUseBox(box, auth.user.id, match.boxId)
       if (!isBoxCommerciallyAdmitted(box)) {
         // Every sibling early-return finishes its spans; leaving them open
         // here would strand the trace with an unended lookup.

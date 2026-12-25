@@ -368,6 +368,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
             autoResume: box.autoResume,
             autoStop: box.autoStop,
             creationAdmission: box.creationAdmission,
+            ownerId: box.ownerId,
             updatedAt: box.updatedAt,
           }),
           new Promise<never>((_, reject) => {
@@ -1858,6 +1859,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         autoResume: updatedBox.autoResume,
         autoStop: updatedBox.autoStop,
         creationAdmission: updatedBox.creationAdmission,
+        ownerId: updatedBox.ownerId,
         updatedAt: updatedBox.updatedAt,
       })
     } catch (error) {

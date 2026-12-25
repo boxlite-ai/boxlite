@@ -33,6 +33,7 @@ import { BoxMigration } from '../entities/box-migration.entity'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { CheckpointOperation } from '../entities/checkpoint-operation.entity'
 import { CheckpointArchiveStore } from '../stores/checkpoint-archive.store'
+import { assertCanUseBox } from '../utils/box-owner.util'
 
 @Injectable()
 export class CheckpointService {
@@ -64,6 +65,7 @@ export class CheckpointService {
     source: string,
     name?: string,
     kind: CheckpointKind = 'disk',
+    userId?: string,
   ): Promise<Checkpoint> {
     if (kind === 'full') this.assertMemoryEnabled()
     if (!source || source.includes('\0') || source.length > 128) throw new BadRequestException('Invalid source box')
@@ -87,6 +89,13 @@ export class CheckpointService {
             lock: { mode: 'pessimistic_write' },
           }))
         if (!box) throw new NotFoundException('Source box not found')
+        assertCanUseBox(box, userId, source)
+        // A Box made from the checkpoint would hold what the owner signed in to, but have no owner.
+        if (box.ownerId) {
+          throw noEffect(
+            new ConflictException({ message: 'A private Box cannot be checkpointed', code: 'unsupported' }),
+          )
+        }
         // A Box that has not cleared commercial admission is invisible to its
         // tenant everywhere else; checkpointing it would leak its contents.
         // Refused before any effect, so a keyed request may retry it.
@@ -213,6 +222,7 @@ export class CheckpointService {
           autoResume: sourceBox.autoResume,
           autoStop: sourceBox.autoStop,
           creationAdmission: sourceBox.creationAdmission,
+          ownerId: sourceBox.ownerId,
           // The DB-monotonic stamp returned by the committed update: the
           // snapshot guard orders write-throughs by it.
           updatedAt: sourceBox.updatedAt,

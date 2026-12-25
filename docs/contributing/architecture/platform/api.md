@@ -966,6 +966,10 @@ its user. The attach URL may omit `{prefix}`; the ticket already names the organ
 `GET /v1/me` can return `path_prefix: null` for an authenticated user with no
 organization membership.
 
+A [private Box](../../../../apps/api/README.md#private-boxes) is the exception to these rules. Other
+members, organization owners included, can only list, get, head and delete it and read its usage.
+Every other route, execution status and metrics among them, answers 404 to them.
+
 `GET /v1/me` evaluates scopes in the organization resolved by `path_prefix`,
 using the same ten-second membership cache and permission policy as the HTTP
 resource guards. An ordinary user's API key with `write:boxes` alone receives
