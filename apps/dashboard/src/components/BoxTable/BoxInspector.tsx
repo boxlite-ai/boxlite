@@ -8,6 +8,7 @@ import { generatePath } from 'react-router-dom'
 import { type Box, BoxState, NetworkMode, OrganizationRolePermissionsEnum as Permission } from '@boxlite-ai/api-client'
 import {
   AlertCircle,
+  ArrowUpRight,
   ChevronUp,
   ChevronDown,
   Check,
@@ -37,7 +38,10 @@ import { useRefreshFocus } from './useRefreshFocus'
 const Terminal = lazy(() =>
   import('@/components/boxes/BoxTerminal').then((module) => ({ default: module.BoxTerminal })),
 )
-type Tab = 'Overview' | 'Audit' | 'Terminal'
+const Metrics = lazy(() =>
+  import('@/components/boxes/BoxMetricsTab').then((module) => ({ default: module.BoxMetricsTab })),
+)
+type Tab = 'Overview' | 'Metrics' | 'Audit' | 'Terminal'
 
 interface InspectorProps extends Pick<BoxTableProps, 'handleStart' | 'handleStop' | 'handleRecover'> {
   box: Box
@@ -65,11 +69,11 @@ function outboundPolicy(box: Box) {
   return policy.allow_net.length ? 'Restricted outbound' : 'Unrestricted outbound'
 }
 
-function Overview({ box }: { box: Box }) {
+function Overview({ box, onOpenMetrics }: { box: Box; onOpenMetrics: () => void }) {
   const { getRegionName } = useRegions()
   return (
     <>
-      <BoxUsage box={box} />
+      <BoxUsage box={box} onOpenMetrics={onOpenMetrics} />
       <section>
         <h3>Configuration</h3>
         <dl>
@@ -173,6 +177,7 @@ export function BoxInspector({
   const terminal = tab === 'Terminal' && isStoppable(box)
   const tabs: Tab[] = ['Overview']
   if (terminal) tabs.push('Terminal')
+  tabs.push('Metrics')
   if (audit) tabs.push('Audit')
   const current = tabs.includes(tab) ? tab : 'Overview'
   return (
@@ -213,10 +218,11 @@ export function BoxInspector({
           <h2 tabIndex={-1}>
             <a
               title="Open full Box details"
-              className="hover:underline"
+              className="inline-flex items-center gap-1 hover:underline"
               href={generatePath(RoutePath.BOX_DETAILS, { boxId: encodeURIComponent(getBoxRouteId(box)) })}
             >
-              {name}
+              <span>{name}</span>
+              <ArrowUpRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
             </a>
           </h2>
           <BoxStatusIndicator box={box} />
@@ -274,7 +280,19 @@ export function BoxInspector({
           ))}
         </div>
         {current === 'Overview' ? (
-          <Overview box={box} />
+          <Overview box={box} onOpenMetrics={() => setTab('Metrics')} />
+        ) : current === 'Metrics' ? (
+          <>
+            <Suspense fallback={<p role="status">Loading metrics…</p>}>
+              <Metrics boxId={box.id} compact={!expanded} />
+            </Suspense>
+            <a
+              className="mt-4 inline-block text-primary hover:underline"
+              href={generatePath(RoutePath.BOX_METRICS, { boxId: encodeURIComponent(getBoxRouteId(box)) })}
+            >
+              View full metrics
+            </a>
+          </>
         ) : current === 'Audit' ? (
           <RecentAudit box={box} />
         ) : (

@@ -151,7 +151,7 @@ describe('BoxMetricsTab', () => {
     vi.useRealTimers()
   })
 
-  function renderTab(boxId = 'box-1') {
+  function renderTab(boxId = 'box-1', compact = false) {
     const queryClient = new QueryClient({
       defaultOptions: {
         queries: { retry: false, gcTime: 0 },
@@ -160,7 +160,7 @@ describe('BoxMetricsTab', () => {
     return act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
-          <BoxMetricsTab boxId={boxId} />
+          <BoxMetricsTab boxId={boxId} compact={compact} />
         </QueryClientProvider>,
       )
     })
@@ -285,6 +285,33 @@ describe('BoxMetricsTab', () => {
       pctButtons[1].click()
     })
     expect(container.querySelector('[data-testid="area-memPct"]')).toBeTruthy()
+    expect(container.querySelector('[data-testid="area-diskPct"]')).toBeTruthy()
+  })
+
+  it('switches single chart in compact inspector mode without scrolling', async () => {
+    mocks.get.mockImplementation(() => new Promise(() => {}))
+    await renderTab('box-compact-load', true)
+    expect(container.querySelector('.rounded-surface')).toBeTruthy()
+
+    mocks.get.mockResolvedValue({ data: SAMPLE_ROWS })
+    await renderTab('box-compact', true)
+    await flush()
+
+    const group = container.querySelector('[role="group"][aria-label="Metric chart"]')
+    expect(group).toBeTruthy()
+    expect(container.querySelector('[data-testid="area-cpu"]')).toBeTruthy()
+    expect(container.querySelector('[data-testid="area-memPct"]')).toBeNull()
+
+    const pick = (label: string) =>
+      Array.from(group?.querySelectorAll('button') ?? []).find((b) => b.textContent?.includes(label))
+
+    await act(async () => pick('Memory')?.click())
+    expect(container.querySelector('[data-testid="area-memPct"]')).toBeTruthy()
+
+    await act(async () => pick('Network')?.click())
+    expect(container.querySelector('[data-testid="area-rx"]')).toBeTruthy()
+
+    await act(async () => pick('Disk')?.click())
     expect(container.querySelector('[data-testid="area-diskPct"]')).toBeTruthy()
   })
 })

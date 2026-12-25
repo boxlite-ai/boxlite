@@ -55,7 +55,7 @@ function Metric({ label, capacity, series }: { label: string; capacity: string; 
   )
 }
 
-export function BoxUsage({ box }: { box: Box }) {
+export function BoxUsage({ box, onOpenMetrics }: { box: Box; onOpenMetrics?: () => void }) {
   const running = box.state === BoxState.STARTED
   const metrics = useBoxMetrics(
     running ? box.id : undefined,
@@ -83,7 +83,11 @@ export function BoxUsage({ box }: { box: Box }) {
         <h3>Usage</h3>
         <span className="text-meta text-muted-foreground">Last hour</span>
       </div>
-      <div className="box-metrics" data-chart="box-usage">
+      <div
+        className={onOpenMetrics ? 'box-metrics cursor-pointer' : 'box-metrics'}
+        data-chart="box-usage"
+        onClick={onOpenMetrics}
+      >
         <Metric label="CPU" capacity={`${box.cpu} vCPU`} series={cores} />
         <Metric label="Memory" capacity={`${box.memory} GiB`} series={ram} />
       </div>

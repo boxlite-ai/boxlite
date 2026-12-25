@@ -14,7 +14,7 @@ interface BrowserProps extends BoxTableProps {
   onSelectionChange: (id?: string, replace?: boolean) => void
 }
 
-type Tab = 'Overview' | 'Audit' | 'Terminal'
+type Tab = 'Overview' | 'Metrics' | 'Audit' | 'Terminal'
 
 /** Selection belongs to one organization. Only the initial desktop visit selects automatically. */
 export function BoxBrowser({ listFallback, onSelectionChange, ...props }: BrowserProps) {

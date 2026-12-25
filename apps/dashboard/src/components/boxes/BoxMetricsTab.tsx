@@ -32,6 +32,7 @@ const COLOR = {
 
 type PresetKey = '15m' | '1h' | '6h' | '24h' | '7d'
 type UnitMode = '%' | 'GiB'
+type MetricKey = 'cpu' | 'memory' | 'network' | 'disk'
 
 const PRESETS: readonly { key: PresetKey; label: string; computeFrom: (now: Date) => Date; spanMs: number }[] = [
   { key: '15m', label: '15m', computeFrom: (n) => subMinutes(n, 15), spanMs: 15 * 60_000 },
@@ -255,7 +256,24 @@ function UnitToggle({ value, onChange }: { value: UnitMode; onChange: (mode: Uni
   )
 }
 
-function MetricsSkeleton() {
+function MetricsSkeleton({ compact = false }: { compact?: boolean }) {
+  if (compact) {
+    return (
+      <div className="overflow-hidden rounded-surface border border-border/70">
+        <div className="grid grid-cols-2 border-b border-border/60">
+          {[0, 1, 2, 3].map((i) => (
+            <div key={i} className="flex items-center justify-between px-3 py-2">
+              <Skeleton className="h-3.5 w-12" />
+              <Skeleton className="h-3.5 w-10" />
+            </div>
+          ))}
+        </div>
+        <div className="p-3">
+          <Skeleton className="h-[172px] w-full" />
+        </div>
+      </div>
+    )
+  }
   return (
     <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
       {[0, 1, 2, 3].map((i) => (
@@ -271,10 +289,11 @@ function MetricsSkeleton() {
   )
 }
 
-export function BoxMetricsTab({ boxId }: { boxId: string }) {
+export function BoxMetricsTab({ boxId, compact = false }: { boxId: string; compact?: boolean }) {
   const [preset, setPreset] = useState<PresetKey>('1h')
   const [memUnit, setMemUnit] = useState<UnitMode>('%')
   const [diskUnit, setDiskUnit] = useState<UnitMode>('%')
+  const [selectedMetric, setSelectedMetric] = useState<MetricKey>('cpu')
   const [now, setNow] = useState(() => new Date())
 
   React.useEffect(() => {
@@ -302,9 +321,23 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
   const hasNetwork = points.some((p) => p.rx != null || p.tx != null)
   const hasDisk = points.some((p) => p.diskPct != null || p.diskUsed != null)
 
+  const compactMetrics = useMemo(() => {
+    const items: Array<{ key: MetricKey; label: string; value?: string; color: string }> = []
+    if (hasCpu) items.push({ key: 'cpu', label: 'CPU', value: fmtPct(stats.cpuCur), color: COLOR.cpu })
+    if (hasMemory) items.push({ key: 'memory', label: 'Memory', value: fmtPct(stats.memPctCur), color: COLOR.memory })
+    if (hasNetwork) items.push({ key: 'network', label: 'Network', color: COLOR.rx })
+    if (hasDisk) items.push({ key: 'disk', label: 'Disk', value: fmtPct(stats.diskPctCur), color: COLOR.disk })
+    return items
+  }, [hasCpu, hasMemory, hasNetwork, hasDisk, stats.cpuCur, stats.memPctCur, stats.diskPctCur])
+
+  const activeMetric: MetricKey = compactMetrics.some((item) => item.key === selectedMetric)
+    ? selectedMetric
+    : (compactMetrics[0]?.key ?? 'cpu')
+  const showPanel = (key: MetricKey, hasData: boolean) => hasData && (!compact || activeMetric === key)
+
   return (
     <div className="flex h-full min-w-0 flex-col gap-3 pt-1">
-      <div className="flex shrink-0 flex-wrap items-center gap-3">
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
         <ToggleGroup
           type="single"
           value={preset}
@@ -314,20 +347,31 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
               setNow(new Date())
             }
           }}
-          variant="outline"
+          variant={compact ? 'default' : 'outline'}
           size="sm"
+          className={compact ? 'rounded-control bg-muted/60 p-0.5' : undefined}
         >
           {PRESETS.map((p) => (
-            <ToggleGroupItem key={p.key} value={p.key} className="h-7 px-2.5 font-mono text-meta">
+            <ToggleGroupItem
+              key={p.key}
+              value={p.key}
+              className={
+                compact
+                  ? 'h-6 rounded-inset px-2 font-mono text-meta data-[state=on]:bg-background data-[state=on]:text-foreground'
+                  : 'h-7 px-2.5 font-mono text-meta'
+              }
+            >
               {p.label}
             </ToggleGroupItem>
           ))}
         </ToggleGroup>
 
-        <span className="inline-flex items-center gap-1.5 font-mono text-meta text-muted-foreground">
-          <span className="inline-block size-1.5 bg-success" />
-          Live · {granularityLabel}
-        </span>
+        {!compact && (
+          <span className="inline-flex items-center gap-1.5 font-mono text-meta text-muted-foreground">
+            <span className="inline-block size-1.5 rounded-full bg-success" />
+            Live · {granularityLabel}
+          </span>
+        )}
 
         <Button
           variant="ghost"
@@ -336,12 +380,12 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
           className="ml-auto"
           aria-label="Refresh metrics"
         >
-          <RefreshCw className="size-4" />
+          <RefreshCw className="size-3.5" />
         </Button>
       </div>
 
       {isLoading ? (
-        <MetricsSkeleton />
+        <MetricsSkeleton compact={compact} />
       ) : isError ? (
         <div className="flex min-h-0 flex-1 border border-border/50">
           <Empty className="flex-1 border-0">
@@ -369,23 +413,77 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="grid grid-cols-1 gap-3 pb-2 lg:grid-cols-2">
+          <div
+            className={
+              compact
+                ? 'overflow-hidden rounded-surface border border-border/70 bg-background'
+                : 'grid grid-cols-1 gap-3 pb-2 lg:grid-cols-2'
+            }
+          >
+            {compact && compactMetrics.length > 1 && (
+              <div
+                className="grid grid-cols-2 border-b border-border/60 bg-muted/20"
+                role="group"
+                aria-label="Metric chart"
+              >
+                {compactMetrics.map((item, idx) => {
+                  const active = item.key === activeMetric
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setSelectedMetric(item.key)}
+                      className={[
+                        'relative flex items-center justify-between gap-2 px-3 py-2 text-left text-meta transition-colors',
+                        idx % 2 === 0 ? 'border-r border-border/50' : '',
+                        idx < 2 ? 'border-b border-border/50' : '',
+                        active
+                          ? 'bg-background text-foreground'
+                          : 'text-muted-foreground hover:bg-background/60 hover:text-foreground',
+                      ].join(' ')}
+                    >
+                      {active && (
+                        <span
+                          className="absolute inset-x-0 bottom-0 h-[2px]"
+                          style={{ backgroundColor: item.color }}
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        <span className="inline-block size-1.5 shrink-0" style={{ backgroundColor: item.color }} />
+                        {item.label}
+                      </span>
+                      {item.value != null && (
+                        <span className="whitespace-nowrap font-mono font-medium tabular-nums text-foreground">
+                          {item.value}
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
             {/* 1. CPU */}
-            {hasCpu && (
-              <section className="min-w-0 border border-border/50 bg-background">
-                <div className="flex flex-wrap items-center gap-2 px-3.5 py-2">
-                  <span className="inline-flex items-center gap-1.5 text-body font-medium text-foreground">
-                    <span className="inline-block size-2" style={{ backgroundColor: COLOR.cpu }} />
-                    CPU
-                  </span>
-                  <div className="ml-auto flex items-baseline gap-2.5 font-mono tabular-nums">
-                    <span className="text-em font-medium text-foreground">{fmtPct(stats.cpuCur)}</span>
-                    <span className="text-meta text-muted-foreground">
-                      Avg {fmtPct(stats.cpuAvg)} · Peak {fmtPct(stats.cpuPeak)}
-                    </span>
-                  </div>
-                </div>
-                <HeaderMeterDivider pct={stats.cpuCur} color={COLOR.cpu} />
+            {showPanel('cpu', hasCpu) && (
+              <section className={compact ? 'min-w-0 bg-background' : 'min-w-0 border border-border/50 bg-background'}>
+                {!compact && (
+                  <>
+                    <div className="flex flex-wrap items-center gap-2 px-3.5 py-2">
+                      <span className="inline-flex items-center gap-1.5 text-body font-medium text-foreground">
+                        <span className="inline-block size-2" style={{ backgroundColor: COLOR.cpu }} />
+                        CPU
+                      </span>
+                      <div className="ml-auto flex items-baseline gap-2.5 font-mono tabular-nums">
+                        <span className="text-em font-medium text-foreground">{fmtPct(stats.cpuCur)}</span>
+                        <span className="text-meta text-muted-foreground">
+                          Avg {fmtPct(stats.cpuAvg)} · Peak {fmtPct(stats.cpuPeak)}
+                        </span>
+                      </div>
+                    </div>
+                    <HeaderMeterDivider pct={stats.cpuCur} color={COLOR.cpu} />
+                  </>
+                )}
                 <div className="px-2.5 py-2.5">
                   <ChartContainer config={EMPTY_CONFIG} className="aspect-auto h-[164px] w-full">
                     <AreaChart data={points} syncId={SYNC_ID} margin={{ top: 6, right: 8, left: 0, bottom: 0 }}>
@@ -457,22 +555,35 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
             )}
 
             {/* 2. Memory */}
-            {hasMemory && (
-              <section className="min-w-0 border border-border/50 bg-background">
+            {showPanel('memory', hasMemory) && (
+              <section className={compact ? 'min-w-0 bg-background' : 'min-w-0 border border-border/50 bg-background'}>
                 <div className="flex flex-wrap items-center gap-2 px-3.5 py-2">
-                  <span className="inline-flex items-center gap-1.5 text-body font-medium text-foreground">
-                    <span className="inline-block size-2" style={{ backgroundColor: COLOR.memory }} />
-                    Memory
-                  </span>
-                  <UnitToggle value={memUnit} onChange={setMemUnit} />
-                  <div className="ml-auto flex items-baseline gap-2.5 font-mono tabular-nums">
-                    <span className="text-em font-medium text-foreground">{fmtPct(stats.memPctCur)}</span>
-                    <span className="text-meta text-muted-foreground">
-                      {fmtGiB(stats.memUsedCur)} / {fmtGiB(stats.memTotalCur)}
-                    </span>
-                  </div>
+                  {compact ? (
+                    <>
+                      <span className="font-mono text-meta text-muted-foreground">
+                        {fmtGiB(stats.memUsedCur)} / {fmtGiB(stats.memTotalCur)}
+                      </span>
+                      <div className="ml-auto">
+                        <UnitToggle value={memUnit} onChange={setMemUnit} />
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <span className="inline-flex items-center gap-1.5 text-body font-medium text-foreground">
+                        <span className="inline-block size-2" style={{ backgroundColor: COLOR.memory }} />
+                        Memory
+                      </span>
+                      <UnitToggle value={memUnit} onChange={setMemUnit} />
+                      <div className="ml-auto flex items-baseline gap-2.5 font-mono tabular-nums">
+                        <span className="text-em font-medium text-foreground">{fmtPct(stats.memPctCur)}</span>
+                        <span className="text-meta text-muted-foreground">
+                          {fmtGiB(stats.memUsedCur)} / {fmtGiB(stats.memTotalCur)}
+                        </span>
+                      </div>
+                    </>
+                  )}
                 </div>
-                <HeaderMeterDivider pct={stats.memPctCur} color={COLOR.memory} />
+                {!compact && <HeaderMeterDivider pct={stats.memPctCur} color={COLOR.memory} />}
                 <div className="px-2.5 py-2.5">
                   <ChartContainer config={EMPTY_CONFIG} className="aspect-auto h-[164px] w-full">
                     <AreaChart data={points} syncId={SYNC_ID} margin={{ top: 6, right: 8, left: 0, bottom: 0 }}>
@@ -548,23 +659,44 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
             )}
 
             {/* 3. Network */}
-            {hasNetwork && (
-              <section className="min-w-0 border border-border/50 bg-background">
-                <div className="flex flex-wrap items-center gap-2 border-b border-border/50 px-3.5 py-2">
-                  <span className="inline-flex items-center gap-1.5 text-body font-medium text-foreground">
-                    <span className="inline-block size-2" style={{ backgroundColor: COLOR.rx }} />
-                    Network
-                  </span>
-                  <div className="ml-auto flex items-center gap-3 font-mono text-meta tabular-nums">
-                    <span className="inline-flex items-center gap-1.5 text-foreground">
-                      <span className="inline-block size-1.5" style={{ backgroundColor: COLOR.rx }} />↓{' '}
-                      {fmtRate(stats.rxCur)}
-                    </span>
-                    <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                      <span className="inline-block size-1.5" style={{ backgroundColor: COLOR.tx }} />↑{' '}
-                      {fmtRate(stats.txCur)}
-                    </span>
-                  </div>
+            {showPanel('network', hasNetwork) && (
+              <section className={compact ? 'min-w-0 bg-background' : 'min-w-0 border border-border/50 bg-background'}>
+                <div
+                  className={
+                    compact
+                      ? 'flex items-center gap-3 px-3.5 pt-2 font-mono text-meta tabular-nums text-muted-foreground'
+                      : 'flex flex-wrap items-center gap-2 border-b border-border/50 px-3.5 py-2'
+                  }
+                >
+                  {compact ? (
+                    <>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="inline-block size-1.5" style={{ backgroundColor: COLOR.rx }} />↓{' '}
+                        {fmtRate(stats.rxCur)}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="inline-block size-1.5" style={{ backgroundColor: COLOR.tx }} />↑{' '}
+                        {fmtRate(stats.txCur)}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="inline-flex items-center gap-1.5 text-body font-medium text-foreground">
+                        <span className="inline-block size-2" style={{ backgroundColor: COLOR.rx }} />
+                        Network
+                      </span>
+                      <div className="ml-auto flex items-center gap-3 font-mono text-meta tabular-nums">
+                        <span className="inline-flex items-center gap-1.5 text-foreground">
+                          <span className="inline-block size-1.5" style={{ backgroundColor: COLOR.rx }} />↓{' '}
+                          {fmtRate(stats.rxCur)}
+                        </span>
+                        <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                          <span className="inline-block size-1.5" style={{ backgroundColor: COLOR.tx }} />↑{' '}
+                          {fmtRate(stats.txCur)}
+                        </span>
+                      </div>
+                    </>
+                  )}
                 </div>
                 <div className="px-2.5 py-2.5">
                   <ChartContainer config={EMPTY_CONFIG} className="aspect-auto h-[164px] w-full">
@@ -631,22 +763,35 @@ export function BoxMetricsTab({ boxId }: { boxId: string }) {
             )}
 
             {/* 4. Filesystem */}
-            {hasDisk && (
-              <section className="min-w-0 border border-border/50 bg-background">
+            {showPanel('disk', hasDisk) && (
+              <section className={compact ? 'min-w-0 bg-background' : 'min-w-0 border border-border/50 bg-background'}>
                 <div className="flex flex-wrap items-center gap-2 px-3.5 py-2">
-                  <span className="inline-flex items-center gap-1.5 text-body font-medium text-foreground">
-                    <span className="inline-block size-2" style={{ backgroundColor: COLOR.disk }} />
-                    Filesystem
-                  </span>
-                  <UnitToggle value={diskUnit} onChange={setDiskUnit} />
-                  <div className="ml-auto flex items-baseline gap-2.5 font-mono tabular-nums">
-                    <span className="text-em font-medium text-foreground">{fmtPct(stats.diskPctCur)}</span>
-                    <span className="text-meta text-muted-foreground">
-                      {fmtGiB(stats.diskUsedCur)} / {fmtGiB(stats.diskTotalCur)}
-                    </span>
-                  </div>
+                  {compact ? (
+                    <>
+                      <span className="font-mono text-meta text-muted-foreground">
+                        {fmtGiB(stats.diskUsedCur)} / {fmtGiB(stats.diskTotalCur)}
+                      </span>
+                      <div className="ml-auto">
+                        <UnitToggle value={diskUnit} onChange={setDiskUnit} />
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <span className="inline-flex items-center gap-1.5 text-body font-medium text-foreground">
+                        <span className="inline-block size-2" style={{ backgroundColor: COLOR.disk }} />
+                        Filesystem
+                      </span>
+                      <UnitToggle value={diskUnit} onChange={setDiskUnit} />
+                      <div className="ml-auto flex items-baseline gap-2.5 font-mono tabular-nums">
+                        <span className="text-em font-medium text-foreground">{fmtPct(stats.diskPctCur)}</span>
+                        <span className="text-meta text-muted-foreground">
+                          {fmtGiB(stats.diskUsedCur)} / {fmtGiB(stats.diskTotalCur)}
+                        </span>
+                      </div>
+                    </>
+                  )}
                 </div>
-                <HeaderMeterDivider pct={stats.diskPctCur} color={COLOR.disk} />
+                {!compact && <HeaderMeterDivider pct={stats.diskPctCur} color={COLOR.disk} />}
                 <div className="px-2.5 py-2.5">
                   <ChartContainer config={EMPTY_CONFIG} className="aspect-auto h-[164px] w-full">
                     <AreaChart data={points} syncId={SYNC_ID} margin={{ top: 6, right: 8, left: 0, bottom: 0 }}>
