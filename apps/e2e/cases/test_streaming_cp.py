@@ -13,6 +13,7 @@ paths live under `/workspace` because guest `/tmp` is tmpfs.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import io
 import json
@@ -255,10 +256,9 @@ async def test_simplebox_rest_streaming_roundtrip(rt, image):
             await asyncio.wait_for(early_stream.aclose(), timeout=15)
     finally:
         if box_id is not None:
-            try:
+            # auto_remove=True may already have removed the box; never mask the test result.
+            with contextlib.suppress(Exception):
                 await rt.remove(box_id, force=True)
-            except Exception:
-                pass
 
 
 @pytest.mark.e2e
