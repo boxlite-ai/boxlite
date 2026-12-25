@@ -1262,6 +1262,37 @@ exits (`stopped`, `error`) still write. A `started` report for a Box still shown
 as starting completes its stalled startup job once that job has stopped making
 progress on its own.
 
+## Runner disk expansion decisions
+
+Use one `runner.disk_expansion` entry with `disk.expansion_result` equal to
+`requested`, `not_accepted` or `rate_limited` to replay the capacity decision.
+The following fields use the `disk.` prefix.
+
+1. **Check the heartbeat.** `evaluated_at` is the time of this runner's decision,
+   before the cloud request. `heartbeat_at` is the API's receipt time (`lastChecked`).
+   Their difference is `heartbeat_age_ms`. Both heartbeat fields are absent when
+   the receipt time is unavailable. Timestamps use UTC.
+2. **Check free space.** `free_gib = from_gib - used_gib` uses the filesystem
+   capacity and usage from the runner. `usage_percent` is the reported percentage;
+   the comparison uses the GiB values directly.
+3. **Check growth.** `growth_start_at` and `growth_end_at` are **bucket start times**.
+   `growth_start_gib` and `growth_end_gib` are the maximum usage readings in those
+   `sample_interval_min` buckets. `growth_gib` is the largest positive increase
+   across pairs at most `growth_window_hours` apart within `sample_retention_hours`.
+   The first pair wins ties. With fewer than two samples, an oldest sample under
+   30 minutes old at round start, or no qualifying increase, growth is zero.
+   The four pair fields are absent and headroom falls back to the floor.
+4. **Check the trigger.** `headroom_gib = max(growth_gib × safety_factor, headroom_floor_gib)`.
+   Free space must be strictly below `trigger_threshold_gib`, the larger of
+   `headroom_gib` and `from_gib × trigger_percent / 100`. `trigger_reason` names
+   the larger threshold (`headroom` or `percentage`), or `both` for a tie.
+5. **Reproduce the requested device size.** `step_gib = max(headroom_gib, from_gib × step_percent / 100)`.
+   Apply the effective cap before rounding: `to_gib = ceil(min(cap_gib, from_gib + step_gib))`.
+
+For example, a 200 GiB filesystem with 55 GiB free and 60.5 GiB of headroom
+triggers at 60.5 GiB with `trigger_percent = 20`. With `step_percent = 25`
+and `cap_gib = 400`, the request is `ceil(200 + 60.5) = 261` GiB.
+
 ## Registry credential rotation
 
 `PUT /api/images/registries/{id}` replaces a stored username and password/token with `write:registries` permission.
