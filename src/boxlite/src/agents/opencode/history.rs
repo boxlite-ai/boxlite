@@ -22,6 +22,16 @@ use crate::{BoxliteError, BoxliteResult};
 
 /// One session's messages newest first, read page by page. It stops after
 /// `HISTORY_MAX_PAGES`, so the server in the Box cannot extend a read.
+///
+/// OpenCode 2.2.2 writes no idle marker when a declined tool call ends a run,
+/// so the walk returns one after such a step:
+///
+/// ```text
+/// stored:    U, assistant{declined}, U2, …
+/// returned:  U, assistant{declined}, idle{interrupted}, U2, …
+/// ```
+///
+/// Each read decides again, because a restart may still resume that run.
 pub(super) struct HistoryWalk<'a> {
     session: &'a Session,
     /// Cursor of the page in `messages`; `None` is the newest page.
@@ -29,6 +39,11 @@ pub(super) struct HistoryWalk<'a> {
     messages: std::vec::IntoIter<Value>,
     next: Next,
     pages: usize,
+    /// Whether an input or nothing follows the next older step, so that a
+    /// declined tool call in it ended the run.
+    is_run_over: bool,
+    /// A declined step whose idle marker was returned first.
+    declined: Option<Value>,
 }
 
 enum Next {
@@ -44,13 +59,31 @@ impl<'a> HistoryWalk<'a> {
             messages: Vec::new().into_iter(),
             next: Next::Page(cursor.map(str::to_owned)),
             pages: 0,
+            // What follows an older page is unknown here.
+            is_run_over: cursor.is_none(),
+            declined: None,
         }
     }
 
     /// The next older message, or `None` at the oldest one or at the bound.
     pub(super) async fn next(&mut self) -> BoxliteResult<Option<Value>> {
+        if let Some(step) = self.declined.take() {
+            return Ok(Some(step));
+        }
         loop {
             if let Some(message) = self.messages.next() {
+                match message["type"].as_str() {
+                    Some("user") => self.is_run_over = true,
+                    Some("idle" | "synthetic") => self.is_run_over = false,
+                    Some("assistant") => {
+                        let is_run_over = std::mem::replace(&mut self.is_run_over, false);
+                        if is_run_over && is_declined(&message) {
+                            self.declined = Some(message);
+                            return Ok(Some(json!({ "type": "idle", "outcome": "interrupted" })));
+                        }
+                    }
+                    _ => {}
+                }
                 return Ok(Some(message));
             }
             if self.pages == HISTORY_MAX_PAGES {
@@ -86,8 +119,34 @@ impl<'a> HistoryWalk<'a> {
 
     /// Whether older messages may exist beyond the last one returned.
     pub(super) fn has_more(&self) -> bool {
-        self.messages.len() > 0 || matches!(self.next, Next::Page(_))
+        self.declined.is_some() || self.messages.len() > 0 || matches!(self.next, Next::Page(_))
     }
+}
+
+/// Whether a step ended because the user declined one of its tool calls. The
+/// step must be complete and its other calls settled: a shutdown leaves a
+/// different message, and a step still being written may go on.
+fn is_declined(step: &Value) -> bool {
+    let tools = || {
+        let parts = step["content"].as_array().into_iter().flatten();
+        parts.filter(|part| part["type"] == "tool")
+    };
+    let has_settled = |tool: &Value| {
+        let status = &tool["state"]["status"];
+        status != "streaming" && status != "running"
+    };
+    let was_declined = |tool: &Value| {
+        let state = &tool["state"];
+        tool["executed"] == false
+            && state["status"] == "error"
+            && state["error"]["type"] == "aborted"
+            && state["error"]["message"] == "The user declined this tool call"
+    };
+    step["finish"] == "error"
+        && step["error"]["type"] == "aborted"
+        && step["time"]["completed"].is_number()
+        && tools().all(has_settled)
+        && tools().any(was_declined)
 }
 
 impl Session {
@@ -164,12 +223,16 @@ impl Session {
     }
 }
 
-impl Server {
-    /// List root sessions, newest first. The native cursor carries the filter.
-    pub(in crate::agents) async fn list(
-        &self,
-        options: &AgentPageOptions,
-    ) -> BoxliteResult<AgentPage> {
+/// One page of the session list, checked before anything touches the Box.
+#[derive(Debug)]
+pub(in crate::agents) struct ListRequest {
+    limit: usize,
+    path: String,
+}
+
+impl ListRequest {
+    /// Root sessions, newest first. The native cursor carries the filter.
+    pub(in crate::agents) fn new(options: &AgentPageOptions) -> BoxliteResult<Self> {
         let limit = options.size()?;
         let cursor = match options.page_token.as_deref() {
             None => String::new(),
@@ -179,13 +242,19 @@ impl Server {
             Some(_) => return Err(invalid_page_token()),
         };
         let path = format!("/api/session?parentID=null&order=desc&limit={limit}{cursor}");
-        let page = self.client.get(&path).await?;
+        Ok(Self { limit, path })
+    }
+}
+
+impl Server {
+    pub(in crate::agents) async fn list(&self, request: ListRequest) -> BoxliteResult<AgentPage> {
+        let page = self.client.get(&request.path).await?;
         let sessions = page["data"]
             .as_array()
             .ok_or_else(|| BoxliteError::Internal(format!("{ADAPTER}: malformed session list")))?;
         let agents = sessions
             .iter()
-            .take(limit)
+            .take(request.limit)
             .filter(|session| session["parentID"].is_null())
             .filter_map(|session| {
                 let id = session["id"].as_str().filter(|id| is_session_id(id))?;

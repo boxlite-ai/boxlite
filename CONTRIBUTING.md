@@ -33,15 +33,25 @@ For detailed build instructions, see [Building from source](./docs/contributing/
 make test
 ```
 
+`make test` runs the suites for the areas changed since `main`. The pre-push
+hook runs the same command.
+
 Key test entry points:
 
-- `make test` / `make test:all` - full test matrix (unit + integration)
+- `make test:all` - full test matrix (unit + integration)
 - `make test:unit` - all unit suites
 - `make test:integration` - all integration suites
 - `make test:all:python` - Python unit + integration suites
 - `make test:all:c` - C SDK suite via CMake/CTest
 - `make test:apps:runner FILTER=NetworkPolicy` - runner Go tests with the local C/Go SDK
 - `make fmt:apps FILES='api/src/path.ts'` - format selected files relative to `apps/`
+
+Any `apps/` change starts two suites, once each: the app project tests
+(`test:apps:projects`) and the infra tests (`test:apps:infra`). A change to only
+`.github/workflows/` or `.github/actions/` starts just the infra tests.
+
+The infra tests still run when the Go build for the app projects fails. Add
+`FAIL_FAST=true` to stop at the first failed suite instead.
 
 Python SDK tests run in two environments. Without the native extension
 (`make test:unit:python`, `make coverage:python` — the shape of the CI unit

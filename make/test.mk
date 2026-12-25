@@ -137,13 +137,15 @@ test\:skill\:boxlite-diagrams:
 	python3 -m unittest discover -s "$$tooling_root/.agents/skills/boxlite-diagrams/tests" -v
 
 # Smart test: only test components with changes, fall back to full matrix.
+# An apps change also needs the infra tests, which are the `ci` suite. Selecting that
+# suite by name lets `sort` drop the repeat when workflow files changed too.
 test\:changed:
 ifeq ($(CHANGED_COMPONENTS),)
 	@echo "📋 No changed components detected — skipping tests."
 	@echo "   (Use 'make test:all' to run the full test matrix)"
 else
 	@echo "📋 Changed components: $(CHANGED_COMPONENTS)"
-	$(call run_suites,$(addprefix test:changed:,$(sort $(CHANGED_COMPONENTS))))
+	$(call run_suites,$(addprefix test:changed:,$(sort $(CHANGED_COMPONENTS) $(if $(filter apps,$(CHANGED_COMPONENTS)),ci))))
 	@echo ""
 	@echo "✅ All changed-component tests passed"
 endif
@@ -178,16 +180,17 @@ test\:changed\:c:
 test\:changed\:go:
 	@$(MAKE) test:unit:go
 
+# The infra tests are left to `test:changed:ci`, so they still run when the Go build here fails.
 test\:changed\:apps:
-	@$(MAKE) test:apps
+	@$(MAKE) test:apps:projects
 
 # The Box API contract and the reference server that implements it.
 test\:changed\:openapi:
 	@$(MAKE) test:unit:openapi
 
-# Workflow and composite-action changes. Runs the infra suite rather than the whole apps matrix:
+# Workflow and composite-action changes, plus every apps change. Runs only the infra suite:
 # that suite is what asserts across .github (caller/callee permissions, Environment allowlists,
-# the deploy step list, and the composite actions' own shell), and it finishes in seconds.
+# the deploy step list, and the composite actions' own shell).
 test\:changed\:ci:
 	@$(MAKE) test:apps:infra
 
@@ -936,9 +939,13 @@ test\:apps\:secret-server\:credential-api:
 	@NODE_PATH="$${NODE_PATH:-$(PROJECT_ROOT)/apps/node_modules}" node apps/secret-server/tests/credential-api.cjs
 
 
-test\:apps: _ensure-apps-deps dev\:go
-	@echo "🧪 Running apps workspace test matrix..."
+test\:apps:
 	@$(MAKE) test:apps:infra
+	@$(MAKE) test:apps:projects
+
+PHONY_TARGETS += test\:apps\:projects
+test\:apps\:projects: _ensure-apps-deps dev\:go
+	@echo "🧪 Running apps workspace project tests..."
 	# One project at a time: each project's test runner already takes every
 	# core, and concurrent projects trip per-test timeouts on a loaded host.
 	@cd apps && GOFLAGS=-tags=boxlite_dev yarn nx run-many --target=test --all --parallel=1 $(if $(FILTER),-- --testNamePattern '$(FILTER)',)

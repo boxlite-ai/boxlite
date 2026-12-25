@@ -10,16 +10,21 @@
 //!                                                  token: r3, 0 parts left
 //! ```
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{BoxliteError, BoxliteResult};
 
-/// Longest string field of an item, in UTF-8 bytes.
+/// Longest item, turn, parent or record ID. A longer one is replaced by its hash, because
+/// cutting it could give two items the same ID.
+const MAX_ID_BYTES: usize = 1024;
+/// Longest other string field of an item, in UTF-8 bytes.
 const MAX_FIELD_BYTES: usize = 64 * 1024;
 /// File changes and plan entries kept per item.
 const MAX_ENTRIES: usize = 100;
@@ -257,6 +262,14 @@ impl AgentItem {
     /// halved until it fits. Sizes are tracked per string, so the work stays
     /// linear in the item however its content is spread.
     fn fit(&mut self) -> usize {
+        let ids = std::iter::once(&mut self.id)
+            .chain(&mut self.turn_id)
+            .chain(&mut self.parent_id);
+        for id in ids {
+            if let Cow::Owned(hash) = bounded_id(id) {
+                *id = hash;
+            }
+        }
         let mut truncated = false;
         if let Some(tool) = &mut self.tool {
             truncated |= tool.changes.len() > MAX_ENTRIES;
@@ -316,9 +329,7 @@ impl AgentItem {
     }
 
     fn strings(&mut self) -> Vec<&mut String> {
-        let mut strings = vec![&mut self.id];
-        strings.extend(self.turn_id.as_mut());
-        strings.extend(self.parent_id.as_mut());
+        let mut strings = Vec::new();
         strings.extend(self.text.as_mut());
         strings.extend(self.error.as_mut().map(|error| &mut error.message));
         for entry in self.plan.iter_mut().flatten() {
@@ -339,6 +350,14 @@ impl AgentItem {
         }
         strings
     }
+}
+
+/// The ID itself, or a stable hash in place of one that is too long.
+pub(super) fn bounded_id(id: &str) -> Cow<'_, str> {
+    if id.len() <= MAX_ID_BYTES {
+        return Cow::Borrowed(id);
+    }
+    Cow::Owned(format!("sha256:{}", hex::encode(Sha256::digest(id))))
 }
 
 /// Cut at a character boundary; reports whether anything was removed.
@@ -454,6 +473,7 @@ impl PageBuilder {
     /// Offer one native record's items, oldest part first. Records before the
     /// resume position are skipped. Returns once the page is full.
     pub(super) fn offer(&mut self, cursor: Option<&str>, record: &str, mut parts: Vec<AgentItem>) {
+        let record = bounded_id(record);
         if let Some(resume) = &self.resume {
             if resume.record != record {
                 return;
@@ -463,7 +483,7 @@ impl PageBuilder {
         }
         let position = |remaining| Position {
             cursor: cursor.map(str::to_owned),
-            record: record.to_owned(),
+            record: record.clone().into_owned(),
             remaining,
         };
         while let Some(mut item) = parts.pop() {

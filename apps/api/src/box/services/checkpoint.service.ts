@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto'
 import { DataSource, In, IsNull, MoreThan, Not } from 'typeorm'
 import { isUUID } from 'class-validator'
 import { Box } from '../entities/box.entity'
+import { outboundJobFields, requiresExtendedOutbound, supportsExtendedOutbound } from '../utils/extended-outbound'
 import { memoryMibOf } from '../utils/memory-allocation'
 import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
 import { isBoxCommerciallyAdmitted } from '../utils/box-admission.util'
@@ -145,6 +146,9 @@ export class CheckpointService {
             })
           : null
         if (!runner) throw new ConflictException('Source runner is not ready for checkpoint jobs')
+        if (requiresExtendedOutbound(box) && (!supportsExtendedOutbound(runner) || kind === 'full')) {
+          throw new BadRequestException('Extended outbound requires a capable v2 runner and a disk checkpoint')
+        }
         if (kind === 'full' && !runner.capabilities?.includes('memory_checkpoint'))
           throw new BadRequestException({
             message: 'Source runner does not support full checkpoints',
@@ -186,6 +190,7 @@ export class CheckpointService {
           errorReason: null,
         })
         const job = await this.jobs.createJob(manager, JobType.EXPORT_CHECKPOINT, runner.id, ResourceType.BOX, box.id, {
+          ...outboundJobFields(box),
           checkpointId: id,
           arcPath: checkpoint.arcPath,
           kind,
@@ -336,6 +341,7 @@ function captureEnvironment(box: Box): CheckpointEnvironment {
     inboundEnabled: box.inboundEnabled,
     outboundEnabled: box.outboundEnabled,
     outboundAllowNet: box.outboundAllowNet,
+    outboundDenyNet: box.outboundDenyNet,
     autoStop: box.autoStop,
     autoDelete: box.autoDelete,
     autoResume: box.autoResume,

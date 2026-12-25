@@ -165,6 +165,32 @@ fn a_record_that_grows_between_pages_repeats_nothing() {
 }
 
 #[test]
+fn long_ids_stay_distinct_and_page_on() {
+    // Tool call IDs come from the model provider, and records from the Box.
+    let long = |end: &str| format!("{}{end}", "x".repeat(MAX_FIELD_BYTES));
+    let records: Vec<(String, Vec<AgentItem>)> = ["a", "b", "c"]
+        .iter()
+        .map(|end| (long(end), vec![text(&long(end), 1)]))
+        .collect();
+    let records: Vec<(&str, Vec<AgentItem>)> = records
+        .iter()
+        .map(|(id, items)| (id.as_str(), items.clone()))
+        .collect();
+    let ids = read_all(&records, 1).concat();
+    let distinct: HashSet<&String> = ids.iter().collect();
+    assert_eq!(distinct.len(), 3);
+    assert!(ids.iter().all(|id| id.len() <= 1024));
+
+    // References to a long ID change with it.
+    let mut child = text(&long("b"), 1);
+    child.turn_id = Some(long("a"));
+    child.parent_id = Some(long("a"));
+    child.fit();
+    assert_eq!(child.turn_id.as_ref(), Some(&ids[0]));
+    assert_eq!(child.parent_id.as_ref(), Some(&ids[0]));
+}
+
+#[test]
 fn bad_paging_is_refused() {
     let refused = |page_size, page_token: Option<&str>| {
         PageBuilder::new(&AgentPageOptions {

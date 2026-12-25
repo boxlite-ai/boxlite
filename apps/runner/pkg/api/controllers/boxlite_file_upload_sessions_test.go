@@ -1158,30 +1158,35 @@ func (b errUploadBody) Read(p []byte) (int, error) { return b.read(p) }
 func (errUploadBody) Close() error                 { return nil }
 
 func TestFileUploadAppendReadTimeout(t *testing.T) {
-	t.Run("os_deadline_exceeded", func(t *testing.T) {
-		router, session := uploadRouteFixture(t, nil)
-		req := newUploadTestRequest(http.MethodPatch, "", "chunk")
-		req.Body = errUploadBody{read: func([]byte) (int, error) {
-			return 0, fmt.Errorf("read tcp: %w", os.ErrDeadlineExceeded)
-		}}
-		res := uploadTestResponse(router, req)
-		var body map[string]any
-		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
-			t.Fatal(err)
-		}
-		_, errType, code, ok := errorEnvelope(body)
-		if res.Code != http.StatusGatewayTimeout || !ok || errType != "TimeoutError" || code != "upload_timeout" {
-			t.Fatalf("status=%d type=%q code=%q body=%s, want 504 TimeoutError/upload_timeout", res.Code, errType, code, res.Body)
-		}
-		session.mu.Lock()
-		appending := session.appending
-		session.mu.Unlock()
-		if appending {
-			t.Fatal("timed out append still holds admission")
-		}
-		requireUploadStatus(t, router, "receiving", "")
-	})
+	for name, deadline := range map[string]error{
+		"os_deadline_exceeded":  os.ErrDeadlineExceeded,
+		"body_context_deadline": context.DeadlineExceeded,
+	} {
+		t.Run(name, func(t *testing.T) {
+			router, session := uploadRouteFixture(t, nil)
+			req := newUploadTestRequest(http.MethodPatch, "", "chunk")
+			req.Body = errUploadBody{read: func([]byte) (int, error) {
+				return 0, fmt.Errorf("read tcp: %w", deadline)
+			}}
+			res := uploadTestResponse(router, req)
+			var body map[string]any
+			if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			_, errType, code, ok := errorEnvelope(body)
+			if res.Code != http.StatusGatewayTimeout || !ok || errType != "TimeoutError" || code != "upload_timeout" {
+				t.Fatalf("status=%d type=%q code=%q body=%s, want 504 TimeoutError/upload_timeout", res.Code, errType, code, res.Body)
+			}
+			session.mu.Lock()
+			appending := session.appending
+			session.mu.Unlock()
+			if appending {
+				t.Fatal("timed out append still holds admission")
+			}
+			requireUploadStatus(t, router, "receiving", "")
+		})
 
+	}
 	t.Run("request_context_deadline", func(t *testing.T) {
 		router, session := uploadRouteFixture(t, nil)
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)

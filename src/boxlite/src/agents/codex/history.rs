@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::transport::Client;
 use super::{IMPLEMENTATION, Session, invalid, protocol};
-use crate::agents::items::{PageBuilder, carried_cursor, invalid_page_token};
+use crate::agents::items::{PageBuilder, bounded_id, carried_cursor, invalid_page_token};
 use crate::agents::{
     AgentFileChange, AgentFileChangeKind, AgentItem, AgentItemError, AgentItemKind, AgentItemPage,
     AgentItemStatus, AgentPage, AgentPageOptions, AgentState, AgentStatus, AgentSummary,
@@ -23,6 +23,9 @@ use crate::{BoxliteError, BoxliteResult};
 /// Native pages one `items` read may take when Codex returns records that
 /// carry no item.
 const MAX_NATIVE_PAGES: usize = 20;
+/// Records per native page. It is fixed, so a page token still finds its
+/// record when the next read asks for another page size.
+const NATIVE_PAGE: usize = 50;
 /// Root conversations, however they were started. Without a filter Codex lists
 /// interactive sources only.
 const ROOT_SOURCES: [&str; 5] = ["cli", "vscode", "exec", "appServer", "unknown"];
@@ -60,9 +63,10 @@ impl Session {
         })
     }
 
-    /// The turn an active thread is running, or `None` when Codex cannot page
-    /// this thread's turns. The whole-thread read is no fallback: its size has
-    /// no bound, and overflowing the frame limit ends the shared connection.
+    /// The turn an active thread is running, by the ID its items carry, or
+    /// `None` when Codex cannot page this thread's turns. The whole-thread read
+    /// is no fallback: its size has no bound, and overflowing the frame limit
+    /// ends the shared connection.
     async fn newest_open_turn(&self) -> BoxliteResult<Option<String>> {
         let params = json!({
             "threadId": self.thread, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded",
@@ -75,7 +79,10 @@ impl Session {
         // An active thread can still show its turn as interrupted before the
         // first model response. A completed one belongs to earlier work.
         match turn["status"].as_str() {
-            Some("inProgress" | "interrupted") => Ok(Some(protocol::field(turn, "id")?.to_owned())),
+            Some("inProgress" | "interrupted") => {
+                let id = bounded_id(protocol::field(turn, "id")?);
+                Ok(Some(id.into_owned()))
+            }
             _ => Ok(None),
         }
     }
@@ -118,17 +125,20 @@ impl Session {
         let mut cursor = page.start_cursor().map(str::to_owned);
         for _ in 0..MAX_NATIVE_PAGES {
             let params = json!({
-                "threadId": self.thread, "cursor": cursor, "limit": options.size()?,
+                "threadId": self.thread, "cursor": cursor, "limit": NATIVE_PAGE,
                 "sortDirection": "desc",
             });
             let reply = self.client.read("thread/items/list", params).await?;
             let entries = reply["data"]
                 .as_array()
                 .ok_or_else(|| invalid("missing item page"))?;
-            // Codex chooses the page; keep only the size asked for.
-            for (index, entry) in entries.iter().take(options.size()?).enumerate() {
-                let turn = protocol::field(entry, "turnId")?;
-                offer(&mut page, cursor.as_deref(), turn, &entry["item"])?;
+            // Bounds the work of one read; dropping the rest would lose items.
+            if entries.len() > NATIVE_PAGE {
+                return Err(invalid("oversized item page"));
+            }
+            for (index, entry) in entries.iter().enumerate() {
+                let turn = bounded_id(protocol::field(entry, "turnId")?);
+                offer(&mut page, cursor.as_deref(), &turn, &entry["item"])?;
                 if page.is_full() {
                     let more = index + 1 < entries.len() || reply["nextCursor"].is_string();
                     return page.finish(more);
@@ -148,15 +158,15 @@ impl Session {
         if page.start_cursor().is_some() {
             return Err(invalid_page_token());
         }
-        let params = json!({"threadId":self.thread,"includeTurns":true});
-        let reply = self.client.call("thread/read", params).await?;
+        let reply = self.client.read_whole_thread(&self.thread).await?;
         let turns = reply["thread"]["turns"]
             .as_array()
             .ok_or_else(|| invalid("missing turns"))?;
         for turn in turns.iter().rev() {
-            let id = protocol::field(turn, "id")?;
+            // Once per turn: its items may be many and its ID long.
+            let id = bounded_id(protocol::field(turn, "id")?);
             for item in turn["items"].as_array().into_iter().flatten().rev() {
-                offer(&mut page, None, id, item)?;
+                offer(&mut page, None, &id, item)?;
                 if page.is_full() {
                     // An empty last page is cheaper than searching for older items.
                     return page.finish(true);
@@ -213,6 +223,7 @@ pub(super) async fn list_threads(
     })
 }
 
+/// Offer one native item of the turn with this already bounded ID.
 fn offer(
     page: &mut PageBuilder,
     cursor: Option<&str>,
@@ -224,7 +235,8 @@ fn offer(
         turn_id: Some(turn.to_owned()),
         ..item
     });
-    page.offer(cursor, &format!("{turn}/{id}"), part.into_iter().collect());
+    let record = format!("{turn}/{}", bounded_id(id));
+    page.offer(cursor, &record, part.into_iter().collect());
     Ok(())
 }
 

@@ -6,6 +6,8 @@
 
 import { Injectable, Logger, Optional } from '@nestjs/common'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
+import { EntityManager, In } from 'typeorm'
+import { hasExtendedOutbound } from '../utils/extended-outbound'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxCreationCompensationService } from './box-creation-compensation.service'
@@ -27,6 +29,7 @@ import { ImagePullFailureService } from '../../image/services/image-pull-failure
 import { ImageResolverService } from '../../image/services/image-resolver.service'
 import { CuratedImagePinService } from '../../image/services/curated-image-pin.service'
 import { isSha256Digest } from '../../image/utils/image-ref.util'
+import { pullFailureOf } from '../../image/utils/pull-failure.util'
 import { boxImageIsOrgOwned } from '../utils/image-ownership.util'
 import { CheckpointJobReceiver, isCheckpointJobType } from './checkpoint-job-receiver.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
@@ -50,6 +53,66 @@ export class JobStateHandlerService {
     @Optional() private readonly curatedImagePins?: CuratedImagePinService,
   ) {}
 
+  private async startupFailure(
+    box: Box | null,
+    failure: ReturnType<typeof sanitizeBoxError>,
+    fallback: string,
+  ): Promise<Partial<Box>> {
+    const { errorReason, recoverable, runnerReported } = failure
+    const reason = box ? await this.imagePullFailureService.reasonFor(box, errorReason) : errorReason
+    return {
+      state: BoxState.ERROR,
+      errorReason: reason || fallback,
+      recoverable,
+      failureCode: failureCodeOf(failure, Boolean(reason) && reason !== errorReason) ?? null,
+      // Only a control-plane failure can recover on a late creation report.
+      runnerReported,
+    }
+  }
+
+  // Keep the incomplete job slot until its Box transition commits. A late
+  // result cannot cross another claim or release its state-change lock.
+  async settleStartup(
+    job: Job,
+    onPersist: (manager: EntityManager) => Promise<void>,
+    reportedImageDigest?: string,
+  ): Promise<void> {
+    const create = job.type === JobType.CREATE_BOX
+    const whereCondition = {
+      runnerId: job.runnerId,
+      desiredState: BoxDesiredState.STARTED,
+      pending: true,
+      state: create ? In([BoxState.UNKNOWN, BoxState.CREATING]) : In([BoxState.STARTING, BoxState.STOPPED]),
+    }
+    const updateData: Partial<Box> = { pending: false }
+    if (job.status === JobStatus.COMPLETED) {
+      Object.assign(updateData, { state: BoxState.STARTED, errorReason: null, failureCode: null })
+      const version = job.getResultMetadata()?.daemonVersion
+      if (typeof version === 'string' && version) updateData.daemonVersion = version
+    } else {
+      const failure = sanitizeBoxError(job.errorMessage)
+      // Catalog queries must run before updateWhere holds a Box lock and a pool connection.
+      let source: Box | null = null
+      if (pullFailureOf(failure.errorReason)) {
+        source = await this.boxRepository.findOne({ where: { id: job.resourceId, ...whereCondition } })
+        if (!source) throw new BoxConflictError()
+      }
+      Object.assign(updateData, await this.startupFailure(source, failure, 'Extended startup failed'))
+    }
+    const box = await this.boxRepository.updateWhere(job.resourceId, {
+      whereCondition,
+      updateData,
+      onPersist,
+    })
+    if (create && job.status === JobStatus.COMPLETED) void this.pinCreatedBoxImage(box, reportedImageDigest)
+    if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+      recordBoxJobOutcome(create ? 'box.create' : 'box.start', job.status, box, job)
+    }
+    if (create && box.creationAdmission !== BoxCreationAdmission.ADMITTED) {
+      await this.creationCompensation?.onCreateSettled(box.id)
+    }
+  }
+
   /**
    * Handle job completion and update entity state accordingly.
    * Called when a job status is updated to COMPLETED or FAILED.
@@ -63,6 +126,11 @@ export class JobStateHandlerService {
     }
 
     if (!job.resourceId) {
+      return
+    }
+
+    if ((job.type === JobType.START_BOX || job.type === JobType.CREATE_BOX) && hasExtendedOutbound(job)) {
+      // Callbacks and expiry settle the Box and job together in JobService.
       return
     }
 
@@ -182,19 +250,7 @@ export class JobStateHandlerService {
       }
 
       this.logger.error(`CREATE_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
-      const { recoverable, errorReason, code, runnerReported } = sanitizeBoxError(job.errorMessage)
-      // Creating is where a box first pulls its image.
-      const reason = await this.imagePullFailureService.reasonFor(box, errorReason)
-      const updateData: Partial<Box> = {
-        state: BoxState.ERROR,
-        errorReason: reason || 'Failed to create box',
-        recoverable,
-        failureCode: failureCodeOf({ code, recoverable }, Boolean(reason) && reason !== errorReason) ?? null,
-        // The row says whose words these are, so the completion cold path can
-        // tell a runner-reported failure from a sync error of this control
-        // plane — only the latter ever recovers.
-        runnerReported,
-      }
+      const updateData = await this.startupFailure(box, sanitizeBoxError(job.errorMessage), 'Failed to create box')
       // The findOne above only feeds reasonFor; the write itself is the
       // conditional-atomic failCreateBox, so a box that moved on (recovered,
       // destroyed, transferred, or already failed by another delivery) answers
@@ -420,14 +476,10 @@ export class JobStateHandlerService {
         }
       } else if (job.status === JobStatus.FAILED) {
         this.logger.error(`START_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
-        updateData.state = BoxState.ERROR
-        const { recoverable, errorReason, code, runnerReported } = sanitizeBoxError(job.errorMessage)
-        // A box created without starting pulls nothing until it starts.
-        const reason = await this.imagePullFailureService.reasonFor(box, errorReason)
-        updateData.errorReason = reason || 'Failed to start box'
-        updateData.recoverable = recoverable
-        updateData.failureCode = failureCodeOf({ code, recoverable }, Boolean(reason) && reason !== errorReason) ?? null
-        updateData.runnerReported = runnerReported
+        Object.assign(
+          updateData,
+          await this.startupFailure(box, sanitizeBoxError(job.errorMessage), 'Failed to start box'),
+        )
       }
 
       await this.boxRepository.update(boxId, { updateData, entity: box })

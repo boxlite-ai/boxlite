@@ -37,7 +37,7 @@ func TestCodexPreparationPrecedesSDKDispatch(t *testing.T) {
 					t.Errorf("request reached SDK before provisioning: %s", r.URL.Path)
 				}
 				w.Header().Set("Content-Type", "application/json")
-				io.WriteString(w, sdkBoxRecord)
+				io.WriteString(w, strings.Replace(sdkBoxRecord, `"configured"`, `"running"`, 1))
 			})
 			registerAgentRoutes(group, t.Context(), lookup)
 			out := httptest.NewRecorder()

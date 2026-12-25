@@ -103,7 +103,9 @@ impl BoxImpl {
         #[cfg(test)]
         let pause = self.outbound_before_persist.clone();
 
-        // Cancellation detaches the caller. The writer retains admission through any rollback.
+        // A cancelled caller may drop the last detached Box. Keep both the
+        // Box guard and the Runtime home lock through save and compensation.
+        let ownership = (guard, self.runtime.clone());
         tokio::spawn(async move {
             backend.set_outbound(&policy).await?;
             #[cfg(test)]
@@ -111,9 +113,9 @@ impl BoxImpl {
                 barrier.wait().await;
                 barrier.wait().await;
             }
-            let (result, policy, _guard) = tokio::task::spawn_blocking(move || {
+            let (result, policy, _ownership) = tokio::task::spawn_blocking(move || {
                 let result = store.persist_outbound(&id, &policy, &current, control.as_deref());
-                (result, policy, guard)
+                (result, policy, ownership)
             })
             .await
             .map_err(|error| {

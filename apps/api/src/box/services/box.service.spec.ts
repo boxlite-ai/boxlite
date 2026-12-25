@@ -4,6 +4,7 @@
  */
 
 import { boxApiFailure } from '../../../test/http-failure'
+import * as networkPolicy from '../runner-adapter/network-policy'
 import { ForbiddenException, NotFoundException } from '@nestjs/common'
 import { plainToInstance } from 'class-transformer'
 import { BoxService } from './box.service'
@@ -255,6 +256,20 @@ function makeNetworkTunnelService() {
 }
 
 describe('BoxService uncached runner ownership lookup', () => {
+  it.each([false, true])('denies tenant detail during pending ownership (name=%s)', async (byName) => {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const findOne = jest.fn()
+    if (byName) findOne.mockResolvedValueOnce(null)
+    findOne.mockResolvedValue({
+      id: 'box-1',
+      organizationId: 'tenant',
+      state: BoxState.STARTED,
+      creationAdmission: BoxCreationAdmission.PENDING,
+    })
+    Object.assign(service, { boxRepository: { findOne } })
+    await expect(service.findOneByIdOrName(byName ? 'named' : 'box-1', 'tenant')).rejects.toThrow()
+  })
+
   it('bypasses the lookup cache while preserving id-first resolution', async () => {
     const service = Object.create(BoxService.prototype) as BoxService
     const box = { id: 'box-1', runnerId: 'runner-new', state: BoxState.STARTED }
@@ -724,6 +739,74 @@ describe('BoxService inbound defaults', () => {
     // updateWhere — quota refusal must not reach that write either.
     expect(boxRepository.updateWhere).not.toHaveBeenCalled()
     expect(boxRepository.update).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('claims pending ownership before applying the warm policy (ack=%s)', async (ack) => {
+    const runner = { id: 'runner-1', apiVersion: '2', capabilities: ['extended-outbound'] }
+    const { service, warmPoolService, boxRepository } = makeCreateService({
+      runnerService: { findOne: jest.fn().mockResolvedValue(runner) },
+      imageResolverService: {
+        resolve: jest.fn().mockResolvedValue({ ref: 'quay.io/acme/app@sha256:resolved', isOrgOwned: false }),
+      },
+      redis: { exists: jest.fn().mockResolvedValue(0) },
+      boxLookupCacheInvalidationService: { invalidate: jest.fn(), invalidateOrgId: jest.fn() },
+    })
+    warmPoolService.fetchWarmPoolBox.mockResolvedValue({
+      id: 'pool-1',
+      runnerId: runner.id,
+      cpu: 2,
+      mem: 4,
+      disk: 10,
+      state: BoxState.STARTED,
+    })
+    let release!: () => void
+    const delay = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let entered!: () => void
+    const sent = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const put = jest.spyOn(networkPolicy, 'setRunnerOutbound').mockImplementation(async () => {
+      entered()
+      await delay
+      if (!ack) throw new Error('missing acknowledgment')
+    })
+    try {
+      const create = service.create(
+        { name: 'claimed', image: 'quay.io/acme/app:v1', outboundDenyNet: ['example.org:443'] } as any,
+        { id: 'org-1' } as any,
+        Context.user(),
+      )
+      await Promise.race([sent, create])
+      expect(put).toHaveBeenCalledWith(runner, 'pool-1', {
+        mode: 'enabled',
+        allow_net: [],
+        deny_net: ['example.org:443'],
+      })
+      expect(boxRepository.update.mock.calls[0][1]).toMatchObject({
+        updateData: { organizationId: 'org-1', inboundEnabled: false, creationAdmission: BoxCreationAdmission.PENDING },
+        whereLifecycle: { runnerId: runner.id },
+      })
+      expect(boxRepository.updateWhere).not.toHaveBeenCalled()
+      release()
+      if (ack) {
+        await create
+        expect(boxRepository.updateWhere.mock.calls[0][1].updateData).toMatchObject({
+          outboundDenyNet: ['example.org:443'],
+          creationAdmission: BoxCreationAdmission.ADMITTED,
+        })
+      } else {
+        await expect(create).rejects.toThrow('missing acknowledgment')
+        expect(boxRepository.updateWhere.mock.calls[0][1].updateData.creationAdmission).toBe(
+          BoxCreationAdmission.REJECTED,
+        )
+      }
+      expect(put).toHaveBeenCalledTimes(1)
+    } finally {
+      release()
+      put.mockRestore()
+    }
   })
 
   it('persists a speculative warm-pool claim as admitted without a deferred finalize', async () => {

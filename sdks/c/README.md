@@ -934,6 +934,11 @@ operations complete asynchronously through `boxlite_runtime_drain()`.
 
 The C SDK introduces structured error handling with error codes and detailed messages.
 
+Async box lifecycle operations (`boxlite_create_box`, `boxlite_get_or_create_box`,
+`boxlite_start_box`, `boxlite_stop_box`, `boxlite_get`, and `boxlite_remove`) catch
+unexpected task panics and enqueue a `BoxliteErrorCode::Internal` error event through
+`boxlite_runtime_drain()` so waiting callbacks always complete instead of hanging.
+
 #### Error Codes
 
 ```c
