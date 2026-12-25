@@ -227,7 +227,7 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
                 )
             })
             .await
-            .map_err(BoxliteError::from)
+            .map_err(|e| BoxliteError::from(e.into_vmm_error()))
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
             (None, vm, ctx)
         } else if let Some(base_disk) = inputs.container_base_disk.as_ref() {
@@ -1281,17 +1281,12 @@ async fn spawn_cold_from_base_disk(
     let eligible = inputs
         .engine_kind
         .validate_memory_checkpoint("restore", instance_spec.nested_virtualization);
-    let private = inputs.options.volumes.is_empty() && inputs.options.mounts.is_empty();
-    let pinned_disks = if eligible.is_ok() && private {
-        crate::litebox::checkpoint::LaunchDisks::pin(
-            instance_spec,
-            &inputs.layout,
-            &inputs.runtime.layout.bases_dir(),
-        )
-        .ok()
-    } else {
-        None
-    };
+    let pinned_disks = pin_cold_launch_disks(
+        &eligible,
+        instance_spec,
+        &inputs.layout,
+        &inputs.runtime.layout.bases_dir(),
+    );
 
     let ready_listener = Some(
         bind_ready_listener(&instance_spec.ready_transport)
@@ -1311,6 +1306,53 @@ async fn spawn_cold_from_base_disk(
         skip_guest_init: false,
         app_snapshot_container_id: None,
     })
+}
+
+fn pin_cold_launch_disks(
+    eligible: &BoxliteResult<&'static str>,
+    instance_spec: &InstanceSpec,
+    layout: &BoxFilesystemLayout,
+    bases_dir: &std::path::Path,
+) -> Option<crate::litebox::checkpoint::LaunchDisks> {
+    if eligible.is_ok() {
+        crate::litebox::checkpoint::LaunchDisks::pin(instance_spec, layout, bases_dir).ok()
+    } else {
+        None
+    }
+}
+
+fn finish_app_restore_start(
+    box_id: &BoxID,
+    disk: crate::disk::Disk,
+    guard: &mut crate::litebox::init::types::CleanupGuard,
+    result: Result<VmHandle, crate::vmm::controller::StartError>,
+) -> Result<(VmHandle, crate::disk::Disk), RestoreFailure> {
+    match result {
+        Ok(vm) => {
+            guard.set_vm(vm.clone());
+            guard.mark_preserve_unstopped_vm_on_stop_failure();
+            Ok((vm, disk))
+        }
+        Err(crate::vmm::controller::StartError::Stopped(err)) => {
+            drop(disk);
+            Err(RestoreFailure::CanFallback(BoxliteError::from(err)))
+        }
+        Err(crate::vmm::controller::StartError::StopFailed { pid, error }) => {
+            // Keep `disk.qcow2` and PID file intact while the unstopped shim
+            // may still hold the disk open, and block cold-boot fallback.
+            let _ = disk.leak();
+            guard.mark_preserve_unstopped_vm_on_stop_failure();
+            tracing::error!(
+                box_id = %box_id,
+                pid,
+                error = %error,
+                "Failed to stop app snapshot restore shim after identity verification failure; aborting without cold-boot fallback"
+            );
+            Err(RestoreFailure::StopFailed(BoxliteError::Engine(format!(
+                "app snapshot restore shim {pid} failed identity verification and stopping it failed ({error})"
+            ))))
+        }
+    }
 }
 
 async fn compute_app_template_key(
@@ -1417,16 +1459,14 @@ async fn try_restore_from_app_template(
     // preservation without calling `mark_checkpoint_restore_spawned`: formal
     // checkpoint cleanup would delete the shared template directory.
     let spawn_start = std::time::Instant::now();
-    let vm = {
+    let (vm, disk) = {
         let mut ctx_guard = spawn.ctx.lock().await;
-        let vm = VmHandle::start_restore(&controller, clone_instance_spec(instance_spec), |_pid| {
-            Ok(())
-        })
-        .await
-        .map_err(|e| RestoreFailure::CanFallback(BoxliteError::from(e)))?;
-        ctx_guard.guard.set_vm(vm.clone());
-        ctx_guard.guard.mark_preserve_unstopped_vm_on_stop_failure();
-        vm
+        let result =
+            VmHandle::start_restore(&controller, clone_instance_spec(instance_spec), |_pid| {
+                Ok(())
+            })
+            .await;
+        finish_app_restore_start(spawn.box_id, disk, &mut ctx_guard.guard, result)?
     };
     let start_restore_ms = spawn_start.elapsed().as_millis();
 
@@ -2307,5 +2347,186 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(spec2.kernel.unwrap().path, staged.path);
+    }
+
+    #[test]
+    fn pin_cold_launch_disks_pins_with_static_volumes_and_mounts() {
+        use crate::runtime::layout::FsLayoutConfig;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let bases_dir = dir.path().join("bases");
+        std::fs::create_dir_all(&bases_dir).unwrap();
+        let base_path = bases_dir.join("base.ext4");
+        std::fs::write(&base_path, vec![0u8; 4096]).unwrap();
+
+        let box_id = crate::runtime::id::BoxIDMint::mint();
+        let layout = BoxFilesystemLayout::new(
+            dir.path().join(box_id.as_str()),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+        let disk = crate::disk::Qcow2Helper::create_cow_child_disk(
+            &base_path,
+            crate::disk::BackingFormat::Raw,
+            &layout.disk_path(),
+            4096,
+        )
+        .unwrap();
+        let _ = disk.leak();
+
+        let mut spec = crate::vmm::tests::instance_spec();
+        spec.engine = VmmKind::Native;
+        spec.box_id = box_id.to_string();
+        spec.exit_file = layout.exit_file_path();
+        spec.guest_rootfs = None;
+        spec.transport = BoxTransport::unix(layout.sockets().box_sock());
+        spec.ready_transport = BoxTransport::unix(layout.sockets().ready_sock());
+        spec.block_devices = crate::vmm::BlockDevices::new();
+        spec.block_devices.add(crate::vmm::BlockDevice {
+            block_id: "vda".into(),
+            disk_path: layout.disk_path(),
+            read_only: false,
+            format: crate::vmm::DiskFormat::Qcow2,
+        });
+        // Static volumes and mounts attach via virtio-fs (`fs_shares`), which
+        // must not prevent pinning the block disk for full checkpoint export.
+        spec.fs_shares.add("vol0", dir.path().join("vol"), false);
+
+        let pinned = pin_cold_launch_disks(&Ok("linux-x86_64-kvm"), &spec, &layout, &bases_dir);
+        assert!(pinned.is_some(), "expected LaunchDisks::pin to succeed");
+
+        let ineligible = Err(BoxliteError::Unsupported("not eligible".into()));
+        assert!(pin_cold_launch_disks(&ineligible, &spec, &layout, &bases_dir).is_none());
+
+        layout.sockets().remove();
+    }
+
+    #[tokio::test]
+    async fn finish_app_restore_start_preserves_disk_and_guard_on_stop_failed() {
+        use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
+        use crate::litebox::init::types::CleanupGuard;
+        use crate::litebox::state::BoxState;
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::layout::FsLayoutConfig;
+        use crate::runtime::options::BoxliteOptions;
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use crate::runtime::types::BoxStatus;
+        use crate::vmm::VmmError;
+        use crate::vmm::controller::StartError;
+        use chrono::Utc;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir.path().join("home"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Case 1: StopFailed -> returns RestoreFailure::StopFailed, leaks disk,
+        // marks CleanupGuard to preserve the unstopped shim PID and Paused state.
+        let box_id = BoxIDMint::mint();
+        let layout = BoxFilesystemLayout::new(
+            dir.path().join(box_id.as_str()),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+        let box_config = BoxConfig {
+            id: box_id.clone(),
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions::default(),
+            engine_kind: VmmKind::Native,
+            box_home: layout.root().to_path_buf(),
+        };
+        runtime
+            .box_manager
+            .add_box(&box_config, &BoxState::new())
+            .unwrap();
+
+        let (mut child, _vm) =
+            crate::vmm::controller::stand_in_shim(&layout, &box_id, VmmKind::Native);
+        let child_pid = child.id();
+
+        let disk_path = layout.disk_path();
+        std::fs::write(&disk_path, b"keep-disk").unwrap();
+        let disk = crate::disk::Disk::new(disk_path.clone(), crate::disk::DiskFormat::Qcow2, false);
+        let mut guard = CleanupGuard::new(runtime.clone(), box_id.clone());
+        guard.set_layout(layout.clone());
+
+        let stop_failed = finish_app_restore_start(
+            &box_id,
+            disk,
+            &mut guard,
+            Err(StartError::StopFailed {
+                pid: child_pid,
+                error: VmmError::Runtime(BoxliteError::Engine("stop failed".into())),
+            }),
+        );
+        assert!(matches!(stop_failed, Err(RestoreFailure::StopFailed(_))));
+        assert!(
+            disk_path.exists(),
+            "disk.qcow2 must be preserved when stopping restore shim failed"
+        );
+        let _ = guard.cleanup().await;
+        let persisted = runtime.box_manager.update_box(&box_id).unwrap();
+        assert_eq!(persisted.status, BoxStatus::Paused);
+        assert_eq!(persisted.pid, Some(child_pid));
+        assert!(layout.pid_file_path().is_file());
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // Case 2: Stopped (pre-spawn or confirmed stopped) -> returns CanFallback
+        // and deletes the temporary disk on drop without marking Paused.
+        let box_id2 = BoxIDMint::mint();
+        let layout2 = BoxFilesystemLayout::new(
+            dir.path().join(box_id2.as_str()),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout2.prepare().unwrap();
+        let box_config2 = BoxConfig {
+            id: box_id2.clone(),
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions::default(),
+            engine_kind: VmmKind::Native,
+            box_home: layout2.root().to_path_buf(),
+        };
+        runtime
+            .box_manager
+            .add_box(&box_config2, &BoxState::new())
+            .unwrap();
+
+        let disk_path2 = layout2.disk_path();
+        std::fs::write(&disk_path2, b"drop-disk").unwrap();
+        let disk2 =
+            crate::disk::Disk::new(disk_path2.clone(), crate::disk::DiskFormat::Qcow2, false);
+        let mut guard2 = CleanupGuard::new(runtime.clone(), box_id2.clone());
+        guard2.set_layout(layout2);
+
+        let stopped = finish_app_restore_start(
+            &box_id2,
+            disk2,
+            &mut guard2,
+            Err(StartError::Stopped(VmmError::Runtime(
+                BoxliteError::InvalidState("verify failed".into()),
+            ))),
+        );
+        assert!(matches!(stopped, Err(RestoreFailure::CanFallback(_))));
+        assert!(
+            !disk_path2.exists(),
+            "temporary disk should be removed when restore failed cleanly"
+        );
+        let _ = guard2.cleanup().await;
+        let persisted2 = runtime.box_manager.update_box(&box_id2).unwrap();
+        assert_eq!(persisted2.status, BoxStatus::Failed);
     }
 }

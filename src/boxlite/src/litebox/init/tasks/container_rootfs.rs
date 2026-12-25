@@ -40,7 +40,6 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
             working_dir_override,
             built_from,
             defer_cow_disk,
-            prefer_local_cache,
         ) = {
             let ctx = ctx.lock().await;
             let layout = ctx
@@ -52,16 +51,7 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
             // The MITM proxy injects real values into request headers on the host.
             env.extend(ctx.config.options.secrets.iter().map(|s| s.env_pair()));
 
-            let defer_cow_disk = !ctx.skip_app_snapshot
-                && ctx.runtime.app_snapshots().enabled
-                && !ctx.reuse_rootfs
-                && matches!(ctx.config.options.rootfs, RootfsSpec::Image(_))
-                && ctx.runtime.app_snapshots().matches_box(
-                    &ctx.config.options,
-                    ctx.runtime.app_snapshot_search_registries(),
-                );
-            let prefer_local_cache =
-                super::snapshot_template::app_snapshot_preflight_eligible(&ctx);
+            let defer_cow_disk = super::snapshot_template::app_snapshot_preflight_eligible(&ctx);
 
             (
                 ctx.config.options.rootfs.clone(),
@@ -76,7 +66,6 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
                 ctx.config.options.working_dir.clone(),
                 ctx.built_from.clone(),
                 defer_cow_disk,
-                prefer_local_cache,
             )
         };
 
@@ -94,7 +83,6 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
             working_dir_override.as_deref(),
             built_from.as_ref(),
             defer_cow_disk,
-            prefer_local_cache,
         )
         .await
         .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
@@ -147,7 +135,6 @@ async fn run_container_rootfs(
     working_dir_override: Option<&str>,
     built_from: Option<&ResolvedImage>,
     defer_cow_disk: bool,
-    prefer_local_cache: bool,
 ) -> BoxliteResult<(
     ContainerImageConfig,
     Option<Disk>,
@@ -217,9 +204,7 @@ async fn run_container_rootfs(
 
     // Fresh start: pull or load image
     let image = match rootfs_spec {
-        RootfsSpec::Image(r) => {
-            resolve_image_for_new_disk(&runtime.image_manager, r, prefer_local_cache).await?
-        }
+        RootfsSpec::Image(r) => image_for_new_disk(&runtime.image_manager, r).await?,
         RootfsSpec::RootfsPath(path) => {
             let bundle_dir = std::path::Path::new(path);
 
@@ -495,24 +480,6 @@ fn apply_user_overrides(
     }
 }
 
-/// Resolve the image for a fresh disk.
-///
-/// Eligible app-snapshot boxes prefer the local cache (`CacheUse::First`) to
-/// avoid a registry round-trip on every create while still validating the
-/// resolved manifest digest and template backing chain before restore. All
-/// other fresh starts preserve [`image_for_new_disk`]'s registry refresh rules.
-async fn resolve_image_for_new_disk(
-    images: &ImageManager,
-    image_ref: &str,
-    prefer_local_cache: bool,
-) -> BoxliteResult<crate::images::ImageObject> {
-    if prefer_local_cache {
-        images.pull(image_ref).await
-    } else {
-        image_for_new_disk(images, image_ref).await
-    }
-}
-
 /// The image a new disk is built from.
 ///
 /// The one pull that decides what a box runs, so the one that asks the
@@ -676,7 +643,7 @@ mod tests {
     use super::super::snapshot_template::app_snapshot_preflight_eligible_core;
     use super::{
         apply_user_overrides, image_for_new_disk, image_for_restart, names_one_build, pinned_ref,
-        records_resolved_image, resolve_image_for_new_disk, run_container_rootfs,
+        records_resolved_image, run_container_rootfs,
     };
     use crate::db::Database;
     use crate::images::test_support::{registry_answering, registry_serving, seed_cached_build};
@@ -793,21 +760,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn app_snapshot_eligible_tag_prefers_local_cache() {
+    async fn new_disk_refreshes_mutable_tag_and_uses_cache_for_digest() {
         let (_dir, images, host) = images_behind_a_404().await;
         let tag = format!("{host}/acme/app:v1");
         seed_cached_build(&images, &tag, FIRST).await;
 
-        let cached = resolve_image_for_new_disk(&images, &tag, true)
-            .await
-            .unwrap();
-        assert_eq!(cached.manifest_digest(), FIRST);
-
-        let refreshed = resolve_image_for_new_disk(&images, &tag, false).await;
+        let refreshed = image_for_new_disk(&images, &tag).await;
         assert!(
             refreshed.is_err(),
-            "non-app-snapshot fresh starts must keep refreshing tags from the registry"
+            "new disks must refresh mutable tags from the registry even when cached"
         );
+
+        let pinned = format!("{host}/acme/app@{FIRST}");
+        seed_cached_build(&images, &pinned, FIRST).await;
+        let cached = image_for_new_disk(&images, &pinned).await.unwrap();
+        assert_eq!(cached.manifest_digest(), FIRST);
     }
 
     #[tokio::test]
@@ -921,6 +888,31 @@ mod tests {
                 host_ip: None,
             });
         assert!(!app_snapshot_preflight_eligible_core(&with_port));
+
+        let mut with_volume = base_ctx();
+        with_volume
+            .config
+            .options
+            .volumes
+            .push(crate::runtime::options::VolumeSpec {
+                managed_volume: Some("vol-static".into()),
+                host_path: String::new(),
+                guest_path: "/data".into(),
+                read_only: false,
+                sub_path: None,
+                cloud_volume: false,
+            });
+        assert!(!app_snapshot_preflight_eligible_core(&with_volume));
+
+        let mut with_mount = base_ctx();
+        with_mount
+            .config
+            .options
+            .mounts
+            .push(crate::runtime::options::MountSpec::bind_mount(
+                "/tmp", "/work",
+            ));
+        assert!(!app_snapshot_preflight_eligible_core(&with_mount));
 
         let mut with_declared = base_ctx();
         let mut declared_cfg = with_declared.config.clone();
@@ -1065,7 +1057,6 @@ mod tests {
                 None,
                 None,
                 Some(&recorded(&digest)),
-                false,
                 false,
             )
             .await

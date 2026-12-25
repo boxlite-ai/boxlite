@@ -547,6 +547,7 @@ Both `AppSnapshotConfig` and `AppSnapshotProfile` use `#[serde(deny_unknown_fiel
   8. `options.advanced.capabilities` (non-empty)
 - Validation failures (relative `dir`, `dir` overlapping `{BOXLITE_HOME}/tmp` or `{BOXLITE_HOME}/boxes`, empty `profiles` when `enabled = true`, empty `image`, invalid `cpus`, zero `memory_mib` / `disk_size_gb` / `warmup_timeout_secs`, empty or blank `warmup_cmd`, or duplicate profiles) return `BoxliteError::Config` before the runtime creates directories under `home_dir`.
 - `app_snapshots.dir` overlap checks normalize `..` segments and canonicalize existing ancestor symlinks so that neither `layout.temp_dir()` (`{BOXLITE_HOME}/tmp`) nor `layout.boxes_dir()` (`{BOXLITE_HOME}/boxes`) contains or is contained by `dir`.
+- Newly created `app_snapshots.dir` directories are initialized with mode `0700`; an existing custom directory must already have private `0700` permissions (no group or other access), as its permissions are rejected rather than rewritten.
 
 **Example (`BoxliteOptions` / CLI `--config` JSON):**
 ```json
