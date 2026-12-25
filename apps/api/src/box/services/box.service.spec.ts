@@ -1132,6 +1132,17 @@ describe('BoxService inbound defaults', () => {
     expect(warmPoolService.fetchWarmPoolBox).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['ana', 'ana'],
+    [undefined, null],
+  ])('inserts a new Box with owner %s', async (ownerId, expected) => {
+    const { service, boxRepository } = makeCreateService()
+    await service.create({ image: 'quay.io/acme/app:v1', name: 'agent' }, activeOrg, Context.user(), { ownerId })
+    expect(boxRepository.insert).toHaveBeenCalledTimes(1)
+    expect(boxRepository.insert.mock.calls[0][0].ownerId).toBe(expected)
+    expect(boxRepository.update).not.toHaveBeenCalled()
+  })
+
   it('leaves standalone Boxes unowned even with App-looking variables and labels', async () => {
     const { service, boxRepository } = makeCreateService()
     await service.create(

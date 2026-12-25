@@ -1078,6 +1078,18 @@ describe('BoxliteWsProxyService', () => {
       }
     })
 
+    it('attaches the owner to their private Box', async () => {
+      const harness = ticketHarness()
+      const box = { id: 'box-uuid', runnerId: 'runner-1', ownerId: grant.userId }
+      harness.boxService.findOneByIdOrName.mockResolvedValue(box)
+      const proxyHandler = jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value
+
+      const { socket } = await upgradeWithTicket(harness, attachUrl(await harness.attachTickets.issue(grant)))
+
+      expect(socket.end).not.toHaveBeenCalled()
+      expect(proxyHandler.upgrade).toHaveBeenCalledTimes(1)
+    })
+
     it('accepts a ticket in place of a bearer and keeps it out of the runner request', async () => {
       const harness = ticketHarness()
       const proxyHandler = jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value

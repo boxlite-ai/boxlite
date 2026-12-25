@@ -116,6 +116,7 @@ const RETURNING_COLUMN_RENAMES: Record<string, string> = {
   memory_mib: 'memoryMib',
   app_id: 'appId',
   environment_id: 'environmentId',
+  owner_id: 'ownerId',
 }
 
 // The fields of a Box before a write that decide its organization's activity.
@@ -1203,16 +1204,16 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
           .returning('*')
           .execute()
 
-        const raw = (result.raw as Box[])[0]
+        const raw = (result.raw as Record<string, unknown>[])[0]
         if (!raw) return null
         // Check the owner returned by the locked write, including a concurrent
         // switch to B. Throwing rolls back the proxy intent and its timestamp.
-        if (await this.isDraining(entityManager, raw.runnerId)) throw new DrainStartConflict()
+        if (await this.isDraining(entityManager, raw.runnerId as string | null)) throw new DrainStartConflict()
 
         // RETURNING * yields a plain pg row; hydrate it into a real Box so the
         // value honors the Promise<Box> contract and downstream consumers (the
         // caller's events → toBoxDto) get an entity, not a raw row.
-        const updated = entityManager.create(Box, raw)
+        const updated = entityManager.create(Box, this.mapRenamedReturningColumns(raw))
 
         return updated
       })
@@ -1351,7 +1352,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       .returning('*')
     const [updateStatement, parameters] = update.getQueryAndParameters()
     const previousIdParameter = parameters.length + 1
-    // RETURNING * answers in database column names; app_id, environment_id and
+    // RETURNING * answers in database column names; app_id, environment_id, owner_id and
     // memory_mib are the columns this table renames away from its property
     // names, so they travel under their column keys.
     const rows: Array<Partial<Box> & { previousState: BoxState }> = await this.manager.query(

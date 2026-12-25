@@ -4,14 +4,21 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { EventEmitter2 } from '@nestjs/event-emitter'
 import Redis from 'ioredis'
+import { DataSource } from 'typeorm'
 import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
+import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
+import { Box } from '../entities/box.entity'
+import { BoxLastActivity } from '../entities/box-last-activity.entity'
+import { BoxRepository } from '../repositories/box.repository'
 import { boxLookupCacheKeyById } from '../utils/box-lookup-cache.util'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 
 const describeIfRedis = process.env.REDIS_HOST ? describe : describe.skip
+const describeIfServices = process.env.DB_HOST && process.env.REDIS_HOST ? describe : describe.skip
 
 // Executes WRITE_EXEC_SNAPSHOT against a real Redis so the Lua guard is
 // verified end-to-end instead of via script-text matching.
@@ -59,6 +66,78 @@ describeIfRedis('BoxLookupCacheInvalidationService write-through (real Redis)', 
 
   afterAll(async () => {
     redis.disconnect()
+  })
+
+  // The first exec after a create reads this snapshot. RETURNING * names columns as the database
+  // does, so only a real row shows whether the owner survives the write.
+  describeIfServices('after the writes that finish a create (real PostgreSQL)', () => {
+    const schema = `exec_snapshot_${randomUUID().replaceAll('-', '')}`
+    let dataSource: DataSource
+    let repository: BoxRepository
+
+    beforeAll(async () => {
+      dataSource = await new DataSource({
+        type: 'postgres',
+        host: process.env.DB_HOST,
+        port: Number(process.env.DB_PORT || 5432),
+        username: process.env.DB_USERNAME,
+        password: process.env.DB_PASSWORD,
+        database: process.env.DB_DATABASE,
+        schema,
+        entities: [Box, BoxLastActivity],
+        namingStrategy: new CustomNamingStrategy(),
+        entitySkipConstructor: true,
+        extra: { options: `-c search_path=${schema},public` },
+      }).initialize()
+      await dataSource.query(`CREATE SCHEMA "${schema}"`)
+      await dataSource.synchronize()
+      await dataSource.query(
+        'CREATE TABLE job ("resourceType" text, "resourceId" text, "runnerId" text, "completedAt" timestamptz)',
+      )
+      repository = new BoxRepository(dataSource, new EventEmitter2(), service)
+    }, 30_000)
+
+    afterAll(async () => {
+      if (!dataSource?.isInitialized) return
+      await dataSource.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
+      await dataSource.destroy()
+    })
+
+    const insert = async (fields: Partial<Box>): Promise<Box> => {
+      const box = Object.assign(new Box('us', `box-${randomUUID()}`), {
+        organizationId: randomUUID(),
+        runnerId: randomUUID(),
+        osUser: 'boxlite',
+        desiredState: BoxDesiredState.STARTED,
+        ...fields,
+      })
+      await dataSource.getRepository(Box).insert(box)
+      return box
+    }
+
+    it.each([null, 'ana'])('serves exec after an admission commit, with owner %s', async (ownerId) => {
+      const box = await insert({
+        ownerId,
+        state: BoxState.STARTED,
+        pending: false,
+        creationAdmission: BoxCreationAdmission.PENDING,
+      })
+
+      await repository.transitionCreationAdmission(box.id, BoxCreationAdmission.PENDING, BoxCreationAdmission.ADMITTED)
+
+      await expect(service.getStartedExecSnapshot(box.id, box.organizationId)).resolves.toMatchObject({ ownerId })
+    })
+
+    it.each([null, 'ana'])('serves exec after a completed create, with owner %s', async (ownerId) => {
+      const box = await insert({ ownerId, state: BoxState.CREATING, pending: true })
+      const written = jest.spyOn(service, 'invalidateAndWait')
+
+      await repository.completeCreateBox(box.id, String(box.runnerId), { state: BoxState.STARTED })
+      await Promise.all(written.mock.results.map(({ value }) => value))
+      written.mockRestore()
+
+      await expect(service.getStartedExecSnapshot(box.id, box.organizationId)).resolves.toMatchObject({ ownerId })
+    })
   })
 
   const storedSnapshot = async (boxId: string): Promise<Record<string, unknown>> =>

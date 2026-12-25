@@ -1025,6 +1025,16 @@ describe('BoxRepository.conditionalStartForProxy', () => {
     expect(query.mock.invocationCallOrder[0]).toBeLessThan(execute.mock.invocationCallOrder[0])
   })
 
+  it('keeps the owner and the App of the Box it starts', async () => {
+    const execute = jest.fn().mockResolvedValue({ raw: [{ ...startedRow, owner_id: 'ana', app_id: 'app-1' }] })
+    const { repo } = makeRepository(execute)
+
+    await expect(repo.conditionalStartForProxy('box-1', 'org-1')).resolves.toMatchObject({
+      ownerId: 'ana',
+      appId: 'app-1',
+    })
+  })
+
   // Lock wait exceeded lock_timeout (SQLSTATE 55P03): the row is being
   // started/stopped concurrently. Treated as a race-lost no-op, NOT propagated —
   // without the catch this rejects and surfaces as an error to the caller.
