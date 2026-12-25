@@ -423,7 +423,7 @@ describe('BoxliteProxyController', () => {
 
     const result = await controller.proxyNetworkTunnel(activeAuth as never, 'public-box', 3000, Context.user())
 
-    expect(boxService.getNetworkTunnelUrl).toHaveBeenCalledWith('public-box', 'org-1', 3000)
+    expect(boxService.getNetworkTunnelUrl).toHaveBeenCalledWith('box-uuid', 'org-1', 3000)
     expect(tunnelService.prepare).toHaveBeenCalledWith('box-uuid', 3000, true)
     expect(boxService.getNetworkTunnelUrl.mock.invocationCallOrder[0]).toBeLessThan(
       tunnelService.prepare.mock.invocationCallOrder[0],
@@ -438,7 +438,7 @@ describe('BoxliteProxyController', () => {
     await expect(
       controller.proxyNetworkTunnel(activeAuth as never, 'public-box', 3000, Context.user()),
     ).rejects.toThrow('database unavailable')
-    expect(boxService.getNetworkTunnelUrl).toHaveBeenCalledWith('public-box', 'org-1', 3000)
+    expect(boxService.getNetworkTunnelUrl).toHaveBeenCalledWith('box-uuid', 'org-1', 3000)
   })
 
   it('does not declare a public port when tunnel URL resolution fails', async () => {

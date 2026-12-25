@@ -136,7 +136,7 @@ describe('BoxService.ensureStartedForProxy', () => {
     await service.ensureStartedForProxy('box-1', activeOrg)
 
     expect(boxRepository.conditionalStartForProxy).toHaveBeenCalledWith('box-1', 'org-1')
-    expect(service.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false)
+    expect(service.findOneByIdOrName).toHaveBeenCalledWith('box-1', 'org-1', undefined, undefined, false, 'id')
     expect(eventEmitter.emit).toHaveBeenCalledWith(BoxEvents.STARTED, expect.anything())
     // Also raise the desired-state event start() raises, so the notification
     // gateway and analytics observe the STOPPED→STARTED flip on autostart too.

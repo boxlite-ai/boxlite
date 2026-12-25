@@ -349,6 +349,7 @@ claims it from the warm pool. It never changes.
 For example, when Ana owns `cozy-otter`, Ben sees it in the list, but `POST /v1/{org}/boxes/cozy-otter/exec` answers `404`.
 
 - `assertCanUseBox` holds the rule. Call it wherever a route resolves the caller's Box. MCP tools run the same routes.
+- After that check, use the ID of the checked Box. A name can move to another person's private Box in between.
 - `private-box.spec.ts` calls every route of `BoxModule` and `BoxliteRestModule` that names a Box as another member. A new route there fails until it checks.
 - `GET /agents` leaves out agents in another person's private Box.
 - A private Box cannot be checkpointed: a Box made from the checkpoint would have no owner. Its owner gets `409`.

@@ -11,6 +11,7 @@ import { PreviewController } from '../box/controllers/preview.controller'
 import { Box } from '../box/entities/box.entity'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { BoxState } from '../box/enums/box-state.enum'
+import { AttachTicketService } from '../box/services/attach-ticket.service'
 import { BoxService } from '../box/services/box.service'
 import { DomainService } from '../box/services/domain.service'
 import { RunnerService } from '../box/services/runner.service'
@@ -76,8 +77,12 @@ describe('a private Box', () => {
     pending: false,
   })
   const missing = `Box with ID or name ${box.id} not found`
+  const recover = jest.fn(async () => box)
+  const find = jest.fn(async (): Promise<Box> => box)
+  const issue = jest.fn(async () => 'a ticket')
   const boxes = anything({
-    findOneByIdOrName: jest.fn(async () => box),
+    recover,
+    findOneByIdOrName: find,
     findStartedExecAdmissionById: jest.fn(async () => box),
     findOne: jest.fn(async () => box),
     getOrganizationId: jest.fn(async () => 'org'),
@@ -100,6 +105,7 @@ describe('a private Box', () => {
         if (token === UserService) return { findOne: async (id: string) => ({ id, role: 'user' }) }
         if (token === OrganizationUserService) return { exists: async () => true }
         if (token === TunnelService) return anything({ access: async () => 'a grant' })
+        if (token === AttachTicketService) return { issue }
         if (token === DomainService) return anything({ owned: async () => ({}) })
         if (token === RunnerService)
           return anything({ findOne: async () => ({ apiUrl: 'http://runner', apiKey: 'k' }) })
@@ -192,6 +198,24 @@ describe('a private Box', () => {
       expect(await hidden('HEAD')).toBe(await hidden('GET'))
     },
   )
+
+  it('recovers the Box that was checked, even when another Box has taken its name since', async () => {
+    box.ownerId = null
+    recover.mockClear()
+    await call(as('ben'), 'POST', `/box/${box.name}/recover`)
+    expect(recover).toHaveBeenCalledTimes(1)
+    expect(recover).toHaveBeenCalledWith(box.id, { id: 'org' }, expect.anything())
+  })
+
+  it('issues an attach ticket for the Box that was checked, even when another Box has taken its name since', async () => {
+    box.ownerId = null
+    const renamed = Object.assign(new Box('us', box.name), { organizationId: 'org', ownerId: 'ana' })
+    find.mockResolvedValueOnce(box).mockResolvedValueOnce(renamed)
+    const { status } = await call(as('ben'), 'POST', `/box/${box.name}/attach-tickets`, { executionId: 'e1' })
+    find.mockReset().mockImplementation(async () => box)
+    expect(status).toBe(200)
+    expect(issue).toHaveBeenCalledWith(expect.objectContaining({ boxId: box.id, userId: 'ben' }))
+  })
 
   it('stays hidden from a platform administrator who is signed in as a member', async () => {
     const { status } = await call(as('ben', { role: 'admin' }), 'POST', `/v1/org/boxes/${box.id}/stop`)

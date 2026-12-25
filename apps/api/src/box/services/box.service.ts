@@ -1525,14 +1525,14 @@ export class BoxService {
     return box.region
   }
 
-  async getNetworkTunnelUrl(boxIdOrName: string, organizationId: string, port: number): Promise<string> {
+  async getNetworkTunnelUrl(boxId: string, organizationId: string, port: number): Promise<string> {
     if (port < 1 || port > 65535) {
       throw new BadRequestError('Invalid port')
     }
 
     const proxyDomain = this.configService.getOrThrow('proxy.domain')
     const proxyProtocol = this.configService.getOrThrow('proxy.protocol')
-    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
+    const box = await this.findOneByIdOrName(boxId, organizationId, undefined, undefined, true, 'id')
     const endpointId = encodeDirectPreviewBoxId(box.id)
 
     let url = `${proxyProtocol}://${port}-${endpointId}.${proxyDomain}`
@@ -1678,16 +1678,16 @@ export class BoxService {
    */
   @WithInstrumentation('box.proxy_start')
   async ensureStartedForProxy(
-    boxIdOrName: string,
+    boxId: string,
     organization: Organization,
     admit?: ProxyAdmission,
     activeReplacement = false,
   ): Promise<Box> {
     this.organizationService.assertOrganizationIsNotSuspended(organization)
-    const box = await this.findOneByIdOrName(boxIdOrName, organization.id, undefined, undefined, false)
+    const box = await this.findOneByIdOrName(boxId, organization.id, undefined, undefined, false, 'id')
 
     // Check the freshly read state inside the caller's lifecycle lock.
-    admit?.(box, boxIdOrName)
+    admit?.(box, boxId)
 
     if (box.state !== BoxState.STOPPED || box.desiredState !== BoxDesiredState.STOPPED || box.pending) {
       return box
@@ -1696,7 +1696,7 @@ export class BoxService {
     if (!activeReplacement) billingAdmission.assertAllowed(box.organizationId)
     const updated = await this.boxRepository.conditionalStartForProxy(box.id, organization.id)
     if (!updated) {
-      return this.findOneByIdOrName(box.id, organization.id, undefined, undefined, false)
+      return this.findOneByIdOrName(box.id, organization.id, undefined, undefined, false, 'id')
     }
 
     const ctx = Context.platform(PlatformReason.AUTO_RESUME)
@@ -1758,8 +1758,8 @@ export class BoxService {
     return updatedBox
   }
 
-  async recover(boxIdOrName: string, organization: Organization, ctx: Context): Promise<Box> {
-    const box = await this.findOneByIdOrName(boxIdOrName, organization.id)
+  async recover(boxId: string, organization: Organization, ctx: Context): Promise<Box> {
+    const box = await this.findOneByIdOrName(boxId, organization.id, undefined, undefined, true, 'id')
     // The order is deliberate: recover() checks billing before commercial
     // admission, the inverse of the admission-first order the
     // controller/checkpoint/ws-attach sites use — not a missing check.
@@ -1835,11 +1835,11 @@ export class BoxService {
 
     // Now that box is in STOPPED state, use the normal start flow
     // This handles state validation and event emission.
-    return await this.start(box.id, organization, ctx)
+    return await this.start(box.id, organization, ctx, { idOnly: true })
   }
 
-  async updateInboundEnabled(boxIdOrName: string, inboundEnabled: boolean, organizationId?: string): Promise<Box> {
-    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
+  async updateInboundEnabled(boxId: string, inboundEnabled: boolean, organizationId?: string): Promise<Box> {
+    const box = await this.findOneByIdOrName(boxId, organizationId, undefined, undefined, true, 'id')
     this.assertCommerciallyAdmitted(box)
 
     const updateData: Partial<Box> = {
@@ -2109,12 +2109,12 @@ export class BoxService {
     return updatedBox
   }
 
-  async setOutboundNetwork(boxIdOrName: string, policy: OutboundPolicy, organizationId: string): Promise<Box> {
+  async setOutboundNetwork(boxId: string, policy: OutboundPolicy, organizationId: string): Promise<Box> {
     if (hasDisabledOutboundRules(policy.mode, policy.allow_net)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
     }
     const allowNet = this.resolveOutboundAllowNet(policy.allow_net) ?? []
-    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
+    const box = await this.findOneByIdOrName(boxId, organizationId, undefined, undefined, true, 'id')
     this.assertCommerciallyAdmitted(box)
     const resolved = {
       ...policy,

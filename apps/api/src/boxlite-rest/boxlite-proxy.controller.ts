@@ -1080,7 +1080,7 @@ export class BoxliteProxyController {
       throw new ConflictException(`Box ${boxId} is not running (state: ${box.state})`)
     }
 
-    const uri = await this.boxService.getNetworkTunnelUrl(boxId, organizationId, port)
+    const uri = await this.boxService.getNetworkTunnelUrl(box.id, organizationId, port)
     const access = await this.tunnelService.prepare(box.id, port, options.isPublic ?? true)
     return { uri, ...access }
   }

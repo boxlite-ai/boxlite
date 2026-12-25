@@ -69,7 +69,10 @@ export class BoxAccessGuard implements CanActivate {
           if (orgAuthContext.role !== SystemRole.ADMIN && boxOrganizationId !== orgAuthContext.organizationId) {
             throw new ForbiddenException('Request organization ID does not match resource organization ID')
           }
-          if (box) assertCanUseBox(box, orgAuthContext.userId, boxIdOrName)
+          if (box) {
+            assertCanUseBox(box, orgAuthContext.userId, boxIdOrName)
+            request[BOX_ACCESS_SNAPSHOT] = box
+          }
         }
       }
       return true

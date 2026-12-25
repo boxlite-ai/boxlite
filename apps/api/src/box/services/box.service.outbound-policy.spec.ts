@@ -33,14 +33,13 @@ describe('BoxService outbound policy replacement', () => {
     expect(send).not.toHaveBeenCalled()
   })
 
-  it('resolves the name and applies the policy through the box runner', async () => {
+  it('applies the policy through the box runner', async () => {
     const send = jest.spyOn(networkPolicy, 'setRunnerOutbound').mockResolvedValue(undefined)
     const { service, boxRepository, runnerService } = fixture()
     const policy = { mode: 'enabled' as const, allow_net: ['*.example.com'] }
 
-    await service.setOutboundNetwork('mybox', policy, 'org1')
+    await service.setOutboundNetwork('box1', policy, 'org1')
 
-    expect(service.findOneByIdOrName).toHaveBeenCalledWith('mybox', 'org1')
     expect(boxRepository.replaceOutbound).toHaveBeenCalledWith('box1', 'org1', policy, expect.any(Function))
     expect(runnerService.findOne).toHaveBeenCalledWith('runner1')
     expect(send).toHaveBeenCalledWith({ id: 'runner1' }, 'box1', policy)

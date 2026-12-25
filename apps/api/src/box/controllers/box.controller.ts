@@ -260,7 +260,8 @@ export class BoxController {
     @UserContext() ctx: Context,
     @Req() request?: Request,
   ): Promise<BoxDto> {
-    const recoveredBox = await this.boxService.recover(boxIdOrName, authContext.organization, ctx)
+    const boxId = request?.[BOX_ACCESS_SNAPSHOT]?.id ?? boxIdOrName
+    const recoveredBox = await this.boxService.recover(boxId, authContext.organization, ctx)
     if (request) request[AUDIT_TARGET_ID] = recoveredBox.id
     const box = await this.boxService.toBoxDto(recoveredBox)
     if (box.state === BoxState.STARTED) return box
@@ -425,7 +426,9 @@ export class BoxController {
     @Body() dto: CreateAttachTicketDto,
     @Req() request?: Request,
   ): Promise<AttachTicketDto> {
-    const box = await this.boxService.findOneByIdOrName(boxIdOrName, authContext.organizationId)
+    const box =
+      request?.[BOX_ACCESS_SNAPSHOT] ??
+      (await this.boxService.findOneByIdOrName(boxIdOrName, authContext.organizationId))
     if (request) request[AUDIT_TARGET_ID] = box.id
     // A ticket grants WebSocket attach; the attach path refuses unadmitted
     // Boxes, so issuing must refuse them too.
