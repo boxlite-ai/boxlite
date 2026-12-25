@@ -27,10 +27,11 @@ cluster = gcp.container.Cluster(
     ip_allocation_policy={"cluster_secondary_range_name": "pods",
                           "services_secondary_range_name": "services"},
     datapath_provider="ADVANCED_DATAPATH", deletion_protection=True, opts=protected)
+node_type = cfg.get("machineType") if shared_project else None
 pool = gcp.container.NodePool(
     "nodes", name=namespace, location=region, cluster=cluster.name,
     autoscaling={"total_min_node_count": 2, "total_max_node_count": cfg.require_int("nodeLimit")},
-    node_config={"machine_type": "e2-standard-4", "service_account": node_email,
+    node_config={"machine_type": node_type or "e2-standard-4", "service_account": node_email,
                  "workload_metadata_config": {"mode": "GKE_METADATA"},
                  "oauth_scopes": ["https://www.googleapis.com/auth/cloud-platform"]},
     opts=options)

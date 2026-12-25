@@ -7,6 +7,64 @@ Use the `cp-infra` workflow on the private management runner. The workflow
 verifies its source tree and holds the same environment lock as `cp-deploy`.
 `make cp-release-test` only uses local substitutes for cloud resources.
 
+## Approved operations in ultra
+
+The management host and the private Actions runner use the same `cpctrl`
+package. Both need the approved checkout, shared state mount, and private
+network. The examples below request read-only plans. They require live
+credentials and are outside the local test suite.
+
+```sh
+cpctrl --env ultra --region us-east5 plan gke resize --node-limit 3
+cpctrl --env ultra --region us-east5 plan alloydb resize --cpus 4
+cpctrl --env ultra --region us-east5 plan valkey scale --replicas 2
+cpctrl --env ultra --region us-east5 plan clickhouse resize --cpu 2 --memory 4Gi
+```
+
+Size changes must already appear in the reviewed `Pulumi.ultra.yaml` for
+that module. This keeps the next deployment from silently undoing a change.
+The tool checks both the committed declaration and the actual Pulumi diff.
+Unrelated edits, resource adoption, deletion, replacement and missing input
+evidence stop the update. Only existing resources can be resized.
+
+| Module | Request | Stack setting |
+| --- | --- | --- |
+| GKE | resize | `nodeLimit` or `machineType` |
+| AlloyDB | resize or scale | `cpus` or `readNodes` with an existing read pool |
+| Valkey | scale | `shards` or `replicas` |
+| ClickHouse | resize | `cpu` and `memory` in observability. Storage growth requires an expandable storage class. The current static claim blocks it. |
+
+For a new stack the first plan lists missing stacks and fingerprints
+existing dependencies. An authorized bootstrap with the matching
+`initializing.json` ticket only initializes those missing stack records.
+Plan resource changes separately, upstream first. Every apply rechecks
+the stack name, summary, resource URNs and digest of old and new inputs
+before using the saved plan. Keep Pulumi history and stack export available
+to the recovery role. An ambiguous apply requires its matching request ID
+in successful backend history, no pending operations and a clean refreshed
+preview. Missing evidence keeps the change unresolved.
+
+The recovery role can request the following operations.
+
+* AlloyDB `failover` requires a regional primary with one healthy standby
+  in another zone. Ultra defaults to zonal and returns `NO_STANDBY`.
+  Enabling HA requires a separately reviewed `availabilityType` change.
+  Supply `CP_DATABASE_URL` for a TLS probe user with access to
+  `cp_migrations` and the WAL flush position. The probe checks the old
+  writer's demotion, new writer, WAL continuity and migration fingerprints.
+  Application-level commit reconciliation remains separate.
+* Valkey `simulate-maintenance` requires discovery endpoint access,
+  `redis-cli`, appropriate `REDISCLI_AUTH`, and Envoy access. The probe
+  compares slot coverage and primary IDs, service version and a two-hour
+  diagnostic marker with its remaining TTL. A maintenance receipt alone
+  cannot certify failover or application ledger consistency.
+* ClickHouse `recover` exercises a controlled single-pod restart with a
+  healthy baseline. It checks the sole volume writer and issues a
+  UID-bound eviction through the disruption policy. Verification requires
+  a replacement pod with the same controller, claim, image and persistent
+  table identities. It never force-deletes a pod or detaches a disk.
+  Check historical data and ingestion separately.
+
 To check the provider SDK types and asynchronous outputs for every stack
 locally, install `requirements.txt` in a separate virtual environment and
 run `PYTHONPATH=src/apps python3 -B src/apps/infra/tests/sdk.py` from the

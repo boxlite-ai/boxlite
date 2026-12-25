@@ -137,6 +137,9 @@ def deploy(request, manifest, stacks, cluster):
     dep = docs[-1]
     name = dep["metadata"]["name"]
     component = request["component"]
+    tracked = request["environment"] == "ultra" and "request_id" in request
+    if tracked:
+        dep["metadata"]["annotations"] = {"boxlite.io/release-request": request["request_id"]}
     previous = cluster.get("Deployment", name)
     before = previous["spec"]["template"]["spec"]["containers"][0]["image"] if previous else None
     if request["environment"] == "ultra" and component in {"api", "autoscaler"}:
@@ -162,6 +165,11 @@ def deploy(request, manifest, stacks, cluster):
     image = actual["spec"]["template"]["spec"]["containers"][0]["image"]
     if image != manifest["images"][component] or not actual["status"].get("availableReplicas"):
         raise RuntimeError("deployment readback mismatch")
+    if tracked:
+        marker = actual["metadata"].get("annotations", {}).get("boxlite.io/release-request")
+        config_hash = actual["spec"]["template"]["metadata"]["annotations"]["boxlite/config"]
+        if marker != request["request_id"] or config_hash != manifest["configs"][component]:
+            raise RuntimeError("deployment request or configuration readback mismatch")
     previous_config = (previous["spec"]["template"]["metadata"]["annotations"]["boxlite/config"]
                        if previous else None)
     result = dict(component=component, previous_image=before, image=image,
@@ -178,6 +186,11 @@ def deploy(request, manifest, stacks, cluster):
         current = cluster.get("ConfigMap", regions.config_name(request["environment"]))
         version = json.loads(current["data"]["pool.json"])["pool"]["config_version"]
         result["loaded"] = cluster.version(version, [component])
+    if tracked and "evidence_dir" in request and component in {"envoy", "otel-collector"}:
+        # These two probes write temporary data. Never repeat them from an
+        # observation-only recovery path after losing the final receipt.
+        from jobs.service_recovery import save_probe
+        save_probe(request, actual, result)
     return result
 
 
@@ -218,7 +231,7 @@ def configure(request, manifest, stacks, cluster):
         candidate.check_channel(manifest, env, settings["gcp"]["bucket"])
         if settings["gcp"]["bucket"] != stacks["runner-infra"]["bucket"]:
             raise ValueError("ultra release bucket changed")
-    if request["action"] == "preview":
+    if request["action"] == "preview" or request.get("preview_only"):
         return {"snapshot": settings}
     bootstrap = opts.get("bootstrap") is True
     if bootstrap and (settings["mode"] != "observe" or expected != 0):

@@ -1,0 +1,91 @@
+"""Adapters for existing component jobs and Runner rollout."""
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+from infra import run as infra
+from jobs.regions import MSTAGE
+from release import candidate, smoke
+from release.state import INFRA
+
+REQUIRED_STACKS = {
+    "api": ("gke",), "autoscaler": ("gke",), "envoy": ("gke", "valkey"),
+    "otel-collector": ("gke", "observability"), "hyperdx": ("gke", "observability"),
+    "regions": ("gke", "network", "observability", "runner-infra"),
+    "migrate": ("alloydb",),
+}
+
+
+def bind(client, request):
+    before = client.scaler("status")
+    target = request["tag"], request["sha256"]
+    if (before["stable_candidate_tag"], before["stable_manifest_sha256"]) != target:
+        if (before["stable_candidate_tag"] is not None or before["stable_manifest_sha256"] is not None
+                or before["mode"] != "observe" or not before["verified"]
+                or before["instances"] or before["unresolved"]):
+            raise RuntimeError("initial binding requires a verified empty pool in observe mode")
+        client.scaler("set-stable", tag=target[0], sha256=target[1],
+                      expected_revision=before["revision"], release_id=request["release_id"],
+                      request_id=request["request_id"])
+    after = client.scaler("status")
+    if (after["stable_candidate_tag"], after["stable_manifest_sha256"]) != target:
+        raise RuntimeError("unconfirmed stable pointer")
+    return dict(before=before, after=after)
+
+
+def runner(request, work, path, client, manifest):
+    action = request["action"]
+    if action == "bind":
+        return bind(client, request)
+    if action == "preview":
+        return dict(status=client.scaler("status"), hosts=client.discover())
+    options = request["options"]
+    old_tag, old_hash = options["previous_tag"], options["previous_sha256"]
+    previous, old = candidate.download(old_tag, old_hash, work / "previous", environment=client.env)
+    if action == "mock-smoke":
+        return smoke.rehearse(client, work, request, old, manifest)
+    command = [sys.executable, "-B", str(candidate.APPS / "deploy/release/rollout.py"),
+               "--env", client.env, "--project", client.project, "--region", client.region,
+               "--release-id", client.release_id, "--state", str(work / "rollout.json"),
+               "--candidate", str(path), "--sha256", request["sha256"],
+               "--previous", str(previous), "--previous-sha256", old_hash, "--action", action,
+               "--config", str(MSTAGE)]
+    subprocess.run(command, check=True, stdout=subprocess.PIPE)
+    return dict(record="rollout.json", after=client.scaler("status"))
+
+
+def source():
+    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+    archive = subprocess.check_output(["git", "archive", "HEAD", "src/apps/infra"])
+    subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "src/apps/infra"], check=True)
+    return tree, hashlib.sha256(archive).hexdigest()
+
+
+def perform(request, work, client):
+    component = request["component"]
+    if component in INFRA:
+        if source() != (request["tag"], request["sha256"]):
+            raise RuntimeError("infra checkout or digest changed")
+        if "resume" in request["options"]:
+            raise ValueError("only a local failure receipt may authorize Stack recovery")
+        failure = work / (request["request_id"] + ".failure.json")
+        if (component == "all" or request["environment"] == "ultra") and request["action"] == "apply" and failure.exists():
+            request = dict(request, options=dict(request["options"], resume=json.loads(failure.read_bytes())))
+        if request.get("planned_preview"):
+            return infra.preview(request)
+        return infra.run(request, {}, {})
+    path, manifest = candidate.download(request["tag"], request["sha256"], work / "candidate" / request["tag"],
+                                        environment=request["environment"])
+    candidate.validate(manifest)
+    if component == "runner":
+        return runner(request, work, path, client, manifest)
+    from jobs.components import run
+    stacks = (infra.outputs("ultra", REQUIRED_STACKS[component]) if request["environment"] == "ultra"
+              else infra.outputs(request["environment"]))
+    if any(s["region"] != client.region or s["project"] != client.project for s in stacks.values()):
+        raise RuntimeError("Stack outputs belong to a different project or region")
+    if request["environment"] == "ultra" and request["action"] != "preview" and not request.get("preview_only"):
+        request = dict(request, evidence_dir=work)
+    return run(request, manifest, stacks)

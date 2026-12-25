@@ -6,23 +6,29 @@ on:
       component:
         type: choice
         required: true
-        options: [network, gke, alloydb, valkey, runner-infra, observability, all]
-      action: {type: choice, required: true, options: [preview, apply]}
+        options: [network, gke, alloydb, valkey, runner-infra, observability, all, clickhouse]
+      action: {type: choice, required: true, options: [preview, apply, resize, scale, failover, simulate-maintenance, recover]}
       request_id: {description: 'Canonical request UUID', type: string, required: true}
       release_id: {description: 'Release UUID, retain for recovery', type: string, required: true}
       options: {description: 'Job options as JSON, no secrets', type: string, default: '{}'}
+      plan_ref: {description: 'ultra only. Empty plans, ID:DIGEST applies, resume:ID:DIGEST recovers', type: string}
+      reason: {description: 'Required for ultra execution', type: string}
 
 permissions:
   contents: read
   id-token: write
 
 concurrency:
-  group: ${{ inputs.action == 'preview' && format('cp-preview-{0}', github.run_id) || inputs.environment == 'ultra' && 'ultra' || format('cp-core-{0}', inputs.environment) }}
+  group: ${{ (inputs.action == 'preview' || (inputs.environment == 'ultra' && !inputs.plan_ref)) && format('cp-preview-{0}', github.run_id) || inputs.environment == 'ultra' && 'ultra' || format('cp-core-{0}', inputs.environment) }}
   cancel-in-progress: false
 
 jobs:
   infra:
-    if: github.repository == 'boxlite-ai/boxlite' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes')
+    if: >-
+      github.repository == 'boxlite-ai/boxlite' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes') &&
+      (inputs.environment == 'ultra' || (!inputs.plan_ref && !inputs.reason &&
+      inputs.component != 'clickhouse' && (inputs.action == 'preview' || inputs.action == 'apply')))
     environment: ${{ inputs.environment }}
     runs-on: [self-hosted, linux, x64, cp-infra, "${{ inputs.environment == 'ultra' && 'ultra' || format('cp-{0}', inputs.environment) }}"]
     timeout-minutes: 300
@@ -38,9 +44,11 @@ jobs:
         env:
           PROJECT: ${{ vars.CP_GCP_PROJECT }}
           IDENTITY: ${{ vars.CP_INFRA_IDENTITY }}
+          CP_OPS_SHA256: ${{ vars.CP_OPS_SHA256 }}
         run: |
           test "$PROJECT" = example-ultra
           test "$IDENTITY" = ultra-infra@example-ultra.iam.gserviceaccount.com
+          make cp-ops-bundle cp-ops-verify
       - uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.CP_WIF }}
@@ -52,6 +60,14 @@ jobs:
           REQUEST_ID: ${{ inputs.request_id }}
           RELEASE_ID: ${{ inputs.release_id }}
           OPTIONS: ${{ inputs.options }}
+          PLAN_REF: ${{ inputs.plan_ref }}
+          REASON: ${{ inputs.reason }}
+          CP_OPS_SHA256: ${{ vars.CP_OPS_SHA256 }}
+          CP_OPS_ACTOR: ${{ github.actor }}
+          CP_OPS_SESSION: ${{ github.run_id }}
+          CP_OPS_COST_LIMIT_USD: ${{ vars.CP_OPS_COST_LIMIT_USD }}
+          CP_DATABASE_URL: ${{ inputs.action == 'failover' && secrets.CP_OPS_DATABASE_URL || '' }}
+          REDISCLI_AUTH: ${{ inputs.action == 'simulate-maintenance' && secrets.REDISCLI_AUTH || '' }}
           CP_INFRA_IDENTITY: ${{ vars.CP_INFRA_IDENTITY }}
           CP_ENVIRONMENT: ${{ inputs.environment }}
           CP_GCP_PROJECT: ${{ vars.CP_GCP_PROJECT }}
@@ -72,6 +88,31 @@ jobs:
           export PATH="${CARGO_TARGET_DIR:-$PWD/src/apps/target}/release:$PATH"
           TAG=$(git rev-parse 'HEAD^{tree}')
           HASH=$(git archive HEAD src/apps/infra | sha256sum | cut -d ' ' -f1)
+          if [[ "$CP_ENVIRONMENT" == ultra ]]; then
+            export CP_OPS_ROLE=infra
+            case "$ACTION" in
+              recover|failover|simulate-maintenance) export CP_OPS_ROLE=recovery ;;
+            esac
+            args=(--request-id "$REQUEST_ID" --release-id "$RELEASE_ID" --tag "$TAG" --sha256 "$HASH")
+            if [[ "$OPTIONS" != '{}' ]]; then args+=(--options "$OPTIONS"); fi
+            if [[ -z "$PLAN_REF" ]]; then
+              test -z "$REASON"
+              if [[ "$ACTION" == preview ]]; then ACTION=apply; fi
+              command_args=(plan "$COMPONENT" "$ACTION")
+            else
+              phase=apply
+              if [[ "$PLAN_REF" == resume:* ]]; then
+                phase=resume
+                PLAN_REF=${PLAN_REF#resume:}
+              fi
+              [[ "$ACTION" != preview && -n "$REASON" && "$PLAN_REF" =~ ^([0-9a-f-]{36}):([0-9a-f]{64})$ ]]
+              command_args=("$phase" "${BASH_REMATCH[1]}" --digest "${BASH_REMATCH[2]}" --reason "$REASON"
+                --component "$COMPONENT" --action "$ACTION")
+            fi
+            target/cp-ops/cpctrl --env "$CP_ENVIRONMENT" --region "$CP_REGION" --output json \
+              "${command_args[@]}" "${args[@]}"
+            exit 0
+          fi
           python3 -B -m release.entry --environment "$CP_ENVIRONMENT" --component "$COMPONENT" \
             --action "$ACTION" --request-id "$REQUEST_ID" --release-id "$RELEASE_ID" \
             --tag "$TAG" --sha256 "$HASH" --options "$OPTIONS"

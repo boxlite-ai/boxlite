@@ -1,5 +1,6 @@
 """Compile the per-environment mstage declaration and atomically publish one directory."""
 import json
+import os
 from pathlib import Path
 import re
 from urllib.parse import urlsplit
@@ -8,7 +9,7 @@ from release.candidate import MOCK_BUCKET, ULTRA_PROJECT
 from release.rollout import options as rollout
 
 ROOT = Path(__file__).resolve().parents[4]
-MSTAGE = ROOT / "apps/infra/.mstage.config.json"
+MSTAGE = Path(os.getenv("CP_MSTAGE_PATH", ROOT / "apps/infra/.mstage.config.json"))
 MAX_SAFE = 2**53 - 1
 ULTRA_MOCK_MAX_INSTANCES = 4
 

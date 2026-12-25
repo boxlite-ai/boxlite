@@ -5,7 +5,7 @@ import pulumi
 import pulumi_gcp as gcp
 import pulumi_kubernetes as k8s
 import pulumi_random as random
-from infra.shared import cfg, cluster_provider, endpoint, namespace, prerequisite, protected, publish, region
+from infra.shared import cfg, cluster_provider, endpoint, env, namespace, prerequisite, protected, publish, region
 
 net = prerequisite("network")
 cluster = prerequisite("gke")
@@ -64,7 +64,9 @@ k8s.apps.v1.StatefulSet("clickhouse", metadata=meta, spec={
             "env": [{"name": name, "valueFrom": {"secretKeyRef": {
                 "name": secret.metadata.name, "key": key}}}
                 for name, key in (("CLICKHOUSE_USER", "username"), ("CLICKHOUSE_PASSWORD", "password"))],
-            "resources": {"requests": {"cpu": "1", "memory": "2Gi"}},
+            "resources": {"requests": {
+                "cpu": (cfg.get("cpu") or "1") if env == "ultra" else "1",
+                "memory": (cfg.get("memory") or "2Gi") if env == "ultra" else "2Gi"}},
             "readinessProbe": {"httpGet": {"path": "/ping", "port": 8123}},
             "volumeMounts": [{"name": "data", "mountPath": "/var/lib/clickhouse"}]}],
         "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": claim.metadata.name}}],

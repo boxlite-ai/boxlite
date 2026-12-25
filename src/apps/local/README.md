@@ -3,6 +3,12 @@
 Use a local Docker Engine with Compose v2, Python 3.10+, Make and the workspace Rust toolchain.
 Select the Docker context before starting. Keep it selected through cleanup.
 
+On macOS with the Colima user-mode network, check that the VM gateway
+`192.168.5.2` points to the host before setting `CP_LOCAL_COLIMA=1`.
+This explicitly maps the Collector callback when the guest DNS resolver
+does not provide `host.docker.internal`. Other configurations keep the
+normal Docker name lookup.
+
 ## Run and retain evidence
 
 From the repository root, run the complete local suite once.

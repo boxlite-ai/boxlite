@@ -48,3 +48,5 @@ cp-scaler-policy-test:
 cp-release-test:
 	PYTHONPATH=src/apps:src/apps/deploy python3 -B -m unittest discover -v -s src/apps/infra/tests
 	PYTHONPATH=src/apps:src/apps/deploy python3 -B -m unittest discover -v -s src/apps/deploy/tests
+
+include make/cp-ops.mk

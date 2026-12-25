@@ -1,0 +1,202 @@
+"""Parse operator requests without granting privileges or performing writes."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import uuid
+
+from cpctrl.output import emit
+from release import candidate, dispatch, engine, plan, state, targets
+from release.discovery import Blocked
+
+
+def options(value):
+    return json.loads(value, object_pairs_hook=candidate.distinct)
+
+
+def parser():
+    command = argparse.ArgumentParser(prog="cpctrl", allow_abbrev=False)
+    command.add_argument("--env", required=True, choices=["ultra"])
+    command.add_argument("--region", required=True)
+    command.add_argument("--output", choices=["json", "text"], default="text")
+    commands = command.add_subparsers(dest="command", required=True)
+    commands.add_parser("status")
+    for name in ("health", "capabilities"):
+        commands.add_parser(name).add_argument("component")
+    commands.add_parser("show").add_argument("plan_id")
+    approval = commands.add_parser("approval-message", allow_abbrev=False)
+    approval.add_argument("plan_id")
+    approval.add_argument("--digest", required=True)
+    approval.add_argument("--phase", choices=["apply", "resume"], required=True)
+    approval.add_argument("--entry", choices=["manual", "actions"], required=True)
+    approval.add_argument("--approver", required=True)
+    approval.add_argument("--actor", required=True)
+    approval.add_argument("--reason", required=True)
+    approval.add_argument("--expires", type=int, required=True)
+    inspect = commands.add_parser("release").add_subparsers(dest="verb", required=True).add_parser("inspect")
+    inspect.add_argument("release_id")
+    query = commands.add_parser("operation").add_subparsers(dest="verb", required=True).add_parser("get")
+    query.add_argument("request_id")
+    query.add_argument("--watch", action="store_true")
+    query.add_argument("--timeout", type=int, default=300)
+    for verb in ("plan", "apply", "resume"):
+        p = commands.add_parser(verb, allow_abbrev=False)
+        p.add_argument("--options", type=options)
+        p.add_argument("--tag", "--to")
+        p.add_argument("--sha256")
+        p.add_argument("--request-id")
+        p.add_argument("--release-id")
+        if verb == "plan":
+            p.add_argument("component")
+            p.add_argument("action")
+            p.add_argument("--spec", type=Path)
+            for field in NUMERIC + TEXT:
+                p.add_argument("--" + field, type=int if field in NUMERIC else str)
+        else:
+            p.add_argument("plan_id")
+            p.add_argument("--digest")
+            p.add_argument("--reason", required=True)
+            p.add_argument("--component")
+            p.add_argument("--action")
+    return command
+
+
+NUMERIC = ("count", "replicas", "hpa-min", "hpa-max", "node-limit", "cpus", "read-nodes",
+           "shards", "storage-gib", "config-version", "expected-version", "previous-version")
+TEXT = ("ttl", "runner", "cpu", "memory", "cpu-limit", "memory-limit", "machine-type",
+        "previous-tag", "previous-sha256")
+
+
+def request(args):
+    supplied = vars(args)
+    if args.spec:
+        if args.options is not None or args.spec.stat().st_size > 16384:
+            raise ValueError("invalid specification")
+        spec = options(args.spec.read_bytes())
+        if not isinstance(spec, dict) or set(spec) - {"options", "tag", "sha256", "request_id", "release_id"}:
+            raise ValueError("invalid specification keys")
+        for name, value in spec.items():
+            if supplied[name] is not None:
+                raise ValueError("duplicate specification")
+            supplied[name] = value
+    opts = {} if args.options is None else args.options
+    if not isinstance(opts, dict):
+        raise ValueError("object options required")
+    for field in NUMERIC + TEXT:
+        key = field.replace("-", "_")
+        if supplied[key] is not None:
+            if key in opts:
+                raise ValueError("duplicate option")
+            opts[key] = supplied[key]
+    if args.component == "runner" and args.action in ("recover", "rollback", "abort") and not args.release_id:
+        raise ValueError("original release ID required")
+    if args.component in targets.INFRA and args.tag is None and args.sha256 is None:
+        args.tag, args.sha256 = dispatch.source()
+    if args.component == "runner" and args.action in ("rollback", "abort") and not args.tag:
+        release = inspect_release(args.ctx, args.release_id)
+        identity = release["rollout"]["identity"]
+        args.tag, args.sha256 = identity["candidate"]["tag"], identity["candidate"]["sha256"]
+        opts.setdefault("previous_tag", identity["previous"]["tag"])
+        opts.setdefault("previous_sha256", identity["previous"]["sha256"])
+    return dict(environment=args.env, component=args.component, action=args.action,
+                tag=args.tag, sha256=args.sha256, options=opts,
+                request_id=args.request_id or str(uuid.uuid4()), release_id=args.release_id or str(uuid.uuid4()))
+
+
+def inspect_release(ctx, release_id):
+    work = ctx.directory / state.identifier(release_id)
+    if work.is_symlink() or not work.is_dir():
+        raise ValueError("unknown release")
+    active = ctx.directory / "active.json"
+    owner = state.read(active) if active.exists() else {}
+    result = dict(status="VERIFIED", release_id=release_id, active=owner.get("release_id") == release_id)
+    for name in ("rollout", "mock-smoke"):
+        path = work / (name + ".json")
+        if path.exists():
+            result[name] = state.read(path)
+    result["requests"] = sorted({state.read(p)["request_id"] for p in work.glob("audit-*.json")})
+    return result
+
+
+def invoke(args):
+    ctx = plan.Context.load(args.env, args.region)
+    if args.command == "plan":
+        args.ctx = ctx
+        return engine.preview(ctx, request(args))
+    if args.command in ("apply", "resume"):
+        keys = ("component", "action", "request_id", "release_id", "tag", "sha256", "options")
+        supplied = {k: vars(args)[k] for k in keys if vars(args)[k] is not None}
+        if ctx.run and (not args.digest or not {"component", "action", "request_id", "release_id"} <= supplied.keys()):
+            raise ValueError("incomplete workflow plan reference")
+        return engine.apply(ctx, args.plan_id, args.digest, args.reason,
+                            resume=args.command == "resume", constraints=supplied)
+    if args.command == "approval-message":
+        doc, checksum = ctx.load_plan(args.plan_id, args.digest)
+        if not args.reason.strip() or plan.sanitize(args.reason) != args.reason:
+            raise ValueError("non-sensitive reason required")
+        return dict(approver=candidate.match(plan.PRINCIPAL, args.approver), expires=args.expires,
+                    role=doc["scope"]["role"], phase=args.phase, digest=checksum, reason=args.reason,
+                    actor=candidate.match(plan.PRINCIPAL, args.actor), entry=args.entry)
+    if args.command == "show":
+        doc, checksum = ctx.load_plan(args.plan_id)
+        return dict(status="PLANNED", digest=checksum, **doc)
+    if args.command == "operation":
+        if not 1 <= args.timeout <= 18000:
+            raise ValueError("invalid watch timeout")
+        deadline = time.monotonic() + args.timeout
+        while True:
+            result = engine.operation(ctx, args.request_id)
+            if not args.watch or result["status"] != "ACCEPTED" or time.monotonic() >= deadline:
+                return result
+            time.sleep(min(2, max(0, deadline - time.monotonic())))
+    if args.command == "release":
+        return inspect_release(ctx, args.release_id)
+    client = engine.new_client(ctx, str(uuid.uuid4()))
+    component = getattr(args, "component", "runner")
+    if args.command == "capabilities":
+        return {"status": "VERIFIED", "component": component,
+                "actions": {a: plan.role(component, a) for a in targets.actions(component)},
+                "requires_live_preview": True}
+    snapshot = targets.adapter(component).health(component, client)
+    status = "VERIFIED"
+    if args.command == "health" and any(snapshot.get(k) is False for k in ("healthy", "ready", "verified")):
+        status = "FAILED"
+    return dict(status=status, component=component, observed=snapshot)
+
+
+def main(argv=None):
+    start = time.monotonic_ns()
+    args = parser().parse_args(argv)
+    try:
+        result = invoke(args)
+        if args.command == "approval-message":
+            sys.stdout.write(plan.canonical(result).decode())
+            return 0
+    except BlockingIOError:
+        result = dict(status="BLOCKED", reason="ENVIRONMENT_BUSY")
+    except json.JSONDecodeError:
+        result = dict(status="BLOCKED", reason="invalid structured response")
+    except (ValueError, Blocked) as error:
+        result = dict(status="BLOCKED", reason=str(error)[:256])
+    except (OSError, RuntimeError, LookupError, TypeError, AttributeError, subprocess.SubprocessError) as error:
+        # Exceptions from external tools may contain credentials or entire command lines.
+        result = dict(status="BLOCKED", reason=type(error).__name__)
+        if args.command in ("apply", "resume", "operation"):
+            result["status"] = "UNKNOWN"
+    return emit(result, args, start)
+
+
+def compat(req, region):
+    state.validate(req)
+    argv = ["--env", req["environment"], "--region", region, "--output", "json"]
+    if req["action"] == "preview":
+        argv.extend(["plan", req["component"], "apply" if req["component"] in state.INFRA else "deploy"])
+    else:
+        argv.extend(["apply", os.environ["CP_PLAN_ID"], "--digest", os.environ["CP_PLAN_DIGEST"],
+                     "--reason", os.environ["CP_REASON"], "--component", req["component"], "--action", req["action"]])
+    for key in ("request_id", "release_id", "tag", "sha256"):
+        argv.extend(["--" + key.replace("_", "-"), req[key]])
+    return main(argv + ["--options", json.dumps(req["options"])])

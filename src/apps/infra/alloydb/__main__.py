@@ -27,10 +27,13 @@ machine = {"cpu_count": cfg.require_int("cpus")}
 primary = gcp.alloydb.Instance(
     "primary", cluster=cluster.name, instance_id=f"{namespace}-primary",
     instance_type="PRIMARY", machine_config=machine,
-    availability_type="ZONAL" if env in {"dev", "ultra"} else "REGIONAL", opts=protected)
+    availability_type=((cfg.get("availabilityType") or "ZONAL") if env == "ultra"
+                       else "ZONAL" if env == "dev" else "REGIONAL"),
+    opts=protected)
 if cfg.require_bool("readPool"):
     gcp.alloydb.Instance(
         "read", cluster=cluster.name, instance_id=f"{namespace}-read",
-        instance_type="READ_POOL", machine_config=machine, read_pool_config={"node_count": 1},
+        instance_type="READ_POOL", machine_config=machine,
+        read_pool_config={"node_count": (cfg.get_int("readNodes") or 1) if env == "ultra" else 1},
         opts=pulumi.ResourceOptions.merge(protected, pulumi.ResourceOptions(depends_on=[primary])))
 publish(database_ip=primary.ip_address, database_port=5432, cluster=cluster.name)

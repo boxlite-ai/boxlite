@@ -7,19 +7,24 @@ on:
         type: choice
         required: true
         options: [api, autoscaler, envoy, runner, otel-collector, hyperdx, regions, migrate]
-      action: {type: choice, required: true, options: [preview, deploy, rollback, bind, abort, mock-smoke]}
+      action:
+        type: choice
+        required: true
+        options: [preview, deploy, rollback, bind, abort, mock-smoke, scale, resize, reserve, auto, pause-scale-in, suspend-scale-in, resume-scale-in, drain, isolate, recover]
       request_id: {description: 'Canonical request UUID', type: string, required: true}
       release_id: {description: 'Release UUID, retain for recovery', type: string, required: true}
-      tag: {description: 'Candidate tag', type: string, required: true}
-      sha256: {description: 'Raw release-candidate.json SHA-256', type: string, required: true}
+      tag: {description: 'Candidate tag, required for releases', type: string}
+      sha256: {description: 'Raw release-candidate.json SHA-256, required for releases', type: string}
       options: {description: 'Job options as JSON, no secrets', type: string, default: '{}'}
+      plan_ref: {description: 'ultra only. Empty plans, ID:DIGEST applies, resume:ID:DIGEST recovers', type: string}
+      reason: {description: 'Required for ultra execution', type: string}
 
 permissions:
   contents: read
   id-token: write
 
 concurrency:
-  group: ${{ inputs.action == 'preview' && format('cp-preview-{0}', github.run_id) || inputs.environment == 'ultra' && 'ultra' || format('cp-core-{0}', inputs.environment) }}
+  group: ${{ (inputs.action == 'preview' || (inputs.environment == 'ultra' && !inputs.plan_ref)) && format('cp-preview-{0}', github.run_id) || inputs.environment == 'ultra' && 'ultra' || format('cp-core-{0}', inputs.environment) }}
   cancel-in-progress: false
 
 jobs:
@@ -27,6 +32,8 @@ jobs:
     if: >-
       github.repository == 'boxlite-ai/boxlite' &&
       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes') &&
+      (inputs.environment == 'ultra' || (!inputs.plan_ref && !inputs.reason && inputs.tag != '' &&
+      inputs.sha256 != '' && contains(fromJSON('["preview","deploy","rollback","bind","abort"]'), inputs.action))) &&
       (inputs.action != 'mock-smoke' || (inputs.environment == 'ultra' &&
       inputs.component == 'runner' && startsWith(inputs.tag, 'mock-')))
     environment: ${{ inputs.environment }}
@@ -44,9 +51,11 @@ jobs:
         env:
           PROJECT: ${{ vars.CP_GCP_PROJECT }}
           IDENTITY: ${{ vars.CP_RELEASE_IDENTITY }}
+          CP_OPS_SHA256: ${{ vars.CP_OPS_SHA256 }}
         run: |
           test "$PROJECT" = example-ultra
           test "$IDENTITY" = ultra-release@example-ultra.iam.gserviceaccount.com
+          make cp-ops-bundle cp-ops-verify
       - uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.CP_WIF }}
@@ -58,6 +67,12 @@ jobs:
           REQUEST_ID: ${{ inputs.request_id }}
           RELEASE_ID: ${{ inputs.release_id }}
           OPTIONS: ${{ inputs.options }}
+          PLAN_REF: ${{ inputs.plan_ref }}
+          REASON: ${{ inputs.reason }}
+          CP_OPS_SHA256: ${{ vars.CP_OPS_SHA256 }}
+          CP_OPS_ACTOR: ${{ github.actor }}
+          CP_OPS_SESSION: ${{ github.run_id }}
+          CP_OPS_COST_LIMIT_USD: ${{ vars.CP_OPS_COST_LIMIT_USD }}
           CP_RELEASE_IDENTITY: ${{ vars.CP_RELEASE_IDENTITY }}
           CP_RELEASE_BUCKET: ${{ vars.CP_RELEASE_BUCKET }}
           CP_ENVIRONMENT: ${{ inputs.environment }}
@@ -72,6 +87,7 @@ jobs:
           CP_API_URL: ${{ vars.CP_API_URL }}
           CP_VALKEY_URL: ${{ vars.CP_VALKEY_URL }}
           CP_SCALER_TOKEN: ${{ secrets.CP_SCALER_TOKEN }}
+          CP_SCALER_OPS_TOKEN: ${{ inputs.environment == 'ultra' && inputs.component == 'runner' && contains(fromJSON('["reserve","scale","auto","drain","pause-scale-in","suspend-scale-in","resume-scale-in"]'), inputs.action) && secrets.CP_SCALER_OPS_TOKEN || '' }}
           PULUMI_ACCESS_TOKEN: ${{ secrets.PULUMI_ACCESS_TOKEN }}
           CP_API_TOKEN: ${{ secrets.CP_API_TOKEN }}
           REDISCLI_AUTH: ${{ secrets.REDISCLI_AUTH }}
@@ -84,11 +100,44 @@ jobs:
           if [[ "$COMPONENT" == regions || ( "$COMPONENT" == runner && "$ACTION" != mock-smoke ) ]]; then
             umask 077
             cfg=apps/infra/.mstage.config.json
-            test ! -e "$cfg"
+            test ! -e "$cfg" && test ! -L "$cfg" || exit 1
             trap 'rm -f -- "$cfg"' EXIT
             printf '%s' "$CP_MSTAGE_JSON" > "$cfg"
           fi
           unset CP_MSTAGE_JSON
+          if [[ "$CP_ENVIRONMENT" == ultra ]]; then
+            export CP_OPS_ROLE=release
+            case "$COMPONENT/$ACTION" in
+              runner/isolate|runner/recover) export CP_OPS_ROLE=recovery ;;
+              runner/reserve|runner/scale|runner/auto|runner/drain|runner/pause-scale-in|runner/suspend-scale-in|runner/resume-scale-in)
+                export CP_OPS_ROLE=ops
+                export CP_SCALER_TOKEN="${CP_SCALER_OPS_TOKEN:?missing Ops credential}" ;;
+            esac
+            unset CP_SCALER_OPS_TOKEN
+            args=(--request-id "$REQUEST_ID" --release-id "$RELEASE_ID")
+            if [[ -n "$TAG" || -n "$HASH" ]]; then
+              [[ -n "$TAG" && -n "$HASH" ]]
+              args+=(--tag "$TAG" --sha256 "$HASH")
+            fi
+            if [[ "$OPTIONS" != '{}' ]]; then args+=(--options "$OPTIONS"); fi
+            if [[ -z "$PLAN_REF" ]]; then
+              test -z "$REASON"
+              if [[ "$ACTION" == preview ]]; then ACTION=deploy; fi
+              command_args=(plan "$COMPONENT" "$ACTION")
+            else
+              phase=apply
+              if [[ "$PLAN_REF" == resume:* ]]; then
+                phase=resume
+                PLAN_REF=${PLAN_REF#resume:}
+              fi
+              [[ "$ACTION" != preview && -n "$REASON" && "$PLAN_REF" =~ ^([0-9a-f-]{36}):([0-9a-f]{64})$ ]]
+              command_args=("$phase" "${BASH_REMATCH[1]}" --digest "${BASH_REMATCH[2]}" --reason "$REASON"
+                --component "$COMPONENT" --action "$ACTION")
+            fi
+            target/cp-ops/cpctrl --env "$CP_ENVIRONMENT" --region "$CP_REGION" --output json \
+              "${command_args[@]}" "${args[@]}"
+            exit 0
+          fi
           python3 -B -m release.entry --environment "$CP_ENVIRONMENT" --component "$COMPONENT" \
             --action "$ACTION" --request-id "$REQUEST_ID" --release-id "$RELEASE_ID" \
             --tag "$TAG" --sha256 "$HASH" --options "$OPTIONS"

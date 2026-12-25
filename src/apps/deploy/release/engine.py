@@ -1,0 +1,280 @@
+"""Single writer for the trusted management host and private Actions runners."""
+import json
+import os
+import subprocess
+import time
+import uuid
+
+from infra import run as infra
+from jobs import runner_ops
+from release import candidate, dispatch, plan, smoke, state, targets
+from release.rollout import write_record
+from release.runner_clients import Clients
+
+
+def legacy(request):
+    """Keep the previous request/receipt format for environments not yet migrated."""
+    state.validate(request)
+    env = request["environment"]
+    if env != os.environ["CP_ENVIRONMENT"]:
+        raise ValueError("deployment identity does not match environment")
+    project = candidate.match("[a-z0-9-]+", os.environ["CP_GCP_PROJECT"])
+    region = candidate.match("[a-z0-9-]+", os.environ["CP_REGION"])
+    if env == "ultra":
+        raise ValueError("ultra requires cpctrl")
+    client = Clients(env, project, region, request["release_id"])
+
+    def status():
+        value = client.scaler("status")
+        if value["region"] != region:
+            raise RuntimeError("wrong scaler region")
+        return value
+
+    with state.transaction(os.environ["CP_STATE_ROOT"], request, status,
+                           initializing=request["options"].get("bootstrap") is True) as work:
+        receipt = work / (request["request_id"] + ".json")
+        if receipt.exists():
+            result = json.loads(receipt.read_bytes())
+            if result["request"] != request:
+                raise RuntimeError("different request with the same ID")
+        else:
+            try:
+                output = dispatch.perform(request, work, client)
+            except RuntimeError as exc:
+                if request["component"] in state.INFRA:
+                    try:
+                        failure = json.loads(str(exc))
+                    except ValueError:
+                        raise exc
+                    write_record(work / (request["request_id"] + ".failure.json"), failure)
+                raise
+            result = dict(request=request, run=os.getenv("GITHUB_RUN_ID"), result=output)
+            write_record(receipt, result)
+    output = {"preview": result["result"]} if request["action"] == "preview" else {"receipt": str(receipt)}
+    return dict(status="verified", request_id=request["request_id"], release_id=request["release_id"], **output)
+
+
+def new_client(ctx, release_id):
+    return Clients("ultra", candidate.ULTRA_PROJECT, ctx.region, release_id)
+
+
+def preview(ctx, req):
+    targets.validate(req)
+    scope = ctx.scope(req)
+    client = new_client(ctx, req["release_id"])
+    before = targets.inspect(req, client, ctx.directory)
+    now = int(time.time())
+    document = dict(version=1, plan_id=str(uuid.uuid4()), scope=scope, request=req,
+                    facts=before, created=now, expires=now + 1800, created_by=ctx.audit())
+    ctx.check_mount()
+    state.publish(ctx.path(document["plan_id"]), document)
+    return dict(status="PLANNED", digest=plan.digest(document), **document)
+
+
+def _paths(ctx, req):
+    work = ctx.directory / req["release_id"]
+    if work.is_symlink():
+        raise ValueError("invalid release directory")
+    rid = req["request_id"]
+    return work, ctx.directory / f"intent-{rid}.json", work / f"{rid}.json"
+
+
+def _ticket(ctx, req):
+    if not req["options"].get("bootstrap"):
+        return
+    if req["action"] == "mock-smoke":
+        smoke.authorize(ctx.directory, req, time.time())
+        return
+    if (req["component"] == "runner" or (ctx.directory / "initialized").exists()
+            or not (ctx.directory / "initializing.json").is_file()
+            or state.read(ctx.directory / "initializing.json") !=
+            dict(environment="ultra", release_id=req["release_id"])):
+        raise ValueError("explicit empty environment authorization required")
+
+
+def _route(req, facts, work, client, recovering):
+    component, action = req["component"], req["action"]
+    adapter = targets.adapter(component)
+    if component in targets.INFRA and dispatch.source() != (req["tag"], req["sha256"]):
+        raise ValueError("source mismatch")
+    if action in adapter.ACTIONS.get(component, ()):
+        perform = adapter.reconcile if recovering else adapter.execute
+        evidence = perform(req, client, facts)
+        return evidence["status"], evidence
+    if recovering:
+        if component == "runner":
+            if action == "bind":
+                current = runner_ops.pool(client)
+                same = (current["stable_candidate_tag"], current["stable_manifest_sha256"]) == (
+                    req["tag"], req["sha256"])
+                return ("VERIFIED" if same else "UNKNOWN"), current
+            # Only the existing rollout machine can continue an interrupted batch.
+            journal = "mock-smoke.json" if action == "mock-smoke" else "rollout.json"
+            if not (work / journal).is_file():
+                return "UNKNOWN", {}
+        elif component in state.INFRA:
+            failure = work / (req["request_id"] + ".failure.json")
+            if not failure.exists():
+                evidence = infra.reconcile(req, facts)
+                return evidence["status"], evidence
+        else:
+            from jobs import service_recovery
+            evidence = service_recovery.reconcile(dict(req, evidence_dir=work), client, facts)
+            return evidence["status"], evidence
+    if component in state.INFRA:
+        req = dict(req, approved_preview=facts)
+    try:
+        return "VERIFIED", dispatch.perform(req, work, client)
+    except RuntimeError as error:
+        if component in state.INFRA:
+            failure = json.loads(str(error))
+            if failure.get("request_id") == req["request_id"] and failure.get("status") == "failed":
+                write_record(work / (req["request_id"] + ".failure.json"), plan.sanitize(failure))
+        raise
+
+
+def _owner(req, checksum):
+    return {**{k: req[k] for k in ("environment", "component", "release_id", "request_id", "action",
+                                  "tag", "sha256")}, "digest": checksum}
+
+
+def _reverse(owner, req):
+    # A failed Runner rollout may be explicitly reversed under the original ID.
+    return (req["component"] == "runner" and req["action"] in ("rollback", "abort")
+            and owner.get("action") == "deploy"
+            and all(owner.get(k) == req[k] for k in ("component", "environment", "release_id", "tag", "sha256"))
+            and owner.get("request_id") != req["request_id"])
+
+
+def _finish(ctx, receipt, result, owner, fence):
+    active = ctx.directory / "active.json"
+    ctx.check_mount()
+    fence()
+    if state.read(active) != owner:
+        raise RuntimeError("release ownership lost")
+    write_record(receipt, result)
+    if result["status"] in ("VERIFIED", "FAILED"):
+        active.unlink()
+        state.sync(ctx.directory)
+    return result
+
+
+def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None):
+    """Hold the same lock for drift checks, durable intent, dispatch and readback."""
+    started = time.monotonic_ns()
+    with state.locked(ctx.directory) as fence:
+        acquired = time.monotonic_ns()
+        doc, checksum = ctx.load_plan(plan_id, expected)
+        req = doc["request"]
+        targets.validate(req)
+        if any(plan.canonical(req[k]) != plan.canonical(v) for k, v in (constraints or {}).items()):
+            raise ValueError("workflow inputs differ from plan")
+        work, intent, receipt = _paths(ctx, req)
+        active = ctx.directory / "active.json"
+        owner = _owner(req, checksum)
+        pending = state.read(active) if active.exists() else None
+        prior = state.read(intent) if intent.exists() else None
+        if prior is not None and (prior.get("digest") != checksum or prior["request"] != req or prior["reason"] != reason):
+            raise ValueError("request ID already used with different parameters")
+        if receipt.exists():
+            saved = state.read(receipt)
+            if not prior or saved["digest"] != checksum:
+                raise ValueError("receipt identity mismatch")
+            if saved["status"] in ("VERIFIED", "FAILED") or not resume:
+                if pending == owner and saved["status"] in ("VERIFIED", "FAILED"):
+                    return _finish(ctx, receipt, saved, owner, fence)
+                return saved
+        if pending is not None and pending != owner and not _reverse(pending, req):
+            raise ValueError("unfinished release owns this environment")
+        if (prior is not None) != resume:
+            raise ValueError("check the original intent and use explicit resume")
+        if resume and pending != owner:
+            raise ValueError("missing recovery ownership")
+        client = new_client(ctx, req["release_id"])
+        _ticket(ctx, req)
+        if not resume:
+            if plan.digest(targets.inspect(req, client, ctx.directory)) != plan.digest(doc["facts"]):
+                raise ValueError("target changed, create a new plan")
+        elif not req["options"].get("bootstrap"):
+            state.check_pause(req, runner_ops.pool(client))
+        phase = "resume" if resume else "apply"
+        claims = ctx.approve(doc, checksum, phase, reason)
+        fence()
+        work.mkdir(mode=0o700, exist_ok=True)
+        event = dict(plan_id=plan_id, digest=checksum, request_id=req["request_id"],
+                     release_id=req["release_id"], reason=reason, account=doc["scope"]["account"],
+                     approver=claims["approver"], phase=phase, started=int(time.time()), **ctx.audit())
+        state.publish(work / f"audit-{uuid.uuid4()}.json", event)
+        write_record(active, owner)
+        if not prior:
+            state.publish(intent, dict(event, request=req))
+        event.update(lock_us=(acquired - started) // 1000, recheck_us=(time.monotonic_ns() - acquired) // 1000)
+        try:
+            ctx.check_mount()
+            fence()
+            operation = dict(req, reason=reason) if req["action"] in targets.adapter(
+                req["component"]).ACTIONS.get(req["component"], ()) else req
+            status, evidence = _route(operation, doc["facts"]["target"], work, client, resume)
+            if status == "VERIFIED" and not req["options"].get("bootstrap"):
+                after = runner_ops.pool(client)
+                state.check_pause(req, after)
+                if after["pause_state"] != "active":
+                    raise RuntimeError("release remains paused")
+                write_record(ctx.directory / "initialized", {"release_id": req["release_id"]})
+        except (RuntimeError, ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            status, evidence = "UNKNOWN", {"error": type(exc).__name__}
+        result = dict(event, status=status, evidence=plan.sanitize(evidence), finished=int(time.time()),
+                      elapsed_us=(time.monotonic_ns() - started) // 1000)
+        return _finish(ctx, receipt, result, owner, fence)
+
+
+def operation(ctx, request_id):
+    """Observe without replay. A dead process with only an intent is indeterminate."""
+    rid = state.identifier(request_id)
+    intent = state.read(ctx.directory / f"intent-{rid}.json")
+    req = intent["request"]
+    plan.check_request(req)
+    if req["request_id"] != rid:
+        raise ValueError("request mismatch")
+    work, _, path = _paths(ctx, req)
+    doc, checksum = ctx.load_plan(intent["plan_id"], intent["digest"])
+    if doc["request"] != req:
+        raise ValueError("plan does not match intent")
+    if path.exists():
+        result = state.read(path)
+        if result["digest"] != checksum:
+            raise ValueError("receipt mismatch")
+        if result["status"] != "ACCEPTED":
+            return result
+    else:
+        result = dict(status="UNKNOWN", request_id=rid, release_id=req["release_id"])
+    try:
+        with state.locked(ctx.directory) as fence:
+            owner = _owner(req, checksum)
+            active = ctx.directory / "active.json"
+            if path.exists():
+                result = state.read(path)
+            if (result["status"] != "ACCEPTED" or not active.exists() or state.read(active) != owner):
+                return result
+            # Accepted jobs have already dispatched. Only read-only adapters can finish them.
+            client = new_client(ctx, req["release_id"])
+            module = targets.adapter(req["component"])
+            facts = doc["facts"]["target"]
+            if req["action"] in module.ACTIONS.get(req["component"], ()):
+                evidence = module.reconcile(req, client, facts)
+            elif req["component"] in candidate.CONFIG:
+                from jobs import service_recovery
+                evidence = service_recovery.reconcile(dict(req, evidence_dir=work), client, facts)
+            else:
+                return result
+            if evidence["status"] == "VERIFIED" and not req["options"].get("bootstrap"):
+                after = runner_ops.pool(client)
+                state.check_pause(req, after)
+                if after["pause_state"] != "active":
+                    return dict(result, status="UNKNOWN")
+                write_record(ctx.directory / "initialized", {"release_id": req["release_id"]})
+            final = dict(result, status=evidence["status"], evidence=plan.sanitize(evidence),
+                         checked=int(time.time()))
+            return _finish(ctx, path, final, owner, fence)
+    except BlockingIOError:
+        return dict(result, status="ACCEPTED", observing=True)

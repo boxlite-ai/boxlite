@@ -1,6 +1,7 @@
 """Explicitly scoped Pulumi invocation. The release entry point owns the environment lock."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from graphlib import TopologicalSorter
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -94,12 +95,21 @@ def outputs(environment: str, modules=None) -> dict:
     return {module: read(environment, module) for module in sorted(selected)}
 
 
-def execute(env, module, action):
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+class UnconfirmedApply(RuntimeError):
+    """A Pulumi update may have reached the provider."""
+
+
+def execute(env, module, action, *, approved=None, check=None, request_id=None, refresh=False):
     # Saved plans contain provider inputs. Never place one in the release log.
     with tempfile.TemporaryDirectory(prefix="cp-infra-") as directory:
         plan = str(Path(directory) / "preview")
         preview = json.loads(cli(env, module, [
-            "preview", "--json", "--diff", "--save-plan", plan
+            "preview", "--json", "--diff", *(["--refresh"] if refresh else []), "--save-plan", plan
         ]))
         steps = preview.get("steps", [])
         safe = {"same", "create", "update", "read"}
@@ -114,11 +124,31 @@ def execute(env, module, action):
                 raise ValueError(f"refusing destructive change or VM adoption in {module}")
             if env == isolation.ENV:
                 isolation.check_step(step)
-        result = {"changes": preview.get("changeSummary", {}),
-                  "resources": [(s["op"], s["urn"]) for s in steps if s["op"] != "same"]}
+        if check:
+            check(steps)
+        # A URN alone does not bind a change. In particular, the node limit
+        # could drift without affecting the resource list or summary.
+        changes = sorted((s for s in steps if s["op"] not in {"same", "read"}),
+                         key=lambda step: step["urn"])
+        details = [[s["urn"], s["op"], (s.get("oldState") or {}).get("id"),
+                    (s.get("oldState") or {}).get("inputs"),
+                    (s.get("newState") or {}).get("inputs"), s.get("detailedDiff")]
+                   for s in changes]
+        result = {"stack": scope(env, module), "changes": summary, "change_digest": digest(details),
+                  "resources": sorted([s["op"], s["urn"]] for s in steps if s["op"] != "same")}
+        if approved is not None and approved != result:
+            raise ValueError("Pulumi preview changed since approval")
         if action == "apply":
-            cli(env, module, ["up", "--yes", "--skip-preview", "--plan", plan])
-            result["outputs"] = read(env, module)
+            command = ["up", "--yes", "--skip-preview", "--plan", plan]
+            if request_id:
+                command.extend(["--message", f"cpctrl/{request_id}"])
+            try:
+                cli(env, module, command)
+                result["outputs"] = read(env, module)
+            except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+                if not request_id:
+                    raise
+                raise UnconfirmedApply("inspect the original Pulumi operation") from exc
         return result
 
 
@@ -127,6 +157,90 @@ def prerequisites(module):
     for dep in DEPENDENCIES[module]:
         upstream.update(prerequisites(dep))
     return upstream
+
+
+def bootstrap_catalog(request):
+    """Read-only phase for stacks that cannot yet run a resource preview."""
+    env, target = request["environment"], request["component"]
+    if env != isolation.ENV or not request.get("release_id") or request["options"].get("bootstrap") is not True:
+        raise ValueError("explicit bootstrap required")
+    if target == "all":
+        selected = {m for stage, m in discover() if stage == env}
+    else:
+        scope(env, target)
+        selected = {target} | prerequisites(target)
+    if not selected:
+        raise ValueError("unexpected bootstrap scope")
+    missing, existing = [], {}
+    for key in sorted(selected):
+        name = scope(env, key)
+        rows = json.loads(cli(env, key, ["stack", "ls", "--json",
+            "--fully-qualify-stack-names", "--organization", os.environ["CP_PULUMI_ORG"]]))
+        if not isinstance(rows, list) or any(not isinstance(row.get("name"), str) for row in rows):
+            raise ValueError("invalid stack catalog")
+        if name not in {item["name"] for item in rows}:
+            missing.append(key)
+        else:
+            data = json.loads(cli(env, key, ["stack", "output", "--json"]))
+            existing[key] = digest(validate(env, key, data)) if data != {} else None
+    return dict(environment=env, component=target, release_id=request["release_id"],
+                sha256=request["sha256"], selected=sorted(selected), organization=os.environ["CP_PULUMI_ORG"],
+                missing=missing, existing=existing)
+
+
+def preview(request):
+    """Plan a single authorized phase without initializing stacks."""
+    if request["action"] != "preview":
+        raise ValueError("expected preview")
+    if request.get("options", {}).get("bootstrap") is True:
+        catalog = bootstrap_catalog(request)
+        if catalog["missing"]:
+            return dict(catalog, status="initialize-only")
+        target = request["component"]
+        if any(value is None and key != target for key, value in catalog["existing"].items()):
+            raise ValueError("preview uninitialized prerequisites individually first")
+    return run(request, {}, {})
+
+
+def confirm(env, module, request_id):
+    """Recover only from a matching backend receipt and live readback."""
+    history = json.loads(cli(env, module, ["stack", "history", "--json", "--page-size", "1"]))
+    if (not history or history[0].get("message") != f"cpctrl/{request_id}"
+            or history[0].get("kind") != "update" or history[0].get("result") != "succeeded"):
+        return None
+    deployment = json.loads(cli(env, module, ["stack", "export"]))["deployment"]
+    if not deployment.get("resources") or deployment.get("pending_operations"):
+        return None
+    live = execute(env, module, "preview", refresh=True)
+    if any(op != "read" for op, _ in live["resources"]):
+        return None
+    return read(env, module)
+
+
+def reconcile(request, approved):
+    """Inspect a lost receipt. Never rerun stack init or up."""
+    env, module = request["environment"], request["component"]
+    if (request["action"] != "apply" or approved.get("environment") != env
+            or approved.get("component") != module or approved.get("sha256") != request["sha256"]
+            or approved.get("release_id") != request["release_id"]):
+        raise ValueError("unexpected infrastructure owner")
+    if approved.get("status") == "initialize-only":
+        actual = bootstrap_catalog(request)
+        expected = dict(approved["existing"], **dict.fromkeys(approved["missing"]))
+        if dict(actual, status="initialize-only") != dict(approved, missing=[], existing=expected):
+            return {"status": "UNKNOWN"}
+        return {"status": "VERIFIED", "initialized": approved["missing"]}
+    verified = {}
+    if not approved.get("completed"):
+        return {"status": "UNKNOWN"}
+    for key, entry in approved["completed"].items():
+        if entry.get("stack") != scope(env, key):
+            raise ValueError("changed stack scope")
+        outputs = confirm(env, key, request["request_id"])
+        if not outputs:
+            return {"status": "UNKNOWN"}
+        verified[key] = digest(outputs)
+    return {"status": "VERIFIED", "outputs_digest": verified}
 
 
 def initialize(env, selected, target, completed):
@@ -160,7 +274,29 @@ def run(request: dict, manifest: dict, stacks: dict) -> dict:
     if env == isolation.ENV and not request.get("release_id"):
         raise ValueError("ultra requires explicit release ownership")
     bootstrap = options.get("bootstrap") is True and action == "apply"
-    if bootstrap and module != "all":
+    approved = request.get("approved_preview")
+    if "approved_preview" in request:
+        if action != "apply" or not isinstance(approved, dict):
+            raise ValueError("expected an approved apply plan")
+        if approved.get("status") == "initialize-only":
+            if not bootstrap or approved != dict(bootstrap_catalog(request), status="initialize-only"):
+                raise ValueError("bootstrap catalog changed since approval")
+            for key in approved["missing"]:
+                cli(env, key, ["stack", "init", "--no-select"])
+            catalog = bootstrap_catalog(request)
+            if (catalog["missing"] or any(catalog["existing"][k] is not None for k in approved["missing"])
+                    or any(catalog["existing"][k] != value for k, value in approved["existing"].items())):
+                raise RuntimeError("stack initialization not confirmed")
+            return dict(catalog, status="initialized", next="preview resources in dependency order")
+        if (approved.get("status") != "succeeded" or approved.get("environment") != env
+                or approved.get("sha256") != request["sha256"]
+                or set(approved.get("completed", {})) != selected
+                or not all(isinstance(v, dict) and v.get("change_digest")
+                           for v in approved["completed"].values())
+                or (env == isolation.ENV and (approved.get("component") != module
+                    or approved.get("release_id") != request["release_id"]))):
+            raise ValueError("approved preview does not match requested stacks")
+    if bootstrap and approved is None and module != "all":
         if env != isolation.ENV:
             raise ValueError("partial bootstrap is only supported for ultra")
         selected.update(prerequisites(module))
@@ -169,7 +305,7 @@ def run(request: dict, manifest: dict, stacks: dict) -> dict:
     for key, data in stacks.items():
         if key in DEPENDENCIES:
             validate(env, key, data)
-    completed, failed = {}, {}
+    completed, failed, uncertain = {}, {}, []
     # Check the receipt and every successful branch BEFORE any stack init.
     previous = options.get("resume", {})
     if previous:
@@ -185,7 +321,14 @@ def run(request: dict, manifest: dict, stacks: dict) -> dict:
             if entry["outputs"] != read(env, key):
                 raise ValueError("Stack changed since interruption")
             completed[key] = entry
-    if bootstrap:
+        for key in previous.get("uncertain", []):
+            if key not in selected or key in completed:
+                raise ValueError("unexpected pending module")
+            observed = confirm(env, key, request["request_id"])
+            if observed is None:
+                raise UnconfirmedApply("unconfirmed Pulumi operation")
+            completed[key] = {"outputs": observed, "recovered": True}
+    if bootstrap and approved is None:
         initialize(env, selected, module, completed)
     existing = set()
     for key in selected:
@@ -195,11 +338,17 @@ def run(request: dict, manifest: dict, stacks: dict) -> dict:
     pending = selected - completed.keys()
     with ThreadPoolExecutor(max_workers=4) as executor:
         while ready := {key for key in pending if set(DEPENDENCIES[key]) <= completed.keys() | existing}:
-            jobs = {executor.submit(execute, env, key, action): key for key in ready}
+            jobs = {}
+            for key in ready:
+                args = dict(approved=approved["completed"][key], request_id=request["request_id"]) if approved else {}
+                jobs[executor.submit(execute, env, key, action, **args)] = key
             for job in as_completed(jobs):
                 key = jobs[job]
                 try:
                     completed[key] = job.result()
+                except UnconfirmedApply as exc:
+                    uncertain.append(key)
+                    failed[key] = str(exc)
                 except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
                     failed[key] = str(exc)
             pending -= ready
@@ -211,6 +360,8 @@ def run(request: dict, manifest: dict, stacks: dict) -> dict:
               "status": "failed" if failed or pending else "succeeded"}
     if env == isolation.ENV:
         result.update(component=module, selected=sorted(selected), release_id=request["release_id"])
+    if uncertain:
+        result["uncertain"] = sorted(uncertain)
     if failed or pending:
         raise RuntimeError(json.dumps(result, sort_keys=True))
     return result

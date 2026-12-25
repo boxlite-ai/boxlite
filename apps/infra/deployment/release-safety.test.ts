@@ -1734,7 +1734,7 @@ test('a job calling a reusable workflow grants at least what that workflow asks 
     }
   }
   // Keep the permission sweep in sync with every local workflow call.
-  assert.equal(checked, 38, `expected every local reusable call to be swept, saw ${checked}`)
+  assert.equal(checked, 39, `expected every local reusable call to be swept, saw ${checked}`)
 })
 
 test('every reusable workflow is called with the inputs it declares', () => {
@@ -1774,7 +1774,7 @@ test('every reusable workflow is called with the inputs it declares', () => {
       checked += 1
     }
   }
-  assert.equal(checked, 38, `expected every reusable-workflow call swept, saw ${checked}`)
+  assert.equal(checked, 39, `expected every reusable-workflow call swept, saw ${checked}`)
 })
 
 /**
@@ -1809,12 +1809,34 @@ test('every workflow that selects a deployment Environment does so from an allow
       if (!environment) continue
       const where = `${entry} job '${jobName}'`
 
+      // Only these new-pool jobs have a fourth Environment. The build chooses
+      // between two fixed builder identities using a typed, default-off flag.
+      const builder = entry === 'cp-build.yml' && jobName === 'candidate'
+      const nextPool = (entry === 'cp-deploy.yml' && jobName === 'deploy') ||
+        (entry === 'cp-infra.yml' && jobName === 'infra')
+      if (builder) {
+        assert.deepEqual(Object.keys(workflow.on), ['workflow_call'])
+        assert.deepEqual(workflow.on.workflow_call.inputs.ultra_mock, { default: false, type: 'boolean' })
+        assert.equal(environment, "${{ inputs.ultra_mock && 'ultra-build' || 'cp-build' }}")
+        assert.deepEqual(job['runs-on'], ['self-hosted', 'linux', 'x64', environment])
+        assert.match(job.if, /github\.event_name == 'workflow_dispatch'/)
+      }
+      if (nextPool) {
+        assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch'])
+        assert.equal(environment, '${{ inputs.environment }}')
+        assert.deepEqual(inputs.environment, { required: true, type: 'choice', options: [...ENVIRONMENTS, 'ultra'] })
+      }
+      if (builder || nextPool) {
+        assert.ok(job.if.includes("github.repository == 'boxlite-ai/boxlite' &&"))
+        assert.ok(job.if.includes("(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes')"))
+      }
+
       // Fail closed on any indirection. `needs.*.outputs.*`, `env.*`, and `vars.*` all reach an
       // Environment through a value this test cannot follow, so requiring the direct input is
       // the only form that stays checkable — an indirect one must be made explicit here first.
       const selected = environment.match(environmentInput)
       assert.ok(
-        selected || !environment.includes('${{'),
+        builder || selected || !environment.includes('${{'),
         `${where} selects an Environment through an expression this guard cannot follow: ${environment}`,
       )
       // Automatic plugin publication has one fixed credential environment.
@@ -1844,7 +1866,7 @@ test('every workflow that selects a deployment Environment does so from an allow
         // second half of "Adding a stage" in .github/workflows/README.md.
         for (const option of declared.options) {
           assert.ok(
-            ENVIRONMENTS.includes(option),
+            ENVIRONMENTS.includes(option) || (nextPool && option === 'ultra'),
             `${where} input '${selected[1]}' offers '${option}', which has no deployment Environment`,
           )
         }
@@ -1859,14 +1881,13 @@ test('every workflow that selects a deployment Environment does so from an allow
 
   assert.deepEqual(
     [...swept].sort(),
-    // mdeploy-all.yml is the one rollout path: it applies the stack and stages
+    // mdeploy-all.yml is the legacy rollout path: it applies the stack and stages
     // a runner itself, because a second job on one Environment is a second
     // wait on its reviewers — which is why mdeploy.yml and mrunner.yml are
     // gone. mbuild.yml is its commit line and mbuild-release.yml its release
-    // line. Listed here deliberately: the point of pinning the set is that a
-    // seventh deploy workflow is a reviewed addition rather than one that
-    // appeared.
-    ['build-apps-api-image.yml', 'deploy-infra.yml', 'deploy-release.yml', 'mbuild-release.yml', 'mbuild.yml', 'mdeploy-all.yml', 'publish-plugins.yml'],
+    // line. Pin the next-pool workflows separately alongside the legacy set.
+    ['build-apps-api-image.yml', 'cp-build.yml', 'cp-deploy.yml', 'cp-infra.yml',
+      'deploy-infra.yml', 'deploy-release.yml', 'mbuild-release.yml', 'mbuild.yml', 'mdeploy-all.yml', 'publish-plugins.yml'],
     'the swept set no longer matches the deployment workflows',
   )
 })

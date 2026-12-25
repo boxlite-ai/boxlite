@@ -1,0 +1,239 @@
+"""Update only release-managed Deployment resources or existing HPA bounds."""
+from copy import deepcopy
+from datetime import datetime, timezone
+import json
+import os
+import re
+
+from infra import run as infra
+from jobs import components
+from kubernetes import manifests
+from release import candidate
+
+ACTIONS = {component: {"resize", "scale"} for component in manifests.PORT}
+ACTIONS["autoscaler"] = {"resize"}
+MARKER = "boxlite.io/operation"
+
+
+def _cluster(client):
+    gke = components.scope(client.env, infra.outputs(client.env, ["gke"]))
+    namespace = "ultra" if client.env == "ultra" else "cp-" + client.env
+    if (gke["region"] != client.region or gke["project"] != client.project
+            or gke["cluster"] != namespace):
+        raise ValueError("wrong cluster or project")
+    return components.Cluster(gke)
+
+
+def _identity(obj, component, cluster, name):
+    meta = obj["metadata"]
+    labels = meta["labels"]
+    if (meta["name"] != name or meta["namespace"] != cluster.ns or meta.get("deletionTimestamp")
+            or not meta["uid"] or not meta["resourceVersion"] or labels["app"] != component
+            or labels["boxlite-pool"] != "next"):
+        raise ValueError("unverified workload identity")
+    if cluster.env == "ultra":
+        if labels["boxlite-stage"] != "ultra":
+            raise ValueError("wrong ultra workload")
+        if component in {"api", "autoscaler"}:
+            bucket = candidate.match("ultra-[a-z0-9-]+", os.environ["CP_RELEASE_BUCKET"])
+            channel = "mock" if bucket.startswith("ultra-mock-") else "release"
+            if labels["boxlite-channel"] != channel:
+                raise ValueError("wrong ultra channel")
+    return dict(uid=meta["uid"], generation=meta["generation"], name=name,
+                operation=meta.get("annotations", {}).get(MARKER))
+
+
+def _hpa(cluster, name):
+    # Check by scaleTargetRef, not by HPA name. Never compete with a second
+    # controller even when its resource has a different name or labels.
+    items = json.loads(cluster.kube("get", "hpa", "-o", "json"))["items"]
+    targets = [item for item in items if item["spec"]["scaleTargetRef"]["name"] == name
+               and item["spec"]["scaleTargetRef"]["kind"] == "Deployment"]
+    if not targets:
+        return None
+    if len(targets) != 1 or name != "api" or targets[0]["spec"]["scaleTargetRef"]["apiVersion"] != "apps/v1":
+        raise ValueError("conflicting HPA ownership")
+    return targets[0]
+
+
+def _leader(cluster):
+    # Pulumi's Lease has no workload labels. Verify the fixed scope, holder
+    # Pod UID and actual renewal instead of inferring a leader from replicas.
+    lease = json.loads(cluster.kube("get", "lease", "autoscaler-next", "-o", "json"))
+    spec, meta = lease["spec"], lease["metadata"]
+    pod_uid, nonce = spec["holderIdentity"].split(":")
+    stamp = datetime.fromisoformat(spec["renewTime"].replace("Z", "+00:00"))
+    age = (datetime.now(timezone.utc) - stamp).total_seconds()
+    if (lease["apiVersion"] != "coordination.k8s.io/v1" or lease["kind"] != "Lease"
+            or meta["name"] != "autoscaler-next" or meta["namespace"] != cluster.ns
+            or not nonce or not pod_uid or not 0 <= age < spec["leaseDurationSeconds"]):
+        raise ValueError("invalid or expired Autoscaler Lease")
+    raw = cluster.kube("get", "pods", "-l", "app=autoscaler,boxlite-pool=next", "-o", "json")
+    pods = [p for p in json.loads(raw)["items"] if p["metadata"]["uid"] == pod_uid
+            and not p["metadata"].get("deletionTimestamp")
+            and p["metadata"]["namespace"] == cluster.ns and any(
+                c["type"] == "Ready" and c["status"] == "True" for c in p["status"]["conditions"])]
+    if len(pods) != 1:
+        raise ValueError("Autoscaler leader is not a ready Pod")
+    return dict(pod=pods[0]["metadata"]["name"], holder=spec["holderIdentity"],
+                lease_uid=meta["uid"], transitions=spec["leaseTransitions"])
+
+
+def _read(cluster, component):
+    name = "autoscaler-next" if component == "autoscaler" else component
+    dep = cluster.get("Deployment", name)
+    if not dep:
+        raise ValueError("workload absent")
+    state = _identity(dep, component, cluster, name)
+    spec, status = dep["spec"], dep.get("status", {})
+    labels = dep["metadata"]["labels"]
+    state["channel"] = labels.get("boxlite-channel")
+    if any(spec["template"]["metadata"]["labels"].get(k) != labels.get(k) for k in
+           ("app", "boxlite-stage", "boxlite-pool", "boxlite-channel")):
+        raise ValueError("deployment and pod identity mismatch")
+    containers = spec["template"]["spec"]["containers"]
+    index, = [i for i, c in enumerate(containers) if c["name"] == component]
+    main = containers[index]
+    count = manifests.replicas(spec["replicas"])
+    if component == "autoscaler" and count != 2:
+        raise ValueError("Autoscaler requires two replicas")
+    # Keep a separate fingerprint of the fields that an operation may never
+    # modify. A matching image alone would miss changed config or sidecars.
+    fixed = deepcopy(spec)
+    del fixed["replicas"]
+    fixed["template"]["spec"]["containers"][index].pop("resources", None)
+    state.update(namespace=cluster.ns, replicas=count, image=candidate.match(candidate.IMAGE, main["image"]),
+                 template_sha256=manifests.digest(json.dumps(fixed, sort_keys=True).encode()),
+                 resources=main.get("resources", {}), hpa=None,
+                 available=status.get("availableReplicas", 0),
+                 ready=(status.get("observedGeneration") == state["generation"]
+                        and all(status.get(k) == count for k in (
+                            "readyReplicas", "updatedReplicas", "replicas", "availableReplicas"))))
+    hpa = _hpa(cluster, name)
+    if component == "api" and state["channel"] == "mock" and (hpa or count != 1):
+        raise ValueError("mock API requires a single fixed replica")
+    if hpa:
+        item = _identity(hpa, component, cluster, name)
+        hs = hpa.get("status", {})
+        policy = {k: v for k, v in hpa["spec"].items() if k not in ("minReplicas", "maxReplicas")}
+        item["policy_sha256"] = manifests.digest(json.dumps(policy, sort_keys=True).encode())
+        item.update(min=hpa["spec"].get("minReplicas", 1), max=hpa["spec"]["maxReplicas"],
+                    active=(hs.get("observedGeneration") == item["generation"] and any(
+                        c["type"] == "ScalingActive" and c["status"] == "True"
+                        for c in hs.get("conditions", []))))
+        state["hpa"] = item
+    if component == "autoscaler":
+        state["leader"] = _leader(cluster)
+    return state, dep, index, hpa
+
+
+def health(component, client):
+    return _read(_cluster(client), component)[0]
+
+
+def _quantity(kind, value):
+    pattern = r"([1-9][0-9]*)(m?)" if kind == "cpu" else r"([1-9][0-9]*)(Mi|Gi)"
+    match = re.fullmatch(pattern, value) if isinstance(value, str) else None
+    if not match:
+        raise ValueError("invalid resource quantity")
+    return int(match[1]) * {"": 1000, "m": 1, "Mi": 1, "Gi": 1024}[match[2]]
+
+
+def _resize(resources, opts):
+    suffixes = {"requests": "", "limits": "_limit"}
+    result = deepcopy(resources)
+    if not opts or set(opts) - {"cpu", "memory", "cpu_limit", "memory_limit"}:
+        raise ValueError("invalid resize options")
+    for kind in ("cpu", "memory"):
+        sizes = {}
+        for group, suffix in suffixes.items():
+            if kind + suffix in opts:
+                result.setdefault(group, {})[kind] = opts[kind + suffix]
+            if kind in result.get(group, {}):
+                sizes[group] = _quantity(kind, result[group][kind])
+        if "limits" in sizes and sizes.get("requests", 0) > sizes["limits"]:
+            raise ValueError("request exceeds limit")
+    return result
+
+
+def _plan(request, state):
+    if not state["ready"]:
+        raise ValueError("workload rollout incomplete")
+    opts = request["options"]
+    if request["action"] == "resize":
+        change = dict(resources=_resize(state["resources"], opts))
+    elif state["hpa"]:
+        if set(opts) != {"hpa_min", "hpa_max"} or not state["hpa"]["active"]:
+            raise ValueError("HPA controls replicas and must be active")
+        low, high = manifests.replicas(opts["hpa_min"]), manifests.replicas(opts["hpa_max"])
+        if low > high:
+            raise ValueError("invalid HPA bounds")
+        change = dict(min=low, max=high)
+    else:
+        if set(opts) != {"replicas"}:
+            raise ValueError("fixed replica workload")
+        if state["name"] == "api" and state["channel"] == "mock":
+            raise ValueError("mock API cannot be scaled")
+        change = dict(replicas=manifests.replicas(opts["replicas"]))
+    return dict(before=state, change=change)
+
+
+def preview(request, client):
+    return _plan(request, health(request["component"], client))
+
+
+def execute(request, client, facts):
+    cluster = _cluster(client)
+    state, dep, index, hpa = _read(cluster, request["component"])
+    if _plan(request, state) != facts:
+        raise ValueError("workload changed since approval")
+    change = facts["change"]
+    if "min" in change:
+        kind, obj = "hpa", hpa
+        fields = {"/spec/minReplicas": change["min"], "/spec/maxReplicas": change["max"]}
+    else:
+        kind, obj = "deployment", dep
+        fields = ({f"/spec/template/spec/containers/{index}/resources": change["resources"]}
+                  if "resources" in change else {"/spec/replicas": change["replicas"]})
+    meta = obj["metadata"]
+    patch = [dict(op="test", path="/metadata/" + key, value=meta[key]) for key in ("uid", "resourceVersion")]
+    if not meta.get("annotations"):
+        fields["/metadata/annotations"] = {MARKER: request["request_id"]}
+    else:
+        fields["/metadata/annotations/" + MARKER.replace("/", "~1")] = request["request_id"]
+    patch.extend(dict(op="add", path=path, value=value) for path, value in fields.items())
+    cluster.kube("patch", kind, state["name"], "--type=json", "--patch-file=/dev/stdin",
+                 data=json.dumps(patch))
+    return reconcile(request, client, facts)
+
+
+def _normalized(resources):
+    # Kubernetes canonicalizes e.g. 1000m to 1 and 1024Mi to 1Gi.
+    normalized = deepcopy(resources)
+    for group in ("requests", "limits"):
+        for kind in ("cpu", "memory"):
+            if kind in normalized.get(group, {}):
+                normalized[group][kind] = _quantity(kind, normalized[group][kind])
+    return normalized
+
+
+def reconcile(request, client, facts):
+    current = health(request["component"], client)
+    before, change = facts["before"], facts["change"]
+    if (before["uid"] != current["uid"] or before["template_sha256"] != current["template_sha256"]
+            or _normalized(current["resources"]) != _normalized(change.get("resources", before["resources"]))
+            or any((before["hpa"] or {}).get(k) != (current["hpa"] or {}).get(k)
+                   for k in ("uid", "policy_sha256"))):
+        return dict(status="UNKNOWN")
+    if "min" in change:
+        selected = current["hpa"]
+        applied = all(selected[k] == value for k, value in change.items())
+        ready = selected["active"] and change["min"] <= current["replicas"] <= change["max"]
+    else:
+        selected = current
+        applied = (current["hpa"] == before["hpa"] and
+                   (current["hpa"] is not None or current["replicas"] == change.get("replicas", before["replicas"])))
+        ready = True
+    if selected["operation"] != request["request_id"] or not applied:
+        return dict(status="UNKNOWN")
+    return dict(status="VERIFIED" if ready and current["ready"] else "ACCEPTED", workload=current)

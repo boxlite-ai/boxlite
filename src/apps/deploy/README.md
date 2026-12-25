@@ -5,6 +5,109 @@ The Actions jobs below are for private, separately authorized environments.
 Build and release have different identities. Pushes and pull requests run
 checks without deploying an environment.
 
+## Scheme B operator entry point
+
+Only `ultra` uses the new execution path. Both private workflows and the
+management host run the same Python CLI. Use a trusted, clean checkout of the
+selected commit, the same Python patch version and the same dependency set.
+Run `make cp-ops-bundle` from the repository root. Distribute the approved
+SHA-256 independently as protected `CP_OPS_SHA256`. Run `make cp-ops-verify`
+before loading credentials. The launcher also checks the archive against the
+current checkout on every invocation. Keep the checkout, launcher, interpreter
+and PATH read-only to operators. Run from the root with `target/cp-ops` and the
+matching `cp-scaler` on PATH. Keep the approved checkout for recovery.
+
+### Execution identity and storage
+
+Use a restricted management account with an authenticated session. The host
+supplies `CP_OPS_ACTOR`, `CP_OPS_SESSION`, `CP_OPS_ROLE` (ops, release, infra
+or recovery), and `CP_OPS_COST_LIMIT_USD` from protected configuration.
+The limit is signed as part of the scope. It does not meter charges. Review
+cost and shared quota before approval. Do not expose a shell with arbitrary
+credentials or writable configuration. Use separate approvers and runners.
+Actions keeps branch restrictions, environment protection and WIF. Set
+`CP_SCALER_OPS_TOKEN` for pool operations, `CP_OPS_DATABASE_URL` for the
+AlloyDB probe and `REDISCLI_AUTH` for the maintenance probe. The corresponding
+manual process gets only its scoped `CP_SCALER_TOKEN` and `CP_DATABASE_URL`.
+For a read-only session supply read-only provider credentials.
+
+Set `CP_ENVIRONMENT=ultra`, `CP_REGION`, `CP_GCP_PROJECT=example-ultra`,
+the matching release or infra identity and the endpoint variables below.
+Mount the same protected `$CP_STATE_ROOT/ultra` on all hosts at a canonical
+absolute path. Provision a unique UUID in both its `.state-id` and the
+administrator-owned `/etc/boxlite/cpctrl/ultra/state-id`. Provision OpenSSH
+allowed-signers files named `ROLE.allowed_signers` in that administrator-owned
+directory. Each line binds a specific approver principal to an approved public
+key. Keep private keys off the executors. Verify shared advisory locks, hard
+links, atomic rename and fsync across hosts before rollout. A copied marker
+alone cannot prove the mount provides these semantics.
+
+### Preview, approval and execution
+
+```sh
+cpctrl --env ultra --region us-east5 status
+cpctrl --env ultra --region us-east5 capabilities runner
+cpctrl --env ultra --region us-east5 --output json plan runner reserve --count 3 --ttl 30m
+cpctrl --env ultra --region us-east5 show "$PLAN_ID"
+```
+
+Check the returned plan, digest, identities, targets, cost limit, request ID
+and release ID. A plan expires after 30 minutes. A rollback is a new request.
+For an interrupted Runner rollout specify the original release ID. After a
+finalized upgrade, deploy the previous verified version in a new rollout.
+For an isolated mock API use `--replicas 1`. For service releases provide
+`--tag` and `--sha256`, and for Runner provide `--previous-tag` and
+`--previous-sha256`. A smoke specification contains the two candidate fields,
+both UUIDs and the options object described below. For Infra, `plan network
+apply` derives the checkout tree and archive digest. See the
+[Infra procedure](../infra/README.md) for sizing and recovery constraints.
+
+On the separate approver host, verify the plan digest independently. Generate
+and inspect the exact message before signing. Choose a UTC Unix expiration
+within one hour. Use `actions` for a workflow approval or `manual` for the
+management host. The actor must match the executor's authenticated operator.
+The approver must be independent of both the planner and executor.
+
+```sh
+file="$DIGEST.$PHASE.json"
+cpctrl --env ultra --region us-east5 approval-message "$PLAN_ID" \
+  --digest "$DIGEST" --phase "$PHASE" --actor "$ACTOR" --entry "$ENTRY" \
+  --reason "$REASON" --approver "$APPROVER" --expires "$EXPIRES" > "$file"
+ssh-keygen -Y sign -f "$APPROVER_KEY" -n boxlite-cpctrl-v1 "$file"
+```
+
+Publish the unchanged file and its `.sig` sibling to the protected environment
+directory. Use `apply` for a new action and a separate `resume` approval for
+reconciliation under the same request, original reason, and release ID.
+
+```sh
+cpctrl --env ultra --region us-east5 apply "$PLAN_ID" --digest "$DIGEST" --reason "$REASON"
+cpctrl --env ultra --region us-east5 operation get "$REQUEST_ID" --watch
+cpctrl --env ultra --region us-east5 release inspect "$RELEASE_ID"
+cpctrl --env ultra --region us-east5 resume "$PLAN_ID" --digest "$DIGEST" --reason "$REASON"
+```
+
+In Actions leave `plan_ref` and `reason` empty for a preview of the intended
+action. Supply the exact target, version, UUIDs and options again with
+`PLAN_ID:DIGEST` and the approved reason for execution. Recovery uses
+`resume:PLAN_ID:DIGEST`. The ultra compatibility entry requires `CP_PLAN_ID`,
+`CP_PLAN_DIGEST` and `CP_REASON` for writes. Other environments use their
+existing entry. Never dispatch to clear a lock or to find out whether an
+earlier request succeeded.
+
+Exit codes are 0 for a verified result or completed preview, 2 for syntax,
+3 for a blocked operation, 4 for a confirmed failure, 5 for an unknown outcome
+and 6 for an accepted operation awaiting evidence. A watch timeout leaves the
+original operation intact. Preserve all records when the result is unknown.
+Resume first checks the original evidence. If no matching remote operation,
+safe continuation point or verified receipt can be established, keep the
+environment blocked and investigate. No daemon advances an interrupted job.
+
+Run `make cp-ops-bench` to time P0–P2 with offline fixtures. Fresh-process
+samples include Python and fixture startup. In-process samples start at CLI
+parsing. Neither sample includes real identity checks at the provider,
+GitHub scheduling, runner startup or the external package launcher.
+
 ## Candidate
 
 Dispatch `control-plane.yml` on a protected branch with an existing release
@@ -54,7 +157,7 @@ release job also uses `CP_RELEASE_IDENTITY`, `CP_DATABASE_URL`,
 `CP_MSTAGE_JSON` and the private API and Valkey settings. Supply secrets
 through the protected environment. Never put credentials in job options.
 
-Both workflows use the same `cp-core-ENV` concurrency group. The runner
+Both workflows use the same write concurrency group (`ultra` or `cp-core-ENV`). The runner
 persists the owner, original request and results on restricted storage with
 flock, fsync and atomic rename. Use canonical UUIDs. Retry unchanged inputs
 with the original request ID. Recovery actions such as rollback use a new
@@ -170,7 +273,7 @@ executable via `/proc` and require compliance for the exact revision.
 The job waits at least 300 seconds after first verifying v2 and confirms
 policy removal before each transition. Review
 `CP_STATE_ROOT/ultra/RELEASE_UUID/mock-smoke.json` and the request receipt.
-For a lost response, retry the same request to reconcile the recorded
+For a lost response, use an approved resume to reconcile the recorded
 assignment. Missing evidence blocks progress. Investigate unresolved
 assignments before authorizing cleanup of the test host and data disk.
 This rehearsal covers OS Config transport and process identity only.

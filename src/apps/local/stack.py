@@ -1,5 +1,6 @@
 """Generate a Compose project without bind mounts or fixed host ports."""
 
+import os
 from pathlib import Path
 import platform
 
@@ -81,4 +82,8 @@ def compose_spec(group, password, sink_port, seeds):
         )
         if platform.system() == "Linux":
             services["collector"]["extra_hosts"] = ["host.docker.internal:host-gateway"]
+        elif platform.system() == "Darwin" and os.getenv("CP_LOCAL_COLIMA") == "1":
+            # The Colima user-mode network exposes macOS loopback via Lima's
+            # gateway even when the guest resolver lacks Docker Desktop names.
+            services["collector"]["extra_hosts"] = ["host.docker.internal:192.168.5.2"]
     return {"services": services}
