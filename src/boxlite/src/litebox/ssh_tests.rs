@@ -246,7 +246,7 @@ async fn fixture_with_container(started: bool) -> Fixture {
             .await
             .unwrap();
     });
-    let ssh = SshHandle::new(backend.clone());
+    let ssh = SshHandle::new(backend.clone(), &Default::default());
     Fixture {
         ssh,
         backend,
@@ -403,7 +403,7 @@ async fn ssh_observation_does_not_start_idle_boxes() {
                 f.backend.runtime.clone(),
                 f.backend.runtime.shutdown_token.child_token(),
             ));
-            let ssh = SshHandle::new(backend.clone());
+            let ssh = SshHandle::new(backend.clone(), &Default::default());
             let usage = ssh.runner_take_usage().await;
             if matches!(status, BoxStatus::Configured | BoxStatus::Stopped) {
                 assert!(usage.unwrap().events.is_empty());
@@ -545,7 +545,7 @@ async fn ssh_observation_uses_existing_vm_without_container_start() {
         f.backend.runtime.shutdown_token.child_token(),
     ));
     for backend in [&f.backend, &recovered] {
-        let ssh = SshHandle::new(backend.clone());
+        let ssh = SshHandle::new(backend.clone(), &Default::default());
         for operation in [1, 2, 3] {
             assert_eq!(operate(ssh.clone(), operation).await.unwrap().generation, 7);
             assert!(!backend.container_start.initialized());

@@ -2953,7 +2953,7 @@ mod tests {
     fn images_on(port: u16) -> crate::runtime::ImageHandle {
         let runtime =
             RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
-        crate::runtime::ImageHandle::new(Arc::new(runtime), None)
+        crate::runtime::ImageHandle::new(Arc::new(runtime), None, &Default::default())
     }
 
     #[tokio::test]

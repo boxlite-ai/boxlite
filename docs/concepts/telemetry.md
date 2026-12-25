@@ -488,7 +488,9 @@ Failure to open it does not count. Dropping the stream or encountering
 a later read error does not change the count. An accepted execution counts
 once even when the guest command later exits with a nonzero code.
 
-Resource handles retain the originating client. Opening an event stream
+Runtime and Box factories pass the originating usage handle into resource
+constructors. Boxes returned by a backend acquire that handle at the public
+API boundary. Parameter counters use the fixed keys in `usage/options.rs`. Opening an event stream
 counts one subscription. Reading messages does not increment it.
 
 SDK wrappers and CLI commands contribute the common Rust operations they

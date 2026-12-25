@@ -174,7 +174,7 @@ impl Client {
     async fn connect(&self) -> BoxliteResult<BoxConnection> {
         // The tunnel resolves loopback to the guest address; see `NetworkHandle::tunnel`.
         let target = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
-        NetworkHandle::new(Arc::clone(&self.network))
+        NetworkHandle::new(Arc::clone(&self.network), &Default::default())
             .tunnel(target, TunnelOptions::default())
             .await?
             .connect()

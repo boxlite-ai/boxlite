@@ -103,15 +103,13 @@ pub struct RegistryHandle {
 }
 
 impl RegistryHandle {
-    pub(crate) fn with_usage(mut self, usage: &crate::telemetry::usage::Usage) -> Self {
-        self.usage = usage.clone();
-        self
-    }
-
     /// Internal constructor used by `BoxliteRuntime`.
-    pub(crate) fn new(backend: Arc<dyn RegistryBackend>) -> Self {
+    pub(crate) fn new(
+        backend: Arc<dyn RegistryBackend>,
+        usage: &crate::telemetry::usage::Usage,
+    ) -> Self {
         Self {
-            usage: Default::default(),
+            usage: usage.clone(),
             backend,
         }
     }

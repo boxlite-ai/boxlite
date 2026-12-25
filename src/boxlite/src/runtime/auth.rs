@@ -80,17 +80,15 @@ pub struct AuthHandle {
 }
 
 impl AuthHandle {
-    pub(crate) fn with_usage(mut self, usage: &crate::telemetry::usage::Usage) -> Self {
-        self.usage = usage.clone();
-        self
-    }
-
     /// Create a new `AuthHandle` with the given backend.
     ///
     /// Internal constructor used by `BoxliteRuntime`.
-    pub(crate) fn new(backend: Arc<dyn AuthBackend>) -> Self {
+    pub(crate) fn new(
+        backend: Arc<dyn AuthBackend>,
+        usage: &crate::telemetry::usage::Usage,
+    ) -> Self {
         Self {
-            usage: Default::default(),
+            usage: usage.clone(),
             backend,
         }
     }

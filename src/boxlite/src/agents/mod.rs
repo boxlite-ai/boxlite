@@ -161,17 +161,13 @@ pub struct AgentTurn {
 }
 
 impl Agents {
-    pub(crate) fn with_usage(mut self, usage: &crate::telemetry::usage::Usage) -> Self {
-        self.usage = usage.clone();
-        self
-    }
-
     pub(crate) fn new(
         box_backend: Arc<dyn BoxBackend>,
         network_backend: Arc<dyn BoxNetworkBackend>,
+        usage: &crate::telemetry::usage::Usage,
     ) -> Self {
         Self {
-            usage: Default::default(),
+            usage: usage.clone(),
             box_backend,
             network_backend,
             #[cfg(feature = "test-support")]
@@ -394,13 +390,9 @@ impl Agent {
         response: AgentResponse,
         options: AgentControlOptions,
     ) -> BoxliteResult<AgentTurn> {
-        let rejected = matches!(response, AgentResponse::Permission { approved: false });
+        let keys = crate::telemetry::usage::options::respond(&response);
         let state = self.backend.respond(request_id, response, &options).await?;
-        self.usage.count(if rejected {
-            &["agent.respond", "opt.agent.reject"]
-        } else {
-            &["agent.respond"]
-        });
+        self.usage.count(keys);
         Ok(self.turn(state))
     }
 

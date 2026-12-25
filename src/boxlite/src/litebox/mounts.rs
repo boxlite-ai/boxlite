@@ -159,15 +159,13 @@ impl fmt::Debug for MountHandle {
 }
 
 impl MountHandle {
-    pub(crate) fn with_usage(mut self, usage: &crate::telemetry::usage::Usage) -> Self {
-        self.usage = usage.clone();
-        self
-    }
-
     /// Retain the backend without starting it; the backend decides support.
-    pub(super) fn new(backend: Arc<dyn BoxBackend>) -> Self {
+    pub(super) fn new(
+        backend: Arc<dyn BoxBackend>,
+        usage: &crate::telemetry::usage::Usage,
+    ) -> Self {
         Self {
-            usage: Default::default(),
+            usage: usage.clone(),
             backend,
         }
     }
@@ -176,20 +174,7 @@ impl MountHandle {
     /// returns [`MountState::Configured`]. A running box returns [`MountState::Mounted`]
     /// after guest confirmation and commit.
     pub async fn add(&self, options: MountOptions) -> BoxliteResult<MountInfo> {
-        let mut keys = vec![
-            "mount.add",
-            if options.managed_volume.is_some() {
-                "opt.mount.volume"
-            } else {
-                "opt.mount.bind"
-            },
-        ];
-        if options.read_only {
-            keys.push("opt.mount.readonly");
-        }
-        if options.sub_path.is_some() {
-            keys.push("opt.mount.subpath");
-        }
+        let keys = crate::telemetry::usage::options::mount(&options);
         self.backend
             .mount_add(options)
             .await

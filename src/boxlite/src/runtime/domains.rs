@@ -85,15 +85,13 @@ impl std::fmt::Debug for DomainHandle {
 }
 
 impl DomainHandle {
-    pub(crate) fn with_usage(mut self, usage: &crate::telemetry::usage::Usage) -> Self {
-        self.usage = usage.clone();
-        self
-    }
-
     /// Internal constructor used by `BoxliteRuntime`.
-    pub(crate) fn new(backend: Arc<dyn DomainBackend>) -> Self {
+    pub(crate) fn new(
+        backend: Arc<dyn DomainBackend>,
+        usage: &crate::telemetry::usage::Usage,
+    ) -> Self {
         Self {
-            usage: Default::default(),
+            usage: usage.clone(),
             backend,
         }
     }
@@ -140,13 +138,8 @@ impl DomainHandle {
             .bind_domain(&domain, target)
             .await
             .inspect(|_| {
-                self.usage.count(&[
-                    "domain.bind",
-                    match target {
-                        DomainTarget::Box { .. } => "opt.domain.box",
-                        DomainTarget::App { .. } => "opt.domain.app",
-                    },
-                ])
+                self.usage
+                    .count(crate::telemetry::usage::options::domain(target))
             })
     }
 
@@ -234,7 +227,7 @@ mod tests {
     #[tokio::test]
     async fn unbind_requires_a_full_hostname_before_calling_the_backend() {
         let backend = Arc::new(RecordingBackend(std::sync::Mutex::new(Vec::new())));
-        let handle = DomainHandle::new(backend.clone());
+        let handle = DomainHandle::new(backend.clone(), &Default::default());
         for invalid in [
             "demo",
             "demo.",
@@ -258,7 +251,7 @@ mod tests {
     #[tokio::test]
     async fn bind_requires_a_full_hostname_before_calling_the_backend() {
         let backend = Arc::new(RecordingBackend(std::sync::Mutex::new(Vec::new())));
-        let handle = DomainHandle::new(backend.clone());
+        let handle = DomainHandle::new(backend.clone(), &Default::default());
         let target = DomainTarget::Box {
             box_ref: "web-a".into(),
             port: 3000,

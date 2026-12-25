@@ -178,11 +178,6 @@ impl fmt::Debug for SshHandle {
 }
 
 impl SshHandle {
-    pub(crate) fn with_usage(mut self, usage: &crate::telemetry::usage::Usage) -> Self {
-        self.usage = usage.clone();
-        self
-    }
-
     /// Drain bounded local authentication evidence without starting a Box.
     /// No network reporting is initiated; a Cloud collector owns delivery.
     #[doc(hidden)]
@@ -199,9 +194,12 @@ impl SshHandle {
     }
 
     /// Retain the backend without starting it; the backend decides SSH support.
-    pub(super) fn new(backend: Arc<dyn BoxBackend>) -> Self {
+    pub(super) fn new(
+        backend: Arc<dyn BoxBackend>,
+        usage: &crate::telemetry::usage::Usage,
+    ) -> Self {
         Self {
-            usage: Default::default(),
+            usage: usage.clone(),
             backend,
         }
     }

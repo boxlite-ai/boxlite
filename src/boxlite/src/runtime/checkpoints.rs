@@ -114,14 +114,12 @@ impl fmt::Debug for CheckpointHandle {
 }
 
 impl CheckpointHandle {
-    pub(crate) fn with_usage(mut self, usage: &crate::telemetry::usage::Usage) -> Self {
-        self.usage = usage.clone();
-        self
-    }
-
-    pub(crate) fn new(backend: Option<Arc<dyn CheckpointBackend>>) -> Self {
+    pub(crate) fn new(
+        backend: Option<Arc<dyn CheckpointBackend>>,
+        usage: &crate::telemetry::usage::Usage,
+    ) -> Self {
         Self {
-            usage: Default::default(),
+            usage: usage.clone(),
             backend,
         }
     }

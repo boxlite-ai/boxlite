@@ -50,15 +50,13 @@ pub struct VolumeHandle {
 }
 
 impl VolumeHandle {
-    pub(crate) fn with_usage(mut self, usage: &crate::telemetry::usage::Usage) -> Self {
-        self.usage = usage.clone();
-        self
-    }
-
     /// Internal constructor used by `BoxliteRuntime`.
-    pub(crate) fn new(backend: Arc<dyn VolumeBackend>) -> Self {
+    pub(crate) fn new(
+        backend: Arc<dyn VolumeBackend>,
+        usage: &crate::telemetry::usage::Usage,
+    ) -> Self {
         Self {
-            usage: Default::default(),
+            usage: usage.clone(),
             backend,
         }
     }

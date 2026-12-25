@@ -163,10 +163,130 @@ pub(super) fn checkpoint(kind: Option<crate::runtime::CheckpointKind>) -> &'stat
     }
 }
 
+pub(crate) fn mount(options: &crate::MountOptions) -> Keys {
+    let source = if options.managed_volume.is_some() {
+        "opt.mount.volume"
+    } else {
+        "opt.mount.bind"
+    };
+    select(
+        vec!["mount.add", source],
+        &[
+            (options.read_only, "opt.mount.readonly"),
+            (options.sub_path.is_some(), "opt.mount.subpath"),
+        ],
+    )
+}
+
+pub(crate) fn attach(options: &crate::AttachOptions) -> Keys {
+    let target = if options.execution_id().is_some() {
+        "opt.attach.execution"
+    } else {
+        "opt.attach.main"
+    };
+    select(
+        vec!["execution.attach", target],
+        &[(!options.wants_stdin(), "opt.attach.readonly")],
+    )
+}
+
+pub(crate) fn tunnel(options: &crate::TunnelOptions) -> &'static [&'static str] {
+    if options.is_public {
+        &["tunnel.prepare", "opt.tunnel.public"]
+    } else {
+        &["tunnel.prepare", "opt.tunnel.private"]
+    }
+}
+
+pub(crate) fn domain(target: &crate::runtime::DomainTarget) -> &'static [&'static str] {
+    use crate::runtime::DomainTarget;
+    match target {
+        DomainTarget::Box { .. } => &["domain.bind", "opt.domain.box"],
+        DomainTarget::App { .. } => &["domain.bind", "opt.domain.app"],
+    }
+}
+
+pub(crate) fn respond(response: &crate::agents::AgentResponse) -> &'static [&'static str] {
+    if matches!(
+        response,
+        crate::agents::AgentResponse::Permission { approved: false }
+    ) {
+        &["agent.respond", "opt.agent.reject"]
+    } else {
+        &["agent.respond"]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::options::MountSpec;
+
+    #[test]
+    fn handles_reduce_arguments_to_registered_flags() {
+        use crate::{
+            AttachOptions, DomainTarget, MountOptions, TunnelOptions, agents::AgentResponse,
+        };
+        assert_eq!(
+            attach(&AttachOptions::main()),
+            ["execution.attach", "opt.attach.main"]
+        );
+        assert_eq!(
+            attach(&AttachOptions::execution("private").read_only()),
+            [
+                "execution.attach",
+                "opt.attach.execution",
+                "opt.attach.readonly"
+            ]
+        );
+        let mut volume = MountOptions {
+            source: "/private".into(),
+            target: "/guest".into(),
+            read_only: false,
+            managed_volume: None,
+            sub_path: None,
+        };
+        assert_eq!(mount(&volume), ["mount.add", "opt.mount.bind"]);
+        volume.source.clear();
+        volume.managed_volume = Some("private".into());
+        volume.read_only = true;
+        volume.sub_path = Some("subdirectory".into());
+        assert_eq!(
+            mount(&volume),
+            [
+                "mount.add",
+                "opt.mount.volume",
+                "opt.mount.readonly",
+                "opt.mount.subpath"
+            ]
+        );
+        for flag in [true, false] {
+            let keys = tunnel(&TunnelOptions { is_public: flag });
+            assert_eq!(
+                keys[1],
+                if flag {
+                    "opt.tunnel.public"
+                } else {
+                    "opt.tunnel.private"
+                }
+            );
+            let keys = respond(&AgentResponse::Permission { approved: flag });
+            assert_eq!(keys.contains(&"opt.agent.reject"), !flag);
+        }
+        assert_eq!(
+            domain(&DomainTarget::Box {
+                box_ref: "private".into(),
+                port: 8443
+            }),
+            &["domain.bind", "opt.domain.box"]
+        );
+        assert_eq!(
+            domain(&DomainTarget::App {
+                app_ref: "private".into()
+            }),
+            &["domain.bind", "opt.domain.app"]
+        );
+    }
 
     #[test]
     fn counts_presence_once_without_user_values() {

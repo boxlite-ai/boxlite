@@ -175,20 +175,16 @@ pub struct ImageHandle {
 }
 
 impl ImageHandle {
-    pub(crate) fn with_usage(mut self, usage: &crate::telemetry::usage::Usage) -> Self {
-        self.usage = usage.clone();
-        self
-    }
-
     /// Create a new ImageHandle with the given manager.
     ///
     /// This is an internal constructor used by `BoxliteRuntime`.
     pub(crate) fn new(
         manager: Arc<dyn ImageBackend>,
         registry_backend: Option<Arc<dyn super::registries::RegistryBackend>>,
+        usage: &crate::telemetry::usage::Usage,
     ) -> Self {
         Self {
-            usage: Default::default(),
+            usage: usage.clone(),
             manager,
             registry_backend,
         }
@@ -197,7 +193,7 @@ impl ImageHandle {
     /// Registry logins used by this REST catalog. Local image handles return `Unsupported`.
     pub fn registries(&self) -> BoxliteResult<super::RegistryHandle> {
         match &self.registry_backend {
-            Some(backend) => Ok(super::RegistryHandle::new(Arc::clone(backend)).with_usage(&self.usage)),
+            Some(backend) => Ok(super::RegistryHandle::new(Arc::clone(backend), &self.usage)),
             None => Err(BoxliteError::Unsupported(
                 "registry logins require a REST image catalog; local runtimes use image_registries in their options".into(),
             )),
