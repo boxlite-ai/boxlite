@@ -175,8 +175,7 @@ impl CheckpointHandle {
                 self.usage.count(&keys);
                 // The caller can supply an alias. Only the response identifies the source Box.
                 if let Some(id) = crate::BoxID::parse(&info.source_box_id) {
-                    self.usage
-                        .trace(crate::telemetry::Kind::Checkpoint, &id, true, None);
+                    self.usage.trace(crate::telemetry::Kind::Checkpoint, &id);
                 }
             })
     }

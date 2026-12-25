@@ -1,5 +1,4 @@
-//! Client-side usage. The public operation layer owns counts. Lifecycle
-//! observers write only traces, including automatic transitions.
+//! Count public client calls and sample successful Box operations.
 mod config;
 mod event;
 mod http;
@@ -10,13 +9,11 @@ pub(crate) mod receiver;
 mod tests;
 pub mod usage;
 
-use crate::BoxID;
 pub use config::{Settings, settings};
-pub(crate) use event::{Kind, Trigger};
+pub(crate) use event::Kind;
 pub use http::ENDPOINT;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use usage::Usage;
 
 const USAGE_VERSION: u8 = 1;
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -44,21 +41,4 @@ pub enum Sdk {
     Go,
     C,
     Unknown,
-}
-
-#[derive(Default)]
-pub(crate) struct Telemetry(pub(crate) Usage);
-
-impl Telemetry {
-    pub(crate) fn record(
-        &self,
-        kind: Kind,
-        id: Option<&BoxID>,
-        success: bool,
-        trigger: Option<Trigger>,
-    ) {
-        if let Some(id) = id {
-            self.0.trace(kind, id, success, trigger);
-        }
-    }
 }

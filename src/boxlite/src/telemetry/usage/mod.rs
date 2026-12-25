@@ -73,6 +73,7 @@ struct TelemetryProducer {
     context: Context,
     target: schedule::Target,
     namespace: String,
+    recent: std::sync::Mutex<std::collections::VecDeque<uuid::Uuid>>,
     series: std::sync::Mutex<Option<record::Series>>,
 }
 
@@ -124,6 +125,7 @@ impl Usage {
         Self(Context::new(sdk, backend).map(|context| {
             Arc::new(TelemetryProducer {
                 namespace: counts::digest(resources),
+                recent: Default::default(),
                 series: Default::default(),
                 root,
                 context,

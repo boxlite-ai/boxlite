@@ -1,5 +1,5 @@
 //! Read the actual journal written by test runtimes without sending HTTP.
-use super::*;
+use super::{Sdk, usage::Usage};
 use std::{
     path::{Path, PathBuf},
     sync::Mutex,
@@ -19,9 +19,9 @@ impl Receiver {
     pub async fn bind() -> Self {
         Self::default()
     }
-    pub fn start(&self, home: &Path, sdk: Sdk) -> Telemetry {
+    pub fn start(&self, home: &Path, sdk: Sdk) -> Usage {
         *self.home.lock().unwrap() = home.into();
-        Telemetry(Usage::test(home, sdk))
+        Usage::test(home, sdk)
     }
 
     fn records(&self) -> Vec<serde_json::Value> {

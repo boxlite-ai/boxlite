@@ -21,18 +21,6 @@ pub(crate) enum Kind {
     Clone,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Trigger {
-    Explicit,
-    Implicit,
-    Requested,
-    Exited,
-    Shutdown,
-    ForceRemove,
-    Auto,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Event {
     pub event_id: Uuid,
@@ -42,8 +30,6 @@ pub(super) struct Event {
     pub success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub box_ref: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trigger: Option<Trigger>,
 }
 
 fn millis<S: Serializer>(value: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error> {
@@ -51,19 +37,13 @@ fn millis<S: Serializer>(value: &DateTime<Utc>, serializer: S) -> Result<S::Ok, 
 }
 
 impl Event {
-    pub fn new(
-        event: Kind,
-        success: bool,
-        trigger: Option<Trigger>,
-        box_ref: Option<Uuid>,
-    ) -> Self {
+    pub fn new(event: Kind, box_ref: Uuid) -> Self {
         Self {
             event_id: Uuid::new_v4(),
             timestamp: Utc::now(),
             event,
-            success,
-            box_ref,
-            trigger,
+            success: true,
+            box_ref: Some(box_ref),
         }
     }
 }

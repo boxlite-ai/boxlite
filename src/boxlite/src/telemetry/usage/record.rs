@@ -1,7 +1,7 @@
 use super::{TelemetryProducer, Usage, counts, launcher, state::State};
 use crate::{
     BoxID,
-    telemetry::{Kind, Trigger, config, event::Event},
+    telemetry::{Kind, config, event::Event},
 };
 use chrono::Utc;
 use std::{io, path::Path, sync::atomic::Ordering};
@@ -21,6 +21,20 @@ enum Record<'a> {
 }
 
 impl TelemetryProducer {
+    // Only keep bounded, namespace-scoped digests in memory.
+    fn remember(&self, id: Uuid) {
+        if let Ok(mut ids) = self.recent.try_lock() {
+            if ids.len() == 256 {
+                ids.pop_front();
+            }
+            ids.push_back(id);
+        }
+    }
+
+    fn observed(&self, id: Uuid) -> bool {
+        self.recent.try_lock().is_ok_and(|ids| ids.contains(&id))
+    }
+
     fn submit(&self, record: Record) -> io::Result<()> {
         let Some(settings) = config::allowed(&self.root)? else {
             return Ok(());
@@ -69,6 +83,7 @@ impl TelemetryProducer {
         let page = match record {
             Record::Trace(event) => {
                 state.identity()?;
+                let record_ref = event.box_ref;
                 let mut event = event.clone();
                 if let Some(id) = event.box_ref {
                     event.box_ref = Some(state.reference("client", &id.to_string())?);
@@ -76,6 +91,8 @@ impl TelemetryProducer {
                 // A full journal must still let this call start a due uploader.
                 if state.append(endpoint, &self.context, event).is_err() {
                     tracing::debug!("trace not appended");
+                } else if let Some(reference) = record_ref {
+                    self.remember(reference);
                 }
                 None
             }
@@ -132,7 +149,7 @@ impl Usage {
             .is_some_and(|o| o.context.backend != counts::Backend::Local)
     }
 
-    pub(crate) fn trace(&self, kind: Kind, id: &BoxID, success: bool, trigger: Option<Trigger>) {
+    pub(crate) fn trace(&self, kind: Kind, id: &BoxID) {
         let Some(producer) = &self.0 else {
             return;
         };
@@ -148,13 +165,18 @@ impl Usage {
         let Ok(reference) = Uuid::from_slice(&digest[..16]) else {
             return;
         };
-        let event = Event::new(kind, success, trigger, Some(reference));
+        // The remove API accepts both names and IDs. Parsing a name as an
+        // opaque ID would incorrectly join unrelated boxes across reuses.
+        if kind == Kind::Remove && !producer.observed(reference) {
+            return;
+        }
+        let event = Event::new(kind, reference);
         if producer.submit(Record::Trace(event)).is_err() {
             tracing::debug!("trace not recorded");
         }
     }
 
-    #[cfg(all(test, feature = "rest"))]
+    #[cfg(test)]
     pub(crate) fn recorded_count(&self, key: &str) -> u64 {
         let producer = self.0.as_ref().unwrap();
         let state = State::acquire(&producer.root).unwrap();
@@ -206,7 +228,7 @@ mod tests {
         let id = crate::BoxIDMint::mint();
         for scope in ["/private/one", "/private/two", "/private/one"] {
             let usage = Usage::producer(root.clone(), Sdk::Rust, None, scope.as_bytes());
-            usage.trace(Kind::Create, &id, true, None);
+            usage.trace(Kind::Create, &id);
         }
         let state = State::acquire(&root).unwrap();
         let journal = state

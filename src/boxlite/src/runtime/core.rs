@@ -18,7 +18,7 @@ use crate::runtime::secrets::{SecretBackend, SecretHandle};
 use crate::runtime::signal_handler::install_signal_handler;
 use crate::runtime::types::BoxInfo;
 use crate::runtime::volumes::VolumeBackend;
-use crate::telemetry::{Kind, Sdk};
+use crate::telemetry::{Kind, Sdk, usage::Usage};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 #[cfg(feature = "rest")]
@@ -63,7 +63,7 @@ extern "C" fn shutdown_on_exit() {
 /// **Cloning**: Runtime is cheaply cloneable via `Arc` - all clones share the same state.
 #[derive(Clone)]
 pub struct BoxliteRuntime {
-    pub(crate) usage: crate::telemetry::usage::Usage,
+    pub(crate) usage: Usage,
     backend: Arc<dyn RuntimeBackend>,
     checkpoint_backend: Option<Arc<dyn CheckpointBackend>>,
     /// Image capability — an `Arc` view of the same backend, local or REST.
@@ -106,7 +106,11 @@ impl BoxliteRuntime {
     /// - Filesystem initialization fails
     /// - Image API initialization fails
     pub fn new(options: BoxliteOptions) -> BoxliteResult<Self> {
-        Ok(Self::from_local(LocalRuntime(RuntimeImpl::new(options)?)))
+        let usage = Usage::local(Sdk::Rust, &options.home_dir);
+        Ok(Self::from_local(
+            LocalRuntime(RuntimeImpl::new(options)?),
+            usage,
+        ))
     }
 
     pub(crate) fn new_with_experimental_features(
@@ -114,10 +118,11 @@ impl BoxliteRuntime {
         features: ExperimentalFeatures,
         sdk: Sdk,
     ) -> BoxliteResult<Self> {
+        let usage = Usage::local(sdk, &options.home_dir);
         let local = LocalRuntime(RuntimeImpl::new_with_experimental_features(
-            options, features, sdk,
+            options, features,
         )?);
-        Ok(Self::from_local(local))
+        Ok(Self::from_local(local, usage))
     }
 
     /// Build a local runtime without host validation, for tests on hosts without
@@ -126,7 +131,7 @@ impl BoxliteRuntime {
     #[cfg(any(test, feature = "test-support"))]
     pub fn new_for_test(options: BoxliteOptions) -> BoxliteResult<Self> {
         let local = LocalRuntime(RuntimeImpl::new_for_test(options)?);
-        Ok(Self::from_local(local))
+        Ok(Self::from_local(local, Usage::default()))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -134,17 +139,13 @@ impl BoxliteRuntime {
         options: BoxliteOptions,
         features: ExperimentalFeatures,
     ) -> BoxliteResult<Self> {
-        Ok(Self::from_local(LocalRuntime(RuntimeImpl::initialize(
-            options,
-            features,
-            Default::default(),
-        )?)))
+        let local = LocalRuntime(RuntimeImpl::initialize(options, features)?);
+        Ok(Self::from_local(local, Usage::default()))
     }
 
-    pub(super) fn from_local(local: LocalRuntime) -> Self {
+    pub(super) fn from_local(local: LocalRuntime, usage: Usage) -> Self {
         #[cfg(test)]
         let local_impl = Some(Arc::clone(&local.0));
-        let usage = local.0.telemetry.0.clone();
         let backend_arc = Arc::new(local);
         let image_backend = Arc::clone(&backend_arc) as Arc<dyn ImageBackend>;
         let volume_backend = Arc::clone(&backend_arc) as Arc<dyn VolumeBackend>;
@@ -397,25 +398,11 @@ impl BoxliteRuntime {
             name.is_some(),
             !self.usage.remote(),
         );
-        let result = match options.sanitize_create() {
-            Ok(()) => self.backend.create(options, name).await,
-            Err(error) => Err(error),
-        };
-        if let Some(telemetry) = self.backend.telemetry() {
-            telemetry.record(
-                Kind::Create,
-                result.as_ref().ok().map(LiteBox::id),
-                result.is_ok(),
-                None,
-            );
-        }
-        result.map(|bx| {
-            self.usage.count(&keys);
-            if self.usage.remote() {
-                self.usage.trace(Kind::Create, bx.id(), true, None);
-            }
-            bx.with_usage(&self.usage)
-        })
+        options.sanitize_create()?;
+        let bx = self.backend.create(options, name).await?;
+        self.usage.count(&keys);
+        self.usage.trace(Kind::Create, bx.id());
+        Ok(bx.with_usage(&self.usage))
     }
 
     /// Persist a replacement under a trusted Runner key. Never adopt by name.
@@ -448,25 +435,15 @@ impl BoxliteRuntime {
             name.is_some(),
             !self.usage.remote(),
         );
-        let result = match options.sanitize_create() {
-            Ok(()) => self.backend.get_or_create(options, name).await,
-            Err(error) => Err(error),
-        };
-        if let Some(telemetry) = self.backend.telemetry() {
-            match &result {
-                Ok((_, false)) => {}
-                Ok((bx, true)) => telemetry.record(Kind::Create, Some(bx.id()), true, None),
-                Err(_) => telemetry.record(Kind::Create, None, false, None),
-            }
+        options.sanitize_create()?;
+        let (bx, created) = self.backend.get_or_create(options, name).await?;
+        if created {
+            self.usage.count(&keys);
+            self.usage.trace(Kind::Create, bx.id());
+        } else {
+            self.usage.count(&["box.reuse"]);
         }
-        result.map(|(bx, created)| {
-            self.usage
-                .count(if created { &keys } else { &["box.reuse"] });
-            if created && self.usage.remote() {
-                self.usage.trace(Kind::Create, bx.id(), true, None);
-            }
-            (bx.with_usage(&self.usage), created)
-        })
+        Ok((bx.with_usage(&self.usage), created))
     }
 
     /// Get a handle to an existing box by ID or name.
@@ -517,10 +494,8 @@ impl BoxliteRuntime {
     /// Remove a box completely by ID or name.
     pub async fn remove(&self, id_or_name: &str, force: bool) -> BoxliteResult<()> {
         self.backend.remove(id_or_name, force).await?;
-        if self.usage.remote()
-            && let Some(id) = crate::BoxID::parse(id_or_name)
-        {
-            self.usage.trace(Kind::Remove, &id, true, None);
+        if let Some(id) = crate::BoxID::parse(id_or_name) {
+            self.usage.trace(Kind::Remove, &id);
         }
         self.usage.count(if force {
             &["box.delete", "opt.delete.force"]
@@ -528,12 +503,6 @@ impl BoxliteRuntime {
             &["box.delete"]
         });
         Ok(())
-    }
-
-    /// The local server's lifecycle sweep reached the auto-delete deadline.
-    #[doc(hidden)]
-    pub async fn remove_expired(&self, id: &str) -> BoxliteResult<()> {
-        self.backend.remove_expired(id).await
     }
 
     /// Import a box from a `.boxlite` archive.
@@ -804,17 +773,19 @@ mod tests {
                 ..Default::default()
             },
             ExperimentalFeatures::default(),
-            receiver.start(home.path(), Sdk::Python),
         )
         .unwrap();
-        BoxliteRuntime::from_local(LocalRuntime(local))
+        BoxliteRuntime::from_local(
+            LocalRuntime(local),
+            receiver.start(home.path(), Sdk::Python),
+        )
     }
 
     #[tokio::test]
-    async fn telemetry_removes_ephemeral_box_during_recovery() {
+    async fn telemetry_ignores_automatic_removal_during_recovery() {
         let home = TempDir::new_in("/tmp").unwrap();
         let receiver = crate::telemetry::receiver::Receiver::bind().await;
-        let reference = {
+        {
             let runtime = reporting_runtime(&home, &receiver);
             let options = BoxOptions {
                 rootfs: crate::RootfsSpec::Image("alpine:latest".into()),
@@ -823,18 +794,13 @@ mod tests {
             };
             runtime.create(options, None).await.unwrap();
             let request = receiver.next().await;
-            let reference = request.body["events"][0]["box_ref"].clone();
+            assert_eq!(request.body["events"][0]["event"], "box.create");
             runtime.shutdown(None).await.unwrap();
-            reference
-        };
+        }
         let runtime = reporting_runtime(&home, &receiver);
         assert!(runtime.list_info().await.unwrap().is_empty());
-        let request = receiver.next().await;
-        let event = &request.body["events"][0];
-        assert_eq!(event["event"], "box.remove");
-        assert_eq!(event["trigger"], "auto");
-        assert_eq!(event["box_ref"], reference);
         runtime.shutdown(None).await.unwrap();
+        receiver.idle().await;
     }
 
     #[tokio::test]
@@ -872,15 +838,22 @@ mod tests {
         assert!(runtime.create(options(), Some(name.into())).await.is_err());
         bx.stop().await.unwrap();
         bx.stop().await.unwrap();
-        runtime.remove(name, false).await.unwrap();
+        runtime.remove(bx.id().as_str(), false).await.unwrap();
         let next = receiver.next().await;
         let events = next.body["events"].as_array().unwrap();
-        // A failed create has no Box identity, so it cannot join a trace group.
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["event"], "box.remove");
-        assert_eq!(events[0]["box_ref"], reference);
-        assert_eq!(events[0]["trigger"], "requested");
+        assert_eq!(events.len(), 3);
+        for (event, kind) in events.iter().zip(["box.stop", "box.stop", "box.remove"]) {
+            assert_eq!(event["event"], kind);
+            assert_eq!(event["box_ref"], reference);
+            assert!(event.get("trigger").is_none());
+        }
         assert!(!next.body.to_string().contains(name));
+        runtime.create(options(), Some(name.into())).await.unwrap();
+        receiver.next().await;
+        runtime.remove(name, false).await.unwrap();
+        assert_eq!(runtime.usage.recorded_count("box.delete"), 2);
+        assert_eq!(runtime.usage.recorded_count("box.create"), 2);
+        assert_eq!(runtime.usage.recorded_count("box.reuse"), 1);
         runtime.shutdown(None).await.unwrap();
         receiver.idle().await;
     }

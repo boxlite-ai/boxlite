@@ -154,14 +154,7 @@ impl LiteBox {
     pub async fn start(&self) -> BoxliteResult<()> {
         self.box_backend.start().await?;
         self.usage.count(&["box.start"]);
-        if self.usage.remote() {
-            self.usage.trace(
-                crate::telemetry::Kind::Start,
-                &self.id,
-                true,
-                Some(crate::telemetry::Trigger::Explicit),
-            );
-        }
+        self.usage.trace(crate::telemetry::Kind::Start, &self.id);
         Ok(())
     }
 
@@ -282,14 +275,7 @@ impl LiteBox {
     pub async fn stop(&self) -> BoxliteResult<()> {
         self.box_backend.stop().await?;
         self.usage.count(&["box.stop"]);
-        if self.usage.remote() {
-            self.usage.trace(
-                crate::telemetry::Kind::Stop,
-                &self.id,
-                true,
-                Some(crate::telemetry::Trigger::Explicit),
-            );
-        }
+        self.usage.trace(crate::telemetry::Kind::Stop, &self.id);
         Ok(())
     }
 
@@ -425,10 +411,7 @@ impl LiteBox {
     }
 
     fn track_clone(&self, bx: LiteBox) -> LiteBox {
-        if self.usage.remote() {
-            self.usage
-                .trace(crate::telemetry::Kind::Clone, bx.id(), true, None);
-        }
+        self.usage.trace(crate::telemetry::Kind::Clone, bx.id());
         bx.with_usage(&self.usage)
     }
 

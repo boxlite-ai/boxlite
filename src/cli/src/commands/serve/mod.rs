@@ -1103,7 +1103,7 @@ async fn run_lifecycle_once(state: &AppState, now: Instant) {
                 state.boxes.write().await.remove(&box_id);
                 match tokio::time::timeout(
                     LIFECYCLE_OP_TIMEOUT,
-                    state.runtime.remove_expired(&box_id),
+                    state.runtime.remove(&box_id, false),
                 )
                 .await
                 {

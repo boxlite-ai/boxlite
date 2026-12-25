@@ -258,6 +258,10 @@ It sets `has_activity` if any increment in that batch is class A or Q.
 
 Events never activate a user. Deduplicate them by UUID and event ID.
 
+Only successful public calls produce events. Runtime-internal auto-start,
+cleanup, recovery and shutdown do not emit events. A wrapper calling the
+public start or stop API still counts those calls.
+
 Only `box.create`, `box.start`, `box.stop`, `box.remove`, `box.snapshot.create`,
 `box.checkpoint.create` and `box.clone` can produce traces.
 
@@ -525,8 +529,9 @@ do not acquire that lock. Check `boxlite telemetry status` for a local gap
 indicator. Disabling via CLI clears it and the
 pending data. It preserves the user identity and attempted daily slots.
 
-A remote delete by name cannot supply a stable Box ID. It contributes
-to counts only. Runtime versions supply the version label for bindings
+A delete always counts on success. To avoid treating names as IDs, it
+can join a trace only when this runtime recognizes the exact ID from a
+recent event. Only the last 256 digests are retained in memory. Runtime versions supply the version label for bindings
 built together. Independent SDK package versions are not detected.
 
 The sender owns the event names and feature registry. Adding or retiring

@@ -1219,13 +1219,10 @@ mod tests {
         .unwrap();
         let home = tempfile::tempdir().unwrap();
         let receiver = Receiver::bind().await;
-        runtime.usage = receiver.start(home.path(), Sdk::Rust).0;
-        runtime.usage.trace(
-            Kind::Start,
-            &crate::BoxID::parse("source").unwrap(),
-            true,
-            None,
-        );
+        runtime.usage = receiver.start(home.path(), Sdk::Rust);
+        runtime
+            .usage
+            .trace(Kind::Start, &crate::BoxID::parse("source").unwrap());
         let checkpoints = runtime.checkpoints();
         checkpoints.create("alias", None).await.unwrap();
         checkpoints

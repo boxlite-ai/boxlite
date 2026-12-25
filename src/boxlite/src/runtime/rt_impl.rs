@@ -13,7 +13,6 @@ use crate::runtime::lock::RuntimeLock;
 use crate::runtime::options::{BoxArchive, BoxOptions, BoxliteOptions};
 use crate::runtime::signal_handler::timeout_to_duration;
 use crate::runtime::types::{BoxInfo, BoxState, BoxStatus, ContainerID};
-use crate::telemetry::{Kind, Sdk, Telemetry, Trigger};
 use crate::vmm::controller::{ShimHandler, VmmHandler};
 use boxlite_shared::{BoxliteError, BoxliteResult};
 use chrono::Utc;
@@ -439,7 +438,6 @@ pub struct RuntimeImpl {
     pub(crate) guest_rootfs: Arc<OnceCell<GuestRootfs>>,
     /// Runtime-wide metrics (AtomicU64 based, lock-free)
     pub(crate) runtime_metrics: RuntimeMetricsStorage,
-    pub(crate) telemetry: Telemetry,
 
     /// Immutable release-candidate capability opt-ins for this runtime.
     pub(crate) experimental_features: ExperimentalFeatures,
@@ -581,17 +579,15 @@ impl RuntimeImpl {
     ///
     /// Performs all initialization: filesystem setup, locks, managers, and box recovery.
     pub fn new(options: BoxliteOptions) -> BoxliteResult<SharedRuntimeImpl> {
-        Self::new_with_experimental_features(options, ExperimentalFeatures::default(), Sdk::Rust)
+        Self::new_with_experimental_features(options, ExperimentalFeatures::default())
     }
 
     pub(crate) fn new_with_experimental_features(
         options: BoxliteOptions,
         experimental_features: ExperimentalFeatures,
-        sdk: Sdk,
     ) -> BoxliteResult<SharedRuntimeImpl> {
         let _sys = crate::system_check::SystemCheck::run()?;
-        let usage = crate::telemetry::usage::Usage::local(sdk, &options.home_dir);
-        Self::initialize(options, experimental_features, Telemetry(usage))
+        Self::initialize(options, experimental_features)
     }
 
     /// Build a runtime without host validation, so unit tests also run on hosts
@@ -599,11 +595,7 @@ impl RuntimeImpl {
     /// not exercise VM or hypervisor operations.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn new_for_test(options: BoxliteOptions) -> BoxliteResult<SharedRuntimeImpl> {
-        Self::initialize(
-            options,
-            ExperimentalFeatures::default(),
-            Telemetry::default(),
-        )
+        Self::initialize(options, ExperimentalFeatures::default())
     }
 
     /// Like [`Self::new_for_test`], with explicit experimental opt-ins.
@@ -612,13 +604,12 @@ impl RuntimeImpl {
         options: BoxliteOptions,
         experimental_features: ExperimentalFeatures,
     ) -> BoxliteResult<SharedRuntimeImpl> {
-        Self::initialize(options, experimental_features, Telemetry::default())
+        Self::initialize(options, experimental_features)
     }
 
     pub(super) fn initialize(
         options: BoxliteOptions,
         experimental_features: ExperimentalFeatures,
-        telemetry: Telemetry,
     ) -> BoxliteResult<SharedRuntimeImpl> {
         // Validate Early: Check preconditions before expensive work
         if !options.home_dir.is_absolute() {
@@ -752,7 +743,6 @@ impl RuntimeImpl {
             box_manager,
             local_volume_store,
             image_manager,
-            telemetry,
             layout,
             image_disk_mgr,
             guest_rootfs_mgr,
@@ -1199,23 +1189,8 @@ impl RuntimeImpl {
 
     /// Remove a box completely by ID or name.
     pub fn remove(&self, id_or_name: &str, force: bool) -> BoxliteResult<()> {
-        self.remove_with_trigger(id_or_name, force, Trigger::Requested)
-    }
-
-    fn remove_with_trigger(
-        &self,
-        id_or_name: &str,
-        force: bool,
-        trigger: Trigger,
-    ) -> BoxliteResult<()> {
-        let id = self.resolve_id(id_or_name).inspect_err(|_| {
-            self.telemetry
-                .record(Kind::Remove, None, false, Some(trigger));
-        })?;
-        let result = self.remove_box(&id, force);
-        self.telemetry
-            .record(Kind::Remove, Some(&id), result.is_ok(), Some(trigger));
-        result
+        let box_id = self.resolve_id(id_or_name)?;
+        self.remove_box(&box_id, force)
     }
 
     // ========================================================================
@@ -1822,10 +1797,7 @@ impl RuntimeImpl {
                 &mut state,
                 &box_layout.container_exit_file(config.container.id.as_str()),
             );
-            if self.box_manager.save_box(&config.id, &state).is_ok() {
-                self.telemetry
-                    .record(Kind::Stop, Some(&config.id), true, Some(Trigger::Shutdown));
-            }
+            let _ = self.box_manager.save_box(&config.id, &state);
 
             let _ = std::fs::remove_file(box_layout.pid_file_path());
         }
@@ -2352,15 +2324,6 @@ impl RuntimeImpl {
                 state.pending_memory_restore = false;
                 state.pending_memory_restore_guest_rootfs = None;
                 self.box_manager.save_box(id, &state)?;
-                if run.is_some() {
-                    let trigger = if observed.is_some() {
-                        Trigger::Exited
-                    } else {
-                        Trigger::ForceRemove
-                    };
-                    self.telemetry
-                        .record(Kind::Stop, Some(id), true, Some(trigger));
-                }
                 if let Some(run) = observed {
                     self.watchers.reap_committed_exit(id, run);
                 } else if paused_exited
@@ -2774,9 +2737,6 @@ impl RuntimeImpl {
                     error = %e,
                     "Failed to remove box from database during recovery cleanup"
                 );
-            } else {
-                self.telemetry
-                    .record(Kind::Remove, Some(box_id), true, Some(Trigger::Auto));
             }
         }
 
@@ -3216,10 +3176,6 @@ impl RuntimeImpl {
             || state.pending_memory_restore != original_pending_memory_restore
         {
             self.box_manager.save_box(&box_id, &state)?;
-            if original_status.is_active() && state.status == BoxStatus::Stopped {
-                self.telemetry
-                    .record(Kind::Stop, Some(&box_id), true, Some(Trigger::Exited));
-            }
         }
         if retire_checkpoint && has_checkpoint {
             clear_aborted_checkpoint(&box_id, &checkpoint_dir);
@@ -3569,10 +3525,6 @@ async fn sanitize_local_options(
 
 #[async_trait::async_trait]
 impl super::backend::RuntimeBackend for LocalRuntime {
-    fn telemetry(&self) -> Option<&Telemetry> {
-        Some(&self.0.telemetry)
-    }
-
     async fn create(
         &self,
         options: crate::CreateBoxOptions,
@@ -3633,13 +3585,8 @@ impl super::backend::RuntimeBackend for LocalRuntime {
         self.0.remove(id_or_name, force)
     }
 
-    async fn remove_expired(&self, id: &str) -> BoxliteResult<()> {
-        self.0.remove_with_trigger(id, false, Trigger::Auto)
-    }
-
     async fn shutdown(&self, timeout: Option<i32>) -> BoxliteResult<()> {
-        self.0.shutdown(timeout).await?;
-        Ok(())
+        self.0.shutdown(timeout).await
     }
 
     async fn import_box(

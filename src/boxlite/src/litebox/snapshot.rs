@@ -42,10 +42,7 @@ impl SnapshotHandle {
             .await
             .inspect(|_| {
                 self.usage.count(&["snapshot.create"]);
-                if self.usage.remote() {
-                    self.usage
-                        .trace(crate::telemetry::Kind::Snapshot, &self.id, true, None);
-                }
+                self.usage.trace(crate::telemetry::Kind::Snapshot, &self.id);
             })
     }
 

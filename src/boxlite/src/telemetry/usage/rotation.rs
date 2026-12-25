@@ -215,7 +215,7 @@ mod tests {
         let ctx = Context::new(Sdk::Python, Backend::Local).unwrap();
         let today = chrono::Utc::now().date_naive();
         let old = today - chrono::Duration::days(4);
-        let mut event = Event::new(Kind::Create, true, None, Some(uuid::Uuid::new_v4()));
+        let mut event = Event::new(Kind::Create, uuid::Uuid::new_v4());
         event.timestamp = old.and_hms_opt(23, 59, 59).unwrap().and_utc();
         state.increment("url", old, &ctx, &["box.create"]).unwrap();
         state.append("url", &ctx, event.clone()).unwrap();

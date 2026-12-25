@@ -161,7 +161,7 @@ mod tests {
         schedule
             .register(&state, "one", &sdk, &Target::current(), start, true)
             .unwrap();
-        let mut event = Event::new(Kind::Start, true, None, Some(Uuid::new_v4()));
+        let mut event = Event::new(Kind::Start, Uuid::new_v4());
         event.timestamp = start;
         let path = state
             .day_dir("one", start.date_naive())
@@ -195,7 +195,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = State::acquire(&tmp.path().join("state")).unwrap();
         let ctx = Context::new(Sdk::Python, Backend::Local).unwrap();
-        let mut event = Event::new(Kind::Create, true, None, Some(Uuid::new_v4()));
+        let mut event = Event::new(Kind::Create, Uuid::new_v4());
         let path = state
             .day_dir("url", event.timestamp.date_naive())
             .join("active.jsonl");
@@ -224,13 +224,13 @@ mod tests {
         let id = state.reference("local", "original-box-id").unwrap();
         assert_eq!(id, state.reference("local", "original-box-id").unwrap());
         assert_ne!(id, state.reference("cloud", "original-box-id").unwrap());
-        let event = Event::new(Kind::Start, true, None, Some(id));
+        let event = Event::new(Kind::Start, id);
         let path = state
             .day_dir("url", event.timestamp.date_naive())
             .join("active.jsonl");
         state.append("url", &ctx, event.clone()).unwrap();
         state
-            .append("url", &ctx, Event::new(Kind::Stop, true, None, Some(id)))
+            .append("url", &ctx, Event::new(Kind::Stop, id))
             .unwrap();
         assert!(
             !fs::read_to_string(&path)
@@ -255,7 +255,7 @@ mod tests {
             state.identity().unwrap();
             let id = state.reference("cloud", "box").unwrap();
             for _ in 0..32 {
-                let event = Event::new(Kind::Start, true, None, Some(id));
+                let event = Event::new(Kind::Start, id);
                 state.append("url", &ctx, event).unwrap();
             }
         };
