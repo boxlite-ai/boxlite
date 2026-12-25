@@ -103,6 +103,22 @@ impl LiteBox {
             .unwrap_or(false)
     }
 
+    /// Return the pending-memory flag only for the matching local restore.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub fn runner_restore_pending(&self, key: &str) -> Option<bool> {
+        let local = Arc::clone(&self.box_backend)
+            .as_any_arc()
+            .downcast::<box_impl::BoxImpl>()
+            .ok()?;
+        local
+            .runtime
+            .box_manager
+            .store()
+            .restore_pending(self.id(), key)
+            .ok()?
+    }
+
     /// Create a LiteBox from backend implementations.
     pub(crate) fn new(
         box_backend: Arc<dyn BoxBackend>,

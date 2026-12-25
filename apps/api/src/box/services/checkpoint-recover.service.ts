@@ -20,7 +20,7 @@ import { ImageAdmissionService } from '../../image/services/image-admission.serv
 import { upstreamRefOf } from '../../image/utils/image-ref.util'
 import { Box } from '../entities/box.entity'
 import {
-  outboundJobFields,
+  restoreOutboundFields,
   placement,
   requiresExtendedOutbound,
   supportsExtendedOutbound,
@@ -222,7 +222,7 @@ export class CheckpointRecoverService {
       nativeId: null,
     })
     const job = await this.jobs.createJob(manager, JobType.IMPORT_CHECKPOINT, box.runnerId!, ResourceType.BOX, box.id, {
-      ...outboundJobFields(checkpoint.environment),
+      ...restoreOutboundFields(checkpoint.environment),
       operationId: operation.id,
       targetSequence: operation.sequence,
       targetBoxId: box.id,

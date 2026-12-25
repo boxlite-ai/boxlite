@@ -11,7 +11,7 @@ import { Runner } from '../entities/runner.entity'
 import { JobType } from '../enums/job-type.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { memoryGiBOf } from './memory-allocation'
-import { outboundJobFields, requiresExtendedOutbound, supportsExtendedOutbound } from './extended-outbound'
+import { restoreOutboundFields, requiresExtendedOutbound, supportsExtendedOutbound } from './extended-outbound'
 
 export const DRAIN_AFTER_SECONDS = 72 * 60 * 60
 export const MIGRATION_CAPABILITY = 'checkpoint-migration'
@@ -222,7 +222,7 @@ export async function lockMigration(manager: EntityManager, boxId: string, onLoc
 
 export function restoreRequest(m: BoxMigration, box: Box, rollback = false) {
   return {
-    ...(!rollback && outboundJobFields(box)),
+    ...(!rollback && restoreOutboundFields(box)),
     operationId: m.operationId,
     targetSequence: m.targetSequence,
     targetBoxId: box.id,

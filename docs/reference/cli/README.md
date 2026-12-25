@@ -920,7 +920,7 @@ Display resource usage statistics for a box.
 
 ```text
 boxlite network inbound BOX MODE
-boxlite network outbound BOX MODE [--allow-net RULE]...
+boxlite network outbound BOX MODE [--allow-net RULE]... [--deny-net RULE]... [--clear-deny-net]
 ```
 
 `BOX` is an ID or name; `MODE` is required and accepts `enabled` or `disabled`.
@@ -929,16 +929,20 @@ Each invocation replaces the selected direction. `inbound` accepts no allowlist.
 ```bash
 boxlite network inbound mybox enabled
 boxlite network outbound mybox enabled --allow-net '*.example.com' --allow-net 10.0.0.0/8
-boxlite network outbound mybox enabled  # default empty list: unrestricted
+boxlite network outbound mybox enabled --deny-net 'private.example.com:443'
+boxlite network outbound mybox enabled --clear-deny-net
 boxlite network outbound mybox disabled
 boxlite inspect mybox
 ```
 
-`--allow-net` takes one hostname, wildcard hostname, IPv4 address or CIDR.
-Repeat it for multiple rules; comma-separated values and empty rules such as
-`''` are invalid, as they are at create. Omit `--allow-net` for the default
-empty list, which removes restrictions when enabled. Disabled mode accepts no
-`--allow-net`. No previous allowlist is retained or restored.
+Repeat `--allow-net` and `--deny-net` for individual hostnames, wildcard subdomains, IP addresses or CIDRs with optional ports.
+Both the `--deny-net` and `--clear-deny-net` examples omit `--allow-net`, so each empties the allowlist.
+Repeat every grant you want to keep, including when clearing denials.
+Disabled mode rejects a nonempty allowlist.
+
+Supply the denials you want to keep or use `--clear-deny-net` to remove them all.
+Combining the clear flag with `--deny-net` is invalid.
+Omitting both can fail when saved or live denials exist.
 
 Outbound updates require a running box with an existing NIC. Local inbound
 updates are unsupported; cloud inbound uses the proxy's existing visibility
@@ -1512,7 +1516,8 @@ Used by `run` and `create` (defined in `src/cli/src/cli.rs`).
 | Flag | Description |
 |------|-------------|
 | `--network <enabled\|disabled>` | Outbound mode; default `enabled`. Disabled mode creates no network interface. |
-| `--allow-net HOST` | Restrict TCP/UDP egress to exact hosts, `*.example.com`, IPv4 addresses, or IPv4 CIDRs; repeatable, implies enabled networking, and is incompatible with `--network disabled`. Hostname-only rules deny UDP unless an IP/CIDR is also allowed. |
+| `--allow-net RULE` | Allow a hostname, wildcard subdomain, IP or CIDR with an optional port. Repeat for multiple destinations. Requires enabled networking. |
+| `--deny-net RULE` | Deny a destination even when allowed. Name denials also block UDP and unnamed TCP on matching ports. Repeat for multiple rules. |
 | `--inbound <enabled\|disabled>` | Inbound mode; default `disabled` (services exposed by the box are unreachable from outside). |
 | `--net-tx-kbps KBPS` | Cap what the box sends (guest to internet), in kilobits/sec. `0` or unset leaves it uncapped. |
 | `--net-rx-kbps KBPS` | Cap what reaches the box (internet to guest), in kilobits/sec. `0` or unset leaves it uncapped. |

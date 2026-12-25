@@ -148,6 +148,21 @@ class _DummyRequest:
         return self._payload
 
 
+class NetworkPolicyTests(unittest.TestCase):
+    def test_rejects_rules_that_the_reference_backend_cannot_apply(self):
+        ordinary = ["example.org"] * 10
+        self.assertEqual(SERVER.NetworkSpec(mode="enabled", allow_net=ordinary).allow_net, ordinary)
+        for fields in (
+            {"allow_net": ordinary + ["other.example"]},
+            {"allow_net": ["example.org:443"]},
+            {"allow_net": ["2001:db8::1"]},
+            {"deny_net": ["example.org"]},
+            {"deny_net": []},
+        ):
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                SERVER.NetworkSpec(mode="enabled", **fields)
+
+
 class HandleCacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_outbound_conditions_rejected_before_lookup(self):
         from starlette.requests import Request

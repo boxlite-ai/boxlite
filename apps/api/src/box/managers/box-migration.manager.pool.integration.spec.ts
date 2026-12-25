@@ -821,7 +821,9 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     expect((await boxes.findOneByOrFail({ id: box.id })).runnerId).toBeNull()
     await manager.submitRollbackJobs()
     const rollback = await jobs.findOneByOrFail({ type: JobType.ROLLBACK_IMPORT_BOX })
-    expect(rollback.getPayload()).toEqual(req)
+    const { ordinaryOutbound, ...rollbackRequest } = req
+    expect(ordinaryOutbound).toEqual({ mode: 'enabled', allow_net: [] })
+    expect(rollback.getPayload()).toStrictEqual(rollbackRequest)
     await jobs.update(rollback.id, { status: JobStatus.COMPLETED, completedAt: new Date() })
     await manager.submitRollbackJobs()
     await manager.submitRollbackJobs()

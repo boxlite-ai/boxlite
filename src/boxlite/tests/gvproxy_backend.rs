@@ -32,7 +32,7 @@ fn backend_for(
     let spec = NetworkBackendSpec {
         outbound_disabled: false,
         socket_path: net_sock.clone(),
-        allow_net: Vec::new(),
+        allow_net: Default::default(),
         secrets: Vec::new(),
         ca_cert_pem: None,
         ca_key_pem: None,
@@ -42,7 +42,7 @@ fn backend_for(
     let config = NetworkBackendConfig {
         outbound_disabled: false,
         socket_path: net_sock,
-        allow_net: Vec::new(),
+        allow_net: Default::default(),
         secrets: Vec::new(),
         ca_dir: dir.path().to_path_buf(),
         rate_limit: Default::default(),

@@ -18,6 +18,11 @@ func (c *Client) nativeBoxID(target string) (string, error) {
 	return c.checkpointOperations().Resolve(target)
 }
 
+// SavedBoxInfo reads the published Box, including edits saved after creation.
+func (c *Client) SavedBoxInfo(ctx context.Context, target string) (*sdk.BoxInfo, error) {
+	return c.nativeBoxInfo(ctx, target)
+}
+
 func (c *Client) nativeBoxInfo(ctx context.Context, target string) (*sdk.BoxInfo, error) {
 	id, err := c.nativeBoxID(target)
 	if err != nil {

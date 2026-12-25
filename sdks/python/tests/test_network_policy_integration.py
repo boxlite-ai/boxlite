@@ -9,6 +9,21 @@ import boxlite
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
+async def test_simple_box_denials(shared_runtime):
+    rules = ["example.org:443"]
+    async with boxlite.SimpleBox(
+        runtime=shared_runtime,
+        image="alpine:latest",
+        cmd=["sleep", "300"],
+        network=boxlite.NetworkSpec(
+            outbound=boxlite.OutboundNetworkSpec(deny_net=rules)
+        ),
+    ) as box:
+        assert (await box.info()).network.outbound.deny_net == rules
+        await box.network.update_outbound(boxlite.OutboundNetworkSpec(deny_net=[]))
+        assert not (await box.info()).network.outbound.deny_net
+
+
 async def test_network_policy_live_traffic_and_restart(shared_runtime):
     marker = "boxlite-policy-probe"
 
@@ -68,6 +83,25 @@ async def test_network_policy_live_traffic_and_restart(shared_runtime):
         await replace()
         assert await probe(timeout=5)
         assert (await box.info()).state.pid == pid
+
+        blocked = [f"192.168.127.254:{port}"]
+        await box.network.update_outbound(
+            boxlite.OutboundNetworkSpec(allow_net=blocked, deny_net=blocked)
+        )
+        assert not await probe()
+        for mode in ("disabled", "enabled"):
+            await box.network.update_outbound(
+                boxlite.OutboundNetworkSpec(mode=mode, deny_net=blocked)
+            )
+            assert (await box.info()).network.outbound.deny_net == blocked
+        assert not await probe()
+        await box.stop()
+        box = await shared_runtime.get(box_id)
+        await box.start()
+        assert (await box.info()).network.outbound.deny_net == blocked
+        assert not await probe()
+        await box.network.update_outbound(boxlite.OutboundNetworkSpec(deny_net=[]))
+        assert await probe(timeout=5)
 
         await replace(rules=["example.invalid"])
         await box.stop()

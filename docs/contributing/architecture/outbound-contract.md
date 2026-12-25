@@ -164,9 +164,11 @@ capabilities and the Guest link separately.
 
 ## Configuration boundary
 
-The current policy shape is `{ "mode": "enabled" | "disabled", "allow_net": [...] }`.
-An omitted `allow_net` has the existing empty-list meaning; disabled mode rejects a nonempty allowlist.
-This foundation preserves the current rule grammar and does not increase rule limits or enable IPv6 forwarding.
+Use `mode`, `allow_net` and `deny_net` for [outbound policies](../../guides/networking.md#reading-and-editing-rules).
+Each list accepts 64 rules. An omitted allowlist means empty, and disabled mode rejects nonempty allows.
+
+An update that omits `deny_net` requires confirmation that neither installed nor saved policy has active denials.
+Send an explicit empty list to clear denials. Persist that marker for port or IPv6 allows so startup can distinguish them from historical rules.
 
 Configuration contains user policy only.
 Application status, platform constraints, and proxy authentication material belong outside the public policy object.
@@ -227,7 +229,7 @@ sequenceDiagram
         G-->>B: Success
     else Missing reply after dispatch
         B->>G: Read installed policy once
-        G-->>B: Matching mode and ordered allowlist
+        G-->>B: Matching mode and both ordered rule lists
     end
     B->>S: One autocommit UPDATE
     alt Save confirmed
@@ -252,7 +254,7 @@ sequenceDiagram
 ```
 
 An explicit proxy rejection ends the update. After a lost PUT reply, the client
-checks the installed mode and complete ordered allowlist once. A mismatch,
+checks the installed mode and both ordered rule lists once. A mismatch,
 unavailable response or failed read stops the update before persistence.
 
 Outbound update preflight and persistence run on blocking workers. Box details
@@ -275,6 +277,21 @@ Do not infer rollback from a timeout or replay a pending write on restart.
 Cloud invalidates lookup keys after success or an unknown commit. Only confirmed
 rows supply timestamps for admission cache updates. A failed cache delete can
 leave old details visible until the 10-second cache entry expires.
+
+### Checkpoint and migration
+
+Cloud takes the expected mode and rules from the checkpoint environment or
+the locked migration source. Ordinary allows travel separately from the
+extended payload. The target journal freezes those values across retries.
+
+Disk import validates the archive and the stopped candidate. A full checkpoint
+requires ordinary rules and a memory-capable Runner. Its saved outbound block
+overrides the network device retained for memory restoration.
+
+Before publication, the Runner verifies the restore key, native ID, absence
+of a live PID and effective policy. A configured candidate is eligible only for
+a full checkpoint with a pending memory restore. A retry after a lost reply
+uses the same checks before replacing the predecessor.
 
 ### Traffic during a change
 

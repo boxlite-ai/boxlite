@@ -10,6 +10,7 @@ extern enum BoxliteErrorCode boxlite_internal_runner_create(
 extern enum BoxliteErrorCode boxlite_internal_runner_restore(
     CBoxliteRuntime*, const char*, const char*, const char*, CRuntimeImportCb, void*, CBoxliteError*);
 extern bool boxlite_internal_runner_matches_restore(CBoxHandle*, const char*);
+extern bool boxlite_internal_runner_restore_state(CBoxHandle*, const char*, bool*);
 */
 import "C"
 import (
@@ -87,4 +88,21 @@ func (b *Box) RunnerMatchesRestore(key string) bool {
 	origin := toCString(key)
 	defer C.free(unsafe.Pointer(origin))
 	return bool(C.boxlite_internal_runner_matches_restore(handle, origin))
+}
+
+// RunnerRestoreState verifies provenance and reads the pending-memory flag together.
+func (b *Box) RunnerRestoreState(key string) (pending, verified bool) {
+	if validateArchiveArgument(key, "restore key", false) != nil {
+		return false, false
+	}
+	handle, release, err := b.acquire()
+	if err != nil {
+		return false, false
+	}
+	defer release()
+	origin := toCString(key)
+	defer C.free(unsafe.Pointer(origin))
+	var memory C.bool
+	ok := C.boxlite_internal_runner_restore_state(handle, origin, &memory)
+	return bool(memory), bool(ok)
 }

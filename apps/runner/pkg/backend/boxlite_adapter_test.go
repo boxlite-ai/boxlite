@@ -16,9 +16,23 @@ import (
 	"testing"
 
 	sdk "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
+	"github.com/boxlite-ai/runner/pkg/storage"
+	"github.com/google/uuid"
 )
+
+type adapterDownload struct {
+	storage.ArchiveStore
+	data      []byte
+	downloads int
+}
+
+func (s *adapterDownload) Download(_ context.Context, _ string, path string) error {
+	s.downloads++
+	return os.WriteFile(path, s.data, 0600)
+}
 
 func TestBoxliteAdapterExportCheckpoint(t *testing.T) {
 	client, err := blclient.NewClient(t.Context(), blclient.ClientConfig{HomeDir: t.TempDir()})
@@ -37,6 +51,48 @@ func TestBoxliteAdapterExportCheckpoint(t *testing.T) {
 	if err := client.ImportBox(t.Context(), boxID, writeStoppedBoxArchive(t, image)); err != nil {
 		t.Fatal(err)
 	}
+
+	t.Run("extended disk migration and redelivery", func(t *testing.T) {
+		a := NewBoxliteAdapter(client)
+		p := &dto.OutboundNetworkPolicy{Mode: "enabled", AllowNet: []string{"example.org:443"}, DenyNet: []string{"blocked.org"}}
+		path := stoppedArchive(t, image, true)
+		if err := a.ValidateDisk(path, p); err != nil {
+			t.Fatal(err)
+		}
+		const target = "extended-migration"
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := &adapterDownload{data: data}
+		artifacts := checkpoint.Artifacts{Root: t.TempDir()}
+		id := uuid.NewString()
+		req := checkpoint.RestoreRequest{
+			OperationID: id, Sequence: 1, Target: target, Mode: "create", Outbound: p,
+			PlatformEnv: map[string]string{"BOXLITE_BOX_ID": target},
+			Archive: checkpoint.Artifact{
+				Reference:      checkpoint.Reference{CheckpointID: id, ExportJobID: uuid.NewString(), SourceBoxID: target, ArcPath: "gs://bucket/migrations/disk.boxlite"},
+				SourceNativeID: "source-native", PinnedImage: image, SizeBytes: int64(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256(data)),
+			},
+		}
+		restore := func() error {
+			_, err := a.RestoreCheckpoint(t.Context(), req, uuid.NewString(), artifacts, store)
+			return err
+		}
+		for range 2 {
+			if err := restore(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		info, err := a.SavedBoxInfo(t.Context(), target)
+		if err != nil || info == nil || !p.Matches(info.Network) {
+			t.Fatalf("stored network after import: %v", err)
+		}
+		p.DenyNet = []string{"other.org"}
+		if a.ValidateDisk(path, p) == nil || restore() == nil || store.downloads != 1 {
+			t.Fatal("accepted mismatched disk or target")
+		}
+	})
 
 	t.Run("disk export", func(t *testing.T) {
 		dest := filepath.Join(t.TempDir(), "capture")
@@ -104,6 +160,11 @@ func TestBoxliteAdapterExportCheckpointRejectsInvalidKindWithoutRuntime(t *testi
 // without pulling an image or booting a VM.
 func writeStoppedBoxArchive(t *testing.T, image string) string {
 	t.Helper()
+	return stoppedArchive(t, image, false)
+}
+
+func stoppedArchive(t *testing.T, image string, extended bool) string {
+	t.Helper()
 	const cluster = 1 << 16
 	disk := make([]byte, 4*cluster)
 	binary.BigEndian.PutUint32(disk[0:4], 0x514649fb)
@@ -118,7 +179,12 @@ func writeStoppedBoxArchive(t *testing.T, image string) string {
 	for i := range 4 {
 		binary.BigEndian.PutUint16(disk[2*cluster+2*i:], 1)
 	}
-	manifest := fmt.Appendf(nil, `{"version":3,"box_name":"source","image":%q,"box_options":{"rootfs":{"Image":%q},"cpus":1,"memory_mib":128,"detach":true,"auto_delete":0},"guest_disk_checksum":"","container_disk_checksum":"sha256:%x","exported_at":"2026-01-01T00:00:00Z"}`, image, image, sha256.Sum256(disk))
+	format, network := `"version":3`, ""
+	if extended {
+		format = `"format":"disk","format_version":8`
+		network = `"network":{"Enabled":{"allow_net":["example.org:443"]}},"deny_net":["blocked.org"],`
+	}
+	manifest := fmt.Appendf(nil, `{%s,"box_name":"source","image":%q,"box_options":{%s"rootfs":{"Image":%q},"cpus":1,"memory_mib":128,"detach":true,"auto_delete":0},"guest_disk_checksum":"","container_disk_checksum":"sha256:%x","exported_at":"2026-01-01T00:00:00Z"}`, format, image, network, image, sha256.Sum256(disk))
 
 	path := filepath.Join(t.TempDir(), "source.boxlite")
 	file, err := os.Create(path)

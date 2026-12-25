@@ -10,20 +10,30 @@ import (
 	"fmt"
 	"reflect"
 
+	sdk "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/storage"
 	"github.com/google/uuid"
 )
 
+// OrdinaryOutbound carries historical allow rules without a deny-list marker.
+type OrdinaryOutbound struct {
+	Mode     sdk.NetworkMode `json:"mode"`
+	AllowNet []string        `json:"allow_net"`
+}
+
 // RestoreRequest is immutable across job attempts. The control plane gives a
 // new logical operation a higher target sequence, not merely a new job ID.
 type RestoreRequest struct {
-	OperationID string            `json:"operationId"`
-	Sequence    int64             `json:"targetSequence"`
-	Target      string            `json:"targetBoxId"`
-	Mode        string            `json:"mode"`
-	Kind        string            `json:"kind,omitempty"`
-	Archive     Artifact          `json:"archive"`
-	PlatformEnv map[string]string `json:"platformEnv"`
+	Ordinary    *OrdinaryOutbound          `json:"ordinaryOutbound,omitempty"`
+	Outbound    *dto.OutboundNetworkPolicy `json:"outbound,omitempty"`
+	OperationID string                     `json:"operationId"`
+	Sequence    int64                      `json:"targetSequence"`
+	Target      string                     `json:"targetBoxId"`
+	Mode        string                     `json:"mode"`
+	Kind        string                     `json:"kind,omitempty"`
+	Archive     Artifact                   `json:"archive"`
+	PlatformEnv map[string]string          `json:"platformEnv"`
 }
 
 func (r RestoreRequest) CandidateName() string { return "checkpoint-" + r.OperationID }
@@ -42,6 +52,12 @@ func (r RestoreRequest) withNormalizedKinds() RestoreRequest {
 }
 
 func (r RestoreRequest) validate() error {
+	if r.Ordinary != nil && (r.Outbound != nil || r.Ordinary.AllowNet == nil || r.expectedPolicy().Validate() != nil) {
+		return fmt.Errorf("invalid ordinary checkpoint policy")
+	}
+	if r.Outbound != nil && (r.Archive.NormalizedKind() != KindDisk || !r.Outbound.Complete() || r.Outbound.Validate() != nil) {
+		return fmt.Errorf("invalid extended checkpoint policy")
+	}
 	id, err := uuid.Parse(r.OperationID)
 	if err != nil || id.String() != r.OperationID || r.Sequence <= 0 || r.Sequence > 1<<53-1 || r.Target == "" {
 		return fmt.Errorf("invalid checkpoint operation identity")
@@ -68,9 +84,11 @@ func (r RestoreRequest) validate() error {
 }
 
 type NativeBox struct {
-	ID    string
-	State string
-	PID   int
+	PendingMemory bool
+	Network       *sdk.NetworkInfo
+	ID            string
+	State         string
+	PID           int
 }
 
 type RecoveryBackend interface {
@@ -185,7 +203,7 @@ func (r Restorer) restore(ctx context.Context, lease *TargetLease, request Resto
 			record.PredecessorID = current.ID
 		}
 	} else if record.Stage == "accepted" {
-		if current == nil || current.ID != record.AcceptedID {
+		if current == nil || current.ID != record.AcceptedID || !request.matchesPolicy(current) {
 			return RestoreResult{}, fmt.Errorf("accepted checkpoint target was replaced or removed")
 		}
 		return result(*record), nil
@@ -224,13 +242,29 @@ func (r Restorer) restore(ctx context.Context, lease *TargetLease, request Resto
 			return RestoreResult{}, err
 		}
 		download.RestoreKey = request.RestoreKey()
+		download.Expected = request.expectedPolicy()
 		nativeID, importErr := r.Backend.Import(ctx, download, request.PlatformEnv, candidateName)
 		if importErr != nil {
 			return RestoreResult{}, fmt.Errorf("checkpoint import failed; original box retained: %w", importErr)
 		}
-		candidate = &NativeBox{ID: nativeID, State: "stopped"}
+		candidate, err = r.Backend.Lookup(ctx, candidateName, request.RestoreKey())
+		if err != nil {
+			return RestoreResult{}, fmt.Errorf("cannot verify imported candidate: %w", err)
+		}
+		if candidate == nil || candidate.ID != nativeID {
+			return RestoreResult{}, fmt.Errorf("cannot verify imported candidate")
+		}
 	}
-	if candidate.ID == "" || candidate.ID == record.PredecessorID || candidate.PID != 0 || candidate.State != "stopped" {
+	if !request.matchesPolicy(candidate) {
+		return RestoreResult{}, fmt.Errorf("checkpoint candidate outbound mismatch")
+	}
+	full := request.Archive.NormalizedKind() == KindFull
+	expectedState := "stopped"
+	if full {
+		expectedState = "configured"
+	}
+	if candidate.ID == "" || candidate.ID == record.PredecessorID || candidate.PID != 0 ||
+		candidate.State != expectedState || candidate.PendingMemory != full {
 		return RestoreResult{}, fmt.Errorf("checkpoint import returned an invalid native identity")
 	}
 	// Publish only a completed import. If synchronization fails after rename,
@@ -242,10 +276,28 @@ func (r Restorer) restore(ctx context.Context, lease *TargetLease, request Resto
 	return r.finish(ctx, lease, record)
 }
 
+func (r RestoreRequest) expectedPolicy() *dto.OutboundNetworkPolicy {
+	if r.Ordinary != nil {
+		return &dto.OutboundNetworkPolicy{Mode: r.Ordinary.Mode, AllowNet: r.Ordinary.AllowNet, Unmarked: true}
+	}
+	return r.Outbound
+}
+
+func (r RestoreRequest) matchesPolicy(box *NativeBox) bool {
+	policy := r.expectedPolicy()
+	if policy == nil {
+		return box.Network == nil || box.Network.Outbound.DenyNet == nil
+	}
+	return policy.Matches(box.Network)
+}
+
 func (r Restorer) finish(ctx context.Context, lease *TargetLease, record *restoreRecord) (RestoreResult, error) {
 	current, err := r.Backend.Lookup(ctx, record.Request.Target, "")
-	if err != nil || current == nil || current.ID != record.AcceptedID {
+	if err != nil {
 		return RestoreResult{}, fmt.Errorf("published checkpoint target is unavailable: %w", err)
+	}
+	if current == nil || current.ID != record.AcceptedID || !record.Request.matchesPolicy(current) {
+		return RestoreResult{}, fmt.Errorf("published checkpoint target does not match the accepted import")
 	}
 	if record.PredecessorID != "" {
 		previous, err := r.Backend.Lookup(ctx, record.PredecessorID, "")

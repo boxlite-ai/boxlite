@@ -41,13 +41,14 @@ func TestIntegrationCreateBoxIdempotentOnReplay(t *testing.T) {
 	t.Cleanup(func() { _ = client.Close() })
 
 	createDto := dto.CreateBoxDTO{
-		Id:           "replay-idempotency-box",
-		Image:        "alpine:latest",
-		OsUser:       "root",
-		CpuQuota:     cpuQuota(1),
-		MemoryQuota:  1,
-		StorageQuota: 1,
-		SkipStart:    boolPtr(true),
+		Id:              "replay-idempotency-box",
+		Image:           "alpine:latest",
+		OsUser:          "root",
+		CpuQuota:        cpuQuota(1),
+		MemoryQuota:     1,
+		StorageQuota:    1,
+		SkipStart:       boolPtr(true),
+		OutboundEnabled: boolPtr(true),
 	}
 
 	firstID, _, err := client.Create(ctx, createDto)
@@ -62,6 +63,10 @@ func TestIntegrationCreateBoxIdempotentOnReplay(t *testing.T) {
 	secondID, _, err := client.Create(ctx, createDto)
 	if err != nil {
 		t.Fatalf("replayed Create must adopt the existing box, got error: %v", err)
+	}
+	createDto.OutboundDenyNet = []string{"example.org:443"}
+	if _, _, err := client.Create(ctx, createDto); err == nil {
+		t.Fatal("adopted a Box without the requested denial")
 	}
 	if secondID != firstID {
 		t.Fatalf("replayed Create must return the same container id: first=%q second=%q", firstID, secondID)

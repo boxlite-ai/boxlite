@@ -30,7 +30,8 @@ impl BoxImpl {
             let state = runtime.box_manager.update_box(&id)?;
             options.disk_size_gb = state.disk_size_gb.or(options.disk_size_gb);
             state.apply_cpu_allocation(&mut options)?;
-            if let Some(policy) = state.outbound_policy {
+            if let Some(mut policy) = state.outbound_policy {
+                options.deny_net = policy.deny_net.take();
                 options.network = policy.try_into()?;
             }
             if caps.persisted_mounts {

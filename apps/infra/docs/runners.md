@@ -267,10 +267,10 @@ MTU.
 
 Verify both allowed and denied TCP and UDP traffic on the pinned kernel.
 
-The host probe checks the expected kernel, an assigned source in the managed
-/64 and a live route on the Runner interface. A retained Box kernel is checked
-separately. Rebuild incompatible
-warm Boxes before returning hosts to service.
+The Runner advertises `extended_dual_stack` only after it detects the expected
+kernel, an assigned source in the managed /64 and a live route on its interface.
+The retained Box kernel is checked separately. Rebuild incompatible warm Boxes
+before returning hosts to service.
 
 For existing hosts, verify that both service startup and upgrades supply
 the generated network scope. An old startup script can drop the settings

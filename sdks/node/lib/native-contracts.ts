@@ -290,6 +290,7 @@ export interface JsNetworkSpec {
 export interface JsOutboundNetworkSpec {
   mode: "enabled" | "disabled";
   allowNet?: string[];
+  denyNet?: string[];
 }
 
 export interface JsInboundNetworkSpec {
@@ -467,6 +468,7 @@ export interface JsPublishedPort {
 export interface JsOutboundNetworkInfo {
   mode: "enabled" | "disabled";
   allowNet: string[];
+  denyNet?: string[];
 }
 
 export interface JsInboundNetworkInfo {
@@ -700,10 +702,7 @@ export interface JsNetworkHandle {
     mode: "enabled" | "disabled";
     allowNet?: string[];
   }): Promise<void>;
-  updateOutbound(spec: {
-    mode: "enabled" | "disabled";
-    allowNet?: string[];
-  }): Promise<void>;
+  updateOutbound(spec: JsOutboundNetworkSpec): Promise<void>;
   /** Prepare a one-shot tunnel to a TCP service inside the box.
    * Invalid argument types throw synchronously at the native boundary. */
   tunnel(

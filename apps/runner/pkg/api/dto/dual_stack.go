@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,19 @@ import (
 const DualStackCapability = "extended_dual_stack"
 const networkEnv = "BOXLITE_GCP_NETWORK"
 const kernelDigest = "3c6cfc8015a1ba05cebabecd37967d665f2a0f81424b69f8d43d6e87feaceb92"
+
+func (p OutboundNetworkPolicy) RequiresNativeIPv6() bool {
+	native := func(rule string) bool {
+		host := strings.TrimSpace(rule)
+		if strings.HasPrefix(host, "[") {
+			host, _, _ = strings.Cut(host[1:], "]")
+		}
+		ip, _, _ := strings.Cut(host, "/")
+		addr, err := netip.ParseAddr(ip)
+		return err == nil && addr.Unmap().Is6()
+	}
+	return slices.ContainsFunc(p.AllowNet, native) || slices.ContainsFunc(p.DenyNet, native)
+}
 
 type networkScope struct {
 	Version  int          `json:"version"`
@@ -175,4 +189,12 @@ func probeDualStack() bool {
 		}
 	}
 	return matches == 1
+}
+
+func LiveCapabilities(compiled []string) []string {
+	result := slices.DeleteFunc(slices.Clone(compiled), func(s string) bool { return s == DualStackCapability })
+	if slices.Contains(result, ExtendedOutboundCapability) && DualStackReady() {
+		result = append(result, DualStackCapability)
+	}
+	return result
 }

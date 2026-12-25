@@ -68,7 +68,7 @@ class IsNetworkAllowEntryConstraint implements ValidatorConstraintInterface {
   }
 
   defaultMessage(): string {
-    return 'each allow_net entry must be an IPv4 address, IPv4 CIDR, hostname, or wildcard hostname'
+    return 'each rule must be an IP, CIDR or hostname with an optional port'
   }
 }
 
@@ -87,13 +87,20 @@ export class OutboundNetworkSpecDto {
   @IsIn(['enabled', 'disabled'])
   mode: 'enabled' | 'disabled'
 
-  @IsOptional()
+  @ValidateIf((_, value) => value !== undefined)
   @IsArray()
   @ArrayMaxSize(MAX_NETWORK_ALLOW_LIST_ENTRIES)
   @IsString({ each: true })
   @Validate(IsNetworkAllowEntryConstraint, { each: true })
   @Validate(IsOutboundPolicyCombinationConstraint)
   allow_net?: string[]
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsArray()
+  @ArrayMaxSize(MAX_NETWORK_ALLOW_LIST_ENTRIES)
+  @IsString({ each: true })
+  @Validate(IsNetworkAllowEntryConstraint, { each: true })
+  deny_net?: string[]
 }
 
 // Rejects any non-empty inbound allowlist: no layer enforces it yet (the

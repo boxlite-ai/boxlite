@@ -47,6 +47,18 @@ export function outboundJobFields(box: NetworkFields) {
   }
 }
 
+// Ordinary restore expectations must not opt a job into extended placement.
+export function restoreOutboundFields(box: NetworkFields) {
+  if (requiresExtendedOutbound(box)) return outboundJobFields(box)
+  const enabled = box.outboundEnabled !== false
+  return {
+    ordinaryOutbound: {
+      mode: enabled ? 'enabled' : 'disabled',
+      allow_net: enabled ? (box.outboundAllowNet ?? []) : [],
+    },
+  }
+}
+
 export function supportsExtendedOutbound(
   runner: Pick<Runner, 'apiVersion' | 'capabilities'>,
   box?: NetworkFields,

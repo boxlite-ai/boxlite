@@ -106,6 +106,12 @@ func run() int {
 		defer telemetry.ShutdownTracer(logger, tp)
 	}
 
+	if cfg.ApiVersion == 2 {
+		if err := rundto.ValidateNetworkScope(); err != nil {
+			logger.Error("Invalid Runner network settings", "error", err)
+			return 2
+		}
+	}
 	boxliteClient, err := blclient.NewClient(ctx, buildBoxliteClientConfig(cfg, logger))
 	if err != nil {
 		logger.Error("Error creating BoxLite client", "error", err)

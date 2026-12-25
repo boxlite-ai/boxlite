@@ -1,0 +1,246 @@
+//! Opt-in test against listeners owned by this process on the Runner host.
+#![cfg(all(feature = "native", feature = "rest"))]
+
+use boxlite::{
+    BoxCommand, BoxOptions, BoxStatus, BoxliteOptions, BoxliteRestOptions, BoxliteRuntime,
+    CheckpointState, LiteBox, OutboundNetworkConfig, RootfsSpec,
+};
+use boxlite_test_utils::home::PerTestBoxHome;
+use std::{
+    env,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
+    time::timeout,
+};
+
+const PROBE: &str = r#"
+import socket, sys
+address, port, protocol, expected, marker = sys.argv[1:]
+family = socket.AF_INET6 if ':' in address else socket.AF_INET
+kind = socket.SOCK_DGRAM if protocol == 'udp' else socket.SOCK_STREAM
+with socket.socket(family, kind) as s:
+    s.settimeout(2)
+    try:
+        s.connect((address, int(port)))
+        s.sendall(marker.encode())
+        reply = s.recv(64)
+    except (TimeoutError, ConnectionError):
+        reply = b''
+    assert (reply == marker.encode()) == (expected == 'true'), (address, port, protocol, reply)
+"#;
+
+struct Peer {
+    tcp: TcpListener,
+    udp: UdpSocket,
+    port: u16,
+}
+
+impl Peer {
+    async fn bind(ip: IpAddr) -> Self {
+        let tcp = TcpListener::bind((ip, 0)).await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let udp = UdpSocket::bind((ip, port)).await.unwrap();
+        Self { tcp, udp, port }
+    }
+
+    async fn probe(&self, bx: &LiteBox, ip: IpAddr, protocol: &str, allowed: bool) {
+        let marker = uuid::Uuid::new_v4().simple().to_string();
+        let guest = async {
+            let command = BoxCommand::new("python3").args(vec![
+                "-c".to_owned(),
+                PROBE.to_owned(),
+                ip.to_string(),
+                self.port.to_string(),
+                protocol.to_owned(),
+                allowed.to_string(),
+                marker.clone(),
+            ]);
+            let result = bx.exec(command).await.unwrap().wait().await.unwrap();
+            assert_eq!(
+                result.exit_code, 0,
+                "{protocol} {ip}:{} allowed={allowed}",
+                self.port
+            );
+        };
+        let receive = async {
+            let mut bytes = [0; 32];
+            let source = if protocol == "udp" {
+                let (len, addr) = self.udp.recv_from(&mut bytes).await.unwrap();
+                assert_eq!(len, bytes.len());
+                self.udp.send_to(&bytes, addr).await.unwrap();
+                addr
+            } else {
+                let (mut stream, addr) = self.tcp.accept().await.unwrap();
+                stream.read_exact(&mut bytes).await.unwrap();
+                stream.write_all(&bytes).await.unwrap();
+                addr
+            };
+            assert_eq!(source.is_ipv4(), ip.to_canonical().is_ipv4());
+            assert_eq!(bytes.as_slice(), marker.as_bytes());
+            eprintln!("{protocol} {ip}:{} received from {source}", self.port);
+        };
+        if allowed {
+            tokio::join!(guest, receive);
+        } else {
+            // Cover the entire guest operation and a late delivery after its exit.
+            tokio::select! {
+                biased;
+                _ = receive => panic!("denied {protocol} delivered to {ip}:{}", self.port),
+                _ = async { guest.await; tokio::time::sleep(Duration::from_millis(150)).await; } => {}
+            }
+        }
+    }
+}
+
+async fn check(
+    bx: &LiteBox,
+    policy: &OutboundNetworkConfig,
+    peers: &[(IpAddr, [Peer; 2])],
+    denied: usize,
+) {
+    let actual = bx.info().await.unwrap().network.unwrap().outbound;
+    assert_eq!(actual.mode, policy.mode);
+    assert_eq!(actual.allow_net, policy.allow_net);
+    assert_eq!(actual.deny_net, policy.deny_net);
+    for (ip, pair) in peers {
+        for (index, peer) in pair.iter().enumerate() {
+            for protocol in ["tcp", "udp"] {
+                peer.probe(bx, *ip, protocol, index != denied).await;
+                if let IpAddr::V4(v4) = ip {
+                    peer.probe(
+                        bx,
+                        IpAddr::V6(v4.to_ipv6_mapped()),
+                        protocol,
+                        index != denied,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+async fn stop(rt: &BoxliteRuntime, bx: &LiteBox) {
+    bx.stop().await.unwrap();
+    while rt.get_info(bx.id().as_str()).await.unwrap().unwrap().status != BoxStatus::Stopped {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn exercise(mode: &str, connect: impl Fn() -> BoxliteRuntime) {
+    let rt = connect();
+    let v4: Ipv4Addr = env::var("BOXLITE_TEST_PEER4").unwrap().parse().unwrap();
+    let v6: Ipv6Addr = env::var("BOXLITE_TEST_PEER6").unwrap().parse().unwrap();
+    let mut peers = vec![];
+    for ip in [IpAddr::V4(v4), IpAddr::V6(v6)] {
+        peers.push((ip, [Peer::bind(ip).await, Peer::bind(ip).await]));
+    }
+    let policy = |denied: usize| OutboundNetworkConfig {
+        allow_net: vec![v4.to_string(), v6.to_string()],
+        deny_net: Some(vec![
+            format!("{v4}:{}", peers[0].1[denied].port),
+            format!("[{v6}]:{}", peers[1].1[denied].port),
+        ]),
+        ..Default::default()
+    };
+    let bx = rt
+        .create(
+            BoxOptions {
+                rootfs: RootfsSpec::Image(env::var("BOXLITE_E2E_IMAGE").unwrap()),
+                auto_delete: Some(0),
+                detach: mode == "embedded",
+                deny_net: policy(0).deny_net,
+                network: boxlite::NetworkSpec::Enabled {
+                    allow_net: policy(0).allow_net,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let id = bx.id().to_string();
+    bx.start().await.unwrap();
+    check(&bx, &policy(0), &peers, 0).await;
+    bx.network().update_outbound(policy(1)).await.unwrap();
+    check(&bx, &policy(1), &peers, 1).await;
+    let pid = bx.info().await.unwrap().pid;
+    drop(bx);
+    drop(rt);
+    // Reconnect while the VM is live. REST reconnects the client, whereas
+    // embedded mode also drops the local Runtime and adopts the detached VM.
+    let rt = connect();
+    let adopted = rt.get(&id).await.unwrap().unwrap();
+    let info = adopted.info().await.unwrap();
+    assert_eq!(info.status, BoxStatus::Running);
+    if mode == "embedded" {
+        assert!(pid.is_some());
+        assert_eq!(pid, info.pid);
+    }
+    check(&adopted, &policy(1), &peers, 1).await;
+    stop(&rt, &adopted).await;
+    drop(adopted);
+    let restarted = rt.get(&id).await.unwrap().unwrap();
+    restarted.start().await.unwrap();
+    check(&restarted, &policy(1), &peers, 1).await;
+    stop(&rt, &restarted).await;
+    if mode == "cloud" {
+        let archives = rt.checkpoints();
+        let checkpoint = archives
+            .create(&id, Some(format!("dual-{id}")))
+            .await
+            .unwrap();
+        loop {
+            let state = archives.get(&checkpoint.id).await.unwrap();
+            match state.state {
+                CheckpointState::Creating => tokio::time::sleep(Duration::from_secs(1)).await,
+                CheckpointState::Ready => break,
+                _ => panic!("checkpoint failed: {:?}", state.error_reason),
+            }
+        }
+        let copy = rt
+            .create(
+                BoxOptions {
+                    rootfs: RootfsSpec::Checkpoint(checkpoint.id.clone()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(copy.id(), restarted.id());
+        copy.start().await.unwrap();
+        check(&copy, &policy(1), &peers, 1).await;
+        rt.remove(copy.id().as_str(), true).await.unwrap();
+        archives.remove(&checkpoint.id, false).await.unwrap();
+    }
+    rt.remove(&id, mode != "embedded").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires dual-stack host and controlled peers"]
+async fn dual_stack_local_peers() {
+    let home = PerTestBoxHome::new();
+    let mode = env::var("BOXLITE_TEST_PATH").unwrap();
+    let connect = || {
+        match mode.as_str() {
+            "embedded" => BoxliteRuntime::new(BoxliteOptions {
+                home_dir: home.path.clone(),
+                ..Default::default()
+            }),
+            "serve" | "cloud" => BoxliteRuntime::rest(
+                BoxliteRestOptions::new(env::var("BOXLITE_E2E_URL").unwrap())
+                    .with_api_key(env::var("BOXLITE_E2E_API_KEY").unwrap()),
+            ),
+            _ => panic!("choose embedded, serve or cloud"),
+        }
+        .unwrap()
+    };
+    timeout(Duration::from_secs(300), exercise(&mode, connect))
+        .await
+        .unwrap();
+}

@@ -171,13 +171,16 @@ func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target, key string
 	if err != nil {
 		return nil, err
 	}
+	var pendingMemory bool
 	if key != "" {
 		bx, err := n.client.runtime.Get(ctx, info.ID)
 		if err != nil {
 			return nil, err
 		}
 		defer bx.Close()
-		if info.Name != target || bx.ID() != info.ID || !bx.RunnerMatchesRestore(key) {
+		var verified bool
+		pendingMemory, verified = bx.RunnerRestoreState(key)
+		if info.Name != target || bx.ID() != info.ID || !verified {
 			return nil, fmt.Errorf("cannot verify checkpoint candidate %s for this restore", info.ID)
 		}
 		if n.migration {
@@ -186,7 +189,7 @@ func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target, key string
 			}
 		}
 	}
-	return &checkpoint.NativeBox{ID: info.ID, State: string(info.State), PID: info.PID}, nil
+	return &checkpoint.NativeBox{ID: info.ID, State: string(info.State), PID: info.PID, Network: info.Network, PendingMemory: pendingMemory}, nil
 }
 
 func (c *Client) unpublishedCheckpoint(ctx context.Context, lease *checkpoint.TargetLease) (*checkpoint.NativeBox, error) {

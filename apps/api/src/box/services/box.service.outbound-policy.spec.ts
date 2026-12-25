@@ -33,6 +33,16 @@ describe('BoxService outbound policy replacement', () => {
     expect(send).not.toHaveBeenCalled()
   })
 
+  it('allows disabling outbound with saved IPv6 denies after route loss', async () => {
+    const send = jest.spyOn(networkPolicy, 'setRunnerOutbound').mockResolvedValue(undefined)
+    const runner = { id: 'runner1', apiVersion: '2', capabilities: ['extended-outbound'] }
+    const { service, locked } = fixture(runner)
+    Object.assign(locked, { outboundDenyNet: ['2001:db8::1'] })
+    const policy = { mode: 'disabled' as const, allow_net: [], deny_net: ['2001:db8::1'] }
+    await service.setOutboundNetwork('box1', policy, 'org1')
+    expect(send).toHaveBeenCalledWith(runner, 'box1', policy)
+  })
+
   it('resolves the name and applies the policy through the box runner', async () => {
     const send = jest.spyOn(networkPolicy, 'setRunnerOutbound').mockResolvedValue(undefined)
     const { service, boxRepository, runnerService } = fixture()

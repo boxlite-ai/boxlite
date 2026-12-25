@@ -6,6 +6,32 @@ These cases use the real REST API, proxy, runner and guest. A direct WebSocket
 upgrade and a raw CONNECT are distinct entrances; WebSocket inside an SDK
 CONNECT does not stand in for the direct proxy path.
 
+## Local dual-stack peers
+
+Run `make test:integration:dual-stack` on the same isolated host as the
+Runtime or v2 Runner. Start it with `BOXLITE_GUEST_DUAL_STACK=1` and
+use a Guest image with Python 3 in `BOXLITE_E2E_IMAGE`.
+
+Set `BOXLITE_TEST_PEER4` and `BOXLITE_TEST_PEER6` to addresses assigned to
+that host and reachable from the Guest. Use a global unicast IPv6 address
+outside the managed subnet. The test opens two ephemeral ports per address,
+so restrict access to the test network.
+
+Choose `BOXLITE_TEST_PATH=embedded`, `serve` or `cloud`. For REST, supply
+`BOXLITE_E2E_URL` and `BOXLITE_E2E_API_KEY` from the local fixture.
+Cloud also requires disk checkpoint storage and admission. For the detached
+VM in embedded mode, use a delegated cgroup v2 scope on Linux. Run
+`systemd-run --user --scope make test:integration:dual-stack` on hosts
+where the login session cannot join the Box cgroup.
+
+[The test](../../src/boxlite/tests/dual_stack.rs) checks TCP and UDP payloads
+at both ends for IPv4, mapped IPv4 and native IPv6. It swaps the blocked
+port and reconnects while the Box is running. Embedded mode recreates the
+Runtime and checks the same PID. Serve and Cloud recreate the REST client.
+All three repeat the probes after stopping and restarting the Box. Cloud also
+creates a new Box from the disk checkpoint and verifies its saved rules
+and traffic.
+
 ## Implemented cases
 
 | Area | Cases | Assertions |
@@ -16,7 +42,8 @@ CONNECT does not stand in for the direct proxy path.
 | Revoke | `test_tunnel_revoke.py` | Public/private new access denied; other port unaffected; idempotence; token rotation invalidates old cookie/token; existing WS/TCP remains usable; revoke works while stopped or inbound-disabled |
 | Lifecycle | `test_preview_lifecycle.py` | Authorization before wake; explicit no-auto-resume rejection; declaration/session survive restart; keep-alive requests reauthorize; SDK forward cannot silently re-prepare; deletion invalidates URI; denied declarations do not wake |
 | Chromium | `test_preview_browser.py` | Accept optional preview warning; real HTTPS cookie storage and attributes; HttpOnly; page/subresource/fetch/same-origin WS; reload without token; no platform credentials in guest echo |
-| Outbound | `test_network_egress.py`, `test_network_updates.py` | Healthy controls; runtime disable/re-enable; full allowlist replacement; process identity preserved; API get/list and SDK handle readback; restart persistence; no-NIC/stopped rejection; invalid create/update input; HTTP Host, wildcard TLS, IPv4 and CIDR |
+| Outbound | `test_network_egress.py`, `test_network_updates.py` | Healthy controls; runtime disable/re-enable; allow/deny overlap, explicit clear and full allowlist replacement; process identity preserved; API get/list and SDK handle readback; restart persistence; no-NIC/stopped rejection; invalid create/update input; HTTP Host, wildcard TLS, IPv4 and CIDR |
+| Checkpoint | `test_checkpoints.py` | Confirm connectivity before denial, export the stopped Box, delete the source, restore into another Box and verify both saved denials and guest traffic before and after clearing |
 | SDK and CLI | `test_sdk_tunnel.py`, `test_node_tunnel.py`, `test_cli_network.py` | Framed HTTP, exact WS echo, concurrent/large transfers and lifecycle; private access/revoke; Node and CLI live policy update/readback; CLI private descriptors consumed through all three proxy entrances; CLI forwarding cannot undo revoke |
 | Harness only | `test_network_harness.py` | Missing/failed probes fail; HTTP does not wait for TLS EOF; complete wrong responses cannot match half-close xfail; Node rejects missing/wrong WS echo; redirects do not change the probe destination; rule probes reject mismatched IPv4/TLS targets |
 
@@ -74,6 +101,14 @@ Probe destinations can be overridden with `BOXLITE_E2E_EGRESS_ALLOWED_URL`,
 `BOXLITE_E2E_EGRESS_IP_URL`. The first two must name different hosts; the
 wildcard target must use HTTPS and a subdomain, and the IP target must use an IPv4 literal.
 Use controlled endpoints when available. An unavailable control fails the run.
+
+For native IPv6, run the restart and Node network cases with a reachable
+IPv6 HTTPS URL, including a nondefault port such as 8443.
+Use a bare address for host rules and brackets for port rules.
+An IPv6 allow without exclusions reads back with an empty denial list.
+
+Run the HTTP Host case separately with a DNS target serving HTTP on port 80.
+Changing the scheme of an HTTPS URL with an explicit port keeps that port.
 
 ## Optional prerequisites and outstanding acceptance
 
