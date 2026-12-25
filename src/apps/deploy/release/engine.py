@@ -1,5 +1,7 @@
 """Single writer for the trusted management host and private Actions runners."""
 import json
+import math
+from urllib.error import HTTPError
 import os
 import subprocess
 import time
@@ -55,13 +57,85 @@ def legacy(request):
 
 
 def new_client(ctx, release_id):
+    if ctx.audit()["entry"] == "local-ultra":
+        from cpctrl.workstation import ReadOnly
+        return ReadOnly()
     return Clients("ultra", candidate.ULTRA_PROJECT, ctx.region, release_id)
+
+
+def preflight(ctx):
+    """Read GCP prerequisites independently of any running API or Autoscaler."""
+    from release.runner_clients import request
+    client = new_client(ctx, str(uuid.uuid4()))
+    root = f"projects/{client.project}"
+    region = f"regions/{client.region}"
+    compute = f"https://compute.googleapis.com/compute/v1/{root}"
+    token = client.token()
+    timings, denied = {}, []
+
+    def read(name, url, fields, **kwargs):
+        start = time.monotonic_ns()
+        try:
+            data = request(url, token, missing=True, fields=fields, **kwargs)
+        except HTTPError as error:
+            if error.code != 403 or name == "project":
+                raise
+            denied.append(name)
+            data = None
+        timings[name] = (time.monotonic_ns() - start) // 1000
+        return data
+
+    project = read("project", f"https://cloudresourcemanager.googleapis.com/v1/{root}",
+                   "projectId,lifecycleState")
+    if not project or project.get("projectId") != client.project or project.get("lifecycleState") != "ACTIVE":
+        raise ValueError("unverified project")
+    checks = {}
+    for name, path in (("network", "global/networks/ultra"), ("subnet", region + "/subnetworks/ultra")):
+        item = read(name, f"{compute}/{path}", "name,id,network" if name == "subnet" else "name,id")
+        if item is not None and (item["name"] != "ultra" or not item["id"] or
+                (name == "subnet" and not item["network"].endswith(f"/{root}/global/networks/ultra"))):
+            raise ValueError("foreign network")
+        checks[name] = item is not None
+    cluster = read("gke", f"https://container.googleapis.com/v1/{root}/locations/{client.region}/clusters/ultra",
+                   "name,status,network")
+    checks["gke"] = bool(cluster and cluster["status"] == "RUNNING" and cluster["name"] == "ultra"
+                         and cluster["network"] in {"ultra", f"{root}/global/networks/ultra"})
+    quotas = read("region", f"{compute}/{region}", "name,quotas")
+    if not quotas or quotas["name"] != client.region:
+        raise ValueError("missing region")
+    matches = [row for row in quotas["quotas"] if row["metric"] == "INSTANCES"]
+    instances = matches[0] if len(matches) == 1 else {}
+    # This is the caller's project-level permission probe. Resource conditions
+    # and Pulumi's impersonated providers still require their own checks.
+    permissions = sorted(f"compute.{kind}.{verb}" for kind in (
+        "networks", "subnetworks", "instances", "disks") for verb in ("get", "create", "delete"))
+    access = read("permissions", f"https://cloudresourcemanager.googleapis.com/v1/{root}:testIamPermissions",
+                  "permissions", method="POST", body={"permissions": permissions})
+    absent = sorted(set(permissions) - set((access or {}).get("permissions", [])))
+    checks["permissions"] = not absent
+    checks["quota"] = (type(instances.get("usage")) in (float, int)
+                       and type(instances.get("limit")) in (float, int)
+                       and math.isfinite(instances["usage"]) and math.isfinite(instances["limit"])
+                       and 0 <= instances["usage"] <= instances["limit"] - 4)
+    for module in sorted(infra.DEPENDENCIES):
+        identity = f"ultra-{module}@{client.project}.iam.gserviceaccount.com"
+        row = read("provider-" + module, f"https://iam.googleapis.com/v1/{root}/serviceAccounts/{identity}",
+                   "email,disabled")
+        checks["provider-" + module] = bool(row and row.get("email") == identity and not row.get("disabled"))
+    missing = [k for k, ok in checks.items() if not ok]
+    return dict(status="BLOCKED" if missing else "VERIFIED", project=client.project, region=client.region,
+                environment=client.env, checks=checks, missing=missing, denied=denied, instances=instances if checks["quota"] else None,
+                project_permissions=dict(checked=permissions, not_confirmed=absent),
+                reason="missing or unready: " + ", ".join(missing) if missing else None, read_us=timings)
 
 
 def preview(ctx, req):
     targets.validate(req)
     scope = ctx.scope(req)
     client = new_client(ctx, req["release_id"])
+    if ctx.audit()["entry"] == "local-ultra":
+        from cpctrl.workstation import preview_network
+        return preview_network(ctx, client, req)
     before = targets.inspect(req, client, ctx.directory)
     now = int(time.time())
     document = dict(version=1, plan_id=str(uuid.uuid4()), scope=scope, request=req,
@@ -161,6 +235,8 @@ def _finish(ctx, receipt, result, owner, fence):
 
 def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None):
     """Hold the same lock for drift checks, durable intent, dispatch and readback."""
+    if ctx.audit()["entry"] == "local-ultra":
+        raise ValueError("read-only local binding")
     started = time.monotonic_ns()
     with state.locked(ctx.directory) as fence:
         acquired = time.monotonic_ns()

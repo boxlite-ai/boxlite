@@ -59,7 +59,8 @@ def runner(request, work, path, client, manifest):
 def source():
     tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
     archive = subprocess.check_output(["git", "archive", "HEAD", "src/apps/infra"])
-    subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "src/apps/infra"], check=True)
+    if subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "src/apps/infra"]).returncode:
+        raise ValueError("Infra sources must match the committed revision")
     return tree, hashlib.sha256(archive).hexdigest()
 
 

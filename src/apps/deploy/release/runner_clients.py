@@ -34,6 +34,13 @@ def request(url, token, *, method="GET", body=None, missing=False, **params):
         raise
 
 
+def access_token():
+    token = subprocess.check_output(
+        ["gcloud", "auth", "print-access-token"], timeout=20, text=True, stderr=subprocess.PIPE).strip()
+    require(token and not any(c.isspace() for c in token), "Invalid bearer token")
+    return token
+
+
 class Clients:
     def __init__(self, env, project, region, release_id):
         if env == "ultra":
@@ -50,8 +57,7 @@ class Clients:
 
     def token(self):
         if self.expires <= time.monotonic():
-            self.access = subprocess.check_output(
-                ["gcloud", "auth", "print-access-token"], timeout=20, text=True).strip()
+            self.access = access_token()
             self.expires = time.monotonic() + 300
         return self.access
 

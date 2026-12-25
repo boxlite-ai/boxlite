@@ -13,15 +13,17 @@ from release import candidate, state
 TRUST = Path("/etc/boxlite/cpctrl")
 PRINCIPAL = r"[a-zA-Z0-9][a-zA-Z0-9_.@+-]{0,127}"
 SECRET = re.compile(r"password|passwd|token|secret|authorization|credential|private.key|connection.string", re.I)
-PRIVATE = re.compile(r"(?i)://[^/\s]*@|bearer\s+|-----BEGIN |(?:token|password|secret)\s*[=:]")
+PRIVATE = re.compile(r"(?i)://[^/\s]*@|bearer\s+|-----BEGIN |(?:token|password|secret|api[_-]?key)\s*[=:]"
+                     r"|[\w.+-]+@[\w.-]+\.[a-z]{2,}|\b(?:gh[pousr]_|github_pat_|ya29\.|AIza|GOCSPX-)[\w.-]{10,}"
+                     r"|\beyJ[\w-]+\.[\w-]+\.[\w-]+")
 
 
 def sanitize(data):
     if isinstance(data, dict):
-        return {k: "[redacted]" if SECRET.search(k) else sanitize(v) for k, v in data.items()}
+        return {sanitize(k): "[redacted]" if SECRET.search(k) else sanitize(v) for k, v in data.items()}
     if isinstance(data, (list, tuple)):
         return [sanitize(v) for v in data]
-    if isinstance(data, str) and PRIVATE.search(data):
+    if isinstance(data, str) and (PRIVATE.search(data) or candidate.ULTRA_PROJECT and candidate.ULTRA_PROJECT in data):
         return "[redacted]"
     return data
 

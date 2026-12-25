@@ -1,10 +1,12 @@
 """Scope the shared project to resources owned by the ultra stack."""
 import os
 import re
+from contextvars import ContextVar
 
 ENV = "ultra"
 PROJECT = os.getenv("CP_ULTRA_PROJECT", "")
 DOMAIN = f"@{PROJECT}.iam.gserviceaccount.com"
+workstation = ContextVar("ultra_workstation", default=None)
 
 
 def namespace(env):

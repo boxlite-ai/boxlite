@@ -17,6 +17,35 @@ current checkout on every invocation. Keep the checkout, launcher, interpreter
 and PATH read-only to operators. Run from the root with `target/cp-ops` and the
 matching `cp-scaler` on PATH. Keep the approved checkout for recovery.
 
+### Read-only Mac rehearsal
+
+Use a trusted checkout of the reviewed commit on the development branch.
+Activate the Infra virtual environment, install Gitleaks 8.30.1, and select the
+intended personal login and shared project in gcloud. Supply the project as
+`CP_ULTRA_PROJECT` in the local shell only. Never commit the binding or secrets.
+Build with `make cp-ops-bundle`, compare with the trusted build digest, and
+export that digest as `CP_OPS_SHA256`. Then run the following commands.
+
+```sh
+make cp-privacy-install cp-privacy cp-privacy-artifact cp-ops-install-local
+~/.local/bin/cpctrl --output json preflight
+~/.local/bin/cpctrl --output json plan network apply --options '{"bootstrap":true}'
+```
+
+The installer pins the local account fingerprint, scope, interpreter version,
+commit and archive digest. Reinstall after a reviewed change. Keep the isolated
+virtual environment and checkout private. The launcher uses the active gcloud
+session and stores no bearer token. Its commands are restricted to preflight,
+capabilities and a non-executable network preview against a disposable local
+backend. Exit 3 blocks admission. A successful empty-stack preview cannot
+establish live ownership, permission to impersonate providers or capacity.
+Never use this preview to authorize a deployment.
+
+The optional worktree hooks require a dedicated hooks directory inside the Git
+worktree metadata. They preserve pre-commit, check proposed commit identities,
+messages and staged patches, and rescan outgoing commits before a fast-forward
+push. A CI check runs after publication and cannot retract a public commit.
+
 ### Execution identity and storage
 
 Use a restricted management account with an authenticated session. The host

@@ -1,5 +1,6 @@
 """Parse operator requests without granting privileges or performing writes."""
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -17,13 +18,20 @@ def options(value):
     return json.loads(value, object_pairs_hook=candidate.distinct)
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "cpctrl: invalid arguments, see --help\n")
+
+
 def parser():
-    command = argparse.ArgumentParser(prog="cpctrl", allow_abbrev=False)
-    command.add_argument("--env", required=True, choices=["ultra"])
-    command.add_argument("--region", required=True)
+    command = Parser(prog="cpctrl", allow_abbrev=False)
+    command.add_argument("--local-ultra", action="store_true", help="Mac-only ultra rehearsal")
+    command.add_argument("--env", choices=["ultra"])
+    command.add_argument("--region")
     command.add_argument("--output", choices=["json", "text"], default="text")
     commands = command.add_subparsers(dest="command", required=True)
     commands.add_parser("status")
+    commands.add_parser("preflight", help="check the ultra project without changing resources")
     for name in ("health", "capabilities"):
         commands.add_parser(name).add_argument("component")
     commands.add_parser("show").add_argument("plan_id")
@@ -122,7 +130,31 @@ def inspect_release(ctx, release_id):
 
 
 def invoke(args):
-    ctx = plan.Context.load(args.env, args.region)
+    if args.local_ultra:
+        from cpctrl.workstation import REGION, Workstation
+        from infra import isolation
+        args.env, args.region = args.env or "ultra", args.region or REGION
+        if args.command == "plan" and (args.component != "network" or args.action != "apply" or args.spec):
+            raise ValueError("local binding only previews the ultra network")
+        if args.command not in ("preflight", "capabilities", "plan"):
+            raise ValueError("local binding is read-only")
+        with contextlib.ExitStack() as stack:
+            before = os.environ.copy()
+            def restore():
+                os.environ.clear()
+                os.environ.update(before)
+            stack.callback(restore)
+            ctx = Workstation.open(args.env, args.region)
+            stack.callback(isolation.workstation.reset, isolation.workstation.set(os.environ["CLOUDSDK_CORE_ACCOUNT"]))
+            return execute(args, ctx)
+    if not args.env or not args.region:
+        raise ValueError("--env and --region required")
+    return execute(args, plan.Context.load(args.env, args.region))
+
+
+def execute(args, ctx):
+    if args.command == "preflight":
+        return engine.preflight(ctx)
     if args.command == "plan":
         args.ctx = ctx
         return engine.preview(ctx, request(args))

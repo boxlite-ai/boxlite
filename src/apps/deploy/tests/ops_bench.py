@@ -49,6 +49,7 @@ def sample(case, root):
         stack.enter_context(patch("infra.run.cli", side_effect=pulumi))
         cluster = stack.enter_context(patch("jobs.components.Cluster")).return_value
         cluster.get.return_value = None
+        output = stack.enter_context(patch.object(cli, "emit", wraps=cli.emit))
         stream = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         start = time.monotonic_ns()
         code = cli.main(scope + argv)
@@ -56,8 +57,11 @@ def sample(case, root):
         result = json.loads(stream.getvalue())
         if code or cluster.apply.called or result["status"] != ("VERIFIED" if case == "P0" else "PLANNED"):
             raise RuntimeError(result)
-        if case == "P1" and result["facts"]["target"]["image"] != service["images"]["api"]:
-            raise AssertionError("wrong API image")
+        if case == "P1":
+            if output.call_args.args[0]["facts"]["target"]["image"] != service["images"]["api"]:
+                raise AssertionError("wrong API image")
+            if result["facts"]["target"]["image"] != "[redacted]":
+                raise AssertionError("unmasked project in image")
         if case == "P2" and result["facts"]["target"]["completed"]["network"]["changes"] != {"same": 1}:
             raise AssertionError("wrong preview")
         return elapsed

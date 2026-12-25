@@ -104,7 +104,7 @@ def run(root, files, manifest):
     stage = root / "apps/infra/.mstage.config.json"
     if stage.resolve() != stage:
         raise ValueError("unexpected configuration path")
-    os.environ.update(CP_OPS_COMMIT=manifest["commit"], CP_OPS_PYTHON=manifest["python"],
+    os.environ.update(CP_OPS_ISOLATED="1", CP_OPS_COMMIT=manifest["commit"], CP_OPS_PYTHON=manifest["python"],
                       CP_MSTAGE_PATH=str(stage))
     # Execute precisely the bytes just verified, even if another job replaces the checkout.
     with tempfile.TemporaryDirectory(prefix="cpctrl-") as tmp:

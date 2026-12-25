@@ -67,8 +67,14 @@ def validate(environment, module, data):
 
 def cli(env, module, args):
     stack = scope(env, module)
-    if env == isolation.ENV and args[:2] != ["stack", "output"]:
+    local = isolation.workstation.get() is not None
+    if not local and env == isolation.ENV and args[:2] != ["stack", "output"]:
         isolation.require_infra_identity()
+    if local and (env != "ultra" or module != "network" or os.getenv("CP_REGION") != "us-east5" or
+                  os.getenv("CLOUDSDK_CORE_ACCOUNT") != isolation.workstation.get() or
+                  not os.environ.get("PULUMI_BACKEND_URL", "").startswith("file:///") or
+                  not (args == ["stack", "init", "--no-select"] or args[:1] == ["preview"])):
+        raise ValueError("read-only ultra network preview required")
     command = ["pulumi", *args, "--non-interactive"]
     if args[:2] == ["stack", "init"]:
         command.insert(3, stack)
@@ -77,7 +83,8 @@ def cli(env, module, args):
     process = dict(os.environ, PYTHONPATH=str(ROOT.parent), PULUMI_EXPERIMENTAL="true")
     process.pop("PULUMI_ENABLE_STREAMING_JSON_PREVIEW", None)
     result = subprocess.run(command, cwd=ROOT / module, check=True,
-                            stdout=subprocess.PIPE, text=True, timeout=3600, env=process)
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE if local else None,
+                            text=True, timeout=180 if local else 3600, env=process)
     return result.stdout
 
 
