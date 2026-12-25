@@ -473,16 +473,17 @@ pub(super) async fn ensure_checkpoint_ready(
 impl BoxImpl {
     pub(super) async fn resize_memory(
         &self,
+        boot_config: &BoxConfig,
         vm: &VmHandle,
         guest: &GuestSession,
         target: Option<u32>,
         resources: &mut BoxResources,
     ) -> BoxliteResult<()> {
         let Some(resize) =
-            MemoryResize::new(&self.runtime.box_manager, &self.config, vm, guest, false)
+            MemoryResize::new(&self.runtime.box_manager, boot_config, vm, guest, false)
         else {
             return if target.is_some() {
-                let boot_mib = self.config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB);
+                let boot_mib = boot_config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB);
                 let message = if boot_mib >= DEFAULT_MEMORY_CEILING_CAP_MIB {
                     format!(
                         "online memory resize is unavailable: boot RAM ({boot_mib} MiB) is already at or above the {DEFAULT_MEMORY_CEILING_CAP_MIB} MiB default resize ceiling"

@@ -131,6 +131,13 @@ pub(crate) struct LiveState {
     )]
     agent_installs: tokio::sync::Mutex<()>,
     agents_mounted: OnceCell<()>,
+    /// Effective boot configuration for this live VM generation (including
+    /// offline CPU/memory overrides applied when the VM started).
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
+    pub(super) boot_config: Option<BoxConfig>,
 }
 
 impl LiveState {
@@ -159,6 +166,7 @@ impl LiveState {
             bind_mount,
             agent_installs: tokio::sync::Mutex::new(()),
             agents_mounted: OnceCell::new(),
+            boot_config: None,
         }
     }
 }
@@ -1968,6 +1976,7 @@ impl BoxImpl {
         state.apply_cpu_allocation(&mut config.options, self.config.engine_kind)?;
         state.apply_memory_override(&mut config.options);
         config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
+        let boot_config = config.clone();
         let mut builder = BoxBuilder::new(
             Arc::clone(&self.runtime),
             config,
@@ -1981,8 +1990,11 @@ impl BoxImpl {
         let built = builder
             .build(auto_start, self.bootstrap_shutdown_token())
             .await?;
-        self.commit_built_box(built, adopting_running, is_first_start)
-            .await
+        let (mut live_state, container_started, op_lock) = self
+            .commit_built_box(built, adopting_running, is_first_start)
+            .await?;
+        live_state.boot_config = Some(boot_config);
+        Ok((live_state, container_started, op_lock))
     }
 
     /// Persist a built box's PID and Running state, arm its watcher, and only

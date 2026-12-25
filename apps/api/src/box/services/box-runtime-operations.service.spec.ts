@@ -189,6 +189,7 @@ describe('BoxRuntimeOperationsService', () => {
       },
     ])
     expect(info).toEqual({
+      source: '',
       managed_volume: 'vol-uuid-1',
       sub_path: 'team/app',
       target: '/mnt/data',
@@ -212,9 +213,10 @@ describe('BoxRuntimeOperationsService', () => {
     })
     const { service, org, createdJobs } = createFixture(box)
     expect(await service.listMounts('box-1', 'org-1')).toEqual([
-      { managed_volume: 'vol-uuid-1', target: '/mnt/data', read_only: true, state: 'configured' },
+      { source: '', managed_volume: 'vol-uuid-1', target: '/mnt/data', read_only: true, state: 'configured' },
     ])
     expect(await service.getMount('box-1', 'org-1', '/mnt/data')).toEqual({
+      source: '',
       managed_volume: 'vol-uuid-1',
       target: '/mnt/data',
       read_only: true,

@@ -50,10 +50,11 @@ export class MountRequestDto {
 
 @ApiSchema({ name: 'MountInfo' })
 export class MountInfoDto {
-  @ApiPropertyOptional({
-    description: 'Host directory path when bound from host',
+  @ApiProperty({
+    description: 'Host directory path when bound from host (empty string for managed volumes)',
+    example: '',
   })
-  source?: string
+  source: string
 
   @ApiPropertyOptional({
     description: 'Canonical managed volume ID',

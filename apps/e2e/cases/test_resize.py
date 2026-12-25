@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from conftest import DEFAULT_IMAGE, drain, e2e_box_name, with_bounded_lifetime
+from conftest import DEFAULT_IMAGE, drain, e2e_box_name
 
 import boxlite
 
@@ -24,14 +24,12 @@ async def _exec_ok(box, script: str) -> str:
 
 @pytest.mark.asyncio
 async def test_online_and_offline_box_resize(rt):
-    name = e2e_box_name("resize")
-    opts = with_bounded_lifetime(
-        boxlite.BoxOptions(
-            image=DEFAULT_IMAGE,
-            cpus=1,
-            memory_mib=512,
-            disk_size_gb=10,
-        )
+    name = e2e_box_name()
+    opts = boxlite.BoxOptions(
+        image=DEFAULT_IMAGE,
+        cpus=1,
+        memory_mib=512,
+        disk_size_gb=10,
     )
     box = await rt.create(opts, name=name)
     try:
@@ -45,7 +43,7 @@ async def test_online_and_offline_box_resize(rt):
         assert resized.memory_mib == 1024
         assert resized.disk_size_gb == 12
 
-        info = box.info()
+        info = await box.info()
         assert info.cpus == pytest.approx(2.0)
         assert info.memory_mib == 1024
 

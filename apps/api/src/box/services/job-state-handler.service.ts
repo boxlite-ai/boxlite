@@ -172,13 +172,13 @@ export class JobStateHandlerService {
         break
       case JobType.RESIZE_BOX:
         await this.handleResizeBoxJobCompletion(job)
-        break
+        return
       case JobType.MOUNT_VOLUME:
         await this.handleMountVolumeJobCompletion(job)
-        break
+        return
       case JobType.UNMOUNT_VOLUME:
         await this.handleUnmountVolumeJobCompletion(job)
-        break
+        return
       default:
         break
     }
@@ -589,7 +589,7 @@ export class JobStateHandlerService {
 
   private async clearBoxOperationPending(
     box: Box,
-    runnerId: string,
+    job: Job,
     setFields: Partial<Box> = {},
   ): Promise<Box | null> {
     const result = await this.boxRepository.manager
@@ -600,7 +600,23 @@ export class JobStateHandlerService {
         pending: false,
         updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL,
       } as never)
-      .where('id = :id AND "runnerId" = :runnerId', { id: box.id, runnerId })
+      .where(
+        `id = :id AND "runnerId" = :runnerId AND pending = true AND NOT EXISTS (
+          SELECT 1 FROM job j
+          WHERE j."resourceId" = :id
+            AND j."resourceType" = :resourceType
+            AND j.id <> :jobId
+            AND (j.status IN (:...activeStatuses) OR j."createdAt" > :jobCreatedAt)
+        )`,
+        {
+          id: box.id,
+          runnerId: job.runnerId,
+          resourceType: ResourceType.BOX,
+          jobId: job.id,
+          activeStatuses: [JobStatus.PENDING, JobStatus.IN_PROGRESS],
+          jobCreatedAt: job.createdAt,
+        },
+      )
       .returning('*')
       .execute()
     const updatedRow = (result.raw as Box[])?.[0]
@@ -634,7 +650,7 @@ export class JobStateHandlerService {
       }
 
       if (job.status === JobStatus.FAILED) {
-        await this.clearBoxOperationPending(box, job.runnerId)
+        await this.clearBoxOperationPending(box, job)
         return
       }
 
@@ -660,7 +676,7 @@ export class JobStateHandlerService {
         changed = true
       }
 
-      const updated = await this.clearBoxOperationPending(box, job.runnerId, specUpdate)
+      const updated = await this.clearBoxOperationPending(box, job, specUpdate)
       if (updated && changed) {
         const effectiveAt = typeof metadata.effective_at === 'string' ? new Date(metadata.effective_at) : undefined
         this.eventEmitter?.emit(BoxEvents.RESOURCES_UPDATED, new BoxResourcesUpdatedEvent(updated, effectiveAt))
@@ -682,13 +698,13 @@ export class JobStateHandlerService {
       }
 
       if (job.status === JobStatus.FAILED) {
-        await this.clearBoxOperationPending(box, job.runnerId)
+        await this.clearBoxOperationPending(box, job)
         return
       }
 
       const payload = job.getPayload<BoxVolume>()
       if (!payload?.volumeId || !payload?.mountPath) {
-        await this.clearBoxOperationPending(box, job.runnerId)
+        await this.clearBoxOperationPending(box, job)
         return
       }
 
@@ -702,7 +718,7 @@ export class JobStateHandlerService {
           : {}),
       }
       const nextVolumes = [...(box.volumes ?? []).filter((v) => v.mountPath !== entry.mountPath), entry]
-      await this.clearBoxOperationPending(box, job.runnerId, { volumes: nextVolumes })
+      await this.clearBoxOperationPending(box, job, { volumes: nextVolumes })
     } catch (error) {
       this.logger.error(`Error handling MOUNT_VOLUME job completion for box ${boxId}:`, error)
     }
@@ -720,18 +736,18 @@ export class JobStateHandlerService {
       }
 
       if (job.status === JobStatus.FAILED) {
-        await this.clearBoxOperationPending(box, job.runnerId)
+        await this.clearBoxOperationPending(box, job)
         return
       }
 
       const payload = job.getPayload<{ mountPath?: string }>()
       if (!payload?.mountPath) {
-        await this.clearBoxOperationPending(box, job.runnerId)
+        await this.clearBoxOperationPending(box, job)
         return
       }
 
       const nextVolumes = (box.volumes ?? []).filter((v) => v.mountPath !== payload.mountPath)
-      await this.clearBoxOperationPending(box, job.runnerId, { volumes: nextVolumes })
+      await this.clearBoxOperationPending(box, job, { volumes: nextVolumes })
     } catch (error) {
       this.logger.error(`Error handling UNMOUNT_VOLUME job completion for box ${boxId}:`, error)
     }

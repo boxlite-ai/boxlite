@@ -55,10 +55,54 @@ func (c *Client) MountVolume(ctx context.Context, boxId string, vol dto.VolumeDT
 		ReadOnly: m.readOnly,
 	})
 	if err != nil {
-		c.rollbackVolumeMountRecord(ctx, boxId, []dto.VolumeDTO{vol}, priorRecord)
+		if c.confirmNativeMountAbsent(ctx, bx, m.mountPath) {
+			c.rollbackVolumeMountRecord(ctx, boxId, []dto.VolumeDTO{vol}, priorRecord)
+		} else {
+			c.logger.WarnContext(ctx, "retaining host volume mount record after native Add failure because mount removal could not be confirmed",
+				"box", boxId, "target", m.mountPath, "error", err)
+		}
 		return boxlite.MountInfo{}, err
 	}
 	return info, nil
+}
+
+// confirmNativeMountAbsent verifies whether the native runtime holds no mount
+// entry at mountPath, attempting one native Remove if an entry remains so host
+// ownership is only rolled back once native absence is confirmed.
+func (c *Client) confirmNativeMountAbsent(ctx context.Context, bx *boxlite.Box, mountPath string) bool {
+	target := strings.TrimRight(mountPath, "/")
+	if target == "" {
+		target = "/"
+	}
+	isPresent := func() (present bool, ok bool) {
+		mounts, err := bx.Mount().List(ctx)
+		if err != nil {
+			return false, false
+		}
+		for _, entry := range mounts {
+			normalized := strings.TrimRight(entry.Target, "/")
+			if normalized == "" {
+				normalized = "/"
+			}
+			if normalized == target {
+				return true, true
+			}
+		}
+		return false, true
+	}
+
+	present, ok := isPresent()
+	if !ok {
+		return false
+	}
+	if !present {
+		return true
+	}
+	if err := bx.Mount().Remove(ctx, mountPath); err != nil {
+		return false
+	}
+	present, ok = isPresent()
+	return ok && !present
 }
 
 // UnmountVolume detaches a mounted volume target (whether attached dynamically

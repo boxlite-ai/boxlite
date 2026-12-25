@@ -84,6 +84,10 @@ pub(crate) struct Mounts {
     pub progress: BTreeMap<String, MountProgress>,
     /// Creation targets whose source is a file: no directory can sit below one.
     pub(crate) files: BTreeSet<String>,
+    /// Creation targets backed by a cloud bind mount (FUSE/NFS): always
+    /// directories and validated by the bounded cloud probe during boot rather
+    /// than unbounded `std::fs::metadata` calls here.
+    cloud_targets: BTreeSet<String>,
     changes: BTreeMap<String, Option<MountOptions>>,
 }
 
@@ -92,6 +96,7 @@ pub(crate) struct Mounts {
 struct Creation {
     declarations: BTreeMap<String, MountOptions>,
     files: BTreeSet<String>,
+    cloud_targets: BTreeSet<String>,
 }
 
 impl Creation {
@@ -115,6 +120,7 @@ impl Creation {
         let mut this = Self {
             declarations: BTreeMap::new(),
             files: BTreeSet::new(),
+            cloud_targets: BTreeSet::new(),
         };
         // Managed volumes first, in both formats: a target that also names a
         // directory keeps the volume as its declaration. Cloud bind mounts carry
@@ -167,6 +173,7 @@ impl Creation {
                     volume.guest_path.as_str(),
                     volume.read_only,
                     volume.sub_path.as_deref(),
+                    volume.has_cloud_compat_marker(),
                 )
             })
             .chain(
@@ -179,10 +186,11 @@ impl Creation {
                             mount.target.as_str(),
                             mount.read_only,
                             None,
+                            false,
                         ))
                     }),
             );
-        for (source, target, read_only, sub_path) in directories {
+        for (source, target, read_only, sub_path, is_cloud) in directories {
             let Some(key) = normalize_target(target) else {
                 continue;
             };
@@ -193,9 +201,15 @@ impl Creation {
             {
                 continue;
             }
+            if is_cloud {
+                this.cloud_targets.insert(key.clone());
+            }
             // Both creation formats take a file in the same field. A bind whose
             // source is gone still counts as a directory, so it stays removable.
-            if sub_path.is_none()
+            // Cloud bind roots are always directories and must not trigger
+            // unbounded host stat calls before the bounded boot probe.
+            if !is_cloud
+                && sub_path.is_none()
                 && std::fs::metadata(source).is_ok_and(|metadata| !metadata.is_dir())
             {
                 this.files.insert(key);
@@ -225,6 +239,7 @@ impl Mounts {
             state,
             declarations: creation.declarations,
             files: creation.files,
+            cloud_targets: creation.cloud_targets,
             changes: BTreeMap::new(),
         };
         for (target, change) in saved.changes {
@@ -382,6 +397,12 @@ impl Mounts {
             .values()
             .flatten()
             .any(|request| request.managed_volume.is_none() && request.sub_path.is_some());
+        if has_host_sub_path && with_managed_sub_path.is_some() {
+            return Err(BoxliteError::InvalidState(
+                "cannot combine a host bind mount with sub_path and a managed volume mount with sub_path on the same box"
+                    .into(),
+            ));
+        }
         if has_host_sub_path && !options.mounts.is_empty() {
             return Err(BoxliteError::InvalidState(
                 "cannot combine a host bind mount with sub_path and typed mounts on the same box"
@@ -442,6 +463,11 @@ impl Mounts {
             .filter(|(_, request)| request.managed_volume.is_none());
         for (target, request) in host_directories {
             let added = self.is_added(target);
+            if !added && self.cloud_targets.contains(target) {
+                // Cloud bind mounts are probed with a bounded deadline in
+                // `resolve_user_volumes`; skip unbounded host metadata here.
+                continue;
+            }
             let metadata = if added {
                 // A trailing separator or dot would make the kernel follow a final link.
                 std::fs::symlink_metadata(request.source.components().as_path())

@@ -158,20 +158,21 @@ impl super::box_impl::BoxImpl {
         options: ResizeOptions,
         state: &crate::runtime::types::BoxState,
     ) -> BoxliteResult<BoxResources> {
+        let live = self.existing_live_state_locked().await?;
+        let boot_config = live.boot_config.as_ref().unwrap_or(&self.config);
         if let Some(cores) = options.cpus {
             let cpu = crate::runtime::cpu_count::CpuCount::new(cores)?;
-            self.validate_cpu_resize(cpu, true)?;
+            self.validate_cpu_resize_for_options(&boot_config.options, cpu, true)?;
         }
-        let live = self.existing_live_state_locked().await?;
         let mut current = BoxResources::from_disk(
             &self.layout.disk_path(),
-            &self.config.options,
+            &boot_config.options,
             state,
             self.config.engine_kind,
         )?;
 
         if options.is_empty() {
-            self.resize_memory(&live.vm, &live.guest_session, None, &mut current)
+            self.resize_memory(boot_config, &live.vm, &live.guest_session, None, &mut current)
                 .await?;
             return Ok(current);
         }
@@ -180,6 +181,7 @@ impl super::box_impl::BoxImpl {
         // completed dimension immediately so partial progress stays truthful.
         if let Some(memory_mib) = options.memory_mib {
             self.resize_memory(
+                boot_config,
                 &live.vm,
                 &live.guest_session,
                 Some(memory_mib),

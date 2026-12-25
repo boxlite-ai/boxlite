@@ -60,6 +60,7 @@ function normalizeMountTarget(target: string): string {
 
 function toMountInfo(volume: BoxVolume, boxState: BoxState): MountInfoDto {
   return {
+    source: '',
     managed_volume: volume.volumeId,
     ...(volume.subpath ? { sub_path: volume.subpath } : {}),
     target: volume.mountPath,
@@ -292,6 +293,7 @@ export class BoxRuntimeOperationsService {
           ? 'mounted'
           : 'configured'
     return {
+      source: '',
       managed_volume: resolvedVolume.id,
       ...(dispatchVolume.subpath ? { sub_path: dispatchVolume.subpath } : {}),
       target,

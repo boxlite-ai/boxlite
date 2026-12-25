@@ -1,7 +1,7 @@
 //! Apply one CPU target under the disk and lifecycle locks.
 
 use super::*;
-use crate::BoxResources;
+use crate::{BoxOptions, BoxResources};
 use crate::jailer::cgroup;
 use crate::runtime::cpu_count::CpuCount;
 use tokio::time::timeout;
@@ -10,7 +10,15 @@ const CPU_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl BoxImpl {
     pub(crate) fn validate_cpu_resize(&self, target: CpuCount, online: bool) -> BoxliteResult<()> {
-        let options = &self.config.options;
+        self.validate_cpu_resize_for_options(&self.config.options, target, online)
+    }
+
+    pub(crate) fn validate_cpu_resize_for_options(
+        &self,
+        options: &BoxOptions,
+        target: CpuCount,
+        online: bool,
+    ) -> BoxliteResult<()> {
         let max_allowed = if online {
             options.native_cpu_ceiling(self.config.engine_kind)?.min(64)
         } else {
@@ -43,7 +51,12 @@ impl BoxImpl {
         target: CpuCount,
         resources: &mut BoxResources,
     ) -> BoxliteResult<()> {
-        self.validate_cpu_resize(target, true)?;
+        let boot_options = live
+            .boot_config
+            .as_ref()
+            .map(|cfg| &cfg.options)
+            .unwrap_or(&self.config.options);
+        self.validate_cpu_resize_for_options(boot_options, target, true)?;
         timeout(CPU_TIMEOUT, async {
             let manager = &self.runtime.box_manager;
             let vm = &live.vm;
