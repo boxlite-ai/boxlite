@@ -2325,12 +2325,22 @@ Members with `read:secrets` can page through names and allowed hosts. Expand a r
 its immutable ID, request header templates and guest placeholder. System
 administrators can manage organization secrets with the same access as the API.
 
-With `write:secrets`, choose **Create secret**. Give it a name of 1–64 ASCII
+With `write:secrets`, choose **Create secret** and select OpenAI, Anthropic,
+Gemini, DeepSeek, OpenRouter or GitHub. Check the destination, paste your key
+or token and save.
+
+**Advanced settings** shows the header template.
+Use **Back** to discard the draft and choose another template.
+
+Keep the suggested name or give it a name of 1–64 ASCII
 letters, digits, hyphens or underscores, such as `registry-pull_2`. The Dashboard
 asks you to correct spaces anywhere in the name before submitting. Names such
 as `registry-pull` and `registry_pull` conflict within the same organization.
 
-Enter the value in the masked field and supply at least one host and one header. For example, a template of
+For other endpoints, choose **Custom secret**. Enter the value in the masked field
+and supply at least one trusted host and one header.
+
+For example, a template of
 `Bearer {value}` on the `Authorization` header applies the credential on matching hosts.
 Each template takes one literal `{value}`.
 
@@ -2347,6 +2357,31 @@ delete confirmation targets the originally selected ID.
 
 In `start:mock`, Secrets are managed in the browser for the current session. The
 mock stores routing metadata and discards the entered credential value.
+
+### Use saved secrets in New Box
+
+Choose **Add secret** to search the loaded names and hosts. Use **Load more secrets**
+for later pages. Check the secrets this Box needs and choose **Done**.
+
+Use **Remove** to undo a selection. With nothing selected, the request omits `secrets`.
+
+Readers with write access can choose **Create new secret** without leaving New Box.
+Saving selects the new secret and stores it in the organization even if you cancel
+the Box or creation fails. Switching organizations clears the selection.
+
+The API resolves names when creating the Box. Any process in that Box can use
+the credential on its allowed hosts.
+
+For example, with `openai`, set
+`OPENAI_API_KEY="$BOXLITE_SECRET_OPENAI"` for a client that requires an API key.
+This variable holds a placeholder.
+
+The proxy replaces an existing Authorization
+header on HTTPS requests to `api.openai.com`. See the
+[injection rules](../../docs/reference/configuration.md#secrets).
+
+Provider icons come from @lobehub/icons-static-svg 1.107.0 under the
+[MIT license](public/providers/LICENSE.txt).
 
 ## Agents preview
 

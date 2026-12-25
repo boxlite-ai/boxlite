@@ -1,0 +1,190 @@
+/* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { useState } from 'react'
+import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
+import { OrganizationRolePermissionsEnum as Permission } from '@boxlite-ai/api-client'
+import type { SecretSpec } from '@/api/secret-types'
+import { AsciiButton, BRAND, PanelNote } from '@/components/ascii'
+import { CreateSecretDialog, creationError } from '@/components/CreateSecretDialog'
+import { Input } from '@/components/ui/input'
+import { useApi } from '@/hooks/useApi'
+import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
+
+type Choice = Pick<SecretSpec, 'name' | 'hosts'>
+
+export function useBoxSecrets(open: boolean) {
+  const {
+    selectedOrganization,
+    organizationMembersStatus,
+    authenticatedUserOrganizationMember,
+    authenticatedUserHasPermission,
+  } = useSelectedOrganization()
+  const admin = authenticatedUserOrganizationMember?.isSystemAdmin
+  const org =
+    open && organizationMembersStatus === 'ready' && (admin || authenticatedUserHasPermission(Permission.READ_SECRETS))
+      ? selectedOrganization?.id
+      : undefined
+  const write = Boolean(org && (admin || authenticatedUserHasPermission(Permission.WRITE_SECRETS)))
+  const [draft, setDraft] = useState({ org, write, items: [] as Choice[] })
+  if (draft.org !== org || draft.write !== write) setDraft({ org, write, items: [] })
+  function update(items: Choice[]) {
+    setDraft((current) => (current === draft ? { ...draft, items } : current))
+  }
+  return { ...draft, update }
+}
+
+export function BoxSecrets({ selection }: { selection: ReturnType<typeof useBoxSecrets> }) {
+  const { org, write, items, update } = selection
+  const [expanded, setExpanded] = useState(false)
+  const remove = (name: string) => update(items.filter((item) => item.name !== name))
+  if (!org) return null
+  return (
+    <div className="flex flex-col gap-[11px] border-t border-border pt-5">
+      <div className="flex items-center justify-between gap-3">
+        <div className="form-field-label">
+          <span style={{ color: BRAND }}>▸</span> Secrets
+        </div>
+        <AsciiButton size="sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? 'Done' : '+ Add secret'}
+        </AsciiButton>
+      </div>
+      {(expanded || items.length > 0) && (
+        <PanelNote>Any process in this Box can use selected secrets on the listed hosts.</PanelNote>
+      )}
+      {items.map(({ name, hosts }) => (
+        <div className="flex items-center justify-between gap-2" key={name}>
+          <SecretLabel name={name} hosts={hosts} />
+          <AsciiButton size="sm" aria-label={'Remove ' + name} onClick={() => remove(name)}>
+            Remove
+          </AsciiButton>
+        </div>
+      ))}
+      {expanded && (
+        <Picker
+          org={org}
+          write={write}
+          items={items}
+          toggle={({ name, hosts }) =>
+            items.some((item) => item.name === name) ? remove(name) : update([...items, { name, hosts }])
+          }
+          onCreated={({ name, hosts }) => {
+            update([...items.filter((item) => item.name !== name), { name, hosts }])
+            setExpanded(false)
+          }}
+        />
+      )}
+    </div>
+  )
+}
+
+function SecretLabel({ name, hosts }: Choice) {
+  return (
+    <span className="grid min-w-0 gap-1 break-all text-meta">
+      <strong>{name}</strong>
+      <span className="font-mono text-muted-foreground">{hosts.join(', ')}</span>
+    </span>
+  )
+}
+
+function Picker({
+  org,
+  write,
+  items,
+  toggle,
+  onCreated,
+}: {
+  org: string
+  write: boolean
+  items: Choice[]
+  toggle: (choice: Choice) => void
+  onCreated: (choice: Choice) => void
+}) {
+  const api = useApi()
+  const client = useQueryClient()
+  const [search, setSearch] = useState('')
+  const [creating, setCreating] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const list = useInfiniteQuery({
+    queryKey: ['organization-secrets', org, 'box-picker', 'pages'],
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam, signal }) => api.listOrganizationSecrets(org, pageParam, signal),
+    getNextPageParam: (page) => page.next_page_token || undefined,
+    placeholderData: undefined,
+    retry: false,
+    staleTime: 0,
+    gcTime: 0,
+  })
+  const options = list.data?.pages.flatMap((page) => page.secrets) ?? []
+  const results = options.filter(({ name, hosts }) =>
+    [name, ...hosts].some((value) => value.toLowerCase().includes(search.trim().toLowerCase())),
+  )
+  async function create(spec: SecretSpec) {
+    if (!write || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await api.createOrganizationSecret(org, spec)
+      onCreated({ name: spec.name, hosts: spec.hosts })
+    } catch (cause) {
+      setError(creationError(cause))
+    } finally {
+      setBusy(false)
+      const filters = { queryKey: ['organization-secrets', org] }
+      void client.cancelQueries(filters).then(() => client.invalidateQueries(filters))
+    }
+  }
+  return (
+    <div className="grid min-w-0 gap-2 rounded-control border border-border p-3">
+      <Input
+        type="search"
+        aria-label="Search secrets"
+        placeholder="Search by name or host"
+        value={search}
+        onChange={(event) => setSearch(event.target.value)}
+      />
+      {list.isPending ? (
+        <p role="status">Loading secrets…</p>
+      ) : list.isError ? (
+        <div role="alert">
+          Could not load secrets.{' '}
+          <AsciiButton onClick={() => void (list.isFetchNextPageError ? list.fetchNextPage() : list.refetch())}>
+            Retry
+          </AsciiButton>
+        </div>
+      ) : (
+        <div className="max-h-52 divide-y divide-border overflow-y-auto">
+          {!results.length && <p role="status">{options.length ? 'No matching secrets.' : 'No secrets yet.'}</p>}
+          {results.map(({ id, name, hosts }) => (
+            <label key={id} className="flex min-h-11 cursor-pointer items-center gap-3 py-2">
+              <input
+                type="checkbox"
+                className="size-4 shrink-0 accent-brand"
+                checked={items.some((item) => item.name === name)}
+                onChange={() => toggle({ name, hosts })}
+              />
+              <SecretLabel name={name} hosts={hosts} />
+            </label>
+          ))}
+        </div>
+      )}
+      {list.hasNextPage && !list.isError && (
+        <AsciiButton disabled={list.isFetching} onClick={() => void list.fetchNextPage()}>
+          Load more secrets
+        </AsciiButton>
+      )}
+      {write && (
+        <AsciiButton
+          onClick={() => {
+            setError('')
+            setCreating(true)
+          }}
+        >
+          Create new secret
+        </AsciiButton>
+      )}
+      {creating && (
+        <CreateSecretDialog fromBox busy={busy} error={error} onCreate={create} onClose={() => setCreating(false)} />
+      )}
+    </div>
+  )
+}
