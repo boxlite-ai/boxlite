@@ -58,6 +58,13 @@ function render(showSecrets = true) {
 function click(button: HTMLElement) {
   act(() => button.click())
 }
+async function openDelete() {
+  const trigger = await screen.findByRole('button', { name: 'Actions for registry' })
+  act(() => {
+    fireEvent.keyDown(trigger, { key: 'Enter' })
+  })
+  click(await screen.findByRole('menuitem', { name: 'Delete' }))
+}
 function button(name: string) {
   return screen.getByRole('button', { name })
 }
@@ -159,6 +166,57 @@ describe('organization secrets', () => {
     expect(JSON.parse(requests[1].data).name).toBe('openai-2')
   })
 
+  it('filters by name or any host and shows a provider only for one matching destination', async () => {
+    respond = () =>
+      reply(200, {
+        secrets: [
+          { ...original, hosts: ['api.openai.com', 'other.example.test'] },
+          { ...replacement, name: 'assistant', hosts: ['api.openai.com'] },
+        ],
+      })
+    render()
+    await screen.findByRole('table', { name: 'Secrets' })
+    expect(button('assistant').querySelector('img')?.getAttribute('src')).toBe('/providers/openai.svg')
+    expect(button('registry').querySelector('img')).toBeNull()
+    expect(screen.getByText('+1')).toBeTruthy()
+    act(() => input('Search secrets', ' OTHER.Example '))
+    expect(screen.queryByText('assistant')).toBeNull()
+    click(button('registry'))
+    expect(screen.getByText('other.example.test')).toBeTruthy()
+    expect(screen.getByText('guest-token')).toBeTruthy()
+    click(button('Close'))
+    act(() => input('Search secrets', 'ASSIST'))
+    expect(screen.queryByText('registry')).toBeNull()
+    expect(button('assistant')).toBeTruthy()
+    act(() => input('Search secrets', 'missing'))
+    expect(screen.getByText('No matching secrets on this page')).toBeTruthy()
+    click(button('Clear filter'))
+    expect(button('registry')).toBeTruthy()
+    expect(requests).toHaveLength(1)
+  })
+  it('retains search across pages and clears both search and details on organization change', async () => {
+    respond = ({ params }) =>
+      reply(
+        200,
+        params.pageToken
+          ? { secrets: [{ ...replacement, name: 'second', hosts: ['second.example.test'] }] }
+          : { secrets: [original], next_page_token: 'next' },
+      )
+    render()
+    await screen.findByText('registry')
+    expect(button('registry').querySelector('img')).toBeNull()
+    act(() => input('Search secrets', 'REG'))
+    click(button('Next page'))
+    await screen.findByText('No matching secrets on this page')
+    click(button('Previous page'))
+    click(await screen.findByRole('button', { name: 'registry' }))
+    expect(screen.getByText(original.id)).toBeTruthy()
+    session.org = 'b'
+    render()
+    await screen.findByText('registry')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect((screen.getByLabelText('Search secrets') as HTMLInputElement).value).toBe('')
+  })
   it('pages read-only routing metadata using the opaque cursor and selected organization', async () => {
     session.write = false
     const cursor = '+/= opaque'
@@ -168,11 +226,15 @@ describe('organization secrets', () => {
         : reply(200, { secrets: [{ ...original, value: sentinel }], next_page_token: cursor })
     render()
     await screen.findByText('registry')
-    click(screen.getByText('registry'))
+    expect(screen.queryByRole('button', { name: /Actions for/ })).toBeNull()
+    expect(screen.getByText('Authorization')).toBeTruthy()
+    expect(screen.queryByText(/Bearer/)).toBeNull()
+    click(button('registry'))
     expect(screen.getByText(original.id)).toBeTruthy()
     expect(screen.getByText('Authorization: Bearer {value}')).toBeTruthy()
     expect(document.body.textContent).not.toMatch(/lead|tail|SYNTHETIC/)
     expect(screen.queryByRole('button', { name: /delete|create/i })).toBeNull()
+    click(button('Close'))
     click(button('Next page'))
     await screen.findByText('No secrets on this page')
     expect(requests[1]).toMatchObject({
@@ -363,7 +425,7 @@ describe('organization secrets', () => {
 
   it('dismisses the delete confirmation with Escape without deleting the secret', async () => {
     render()
-    click(await screen.findByRole('button', { name: 'Delete registry' }))
+    await openDelete()
     act(() => fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' }))
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(screen.getByText(original.name)).toBeTruthy()
@@ -373,7 +435,7 @@ describe('organization secrets', () => {
   it('keeps the record and offers a retry when a delete response does not confirm removal', async () => {
     respond = ({ method }) => (method === 'delete' ? reply(200) : reply(200, { secrets: [original] }))
     render()
-    click(await screen.findByRole('button', { name: 'Delete registry' }))
+    await openDelete()
     click(button('Delete secret'))
     await screen.findByText(/deletion could not be confirmed/i)
     expect(screen.getByRole('dialog').textContent).toContain('Delete registry?')
@@ -421,7 +483,7 @@ describe('organization secrets', () => {
       return reply(200, { secrets: deleted ? [] : [original] })
     }
     render()
-    click(await screen.findByRole('button', { name: 'Delete registry' }))
+    await openDelete()
     expect(screen.getByRole('dialog').textContent).toContain('Delete registry?')
     click(button('Delete secret'))
     if (status === 409 || status === 403) {
@@ -450,10 +512,14 @@ describe('organization secrets', () => {
       return reply(204)
     }
     render()
-    click(await screen.findByRole('button', { name: 'Delete registry' }))
+    await openDelete()
     click(button('Delete secret'))
     await screen.findByText(/could not be confirmed/)
-    await screen.findByText(replacement.id)
+    await waitFor(() =>
+      expect(client.getQueryData(['organization-secrets', 'a', undefined])).toMatchObject({
+        secrets: [{ id: replacement.id }],
+      }),
+    )
     expect(screen.queryByText('Secret deleted.')).toBeNull()
     click(button('Delete secret'))
     await screen.findByText('Secret deleted.')
@@ -496,28 +562,28 @@ describe('organization secrets', () => {
       return reply(200, { secrets: deleted ? [] : [original] })
     }
     render()
-    click(await screen.findByRole('button', { name: 'Delete registry' }))
+    await openDelete()
     click(button('Delete secret'))
     await waitFor(() => expect(requests).toHaveLength(2))
     render(false)
     await waitFor(() => expect(client.getQueryCache().findAll({ queryKey: ['organization-secrets', 'a'] })).toEqual([]))
     render()
     await waitFor(() => expect(requests.map((r) => r.method)).toEqual(['get', 'delete', 'get']))
-    if (state === 'loaded') await screen.findByRole('button', { name: 'Delete registry' })
+    if (state === 'loaded') await screen.findByRole('button', { name: 'Actions for registry' })
     await act(async () => {
       deleted = true
       removal.finish(reply(204))
     })
     if (state === 'in flight') await act(async () => staleList.finish(reply(200, { secrets: [original] })))
     await screen.findByText('No secrets yet.')
-    expect(screen.queryByRole('button', { name: 'Delete registry' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Actions for registry' })).toBeNull()
     expect(requests.map((r) => r.method)).toEqual(['get', 'delete', 'get', 'get'])
   })
 
   it('allows a non-owner system administrator without explicit Secrets grants', async () => {
     Object.assign(session, { read: false, write: false, systemAdmin: true })
     render()
-    await screen.findByRole('button', { name: 'Delete registry' })
+    await screen.findByRole('button', { name: 'Actions for registry' })
     expect(button('Create secret')).toBeTruthy()
     expect(requests[0].headers.get('X-BoxLite-Organization-ID')).toBe('a')
   })
@@ -526,7 +592,7 @@ describe('organization secrets', () => {
     const late = deferred()
     respond = ({ method }) => (method === 'delete' ? late.pending : reply(200, { secrets: [original] }))
     render()
-    click(await screen.findByRole('button', { name: 'Delete registry' }))
+    await openDelete()
     click(button('Delete secret'))
     await waitFor(() => expect(requests).toHaveLength(2))
     session.org = 'b'

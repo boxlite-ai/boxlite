@@ -355,7 +355,7 @@ describe('ConsoleNavigation primary navigation', () => {
         trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
       })
       const shortcut = required(document.querySelector<HTMLElement>('[role="menuitemcheckbox"]'))
-      expect(shortcut.textContent).toContain('Use / to search Boxes')
+      expect(shortcut.textContent).toContain('Use / to search Boxes and Secrets')
       await act(async () => shortcut.click())
       expect(document.querySelector('[role="menu"]')).toBeNull()
       await vi.waitFor(() => expect(document.activeElement).toBe(trigger))

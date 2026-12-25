@@ -9,6 +9,7 @@ import { CreateSecretDialog, creationError } from '@/components/CreateSecretDial
 import { ResourceEmptyState, ResourceErrorState, ResourceLoadingState } from '@/components/ResourceLayout'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog'
 import { LockKeyhole, Plus } from '@/components/ui/icon'
+import { SecretTable } from '@/components/SecretTable'
 import { useApi } from '@/hooks/useApi'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
@@ -31,6 +32,7 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
     staleTime: 0,
     retry: false,
   })
+  const [search, setSearch] = useState('')
   const [creating, setCreating] = useState(false)
   const [target, setTarget] = useState<Pick<SecretMetadata, 'id' | 'name'> | null>(null)
   const [busy, setBusy] = useState(false)
@@ -48,6 +50,7 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
     setNotice('')
     try {
       await api.createOrganizationSecret(org, spec)
+      setSearch('')
       setCreating(false)
       setNotice('Secret created.')
       refresh()
@@ -93,8 +96,11 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
   const next = list.data?.next_page_token
   return (
     <main className="page-container space-y-4 pt-4 md:pt-[23px]">
-      <header className="resource-page-header">
-        <h1 className="resource-title">Secrets</h1>
+      <header className="resource-page-header justify-between md:items-start">
+        <div>
+          <h1 className="resource-title">Secrets</h1>
+          <p className="mt-1 text-body text-muted-foreground">Manage credentials for your Boxes.</p>
+        </div>
         {canWrite && (
           <AsciiButton
             variant="primary"
@@ -130,46 +136,22 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
               icon={<LockKeyhole />}
             />
           )}
-          <ul className="divide-y divide-border">
-            {list.data.secrets.map((secret) => (
-              <li className="flex items-start justify-between gap-4 py-3" key={secret.id}>
-                <details className="min-w-0 flex-1">
-                  <summary className="cursor-pointer break-words">
-                    <strong>{secret.name}</strong>
-                    <span className="ml-3 font-mono text-muted-foreground">{secret.hosts.join(', ')}</span>
-                  </summary>
-                  <dl className="mt-3 grid gap-1 break-all pl-4">
-                    <dt>ID</dt>
-                    <dd className="font-mono">{secret.id}</dd>
-                    <dt>Headers</dt>
-                    <dd>
-                      {Object.entries(secret.headers).map(([name, template]) => (
-                        <div key={name} className="whitespace-pre-wrap font-mono">
-                          {name}: {template}
-                        </div>
-                      ))}
-                    </dd>
-                    <dt>Guest placeholder</dt>
-                    <dd className="font-mono">{secret.placeholder}</dd>
-                  </dl>
-                </details>
-                {canWrite && (
-                  <AsciiButton
-                    size="sm"
-                    variant="quiet-danger"
-                    disabled={busy}
-                    aria-label={`Delete ${secret.name}`}
-                    onClick={() => {
+          {list.data.secrets.length > 0 && (
+            <SecretTable
+              secrets={list.data.secrets}
+              search={search}
+              onSearch={setSearch}
+              busy={busy}
+              onDelete={
+                canWrite
+                  ? ({ id, name }) => {
                       setNotice('')
-                      setTarget({ id: secret.id, name: secret.name })
-                    }}
-                  >
-                    Delete
-                  </AsciiButton>
-                )}
-              </li>
-            ))}
-          </ul>
+                      setTarget({ id, name })
+                    }
+                  : undefined
+              }
+            />
+          )}
         </>
       )}
       {canRead && (tokens.length > 0 || next) && (

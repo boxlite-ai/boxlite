@@ -302,7 +302,7 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
                 setLocalStorageItem(BOX_SEARCH_SHORTCUT_KEY, String(enabled))
               }}
             >
-              Use / to search Boxes
+              Use / to search Boxes and Secrets
             </DropdownMenuCheckboxItem>
             <DropdownMenuSeparator />
             <DropdownMenuItem asChild className="cursor-pointer">
