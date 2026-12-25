@@ -404,6 +404,9 @@ pub struct CleanupGuard {
     /// so rollback preserves an unstopped VM's PID and `Paused` state without
     /// granting permission to delete shared restore files.
     preserve_unstopped_vm_on_stop_failure: bool,
+    /// PID captured synchronously in `before_write` or from `StartError::StopFailed`
+    /// so rollback keeps `Paused + Some(pid)` even if `shim.pid` is missing or corrupt.
+    unstopped_pid: Option<u32>,
     pub(crate) checkpoint_disks: Option<crate::litebox::checkpoint::RunningDisks>,
     /// Captured cause for the eventual `Failed` state. Populated by the init
     /// pipeline caller via `set_last_error()` before the error propagates.
@@ -494,6 +497,7 @@ struct CleanupPayload {
     rootfs_initialized: bool,
     checkpoint_restore_spawned: bool,
     preserve_unstopped_vm_on_stop_failure: bool,
+    unstopped_pid: Option<u32>,
     #[cfg(target_os = "linux")]
     bind_mount: Option<BindMountHandle>,
     post_stop_drop: Option<Box<dyn Send>>,
@@ -553,6 +557,9 @@ impl CleanupPayload {
                     state.set_pid(paused_pid);
                     state.error_reason = Some(reason.to_owned());
                 } else {
+                    if stopped && self.preserve_unstopped_vm_on_stop_failure {
+                        state.container_id = None;
+                    }
                     state.mark_failed(reason);
                 }
                 state.record_resolved_image(self.resolved_image.take());
@@ -612,6 +619,7 @@ impl CleanupPayload {
             rootfs_initialized: self.rootfs_initialized,
             checkpoint_restore_spawned: self.checkpoint_restore_spawned,
             preserve_unstopped_vm_on_stop_failure: self.preserve_unstopped_vm_on_stop_failure,
+            unstopped_pid: self.unstopped_pid,
             #[cfg(target_os = "linux")]
             bind_mount: self.bind_mount.take(),
             post_stop_drop: self.post_stop_drop.take(),
@@ -657,7 +665,7 @@ impl CleanupPayload {
                 } else if let Some(live) = live {
                     (false, Some(live.identity().pid))
                 } else {
-                    (false, target_pid)
+                    (false, target_pid.or(self.unstopped_pid))
                 }
             } else {
                 (vm_stopped, target_pid)
@@ -670,6 +678,7 @@ impl CleanupPayload {
             {
                 Some(reader) => match reader.live_shim() {
                     Some(live) => (false, Some(live.identity().pid)),
+                    None if self.unstopped_pid.is_some() => (false, self.unstopped_pid),
                     None if reader
                         .read_shim()
                         .is_ok_and(|record| record.identity().start_time.is_some()) =>
@@ -678,7 +687,7 @@ impl CleanupPayload {
                     }
                     None => (false, None),
                 },
-                None => (false, None),
+                None => (false, self.unstopped_pid),
             }
         } else {
             (false, None)
@@ -815,6 +824,7 @@ impl Drop for CleanupPayload {
             rootfs_initialized: self.rootfs_initialized,
             checkpoint_restore_spawned: self.checkpoint_restore_spawned,
             preserve_unstopped_vm_on_stop_failure: self.preserve_unstopped_vm_on_stop_failure,
+            unstopped_pid: self.unstopped_pid,
             #[cfg(target_os = "linux")]
             bind_mount: self.bind_mount.take(),
             post_stop_drop: self.post_stop_drop.take(),
@@ -868,6 +878,7 @@ impl CleanupGuard {
             armed: true,
             checkpoint_restore_spawned: false,
             preserve_unstopped_vm_on_stop_failure: false,
+            unstopped_pid: None,
             checkpoint_disks: None,
             last_error: None,
         }
@@ -907,9 +918,16 @@ impl CleanupGuard {
         self.preserve_unstopped_vm_on_stop_failure = true;
     }
 
+    /// Record the spawned restore shim PID synchronously so rollback preserves
+    /// `Paused + Some(pid)` even if `shim.pid` is missing or corrupt.
+    pub fn record_unstopped_restore_pid(&mut self, pid: u32) {
+        self.unstopped_pid = Some(pid);
+    }
+
     /// Clear unstopped-VM isolation once a restore VM has been confirmed stopped.
     pub fn clear_preserve_unstopped_vm_on_stop_failure(&mut self) {
         self.preserve_unstopped_vm_on_stop_failure = false;
+        self.unstopped_pid = None;
     }
 
     /// Register the owning box's cached state so cleanup can sync `Failed` after DB save.
@@ -1029,6 +1047,7 @@ impl CleanupGuard {
             rootfs_initialized: self.rootfs_initialized,
             checkpoint_restore_spawned: self.checkpoint_restore_spawned,
             preserve_unstopped_vm_on_stop_failure: self.preserve_unstopped_vm_on_stop_failure,
+            unstopped_pid: self.unstopped_pid,
             #[cfg(target_os = "linux")]
             bind_mount: self.bind_mount.take(),
             #[cfg(test)]
@@ -1801,5 +1820,133 @@ mod tests {
 
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    struct SucceedingStopHandler;
+
+    impl crate::vmm::controller::VmmHandler for SucceedingStopHandler {
+        fn stop(&mut self) -> BoxliteResult<()> {
+            Ok(())
+        }
+
+        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
+            Ok(crate::vmm::controller::VmmMetrics::default())
+        }
+
+        fn is_running(&self) -> bool {
+            false
+        }
+
+        fn pid(&self) -> u32 {
+            0
+        }
+    }
+
+    #[tokio::test]
+    async fn unstopped_restore_pid_survives_missing_or_corrupt_pid_file_and_preserves_container_id()
+    {
+        use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::options::{BoxOptions, BoxliteOptions, RootfsSpec};
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use crate::runtime::types::{BoxState, BoxStatus, ContainerID};
+        use crate::vmm::VmmKind;
+        use boxlite_test_utils::home::PerTestBoxHome;
+        use chrono::Utc;
+
+        let home = PerTestBoxHome::isolated_in("/tmp");
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home.path.clone(),
+            image_registries: vec![],
+            ..Default::default()
+        })
+        .expect("create runtime");
+
+        let seed_box = |cid: &ContainerID| {
+            let box_id = BoxIDMint::mint();
+            let layout = runtime
+                .layout
+                .box_layout(box_id.as_str(), false)
+                .expect("box layout");
+            layout.prepare().unwrap();
+            let config = BoxConfig {
+                id: box_id.clone(),
+                name: None,
+                created_at: Utc::now(),
+                container: ContainerRuntimeConfig {
+                    id: ContainerID::new(),
+                },
+                options: BoxOptions {
+                    rootfs: RootfsSpec::Image("test:latest".to_string()),
+                    ..Default::default()
+                },
+                engine_kind: VmmKind::Native,
+                box_home: layout.root().to_path_buf(),
+            };
+            runtime
+                .box_manager
+                .add_box(&config, &BoxState::new())
+                .expect("seed box");
+            runtime
+                .box_manager
+                .set_container_id(&box_id, Some(cid))
+                .expect("persist restored cid");
+            (box_id, layout)
+        };
+
+        let restored_cid = ContainerID::new();
+
+        // (a) Missing shim.pid + before_write cancellation (target = None)
+        let (box_id_missing, layout_missing) = seed_box(&restored_cid);
+        let disk_missing = layout_missing.disk_path();
+        std::fs::write(&disk_missing, b"keep-disk").unwrap();
+        let mut guard = CleanupGuard::new(runtime.clone(), box_id_missing.clone());
+        guard.set_layout(layout_missing.clone());
+        guard.mark_preserve_unstopped_vm_on_stop_failure();
+        guard.record_unstopped_restore_pid(424242);
+        guard.set_last_error(&BoxliteError::Engine("cancelled before handle".into()));
+        let _ = guard.cleanup().await;
+
+        let persisted = runtime.box_manager.update_box(&box_id_missing).unwrap();
+        assert_eq!(persisted.status, BoxStatus::Paused);
+        assert_eq!(persisted.pid, Some(424242));
+        assert_eq!(persisted.container_id.as_ref(), Some(&restored_cid));
+        assert!(disk_missing.is_file());
+
+        // Simulated recovery keeps the persisted restored container_id.
+        let mut recovered = persisted.clone();
+        recovered.adopt_recovered_shim(424242);
+        assert_eq!(recovered.status, BoxStatus::Running);
+        assert_eq!(recovered.pid, Some(424242));
+        assert_eq!(recovered.container_id.as_ref(), Some(&restored_cid));
+
+        // (b) Corrupt shim.pid + recorded unstopped_pid (target = None)
+        let (box_id_corrupt, layout_corrupt) = seed_box(&restored_cid);
+        std::fs::write(layout_corrupt.pid_file_path(), b"not-a-valid-pid-record").unwrap();
+        let mut guard_corrupt = CleanupGuard::new(runtime.clone(), box_id_corrupt.clone());
+        guard_corrupt.set_layout(layout_corrupt);
+        guard_corrupt.mark_preserve_unstopped_vm_on_stop_failure();
+        guard_corrupt.record_unstopped_restore_pid(535353);
+        guard_corrupt.set_last_error(&BoxliteError::Engine("stop failed corrupt pid".into()));
+        let _ = guard_corrupt.cleanup().await;
+
+        let persisted_corrupt = runtime.box_manager.update_box(&box_id_corrupt).unwrap();
+        assert_eq!(persisted_corrupt.status, BoxStatus::Paused);
+        assert_eq!(persisted_corrupt.pid, Some(535353));
+        assert_eq!(persisted_corrupt.container_id.as_ref(), Some(&restored_cid));
+
+        // (c) Confirmed stopped restore cleanup clears uncommitted container_id and marks Failed.
+        let (box_id_stopped, layout_stopped) = seed_box(&restored_cid);
+        let mut guard_stopped = CleanupGuard::new(runtime.clone(), box_id_stopped.clone());
+        guard_stopped.set_layout(layout_stopped);
+        guard_stopped.set_handler(Box::new(SucceedingStopHandler));
+        guard_stopped.mark_preserve_unstopped_vm_on_stop_failure();
+        guard_stopped.record_unstopped_restore_pid(646464);
+        guard_stopped.set_last_error(&BoxliteError::Engine("guest init failed".into()));
+        let _ = guard_stopped.cleanup().await;
+
+        let persisted_stopped = runtime.box_manager.update_box(&box_id_stopped).unwrap();
+        assert_eq!(persisted_stopped.status, BoxStatus::Failed);
+        assert_eq!(persisted_stopped.container_id, None);
     }
 }

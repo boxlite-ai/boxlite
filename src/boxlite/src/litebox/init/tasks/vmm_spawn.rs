@@ -1028,6 +1028,34 @@ fn build_controller(box_id: &BoxID, inputs: &VmmSpawnInputs) -> BoxliteResult<Sh
 }
 
 const APP_RESTORE_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const APP_RESTORE_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+async fn reap_jailed_app_restore(box_id: BoxID, timeout: std::time::Duration) -> BoxliteResult<()> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::jailer::reap_box_and_verify_empty(&box_id, timeout).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (box_id, timeout);
+        Ok(())
+    }
+}
+
+async fn confirm_app_restore_stopped_for_fallback<F, Fut>(
+    box_id: &BoxID,
+    jailer_enabled: bool,
+    verify_cgroup_empty: F,
+) -> BoxliteResult<()>
+where
+    F: FnOnce(BoxID, std::time::Duration) -> Fut,
+    Fut: std::future::Future<Output = BoxliteResult<()>>,
+{
+    if !jailer_enabled {
+        return Ok(());
+    }
+    verify_cgroup_empty(box_id.clone(), APP_RESTORE_REAP_TIMEOUT).await
+}
 
 struct AppSpawnOutcome {
     vm: VmHandle,
@@ -1321,27 +1349,65 @@ fn pin_cold_launch_disks(
     }
 }
 
-fn finish_app_restore_start(
+#[allow(clippy::too_many_arguments)]
+async fn finish_app_restore_start_with_reap<F, Fut>(
+    box_manager: &crate::litebox::BoxManager,
     box_id: &BoxID,
-    disk: crate::disk::Disk,
+    disk_path: &std::path::Path,
     guard: &mut crate::litebox::init::types::CleanupGuard,
     result: Result<VmHandle, crate::vmm::controller::StartError>,
-) -> Result<(VmHandle, crate::disk::Disk), RestoreFailure> {
+    before_write_ran: bool,
+    jailer_enabled: bool,
+    verify_cgroup_empty: F,
+) -> Result<VmHandle, RestoreFailure>
+where
+    F: FnOnce(BoxID, std::time::Duration) -> Fut,
+    Fut: std::future::Future<Output = BoxliteResult<()>>,
+{
     match result {
         Ok(vm) => {
+            let pid = vm.pid();
             guard.set_vm(vm.clone());
             guard.mark_preserve_unstopped_vm_on_stop_failure();
-            Ok((vm, disk))
+            guard.record_unstopped_restore_pid(pid);
+            Ok(vm)
         }
         Err(crate::vmm::controller::StartError::Stopped(err)) => {
-            drop(disk);
+            if before_write_ran {
+                if let Err(reap_err) = confirm_app_restore_stopped_for_fallback(
+                    box_id,
+                    jailer_enabled,
+                    verify_cgroup_empty,
+                )
+                .await
+                {
+                    tracing::error!(
+                        box_id = %box_id,
+                        restore_error = %err,
+                        reap_error = %reap_err,
+                        "Failed to verify jailed app snapshot restore cgroup is empty; aborting without cold-boot fallback"
+                    );
+                    return Err(RestoreFailure::StopFailed(BoxliteError::Engine(format!(
+                        "app snapshot restore failed ({err}) and jailed cgroup reap verification failed ({reap_err})"
+                    ))));
+                }
+                if let Err(db_err) = box_manager.set_container_id(box_id, None) {
+                    tracing::warn!(
+                        box_id = %box_id,
+                        error = %db_err,
+                        "Failed to clear app snapshot container_id after stopped restore attempt"
+                    );
+                }
+                guard.clear_preserve_unstopped_vm_on_stop_failure();
+            }
+            remove_file_ignore_not_found(disk_path);
             Err(RestoreFailure::CanFallback(BoxliteError::from(err)))
         }
         Err(crate::vmm::controller::StartError::StopFailed { pid, error }) => {
             // Keep `disk.qcow2` and PID file intact while the unstopped shim
             // may still hold the disk open, and block cold-boot fallback.
-            let _ = disk.leak();
             guard.mark_preserve_unstopped_vm_on_stop_failure();
+            guard.record_unstopped_restore_pid(pid);
             tracing::error!(
                 box_id = %box_id,
                 pid,
@@ -1351,6 +1417,74 @@ fn finish_app_restore_start(
             Err(RestoreFailure::StopFailed(BoxliteError::Engine(format!(
                 "app snapshot restore shim {pid} failed identity verification and stopping it failed ({error})"
             ))))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_app_restore_ready_failure_with_reap<F, Fut>(
+    box_manager: &crate::litebox::BoxManager,
+    box_id: &BoxID,
+    disk_path: &std::path::Path,
+    ctx: &InitCtx,
+    ready_err: BoxliteError,
+    stop_result: BoxliteResult<()>,
+    pid: u32,
+    jailer_enabled: bool,
+    verify_cgroup_empty: F,
+) -> RestoreFailure
+where
+    F: FnOnce(BoxID, std::time::Duration) -> Fut,
+    Fut: std::future::Future<Output = BoxliteResult<()>>,
+{
+    match stop_result {
+        Ok(()) => {
+            if let Err(reap_err) = confirm_app_restore_stopped_for_fallback(
+                box_id,
+                jailer_enabled,
+                verify_cgroup_empty,
+            )
+            .await
+            {
+                tracing::error!(
+                    box_id = %box_id,
+                    pid,
+                    restore_error = %ready_err,
+                    reap_error = %reap_err,
+                    "Failed to verify jailed app snapshot restore cgroup is empty after stop; aborting without cold-boot fallback"
+                );
+                return RestoreFailure::StopFailed(BoxliteError::Engine(format!(
+                    "app snapshot restore failed ({ready_err}) and jailed cgroup reap verification failed ({reap_err})"
+                )));
+            }
+            {
+                let mut ctx_guard = ctx.lock().await;
+                let _ = ctx_guard.guard.take_vm();
+                ctx_guard
+                    .guard
+                    .clear_preserve_unstopped_vm_on_stop_failure();
+            }
+            if let Err(db_err) = box_manager.set_container_id(box_id, None) {
+                tracing::warn!(
+                    box_id = %box_id,
+                    error = %db_err,
+                    "Failed to clear app snapshot container_id after readiness failure stop"
+                );
+            }
+            remove_file_ignore_not_found(disk_path);
+            RestoreFailure::CanFallback(ready_err)
+        }
+        Err(stop_err) => {
+            tracing::error!(
+                box_id = %box_id,
+                pid,
+                restore_error = %ready_err,
+                stop_error = %stop_err,
+                "Failed to stop app snapshot restore shim after readiness failure; aborting without cold-boot fallback"
+            );
+            RestoreFailure::StopFailed(BoxliteError::Engine(format!(
+                "app snapshot restore failed ({ready_err}) and stopping restore VM {pid} failed ({stop_err})"
+            )))
         }
     }
 }
@@ -1451,6 +1585,15 @@ async fn try_restore_from_app_template(
     instance_spec.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir(template_dir));
     instance_spec.signal_ready_on_restore = true;
 
+    // Flip `disk` to persistent BEFORE entering `start_restore` so cancelling
+    // `start_restore`, `wait_for_guest_ready`, or `vm.stop` never deletes the
+    // disk underneath a potentially running restore VM. Only confirmed-stopped
+    // `CanFallback` paths remove `disk_path` explicitly.
+    let disk_path = disk.leak();
+    let persistent_disk =
+        crate::disk::Disk::new(disk_path.clone(), crate::disk::DiskFormat::Qcow2, true);
+    let jailer_enabled = spawn.inputs.options.advanced.security.jailer_enabled;
+
     let controller =
         build_controller(spawn.box_id, spawn.inputs).map_err(RestoreFailure::CanFallback)?;
     // Hold `ctx` across `start_restore` and `guard.set_vm` so there is zero
@@ -1459,23 +1602,35 @@ async fn try_restore_from_app_template(
     // preservation without calling `mark_checkpoint_restore_spawned`: formal
     // checkpoint cleanup would delete the shared template directory.
     let spawn_start = std::time::Instant::now();
-    let (vm, disk) = {
+    let mut before_write_ran = false;
+    let vm = {
         let mut ctx_guard = spawn.ctx.lock().await;
         let result =
-            VmHandle::start_restore(&controller, clone_instance_spec(instance_spec), |_pid| {
+            VmHandle::start_restore(&controller, clone_instance_spec(instance_spec), |pid| {
+                before_write_ran = true;
+                ctx_guard.guard.mark_preserve_unstopped_vm_on_stop_failure();
+                ctx_guard.guard.record_unstopped_restore_pid(pid);
+                spawn
+                    .inputs
+                    .runtime
+                    .box_manager
+                    .set_container_id(spawn.box_id, Some(&restored_cid))?;
                 Ok(())
             })
             .await;
-        finish_app_restore_start(spawn.box_id, disk, &mut ctx_guard.guard, result)?
+        finish_app_restore_start_with_reap(
+            &spawn.inputs.runtime.box_manager,
+            spawn.box_id,
+            &disk_path,
+            &mut ctx_guard.guard,
+            result,
+            before_write_ran,
+            jailer_enabled,
+            reap_jailed_app_restore,
+        )
+        .await?
     };
     let start_restore_ms = spawn_start.elapsed().as_millis();
-
-    // Flip `disk` to persistent before the next `.await` so cancelling
-    // `wait_for_guest_ready` or `vm.stop` never deletes the disk underneath a
-    // potentially running restore VM.
-    let disk_path = disk.leak();
-    let persistent_disk =
-        crate::disk::Disk::new(disk_path.clone(), crate::disk::DiskFormat::Qcow2, true);
 
     let ready_wait_start = std::time::Instant::now();
     if let Err(err) = super::guest_connect::wait_for_guest_ready(
@@ -1489,35 +1644,21 @@ async fn try_restore_from_app_template(
     )
     .await
     {
-        match vm.stop().await {
-            Ok(()) => {
-                let mut ctx_guard = spawn.ctx.lock().await;
-                let _ = ctx_guard.guard.take_vm();
-                ctx_guard
-                    .guard
-                    .clear_preserve_unstopped_vm_on_stop_failure();
-                drop(ctx_guard);
-                remove_file_ignore_not_found(&disk_path);
-                drop(persistent_disk);
-                return Err(RestoreFailure::CanFallback(err));
-            }
-            Err(stop_err) => {
-                tracing::error!(
-                    box_id = %spawn.box_id,
-                    pid = vm.pid(),
-                    restore_error = %err,
-                    stop_error = %stop_err,
-                    "Failed to stop app snapshot restore shim after readiness failure; aborting without cold-boot fallback"
-                );
-                // `persistent_disk` is already persistent, keeping `disk.qcow2`
-                // intact while the unstopped VM may still hold it open.
-                drop(persistent_disk);
-                return Err(RestoreFailure::StopFailed(BoxliteError::Engine(format!(
-                    "app snapshot restore failed ({err}) and stopping restore VM {} failed ({stop_err})",
-                    vm.pid()
-                ))));
-            }
-        }
+        let stop_result = vm.stop().await.map_err(BoxliteError::from);
+        let failure = finish_app_restore_ready_failure_with_reap(
+            &spawn.inputs.runtime.box_manager,
+            spawn.box_id,
+            &disk_path,
+            spawn.ctx,
+            err,
+            stop_result,
+            vm.pid(),
+            jailer_enabled,
+            reap_jailed_app_restore,
+        )
+        .await;
+        drop(persistent_disk);
+        return Err(failure);
     }
     let ready_wait_ms = ready_wait_start.elapsed().as_millis();
 
@@ -1559,6 +1700,17 @@ async fn fallback_from_failed_restore(
     remove_file_ignore_not_found(&spawn.inputs.container_disk_path);
     remove_file_ignore_not_found(&spawn.inputs.layout.exit_file_path());
     remove_file_ignore_not_found(&spawn.inputs.layout.pid_file_path());
+    spawn
+        .inputs
+        .runtime
+        .box_manager
+        .set_container_id(spawn.box_id, None)
+        .map_err(|e| {
+            BoxliteError::Database(format!(
+                "failed to clear app snapshot container_id before cold fallback for {}: {e}",
+                spawn.box_id
+            ))
+        })?;
     instance_spec.checkpoint_restore = None;
     instance_spec.signal_ready_on_restore = false;
     spawn_cold_from_base_disk(
@@ -2454,34 +2606,44 @@ mod tests {
 
         let disk_path = layout.disk_path();
         std::fs::write(&disk_path, b"keep-disk").unwrap();
-        let disk = crate::disk::Disk::new(disk_path.clone(), crate::disk::DiskFormat::Qcow2, false);
+        // Flip to persistent before `start_restore` (matching `try_restore_from_app_template`).
+        let persistent_disk =
+            crate::disk::Disk::new(disk_path.clone(), crate::disk::DiskFormat::Qcow2, true);
         let mut guard = CleanupGuard::new(runtime.clone(), box_id.clone());
         guard.set_layout(layout.clone());
 
-        let stop_failed = finish_app_restore_start(
+        let stop_failed = finish_app_restore_start_with_reap(
+            &runtime.box_manager,
             &box_id,
-            disk,
+            &disk_path,
             &mut guard,
             Err(StartError::StopFailed {
                 pid: child_pid,
                 error: VmmError::Runtime(BoxliteError::Engine("stop failed".into())),
             }),
-        );
+            true,
+            false,
+            |_id, _timeout| async { Ok(()) },
+        )
+        .await;
         assert!(matches!(stop_failed, Err(RestoreFailure::StopFailed(_))));
         assert!(
             disk_path.exists(),
             "disk.qcow2 must be preserved when stopping restore shim failed"
         );
+        // Even if shim.pid is removed/corrupted after StopFailed, unstopped_pid keeps Paused + Some(pid).
+        std::fs::remove_file(layout.pid_file_path()).unwrap();
         let _ = guard.cleanup().await;
         let persisted = runtime.box_manager.update_box(&box_id).unwrap();
         assert_eq!(persisted.status, BoxStatus::Paused);
         assert_eq!(persisted.pid, Some(child_pid));
-        assert!(layout.pid_file_path().is_file());
+        assert!(disk_path.exists());
+        drop(persistent_disk);
         let _ = child.kill();
         let _ = child.wait();
 
         // Case 2: Stopped (pre-spawn or confirmed stopped) -> returns CanFallback
-        // and deletes the temporary disk on drop without marking Paused.
+        // and deletes the temporary disk without marking Paused.
         let box_id2 = BoxIDMint::mint();
         let layout2 = BoxFilesystemLayout::new(
             dir.path().join(box_id2.as_str()),
@@ -2507,19 +2669,22 @@ mod tests {
 
         let disk_path2 = layout2.disk_path();
         std::fs::write(&disk_path2, b"drop-disk").unwrap();
-        let disk2 =
-            crate::disk::Disk::new(disk_path2.clone(), crate::disk::DiskFormat::Qcow2, false);
         let mut guard2 = CleanupGuard::new(runtime.clone(), box_id2.clone());
         guard2.set_layout(layout2);
 
-        let stopped = finish_app_restore_start(
+        let stopped = finish_app_restore_start_with_reap(
+            &runtime.box_manager,
             &box_id2,
-            disk2,
+            &disk_path2,
             &mut guard2,
             Err(StartError::Stopped(VmmError::Runtime(
                 BoxliteError::InvalidState("verify failed".into()),
             ))),
-        );
+            false,
+            false,
+            |_id, _timeout| async { Ok(()) },
+        )
+        .await;
         assert!(matches!(stopped, Err(RestoreFailure::CanFallback(_))));
         assert!(
             !disk_path2.exists(),
@@ -2528,5 +2693,197 @@ mod tests {
         let _ = guard2.cleanup().await;
         let persisted2 = runtime.box_manager.update_box(&box_id2).unwrap();
         assert_eq!(persisted2.status, BoxStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn jailed_app_restore_fallback_requires_cgroup_empty_verification() {
+        use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
+        use crate::litebox::init::types::CleanupGuard;
+        use crate::litebox::state::BoxState;
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::layout::FsLayoutConfig;
+        use crate::runtime::options::BoxliteOptions;
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use crate::runtime::types::BoxStatus;
+        use crate::vmm::VmmError;
+        use crate::vmm::controller::StartError;
+        use chrono::Utc;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir.path().join("home"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let seed = |cid: &ContainerID| {
+            let box_id = BoxIDMint::mint();
+            let layout = BoxFilesystemLayout::new(
+                dir.path().join(box_id.as_str()),
+                FsLayoutConfig::without_bind_mount(),
+                false,
+            );
+            layout.prepare().unwrap();
+            let box_config = BoxConfig {
+                id: box_id.clone(),
+                name: None,
+                created_at: Utc::now(),
+                container: ContainerRuntimeConfig {
+                    id: ContainerID::new(),
+                },
+                options: BoxOptions::default(),
+                engine_kind: VmmKind::Native,
+                box_home: layout.root().to_path_buf(),
+            };
+            runtime
+                .box_manager
+                .add_box(&box_config, &BoxState::new())
+                .unwrap();
+            runtime
+                .box_manager
+                .set_container_id(&box_id, Some(cid))
+                .unwrap();
+            let disk_path = layout.disk_path();
+            std::fs::write(&disk_path, b"disk-payload").unwrap();
+            (box_id, layout, disk_path)
+        };
+
+        let restored_cid = ContainerID::new();
+
+        // 1. StartError::Stopped after before_write with jailed reap failure -> StopFailed, keep disk/guard/cid.
+        let (box_id1, layout1, disk1) = seed(&restored_cid);
+        let mut guard1 = CleanupGuard::new(runtime.clone(), box_id1.clone());
+        guard1.set_layout(layout1);
+        guard1.mark_preserve_unstopped_vm_on_stop_failure();
+        guard1.record_unstopped_restore_pid(11111);
+        let res1 = finish_app_restore_start_with_reap(
+            &runtime.box_manager,
+            &box_id1,
+            &disk1,
+            &mut guard1,
+            Err(StartError::Stopped(VmmError::Runtime(
+                BoxliteError::Engine("verify failed".into()),
+            ))),
+            true,
+            true,
+            |_id, _timeout| async { Err(BoxliteError::InvalidState("cgroup not empty".into())) },
+        )
+        .await;
+        assert!(matches!(res1, Err(RestoreFailure::StopFailed(_))));
+        assert!(disk1.exists());
+        let _ = guard1.cleanup().await;
+        let state1 = runtime.box_manager.update_box(&box_id1).unwrap();
+        assert_eq!(state1.status, BoxStatus::Paused);
+        assert_eq!(state1.pid, Some(11111));
+        assert_eq!(state1.container_id.as_ref(), Some(&restored_cid));
+
+        // 2. StartError::Stopped after before_write with jailed reap success -> CanFallback, delete disk, clear cid.
+        let (box_id2, layout2, disk2) = seed(&restored_cid);
+        let mut guard2 = CleanupGuard::new(runtime.clone(), box_id2.clone());
+        guard2.set_layout(layout2);
+        guard2.mark_preserve_unstopped_vm_on_stop_failure();
+        guard2.record_unstopped_restore_pid(22222);
+        let res2 = finish_app_restore_start_with_reap(
+            &runtime.box_manager,
+            &box_id2,
+            &disk2,
+            &mut guard2,
+            Err(StartError::Stopped(VmmError::Runtime(
+                BoxliteError::Engine("verify failed".into()),
+            ))),
+            true,
+            true,
+            |_id, _timeout| async { Ok(()) },
+        )
+        .await;
+        assert!(matches!(res2, Err(RestoreFailure::CanFallback(_))));
+        assert!(!disk2.exists());
+        let state2 = runtime.box_manager.update_box(&box_id2).unwrap();
+        assert_eq!(state2.container_id, None);
+        guard2.disarm();
+
+        // 3. Readiness failure after vm.stop()==Ok with jailed reap failure -> StopFailed, keep disk/guard/cid.
+        let (box_id3, layout3, disk3) = seed(&restored_cid);
+        let mut init_ctx3 = InitPipelineContext::new(
+            BoxConfig {
+                id: box_id3.clone(),
+                name: None,
+                created_at: Utc::now(),
+                container: ContainerRuntimeConfig {
+                    id: ContainerID::new(),
+                },
+                options: BoxOptions::default(),
+                engine_kind: VmmKind::Native,
+                box_home: layout3.root().to_path_buf(),
+            },
+            runtime.clone(),
+            false,
+            false,
+            None,
+        );
+        init_ctx3.guard.set_layout(layout3);
+        init_ctx3.guard.mark_preserve_unstopped_vm_on_stop_failure();
+        init_ctx3.guard.record_unstopped_restore_pid(33333);
+        let ctx3 = std::sync::Arc::new(tokio::sync::Mutex::new(init_ctx3));
+        let fail3 = finish_app_restore_ready_failure_with_reap(
+            &runtime.box_manager,
+            &box_id3,
+            &disk3,
+            &ctx3,
+            BoxliteError::Engine("ready timeout".into()),
+            Ok(()),
+            33333,
+            true,
+            |_id, _timeout| async { Err(BoxliteError::InvalidState("cgroup busy".into())) },
+        )
+        .await;
+        assert!(matches!(fail3, RestoreFailure::StopFailed(_)));
+        assert!(disk3.exists());
+        let _ = ctx3.lock().await.guard.cleanup().await;
+        let state3 = runtime.box_manager.update_box(&box_id3).unwrap();
+        assert_eq!(state3.status, BoxStatus::Paused);
+        assert_eq!(state3.pid, Some(33333));
+        assert_eq!(state3.container_id.as_ref(), Some(&restored_cid));
+
+        // 4. Readiness failure after vm.stop()==Ok with jailed reap success -> CanFallback, delete disk, clear cid.
+        let (box_id4, layout4, disk4) = seed(&restored_cid);
+        let mut init_ctx4 = InitPipelineContext::new(
+            BoxConfig {
+                id: box_id4.clone(),
+                name: None,
+                created_at: Utc::now(),
+                container: ContainerRuntimeConfig {
+                    id: ContainerID::new(),
+                },
+                options: BoxOptions::default(),
+                engine_kind: VmmKind::Native,
+                box_home: layout4.root().to_path_buf(),
+            },
+            runtime.clone(),
+            false,
+            false,
+            None,
+        );
+        init_ctx4.guard.set_layout(layout4);
+        init_ctx4.guard.mark_preserve_unstopped_vm_on_stop_failure();
+        init_ctx4.guard.record_unstopped_restore_pid(44444);
+        let ctx4 = std::sync::Arc::new(tokio::sync::Mutex::new(init_ctx4));
+        let fail4 = finish_app_restore_ready_failure_with_reap(
+            &runtime.box_manager,
+            &box_id4,
+            &disk4,
+            &ctx4,
+            BoxliteError::Engine("ready timeout".into()),
+            Ok(()),
+            44444,
+            true,
+            |_id, _timeout| async { Ok(()) },
+        )
+        .await;
+        assert!(matches!(fail4, RestoreFailure::CanFallback(_)));
+        assert!(!disk4.exists());
+        let state4 = runtime.box_manager.update_box(&box_id4).unwrap();
+        assert_eq!(state4.container_id, None);
+        ctx4.lock().await.guard.disarm();
     }
 }

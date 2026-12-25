@@ -438,10 +438,9 @@ impl BoxliteRuntime {
     /// is `false`, and returns `BoxliteError::Unsupported` only when
     /// `app_snapshots.enabled` is `true` on non-Linux-x86_64 hosts or builds
     /// without the `native` feature. REST runtimes always return
-    /// `BoxliteError::Unsupported`. When enabled on local Linux x86_64 `native`
-    /// runtimes, current builds require an explicit ELF kernel path via
-    /// `prepare_app_snapshots_with_options(PrepareAppSnapshotsOptions::default().with_kernel(...))`,
-    /// so this no-argument method returns `BoxliteError::Config`.
+    /// `BoxliteError::Unsupported`. Uses the built-in kernel ELF and initramfs
+    /// by default; use [`Self::prepare_app_snapshots_with_options`] to supply a
+    /// custom ELF kernel or security options.
     pub async fn prepare_app_snapshots(
         &self,
     ) -> BoxliteResult<Vec<crate::runtime::app_snapshot::PreparedAppSnapshot>> {
@@ -458,9 +457,9 @@ impl BoxliteRuntime {
     /// is `false`, and returns `BoxliteError::Unsupported` only when
     /// `app_snapshots.enabled` is `true` on non-Linux-x86_64 hosts or builds
     /// without the `native` feature. REST runtimes always return
-    /// `BoxliteError::Unsupported`. When enabled on local Linux x86_64 `native`
-    /// runtimes, pass an ELF kernel path via
-    /// `PrepareAppSnapshotsOptions::with_kernel(...)`.
+    /// `BoxliteError::Unsupported`. When `options.kernel` is `None`, the
+    /// built-in kernel ELF and initramfs is used; pass a custom ELF kernel via
+    /// `PrepareAppSnapshotsOptions::with_kernel(...)` to override it.
     pub async fn prepare_app_snapshots_with_options(
         &self,
         options: crate::runtime::app_snapshot::PrepareAppSnapshotsOptions,

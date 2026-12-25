@@ -245,6 +245,16 @@ impl BoxManager {
             .mark_rootfs_initialized(id.as_str(), resolved_image)
     }
 
+    /// Atomically persist or clear the active container ID override without
+    /// modifying lifecycle columns (`status`, `pid`).
+    pub fn set_container_id(
+        &self,
+        id: &BoxID,
+        container_id: Option<&crate::runtime::types::ContainerID>,
+    ) -> BoxliteResult<()> {
+        self.store.set_container_id(id.as_str(), container_id)
+    }
+
     // ========================================================================
     // Recovery helpers
     // ========================================================================

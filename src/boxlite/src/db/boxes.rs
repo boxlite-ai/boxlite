@@ -433,6 +433,29 @@ impl BoxStore {
         Ok(())
     }
 
+    /// Atomically persist or clear the active container ID override in box state
+    /// without modifying lifecycle columns (`status`, `pid`) or unrelated fields.
+    pub fn set_container_id(
+        &self,
+        box_id: &str,
+        container_id: Option<&crate::runtime::types::ContainerID>,
+    ) -> BoxliteResult<()> {
+        let changed = match container_id {
+            Some(cid) => db_err!(self.db.conn().execute(
+                "UPDATE box_state SET json = json_set(json, '$.container_id', ?1) WHERE id = ?2",
+                params![cid.as_str(), box_id],
+            ))?,
+            None => db_err!(self.db.conn().execute(
+                "UPDATE box_state SET json = json_set(json, '$.container_id', json('null')) WHERE id = ?1",
+                params![box_id],
+            ))?,
+        };
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.to_string()));
+        }
+        Ok(())
+    }
+
     /// Save a completed resize target in box state.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn update_disk_size(&self, box_id: &str, disk_size_gb: u64) -> BoxliteResult<()> {

@@ -38,6 +38,14 @@ mod port_publish;
 pub(crate) mod snapshot_template;
 mod vmm_attach;
 mod vmm_spawn;
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native", target_os = "linux", target_arch = "x86_64")
+    )),
+    allow(unused_imports)
+)]
+pub(crate) use boot_assets::read_staged_boot_assets_digests;
 pub(crate) use container_rootfs::target_disk_size;
 #[cfg_attr(
     not(all(feature = "native", target_os = "linux", target_arch = "x86_64")),
