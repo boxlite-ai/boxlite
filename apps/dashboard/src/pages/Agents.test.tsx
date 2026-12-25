@@ -492,6 +492,66 @@ it.each([
   await until(() => expect(asked).toEqual([['/agents/a/requests/per_1/respond', { response }]]))
 })
 
+it('answers an approval while the saved history cannot be read, then shows the history', async () => {
+  const request = { id: 'per_1', kind: { type: 'permission', tool: 'shell', arguments: { resources: ['git push'] } } }
+  const asked = serveAgent({ requests: [request] })
+  let broken = true
+  server.use(
+    http.get(url('/boxes/b/agents/a/turns'), () =>
+      broken
+        ? HttpResponse.json({ message: 'Not ready' }, { status: 502 })
+        : HttpResponse.json({
+            items: [{ id: 't', status: 'running', items: [{ type: 'user', id: 'u', text: 'Go' }] }],
+          }),
+    ),
+  )
+  await open(AGENT)
+  await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  broken = false
+  await click('Allow once')
+  const response = { type: 'permission', approved: true }
+  await until(() => expect(asked).toEqual([['/agents/a/requests/per_1/respond', { response }]]))
+  await until(() => expect(document.querySelector('[role="alert"]')).toBeNull())
+  await sees('Go')
+})
+
+it('reads the saved history again when asked', async () => {
+  serveAgent({ status: 'completed' })
+  let reads = 0
+  let broken = true
+  server.use(
+    http.get(url('/boxes/b/agents/a/turns'), () => {
+      reads++
+      const items = [{ id: 't', status: 'completed', items: [{ type: 'user', id: 'u', text: 'Go' }] }]
+      return broken ? HttpResponse.json({ message: 'Not ready' }, { status: 500 }) : HttpResponse.json({ items })
+    }),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Try again')).toBeTruthy())
+  const before = reads
+  broken = false
+  await click('Try again')
+  await sees('Go')
+  expect(reads).toBe(before + 1)
+  expect(button('Try again')).toBeUndefined()
+})
+
+it('does not offer to read the history of a Box that stopped', async () => {
+  const failTurns = () =>
+    server.use(
+      http.get(url('/boxes/b/agents/a/turns'), () => HttpResponse.json({ message: 'Not ready' }, { status: 500 })),
+    )
+  serveAgent({ status: 'completed' })
+  failTurns()
+  await open(AGENT)
+  await until(() => expect(button('Try again')).toBeTruthy())
+  serveAgent({ status: 'completed', box: 'stopped' })
+  failTurns()
+  await act(async () => void client.invalidateQueries())
+  await until(() => expect(button('Wake')).toBeTruthy())
+  expect(button('Try again')).toBeUndefined()
+})
+
 it('answers a question with the choice under its own key', async () => {
   const schema = [{ key: 'q0', type: 'string', description: 'Which format?', options: [{ value: 'CSV' }] }]
   const asked = serveAgent({ requests: [{ id: 'frm_1', kind: { type: 'question', text: 'Which format?', schema } }] })

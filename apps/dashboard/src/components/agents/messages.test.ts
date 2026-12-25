@@ -84,8 +84,18 @@ it('shows all that an approval is for', () => {
     return blocks(turn('running', []), 'running', [request]).map((part) => (part as { detail: string }).detail)
   }
   expect(detail({ resources: ['git push', 'rm a'] })).toEqual(['git push\nrm a'])
+  // Told apart from the two above.
+  expect(detail({ resources: ['git push\nrm a', 'ls'] })[0]).toContain('"git push\\nrm a"')
   expect(detail({ resources: ['git *'], command: 'git push --force' })[0]).toContain('git push --force')
   expect(detail({ resources: [] })[0]).toContain('resources')
+})
+
+it('shows a request that the saved history does not have yet', () => {
+  const request = { id: 'per_1', kind: { type: 'permission', tool: 'shell', arguments: { resources: ['git push'] } } }
+  const latest = { id: 'turn_2', status: 'running', requests: [request] }
+  const approval = [{ type: 'tool-call', toolName: 'approval' }]
+  expect(toMessages([], latest)).toMatchObject([{ role: 'assistant', content: approval }])
+  expect(toMessages([{ items: [turn('completed', [])] }], latest).at(-1)).toMatchObject({ content: approval })
 })
 
 it('asks a question once, then keeps the answer', () => {

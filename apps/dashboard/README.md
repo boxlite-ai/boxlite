@@ -2448,6 +2448,11 @@ Each turn holds its items in order. `GET …/agents/{agentId}/turns/{turnId}/ite
 History reads never wake a Box or start the agent's service. They fail with 502 while that service is down.
 The page then requests `GET …/agents/{agentId}` once, which starts it, and reads again.
 
+That request counts as using the Box, so for an idle or waiting agent the page repeats a failed read only a few times.
+It then waits for **Try again** or for the person to come back to the tab.
+
+An approval or question comes from the status, so the person can answer it even then.
+
 Codex threads over 64 MiB and OpenCode pages over 16 MiB are refused.
 
 ### Preview an app

@@ -222,7 +222,10 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
       : saved
   const next = sending?.as === 'message' ? sending.text : undefined
   const first = useMemo(() => (task ? [userMessage('task', task)] : []), [task])
-  const known = messages.length ? messages : first
+  const known = useMemo(
+    () => (messages.some(({ role }) => role === 'user') ? messages : [...first, ...messages]),
+    [messages, first],
+  )
   const settled = useMemo(() => (next === undefined ? known : [...known, userMessage('sending', next)]), [known, next])
   const shown = useMemo(() => withLive(settled, live), [settled, live])
   const progress =
@@ -315,9 +318,20 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
             notice={
               <>
                 {failure && (
-                  <p role="alert" className="mb-2 text-body text-destructive-foreground">
-                    {problem(failure)}
-                  </p>
+                  <div role="alert" className="mb-2 flex flex-wrap items-center gap-3 text-body">
+                    <p className="min-w-0 flex-1 basis-56 text-destructive-foreground">{problem(failure)}</p>
+                    {/* Not read forever: this read can start the agent's service, which counts as using the Box. */}
+                    {awake && failure === history.error && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={history.isFetching}
+                        onClick={() => history.refetch()}
+                      >
+                        Try again
+                      </Button>
+                    )}
+                  </div>
                 )}
                 {expired && agent.account && (
                   <section

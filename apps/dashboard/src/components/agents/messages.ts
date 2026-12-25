@@ -77,8 +77,11 @@ function itemParts(item: AgentItem, id: string, halted?: 'waiting' | 'stopped'):
   }
 }
 
-/** The short form. Anything more is shown in full, so an approval never hides what it is for. */
-const permission = z.object({ resources: z.array(z.string()).min(1) }).strict()
+/** The short form, one resource a line. Anything else is shown in full, so an approval never hides what it is for. */
+const permission = z
+  .object({ resources: z.array(z.string()).min(1) })
+  .strict()
+  .refine(({ resources }) => resources.length === 1 || !resources.some((resource) => /[\r\n]/.test(resource)))
 const formField = z
   .object({
     key: z.string(),
@@ -119,7 +122,7 @@ const INTERRUPTED = 'Tool execution interrupted'
 /** History pages are newest first; a conversation reads oldest first. */
 export function toMessages(pages: HistoryPage[], turn?: AgentTurn): ThreadMessageLike[] {
   const turns = pages.flatMap((page) => page.items).reverse()
-  return turns.flatMap((entry) => {
+  const shown = turns.flatMap((entry) => {
     const messages: ThreadMessageLike[] = []
     const asking = turn?.id === entry.id && !!turn.requests?.length
     const stopped = entry.status === 'cancelled'
@@ -163,6 +166,10 @@ export function toMessages(pages: HistoryPage[], turn?: AgentTurn): ThreadMessag
     flush()
     return messages
   })
+  // The agent waits for an answer, even while its history cannot be read.
+  if (turn?.requests?.length && !turns.some((entry) => entry.id === turn.id))
+    shown.push({ id: `${turn.id}:asking`, role: 'assistant', content: turn.requests.map(requestPart) })
+  return shown
 }
 
 /** Adds the text still being written, until the saved messages have it. */
