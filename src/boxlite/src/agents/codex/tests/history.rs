@@ -528,15 +528,18 @@ async fn a_long_turn_id_is_not_processed_again_for_every_item() {
 
 #[tokio::test]
 async fn a_native_page_longer_than_requested_is_refused() {
-    let entries = (0..51)
-        .map(|n| entry("t", json!({"type":"plan","id":n.to_string(),"text":"x"})))
-        .collect();
-    let (result, _) = items_of(
-        vec![("thread/items/list", page(entries, None))],
-        Default::default(),
-    )
-    .await;
-    assert!(result.is_err());
+    for (page_size, count) in [(None, 51), (Some(1), 2)] {
+        let entries = (0..count)
+            .map(|n| entry("t", json!({"type":"plan","id":n.to_string(),"text":"x"})))
+            .collect();
+        let options = AgentPageOptions {
+            page_size,
+            page_token: None,
+        };
+        let script = vec![("thread/items/list", page(entries, None))];
+        let (result, _) = items_of(script, options).await;
+        assert!(result.is_err(), "{page_size:?}");
+    }
 }
 
 #[tokio::test]

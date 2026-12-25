@@ -135,7 +135,7 @@ impl Session {
                 .as_array()
                 .ok_or_else(|| invalid("missing item page"))?;
             // Bounds the work of one read; dropping the rest would lose items.
-            if entries.len() > NATIVE_PAGE {
+            if entries.len() > limit {
                 return Err(invalid("oversized item page"));
             }
             for (index, entry) in entries.iter().enumerate() {
