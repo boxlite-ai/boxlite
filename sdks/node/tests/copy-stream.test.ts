@@ -434,13 +434,18 @@ describe("copyInStream", () => {
         setTimeout(() => callback(err), 30);
       },
     });
-    readable.destroy(new Error("delayed-boom"));
+    const delayedErr = new Error("delayed-boom");
+    readable.destroy(delayedErr);
 
     const box = new SimpleBox({ image: "alpine:latest" });
     try {
-      await expect(
-        box.copyInStream(readable, "/root/delayed-destroy"),
-      ).rejects.toThrow("delayed-boom");
+      let caught: unknown;
+      try {
+        await box.copyInStream(readable, "/root/delayed-destroy");
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBe(delayedErr);
       await new Promise<void>((resolve) => setTimeout(resolve, 80));
       expect(unhandled).toHaveLength(0);
       expect(readable.listenerCount("error")).toBe(0);
@@ -490,9 +495,10 @@ describe("copyInStream", () => {
       (error: unknown) => ({ ok: false as const, error }),
     );
 
+    const sourceErr = new Error("mid-backpressure-boom");
     try {
       await writeStartedPromise;
-      readable.destroy(new Error("mid-backpressure-boom"));
+      readable.destroy(sourceErr);
 
       const result = await Promise.race([
         outcome,
@@ -510,9 +516,7 @@ describe("copyInStream", () => {
       expect(writer.close).not.toHaveBeenCalled();
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        expect((result.error as Error).message).toContain(
-          "mid-backpressure-boom",
-        );
+        expect(result.error).toBe(sourceErr);
       }
       // Verify our early-error guard removed both listeners (Node's async
       // iterator may retain its own internal lowercase `onerror` listener
@@ -526,6 +530,67 @@ describe("copyInStream", () => {
     } finally {
       process.off("uncaughtException", onUncaught);
       rejectWrite?.(new Error("cleanup"));
+    }
+  });
+
+  test("does not leak listeners when called repeatedly on an already-closed errored Readable", async () => {
+    const doneErr = new Error("already-destroyed");
+    const readable = new Readable({ read() {} });
+    const tempErrorHandler = () => {};
+    readable.on("error", tempErrorHandler);
+    await new Promise<void>((resolve) => {
+      readable.once("close", resolve);
+      readable.destroy(doneErr);
+    });
+    readable.off("error", tempErrorHandler);
+
+    const box = new SimpleBox({ image: "alpine:latest" });
+    for (let i = 0; i < 2; i++) {
+      let caught: unknown;
+      try {
+        await box.copyInStream(readable, "/root/already-closed");
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBe(doneErr);
+    }
+    expect(readable.listenerCount("error")).toBe(0);
+    expect(readable.listenerCount("close")).toBe(0);
+    expect(mocks.openCopyIn).not.toHaveBeenCalled();
+  });
+
+  test("preserves original writer.write() error when for-await destroys unended Readable", async () => {
+    const unhandled: unknown[] = [];
+    const onUncaught = (err: unknown) => unhandled.push(err);
+    process.on("uncaughtException", onUncaught);
+
+    const writeErr = new Error("guest write failed");
+    const { writer } = makeWriter({
+      write: vi.fn().mockRejectedValueOnce(writeErr),
+    });
+    mocks.openCopyIn.mockResolvedValueOnce(writer);
+
+    const readable = new Readable({ read() {} });
+    readable.push(Buffer.from("chunk-before-write-failure"));
+
+    try {
+      let caught: unknown;
+      try {
+        await copyInStream(
+          { openCopyIn: mocks.openCopyIn },
+          readable,
+          "/root/write-fails-first",
+        );
+      } catch (err) {
+        caught = err;
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(caught).toBe(writeErr);
+      expect(writer.abort).toHaveBeenCalledTimes(1);
+      expect(writer.close).not.toHaveBeenCalled();
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off("uncaughtException", onUncaught);
     }
   });
 });

@@ -68,15 +68,32 @@ function toBuffer(c: unknown): Buffer {
 }
 
 interface EarlyErrorGuard {
+  hasError(): boolean;
   throwIfErrored(): void;
   setOnError(cb: ((err: unknown) => void) | null): void;
   dispose(): void;
 }
 
+const hasDestroyEventsFinished = (
+  emitter: Record<PropertyKey, unknown>,
+): boolean => {
+  const rs = emitter._readableState;
+  if (typeof rs === "object" && rs !== null) {
+    const state = rs as Record<PropertyKey, unknown>;
+    return state.errorEmitted === true || state.closeEmitted === true;
+  }
+  return false;
+};
+
 /** @internal Capture early `'error'` events on Node Readables before `for await` attaches. */
 export function captureEarlyStreamError(stream: unknown): EarlyErrorGuard {
   if (typeof stream !== "object" || stream === null) {
-    return { throwIfErrored() {}, setOnError() {}, dispose() {} };
+    return {
+      hasError: () => false,
+      throwIfErrored() {},
+      setOnError() {},
+      dispose() {},
+    };
   }
   const emitter = stream as Record<PropertyKey, unknown>;
   const hasOn = typeof emitter.on === "function";
@@ -87,7 +104,35 @@ export function captureEarlyStreamError(stream: unknown): EarlyErrorGuard {
         ? emitter.removeListener.bind(emitter)
         : null;
   if (!hasOn || remove === null) {
-    return { throwIfErrored() {}, setOnError() {}, dispose() {} };
+    return {
+      hasError: () => false,
+      throwIfErrored() {},
+      setOnError() {},
+      dispose() {},
+    };
+  }
+  // If a Node Readable has already finished emitting `'error'`/`'close'`,
+  // no further events will arrive — record the error without attaching listeners.
+  if (
+    "errored" in emitter &&
+    emitter.errored != null &&
+    hasDestroyEventsFinished(emitter)
+  ) {
+    const err = emitter.errored;
+    let notified = false;
+    return {
+      hasError: () => true,
+      throwIfErrored() {
+        throw err;
+      },
+      setOnError(cb) {
+        if (cb !== null && !notified) {
+          notified = true;
+          cb(err);
+        }
+      },
+      dispose() {},
+    };
   }
   const on = (
     emitter.on as (
@@ -142,6 +187,10 @@ export function captureEarlyStreamError(stream: unknown): EarlyErrorGuard {
   on("close", onClose);
 
   return {
+    hasError() {
+      syncErrored();
+      return hasError;
+    },
     throwIfErrored() {
       syncErrored();
       if (hasError) throw firstError;
@@ -158,10 +207,10 @@ export function captureEarlyStreamError(stream: unknown): EarlyErrorGuard {
       onErrorCallback = null;
       syncErrored();
       // `Readable.destroy(err)` (including async `_destroy(err, cb)`) sets
-      // `errored` synchronously and emits `'error'`/`'close'` later. Keep the
-      // self-removing listeners until the real event fires so no delayed
-      // `'error'` can escape unhandled.
-      if (hasError && !errorEventFired) {
+      // `errored` synchronously while `errorEmitted`/`closeEmitted` remain
+      // `false` until the real event fires. Keep the self-removing listeners
+      // only while those events are still pending.
+      if (hasError && !errorEventFired && !hasDestroyEventsFinished(emitter)) {
         return;
       }
       cleanup();
@@ -182,6 +231,8 @@ export async function copyInStream(
     earlyError.throwIfErrored();
     const writer = await box.openCopyIn(dest, options);
     let closed = false;
+    let hasPrimaryError = false;
+    let primaryError: unknown = undefined;
     let abortPromise: Promise<unknown> | null = null;
     const abortOnce = () => {
       if (abortPromise === null) {
@@ -190,13 +241,22 @@ export async function copyInStream(
       return abortPromise;
     };
     earlyError.setOnError(() => {
-      if (!closed) void abortOnce();
+      if (!closed && !hasPrimaryError) void abortOnce();
     });
     try {
       earlyError.throwIfErrored();
       for await (const chunk of chunks) {
-        const buf = toBuffer(chunk);
-        if (buf.length > 0) await writer.write(buf);
+        try {
+          const buf = toBuffer(chunk);
+          if (buf.length > 0) await writer.write(buf);
+        } catch (writeErr) {
+          if (!earlyError.hasError()) {
+            hasPrimaryError = true;
+            primaryError = writeErr;
+            earlyError.setOnError(null);
+          }
+          throw writeErr;
+        }
         earlyError.throwIfErrored();
       }
       earlyError.throwIfErrored();
@@ -204,6 +264,8 @@ export async function copyInStream(
       await writer.close();
     } catch (err) {
       if (!closed) await abortOnce();
+      if (hasPrimaryError) throw primaryError;
+      if (closed) throw err;
       earlyError.throwIfErrored();
       throw err;
     } finally {
