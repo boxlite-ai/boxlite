@@ -1961,8 +1961,12 @@ impl BoxImpl {
         let persisted = self.runtime.box_manager.update_box(self.id())?;
         state.outbound_policy = persisted.outbound_policy;
         state.cpu_allocation = persisted.cpu_allocation;
+        state.memory_mib = persisted.memory_mib;
+        state.memory_resize = persisted.memory_resize;
+        state.disk_size_gb = persisted.disk_size_gb;
         let mut config = self.config.clone();
-        state.apply_cpu_allocation(&mut config.options)?;
+        state.apply_cpu_allocation(&mut config.options, self.config.engine_kind)?;
+        state.apply_memory_override(&mut config.options);
         config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
         let mut builder = BoxBuilder::new(
             Arc::clone(&self.runtime),

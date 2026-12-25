@@ -31,6 +31,7 @@ func TestRuntimeMountsRoundTrip(t *testing.T) {
 	}{
 		{"/host/source", "", "", "", "", "running", MountMounted, MountDetaching},
 		{"/host/source", "", "", "", "", "stopped", MountConfigured, MountConfigured},
+		{"/host/source", "", "team/app", "", "team/app", "running", MountMounted, MountDetaching},
 		{"", "data", "", volumeID, "team/backend", "running", MountMounted, MountDetaching},
 		{"", "data", "team/backend", volumeID, "team/backend", "stopped", MountConfigured, MountConfigured},
 		{"", volumeID, "", volumeID, "team/backend", "stopped", MountConfigured, MountConfigured},
@@ -216,8 +217,8 @@ func TestRuntimeMountsRejectUnusablePathsBeforeTheNativeCall(t *testing.T) {
 	if _, err := mount.Add(ctx, MountOptions{Source: "/host", ManagedVolume: "data", Target: "/data"}); !IsInvalidArgument(err) {
 		t.Errorf("Add with mixed sources = %v, want invalid argument", err)
 	}
-	if _, err := mount.Add(ctx, MountOptions{Source: "/host", SubPath: "team", Target: "/data"}); !IsInvalidArgument(err) {
-		t.Errorf("Add with SubPath but no volume = %v, want invalid argument", err)
+	if _, err := mount.Add(ctx, MountOptions{SubPath: "team", Target: "/data"}); !IsInvalidArgument(err) {
+		t.Errorf("Add with SubPath and neither source nor volume = %v, want invalid argument", err)
 	}
 	for _, path := range []string{"/bad\x00path", "/bad\xff"} {
 		_, source := mount.Add(ctx, MountOptions{Source: path, Target: "/workspace"})

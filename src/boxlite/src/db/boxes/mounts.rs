@@ -117,9 +117,11 @@ impl Creation {
             files: BTreeSet::new(),
         };
         // Managed volumes first, in both formats: a target that also names a
-        // directory keeps the volume as its declaration.
+        // directory keeps the volume as its declaration. Cloud bind mounts carry
+        // the empty compatibility marker and belong with host directories below.
         let managed = volumes
             .iter()
+            .filter(|volume| !volume.has_cloud_compat_marker())
             .filter_map(|volume| {
                 Some((
                     volume.managed_volume.as_deref()?,
@@ -158,12 +160,13 @@ impl Creation {
         }
         let directories = volumes
             .iter()
-            .filter(|volume| volume.managed_volume.is_none())
+            .filter(|volume| volume.managed_volume.is_none() || volume.has_cloud_compat_marker())
             .map(|volume| {
                 (
                     volume.host_path.as_str(),
                     volume.guest_path.as_str(),
                     volume.read_only,
+                    volume.sub_path.as_deref(),
                 )
             })
             .chain(
@@ -175,10 +178,11 @@ impl Creation {
                             mount.source.as_deref()?,
                             mount.target.as_str(),
                             mount.read_only,
+                            None,
                         ))
                     }),
             );
-        for (source, target, read_only) in directories {
+        for (source, target, read_only, sub_path) in directories {
             let Some(key) = normalize_target(target) else {
                 continue;
             };
@@ -191,7 +195,9 @@ impl Creation {
             }
             // Both creation formats take a file in the same field. A bind whose
             // source is gone still counts as a directory, so it stays removable.
-            if std::fs::metadata(source).is_ok_and(|metadata| !metadata.is_dir()) {
+            if sub_path.is_none()
+                && std::fs::metadata(source).is_ok_and(|metadata| !metadata.is_dir())
+            {
                 this.files.insert(key);
             } else {
                 this.declarations.insert(
@@ -201,7 +207,7 @@ impl Creation {
                         target: key.into(),
                         read_only,
                         managed_volume: None,
-                        sub_path: None,
+                        sub_path: sub_path.map(str::to_owned),
                     },
                 );
             }
@@ -335,12 +341,12 @@ impl Mounts {
         // VolumeSpec does not carry local sub_path. When a runtime change uses
         // sub_path on a legacy-format box, promote the box's in-memory volumes
         // to MountSpec for this boot without altering persisted config.
-        let with_sub_path = self
+        let with_managed_sub_path = self
             .changes
             .values()
             .flatten()
-            .find(|request| request.sub_path.is_some());
-        if let Some(request) = with_sub_path.filter(|_| !options.volumes.is_empty()) {
+            .find(|request| request.managed_volume.is_some() && request.sub_path.is_some());
+        if let Some(request) = with_managed_sub_path.filter(|_| !options.volumes.is_empty()) {
             // A cloud volume mount is a host bind with a sub path of its own,
             // which only the legacy format delivers.
             if let Some(cloud) = options
@@ -371,7 +377,18 @@ impl Mounts {
             });
             options.mounts.extend(promoted);
         }
-        let legacy = !options.volumes.is_empty();
+        let has_host_sub_path = self
+            .changes
+            .values()
+            .flatten()
+            .any(|request| request.managed_volume.is_none() && request.sub_path.is_some());
+        if has_host_sub_path && !options.mounts.is_empty() {
+            return Err(BoxliteError::InvalidState(
+                "cannot combine a host bind mount with sub_path and typed mounts on the same box"
+                    .into(),
+            ));
+        }
+        let legacy = !options.volumes.is_empty() || has_host_sub_path;
         for request in self.changes.values().flatten() {
             // A declaration always comes from a checked request.
             let (source, target) = (
@@ -389,10 +406,21 @@ impl Mounts {
                     sub_path: request.sub_path.clone(),
                     ..MountSpec::volume_mount(volume, target)
                 }),
-                (None, true) => options.volumes.push(VolumeSpec {
-                    read_only: request.read_only,
-                    ..VolumeSpec::bind_mount(source, target)
-                }),
+                (None, true) => {
+                    if let Some(sub_path) = &request.sub_path {
+                        options.volumes.push(VolumeSpec::cloud_bind_mount(
+                            source.as_ref(),
+                            target.as_ref(),
+                            sub_path.as_str(),
+                            request.read_only,
+                        ));
+                    } else {
+                        options.volumes.push(VolumeSpec {
+                            read_only: request.read_only,
+                            ..VolumeSpec::bind_mount(source, target)
+                        });
+                    }
+                }
                 (None, false) => options.mounts.push(MountSpec {
                     read_only: request.read_only,
                     ..MountSpec::bind_mount(source, target)

@@ -6,7 +6,7 @@
 
 import { billingAdmission } from './billing-admission'
 import { assertCpuAllocation } from '../utils/cpu-allocation'
-import { requestedMemoryMib } from '../utils/memory-allocation'
+import { memoryMibOf, requestedMemoryMib } from '../utils/memory-allocation'
 import {
   BadGatewayException,
   BadRequestException,
@@ -72,6 +72,7 @@ import { Runner } from '../entities/runner.entity'
 import { Organization } from '../../organization/entities/organization.entity'
 import { BoxEvents } from '../constants/box-events.constants'
 import { BoxStateRequest, BoxStateUpdatedEvent } from '../events/box-state-updated.event'
+import { BoxResourcesUpdatedEvent } from '../events/box-resources-updated.event'
 import { BoxDestroyedEvent } from '../events/box-destroyed.event'
 import { BoxStartedEvent } from '../events/box-started.event'
 import { BoxDesiredStateUpdatedEvent } from '../events/box-desired-state-updated.event'
@@ -2143,6 +2144,7 @@ export class BoxService {
     errorReason?: string,
     reportedImage?: ReportedImage,
     snapshot?: Box,
+    reportedResources?: { cpu?: number; memoryMib?: number; disk?: number },
   ): Promise<void> {
     if (snapshot && snapshot.id !== boxId) throw new NotFoundException(`Box with ID ${boxId} not found`)
     const box =
@@ -2183,6 +2185,30 @@ export class BoxService {
     }
 
     if (box.state === newState) {
+      if (newState === BoxState.STARTED && !box.pending && reportedResources) {
+        const specUpdate: Partial<Box> = {}
+        if (reportedResources.cpu !== undefined && Math.abs(reportedResources.cpu - box.cpu) >= 1e-6) {
+          specUpdate.cpu = reportedResources.cpu
+        }
+        if (reportedResources.memoryMib !== undefined && reportedResources.memoryMib !== memoryMibOf(box)) {
+          specUpdate.memoryMib = reportedResources.memoryMib
+          specUpdate.mem = Math.max(1, Math.round(reportedResources.memoryMib / 1024))
+        }
+        if (reportedResources.disk !== undefined && reportedResources.disk !== box.disk) {
+          specUpdate.disk = reportedResources.disk
+        }
+        if (Object.keys(specUpdate).length > 0) {
+          try {
+            const updated = await this.boxRepository.updateWhere(box.id, {
+              updateData: specUpdate,
+              whereCondition: { pending: false, state: BoxState.STARTED, runnerId: box.runnerId },
+            })
+            this.eventEmitter.emit(BoxEvents.RESOURCES_UPDATED, new BoxResourcesUpdatedEvent(updated))
+          } catch (error) {
+            if (!(error instanceof BoxConflictError)) throw error
+          }
+        }
+      }
       this.logger.debug(`Box ${boxId} is already in state ${newState}`)
       return
     }

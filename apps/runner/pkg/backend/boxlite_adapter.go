@@ -7,6 +7,7 @@ package backend
 import (
 	"context"
 
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
@@ -101,4 +102,16 @@ func (a *BoxliteAdapter) CancelMigration(ctx context.Context, req checkpoint.Res
 }
 func (a *BoxliteAdapter) DiscardMigrationSource(ctx context.Context, target, nativeID string) error {
 	return a.client.DiscardMigrationSource(ctx, target, nativeID)
+}
+
+func (a *BoxliteAdapter) Resize(ctx context.Context, boxId string, opts boxlite.ResizeOptions) (boxlite.BoxResources, error) {
+	return a.client.Resize(ctx, boxId, opts)
+}
+
+func (a *BoxliteAdapter) MountVolume(ctx context.Context, boxId string, vol dto.VolumeDTO) (boxlite.MountInfo, error) {
+	return a.client.MountVolume(ctx, boxId, vol)
+}
+
+func (a *BoxliteAdapter) UnmountVolume(ctx context.Context, boxId string, mountPath string) error {
+	return a.client.UnmountVolume(ctx, boxId, mountPath)
 }

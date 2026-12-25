@@ -351,6 +351,7 @@ Handle to a running or stopped box.
 | `execSync()` | `(cmd, args?, env?, user?, timeoutSecs?, workingDir?, maxOutputBytes?) => Promise<SyncExecResult>` | Execute non-interactive command synchronously with bounded output (native binding returns `JsSyncExecResult`, exported as `SyncExecResult`) |
 | `executions()` | `() => JsExecutionsHandle` | Live session inventory and recovery; never starts a box |
 | `stop()` | `() => Promise<void>` | Stop the box |
+| `resize()` | `(options?: ResizeOptions) => Promise<BoxResources>` | Resize CPU, memory, and/or root disk (or query current allocation when omitted) |
 | `metrics()` | `() => Promise<JsBoxMetrics>` | Get resource metrics |
 | `export()` | `(dest: string, options?: JsExportOptions \| null) => Promise<string>` | Export a `.boxlite` archive and return its path |
 
@@ -670,6 +671,7 @@ interface SimpleBoxOptions {
 | `exec()` | `(cmd, args[], env?, options?) => Promise<ExecResult>` | Execute with `ExecOptions` (set `sync: true` for bounded synchronous fast path) |
 | `executions()` | `() => Executions` | Live session namespace; an uncreated box lists nothing |
 | `stop()` | `() => Promise<void>` | Stop the box |
+| `resize()` | `(options?: ResizeOptions) => Promise<BoxResources>` | Resize CPU, memory, and/or root disk (or query current allocation when omitted) |
 | `[Symbol.asyncDispose]()` | `() => Promise<void>` | Async disposal |
 
 #### Example

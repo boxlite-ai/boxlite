@@ -157,21 +157,16 @@ impl LiteBox {
         Ok(())
     }
 
-    /// Resize a running native Linux x86_64 Box or query its resources.
+    /// Resize a native Linux x86_64 Box (running or stopped) or query its resources.
     ///
-    /// Explicit disk targets are 1–1024 GiB and cannot shrink the disk. The runtime
-    /// saves a disk target after device and filesystem growth succeed. Local Linux
-    /// x86_64 native Boxes adjust memory in 128 MiB increments within the default
-    /// internal ceiling and complete when the VMM, guest, and container cgroup limit
-    /// converge.
+    /// Explicit disk targets are 1–1024 GiB and cannot shrink the disk. Multiple
+    /// dimensions (`memory_mib`, `cpus`, `disk_size_gb`) may be passed in one
+    /// call and are applied sequentially (`memory → cpu → disk`), persisting
+    /// each completed step immediately. On a stopped or configured box, changes
+    /// are persisted (and the QCOW2 root disk grown offline if present) to take
+    /// effect on the next `start()`.
     ///
-    /// CPU targets include fractions up to the original ceiling. A partial
-    /// resize can leave live CPUs out of sync with the saved allocation.
-    /// Each CPU resize uses the VMM's current grant count to order changes.
-    /// Restart to restore the saved allocation if a timed-out operation may still run.
-    /// Supply only one resource target per call.
-    ///
-    /// Retry the same disk target after a partial or uncertain result. The operation
+    /// Retry the same target after a partial or uncertain result. The operation
     /// continues if the caller cancels its wait.
     pub async fn resize(&self, options: ResizeOptions) -> BoxliteResult<BoxResources> {
         options.validate()?;

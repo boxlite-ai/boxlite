@@ -31,6 +31,12 @@ type UpdateBoxStateDto struct {
 	ImageDigest *string `json:"imageDigest,omitempty"`
 	// Declared on-registry size of that image, in bytes
 	ImageSizeBytes *int64 `json:"imageSizeBytes,omitempty"`
+	// Actual CPU allocation reported by the runner runtime
+	Cpu *float32 `json:"cpu,omitempty"`
+	// Actual memory allocation in MiB reported by the runner runtime
+	MemoryMib *int32 `json:"memoryMib,omitempty"`
+	// Actual root disk allocation in GiB reported by the runner runtime
+	Disk *int32 `json:"disk,omitempty"`
 	AdditionalProperties map[string]interface{}
 }
 
@@ -206,6 +212,102 @@ func (o *UpdateBoxStateDto) SetImageSizeBytes(v int64) {
 	o.ImageSizeBytes = &v
 }
 
+// GetCpu returns the Cpu field value if set, zero value otherwise.
+func (o *UpdateBoxStateDto) GetCpu() float32 {
+	if o == nil || IsNil(o.Cpu) {
+		var ret float32
+		return ret
+	}
+	return *o.Cpu
+}
+
+// GetCpuOk returns a tuple with the Cpu field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *UpdateBoxStateDto) GetCpuOk() (*float32, bool) {
+	if o == nil || IsNil(o.Cpu) {
+		return nil, false
+	}
+	return o.Cpu, true
+}
+
+// HasCpu returns a boolean if a field has been set.
+func (o *UpdateBoxStateDto) HasCpu() bool {
+	if o != nil && !IsNil(o.Cpu) {
+		return true
+	}
+
+	return false
+}
+
+// SetCpu gets a reference to the given float32 and assigns it to the Cpu field.
+func (o *UpdateBoxStateDto) SetCpu(v float32) {
+	o.Cpu = &v
+}
+
+// GetMemoryMib returns the MemoryMib field value if set, zero value otherwise.
+func (o *UpdateBoxStateDto) GetMemoryMib() int32 {
+	if o == nil || IsNil(o.MemoryMib) {
+		var ret int32
+		return ret
+	}
+	return *o.MemoryMib
+}
+
+// GetMemoryMibOk returns a tuple with the MemoryMib field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *UpdateBoxStateDto) GetMemoryMibOk() (*int32, bool) {
+	if o == nil || IsNil(o.MemoryMib) {
+		return nil, false
+	}
+	return o.MemoryMib, true
+}
+
+// HasMemoryMib returns a boolean if a field has been set.
+func (o *UpdateBoxStateDto) HasMemoryMib() bool {
+	if o != nil && !IsNil(o.MemoryMib) {
+		return true
+	}
+
+	return false
+}
+
+// SetMemoryMib gets a reference to the given int32 and assigns it to the MemoryMib field.
+func (o *UpdateBoxStateDto) SetMemoryMib(v int32) {
+	o.MemoryMib = &v
+}
+
+// GetDisk returns the Disk field value if set, zero value otherwise.
+func (o *UpdateBoxStateDto) GetDisk() int32 {
+	if o == nil || IsNil(o.Disk) {
+		var ret int32
+		return ret
+	}
+	return *o.Disk
+}
+
+// GetDiskOk returns a tuple with the Disk field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *UpdateBoxStateDto) GetDiskOk() (*int32, bool) {
+	if o == nil || IsNil(o.Disk) {
+		return nil, false
+	}
+	return o.Disk, true
+}
+
+// HasDisk returns a boolean if a field has been set.
+func (o *UpdateBoxStateDto) HasDisk() bool {
+	if o != nil && !IsNil(o.Disk) {
+		return true
+	}
+
+	return false
+}
+
+// SetDisk gets a reference to the given int32 and assigns it to the Disk field.
+func (o *UpdateBoxStateDto) SetDisk(v int32) {
+	o.Disk = &v
+}
+
 func (o UpdateBoxStateDto) MarshalJSON() ([]byte, error) {
 	toSerialize,err := o.ToMap()
 	if err != nil {
@@ -228,6 +330,15 @@ func (o UpdateBoxStateDto) ToMap() (map[string]interface{}, error) {
 	}
 	if !IsNil(o.ImageSizeBytes) {
 		toSerialize["imageSizeBytes"] = o.ImageSizeBytes
+	}
+	if !IsNil(o.Cpu) {
+		toSerialize["cpu"] = o.Cpu
+	}
+	if !IsNil(o.MemoryMib) {
+		toSerialize["memoryMib"] = o.MemoryMib
+	}
+	if !IsNil(o.Disk) {
+		toSerialize["disk"] = o.Disk
 	}
 
 	for key, value := range o.AdditionalProperties {
@@ -277,6 +388,9 @@ func (o *UpdateBoxStateDto) UnmarshalJSON(data []byte) (err error) {
 		delete(additionalProperties, "recoverable")
 		delete(additionalProperties, "imageDigest")
 		delete(additionalProperties, "imageSizeBytes")
+		delete(additionalProperties, "cpu")
+		delete(additionalProperties, "memoryMib")
+		delete(additionalProperties, "disk")
 		o.AdditionalProperties = additionalProperties
 	}
 

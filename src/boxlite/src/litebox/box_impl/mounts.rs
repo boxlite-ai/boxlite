@@ -286,6 +286,18 @@ impl CheckedRequest {
             let payload_root = payload_dir.canonicalize().unwrap_or(payload_dir);
             return Ok((request, directory, payload_root));
         }
+        if let Some(sub_path) = request.sub_path.as_deref() {
+            let directory = crate::volumes::open_sub_path_with_create(
+                Path::new(&request.source),
+                sub_path,
+                !request.read_only,
+            )?;
+            let root = std::fs::canonicalize(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+                .map_err(|error| {
+                    BoxliteError::Storage(format!("resolve {}: {error}", request.name()))
+                })?;
+            return Ok((request, directory, root));
+        }
         let (directory, root) = open_source(Path::new(&request.source), &request.name())?;
         Ok((request, directory, root))
     }
@@ -325,17 +337,12 @@ fn checked_request(request: &MountOptions) -> BoxliteResult<CheckedRequest> {
             (source.to_owned(), None)
         }
     };
-    let sub_path = match (&managed_volume, request.sub_path.as_deref()) {
-        (None, Some(_)) => {
-            return Err(BoxliteError::InvalidArgument(
-                "sub_path is only valid for a managed volume mount".into(),
-            ));
-        }
-        (Some(_), Some(sub_path)) => {
+    let sub_path = match request.sub_path.as_deref() {
+        Some(sub_path) => {
             crate::volumes::validate_sub_path_syntax(sub_path)?;
             Some(sub_path.to_owned())
         }
-        (_, None) => None,
+        None => None,
     };
     let target = target_key(&request.target)?;
     // The runtime mounts its own filesystems before any user mount applies,
@@ -502,8 +509,12 @@ fn require_disjoint_source(
             let payload = volumes.payload_dir(volume);
             payload.canonicalize().unwrap_or(payload)
         } else {
+            let candidate = match on_record.sub_path.as_deref() {
+                Some(sub_path) => on_record.source.join(sub_path),
+                None => on_record.source.clone(),
+            };
             // A host directory that cannot be resolved is named by the next start.
-            let Ok(resolved) = on_record.source.canonicalize() else {
+            let Ok(resolved) = candidate.canonicalize() else {
                 continue;
             };
             resolved

@@ -379,6 +379,17 @@ mod registry_options_tests {
 pub(crate) const DEFAULT_MEMORY_CEILING_MULTIPLIER: u32 = 8;
 pub(crate) const DEFAULT_MEMORY_CEILING_CAP_MIB: u32 = 32 * 1024;
 pub(crate) const MEMORY_RESIZE_INCREMENT_MIB: u32 = 128;
+pub(crate) const DEFAULT_NATIVE_MAX_CPUS_CAP: u8 = 8;
+
+pub(crate) fn default_native_max_cpus(initial_vcpus: u8) -> u8 {
+    let host_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(u8::MAX as usize) as u8;
+    initial_vcpus
+        .max(host_cpus.min(DEFAULT_NATIVE_MAX_CPUS_CAP))
+        .min(64)
+}
 
 pub(crate) fn default_hotplug_mib(boot_mib: u32) -> u32 {
     let target_ceiling = boot_mib
@@ -1184,6 +1195,19 @@ impl<S> CreateBoxOptions<S> {
 
     pub(crate) fn cpu_ceiling(&self) -> BoxliteResult<u8> {
         Ok(self.max_cpus.unwrap_or(self.allocation()?.vcpus()))
+    }
+
+    pub(crate) fn native_cpu_ceiling(&self, engine: crate::vmm::VmmKind) -> BoxliteResult<u8> {
+        let initial = self.allocation()?.vcpus();
+        if let Some(max_cpus) = self.max_cpus {
+            return Ok(max_cpus);
+        }
+        if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && engine == crate::vmm::VmmKind::Native
+        {
+            return Ok(default_native_max_cpus(initial));
+        }
+        Ok(initial)
     }
 
     /// The requested vCPU count when the bundled guest kernel cannot bring

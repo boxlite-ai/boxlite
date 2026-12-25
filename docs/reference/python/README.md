@@ -377,6 +377,7 @@ Handle to a running or stopped box.
 | `attach()` | `(execution_id=None, stdin=True) -> Execution` | Follow a running session (async) |
 | `executions()` | `() -> Executions` | Live session inventory and recovery; never boots a box |
 | `stop()` | `() -> None` | Stop the box gracefully (async) |
+| `resize()` | `(*, cpus: float \| None = None, memory_mib: int \| None = None, disk_size_gb: int \| None = None) -> BoxResources` | Resize CPU, memory, and/or root disk (or query current allocation when all args are omitted; async; sync mirror on `SyncBox`/`SyncSimpleBox`) |
 | `info()` | `async () -> BoxInfo` | Get box metadata |
 | `metrics()` | `() -> BoxMetrics` | Get resource usage metrics (async) |
 | `export()` | `async (*, dest: str, options: ExportOptions \| None = None) -> str` | Export a `.boxlite` archive and return its path |

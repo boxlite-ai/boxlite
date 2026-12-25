@@ -241,6 +241,15 @@ pub(crate) struct MemoryResizeState {
     pub(crate) pending_mib: Option<u32>,
 }
 
+/// Read-only projection of `$.memory_resize` deserialized onto `BoxState` so
+/// `BoxInfo::new` reflects online memory resize without an extra DB query.
+/// Never serialized back from `BoxState` (`BoxStore::write_state` preserves
+/// the full `$.memory_resize` blob in SQLite).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) struct MemoryResizeSummary {
+    pub(crate) completed_mib: u32,
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 impl BoxResources {
     pub(crate) fn disk_only(disk_size_gb: u64) -> Self {
@@ -260,12 +269,20 @@ impl BoxResources {
         path: &std::path::Path,
         options: &crate::BoxOptions,
         state: &BoxState,
+        engine: crate::vmm::VmmKind,
     ) -> boxlite_shared::BoxliteResult<Self> {
-        let bytes = crate::disk::Qcow2Helper::qcow2_virtual_size(path)?;
+        let disk_size_gb = if path.exists() {
+            crate::disk::Qcow2Helper::qcow2_virtual_size(path)?.div_ceil(1 << 30)
+        } else {
+            state
+                .disk_size_gb
+                .or(options.disk_size_gb)
+                .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_DISK_SIZE_GB)
+        };
         Ok(Self {
             cpus: Some(state.cpu_allocation.unwrap_or(options.allocation()?)),
-            max_cpus: options.cpu_ceiling()?,
-            ..Self::disk_only(bytes.div_ceil(1 << 30))
+            max_cpus: options.native_cpu_ceiling(engine)?,
+            ..Self::disk_only(disk_size_gb)
         })
     }
 }
@@ -280,10 +297,16 @@ pub struct BoxState {
     /// whether the VM has a NIC; an override never adds or removes the device.
     #[serde(default)]
     pub outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
-    /// Last completed online resize target in GiB.
+    /// Last completed resize disk target in GiB.
     #[serde(default)]
     pub disk_size_gb: Option<u64>,
-    /// Last completed online CPU target.
+    /// Last completed offline memory target in MiB (overrides boot RAM on next start).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u32>,
+    /// Read-only projection of `$.memory_resize` for `BoxInfo` reporting.
+    #[serde(default, skip_serializing)]
+    pub(crate) memory_resize: Option<MemoryResizeSummary>,
+    /// Last completed CPU target.
     #[serde(default)]
     pub cpu_allocation: Option<CpuCount>,
     /// Current lifecycle status.
@@ -448,13 +471,31 @@ pub enum HealthState {
 }
 
 impl BoxState {
-    /// Resolve the original ceiling before replacing the initial allocation.
+    /// Resolve the effective memory allocation in MiB (online resize > offline override > config > default).
+    pub(crate) fn effective_memory_mib(&self, configured: Option<u32>) -> u32 {
+        self.memory_resize
+            .map(|m| m.completed_mib)
+            .or(self.memory_mib)
+            .or(configured)
+            .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB)
+    }
+
+    /// Apply any persisted offline memory override to boot options.
+    pub(crate) fn apply_memory_override(&self, options: &mut crate::BoxOptions) {
+        if let Some(memory_mib) = self.memory_mib {
+            options.memory_mib = Some(memory_mib);
+        }
+    }
+
+    /// Resolve the ceiling before replacing the initial allocation.
     pub(crate) fn apply_cpu_allocation(
         &self,
         options: &mut crate::BoxOptions,
+        engine: crate::vmm::VmmKind,
     ) -> BoxliteResult<()> {
         if let Some(cpu) = self.cpu_allocation {
-            options.max_cpus = Some(options.cpu_ceiling()?);
+            let ceiling = options.native_cpu_ceiling(engine)?;
+            options.max_cpus = Some(ceiling.max(cpu.vcpus()).min(64));
             options.cpus = Some(cpu.cores());
         }
         Ok(())
@@ -467,6 +508,8 @@ impl BoxState {
             status: BoxStatus::Configured,
             outbound_policy: None,
             disk_size_gb: None,
+            memory_mib: None,
+            memory_resize: None,
             cpu_allocation: None,
             pid: None,
             container_id: None,

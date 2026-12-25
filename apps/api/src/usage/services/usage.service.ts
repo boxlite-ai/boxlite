@@ -11,6 +11,7 @@ import { metrics, type Counter } from '@opentelemetry/api'
 import { BoxUsagePeriod } from '../entities/box-usage-period.entity'
 import { OnEvent } from '@nestjs/event-emitter'
 import { BoxStateUpdatedEvent } from '../../box/events/box-state-updated.event'
+import { BoxResourcesUpdatedEvent } from '../../box/events/box-resources-updated.event'
 import { BoxDesiredStateUpdatedEvent } from '../../box/events/box-desired-state-updated.event'
 import { BoxCreatedEvent } from '../../box/events/box-create.event'
 import { BoxState } from '../../box/enums/box-state.enum'
@@ -234,6 +235,53 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
             break
           }
         }
+      },
+      `box ${event.box.id}`,
+    )
+  }
+
+  @OnEvent(BoxEvents.RESOURCES_UPDATED)
+  @TrackJobExecution()
+  async handleBoxResourcesUpdate(event: BoxResourcesUpdatedEvent) {
+    const lease = await this.waitForLock(event.box.id)
+
+    await this.withLease(
+      lease,
+      async (signal) => {
+        signal.throwIfAborted()
+        const box = await this.boxRepository.findOne({ where: { id: event.box.id } })
+        signal.throwIfAborted()
+        const expected = expectedOpenPeriod(box)
+        if (!box || expected === null) {
+          return
+        }
+
+        const open = await this.boxUsagePeriodRepository.findOne({
+          where: { boxId: box.id, endAt: IsNull() },
+        })
+        signal.throwIfAborted()
+        if (open && sameShape(open, expected)) {
+          return
+        }
+
+        const now = new Date()
+        const transitionAt =
+          event.effectiveAt &&
+          !Number.isNaN(event.effectiveAt.getTime()) &&
+          event.effectiveAt <= now &&
+          (!open || event.effectiveAt >= open.startAt)
+            ? event.effectiveAt
+            : now
+
+        await this.boxUsagePeriodRepository.manager.transaction(async (transactionalEntityManager) => {
+          signal.throwIfAborted()
+          if (open) {
+            await this.closeUsagePeriod(box.id, transactionalEntityManager, transitionAt)
+            signal.throwIfAborted()
+          }
+          await this.createUsagePeriod(box, expected, transactionalEntityManager, transitionAt)
+          signal.throwIfAborted()
+        })
       },
       `box ${event.box.id}`,
     )

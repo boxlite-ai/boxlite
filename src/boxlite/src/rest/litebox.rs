@@ -31,7 +31,7 @@ use crate::runtime::options::{
 };
 
 use super::client::{ApiClient, WsStream, transport_error};
-use super::error::map_http_body;
+use super::error::{decode_envelope, map_http_body};
 use super::exec::RestExecControl;
 use super::types::{
     BoxMetricsResponse, BoxResponse, CloneBoxRequest, CreateSnapshotRequest, ExecRequest,
@@ -245,6 +245,34 @@ impl BoxBackend for RestBox {
         let resp: BoxResponse = self.client.post_empty(&path).await?;
         self.validate_info(resp.to_box_info()?)?;
         Ok(())
+    }
+
+    async fn resize(&self, options: crate::ResizeOptions) -> BoxliteResult<crate::BoxResources> {
+        let path = format!("/boxes/{}/resize", self.box_id_str());
+        let resp = self
+            .client
+            .authorized_request(Method::POST, &path)
+            .await?
+            .json(&options)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::NOT_IMPLEMENTED
+                || (status == reqwest::StatusCode::NOT_FOUND
+                    && decode_envelope(&text).is_none_or(|env| env.code != "not_found"))
+            {
+                return Err(BoxliteError::Unsupported(
+                    "server does not support box resize".into(),
+                ));
+            }
+            return Err(map_http_body(status, &text));
+        }
+        resp.json::<crate::BoxResources>()
+            .await
+            .map_err(|e| BoxliteError::Internal(format!("invalid resize response: {e}")))
     }
 
     async fn list_executions(&self) -> BoxliteResult<Vec<crate::ExecutionInfo>> {

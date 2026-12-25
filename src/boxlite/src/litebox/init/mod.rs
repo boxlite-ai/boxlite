@@ -590,6 +590,7 @@ impl BoxBuilder {
             ctx.verified_shim = runtime.watchers.verified_shim(&ctx.config.id, run);
         }
         ctx.never_started = state.started_at.is_none();
+        ctx.persisted_disk_resized = state.disk_size_gb.is_some();
         ctx.declared = declared;
         ctx.outbound_policy = state.outbound_policy.clone();
         ctx.checkpoint_restore = checkpoint_restore;

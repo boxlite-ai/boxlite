@@ -192,6 +192,22 @@ pub(in crate::commands::serve) async fn stop_box(
     Json(state.box_response(&info).await).into_response()
 }
 
+pub(in crate::commands::serve) async fn resize_box(
+    State(state): State<Arc<AppState>>,
+    Path(box_id): Path<String>,
+    Json(options): Json<boxlite::ResizeOptions>,
+) -> Response {
+    let litebox = match get_or_fetch_box(&state, &box_id).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+
+    match litebox.resize(options).await {
+        Ok(resources) => Json(resources).into_response(),
+        Err(e) => error_from_boxlite(&e),
+    }
+}
+
 pub(in crate::commands::serve) async fn remove_box(
     State(state): State<Arc<AppState>>,
     Path(box_id): Path<String>,

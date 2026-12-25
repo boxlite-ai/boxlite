@@ -25,11 +25,13 @@ impl BoxImpl {
         let runtime = Arc::clone(&self.runtime);
         let id = self.id().clone();
         let mut options = self.config.options.clone();
-        let caps = crate::vmm::VmHandle::engine_capabilities(self.config.engine_kind);
+        let engine_kind = self.config.engine_kind;
+        let caps = crate::vmm::VmHandle::engine_capabilities(engine_kind);
         tokio::task::spawn_blocking(move || {
             let state = runtime.box_manager.update_box(&id)?;
             options.disk_size_gb = state.disk_size_gb.or(options.disk_size_gb);
-            state.apply_cpu_allocation(&mut options)?;
+            state.apply_cpu_allocation(&mut options, engine_kind)?;
+            state.apply_memory_override(&mut options);
             if let Some(policy) = state.outbound_policy {
                 options.network = policy.try_into()?;
             }

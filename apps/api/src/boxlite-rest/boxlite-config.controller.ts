@@ -49,6 +49,7 @@ export class BoxliteConfigController {
         // the advertised contract so SDK preflight checks keep passing.
         volume_read_only_enabled: true,
         typed_mounts_enabled: true,
+        runtime_mounts_enabled: true,
       },
     }
   }

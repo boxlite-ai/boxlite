@@ -528,7 +528,8 @@ retry the command.
 
 On local Linux x86_64 with the Native VMM and a hotplug-capable
 kernel, set `BoxOptions.max_cpus` at creation to reserve capacity up to 64.
-The default is the initial CPU allocation rounded up. Larger reservations
+When omitted, Native Linux x86_64 reserves `max(initial_vcpus, min(host_cpus, 8))`
+so boxes can scale CPU online without extra creation flags. Larger reservations
 increase startup and snapshot costs.
 
 Omit `max_cpus` for remote boxes. The Rust REST runtime rejects an explicit
@@ -537,7 +538,13 @@ value with `Unsupported` before `create` or `get_or_create` sends a request.
 [Full checkpoints](#exportoptions) preserve the CPU grant and reserved capacity.
 
 For example, a box with `cpus: Some(1.5)` and `max_cpus: Some(4)` starts with
-two online vCPUs. Use one absolute target per call on a running container.
+two online vCPUs. A single `resize()` call can combine `cpus`, `memory_mib`,
+and `disk_size_gb` on a running or stopped/configured box; dimensions execute
+sequentially in the order `memory → CPU → root disk`, persisting each completed
+dimension immediately so partial progress stays truthful if a later step fails.
+On stopped or configured boxes, CPU and memory overrides persist for the next
+boot and root disk growth expands `disk.qcow2` offline (expanded inside the
+guest on next `start()`).
 
 `start()` can return while the container is still starting. Wait for a
 successful guest operation such as `exec()` before the first CPU resize.
@@ -573,7 +580,7 @@ Shrink → set guest quota and online CPUs → retire vCPUs → set host quota �
 
 The SDK sends one guest request and skips the VMM resize when the rounded
 target matches the live vCPU count. The host quota applies only with the jailer enabled.
-Send CPU, disk and memory changes separately.
+`BoxInfo.disk_size_gb` reflects the effective root disk capacity alongside `cpus` and `memory_mib`.
 
 Use `bx.resize(ResizeOptions::default())` to read the last saved CPU allocation.
 Restart and disk copies use that allocation and preserve the original ceiling.

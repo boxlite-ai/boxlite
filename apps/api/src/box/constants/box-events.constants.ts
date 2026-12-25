@@ -16,4 +16,5 @@ export const BoxEvents = {
   DESTROYED: 'box.destroyed',
   INBOUND_MODE_UPDATED: 'box.inbound-mode.updated',
   ORGANIZATION_UPDATED: 'box.organization.updated',
+  RESOURCES_UPDATED: 'box.resources.updated',
 } as const

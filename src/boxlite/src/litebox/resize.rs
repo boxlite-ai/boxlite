@@ -35,16 +35,20 @@ pub struct ResizeOptions {
 }
 
 impl ResizeOptions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.disk_size_gb.is_none() && self.memory_mib.is_none() && self.cpus.is_none()
+    }
+
     pub(crate) fn validate(&self) -> BoxliteResult<()> {
-        if (self.disk_size_gb.is_some() && self.memory_mib.is_some())
-            || (self.cpus.is_some() && (self.disk_size_gb.is_some() || self.memory_mib.is_some()))
-        {
-            return Err(BoxliteError::InvalidArgument(
-                "a resize request must contain at most one resource target".into(),
-            ));
-        }
         if let Some(cpus) = self.cpus {
             crate::runtime::cpu_count::CpuCount::new(cpus)?;
+        }
+        if let Some(memory_mib) = self.memory_mib
+            && memory_mib == 0
+        {
+            return Err(BoxliteError::InvalidArgument(
+                "memory_mib must be greater than 0".into(),
+            ));
         }
         if let Some(size) = self.disk_size_gb
             && !(1..=ONLINE_GROW_MAX_GB).contains(&size)
@@ -90,6 +94,7 @@ impl super::box_impl::BoxImpl {
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     async fn resize_native(&self, options: ResizeOptions) -> BoxliteResult<BoxResources> {
+        options.validate()?;
         let caps = VmHandle::engine_capabilities(self.config.engine_kind);
         if options.cpus.is_some() && !caps.dynamic_vcpus {
             return Err(BoxliteError::Unsupported(
@@ -98,67 +103,233 @@ impl super::box_impl::BoxImpl {
         }
         if !caps.disk_resize {
             return Err(BoxliteError::Unsupported(
-                "online resize requires the native VMM".into(),
+                "resize requires the native Linux VMM".into(),
             ));
         }
-        if let Some(cores) = options.cpus {
-            return self
-                .resize_cpus(crate::runtime::cpu_count::CpuCount::new(cores)?)
-                .await;
-        }
-        self.with_disk_admission(self.with_operation(self.resize_admitted(options)))
-            .await
+        let _disk = crate::lock::OwnedLockGuard::new_async(self.disk_locker()?).await;
+        let _guard = self.acquire_operation_lock().await?;
+        self.resize_admitted(options).await
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     async fn resize_admitted(&self, options: ResizeOptions) -> BoxliteResult<BoxResources> {
+        use crate::runtime::types::BoxStatus;
+
+        if self.runtime.shutdown_token.is_cancelled() {
+            return Err(BoxliteError::Stopped(format!(
+                "Cannot resize box {}: runtime is shutting down",
+                self.id()
+            )));
+        }
+
+        // Refresh without waiting on the shared DB connection so a concurrent
+        // stop holding the DB lock cannot deadlock against the operation lock.
+        let state = self
+            .runtime
+            .box_manager
+            .store()
+            .try_load_state(self.id().as_str())?;
+        self.refresh_cached_state(&state)?;
+
+        match state.status {
+            BoxStatus::Running => {
+                if self.shutdown_token.is_cancelled() {
+                    return Err(BoxliteError::Stopped(format!(
+                        "Cannot resize box {}: handle is invalidated",
+                        self.id()
+                    )));
+                }
+                self.resize_running_locked(options, &state).await
+            }
+            BoxStatus::Configured | BoxStatus::Stopped => {
+                self.resize_offline_locked(options, &state).await
+            }
+            status => Err(BoxliteError::InvalidState(format!(
+                "cannot resize box {} while status is {status}",
+                self.id()
+            ))),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    async fn resize_running_locked(
+        &self,
+        options: ResizeOptions,
+        state: &crate::runtime::types::BoxState,
+    ) -> BoxliteResult<BoxResources> {
+        if let Some(cores) = options.cpus {
+            let cpu = crate::runtime::cpu_count::CpuCount::new(cores)?;
+            self.validate_cpu_resize(cpu, true)?;
+        }
         let live = self.existing_live_state_locked().await?;
         let mut current = BoxResources::from_disk(
             &self.layout.disk_path(),
             &self.config.options,
-            &self.state.read(),
+            state,
+            self.config.engine_kind,
         )?;
-        if options.disk_size_gb.is_none() {
+
+        if options.is_empty() {
+            self.resize_memory(&live.vm, &live.guest_session, None, &mut current)
+                .await?;
+            return Ok(current);
+        }
+
+        // Sequential execution order: memory → CPU → root disk, persisting each
+        // completed dimension immediately so partial progress stays truthful.
+        if let Some(memory_mib) = options.memory_mib {
             self.resize_memory(
                 &live.vm,
                 &live.guest_session,
-                options.memory_mib,
+                Some(memory_mib),
                 &mut current,
             )
             .await?;
+        }
+
+        if let Some(cores) = options.cpus {
+            let target = crate::runtime::cpu_count::CpuCount::new(cores)?;
+            self.apply_cpus_online_locked(live, state, target, &mut current)
+                .await?;
+        }
+
+        if let Some(disk_size_gb) = options.disk_size_gb {
+            let target = ResizeOptions {
+                disk_size_gb: Some(disk_size_gb),
+                ..ResizeOptions::default()
+            }
+            .target(current)?;
+            let bytes = target.disk_size_gb * (1 << 30);
+
+            // An equal target repeats device confirmation and completes pending steps.
+            grow_disk(&live.vm, bytes).await?;
+
+            let filesystem = tokio::time::timeout(Duration::from_secs(60), async {
+                live.guest_session
+                    .guest()
+                    .await?
+                    .resize_filesystem(bytes)
+                    .await
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(BoxliteError::Engine(
+                    "guest filesystem resize timed out".into(),
+                ))
+            });
+            filesystem.map_err(|error| partial_resize_error(target, error))?;
+
+            self.runtime
+                .box_manager
+                .save_disk_size(&self.config.id, target.disk_size_gb)
+                .map_err(|error| {
+                    BoxliteError::Database(format!(
+                        "disk resize partially completed: {} GiB allocated and filesystem expanded, state persistence failed: {error}; retry the target",
+                        target.disk_size_gb
+                    ))
+                })?;
+            self.state.write().disk_size_gb = Some(target.disk_size_gb);
+            current.disk_size_gb = target.disk_size_gb;
+        }
+
+        Ok(current)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    async fn resize_offline_locked(
+        &self,
+        options: ResizeOptions,
+        state: &crate::runtime::types::BoxState,
+    ) -> BoxliteResult<BoxResources> {
+        let mut current = BoxResources::from_disk(
+            &self.layout.disk_path(),
+            &self.config.options,
+            state,
+            self.config.engine_kind,
+        )?;
+        current.memory_mib = Some(state.effective_memory_mib(self.config.options.memory_mib));
+
+        if options.is_empty() {
             return Ok(current);
         }
-        let target = options.target(current)?;
-        let bytes = target.disk_size_gb * (1 << 30);
 
-        // An equal target repeats device confirmation and completes pending steps.
-        grow_disk(&live.vm, bytes).await?;
+        self.ensure_disk_mutable()?;
 
-        let filesystem = tokio::time::timeout(Duration::from_secs(60), async {
-            live.guest_session
-                .guest()
-                .await?
-                .resize_filesystem(bytes)
-                .await
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(BoxliteError::Engine(
-                "guest filesystem resize timed out".into(),
-            ))
-        });
-        filesystem.map_err(|error| partial_resize_error(target, error))?;
+        if let Some(cores) = options.cpus {
+            let cpu = crate::runtime::cpu_count::CpuCount::new(cores)?;
+            self.validate_cpu_resize(cpu, false)?;
+        }
+        let disk_target = if let Some(disk_size_gb) = options.disk_size_gb {
+            Some(
+                ResizeOptions {
+                    disk_size_gb: Some(disk_size_gb),
+                    ..ResizeOptions::default()
+                }
+                .target(current)?
+                .disk_size_gb,
+            )
+        } else {
+            None
+        };
 
-        self.runtime
-            .box_manager
-            .save_disk_size(&self.config.id, target.disk_size_gb)
-            .map_err(|error| {
-                BoxliteError::Database(format!(
-                    "disk resize partially completed: {} GiB allocated and filesystem expanded, state persistence failed: {error}; retry the target",
-                    target.disk_size_gb
-                ))
-            })?;
-        Ok(target)
+        // Sequential execution order: memory → CPU → root disk.
+        if let Some(memory_mib) = options.memory_mib {
+            self.runtime
+                .box_manager
+                .save_memory_resize_offline(&self.config.id, memory_mib)?;
+            {
+                let mut guard = self.state.write();
+                guard.memory_mib = Some(memory_mib);
+                guard.memory_resize = None;
+            }
+            current.memory_mib = Some(memory_mib);
+        }
+
+        if let Some(cores) = options.cpus {
+            let target = crate::runtime::cpu_count::CpuCount::new(cores)?;
+            self.runtime
+                .box_manager
+                .save_cpu_resize_offline(&self.config.id, target)?;
+            self.state.write().cpu_allocation = Some(target);
+            current.cpus = Some(target);
+            current.max_cpus = current.max_cpus.max(target.vcpus()).min(64);
+        }
+
+        if let Some(target_gb) = disk_target {
+            let disk_path = self.layout.disk_path();
+            if disk_path.exists() {
+                #[cfg(feature = "native")]
+                {
+                    let bytes = target_gb * (1 << 30);
+                    tokio::task::spawn_blocking(move || {
+                        boxlite_vmm::grow_qcow2_offline(&disk_path, bytes)
+                    })
+                    .await
+                    .map_err(|err| {
+                        BoxliteError::Internal(format!("offline disk grow task: {err}"))
+                    })?
+                    .map_err(|err| {
+                        BoxliteError::Storage(format!(
+                            "offline disk grow to {target_gb} GiB failed: {err}"
+                        ))
+                    })?;
+                }
+                #[cfg(not(feature = "native"))]
+                {
+                    let _ = disk_path;
+                    return Err(BoxliteError::Unsupported(
+                        "offline disk grow requires the native VMM feature".into(),
+                    ));
+                }
+            }
+            self.runtime
+                .box_manager
+                .save_disk_size(&self.config.id, target_gb)?;
+            self.state.write().disk_size_gb = Some(target_gb);
+            current.disk_size_gb = target_gb;
+        }
+
+        Ok(current)
     }
 }
 
@@ -236,10 +407,13 @@ mod tests {
         request.validate().unwrap();
         assert_eq!(serde_json::to_string(&request).unwrap(), r#"{"cpus":1.5}"#);
         request.memory_mib = Some(1024);
-        assert!(request.validate().is_err());
-        request.memory_mib = None;
         request.disk_size_gb = Some(15);
-        assert!(request.validate().is_err());
+        request.validate().unwrap();
+        let zero_mem = ResizeOptions {
+            memory_mib: Some(0),
+            ..Default::default()
+        };
+        assert!(zero_mem.validate().is_err());
         let result: BoxResources =
             serde_json::from_str(r#"{"disk_size_gb":10,"cpus":1.5,"max_cpus":8}"#).unwrap();
         assert_eq!(result.cpus.unwrap().cores(), 1.5);

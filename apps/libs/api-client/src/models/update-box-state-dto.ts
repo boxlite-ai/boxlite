@@ -35,6 +35,18 @@ export interface UpdateBoxStateDto {
      * Declared on-registry size of that image, in bytes
      */
     'imageSizeBytes'?: number;
+    /**
+     * Actual CPU allocation reported by the runner runtime
+     */
+    'cpu'?: number;
+    /**
+     * Actual memory allocation in MiB reported by the runner runtime
+     */
+    'memoryMib'?: number;
+    /**
+     * Actual root disk allocation in GiB reported by the runner runtime
+     */
+    'disk'?: number;
 }
 
 export const UpdateBoxStateDtoStateEnum = {

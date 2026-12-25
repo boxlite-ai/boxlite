@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
@@ -48,7 +49,17 @@ type localContainerState struct {
 	// startedAt is non-nil when BoxLite recorded the box entering Running for
 	// the current or most recently ended lifecycle. Callers combine it with state
 	// before treating it as evidence that the box is running now.
-	startedAt *time.Time
+	startedAt  *time.Time
+	cpus       float64
+	memoryMiB  int
+	diskSizeGB uint64
+}
+
+type remoteBoxSnapshot struct {
+	state     apiclient.BoxState
+	cpu       float64
+	memoryMiB int
+	disk      uint64
 }
 
 func NewBoxSyncService(config BoxSyncServiceConfig) *BoxSyncService {
@@ -78,8 +89,11 @@ func (s *BoxSyncService) GetLocalContainerStates(ctx context.Context) (map[strin
 		}
 
 		boxStates[boxId] = localContainerState{
-			state:     blclient.ToBoxState(box.State),
-			startedAt: boxStartedAt(box),
+			state:      blclient.ToBoxState(box.State),
+			startedAt:  boxStartedAt(box),
+			cpus:       box.CPUs,
+			memoryMiB:  box.MemoryMiB,
+			diskSizeGB: box.DiskSizeGB,
 		}
 	}
 
@@ -103,19 +117,23 @@ func boxStartedAt(box sdkboxlite.BoxInfo) *time.Time {
 }
 
 func (s *BoxSyncService) GetRemoteBoxStates(ctx context.Context) (map[string]apiclient.BoxState, error) {
+	snapshots, err := s.getRemoteBoxSnapshots(ctx)
+	if err != nil {
+		return nil, err
+	}
+	states := make(map[string]apiclient.BoxState, len(snapshots))
+	for id, snap := range snapshots {
+		states[id] = snap.state
+	}
+	return states, nil
+}
+
+func (s *BoxSyncService) getRemoteBoxSnapshots(ctx context.Context) (map[string]remoteBoxSnapshot, error) {
 	remoteBoxes, err := s.fetchRunnerBoxes(ctx, string(apiclient.BOXSTATE_STARTED), true)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get boxes from API: %w", err)
 	}
 
-	// Boxes the control plane still believes are coming up. Fetching them is
-	// what lets the existing mismatch loop below repair a startup whose job
-	// completion never landed.
-	//
-	// An API that predates this query rejects the transitional states with a
-	// 400. That must not cost us the STARTED reconciliation above, which has
-	// worked on its own for far longer — so the failure degrades to "no
-	// candidates this tick" instead of failing the whole sync.
 	transitional, err := s.fetchRunnerBoxes(
 		ctx,
 		string(apiclient.BOXSTATE_CREATING)+","+string(apiclient.BOXSTATE_STARTING),
@@ -129,8 +147,8 @@ func (s *BoxSyncService) GetRemoteBoxStates(ctx context.Context) (map[string]api
 		)
 		return remoteBoxes, nil
 	}
-	for boxId, state := range transitional {
-		remoteBoxes[boxId] = state
+	for boxId, snap := range transitional {
+		remoteBoxes[boxId] = snap
 	}
 
 	return remoteBoxes, nil
@@ -140,7 +158,7 @@ func (s *BoxSyncService) fetchRunnerBoxes(
 	ctx context.Context,
 	states string,
 	skipReconcilingBoxes bool,
-) (map[string]apiclient.BoxState, error) {
+) (map[string]remoteBoxSnapshot, error) {
 	if s.client == nil {
 		client, err := runnerapiclient.GetApiClient()
 		if err != nil {
@@ -156,10 +174,15 @@ func (s *BoxSyncService) fetchRunnerBoxes(
 		return nil, err
 	}
 
-	remoteBoxes := make(map[string]apiclient.BoxState, len(boxes))
+	remoteBoxes := make(map[string]remoteBoxSnapshot, len(boxes))
 	for _, box := range boxes {
 		if box.Id != "" && box.State != nil {
-			remoteBoxes[box.Id] = *box.State
+			remoteBoxes[box.Id] = remoteBoxSnapshot{
+				state:     *box.State,
+				cpu:       float64(box.Cpu),
+				memoryMiB: int(math.Round(float64(box.Memory) * 1024)),
+				disk:      uint64(math.Round(float64(box.Disk))),
+			}
 		}
 	}
 
@@ -167,15 +190,35 @@ func (s *BoxSyncService) fetchRunnerBoxes(
 }
 
 func (s *BoxSyncService) SyncBoxState(ctx context.Context, boxId string, localState enums.BoxState) error {
-	dto := apiclient.NewUpdateBoxStateDto(string(s.convertToApiState(localState)))
+	return s.syncBoxStateWithResources(ctx, boxId, localContainerState{state: localState}, false)
+}
+
+func (s *BoxSyncService) syncBoxStateWithResources(
+	ctx context.Context,
+	boxId string,
+	local localContainerState,
+	includeResources bool,
+) error {
+	dto := apiclient.NewUpdateBoxStateDto(string(s.convertToApiState(local.state)))
 
 	// Carry what the image resolved to, on the one report that says the box is
 	// up.
 	pulled, owed := s.boxlite.PendingImageReport(boxId)
-	carriesReport := owed && localState == enums.BoxStateStarted
+	carriesReport := owed && local.state == enums.BoxStateStarted
 	if carriesReport {
 		dto.SetImageDigest(pulled.Digest)
 		dto.SetImageSizeBytes(pulled.SizeBytes)
+	}
+	if includeResources && local.state == enums.BoxStateStarted {
+		if local.cpus > 0 {
+			dto.SetCpu(float32(local.cpus))
+		}
+		if local.memoryMiB > 0 {
+			dto.SetMemoryMib(int32(local.memoryMiB))
+		}
+		if local.diskSizeGB > 0 {
+			dto.SetDisk(int32(local.diskSizeGB))
+		}
 	}
 
 	_, err := s.client.BoxAPI.UpdateBoxState(ctx, boxId).UpdateBoxStateDto(*dto).Execute()
@@ -192,25 +235,41 @@ func (s *BoxSyncService) SyncBoxState(ctx context.Context, boxId string, localSt
 	return nil
 }
 
+func resourcesDrifted(local localContainerState, remote remoteBoxSnapshot) bool {
+	if local.state != enums.BoxStateStarted || remote.state != apiclient.BOXSTATE_STARTED {
+		return false
+	}
+	if local.cpus > 0 && math.Abs(local.cpus-remote.cpu) >= 1e-4 {
+		return true
+	}
+	if local.memoryMiB > 0 && local.memoryMiB != remote.memoryMiB {
+		return true
+	}
+	if local.diskSizeGB > 0 && local.diskSizeGB != remote.disk {
+		return true
+	}
+	return false
+}
+
 func (s *BoxSyncService) PerformSync(ctx context.Context) error {
 	localStates, err := s.GetLocalContainerStates(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get local container states: %w", err)
 	}
 
-	remoteStates, err := s.GetRemoteBoxStates(ctx)
+	remoteSnapshots, err := s.getRemoteBoxSnapshots(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get remote box states: %w", err)
 	}
 
 	syncCount := 0
 	for boxId, local := range localStates {
-		remoteState, exists := remoteStates[boxId]
+		remote, exists := remoteSnapshots[boxId]
 		if !exists {
 			continue
 		}
 
-		convertedRemoteState := s.convertFromApiState(remoteState)
+		convertedRemoteState := s.convertFromApiState(remote.state)
 
 		// A box this runner just created owes one report of what its image
 		// resolved to, and a state mismatch cannot be relied on to carry it:
@@ -218,19 +277,25 @@ func (s *BoxSyncService) PerformSync(ctx context.Context) error {
 		// whichever observation lands first leaves the other with nothing to
 		// say. That report is pushed on its own.
 		_, owesImageReport := s.boxlite.PendingImageReport(boxId)
+		specMismatch := resourcesDrifted(local, remote)
 
-		if local.state != convertedRemoteState || owesImageReport {
-			if !s.canReport(local, remoteState) {
+		if local.state != convertedRemoteState || owesImageReport || specMismatch {
+			if !s.canReport(local, remote.state) {
 				continue
 			}
 
 			if local.state != convertedRemoteState {
 				s.log.InfoContext(ctx, "State mismatch for box", "boxId", boxId, "localState", local.state, "remoteState", convertedRemoteState)
+			} else if specMismatch {
+				s.log.InfoContext(ctx, "Resource spec mismatch for box", "boxId", boxId,
+					"localCpu", local.cpus, "remoteCpu", remote.cpu,
+					"localMemoryMiB", local.memoryMiB, "remoteMemoryMiB", remote.memoryMiB,
+					"localDiskGB", local.diskSizeGB, "remoteDiskGB", remote.disk)
 			} else {
 				s.log.InfoContext(ctx, "Pushing an owed image report for box", "boxId", boxId, "state", local.state)
 			}
 
-			err := s.SyncBoxState(ctx, boxId, local.state)
+			err := s.syncBoxStateWithResources(ctx, boxId, local, specMismatch)
 			if err != nil {
 				s.log.ErrorContext(ctx, "Failed to sync state for box", "boxId", boxId, "error", err)
 				continue

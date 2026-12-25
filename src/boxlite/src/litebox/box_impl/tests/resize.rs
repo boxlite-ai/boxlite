@@ -973,18 +973,55 @@ async fn resize_retries_after_guest_timeout_and_late_completion() {
 }
 
 #[tokio::test]
-async fn resize_rejects_other_engines_and_stopped_boxes() {
+async fn resize_rejects_other_engines_and_supports_stopped_offline_resize() {
     let fixture = fixture(GuestGate::new(), VmmKind::Libkrun).await;
     assert!(matches!(
         fixture.bx.resize(Default::default()).await,
         Err(BoxliteError::Unsupported(_))
     ));
-    let fixture = self::fixture(GuestGate::new(), VmmKind::Native).await;
-    fixture.inner.stop().await.unwrap();
+    let paused_fixture = self::fixture(GuestGate::new(), VmmKind::Native).await;
+    // Mark paused directly in DB to confirm Paused returns InvalidState (409).
+    let mut paused = paused_fixture
+        .inner
+        .runtime
+        .box_manager
+        .update_box(paused_fixture.inner.id())
+        .unwrap();
+    paused.set_status(crate::BoxStatus::Paused);
+    paused_fixture
+        .inner
+        .runtime
+        .box_manager
+        .save_box(paused_fixture.inner.id(), &paused)
+        .unwrap();
     assert!(matches!(
-        fixture.bx.resize(Default::default()).await,
+        paused_fixture.bx.resize(Default::default()).await,
         Err(BoxliteError::InvalidState(_))
     ));
+    // Stop a fresh Native box cleanly and perform offline multi-dim resize.
+    let fixture = self::fixture(GuestGate::new(), VmmKind::Native).await;
+    fixture.inner.stop().await.unwrap();
+    let offline = fixture
+        .bx
+        .resize(crate::ResizeOptions {
+            cpus: Some(4.0),
+            memory_mib: Some(2048),
+            disk_size_gb: Some(15),
+        })
+        .await
+        .unwrap();
+    assert_eq!(offline.cpus.unwrap().cores(), 4.0);
+    assert_eq!(offline.memory_mib, Some(2048));
+    assert_eq!(offline.disk_size_gb, 15);
+    assert_eq!(fixture.completed_disk_size_gb(), Some(15));
+    assert_eq!(
+        Qcow2Helper::qcow2_virtual_size(&fixture.inner.layout.disk_path()).unwrap(),
+        15_u64 << 30
+    );
+    let info = fixture.bx.info().await.unwrap();
+    assert_eq!(info.cpus, 4.0);
+    assert_eq!(info.memory_mib, 2048);
+    assert_eq!(info.disk_size_gb, Some(15));
 }
 
 #[tokio::test]
@@ -1064,7 +1101,7 @@ async fn resize_retries_after_mismatched_device_reply() {
             plugged_hotplug_memory_mib: None,
             pending_memory_mib: None,
             cpus: Some(crate::runtime::cpu_count::CpuCount::new(1.0).unwrap()),
-            max_cpus: 1
+            max_cpus: crate::runtime::options::default_native_max_cpus(1),
         }
     );
     assert_eq!(fixture.completed_disk_size_gb(), Some(20));
@@ -1130,7 +1167,7 @@ async fn resize_reports_partial_completion_after_database_failure_and_retries() 
             plugged_hotplug_memory_mib: None,
             pending_memory_mib: None,
             cpus: Some(crate::runtime::cpu_count::CpuCount::new(1.0).unwrap()),
-            max_cpus: 1
+            max_cpus: crate::runtime::options::default_native_max_cpus(1),
         }
     );
     assert_eq!(fixture.completed_disk_size_gb(), Some(20));
@@ -1243,7 +1280,7 @@ async fn resize_reports_an_unknown_capacity_after_a_device_failure_and_retries()
             plugged_hotplug_memory_mib: None,
             pending_memory_mib: None,
             cpus: Some(crate::runtime::cpu_count::CpuCount::new(1.0).unwrap()),
-            max_cpus: 1
+            max_cpus: crate::runtime::options::default_native_max_cpus(1),
         }
     );
     assert_eq!(fixture.completed_disk_size_gb(), Some(20));
@@ -1433,7 +1470,7 @@ async fn memory_resize_retries_without_double_publishing_and_rejects_unconverged
         serde_json::to_value(state).unwrap(),
         serde_json::json!({
             "disk_size_gb": 10,
-            "max_cpus": 1,
+            "max_cpus": crate::runtime::options::default_native_max_cpus(1),
             "cpus": 1,
             "memory_mib": BOOT_MEMORY,
             "requested_memory_mib": BOOT_MEMORY,
@@ -1660,7 +1697,7 @@ async fn memory_resize_validates_before_control_and_disk_only_skips_telemetry() 
             .bx
             .resize(crate::ResizeOptions {
                 disk_size_gb: Some(20),
-                memory_mib: Some(1024),
+                memory_mib: Some(0),
                 ..Default::default()
             })
             .await,

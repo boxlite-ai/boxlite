@@ -11,8 +11,51 @@ use crate::snapshot_options::{PyCloneOptions, PyExportOptions};
 use crate::snapshots::PySnapshotHandle;
 use crate::ssh::PySshHandle;
 use crate::util::map_err;
-use boxlite::{BoxCommand, CloneOptions, ExportOptions, LiteBox};
+use boxlite::{BoxCommand, BoxResources, CloneOptions, ExportOptions, LiteBox, ResizeOptions};
 use pyo3::prelude::*;
+
+#[pyclass(name = "BoxResources")]
+#[derive(Clone)]
+pub(crate) struct PyBoxResources {
+    #[pyo3(get)]
+    pub(crate) disk_size_gb: u64,
+    #[pyo3(get)]
+    pub(crate) memory_mib: Option<u32>,
+    #[pyo3(get)]
+    pub(crate) requested_memory_mib: Option<u32>,
+    #[pyo3(get)]
+    pub(crate) plugged_hotplug_memory_mib: Option<u32>,
+    #[pyo3(get)]
+    pub(crate) pending_memory_mib: Option<u32>,
+    #[pyo3(get)]
+    pub(crate) cpus: Option<f64>,
+    #[pyo3(get)]
+    pub(crate) max_cpus: u8,
+}
+
+impl From<BoxResources> for PyBoxResources {
+    fn from(res: BoxResources) -> Self {
+        Self {
+            disk_size_gb: res.disk_size_gb,
+            memory_mib: res.memory_mib,
+            requested_memory_mib: res.requested_memory_mib,
+            plugged_hotplug_memory_mib: res.plugged_hotplug_memory_mib,
+            pending_memory_mib: res.pending_memory_mib,
+            cpus: res.cpus.map(|c| c.cores()),
+            max_cpus: res.max_cpus,
+        }
+    }
+}
+
+#[pymethods]
+impl PyBoxResources {
+    fn __repr__(&self) -> String {
+        format!(
+            "BoxResources(cpus={:?}, memory_mib={:?}, disk_size_gb={})",
+            self.cpus, self.memory_mib, self.disk_size_gb
+        )
+    }
+}
 
 #[pyclass(name = "Box")]
 pub(crate) struct PyBox {
@@ -45,6 +88,28 @@ impl PyBox {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let info = handle.info().await.map_err(map_err)?;
             Ok(PyBoxInfo::from(info))
+        })
+    }
+
+    #[pyo3(signature = (*, cpus=None, memory_mib=None, disk_size_gb=None))]
+    fn resize<'py>(
+        &self,
+        py: Python<'py>,
+        cpus: Option<f64>,
+        memory_mib: Option<u32>,
+        disk_size_gb: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let handle = Arc::clone(&self.handle);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let res = handle
+                .resize(ResizeOptions {
+                    cpus,
+                    memory_mib,
+                    disk_size_gb,
+                })
+                .await
+                .map_err(map_err)?;
+            Ok(PyBoxResources::from(res))
         })
     }
 

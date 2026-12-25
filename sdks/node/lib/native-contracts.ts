@@ -144,7 +144,7 @@ export interface VolumeHandle {
    * @throws A native BoxLite error when the backend does not support volumes or
    * the volume cannot be created.
    */
-  create(name?: string): Promise<VolumeInfo>;
+  create(name?: string, backend?: string): Promise<VolumeInfo>;
   /**
    * Lists named volumes visible to this runtime.
    *
@@ -515,6 +515,7 @@ export interface JsBoxInfo {
   image: string;
   cpus: number;
   memoryMib: number;
+  diskSizeGb?: number;
   privileged?: boolean;
   vmm?: string;
   network: JsNetworkInfo | null;
@@ -816,6 +817,22 @@ export interface NativeBoxConnection {
 
 export type JsCloneOptions = Record<string, never>;
 
+export interface JsResizeOptions {
+  cpus?: number;
+  memoryMib?: number;
+  diskSizeGb?: number;
+}
+
+export interface JsBoxResources {
+  diskSizeGb: number;
+  memoryMib?: number;
+  requestedMemoryMib?: number;
+  pluggedHotplugMemoryMib?: number;
+  pendingMemoryMib?: number;
+  cpus?: number;
+  maxCpus: number;
+}
+
 export interface JsExportOptions {
   includeMemory?: boolean;
 }
@@ -825,6 +842,7 @@ export interface JsBox {
   readonly id: string;
   readonly name: string | null;
   info(): Promise<JsBoxInfo>;
+  resize(options?: JsResizeOptions | null): Promise<JsBoxResources>;
   executions(): JsExecutionsHandle;
   exec(
     command: string,

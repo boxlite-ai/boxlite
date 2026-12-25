@@ -206,9 +206,14 @@ impl AuthBackend for RestRuntime {
 
 #[async_trait::async_trait]
 impl VolumeBackend for RestRuntime {
-    async fn create_volume(&self, name: Option<&str>) -> BoxliteResult<VolumeInfo> {
+    async fn create_volume(
+        &self,
+        name: Option<&str>,
+        storage_backend: Option<&str>,
+    ) -> BoxliteResult<VolumeInfo> {
         let request = CreateVolumeRequest {
             name: name.map(str::to_string),
+            storage_backend: storage_backend.map(str::to_string),
         };
         let resp: VolumeResponse = self.client.post("/volumes", &request).await?;
         Ok(resp.to_volume_info())

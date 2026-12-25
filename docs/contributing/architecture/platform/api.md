@@ -1191,6 +1191,11 @@ for storage and lifecycle details.
 
 | Method   | Path                                                          | What it does                                            |
 | -------- | ------------------------------------------------------------- | ------------------------------------------------------- |
+| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/resize`                     | Resizes CPU, memory, and/or root disk (or queries current allocation when empty) via a `RESIZE_BOX` runner job. |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/mounts`                     | Lists runtime and creation-time volume mounts attached to the box. |
+| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/mounts`                     | Attaches a managed volume (with optional `sub_path` and `read_only`) via a `MOUNT_VOLUME` runner job. |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/mounts/by-target?target={p}` | Gets a single box mount by container target path. |
+| `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/mounts/by-target?target={p}` | Detaches a box mount by container target path via an `UNMOUNT_VOLUME` runner job. |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/exec`                       | Starts a command execution through the assigned runner; supports `sync: true` (`200` `SyncExecResponse`, `408` timeout) with a 360s proxy timeout. |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions`                 | Lists live guest executions, including the main session, without resuming the box or recording activity. |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}`        | Gets execution status and exit information.             |

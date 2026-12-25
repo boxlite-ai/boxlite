@@ -1100,6 +1100,8 @@ pub struct InitPipelineContext {
     pub reuse_rootfs: bool,
     /// Whether this box has never reached `Running` (`state.started_at.is_none()`).
     pub never_started: bool,
+    /// Whether `box_state.disk_size_gb` is set (triggers idempotent `resize2fs` on boot).
+    pub persisted_disk_resized: bool,
     /// Skip waiting for guest ready signal (for reattach to running box).
     pub skip_guest_wait: bool,
     pub verified_shim: Option<crate::util::PidRecord>,
@@ -1169,6 +1171,7 @@ impl InitPipelineContext {
             runtime,
             reuse_rootfs,
             never_started: false,
+            persisted_disk_resized: false,
             skip_guest_wait,
             verified_shim: None,
             checkpoint_restore: false,

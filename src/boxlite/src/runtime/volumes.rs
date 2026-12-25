@@ -28,7 +28,12 @@ use crate::volumes::VolumeInfo;
 pub(crate) trait VolumeBackend: Send + Sync {
     /// Create a volume, returning its server-assigned metadata (including id).
     /// `name` is optional; the server names the volume after its id without one.
-    async fn create_volume(&self, name: Option<&str>) -> BoxliteResult<VolumeInfo>;
+    /// `storage_backend` is optional and cloud-only (`"standard"` | `"performance"`).
+    async fn create_volume(
+        &self,
+        name: Option<&str>,
+        storage_backend: Option<&str>,
+    ) -> BoxliteResult<VolumeInfo>;
 
     /// List all volumes.
     async fn list_volumes(&self) -> BoxliteResult<Vec<VolumeInfo>>;
@@ -66,8 +71,18 @@ impl VolumeHandle {
     /// A named volume can be mounted by that name instead of its id. Without
     /// a name the server uses the id, so the volume is still mountable.
     pub async fn create(&self, name: Option<&str>) -> BoxliteResult<VolumeInfo> {
+        self.create_with_backend(name, None).await
+    }
+
+    /// Create a volume with an optional storage backend (e.g. `"standard"` or `"performance"`).
+    /// Local runtimes reject non-`None` backends with `Unsupported`.
+    pub async fn create_with_backend(
+        &self,
+        name: Option<&str>,
+        storage_backend: Option<&str>,
+    ) -> BoxliteResult<VolumeInfo> {
         self.backend
-            .create_volume(name)
+            .create_volume(name, storage_backend)
             .await
             .inspect(|_| self.usage.count(&["volume.create"]))
     }

@@ -312,6 +312,9 @@ export class BoxController {
         ? { digest: updateStateDto.imageDigest, sizeBytes: updateStateDto.imageSizeBytes ?? 0 }
         : undefined,
       request[BOX_ACCESS_SNAPSHOT],
+      updateStateDto.cpu !== undefined || updateStateDto.memoryMib !== undefined || updateStateDto.disk !== undefined
+        ? { cpu: updateStateDto.cpu, memoryMib: updateStateDto.memoryMib, disk: updateStateDto.disk }
+        : undefined,
     )
   }
 

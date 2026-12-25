@@ -164,11 +164,13 @@ describe('BoxLite lifecycle policy mapper', () => {
       autoStop: 1800,
       autoDelete: 604800,
       autoResume: false,
+      disk: 25,
     } as any)
 
     expect(response.auto_stop).toBe(1800)
     expect(response.auto_delete).toBe(604800)
     expect(response.auto_resume).toBe(false)
+    expect(response.disk_size_gb).toBe(25)
   })
 
   it('defaults missing lifecycle fields to no idle shutdown and wake on access', () => {

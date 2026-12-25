@@ -555,3 +555,34 @@ func TestGetRemoteBoxStatesDecodesBoxWithoutDeprecatedNetworkFlags(t *testing.T)
 		t.Fatalf("box-1 state = %q, want %q", states["box-1"], apiclient.BOXSTATE_STARTED)
 	}
 }
+
+func TestPerformSyncPushesResourceDriftForStartedBox(t *testing.T) {
+	api := &runnerAPIStub{
+		startedBoxes: []map[string]any{remoteBox("box-1", apiclient.BOXSTATE_STARTED)},
+	}
+	server := httptest.NewServer(api.handler(t))
+	defer server.Close()
+
+	reader := &stubBoxReader{
+		infos: []sdkboxlite.BoxInfo{{
+			ID:         "box-1",
+			State:      sdkboxlite.StateRunning,
+			CPUs:       4,
+			MemoryMiB:  2048,
+			DiskSizeGB: 20,
+		}},
+	}
+
+	service := newSyncServiceForTest(server, reader)
+	if err := service.PerformSync(context.Background()); err != nil {
+		t.Fatalf("PerformSync: %v", err)
+	}
+
+	body := api.updateBodies["/box/box-1/state"]
+	if body == nil {
+		t.Fatal("expected PUT /box/box-1/state for resource drift")
+	}
+	if body["state"] != string(apiclient.BOXSTATE_STARTED) || body["cpu"] != float64(4) || body["memoryMib"] != float64(2048) || body["disk"] != float64(20) {
+		t.Fatalf("unexpected spec sync payload: %#v", body)
+	}
+}

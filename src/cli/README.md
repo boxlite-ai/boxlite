@@ -337,6 +337,18 @@ Inbound accepts no list; disabled outbound accepts no `--allow-net`. Each comman
 one direction without retaining earlier rules. See [networking](../../docs/guides/networking.md#updating-a-running-box)
 for runtime support, connection lifetime and persistence.
 
+### Resource resize
+
+Resize CPU, memory, and/or root disk on a Linux x86_64 native Box (running or stopped), or across `boxlite serve` and Cloud REST:
+
+```bash
+boxlite resize mybox --cpus 4 --memory 2048 --disk-size 20
+boxlite resize mybox --format json        # query current allocation
+boxlite volume create data --backend performance
+```
+
+Flags can be combined in one call (applied in order: memory → CPU → root disk). Disk resize is grow-only.
+
 ### Runtime directory mounts
 
 Manage host directory and local volume mounts on a Linux x86_64 native Box.

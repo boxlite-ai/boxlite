@@ -545,6 +545,9 @@ impl BoxImpl {
             }
         };
         observed.populate(state, resources);
+        self.state.write().memory_resize = Some(super::state::MemoryResizeSummary {
+            completed_mib: state.completed_mib,
+        });
         Ok(())
     }
 }
