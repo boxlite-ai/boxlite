@@ -182,6 +182,28 @@ async def test_named_service_cleanup_handles_partial_creation_and_name_conflict(
 
 
 @pytest.mark.asyncio
+async def test_omitted_timer_case_cleans_up_partial_start_but_not_name_conflict():
+    import test_box_lifecycle_policy as lifecycle
+
+    runtime = SimpleNamespace(
+        create=AsyncMock(side_effect=[
+            TimeoutError("lost reply"),
+            boxlite.errors.AlreadyExistsError("taken"),
+        ]),
+        get_info=AsyncMock(side_effect=[SimpleNamespace(id="stable-id"), None]),
+        remove=AsyncMock(),
+    )
+    with pytest.raises(TimeoutError, match="lost reply"):
+        await lifecycle.test_cloud_omitted_auto_stop_is_disabled(runtime, "image")
+    runtime.remove.assert_awaited_once_with("stable-id", force=True)
+    name = runtime.create.await_args.kwargs["name"]
+    assert name.startswith(E2E_BOX_NAME_PREFIX)
+    with pytest.raises(boxlite.errors.AlreadyExistsError):
+        await lifecycle.test_cloud_omitted_auto_stop_is_disabled(runtime, "image")
+    assert runtime.get_info.await_args_list == [call(name), call("stable-id")]
+
+
+@pytest.mark.asyncio
 async def test_sdk_cleanup_only_polls_when_deletion_is_underway():
     from box_cleanup import remove_box
 

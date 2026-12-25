@@ -1824,6 +1824,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn auto_stop_preserves_omission_and_explicit_seconds() {
+        for seconds in [None, Some(0), Some(900)] {
+            let mut options = py_box_options_with_tty(None);
+            options.auto_stop = seconds;
+            let core = CreateBoxOptions::try_from(options).unwrap();
+            assert_eq!(core.auto_stop, seconds);
+        }
+    }
+
     /// `tty` is a concrete `bool` on core `BoxOptions`, not an `Option`, so the
     /// conversion has to distinguish "caller asked" from "caller said nothing".
     /// Without the `if let Some(tty)` arm this silently stays false and

@@ -135,7 +135,7 @@ async function gatewayError(
     throw fail(
       'not_supported_yet',
       'this Box runs a supervisor without file access',
-      'the Box runs an older supervisor and updates it the next time the Box starts (it sleeps after 15 idle minutes and starts on the next request); retry after that',
+      'the Box runs an older supervisor. Restart the Box to update it, then retry',
     )
   throw fail(
     'unavailable',

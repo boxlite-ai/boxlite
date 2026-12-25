@@ -637,6 +637,32 @@ describe('BoxService inbound defaults', () => {
     })
   })
 
+  it.each([
+    [{}, 0],
+    [{ auto_stop: 0 }, 0],
+    [{ auto_stop: 60 }, 60],
+    [{ auto_stop: 900 }, 900],
+  ] as const)('persists the same idle policy for fresh and prewarmed Boxes with %j', async (policy, expected) => {
+    const { service, warmPoolService, boxRepository } = makeCreateService({
+      redis: { exists: jest.fn().mockResolvedValue(0) },
+      imageResolverService: { resolve: jest.fn().mockResolvedValue({ ref: 'base', isOrgOwned: false }) },
+      boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
+    })
+    const request = plainToInstance(RestCreateBoxDto, {
+      image: 'base',
+      auto_delete: 1800,
+      auto_resume: false,
+      ...policy,
+    })
+    const saved = { autoStop: expected, autoDelete: 1800, autoResume: false }
+    await service.create(createBoxToCreateBox(request), activeOrg, Context.user())
+    expect(boxRepository.insert.mock.calls[0][0]).toMatchObject(saved)
+
+    warmPoolService.fetchWarmPoolBox.mockResolvedValue({ id: 'stock', runnerId: 'runner-1', autoStop: 1200 })
+    await service.create(createBoxToCreateBox(request), activeOrg, Context.user())
+    expect(boxRepository.update.mock.calls[0][1].updateData).toMatchObject(saved)
+  })
+
   function pendingAdmission() {
     return {
       maxCreatedBoxes: new Promise<never>(() => undefined),
