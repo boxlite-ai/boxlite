@@ -65,17 +65,17 @@ impl State {
         if !path.exists() {
             return None;
         }
-        Self::lock_trace_budget(&path)
+        self.lock_trace_budget(&path)
             .map_err(|_| tracing::debug!("trace budget unavailable"))
             .ok()
     }
 
-    fn lock_trace_budget(path: &Path) -> io::Result<fs::File> {
+    fn lock_trace_budget(&self, path: &Path) -> io::Result<fs::File> {
         let file = state::open_private(path)?;
         if !file.metadata()?.is_file() {
             return Err(io::Error::other("invalid trace budget"));
         }
-        file.lock()?;
+        self.lock(&file, state::Wait::Call)?;
         Ok(file)
     }
 
@@ -88,7 +88,7 @@ impl State {
         if current.saturating_add(length) > JOURNAL_LIMIT {
             return self.exhausted();
         }
-        let budget = Self::lock_trace_budget(&self.destination(endpoint).join("trace.bytes"))?;
+        let budget = self.lock_trace_budget(&self.destination(endpoint).join("trace.bytes"))?;
         let mut bytes = [0; 8];
         match budget.read_at(&mut bytes, 0)? {
             0 | 8 => (),
@@ -145,7 +145,7 @@ mod tests {
         let room = line(cli.clone()).max(line(sdk.clone()));
         drop(state.reserve_trace("url", 0, JOURNAL_LIMIT - room).unwrap());
         let append = |context, event| {
-            let writer = State::producer(&root).unwrap();
+            let writer = State::producer(&root, state::unhurried(), state::unhurried()).unwrap();
             barrier.wait();
             writer.append("url", context, event).is_ok()
         };

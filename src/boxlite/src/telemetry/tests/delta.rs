@@ -35,7 +35,7 @@ fn a_frozen_backend_delta_survives_another_client_and_version() {
     assert_eq!(retry.series.len(), 1);
     assert_eq!(retry.series[0].batch_id, frozen.series[0].batch_id);
     assert_eq!(retry.series[0].counts, frozen.series[0].counts);
-    state.confirm("url", &retry, day).unwrap();
+    state.settle("url", &retry, day).unwrap();
     let next = state.pending("url", day).unwrap();
     assert_eq!(next.series.len(), 1);
     assert_ne!(retry.series[0].batch_id, next.series[0].batch_id);
@@ -73,7 +73,7 @@ fn ack_saved_before_cleanup_and_late_writes_are_recovered() {
         next.series[0].counts,
         BTreeMap::from([("box.create".into(), 1)])
     );
-    state.confirm("url", &next, day).unwrap();
+    state.settle("url", &next, day).unwrap();
     assert!(!path.with_extension("pending").exists());
     assert!(state.pending("url", day).unwrap().series.is_empty());
 
@@ -113,7 +113,7 @@ fn frozen_history_replays_then_drains_the_unconfirmed_tail() {
     );
     let retry = state.pending("url", old).unwrap();
     assert_eq!(retry.series[0].batch_id, failed.series[0].batch_id);
-    let tail = state.confirm("url", &retry, today).unwrap();
+    let tail = state.settle("url", &retry, today).unwrap();
     assert_eq!(tail.len(), 1);
     assert_eq!(tail[0].counts["execution.start"], 1);
     assert_ne!(tail[0].batch_id, retry.series[0].batch_id);
@@ -121,6 +121,6 @@ fn frozen_history_replays_then_drains_the_unconfirmed_tail() {
         series: tail,
         journals: vec![],
     };
-    assert!(state.confirm("url", &pending, today).unwrap().is_empty());
+    assert!(state.settle("url", &pending, today).unwrap().is_empty());
     assert!(!state.day_dir("url", old).exists());
 }

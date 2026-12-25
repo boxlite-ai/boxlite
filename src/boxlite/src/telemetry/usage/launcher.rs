@@ -6,6 +6,7 @@ use std::{
 };
 
 use crate::runtime::constants::filenames::TELEMETRY_UPLOADER as NAME;
+use crate::telemetry::config;
 
 fn trusted(dir: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(dir) else {
@@ -63,26 +64,12 @@ pub(super) fn start() -> io::Result<()> {
         .stderr(Stdio::null())
         .env_clear()
         .process_group(0);
-    for key in [
-        "HOME",
-        "XDG_STATE_HOME",
-        "BOXLITE_TELEMETRY_URL",
-        "BOXLITE_TELEMETRY",
-        "DO_NOT_TRACK",
-        "BOXLITE_TELEMETRY_INTERVAL",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "HTTPS_PROXY",
-        "HTTP_PROXY",
-        "NO_PROXY",
-        "https_proxy",
-        "http_proxy",
-        "no_proxy",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
-    }
+    command.envs(
+        config::environment()
+            .uploader
+            .iter()
+            .map(|(key, value)| (key, value)),
+    );
     let mut child = command.spawn()?;
     std::thread::Builder::new()
         .name("boxlite-upload-reaper".into())

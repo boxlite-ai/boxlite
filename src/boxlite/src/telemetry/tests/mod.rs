@@ -46,3 +46,35 @@ fn environment_controls_override_saved_settings_before_storage() {
         assert!(status.success());
     }
 }
+
+#[test]
+fn environment_controls_are_read_once_per_process() {
+    const CHILD: &str = "BOXLITE_TEST_USAGE_ENVIRONMENT";
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(settings().unwrap().disabled_by, None);
+        // SAFETY: this child runs one test and no other thread reads the environment.
+        unsafe {
+            std::env::set_var("BOXLITE_TELEMETRY", "off");
+            std::env::set_var("BOXLITE_TELEMETRY_INTERVAL", "6h");
+        }
+        let later = settings().unwrap();
+        assert_eq!(later.disabled_by, None);
+        assert_eq!(later.interval_hours, 24);
+        return;
+    }
+    let user = tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "telemetry::tests::environment_controls_are_read_once_per_process",
+        ])
+        .env_remove("BOXLITE_TELEMETRY")
+        .env_remove("BOXLITE_TELEMETRY_INTERVAL")
+        .env_remove("DO_NOT_TRACK")
+        .env("HOME", user.path())
+        .env("XDG_STATE_HOME", user.path())
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}

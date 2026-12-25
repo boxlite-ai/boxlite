@@ -66,7 +66,7 @@ pub(super) struct Context {
 }
 
 impl Context {
-    // Recheck persisted data in the uploader, including a frozen retry.
+    // Recheck persisted data in the uploader, including a frozen batch.
     pub(super) fn valid(&self) -> bool {
         let version = |s: &str| {
             let digits =
@@ -340,7 +340,7 @@ mod tests {
         let page = dir.join(ctx.backend.filename());
         assert_eq!(&fs::read(&page).unwrap()[..8], b"BLCOUNT3");
         assert!(dir.join("local.v3.pending").exists());
-        state.confirm("url", &pending, day).unwrap();
+        state.settle("url", &pending, day).unwrap();
         assert!(dir.join("local.v3.ack").exists());
         assert!(dir.join("local.pending").exists());
         fs::write(&page, other).unwrap();

@@ -1,5 +1,5 @@
 //! The CLI, producers and detached helpers read the same private user file.
-use std::{env, fs, io, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{env, ffi::OsString, fs, io, os::unix::fs::OpenOptionsExt, path::Path, sync::OnceLock};
 
 use reqwest::Url;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -79,10 +79,53 @@ pub(super) fn updated(root: &Path, enabled: bool) -> io::Result<impl Serialize> 
     Ok(config)
 }
 
+/// The environment controls as first read. A host program may change its
+/// environment from another thread, and reading it then is unsound, so no
+/// recording call reads it again.
+pub(super) struct Environment {
+    do_not_track: bool,
+    telemetry_off: bool,
+    endpoint: Option<OsString>,
+    interval: Option<OsString>,
+    /// The variables a detached uploader inherits.
+    pub uploader: Vec<(&'static str, OsString)>,
+}
+
+const UPLOADER_VARIABLES: [&str; 14] = [
+    "HOME",
+    "XDG_STATE_HOME",
+    "BOXLITE_TELEMETRY_URL",
+    "BOXLITE_TELEMETRY",
+    "DO_NOT_TRACK",
+    "BOXLITE_TELEMETRY_INTERVAL",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+];
+
+pub(super) fn environment() -> &'static Environment {
+    static ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
+    ENVIRONMENT.get_or_init(|| Environment {
+        do_not_track: env::var("DO_NOT_TRACK").as_deref() == Ok("1"),
+        telemetry_off: env::var("BOXLITE_TELEMETRY").is_ok_and(|s| s.eq_ignore_ascii_case("off")),
+        endpoint: env::var_os(ENV),
+        interval: env::var_os(INTERVAL),
+        uploader: UPLOADER_VARIABLES
+            .into_iter()
+            .filter_map(|key| Some((key, env::var_os(key)?)))
+            .collect(),
+    })
+}
+
 fn process_disabled_by() -> Option<&'static str> {
-    if env::var("DO_NOT_TRACK").as_deref() == Ok("1") {
+    if environment().do_not_track {
         Some("DO_NOT_TRACK")
-    } else if env::var("BOXLITE_TELEMETRY").is_ok_and(|s| s.eq_ignore_ascii_case("off")) {
+    } else if environment().telemetry_off {
         Some("BOXLITE_TELEMETRY")
     } else if !process_allowed() {
         Some("process setting")
@@ -122,13 +165,12 @@ fn resolve(root: &Path, disabled_by: Option<&'static str>) -> io::Result<Setting
         .as_deref()
         .map(|url| parse_endpoint(Some(url), FILE))
         .transpose()?;
-    let (endpoint, source) = match (env::var_os(ENV), saved) {
+    let (endpoint, source) = match (&environment().endpoint, saved) {
         (Some(value), _) => (parse_endpoint(value.to_str(), ENV)?, ENV),
         (None, Some(value)) => (value, FILE),
         (None, None) => (parse_endpoint(Some(ENDPOINT), "default")?, "default"),
     };
-    let interval = env::var_os(INTERVAL);
-    let hours = match &interval {
+    let hours = match &environment().interval {
         Some(value) => value.to_str(),
         None => config.interval.as_deref(),
     };

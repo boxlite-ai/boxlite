@@ -4,8 +4,19 @@ use crate::{
     telemetry::{Kind, config, event::Event},
 };
 use chrono::Utc;
-use std::{io, path::Path, sync::atomic::Ordering};
+use std::{
+    io,
+    path::Path,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
+
+/// Registration runs a few times a day and its loss delays a daily marker, so it
+/// may outwait the per-call lock deadline. A holder that outlasts even this is
+/// stalled, and later calls stop waiting for it for a while.
+const REGISTRATION_WAIT: Duration = Duration::from_millis(250);
+const REGISTRATION_BACKOFF: Duration = Duration::from_secs(30);
 
 pub(super) struct Series {
     endpoint: String,
@@ -19,6 +30,7 @@ struct Record<'a> {
     keys: &'a [&'a str],
     operation: Option<&'a Operation<'a>>,
     now: chrono::DateTime<Utc>,
+    started: Instant,
 }
 
 impl TelemetryProducer {
@@ -74,6 +86,18 @@ impl TelemetryProducer {
         Ok(())
     }
 
+    fn registration_deadline(&self, started: Instant) -> Instant {
+        let backing_off = self
+            .registration_retry
+            .lock()
+            .is_ok_and(|retry| retry.is_some_and(|at| started < at));
+        if backing_off {
+            started
+        } else {
+            started + REGISTRATION_WAIT
+        }
+    }
+
     fn submit(&self, record: Record) -> io::Result<()> {
         let Some(settings) = config::allowed(&self.root)? else {
             return Ok(());
@@ -113,7 +137,11 @@ impl TelemetryProducer {
         {
             return Ok(false);
         }
-        let state = State::producer(&self.root)?;
+        let state = State::producer(
+            &self.root,
+            record.started,
+            self.registration_deadline(record.started),
+        )?;
         if !still_allowed(&self.root, settings)? {
             return Ok(false);
         }
@@ -127,8 +155,15 @@ impl TelemetryProducer {
         }
         let active = slots.active();
         let mut schedule = state.schedule(now, settings.interval_hours)?;
-        let launch =
-            schedule.register(&state, endpoint, &self.context, &self.target, now, active)?;
+        let launch = schedule
+            .register(&state, endpoint, &self.context, &self.target, now, active)
+            .inspect_err(|err| {
+                if err.kind() == io::ErrorKind::TimedOut
+                    && let Ok(mut retry) = self.registration_retry.lock()
+                {
+                    *retry = Some(record.started + REGISTRATION_BACKOFF);
+                }
+            })?;
         if schedule.known(&self.context)
             && let Some(next) = schedule.deadline(endpoint)
         {
@@ -170,6 +205,7 @@ impl Usage {
             keys,
             operation,
             now: Utc::now(),
+            started: Instant::now(),
         };
         if let Err(err) = producer.submit(record) {
             tracing::debug!(kind = ?err.kind(), "usage not recorded");
@@ -253,6 +289,105 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_lock_holder_cannot_hang_a_public_call() {
+        let mut hung = Vec::new();
+        for name in ["init.lock", "schedule.lock", "active.jsonl", "trace.bytes"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let usage = Usage::test(tmp.path(), Sdk::Rust);
+            let root = tmp.path().join("test-state");
+            usage.operation(Operation::Create(
+                &crate::BoxIDMint::mint(),
+                &["box.create"],
+            ));
+            let state = State::acquire(&root).unwrap();
+            let destination = state.destination(ENDPOINT);
+            let held = match name {
+                // Without these files the next call must initialize or register again.
+                "init.lock" => {
+                    std::fs::remove_file(root.join("salt.json")).unwrap();
+                    root.join(name)
+                }
+                "schedule.lock" => {
+                    std::fs::remove_file(root.join("schedule.json")).unwrap();
+                    root.join(name)
+                }
+                "active.jsonl" => state.day_dir(ENDPOINT, Utc::now().date_naive()).join(name),
+                _ => destination.join(name),
+            };
+            drop(state);
+            let holder = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open(&held)
+                .unwrap();
+            holder.lock().unwrap();
+
+            let (done, returned) = std::sync::mpsc::channel();
+            let client = usage.clone();
+            let call = std::thread::spawn(move || {
+                client.operation(Operation::Create(
+                    &crate::BoxIDMint::mint(),
+                    &["box.create"],
+                ));
+                done.send(()).unwrap();
+            });
+            let finished = returned
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .is_ok();
+            if finished && name == "schedule.lock" {
+                // The stalled registration is not waited for again.
+                let again = Instant::now();
+                usage.operation(Operation::Create(
+                    &crate::BoxIDMint::mint(),
+                    &["box.create"],
+                ));
+                assert!(again.elapsed() < REGISTRATION_WAIT);
+                assert_eq!(usage.recorded_count("box.create"), 3);
+                holder.unlock().unwrap();
+                call.join().unwrap();
+                continue;
+            }
+            // Release before asserting so a hung call can still be joined.
+            holder.unlock().unwrap();
+            call.join().unwrap();
+            if !finished {
+                hung.push(name);
+            }
+            assert_eq!(usage.recorded_count("box.create"), 2, "{name}");
+        }
+        assert!(hung.is_empty(), "calls waited for the holders of {hung:?}");
+    }
+
+    #[test]
+    fn concurrent_clients_keep_every_count_under_the_lock_deadline() {
+        const CLIENTS: usize = 8;
+        const CALLS: u64 = 5;
+        let tmp = tempfile::tempdir().unwrap();
+        let first = Usage::test(tmp.path(), Sdk::Rust);
+        first.operation(Operation::Create(
+            &crate::BoxIDMint::mint(),
+            &["box.create"],
+        ));
+        std::thread::scope(|scope| {
+            for _ in 0..CLIENTS {
+                scope.spawn(|| {
+                    let usage = Usage::test(tmp.path(), Sdk::Rust);
+                    for _ in 0..CALLS {
+                        usage.operation(Operation::Create(
+                            &crate::BoxIDMint::mint(),
+                            &["box.create"],
+                        ));
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            first.recorded_count("box.create"),
+            CLIENTS as u64 * CALLS + 1
+        );
+    }
+
+    #[test]
     fn telemetry_namespaces_isolate_the_same_id_in_one_user_journal() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("state");
@@ -292,6 +427,7 @@ mod tests {
         let mut increment = || {
             let record = Record {
                 now: Utc::now(),
+                started: Instant::now(),
                 keys: &["execution.start"],
                 operation: None,
             };

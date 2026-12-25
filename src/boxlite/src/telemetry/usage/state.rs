@@ -21,9 +21,30 @@ pub fn directory() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("no user state directory"))
 }
 
+/// A producer stops waiting for local locks this long after its public call
+/// began, so a stalled holder costs the caller a bounded delay.
+const LOCK_DEADLINE: Duration = Duration::from_millis(4);
+const LOCK_POLL: Duration = Duration::from_micros(250);
+
 pub(super) struct State {
     _lock: File,
     pub root: PathBuf,
+    // Unset for the uploader and CLI, which may block.
+    deadlines: Option<Deadlines>,
+}
+
+struct Deadlines {
+    call: Instant,
+    registration: Instant,
+}
+
+/// Which deadline a producer's lock wait observes.
+#[derive(Clone, Copy)]
+pub(super) enum Wait {
+    /// Work repeated on every recorded call.
+    Call,
+    /// Schedule registration, whose loss would delay a daily marker.
+    Registration,
 }
 
 pub(super) fn open_private(path: &Path) -> io::Result<File> {
@@ -102,14 +123,55 @@ impl State {
         Ok(())
     }
 
-    pub fn producer(root: &Path) -> io::Result<Self> {
+    pub fn producer(
+        root: &Path,
+        call_started: Instant,
+        registration_deadline: Instant,
+    ) -> io::Result<Self> {
         Self::prepare(root)?;
         let file = open_private(&root.join("writers.lock"))?;
         file.try_lock_shared()?;
         Ok(Self {
             _lock: file,
             root: root.to_owned(),
+            deadlines: Some(Deadlines {
+                call: call_started + LOCK_DEADLINE,
+                registration: registration_deadline,
+            }),
         })
+    }
+
+    pub fn lock(&self, file: &File, wait: Wait) -> io::Result<()> {
+        self.wait(wait, || file.try_lock(), || file.lock())
+    }
+
+    pub fn lock_shared(&self, file: &File, wait: Wait) -> io::Result<()> {
+        self.wait(wait, || file.try_lock_shared(), || file.lock_shared())
+    }
+
+    fn wait(
+        &self,
+        wait: Wait,
+        attempt: impl Fn() -> Result<(), fs::TryLockError>,
+        block: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let Some(deadlines) = &self.deadlines else {
+            return block();
+        };
+        let deadline = match wait {
+            Wait::Call => deadlines.call,
+            Wait::Registration => deadlines.registration,
+        };
+        loop {
+            match attempt() {
+                Ok(()) => return Ok(()),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(LOCK_POLL)
+                }
+                Err(fs::TryLockError::WouldBlock) => return Err(io::ErrorKind::TimedOut.into()),
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
     }
 
     pub fn pause_writers(&self) -> io::Result<File> {
@@ -128,6 +190,7 @@ impl State {
                     return Ok(Self {
                         _lock: file,
                         root: root.to_owned(),
+                        deadlines: None,
                     });
                 }
                 Err(fs::TryLockError::WouldBlock)
@@ -146,19 +209,25 @@ impl State {
 
     // One creator writes the immutable file. Shared waiters can all proceed
     // as soon as the creator publishes it, without forming a writer convoy.
+    // The lock only spares duplicate work: `create` publishes atomically without
+    // replacing, so a waiter that reaches its deadline creates the file itself.
     pub fn initialize(
         &self,
         path: &Path,
         create: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
+        let until_deadline = |locked: io::Result<()>| match locked {
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(()),
+            other => other,
+        };
         let file = open_private(&self.root.join("init.lock"))?;
         if file.try_lock().is_err() {
-            file.lock_shared()?;
+            until_deadline(self.lock_shared(&file, Wait::Call))?;
             if path.try_exists()? {
                 return Ok(());
             }
             file.unlock()?;
-            file.lock()?;
+            until_deadline(self.lock(&file, Wait::Call))?;
         }
         if !path.try_exists()? {
             create()?;
@@ -178,6 +247,13 @@ impl State {
         publish(&path, &serde_json::to_vec(&Uuid::new_v4())?)?;
         read(&path)?.ok_or_else(|| io::Error::other("missing identity"))
     }
+}
+
+/// A call start for tests of file integrity under contention, which must not
+/// race the lock deadline.
+#[cfg(test)]
+pub(super) fn unhurried() -> Instant {
+    Instant::now() + Duration::from_secs(60)
 }
 
 #[cfg(test)]

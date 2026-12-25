@@ -75,7 +75,7 @@ impl State {
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&path)?;
-            file.lock()?;
+            self.lock(&file, state::Wait::Call)?;
             // A sender may have sealed this inode while we opened it.
             let meta = file.metadata()?;
             if !path.symlink_metadata().is_ok_and(|m| m.ino() == meta.ino()) {
@@ -174,8 +174,8 @@ mod tests {
         assert!(state.append("one", &sdk, event.clone()).is_err());
         assert!(fs::metadata(&path).unwrap().len() <= LIMIT as u64);
         let old = state.pending("one", start.date_naive()).unwrap();
-        state.confirm("one", &old, today).unwrap();
-        let writer = State::producer(&root).unwrap();
+        state.settle("one", &old, today).unwrap();
+        let writer = State::producer(&root, state::unhurried(), state::unhurried()).unwrap();
         let mut schedule = state.schedule(midnight, 1).unwrap();
         schedule
             .register(&state, "one", &cli, &Target::current(), midnight, true)
@@ -251,7 +251,7 @@ mod tests {
         let root = tmp.path().join("state");
         let ctx = Context::new(Sdk::Go, Backend::Cloud).unwrap();
         let write = || {
-            let state = State::producer(&root).unwrap();
+            let state = State::producer(&root, state::unhurried(), state::unhurried()).unwrap();
             state.identity().unwrap();
             let id = state.reference("cloud", "box").unwrap();
             for _ in 0..32 {

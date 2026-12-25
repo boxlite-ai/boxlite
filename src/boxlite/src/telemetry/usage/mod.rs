@@ -49,7 +49,8 @@ fn claim_notice_at(root: &std::path::Path) -> std::io::Result<bool> {
     if config::allowed(root)?.is_none() {
         return Ok(false);
     }
-    let state = state::State::producer(root)?;
+    let now = std::time::Instant::now();
+    let state = state::State::producer(root, now, now)?;
     let path = state.root.join("notice.json");
     if path.try_exists()? {
         return Ok(false);
@@ -77,6 +78,8 @@ struct TelemetryProducer {
     namespace: String,
     recent: std::sync::Mutex<std::collections::VecDeque<uuid::Uuid>>,
     series: std::sync::Mutex<Option<record::Series>>,
+    // Set when registration last timed out. Until then calls do not wait for it.
+    registration_retry: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl Usage {
@@ -111,6 +114,9 @@ impl Usage {
     }
 
     fn producer(root: PathBuf, sdk: Sdk, url: Option<&str>, resources: &[u8]) -> Self {
+        // Read the environment controls while the caller constructs its client,
+        // before any recording thread can need them.
+        config::environment();
         let backend = match url {
             None => Backend::Local,
             Some(raw) => match reqwest::Url::parse(raw) {
@@ -129,6 +135,7 @@ impl Usage {
                 namespace: counts::digest(resources),
                 recent: Default::default(),
                 series: Default::default(),
+                registration_retry: Default::default(),
                 root,
                 context,
                 target: schedule::Target::current(),

@@ -14,7 +14,7 @@ The default receiver at `telemetry.boxlite.ai` can retain the full exit
 IP and city-level location without automatic expiry.
 [Reporting controls and fields](../concepts/telemetry.md).
 
-**Requirements:** Rust 1.88 or later
+**Requirements:** Rust 1.89 or later
 
 Add BoxLite to your project:
 

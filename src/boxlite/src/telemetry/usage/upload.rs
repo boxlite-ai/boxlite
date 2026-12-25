@@ -137,13 +137,18 @@ impl Sender<'_> {
         Ok(state)
     }
 
-    async fn post(&self, payload: Payload<'_>) -> io::Result<()> {
+    // Fails before anything leaves the client, so the data stays pending.
+    fn request(&self, payload: Payload<'_>) -> io::Result<Vec<u8>> {
         let body = serde_json::to_vec(&Request {
             v: USAGE_VERSION,
             installation_id: self.id,
             payload,
         })?;
         drop(self.checked_state()?);
+        Ok(body)
+    }
+
+    async fn deliver(&self, body: Vec<u8>) -> io::Result<()> {
         let response = self
             .client
             .post(self.endpoint)
@@ -158,23 +163,35 @@ impl Sender<'_> {
         Ok(())
     }
 
+    async fn post(&self, payload: Payload<'_>) -> io::Result<()> {
+        let body = self.request(payload)?;
+        self.deliver(body).await
+    }
+
+    // One attempt settles a batch, delivered or not: a refused batch would be
+    // refused again and hold back every later one.
     async fn counts(&self, mut pending: Pending) -> io::Result<()> {
-        // Allow one follow-up for increments made after a failed historical batch froze.
+        // Allow one follow-up for increments made after a historical batch froze.
         for _ in 0..2 {
             if pending.series.is_empty() {
                 break;
             }
-            self.post(Payload::UsageCounts(
-                pending
-                    .series
-                    .iter()
-                    .map(CountReport::try_from)
-                    .collect::<io::Result<_>>()?,
-            ))
-            .await?;
+            // A batch that fails validation is settled unsent.
+            let reports: Vec<_> = pending
+                .series
+                .iter()
+                .filter_map(|batch| CountReport::try_from(batch).ok())
+                .collect();
+            let delivered = if reports.is_empty() {
+                Ok(())
+            } else {
+                let body = self.request(Payload::UsageCounts(reports))?;
+                self.deliver(body).await
+            };
             pending.series =
                 self.checked_state()?
-                    .confirm(self.endpoint, &pending, Utc::now().date_naive())?;
+                    .settle(self.endpoint, &pending, Utc::now().date_naive())?;
+            delivered?;
         }
         Ok(())
     }
@@ -184,13 +201,16 @@ impl Sender<'_> {
             return Ok(());
         }
         let traces = events::sample(&pending.journals, events::LIMIT)?;
-        if !traces.is_empty() {
-            self.post(Payload::Events(&traces)).await?;
-        }
-        // A sealed segment with no eligible samples can be discarded locally.
+        // A sealed segment with no eligible samples is settled unsent.
+        let delivered = if traces.is_empty() {
+            Ok(())
+        } else {
+            let body = self.request(Payload::Events(&traces))?;
+            self.deliver(body).await
+        };
         self.checked_state()?
-            .confirm(self.endpoint, pending, Utc::now().date_naive())?;
-        Ok(())
+            .settle(self.endpoint, pending, Utc::now().date_naive())?;
+        delivered
     }
 
     async fn flush(&self, through: chrono::NaiveDate) -> io::Result<()> {
@@ -200,7 +220,7 @@ impl Sender<'_> {
             series: vec![],
             journals: std::mem::take(&mut counts.journals),
         };
-        // A failure in either request must leave only its own data pending.
+        // Each request settles only its own data, so one failure cannot discard the other's.
         let count_result = self.counts(counts).await;
         let trace_result = self.traces(&traces).await;
         count_result.and(trace_result)

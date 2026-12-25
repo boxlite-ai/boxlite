@@ -31,6 +31,10 @@ Reporting requires all three controls to allow it.
 | User | `boxlite telemetry disable` | All clients sharing this user directory |
 | SDK | The process switch below | Existing and future runtimes in this process |
 
+A process reads `BOXLITE_TELEMETRY`, `DO_NOT_TRACK`, `BOXLITE_TELEMETRY_URL` and
+`BOXLITE_TELEMETRY_INTERVAL` once, when it first creates a client or checks its settings.
+Changing them later in the same process has no effect. Use the SDK switch to stop reporting in a running process.
+
 The commands work offline without opening a runtime, reading runtime configuration or taking the runtime lock.
 
 ```sh
@@ -135,8 +139,14 @@ Switching from HTTPS to HTTP also changes the destination.
 
 ## Delivery and retention
 
-The client retains pending counts through idle days. Storage errors, an
-unavailable helper, a full disk or never using the client again can leave
+The client retains pending counts through idle days. Each frozen count batch
+and each sealed journal gets one upload attempt.
+
+A timeout, lost response or non-204 status discards that data. A client that
+is offline or blocked from the receiver therefore under-reports.
+
+Storage errors, an
+unavailable helper, a full disk or never using the client again can also leave
 data unreported. The client does not migrate old SQLite event queues.
 
 ## Usage protocol v1
@@ -272,8 +282,8 @@ Each of up to 128 rows in `usage_counts` reports positive increments for
 one UTC day and backend. A new `batch_id` identifies
 each frozen delta. Store it once per installation and sum batches.
 
-A retry
-reuses the same ID and contents, including the operation day. The first
+A client sends each batch once. Only an uploader interrupted before the
+response sends it again, with the same ID and contents, including the operation day. The first
 accepted request fixes each marker or batch's receipt time and location.
 
 Use exactly one of `active_today`, `usage_counts` and `events` per request.
@@ -388,13 +398,13 @@ stays on the client. Only the batch UUID identifies uploaded increments.
 
 The uploader holds `sender.lock` and subtracts each confirmed `.ack` value
 from the mapped total. Before POST it saves the difference, batch UUID and
-ending snapshot to `.pending`. After 204 it saves that snapshot to `.ack`
-before deleting `.pending`. A retry reuses the saved batch. If the ack
+ending snapshot to `.pending`. After the response, whatever its status, it saves that snapshot to `.ack`
+before deleting `.pending`. An uploader interrupted before the response reuses the saved batch. If the ack
 already matches the saved end, cleanup resumes without resending.
 
 For example, reading 100 with 60 confirmed sends 40. If the live value
-reaches 120 before the response, the next delta is 20. A historical retry
-can send that remainder immediately in a second request. An acknowledged
+reaches 120 before the response, the next delta is 20. An accepted historical upload
+can send that remainder immediately in a second request. A settled
 historical file with unchanged totals is removed. Upload times can slip
 while clients are idle, so deltas describe actual snapshots, not fixed
 hourly windows.
@@ -403,8 +413,8 @@ First use requests bypass the interval. With a six-hour period, Python
 embedded at 09:00, Python Cloud at 09:30 and CLI Cloud at 10:00 each
 trigger a request. The next shared snapshot is due at 15:00 UTC.
 
-The uploader claims the daily slot before HTTP. A failed attempt leaves
-the counts available for later delivery.
+The uploader claims the daily slot before HTTP. A failed attempt discards
+the counts it carried. Later increments go out with the next upload.
 
 A batch with `has_activity` can recover activity for the UUID, UTC day
 and backend only. It cannot identify which client missed a marker.
@@ -436,6 +446,18 @@ Time    Python A                Python B                  Uploader
 | `schedule.lock` | Serialize registration, launch leases, claims and deadline updates |
 | `marker.lock`, `sender.lock` | Serialize marker requests separately from count and trace uploads |
 | `active.jsonl`, `trace.bytes` | Coordinate appends with sealing and enforce the shared period budget |
+
+A recording call never waits indefinitely for these files. The uploader and
+the CLI wait without the limits below.
+
+| File | A recording call waits | On timeout |
+| --- | --- | --- |
+| `init.lock` | Until 4 ms after the public call began | Creates the counter file or salt itself; the count is kept |
+| `active.jsonl`, `trace.bytes` | Until 4 ms after the public call began | Drops the trace line; the count is kept |
+| `schedule.lock` | Up to 250 ms, because a missed registration delays a daily marker | Skips registration and does not wait for this lock for 30 seconds |
+
+A `schedule.json` that cannot be parsed is treated as missing and replaced by
+the next registration. This can repeat one daily marker.
 
 The interactive CLI publishes its notice marker atomically without a separate lock file.
 Creating a runtime adds no timer thread. If a deadline passes during idle
@@ -479,8 +501,11 @@ Local writes are best effort across a crash. The sender syncs its claim
 before HTTP and saves acknowledgements separately.
 
 The sender checks the destination and opt-out again before sending.
-Redirects and automatic HTTP retries are disabled. A timeout, lost
-response or non-204 status leaves the affected counts or traces pending.
+Redirects and automatic HTTP retries are disabled.
+
+A timeout, lost
+response or non-204 status discards the affected counts or traces.
+A refused batch would be refused again and hold back every later one.
 An attempted marker consumes its daily slot even on failure.
 
 Build the debug helper with `make build:telemetry`. For releases,

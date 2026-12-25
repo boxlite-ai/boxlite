@@ -66,7 +66,7 @@ impl Batch {
             batch_id: Uuid::new_v4(),
             counts,
         };
-        // A lost HTTP response must replay the same ID and payload even if writers advance.
+        // An uploader interrupted before the response must replay the same ID and payload even if writers advance.
         state::save(&pending, &batch)?;
         Ok(Some(batch))
     }
@@ -140,7 +140,8 @@ impl State {
         Ok(batch)
     }
 
-    pub fn confirm(
+    /// Close the batches and journals of one upload attempt, delivered or not.
+    pub fn settle(
         &self,
         endpoint: &str,
         pending: &Pending,
@@ -165,7 +166,7 @@ impl State {
                 if current.counts == series.counts {
                     remove_series(&path)?;
                 } else if let Some(next) = Batch::prepare(&path, current)? {
-                    // A historical retry may predate the last writes of that UTC day.
+                    // A historical batch may predate the last writes of that UTC day.
                     remaining.push(next);
                 }
             }
@@ -234,7 +235,7 @@ mod tests {
         assert_eq!(first.series[0].end.day, old);
         let retry = state.pending("url", old).unwrap();
         assert_eq!(first.journals, retry.journals);
-        state.confirm("url", &retry, today).unwrap();
+        state.settle("url", &retry, today).unwrap();
         assert!(!state.day_dir("url", old).exists());
         let now = state.pending("url", today).unwrap();
         assert_eq!(now.series.len(), 1);
@@ -246,10 +247,10 @@ mod tests {
                 &Slots::resolve(&["box.create"]).unwrap(),
             )
             .unwrap();
-        state.confirm("url", &now, today).unwrap();
+        state.settle("url", &now, today).unwrap();
         let latest = state.pending("url", today).unwrap();
         assert_eq!(latest.series[0].counts["box.create"], 1);
-        state.confirm("url", &latest, today).unwrap();
+        state.settle("url", &latest, today).unwrap();
         assert!(state.pending("url", today).unwrap().series.is_empty());
     }
 }

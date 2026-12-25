@@ -343,7 +343,7 @@ fn detached_upload() {
 }
 
 #[test]
-fn failed_component_retries_without_resending_the_acknowledged_component() {
+fn failed_component_is_discarded_without_affecting_the_other() {
     for fail_counts in [true, false] {
         let (_tmp, root, listener, state) = package_client();
         assert!(
@@ -402,14 +402,14 @@ fn failed_component_retries_without_resending_the_acknowledged_component() {
         assert_eq!(counts["installation_id"], marker["installation_id"]);
         assert_eq!(counts["usage_counts"][0]["counts"]["execution.start"], 1);
         assert_eq!(events["events"][0]["event_id"], trace["event_id"]);
-        assert_eq!(dir.join("sealed.jsonl").exists(), !fail_counts);
-        let mut sender = upload();
-        assert_eq!(
-            receive(&listener, "204 No Content"),
-            if fail_counts { counts } else { events }
-        );
-        assert!(sender.wait().unwrap().success());
+        // One attempt closes both components. Nothing is left to resend.
         assert!(!dir.join("sealed.jsonl").exists());
+        assert!(
+            fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .all(|e| e.path().extension().is_none_or(|v| v != "pending"))
+        );
         assert!(upload().wait().unwrap().success());
         assert!(listener.accept().is_err());
     }
@@ -732,7 +732,7 @@ fn latency_budget() {
 }
 
 #[test]
-fn retry_freezes_delta_while_short_clients_keep_counting() {
+fn failed_upload_discards_its_delta_while_clients_keep_counting() {
     let (_tmp, root, listener, state) = package_client();
     let count = || {
         assert!(
@@ -767,7 +767,7 @@ fn retry_freezes_delta_while_short_clients_keep_counting() {
     assert_eq!(first["counts"]["execution.start"], 1);
     count();
     count();
-    assert_eq!(upload("204 No Content"), first);
+    // The refused increment is gone. Only later calls are reported.
     let second = upload("204 No Content");
     assert_ne!(second["batch_id"], first["batch_id"]);
     assert_eq!(second["counts"]["execution.start"], 2);

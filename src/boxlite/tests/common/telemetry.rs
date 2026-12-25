@@ -27,6 +27,8 @@ pub fn until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
 
 pub fn receive(listener: &TcpListener, status: &str) -> Value {
     let (mut conn, _) = until(|| listener.accept().ok());
+    // macOS hands an accepted socket the listener's nonblocking mode.
+    conn.set_nonblocking(false).unwrap();
     conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let mut reader = BufReader::new(&conn);
     let mut length = None;

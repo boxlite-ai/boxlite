@@ -90,8 +90,25 @@ impl State {
         Ok(file)
     }
 
+    // An interrupted write can leave a damaged file. Treat it as absent so the
+    // next store replaces it.
+    fn saved_schedule(&self) -> io::Result<Option<Schedule>> {
+        match state::read(&self.root.join("schedule.json")) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                tracing::debug!("rebuilding damaged telemetry schedule");
+                Ok(None)
+            }
+            saved => saved,
+        }
+    }
+
     pub fn cancel_unclaimed(&self) -> io::Result<()> {
-        if let Some(mut schedule) = state::read::<Schedule>(&self.root.join("schedule.json"))? {
+        if let Some(mut schedule) = self.saved_schedule()? {
             schedule.slots.retain(|slot| slot.attempted);
             schedule.periods.clear();
             schedule.store(self)?;
@@ -100,13 +117,12 @@ impl State {
     }
 
     pub fn schedule(&self, now: DateTime<Utc>, hours: u8) -> io::Result<Schedule> {
-        let mut schedule = state::read::<Schedule>(&self.root.join("schedule.json"))?
-            .unwrap_or_else(|| Schedule {
-                day: now.date_naive(),
-                slots: Vec::new(),
-                periods: BTreeMap::new(),
-                interval: hours,
-            });
+        let mut schedule = self.saved_schedule()?.unwrap_or_else(|| Schedule {
+            day: now.date_naive(),
+            slots: Vec::new(),
+            periods: BTreeMap::new(),
+            interval: hours,
+        });
         if schedule.day > now.date_naive() {
             return Err(io::Error::other("UTC clock moved backwards"));
         }
@@ -188,13 +204,13 @@ impl Schedule {
         let guard = state.schedule_file()?;
         if guard.try_lock().is_err() {
             // Concurrent first calls can all observe the winner's lease together.
-            guard.lock_shared()?;
+            state.lock_shared(&guard, state::Wait::Registration)?;
             *self = state.schedule(now, self.interval)?;
             if !needs_update(self) {
                 return Ok(false);
             }
             guard.unlock()?;
-            guard.lock()?;
+            state.lock(&guard, state::Wait::Registration)?;
         }
         *self = state.schedule(now, self.interval)?;
         let new_period = self.deadline(endpoint).is_none();
@@ -331,6 +347,29 @@ mod tests {
             Some(Due::Periodic)
         ));
         assert!(!register(3621));
+    }
+
+    #[test]
+    fn a_damaged_schedule_is_rebuilt_by_the_next_registration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = State::acquire(&tmp.path().join("root")).unwrap();
+        let path = state.root.join("schedule.json");
+        let pair = Context::new(Sdk::Python, Backend::Local).unwrap();
+        let now = DateTime::UNIX_EPOCH;
+        // An interrupted write leaves an empty or truncated file.
+        for damage in ["", "{\"day\":"] {
+            std::fs::write(&path, damage).unwrap();
+            state.cancel_unclaimed().unwrap();
+            let mut schedule = state.schedule(now, 24).unwrap();
+            assert!(!schedule.known(&pair));
+            assert!(
+                schedule
+                    .register(&state, "one", &pair, &Target::current(), now, true)
+                    .unwrap()
+            );
+            let saved: Schedule = state::read(&path).unwrap().unwrap();
+            assert!(saved.known(&pair));
+        }
     }
 
     #[test]

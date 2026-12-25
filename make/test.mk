@@ -1,6 +1,7 @@
 # Disable reporting for test tools and all their children, including nested make.
-test coverage codecov: override export BOXLITE_TELEMETRY := off
-test\:% coverage\:%: override export BOXLITE_TELEMETRY := off
+export BOXLITE_TELEMETRY
+test coverage codecov: override BOXLITE_TELEMETRY := off
+test\:% coverage\:%: override BOXLITE_TELEMETRY := off
 
 # The boxlite --lib harness compiles out real producers. Its explicit test
 # writers use temporary directories and exercise the environment controls.
