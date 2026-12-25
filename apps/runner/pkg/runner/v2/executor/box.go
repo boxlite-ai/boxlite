@@ -171,6 +171,14 @@ func (e *Executor) mountVolume(ctx context.Context, job *apiclient.Job) (any, er
 
 	info, err := mounter.MountVolume(ctx, job.ResourceId, vol)
 	if err != nil {
+		if info.Target != "" {
+			return map[string]any{
+				"target":    info.Target,
+				"read_only": info.ReadOnly,
+				"state":     string(info.State),
+				"retained":  true,
+			}, err
+		}
 		return nil, err
 	}
 

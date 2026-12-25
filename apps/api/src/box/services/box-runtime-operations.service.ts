@@ -70,7 +70,7 @@ function toMountInfo(volume: BoxVolume, boxState: BoxState): MountInfoDto {
     ...(volume.subpath ? { sub_path: volume.subpath } : {}),
     target: volume.mountPath,
     read_only: volume.readOnly ?? false,
-    state: boxState === BoxState.STARTED ? 'mounted' : 'configured',
+    state: volume.mountState === 'preparing' ? 'preparing' : boxState === BoxState.STARTED ? 'mounted' : 'configured',
   }
 }
 

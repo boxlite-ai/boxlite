@@ -58,11 +58,15 @@ func (c *Client) MountVolume(ctx context.Context, boxId string, vol dto.VolumeDT
 	if err != nil {
 		if c.confirmNativeMountAbsent(ctx, bx, m.mountPath) {
 			c.rollbackVolumeMountRecord(ctx, boxId, []dto.VolumeDTO{vol}, priorRecord)
-		} else {
-			c.logger.WarnContext(ctx, "retaining host volume mount record after native Add failure because mount removal could not be confirmed",
-				"box", boxId, "target", m.mountPath, "error", err)
+			return boxlite.MountInfo{}, err
 		}
-		return boxlite.MountInfo{}, err
+		c.logger.WarnContext(ctx, "retaining host volume mount record after native Add failure because mount removal could not be confirmed",
+			"box", boxId, "target", m.mountPath, "error", err)
+		return boxlite.MountInfo{
+			Target:   m.mountPath,
+			ReadOnly: m.readOnly,
+			State:    boxlite.MountPreparing,
+		}, err
 	}
 	return info, nil
 }

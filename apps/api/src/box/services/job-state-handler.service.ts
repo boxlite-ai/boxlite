@@ -690,12 +690,31 @@ export class JobStateHandlerService {
         return
       }
 
+      const payload = job.getPayload<BoxVolume>()
       if (job.status === JobStatus.FAILED) {
+        const metadata = job.getResultMetadata() ?? {}
+        if (metadata.retained === true && payload?.volumeId && payload?.mountPath) {
+          const retainedEntry: BoxVolume = {
+            volumeId: payload.volumeId,
+            mountPath: payload.mountPath,
+            ...(payload.subpath ? { subpath: payload.subpath } : {}),
+            ...(payload.readOnly !== undefined ? { readOnly: payload.readOnly } : {}),
+            ...(payload.filestore?.instance
+              ? { filestore: { instance: payload.filestore.instance } as BoxVolume['filestore'] }
+              : {}),
+            mountState: 'preparing',
+          }
+          const nextVolumes = [
+            ...(box.volumes ?? []).filter((v) => v.mountPath !== retainedEntry.mountPath),
+            retainedEntry,
+          ]
+          await this.clearBoxOperationPending(box, job, { volumes: nextVolumes })
+          return
+        }
         await this.clearBoxOperationPending(box, job)
         return
       }
 
-      const payload = job.getPayload<BoxVolume>()
       if (!payload?.volumeId || !payload?.mountPath) {
         await this.clearBoxOperationPending(box, job)
         return

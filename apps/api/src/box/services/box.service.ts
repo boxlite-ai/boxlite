@@ -1835,6 +1835,9 @@ export class BoxService {
   async updateInboundEnabled(boxIdOrName: string, inboundEnabled: boolean, organizationId?: string): Promise<Box> {
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
     this.assertCommerciallyAdmitted(box)
+    if (box.pending && String(box.state) === String(box.desiredState)) {
+      throw new ConflictException('Box has an operation in progress')
+    }
 
     const updateData: Partial<Box> = {
       inboundEnabled,

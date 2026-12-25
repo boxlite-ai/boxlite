@@ -105,6 +105,10 @@ export class BoxVolume {
   @IsOptional()
   @IsBoolean()
   readOnly?: boolean
+
+  /** Internal marker for an unresolved runtime mount retained for cleanup. */
+  @ApiHideProperty()
+  mountState?: 'preparing'
 }
 
 @ApiSchema({ name: 'BoxSecret' })
@@ -452,7 +456,7 @@ export class BoxDto {
       privileged: box.privileged,
       network: NetworkInfoResponseDto.fromBox(box),
       labels: box.labels,
-      volumes: box.volumes?.map(boxVolumeForPublic),
+      volumes: box.volumes?.filter((v) => v.mountState !== 'preparing').map(boxVolumeForPublic),
       state,
       desiredState: box.desiredState,
       errorReason: box.errorReason,

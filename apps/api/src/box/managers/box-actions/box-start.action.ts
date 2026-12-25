@@ -224,16 +224,18 @@ export class BoxStartAction extends BoxAction {
     if (!box.volumes?.length) return box.volumes
 
     return Promise.all(
-      box.volumes.map(async (volume) => {
-        const dispatch = boxVolumeForDispatch(volume)
-        if (!volume.filestore) return dispatch
+      box.volumes
+        .filter((volume) => volume.mountState !== 'preparing')
+        .map(async (volume) => {
+          const dispatch = boxVolumeForDispatch(volume)
+          if (!volume.filestore) return dispatch
 
-        const target = await this.filestoreInstanceResolver.resolve(volume.filestore.instance, 'configured')
-        return {
-          ...dispatch,
-          filestore: { instance: volume.filestore.instance, ...target },
-        }
-      }),
+          const target = await this.filestoreInstanceResolver.resolve(volume.filestore.instance, 'configured')
+          return {
+            ...dispatch,
+            filestore: { instance: volume.filestore.instance, ...target },
+          }
+        }),
     )
   }
 
