@@ -133,6 +133,15 @@ test('dashboard production checks run after a passing or failing preview, but sk
   }
 })
 
+test('client generation takes Java from the Ubuntu archive its runner already uses', () => {
+  const steps = workflow('api-client-drift.yml').jobs['check-generated-clients'].steps
+  const at = (find: (step: any) => boolean) => steps.findIndex(find)
+  const java = at((step) => /apt-get install .*\bopenjdk-21-jre-headless\b/.test(step.run ?? ''))
+  assert.ok(java >= 0, 'openapi-generator needs Java 21')
+  assert.ok(java < at((step) => (step.run ?? '').includes('openapi-generator-cli')))
+  assert.equal(at((step) => (step.uses ?? '').startsWith('actions/setup-java@')), -1, 'no second Java download service')
+})
+
 test('CI Listener tests run beside the API tests with the same selection and database', () => {
   const { api, 'ci-listener': listener, 'test-conclusion': conclusion } = workflow('test.yml').jobs
   assert.ok(listener, 'the CI Listener suites need their own job')
