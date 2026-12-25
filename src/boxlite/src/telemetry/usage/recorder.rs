@@ -35,7 +35,9 @@ struct Memory {
     // Data recorded before an in-process opt-out is never flushed.
     generation: u64,
     running: bool,
-    draining: bool,
+    // Drains asked for, and the newest one a finished flush has answered.
+    drains_requested: u64,
+    drains_served: u64,
 }
 
 impl Memory {
@@ -75,16 +77,20 @@ pub(super) struct Recorder {
 static RECORDERS: Mutex<Vec<Arc<Recorder>>> = Mutex::new(Vec::new());
 static REGISTRY_OWNER: AtomicU32 = AtomicU32::new(0);
 
-// Another thread may have held the registry when this process was forked.
+// Only a forked child may not wait: a thread that no longer exists may have
+// held the registry at the fork. The first user claims it before locking, so
+// a child forked meanwhile already sees another owner.
 fn registry() -> Option<MutexGuard<'static, Vec<Arc<Recorder>>>> {
     let pid = std::process::id();
-    let guard = if REGISTRY_OWNER.load(Ordering::Relaxed) == pid {
+    let owner = REGISTRY_OWNER
+        .compare_exchange(0, pid, Ordering::Relaxed, Ordering::Relaxed)
+        .map_or_else(|owner| owner, |_| pid);
+    let guard = if owner == pid {
         RECORDERS.lock().ok()?
     } else {
-        let guard = RECORDERS.try_lock().ok()?;
-        REGISTRY_OWNER.store(pid, Ordering::Relaxed);
-        guard
+        RECORDERS.try_lock().ok()?
     };
+    REGISTRY_OWNER.store(pid, Ordering::Relaxed);
     Some(guard)
 }
 
@@ -201,18 +207,22 @@ impl Recorder {
 
     fn run(&self) {
         loop {
-            let (counts, traces) = {
+            let (counts, traces, serving) = {
                 let Ok(memory) = self.memory.lock() else {
                     return;
                 };
-                let waiting = |memory: &mut Memory| !memory.draining && !memory.full;
+                let waiting = |memory: &mut Memory| {
+                    memory.drains_requested == memory.drains_served && !memory.full
+                };
                 let Ok((mut memory, _)) =
                     self.wake.wait_timeout_while(memory, self.interval, waiting)
                 else {
                     return;
                 };
                 memory.discard_if_disabled();
-                memory.take()
+                let (counts, traces) = memory.take();
+                // Only drains asked for before this take are answered by it.
+                (counts, traces, memory.drains_requested)
             };
             if let Err(err) = self.flush(counts, traces) {
                 tracing::debug!(kind = ?err.kind(), "usage not flushed");
@@ -220,11 +230,12 @@ impl Recorder {
             let Ok(mut memory) = self.memory.lock() else {
                 return;
             };
-            if memory.draining {
-                memory.draining = false;
-                // Calls that arrived during the flush keep the thread alive.
-                memory.running = !memory.is_empty();
+            if serving > memory.drains_served {
+                memory.drains_served = serving;
                 self.drained.notify_all();
+                // A later drain or calls made during the flush keep the thread alive.
+                memory.running =
+                    !memory.is_empty() || memory.drains_requested > memory.drains_served;
                 if !memory.running {
                     return;
                 }
@@ -278,9 +289,10 @@ impl Recorder {
         if !memory.running {
             return;
         }
-        memory.draining = true;
+        memory.drains_requested += 1;
+        let mine = memory.drains_requested;
         self.wake.notify_one();
-        while memory.draining {
+        while memory.drains_served < mine {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 return;
             };
@@ -442,6 +454,49 @@ mod tests {
             (THREADS * CALLS) as u64
         );
         assert_eq!(flushed.traces.len(), THREADS * CALLS);
+    }
+
+    #[test]
+    fn a_drain_during_a_flush_still_flushes_later_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        let recorder = Recorder::new(&root, Duration::from_millis(10));
+        state::prepare(&root).unwrap();
+        // Stall the timer flush inside its file work.
+        let holder = state::open_private(&root.join("spool.lock")).unwrap();
+        holder.lock().unwrap();
+        record(&recorder, &["box.create"], 0);
+        let started = Instant::now();
+        while !recorder.memory.lock().unwrap().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        record(&recorder, &["box.create"], 0);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| drain(&recorder));
+            std::thread::sleep(Duration::from_millis(50));
+            holder.unlock().unwrap();
+            waiter.join().unwrap();
+        });
+        assert_eq!(
+            spool(&recorder).flushed().counts.counts[0].counts["box.create"],
+            2
+        );
+    }
+
+    #[test]
+    fn the_first_clients_of_a_process_wait_for_the_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        REGISTRY_OWNER.store(0, Ordering::Relaxed);
+        // Another thread is registering the first client of this process.
+        let held = RECORDERS.lock().unwrap();
+        std::thread::scope(|scope| {
+            let second = scope.spawn(|| Recorder::shared(&root).is_some());
+            std::thread::sleep(Duration::from_millis(50));
+            drop(held);
+            assert!(second.join().unwrap(), "the second client records nothing");
+        });
     }
 
     #[test]
