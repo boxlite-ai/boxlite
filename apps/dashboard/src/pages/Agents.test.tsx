@@ -103,7 +103,10 @@ const nameOf = (element: Element) => element.getAttribute('aria-label') ?? eleme
 const button = (name: string) =>
   [...document.querySelectorAll<HTMLElement>('button, a')].find((element) => nameOf(element) === name)
 async function click(name: string) {
-  await until(() => expect(button(name), name).toBeTruthy())
+  await until(() => {
+    expect(button(name), name).toBeTruthy()
+    expect(button(name), name).not.toHaveProperty('disabled', true)
+  })
   await act(async () => button(name)?.click())
 }
 async function type(label: string, text: string) {
@@ -1121,7 +1124,8 @@ it('makes no public link before it knows whether that turns on inbound access', 
   mocks.getBox.mockReturnValue(settings.promise)
   await open(OPENCODE)
   await click('Preview')
-  await click('Make a public link')
+  await until(() => expect(button('Make a public link')).toHaveProperty('disabled', true))
+  await act(async () => button('Make a public link')?.click())
   expect(mocks.setBoxInboundMode).not.toHaveBeenCalled()
   settings.resolve(inbound('disabled'))
   await sees('This also turns on inbound access for the Box.')
