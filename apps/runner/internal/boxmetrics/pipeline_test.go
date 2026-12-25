@@ -94,8 +94,7 @@ func TestBoxMetricPipeline(t *testing.T) {
 		t.Fatal("collector health endpoint did not become ready within 10s")
 	}
 
-	cpu, used, total, rx, tx := 12.5, uint64(10), uint64(20), uint64(30), uint64(40)
-	reading := sdk.BoxMetricsResponse{CPUPercent: &cpu, MemoryBytes: &used, MemoryTotalBytes: &total, DiskUsedBytes: &used, DiskTotalBytes: &total, NetworkBytesSent: &rx, NetworkBytesRecv: &tx}
+	reading := &sdk.BoxMetrics{CPUPercent: 12.5, MemoryBytes: 10, MemoryTotalBytes: 20, DiskUsedBytes: 10, DiskTotalBytes: 20, NetworkBytesSent: 30, NetworkBytesReceived: 40}
 	data, err := proto.Marshal(&metrics.MetricsData{ResourceMetrics: []*metrics.ResourceMetrics{encode("abcdefgh1234", reading, time.Now())}})
 	if err != nil {
 		t.Fatal(err)

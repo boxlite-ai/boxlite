@@ -2,7 +2,6 @@
 
 use std::{
     path::PathBuf,
-    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -17,7 +16,7 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 use super::watchdog;
 use super::{
-    VmmController, VmmHandler as VmmHandlerTrait, VmmMetrics,
+    VmmController, VmmHandler as VmmHandlerTrait,
     spawn::{ShimSpawner, SpawnedChild, SpawnedShim},
 };
 
@@ -57,9 +56,6 @@ pub struct ShimHandler {
     /// handler closes this, triggering shim cleanup automatically.
     #[allow(dead_code)]
     keepalive: Option<watchdog::Keepalive>,
-    /// Shared System instance for CPU metrics calculation across calls.
-    /// CPU usage requires comparing snapshots over time, so we must reuse the same System.
-    metrics_sys: Mutex<sysinfo::System>,
 }
 
 impl ShimHandler {
@@ -81,7 +77,6 @@ impl ShimHandler {
             process: Some(spawned.child),
             stopped: false,
             keepalive: spawned.keepalive,
-            metrics_sys: Mutex::new(sysinfo::System::new()),
         }
     }
 
@@ -100,7 +95,6 @@ impl ShimHandler {
             process: None,
             stopped: false,
             keepalive: None,
-            metrics_sys: Mutex::new(sysinfo::System::new()),
         }
     }
 
@@ -514,33 +508,6 @@ impl VmmHandlerTrait for ShimHandler {
         }
         crate::jailer::reap_box(&self.box_id);
         result
-    }
-
-    fn metrics(&self) -> BoxliteResult<VmmMetrics> {
-        use sysinfo::Pid;
-
-        let pid = Pid::from_u32(self.pid);
-
-        // Use the shared System instance for stateful CPU tracking
-        let mut sys = self
-            .metrics_sys
-            .lock()
-            .map_err(|e| BoxliteError::Internal(format!("metrics_sys lock poisoned: {}", e)))?;
-
-        // Refresh process info - this updates the internal state for delta calculation
-        sys.refresh_process(pid);
-
-        // Try to get process information
-        if let Some(proc_info) = sys.process(pid) {
-            return Ok(VmmMetrics {
-                cpu_percent: Some(proc_info.cpu_usage()),
-                memory_bytes: Some(proc_info.memory()),
-                disk_bytes: None, // Not available from process-level APIs
-            });
-        }
-
-        // Process not found or not running - return empty metrics
-        Ok(VmmMetrics::default())
     }
 
     fn is_running(&self) -> bool {

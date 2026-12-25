@@ -83,14 +83,6 @@ pub(crate) fn attach_stand_in_shim(
     .expect("attach stand-in shim")
 }
 
-/// Raw metrics collected from Box processes.
-#[derive(Clone, Debug, Default)]
-pub struct VmmMetrics {
-    pub cpu_percent: Option<f32>,
-    pub memory_bytes: Option<u64>,
-    pub disk_bytes: Option<u64>,
-}
-
 /// Trait for spawning VMs.
 ///
 /// Controllers handle the spawn/attach operation and return a VmmHandler

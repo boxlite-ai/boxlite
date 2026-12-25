@@ -28,7 +28,7 @@ func (s *fakeSource) BoxMetrics(_ context.Context, id string) (*sdk.BoxMetrics, 
 	if id != "public" {
 		return nil, errors.New("box stopped")
 	}
-	return &sdk.BoxMetrics{DiskUsedBytes: new(uint64)}, nil
+	return &sdk.BoxMetrics{}, nil
 }
 
 type manyBoxesSource struct{ count int }
@@ -41,8 +41,7 @@ func (s *manyBoxesSource) ListInfo(context.Context) ([]sdk.BoxInfo, error) {
 	return out, nil
 }
 func (*manyBoxesSource) BoxMetrics(context.Context, string) (*sdk.BoxMetrics, error) {
-	v := uint64(42)
-	return &sdk.BoxMetrics{DiskUsedBytes: &v}, nil
+	return &sdk.BoxMetrics{DiskUsedBytes: 42}, nil
 }
 
 func TestBoxMetricRounds(t *testing.T) {
@@ -70,23 +69,21 @@ func TestBoxMetricRounds(t *testing.T) {
 			t.Fatal(r)
 		}
 		points := r.ScopeMetrics[0].Metrics
-		if len(points) != 1 || points[0].Name != "disk_used_bytes" || points[0].GetGauge().DataPoints[0].GetAsInt() != 0 {
+		if len(points) != 7 || points[3].Name != "disk_used_bytes" || points[3].GetGauge().DataPoints[0].GetAsInt() != 0 {
 			t.Fatal(r)
 		}
 	}
 }
 
 func TestBoxMetricEncodeAllSevenReadings(t *testing.T) {
-	cpu := 33.5
-	mem, memTotal, disk, diskTotal, rx, tx := uint64(100), uint64(200), uint64(300), uint64(400), uint64(500), uint64(600)
-	rm := encode("box-1", sdk.BoxMetricsResponse{
-		CPUPercent:       &cpu,
-		MemoryBytes:      &mem,
-		MemoryTotalBytes: &memTotal,
-		DiskUsedBytes:    &disk,
-		DiskTotalBytes:   &diskTotal,
-		NetworkBytesSent: &rx,
-		NetworkBytesRecv: &tx,
+	rm := encode("box-1", &sdk.BoxMetrics{
+		CPUPercent:           33.5,
+		MemoryBytes:          100,
+		MemoryTotalBytes:     200,
+		DiskUsedBytes:        300,
+		DiskTotalBytes:       400,
+		NetworkBytesSent:     500,
+		NetworkBytesReceived: 600,
 	}, time.Unix(1700000000, 0))
 	if rm == nil || len(rm.ScopeMetrics[0].Metrics) != 7 {
 		t.Fatalf("expected 7 metrics, got %v", rm)
@@ -104,8 +101,8 @@ func TestBoxMetricEncodeAllSevenReadings(t *testing.T) {
 			t.Fatalf("expected cumulative monotonic sum for %s, got %v", counterName, byName[counterName])
 		}
 	}
-	if encode("empty", sdk.BoxMetricsResponse{}, time.Now()) != nil {
-		t.Fatal("expected nil ResourceMetrics when all fields are absent")
+	if zero := encode("empty", &sdk.BoxMetrics{}, time.Now()); zero == nil || len(zero.ScopeMetrics[0].Metrics) != 7 {
+		t.Fatal("expected zero readings to be written")
 	}
 }
 

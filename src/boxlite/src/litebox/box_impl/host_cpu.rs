@@ -2,8 +2,6 @@
 use std::time::{Duration, Instant};
 
 use crate::BoxID;
-use crate::runtime::constants::vm_defaults::DEFAULT_CPUS;
-use crate::runtime::options::BoxOptions;
 use crate::vmm::VmHandle;
 
 #[derive(Default)]
@@ -40,8 +38,8 @@ impl CpuSampler {
     }
 }
 
-pub(super) async fn sample(vm: &VmHandle, id: &BoxID, options: &BoxOptions) -> Option<CpuSample> {
-    let cores = options.cpus.unwrap_or(f64::from(DEFAULT_CPUS));
+/// `cores` is the Box's current CPU allocation, used when no finite `cpu.max` applies.
+pub(super) async fn sample(vm: &VmHandle, id: &BoxID, cores: f64) -> Option<CpuSample> {
     let vm = vm.clone();
     #[cfg(target_os = "linux")]
     let id = id.clone();
