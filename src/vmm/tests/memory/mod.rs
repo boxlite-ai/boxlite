@@ -10,7 +10,9 @@ use boxlite_hypervisor::{Error as HypervisorError, Vm};
 use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend};
 
 use super::{
-    ARM64_LAYOUT, GuestRam, RAM_START, X86_LAYOUT, check_ram_end, parse_vmm_use_thp, ram_ranges,
+    ARM64_LAYOUT, GuestRam, RAM_START, RestoreBackingMode, X86_LAYOUT, check_ram_end,
+    is_host_thp_enabled_content, parse_vmm_use_thp, ram_ranges, resolve_host_thp_enabled,
+    resolve_restore_backing_mode,
 };
 use crate::{
     error::Error,
@@ -1072,4 +1074,121 @@ fn is_all_zero_checks_full_chunks_and_unaligned_remainders() {
             assert!(!super::is_all_zero(&buf), "len={len} pos={pos}");
         }
     }
+}
+
+#[test]
+fn is_host_thp_enabled_content_parses_sysfs_modes() {
+    assert!(is_host_thp_enabled_content("[always] madvise never\n"));
+    assert!(is_host_thp_enabled_content("always [madvise] never\n"));
+    assert!(!is_host_thp_enabled_content("always madvise [never]\n"));
+    assert!(!is_host_thp_enabled_content(""));
+    assert!(!is_host_thp_enabled_content("always madvise never\n"));
+    assert!(!is_host_thp_enabled_content("[unknown]\n"));
+    assert!(!is_host_thp_enabled_content("[always] [never]\n"));
+    assert!(!is_host_thp_enabled_content("foo[always]bar\n"));
+}
+
+#[test]
+fn resolve_host_thp_enabled_fails_closed_when_unreadable() {
+    assert!(resolve_host_thp_enabled(Some("[always] madvise never\n")));
+    assert!(resolve_host_thp_enabled(Some("always [madvise] never\n")));
+    assert!(!resolve_host_thp_enabled(Some("always madvise [never]\n")));
+    assert!(!resolve_host_thp_enabled(None));
+}
+
+#[test]
+fn resolve_restore_backing_mode_covers_all_combinations() {
+    assert_eq!(
+        resolve_restore_backing_mode(true, true),
+        RestoreBackingMode::AnonThp
+    );
+    assert_eq!(
+        resolve_restore_backing_mode(true, false),
+        RestoreBackingMode::FilePrivate
+    );
+    assert_eq!(
+        resolve_restore_backing_mode(false, true),
+        RestoreBackingMode::FilePrivate
+    );
+    assert_eq!(
+        resolve_restore_backing_mode(false, false),
+        RestoreBackingMode::FilePrivate
+    );
+}
+
+#[test]
+fn from_file_anon_thp_sparse_copy_handles_holes_two_regions_and_tail() {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    let page = super::host_page_size().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sparse_thp.mem");
+
+    // Low region (5 MiB): non-zero head, 2 MiB+ zero hole, non-zero tail chunk.
+    // High region (3 MiB): leading hole, non-zero page crossing inside chunk, trailing hole.
+    // Plus a trailing hotplug-like tail that must stay untouched.
+    let low_len = 5 * MIB;
+    let high_len = 3 * MIB;
+    let ram_len = low_len + high_len;
+    let tail_len = page;
+
+    let mut expected = vec![0u8; ram_len];
+    expected[..page].fill(0x3a);
+    expected[4 * MIB + 13..4 * MIB + 13 + page].fill(0x7c);
+    expected[low_len + MIB + 7..low_len + MIB + 7 + 512].fill(0x9b);
+    let tail = vec![0xeeu8; tail_len];
+
+    {
+        let mut file = std::fs::File::create(&path).unwrap();
+        // Write only non-zero spans so filesystems supporting sparse files create real holes.
+        file.write_all(&expected[..page]).unwrap();
+        file.seek(SeekFrom::Start((4 * MIB + 13) as u64)).unwrap();
+        file.write_all(&expected[4 * MIB + 13..4 * MIB + 13 + page])
+            .unwrap();
+        file.seek(SeekFrom::Start((low_len + MIB + 7) as u64))
+            .unwrap();
+        file.write_all(&expected[low_len + MIB + 7..low_len + MIB + 7 + 512])
+            .unwrap();
+        file.seek(SeekFrom::Start(ram_len as u64)).unwrap();
+        file.write_all(&tail).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    let ranges = [
+        (GuestAddress(0), low_len),
+        (GuestAddress(1 << 32), high_len),
+    ];
+    let file = std::fs::File::open(&path).unwrap();
+    let ram = GuestRam::from_file_inner(
+        &ranges,
+        file,
+        Some((ram_len + tail_len) as u64),
+        RestoreBackingMode::AnonThp,
+    )
+    .unwrap();
+
+    let mut actual_low = vec![0u8; low_len];
+    let mut actual_high = vec![0u8; high_len];
+    ram.boot_memory()
+        .read_slice(&mut actual_low, GuestAddress(0))
+        .unwrap();
+    ram.boot_memory()
+        .read_slice(&mut actual_high, GuestAddress(1 << 32))
+        .unwrap();
+    assert_eq!(actual_low, &expected[..low_len]);
+    assert_eq!(actual_high, &expected[low_len..]);
+
+    // Writes go to private anonymous backing and do not affect the snapshot file.
+    ram.boot_memory()
+        .write_obj(0x55u8, GuestAddress(MIB as u64))
+        .unwrap();
+    assert_eq!(
+        ram.boot_memory()
+            .read_obj::<u8>(GuestAddress(MIB as u64))
+            .unwrap(),
+        0x55
+    );
+    let disk_bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&disk_bytes[..ram_len], expected.as_slice());
+    assert_eq!(&disk_bytes[ram_len..], tail.as_slice());
 }

@@ -10,7 +10,12 @@
 //! Devices hold clones of the shared [`GuestMemoryView`] and load snapshots
 //! for guest access through vm-memory's volatile API.
 
-use std::{fs::File, io, ptr::NonNull, sync::Arc};
+use std::{
+    fs::File,
+    io::{self, Read as _, Seek as _, SeekFrom},
+    ptr::NonNull,
+    sync::Arc,
+};
 
 use boxlite_hypervisor::{MemoryRegion, Vm};
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
@@ -284,17 +289,8 @@ fn interior_pages(start: usize, len: usize, page_size: usize) -> (usize, usize) 
     (offset.min(len), remaining / page_size * page_size)
 }
 
-/// Returns `true` if every byte in `bytes` is zero.
-#[cfg_attr(
-    not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
-    expect(dead_code, reason = "Only Linux x86_64 exports snapshots yet.")
-)]
-pub(crate) fn is_all_zero(bytes: &[u8]) -> bool {
-    let (chunks, remainder) = bytes.as_chunks::<16>();
-    chunks.iter().all(|c| u128::from_ne_bytes(*c) == 0) && remainder.iter().all(|&b| b == 0)
-}
-
-/// Environment variable opting cold anonymous guest RAM into `MADV_HUGEPAGE`.
+/// Environment variable opting cold anonymous guest RAM and snapshot restore
+/// into Transparent Huge Pages (`MADV_HUGEPAGE`).
 #[cfg(target_os = "linux")]
 const VMM_USE_THP_ENV: &str = "BOXLITE_VMM_USE_THP";
 
@@ -304,30 +300,255 @@ pub(crate) fn parse_vmm_use_thp(value: Option<&std::ffi::OsStr>) -> bool {
     value == Some(std::ffi::OsStr::new("1"))
 }
 
-#[cfg(target_os = "linux")]
-fn advise_cold_ram_hugepage(memory: &GuestMemoryMmap) {
-    if !parse_vmm_use_thp(std::env::var_os(VMM_USE_THP_ENV).as_deref()) {
-        return;
+/// Parses `/sys/kernel/mm/transparent_hugepage/enabled` content and returns
+/// `true` when the active mode is `[always]` or `[madvise]`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn is_host_thp_enabled_content(content: &str) -> bool {
+    let mut active = None;
+    for token in content.split_whitespace() {
+        if let Some(mode) = token.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if active.is_some() {
+                return false;
+            }
+            active = Some(mode);
+        }
     }
+    matches!(active, Some("always" | "madvise"))
+}
+
+/// Resolves host THP availability strictly from the single sysfs status file.
+///
+/// Returns `true` only when `/sys/kernel/mm/transparent_hugepage/enabled` is
+/// readable and its active bracketed mode is `[always]` or `[madvise]`. Any
+/// missing or unreadable file fails closed to `false`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn resolve_host_thp_enabled(sysfs_content: Option<&str>) -> bool {
+    sysfs_content.is_some_and(is_host_thp_enabled_content)
+}
+
+/// Returns `true` when host THP is enabled (`[always]` or `[madvise]`) on Linux.
+/// Fails closed to `false` when `/sys/kernel/mm/transparent_hugepage/enabled`
+/// cannot be read (including `NotFound`, `PermissionDenied`, or hidden `/sys`).
+#[cfg(target_os = "linux")]
+#[cfg_attr(
+    not(target_arch = "x86_64"),
+    expect(dead_code, reason = "Only Linux x86_64 restores snapshots yet.")
+)]
+fn host_thp_enabled() -> bool {
+    let content = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled").ok();
+    resolve_host_thp_enabled(content.as_deref())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RestoreBackingMode {
+    FilePrivate,
+    AnonThp,
+}
+
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+    expect(dead_code, reason = "Only Linux x86_64 restores snapshots yet.")
+)]
+fn resolve_restore_backing_mode(use_thp: bool, host_thp: bool) -> RestoreBackingMode {
+    if use_thp && host_thp {
+        RestoreBackingMode::AnonThp
+    } else {
+        RestoreBackingMode::FilePrivate
+    }
+}
+
+const THP_SIZE: usize = 2 * MIB as usize;
+
+/// Returns `true` when every byte in `bytes` is zero.
+pub(crate) fn is_all_zero(bytes: &[u8]) -> bool {
+    let (chunks, remainder) = bytes.as_chunks::<16>();
+    chunks.iter().all(|c| u128::from_ne_bytes(*c) == 0) && remainder.iter().all(|&b| b == 0)
+}
+
+#[cfg(target_os = "linux")]
+fn seek_next_offset(
+    file: &File,
+    pos: u64,
+    end: u64,
+    whence: libc::c_int,
+) -> Option<io::Result<u64>> {
+    use std::os::fd::AsRawFd;
+
+    if pos >= end {
+        return Some(Ok(end));
+    }
+    let offset = i64::try_from(pos).ok()?;
+    let rc = loop {
+        // SAFETY: `file` is an open regular file descriptor and `SEEK_DATA` /
+        // `SEEK_HOLE` only query/adjust its file offset without mutating contents.
+        let rc = unsafe { libc::lseek(file.as_raw_fd(), offset, whence) };
+        if rc < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return match error.raw_os_error() {
+                Some(libc::ENXIO) => Some(Ok(end)),
+                Some(libc::EINVAL | libc::EOPNOTSUPP) => None,
+                _ => Some(Err(error)),
+            };
+        }
+        break rc;
+    };
+    let target = u64::try_from(rc).ok()?;
+    if target >= end {
+        Some(Ok(end))
+    } else if target < pos {
+        None
+    } else {
+        Some(Ok(target))
+    }
+}
+
+fn next_data_extent(
+    file: &mut File,
+    cur: u64,
+    end: u64,
+    use_seek_data: &mut bool,
+) -> io::Result<Option<(u64, u64)>> {
+    #[cfg(target_os = "linux")]
+    if *use_seek_data {
+        let Some(data_res) = seek_next_offset(file, cur, end, libc::SEEK_DATA) else {
+            *use_seek_data = false;
+            return Ok(Some((cur, end)));
+        };
+        let data_pos = data_res?;
+        if data_pos >= end {
+            return Ok(None);
+        }
+        let Some(hole_res) = seek_next_offset(file, data_pos, end, libc::SEEK_HOLE) else {
+            *use_seek_data = false;
+            return Ok(Some((data_pos, end)));
+        };
+        let hole_pos = hole_res?;
+        if hole_pos <= data_pos {
+            *use_seek_data = false;
+            return Ok(Some((data_pos, end)));
+        }
+        return Ok(Some((data_pos, hole_pos)));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, use_seek_data);
+    if cur >= end {
+        Ok(None)
+    } else {
+        Ok(Some((cur, end)))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn advise_hugepage(memory: &GuestMemoryMmap, context: &'static str) {
     for region in memory.iter() {
         let len = region.len() as usize;
         if len == 0 {
             continue;
         }
         // SAFETY: `region` is a freshly allocated, owned, private anonymous
-        // mapping created by `GuestMemoryMmap::from_ranges` in `GuestRam::new`.
-        // `MADV_HUGEPAGE` only hints the kernel on page backing for this live
-        // mapping and forms no Rust references to guest bytes.
+        // mapping created by `GuestMemoryMmap::from_ranges`. `MADV_HUGEPAGE`
+        // only hints the kernel on page backing for this live mapping and
+        // forms no Rust references to guest bytes.
         let result = unsafe { libc::madvise(region.as_ptr().cast(), len, libc::MADV_HUGEPAGE) };
         if result != 0 {
             tracing::warn!(
                 guest_addr = region.start_addr().0,
                 len,
                 error = %io::Error::last_os_error(),
-                "failed to apply MADV_HUGEPAGE to cold guest RAM"
+                "failed to apply MADV_HUGEPAGE to {context}"
             );
         }
     }
+}
+
+fn allocate_anon_thp_from_file(
+    ranges: &[(GuestAddress, usize)],
+    mut file: File,
+    total_bytes: u64,
+) -> Result<GuestMemoryMmap> {
+    let memory = GuestMemoryMmap::from_ranges(ranges).map_err(|source| Error::AllocateMemory {
+        bytes: total_bytes,
+        source: io::Error::other(source),
+    })?;
+    // Advise MADV_HUGEPAGE before writing any byte so first-touch faults
+    // directly allocate 2 MiB transparent huge pages.
+    #[cfg(target_os = "linux")]
+    {
+        advise_hugepage(&memory, "anon-thp restored guest RAM");
+        for region in memory.iter() {
+            let host_addr = region.as_ptr() as usize;
+            if !host_addr.is_multiple_of(THP_SIZE) {
+                tracing::debug!(
+                    guest_addr = region.start_addr().0,
+                    host_addr = format_args!("{host_addr:#x}"),
+                    len = region.len(),
+                    "anon-thp restored guest RAM region is not 2 MiB-aligned"
+                );
+            }
+        }
+    }
+
+    let map_io = |source| Error::AllocateMemory {
+        bytes: total_bytes,
+        source,
+    };
+    let mut buf = vec![0u8; THP_SIZE];
+    let mut region_file_start = 0u64;
+    let mut use_seek_data = true;
+
+    for region in memory.iter() {
+        let region_len = region.len() as usize;
+        let region_file_end = region_file_start + region_len as u64;
+        let mut cur_file_pos = region_file_start;
+
+        while cur_file_pos < region_file_end {
+            let Some((data_pos, hole_pos)) =
+                next_data_extent(&mut file, cur_file_pos, region_file_end, &mut use_seek_data)
+                    .map_err(map_io)?
+            else {
+                break;
+            };
+            file.seek(SeekFrom::Start(data_pos)).map_err(map_io)?;
+            let mut pos = data_pos;
+            while pos < hole_pos {
+                let to_read = ((hole_pos - pos) as usize).min(buf.len());
+                let chunk = &mut buf[..to_read];
+                file.read_exact(chunk).map_err(map_io)?;
+                if !is_all_zero(chunk) {
+                    let dest_offset = (pos - region_file_start) as usize;
+                    // SAFETY: `region` is a freshly allocated, owned, private
+                    // anonymous mapping exclusively held by this function.
+                    // `data_pos >= region_file_start` and `hole_pos <= region_file_end`
+                    // guarantee `dest_offset + chunk.len() <= region_len`, and
+                    // `buf` does not overlap `region`. No Rust reference to
+                    // guest RAM is created.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            chunk.as_ptr(),
+                            region.as_ptr().add(dest_offset),
+                            chunk.len(),
+                        );
+                    }
+                }
+                pos += to_read as u64;
+            }
+            cur_file_pos = hole_pos;
+        }
+        region_file_start = region_file_end;
+    }
+
+    Ok(memory)
+}
+
+#[cfg(target_os = "linux")]
+fn advise_cold_ram_hugepage(memory: &GuestMemoryMmap) {
+    if !parse_vmm_use_thp(std::env::var_os(VMM_USE_THP_ENV).as_deref()) {
+        return;
+    }
+    advise_hugepage(memory, "cold guest RAM");
 }
 
 /// Guest RAM owned by the VMM.
@@ -388,11 +609,21 @@ impl GuestRam {
         )
     )]
     pub(crate) fn from_file(ranges: &[(GuestAddress, usize)], file: File) -> Result<Self> {
-        Self::from_file_inner(ranges, file, None)
+        Self::from_file_inner(ranges, file, None, RestoreBackingMode::FilePrivate)
     }
 
-    /// Maps the boot RAM prefix `[0..sum(ranges))` with `MAP_PRIVATE` after
-    /// verifying that `file` is a regular file of length `expected_file_len`.
+    /// Loads the boot RAM prefix `[0..sum(ranges))` after verifying that `file`
+    /// is a regular file of length `expected_file_len`.
+    ///
+    /// On Linux, when `BOXLITE_VMM_USE_THP=1` and
+    /// `/sys/kernel/mm/transparent_hugepage/enabled` is readable with active
+    /// mode `[always]` or `[madvise]`, this allocates private anonymous memory,
+    /// applies `MADV_HUGEPAGE`, and sparsely copies non-hole data extents in
+    /// 2 MiB chunks. (When `bwrap` forwards `BOXLITE_VMM_USE_THP=1`, it also
+    /// read-only bind-mounts that status file into the sandbox.) Otherwise,
+    /// including when the file is unreadable or `[never]`, it fails closed and
+    /// maps `[0..sum(ranges))` from the read-only file with `MAP_PRIVATE`
+    /// (`PROT_READ | PROT_WRITE`) for demand-paged clean-page sharing.
     /// Callers read any snapshot tail (for example, v3 hotplug blocks) at or
     /// after `sum(ranges)`.
     #[cfg_attr(
@@ -404,13 +635,32 @@ impl GuestRam {
         file: File,
         expected_file_len: u64,
     ) -> Result<Self> {
-        Self::from_file_inner(ranges, file, Some(expected_file_len))
+        #[cfg(target_os = "linux")]
+        let mode = {
+            let use_thp = parse_vmm_use_thp(std::env::var_os(VMM_USE_THP_ENV).as_deref());
+            let host_thp = use_thp && host_thp_enabled();
+            resolve_restore_backing_mode(use_thp, host_thp)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mode = RestoreBackingMode::FilePrivate;
+        Self::from_file_inner(ranges, file, Some(expected_file_len), mode)
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn from_file_with_len_in_mode(
+        ranges: &[(GuestAddress, usize)],
+        file: File,
+        expected_file_len: u64,
+        mode: RestoreBackingMode,
+    ) -> Result<Self> {
+        Self::from_file_inner(ranges, file, Some(expected_file_len), mode)
     }
 
     fn from_file_inner(
         ranges: &[(GuestAddress, usize)],
         file: File,
         expected_file_len: Option<u64>,
+        mode: RestoreBackingMode,
     ) -> Result<Self> {
         if ranges.is_empty() {
             return Err(Error::AllocateMemory {
@@ -524,6 +774,18 @@ impl GuestRam {
                     ),
                 ),
             });
+        }
+
+        match mode {
+            RestoreBackingMode::AnonThp => {
+                let boot_memory = Arc::new(allocate_anon_thp_from_file(ranges, file, total_bytes)?);
+                return Ok(Self {
+                    memory: GuestMemoryView::from(Arc::clone(&boot_memory)),
+                    boot_memory,
+                    mapped: 0,
+                });
+            }
+            RestoreBackingMode::FilePrivate => {}
         }
 
         let file = Arc::new(file);

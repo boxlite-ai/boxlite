@@ -1060,13 +1060,62 @@ pub fn build_shim_command(
     bwrap.build(shim_path, shim_args)
 }
 
-/// Forward `BOXLITE_VMM_USE_THP=1` only when explicitly enabled on the host.
+const HOST_THP_ENABLED_PATH: &str = "/sys/kernel/mm/transparent_hugepage/enabled";
+
+/// Parse `/sys/kernel/mm/transparent_hugepage/enabled` content and return
+/// `true` only when the single active bracketed mode is `[always]` or `[madvise]`.
+pub(super) fn is_host_thp_enabled_content(content: &str) -> bool {
+    let mut active = None;
+    for token in content.split_whitespace() {
+        if let Some(mode) = token.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if active.is_some() {
+                return false;
+            }
+            active = Some(mode);
+        }
+    }
+    matches!(active, Some("always" | "madvise"))
+}
+
+/// Decide whether to forward `BOXLITE_VMM_USE_THP=1` into a bwrap sandbox.
+pub(super) fn should_forward_vmm_thp(
+    vmm_use_thp: Option<&std::ffi::OsStr>,
+    host_thp_content: Option<&str>,
+) -> bool {
+    vmm_use_thp == Some(std::ffi::OsStr::new("1"))
+        && host_thp_content.is_some_and(is_host_thp_enabled_content)
+}
+
+/// Forward `BOXLITE_VMM_USE_THP=1` and read-only bind-mount
+/// `/sys/kernel/mm/transparent_hugepage/enabled` only when explicitly enabled
+/// on the host and host THP is active (`[always]` or `[madvise]`).
 pub(super) fn apply_vmm_thp_env(
     bwrap_cmd: &mut BwrapCommand,
     vmm_use_thp: Option<&std::ffi::OsStr>,
 ) {
-    if vmm_use_thp == Some(std::ffi::OsStr::new("1")) {
+    apply_vmm_thp_env_with(bwrap_cmd, vmm_use_thp, || {
+        std::fs::read_to_string(HOST_THP_ENABLED_PATH).ok()
+    });
+}
+
+pub(super) fn apply_vmm_thp_env_with(
+    bwrap_cmd: &mut BwrapCommand,
+    vmm_use_thp: Option<&std::ffi::OsStr>,
+    read_host_thp: impl FnOnce() -> Option<String>,
+) {
+    if vmm_use_thp != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let content = read_host_thp();
+    if should_forward_vmm_thp(vmm_use_thp, content.as_deref()) {
+        bwrap_cmd.ro_bind(HOST_THP_ENABLED_PATH, HOST_THP_ENABLED_PATH);
         bwrap_cmd.setenv("BOXLITE_VMM_USE_THP", "1");
+    } else {
+        tracing::debug!(
+            path = HOST_THP_ENABLED_PATH,
+            host_thp = ?content.as_deref().map(str::trim),
+            "Not forwarding BOXLITE_VMM_USE_THP=1 into bwrap sandbox because host THP is inactive or unreadable"
+        );
     }
 }
 
@@ -1416,21 +1465,58 @@ exec yes >&2"#,
     }
 
     #[test]
-    fn apply_vmm_thp_env_forwards_only_explicit_one() {
+    fn apply_vmm_thp_env_forwards_only_explicit_one_when_host_thp_active() {
         use std::ffi::OsStr;
 
-        let build_args = |val: Option<&OsStr>| -> Vec<String> {
+        let build_args = |val: Option<&OsStr>, host_thp: Option<&str>| -> Vec<String> {
             let mut bwrap_cmd = BwrapCommand::new();
-            apply_vmm_thp_env(&mut bwrap_cmd, val);
+            apply_vmm_thp_env_with(&mut bwrap_cmd, val, || host_thp.map(str::to_owned));
             bwrap_cmd.get_args().to_vec()
         };
+        let has_env = |args: &[String]| {
+            args.windows(2)
+                .any(|w| w[0] == "--setenv" && w[1] == "BOXLITE_VMM_USE_THP")
+        };
+        let has_thp_ro_bind = |args: &[String]| {
+            args.windows(3).any(|w| {
+                w[0] == "--ro-bind"
+                    && w[1] == HOST_THP_ENABLED_PATH
+                    && w[2] == HOST_THP_ENABLED_PATH
+            })
+        };
 
-        let enabled_args = build_args(Some(OsStr::new("1")));
-        assert!(
-            enabled_args
-                .windows(3)
-                .any(|w| w[0] == "--setenv" && w[1] == "BOXLITE_VMM_USE_THP" && w[2] == "1")
-        );
+        for active in ["[always] madvise never\n", "always [madvise] never\n"] {
+            let args = build_args(Some(OsStr::new("1")), Some(active));
+            assert!(
+                has_thp_ro_bind(&args),
+                "expected --ro-bind {HOST_THP_ENABLED_PATH} for host_thp={active:?}"
+            );
+            assert!(
+                args.windows(3)
+                    .any(|w| w[0] == "--setenv" && w[1] == "BOXLITE_VMM_USE_THP" && w[2] == "1"),
+                "expected BOXLITE_VMM_USE_THP=1 for host_thp={active:?}"
+            );
+        }
+
+        for inactive in [
+            None,
+            Some("always madvise [never]\n"),
+            Some(""),
+            Some("always madvise never\n"),
+            Some("[unknown]\n"),
+            Some("[always] [never]\n"),
+            Some("foo[always]bar\n"),
+        ] {
+            let args = build_args(Some(OsStr::new("1")), inactive);
+            assert!(
+                !has_env(&args),
+                "unexpected BOXLITE_VMM_USE_THP for host_thp={inactive:?}"
+            );
+            assert!(
+                !has_thp_ro_bind(&args),
+                "unexpected --ro-bind {HOST_THP_ENABLED_PATH} for host_thp={inactive:?}"
+            );
+        }
 
         for disabled in [
             None,
@@ -1439,12 +1525,17 @@ exec yes >&2"#,
             Some(OsStr::new("true")),
             Some(OsStr::new(" 1 ")),
         ] {
-            let args = build_args(disabled);
+            let mut bwrap_cmd = BwrapCommand::new();
+            apply_vmm_thp_env_with(&mut bwrap_cmd, disabled, || {
+                panic!("host THP sysfs must not be read when BOXLITE_VMM_USE_THP={disabled:?}")
+            });
             assert!(
-                !args
-                    .windows(2)
-                    .any(|w| w[0] == "--setenv" && w[1] == "BOXLITE_VMM_USE_THP"),
+                !has_env(bwrap_cmd.get_args()),
                 "unexpected BOXLITE_VMM_USE_THP for {disabled:?}"
+            );
+            assert!(
+                !has_thp_ro_bind(bwrap_cmd.get_args()),
+                "unexpected --ro-bind {HOST_THP_ENABLED_PATH} for {disabled:?}"
             );
         }
     }

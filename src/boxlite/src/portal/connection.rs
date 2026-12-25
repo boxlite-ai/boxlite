@@ -5,7 +5,7 @@
 use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::util::NoSigpipeUnixStream;
 use boxlite_shared::{BoxTransport, BoxliteError, BoxliteResult};
@@ -186,10 +186,21 @@ async fn connect_unix(socket_path: &Path) -> BoxliteResult<Channel> {
 async fn connect_with_retry(socket_path: &Path) -> io::Result<NoSigpipeUnixStream> {
     // Guest readiness can precede libkrun's host listener. Tonic's connect
     // timeout bounds this entire future, including every asynchronous backoff.
+    let started = Instant::now();
+    let mut attempts: u64 = 0;
     let mut retry_delay = INITIAL_CONNECT_RETRY_DELAY;
     loop {
+        attempts += 1;
         match UnixStream::connect(socket_path).await {
-            Ok(stream) => return NoSigpipeUnixStream::new(stream),
+            Ok(stream) => {
+                let stream = NoSigpipeUnixStream::new(stream)?;
+                tracing::debug!(
+                    attempts,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Guest unix socket connected"
+                );
+                return Ok(stream);
+            }
             Err(error)
                 if matches!(
                     error.kind(),
