@@ -656,7 +656,7 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 	if _, err := config.GetConfig(); err != nil {
 		t.Fatal(err)
 	}
-	for _, scenario := range []string{"corrupt", "ordinary", "denied", "port", "sealed-download"} {
+	for _, scenario := range []string{"corrupt", "ordinary", "denied", "port", "shutdown-during-download"} {
 		t.Run(scenario, func(t *testing.T) {
 			corrupt := scenario == "corrupt"
 			var policy *dto.OutboundNetworkPolicy
@@ -737,17 +737,17 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 				t.Fatal(err)
 			}
 			request := checkpoint.RestoreRequest{Outbound: policy, OperationID: uuid.NewString(), Sequence: 1, Target: target, Mode: "recover", Archive: artifact, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": target}}
-			if scenario == "sealed-download" {
+			if scenario == "shutdown-during-download" {
 				store.onDownload = func() {
-					client.mu.Lock()
-					defer client.mu.Unlock()
-					client.sealAdmissionsLocked()
+					if err := client.Shutdown(ctx, 0); err != nil {
+						t.Errorf("shutdown during download: %v", err)
+					}
 				}
 				_, err := client.RestoreCheckpoint(ctx, request, uuid.NewString(), artifacts, store)
 				if !sdk.IsStopped(err) || store.downloads != 1 {
 					t.Errorf("expected stopped during download, got %v after %d downloads", err, store.downloads)
 				}
-				if _, err := rt.GetInfo(ctx, "checkpoint-"+request.OperationID); !sdk.IsNotFound(err) {
+				if _, err := rt.GetInfo(ctx, request.CandidateName()); !sdk.IsNotFound(err) {
 					t.Errorf("candidate created after shutdown: %v", err)
 				}
 				if info, err := rt.GetInfo(ctx, target); err != nil || info.ID != originalID {
