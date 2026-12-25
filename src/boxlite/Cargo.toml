@@ -72,7 +72,6 @@ base64 = "0.22"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter", "ansi"] }
 tracing-appender = "0.2"
-sysinfo = "0.30"
 libc = "0.2"
 rayon = "1.10"
 rusqlite = { version = "0.39", features = ["bundled"] }

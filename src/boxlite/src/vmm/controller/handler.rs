@@ -1,11 +1,10 @@
 //! VmmHandler - Runtime operations on a running VM.
 
-use super::VmmMetrics;
 use boxlite_shared::errors::BoxliteResult;
 
 /// Trait for runtime operations on a running VM.
 ///
-/// Separates runtime operations (stop, metrics) from spawning operations (VmmController).
+/// Separates runtime operations (stop, status) from spawning operations (VmmController).
 /// This allows reconnection to existing VMs by creating a handler directly from PID.
 ///
 /// The handler is purely about VM lifecycle management:
@@ -51,9 +50,6 @@ pub trait VmmHandler: Send {
     fn finish_stop(&mut self) -> BoxliteResult<()> {
         self.stop()
     }
-
-    /// Get VM metrics (CPU, memory, disk usage).
-    fn metrics(&self) -> BoxliteResult<VmmMetrics>;
 
     /// Check if the VM is still running.
     fn is_running(&self) -> bool;

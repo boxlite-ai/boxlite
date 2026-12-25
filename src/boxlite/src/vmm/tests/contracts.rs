@@ -207,7 +207,7 @@ async fn vm_contract_start_and_reconnect() {
     };
     let attached = VmHandle::reconnect(identity.clone()).await.unwrap();
     assert_eq!(attached.pid(), vm.pid());
-    assert!(attached.metrics().await.unwrap().memory_bytes.is_some());
+    assert!(attached.is_running());
     identity.process.start_time = None;
     assert!(VmHandle::reconnect(identity.clone()).await.is_err());
     identity.process.start_time = Some(process.start_time.unwrap().wrapping_add(1));
@@ -304,7 +304,6 @@ async fn only_runtime_recovery_accepts_an_original_pid_only_record() {
     assert!(vm.is_running());
     std::fs::write(layout.pid_file_path(), "invalid").unwrap();
     assert!(!vm.is_running());
-    assert!(vm.metrics().await.is_err());
     layout.cleanup().unwrap();
 }
 
@@ -440,7 +439,7 @@ async fn vm_contract_handler_adapter_stops_the_recorded_run_synchronously() {
     let shared = handler.vm_handle().unwrap();
     assert_eq!(shared.pid(), vm.pid());
     assert!(shared.is_running());
-    assert!(handler.metrics().unwrap().memory_bytes.is_some());
+    assert!(handler.is_running());
 
     // A changed record names another run, which stop must leave alone.
     let pid_path = layout.pid_file_path();
