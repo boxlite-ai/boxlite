@@ -12,6 +12,24 @@ support subdirectories under `.github/workflows/`, so composite actions are wher
 
 ## Runner placement
 
+When BoxLite CI is paused, a repository maintainer can switch every
+`boxlite` and `boxlite-*` job to GitHub-hosted `ubuntu-latest`.
+Set the repository Actions variable before starting a new run.
+
+```sh
+gh variable set BOXLITE_CI_DISABLE --repo boxlite-ai/boxlite --body true
+```
+
+Check that the new Linux x64 Clippy job requests `ubuntu-latest` and starts on a GitHub-hosted runner.
+ARM64, macOS, the GCP E2E pool and recovery jobs keep their usual runners.
+Hosted Ubuntu can have less disk space than the larger BoxLite workers.
+
+Only the string `true` (case-insensitive) enables the switch for new runs of workflows that read this variable.
+Set it to `false` or delete it to restore the defaults below.
+Already queued jobs keep their original labels.
+
+### Default runners
+
 Eligible Ubuntu x64 jobs use ephemeral workers through the
 [BoxLite CI connection](../../apps/github-ci-runner/README.md).
 The connection needs permission to register workers and quota for the requested
@@ -28,7 +46,7 @@ The connection needs permission to register workers and quota for the requested
 | GitHub-hosted Ubuntu | CodeRabbit admission, API tests, CI Listener tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
 
 In `mbuild-release`, release planning, E2E waiver reviews and failure reporting use `boxlite`. The two draft transfer jobs each use `boxlite-2vcpu-4gbmem-30gbdisk`.
-Runtime, wheel and Node builds and Runtime packaging always load the shared platform matrix on `boxlite`, including scheduled Runtime builds.
+Runtime, wheel and Node builds and Runtime packaging load the shared platform matrix on `boxlite`, including scheduled Runtime builds.
 C SDK and Runner ref lookups use BoxLite when the release workflow on `main` calls them.
 After `resolve` reads the inventory, `reuse` stages Linux x64 and Runner while `reuse-other` stages Linux arm64 and macOS. The ordinary GHCR matrix starts directly from `resolve`. Only missing component platforms enter the native build matrices.
 
@@ -49,7 +67,9 @@ Dashboard allows eight concurrent downloads on its 8 GiB worker.
 [Docker startup contract](../../apps/libs/ci-listener/README.md#docker-startup).
 
 Rust coverage exercises unprivileged user namespaces on hosted Ubuntu.
-The Nix and REST jobs verify unprivileged namespaces on BoxLite before booting an Alpine box or starting the REST server.
+The Nix and REST jobs enable unprivileged user namespaces on GitHub-hosted Ubuntu.
+Both runner types verify namespace access before booting an Alpine box or starting the REST server.
+
 The BoxLite guest can run the SSH suite under its default namespace policy.
 AppArmor enforcement requires a guest kernel with the AppArmor interface.
 
@@ -304,7 +324,7 @@ If release PR A enters the queue before ordinary PR B, only A requests macOS, ev
 
 The Linux Rust jobs enable unprivileged user namespaces on their disposable runners
 so SSH guest tests can create private user/mount namespaces. This temporarily disables
-Ubuntu's AppArmor user-namespace restriction, as the Nix job does for its jailer.
+Ubuntu's AppArmor user-namespace restriction, as Nix and REST do on GitHub-hosted Ubuntu.
 Namespace setup failures remain test errors.
 
 Locally, `make coverage:bindings:external` runs `make test:unit:scripts` before collecting

@@ -46,7 +46,7 @@ on:
 jobs:
   config:
     name: Load configuration
-    runs-on: boxlite
+    runs-on: ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || 'boxlite' }}
     outputs:
       platforms: ${{ steps.config.outputs.platforms }}
       build-platforms: ${{ steps.config.outputs.build-platforms }}
