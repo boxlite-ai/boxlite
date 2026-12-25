@@ -50,6 +50,7 @@ export type Exposure = 'private' | 'egress-only-public'
 export type NetworkRequest = {
   /** Outbound internet for private workloads. Off means no NAT and no egress. */
   internetEgress: boolean
+  runnerExternalIpv6?: boolean
 }
 
 /**
@@ -87,6 +88,8 @@ export type Placement =
       egressSubnetwork: $util.Output<string>
       /** The identity IAM grants attach to, and that Cloud Run admits invokers by. */
       serviceAccount: $util.Output<string>
+      cloudScope: $util.Output<string>
+      runnerExternalIpv6?: boolean
     }
 
 /**

@@ -126,11 +126,20 @@ impl GvproxyBackend {
         path: &str,
         body: Option<String>,
     ) -> BoxliteResult<(u16, String)> {
-        self.exchange(method, path, body, &mut false).await
+        Self::exchange(
+            &self.control_socket_path,
+            self.outbound_read_limit,
+            method,
+            path,
+            body,
+            &mut false,
+        )
+        .await
     }
 
-    async fn exchange(
-        &self,
+    pub(super) async fn exchange(
+        socket: &std::path::Path,
+        limit: usize,
         method: Method,
         path: &str,
         body: Option<String>,
@@ -139,13 +148,13 @@ impl GvproxyBackend {
         let exchange = async move {
             // gvproxy closes the socket once it has replied; a write that races
             // that close must fail instead of raising `SIGPIPE`.
-            let stream = UnixStream::connect(&self.control_socket_path)
+            let stream = UnixStream::connect(socket)
                 .await
                 .and_then(NoSigpipeUnixStream::new)
                 .map_err(|e| {
                     BoxliteError::Network(format!(
                         "gvproxy services connect {} failed: {e}",
-                        self.control_socket_path.display()
+                        socket.display()
                     ))
                 })?;
 
@@ -177,8 +186,8 @@ impl GvproxyBackend {
             // A rejection is definitive even if reading its error body fails.
             *unconfirmed = resp.status().is_success();
             let body = resp.into_body();
-            let collected = if path == "/network/outbound" {
-                Limited::new(body, self.outbound_read_limit).collect().await
+            let collected = if matches!(path, "/network/outbound" | "/network/guest-link") {
+                Limited::new(body, limit).collect().await
             } else {
                 body.collect().await.map_err(Into::into)
             };
@@ -376,14 +385,15 @@ impl NetworkBackend for GvproxyBackend {
             ));
         }
         let mut unconfirmed = false;
-        let result = self
-            .exchange(
-                Method::PUT,
-                "/network/outbound",
-                Some(body),
-                &mut unconfirmed,
-            )
-            .await;
+        let result = Self::exchange(
+            &self.control_socket_path,
+            self.outbound_read_limit,
+            Method::PUT,
+            "/network/outbound",
+            Some(body),
+            &mut unconfirmed,
+        )
+        .await;
         if result.is_err() && unconfirmed {
             // A missing list is not proof of an empty one. Do not use the SDK defaults.
             #[derive(serde::Deserialize)]

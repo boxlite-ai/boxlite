@@ -846,6 +846,7 @@ impl ShimController {
         .with_shim_cache_dir(shim_cache_dir)
         .with_staged_shim(staged_shim)
         .with_nested_virtualization(config.nested_virtualization)
+        .with_network_launch(crate::net::gvproxy::link::launch(config).await?)
         .with_volume_access(config.volume_access.clone())
         .with_extra_ro_paths(collect_extra_ro_paths(config));
         let spawned = if permit.is_some() {

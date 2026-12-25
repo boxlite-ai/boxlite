@@ -297,9 +297,12 @@ impl BoxImpl {
 
     /// Adopted runs need exit observation even after callers release their handles.
     pub(crate) fn watch_running_box(&self) -> BoxliteResult<()> {
-        self.runtime
-            .watchers
-            .arm(self, &self.state.read(), None, None)
+        let state = self.state.read();
+        let identity = crate::util::PidFileReader::at(self.layout.pid_file_path())
+            .read()
+            .ok()
+            .filter(|identity| Some(identity.pid) == state.pid);
+        self.runtime.watchers.arm(self, &state, None, identity)
     }
 
     // ========================================================================
@@ -1080,6 +1083,9 @@ impl BoxImpl {
             && run.is_some_and(|run| self.runtime.watchers.exit_observed(self.id(), run));
         let mut stopped_by_handler = false;
         if exit_observed {
+            if let Some(run) = run {
+                self.check_exit_identity(run)?;
+            }
             crate::jailer::reap_box(self.id());
         } else if should_attach {
             // Recovered boxes lazy-attach here via vmm_attach (identity-gated).
@@ -1087,7 +1093,20 @@ impl BoxImpl {
             // attached while its recorded PID is alive is left untouched:
             // committing `Stopped` would misreport a process this host cannot
             // identify, and the caller keeps a retryable error.
-            let live = match self.attach_live_state_locked().await {
+            // Stopping needs a verified shim even if the host's link policy
+            // changed. Keep a stop-only attachment out of the shared cell.
+            let stop_attachment;
+            let attached = if let Some(live) = self.live.get() {
+                Ok(live)
+            } else {
+                let state = self.state.read().clone();
+                if state.status != BoxStatus::Running {
+                    return Err(BoxliteError::InvalidState("Box changed during stop".into()));
+                }
+                stop_attachment = self.build_live_state(state, true, false, None).await;
+                stop_attachment.as_ref().map(|(live, _, _)| live)
+            };
+            let live = match attached {
                 Ok(live) => Some(live),
                 Err(_) if !run.is_some_and(|run| crate::util::is_process_alive(run.pid)) => None,
                 Err(error) => {
@@ -1171,10 +1190,8 @@ impl BoxImpl {
             // without signalling a potentially reused bare PID.
             crate::jailer::reap_box(self.id());
         }
-        // Always drain and verify the cgroup process tree before committing
-        // `Stopped` for a paused jailed Linux box, including after stopping a
-        // verified `non_running_shim` PID.
-        if status == BoxStatus::Paused
+        // A detached launcher's exit alone does not prove its cgroup is empty.
+        if (status == BoxStatus::Paused || (should_attach && self.config.options.detach))
             && cfg!(target_os = "linux")
             && self.config.options.advanced.security.jailer_enabled
         {
@@ -1858,6 +1875,19 @@ impl BoxImpl {
             )));
         }
         let adopting_running = state.status == BoxStatus::Running;
+        if adopting_running
+            && matches!(
+                self.config.options.network,
+                crate::runtime::options::NetworkSpec::Enabled { .. }
+            )
+        {
+            crate::net::gvproxy::link::inspect(
+                &self.layout.net_backend_socket_path(),
+                self.id().as_str(),
+                true,
+            )
+            .await?;
+        }
         let result = self
             .build_live_state(state, adopting_running, start_container, operation_lock)
             .await;

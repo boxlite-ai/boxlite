@@ -200,13 +200,21 @@ impl GuestService for GuestServer {
             }
         }
 
+        if let Some(plan) = &req.ipv6 {
+            crate::network::ipv6::configure(plan)
+                .await
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        }
+
         // Mark as initialized
         init_state.initialized = true;
         mounted.commit();
 
         info!("✅ Guest initialized successfully");
         Ok(Response::new(GuestInitResponse {
-            result: Some(guest_init_response::Result::Success(GuestInitSuccess {})),
+            result: Some(guest_init_response::Result::Success(GuestInitSuccess {
+                ipv6: req.ipv6,
+            })),
         }))
     }
 

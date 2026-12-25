@@ -101,7 +101,10 @@ The selected `connectFunc` receives this target after the applicable checks.
 Its error is returned without selecting the direct socket dialer; an unset connector selects the existing direct transport.
 Configure resolver and transport seams before installing the forwarder. Policy replacement recompiles the filter and retains the same resolver, socket dialer, and connector. An established flow continues with the dialer captured when it started.
 
-Initial unrestricted TCP also installs this boundary; unrestricted UDP delegates to the upstream forwarder.
+Initial unrestricted TCP also installs this boundary.
+Local IPv4 UDP uses the upstream forwarder after any applicable filtering.
+Managed UDP and native IPv6 UDP use the bounded relay even without a destination filter.
+
 Address setup and controlled hostname resolution each use a bounded setup context, including candidate retries and MITM redials.
 
 The guest-stack transport tests consume the shared NAT and hostname examples, relay HTTP/TLS bytes to test-owned listeners, and verify refused targets never enter the connector.
@@ -115,13 +118,49 @@ Denying `example.org:443` blocks UDP on port 443 even to other destinations, bec
 It also blocks TCP on that port when inspection cannot establish a name.
 
 On replacement, gvproxy accepts up to 64 rules per list and checks denials before grants, including the port when specified.
-TCP can use TLS SNI or an HTTP Host header as evidence for a hostname rule. UDP uses address and port rules.
+TCP can use TLS SNI or an HTTP Host header as evidence for a hostname rule.
+UDP has no such evidence, so a hostname denial blocks UDP on every port it covers.
 
 When an unmarked startup list contains `api_internal.example`, the bridge matches that spelling in HTTP Host on 80 and TLS SNI on 443.
 New rules reject underscores. IP literals in either header cannot satisfy a hostname rule.
 
 An unmarked startup list retains the historical interpretation of `example.com:443` as a bare name on HTTP port 80 and TLS port 443.
 An explicit `deny_net` list, even an empty one, marks strict startup rules. A replacement also parses the port strictly, so the same rule cannot grant port 80.
+
+### Guest dual stack
+
+The host supplies the network scope to the shim. For a pending dual-stack
+link, the runtime waits for Guest network setup and link confirmation
+before initializing the container.
+
+```mermaid
+sequenceDiagram
+    participant Host
+    participant Shim
+    participant Runtime
+    participant Guest
+    Host->>Shim: Supply managed network scope
+    Runtime->>Shim: Inspect the pending link
+    Shim-->>Runtime: Return IPv6 configuration
+    Runtime->>Guest: Initialize with IPv6 address and route
+    Guest-->>Runtime: Report successful setup
+    Runtime->>Shim: Confirm the link
+    Shim-->>Runtime: Acknowledge confirmation
+    Runtime->>Guest: Initialize the container
+```
+
+On reattachment, the runtime checks the recorded process and the link's
+confirmation state. For managed links it checks the Box ID and deployment
+scope. It checks the length of the instance ID without comparing it to a
+saved launch value.
+
+Changing host scope can prevent use of an existing IPv4 Box. Stop still
+checks the recorded shim identity and keeps its attachment private to
+shutdown. A failed link check provides no evidence that the VM exited.
+
+An unavailable IPv6 route can leave an IPv4-only Guest usable. The host
+probe alone cannot authorize policy placement. Check the Runner's advertised
+capabilities and the Guest link separately.
 
 ## Configuration boundary
 

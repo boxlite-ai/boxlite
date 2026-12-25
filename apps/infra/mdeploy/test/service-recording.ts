@@ -22,6 +22,12 @@ export const recordServices = (app: string, stage: string, build: () => void) =>
         built.push({ kind, logical, args })
         const fields: Record<string, any> = {
           name: output(args.name ?? logical),
+          ...(kind === 'gcp.compute.Subnetwork' && {
+            ipCidrRange: output(args.ipCidrRange),
+            secondaryIpRanges: output(args.secondaryIpRanges),
+            externalIpv6Prefix: output(args.ipv6AccessType === 'EXTERNAL' ? '2600:1900::/64' : undefined),
+          }),
+          ...(logical === 'PrivateServiceRange' && { address: output('10.100.0.0'), prefixLength: output(args.prefixLength) }),
           dnsResourceRecords: [{ name: '_acme.example.com', type: 'CNAME', data: 'example.com' }],
         }
         return new Proxy(fields, {
