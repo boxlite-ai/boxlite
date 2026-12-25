@@ -70,8 +70,8 @@ export function AgentPreview({ boxId, active, working }: { boxId: string; active
       stop.reset()
     },
     onSuccess: (uri, { port }) => uri && setLinks({ ...links, [port]: uri }),
-    // Inbound access can be on even when making the link failed.
-    onSettled: () => box.refetch(),
+    // Inbound access can be on even when making the link failed. The link can be closed before this read ends.
+    onSettled: () => void box.refetch(),
   })
   const stop = useMutation({
     mutationFn: (port: number) => client.revokeBoxTunnel(org, boxId, port),
@@ -82,6 +82,8 @@ export function AgentPreview({ boxId, active, working }: { boxId: string; active
   })
   // One at a time: a click for another port would lose track of the link this one makes or closes.
   const busy = share.isPending || stop.isPending
+  /** A new link shows once the page has read that inbound access is on. */
+  const opening = share.isPending || (!!share.data && !!closed && box.isFetching)
   const port = ports.data?.find((item) => item === picked) ?? ports.data?.[0]
   const failure = share.error ?? stop.error ?? (ports.data ? null : ports.error) ?? (box.data ? null : box.error)
   const alert = failure && (
@@ -165,8 +167,8 @@ export function AgentPreview({ boxId, active, working }: { boxId: string; active
             </Button>
           ) : (
             // The Box's settings decide what the text above has to say.
-            <Button disabled={busy || !box.data} onClick={() => share.mutate({ port, agreed: !!closed })}>
-              {share.isPending ? 'Opening…' : 'Make a public link'}
+            <Button disabled={busy || opening || !box.data} onClick={() => share.mutate({ port, agreed: !!closed })}>
+              {opening ? 'Opening…' : 'Make a public link'}
             </Button>
           )}
           {box.data && !closed && (

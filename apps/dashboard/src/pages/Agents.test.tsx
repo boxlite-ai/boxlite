@@ -806,6 +806,39 @@ it('does not show the text of a stopped turn as the reply to the next message', 
   expect(page()).not.toContain('Half a reply')
 })
 
+it('shows the stopped turn again when the next message could not be sent', async () => {
+  serveAgent({ provider: 'codex' })
+  let status = 'running'
+  let connections = 0
+  const answer = Promise.withResolvers<void>()
+  server.use(
+    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json({ id: 't', status })),
+    http.get(url('/boxes/b/agents/a/events'), async () => {
+      if (connections++) await delay('infinite')
+      const data = JSON.stringify({ kind: 'item/agentMessage/delta', data: { itemId: 'm', delta: 'Half a reply' } })
+      return new HttpResponse(
+        new ReadableStream({ start: (out) => out.enqueue(new TextEncoder().encode(`data: ${data}\n\n`)) }),
+      )
+    }),
+    http.post(url('/boxes/b/agents/a/turns'), async () => {
+      await answer.promise
+      return HttpResponse.json({}, { status: 503 })
+    }),
+  )
+  await open(AGENT)
+  await sees('Half a reply')
+  status = 'cancelled'
+  await act(async () => void client.invalidateQueries())
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Then add docs')
+  await click('Send')
+  await until(() => expect(connections).toBe(2))
+  expect(page()).not.toContain('Half a reply')
+  answer.resolve()
+  await until(() => expect(field('Message')).toBe('Then add docs'))
+  await sees('Half a reply')
+})
+
 it('gives a message back when it could not be sent', async () => {
   server.use(http.post(url('/boxes/:box/agents/:agent/turns'), () => HttpResponse.json({}, { status: 503 })))
   await open(OPENCODE)
@@ -1101,6 +1134,24 @@ it('makes or closes one public link at a time, so it remembers every link that i
   expect(button('Make a public link')?.matches(':disabled')).toBe(true)
   closing.resolve()
   await until(() => expect(button('Make a public link')?.matches(':disabled')).toBe(false))
+})
+
+it('can close a new public link while the settings of the Box are still being read', async () => {
+  serveApp()
+  mocks.getBox.mockResolvedValue(inbound('disabled'))
+  await open(OPENCODE)
+  await click('Preview')
+  await sees('This also turns on inbound access for the Box.')
+  const settings = Promise.withResolvers<unknown>()
+  mocks.prepareBoxTunnel.mockImplementationOnce(async () => {
+    mocks.getBox.mockReturnValue(settings.promise)
+    return { uri: 'https://8000-box.proxy.test/' }
+  })
+  await click('Make a public link')
+  await until(() => expect(button('Stop sharing')).toBeTruthy())
+  expect(button('Opening…')).toHaveProperty('disabled', true)
+  await click('Stop sharing')
+  await until(() => expect(mocks.revokeBoxTunnel).toHaveBeenCalledOnce())
 })
 
 it('does not say that no link is open after a later one failed', async () => {

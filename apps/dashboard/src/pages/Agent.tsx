@@ -152,7 +152,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   const [signingIn, setSigningIn] = useState(false)
   const awake = agent.box_state === 'started'
   const task = cache.getQueryData<string>(agentKeys.task(org, agentId))
-  const { history, turn, live, setSentAfter, refresh } = useConversation(boxId, agentId, awake, !!task)
+  const { history, turn, live, expectReply, expectNoReply, refresh } = useConversation(boxId, agentId, awake, !!task)
   const accounts = useAgentAccounts()
 
   const refreshAll = () =>
@@ -187,12 +187,12 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   // The mutation shows the error; the composer takes the text back.
   const deliver = async (text: string, as: Sending['as'], work: () => Promise<unknown>) => {
     setSending({ text, as, before: saidIds(messages, saved), turn: current })
-    if (as === 'message') setSentAfter(current)
+    if (as === 'message') expectReply()
     try {
       await act.mutateAsync(work)
     } catch (error) {
       setSending(undefined)
-      setSentAfter(undefined)
+      if (as === 'message') expectNoReply()
       throw error
     }
   }

@@ -102,9 +102,20 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
   const [sentAfter, setTurnBefore] = useState(isNew ? '' : undefined)
   /** Only the first connection after a message is open before its reply begins. */
   const opensBeforeReply = useRef(isNew)
-  const setSentAfter = (turnId: string | undefined) => {
-    opensBeforeReply.current = turnId !== undefined
-    setTurnBefore(turnId)
+  const [live, setLive] = useState(NOTHING_LIVE)
+  /** What the turn before wrote. Codex does not save a stopped reply, so this can be its only copy. */
+  const liveBefore = useRef(NOTHING_LIVE)
+  /** Call before a message is sent to an agent that is not working. */
+  const expectReply = () => {
+    liveBefore.current = live
+    opensBeforeReply.current = true
+    setTurnBefore(current)
+  }
+  /** Call when that message could not be sent, so no reply is coming. */
+  const expectNoReply = () => {
+    opensBeforeReply.current = false
+    setTurnBefore(undefined)
+    setLive(liveBefore.current)
   }
   const listening = enabled && (active || sentAfter === current)
   const history = useInfiniteQuery({
@@ -120,7 +131,6 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
   useEffect(() => {
     if (enabled) void cache.invalidateQueries({ queryKey: [...key, 'history'] })
   }, [active, enabled, cache, key])
-  const [live, setLive] = useState(NOTHING_LIVE)
   useEffect(() => {
     if (!listening) return
     // Text of the turn before must not look like the reply to a new message.
@@ -170,5 +180,6 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
       setTimeout(() => void cache.invalidateQueries({ queryKey: key }), 1500)
     }
   }, [api, boxId, agentId, listening, cache, key])
-  return { history, turn, live: live.texts, setSentAfter, refresh: () => cache.invalidateQueries({ queryKey: key }) }
+  const refresh = () => cache.invalidateQueries({ queryKey: key })
+  return { history, turn, live: live.texts, expectReply, expectNoReply, refresh }
 }
