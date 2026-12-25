@@ -1,0 +1,109 @@
+# Runs ComputeSDK's sandbox TTI case against Stage: 100 boxes created at once,
+# each timed until `node -v` succeeds. See apps/e2e/README.md.
+#
+# Logs, summary and artifact are public, like every run in this repository.
+name: Perf cloud
+run-name: ComputeSDK TTI against stage${{ inputs.deployed_sha && format(' at {0}', inputs.deployed_sha) || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      deployed_sha:
+        description: Full commit SHA deployed on Stage. Labels the report; not verified.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+# The group e2e-cloud.yml uses for Stage. Both create boxes in one organization,
+# so they wait for each other. `queue: max` keeps every waiting run.
+concurrency:
+  group: e2e-cloud-stage
+  cancel-in-progress: false
+  queue: max
+
+env:
+  BOXES: '100'
+  STAGE_API_URL: ${{ vars.BOXLITE_STAGE_API_URL || 'https://api.stage.boxlite.ai' }}
+
+jobs:
+  tti:
+    name: ComputeSDK TTI (stage)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check the deployed commit label
+        env:
+          DEPLOYED_SHA: ${{ inputs.deployed_sha }}
+        run: |
+          [[ -z "$DEPLOYED_SHA" || "$DEPLOYED_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+            { echo '::error::deployed_sha must be a full lowercase commit SHA'; exit 1; }
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Probe API health
+        run: curl -fsS --retry 6 --retry-delay 5 --retry-all-errors --max-time 10 -o /dev/null "$STAGE_API_URL/health"
+
+      # A killed job leaves its boxes for this step. One minute is safe because
+      # the concurrency group allows no other benchmark run.
+      - name: Remove boxes an earlier run left
+        env: &sweep-env
+          BOXLITE_E2E_API_URL: ${{ env.STAGE_API_URL }}
+          BOXLITE_E2E_API_KEY: ${{ secrets.BOXLITE_STAGE_API_KEY }}
+        run: python3 apps/e2e/sweep.py --name-prefix perf-cloud- --idle-minutes 1 --apply
+
+      - name: Check out the pinned ComputeSDK suite
+        uses: actions/checkout@v5
+        with:
+          repository: computesdk/benchmarks
+          ref: f011b92f914a71e3c7b048484b92b164d6fcc434
+          path: computesdk
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install the suite with BoxLite only
+        run: |
+          set -euo pipefail
+          cp apps/e2e/computesdk/providers.ts computesdk/benchmarks/sandbox/providers.ts
+          cp apps/e2e/computesdk/package.json apps/e2e/computesdk/package-lock.json computesdk/
+          cd computesdk
+          npm ci --ignore-scripts --no-audit --no-fund
+
+      # --no-ingest keeps Stage runs out of ComputeSDK's rankings.
+      - name: Run the TTI case
+        id: benchmark
+        working-directory: computesdk
+        env:
+          BOXLITE_API_URL: ${{ env.STAGE_API_URL }}
+          BOXLITE_API_KEY: ${{ secrets.BOXLITE_STAGE_API_KEY }}
+        run: |
+          node_modules/.bin/tsx node_modules/.bin/bench run benchmarks/sandbox/tti.bench.ts \
+            --provider boxlite --iterations "$BOXES" --concurrency "$BOXES" --no-ingest
+
+      - name: Report and judge the result
+        if: always() && steps.benchmark.outcome != 'skipped'
+        env:
+          DEPLOYED_SHA: ${{ inputs.deployed_sha }}
+        run: node apps/e2e/computesdk/report.mjs computesdk/results/burst_tti/latest.json "$BOXES"
+
+      - name: Keep the raw result
+        if: always() && steps.benchmark.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: computesdk-tti-stage-${{ github.run_attempt }}
+          path: computesdk/results/burst_tti/latest.json
+          if-no-files-found: warn
+
+      # The wait lets the newest leftover pass the sweep's one-minute threshold.
+      - name: Remove boxes this run left
+        if: always() && steps.benchmark.outcome != 'skipped'
+        env: *sweep-env
+        run: |
+          sleep 65
+          python3 apps/e2e/sweep.py --name-prefix perf-cloud- --idle-minutes 1 --apply

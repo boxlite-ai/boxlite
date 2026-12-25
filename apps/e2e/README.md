@@ -984,6 +984,7 @@ apps/e2e/
 ├── fixture_setup.py         # Register snapshots / quota / profile (local stack only)
 ├── run.sh                   # bootstrap + fixture_setup + pytest
 ├── sweep.py                 # Reclaim boxes earlier runs stranded (cloud)
+├── computesdk/              # BoxLite provider, locked packages and report for perf-cloud.yml
 ├── two_sided.sh             # Validates that test catches bug + PR fixes it
 ├── pytest.ini
 ├── lib/
@@ -1054,6 +1055,46 @@ The existing profile helper checks HTTPS, organization membership and key permis
 before writing the test profiles. Stage runs the main suite, identity lane and
 isolated catalog lane, without dev's automatic sweep or
 shared-subdomain fixture. Production still runs the single-profile smoke suite.
+
+### ComputeSDK startup benchmark
+
+`.github/workflows/perf-cloud.yml` runs ComputeSDK's sandbox TTI case against Stage.
+It creates 100 boxes at once and times each from the create request until
+`node -v` succeeds. The run fails unless all 100 succeed.
+
+```bash
+gh workflow run perf-cloud.yml --ref main -f deployed_sha=<full-sha-on-stage>
+```
+
+`deployed_sha` is optional and only labels the report. The summary shows the ready
+count, median, p95, p99 and slowest box; the raw JSON is kept as an artifact.
+**Logs and results are public**, because this repository is public.
+
+The case comes unmodified from a pinned
+[computesdk/benchmarks](https://github.com/computesdk/benchmarks) commit. `computesdk/`
+replaces only its provider list and packages, so BoxLite is the only provider installed.
+
+To update the pinned suite:
+
+1. Change the `ref` in the workflow.
+2. Match the versions in `computesdk/package.json` to that commit.
+3. Run `npm install --package-lock-only` in `computesdk/`.
+4. Commit the lockfile with `git add -f`, because the repository ignores that name.
+
+The suite exits 0 even when every box fails, so `computesdk/report.mjs` decides the
+result. Its percentiles cover successful boxes only and drop 5% from each end.
+
+The workflow uses `BOXLITE_STAGE_API_KEY` and optional `BOXLITE_STAGE_API_URL`, and
+queues with Stage cloud E2E. The key's organization must allow 100 more boxes.
+
+Boxes are named `perf-cloud-<uuid>`, and the workflow sweeps that prefix before and
+after each run. If a job was killed and no run will follow, check that no benchmark
+is active, then remove them by hand:
+
+```bash
+BOXLITE_E2E_API_URL=https://api.stage.boxlite.ai BOXLITE_E2E_API_KEY=<stage-key> \
+  python3 apps/e2e/sweep.py --name-prefix perf-cloud- --idle-minutes 1 --apply
+```
 
 ### Cross-Runner checkpoint restore
 
