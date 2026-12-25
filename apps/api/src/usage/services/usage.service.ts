@@ -240,6 +240,18 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
     )
   }
 
+  private readonly lastAppliedResourceEventVersion = new Map<string, number>()
+
+  private recordAppliedResourceEventVersion(boxId: string, version: number): void {
+    if (this.lastAppliedResourceEventVersion.size >= 10_000 && !this.lastAppliedResourceEventVersion.has(boxId)) {
+      const oldest = this.lastAppliedResourceEventVersion.keys().next().value
+      if (oldest !== undefined) {
+        this.lastAppliedResourceEventVersion.delete(oldest)
+      }
+    }
+    this.lastAppliedResourceEventVersion.set(boxId, version)
+  }
+
   @OnEvent(BoxEvents.RESOURCES_UPDATED)
   @TrackJobExecution()
   async handleBoxResourcesUpdate(event: BoxResourcesUpdatedEvent) {
@@ -260,18 +272,23 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
           return
         }
 
+        const validEffectiveAt =
+          event.effectiveAt && !Number.isNaN(event.effectiveAt.getTime()) ? event.effectiveAt : undefined
+        const boxUpdatedAtMs = event.box.updatedAt ? new Date(event.box.updatedAt).getTime() : Number.NaN
+        const eventVersion = !Number.isNaN(boxUpdatedAtMs) ? boxUpdatedAtMs : validEffectiveAt?.getTime()
+        const lastVersion = this.lastAppliedResourceEventVersion.get(event.box.id)
+        if (eventVersion !== undefined && lastVersion !== undefined && eventVersion < lastVersion) {
+          return
+        }
+
         const open = await this.boxUsagePeriodRepository.findOne({
           where: { boxId: event.box.id, endAt: IsNull() },
         })
         signal.throwIfAborted()
-
-        const validEffectiveAt =
-          event.effectiveAt && !Number.isNaN(event.effectiveAt.getTime()) ? event.effectiveAt : undefined
-        const eventAt = validEffectiveAt ?? event.box.updatedAt
-        if (open && eventAt && eventAt < open.startAt) {
-          return
-        }
         if (open && sameShape(open, expected)) {
+          if (eventVersion !== undefined) {
+            this.recordAppliedResourceEventVersion(event.box.id, eventVersion)
+          }
           return
         }
 
@@ -290,6 +307,9 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
           await this.createUsagePeriod(event.box, expected, transactionalEntityManager, transitionAt)
           signal.throwIfAborted()
         })
+        if (eventVersion !== undefined) {
+          this.recordAppliedResourceEventVersion(event.box.id, eventVersion)
+        }
       },
       `box ${event.box.id}`,
     )

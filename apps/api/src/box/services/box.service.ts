@@ -2188,7 +2188,11 @@ export class BoxService {
     }
 
     if (box.state === newState) {
-      if (newState === BoxState.STARTED && !box.pending && reportedResources) {
+      // Skip same-state resource drift reconciliation during a short freshness window
+      // after a recent Box update so a BoxSync observation sampled before a resize
+      // commits cannot overwrite the freshly persisted spec.
+      const recentlyUpdated = box.updatedAt && Date.now() - new Date(box.updatedAt).getTime() < 15_000
+      if (newState === BoxState.STARTED && !box.pending && !recentlyUpdated && reportedResources) {
         const specUpdate: Partial<Box> = {}
         if (reportedResources.cpu !== undefined && Math.abs(reportedResources.cpu - box.cpu) >= 1e-6) {
           specUpdate.cpu = reportedResources.cpu

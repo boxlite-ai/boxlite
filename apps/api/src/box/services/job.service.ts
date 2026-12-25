@@ -1328,24 +1328,26 @@ export class JobService implements OnModuleDestroy {
     }
     const settledBefore = new Date(Date.now() - 15_000)
     const rows = (await this.jobRepository.query(
-      `SELECT DISTINCT ON (j."resourceId") j.*
-       FROM job j
-       INNER JOIN box b ON b.id = j."resourceId"
-       WHERE j."resourceType" = $1
-         AND j.type = ANY($2)
-         AND j.status = ANY($3)
-         AND j."runnerId" = b."runnerId"
-         AND j."completedAt" IS NOT NULL
-         AND j."completedAt" < $4
-         AND b.pending = true
-         AND b.state = b."desiredState"
-         AND NOT EXISTS (
-           SELECT 1 FROM job a
-           WHERE a."resourceId" = b.id
-             AND a."resourceType" = $1
-             AND a.status = ANY($5)
-         )
-       ORDER BY j."resourceId", j."completedAt" DESC, j."createdAt" DESC
+      `SELECT * FROM (
+         SELECT DISTINCT ON (j."resourceId") j.*
+         FROM job j
+         INNER JOIN box b ON b.id::text = j."resourceId"
+         WHERE j."resourceType" = $1
+           AND j.type = ANY($2)
+           AND j.status = ANY($3)
+           AND j."runnerId" = b."runnerId"::text
+           AND j."completedAt" IS NOT NULL
+           AND b.pending = true
+           AND b.state::text = b."desiredState"::text
+           AND NOT EXISTS (
+             SELECT 1 FROM job a
+             WHERE a."resourceId" = b.id::text
+               AND a."resourceType" = $1
+               AND a.status = ANY($5)
+           )
+         ORDER BY j."resourceId", j."completedAt" DESC, j."createdAt" DESC
+       ) latest
+       WHERE latest."completedAt" < $4
        LIMIT 500`,
       [
         ResourceType.BOX,

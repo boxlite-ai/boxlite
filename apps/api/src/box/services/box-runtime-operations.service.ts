@@ -171,7 +171,7 @@ export class BoxRuntimeOperationsService {
       },
     )
 
-    const completed = await this.awaitJob(runnerId, job.id, 'Resize operation failed')
+    const completed = await this.awaitJob(found.id, runnerId, job.id, 'Resize operation failed')
     const metadata = completed.getResultMetadata() ?? {}
     return {
       disk_size_gb: typeof metadata.disk_size_gb === 'number' ? metadata.disk_size_gb : targetDisk,
@@ -289,7 +289,7 @@ export class BoxRuntimeOperationsService {
       },
     )
 
-    const completed = await this.awaitJob(runnerId, job.id, 'Mount volume operation failed')
+    const completed = await this.awaitJob(found.id, runnerId, job.id, 'Mount volume operation failed')
     const metadata = completed.getResultMetadata() ?? {}
     const state =
       metadata.state === 'mounted' || metadata.state === 'configured'
@@ -347,7 +347,7 @@ export class BoxRuntimeOperationsService {
       },
     )
 
-    await this.awaitJob(runnerId, job.id, 'Unmount volume operation failed')
+    await this.awaitJob(found.id, runnerId, job.id, 'Unmount volume operation failed')
   }
 
   private async enqueueBoxOperation<T extends JobType.RESIZE_BOX | JobType.MOUNT_VOLUME | JobType.UNMOUNT_VOLUME>(
@@ -456,7 +456,8 @@ export class BoxRuntimeOperationsService {
     return result
   }
 
-  private async awaitJob(runnerId: string, jobId: string, fallbackError: string): Promise<Job> {
+  private async awaitJob(boxId: string, runnerId: string, jobId: string, fallbackError: string): Promise<Job> {
+    const deadline = Date.now() + OPERATION_WAIT_TIMEOUT_MS
     await this.jobService.notifyRunner(runnerId, jobId)
     let settled: Job | null
     try {
@@ -474,6 +475,31 @@ export class BoxRuntimeOperationsService {
     if (settled.status === JobStatus.FAILED) {
       throw mapRunnerOperationError(settled.errorMessage, fallbackError)
     }
+    await this.waitForBoxSettlement(boxId, settled.completedAt, deadline)
     return settled
+  }
+
+  private async waitForBoxSettlement(boxId: string, completedAt: Date | null, deadline: number): Promise<void> {
+    if (typeof this.dataSource.getRepository !== 'function') {
+      return
+    }
+    const repo = this.dataSource.getRepository(Box)
+    const completedAtMs = completedAt ? new Date(completedAt).getTime() : Number.NaN
+    while (Date.now() < deadline) {
+      const current = await repo.findOne({ where: { id: boxId }, select: ['id', 'pending', 'updatedAt'] })
+      const updatedAtMs = current?.updatedAt ? new Date(current.updatedAt).getTime() : Number.NaN
+      if (
+        !current ||
+        !current.pending ||
+        (!Number.isNaN(completedAtMs) && !Number.isNaN(updatedAtMs) && updatedAtMs >= completedAtMs)
+      ) {
+        return
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    throw new GatewayTimeoutException({
+      message: `Operation timed out waiting for box state settlement`,
+      code: 'timeout',
+    })
   }
 }

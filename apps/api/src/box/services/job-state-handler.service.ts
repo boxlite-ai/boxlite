@@ -18,7 +18,7 @@ import { Job } from '../entities/job.entity'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { failureCodeOf, sanitizeBoxError } from '../utils/sanitize-error.util'
 import { recordBoxJobOutcome } from '../utils/box-business-event.util'
-import { BoxRepository } from '../repositories/box.repository'
+import { BoxRepository, mapBoxReturningColumns } from '../repositories/box.repository'
 import { Box } from '../entities/box.entity'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { ResourceType } from '../enums/resource-type.enum'
@@ -614,9 +614,9 @@ export class JobStateHandlerService {
       )
       .returning('*')
       .execute()
-    const updatedRow = (result.raw as Box[])?.[0]
+    const updatedRow = (result.raw as Record<string, unknown>[])?.[0]
     if (!updatedRow) return null
-    const updated = Object.assign(Object.create(Box.prototype) as Box, updatedRow)
+    const updated = Object.assign(Object.create(Box.prototype) as Box, mapBoxReturningColumns(updatedRow))
     await this.lookupCache?.invalidateAndWait({
       id: updated.id,
       organizationId: updated.organizationId,
