@@ -190,6 +190,7 @@ impl PyNetworkHandle {
         spec: PyRef<'_, PyOutboundNetworkSpec>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let config = OutboundNetworkConfig {
+            deny_net: spec.deny_net.clone(),
             mode: spec.mode.parse().map_err(map_err)?,
             allow_net: spec.allow_net.clone(),
         };

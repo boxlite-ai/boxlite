@@ -24,11 +24,17 @@ async def _process_identity(box):
     return lines[0], lines[1].rsplit(")", 1)[1].split()[19]
 
 
-async def _readback(rt, box, ctx, mode, rules):
+async def _readback(rt, box, ctx, mode, rules, denials=None):
+    # IPv6 and port grants retain the extended-rule marker even without exclusions.
+    if denials is None and any(":" in rule for rule in rules):
+        denials = []
     expected = {"mode": mode, "allow_net": rules}
+    if denials is not None:
+        expected["deny_net"] = denials
     for handle in (box, await rt.get(box.id)):
         policy = (await handle.info()).network.outbound
-        assert {"mode": policy.mode, "allow_net": policy.allow_net} == expected
+        assert (policy.mode, policy.allow_net) == (mode, rules)
+        assert policy.deny_net == denials
     reply = await api(ctx, "GET", f"boxes/{box.id}")
     assert reply.status == 200
     assert json.loads(reply.body)["network"]["outbound"] == expected
@@ -76,6 +82,7 @@ async def test_network_updates_survive_stop_start(rt, image, e2e_auth, mode, rul
         for url in (REACHABLE_URL, UNLISTED_URL):
             assert await _reaches(box, url), "unrestricted baseline failed"
         await box.network.update_outbound(boxlite.OutboundNetworkSpec(mode=mode, allow_net=rules))
+        await _readback(rt, box, e2e_auth, mode, rules)
         await box.stop()
         await state(rt, box.id, "stopped")
         box = await rt.get(box.id)
@@ -85,6 +92,34 @@ async def test_network_updates_survive_stop_start(rt, image, e2e_auth, mode, rul
         assert not await _reaches(box, UNLISTED_URL)
         await box.network.update_outbound(boxlite.OutboundNetworkSpec(mode="enabled"))
         assert await _reaches(box, UNLISTED_URL), "existing NIC did not recover"
+    finally:
+        await rt.remove(box.id, force=True)
+
+
+async def test_outbound_denial_survives_restart(rt, image, e2e_auth):
+    box = await rt.create(boxlite.BoxOptions(image=image, auto_remove=False, auto_resume=False))
+    target = urlsplit(REACHABLE_URL)
+    port = target.port or (443 if target.scheme == "https" else 80)
+    host = f"[{REACHABLE_HOST}]" if ":" in REACHABLE_HOST else REACHABLE_HOST
+    rules = [f"{host}:{port}"]
+    try:
+        assert await _reaches(box, REACHABLE_URL)
+        await box.network.update_outbound(boxlite.OutboundNetworkSpec(allow_net=rules))
+        await _readback(rt, box, e2e_auth, "enabled", rules)
+        assert await _reaches(box, REACHABLE_URL), "port grant did not allow the probe"
+        await box.network.update_outbound(boxlite.OutboundNetworkSpec(allow_net=rules, deny_net=rules))
+        await _readback(rt, box, e2e_auth, "enabled", rules, rules)
+        assert not await _reaches(box, REACHABLE_URL)
+        await box.network.update_outbound(boxlite.OutboundNetworkSpec(deny_net=rules))
+        await box.stop()
+        await state(rt, box.id, "stopped")
+        box = await rt.get(box.id)
+        await box.start()
+        await _readback(rt, box, e2e_auth, "enabled", [], rules)
+        assert await _reaches(box, UNLISTED_URL)
+        assert not await _reaches(box, REACHABLE_URL)
+        await box.network.update_outbound(boxlite.OutboundNetworkSpec(deny_net=[]))
+        assert await _reaches(box, REACHABLE_URL)
     finally:
         await rt.remove(box.id, force=True)
 

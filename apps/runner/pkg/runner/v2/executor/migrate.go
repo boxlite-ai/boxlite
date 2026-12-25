@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/backend"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 )
@@ -31,7 +32,8 @@ func (e *Executor) migrationReference(job *apiclient.Job) (checkpoint.Reference,
 
 func (e *Executor) exportBox(ctx context.Context, job *apiclient.Job) (any, error) {
 	var check struct {
-		CheckImageAt string `json:"checkImageAt"`
+		Outbound     *dto.OutboundNetworkPolicy `json:"outbound"`
+		CheckImageAt string                     `json:"checkImageAt"`
 	}
 	if err := e.parsePayload(job.Payload, &check); err != nil {
 		return nil, err
@@ -63,6 +65,7 @@ func (e *Executor) exportBox(ctx context.Context, job *apiclient.Job) (any, erro
 	if !ok {
 		return nil, fmt.Errorf("backend cannot capture a migration")
 	}
+	artifacts.CheckDisk = e.diskCheck(check.Outbound)
 	archive, err := artifacts.Export(ctx, ref, func(ctx context.Context, directory string) (checkpoint.CaptureResult, error) {
 		capture, err := exporter.ExportMigration(ctx, ref.SourceBoxID, directory)
 		if err == nil && capture.SourceNativeID == "" {

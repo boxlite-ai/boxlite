@@ -1,7 +1,22 @@
-import { claimableOutbound, DUAL_STACK, EXTENDED_OUTBOUND, placement } from './extended-outbound'
+import { claimableOutbound, DUAL_STACK, EXTENDED_OUTBOUND, placement, restoreOutboundFields } from './extended-outbound'
 import { JobType } from '../enums/job-type.enum'
 
 describe('native outbound placement', () => {
+  it('keeps ordinary recovery independent of extended placement and preserves an explicit port marker', () => {
+    const box = { outboundEnabled: true, outboundAllowNet: ['example.org:443'] }
+    const ordinary = restoreOutboundFields(box)
+    expect(ordinary).toEqual({ ordinaryOutbound: { mode: 'enabled', allow_net: box.outboundAllowNet } })
+    expect(restoreOutboundFields({ ...box, outboundEnabled: false })).toEqual({
+      ordinaryOutbound: { mode: 'disabled', allow_net: [] },
+    })
+    const marked = restoreOutboundFields({ ...box, outboundDenyNet: [] })
+    expect(marked).toEqual({ outbound: { mode: 'enabled', allow_net: box.outboundAllowNet, deny_net: [] } })
+    for (const type of [JobType.IMPORT_BOX, JobType.IMPORT_CHECKPOINT]) {
+      expect(claimableOutbound({ type, payload: JSON.stringify(ordinary) }, [])).toBe(true)
+      expect(claimableOutbound({ type, payload: JSON.stringify(marked) }, [])).toBe(false)
+    }
+  })
+
   it.each([JobType.EXPORT_BOX, JobType.EXPORT_CHECKPOINT, JobType.UPLOAD_CHECKPOINT])(
     'allows %s after route loss without relaxing destination checks',
     (type) => {

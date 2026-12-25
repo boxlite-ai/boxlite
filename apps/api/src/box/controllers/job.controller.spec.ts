@@ -20,6 +20,58 @@ describe('JobController runner status updates', () => {
     )
   })
 
+  it('only supplies the extended startup payload to a capable worker with current ownership', async () => {
+    const job = new Job({
+      id: 'job-1',
+      type: JobType.START_BOX,
+      status: JobStatus.IN_PROGRESS,
+      runnerId: 'runner-1',
+      resourceType: ResourceType.BOX,
+      resourceId: 'box-1',
+    })
+    job.payload = JSON.stringify({ outbound: { mode: 'enabled', allow_net: [], deny_net: ['example.com'] } })
+    const service = {
+      findOne: jest.fn().mockResolvedValue(job),
+      ownsStartup: jest.fn().mockResolvedValueOnce(false).mockResolvedValue(true),
+      updateRunnerJobStatus: jest.fn().mockResolvedValue(job),
+    }
+    const controller = new JobController(service as any)
+    const caller = { runnerId: 'runner-1' } as RunnerContext
+    await expect(controller.getJob(caller, job.id)).rejects.toThrow('not found')
+    await expect(controller.getJob(caller, job.id, 'extended-outbound')).rejects.toThrow('not found')
+    await expect(controller.getJob(caller, job.id, 'filestore,extended-outbound')).resolves.toMatchObject({
+      payload: job.payload,
+    })
+    for (let i = 0; i < 2; i++) {
+      const response = await controller.updateJobStatus(caller, job.id, { status: JobStatus.IN_PROGRESS })
+      expect(response.payload).toBeUndefined()
+    }
+    expect(job.payload).toContain('outbound')
+  })
+
+  it('requires current capabilities for IPv6 and migration detail reads', async () => {
+    const job = new Job({
+      id: 'job-1',
+      type: JobType.START_BOX,
+      status: JobStatus.IN_PROGRESS,
+      runnerId: 'runner-1',
+      resourceType: ResourceType.BOX,
+      resourceId: 'box-1',
+    })
+    job.payload = JSON.stringify({ outbound: { mode: 'enabled', allow_net: [], deny_net: ['2001:db8::1'] } })
+    const service = { findOne: jest.fn().mockResolvedValue(job), ownsStartup: jest.fn().mockResolvedValue(true) }
+    const controller = new JobController(service as any)
+    const caller = { runnerId: 'runner-1' } as RunnerContext
+    const dual = 'extended-outbound,extended_dual_stack'
+    await expect(controller.getJob(caller, job.id, 'extended-outbound')).rejects.toThrow('not found')
+    await expect(controller.getJob(caller, job.id, dual)).resolves.toMatchObject({ id: job.id })
+    job.type = JobType.IMPORT_BOX
+    await expect(controller.getJob(caller, job.id, dual)).rejects.toThrow('not found')
+    await expect(controller.getJob(caller, job.id, dual + ',checkpoint-migration')).resolves.toMatchObject({
+      id: job.id,
+    })
+  })
+
   it('passes the authenticated runner ID to the runner-facing service method', async () => {
     const job = new Job({
       id: 'job-1',

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/storage"
 	"github.com/boxlite-ai/runner/pkg/validutil"
 	"github.com/google/uuid"
@@ -18,6 +19,7 @@ import (
 // DownloadedArchive owns one import attempt's source file. Keep it until native
 // import finishes; each attempt has a distinct private staging directory.
 type DownloadedArchive struct {
+	Expected   *dto.OutboundNetworkPolicy
 	RestoreKey string
 	Path       string
 	Artifact   Artifact

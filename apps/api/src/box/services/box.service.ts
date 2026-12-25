@@ -2130,7 +2130,11 @@ export class BoxService {
         throw new ConflictException('Extended outbound policy requires a capable v2 runner')
       }
       const fields = { outboundAllowNet: next.allow_net, outboundDenyNet: next.deny_net }
-      if ((needsIPv6(locked) || needsIPv6(fields)) && !runner.capabilities?.includes(DUAL_STACK)) {
+      if (
+        next.mode !== 'disabled' &&
+        (needsIPv6(locked) || needsIPv6(fields)) &&
+        !runner.capabilities?.includes(DUAL_STACK)
+      ) {
         throw new ConflictException('Native IPv6 requires a dual-stack v2 runner')
       }
       await setRunnerOutbound(runner, locked.id, next)

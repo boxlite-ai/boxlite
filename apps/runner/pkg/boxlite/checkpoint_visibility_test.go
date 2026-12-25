@@ -266,7 +266,7 @@ func TestCheckpointRejectedImportLeavesOnlySource(t *testing.T) {
 				}
 				return
 			}
-			const manifest = `{"box_options":{}}`
+			const manifest = `{"version":7,"box_options":{}}`
 			var data bytes.Buffer
 			writer := tar.NewWriter(&data)
 			if err := writer.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0600, Size: int64(len(manifest))}); err != nil {

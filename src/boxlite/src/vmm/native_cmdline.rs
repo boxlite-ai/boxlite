@@ -268,7 +268,7 @@ mod tests {
         spec.network_backend_spec = Some(crate::net::NetworkBackendSpec {
             socket_path: PathBuf::from("/tmp/net.sock"),
             outbound_disabled: false,
-            allow_net: Vec::new(),
+            allow_net: Vec::new().into(),
             secrets: Vec::new(),
             ca_cert_pem: None,
             ca_key_pem: None,
@@ -383,7 +383,7 @@ mod tests {
         spec.network_backend_spec = Some(crate::net::NetworkBackendSpec {
             socket_path: PathBuf::from("/tmp/net.sock"),
             outbound_disabled: false,
-            allow_net: Vec::new(),
+            allow_net: Vec::new().into(),
             secrets: Vec::new(),
             ca_cert_pem: None,
             ca_key_pem: None,

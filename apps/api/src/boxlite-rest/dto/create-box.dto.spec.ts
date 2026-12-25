@@ -159,13 +159,28 @@ describe('CreateBoxDto network validation', () => {
     },
   )
 
-  it('rejects more than ten allow_net entries', async () => {
+  it.each([10, 11, 64])('accepts %i rules in each direction of the outbound policy', async (length) => {
+    const entries = Array.from({ length }, (_, i) => `api-${i}.example.com:443`)
+    const request = plainToInstance(CreateBoxDto, {
+      network: { outbound: { mode: 'enabled', allow_net: entries, deny_net: entries } },
+    })
+    expect(await validate(request)).toEqual([])
+  })
+
+  it.each(
+    [null, ['*.1.2.3.4'], ['[::ffff:192.0.2.1/95]:80'], Array(65).fill('example.org')].map((value) => ({ value })),
+  )('rejects invalid deny_net %j', async ({ value }) => {
+    const request = plainToInstance(CreateBoxDto, { network: { outbound: { mode: 'enabled', deny_net: value } } })
+    expect(await validate(request)).not.toHaveLength(0)
+  })
+
+  it('rejects more than 64 allow_net entries', async () => {
     const errors = await validate(
       plainToInstance(CreateBoxDto, {
         network: {
           outbound: {
             mode: 'enabled',
-            allow_net: Array.from({ length: 11 }, (_, index) => `api-${index}.example.com`),
+            allow_net: Array.from({ length: 65 }, (_, index) => `api-${index}.example.com`),
           },
         },
       }),

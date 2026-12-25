@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"testing"
 
@@ -12,6 +13,12 @@ import (
 )
 
 func TestHealthcheckCapabilitiesWireContract(t *testing.T) {
+	t.Setenv("GCP_PROJECT_ID", "")
+	t.Setenv("BOXLITE_GUEST_DUAL_STACK", "")
+	t.Setenv("BOXLITE_GCP_NETWORK", "")
+	if err := os.Unsetenv("BOXLITE_GCP_NETWORK"); err != nil {
+		t.Fatal(err)
+	}
 	payloads := make(chan map[string]any, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload map[string]any
@@ -35,9 +42,19 @@ func TestHealthcheckCapabilitiesWireContract(t *testing.T) {
 	}
 	payload := <-payloads
 	got, present := payload["capabilities"].([]any)
-	want := []any{"filestore", "direct-create-v1", "volume-mount-options", "sync-exec", "checkpoint-migration"}
+	want := []any{"filestore", "direct-create-v1", "volume-mount-options", "sync-exec", "checkpoint-migration", "extended-outbound"}
 	if !present || !slices.Equal(got, want) {
 		t.Fatalf("capabilities = %v (present=%t), want %v; body = %v", got, present, want, payload)
+	}
+	for _, enabled := range []string{"1", "0", "1"} {
+		t.Setenv("BOXLITE_GUEST_DUAL_STACK", enabled)
+		if _, _, err := client.RunnersAPI.RunnerHealthcheck(t.Context()).RunnerHealthcheck(*service.newHealthcheck(false)).Execute(); err != nil {
+			t.Fatal(err)
+		}
+		got := (<-payloads)["capabilities"].([]any)
+		if slices.Contains(got, any("extended_dual_stack")) != (enabled == "1") {
+			t.Fatalf("live capability did not follow %s: %v", enabled, got)
+		}
 	}
 }
 

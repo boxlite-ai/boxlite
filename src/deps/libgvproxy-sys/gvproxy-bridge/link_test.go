@@ -66,6 +66,11 @@ func TestNativeRollbackRequiresRoute(t *testing.T) {
 	if tap.policy.active.Load() != before {
 		t.Fatal("replaced policy without a restorable predecessor")
 	}
+	replacePolicy(t, tap, `{"mode":"disabled","deny_net":["2001:db8::1"]}`, http.StatusOK)
+	if tap.policy.active.Load().policy.Mode != "disabled" || tap.policy.transport.link.ready() {
+		t.Fatal("route loss prevented disabling outbound")
+	}
+	replacePolicy(t, tap, `{"mode":"enabled","deny_net":["2001:db8::1"]}`, http.StatusBadRequest)
 }
 
 func TestNativeRuleRequiresConfirmedLink(t *testing.T) {

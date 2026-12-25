@@ -141,7 +141,7 @@ func (s *Service) newHealthcheckForHost(nestedVirtualizationEnabled bool, cpu bl
 	if memoryCheckpointEnabled && cpu.Valid() {
 		capabilities = append(capabilities, memoryCheckpointCapability)
 	}
-	healthcheck.SetCapabilities(capabilities)
+	healthcheck.SetCapabilities(dto.LiveCapabilities(capabilities))
 	healthcheck.SetNestedVirtualizationEnabled(nestedVirtualizationEnabled)
 	if cpu.Model != "" {
 		healthcheck.SetCpuModel(cpu.Model)

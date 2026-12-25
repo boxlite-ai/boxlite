@@ -20,6 +20,8 @@ import {
 } from '../dto/job.dto'
 import { JobService } from '../services/job.service'
 import { JobAccessGuard } from '../guards/job-access.guard'
+import { claimableOutbound, hasExtendedOutbound } from '../utils/extended-outbound'
+import { migrationJobs, MIGRATION_CAPABILITY } from '../utils/runner-migration'
 
 @ApiTags('jobs')
 @Controller('jobs')
@@ -78,6 +80,7 @@ export class JobController {
       query.page,
       query.limit,
       query.afterId,
+      query.capabilities?.split(','),
     )
   }
 
@@ -160,6 +163,12 @@ export class JobController {
   }
 
   @Get(':jobId')
+  @ApiQuery({
+    name: 'capabilities',
+    required: false,
+    type: String,
+    description: 'Comma-separated capabilities of the running worker',
+  })
   @ApiOperation({
     summary: 'Get job details',
     operationId: 'getJob',
@@ -175,11 +184,21 @@ export class JobController {
     type: JobDto,
   })
   @UseGuards(JobAccessGuard)
-  async getJob(@RunnerContextDecorator() runnerContext: RunnerContext, @Param('jobId') jobId: string): Promise<JobDto> {
+  async getJob(
+    @RunnerContextDecorator() runnerContext: RunnerContext,
+    @Param('jobId') jobId: string,
+    @Query('capabilities') capabilities?: string,
+  ): Promise<JobDto> {
     this.logger.log(`Runner ${runnerContext.runnerId} fetching job ${jobId}`)
 
     const job = await this.jobService.findOne(jobId)
-    if (!job) {
+    const declared = capabilities?.split(',')
+    if (
+      !job ||
+      (declared && migrationJobs.has(job.type) && !declared.includes(MIGRATION_CAPABILITY)) ||
+      !claimableOutbound(job, declared ?? []) ||
+      (hasExtendedOutbound(job) && !(await this.jobService.ownsStartup(job)))
+    ) {
       throw new NotFoundException(`Job ${jobId} not found`)
     }
 
@@ -230,6 +249,8 @@ export class JobController {
           updateJobStatusDto.resultMetadata,
         )
 
-    return new JobDto(job)
+    const response = new JobDto(job)
+    if (hasExtendedOutbound(job)) delete response.payload
+    return response
   }
 }

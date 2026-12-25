@@ -315,15 +315,17 @@ use. Executing invocations reject unsupported options; Clap's `--help` and
 ```bash
 boxlite network inbound mybox enabled
 boxlite network outbound mybox enabled --allow-net '*.example.com'
-boxlite network outbound mybox enabled  # default empty list: unrestricted
+boxlite network outbound mybox enabled --deny-net 'private.example.com:443'
+boxlite network outbound mybox enabled --clear-deny-net
 boxlite network outbound mybox disabled
 boxlite inspect mybox
 ```
 
-The box and mode are required. Repeat `--allow-net` for multiple outbound rules.
-Omit `--allow-net` for the default empty list; `''` is rejected, as at create.
-Inbound accepts no list; disabled outbound accepts no `--allow-net`. Each command replaces
-one direction without retaining earlier rules. See [networking](../../docs/guides/networking.md#updating-a-running-box)
+Each command replaces one direction. Repeat `--allow-net` and `--deny-net` for multiple outbound rules.
+Omitting `--allow-net` clears the allowlist.
+
+Include the denials to retain, or specify `--clear-deny-net` to remove them all.
+Inbound accepts no list and disabled outbound accepts no `--allow-net`. See [networking](../../docs/guides/networking.md#updating-a-running-box)
 for runtime support, connection lifetime and persistence.
 
 ### Runtime directory mounts
@@ -590,7 +592,8 @@ as completed executions with status `126` or `127`.
 | `--cap-add CAPABILITY` | | Add a Linux capability (repeatable; accepts `CAP_` prefix or `ALL`) |
 | `--cap-drop CAPABILITY` | | Drop a Linux capability (repeatable; accepts `CAP_` prefix or `ALL`) |
 | `--network <enabled\|disabled>` | | Outbound network mode (default `enabled`) |
-| `--allow-net HOST` | | Restrict egress to an exact host, wildcard domain, IPv4, or IPv4 CIDR; repeatable and implies enabled networking |
+| `--allow-net RULE` | | Allow a hostname, wildcard subdomain, IP or CIDR with an optional port. Repeat for multiple rules. |
+| `--deny-net RULE` | | Deny a destination, overriding grants. Name denials also block UDP and unnamed TCP on matching ports. |
 | `--inbound <enabled\|disabled>` | | Inbound network mode (default `disabled`) |
 | `--net-tx-kbps KBPS` | | Cap what the box sends, in kilobits/sec; `0` or unset is uncapped. Local runtime only; verified on Linux |
 | `--net-rx-kbps KBPS` | | Cap what reaches the box, in kilobits/sec; `0` or unset is uncapped. Local runtime only; verified on Linux |
@@ -655,7 +658,8 @@ default, and `exec` still starts it on demand.
 | `--cap-add CAPABILITY` | | Add a Linux capability (repeatable; accepts `CAP_` prefix or `ALL`) |
 | `--cap-drop CAPABILITY` | | Drop a Linux capability (repeatable; accepts `CAP_` prefix or `ALL`) |
 | `--network <enabled\|disabled>` | | Outbound network mode (default `enabled`) |
-| `--allow-net HOST` | | Restrict egress to an exact host, wildcard domain, IPv4, or IPv4 CIDR; repeatable and implies enabled networking |
+| `--allow-net RULE` | | Allow a hostname, wildcard subdomain, IP or CIDR with an optional port. Repeat for multiple rules. |
+| `--deny-net RULE` | | Deny a destination, overriding grants. Name denials also block UDP and unnamed TCP on matching ports. |
 | `--inbound <enabled\|disabled>` | | Inbound network mode (default `disabled`) |
 | `--net-tx-kbps KBPS` | | Cap what the box sends, in kilobits/sec; `0` or unset is uncapped. Local runtime only; verified on Linux |
 | `--net-rx-kbps KBPS` | | Cap what reaches the box, in kilobits/sec; `0` or unset is uncapped. Local runtime only; verified on Linux |

@@ -4,6 +4,44 @@ One runner service manages many BoxLite VMs and exposes their lifecycle, executi
 
 # BoxLite Runner
 
+## Extended outbound startup and shutdown
+
+A v2 Runner checks ownership and acknowledges an extended CREATE or START
+before entering the runtime. A duplicate delivery joins the active attempt or
+retries its cached result. Each success report checks the native ID, start time
+and saved policy again, even if the guest has already exited.
+
+The delivery timestamp bounds the claim. A successful acknowledgement
+supplies the reporting timestamp, while execution uses the validated job
+payload. A missing or malformed acknowledgement time keeps the delivery
+deadline, including for cached failures.
+
+Both windows allow ten minutes less five seconds for clock skew. Without a
+valid delivery time the Runner skips the claim. A repeated delivery cannot
+extend a cached result's deadline.
+
+Before execution, an assignment read can retry once after a transport error,
+HTTP 429 or a server error. During reporting the same errors use the existing
+report backoff until the original deadline. Each attempt verifies ownership
+and the saved instance before sending success, without repeating CREATE or START.
+
+A local database error permits one more read. A changed assignment, replaced
+instance or expired deadline prevents a stale success report.
+
+A restart loses the in-memory evidence. Recovery reports `extended startup failed`
+for an acknowledged attempt whose outcome it cannot prove, even with a full
+job cache. Inspect the Box before retrying because a failed job can leave a
+running guest.
+
+On startup the Runner sends its current capabilities with every job page
+and detail read. A stale dual-stack advertisement cannot authorize an IPv6
+restore. Operators can disable outbound after route loss, including when the
+saved deny list contains IPv6 rules.
+
+The Runner uses its regular shutdown sequence. A policy read holds the Go
+runtime handle until native submission returns and releases it before waiting
+for the callback. A read after closure returns an error.
+
 ## Agent turns and event streams
 
 Create an agent with an authenticated `POST /v1/boxes/{boxId}/agents` and
@@ -1369,19 +1407,19 @@ request cancellation with `context.WithoutCancel`, so returning 202 does not can
 The direct job cache defaults to a 300-second TTL and 2,048 entries; set
 `DIRECT_CREATE_JOB_CACHE_CAPACITY` (1–2048) to override the capacity. Registration is atomic
 under concurrency, running work never expires, and completed entries are evicted under TTL or
-capacity pressure. A running duplicate does not execute again. A completed duplicate whose
-callback was confirmed does nothing; if confirmation failed, it retries only the saved
-status/result/error callback. Entries do not retain the job or its secret payload. A full
-cache with no evictable completed entry rejects new direct work with 503. This is
-process-local duplicate suppression, not persistent execution storage: after a restart the
-existing `IN_PROGRESS` ListJobs replay and runtime GetOrCreate remain the recovery
-mechanism, and the PENDING poller still enters through the ordinary Executor path. The
-startup replay registers through the same cache, and the HTTP listener binds before the
-replay begins, so a dispatch the intake accepted during startup is never re-executed or
-secret-killed by the replay; a replayed job the intake never saw runs through the ordinary
-Executor path. Once shutdown has begun the route answers 503 without registering the job,
-because the HTTP listener outlives the poller's intake and a direct request must not start
-native work while the runtime is going down.
+capacity pressure. A full cache with no evictable completed entry rejects new direct work with 503.
+
+The Runner ignores duplicates of running jobs and completed jobs with confirmed callbacks.
+If confirmation failed, it retries only the saved status/result/error callback.
+The process-local cache retains neither the job nor its secret payload.
+
+At startup the HTTP listener binds before job recovery begins. Both paths
+register through the same cache. Ordinary creates can replay through
+`runtime.GetOrCreate` after a restart.
+
+[Extended startups](#extended-outbound-startup-and-shutdown) require a fresh
+acknowledgement to execute and fail on recovery without a cached result.
+The route returns 503 when intake stops, even while the listener is still up.
 
 #### Secret credentials on CREATE_BOX
 

@@ -49,11 +49,13 @@ Structured network configuration for outbound connectivity.
 
 **Shape:**
 - `mode`: `"enabled"` or `"disabled"`
-- `allow_net`: optional outbound allowlist used only when `mode="enabled"`
+- `allow_net` lists destinations to allow when outbound is enabled.
+- `deny_net` lists destinations to block. Each list accepts up to 64 entries, counting duplicates.
 
 **Notes:**
 - `"enabled"` gives the guest outbound connectivity.
-- `"disabled"` removes the guest network interface entirely.
+- Creating with `"disabled"` omits the Guest network interface. Disabling a running Box blocks traffic on the existing interface.
+- Denials take precedence over grants. Send `deny_net: []` to clear existing denials. A replacement that omits active denials is rejected.
 - An empty or omitted `allow_net` leaves the platform restrictions in effect.
 - A non-empty `allow_net` restricts both TCP and UDP egress. IP and CIDR rules
   match the destination address and apply to both. Hostname rules are enforced
@@ -100,10 +102,17 @@ Account for DNS traffic separately from connection policy.
 **Supported patterns:**
 - Exact hostname: `"api.openai.com"`
 - Wildcard hostname: `"*.example.com"`
-- Exact IPv4: `"192.168.1.10"`
-- IPv4 CIDR range: `"10.0.0.0/8"`
+- IPv4 address or prefix, such as `192.168.1.10` or `10.0.0.0/8`
+- IPv6 address or prefix, such as `2001:db8::1` or `2001:db8::/32`
+- With a destination port, use `example.com:443`, `192.0.2.1:80` or `[2001:db8::1]:443`.
 
-Create and runtime updates reject any other rule, such as `"example.com:443"`.
+A bare hostname allows HTTP on 80 and TLS on 443. A hostname denial covers
+every port unless restricted to one. UDP carries no Host or SNI, so it
+cannot pass a hostname denial on that port.
+
+Restarting or importing keeps historical hostname rules intact. Submitting
+a new rule with a port restricts it to that port. See
+[local destination rules](../guides/networking.md#local-rust-destination-rules).
 
 ### `secrets`
 

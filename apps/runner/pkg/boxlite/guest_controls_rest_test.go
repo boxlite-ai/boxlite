@@ -52,6 +52,36 @@ func TestRunnerClientIdleGuestControls(t *testing.T) {
 	}
 }
 
+func TestDisableOutboundAfterRouteLoss(t *testing.T) {
+	t.Setenv("BOXLITE_GCP_NETWORK", "")
+	t.Setenv("BOXLITE_GUEST_DUAL_STACK", "")
+	mux := runningClientMux(t)
+	var updates atomic.Int32
+	mux.HandleFunc("PUT /v1/boxes/native/network/outbound", func(w http.ResponseWriter, r *http.Request) {
+		var policy struct {
+			Mode    sdk.NetworkMode
+			DenyNet []string `json:"deny_net"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&policy); err != nil {
+			t.Error(err)
+		}
+		if policy.Mode != sdk.NetworkModeDisabled || !slices.Equal(policy.DenyNet, []string{"2001:db8::1"}) {
+			t.Errorf("unexpected policy: %+v", policy)
+		}
+		updates.Add(1)
+		fmt.Fprint(w, `{}`)
+	})
+	c := checkpointRESTClient(t, mux.ServeHTTP)
+	policy := sdk.OutboundNetworkSpec{Mode: sdk.NetworkModeEnabled, DenyNet: []string{"2001:db8::1"}}
+	if err := c.SetOutboundNetwork(t.Context(), "public", policy); err == nil || updates.Load() != 0 {
+		t.Fatalf("enabled after route loss: %v", err)
+	}
+	policy.Mode = sdk.NetworkModeDisabled
+	if err := c.SetOutboundNetwork(t.Context(), "public", policy); err != nil || updates.Load() != 1 {
+		t.Fatalf("disable: %v, updates = %d", err, updates.Load())
+	}
+}
+
 func TestRunnerClientRunningGuestControls(t *testing.T) {
 	mux := runningClientMux(t)
 	mux.HandleFunc("GET /v1/boxes/native/ssh", func(w http.ResponseWriter, r *http.Request) {

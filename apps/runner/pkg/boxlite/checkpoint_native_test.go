@@ -10,10 +10,12 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -29,6 +31,53 @@ import (
 
 type archiveSource struct{ Path, SHA256, PinnedImage string }
 
+func TestNativeStartupObservationDatabaseRead(t *testing.T) {
+	home := t.TempDir()
+	rt, err := sdk.NewRuntime(sdk.WithHomeDir(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	policy := &dto.OutboundNetworkPolicy{Mode: "enabled", AllowNet: []string{}, DenyNet: []string{"example.org:443"}}
+	seed := checkpointPolicyFixture(t, "example.invalid/app@sha256:"+strings.Repeat("a", 64), "", policy)
+	box, err := rt.Import(t.Context(), seed.Path, "target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	sql := func(query string) {
+		t.Helper()
+		if output, err := exec.Command("sqlite3", filepath.Join(home, "db", "boxlite.db"), query).CombinedOutput(); err != nil {
+			t.Fatalf("test state: %v %s", err, output)
+		}
+	}
+	sql("CREATE TABLE original AS SELECT id,json FROM box_state")
+	for _, repair := range []bool{false, true} {
+		sql("UPDATE box_state SET json = 'invalid'")
+		calls := 0
+		_, obs := dto.ObserveStartup(t.Context(), policy)
+		err := obs.Before(t.Context(), observedRead(func(ctx context.Context) (*sdk.BoxInfo, error) {
+			calls++
+			info, err := box.Info(ctx)
+			if calls == 1 || !repair {
+				var native *sdk.Error
+				if !errors.As(err, &native) || native.Code != sdk.ErrDatabase {
+					t.Fatalf("native database error: %v", err)
+				}
+				if repair {
+					sql("UPDATE box_state SET json = (SELECT json FROM original WHERE original.id=box_state.id)")
+				}
+			} else if err != nil || info.ID != box.ID() {
+				t.Fatalf("identity after repair: %v %v", info, err)
+			}
+			return info, err
+		}))
+		if calls != 2 || (err == nil) != repair {
+			t.Errorf("repair=%v reads=%d err=%v", repair, calls, err)
+		}
+	}
+}
+
 func checkpointDigest(data []byte) string {
 	digest := sha256.Sum256(data)
 	return hex.EncodeToString(digest[:])
@@ -39,6 +88,10 @@ func checkpointSourceFixture(t *testing.T, image string, volumes ...map[string]a
 }
 
 func checkpointFixtureWithOrigin(t *testing.T, image, forgedKey string, volumes ...map[string]any) archiveSource {
+	return checkpointPolicyFixture(t, image, forgedKey, nil, volumes...)
+}
+
+func checkpointPolicyFixture(t *testing.T, image, forgedKey string, policy *dto.OutboundNetworkPolicy, volumes ...map[string]any) archiveSource {
 	if volumes == nil {
 		volumes = []map[string]any{}
 	}
@@ -60,7 +113,7 @@ func checkpointFixtureWithOrigin(t *testing.T, image, forgedKey string, volumes 
 	for i := 0; i < 4; i++ {
 		binary.BigEndian.PutUint16(disk[2*cluster+2*i:], 1)
 	}
-	manifest, err := json.Marshal(map[string]any{
+	metadata := map[string]any{
 		"version": 3, "box_name": "source", "image": image, "restore_key": forgedKey,
 		"box_options": map[string]any{
 			"rootfs": map[string]string{"Image": image}, "cpus": 1, "memory_mib": 128,
@@ -69,7 +122,15 @@ func checkpointFixtureWithOrigin(t *testing.T, image, forgedKey string, volumes 
 		},
 		"guest_disk_checksum": "", "container_disk_checksum": "sha256:" + checkpointDigest(disk),
 		"exported_at": time.Now().UTC().Format(time.RFC3339),
-	})
+	}
+	if policy != nil {
+		delete(metadata, "version")
+		metadata["format"], metadata["format_version"] = "disk", 8
+		options := metadata["box_options"].(map[string]any)
+		options["network"] = map[string]any{"Enabled": map[string]any{"allow_net": policy.AllowNet}}
+		options["deny_net"] = policy.DenyNet
+	}
+	manifest, err := json.Marshal(metadata)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,8 +165,9 @@ func checkpointFixtureWithOrigin(t *testing.T, image, forgedKey string, volumes 
 }
 
 type nativeArchiveStore struct {
-	data      []byte
-	downloads int
+	data       []byte
+	downloads  int
+	onDownload func()
 }
 
 func (s *nativeArchiveStore) Upload(context.Context, string, string) error {
@@ -116,6 +178,9 @@ func (s *nativeArchiveStore) Remove(context.Context, string) error {
 }
 func (s *nativeArchiveStore) Download(_ context.Context, _ string, path string) error {
 	s.downloads++
+	if s.onDownload != nil {
+		s.onDownload()
+	}
 	return os.WriteFile(path, s.data, 0600)
 }
 
@@ -591,8 +656,16 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 	if _, err := config.GetConfig(); err != nil {
 		t.Fatal(err)
 	}
-	for _, corrupt := range []bool{true, false} {
-		t.Run(fmt.Sprint(corrupt), func(t *testing.T) {
+	for _, scenario := range []string{"corrupt", "ordinary", "denied", "port", "sealed-download"} {
+		t.Run(scenario, func(t *testing.T) {
+			corrupt := scenario == "corrupt"
+			var policy *dto.OutboundNetworkPolicy
+			switch scenario {
+			case "denied":
+				policy = &dto.OutboundNetworkPolicy{Mode: "enabled", AllowNet: []string{}, DenyNet: []string{"example.org:443"}}
+			case "port":
+				policy = &dto.OutboundNetworkPolicy{Mode: "enabled", AllowNet: []string{"example.org:443"}, DenyNet: []string{}}
+			}
 			ctx := context.Background()
 			home := t.TempDir()
 			rt, err := sdk.NewRuntime(sdk.WithHomeDir(home))
@@ -603,13 +676,13 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 			t.Cleanup(func() { _ = client.Close() })
 			target := uuid.NewString()
 			image := "example.invalid/app@sha256:" + strings.Repeat("a", 64)
-			seed := checkpointSourceFixture(t, image)
+			seed := checkpointPolicyFixture(t, image, "", policy)
 			original, err := rt.Import(ctx, seed.Path, target)
 			if err != nil {
 				t.Fatal(err)
 			}
 			originalID := original.ID()
-			artifacts := checkpoint.Artifacts{Root: filepath.Join(home, "work", "archives")}
+			artifacts := checkpoint.Artifacts{Root: filepath.Join(home, "work", "archives"), CheckDisk: func(path string) error { return ValidateDiskPolicy(path, policy) }}
 			ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: target, ArcPath: "gs://archives/" + uuid.NewString() + ".boxlite"}
 			store := &nativeArchiveStore{}
 			artifact, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
@@ -663,7 +736,25 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 			if err != nil {
 				t.Fatal(err)
 			}
-			request := checkpoint.RestoreRequest{OperationID: uuid.NewString(), Sequence: 1, Target: target, Mode: "recover", Archive: artifact, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": target}}
+			request := checkpoint.RestoreRequest{Outbound: policy, OperationID: uuid.NewString(), Sequence: 1, Target: target, Mode: "recover", Archive: artifact, PlatformEnv: map[string]string{"BOXLITE_BOX_ID": target}}
+			if scenario == "sealed-download" {
+				store.onDownload = func() {
+					client.mu.Lock()
+					defer client.mu.Unlock()
+					client.sealAdmissionsLocked()
+				}
+				_, err := client.RestoreCheckpoint(ctx, request, uuid.NewString(), artifacts, store)
+				if !sdk.IsStopped(err) || store.downloads != 1 {
+					t.Errorf("expected stopped during download, got %v after %d downloads", err, store.downloads)
+				}
+				if _, err := rt.GetInfo(ctx, "checkpoint-"+request.OperationID); !sdk.IsNotFound(err) {
+					t.Errorf("candidate created after shutdown: %v", err)
+				}
+				if info, err := rt.GetInfo(ctx, target); err != nil || info.ID != originalID {
+					t.Errorf("predecessor changed: %#v %v", info, err)
+				}
+				return
+			}
 			result, err := client.RestoreCheckpoint(ctx, request, uuid.NewString(), artifacts, store)
 			if corrupt {
 				if err == nil {
@@ -706,6 +797,9 @@ func TestCheckpointNativeRestoreKeepsFailedImportAndPersistsReplacement(t *testi
 			info, err = client.nativeBoxInfo(ctx, target)
 			if err != nil || info.ID != result.NativeID {
 				t.Fatalf("restart lost mapping: %#v %v", info, err)
+			}
+			if policy != nil && !policy.Matches(info.Network) {
+				t.Fatalf("restart lost outbound policy: %#v", info.Network)
 			}
 			replay, err := client.RestoreCheckpoint(ctx, request, uuid.NewString(), artifacts, store)
 			if err != nil || replay.NativeID != result.NativeID || store.downloads != 1 {

@@ -29,7 +29,7 @@ func (p *outboundPolicyController) compile(ctx context.Context, policy outboundP
 	if err != nil {
 		return nil, err
 	}
-	if err := p.transport.link.configure(ctx, dialer, previous); err != nil {
+	if err := p.transport.link.configure(ctx, dialer, previous, policy.Mode == "disabled"); err != nil {
 		return nil, err
 	}
 	return &outboundSnapshot{policy: policy, filter: filter, dialer: dialer}, nil

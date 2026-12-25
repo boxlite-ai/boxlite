@@ -100,6 +100,7 @@ async fn import_box_inner(
             let outbound = mem.outbound_disabled.then_some(OutboundNetworkConfig {
                 mode: NetworkMode::Disabled,
                 allow_net: Vec::new(),
+                deny_net: None,
             });
             Some((cid, outbound, mem.guest_rootfs_checksum.is_some()))
         }

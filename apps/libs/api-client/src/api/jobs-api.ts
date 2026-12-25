@@ -37,7 +37,7 @@ import type { UpdateJobStatus } from '../models';
 export const JobsApiAxiosParamCreator = function (configuration?: Configuration) {
     return {
         /**
-         * 
+         * Pass worker capabilities as a comma-separated string in options.params.capabilities.
          * @summary Get job details
          * @param {string} jobId ID of the job
          * @param {*} [options] Override http request option.
@@ -77,7 +77,7 @@ export const JobsApiAxiosParamCreator = function (configuration?: Configuration)
             };
         },
         /**
-         * Returns a paginated list of jobs for the runner, optionally filtered by status.
+         * Returns a paginated list of jobs for the runner, optionally filtered by status.  Pass worker capabilities as a comma-separated string in options.params.capabilities.
          * @summary List jobs for the runner
          * @param {number} [page] Page number of the results
          * @param {number} [limit] Maximum number of jobs to return (default: 100, max: 500)
@@ -247,7 +247,7 @@ export const JobsApiFp = function(configuration?: Configuration) {
     const localVarAxiosParamCreator = JobsApiAxiosParamCreator(configuration)
     return {
         /**
-         * 
+         * Pass worker capabilities as a comma-separated string in options.params.capabilities.
          * @summary Get job details
          * @param {string} jobId ID of the job
          * @param {*} [options] Override http request option.
@@ -260,7 +260,7 @@ export const JobsApiFp = function(configuration?: Configuration) {
             return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
         },
         /**
-         * Returns a paginated list of jobs for the runner, optionally filtered by status.
+         * Returns a paginated list of jobs for the runner, optionally filtered by status.  Pass worker capabilities as a comma-separated string in options.params.capabilities.
          * @summary List jobs for the runner
          * @param {number} [page] Page number of the results
          * @param {number} [limit] Maximum number of jobs to return (default: 100, max: 500)
@@ -315,7 +315,7 @@ export const JobsApiFactory = function (configuration?: Configuration, basePath?
     const localVarFp = JobsApiFp(configuration)
     return {
         /**
-         * 
+         * Pass worker capabilities as a comma-separated string in options.params.capabilities.
          * @summary Get job details
          * @param {string} jobId ID of the job
          * @param {*} [options] Override http request option.
@@ -325,7 +325,7 @@ export const JobsApiFactory = function (configuration?: Configuration, basePath?
             return localVarFp.getJob(jobId, options).then((request) => request(axios, basePath));
         },
         /**
-         * Returns a paginated list of jobs for the runner, optionally filtered by status.
+         * Returns a paginated list of jobs for the runner, optionally filtered by status.  Pass worker capabilities as a comma-separated string in options.params.capabilities.
          * @summary List jobs for the runner
          * @param {number} [page] Page number of the results
          * @param {number} [limit] Maximum number of jobs to return (default: 100, max: 500)
@@ -369,7 +369,7 @@ export const JobsApiFactory = function (configuration?: Configuration, basePath?
  */
 export class JobsApi extends BaseAPI {
     /**
-     * 
+     * Pass worker capabilities as a comma-separated string in options.params.capabilities.
      * @summary Get job details
      * @param {string} jobId ID of the job
      * @param {*} [options] Override http request option.
@@ -380,7 +380,7 @@ export class JobsApi extends BaseAPI {
     }
 
     /**
-     * Returns a paginated list of jobs for the runner, optionally filtered by status.
+     * Returns a paginated list of jobs for the runner, optionally filtered by status.  Pass worker capabilities as a comma-separated string in options.params.capabilities.
      * @summary List jobs for the runner
      * @param {number} [page] Page number of the results
      * @param {number} [limit] Maximum number of jobs to return (default: 100, max: 500)

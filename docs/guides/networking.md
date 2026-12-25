@@ -7,24 +7,29 @@ Create boxes with a network policy, then replace either direction through `box.n
 ### Updating a running box
 
 Each `update_*` method replaces one complete direction; it never patches. The other direction is unchanged.
-Enabled outbound with an empty allowlist removes restrictions; disabled stops
-network traffic and replaces the list with an empty list. Omitted outbound rules
-use the default empty list; update methods do not merge or restore earlier rules.
+Enabled outbound with no rules permits ordinary egress. Disabled mode blocks traffic and requires an empty allowlist.
 An inbound allowlist is unsupported.
+
+An omitted allowlist means an empty list. Send the denials you want to keep on each replacement.
+If denials are active or saved, omitting the deny list can cause the update to fail.
+
+Use an explicit empty deny list to clear all denials. Python `None` and Node `undefined` omit the field.
 
 ```python
 await box.network.update_inbound(boxlite.InboundNetworkSpec(mode="enabled"))
 await box.network.update_outbound(
-    boxlite.OutboundNetworkSpec(mode="enabled", allow_net=["*.example.com"])
+    boxlite.OutboundNetworkSpec(
+        mode="enabled", allow_net=["*.example.com"], deny_net=["private.example.com:443"]
+    )
 )
-await box.network.update_outbound(boxlite.OutboundNetworkSpec(mode="enabled"))  # default empty list
+await box.network.update_outbound(boxlite.OutboundNetworkSpec(mode="enabled", deny_net=[]))
 ```
 
 Python's synchronous API uses the same methods without `await`. Node uses
-`box.network.updateInbound(spec)` and `updateOutbound(spec)`, with `allowNet`.
+`box.network.updateInbound(spec)` and `updateOutbound(spec)`, with `allowNet` and `denyNet`.
 Rust uses `box.network().update_outbound(OutboundNetworkConfig { ... }).await`.
 
-| SDK | Inbound parameter | Outbound parameter | Empty outbound list |
+| SDK | Inbound parameter | Outbound parameter | Empty allowlist |
 | --- | --- | --- | --- |
 | Python | `InboundNetworkSpec` | `OutboundNetworkSpec` | Omit `allow_net` or pass `[]` |
 | Node | `InboundNetworkSpec` | `OutboundNetworkSpec` | Omit `allowNet` or pass `[]` |
@@ -33,12 +38,14 @@ Rust uses `box.network().update_outbound(OutboundNetworkConfig { ... }).await`.
 | C/REST | JSON direction object | JSON direction object | Omit `allow_net` or pass `[]` |
 
 Rust keeps `allow_net: Vec<String>` in `OutboundNetworkConfig`.
-To re-enable with restrictions, supply the complete desired list again:
+To re-enable a suspended Box, supply the intended allows and preserve its saved exclusions.
 
 ```rust
+let saved = box_handle.info().await?.network.ok_or("missing network policy")?;
 box_handle.network().update_outbound(OutboundNetworkConfig {
     mode: NetworkMode::Enabled,
     allow_net: vec!["example.com".into()],
+    deny_net: saved.outbound.deny_net,
 }).await?;
 ```
 
@@ -58,16 +65,17 @@ object such as `{"mode":"enabled","allow_net":["example.com"]}`.
 ```bash
 boxlite network inbound mybox enabled
 boxlite network outbound mybox enabled --allow-net '*.example.com' --allow-net 10.0.0.0/8
-boxlite network outbound mybox enabled  # default empty list: unrestricted
+boxlite network outbound mybox enabled --allow-net '*.example.com' --deny-net 'private.example.com:443'
+boxlite network outbound mybox enabled --clear-deny-net
 boxlite network outbound mybox disabled
 boxlite inspect mybox
 ```
 
 | Contract | Behavior |
 | --- | --- |
-| Replacement | No implicit append; repeat `--allow-net` once per rule. |
+| Replacement | Repeat `--allow-net` and `--deny-net` once per rule. Use `--clear-deny-net` alone for the deny list on updates. |
 | Default list | Omit `--allow-net` to replace with an empty list. |
-| Rules | Exact hostname, wildcard hostname, IPv4 or IPv4 CIDR; no CSV. |
+| Rules | Up to 64 entries per list, including duplicates. Use hostnames, wildcard subdomains, IP addresses or CIDRs, optionally with a port. |
 | Invalid combinations | Reject inbound allowlists, disabled outbound with any `--allow-net`, and empty rules such as `''`. |
 | Local/serve outbound | Requires a running box created with networking enabled. |
 | Local inbound | Unsupported; inbound visibility is enforced by the cloud proxy. |
@@ -121,25 +129,91 @@ Persisting the replacement does not retain a separate list for later re-enabling
 Normal restart uses the latest saved policy. Defaults here mean an empty outbound
 allowlist, not a lookup of earlier, organization, or system configuration.
 
-### Creating with an allowlist
+### Creating with outbound rules
 
 Creation uses the same repeated-rule syntax:
 
 ```bash
-boxlite create --name mybox --allow-net '10.0.0.0/16' --allow-net 'openai.com' alpine:latest
+boxlite create --name mybox --allow-net '10.0.0.0/16' --allow-net 'openai.com' --deny-net '10.0.0.5:443' alpine:latest
 boxlite start mybox
 ```
 
-`--allow-net` implies enabled networking. Creation defaults remain enabled
-outbound with an empty list and disabled inbound. Creation with `--network
-disabled` cannot include rules because it provisions no NIC.
+Both `boxlite create` and `boxlite run` accept repeated rules. With no network flags, outbound is enabled and inbound is disabled.
+A Box created with `--network disabled` has no NIC and cannot use an allowlist.
 
-Creation and updates accept the same rules: hostnames, `*.` wildcard hostnames,
-IPv4 addresses and IPv4 CIDRs, with surrounding spaces trimmed. Both reject
-anything else, such as `''`, `example.com:443` or `a.com,b.com`, so every saved
-list can be re-sent as an update. Start and import do not recheck rules, so boxes and archives saved by
-older releases keep working; replace such a list with a valid one before
-updating it.
+Local creation and replacement accept [destination rules](#local-rust-destination-rules)
+such as `example.com:443`. Empty strings and comma-separated entries are invalid.
+Surrounding spaces count toward the size limit but are ignored when matching.
+
+Restart and import preserve historical rules. For example, an older saved
+`api.example.com:8443` can still mean a bare hostname. Resubmitting it as a
+new rule grants access on 8443 instead.
+
+Cloud requires a v2 Runner advertising `extended-outbound` for denies,
+ports, IPv6 rules or more than ten allows. When a warm Box is assigned,
+the Runner applies the policy before delivery. Connections already
+established during warmup can continue.
+
+Native IPv6 in either list also requires `extended_dual_stack`. A mapped
+address such as `::ffff:192.0.2.1` follows IPv4 policy.
+
+If a warm Box cannot apply a native rule, the API retires that candidate
+and tries direct placement on a compatible Runner. If none is available,
+creation fails. Updating an existing IPv4-only Box with a native IPv6
+rule fails and keeps the previous policy.
+
+A temporary loss of the host IPv6 route blocks new native connections.
+The Guest can keep using IPv4. A stopped Box that requires IPv6 waits
+for an eligible Runner before starting.
+
+Exporting a stopped disk and uploading its archive need no live Guest
+route. Import and restore still check the destination Runner. For
+example, you can export an IPv6 Box from a host that lost its route,
+but cannot start the restored Box on an IPv4-only host.
+
+On managed GCP Runners, platform restrictions take precedence over user
+allows and TLS secret routes. The Guest cannot dial metadata, private
+services, Runner addresses or the managed IPv6 subnet directly. The
+filter also blocks the private and restricted Google API ranges over
+both IPv4 and IPv6.
+
+Gateway DNS remains available. See [Runner networking](../../apps/infra/docs/runners.md#runner-networking).
+
+Use `network.outbound.deny_net` on REST creation and `deny_net` alongside
+`mode` and `allow_net` on PUT. Read the current lists from Box details.
+Send `[]` to clear denials explicitly.
+
+### Reading and editing rules
+
+Cloud Dashboard shows saved outbound rules in a read-only section under **Box details → Network**.
+Use the CLI, SDK or REST API to change the policy.
+In `boxlite inspect`, `DenyNet` appears under outbound when present.
+
+In the local Serve console, enter comma-separated destinations on the Network page.
+Select **Clear all denials on apply** to remove the last denial.
+If outbound saves but inbound fails, retry only inbound. The saved clear stays in effect.
+If outbound fails, check the current rules before selecting clear again.
+
+Some historical rules include a port that startup ignored.
+Serve displays those rules separately until you choose **Replace outbound rules**.
+Re-entering the same text applies the specified port, so check the intended destinations first.
+
+When creating a Box, set Python `network.outbound.deny_net` or Node `network.outbound.denyNet`.
+The reference server rejects extended rules.
+
+### Reusing a named Box
+
+The REST client shared by Rust, Python and Node checks a named Box before reusing it when you supply
+`deny_net`, ports, IPv6 rules or more than ten allows. The name, Box ID,
+mode and ordered rules must identify a matching policy. For example, an
+unrestricted Box cannot satisfy a request for only `api.example.com:443`.
+
+An empty denial list can be omitted for plain rules. A saved port or IPv6
+rule needs the explicit marker to distinguish it from historical rules.
+If verification fails, `get_or_create` returns an error and leaves the Box unchanged.
+
+Older Dashboard or SDK versions that show only the allowlist can hide
+denials. Check the REST response before editing with those clients.
 
 ### Update paths
 
@@ -153,8 +227,74 @@ updating it.
 The previous policy is read for rollback if persistence fails; it is not merged
 into the requested replacement.
 
-Existing secret-host exceptions and DNS behavior under an enabled allowlist
-remain unchanged. Hostname rules inspect HTTP Host/TLS SNI; UDP needs an IP/CIDR rule.
+### Local Rust destination rules
+
+On creation set `BoxOptions.network` and its sibling `BoxOptions.deny_net`.
+Read the saved lists through `box_handle.info().await?.network`. To allow a subnet except for one destination port, replace both lists together.
+
+```rust
+box_handle.network().update_outbound(OutboundNetworkConfig {
+    mode: NetworkMode::Enabled,
+    allow_net: vec!["192.0.2.0/24".into()],
+    deny_net: Some(vec!["192.0.2.8:443".into()]),
+}).await?;
+```
+
+This blocks fresh TCP and UDP flows to port 443 at that address, while permitting port 8443. Existing flows keep their original route.
+With an empty allowlist the deny list still applies.
+
+Use `Some(vec![])` to clear denies. Omitting the field during an update fails if saved or live denies exist or the network state is uncertain.
+When constructing Rust structs explicitly, use `None` for omitted creation or update denies and handle both `None` and `Some(vec![])` when reading `OutboundNetworkInfo.deny_net`.
+
+Rust details return `Option<Vec<String>>`. A port or IPv6 allow saved without
+denials has `Some(vec![])`, while historical entries omit the field.
+
+On Serve, send `network.outbound.deny_net` on creation and `deny_net` on
+the outbound PUT. Read saved rules in Box details or `Network.Outbound.DenyNet`
+in CLI inspect. An ordinary explicit clear can return `[]` on PUT and omit
+the field in saved details.
+
+The replacement and its rollback each have a 65,536-byte JSON limit.
+A policy omitting the deny list must fit in 65,522 bytes to leave room
+for an explicit clear on rollback.
+
+Each list accepts up to 64 entries, counting duplicates. Specify an address, CIDR, ASCII hostname or subdomain wildcard such as `*.example.org`.
+An optional port ranges from 1 to 65535.
+
+Bracket IPv6 when adding a port, as in `[2001:db8::/32]:443`. Parsing IPv6 rules does not enable guest IPv6.
+
+For local development set `BOXLITE_GUEST_DUAL_STACK=1` in the host environment
+before starting BoxLite. Use a kernel with IPv6 enabled and the matching
+Guest and shim.
+
+Startup checks the Guest address and default route before
+creating the container. Native outbound connections require public IPv6
+destinations and a working host IPv6 route. A successful DNS response
+with no AAAA records leaves the A records usable. A failed lookup is
+distinct from a successful empty answer.
+
+Disabling outbound invalidates queued frames, including frames waiting
+for bandwidth. A write already admitted to the link can finish. Enabling
+outbound again cannot revive discarded frames.
+
+| Time | Action | Delivery |
+| --- | --- | --- |
+| 1 | The link admits write A while reply B waits in a queue. | A can finish. |
+| 2 | Outbound is disabled. | B loses permission to reach the Guest. |
+| 3 | Outbound is enabled and reply C arrives. | C can reach the Guest. B stays blocked. |
+
+Changing rules while outbound stays enabled preserves the current
+delivery interval, so B can still reach the Guest.
+
+A bare name grants HTTP on 80 and TLS on 443. A name with a port grants either protocol on that destination port.
+
+A wildcard excludes the apex. Matching uses the initial HTTP Host or TLS SNI, so later requests and encrypted inner names are outside this check.
+
+A bare name denial applies on every port. Where a name denial applies, missing or ambiguous names block TCP and UDP cannot pass, including QUIC.
+An IP grant in that case also requires the observed name to resolve to the actual address.
+
+A configured secret grants its TLS route on port 443 unless denied. Under filtering, resolving a name to a private address requires an explicit address grant for the same port.
+Enabled networking keeps the gateway DNS and DHCP services available.
 
 ## Network modes
 
@@ -288,7 +428,7 @@ async with boxlite.SimpleBox(image="alpine:latest") as box:
 
 `host.boxlite.internal` is a built-in BoxLite hostname that resolves to the
 host loopback proxy address. It is not a Docker compatibility alias.
-Security note: with an empty `allow_net`, any service bound to host loopback is
+Security note: with both lists empty, any service bound to host loopback is
 reachable from inside the box. A non-empty `allow_net` must list
 `"192.168.127.254"`, or a CIDR covering it, for the alias to be reachable.
 

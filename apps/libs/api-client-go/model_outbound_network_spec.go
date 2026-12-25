@@ -23,8 +23,10 @@ var _ MappedNullable = &OutboundNetworkSpec{}
 type OutboundNetworkSpec struct {
 	// Whether the guest may reach out
 	Mode NetworkMode `json:"mode"`
-	// Outbound allowlist in force; empty means unrestricted egress
+	// Allowed destinations. An empty list still honors exclusions.
 	AllowNet []string `json:"allow_net"`
+	// Denied destinations take precedence over allowed ones.
+	DenyNet []string `json:"deny_net,omitempty"`
 	AdditionalProperties map[string]interface{}
 }
 
@@ -97,6 +99,38 @@ func (o *OutboundNetworkSpec) SetAllowNet(v []string) {
 	o.AllowNet = v
 }
 
+// GetDenyNet returns the DenyNet field value if set, zero value otherwise.
+func (o *OutboundNetworkSpec) GetDenyNet() []string {
+	if o == nil || IsNil(o.DenyNet) {
+		var ret []string
+		return ret
+	}
+	return o.DenyNet
+}
+
+// GetDenyNetOk returns a tuple with the DenyNet field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *OutboundNetworkSpec) GetDenyNetOk() ([]string, bool) {
+	if o == nil || IsNil(o.DenyNet) {
+		return nil, false
+	}
+	return o.DenyNet, true
+}
+
+// HasDenyNet returns a boolean if a field has been set.
+func (o *OutboundNetworkSpec) HasDenyNet() bool {
+	if o != nil && !IsNil(o.DenyNet) {
+		return true
+	}
+
+	return false
+}
+
+// SetDenyNet gets a reference to the given []string and assigns it to the DenyNet field.
+func (o *OutboundNetworkSpec) SetDenyNet(v []string) {
+	o.DenyNet = v
+}
+
 func (o OutboundNetworkSpec) MarshalJSON() ([]byte, error) {
 	toSerialize,err := o.ToMap()
 	if err != nil {
@@ -109,6 +143,9 @@ func (o OutboundNetworkSpec) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["mode"] = o.Mode
 	toSerialize["allow_net"] = o.AllowNet
+	if !IsNil(o.DenyNet) {
+		toSerialize["deny_net"] = o.DenyNet
+	}
 
 	for key, value := range o.AdditionalProperties {
 		toSerialize[key] = value
@@ -155,6 +192,7 @@ func (o *OutboundNetworkSpec) UnmarshalJSON(data []byte) (err error) {
 	if err = json.Unmarshal(data, &additionalProperties); err == nil {
 		delete(additionalProperties, "mode")
 		delete(additionalProperties, "allow_net")
+		delete(additionalProperties, "deny_net")
 		o.AdditionalProperties = additionalProperties
 	}
 

@@ -128,9 +128,10 @@ func nativeRules(filter *AllowNetFilter) bool {
 	return false
 }
 
-func (l *guestLink) configure(ctx context.Context, d *egressDialer, previous *outboundSnapshot) error {
-	native := nativeRules(d.filter)
-	if (native || (previous != nil && nativeRules(previous.filter))) &&
+func (l *guestLink) configure(ctx context.Context, d *egressDialer, previous *outboundSnapshot, disabled bool) error {
+	native := !disabled && nativeRules(d.filter)
+	// Closing the NIC must remain possible after the host loses its IPv6 route.
+	if !disabled && (native || (previous != nil && nativeRules(previous.filter))) &&
 		(l == nil || l.launch == nil || (previous != nil && !l.confirmed.Load()) || !l.guard.supportsIPv6(ctx, controlScans)) {
 		return fmt.Errorf("native IPv6 requires a dual-stack guest link")
 	}

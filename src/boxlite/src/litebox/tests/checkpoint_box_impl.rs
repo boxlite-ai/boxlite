@@ -584,6 +584,48 @@ async fn checkpoint_propagates_shim_shutdown_error() {
 }
 
 #[tokio::test]
+async fn full_checkpoint_rejects_disabled_marked_policy_before_projection() {
+    use crate::runtime::options::{NetworkMode, OutboundNetworkConfig};
+
+    for rules in [vec![], vec!["192.0.2.1:443".to_string()]] {
+        let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+        let bx = &fixture.box_impl;
+        {
+            let mut state = bx.state.write();
+            state.set_pid(Some(std::process::id()));
+            bx.runtime.box_manager.save_box(bx.id(), &state).unwrap();
+            let policy = OutboundNetworkConfig {
+                mode: NetworkMode::Disabled,
+                allow_net: Vec::new(),
+                deny_net: Some(rules),
+            };
+            bx.runtime
+                .box_manager
+                .save_outbound(bx.id(), &policy)
+                .unwrap();
+            assert_eq!(
+                bx.runtime
+                    .box_manager
+                    .update_box(bx.id())
+                    .unwrap()
+                    .outbound_policy
+                    .as_ref(),
+                Some(&policy)
+            );
+        }
+        let error = bx
+            .capture_full_checkpoint_with_platform("linux-x86_64-kvm")
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&error, BoxliteError::Unsupported(message) if message.contains("extended outbound")),
+            "{error:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn full_checkpoint_capture_rejects_pending_outbound_revision() {
     let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
     {
@@ -763,6 +805,7 @@ async fn do_export_full_finalize_and_import_round_trip() {
         outbound_policy: Some(OutboundNetworkConfig {
             mode: NetworkMode::Disabled,
             allow_net: Vec::new(),
+            deny_net: None,
         }),
     };
     let out_dir = tempfile::tempdir().unwrap();

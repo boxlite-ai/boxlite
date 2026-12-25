@@ -473,6 +473,32 @@ impl BoxStore {
         ))?)
     }
 
+    /// Read the memory latch and provenance in the same snapshot. Cleanup
+    /// only needs ownership, so it can still use matches_restore independently.
+    #[cfg(any(test, feature = "runner-internal"))]
+    pub(crate) fn restore_pending(&self, id: &BoxID, key: &str) -> BoxliteResult<Option<bool>> {
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.db.conn();
+        let state: Option<String> = db_err!(
+            conn.query_row(
+                "SELECT s.json FROM box_config c JOIN box_state s ON s.id = c.id
+             WHERE c.id = ?1 AND json_extract(c.json, '$.restore_key') = ?2",
+                params![id, key],
+                |row| row.get(0),
+            )
+            .optional()
+        )?;
+        state
+            .map(|raw| {
+                serde_json::from_str::<BoxState>(&raw)
+                    .map(|state| state.pending_memory_restore)
+                    .map_err(|e| BoxliteError::Storage(format!("invalid restore state: {e}")))
+            })
+            .transpose()
+    }
+
     pub(crate) fn save_with_origin(
         &self,
         config: &BoxConfig,
@@ -1101,6 +1127,7 @@ mod tests {
         let mut stale = BoxState::new();
         store.save(&config, &stale).unwrap();
         let policy = OutboundNetworkConfig {
+            deny_net: None,
             mode: NetworkMode::Enabled,
             allow_net: vec!["example.com".into()],
         };
@@ -1204,6 +1231,21 @@ mod tests {
         assert!(store.matches_restore(&config.id, "target/1/op").unwrap());
         assert!(!store.matches_restore(&config.id, "other/1/op").unwrap());
         assert!(!store.matches_restore(&config.id, "target/2/op").unwrap());
+        assert_eq!(
+            store.restore_pending(&config.id, "target/1/op").unwrap(),
+            Some(false)
+        );
+        let mut pending = state;
+        pending.pending_memory_restore = true;
+        store.update_state(TEST_ID_1, &pending).unwrap();
+        assert_eq!(
+            store.restore_pending(&config.id, "target/1/op").unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            store.restore_pending(&config.id, "target/2/op").unwrap(),
+            None
+        );
     }
 
     #[test]

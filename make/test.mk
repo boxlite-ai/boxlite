@@ -545,6 +545,11 @@ test\:integration\:rust: $(if $(SETUP_DONE),,runtime\:debug test\:warm-cache\:ru
 			$(CARGOTEST_FILTER); \
 	fi
 
+# Controlled dual-stack peers and the Runner share the same test host.
+PHONY_TARGETS += test\:integration\:dual-stack
+test\:integration\:dual-stack: $(if $(SETUP_DONE),,runtime\:debug)
+	@cargo test -p boxlite --features krun,gvproxy,native,rest --test dual_stack -- --ignored --nocapture
+
 # Explicit opt-in: these ignored tests must execute, not merely match FILTER.
 test\:integration\:lifecycle-race: $(if $(SETUP_DONE),,runtime\:debug)
 	@test -n "$$BOXLITE_REPRO_ROOTFS" -a -d "$$BOXLITE_REPRO_ROOTFS" || { \

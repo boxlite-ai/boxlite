@@ -16,12 +16,26 @@ import (
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
 )
 
-func (e *Executor) reportJobStatus(ctx context.Context, job *apiclient.Job, update *apiclient.UpdateJobStatus) error {
-	updatedAt, timestampErr := time.Parse(time.RFC3339Nano, job.GetUpdatedAt())
-	if timestampErr == nil {
-		// Match JobService's ten-minute stale threshold, allowing clock skew.
+// Match JobService's ten-minute stale threshold, allowing clock skew.
+func jobDeadline(job *apiclient.Job) time.Time {
+	if job == nil {
+		return time.Time{}
+	}
+	updatedAt, err := time.Parse(time.RFC3339Nano, job.GetUpdatedAt())
+	if err != nil {
+		return time.Time{}
+	}
+	return updatedAt.Add(10*time.Minute - 5*time.Second)
+}
+
+func (e *Executor) reportJobStatus(ctx context.Context, job *apiclient.Job, update *apiclient.UpdateJobStatus, result *jobResult) error {
+	deadline := result.reportBy
+	if deadline.IsZero() {
+		deadline = jobDeadline(job)
+	}
+	if !deadline.IsZero() {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, updatedAt.Add(10*time.Minute-5*time.Second))
+		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
 
@@ -34,14 +48,35 @@ func (e *Executor) reportJobStatus(ctx context.Context, job *apiclient.Job, upda
 			return context.DeadlineExceeded
 		}
 
-		requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		persisted, response, err := e.client.JobsAPI.UpdateJobStatus(requestCtx, job.GetId()).UpdateJobStatus(*update).Execute()
-		cancel()
+		var response *http.Response
+		var err error
+		if result.startup != nil {
+			if err = e.confirmStartup(ctx, job.Id, result.startup); err != nil {
+				temporary, ok := err.(*assignmentUnavailable)
+				if !ok {
+					return err
+				}
+				response = temporary.response
+			}
+		}
+		var persisted *apiclient.Job
+		if err == nil {
+			requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			persisted, response, err = e.client.JobsAPI.UpdateJobStatus(requestCtx, job.GetId()).UpdateJobStatus(*update).Execute()
+			cancel()
+		}
 		if err == nil {
 			if job.Type == apiclient.JOBTYPE_EXPORT_BOX && update.Status == apiclient.JOBSTATUS_COMPLETED &&
 				(persisted == nil || persisted.Id != job.Id || persisted.Type != job.Type || persisted.Status != update.Status ||
 					persisted.ResourceType != job.ResourceType || persisted.ResourceId != job.ResourceId) {
 				return fmt.Errorf("API did not confirm migration export %s", job.Id)
+			}
+			// Only the private claim result can change. Cached terminal reports
+			// retain the deadline even if redelivery carries another timestamp.
+			if update.Status == apiclient.JOBSTATUS_IN_PROGRESS {
+				if refreshed := jobDeadline(persisted); !refreshed.IsZero() {
+					result.reportBy = refreshed
+				}
 			}
 			return nil
 		}
@@ -51,8 +86,8 @@ func (e *Executor) reportJobStatus(ctx context.Context, job *apiclient.Job, upda
 		if response != nil && response.StatusCode >= http.StatusBadRequest && response.StatusCode < http.StatusInternalServerError && response.StatusCode != http.StatusTooManyRequests {
 			return fmt.Errorf("HTTP %d: %w", response.StatusCode, err)
 		}
-		if timestampErr != nil {
-			return fmt.Errorf("job status retries require valid updatedAt: %v; request failed: %w", timestampErr, err)
+		if deadline.IsZero() {
+			return fmt.Errorf("job status retries require valid updatedAt: %w", err)
 		}
 
 		delay := jobStatusRetryDelay(response, backoff)

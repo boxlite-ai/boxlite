@@ -339,6 +339,7 @@ with (root / "calls.jsonl").open("a") as output:
                     "image catalog",
                     "registry logins",
                     "native box privilege metadata",
+                    "outbound REST requests",
                     "box.ssh over a REST transport",
                     "SimpleBox.ssh over a REST transport",
                     "checkpoint native methods reject an unwrapped receiver",
