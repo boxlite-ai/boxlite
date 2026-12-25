@@ -1949,12 +1949,19 @@ func (c *Client) runtimeBoxIDs(ctx context.Context) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
+	return liveBoxIDSet(infos), nil
+}
+
+// liveBoxIDSet folds runtime box infos into the liveness set the prune
+// consults: records are keyed by the public ID, which checkpoint publishing
+// keeps as the name, so both identifiers count as live.
+func liveBoxIDSet(infos []boxlite.BoxInfo) map[string]bool {
 	live := make(map[string]bool, len(infos)*2)
 	for _, info := range infos {
 		live[info.ID] = true
 		live[info.Name] = true
 	}
-	return live, nil
+	return live
 }
 
 // pruneStaleVolumeMountRecords deletes every record whose Box no longer
