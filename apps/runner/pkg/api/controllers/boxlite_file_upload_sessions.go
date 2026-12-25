@@ -376,7 +376,7 @@ func (m *FileUploadSessions) append(ctx *gin.Context) {
 			respondUploadError(ctx, finishErr)
 		case finishErr != nil && !errors.Is(finishErr, context.Canceled):
 			respondUploadError(ctx, finishErr)
-		case errors.Is(readErr, os.ErrDeadlineExceeded):
+		case errors.Is(readErr, os.ErrDeadlineExceeded), errors.Is(readErr, context.DeadlineExceeded):
 			respondUploadError(ctx, context.DeadlineExceeded)
 		default:
 			respondError(ctx, http.StatusBadRequest, "incomplete upload chunk", "InvalidArgumentError", "incomplete_upload_chunk")

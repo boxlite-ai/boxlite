@@ -105,6 +105,7 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
     state: 'creating',
     sourceBoxId: 'box-1',
     sourceRunnerId: 'runner-1',
+    environment: { outboundEnabled: true },
     sourceCpuModel: 'Intel Xeon',
     sourceCpuFingerprint: 'fp-1',
     sourceState: 'STOPPED',

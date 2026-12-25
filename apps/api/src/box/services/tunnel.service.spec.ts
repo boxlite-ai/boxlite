@@ -112,11 +112,17 @@ describe('TunnelService', () => {
     expect(builder.andWhere).toHaveBeenCalledWith('box.inboundEnabled = true')
   })
 
+  it('does not grant access from a cached tunnel without admission evidence', async () => {
+    const { service, redis } = makeService()
+    redis.get.mockResolvedValueOnce(JSON.stringify({ organizationId: 'org-1', accessMode: 'public' }))
+    await expect(service.isPublicAccessAllowed('AbCdEf123456', 3000)).resolves.toBe(false)
+  })
+
   it('caches both lookups briefly and answers from the cache', async () => {
     const { service, repository, redis } = makeService()
     const { service: cachedService, repository: cachedRepository, redis: cachedRedis } = makeService()
     cachedRedis.get
-      .mockResolvedValueOnce(JSON.stringify({ organizationId: 'org-1', accessMode: 'public' }))
+      .mockResolvedValueOnce(JSON.stringify({ admitted: true, organizationId: 'org-1', accessMode: 'public' }))
       .mockResolvedValueOnce('null')
 
     await expect(service.isPublicAccessAllowed('AbCdEf123456', 3000)).resolves.toBe(false)

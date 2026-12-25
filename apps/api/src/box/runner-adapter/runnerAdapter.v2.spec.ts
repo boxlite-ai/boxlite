@@ -421,6 +421,14 @@ describe('RunnerAdapterV2 boxInfo', () => {
   // durable in the job row, so the row is the source of truth. Fabricating
   // CREATING here parks a failed create in the start wait loop until the
   // fifteen-minute activity timeout buries the runner's real failure reason.
+  it('recovers a failed extended start when the status write outlives the handler', async () => {
+    const failed = job(JobStatus.FAILED)
+    failed.type = JobType.START_BOX
+    failed.payload = JSON.stringify({ outbound: { mode: 'enabled', allow_net: [], deny_net: ['example.com'] } })
+    const { adapter } = makeAdapter(BoxState.STARTING, null, failed)
+    await expect(adapter.boxInfo('box-1')).resolves.toMatchObject({ state: BoxState.ERROR })
+  })
+
   it('reports the box row state for a terminal FAILED CREATE_BOX job', async () => {
     const { adapter } = makeAdapter(BoxState.ERROR, null, job(JobStatus.FAILED))
 
