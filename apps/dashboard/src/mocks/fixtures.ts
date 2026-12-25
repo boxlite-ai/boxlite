@@ -84,6 +84,7 @@ export function buildMockConfig(billingApiUrl: string): BoxliteConfiguration {
       audience: 'https://mock.local/api',
     },
     linkedAccountsEnabled: false,
+    agentsConsoleEnabled: true,
     announcements: {},
     proxyTemplateUrl: 'https://mock.local',
     dashboardUrl: 'http://localhost:3000',

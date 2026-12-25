@@ -2,6 +2,7 @@
 import { CheckpointGlyph } from './CheckpointGlyph'
 import {
   AgentApp,
+  Bot,
   Building2,
   Container,
   CreditCardIcon,
@@ -23,6 +24,7 @@ import './NavigationIcon.css'
 const GLYPHS = {
   box: Container,
   app: AgentApp,
+  agent: Bot,
   images: Layers,
   volume: HardDrive,
   domain: Globe,

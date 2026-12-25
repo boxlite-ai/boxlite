@@ -2404,60 +2404,102 @@ this check.
 Run the [cloud smoke test](../e2e/README.md#agents-console-rollout) to verify
 the organization list as well.
 
+**Agents** opens on a prompt. Describe a task, pick an account, and select **Start**.
+Each agent runs in its own Box.
 
-With Box write access, open **Agents → New agent**, choose a running Box
-with model credentials and select OpenCode. Send “Run pwd and report the path”.
-Check the reply, rename the session and reopen it.
+### Server endpoints
 
-### Guide a task
+The page reads the hosted agent routes above and these, which the API does not serve yet.
+Until it does, starting an agent and **Agent accounts** report an error, so keep the switch off outside development.
 
-- **Steer now** sends an immediate instruction. **Stop** interrupts the task.
-- In OpenCode, **Queue next** saves a follow-up. **Promote** moves it into
-  the active turn.
-- Ctrl+Enter or Command+Enter follows **Send** or **Queue next**. If the
-  button is disabled, the shortcut leaves the draft in place.
+| Route under `/v1/{organizationId}` | Use |
+| --- | --- |
+| `GET /agent-accounts` | The person's own accounts, their state and their models |
+| `POST /agent-accounts/{provider}/connect` | A sign-in address and, if the provider needs one, a one-time code |
+| `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | **Test** and **Remove** |
+| `POST /agent-starts`, `GET /agent-starts/{id}` | Start an agent, then follow its phase until `done` or `error` |
+| `POST /boxes/{boxId}/agent-account` | Give a running agent the renewed sign-in |
 
-### Find a session
+The Dashboard never receives an account's token. The person signs in on the provider's own page.
 
-Search by session, provider or Box. Counts reflect your search and the latest
-completed status scan.
+The server must enforce two rules when these routes ship. They keep one person's sign-in out of another person's Box:
 
-- **Recent** lists each session once, excluding closed sessions and deleted
-  Boxes. It includes stopped Boxes and sessions with unavailable status.
-- **Needs you** takes priority over **Working** when an agent is waiting
-  for input, even if another instruction is queued.
+- `GET /agents` may return `account` only to the person who started the agent. Without it the page never asks for a sign-in.
+- `POST /boxes/{boxId}/agent-account` must refuse anyone else.
 
-### Review a request
+### Radix versions
 
-Opening a session shows the pending request without sending a response.
-Review the requested file before choosing **Allow once** or **Deny**.
-If a response fails, check the latest status before retrying.
+assistant-ui brings its own, newer Radix packages. `apps/package.json` therefore lists `react-focus-scope`,
+`react-dismissable-layer` and `react-focus-guards` at the versions the Console's own dialogs and menus use.
 
-OpenCode accepts a text reply for a single string field with a key.
-Other forms require structured answers that the dashboard cannot send.
-If OpenCode rejects a reply, the dashboard shows the error without retrying.
+Without them Yarn installs several copies, and a menu inside a dialog loses focus to the dialog.
+Change them together with the other `@radix-ui` packages.
 
-Expand a command or tool to read its recorded details. A completed turn
-alone does not establish that a test passed. **Terminal** opens the selected
-running Box in a separate tab.
+### Preview sample agents
+
+`npm run start:mock` (from `apps/`) lists two sample agents, so you can review the page without a Box or an account.
+`src/mocks/agent-fixtures.ts` holds their records in the shapes the Runner forwards.
+
+| Agent | What it covers |
+| --- | --- |
+| OpenCode in `agile-otter` | A running turn with a plan, an edit, a failed command and a pending approval |
+| Codex in `web-api` | A finished turn with reasoning, a plan, file changes and a command |
+
+- **Start** walks through every phase and opens a sample agent. No agent runs, so a turn stays active until you select **Stop**.
+- The sample sign-in shows a made-up code and connects at once. It asks for nothing and stores nothing.
+- Samples exist only in mock mode and reset on reload.
+
+### Follow an agent
+
+Agents are grouped as **Needs input**, **Working**, **Idle** and **Failed**. An agent whose Box is asleep is idle.
+When a status read fails, the agent stays in its last known group until a read works again.
+
+| While the agent | Control | Effect |
+| --- | --- | --- |
+| Works | **Queue** (Enter) | Sends the message when the turn ends |
+| Works | **Send now** | The agent reads the message at its next step |
+| Works | **Stop** | Ends the turn; the conversation stays |
+| Waits for you | **Allow once**, **Deny**, or an answer | Carries on from there |
+| Sleeps | A message, or **Wake** | Starts the Box |
+
+- A reply appears while the agent writes it. The saved copy replaces it once the reply is complete.
+- A message that cannot be sent returns to the message field.
+- **Terminal** and **Preview** stay open while you switch views.
+- Codex has no queue and never asks for approval, so its commands run without one in its workspace sandbox.
+- Codex does not save a reply you stop. It stays on the page until the next turn or a reload.
+
+### When a Box stops
+
+The page listens to an agent only while it works, because an open event stream keeps the Box running.
+An idle or waiting agent's Box can therefore stop by itself, and the agent then shows as **Idle**.
+
+- History is saved in the Box, so a sleeping Box shows its conversation once it wakes.
+- If an approval was waiting, OpenCode asks for it again after the wake.
 
 ### Read history
 
-New activity keeps your reading position. Choose **Latest** to jump to the
-bottom or **Back** on a phone to return to your filtered list. Opening
-another session releases the event subscription and preserves history.
+`GET …/agents/{agentId}/turns` returns turns newest first, or oldest first with `order=asc`.
+Set `pageSize` to 1–100 (default 20) and pass `next_page_token` back as `pageToken`.
 
-For a running Box, open a session and select **Load earlier turns** to read
-older messages. Both providers use `GET …/agents/{agentId}/turns` (newest
-first or `order=asc` for oldest first, default 20, `pageSize` 1–100). Pass `next_page_token` back as
-`pageToken`. Each turn includes its items in chronological order. Read one
-turn with `GET …/agents/{agentId}/turns/{turnId}/items`. History stays in
-the Box. Codex reads a native thread snapshot (64 MiB maximum). OpenCode
-uses native message pages (16 MiB per page). If the service is offline or
-the read exceeds its limits, the page reports unavailable history.
+Each turn holds its items in order. `GET …/agents/{agentId}/turns/{turnId}/items` reads one turn.
 
-Renaming an OpenCode session updates its native title before saving the
-console label. If the second write fails, retry the same title. A change made
-directly in OpenCode does not refresh the saved label.
+History reads never wake a Box or start the agent's service. They fail with 502 while that service is down.
+The page then requests `GET …/agents/{agentId}` once, which starts it, and reads again.
 
-Codex labels are console-only. **Queue next** and **Promote** are OpenCode actions.
+That request counts as using the Box, so for an idle or waiting agent the page repeats a failed read only a few times.
+It then waits for **Try again** or for the person to come back to the tab.
+
+An approval or question comes from the status, so the person can answer it even then.
+
+Codex threads over 64 MiB and OpenCode pages over 16 MiB are refused.
+
+### Preview an app
+
+**Preview** lists the ports that something in the Box listens on. It opens nothing by itself.
+
+- **Make a public link** turns on inbound access for the Box and creates a public tunnel. Anyone with the link can open the app.
+- Turning on inbound access also opens the Box's earlier public links again, so the page says so first.
+- If only the link fails, inbound access stays on, and the page then shows it as on.
+- **Stop sharing** revokes the tunnel; inbound access stays on.
+- The API cannot list tunnels, so each browser remembers the links it made.
+- **Turn it off** revokes the port's tunnel when it was made elsewhere, including a private one.
