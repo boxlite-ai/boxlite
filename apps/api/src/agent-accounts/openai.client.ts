@@ -6,7 +6,15 @@ import { createRemoteJWKSet, jwtVerify } from 'jose'
 import { createHash } from 'node:crypto'
 
 /** OpenAI refused the credential, or its replacement was lost. Asking again with it cannot help. */
-export class CredentialRefused extends Error {}
+export class CredentialRefused extends Error {
+  /** `issued` is a refresh token that came with the refusal. Its session is still open at OpenAI. */
+  constructor(
+    message: string,
+    readonly issued?: string,
+  ) {
+    super(message)
+  }
+}
 
 export type Tokens = { access: string; refresh: string; idToken?: string; expiresIn: number }
 export type SignInAttempt = { clientId: string; redirectUri: string; verifier: string; nonce: string }
@@ -62,7 +70,7 @@ export class OpenAiClient {
       code_verifier: attempt.verifier,
       redirect_uri: attempt.redirectUri,
     })
-    if (!tokens.idToken) throw new CredentialRefused('no ID token')
+    if (!tokens.idToken) throw new CredentialRefused('no ID token', tokens.refresh)
     this.keys ??= createRemoteJWKSet(new URL(this.auth + '/.well-known/jwks.json'))
     const { payload } = await jwtVerify(tokens.idToken, this.keys, {
       issuer: this.auth,
@@ -70,9 +78,9 @@ export class OpenAiClient {
       algorithms: ['RS256'],
       requiredClaims: ['sub', 'exp'],
     }).catch(() => {
-      throw new CredentialRefused('ID token not valid')
+      throw new CredentialRefused('ID token not valid', tokens.refresh)
     })
-    if (payload.nonce !== attempt.nonce) throw new CredentialRefused('ID token from another sign-in')
+    if (payload.nonce !== attempt.nonce) throw new CredentialRefused('ID token from another sign-in', tokens.refresh)
     return { ...tokens, idToken: tokens.idToken, subject: payload.sub as string }
   }
 
@@ -148,9 +156,12 @@ export class OpenAiClient {
     if (response.status === 429 || response.status >= 500 || body?.error === 'invalid_client') throw unreachable()
     const { access_token, refresh_token, id_token, expires_in, scope } = body ?? {}
     if (!response.ok || typeof access_token !== 'string' || typeof refresh_token !== 'string')
-      throw new CredentialRefused(`token endpoint answered ${response.status}`)
+      throw new CredentialRefused(
+        `token endpoint answered ${response.status}`,
+        typeof refresh_token === 'string' ? refresh_token : undefined,
+      )
     if (typeof scope === 'string' && !scope.split(' ').includes(PLAN_USE))
-      throw new CredentialRefused('ChatGPT plan use was not allowed')
+      throw new CredentialRefused('ChatGPT plan use was not allowed', refresh_token)
     return {
       access: access_token,
       refresh: refresh_token,

@@ -6,6 +6,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { DataSource } from 'typeorm'
+import { PostgresQueryRunner } from 'typeorm/driver/postgres/PostgresQueryRunner'
 import { SealingKeys } from '../common/utils/sealed'
 import type { TypedConfigService } from '../config/typed-config.service'
 import { AddAgentAccounts1798203600000 } from '../migrations/pre-deploy/1798203600000-add-agent-accounts-migration'
@@ -28,6 +29,7 @@ class FakeOpenAi {
   valid = new Set<string>()
   scope = 'openid chatgpt.tokens.use.direct'
   audience?: string
+  withoutIdToken = false
   onRefresh: 'answer' | 'hang up' | 503 = 'answer'
   onRevoke = 200
   /** What `/models` answers to every credential, a renewed one too. */
@@ -100,7 +102,13 @@ class FakeOpenAi {
       .setAudience(this.audience ?? clientId)
       .setExpirationTime('1h')
       .sign(this.keys.privateKey)
-    return { access_token: access, refresh_token: refresh, id_token: idToken, expires_in: 3600, scope: this.scope }
+    return {
+      access_token: access,
+      refresh_token: refresh,
+      ...(!this.withoutIdToken && { id_token: idToken }),
+      expires_in: 3600,
+      scope: this.scope,
+    }
   }
   sent = (path: string, field: string) =>
     this.requests.filter((r) => r.path.endsWith(path) && r.form.get(field)).map((r) => r.form.get(field))
@@ -137,6 +145,9 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
   const expireSoon = () => db.query('UPDATE agent_account SET renew_at = now()')
   const chatgpt = async (who = ana) => (await service.list(who)).find((account) => account.provider === 'chatgpt')
   const refused = { status: 409 }
+  const fail = (): never => {
+    throw new Error('disk full')
+  }
 
   beforeAll(async () => {
     openai = new FakeOpenAi()
@@ -168,7 +179,12 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
   beforeEach(async () => {
     await db.query('TRUNCATE agent_account, agent_account_attempt, organization_user')
     await db.query(`INSERT INTO organization_user VALUES ($1, 'ana'), ($1, 'ben')`, [org])
-    Object.assign(openai, { requests: [], scope: 'openid chatgpt.tokens.use.direct', audience: undefined })
+    Object.assign(openai, {
+      requests: [],
+      scope: 'openid chatgpt.tokens.use.direct',
+      audience: undefined,
+      withoutIdToken: false,
+    })
     Object.assign(openai, { onRefresh: 'answer', onRevoke: 200, hold: undefined, refusal: undefined })
     openai.live.clear()
     openai.valid.clear()
@@ -226,6 +242,36 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
     prepare()
     await expect(service.completeSignIn(ana, { ...answer, ...change })).rejects.toMatchObject(refused)
     expect(await chatgpt()).toMatchObject({ status: 'none' })
+  })
+
+  it.each<[string, (code: string) => unknown]>([
+    ['does not allow plan use', () => (openai.scope = 'openid')],
+    ['has an ID token for another application', () => (openai.audience = 'oaiapp_other')],
+    ['has an ID token from another attempt', (code) => Object.assign(openai.codes.get(code) ?? {}, { nonce: 'other' })],
+    ['has no ID token', () => (openai.withoutIdToken = true)],
+    ['cannot be saved', () => jest.spyOn(SealingKeys.prototype, 'seal').mockImplementationOnce(fail)],
+  ])('ends the session at OpenAI when the sign-in %s', async (_, prepare) => {
+    const answer = openai.approve(await service.startSignIn(ana))
+    prepare(answer.code)
+    await expect(service.completeSignIn(ana, answer)).rejects.toThrow()
+    expect(openai.live.size).toBe(1)
+    expect(openai.sent('/revoke', 'token')).toEqual([...openai.live])
+    expect(await chatgpt()).toMatchObject({ status: 'none' })
+  })
+
+  it.each<[string, () => unknown]>([
+    ['lost the right to use the plan', () => (openai.scope = 'openid')],
+    ['cannot be saved', () => jest.spyOn(SealingKeys.prototype, 'seal').mockImplementationOnce(fail)],
+    [
+      'cannot be committed',
+      () => jest.spyOn(PostgresQueryRunner.prototype, 'commitTransaction').mockImplementationOnce(fail),
+    ],
+  ])('ends the session at OpenAI when a renewal %s', async (_, prepare) => {
+    await signIn()
+    await expireSoon()
+    prepare()
+    await expect(service.credential(ana, 'chatgpt')).rejects.toThrow()
+    expect(openai.sent('/revoke', 'token')).toEqual([...openai.live])
   })
 
   it('refuses an ID token made for another sign-in', async () => {
@@ -453,6 +499,22 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
     expect(await Promise.all(attempts)).toEqual([gone, gone])
     expect(await db.query('SELECT 1 FROM agent_account')).toEqual([])
     expect(openai.sent('/revoke', 'token')).toEqual([...openai.live])
+  })
+
+  it('is not saved while the person is being deleted, before the membership itself goes', async () => {
+    openai.valid.add('sk-right')
+    let attempt: Promise<string> | undefined
+    await db.transaction(async (tx) => {
+      await service.handleUserRemoved(new OrganizationUserRemovedEvent(tx, org, 'ana'))
+      attempt = service.connectKey(ana, 'sk-right').then(
+        () => 'saved',
+        (error) => error.message,
+      )
+      await Promise.race([attempt, new Promise((next) => setTimeout(next, 300))])
+      await tx.query(`DELETE FROM organization_user WHERE "userId" = 'ana'`)
+    })
+    expect(await attempt).toBe('You are not a member of this organization any more.')
+    expect(await db.query('SELECT 1 FROM agent_account')).toEqual([])
   })
 
   it('goes away with the membership, and only after that is saved', async () => {

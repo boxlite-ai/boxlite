@@ -5,6 +5,7 @@ import {
   Body,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
   HttpCode,
   NotFoundException,
@@ -63,6 +64,12 @@ function known(provider: string): Provider {
   return provider
 }
 
+/** An API key may sit in a Box or a script. With it, nobody may point a person's agents at another account. */
+function requireSignedIn(who: OrganizationAuthContext) {
+  requireConsole()
+  if (who.apiKey) throw new ForbiddenException('Sign in to the Dashboard to connect or remove an account.')
+}
+
 @ApiExcludeController()
 @Controller('v1/:prefix/agent-accounts')
 @UseGuards(CombinedAuthGuard, AuthenticatedRateLimitGuard, OrganizationResourceActionGuard)
@@ -80,7 +87,7 @@ export class AgentAccountsController {
   @Post('chatgpt/connect')
   @HttpCode(200)
   async startSignIn(@AuthContext() who: OrganizationAuthContext) {
-    requireConsole()
+    requireSignedIn(who)
     return { url: await this.accounts.startSignIn(who) }
   }
 
@@ -88,7 +95,7 @@ export class AgentAccountsController {
   @HttpCode(204)
   @Audit({ action: AuditAction.CREATE, targetType: AuditTarget.AGENT_ACCOUNT, targetIdFromRequest: () => 'chatgpt' })
   complete(@AuthContext() who: OrganizationAuthContext, @Body() { code, state, client_id }: CompleteSignInInput) {
-    requireConsole()
+    requireSignedIn(who)
     return this.accounts.completeSignIn(who, { code, state, clientId: client_id })
   }
 
@@ -96,7 +103,7 @@ export class AgentAccountsController {
   @HttpCode(200)
   @Audit({ action: AuditAction.CREATE, targetType: AuditTarget.AGENT_ACCOUNT, targetIdFromRequest: () => 'openai' })
   async connectKey(@AuthContext() who: OrganizationAuthContext, @Body() { key }: ConnectKeyInput) {
-    requireConsole()
+    requireSignedIn(who)
     await this.accounts.connectKey(who, key)
     return {}
   }
@@ -114,6 +121,7 @@ export class AgentAccountsController {
     targetIdFromRequest: (req) => req.params.provider,
   })
   async remove(@AuthContext() who: OrganizationAuthContext, @Param('provider') provider: string) {
+    requireSignedIn(who)
     return { revoked: await this.accounts.remove(who, known(provider)) }
   }
 }
