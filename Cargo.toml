@@ -52,5 +52,7 @@ inherits = "dev"
 debug = true
 
 [profile.release]
-strip = "symbols"
+# Keep the symtab (strip debuginfo only) so perf can resolve function names
+# in flame graphs; "symbols" left the shim frames as bare [boxlite-shim].
+strip = "debuginfo"
 lto = "thin"
