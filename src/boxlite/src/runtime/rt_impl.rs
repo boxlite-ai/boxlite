@@ -561,7 +561,7 @@ impl RuntimeImpl {
         name: Option<String>,
     ) -> BoxliteResult<LiteBox> {
         let (litebox, _created) = self
-            .create_inner(options, name, false, |_| std::future::ready(()))
+            .create_inner(options, name, false, None, |_| std::future::ready(()))
             .await?;
         Ok(litebox)
     }
@@ -578,7 +578,7 @@ impl RuntimeImpl {
         Fut: std::future::Future<Output = ()>,
     {
         let (litebox, _created) = self
-            .create_inner(options, name, false, post_persist)
+            .create_inner(options, name, false, None, post_persist)
             .await?;
         Ok(litebox)
     }
@@ -596,8 +596,21 @@ impl RuntimeImpl {
         options: BoxOptions,
         name: Option<String>,
     ) -> BoxliteResult<(LiteBox, bool)> {
-        self.create_inner(options, name, true, |_| std::future::ready(()))
+        self.create_inner(options, name, true, None, |_| std::future::ready(()))
             .await
+    }
+
+    pub(super) async fn create_reserved(
+        self: &Arc<Self>,
+        options: BoxOptions,
+        name: String,
+        id: BoxID,
+    ) -> BoxliteResult<(LiteBox, bool)> {
+        let options = sanitize_local_options(&self.experimental_features, options).await?;
+        self.create_inner(options, Some(name), true, Some(id), |_| {
+            std::future::ready(())
+        })
+        .await
     }
 
     /// Import a box from a `.boxlite` archive.
@@ -627,6 +640,7 @@ impl RuntimeImpl {
         options: BoxOptions,
         name: Option<String>,
         reuse_existing: bool,
+        reserved: Option<BoxID>,
         mut post_persist: F,
     ) -> BoxliteResult<(LiteBox, bool)>
     where
@@ -677,7 +691,11 @@ impl RuntimeImpl {
             options.validate_secrets()?;
 
             // Initialize box variables with defaults
-            let (mut config, mut state) = self.init_box_variables(&options, name.clone());
+            let id = reserved.clone().unwrap_or_else(BoxIDMint::mint);
+            let (mut config, mut state) = self.init_box_variables(&options, name.clone(), id);
+            if reserved.is_some() {
+                state.runner_launch = Some(crate::litebox::RunnerLaunch::NotSpawned(0));
+            }
 
             let mut persist_epoch = self.sync_state.read().unwrap().removal_epoch;
 
@@ -1819,11 +1837,9 @@ impl RuntimeImpl {
         &self,
         options: &BoxOptions,
         name: Option<String>,
+        box_id: BoxID,
     ) -> (BoxConfig, BoxState) {
         use crate::litebox::config::ContainerRuntimeConfig;
-
-        // Generate unique box ID (12-char Base62)
-        let box_id = BoxIDMint::mint();
 
         // Generate container ID (64-char hex)
         let container_id = ContainerID::new();
@@ -4699,6 +4715,7 @@ mod tests {
                 },
                 Some("test-box".into()),
                 false,
+                None,
                 |_| std::future::ready(()),
             )
             .await;

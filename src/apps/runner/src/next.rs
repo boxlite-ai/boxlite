@@ -21,7 +21,9 @@ use protocol::*;
 use protocol::{AdmissionRejectReason as Reject, OperationKind as Kind};
 use rpc::Receipt;
 pub use rpc::{ControlPlane, Session};
-pub use runtime::{Evidence, Instance, InstanceRuntime, LocalRuntime, Observation, RuntimeError};
+pub use runtime::{
+    Evidence, Instance, InstanceRuntime, Launch, LocalRuntime, Observation, RuntimeError,
+};
 use std::{
     collections::HashMap,
     sync::{Mutex, Weak},

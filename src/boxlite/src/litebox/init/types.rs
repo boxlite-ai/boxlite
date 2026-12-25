@@ -375,6 +375,7 @@ pub struct CleanupGuard {
     runtime: SharedRuntimeImpl,
     box_id: BoxID,
     layout: Option<BoxFilesystemLayout>,
+    pub(super) runner_epoch: Option<u64>,
     /// The VM this start created. Only a new VM is rolled back: an adopted
     /// `Running` box disarms the guard before it touches the existing VM.
     vm: Option<VmHandle>,
@@ -388,12 +389,32 @@ pub struct CleanupGuard {
     last_error: Option<String>,
 }
 
+/// The caller holds lifecycle admission until the VM starts or cleanup
+/// records a failure. Only the journaled start path supplies this writer.
+pub(crate) struct SpawnJournal {
+    runtime: SharedRuntimeImpl,
+    state: std::sync::Arc<parking_lot::RwLock<crate::litebox::BoxState>>,
+    epoch: u64,
+}
+
+impl SpawnJournal {
+    pub(crate) fn prewrite(&self, id: &str) -> BoxliteResult<()> {
+        self.runtime
+            .box_manager
+            .store()
+            .prewrite_spawn(id, self.epoch)?;
+        self.state.write().runner_launch = Some(crate::litebox::RunnerLaunch::Spawning(self.epoch));
+        Ok(())
+    }
+}
+
 impl CleanupGuard {
     pub fn new(runtime: SharedRuntimeImpl, box_id: BoxID) -> Self {
         Self {
             runtime,
             box_id,
             layout: None,
+            runner_epoch: None,
             vm: None,
             box_state: None,
             resolved_image: None,
@@ -438,6 +459,21 @@ impl CleanupGuard {
     /// The VM this start created, while the guard still holds rollback authority.
     pub fn vm(&self) -> Option<&VmHandle> {
         self.vm.as_ref()
+    }
+
+    pub(super) fn spawn_journal(&self) -> BoxliteResult<Option<SpawnJournal>> {
+        let Some(epoch) = self.runner_epoch else {
+            return Ok(None);
+        };
+        let state = self
+            .box_state
+            .clone()
+            .ok_or_else(|| BoxliteError::InvalidState("missing Runner lifecycle state".into()))?;
+        Ok(Some(SpawnJournal {
+            runtime: self.runtime.clone(),
+            state,
+            epoch,
+        }))
     }
 
     /// Get the PID of the VM subprocess, if one is registered.
@@ -490,6 +526,17 @@ impl Drop for CleanupGuard {
         // orphaned on-disk state and lost the user's sandbox.
         let synced_failed_state = match self.runtime.box_manager.update_box(&self.box_id) {
             Ok(mut state) => {
+                if let Some(epoch) = self.runner_epoch {
+                    use crate::litebox::RunnerLaunch;
+                    // Arming the watcher can fail after Running was saved.
+                    // Only an older marker proves this spawn was never reached.
+                    state.runner_launch =
+                        Some(if state.runner_launch.is_none_or(|m| m.epoch() < epoch) {
+                            RunnerLaunch::NotSpawned(epoch)
+                        } else {
+                            RunnerLaunch::Failed(epoch)
+                        });
+                }
                 state.mark_failed(reason);
                 state.record_resolved_image(self.resolved_image.take());
                 match self.runtime.box_manager.save_box(&self.box_id, &state) {
@@ -968,7 +1015,72 @@ mod tests {
             reason.contains(&err_display),
             "error_reason should round-trip BoxliteError::Display; got {reason:?}"
         );
+        assert_eq!(persisted.runner_launch, None);
+        use crate::litebox::RunnerLaunch::*;
+        let cached = std::sync::Arc::new(parking_lot::RwLock::new(persisted));
+        for (epoch, expected) in [(2, NotSpawned(2)), (3, Failed(3)), (4, Failed(4))] {
+            let mut guard = CleanupGuard::new(runtime.clone(), box_id.clone());
+            guard.runner_epoch = Some(epoch);
+            guard.set_box_state(cached.clone());
+            if epoch >= 3 {
+                guard
+                    .spawn_journal()
+                    .unwrap()
+                    .unwrap()
+                    .prewrite(box_id.as_str())
+                    .unwrap();
+                assert_eq!(cached.read().runner_launch, Some(Spawning(epoch)));
+                if epoch == 4 {
+                    let mut running = cached.read().clone();
+                    running.set_status(BoxStatus::Running);
+                    running.set_pid(Some(123));
+                    running.mark_started();
+                    runtime.box_manager.save_box(&box_id, &running).unwrap();
+                }
+            }
+            drop(guard);
+            assert_eq!(cached.read().runner_launch, Some(expected));
+            let persisted = runtime.box_manager.update_box(&box_id).unwrap();
+            assert_eq!(persisted.runner_launch, Some(expected));
+            assert_eq!(persisted.status, BoxStatus::Failed);
+        }
     }
+    #[test]
+    fn runner_launch_rejects_spawn_before_running_the_child() {
+        use crate::runtime::advanced_options::SecurityOptions;
+        use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use crate::vmm::controller::ShimSpawner;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = RuntimeImpl::new_for_test(crate::BoxliteOptions {
+            home_dir: dir.path().join("runtime"),
+            ..Default::default()
+        })
+        .unwrap();
+        let layout = BoxFilesystemLayout::new(
+            dir.path().to_owned(),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        let mut opts = crate::BoxOptions::default();
+        opts.advanced.security = SecurityOptions::disabled();
+        let journal = SpawnJournal {
+            runtime,
+            state: Default::default(),
+            epoch: 1,
+        };
+        // A missing row must reject the launch before the OS sees this
+        // nonexistent executable. Otherwise the error would be a spawn error.
+        let missing = dir.path().join("no-such-shim");
+        let mut spawner = ShimSpawner::new(&missing, &layout, "missing12345", &opts);
+        spawner.journal = Some(&journal);
+        assert!(
+            matches!(spawner.spawn("", true), Err(BoxliteError::InvalidState(message))
+            if message == "unverified Runner epoch")
+        );
+        assert_eq!(journal.state.read().runner_launch, None);
+    }
+
     #[test]
     fn resolve_cloud_compat_marker_through_the_cloud_branch() {
         let tmp = tempfile::tempdir().unwrap();

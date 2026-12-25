@@ -22,6 +22,88 @@ inventory, capacity events and result confirmation after each operation.
 Stop retains the disk; Start reuses the instance with a new run epoch.
 Destroy leaves four acknowledged events and no allocated resources.
 
+Create sends `owner_version = 0` because the Box has no owner yet.
+The first local binding uses version 1, including for cleanup after a
+failed Create. Stop, Start and Destroy must match the binding and advance
+`box_version`. For example, a Stop after the initial Create uses owner
+version 1, Box version 2 and run epoch 1.
+
+Runner reserves the native instance ID in the acceptance transaction.
+On recovery it looks up that full ID before it starts a VM. A matching
+name alone cannot authorize a start. Older unfinished Creates without an
+ID remain pending for verification. Cloud Creates require the jailer;
+disabling it in the runtime spec produces `INVALID_INPUT`.
+
+### Write and retry rules
+
+Runner commits an operation before calling Runtime. Create, Start, Stop
+(including idle stops) and Destroy keep their original identity on replay.
+The same reservation covers immediate rollback. Destroy also reserves a
+cleanup intent. A failed Create or Start that still needs cleanup records
+that intent with its result. A worker claims the intent as `IN_PROGRESS`
+before attempting a retry, including during startup recovery.
+
+New journals use schema version 2. `operation.last_fail_status` stores the
+failure code with the result. `cleanup_intent.last_fail_status` records a
+failed cleanup attempt. A retry preserves the last failure until the same
+row succeeds, then clears it in the business transaction. For example, a
+successful cleanup clears the intent's failure and sets `DONE`; the failed
+Start result remains available for replay. Version 1 journals stay usable
+without automatic migration. They keep `error_code` and cleanup state but
+lack the two independent failure fields. Unknown versions fail to open.
+
+Other writes use these replay rules:
+
+| Write | Recovery |
+| --- | --- |
+| Result delivery and capacity reports | Retry from committed result bytes and events until the corresponding acknowledgment. |
+| Image digest report | A running row with a missing digest schedules the next attempt. Only an acknowledged digest completes it. |
+| Attempt closure, control versions, acknowledgments and exit observations | Each changes only local state in one transaction. The version, attempt, sequence or run identity guards repeats. |
+| Registration and heartbeats | Retry registration with the same process ID. Heartbeats replace an expiring snapshot, so a restart publishes current state. |
+| Startup orphan sweep | Recompute protected IDs from the journal. Runtime skips registered instances; the next startup retries remaining orphans. |
+
+### Recovering a launch
+
+Create and Start record the run epoch with the reservation. After preparing
+the jail, Runtime updates the instance's `box_state` row to `Spawning(epoch)`
+before either child creation path. A failed update prevents the spawn.
+The existing lifecycle writes record `Started(epoch)` with the PID and
+start time, `NotSpawned(epoch)` on a preparation failure, or `Failed(epoch)`
+if initialization fails after the spawn marker. A failed launch can leave
+processes alive. A missing cgroup file cannot prove exit.
+
+Recovery compares the full ID and epoch. An older completed epoch on an
+inactive instance allows the pending launch to proceed. A matching completed
+start followed by exit is recorded once, then exit reconciliation returns
+compute capacity. A live shim alone, an absent launch history or a spawn
+marker without a known outcome leaves the request pending. A failed Start
+before spawn releases CPU and memory and preserves the user's disk.
+After a spawn failure, Runner checks the matching epoch and requires an
+empty `cgroup.procs` before releasing compute. A missing or unreadable file
+keeps the allocation and the cleanup intent. When a first Create failed
+before any child could start, Runner still verifies directory removal.
+
+Runner still commits acceptance and completion separately. Its SQLite
+journal uses WAL and `synchronous=FULL`. The additional update uses
+Runtime's shared SQLite connection (WAL, `synchronous=NORMAL`), so concurrent
+spawns serialize at this write. This covers process restarts; a host power
+loss can roll back recent Runtime commits. Ordinary SDK starts skip the
+journal update.
+
+### Cleanup and supervision
+
+A cleanup scan has to match the remaining allocation when it takes
+ownership: a concurrent Destroy may already have released CPU and memory.
+When only disk remains, the cleanup worker verifies process exit and asks
+Runtime to remove the
+exact directory only if its database record is absent. The startup sweep
+leaves these targets to the worker. Failed Starts retain their disks.
+
+The binary writes its logs to stdout. If an executor panics, the scheduler
+checks that operation's journal entry and reconciles any unfinished work.
+If the journal writer exits, `cp-runner` returns an error so the service
+supervisor can restart it and reconcile unfinished operations.
+
 These tests use temporary SQLite files, two TCP dispatch clients, a reporting
 server and a Redis pipeline recorder. Child processes exercise journal
 replay and SIGTERM while a create is blocked and a stop is waiting.

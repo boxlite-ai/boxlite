@@ -23,6 +23,7 @@ sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 uuid.workspace = true
 
 [dev-dependencies]

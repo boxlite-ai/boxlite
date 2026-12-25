@@ -35,7 +35,7 @@ use boxlite_shared::BoxliteResult;
 pub use handler::VmmHandler;
 pub use shim::{ShimController, ShimHandler};
 #[cfg(test)]
-pub(crate) use spawn::{SpawnedChild, SpawnedShim};
+pub(crate) use spawn::{ShimSpawner, SpawnedChild, SpawnedShim};
 
 /// Start a stand-in shim for lifecycle tests: `sleep`, recorded in the box's
 /// `shim.pid` the way a spawn records a shim, with the handle recovery attaches.

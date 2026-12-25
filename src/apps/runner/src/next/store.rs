@@ -13,6 +13,8 @@ pub(super) use queries::Observed;
 use rusqlite::{Connection, OptionalExtension, Result, params};
 use tokio::sync::{mpsc, oneshot, watch};
 
+const INITIAL_OWNER_VERSION: u64 = 1;
+
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Stats {
     pub control: ControlState,
@@ -30,6 +32,7 @@ pub struct Stats {
     event_bytes: u64,
     oldest_event: u64,
     launching: usize,
+    schema_version: u32,
 }
 
 impl Stats {
@@ -101,6 +104,10 @@ pub(super) struct Store {
 type LookupBatch = Vec<(OperationSubmission, Option<AdmissionReceipt>)>;
 
 impl Store {
+    pub async fn closed(&self) {
+        self.queue.closed().await;
+    }
+
     pub fn stats(&self) -> Stats {
         *self.state.borrow()
     }
@@ -269,14 +276,14 @@ fn open(path: PathBuf, host: &str) -> Result<(Connection, Stats)> {
         let tx = db.transaction()?;
         tx.execute_batch(include_str!("store/schema.sql"))?;
         let epoch = (uuid::Uuid::new_v4().as_u128() % ((1 << 53) - 1) + 1) as u64;
-        tx.execute("INSERT INTO host_meta(id,schema_version,runner_id,stream_epoch,created_at_ms) VALUES(1,1,?,?,?)",params![host,epoch,now()])?;
+        tx.execute("INSERT INTO host_meta(id,schema_version,runner_id,stream_epoch,created_at_ms) VALUES(1,2,?,?,?)",params![host,epoch,now()])?;
         tx.commit()?;
     }
     let mut s=db.query_row("SELECT stream_epoch,event_seq,acked_seq,control_version,draining,retiring,
-        allocated_cpu_milli,allocated_mem_mib,allocated_disk_bytes FROM host_meta WHERE id=1 AND runner_id=? AND schema_version=1",[host],|r|Ok(Stats{
+        allocated_cpu_milli,allocated_mem_mib,allocated_disk_bytes,schema_version FROM host_meta WHERE id=1 AND runner_id=? AND schema_version IN (1,2)",[host],|r|Ok(Stats{
         stream_epoch:r.get(0)?,event_seq:r.get(1)?,acked_seq:r.get(2)?,attached:r.get(2)?,
         control:ControlState{control_version:r.get(3)?,draining:r.get(4)?,retiring:r.get(5)?},
-        allocated:resources(r,6)?,..Default::default()
+        allocated:resources(r,6)?,schema_version:r.get(9)?,..Default::default()
     }))?;
     let totals=db.query_row("SELECT coalesce(sum(c),0),coalesce(sum(m),0),coalesce(sum(d),0) FROM (
         SELECT allocated_cpu_milli c,allocated_mem_mib m,allocated_disk_bytes d FROM instance

@@ -224,6 +224,9 @@ impl BoxResources {
 /// State transitions are validated before applying.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoxState {
+    /// Present only on instances created under a local Runner journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_launch: Option<RunnerLaunch>,
     /// Last applied runtime outbound policy. Creation options still determine
     /// whether the VM has a NIC; an override never adds or removes the device.
     #[serde(default)]
@@ -290,6 +293,24 @@ pub struct BoxState {
     /// Serde default keeps existing DB rows readable without migration.
     #[serde(default)]
     pub resolved_image: Option<crate::images::ResolvedImage>,
+}
+
+/// Evidence for the last launch requested by the exclusive journal owner.
+/// A spawn marker alone cannot distinguish a crash before fork from a lost VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunnerLaunch {
+    NotSpawned(u64),
+    Spawning(u64),
+    Started(u64),
+    Failed(u64),
+}
+
+impl RunnerLaunch {
+    pub fn epoch(self) -> u64 {
+        match self {
+            Self::NotSpawned(n) | Self::Spawning(n) | Self::Started(n) | Self::Failed(n) => n,
+        }
+    }
 }
 
 /// Health status of a box.
@@ -382,6 +403,7 @@ impl BoxState {
     pub fn new() -> Self {
         Self {
             status: BoxStatus::Configured,
+            runner_launch: None,
             outbound_policy: None,
             disk_size_gb: None,
             pid: None,
@@ -411,6 +433,9 @@ impl BoxState {
     /// Record when this box enters [`BoxStatus::Running`].
     pub fn mark_started(&mut self) {
         let now = Utc::now();
+        if let Some(RunnerLaunch::Spawning(epoch)) = self.runner_launch {
+            self.runner_launch = Some(RunnerLaunch::Started(epoch));
+        }
         self.started_at = Some(now);
         self.last_updated = now;
     }

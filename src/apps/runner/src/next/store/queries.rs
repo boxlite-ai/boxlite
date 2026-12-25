@@ -189,12 +189,38 @@ impl Tx<'_> {
         })
     }
 
+    const INFLIGHT: &'static str =
+        "SELECT input_bytes,coalesce(o.instance_id,''),o.run_epoch,prior_state,
+        reserved_cpu_milli,reserved_mem_mib,reserved_disk_bytes,coalesce(i.auto_stop_idle_ms,0)
+        FROM operation o LEFT JOIN instance i USING(box_id)
+        WHERE accepted_attempt_no IS NOT NULL AND outcome IS NULL";
+
+    fn work(r: &rusqlite::Row<'_>) -> Result<Work> {
+        Ok(Work {
+            item: decode(r.get(0)?)?,
+            id: r.get(1)?,
+            epoch: r.get(2)?,
+            before: r.get(3)?,
+            resources: resources(r, 4)?,
+            idle_ms: r.get(7)?,
+        })
+    }
+
     pub fn inflight(&self) -> Result<Vec<Work>> {
-        self.conn.prepare("SELECT input_bytes,o.instance_id,o.run_epoch,prior_state,reserved_cpu_milli,reserved_mem_mib,reserved_disk_bytes,
-            coalesce(i.auto_stop_idle_ms,0) FROM operation o LEFT JOIN instance i USING(box_id)
-            WHERE accepted_attempt_no IS NOT NULL AND outcome IS NULL")?.query_map([],|r| Ok(Work{
-                item:decode(r.get(0)?)?,id:r.get(1)?,epoch:r.get(2)?,before:r.get(3)?,resources:resources(r,4)?,idle_ms:r.get(7)?
-            }))?.collect()
+        self.conn
+            .prepare(Self::INFLIGHT)?
+            .query_map([], Self::work)?
+            .collect()
+    }
+
+    pub fn interrupted(&self, key: Key, attempt: u32) -> Result<Option<Work>> {
+        let sql = format!(
+            "{} AND o.org_id=? AND operation_id=? AND accepted_attempt_no=?",
+            Self::INFLIGHT
+        );
+        self.conn
+            .query_row(&sql, params![key.0, key.1, attempt], Self::work)
+            .optional()
     }
     pub fn protect(&self) -> Result<Vec<String>> {
         self.conn
@@ -205,10 +231,13 @@ impl Tx<'_> {
 
     pub fn observations(&self, cleanup: bool) -> Result<Vec<Observed>> {
         let sql = if cleanup {
+            // A failed Start never owns disk by itself. A later partial
+            // Destroy can move its disk remainder to that oldest intent.
             "SELECT c.org_id,c.operation_id,c.attempt_no,c.box_id,c.instance_id,o.run_epoch,coalesce(i.state,'RESIDUAL'),
              coalesce(i.allocated_cpu_milli,c.residual_cpu_milli),coalesce(i.allocated_mem_mib,c.residual_mem_mib),
              coalesce(i.allocated_disk_bytes,c.residual_disk_bytes),coalesce(i.auto_stop_idle_ms,0),
-             CASE WHEN i.state='CLEANING' OR i.instance_id IS NULL THEN 'DESTROY' ELSE c.reason END,o.hold_id
+             CASE WHEN i.state='CLEANING' OR (i.instance_id IS NULL AND c.reason='START_FAILED'
+                  AND c.residual_disk_bytes>0) THEN 'DESTROY' ELSE c.reason END,o.hold_id
              FROM cleanup_intent c JOIN operation o USING(org_id,operation_id) LEFT JOIN instance i ON i.instance_id=c.instance_id
              WHERE c.state!='DONE' AND c.rowid=(SELECT min(x.rowid) FROM cleanup_intent x WHERE x.instance_id=c.instance_id AND x.state!='DONE')
              AND NOT EXISTS(SELECT 1 FROM operation a WHERE a.box_id=c.box_id AND accepted_attempt_no IS NOT NULL AND outcome IS NULL)"

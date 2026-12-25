@@ -83,7 +83,6 @@ fn valid(i: &OperationSubmission) -> bool {
         || !identifier(&i.box_id)
         || i.attempt_no == 0
         || !number(i.box_version)
-        || !number(i.owner_version)
         || i.auto_stop && i.kind() != Kind::Stop
         || i.required_caps.iter().any(String::is_empty)
     {
@@ -91,7 +90,8 @@ fn valid(i: &OperationSubmission) -> bool {
     }
     match (i.kind(), &i.payload) {
         (Kind::Create, Some(Payload::Create(spec))) => {
-            !spec.runtime_spec.is_empty()
+            i.owner_version == 0
+                && !spec.runtime_spec.is_empty()
                 && i.reserved.is_some_and(|r| {
                     number(r.cpu_milli)
                         && number(r.mem_mib)
@@ -99,7 +99,8 @@ fn valid(i: &OperationSubmission) -> bool {
                 })
         }
         (Kind::Start | Kind::Stop | Kind::Destroy, Some(Payload::Target(t))) => {
-            identifier(&t.instance_id)
+            number(i.owner_version)
+                && identifier(&t.instance_id)
                 && (i.kind() != Kind::Stop || number(t.run_epoch))
                 && i.hold_id.is_empty()
                 && i.dispatch_token.is_empty()

@@ -47,8 +47,22 @@ fn required(name: &str) -> io::Result<String> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("missing {name}")))
 }
 
+fn init_logging() {
+    use tracing_subscriber::{filter::Targets, prelude::*};
+    let runner = Targets::new().with_target("cp_runner", tracing::Level::INFO);
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(io::stdout)
+                .with_ansi(false)
+                .with_filter(runner),
+        )
+        .init();
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
+    init_logging();
     let config = std::env::args_os().nth(1).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "usage: cp-runner CONFIG.json")
     })?;
@@ -116,4 +130,26 @@ async fn main() -> io::Result<()> {
     let result = runner.run_until_termination(term).await;
     server.shutdown().await?;
     result.map(|_| ())
+}
+
+#[cfg(test)]
+#[test]
+fn runner_logs_go_to_stdout() {
+    const CHILD: &str = "CP_RUNNER_LOG_TEST";
+    if std::env::var_os(CHILD).is_some() {
+        init_logging();
+        tracing::warn!(target: "cp_runner::next::recovery", "test recovery warning");
+        tracing::info!(target: "unrelated", "unrelated event");
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "runner_logs_go_to_stdout", "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("test recovery warning"));
+    assert!(!stdout.contains("unrelated event"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("test recovery warning"));
 }

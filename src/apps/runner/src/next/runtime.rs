@@ -11,6 +11,17 @@ pub enum Observation {
     Configured,
     Running(String),
     Stopped,
+    Failed,
+    Unknown,
+}
+/// Evidence about one requested epoch, including a start followed by exit.
+pub enum Launch {
+    Unattempted,
+    Started(String),
+    Exited(String),
+    LiveUnconfirmed,
+    NotSpawned,
+    Failed,
     Unknown,
 }
 pub struct Evidence {
@@ -28,14 +39,30 @@ type Response<'a, T> = BoxFuture<'a, Result<T, RuntimeError>>;
 pub trait Instance: Send + Sync {
     fn id(&self) -> String;
     fn info(&self) -> Response<'_, Observation>;
-    fn start(&self) -> Response<'_, ()>;
+    fn launch_info(&self, epoch: u64) -> Response<'_, Launch>;
+    fn start(&self, epoch: u64) -> Response<'_, ()>;
     fn stop(&self) -> Response<'_, ()>;
 }
 pub trait InstanceRuntime: Send + Sync {
-    fn create(&self, name: String, options: BoxOptions) -> Response<'_, (Box<dyn Instance>, bool)>;
+    fn mint_id(&self, _name: &str) -> String {
+        boxlite::BoxIDMint::mint().to_string()
+    }
+    fn create(
+        &self,
+        id: String,
+        name: String,
+        options: BoxOptions,
+    ) -> Response<'_, (Box<dyn Instance>, bool)>;
+    fn remove_orphan(&self, id: String) -> Response<'_, ()>;
     fn get(&self, id: String, by_name: bool) -> Response<'_, Box<dyn Instance>>;
     fn remove(&self, id: String) -> Response<'_, ()>;
     fn evidence(&self, id: String) -> Response<'_, Evidence>;
+    fn processes_empty(&self, id: String) -> Response<'_, bool> {
+        Box::pin(async move { Ok(self.evidence(id).await?.empty) })
+    }
+    fn directory_gone(&self, id: String) -> Response<'_, bool> {
+        Box::pin(async move { Ok(self.evidence(id).await?.directory_gone) })
+    }
     fn sweep(&self, protect: Vec<String>) -> Response<'_, usize>;
 }
 
@@ -55,36 +82,97 @@ impl Instance for LiteBox {
     fn id(&self) -> String {
         LiteBox::id(self).to_string()
     }
-    fn start(&self) -> Response<'_, ()> {
-        Box::pin(async { Ok(LiteBox::start(self).await?) })
+    fn start(&self, epoch: u64) -> Response<'_, ()> {
+        Box::pin(async move { Ok(self.start_for_epoch(epoch).await?) })
     }
     fn stop(&self) -> Response<'_, ()> {
         Box::pin(async { Ok(LiteBox::stop(self).await?) })
     }
     fn info(&self) -> Response<'_, Observation> {
         Box::pin(async {
-            let info = LiteBox::info(self).await?;
-            Ok(match info.status {
-                BoxStatus::Running | BoxStatus::Paused => {
-                    let digest = info
-                        .resolved_image
-                        .map(|x| x.manifest_digest)
-                        .unwrap_or(info.image);
-                    Observation::Running(if digest.starts_with("sha256:") {
-                        digest
-                    } else {
-                        String::new()
-                    })
-                }
-                BoxStatus::Configured => Observation::Configured,
-                BoxStatus::Stopped => Observation::Stopped,
-                _ => Observation::Unknown,
-            })
+            let (info, marker) = self.local_launch_info()?;
+            if info.status == BoxStatus::Failed
+                && info.pid.is_none()
+                && matches!(marker, Some(boxlite::litebox::RunnerLaunch::NotSpawned(_)))
+            {
+                return Ok(Observation::Stopped);
+            }
+            Ok(observe(info))
         })
+    }
+    fn launch_info(&self, epoch: u64) -> Response<'_, Launch> {
+        Box::pin(async move {
+            let (info, marker) = self.local_launch_info()?;
+            Ok(launch(info, marker, epoch))
+        })
+    }
+}
+
+fn launch(
+    info: boxlite::BoxInfo,
+    marker: Option<boxlite::litebox::RunnerLaunch>,
+    epoch: u64,
+) -> Launch {
+    use boxlite::litebox::RunnerLaunch as Mark;
+    let Some(mark) = marker else {
+        return Launch::Unknown;
+    };
+    if mark.epoch() < epoch
+        && !matches!(mark, Mark::Spawning(_))
+        && info.pid.is_none()
+        && info.status.can_start()
+    {
+        return Launch::Unattempted;
+    }
+    if mark.epoch() != epoch {
+        return Launch::Unknown;
+    }
+    match mark {
+        Mark::Started(_)
+            if info.started_at.is_some() && info.status.is_active() && info.pid.is_some() =>
+        {
+            Launch::Started(digest(info))
+        }
+        Mark::Started(_)
+            if info.started_at.is_some()
+                && info.status == BoxStatus::Stopped
+                && info.pid.is_none() =>
+        {
+            Launch::Exited(digest(info))
+        }
+        Mark::Spawning(_) | Mark::Failed(_) if info.status.is_active() && info.pid.is_some() => {
+            Launch::LiveUnconfirmed
+        }
+        Mark::NotSpawned(_) if info.pid.is_none() && info.status.can_start() => Launch::NotSpawned,
+        Mark::Failed(_) if info.pid.is_none() && info.status.can_start() => Launch::Failed,
+        _ => Launch::Unknown,
+    }
+}
+
+fn digest(info: boxlite::BoxInfo) -> String {
+    let digest = info
+        .resolved_image
+        .map(|x| x.manifest_digest)
+        .unwrap_or(info.image);
+    if digest.starts_with("sha256:") {
+        digest
+    } else {
+        String::new()
+    }
+}
+
+fn observe(info: boxlite::BoxInfo) -> Observation {
+    match info.status {
+        BoxStatus::Running | BoxStatus::Paused => Observation::Running(digest(info)),
+        BoxStatus::Configured => Observation::Configured,
+        BoxStatus::Stopped => Observation::Stopped,
+        BoxStatus::Failed => Observation::Failed,
+        _ => Observation::Unknown,
     }
 }
 pub struct LocalRuntime {
     engine: BoxliteRuntime,
+    inventory: boxlite::runtime::LocalInventory,
     cleanup: Mutex<Option<boxlite::runtime::DeferredSweep>>,
     home: PathBuf,
     cgroups: PathBuf,
@@ -99,6 +187,31 @@ fn native_options(mut options: BoxOptions, kernel: &std::path::Path) -> BoxOptio
     options
 }
 impl LocalRuntime {
+    async fn read_processes(&self, id: &str) -> Result<bool, RuntimeError> {
+        if !super::rpc::identifier(id) {
+            return Err(RuntimeError::Unknown);
+        }
+        tokio::fs::read(self.cgroups.join(id).join("cgroup.procs"))
+            .await
+            .map(|bytes| bytes.is_empty())
+            .map_err(|_| RuntimeError::Unknown)
+    }
+
+    async fn directory_absent(&self, id: &str) -> Result<bool, RuntimeError> {
+        if !super::rpc::identifier(id) {
+            return Err(RuntimeError::Unknown);
+        }
+        tokio::fs::try_exists(self.home.join("boxes").join(id))
+            .await
+            .map(|exists| !exists)
+            .map_err(|_| RuntimeError::Unknown)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn test_engine(&self) -> &BoxliteRuntime {
+        &self.engine
+    }
+
     pub async fn open(
         options: BoxliteOptions,
         cgroups: PathBuf,
@@ -126,6 +239,7 @@ impl LocalRuntime {
                 Ok((engine, cleanup)) => {
                     return Ok(Self {
                         engine,
+                        inventory: cleanup.inventory(),
                         cleanup: Mutex::new(Some(cleanup)),
                         home: options.home_dir,
                         cgroups,
@@ -144,21 +258,51 @@ impl LocalRuntime {
     }
 }
 impl InstanceRuntime for LocalRuntime {
-    fn create(&self, name: String, options: BoxOptions) -> Response<'_, (Box<dyn Instance>, bool)> {
+    fn create(
+        &self,
+        id: String,
+        name: String,
+        options: BoxOptions,
+    ) -> Response<'_, (Box<dyn Instance>, bool)> {
         Box::pin(async move {
+            let id = boxlite::BoxID::parse(&id).ok_or(RuntimeError::InvalidInput)?;
             let (bx, created) = self
-                .engine
-                .get_or_create(native_options(options, &self.kernel), Some(name))
+                .inventory
+                .get_or_create(id, name, native_options(options, &self.kernel))
                 .await?;
             Ok((Box::new(bx) as Box<dyn Instance>, created))
         })
     }
+    fn remove_orphan(&self, id: String) -> Response<'_, ()> {
+        let inventory = self.inventory.clone();
+        Box::pin(async move {
+            let id = boxlite::BoxID::parse(&id).ok_or(RuntimeError::InvalidInput)?;
+            tokio::task::spawn_blocking(move || inventory.remove_orphan(&id))
+                .await
+                .map_err(|_| RuntimeError::Unknown)??;
+            Ok(())
+        })
+    }
     fn get(&self, id: String, by_name: bool) -> Response<'_, Box<dyn Instance>> {
         Box::pin(async move {
-            let bx = self.engine.get(&id).await?.ok_or(RuntimeError::Missing)?;
+            let bx = match self.engine.get(&id).await {
+                // Runtime checks exact names before looking for ID prefixes.
+                Err(BoxliteError::InvalidArgument(reason))
+                    if by_name && reason.starts_with("multiple boxes match prefix") =>
+                {
+                    return Err(RuntimeError::Missing);
+                }
+                other => other?.ok_or(RuntimeError::Missing)?,
+            };
             if by_name {
                 if bx.name() != Some(id.as_str()) {
-                    return Err(RuntimeError::Unknown);
+                    // An exact ID can shadow a name. Only a shorter prefix
+                    // proves the name lookup missed.
+                    return Err(if bx.id().as_str() != id {
+                        RuntimeError::Missing
+                    } else {
+                        RuntimeError::Unknown
+                    });
                 }
             } else if bx.id().to_string() != id {
                 return Err(RuntimeError::Unknown);
@@ -177,20 +321,16 @@ impl InstanceRuntime for LocalRuntime {
             Ok(())
         })
     }
+    fn processes_empty(&self, id: String) -> Response<'_, bool> {
+        Box::pin(async move { self.read_processes(&id).await })
+    }
+    fn directory_gone(&self, id: String) -> Response<'_, bool> {
+        Box::pin(async move { self.directory_absent(&id).await })
+    }
     fn evidence(&self, id: String) -> Response<'_, Evidence> {
         Box::pin(async move {
-            if !super::rpc::identifier(&id) {
-                return Err(RuntimeError::Unknown);
-            }
-            let path = self.cgroups.join(&id).join("cgroup.procs");
-            let dir = self.home.join("boxes").join(&id);
-            let empty = tokio::fs::read(path)
-                .await
-                .map_err(|_| RuntimeError::Unknown)?
-                .is_empty();
-            let directory_gone = !tokio::fs::try_exists(dir)
-                .await
-                .map_err(|_| RuntimeError::Unknown)?;
+            let empty = self.read_processes(&id).await?;
+            let directory_gone = self.directory_absent(&id).await?;
             Ok(Evidence {
                 empty,
                 directory_gone,
@@ -222,9 +362,13 @@ impl State {
             return Finish::Uncertain("REMOVE_FAILED");
         }
         let mut remove = true;
+        let mut never_spawned = false;
         match self.timed(self.runtime.get(id.into(), false)).await {
             Ok(bx) => {
-                let _ = self.timed(bx.info()).await;
+                // A first launch can fail before the jailer creates its cgroup.
+                // Never extend this exception to a restart or a missing handle.
+                never_spawned =
+                    matches!(self.timed(bx.launch_info(1)).await, Ok(Launch::NotSpawned));
             }
             Err(RuntimeError::Missing) => remove = false,
             _ => return Finish::Uncertain("REMOVE_FAILED"),
@@ -243,6 +387,13 @@ impl State {
             }
         }
         let check = async {
+            if never_spawned {
+                return match self.runtime.directory_gone(id.into()).await {
+                    Ok(true) => Finish::Removed,
+                    Ok(false) => Finish::DiskLeft,
+                    Err(_) => Finish::Uncertain("REMOVE_FAILED"),
+                };
+            }
             loop {
                 match self.runtime.evidence(id.into()).await {
                     Ok(Evidence {
@@ -273,6 +424,35 @@ impl State {
             }
         }
         Finish::Failed("STOP_FAILED")
+    }
+
+    // The caller holds the box claim and has matched this exact run.
+    // A failed init clears the launcher's PID even if descendants survived.
+    pub(super) async fn verify_failed_start(&self, id: String, verified: Finish) -> Finish {
+        if matches!(self.timed(self.runtime.processes_empty(id)).await, Ok(true)) {
+            verified
+        } else {
+            Finish::Uncertain("START_FAILED")
+        }
+    }
+
+    pub(super) async fn settle_failed_start(
+        &self,
+        bx: &dyn Instance,
+        launch: Launch,
+        verified: Finish,
+    ) -> Finish {
+        match launch {
+            Launch::NotSpawned | Launch::Unattempted => return verified,
+            Launch::Failed | Launch::Exited(_) => {}
+            Launch::Started(_) | Launch::LiveUnconfirmed => {
+                if !matches!(self.stop_verified(bx).await, Finish::Stopped) {
+                    return Finish::Uncertain("START_FAILED");
+                }
+            }
+            Launch::Unknown => return Finish::Uncertain("START_FAILED"),
+        }
+        self.verify_failed_start(bx.id(), verified).await
     }
 
     pub async fn execute(&self, w: &mut Work, recover: bool) -> Option<Finish> {
@@ -306,19 +486,26 @@ impl State {
         let create = i.kind() == Kind::Create;
         let mut permit = None;
         let bx = if create {
+            // Old journals lack an ID. A namesake alone cannot prove ownership.
+            if recover && w.id.is_empty() {
+                return None;
+            }
             let Some(operation_submission::Payload::Create(input)) = &i.payload else {
                 return Some(Finish::Failed("INVALID_INPUT"));
             };
             let Ok(mut opts) = serde_json::from_slice::<BoxOptions>(&input.runtime_spec) else {
                 return Some(Finish::Failed("INVALID_INPUT"));
             };
+            if !opts.advanced.security.jailer_enabled {
+                return Some(Finish::Failed("INVALID_INPUT"));
+            }
             w.idle_ms = u64::from(opts.auto_stop.unwrap_or_default()) * 1000;
             opts.detach = true;
             opts.auto_stop = Some(0);
             opts.auto_delete = Some(0);
             opts.auto_resume = Some(false);
             let existing = if recover {
-                match self.timed(self.runtime.get(i.box_id.clone(), true)).await {
+                match self.timed(self.runtime.get(w.id.clone(), false)).await {
                     Ok(bx) => Some(bx),
                     Err(RuntimeError::Missing) => None,
                     _ => return None,
@@ -328,20 +515,18 @@ impl State {
             };
             permit = Some(self.scheduler.starts.acquire().await.ok()?);
             if let Some(bx) = existing {
-                w.id = bx.id();
-                match self.timed(bx.info()).await {
-                    Ok(Observation::Running(digest)) => return Some(Finish::Running(digest)),
-                    Ok(Observation::Configured) => bx,
-                    _ => return None,
-                }
+                bx
             } else {
                 match self
-                    .timed(self.runtime.create(i.box_id.clone(), opts))
+                    .timed(self.runtime.create(w.id.clone(), i.box_id.clone(), opts))
                     .await
                 {
-                    Ok((bx, true)) => {
-                        w.id = bx.id();
-                        bx
+                    Ok((bx, true)) if bx.id() == w.id => bx,
+                    Ok((_, true)) => return None,
+                    Ok((_, false)) if recover => {
+                        // The reserved ID was absent. A name collision during
+                        // replay cannot transfer the journal's authority.
+                        return Some(Finish::Failed("NAME_CONFLICT"));
                     }
                     Ok((bx, false)) => {
                         w.id = bx.id();
@@ -367,22 +552,38 @@ impl State {
                 }
             }
         } else {
-            let Ok(bx) = self.timed(self.runtime.get(w.id.clone(), false)).await else {
-                return Some(Finish::Uncertain("INSTANCE_NOT_FOUND"));
-            };
-            if recover {
-                match self.timed(bx.info()).await {
-                    Ok(Observation::Running(digest)) => return Some(Finish::Running(digest)),
-                    Ok(Observation::Configured) => {}
-                    _ => return None,
-                }
+            match self.timed(self.runtime.get(w.id.clone(), false)).await {
+                Ok(bx) => bx,
+                Err(RuntimeError::Missing) => return Some(Finish::Uncertain("INSTANCE_NOT_FOUND")),
+                Err(_) => return None,
             }
-            bx
         };
+        if recover {
+            match self.timed(bx.launch_info(w.epoch)).await {
+                // The independent exit observation releases compute after
+                // recording a successful start, even if the run already ended.
+                Ok(Launch::Started(digest) | Launch::Exited(digest)) => {
+                    return Some(Finish::Running(digest));
+                }
+                Ok(Launch::Unattempted) => {}
+                Ok(Launch::Failed | Launch::NotSpawned) if create => {
+                    drop(permit);
+                    return Some(self.cleanup_create(&w.id, "START_FAILED").await);
+                }
+                Ok(Launch::NotSpawned) => return Some(Finish::Failed("START_FAILED")),
+                Ok(Launch::Failed) => {
+                    return Some(
+                        self.verify_failed_start(bx.id(), Finish::Failed("START_FAILED"))
+                            .await,
+                    );
+                }
+                _ => return None,
+            }
+        }
         if permit.is_none() {
             permit = Some(self.scheduler.starts.acquire().await.ok()?);
         }
-        let started = self.timed(bx.start()).await;
+        let started = self.timed(bx.start(w.epoch)).await;
         drop(permit);
         if started.is_ok() {
             let digest = match self.timed(bx.info()).await {
@@ -394,18 +595,14 @@ impl State {
         if create {
             return Some(self.cleanup_create(&w.id, "START_FAILED").await);
         }
-        let stopped = match self.timed(bx.info()).await {
-            Ok(Observation::Stopped | Observation::Configured) => true,
-            Ok(Observation::Running(_)) => {
-                matches!(self.stop_verified(&*bx).await, Finish::Stopped)
-            }
-            _ => false,
-        };
-        Some(if stopped {
-            Finish::Failed("START_FAILED")
-        } else {
-            Finish::Uncertain("START_FAILED")
-        })
+        let launch = self
+            .timed(bx.launch_info(w.epoch))
+            .await
+            .unwrap_or(Launch::Unknown);
+        Some(
+            self.settle_failed_start(&*bx, launch, Finish::Failed("START_FAILED"))
+                .await,
+        )
     }
     async fn cleanup_create(&self, id: &str, code: &'static str) -> Finish {
         if matches!(self.destroy(id).await, Finish::Removed) {
@@ -450,12 +647,18 @@ mod tests {
             auto_resume: Some(false),
             ..Default::default()
         };
+        let reserved = boxlite::BoxIDMint::mint();
         #[cfg(target_arch = "aarch64")]
         let (bx, created) = {
             // The x86 ELF must be rejected by the ARM host. Seed the metadata
             // through Runtime's native ARM configuration for get/remove tests.
             assert!(matches!(
-                rt.create("native-test".into(), options.clone()).await,
+                rt.create(
+                    rt.mint_id("native-test"),
+                    "native-test".into(),
+                    options.clone()
+                )
+                .await,
                 Err(RuntimeError::InvalidInput)
             ));
             let mut arm = native_options(options, &kernel);
@@ -464,18 +667,65 @@ mod tests {
                 KernelOptions::new(&kernel).with_format(KernelFormat::Raw),
             );
             let (bx, created) = rt
-                .engine
-                .get_or_create(arm, Some("native-test".into()))
+                .inventory
+                .get_or_create(reserved.clone(), "native-test".into(), arm)
                 .await
                 .unwrap();
             (Box::new(bx) as Box<dyn Instance>, created)
         };
         #[cfg(target_arch = "x86_64")]
-        let (bx, created) = rt.create("native-test".into(), options).await.unwrap();
+        let (bx, created) = rt
+            .create(reserved.to_string(), "native-test".into(), options)
+            .await
+            .unwrap();
         assert!(created);
         assert!(matches!(bx.info().await.unwrap(), Observation::Configured));
         let id = bx.id();
+        assert_eq!(id, reserved.as_str());
+        assert!(matches!(bx.launch_info(1).await, Ok(Launch::Unattempted)));
+        use boxlite::litebox::RunnerLaunch as Mark;
+        let mut info = rt.engine.get_info(&id).await.unwrap().unwrap();
+        info.status = BoxStatus::Stopped;
+        info.started_at = Some(std::time::SystemTime::now().into());
+        assert!(matches!(launch(info.clone(), None, 2), Launch::Unknown));
+        assert!(matches!(
+            launch(info.clone(), Some(Mark::Started(1)), 2),
+            Launch::Unattempted
+        ));
+        assert!(matches!(
+            launch(info.clone(), Some(Mark::Spawning(2)), 2),
+            Launch::Unknown
+        ));
+        assert!(matches!(
+            launch(info.clone(), Some(Mark::Started(2)), 2),
+            Launch::Exited(_)
+        ));
+        info.status = BoxStatus::Running;
+        info.pid = Some(12);
+        assert!(matches!(
+            launch(info.clone(), Some(Mark::Started(1)), 2),
+            Launch::Unknown
+        ));
+        assert!(matches!(
+            launch(info.clone(), Some(Mark::Started(2)), 2),
+            Launch::Started(_)
+        ));
+        info.started_at = None;
+        assert!(matches!(
+            launch(info, Some(Mark::Started(2)), 2),
+            Launch::Unknown
+        ));
+        assert!(rt.inventory.remove_orphan(&reserved).is_err());
+        assert!(
+            rt.inventory
+                .remove_orphan(&boxlite::BoxID::parse(&id[..2]).unwrap())
+                .is_err()
+        );
         assert_eq!(rt.get("native-test".into(), true).await.unwrap().id(), id);
+        assert!(matches!(
+            rt.get(id[..2].into(), true).await,
+            Err(RuntimeError::Missing)
+        ));
         assert!(rt.get("native-test".into(), false).await.is_err());
         drop(bx);
         rt.remove(id.clone()).await.unwrap();
