@@ -930,6 +930,18 @@ impl BoxImpl {
         }
     }
 
+    /// CPU budget for host CPU percentages, following live CPU resizes.
+    fn cpu_budget_cores(&self) -> f64 {
+        self.state
+            .read()
+            .cpu_allocation
+            .map(|cpu| cpu.cores())
+            .or(self.config.options.cpus)
+            .unwrap_or(f64::from(
+                crate::runtime::constants::vm_defaults::DEFAULT_CPUS,
+            ))
+    }
+
     pub(crate) async fn metrics(&self) -> BoxliteResult<BoxMetrics> {
         // Check if box is stopped before proceeding (via stop() or runtime shutdown)
         if self.shutdown_token.is_cancelled() {
@@ -944,7 +956,7 @@ impl BoxImpl {
         let guest_session = live.guest_session.clone();
         let container_id = self.config.container.id.as_str().to_string();
         let cpu_window = live.cpu.lock().window;
-        let cpu_fut = host_cpu::sample(&live.vm, self.id(), &self.config.options);
+        let cpu_fut = host_cpu::sample(&live.vm, self.id(), self.cpu_budget_cores());
         let guest_fut = async move {
             match tokio::time::timeout(METRICS_SOURCE_TIMEOUT, async {
                 let mut guest = guest_session.guest().await?;
