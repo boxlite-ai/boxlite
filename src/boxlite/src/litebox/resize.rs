@@ -172,8 +172,14 @@ impl super::box_impl::BoxImpl {
         )?;
 
         if options.is_empty() {
-            self.resize_memory(boot_config, &live.vm, &live.guest_session, None, &mut current)
-                .await?;
+            self.resize_memory(
+                boot_config,
+                &live.vm,
+                &live.guest_session,
+                None,
+                &mut current,
+            )
+            .await?;
             return Ok(current);
         }
 

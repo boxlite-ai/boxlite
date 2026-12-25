@@ -1,9 +1,9 @@
 //! Apply one CPU target under the disk and lifecycle locks.
 
 use super::*;
-use crate::{BoxOptions, BoxResources};
 use crate::jailer::cgroup;
 use crate::runtime::cpu_count::CpuCount;
+use crate::{BoxOptions, BoxResources};
 use tokio::time::timeout;
 
 const CPU_TIMEOUT: Duration = Duration::from_secs(30);

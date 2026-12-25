@@ -587,11 +587,7 @@ export class JobStateHandlerService {
     }
   }
 
-  private async clearBoxOperationPending(
-    box: Box,
-    job: Job,
-    setFields: Partial<Box> = {},
-  ): Promise<Box | null> {
+  private async clearBoxOperationPending(box: Box, job: Job, setFields: Partial<Box> = {}): Promise<Box | null> {
     const result = await this.boxRepository.manager
       .createQueryBuilder()
       .update(Box)
