@@ -40,6 +40,7 @@ import {
   BookOpen,
   ChevronDown,
   Code2,
+  KeyRound,
   LogOut,
   UserRound,
   MessageCircle,
@@ -172,8 +173,8 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
       aria-label="Primary"
       className={compact ? 'workspace-drawer' : 'workspace-links'}
     >
+      {agentsEnabled && link({ label: 'Agents', path: RoutePath.AGENTS, icon: 'agent' })}
       {link(boxes)}
-      {agentsEnabled && link({ label: 'Agents', path: RoutePath.AGENTS, icon: 'app' })}
       {groups.map((group) => (
         <div key={group.label} role="group" aria-label={group.label} className="mt-[17px]">
           <div className="mb-1.5 px-3 text-meta font-semibold text-muted-foreground">{group.label}</div>
@@ -305,6 +306,14 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
               Use / to search Boxes
             </DropdownMenuCheckboxItem>
             <DropdownMenuSeparator />
+            {agentsEnabled && (
+              <DropdownMenuItem asChild className="cursor-pointer">
+                <Link to={RoutePath.AGENT_ACCOUNTS}>
+                  <KeyRound className="size-4" />
+                  Agent accounts
+                </Link>
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem asChild className="cursor-pointer">
               <Link to={RoutePath.QUICKSTART}>
                 <Code2 className="size-4" />

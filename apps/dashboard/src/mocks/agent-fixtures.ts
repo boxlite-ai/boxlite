@@ -1,5 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
-import type { HistoryTurn, NativeMessage, Turn } from '@/api/agent-console'
+import type { AgentAccount, AgentRequest, HistoryTurn } from '@/api/agents'
 
 export type MockAgent = {
   id: string
@@ -7,9 +7,25 @@ export type MockAgent = {
   provider: string
   title: string | null
   turns: HistoryTurn[]
-  queue: NativeMessage[]
-  requests: NonNullable<Turn['requests']>
+  queue: { id: string; type: string; text?: string }[]
+  requests: AgentRequest[]
+  account?: string
+  repository?: string
 }
+
+const models = { opencode: ['openai/gpt-6.2', 'openai/gpt-6.2-mini'], codex: ['gpt-6.2-codex', 'gpt-6.2-mini'] }
+// Sample states only. The mock never asks for a sign-in and stores none.
+export const mockAccounts = (): AgentAccount[] => [
+  {
+    provider: 'chatgpt',
+    status: 'connected',
+    connected_at: '2026-12-01T09:00:00Z',
+    expires_at: '2027-03-01T09:00:00Z',
+    models,
+  },
+  { provider: 'claude', status: 'none', models: {} },
+  { provider: 'copilot', status: 'unavailable', models: {} },
+]
 
 // Records follow the shapes the Runner forwards: OpenCode 2.2.2 session messages
 // and Codex 0.177.4 thread items. Both agents do the same task.
@@ -55,10 +71,12 @@ export const mockAgents = (): MockAgent[] => [
     boxId: 'mock-box-agent-1',
     provider: 'opencode',
     title: 'Fix the retry helper',
+    account: 'chatgpt',
+    repository: 'octocat/Hello-World',
     requests: [
       {
         id: 'per_mockread',
-        kind: { type: 'permission', tool: 'shell', arguments: { command: 'git push origin fix-retry' } },
+        kind: { type: 'permission', tool: 'shell', arguments: { resources: ['git push origin fix-retry'] } },
       },
     ],
     queue: [],
@@ -143,7 +161,7 @@ export const mockAgents = (): MockAgent[] => [
             exitCode: 0,
           },
           { id: 'item_6', type: 'assistant', text: reply },
-        ] as HistoryTurn['items'],
+        ],
       },
     ],
   },
