@@ -78,6 +78,16 @@ it('says what a waiting command waits for', () => {
   ])
 })
 
+it('shows all that an approval is for', () => {
+  const detail = (args: unknown) => {
+    const request = { id: 'per_1', kind: { type: 'permission', tool: 'shell', arguments: args } }
+    return blocks(turn('running', []), 'running', [request]).map((part) => (part as { detail: string }).detail)
+  }
+  expect(detail({ resources: ['git push', 'rm a'] })).toEqual(['git push\nrm a'])
+  expect(detail({ resources: ['git *'], command: 'git push --force' })[0]).toContain('git push --force')
+  expect(detail({ resources: [] })[0]).toContain('resources')
+})
+
 it('asks a question once, then keeps the answer', () => {
   const input = { questions: [{ question: 'Which format?' }] }
   const schema = [

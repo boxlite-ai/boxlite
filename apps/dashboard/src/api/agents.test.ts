@@ -1,5 +1,5 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { agentStatus, listening, readAgentEvents } from './agents'
 
 it('ranks what an agent needs above what it does', () => {
@@ -32,4 +32,19 @@ it('reads events that arrive split across chunks', async () => {
   const kinds: string[] = []
   await readAgentEvents(stream, ({ kind }) => kinds.push(kind))
   expect(kinds).toEqual(['turn', 'item'])
+})
+
+it.each([
+  ['is not JSON', 'data: {invalid}\r\n\r\n', SyntaxError],
+  ['is too large', 'x'.repeat(2 * 1024 * 1024 + 1), 'Event too large'],
+])('closes the stream when an event %s', async (_, frame, error) => {
+  const cancel = vi.fn()
+  const receive = vi.fn()
+  const stream = new ReadableStream<Uint8Array>({
+    start: (out) => out.enqueue(new TextEncoder().encode(frame)),
+    cancel,
+  })
+  await expect(readAgentEvents(stream, receive)).rejects.toThrow(error)
+  await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce())
+  expect(receive).not.toHaveBeenCalled()
 })

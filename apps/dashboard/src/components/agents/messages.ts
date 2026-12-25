@@ -77,7 +77,8 @@ function itemParts(item: AgentItem, id: string, halted?: 'waiting' | 'stopped'):
   }
 }
 
-const permission = z.object({ resources: z.array(z.string()) })
+/** The short form. Anything more is shown in full, so an approval never hides what it is for. */
+const permission = z.object({ resources: z.array(z.string()).min(1) }).strict()
 const formField = z
   .object({
     key: z.string(),
