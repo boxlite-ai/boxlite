@@ -265,6 +265,82 @@ func TestCheckpointImportCopiesTheOriginalTarTail(t *testing.T) {
 	}
 }
 
+func TestCheckpointImportPreservesCPUIdentityMetadata(t *testing.T) {
+	const (
+		withCPUModel  = "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz"
+		withCPUFP     = "v1:x86_64:GenuineIntel:f6m106s6:3ab310024e7909bf"
+		memoryWithCPU = `{"memory_size_bytes":4096,"engine":"native","platform":"linux-x86_64-kvm","container_id":"container","state_checksum":"sha256:state","state_size_bytes":256,"memory_checksum":"sparse-sha256:memory","guest_rootfs_checksum":"sha256:guest","cpu_model":"` + withCPUModel + `","cpu_fingerprint":"` + withCPUFP + `"}`
+		memoryLegacy  = `{"memory_size_bytes":4096,"engine":"native","platform":"linux-x86_64-kvm","container_id":"container","state_checksum":"sha256:state","state_size_bytes":256,"memory_checksum":"sparse-sha256:memory","guest_rootfs_checksum":"sha256:guest"}`
+	)
+	for _, tc := range []struct {
+		name      string
+		memory    string
+		wantModel string
+		wantFP    string
+	}{
+		{"preserves cpu_model and cpu_fingerprint", memoryWithCPU, withCPUModel, withCPUFP},
+		{"legacy archive without cpu metadata stays compatible", memoryLegacy, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var archive bytes.Buffer
+			writer := tar.NewWriter(&archive)
+			manifest := []byte(`{"format":"full","format_version":1,"image":"alpine:old","box_options":{"env":[],"rootfs":{"Image":"alpine:old"}},"memory_checkpoint":` + tc.memory + `}`)
+			if err := writer.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0600, Size: int64(len(manifest))}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.Write(manifest); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "source.boxlite")
+			if err := os.WriteFile(path, archive.Bytes(), 0600); err != nil {
+				t.Fatal(err)
+			}
+			size := int64(4096)
+			source := &checkpoint.DownloadedArchive{Path: path, Artifact: checkpoint.Artifact{
+				Reference:       checkpoint.Reference{Kind: checkpoint.KindFull},
+				PinnedImage:     "alpine@sha256:" + strings.Repeat("a", 64),
+				MemorySizeBytes: &size,
+			}}
+			adapted, err := (&Client{}).checkpointImportArchive(source, map[string]string{"BOXLITE_BOX_ID": "target"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			file, err := os.Open(adapted)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			reader := tar.NewReader(file)
+			if header, err := reader.Next(); err != nil || header.Name != "manifest.json" {
+				t.Fatalf("adapted manifest header: %#v %v", header, err)
+			}
+			var decoded struct {
+				MemoryCheckpoint map[string]any `json:"memory_checkpoint"`
+			}
+			if err := json.NewDecoder(reader).Decode(&decoded); err != nil {
+				t.Fatal(err)
+			}
+			model, modelPresent := decoded.MemoryCheckpoint["cpu_model"]
+			fp, fpPresent := decoded.MemoryCheckpoint["cpu_fingerprint"]
+			if tc.wantModel == "" {
+				if modelPresent || fpPresent {
+					t.Fatalf("legacy archive unexpectedly gained cpu fields: model=%v fp=%v", model, fp)
+				}
+				return
+			}
+			if !modelPresent || model != tc.wantModel {
+				t.Fatalf("cpu_model = %v (present=%t), want %q", model, modelPresent, tc.wantModel)
+			}
+			if !fpPresent || fp != tc.wantFP {
+				t.Fatalf("cpu_fingerprint = %v (present=%t), want %q", fp, fpPresent, tc.wantFP)
+			}
+		})
+	}
+}
+
 func TestCheckpointImportArchiveValidatesMemoryMetadata(t *testing.T) {
 	const (
 		fullFormat = `,"format":"full","format_version":1`

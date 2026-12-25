@@ -29,7 +29,7 @@ describe('RunnerController privilege heartbeat', () => {
         undefined,
         'dev',
         supportsPrivileged,
-        { nestedVirtualizationEnabled: undefined },
+        { nestedVirtualizationEnabled: undefined, cpuModel: undefined, cpuFingerprint: undefined },
         undefined,
       )
     },
@@ -51,7 +51,12 @@ describe('RunnerController privilege heartbeat', () => {
       undefined,
       'dev',
       undefined,
-      { nestedVirtualizationEnabled: undefined, capabilities: ['filestore'] },
+      {
+        nestedVirtualizationEnabled: undefined,
+        capabilities: ['filestore'],
+        cpuModel: undefined,
+        cpuFingerprint: undefined,
+      },
       undefined,
     )
   })

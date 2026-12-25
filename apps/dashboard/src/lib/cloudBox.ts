@@ -50,6 +50,7 @@ export type CreateBoxParams = {
   autoDelete?: number
   autoResume?: boolean
   volumes?: BoxVolumeMount[]
+  secretNames?: string[]
 }
 
 // Request body shape defined by openapi/box.openapi.yaml CreateBoxRequest.
@@ -70,6 +71,7 @@ export type BoxApiCreateRequest = {
   // The REST boundary takes a managed volume + guest path, not the internal
   // {volumeId, mountPath} pair the API maps it onto (box-to-box.mapper.ts).
   volumes?: { managed_volume: string; guest_path: string; read_only?: boolean }[]
+  secrets?: { secret: string }[]
 }
 
 export type BoxApiBoxResponse = {
@@ -104,6 +106,7 @@ export function toBoxApiCreateRequest(params?: CreateBoxParams): BoxApiCreateReq
     auto_stop: p.autoStopIntervalSeconds,
     auto_delete: p.autoDelete,
     auto_resume: p.autoResume ?? true,
+    ...(p.secretNames?.length && { secrets: p.secretNames.map((secret) => ({ secret })) }),
     volumes: p.volumes?.length
       ? p.volumes.map((mount) => ({
           // `volumeId` may be an id or a name; the API resolves either.

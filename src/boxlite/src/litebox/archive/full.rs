@@ -44,6 +44,12 @@ pub struct MemoryCheckpointMetadata {
     /// `box_options.network` allowlist alone would allow all outbound traffic.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outbound_disabled: bool,
+    /// Normalized host CPU model string captured when the checkpoint was exported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_model: Option<String>,
+    /// Canonical `v1` host CPU fingerprint for pre-extraction compatibility checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_fingerprint: Option<String>,
 }
 
 /// Manifest for a full memory checkpoint archive (`format: "full"`).

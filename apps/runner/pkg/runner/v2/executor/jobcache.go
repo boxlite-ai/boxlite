@@ -13,7 +13,7 @@ import (
 
 const (
 	defaultJobCacheTTL      = 300 * time.Second
-	defaultJobCacheCapacity = 1024
+	defaultJobCacheCapacity = 2048
 )
 
 var (

@@ -165,6 +165,8 @@ export class CheckpointService {
           name: name ?? `checkpoint-${id}`,
           sourceBoxId: box.id,
           sourceRunnerId: runner.id,
+          sourceCpuModel: kind === 'full' ? (runner.cpuModel ?? null) : null,
+          sourceCpuFingerprint: kind === 'full' ? (runner.cpuFingerprint ?? null) : null,
           sourceState: box.state,
           state: 'creating',
           arcPath: `${settings.archivePrefix}${organizationId}/${id}/archive.boxlite`,

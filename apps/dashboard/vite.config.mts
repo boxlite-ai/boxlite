@@ -11,6 +11,9 @@ import checker from 'vite-plugin-checker'
 export default defineConfig((mode) => ({
   root: __dirname,
   cacheDir: '../../node_modules/.vite/apps/dashboard',
+  // Vitest blanks stylesheets, yet Vite still loads the PostCSS config for them. The Tailwind
+  // config then walks the workspace for seconds, long enough to time out waiting tests.
+  css: process.env.VITEST ? { postcss: { plugins: [] } } : undefined,
   server: {
     port: 3000,
     host: '0.0.0.0',

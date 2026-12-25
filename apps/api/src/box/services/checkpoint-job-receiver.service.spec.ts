@@ -105,6 +105,8 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
     state: 'creating',
     sourceBoxId: 'box-1',
     sourceRunnerId: 'runner-1',
+    sourceCpuModel: 'Intel Xeon',
+    sourceCpuFingerprint: 'fp-1',
     sourceState: 'STOPPED',
     exportJobId: jobId,
     kind: 'disk',
@@ -147,6 +149,8 @@ describe('CheckpointJobReceiver box snapshot invalidation', () => {
     // The projection must land before the runner notification: the LPUSH await
     // is the window where a concurrent STOP write-through would land.
     expect(cache.invalidateAndWait.mock.invocationCallOrder[0]).toBeLessThan(redis.lpush.mock.invocationCallOrder[0])
+    expect(checkpoint.sourceCpuModel).toBe('Intel Xeon')
+    expect(checkpoint.sourceCpuFingerprint).toBe('fp-1')
   })
 
   it('skips the box snapshot when the box row was not modified', async () => {
@@ -251,5 +255,335 @@ describe('CheckpointJobReceiver reconcile sweep', () => {
 
     expect(builders).toHaveLength(2)
     expect(replay).not.toHaveBeenCalled()
+  })
+})
+
+describe('CheckpointJobReceiver failed job logging', () => {
+  const makeCheckpoint = (overrides: Record<string, unknown> = {}) => ({
+    id: 'cp-fail-1',
+    activeJobId: jobId as string | null,
+    state: 'creating',
+    sourceBoxId: 'box-1',
+    sourceRunnerId: 'runner-1',
+    sourceCpuModel: 'Intel Xeon',
+    sourceCpuFingerprint: 'fp-1',
+    sourceState: 'STOPPED',
+    exportJobId: jobId,
+    kind: 'disk',
+    arcPath: 'archive/org-1/cp-fail-1/archive.boxlite',
+    errorReason: null as string | null,
+    ...overrides,
+  })
+
+  it('logs a sanitized runner error when EXPORT_CHECKPOINT fails', async () => {
+    const { manager, service } = makeHarness()
+    const checkpoint = makeCheckpoint()
+    const prefix =
+      'FILESTORE_VOLUME_PREPARE_FAILED: failed to prepare filestore volume volume-1 on instance ml-scratch for box box-1'
+    const rawError = `${prefix}: mount target mismatch at /mnt/boxlite-filestore-ml-scratch: mounted source "10.0.0.7:/vol1", requested source "10.0.0.9:/vol2"`
+    const job = new Job({
+      type: JobType.EXPORT_CHECKPOINT,
+      runnerId: checkpoint.sourceRunnerId,
+      resourceType: ResourceType.BOX,
+      resourceId: checkpoint.sourceBoxId,
+      status: JobStatus.FAILED,
+      errorMessage: rawError,
+    })
+    job.id = jobId
+    manager.findOneBy.mockResolvedValue(job)
+    manager.findOne.mockImplementation((entity: unknown) => {
+      if (entity === Checkpoint) return checkpoint
+      return null
+    })
+    const warnSpy = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+    await service.handleJobCompletion(job)
+
+    expect(checkpoint.state).toBe('failed')
+    expect(checkpoint.activeJobId).toBeNull()
+    expect(checkpoint.errorReason).toBe('Checkpoint export failed')
+    expect(warnSpy).toHaveBeenCalledTimes(1)
+    expect(warnSpy).toHaveBeenCalledWith({
+      event: 'checkpoint_job_failed',
+      checkpointId: checkpoint.id,
+      jobId: job.id,
+      jobType: JobType.EXPORT_CHECKPOINT,
+      runnerId: checkpoint.sourceRunnerId,
+      status: JobStatus.FAILED,
+      errorReason: 'Checkpoint export failed',
+      failureCode: null,
+      errorMessage: prefix,
+    })
+    const logged = JSON.stringify(warnSpy.mock.calls[0][0])
+    expect(logged).not.toContain('10.0.0.7')
+    expect(logged).not.toContain('/vol1')
+    expect(logged).not.toContain('/mnt/')
+  })
+
+  it('redacts host paths, bucket URIs, and object keys from S3ArchiveStore.Upload failures', async () => {
+    const { manager, service } = makeHarness()
+    const checkpoint = makeCheckpoint()
+    const job = new Job({
+      type: JobType.UPLOAD_CHECKPOINT,
+      runnerId: checkpoint.sourceRunnerId,
+      resourceType: ResourceType.CHECKPOINT,
+      resourceId: checkpoint.id,
+      status: JobStatus.FAILED,
+      errorMessage:
+        'failed to upload /var/lib/boxlite/tmp/ckpt.boxlite to s3://prod-bucket/org-1/box-1/ckpt.boxlite: AccessDenied',
+    })
+    job.id = jobId
+    manager.findOneBy.mockResolvedValue(job)
+    manager.findOne.mockImplementation((entity: unknown) => {
+      if (entity === Checkpoint) return checkpoint
+      return null
+    })
+    const warnSpy = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+    await service.handleJobCompletion(job)
+
+    expect(warnSpy).toHaveBeenCalledTimes(1)
+    const entry = warnSpy.mock.calls[0][0] as { failureCode: string | null; errorMessage: string }
+    expect(entry).toMatchObject({
+      event: 'checkpoint_job_failed',
+      checkpointId: checkpoint.id,
+      jobId: job.id,
+      jobType: JobType.UPLOAD_CHECKPOINT,
+      runnerId: checkpoint.sourceRunnerId,
+      status: JobStatus.FAILED,
+      errorReason: 'Checkpoint upload failed',
+      failureCode: null,
+    })
+    expect(entry.errorMessage).toContain('AccessDenied')
+    expect(entry.errorMessage).not.toContain('/var/lib/boxlite')
+    expect(entry.errorMessage).not.toContain('prod-bucket')
+    expect(entry.errorMessage).not.toContain('s3://')
+    expect(entry.errorMessage).not.toContain('org-1/box-1')
+  })
+
+  it.each([
+    [
+      'relative arcPath',
+      'failed to upload /tmp/ckpt.boxlite to checkpoints/org-2/ckpt.boxlite: deadline exceeded',
+      ['checkpoints/org-2', '/tmp/ckpt.boxlite'],
+    ],
+    [
+      'gs URI',
+      'failed to upload /var/lib/boxlite/tmp/ckpt.boxlite to gs://prod-gcs-bucket/org-2/ckpt.boxlite: deadline exceeded',
+      ['/var/lib/boxlite', 'prod-gcs-bucket', 'gs://', 'org-2/ckpt.boxlite'],
+    ],
+  ])('redacts paths and object prefixes from GCSArchiveStore.Upload failures (%s)', async (_label, rawError, leaks) => {
+    const { manager, service } = makeHarness()
+    const checkpoint = makeCheckpoint()
+    const job = new Job({
+      type: JobType.UPLOAD_CHECKPOINT,
+      runnerId: checkpoint.sourceRunnerId,
+      resourceType: ResourceType.CHECKPOINT,
+      resourceId: checkpoint.id,
+      status: JobStatus.FAILED,
+      errorMessage: rawError,
+    })
+    job.id = jobId
+    manager.findOneBy.mockResolvedValue(job)
+    manager.findOne.mockImplementation((entity: unknown) => {
+      if (entity === Checkpoint) return checkpoint
+      return null
+    })
+    const warnSpy = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+    await service.handleJobCompletion(job)
+
+    expect(warnSpy).toHaveBeenCalledTimes(1)
+    const entry = warnSpy.mock.calls[0][0] as { failureCode: string | null; errorMessage: string }
+    expect(entry.failureCode).toBeNull()
+    expect(entry.errorMessage).toContain('deadline exceeded')
+    for (const leak of leaks) {
+      expect(entry.errorMessage).not.toContain(leak)
+    }
+  })
+
+  it('logs failureCode, redacts remaining URIs/paths/credentials, and truncates long summaries', async () => {
+    const { manager, service } = makeHarness()
+    const checkpoint = makeCheckpoint()
+    const job = new Job({
+      type: JobType.EXPORT_CHECKPOINT,
+      runnerId: checkpoint.sourceRunnerId,
+      resourceType: ResourceType.BOX,
+      resourceId: checkpoint.sourceBoxId,
+      status: JobStatus.FAILED,
+      errorMessage: JSON.stringify({
+        recoverable: false,
+        code: 'checkpoint_unsupported',
+        errorReason:
+          `unsupported: checkpoint disk generation unavailable bucket=prod-bucket key="org-1/secret" token:tok-123 ` +
+          `https://storage.example.com/a/b /opt/boxlite/run/state.json ${'x'.repeat(260)}`,
+      }),
+    })
+    job.id = jobId
+    manager.findOneBy.mockResolvedValue(job)
+    manager.findOne.mockImplementation((entity: unknown) => {
+      if (entity === Checkpoint) return checkpoint
+      return null
+    })
+    const warnSpy = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+    await service.handleJobCompletion(job)
+
+    expect(warnSpy).toHaveBeenCalledTimes(1)
+    const entry = warnSpy.mock.calls[0][0] as { failureCode: string | null; errorMessage: string }
+    expect(entry.failureCode).toBe('checkpoint_unsupported')
+    expect(entry.errorMessage).toContain('unsupported: checkpoint disk generation unavailable')
+    expect(entry.errorMessage).not.toContain('prod-bucket')
+    expect(entry.errorMessage).not.toContain('org-1/secret')
+    expect(entry.errorMessage).not.toContain('tok-123')
+    expect(entry.errorMessage).not.toContain('storage.example.com')
+    expect(entry.errorMessage).not.toContain('/opt/boxlite')
+    expect(entry.errorMessage.length).toBe(240)
+  })
+
+  it('redacts auth schemes, quoted values with spaces, single-segment paths, and arcPath keys', async () => {
+    const { manager, service } = makeHarness()
+    const checkpoint = makeCheckpoint()
+    const job = new Job({
+      type: JobType.UPLOAD_CHECKPOINT,
+      runnerId: checkpoint.sourceRunnerId,
+      resourceType: ResourceType.CHECKPOINT,
+      resourceId: checkpoint.id,
+      status: JobStatus.FAILED,
+      errorMessage:
+        'a/b error Authorization: Bearer DEMO_VALUE Authorization: Basic dXNlcjpwYXNz Authorization: Token tok-999 ' +
+        'password="alpha beta" secret=\'foo bar\' /checkpoint.boxlite arcPath=checkpoints/org-2/ckpt.boxlite',
+    })
+    job.id = jobId
+    manager.findOneBy.mockResolvedValue(job)
+    manager.findOne.mockImplementation((entity: unknown) => {
+      if (entity === Checkpoint) return checkpoint
+      return null
+    })
+    const warnSpy = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+    await service.handleJobCompletion(job)
+
+    expect(warnSpy).toHaveBeenCalledTimes(1)
+    const entry = warnSpy.mock.calls[0][0] as { failureCode: string | null; errorMessage: string }
+    expect(entry.failureCode).toBeNull()
+    expect(entry.errorMessage).toContain('a/b error')
+    for (const leak of [
+      'DEMO_VALUE',
+      'dXNlcjpwYXNz',
+      'tok-999',
+      'alpha',
+      'beta',
+      'foo',
+      'bar',
+      'checkpoint.boxlite',
+      'checkpoints/org-2',
+      'ckpt.boxlite',
+    ]) {
+      expect(entry.errorMessage).not.toContain(leak)
+    }
+  })
+
+  it.each([
+    ['gs URI with double-quoted password', 'arcPath="gs://bucket/key" password="alpha beta"'],
+    ['s3 URI with single-quoted secret', 'arcPath="s3://bucket/key" secret=\'foo bar\''],
+  ])('redacts quoted key-values containing URIs before URI stripping (%s)', async (_label, rawError) => {
+    const { manager, service } = makeHarness()
+    const checkpoint = makeCheckpoint()
+    const job = new Job({
+      type: JobType.UPLOAD_CHECKPOINT,
+      runnerId: checkpoint.sourceRunnerId,
+      resourceType: ResourceType.CHECKPOINT,
+      resourceId: checkpoint.id,
+      status: JobStatus.FAILED,
+      errorMessage: rawError,
+    })
+    job.id = jobId
+    manager.findOneBy.mockResolvedValue(job)
+    manager.findOne.mockImplementation((entity: unknown) => {
+      if (entity === Checkpoint) return checkpoint
+      return null
+    })
+    const warnSpy = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+    await service.handleJobCompletion(job)
+
+    expect(warnSpy).toHaveBeenCalledTimes(1)
+    const entry = warnSpy.mock.calls[0][0] as { failureCode: string | null; errorMessage: string }
+    expect(entry.failureCode).toBeNull()
+    for (const leak of ['bucket', 'key', 'alpha', 'beta', 'foo', 'bar', 'gs://', 's3://']) {
+      expect(entry.errorMessage).not.toContain(leak)
+    }
+  })
+
+  it.each([
+    ['s3', 'failed to fetch s3://prod-bucket/org-1/ckpt.boxlite', ['s3://', 'prod-bucket', 'org-1', 'ckpt.boxlite']],
+    ['gs', 'failed to fetch gs://prod-bucket/org-2/ckpt.boxlite', ['gs://', 'prod-bucket', 'org-2', 'ckpt.boxlite']],
+  ])('redacts standalone %s URIs without upload/download verb', async (_scheme, rawError, leaks) => {
+    const { manager, service } = makeHarness()
+    const checkpoint = makeCheckpoint()
+    const job = new Job({
+      type: JobType.UPLOAD_CHECKPOINT,
+      runnerId: checkpoint.sourceRunnerId,
+      resourceType: ResourceType.CHECKPOINT,
+      resourceId: checkpoint.id,
+      status: JobStatus.FAILED,
+      errorMessage: rawError,
+    })
+    job.id = jobId
+    manager.findOneBy.mockResolvedValue(job)
+    manager.findOne.mockImplementation((entity: unknown) => {
+      if (entity === Checkpoint) return checkpoint
+      return null
+    })
+    const warnSpy = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+    await service.handleJobCompletion(job)
+
+    expect(warnSpy).toHaveBeenCalledTimes(1)
+    const entry = warnSpy.mock.calls[0][0] as { failureCode: string | null; errorMessage: string }
+    expect(entry.failureCode).toBeNull()
+    expect(entry.errorMessage).toBe('failed to fetch [redacted-uri]')
+    for (const leak of leaks) {
+      expect(entry.errorMessage).not.toContain(leak)
+    }
+  })
+
+  it('logs null errorMessage when UPLOAD_CHECKPOINT fails without an error message', async () => {
+    const { manager, service } = makeHarness()
+    const checkpoint = makeCheckpoint()
+    const job = new Job({
+      type: JobType.UPLOAD_CHECKPOINT,
+      runnerId: checkpoint.sourceRunnerId,
+      resourceType: ResourceType.CHECKPOINT,
+      resourceId: checkpoint.id,
+      status: JobStatus.FAILED,
+      errorMessage: null,
+    })
+    job.id = jobId
+    manager.findOneBy.mockResolvedValue(job)
+    manager.findOne.mockImplementation((entity: unknown) => {
+      if (entity === Checkpoint) return checkpoint
+      return null
+    })
+    const warnSpy = jest.spyOn((service as any).logger, 'warn').mockImplementation(() => undefined)
+
+    await service.handleJobCompletion(job)
+
+    expect(checkpoint.state).toBe('failed')
+    expect(checkpoint.activeJobId).toBeNull()
+    expect(checkpoint.errorReason).toBe('Checkpoint upload failed')
+    expect(warnSpy).toHaveBeenCalledTimes(1)
+    expect(warnSpy).toHaveBeenCalledWith({
+      event: 'checkpoint_job_failed',
+      checkpointId: checkpoint.id,
+      jobId: job.id,
+      jobType: JobType.UPLOAD_CHECKPOINT,
+      runnerId: checkpoint.sourceRunnerId,
+      status: JobStatus.FAILED,
+      errorReason: 'Checkpoint upload failed',
+      failureCode: null,
+      errorMessage: null,
+    })
   })
 })

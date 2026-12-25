@@ -106,10 +106,12 @@ impl Schedule {
             None => Some("no_successful_push"),
             Some(_) if elapsed >= GAP_THRESHOLD => Some("check_gap"),
             Some(_)
-                if now.wall.duration_since(previous.wall).map_or_else(
-                    |_| true,
-                    |wall_elapsed| elapsed.abs_diff(wall_elapsed) > CLOCK_STEP_THRESHOLD,
-                ) =>
+                if now
+                    .wall
+                    .duration_since(previous.wall)
+                    .map_or(true, |wall_elapsed| {
+                        elapsed.abs_diff(wall_elapsed) > CLOCK_STEP_THRESHOLD
+                    }) =>
             {
                 Some("host_clock_step")
             }

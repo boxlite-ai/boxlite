@@ -5,7 +5,7 @@ import { OrganizationRolePermissionsEnum as Permission } from '@boxlite-ai/api-c
 import type { SecretMetadata, SecretSpec } from '@/api/secret-types'
 import { BoxliteError } from '@/api/errors'
 import { AsciiButton } from '@/components/ascii'
-import { CreateSecretDialog } from '@/components/CreateSecretDialog'
+import { CreateSecretDialog, creationError } from '@/components/CreateSecretDialog'
 import { ResourceEmptyState, ResourceErrorState, ResourceLoadingState } from '@/components/ResourceLayout'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog'
 import { LockKeyhole, Plus } from '@/components/ui/icon'
@@ -15,13 +15,6 @@ import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 
 const statusOf = (error: unknown) => (error instanceof BoxliteError ? error.statusCode : undefined)
 const denied = 'You do not have permission to perform this action.'
-
-const creationErrors: Record<number, string> = {
-  400: 'Check the secret fields, allowed hosts and header templates.',
-  403: denied,
-  409: 'A secret with this name already exists in this organization.',
-  503: 'The secret service is temporarily unavailable.',
-}
 
 function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead: boolean; canWrite: boolean }) {
   const api = useApi()
@@ -60,7 +53,7 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
       refresh()
     } catch (error) {
       const status = statusOf(error)
-      setNotice(creationErrors[status ?? 0] ?? 'Secret creation could not be confirmed.')
+      setNotice(creationError(error))
       if (status !== 400 && status !== 403 && status !== 409) refresh()
     } finally {
       setBusy(false)

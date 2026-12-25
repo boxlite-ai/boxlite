@@ -533,6 +533,11 @@ pub(super) fn do_export_full_finalize(
     let checksum_ms = t_checksum.elapsed().as_millis() as u64;
 
     let image = image_name_for_export(config_options)?;
+    let (cpu_model, cpu_fingerprint) =
+        match super::archive::cpu_identity::detect_host_cpu_identity() {
+            Some(id) => (Some(id.model), Some(id.fingerprint)),
+            None => (None, None),
+        };
 
     let manifest = FullCheckpointManifest {
         format_version: FullCheckpointManifest::FORMAT_VERSION,
@@ -549,6 +554,8 @@ pub(super) fn do_export_full_finalize(
             memory_checksum,
             guest_rootfs_checksum,
             outbound_disabled: captured.outbound_disabled,
+            cpu_model,
+            cpu_fingerprint,
         },
         container_disk_checksum,
         exported_at: chrono::Utc::now().to_rfc3339(),

@@ -99,6 +99,7 @@ build\:apps\:api-production:
 .PHONY: typecheck\:apps\:api
 typecheck\:apps\:api: _ensure-apps-deps
 	@cd apps && yarn tsc --noEmit -p api/tsconfig.app.json
+	@cd apps && yarn tsc --noEmit -p api/tsconfig.spec.json
 
 .PHONY: check\:apps\:api-bootstrap
 check\:apps\:api-bootstrap:

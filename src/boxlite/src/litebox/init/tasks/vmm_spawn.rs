@@ -169,18 +169,14 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         let eligible = inputs
             .engine_kind
             .validate_memory_checkpoint("restore", instance_spec.nested_virtualization);
-        let private = inputs.options.volumes.is_empty() && inputs.options.mounts.is_empty();
         if inputs.checkpoint_restore {
             eligible
                 .as_ref()
                 .map_err(|e| BoxliteError::Unsupported(e.to_string()))?;
-            if !private {
-                return Err(BoxliteError::Unsupported(
-                    "checkpoint requires private disk paths".into(),
-                ));
-            }
         }
-        let mut disks = if eligible.is_ok() && private {
+        // Static `volumes` and `mounts` attach through virtio-fs (`fs_shares`),
+        // while `LaunchDisks::pin` validates the `[vda, vdb]` block disks.
+        let mut disks = if eligible.is_ok() {
             let pin = LaunchDisks::pin(
                 &instance_spec,
                 &inputs.layout,

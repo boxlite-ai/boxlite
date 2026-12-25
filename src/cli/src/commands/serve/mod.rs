@@ -2079,17 +2079,17 @@ fn build_router(state: Arc<AppState>) -> Router {
             "/v1/images/{name}",
             get(images::get_image).delete(images::remove_image),
         )
-        .route("/v1/images/{name}/aliases", post(images::create_image_alias))
+        .route(
+            "/v1/images/{name}/aliases",
+            post(images::create_image_alias),
+        )
         .route(
             "/v1/images/{name}/aliases/{alias}",
             axum::routing::delete(images::delete_image_alias),
         )
         // Box CRUD (import first — static path before param path)
         .route("/v1/boxes/import", post(advanced::import_box))
-        .route(
-            "/v1/boxes",
-            post(boxes::create_box).get(boxes::list_boxes),
-        )
+        .route("/v1/boxes", post(boxes::create_box).get(boxes::list_boxes))
         .route(
             "/v1/boxes/{box_id}",
             get(boxes::get_box)
@@ -2097,21 +2097,18 @@ fn build_router(state: Arc<AppState>) -> Router {
                 .head(boxes::head_box),
         )
         // Box lifecycle
-        .route("/v1/boxes/{box_id}/network/inbound", put(network::set_inbound))
-        .route("/v1/boxes/{box_id}/network/outbound", put(network::set_outbound))
         .route(
-            "/v1/boxes/{box_id}/start",
-            post(boxes::start_box),
+            "/v1/boxes/{box_id}/network/inbound",
+            put(network::set_inbound),
         )
         .route(
-            "/v1/boxes/{box_id}/stop",
-            post(boxes::stop_box),
+            "/v1/boxes/{box_id}/network/outbound",
+            put(network::set_outbound),
         )
+        .route("/v1/boxes/{box_id}/start", post(boxes::start_box))
+        .route("/v1/boxes/{box_id}/stop", post(boxes::stop_box))
         // Guest SSH control. Only configuration may start the box.
-        .route(
-            "/v1/boxes/{box_id}/ssh/enable",
-            post(ssh::enable_ssh),
-        )
+        .route("/v1/boxes/{box_id}/ssh/enable", post(ssh::enable_ssh))
         .route(
             "/v1/boxes/{box_id}/ssh",
             post(ssh::configure_ssh)
@@ -2119,21 +2116,12 @@ fn build_router(state: Arc<AppState>) -> Router {
                 .delete(ssh::disable_ssh),
         )
         // Box metrics
-        .route(
-            "/v1/boxes/{box_id}/metrics",
-            get(metrics::box_metrics),
-        )
+        .route("/v1/boxes/{box_id}/metrics", get(metrics::box_metrics))
         // Main command session (container init) — docker's
         // `POST /containers/{id}/attach`, distinct from exec-attach below.
-        .route(
-            "/v1/boxes/{box_id}/attach",
-            get(executions::attach_box),
-        )
+        .route("/v1/boxes/{box_id}/attach", get(executions::attach_box))
         // Execution
-        .route(
-            "/v1/boxes/{box_id}/exec",
-            post(executions::start_execution),
-        )
+        .route("/v1/boxes/{box_id}/exec", post(executions::start_execution))
         .route(
             "/v1/boxes/{box_id}/executions",
             get(executions::list_executions),
@@ -2173,14 +2161,8 @@ fn build_router(state: Arc<AppState>) -> Router {
             post(snapshots::restore_snapshot),
         )
         // Clone & export
-        .route(
-            "/v1/boxes/{box_id}/clone",
-            post(advanced::clone_box),
-        )
-        .route(
-            "/v1/boxes/{box_id}/export",
-            post(advanced::export_box),
-        )
+        .route("/v1/boxes/{box_id}/clone", post(advanced::clone_box))
+        .route("/v1/boxes/{box_id}/export", post(advanced::export_box))
         // Applied before `require_api_key`, which therefore wraps it: an
         // unauthenticated request must not be able to hold someone else's box
         // open by resetting its idle clock.

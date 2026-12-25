@@ -352,7 +352,7 @@ fn checkpoint_restore_allows_missing_kernel_and_keeps_engine_guards() {
 }
 
 #[test]
-fn build_restore_config_rebinds_only_pure_private_shared_and_maps_devices() {
+fn build_restore_config_rebinds_non_empty_fs_shares_and_maps_devices() {
     let test_box = TestBox::new();
     let mut spec = runtime_like_spec(&test_box, None);
     spec.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir("/tmp/checkpoint"));
@@ -423,11 +423,23 @@ fn build_restore_config_rebinds_only_pure_private_shared_and_maps_devices() {
     });
     assert!(NativeVmmInstance::create(create_spec).is_ok());
 
-    // (b) Mixing SHARED with any user volume disables rebinding.
-    spec.fs_shares
-        .add("uservol", PathBuf::from("/user-volume"), true);
-    let mixed = build_restore_config(&spec).unwrap();
-    assert!(!mixed.rebind_fs_roots);
+    // (b) Mixing SHARED with read-only or writable user volumes enables rebinding.
+    for (tag, path, read_only) in [
+        ("uservol-ro", "/user-volume-ro", true),
+        ("uservol-rw", "/user-volume-rw", false),
+    ] {
+        let mut mixed_spec = runtime_like_spec(&test_box, None);
+        mixed_spec.checkpoint_restore =
+            Some(crate::vmm::CheckpointFiles::in_dir("/tmp/checkpoint"));
+        mixed_spec
+            .fs_shares
+            .add(tag, PathBuf::from(path), read_only);
+        let mixed = build_restore_config(&mixed_spec).unwrap();
+        assert!(
+            mixed.rebind_fs_roots,
+            "expected rebind_fs_roots for {tag} (read_only={read_only})"
+        );
+    }
 
     // (c) Empty fs_shares keeps rebinding disabled.
     let mut empty_spec = test_box.spec(None);

@@ -15,6 +15,7 @@ import { Dialog, DialogDescription, DialogTitle, DialogTrigger } from '@/compone
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Switch } from '@/components/ui/switch'
 import { BoxPriceSummary } from './BoxPriceSummary'
+import { BoxSecrets, useBoxSecrets } from './BoxSecrets'
 import { RoutePath } from '@/enums/RoutePath'
 import { useCreateBoxMutation } from '@/hooks/mutations/useCreateBoxMutation'
 import { useConfig } from '@/hooks/useConfig'
@@ -598,6 +599,7 @@ export const CreateBoxDialog = ({
     if (open && selectedOrganization?.id) void refreshLimits({ cancelRefetch: false })
   }, [open, selectedOrganization?.id, refreshLimits])
   const createBoxMutation = useCreateBoxMutation()
+  const secrets = useBoxSecrets(open)
   const { data: availableVolumes = [] } = useVolumesQuery()
   const { data: catalogImages = [] } = useImagesQuery()
 
@@ -823,6 +825,7 @@ export const CreateBoxDialog = ({
         autoDelete,
         autoResume,
         volumes: mounts.length ? mounts : undefined,
+        secretNames: secrets.items.map((item) => item.name),
       })
       onCreated?.(box)
       toast.success('Box created')
@@ -1087,6 +1090,8 @@ export const CreateBoxDialog = ({
               </div>
             )}
           </fieldset>
+
+          <BoxSecrets key={JSON.stringify([secrets.org, secrets.write])} selection={secrets} />
 
           {/* volumes — the only moment a box and a volume can be connected:
               there is no attach/detach endpoint, so a running box can never

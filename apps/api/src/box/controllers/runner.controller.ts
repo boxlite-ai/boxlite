@@ -143,6 +143,8 @@ export class RunnerController {
       {
         nestedVirtualizationEnabled: healthcheck.nestedVirtualizationEnabled,
         capabilities: healthcheck.capabilities,
+        cpuModel: healthcheck.cpuModel,
+        cpuFingerprint: healthcheck.cpuFingerprint,
       },
       healthcheck.dataDiskRef,
     )

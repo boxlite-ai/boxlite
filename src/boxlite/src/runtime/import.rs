@@ -79,6 +79,7 @@ async fn import_box_inner(
             &layout,
             import_policy,
             owned_platform.as_deref(),
+            None,
         )
     })
     .await
@@ -167,6 +168,7 @@ fn parse_import_manifest(
     bytes: &[u8],
     policy: ArchiveImportPolicy,
     platform_override: Option<&str>,
+    cpu_fingerprint_override: Option<Option<&str>>,
 ) -> BoxliteResult<ImportedManifest> {
     match inspect_manifest_kind(bytes)? {
         ManifestKind::LegacyDisk(_) | ManifestKind::TaggedDisk(_) => {
@@ -178,7 +180,12 @@ fn parse_import_manifest(
         )),
         ManifestKind::FullCheckpoint(_) => {
             let manifest = FullCheckpointManifest::from_json_slice(bytes)?;
-            validate_full_checkpoint_manifest(&manifest, policy, platform_override)?;
+            validate_full_checkpoint_manifest(
+                &manifest,
+                policy,
+                platform_override,
+                cpu_fingerprint_override,
+            )?;
             Ok(ImportedManifest::Full(manifest))
         }
     }
@@ -188,6 +195,7 @@ fn validate_full_checkpoint_manifest(
     manifest: &FullCheckpointManifest,
     policy: ArchiveImportPolicy,
     platform_override: Option<&str>,
+    cpu_fingerprint_override: Option<Option<&str>>,
 ) -> BoxliteResult<()> {
     if manifest.container_disk_checksum.is_empty() {
         return Err(BoxliteError::Storage(
@@ -246,6 +254,36 @@ fn validate_full_checkpoint_manifest(
             "memory checkpoint platform '{}' is incompatible with host platform '{}'",
             mem.platform, current_platform
         )));
+    }
+    if let Some(ref archive_fp) = mem.cpu_fingerprint {
+        if archive_fp.trim().is_empty() {
+            return Err(BoxliteError::InvalidArgument(
+                "Invalid manifest: memory_checkpoint.cpu_fingerprint must not be empty".into(),
+            ));
+        }
+        let detected = cpu_fingerprint_override
+            .is_none()
+            .then(crate::litebox::archive::cpu_identity::detect_host_cpu_identity)
+            .flatten();
+        let host_fp = match cpu_fingerprint_override {
+            Some(override_fp) => override_fp,
+            None => detected.as_ref().map(|id| id.fingerprint.as_str()),
+        };
+        let model_suffix = mem
+            .cpu_model
+            .as_deref()
+            .map(|m| format!(" (model: '{m}')"))
+            .unwrap_or_default();
+        let Some(host_fp) = host_fp else {
+            return Err(BoxliteError::Unsupported(format!(
+                "memory checkpoint cpu_fingerprint '{archive_fp}'{model_suffix} cannot be verified because host CPU fingerprint is unavailable"
+            )));
+        };
+        if host_fp != archive_fp.as_str() {
+            return Err(BoxliteError::Unsupported(format!(
+                "memory checkpoint cpu_fingerprint '{archive_fp}'{model_suffix} is incompatible with host cpu_fingerprint '{host_fp}'"
+            )));
+        }
     }
     if !mem.state_checksum.starts_with("sha256:") {
         return Err(BoxliteError::Storage(format!(
@@ -350,7 +388,13 @@ fn extract_and_validate(
     archive_path: &Path,
     layout: &crate::runtime::layout::FilesystemLayout,
 ) -> BoxliteResult<(ImportedManifest, tempfile::TempDir)> {
-    extract_and_validate_with_policy(archive_path, layout, ArchiveImportPolicy::Trusted, None)
+    extract_and_validate_with_policy(
+        archive_path,
+        layout,
+        ArchiveImportPolicy::Trusted,
+        None,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -360,7 +404,24 @@ fn extract_and_validate_with_platform(
     policy: ArchiveImportPolicy,
     platform: &str,
 ) -> BoxliteResult<(ImportedManifest, tempfile::TempDir)> {
-    extract_and_validate_with_policy(archive_path, layout, policy, Some(platform))
+    extract_and_validate_with_policy(archive_path, layout, policy, Some(platform), None)
+}
+
+#[cfg(test)]
+fn extract_and_validate_with_platform_and_cpu(
+    archive_path: &Path,
+    layout: &crate::runtime::layout::FilesystemLayout,
+    policy: ArchiveImportPolicy,
+    platform: &str,
+    host_cpu_fingerprint: Option<&str>,
+) -> BoxliteResult<(ImportedManifest, tempfile::TempDir)> {
+    extract_and_validate_with_policy(
+        archive_path,
+        layout,
+        policy,
+        Some(platform),
+        Some(host_cpu_fingerprint),
+    )
 }
 
 /// Validate the manifest before extracting and hashing archive members.
@@ -369,10 +430,11 @@ fn extract_and_validate_with_policy(
     layout: &crate::runtime::layout::FilesystemLayout,
     policy: ArchiveImportPolicy,
     platform_override: Option<&str>,
+    cpu_fingerprint_override: Option<Option<&str>>,
 ) -> BoxliteResult<(ImportedManifest, tempfile::TempDir)> {
     let (manifest, temp_dir) =
         extract_with_manifest_precheck(archive_path, &layout.temp_dir(), |bytes| {
-            parse_import_manifest(bytes, policy, platform_override)
+            parse_import_manifest(bytes, policy, platform_override, cpu_fingerprint_override)
         })?;
 
     let container_disk_checksum = match &manifest {

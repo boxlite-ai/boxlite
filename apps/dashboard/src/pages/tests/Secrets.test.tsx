@@ -66,6 +66,7 @@ function input(label: string, value: string) {
 }
 function fillSecret() {
   click(button('Create secret'))
+  click(button('Custom secret'))
   input('Name', 'registry')
   input('Secret value', sentinel)
   input('Hosts (one per line)', 'registry.example.test\napi.example.test')
@@ -106,6 +107,58 @@ afterEach(() => {
 })
 
 describe('organization secrets', () => {
+  it.each([
+    ['OpenAI', 'openai', 'api.openai.com', 'Authorization', 'Bearer {value}'],
+    ['Anthropic', 'anthropic', 'api.anthropic.com', 'x-api-key', '{value}'],
+    ['Gemini', 'gemini', 'generativelanguage.googleapis.com', 'x-goog-api-key', '{value}'],
+    ['DeepSeek', 'deepseek', 'api.deepseek.com', 'Authorization', 'Bearer {value}'],
+    ['OpenRouter', 'openrouter', 'openrouter.ai', 'Authorization', 'Bearer {value}'],
+    ['GitHub', 'github', 'api.github.com', 'Authorization', 'Bearer {value}'],
+  ])('creates a %s secret with just the masked value', async (provider, name, host, header, template) => {
+    session.read = false
+    respond = () => reply(201)
+    render()
+    click(button('Create secret'))
+    click(button(provider))
+    expect(screen.getByText(host)).toBeTruthy()
+    expect(screen.getByText(`${header}: ${template}`)).toBeTruthy()
+    expect(screen.getByLabelText('Secret value').getAttribute('type')).toBe('password')
+    submit()
+    expect(requests).toHaveLength(0)
+    input('Secret value', sentinel)
+    submit()
+    await screen.findByText('Secret created.')
+    expect(JSON.parse(requests[0].data)).toEqual({
+      name,
+      value: sentinel,
+      hosts: [host],
+      headers: { [header]: template },
+    })
+  })
+
+  it('clears drafts across providers and lets a writer rename a conflicting preset', async () => {
+    session.read = false
+    respond = () => reply(requests.length === 1 ? 409 : 201)
+    render()
+    fillSecret()
+    const choose = (value: string) => {
+      click(button('Back'))
+      click(button(value))
+    }
+    choose('GitHub')
+    expect(screen.getByLabelText<HTMLInputElement>('Secret value').value).toBe('')
+    input('Secret value', sentinel)
+    choose('OpenAI')
+    expect(screen.getByLabelText<HTMLInputElement>('Secret value').value).toBe('')
+    input('Secret value', sentinel)
+    submit()
+    await screen.findByText(/already exists/)
+    input('Name', 'openai-2')
+    submit()
+    await screen.findByText('Secret created.')
+    expect(JSON.parse(requests[1].data).name).toBe('openai-2')
+  })
+
   it('pages read-only routing metadata using the opaque cursor and selected organization', async () => {
     session.write = false
     const cursor = '+/= opaque'
@@ -168,6 +221,7 @@ describe('organization secrets', () => {
     expect(requests[1].headers.get('X-BoxLite-Organization-ID')).toBe('a')
     expect(document.body.textContent).not.toMatch(/lead|SYNTHETIC|tail/)
     click(button('Create secret'))
+    click(button('Custom secret'))
     expect((screen.getByLabelText('Secret value') as HTMLInputElement).value).toBe('')
   })
   it('rejects blank hosts and duplicate headers until the draft is corrected', async () => {
@@ -262,6 +316,7 @@ describe('organization secrets', () => {
     expect(JSON.parse(requests[0].data)).not.toHaveProperty('placeholder')
     click(button('Cancel'))
     click(button('Create secret'))
+    click(button('Custom secret'))
     expect((screen.getByLabelText('Secret value') as HTMLInputElement).value).toBe('')
   })
   it('withholds requests and actions until current organization permissions are ready', () => {
@@ -352,6 +407,7 @@ describe('organization secrets', () => {
     expect(screen.queryByText('registry')).toBeNull()
     expect(requests.at(-1)?.params.pageToken).toBeUndefined()
     click(button('Create secret'))
+    click(button('Custom secret'))
     expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('')
     expect((screen.getByLabelText('Secret value') as HTMLInputElement).value).toBe('')
   })

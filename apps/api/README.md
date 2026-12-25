@@ -23,6 +23,21 @@ Node's native loader to exercise the published ESM package and its bundled domai
 The API test configuration repeats the shared CI Listener aliases alongside that
 dependency's type mapping because TypeScript replaces inherited `paths` as a whole.
 
+### Test compilation
+
+Jest compiles each API file on its own (`isolatedModules` in
+[`tsconfig.spec.json`](tsconfig.spec.json)), so workers do not each type-check the
+whole program. `make test:apps:api` therefore passes on code with type errors. Run
+`make typecheck:apps:api` to check the API and its specs; `API Tests` does so in CI.
+
+Compiling a file alone makes TypeScript add a run-time guard around every decorator
+type it imports. [`test/jest-transformer.cjs`](test/jest-transformer.cjs) wraps
+`ts-jest` and hides those guards from Istanbul, because Codecov would report each one
+as a partly covered line. If a TypeScript upgrade changes the guard's text,
+`src/jest-transformer.spec.ts` fails; update the pattern in the wrapper.
+
+### Test fixtures
+
 Account-link flow tests load the Auth0 Action template with every deployment placeholder filled.
 Their SPA fixtures leave the optional MCP resource URL empty, matching the deployment default.
 
@@ -807,7 +822,15 @@ Coverage runs bypass the cache.
   lacks `memory_checkpoint`. When enabled, full capture requires an idle, running
   (`started`) Box on a runner with `memory_checkpoint`. Its responses include
   `kind: "full"` and omit `memory_size_bytes` while `creating`. Once `ready`, they
-  report the known memory size, including `0`.
+  report the known memory size, including `0`. Full checkpoints also persist the
+  source runner's `sourceCpuModel` and `sourceCpuFingerprint` (disk checkpoints
+  leave both `null`).
+
+Runners optionally report `cpuModel` and `cpuFingerprint` (strings, max 255
+characters) on `POST /runners/healthcheck`. Values are trimmed and empty or
+whitespace-only inputs are stored as `null`; heartbeats with `infoFailed` leave
+the stored values untouched. Changes to either field clear the candidate cache
+(`topScoreRunnersCache`) and bump `runnerSelectionGeneration`.
 
 `GET /api/v1/config` reports `capabilities.memory_checkpoints_enabled: false` when
 full capture is disabled and `true` when it is enabled.
@@ -844,8 +867,16 @@ write permission. `checkpoint_id` is mutually exclusive with `image` and
 `rootfs_path`. The Box inherits the checkpoint's saved settings, so any other
 field returns `400`. Requests without `checkpoint_id` are unchanged.
 The existing scheduler selects a compatible ready v2 runner; creation skips the
-warm pool. Box admission, the import operation and its job commit together, so
-quota, name conflicts or a checkpoint deleted during admission leave no job.
+warm pool. When restoring a `full` checkpoint that recorded a
+`sourceCpuFingerprint`, scheduling passes `requiredCpuFingerprint` to the SQL
+`where` filter (keeping `topScoreRunnersCache` active) and the transaction
+rechecks `runner.cpuFingerprint === checkpoint.sourceCpuFingerprint` in
+`assertRunner`, failing closed with `503` (`code: "upstream_unavailable"`) on a
+mismatch or `null` runner fingerprint. Legacy `full` checkpoints with
+`sourceCpuFingerprint: null` remain recoverable on any runner advertising
+`memory_checkpoint`, and `disk` checkpoints apply no CPU constraint. Box
+admission, the import operation and its job commit together, so quota, name
+conflicts or a checkpoint deleted during admission leave no job.
 
 `DELETE /api/v1/checkpoints/{id-or-name}` requires Box write permission and
 returns 204 after object and metadata deletion. It refuses active capture and
@@ -2088,6 +2119,57 @@ A dropped event or unreadable result produces a warning even on HTTP 200.
 Query visibility depends on subsequent ingestion.
 
 A refusal, account switch or expiry discards the pending source. Earlier page visits and clicks are never replayed.
+
+#### HubSpot visit linking
+
+With marketing consent, boxlite.ai adds its HubSpot visitor token to Console links as `#bl_hs=<32 hex>`. The Console keeps it like a signup source: it binds to the first account and holds while the decision loads. It drops on refusal, sign-out, another account or after 24 hours.
+
+Once `signupEnabled` is true, the Console posts the token once to `POST /analytics/organizations/:organizationId/hubspot-signup`. The API then claims the send in one database statement. The claim succeeds only when all of these hold:
+
+- Usage and signup choices are on for the member and the organization creator.
+- The user record has a verified email, and the account is under 24 hours old.
+- `product_analytics_consent.hubspot_claimed` is still false for the account. The claim sets it to true.
+
+So an account's email goes to HubSpot at most once, across tabs, organizations and API instances. A refusal saved before the claim starts prevents the send, and a later one can lose the race. A failed send is not retried.
+
+With a claim, the API submits the record email and token to the HubSpot Forms API secure endpoint. HubSpot attaches that browser's earlier boxlite.ai visits to the contact. The browser never supplies the email.
+
+```mermaid
+sequenceDiagram
+    participant W as boxlite.ai
+    participant C as Console (browser tab)
+    participant A as API
+    participant D as PostgreSQL
+    participant H as HubSpot Forms API
+    W->>C: Link with #bl_hs=token
+    C->>C: Check referrer, keep token, strip it from the URL
+    C->>C: Sign-in binds token to the account
+    C->>A: GET the organization's consent
+    A-->>C: signupEnabled
+    alt signupEnabled is true
+        C->>A: POST hubspot-signup with token (once)
+        A->>D: Claim the send if still allowed, verified, new and unclaimed
+        opt HubSpot configured and claim accepted
+            A->>H: Submit record email and token (3-second timeout)
+        end
+        A-->>C: 204
+    else Refused
+        C->>C: Drop token
+    end
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `HUBSPOT_ACCESS_TOKEN` | Secret. A HubSpot service key or private app token with the `forms` scope. mdeploy accepts only a [secret reference](../infra/docs/configuration.md#hubspot-signup-linking) |
+| `HUBSPOT_PORTAL_ID` | Numeric portal ID |
+| `HUBSPOT_SIGNUP_FORM_ID` | GUID of a HubSpot form with an email field |
+| `HUBSPOT_REGION` | Portal region such as `na2`; empty or `na1` uses `api.hsforms.com`, others `api-<region>.hsforms.com` |
+
+Without the token, portal and form, the route answers 204 and sends nothing. A HubSpot error or a 3-second timeout never affects the Console.
+
+Filter info logs by `event.name = hubspot.signup`. Outcomes are `delivered` or `rejected` with `http_status`, or `skipped` with a `reason`: `not_configured`, `invalid_token`, `claim_not_accepted`, `claim_failed` or `unreachable`. Logs never contain the email, token or access token.
+
+Roll out in this order: the Console and API first, then the HubSpot settings, then boxlite.ai starts adding `bl_hs`. An older Console ignores a fragment that doesn't start with `#bl_ph=`. It would leave `bl_hs` in the URL and hide `bl_referrer` from signup attribution.
 
 ### Who asked: the operation context
 

@@ -165,6 +165,34 @@ export class AnalyticsConsentService {
     return row?.id
   }
 
+  /**
+   * Returns the account email the one time it may go to HubSpot, or undefined. One statement checks
+   * the member's and creator's signup choices and records the claim, so neither a second request nor
+   * a refusal saved before it can lead to a send.
+   */
+  async claimHubSpotSignup(userId: string, organizationId: string): Promise<string | undefined> {
+    const [row]: { email: string }[] = await this.db.query(
+      `WITH eligible AS (
+         SELECT u.email
+         FROM "user" u
+         JOIN organization_user m ON m."userId" = u.id AND m."organizationId" = $2
+         JOIN organization o ON o.id = m."organizationId"
+         JOIN "user" owner ON owner.id = o."createdBy"
+         LEFT JOIN product_analytics_consent creator ON creator.user_id = o."createdBy"
+         WHERE u.id = $1 AND u."emailVerified" AND u.email <> ''
+           AND u."createdAt" BETWEEN CURRENT_TIMESTAMP - INTERVAL '24 hours' AND CURRENT_TIMESTAMP
+           AND creator.allowed IS NOT FALSE AND creator.signup IS NOT FALSE
+       )
+       INSERT INTO product_analytics_consent AS c (user_id, notice_version, hubspot_claimed, restrict_legacy_grants)
+       SELECT $1, 0, true, false FROM eligible
+       ON CONFLICT (user_id) DO UPDATE SET hubspot_claimed = true
+       WHERE c.allowed IS NOT FALSE AND c.signup AND NOT c.hubspot_claimed
+       RETURNING (SELECT email FROM eligible) AS email`,
+      [userId, organizationId],
+    )
+    return row?.email
+  }
+
   async requireMember(userId: string, organizationId: string) {
     const rows = await this.db.query('SELECT 1 FROM organization_user WHERE "userId" = $1 AND "organizationId" = $2', [
       userId,

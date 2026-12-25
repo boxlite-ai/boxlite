@@ -197,9 +197,16 @@ configuration → sign-in → registration check → organizations → selection
 
 Configuration and organizations render the same public frame while their queries are pending.
 Suspending either read can delay the next request until React retries the render, even after a fast response.
-Keep the organization query scoped to the account and wait for a successful read on each mount.
+
+Scope the organization query to both the account and the mounted provider.
+Returning to the same account starts a fresh read even if the previous client still has a request in flight.
 
 An empty list opens organization setup. A failed initial read goes to the error boundary.
+Ignore errors from a previous visit.
+
+Only the latest list refresh can update the list and its saved selection.
+Track organization switches separately so a background refresh cannot cancel a switch.
+Only the latest switch can save the active session and notify listeners.
 
 To investigate a slow first row, compare the end of each response with the start of the next request in the Network panel.
 In the fleet preview, also check the `boxlite-fleet-ready` mark. It tracks the named fixture `worker-4` with no open dialog.
@@ -439,6 +446,8 @@ The [proposed Privacy Policy changes](console-privacy-notice.md) cover the four 
 #### Joining boxlite.ai visits
 
 boxlite.ai links into the Console with `#bl_ph=<anonymous ID>` once a visitor accepts statistics. Before sign-in, the Console keeps a valid ID for the tab and strips it from the URL, leaving any `bl_referrer` for signup attribution. It keeps the ID only when the referrer is the Console's parent domain, so links from email, other sites or tenant previews can't plant one.
+
+With marketing consent, the same fragment can carry `bl_hs=<HubSpot visitor token>`, with or without `bl_ph`. The Console applies the same referrer check and strips it. It sends the token once under signup attribution, so HubSpot can link earlier boxlite.ai visits; see [HubSpot visit linking](../api/README.md#hubspot-visit-linking).
 
 The Console's posthog-js uses the website's project key and `localStorage` persistence. It sets no cookie, because tenant previews on other boxlite.ai subdomains could read a shared one. It stays opted out until the account's choice loads.
 
@@ -791,7 +800,8 @@ text, 24px line height, normal letter spacing and preserved indentation. The
 instead of wrapping commands; longer sections show up to 420px before scrolling.
 
 File and local-terminal headers keep copy actions separate from the code.
-Keyboard users can focus and scroll the plain code while syntax highlighting loads, then focus the highlighted pane.
+Keep the scrollable `<pre>` mounted while syntax highlighting loads.
+Replacing only its contents preserves keyboard focus and scroll position without taking focus back from another control.
 
 Installation commands use the package manager's current release without fixed
 version numbers. Python uses `--upgrade` to update existing installations. Rust
@@ -900,6 +910,14 @@ stack and `https://dev.boxlite.ai` do. A public API host such as
 
 `@nx/vite` infers the test command from the `test` block in `vite.config.mts`.
 Keep that block for [CI coverage](../../.github/workflows/README.md).
+
+Unit tests skip PostCSS and Tailwind. Vitest replaces stylesheets with empty text,
+so loading `tailwind.config.js` would only add seconds of blocking work and push
+other tests past their five-second limit.
+
+The `css` setting in `vite.config.mts` turns PostCSS off only while Vitest runs;
+development and production builds load it. Check Tailwind output in the
+[browser checks](#dashboard-quality-checks), not in a unit test.
 
 The [dashboard test inputs](project.json) run a [Node script](scripts/hash-artwork.mjs) to track artwork outside the Nx workspace.
 It hashes sorted paths and contents for the [logo kit](../../assets/logo/README.md), its export scripts, the CLI logo and both CLI favicons.
@@ -2307,12 +2325,22 @@ Members with `read:secrets` can page through names and allowed hosts. Expand a r
 its immutable ID, request header templates and guest placeholder. System
 administrators can manage organization secrets with the same access as the API.
 
-With `write:secrets`, choose **Create secret**. Give it a name of 1–64 ASCII
+With `write:secrets`, choose **Create secret** and select OpenAI, Anthropic,
+Gemini, DeepSeek, OpenRouter or GitHub. Check the destination, paste your key
+or token and save.
+
+**Advanced settings** shows the header template.
+Use **Back** to discard the draft and choose another template.
+
+Keep the suggested name or give it a name of 1–64 ASCII
 letters, digits, hyphens or underscores, such as `registry-pull_2`. The Dashboard
 asks you to correct spaces anywhere in the name before submitting. Names such
 as `registry-pull` and `registry_pull` conflict within the same organization.
 
-Enter the value in the masked field and supply at least one host and one header. For example, a template of
+For other endpoints, choose **Custom secret**. Enter the value in the masked field
+and supply at least one trusted host and one header.
+
+For example, a template of
 `Bearer {value}` on the `Authorization` header applies the credential on matching hosts.
 Each template takes one literal `{value}`.
 
@@ -2329,6 +2357,31 @@ delete confirmation targets the originally selected ID.
 
 In `start:mock`, Secrets are managed in the browser for the current session. The
 mock stores routing metadata and discards the entered credential value.
+
+### Use saved secrets in New Box
+
+Choose **Add secret** to search the loaded names and hosts. Use **Load more secrets**
+for later pages. Check the secrets this Box needs and choose **Done**.
+
+Use **Remove** to undo a selection. With nothing selected, the request omits `secrets`.
+
+Readers with write access can choose **Create new secret** without leaving New Box.
+Saving selects the new secret and stores it in the organization even if you cancel
+the Box or creation fails. Switching organizations clears the selection.
+
+The API resolves names when creating the Box. Any process in that Box can use
+the credential on its allowed hosts.
+
+For example, with `openai`, set
+`OPENAI_API_KEY="$BOXLITE_SECRET_OPENAI"` for a client that requires an API key.
+This variable holds a placeholder.
+
+The proxy replaces an existing Authorization
+header on HTTPS requests to `api.openai.com`. See the
+[injection rules](../../docs/reference/configuration.md#secrets).
+
+Provider icons come from @lobehub/icons-static-svg 1.107.0 under the
+[MIT license](public/providers/LICENSE.txt).
 
 ## Agents preview
 

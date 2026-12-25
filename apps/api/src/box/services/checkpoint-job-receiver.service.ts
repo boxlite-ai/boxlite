@@ -31,6 +31,29 @@ import { failureCodeOf, sanitizeBoxError } from '../utils/sanitize-error.util'
 
 /** Both arms are capped per tick so a flood of stuck rows cannot grow without bound. */
 const RECONCILE_BATCH = 100
+const MAX_CHECKPOINT_ERROR_SUMMARY_LENGTH = 240
+
+function redactCheckpointErrorSummary(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  const reason = sanitizeBoxError(raw).errorReason
+  if (typeof reason !== 'string') return null
+  const redacted = reason
+    .replace(/\b(authorization)\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1=[redacted]')
+    .replace(
+      /\b(arc_?path|archive|bucket|key|object|path|token|secret|password)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      '$1=[redacted]',
+    )
+    .replace(/\b(upload|download)\s+[^\s"']+\s+to\s+[^\s"']+/gi, '$1 [redacted] to [redacted]')
+    .replace(/\b(?:s3|gs|https?|file):\/\/[^\s"'<>]+/gi, '[redacted-uri]')
+    .replace(/(?<![\w.-])\/(?:[\w.@+-]+\/)+[\w.@+-]*/g, '[redacted-path]')
+    .replace(/(?<![\w.-])\/[\w.-]+\.[\w.-]+/g, '[redacted-path]')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!redacted) return null
+  return redacted.length > MAX_CHECKPOINT_ERROR_SUMMARY_LENGTH
+    ? redacted.slice(0, MAX_CHECKPOINT_ERROR_SUMMARY_LENGTH)
+    : redacted
+}
 
 export function isCheckpointJobType(type: JobType): boolean {
   return type === JobType.EXPORT_CHECKPOINT || type === JobType.UPLOAD_CHECKPOINT || type === JobType.IMPORT_CHECKPOINT
@@ -121,6 +144,20 @@ export class CheckpointJobReceiver {
             ? `Checkpoint ${exporting ? 'export' : 'upload'} failed`
             : 'Checkpoint job returned invalid archive metadata'
         await manager.save(Checkpoint, checkpoint)
+        const sanitized = job.errorMessage ? sanitizeBoxError(job.errorMessage) : null
+        const failureCode = sanitized ? (failureCodeOf(sanitized) ?? null) : null
+        const errorMessage = redactCheckpointErrorSummary(job.errorMessage)
+        this.logger.warn({
+          event: 'checkpoint_job_failed',
+          checkpointId: checkpoint.id,
+          jobId: job.id,
+          jobType: job.type,
+          runnerId: job.runnerId ?? 'unknown',
+          status: job.status,
+          errorReason: checkpoint.errorReason,
+          failureCode,
+          errorMessage,
+        })
         return
       }
       if (exporting) {

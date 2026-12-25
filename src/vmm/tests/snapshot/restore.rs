@@ -3178,6 +3178,22 @@ fn build_virtio_mem_v3_snapshot(
     active: bool,
     include_legacy: bool,
 ) -> (Vec<u8>, Vec<u8>) {
+    build_virtio_mem_v3_snapshot_with_hotplug(
+        hotplug_base,
+        queue_in_hotplug,
+        active,
+        include_legacy,
+        false,
+    )
+}
+
+fn build_virtio_mem_v3_snapshot_with_hotplug(
+    hotplug_base: u64,
+    queue_in_hotplug: bool,
+    active: bool,
+    include_legacy: bool,
+    empty_hotplug: bool,
+) -> (Vec<u8>, Vec<u8>) {
     use crate::{
         bus::{DeviceSnapshot, NamedDeviceSnapshot},
         chipset::ChipsetBuilder,
@@ -3250,8 +3266,12 @@ fn build_virtio_mem_v3_snapshot(
     };
 
     let mut hp = HotplugMemory::new(Arc::new(MockVm::new()), ram.memory().clone(), window);
-    hp.plug(hp.blocks(hotplug_base, 1).unwrap()).unwrap();
-    let hp_snap = hp.snapshot(128 << 20);
+    let hp_snap = if empty_hotplug {
+        hp.snapshot(0)
+    } else {
+        hp.plug(hp.blocks(hotplug_base, 1).unwrap()).unwrap();
+        hp.snapshot(128 << 20)
+    };
 
     // Place a split virtqueue either in hotplug RAM (hotplug_base) or boot RAM (0x10000).
     let q_base = if queue_in_hotplug {
@@ -3267,11 +3287,13 @@ fn build_virtio_mem_v3_snapshot(
     view.write_obj(0u16, GuestAddress(avail + 2)).unwrap();
     view.write_obj(0u16, GuestAddress(used)).unwrap();
     view.write_obj(0u16, GuestAddress(used + 2)).unwrap();
-    view.write_obj(
-        HOTPLUG_SENTINEL,
-        GuestAddress(hotplug_base + HOTPLUG_SENTINEL_OFFSET),
-    )
-    .unwrap();
+    if !empty_hotplug {
+        view.write_obj(
+            HOTPLUG_SENTINEL,
+            GuestAddress(hotplug_base + HOTPLUG_SENTINEL_OFFSET),
+        )
+        .unwrap();
+    }
 
     let mem_payload = if active {
         #[derive(serde::Serialize)]
@@ -3489,8 +3511,46 @@ fn virtio_mem_restore_supports_queues_in_hotplug_memory_and_gates_controls() {
             r_ctl.memory_status(WAIT).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+        // Snapshot has non-zero hotplug state, so memory_status_if_active also stays WouldBlock.
+        let inactive_non_empty = r_ctl.memory_status_if_active(WAIT).unwrap_err();
+        assert_eq!(inactive_non_empty.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(inactive_non_empty.to_string(), "virtio-mem is inactive");
     }
     assert_eq!(runner.join().unwrap().unwrap(), VmExit::StopRequested);
+
+    // 1b. Inactive AND empty virtio-mem snapshot blocks while Created/paused, returns Ok(None) after resume.
+    let (empty_state, empty_mem) =
+        build_virtio_mem_v3_snapshot_with_hotplug(1 << 32, false, false, true, true);
+    let (empty_backend, _empty_obs) = backend(Failure::None);
+    let mut restored_empty = from_readers_with_devices(
+        &mut empty_state.as_slice(),
+        &mut empty_mem.as_slice(),
+        Some(empty_mem.len() as u64),
+        &crate::RestoreConfig::default(),
+        Box::new(io::sink()),
+        |_, _| Ok(move || Ok(empty_backend)),
+    )
+    .unwrap();
+    let e_ctl = restored_empty.control();
+    let created_err = e_ctl.memory_status_if_active(WAIT).unwrap_err();
+    assert_eq!(created_err.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(created_err.to_string(), "virtio-mem is paused");
+    e_ctl.request_pause().unwrap();
+    let empty_runner = thread::spawn(move || restored_empty.run());
+    {
+        let _guard = StopOnDrop(e_ctl.clone());
+        e_ctl.wait_paused(WAIT).unwrap();
+        let paused_err = e_ctl.memory_status_if_active(WAIT).unwrap_err();
+        assert_eq!(paused_err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(paused_err.to_string(), "virtio-mem is paused");
+        e_ctl.resume().unwrap();
+        assert_eq!(e_ctl.memory_status_if_active(WAIT).unwrap(), None);
+        assert_eq!(
+            e_ctl.memory_status(WAIT).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+    assert_eq!(empty_runner.join().unwrap().unwrap(), VmExit::StopRequested);
 
     // 2. Active virtio-mem whose virtqueue resides inside hotplug RAM (1 << 32).
     let (active_state, active_mem) = build_virtio_mem_v3_snapshot(1 << 32, true, true, true);
@@ -3734,4 +3794,248 @@ fn kvm_linux_virtio_mem_snapshot_restore_and_grow_shrink() {
         restored_log.text()
     );
     dst_driver.join().unwrap();
+}
+
+#[test]
+fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
+    use boxlite_hypervisor::kvm_cpuid_entry2;
+
+    use crate::snapshot::restore::{from_header_with_devices, validate_kvm_restore_caps};
+
+    const KVM_CPUID_FLAG_SIGNIFCANT_INDEX: u32 = 1 << 0;
+
+    fn kvm_entry(
+        function: u32,
+        index: u32,
+        flags: u32,
+        [eax, ebx, ecx, edx]: [u32; 4],
+    ) -> kvm_cpuid_entry2 {
+        kvm_cpuid_entry2 {
+            function,
+            index,
+            flags,
+            eax,
+            ebx,
+            ecx,
+            edx,
+            ..Default::default()
+        }
+    }
+
+    fn host_entry(
+        leaf: u32,
+        subleaf: u32,
+        subleaf_required: bool,
+        [eax, ebx, ecx, edx]: [u32; 4],
+    ) -> X86CpuidEntry {
+        X86CpuidEntry {
+            leaf,
+            subleaf,
+            subleaf_required,
+            eax,
+            ebx,
+            ecx,
+            edx,
+        }
+    }
+
+    let intel_name = b"GenuineIntel";
+    let word =
+        |name: &[u8; 12], at: usize| u32::from_le_bytes(name[at..at + 4].try_into().unwrap());
+    let amd_name = b"AuthenticAMD";
+
+    let host_supported = vec![
+        host_entry(
+            0,
+            0,
+            false,
+            [
+                0x20,
+                word(intel_name, 0),
+                word(intel_name, 8),
+                word(intel_name, 4),
+            ],
+        ),
+        host_entry(1, 0, false, [0x000a_06a4, 0, 0x76da_3203, 0x078b_fbff]),
+        host_entry(7, 0, true, [0, 0x1234, 0x20, 0x08]),
+        host_entry(0xd, 0, true, [0xe7, 0xa88, 0x1000, 0]),
+        host_entry(0x8000_0008, 0, false, [0x3030, 0, 0, 0]),
+    ];
+
+    let matching_kvm_cpuid = |vendor: &[u8; 12]| {
+        vec![
+            kvm_entry(
+                0,
+                0,
+                0,
+                [0x20, word(vendor, 0), word(vendor, 8), word(vendor, 4)],
+            ),
+            kvm_entry(
+                1,
+                0,
+                0,
+                [
+                    0x000a_06a4,
+                    0,
+                    0x76da_3203 | (1 << 31) | (1 << 24),
+                    0x078b_fbff | (1 << 28),
+                ],
+            ),
+            kvm_entry(
+                7,
+                0,
+                KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+                [0, 0x1234, 0x20, 0x08],
+            ),
+            // All-zero leaf 7:1 and dynamic-EBX-only 0xD:1 pass on a host without subleaf 1.
+            kvm_entry(7, 1, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, [0, 0, 0, 0]),
+            kvm_entry(
+                0xd,
+                0,
+                KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+                [0xe7, 0xa88, 0x1000, 0],
+            ),
+            kvm_entry(0xd, 1, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, [0, 1 << 31, 0, 0]),
+        ]
+    };
+
+    let encode_snapshot = |m: &MachineState| {
+        let mut bytes = Vec::new();
+        super::image::write_to(
+            &mut bytes,
+            &mut Vec::new(),
+            2,
+            &m.encode().unwrap(),
+            &ram(),
+            None,
+        )
+        .unwrap();
+        bytes
+    };
+
+    let make_valid = || {
+        let mut m = machine(2);
+        for cpu in &mut m.vcpus {
+            cpu.state.cpuid = matching_kvm_cpuid(intel_name);
+            cpu.state.xsave = vec![0; 1024];
+        }
+        m
+    };
+
+    // Valid multi-vCPU snapshot passes prepare and reaches load_ram.
+    let valid_bytes = encode_snapshot(&make_valid());
+    let mut reader = valid_bytes.as_slice();
+    let header = Header::read(&mut reader).unwrap();
+    let ram_loaded = AtomicBool::new(false);
+    let _vm = from_header_with_devices(
+        header,
+        &mut reader,
+        None,
+        |ranges, _, _, _| {
+            ram_loaded.store(true, Ordering::SeqCst);
+            Ok((GuestRam::new(ranges)?, None))
+        },
+        |ranges, hotplug, vcpus| {
+            validate_kvm_restore_caps(ranges, hotplug, vcpus, &host_supported, 16)?;
+            Ok(|| Ok(MockVm::new()))
+        },
+        None,
+    )
+    .unwrap();
+    assert!(ram_loaded.load(Ordering::SeqCst));
+
+    // vCPU 0 matches, vCPU 1 fails for vendor, leaf 7:0 feature, unflagged leaf 7, and XSAVE size.
+    let mut bad_vendor = make_valid();
+    bad_vendor.vcpus[1].state.cpuid[0] = kvm_entry(
+        0,
+        0,
+        0,
+        [
+            0x20,
+            word(amd_name, 0),
+            word(amd_name, 8),
+            word(amd_name, 4),
+        ],
+    );
+
+    let mut bad_leaf7_sub0 = make_valid();
+    bad_leaf7_sub0.vcpus[1].state.cpuid[2].ebx |= 1 << 16;
+
+    let mut bad_leaf7_sub1 = make_valid();
+    bad_leaf7_sub1.vcpus[1].state.cpuid[3].eax |= 1 << 4; // AVX_VNNI
+
+    let mut bad_leaf7_unflagged = make_valid();
+    bad_leaf7_unflagged.vcpus[1]
+        .state
+        .cpuid
+        .push(kvm_entry(7, 1, 0, [0, 1 << 17, 0, 0]));
+
+    let mut bad_amd_ext2 = make_valid();
+    bad_amd_ext2.vcpus[1]
+        .state
+        .cpuid
+        .push(kvm_entry(0x8000_0021, 0, 0, [1 << 6, 0, 0, 0])); // NULL_SEL_CLR_BASE
+
+    let mut bad_amd_ext2_subleaf = make_valid();
+    bad_amd_ext2_subleaf.vcpus[1].state.cpuid.push(kvm_entry(
+        0x8000_0021,
+        1,
+        KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+        [1 << 6, 0, 0, 0], // NULL_SEL_CLR_BASE
+    ));
+
+    let mut empty_xsave = make_valid();
+    empty_xsave.vcpus[1].state.xsave.clear();
+
+    let mut bad_xsave = make_valid();
+    bad_xsave.vcpus[1].state.xsave = vec![0; 1025];
+
+    for (snapshot_machine, kind, expected) in [
+        (bad_vendor, io::ErrorKind::Unsupported, "AuthenticAMD"),
+        (bad_leaf7_sub0, io::ErrorKind::Unsupported, "0x10000"),
+        (
+            bad_leaf7_sub1,
+            io::ErrorKind::Unsupported,
+            "leaf 0x7 subleaf 1",
+        ),
+        (bad_leaf7_unflagged, io::ErrorKind::Unsupported, "0x20000"),
+        (
+            bad_amd_ext2,
+            io::ErrorKind::Unsupported,
+            "leaf 0x80000021 subleaf 0 EAX",
+        ),
+        (
+            bad_amd_ext2_subleaf,
+            io::ErrorKind::InvalidData,
+            "unexpected non-zero subleaf 1 for CPUID leaf 0x80000021",
+        ),
+        (empty_xsave, io::ErrorKind::InvalidData, "0 bytes"),
+        (bad_xsave, io::ErrorKind::Unsupported, "4100"),
+    ] {
+        let bytes = encode_snapshot(&snapshot_machine);
+        let mut reader = bytes.as_slice();
+        let header = Header::read(&mut reader).unwrap();
+        let err = from_header_with_devices::<MockVm, _>(
+            header,
+            &mut reader,
+            None,
+            |_, _, _, _| panic!("load_ram ran after CPU compatibility failure"),
+            |ranges, hotplug, vcpus| {
+                validate_kvm_restore_caps(ranges, hotplug, vcpus, &host_supported, 16)?;
+                Ok(|| Ok(MockVm::new()))
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::Snapshot(e)
+                    if e.kind() == kind
+                        && e.to_string().contains("vCPU 1")
+                        && e.to_string().contains(expected)
+            ),
+            "expected vCPU 1 {expected} ({kind:?}), got {err:?}"
+        );
+    }
 }

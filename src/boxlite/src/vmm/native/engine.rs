@@ -19,7 +19,7 @@ use crate::vmm::{
     lifecycle::{VmRegistration, VmRun},
     registry::EngineFactoryRegistration,
 };
-use boxlite_shared::constants::mount_tags::{AGGREGATE, SHARED};
+use boxlite_shared::constants::mount_tags::AGGREGATE;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use boxlite_vmm::{
     DiskConfig, FsConfig, FsShareConfig, NetConfig, RestoreConfig, Vm, VmConfig, VmExit,
@@ -186,7 +186,12 @@ impl VmControl for NativeControl {
     }
 
     fn memory_status(&self, timeout: Duration) -> VmmResult<MemoryStatus> {
-        let (status, retained_empty_mib) = self.vm.memory_status_with_retained_mappings(timeout)?;
+        let Some((status, retained_empty_mib)) = self.vm.memory_status_if_active(timeout)? else {
+            return Err(VmmError::Io(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "virtio-mem is inactive",
+            )));
+        };
         Ok(MemoryStatus {
             requested_mib: status.requested_mib,
             plugged_mib: status.plugged_mib,
@@ -319,8 +324,7 @@ fn build_network(spec: &InstanceSpec) -> Option<NetConfig> {
 }
 
 fn should_rebind_fs_roots(spec: &InstanceSpec) -> bool {
-    let shares = spec.fs_shares.shares();
-    !shares.is_empty() && shares.iter().all(|share| share.tag == SHARED)
+    !spec.fs_shares.shares().is_empty()
 }
 
 /// The VM the spec asks for: resources, disks in attach order, the staged
@@ -350,8 +354,10 @@ pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
 
 /// Translates a restore `InstanceSpec` into `RestoreConfig`.
 ///
-/// Only pure private `SHARED` mounts enable `rebind_fs_roots`; any user volume
-/// share or empty share list keeps strict `(dev, ino)` verification.
+/// Any non-empty `fs_shares` set enables `rebind_fs_roots` so
+/// `AggregateFs::restore` reopens nodes by relative path and degrades missing
+/// entries or handles to `ESTALE` instead of aborting snapshot restore; an
+/// empty share list keeps `rebind_fs_roots` disabled.
 pub(crate) fn build_restore_config(spec: &InstanceSpec) -> BoxliteResult<RestoreConfig> {
     Ok(RestoreConfig {
         disks: build_disks(spec),

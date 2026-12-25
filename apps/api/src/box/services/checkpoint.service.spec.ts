@@ -90,4 +90,67 @@ describe('CheckpointService cache projection', () => {
     expect(String(builder.set.mock.calls[0][0].updatedAt())).toContain('clock_timestamp()')
     expect(cache.invalidateAndWait.mock.calls[0][0].updatedAt).toEqual(new Date('2026-12-09T00:00:00Z'))
   })
+
+  it.each([
+    ['full', BoxState.STARTED, 'Intel Xeon', 'fp-1', 'Intel Xeon', 'fp-1'],
+    ['full', BoxState.STARTED, undefined, undefined, null, null],
+    ['disk', BoxState.STOPPED, 'Intel Xeon', 'fp-1', null, null],
+  ] as const)(
+    'records sourceCpuModel/sourceCpuFingerprint for %s checkpoints',
+    async (kind, state, cpuModel, cpuFingerprint, expectedModel, expectedFingerprint) => {
+      const box = new Box('us-east', 'source')
+      Object.assign(box, {
+        id: 'box-1',
+        organizationId: 'org-1',
+        runnerId: 'runner-1',
+        state,
+        desiredState: state,
+        pending: false,
+        volumes: [],
+        secrets: [],
+      })
+      const manager = {
+        query: jest.fn().mockResolvedValue(undefined),
+        exists: jest.fn().mockResolvedValue(false),
+        findOne: jest.fn(async (entity) => {
+          if (entity === Box) return box
+          if (entity === BoxCheckpointState) return { boxId: box.id, activeJobId: null }
+          return null
+        }),
+        findOneBy: jest.fn().mockResolvedValue({
+          id: 'runner-1',
+          capabilities: ['memory_checkpoint'],
+          cpuModel,
+          cpuFingerprint,
+        }),
+        countBy: jest.fn().mockResolvedValue(0),
+        create: jest.fn((_entity, value) => value),
+        insert: jest.fn().mockResolvedValue(undefined),
+        save: jest.fn().mockResolvedValue(undefined),
+        createQueryBuilder: jest.fn(() => ({
+          update: jest.fn().mockReturnThis(),
+          set: jest.fn().mockReturnThis(),
+          where: jest.fn().mockReturnThis(),
+          returning: jest.fn().mockReturnThis(),
+          execute: jest.fn().mockResolvedValue({ affected: 1, raw: [{ updatedAt: new Date('2026-12-09T00:00:00Z') }] }),
+        })),
+      }
+      const service = Object.assign(Object.create(CheckpointService.prototype), {
+        dataSource: { transaction: async (callback) => callback(manager) },
+        config: {
+          get: () => ({ enabled: true, memoryEnabled: true, archivePrefix: 'archive/', maxPerOrganization: 10 }),
+        },
+        jobs: {
+          createJob: jest.fn().mockResolvedValue({ id: 'job-1' }),
+          notifyRunner: jest.fn().mockResolvedValue(undefined),
+        },
+        cache: { invalidateAndWait: jest.fn() },
+      }) as CheckpointService
+
+      const checkpoint = await service.create('org-1', 'box-1', undefined, kind)
+
+      expect(checkpoint.sourceCpuModel).toBe(expectedModel)
+      expect(checkpoint.sourceCpuFingerprint).toBe(expectedFingerprint)
+    },
+  )
 })

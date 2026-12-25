@@ -258,11 +258,12 @@ func run() int {
 		})
 
 		executorService, err = executor.NewExecutor(intake, &executor.ExecutorConfig{
-			Logger:            logger,
-			Backend:           boxBackend,
-			Collector:         metricsCollector,
-			ArchiveStore:      archiveStore(cfg, logger),
-			CheckpointWorkDir: filepath.Join(boxliteClient.HomeDir(), "work", "checkpoints"),
+			Logger:                       logger,
+			Backend:                      boxBackend,
+			Collector:                    metricsCollector,
+			ArchiveStore:                 archiveStore(cfg, logger),
+			CheckpointWorkDir:            filepath.Join(boxliteClient.HomeDir(), "work", "checkpoints"),
+			DirectCreateJobCacheCapacity: cfg.DirectCreateJobCacheCapacity,
 		})
 		if err != nil {
 			logger.Error("Failed to create executor service", "error", err)

@@ -89,6 +89,8 @@ export async function deployStack() {
   // account. Empty leaves both endpoints answering 404.
   const accountLinkSecret = new sst.Secret('OIDC_ACCOUNT_LINK_SECRET', '')
   const posthogApiKey = new sst.Secret('POSTHOG_API_KEY', '')
+  // The HubSpot private-app token for signup linking; empty leaves it off.
+  const hubspotAccessToken = new sst.Secret('HUBSPOT_ACCESS_TOKEN', '')
   const svixAuthToken = new sst.Secret('SVIX_AUTH_TOKEN', '')
   // The API key the status sync presents to incident.io — scoped to alert
   // events + heartbeat pings only. Empty means the sync stays off; see
@@ -274,6 +276,7 @@ export async function deployStack() {
     oidcMgmtClientSecret,
     accountLinkSecret,
     posthogApiKey,
+    hubspotAccessToken,
     svixAuthToken,
     usageExportToken,
     incidentIoToken,

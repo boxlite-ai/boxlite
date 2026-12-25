@@ -143,6 +143,10 @@ the destination Box, then look up the saved thread there by its original
 agent ID. Disk copies include conversation history and other home directory
 data, including any stored provider credentials.
 
+A Runner process holds at most 2,048 live Codex sessions. Session admission and
+the in-flight semaphore enforce the same cap; an idle sweep reclaims a session
+600 seconds after its client goes away.
+
 The SDK reads `$CODEX_HOME/boxlite.token` through a symlink to
 `/dev/shm/boxlite-codex/boxlite.token`. The disk copy preserves the link.
 On first use after boot, setup generates a fresh service token in memory.
@@ -1362,7 +1366,8 @@ for native Create or Start. Execution uses the same Executor, per-box lock, payl
 trace extraction and terminal callback as polled work. The accepted context is detached from
 request cancellation with `context.WithoutCancel`, so returning 202 does not cancel preparation.
 
-The direct job cache defaults to a 300-second TTL and 1,024 entries. Registration is atomic
+The direct job cache defaults to a 300-second TTL and 2,048 entries; set
+`DIRECT_CREATE_JOB_CACHE_CAPACITY` (1–2048) to override the capacity. Registration is atomic
 under concurrency, running work never expires, and completed entries are evicted under TTL or
 capacity pressure. A running duplicate does not execute again. A completed duplicate whose
 callback was confirmed does nothing; if confirmation failed, it retries only the saved
@@ -1451,13 +1456,26 @@ does not provide target recovery ownership.
 `EXPORT_CHECKPOINT` accepts an optional `kind`: `disk` (the default when omitted)
 requires a stopped source, and `full` requires a running source and native support
 for exporting memory. The runner checks the state under the source operation
-lease; it does not start or stop the source to make it eligible. The runner does
-not yet advertise the `memory_checkpoint` capability.
+lease; it does not start or stop the source to make it eligible.
 
-Select the VMM backend with `BOXLITE_VMM`: empty (default) or `libkrun` uses
-`libkrun`, and `native` selects the native BoxLite VMM. `BOXLITE_VMM=native`
-requires a readable absolute `BOXLITE_KERNEL_PATH` at startup; invalid
-`BOXLITE_VMM` values and missing kernel paths fail fast before runtime startup.
+Each healthcheck reports host `cpuModel` and `cpuFingerprint` when detected
+(omitting empty fields so the control plane fails closed for full checkpoint
+restores). The runner advertises the `memory_checkpoint` capability when the
+host is `linux/amd64`, both `cpuModel` and `cpuFingerprint` are valid and
+non-empty, and `BOXLITE_KERNEL_PATH` is configured. Reporting does not depend
+on `BOXLITE_VMM`. Restoring a full memory checkpoint selects the native VMM
+automatically from the archive manifest; archives with a custom kernel require
+an accessible kernel file on the target runner and `custom-kernel` runtime
+support enabled by `BOXLITE_KERNEL_PATH`. Non-`linux/amd64` hosts, hosts with
+missing CPU identity, or runners without `BOXLITE_KERNEL_PATH` keep the
+capability list equal to `CompiledCapabilities()`.
+
+Select the VMM backend for newly created boxes with `BOXLITE_VMM`: empty
+(default) or `libkrun` uses `libkrun`, and `native` selects the native BoxLite
+VMM. Creating a new native source box for full checkpoint capture uses
+`BOXLITE_VMM=native` with a readable absolute `BOXLITE_KERNEL_PATH` at startup.
+Invalid `BOXLITE_VMM` values, and missing kernel paths when
+`BOXLITE_VMM=native`, fail fast before runtime startup.
 
 Checkpoint capture separates native export from upload. `EXPORT_CHECKPOINT`
 owns the source `BOX` job slot; it reports an immutable archive record and never

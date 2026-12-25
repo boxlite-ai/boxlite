@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+// @vitest-environment-options {"url": "https://app.boxlite.ai/"}
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -8,6 +9,7 @@ import { getByRole, queryByRole } from '@testing-library/dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ProductAnalyticsProvider, ProductAnalyticsSettings } from '../ProductAnalyticsPreferences'
 import { captureSignupEntry, clearSignupSource } from '@/lib/signup-attribution'
+import { captureWebsiteVisitor, takeWebsiteHubspotVisitor } from '@/lib/website-visitor'
 import { recordConsoleTabSelection } from '@/hooks/useConsoleAnalytics'
 import { BOX_TEMPLATES } from '@/lib/quickstart/box-templates'
 import { getOnboardingInterfaces } from '@/lib/onboarding-code-examples'
@@ -50,6 +52,14 @@ const reports = 'Error reports'
 const attribution = 'Signup attribution'
 const signupSwitch = () => getByRole(host, 'switch', { name: attribution })
 const claims = () => http.post.mock.calls.filter(([route]) => route === '/analytics/signup-source')
+const hubspotLinks = () => http.post.mock.calls.filter(([route]) => String(route).endsWith('/hubspot-signup'))
+const hutk = '0123456789abcdef0123456789abcdef'
+function handedOver() {
+  Object.defineProperty(document, 'referrer', { value: 'https://boxlite.ai/pricing', configurable: true })
+  window.history.replaceState(null, '', `/#bl_hs=${hutk}`)
+  captureWebsiteVisitor()
+  window.history.replaceState(null, '', '/')
+}
 const saved = (setting: string, enabled: boolean) => [
   '/analytics/preferences',
   { setting, enabled, version: analyticsNoticeVersion },
@@ -138,6 +148,7 @@ afterEach(async () => {
   host.remove()
   localStorage.clear()
   clearSignupSource()
+  takeWebsiteHubspotVisitor('person', false)
 })
 it('shows all four switches on by default, ignores the old browser choice, and sends sanitized activity', async () => {
   localStorage.setItem('privacy_consent_person', JSON.stringify({ analytics: false }))
@@ -597,4 +608,40 @@ it('admits every public Quickstart interface and template ID', () => {
       expect(validOnboardingInteraction({ page: RoutePath.QUICKSTART, action, control, selection: id })).toBe(true)
     }
   }
+})
+
+it('links the website HubSpot visitor once when signup attribution is on', async () => {
+  handedOver()
+  await mount()
+  expect(host.textContent).toContain('also sends your account email to HubSpot')
+  expect(hubspotLinks()).toEqual([
+    ['/analytics/organizations/organization/hubspot-signup', { hutk }, { timeout: 5000 }],
+  ])
+  await act(async () => root.unmount())
+  root = createRoot(host)
+  await mount()
+  expect(hubspotLinks()).toHaveLength(1)
+})
+
+it.each([
+  ['the member', () => (signup = false)],
+  ['the organization creator', () => (creatorOff = true)],
+])('drops the website HubSpot visitor when %s turned signup attribution off', async (_who, refuse) => {
+  refuse()
+  handedOver()
+  await mount()
+  expect(hubspotLinks()).toEqual([])
+  expect(takeWebsiteHubspotVisitor('person', true)).toBeUndefined()
+})
+
+it.each(['Usage analytics', attribution])('drops the held HubSpot visitor when %s is saved off', async (setting) => {
+  handedOver()
+  // Without a scoped decision the visitor stays pending, and no later read can settle it.
+  http.get.mockResolvedValueOnce({ data: { allowed: null, recording: true, reports: true, signup: true, usage: true } })
+  await mount()
+  http.get.mockRejectedValue(new Error('offline'))
+  await click(setting, 'switch')
+  expect(http.put).toHaveBeenCalledTimes(1)
+  expect(hubspotLinks()).toEqual([])
+  expect(takeWebsiteHubspotVisitor('person', true)).toBeUndefined()
 })
