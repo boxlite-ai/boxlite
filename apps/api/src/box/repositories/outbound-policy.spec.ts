@@ -31,7 +31,7 @@ function fixture() {
     execute,
   }
   const manager = {
-    query: jest.fn().mockResolvedValue(undefined),
+    query: jest.fn().mockResolvedValue([]),
     findOne: jest.fn().mockResolvedValue(box),
     createQueryBuilder: jest.fn(() => builder),
   }

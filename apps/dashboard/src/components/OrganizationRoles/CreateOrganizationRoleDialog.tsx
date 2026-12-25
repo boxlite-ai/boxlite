@@ -20,12 +20,12 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ORGANIZATION_ROLE_PERMISSIONS_GROUPS } from '@/constants/OrganizationPermissionsGroups'
 import { OrganizationRolePermissionGroup } from '@/types/OrganizationRolePermissionGroup'
-import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
+import { RolePermission } from '@/lib/resource-permissions'
 import { Plus } from '@/components/ui/icon'
 import React, { useState } from 'react'
 
 interface CreateOrganizationRoleDialogProps {
-  onCreateRole: (name: string, description: string, permissions: OrganizationRolePermissionsEnum[]) => Promise<boolean>
+  onCreateRole: (name: string, description: string, permissions: RolePermission[]) => Promise<boolean>
   className?: string
 }
 
@@ -36,7 +36,7 @@ export const CreateOrganizationRoleDialog: React.FC<CreateOrganizationRoleDialog
   const [open, setOpen] = useState(false)
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
-  const [permissions, setPermissions] = useState<OrganizationRolePermissionsEnum[]>([])
+  const [permissions, setPermissions] = useState<RolePermission[]>([])
   const [loading, setLoading] = useState(false)
 
   const handleCreateRole = async () => {
@@ -75,7 +75,7 @@ export const CreateOrganizationRoleDialog: React.FC<CreateOrganizationRoleDialog
   }
 
   // Toggle a single permission
-  const handlePermissionToggle = (permission: OrganizationRolePermissionsEnum) => {
+  const handlePermissionToggle = (permission: RolePermission) => {
     setPermissions((current) => {
       if (current.includes(permission)) {
         return current.filter((p) => p !== permission)
@@ -98,7 +98,7 @@ export const CreateOrganizationRoleDialog: React.FC<CreateOrganizationRoleDialog
       }}
     >
       <DialogTrigger asChild>
-        <Button variant="default" size="sm" className={className} title="Add Registry">
+        <Button variant="default" size="sm" className={className} title="Create role">
           <Plus className="w-4 h-4" />
           Create Role
         </Button>
@@ -155,7 +155,7 @@ export const CreateOrganizationRoleDialog: React.FC<CreateOrganizationRoleDialog
                             checked={permissions.includes(permission)}
                             onCheckedChange={() => handlePermissionToggle(permission)}
                             disabled={groupIsChecked}
-                            className={`${groupIsChecked ? 'pointer-events-none' : ''}`}
+                            className={`size-6 ${groupIsChecked ? 'pointer-events-none' : ''}`}
                           />
                           <Label
                             htmlFor={permission}

@@ -476,14 +476,12 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     return { kind: 'rejected', message, cause: cause ?? new Error(message) }
   }
 
-  @WithInstrumentation('box.runner_create_dispatch')
-  async createBox(
+  private async prepareCreate(
     box: Box,
     image: string,
-    metadata?: { [key: string]: string },
+    metadata?: Record<string, string>,
     nestedVirtualization = false,
-    fenceCommittedSnapshot = false,
-  ): Promise<StartBoxResponse | undefined> {
+  ) {
     if (!image) {
       throw new Error(`Box ${box.id} has no image; cannot create on runner`)
     }
@@ -537,6 +535,41 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       regionId: box.region,
     }
 
+    return { payload, enabled, secrets }
+  }
+
+  // The payload never enters Job or the fallback queue. Secret issuance
+  // shares the locked grant transaction with the proxy authorization.
+  async proxyCreatePayload(
+    manager: EntityManager,
+    box: Box,
+    image: string,
+    metadata: Record<string, string>,
+    nested: boolean,
+  ) {
+    const { payload, enabled, secrets } = await this.prepareCreate(box, image, metadata, nested)
+    if (!enabled || !secrets.length) return payload
+    const secretCredential = await this.credentials.issue(
+      {
+        runnerId: this.runner.id,
+        boxId: box.id,
+        organizationId: box.organizationId,
+        secretIds: secrets.map((secret) => secret.secretId),
+      },
+      manager,
+    )
+    return { ...payload, secretCredential }
+  }
+
+  @WithInstrumentation('box.runner_create_dispatch')
+  async createBox(
+    box: Box,
+    image: string,
+    metadata?: { [key: string]: string },
+    nestedVirtualization = false,
+    fenceCommittedSnapshot = false,
+  ): Promise<StartBoxResponse | undefined> {
+    const { payload, enabled, secrets } = await this.prepareCreate(box, image, metadata, nestedVirtualization)
     const direct = this.supportsDirectCreate()
     if (enabled && secrets.length) {
       const job = await this.jobRepository.manager.transaction(async (manager) => {

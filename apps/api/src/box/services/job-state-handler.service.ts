@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { ProxyWorkStore } from '../outbound-proxy/proxy-work.store'
 import { Injectable, Logger, Optional } from '@nestjs/common'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { EntityManager, In } from 'typeorm'
@@ -50,6 +51,7 @@ export class JobStateHandlerService {
     @Optional() private readonly imageResolver?: ImageResolverService,
     @Optional() private readonly creationCompensation?: BoxCreationCompensationService,
     @Optional() private readonly curatedImagePins?: CuratedImagePinService,
+    private readonly proxyWork?: ProxyWorkStore,
   ) {}
 
   // Keep the incomplete job slot until its Box transition commits. A late
@@ -121,6 +123,15 @@ export class JobStateHandlerService {
       await this.boxMigrationJobReceiver.handleJobCompletion(job)
       return
     }
+
+    if (
+      [JobType.CREATE_BOX, JobType.START_BOX, JobType.STOP_BOX, JobType.DESTROY_BOX].includes(job.type) &&
+      (await this.proxyWork?.blocksOrdinaryLifecycle(
+        job.resourceId,
+        job.type === JobType.DESTROY_BOX ? job.runnerId : undefined,
+      ))
+    )
+      return
 
     switch (job.type) {
       case JobType.CREATE_BOX:

@@ -181,6 +181,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       if (box.outboundDenyNet?.length && policy.deny_net === undefined) {
         throw new ConflictException('Specify deny_net explicitly to replace an existing deny list')
       }
+      // The first binding and ordinary PUT share this row lock.
+      const pins = await manager.query('SELECT 1 FROM outbound_proxy_reference WHERE box_id=$1 LIMIT 1', [box.id])
+      if (pins.length) throw new ProxyCoordinationRequired()
       const previous: OutboundPolicy = {
         mode: box.outboundEnabled ? 'enabled' : 'disabled',
         allow_net: box.outboundAllowNet ?? [],
@@ -800,6 +803,13 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         // of this write is the authoritative projection for the write-through.
         const stampedRow = result.raw?.[0] as Partial<Box> | undefined
         if (stampedRow) Object.assign(box, stampedRow)
+        if (updateData.state === BoxState.DESTROYED && previousBox.runnerId) {
+          await entityManager.query(
+            `DELETE FROM outbound_proxy_reference WHERE box_id=$1 AND runner_id=$2 AND kind='committed'
+              AND intent->>'phase'='stopped'`,
+            [id, previousBox.runnerId],
+          )
+        }
 
         if (activityChanged) {
           await this.upsertLastActivity(entityManager, id, box.updatedAt)
@@ -1974,5 +1984,11 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         new BoxOrganizationUpdatedEvent(updatedBox, previousBox.organizationId, updatedBox.organizationId),
       )
     }
+  }
+}
+
+export class ProxyCoordinationRequired extends ConflictException {
+  constructor() {
+    super('An outbound proxy owns this Box')
   }
 }

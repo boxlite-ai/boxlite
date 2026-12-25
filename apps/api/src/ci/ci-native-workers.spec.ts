@@ -24,6 +24,7 @@ import { CiNativeState } from './ci-native-state'
 import { CiNativeWorkers } from './ci-native-workers'
 import { CiSettingsService } from './ci-settings.service'
 import { Box } from '../box/entities/box.entity'
+import { createProxySchema } from '../box/tests/proxy-schema'
 import { CheckpointOperation } from '../box/entities/checkpoint-operation.entity'
 import { Job } from '../box/entities/job.entity'
 import { JobStatus } from '../box/enums/job-status.enum'
@@ -112,6 +113,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
     }).initialize()
     await db.query(`CREATE SCHEMA "${schema}"`)
     await db.synchronize()
+    await createProxySchema(db)
     await db.query(`CREATE TABLE ci_installation_binding(id uuid PRIMARY KEY,generation bigint,github_host text,
       app_client_id text,installation_id bigint,account_id bigint,account_login text,account_type text,
       organization_id uuid,actor_id text,allow_private boolean,follow_installation boolean,state text);
@@ -202,7 +204,7 @@ integration('CI native workers (shared lease, actual PostgreSQL and HTTP)', () =
   })
   beforeEach(async () => {
     await db.query(
-      'TRUNCATE ci_listener_state,ci_installation_binding,"user",organization_user,box,box_migration,box_last_activity,box_checkpoint_state,secret_credential',
+      'TRUNCATE ci_listener_state,ci_installation_binding,"user",organization_user,outbound_proxy_reference,box,box_migration,box_last_activity,box_checkpoint_state,secret_credential',
     )
     await db.query(
       `INSERT INTO ci_installation_binding VALUES($1,1,'github.com',$2,10,20,'owner','User',$3,$4,true,true,'ready')`,

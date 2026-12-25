@@ -178,6 +178,7 @@ func (a *ApiServer) Start(ctx context.Context) error {
 		controllers.NewFileUploadSessions(ctx, controllers.PrepareBoxliteFileUpload).Register(boxliteApi)
 		boxliteApi.GET("/:boxId/metrics", controllers.BoxliteMetrics)
 		boxliteApi.PUT("/:boxId/network/outbound", controllers.BoxliteSetOutboundNetwork)
+		boxliteApi.POST("/:boxId/network/proxy-proof", controllers.BoxliteProxyProof)
 		boxliteApi.POST("/:boxId/ssh", controllers.BoxliteSSHConfigure)
 		boxliteApi.POST("/:boxId/ssh/enable", controllers.BoxliteSSHEnable)
 		boxliteApi.GET("/:boxId/ssh", controllers.BoxliteSSHStatus)

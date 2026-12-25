@@ -76,3 +76,17 @@ func BoxliteSetOutboundNetwork(ctx *gin.Context) {
 	}
 	ctx.JSON(http.StatusOK, body)
 }
+
+// BoxliteProxyProof is read-only and takes no route or credential from HTTP.
+func BoxliteProxyProof(ctx *gin.Context) {
+	r, err := runner.GetInstance(nil)
+	if err == nil && r.Boxlite != nil {
+		proof, err := r.Boxlite.ProxyProof(ctx.Request.Context(), ctx.Param("boxId"))
+		if err == nil {
+			ctx.Header("Cache-Control", "no-store")
+			ctx.Data(http.StatusOK, "application/json", proof)
+			return
+		}
+	}
+	respondError(ctx, 409, "proxy proof unavailable", "Conflict", "proxy_unavailable")
+}

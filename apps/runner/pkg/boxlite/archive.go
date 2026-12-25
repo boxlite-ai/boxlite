@@ -111,6 +111,15 @@ func (c *Client) captureCheckpoint(ctx context.Context, boxId, destDir, kind str
 	if info.State != requiredState {
 		return checkpoint.CaptureResult{}, fmt.Errorf("checkpoint source must be %s (got %s)", requiredState, info.State)
 	}
+	if kind == checkpoint.KindFull {
+		bx, err := c.getOrFetchBox(ctx, boxId)
+		if err != nil {
+			return checkpoint.CaptureResult{}, err
+		}
+		if _, err = bx.RunnerProxy(ctx, []byte("{\"operation\":\"check_full\"}")); err != nil {
+			return checkpoint.CaptureResult{}, err
+		}
+	}
 	pinned, err := checkpointImage(info)
 	if err != nil {
 		return checkpoint.CaptureResult{}, err

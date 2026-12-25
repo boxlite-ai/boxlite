@@ -20,6 +20,8 @@ import (
 )
 
 type PollerServiceConfig struct {
+	APIURL      string
+	APIToken    string
 	PollTimeout time.Duration
 	PollLimit   int
 	// Capabilities declares what this binary supports on every poll. Jobs
@@ -33,6 +35,7 @@ type PollerServiceConfig struct {
 
 // Service handles job polling from the API
 type Service struct {
+	proxy        *proxyPoller
 	log          *slog.Logger
 	pollTimeout  time.Duration
 	pollLimit    int
@@ -49,6 +52,7 @@ func NewService(cfg *PollerServiceConfig) (*Service, error) {
 	}
 
 	return &Service{
+		proxy:        newProxyPoller(cfg.APIURL, cfg.APIToken, cfg.Executor),
 		log:          cfg.Logger.With(slog.String("component", "poller")),
 		pollTimeout:  cfg.PollTimeout,
 		pollLimit:    cfg.PollLimit,
@@ -93,6 +97,14 @@ func (s *Service) Start(ctx, intake context.Context) {
 	}
 
 	s.log.InfoContext(ctx, "Starting job poller")
+	if s.proxy != nil {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.proxy.run(ctx, intake)
+		}()
+		defer func() { <-done }()
+	}
 	for intake.Err() == nil {
 		jobs, err := s.pollJobs(ctx)
 		// Receiving the response orders the API's claim before our exit. A batch
