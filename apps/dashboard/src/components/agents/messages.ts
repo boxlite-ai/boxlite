@@ -39,7 +39,7 @@ export const userMessage = (id: string, text: string): ThreadMessageLike => ({
   content: [{ type: 'text', text }],
 })
 
-/** `halted` says what holds the turn's last unfinished step: a request to the person, or a stop. */
+/** `halted` says what holds an unfinished step: a request to the person, or a stop. */
 function itemParts(item: AgentItem, id: string, halted?: 'waiting' | 'stopped'): Part[] {
   switch (item.type) {
     case 'user_message':
@@ -112,6 +112,9 @@ function requestPart({ id, kind }: AgentRequest): Part {
   return block(id, { type: 'approval', request: id, tool: kind.tool ?? 'tool', detail })
 }
 
+/** What OpenCode records for each command that a stop ended. */
+const INTERRUPTED = 'Tool execution interrupted'
+
 /** History pages are newest first; a conversation reads oldest first. */
 export function toMessages(pages: HistoryPage[], turn?: AgentTurn): ThreadMessageLike[] {
   const turns = pages.flatMap((page) => page.items).reverse()
@@ -134,6 +137,9 @@ export function toMessages(pages: HistoryPage[], turn?: AgentTurn): ThreadMessag
     const questions = asking ? turn.requests?.map((request) => request.kind.text) : []
     const asked = (item: AgentItem) => item.type === 'tool_call' && questions?.includes(item.tool.title)
     const lastTool = items.filter((item) => item.type === 'tool_call').at(-1)
+    // A step that failed by itself before the stop stays failed. Codex gives no reason, so there only the last one counts.
+    const cut = (item: AgentItem) =>
+      item.status !== 'failed' || item.error === INTERRUPTED || (item === lastTool && !item.error)
     if (items[0]?.type !== 'user_message' && entry.input?.text) say(entry.input.text)
     for (const item of items) {
       // A turn holds more than one of these when someone added to it while the agent worked.
@@ -141,19 +147,18 @@ export function toMessages(pages: HistoryPage[], turn?: AgentTurn): ThreadMessag
         flush()
         say(item.text)
       } else if (!asked(item)) {
-        const halted = asking ? 'waiting' : stopped && item === lastTool ? 'stopped' : undefined
+        const halted = asking ? 'waiting' : stopped && cut(item) ? 'stopped' : undefined
         reply.push(...itemParts(item, `${entry.id}:${item.id}`, halted))
       }
     }
     if (stopped) reply.push(block(entry.id + ':stopped', { type: 'stopped' }))
-    if (turn?.id === entry.id) {
-      // A turn that failed before the agent wrote anything has its reason only in the status.
-      if (!reply.length && turn.status === 'failed') {
-        const text = turn.result?.error || 'The agent could not finish.'
-        reply.push(block(entry.id + ':failed', { type: 'error', text }))
-      }
-      reply.push(...(turn.requests ?? []).map(requestPart))
+    const latest = turn?.id === entry.id ? turn : undefined
+    // Some failures are in the status only, not among the saved records.
+    if ((latest ?? entry).status === 'failed' && !toItems(entry.items).some((item) => item.type === 'error')) {
+      const text = latest?.result?.error || 'The agent could not finish.'
+      reply.push(block(entry.id + ':failed', { type: 'error', text }))
     }
+    reply.push(...(latest?.requests ?? []).map(requestPart))
     flush()
     return messages
   })

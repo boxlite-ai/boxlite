@@ -21,14 +21,15 @@ export const agentKeys = {
   task: (org: string, id: string) => ['agent-task', org, id] as const,
 }
 
-/** Reads each running agent's status, four at a time. An agent whose read fails shows as idle until the next one. */
-async function readStatuses(api: AgentsApi, entries: AgentEntry[], signal: AbortSignal) {
-  const found: Record<string, AgentTurn> = {}
+type Statuses = Record<string, AgentTurn>
+/** Reads each running agent's status, four at a time. An agent whose read fails keeps its last known status. */
+async function readStatuses(api: AgentsApi, entries: AgentEntry[], signal: AbortSignal, last: Statuses = {}) {
+  const found: Statuses = {}
   const todo = entries.filter((entry) => entry.box_state === 'started')
   await Promise.all(
     Array.from({ length: 4 }, async () => {
       for (let entry = todo.shift(); entry && !signal.aborted; entry = todo.shift()) {
-        const turn = await api.status(entry, signal).catch(() => undefined)
+        const turn = await api.status(entry, signal).catch(() => last[entry.agent_id])
         if (turn) found[entry.agent_id] = turn
       }
     }),
@@ -46,13 +47,15 @@ export function useAgentList(enabled = true) {
     refetchOnMount: 'always',
   })
   const entries = list.data
+  const lastStatuses = useRef<Statuses>(undefined)
   const statuses = useQuery({
     queryKey: [...agentKeys.statuses(org), entries?.map((e) => [e.agent_id, e.turn_id, e.box_state])],
-    queryFn: ({ signal }) => readStatuses(api, entries ?? [], signal),
+    queryFn: ({ signal }) => readStatuses(api, entries ?? [], signal, lastStatuses.current),
     enabled: !!entries?.length,
     refetchInterval: 8000,
     placeholderData: (previous) => previous,
   })
+  lastStatuses.current = statuses.data
   const agents = useMemo(
     () =>
       statuses.isLoading

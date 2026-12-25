@@ -28,6 +28,30 @@ it('shows a stopped turn as stopped, not failed', () => {
   expect(shown).toMatchObject([{ type: 'run', title: 'sleep 120', state: 'stopped' }, { type: 'stopped' }])
 })
 
+it('shows every command a stop interrupted as stopped, and one that failed before it as failed', () => {
+  const command = (line: string, message: string) =>
+    tool('shell', { status: 'error', input: { command: line }, error: { message } })
+  const commands = [
+    command('cat a', 'No such file'),
+    command('sleep 1', 'Tool execution interrupted'),
+    command('sleep 2', 'Tool execution interrupted'),
+  ]
+  expect(blocks(turn('cancelled', commands, interrupted))).toMatchObject([
+    { title: 'cat a', state: 'failed' },
+    { title: 'sleep 1', state: 'stopped' },
+    { title: 'sleep 2', state: 'stopped' },
+    { type: 'stopped' },
+  ])
+})
+
+it('keeps the failure of a command that ended before the stop', () => {
+  const state = { status: 'error', input: { command: 'cat a' }, error: { message: 'No such file' } }
+  expect(blocks(turn('cancelled', [tool('shell', state)], interrupted))).toMatchObject([
+    { title: 'cat a', state: 'failed' },
+    { type: 'stopped' },
+  ])
+})
+
 it('shows a denied command as denied and keeps later errors', () => {
   const denied = tool('shell', {
     status: 'error',
@@ -105,6 +129,11 @@ it('gives the reason when a turn fails before the agent writes anything', () => 
     result: { error: 'Model not found' },
   })
   expect(reply.content).toMatchObject([{ args: { type: 'error', text: 'Model not found' } }])
+})
+
+it('says that a turn failed after the agent had written something', () => {
+  const failed = { type: 'error', text: 'The agent could not finish.' }
+  expect(blocks(turn('failed', [{ type: 'text', text: 'Looking' }]))).toMatchObject([{ text: 'Looking' }, failed])
 })
 
 it('tells a message for the next step from one for the next turn', () => {

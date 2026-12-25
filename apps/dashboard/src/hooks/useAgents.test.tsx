@@ -8,7 +8,7 @@ import { delay, http, HttpResponse } from 'msw'
 import { setupServer } from 'msw/node'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import type { AgentEvent } from '@/api/agent-live'
-import { useConversation } from './useAgents'
+import { agentKeys, useAgentList, useConversation } from './useAgents'
 
 const api = vi.hoisted(() => ({}) as Record<string, unknown>)
 vi.mock('./useApi', () => ({ useApi: () => api }))
@@ -150,4 +150,39 @@ it('marks the missing beginning of a reply that goes on after an approval', asyn
   turn = working
   await act(() => shown.refresh())
   await until(() => expect(shown.live.at(-1)?.text).toBe('… second half'))
+})
+
+it('keeps the last known status of an agent when one read of it fails', async () => {
+  let list: ReturnType<typeof useAgentList> | undefined
+  function List() {
+    list = useAgentList()
+    return null
+  }
+  let reads = 0
+  const request = { id: 'per_1', kind: { type: 'permission' } }
+  server.use(
+    http.get('http://agents.test/v1/org-1/agents', () =>
+      HttpResponse.json({ items: [{ box_id: 'box-1', box_state: 'started', agent_id: 'ses_1' }] }),
+    ),
+    http.get(agent('/status'), () =>
+      ++reads === 2
+        ? HttpResponse.json({}, { status: 502 })
+        : HttpResponse.json({ id: 'turn_1', status: 'running', requests: [request] }),
+    ),
+  )
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <List />
+      </QueryClientProvider>,
+    ),
+  )
+  await until(() => expect(list?.agents?.[0]?.status).toBe('needs_input'))
+  await act(async () => {
+    await client.refetchQueries({ queryKey: agentKeys.statuses('org-1') })
+    // The page draws the result just after the read ends.
+    await delay(20)
+  })
+  expect(reads).toBe(2)
+  expect(list?.agents?.[0]?.status).toBe('needs_input')
 })
