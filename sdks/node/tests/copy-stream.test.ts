@@ -358,6 +358,70 @@ describe("copyInStream", () => {
       process.off("uncaughtException", onUncaught);
     }
   });
+
+  test("handles Readable.destroy(err) called before copyInStream without unhandled error or listener leak", async () => {
+    const unhandled: unknown[] = [];
+    const onUncaught = (err: unknown) => unhandled.push(err);
+    process.on("uncaughtException", onUncaught);
+
+    const readable = new Readable({ read() {} });
+    readable.destroy(new Error("boom-before"));
+
+    const box = new SimpleBox({ image: "alpine:latest" });
+    try {
+      await expect(
+        box.copyInStream(readable, "/root/destroyed"),
+      ).rejects.toThrow("boom-before");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(unhandled).toHaveLength(0);
+      expect(readable.listenerCount("error")).toBe(0);
+      expect(mocks.openCopyIn).not.toHaveBeenCalled();
+    } finally {
+      process.off("uncaughtException", onUncaught);
+    }
+  });
+
+  test("handles Readable.destroy(err) called during pending _ensureBox without unhandled error or listener leak", async () => {
+    const unhandled: unknown[] = [];
+    const onUncaught = (err: unknown) => unhandled.push(err);
+    process.on("uncaughtException", onUncaught);
+
+    let resolveCreate!: (value: unknown) => void;
+    mocks.create.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveCreate = resolve;
+        }),
+    );
+
+    const readable = new Readable({ read() {} });
+    const box = new SimpleBox({ image: "alpine:latest" });
+    const promise = box.copyInStream(readable, "/root/destroyed-mid");
+    const outcome = promise.then(
+      () => ({ ok: true as const }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+
+    readable.destroy(new Error("boom-mid"));
+    resolveCreate({
+      openCopyIn: mocks.openCopyIn,
+      copyOutStream: mocks.copyOutStream,
+    });
+
+    try {
+      const result = await outcome;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(unhandled).toHaveLength(0);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect((result.error as Error).message).toContain("boom-mid");
+      }
+      expect(readable.listenerCount("error")).toBe(0);
+      expect(mocks.openCopyIn).not.toHaveBeenCalled();
+    } finally {
+      process.off("uncaughtException", onUncaught);
+    }
+  });
 });
 
 describe("copyOutStream", () => {

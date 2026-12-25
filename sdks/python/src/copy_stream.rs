@@ -1,5 +1,6 @@
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use boxlite::{BoxByteStream, BoxliteError, BoxliteResult, CopyOptions, LiteBox};
@@ -36,6 +37,7 @@ struct Inner {
     done: watch::Receiver<bool>,
     result: Arc<std::sync::Mutex<Option<BoxliteResult<()>>>>,
     abort_handle: AbortHandle,
+    poisoned: AtomicBool,
     state: Mutex<State>,
     abort_grace: Duration,
 }
@@ -61,6 +63,23 @@ impl Drop for AbortHandleOnDrop {
     fn drop(&mut self) {
         if let Some(handle) = self.0.take() {
             handle.abort();
+        }
+    }
+}
+
+struct PartialWriteGuard<'a> {
+    poisoned: &'a AtomicBool,
+    cancel: &'a watch::Sender<bool>,
+    abort_handle: &'a AbortHandle,
+    armed: bool,
+}
+
+impl Drop for PartialWriteGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.poisoned.store(true, Ordering::Release);
+            self.cancel.send_replace(true);
+            self.abort_handle.abort();
         }
     }
 }
@@ -143,6 +162,7 @@ impl PyCopyInWriter {
             done,
             result,
             abort_handle,
+            poisoned: AtomicBool::new(false),
             state: Mutex::new(State::Open(tx)),
             abort_grace,
         }))
@@ -184,9 +204,15 @@ impl Inner {
     }
 
     async fn write(&self, bytes: Vec<u8>) -> BoxliteResult<()> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(inv("copy-in stream was interrupted mid-write"));
+        }
         let mut cancel_rx = self.cancel.subscribe();
         let mut done_rx = self.done.clone();
         let mut guard = self.state.lock().await;
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(inv("copy-in stream was interrupted mid-write"));
+        }
         if *cancel_rx.borrow() {
             return Err(inv("copy-in aborted"));
         }
@@ -209,6 +235,12 @@ impl Inner {
             (None, bytes)
         };
         let mut offset = 0;
+        let mut partial = PartialWriteGuard {
+            poisoned: &self.poisoned,
+            cancel: &self.cancel,
+            abort_handle: &self.abort_handle,
+            armed: false,
+        };
         while single.is_some() || offset < buf.len() {
             let chunk = single.take().unwrap_or_else(|| {
                 let end = (offset + MAX_CHUNK_BYTES).min(buf.len());
@@ -216,17 +248,26 @@ impl Inner {
                 offset = end;
                 slice
             });
+            let has_more = offset < buf.len();
             select! {
                 biased;
-                _ = cancel_rx.changed() => return Err(inv("copy-in aborted")),
+                _ = cancel_rx.changed() => {
+                    partial.armed = false;
+                    return Err(inv("copy-in aborted"));
+                }
                 _ = wait_done(&mut done_rx) => {
+                    partial.armed = false;
                     *guard = State::Failing;
                     drop(guard);
                     return Err(self.fail_open_task_unlocked("upload exited early").await);
                 }
                 res = tx.reserve() => match res {
-                    Ok(permit) => permit.send(Ok(chunk)),
+                    Ok(permit) => {
+                        permit.send(Ok(chunk));
+                        partial.armed = has_more;
+                    }
                     Err(_) => {
+                        partial.armed = false;
                         *guard = State::Failing;
                         drop(guard);
                         return Err(self.fail_open_task_unlocked("upload stream closed").await);
@@ -234,6 +275,7 @@ impl Inner {
                 },
             }
         }
+        partial.armed = false;
         Ok(())
     }
 
@@ -270,6 +312,12 @@ impl Inner {
         }
         {
             let mut guard = self.state.lock().await;
+            if self.poisoned.load(Ordering::Acquire) {
+                self.cancel.send_replace(true);
+                self.abort_handle.abort();
+                *guard = State::Aborted;
+                return Err(inv("copy-in stream was interrupted mid-write"));
+            }
             match &*guard {
                 State::Open(_) => *guard = State::Closing,
                 State::Closing => {}
@@ -871,6 +919,58 @@ mod tests {
                     .is_ok(),
                 "cancelling write() during fail_open_task() leaked upload task"
             );
+        });
+    }
+
+    #[test]
+    fn cancelled_partial_write_poisons_close_and_aborts_task() {
+        pyo3_async_runtimes::tokio::get_runtime().block_on(async {
+            let release = Arc::new(tokio::sync::Notify::new());
+            let release_clone = Arc::clone(&release);
+            let (aborted_tx, aborted_rx) = oneshot::channel();
+            let writer = test_writer(move |mut s| async move {
+                let _guard = OnDrop(Some(aborted_tx));
+                release_clone.notified().await;
+                while let Some(item) = s.next().await {
+                    if item.is_err() {
+                        return Err(int_err("aborted"));
+                    }
+                }
+                Ok(())
+            });
+
+            let wi = Arc::clone(&writer.0);
+            let write_task =
+                tokio::spawn(async move { wi.write(vec![0xCC; 6 * MAX_CHUNK_BYTES]).await });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(
+                !write_task.is_finished(),
+                "6 MiB write should block under 4-slot backpressure"
+            );
+
+            write_task.abort();
+            let _ = write_task.await;
+            release.notify_one();
+
+            let close_res =
+                tokio::time::timeout(Duration::from_millis(300), writer.0.finish(FinishMode::Close))
+                    .await;
+            assert!(close_res.is_ok(), "close() hung after cancelled partial write");
+            assert!(
+                close_res.unwrap().is_err(),
+                "close() must fail after cancelled partial write instead of committing truncated tar"
+            );
+            assert!(
+                writer.0.finish(FinishMode::CloseIfOpen).await.is_err(),
+                "CloseIfOpen must fail after cancelled partial write"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), aborted_rx)
+                    .await
+                    .is_ok(),
+                "backend upload task must be aborted after cancelled partial write"
+            );
+            writer.0.finish(FinishMode::Abort).await.unwrap();
         });
     }
 }

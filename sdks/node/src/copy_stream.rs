@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ const ABORT_GRACE_PERIOD: Duration = Duration::from_secs(2);
 enum State {
     Open(mpsc::Sender<std::io::Result<Vec<u8>>>),
     Closing,
+    Failing,
     Closed,
     Terminated(&'static str),
 }
@@ -32,6 +34,23 @@ impl Drop for AbortHandleOnDrop {
     fn drop(&mut self) {
         if let Some(handle) = self.0.take() {
             handle.abort();
+        }
+    }
+}
+
+struct PartialWriteGuard<'a> {
+    poisoned: &'a AtomicBool,
+    cancel: &'a watch::Sender<bool>,
+    abort_handle: &'a tokio::task::AbortHandle,
+    armed: bool,
+}
+
+impl Drop for PartialWriteGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.poisoned.store(true, Ordering::Release);
+            self.cancel.send_replace(true);
+            self.abort_handle.abort();
         }
     }
 }
@@ -58,6 +77,8 @@ type StoredResult = std::result::Result<(), (Status, String)>;
 #[napi]
 pub struct JsCopyInWriter {
     state: StdMutex<State>,
+    write_lock: AsyncMutex<()>,
+    poisoned: AtomicBool,
     cancel: watch::Sender<bool>,
     done: watch::Receiver<bool>,
     done_result: Arc<StdMutex<Option<StoredResult>>>,
@@ -121,6 +142,8 @@ impl JsCopyInWriter {
         let abort_handle = task.abort_handle();
         Self {
             state: StdMutex::new(State::Open(tx)),
+            write_lock: AsyncMutex::new(()),
+            poisoned: AtomicBool::new(false),
             cancel,
             done,
             done_result,
@@ -133,13 +156,13 @@ impl JsCopyInWriter {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn terminate_open(&self, msg: &'static str, cancel: bool) {
+    fn transition_open_to_failing(&self) -> bool {
         let mut state = self.lock();
         if matches!(*state, State::Open(_)) {
-            if cancel {
-                self.cancel.send_replace(true);
-            }
-            *state = State::Terminated(msg);
+            *state = State::Failing;
+            true
+        } else {
+            false
         }
     }
 
@@ -170,7 +193,7 @@ impl Drop for JsCopyInWriter {
                 self.cancel.send_replace(true);
                 *state = State::Terminated("copy-in writer is aborted");
             }
-            State::Closing => {
+            State::Closing | State::Failing => {
                 self.cancel.send_replace(true);
                 *state = State::Terminated("copy-in writer is aborted");
                 self.abort_handle.abort();
@@ -184,48 +207,99 @@ impl Drop for JsCopyInWriter {
 impl JsCopyInWriter {
     #[napi]
     pub async fn write(&self, chunk: Buffer) -> Result<()> {
-        let (tx, mut cancel_rx) = match &*self.lock() {
-            State::Open(tx) => (tx.clone(), self.cancel.subscribe()),
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(invalid_state("copy-in stream was interrupted mid-write"));
+        }
+        let mut cancel_rx = self.cancel.subscribe();
+        let write_guard = tokio::select! {
+            biased;
+            Ok(()) = cancel_rx.changed() => return Err(invalid_state("copy-in writer is aborted")),
+            guard = self.write_lock.lock() => guard,
+        };
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(invalid_state("copy-in stream was interrupted mid-write"));
+        }
+        let tx = match &*self.lock() {
+            State::Open(tx) => tx.clone(),
             State::Terminated(msg) => return Err(invalid_state(msg)),
+            State::Failing => return Err(invalid_state("copy-in writer failed")),
             State::Closing | State::Closed => {
                 return Err(invalid_state("copy-in writer is closed"));
             }
         };
         let mut failed = false;
         if !chunk.is_empty() {
-            for slice in chunk.chunks(MAX_CHUNK_BYTES) {
+            let total_chunks = chunk.chunks(MAX_CHUNK_BYTES).len();
+            let mut partial = PartialWriteGuard {
+                poisoned: &self.poisoned,
+                cancel: &self.cancel,
+                abort_handle: &self.abort_handle,
+                armed: false,
+            };
+            for (idx, slice) in chunk.chunks(MAX_CHUNK_BYTES).enumerate() {
                 tokio::select! {
                     biased;
-                    Ok(()) = cancel_rx.changed() => return Err(invalid_state("copy-in writer is aborted")),
-                    res = tx.send(Ok(slice.to_vec())) => if res.is_err() {
-                        failed = true;
-                        break;
+                    Ok(()) = cancel_rx.changed() => {
+                        partial.armed = false;
+                        return Err(invalid_state("copy-in writer is aborted"));
+                    }
+                    res = tx.send(Ok(slice.to_vec())) => match res {
+                        Ok(()) => {
+                            partial.armed = idx + 1 < total_chunks;
+                        }
+                        Err(_) => {
+                            partial.armed = false;
+                            failed = true;
+                            break;
+                        }
                     },
                 }
             }
             if !failed {
+                partial.armed = false;
                 return Ok(());
             }
         } else if !tx.is_closed() {
             return Ok(());
         }
         drop(tx);
-        self.terminate_open("copy-in writer failed", false);
+        drop(write_guard);
+        if !self.transition_open_to_failing() {
+            return Err(match *self.lock() {
+                State::Terminated(msg) => invalid_state(msg),
+                _ => invalid_state("copy-in writer failed"),
+            });
+        }
         let mut done_rx = self.done.clone();
-        tokio::select! {
+        let mut abort_guard = AbortHandleOnDrop(Some(self.abort_handle.clone()));
+        if *cancel_rx.borrow() {
+            abort_guard.0 = None;
+            return Err(invalid_state("copy-in writer is aborted"));
+        }
+        let aborted = tokio::select! {
             biased;
-            Ok(()) = cancel_rx.changed() => return Err(invalid_state("copy-in writer is aborted")),
-            _ = wait_done(&mut done_rx) => {}
+            Ok(()) = cancel_rx.changed() => true,
+            _ = wait_done(&mut done_rx) => false,
+        };
+        abort_guard.0 = None;
+        if aborted {
+            return Err(invalid_state("copy-in writer is aborted"));
         }
         match self.read_done_result() {
             Some(Err(err)) => {
                 self.mark_failed();
                 Err(err)
             }
-            Some(Ok(())) => Err(map_err(BoxliteError::Internal(
-                "copy-in closed early".into(),
-            ))),
-            None => Err(invalid_state("copy-in writer failed")),
+            Some(Ok(())) => {
+                self.mark_failed();
+                Err(map_err(BoxliteError::Internal(
+                    "copy-in closed early".into(),
+                )))
+            }
+            None => {
+                self.mark_failed();
+                Err(invalid_state("copy-in writer failed"))
+            }
         }
     }
 
@@ -233,9 +307,16 @@ impl JsCopyInWriter {
     pub async fn close(&self) -> Result<()> {
         {
             let mut state = self.lock();
+            if self.poisoned.load(Ordering::Acquire) {
+                self.cancel.send_replace(true);
+                *state = State::Terminated("copy-in stream was interrupted mid-write");
+                self.abort_handle.abort();
+                return Err(invalid_state("copy-in stream was interrupted mid-write"));
+            }
             match *state {
                 State::Open(_) => *state = State::Closing,
                 State::Closing | State::Closed => {}
+                State::Failing => return Err(invalid_state("copy-in writer failed")),
                 State::Terminated(msg) => return Err(invalid_state(msg)),
             }
         }
@@ -252,6 +333,9 @@ impl JsCopyInWriter {
         match self.read_done_result() {
             Some(Ok(())) => {
                 let mut state = self.lock();
+                if self.poisoned.load(Ordering::Acquire) {
+                    return Err(invalid_state("copy-in stream was interrupted mid-write"));
+                }
                 match *state {
                     State::Terminated(msg) => Err(invalid_state(msg)),
                     _ => {
@@ -278,7 +362,7 @@ impl JsCopyInWriter {
         let allow_grace = {
             let mut state = self.lock();
             match *state {
-                State::Open(_) => {
+                State::Open(_) | State::Failing => {
                     self.cancel.send_replace(true);
                     *state = State::Terminated("copy-in writer is aborted");
                     Some(true)

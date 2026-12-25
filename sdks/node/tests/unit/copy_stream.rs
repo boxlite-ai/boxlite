@@ -442,3 +442,153 @@ async fn copy_in_writer_abort_bounds_stalled_consumer_and_interrupts_closing() {
     );
     assert!(close_res.unwrap().unwrap().is_err());
 }
+
+#[tokio::test]
+async fn copy_in_writer_serializes_concurrent_writes_without_interleaving() {
+    const ONE_MIB: usize = 1024 * 1024;
+    let a_len = 6 * ONE_MIB;
+    let b_len = 2 * ONE_MIB;
+    let gate = Arc::new(Notify::new());
+    let gate_clone = Arc::clone(&gate);
+    let (done_tx, done_rx) = oneshot::channel();
+
+    let writer = Arc::new(JsCopyInWriter::from_consumer(
+        move |mut stream| async move {
+            gate_clone.notified().await;
+            let mut received = Vec::new();
+            while let Some(item) = stream.next().await {
+                received.extend_from_slice(&item.unwrap());
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            done_tx.send(received).unwrap();
+            Ok(())
+        },
+    ));
+
+    let wa = Arc::clone(&writer);
+    let ta = tokio::spawn(async move { wa.write(Buffer::from(vec![0xAA; a_len])).await });
+    let wb = Arc::clone(&writer);
+    let tb = tokio::spawn(async move { wb.write(Buffer::from(vec![0xBB; b_len])).await });
+    // Let both tasks fill/queue against the bounded channel before releasing the consumer.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    gate.notify_one();
+    ta.await.unwrap().unwrap();
+    tb.await.unwrap().unwrap();
+    writer.close().await.unwrap();
+
+    let received = done_rx.await.unwrap();
+    assert_eq!(received.len(), a_len + b_len);
+    let a_then_b = received[..a_len].iter().all(|&b| b == 0xAA)
+        && received[a_len..].iter().all(|&b| b == 0xBB);
+    let b_then_a = received[..b_len].iter().all(|&b| b == 0xBB)
+        && received[b_len..].iter().all(|&b| b == 0xAA);
+    assert!(
+        a_then_b || b_then_a,
+        "concurrent writes interleaved bytes across chunks"
+    );
+}
+
+#[tokio::test]
+async fn copy_in_writer_abort_interrupts_stalled_failing_task() {
+    struct OnDrop(Option<oneshot::Sender<()>>);
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (dropped_tx, mut dropped_rx) = oneshot::channel();
+    let writer = Arc::new(JsCopyInWriter::from_consumer_with_grace(
+        move |stream| async move {
+            let _guard = OnDrop(Some(dropped_tx));
+            drop(stream);
+            let _ = ready_tx.send(());
+            std::future::pending::<()>().await;
+            Ok(())
+        },
+        Duration::from_millis(50),
+    ));
+
+    ready_rx.await.unwrap();
+    let ww = Arc::clone(&writer);
+    let write_task = tokio::spawn(async move { ww.write(Buffer::from(vec![1])).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let abort_res = tokio::time::timeout(Duration::from_millis(300), writer.abort()).await;
+    assert!(
+        abort_res.is_ok(),
+        "abort() hung while write() waited on failing task"
+    );
+    abort_res.unwrap().unwrap();
+    assert!(
+        dropped_rx.try_recv().is_ok(),
+        "stalled failing task should be aborted before abort() returns"
+    );
+    let write_res = tokio::time::timeout(Duration::from_millis(300), write_task).await;
+    assert!(write_res.is_ok(), "write() did not wake up after abort()");
+    assert!(write_res.unwrap().unwrap().is_err());
+}
+
+#[tokio::test]
+async fn copy_in_writer_cancelled_partial_write_poisons_close() {
+    const ONE_MIB: usize = 1024 * 1024;
+    let release = Arc::new(Notify::new());
+    let release_clone = Arc::clone(&release);
+    let (aborted_tx, aborted_rx) = oneshot::channel();
+
+    struct OnDrop(Option<oneshot::Sender<()>>);
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    let writer = Arc::new(JsCopyInWriter::from_consumer(
+        move |mut stream| async move {
+            let _guard = OnDrop(Some(aborted_tx));
+            release_clone.notified().await;
+            while let Some(item) = stream.next().await {
+                if item.is_err() {
+                    return Err(BoxliteError::Internal("aborted".into()));
+                }
+            }
+            Ok(())
+        },
+    ));
+
+    let ww = Arc::clone(&writer);
+    let write_task =
+        tokio::spawn(async move { ww.write(Buffer::from(vec![0xCC; 6 * ONE_MIB])).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !write_task.is_finished(),
+        "6 MiB write should block under 4-slot backpressure"
+    );
+
+    write_task.abort();
+    let _ = write_task.await;
+    release.notify_one();
+
+    let close_res = tokio::time::timeout(Duration::from_millis(300), writer.close()).await;
+    assert!(
+        close_res.is_ok(),
+        "close() hung after cancelled partial write"
+    );
+    assert!(
+        close_res.unwrap().is_err(),
+        "close() must fail after a cancelled partial write instead of committing truncated tar"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), aborted_rx)
+            .await
+            .is_ok(),
+        "backend upload task must be aborted after cancelled partial write"
+    );
+    writer.abort().await.unwrap();
+}

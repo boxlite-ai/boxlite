@@ -88,27 +88,72 @@ export function captureEarlyStreamError(stream: unknown): EarlyErrorGuard {
   if (!hasOn || remove === null) {
     return { throwIfErrored() {}, dispose() {} };
   }
-  let hasError = "errored" in emitter && emitter.errored != null;
-  let firstError: unknown = hasError ? emitter.errored : undefined;
+  const on = (
+    emitter.on as (
+      event: string,
+      listener: (...args: unknown[]) => void,
+    ) => void
+  ).bind(emitter);
+  const off = (
+    remove as (event: string, listener: (...args: unknown[]) => void) => void
+  ).bind(emitter);
+  let hasError = false;
+  let firstError: unknown = undefined;
+  let errorEventFired = false;
+  let disposed = false;
+  let cleaned = false;
+  let fallbackTimer: ReturnType<typeof setImmediate> | undefined;
+
+  const syncErrored = () => {
+    if (!hasError && "errored" in emitter && emitter.errored != null) {
+      hasError = true;
+      firstError = emitter.errored;
+    }
+  };
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (fallbackTimer !== undefined) {
+      clearImmediate(fallbackTimer);
+      fallbackTimer = undefined;
+    }
+    off("error", onError);
+    off("close", onClose);
+  };
   const onError = (err: unknown) => {
+    errorEventFired = true;
     if (!hasError) {
       hasError = true;
       firstError = err;
     }
+    if (disposed) cleanup();
   };
-  (emitter.on as (event: string, listener: (err: unknown) => void) => void)(
-    "error",
-    onError,
-  );
+  const onClose = () => {
+    if (disposed) cleanup();
+  };
+
+  syncErrored();
+  on("error", onError);
+  on("close", onClose);
+
   return {
     throwIfErrored() {
+      syncErrored();
       if (hasError) throw firstError;
     },
     dispose() {
-      (remove as (event: string, listener: (err: unknown) => void) => void)(
-        "error",
-        onError,
-      );
+      disposed = true;
+      syncErrored();
+      // `Readable.destroy(err)` sets `errored` (and `closed`) synchronously and
+      // emits `'error'` on `nextTick`. Keep the self-removing listeners until
+      // `'error'`/`'close'` fires, with an unref'd `setImmediate` fallback if the
+      // events had already fired in an earlier tick.
+      if (hasError && !errorEventFired) {
+        fallbackTimer = setImmediate(cleanup);
+        fallbackTimer.unref?.();
+        return;
+      }
+      cleanup();
     },
   };
 }
