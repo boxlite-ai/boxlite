@@ -143,7 +143,7 @@ pub(crate) fn app_snapshot_preflight_eligible_core(
 }
 
 /// Checks host platform and shared preconditions for Stage 2 app-snapshot
-/// fast paths (`ContainerRootfsTask` local cache preference and
+/// fast paths (`ContainerRootfsTask` deferred COW disk creation and
 /// `BootAssetsTask` deferred staging).
 pub(crate) fn app_snapshot_preflight_eligible(
     ctx: &crate::litebox::init::types::InitPipelineContext,
@@ -309,6 +309,28 @@ pub(crate) async fn compute_app_template_key_from_parts(
         None,
     )
     .await
+    .map(|(key, _)| key)
+}
+
+type BootAssetsDigests = (String, Option<String>);
+type KeyWithKernelDigests = (String, Option<BootAssetsDigests>);
+
+/// Compute the deterministic app-level template key and return the exact
+/// `(kernel_sha256, initramfs_sha256)` digests hashed into the key when a
+/// custom kernel is present.
+#[cfg_attr(
+    not(all(feature = "native", target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+pub(crate) async fn compute_app_template_key_and_kernel_digests(
+    parts: AppTemplateKeyParts,
+) -> BoxliteResult<KeyWithKernelDigests> {
+    compute_app_template_key_from_parts_inner(
+        parts,
+        #[cfg(test)]
+        None,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -316,7 +338,9 @@ pub(crate) async fn compute_app_template_key_from_parts_with_shim(
     parts: AppTemplateKeyParts,
     shim_path_override: Option<PathBuf>,
 ) -> BoxliteResult<String> {
-    compute_app_template_key_from_parts_inner(parts, shim_path_override).await
+    compute_app_template_key_from_parts_inner(parts, shim_path_override)
+        .await
+        .map(|(key, _)| key)
 }
 
 #[cfg(test)]
@@ -333,7 +357,7 @@ pub(crate) fn fake_shim_override_for_test(dir: &Path) -> Option<PathBuf> {
 async fn compute_app_template_key_from_parts_inner(
     parts: AppTemplateKeyParts,
     #[cfg(test)] shim_path_override: Option<PathBuf>,
-) -> BoxliteResult<String> {
+) -> BoxliteResult<KeyWithKernelDigests> {
     let resources = super::guest_init::container_resources(&parts.options)?;
     let cpu_period_us = i64::try_from(resources.cpu_period_us).map_err(|_| {
         BoxliteError::Internal(format!(
@@ -393,7 +417,7 @@ async fn compute_app_template_key_from_parts_inner(
     } = parts;
     let container_tty = options.tty;
 
-    tokio::task::spawn_blocking(move || -> BoxliteResult<String> {
+    tokio::task::spawn_blocking(move || -> BoxliteResult<KeyWithKernelDigests> {
         let (kernel_fingerprint, initramfs_fingerprint, kernel_command_line) = match kernel {
             Some(kernel) => {
                 let (kernel_fp, initramfs_fp) = if let Some(digests) = boot_dir
@@ -416,6 +440,9 @@ async fn compute_app_template_key_from_parts_inner(
             }
             None => (None, None, None),
         };
+        let kernel_digests = kernel_fingerprint
+            .clone()
+            .map(|k| (k, initramfs_fingerprint.clone()));
         let guest_rootfs_fingerprint = guest_rootfs_path
             .as_deref()
             .map(cached_file_fingerprint)
@@ -494,7 +521,7 @@ async fn compute_app_template_key_from_parts_inner(
             auto_start,
             warmup_cmd,
         };
-        Ok(compute_app_template_key(&key_input))
+        Ok((compute_app_template_key(&key_input), kernel_digests))
     })
     .await
     .map_err(|error| BoxliteError::Engine(format!("app template key task failed: {error}")))?
@@ -551,11 +578,11 @@ pub(crate) fn validate_app_template_dir(
     expected_base_disk: &Path,
 ) -> Option<AppTemplateMeta> {
     validate_template_key(expected_key).ok()?;
-    if !is_real_dir_non_symlink(dir) {
+    if !is_private_real_dir(template_root) || !is_private_real_dir(dir) {
         return None;
     }
     let roots_dir = template_root.join(TEMPLATE_ROOTS_DIR);
-    if !is_real_dir_non_symlink(&roots_dir) {
+    if !is_private_real_dir(&roots_dir) {
         return None;
     }
     let meta_path = dir.join(TEMPLATE_META_FILE);
@@ -567,7 +594,7 @@ pub(crate) fn validate_app_template_dir(
     if meta.schema_version != APP_TEMPLATE_SCHEMA_VERSION
         || meta.template_kind != APP_TEMPLATE_KIND
         || meta.key != expected_key
-        || meta.container_id.is_empty()
+        || crate::runtime::types::ContainerID::parse(&meta.container_id).is_none()
         || meta.state_bytes == 0
         || meta.memory_bytes == 0
         || !validate_root_qcow2_filename(expected_key, &meta.root_qcow2_file)
@@ -621,10 +648,35 @@ pub(crate) fn is_retryable_snapshot_save_error(err: &BoxliteError) -> bool {
         || msg.contains("conflicts with a snapshot reset")
 }
 
-fn is_real_dir_non_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|meta| meta.file_type().is_dir())
-        .unwrap_or(false)
+/// Returns `true` when `path` is a real directory (not a symlink) and, on
+/// Unix, grants no group or other permissions (`mode & 0o077 == 0`).
+pub(crate) fn is_private_real_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        if (meta.permissions().mode() & 0o077) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks that `dir`, if it exists, is a private real directory without
+/// modifying its permissions. Missing paths return `Ok(())`.
+pub(crate) fn check_existing_private_dir_if_exists(dir: &Path, label: &str) -> BoxliteResult<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => check_existing_private_dir(dir, &meta, label),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(BoxliteError::Engine(format!(
+            "cannot stat {label} {}: {error}",
+            dir.display()
+        ))),
+    }
 }
 
 fn is_regular_non_symlink(path: &Path) -> bool {

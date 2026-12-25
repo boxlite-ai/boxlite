@@ -91,14 +91,15 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
         let persisted_resolved_image = resolved_image.clone();
         {
             let mut ctx = ctx.lock().await;
-            ctx.container_image_config = Some(container_image_config);
-            ctx.container_disk = disk;
-            ctx.container_base_disk = base_disk;
-            if disk_published {
-                ctx.guard.mark_rootfs_initialized();
-            }
-            ctx.guard.set_resolved_image(resolved_image.clone());
-            ctx.resolved_image = resolved_image;
+            apply_container_rootfs_outputs(
+                &mut ctx,
+                container_image_config,
+                disk,
+                base_disk,
+                resolved_image,
+                disk_published,
+                reuse_rootfs,
+            );
         }
 
         // Persist rootfs_initialized (and resolved_image for registry images)
@@ -117,6 +118,27 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
     fn name(&self) -> &str {
         "container_rootfs_prep"
     }
+}
+
+fn apply_container_rootfs_outputs(
+    ctx: &mut crate::litebox::init::types::InitPipelineContext,
+    container_image_config: ContainerImageConfig,
+    disk: Option<Disk>,
+    base_disk: Option<ContainerBaseDisk>,
+    resolved_image: Option<ResolvedImage>,
+    disk_published: bool,
+    reuse_rootfs: bool,
+) {
+    ctx.container_image_config = Some(container_image_config);
+    ctx.container_disk = disk;
+    ctx.container_base_disk = base_disk;
+    if disk_published {
+        ctx.guard.mark_rootfs_initialized();
+    }
+    if disk_published || reuse_rootfs {
+        ctx.guard.set_resolved_image(resolved_image.clone());
+    }
+    ctx.resolved_image = resolved_image;
 }
 
 /// Pull image and prepare rootfs, then create or reuse COW disk.
@@ -1190,6 +1212,72 @@ mod tests {
             &RootfsSpec::RootfsPath("/tmp/bundle".into()),
             false
         ));
+    }
+
+    #[tokio::test]
+    async fn deferred_rootfs_output_does_not_record_resolved_image_on_guard() {
+        use super::apply_container_rootfs_outputs;
+        use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
+        use crate::litebox::init::types::{ContainerBaseDisk, InitPipelineContext};
+        use crate::litebox::state::BoxState;
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::options::BoxOptions;
+        use crate::runtime::types::ContainerID;
+        use chrono::Utc;
+
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home.path().join("runtime"),
+            image_registries: vec![],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let box_id = BoxIDMint::mint();
+        let config = BoxConfig {
+            id: box_id.clone(),
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:latest".into()),
+                ..Default::default()
+            },
+            engine_kind: crate::vmm::VmmKind::Native,
+            box_home: home.path().join("box"),
+        };
+        let mut initial = BoxState::new();
+        initial.resolved_image = Some(recorded(FIRST));
+        runtime.box_manager.add_box(&config, &initial).unwrap();
+
+        let mut ctx = InitPipelineContext::new(config, runtime.clone(), false, false, None);
+        apply_container_rootfs_outputs(
+            &mut ctx,
+            ContainerImageConfig::default(),
+            None,
+            Some(ContainerBaseDisk {
+                base_disk_path: home.path().join("base.ext4"),
+                disk_virtual_size: 4096,
+                image_manifest_digest: NEWER.to_string(),
+                resolved_image: Some(recorded(NEWER)),
+            }),
+            Some(recorded(NEWER)),
+            false,
+            false,
+        );
+        assert_eq!(ctx.resolved_image, Some(recorded(NEWER)));
+
+        ctx.guard
+            .set_last_error(&boxlite_shared::errors::BoxliteError::Engine(
+                "parallel init failed".into(),
+            ));
+        let _ = ctx.guard.cleanup().await;
+
+        let persisted = runtime.box_manager.update_box(&box_id).unwrap();
+        assert_eq!(persisted.resolved_image, Some(recorded(FIRST)));
+        assert_ne!(persisted.rootfs_initialized, Some(true));
     }
 }
 

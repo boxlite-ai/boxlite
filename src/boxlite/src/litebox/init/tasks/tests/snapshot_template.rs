@@ -122,6 +122,8 @@ struct PublishFixture {
     guest_rootfs: PathBuf,
 }
 
+const TEST_CONTAINER_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 impl PublishFixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -158,7 +160,7 @@ impl PublishFixture {
             key,
             &self.box_tmp_dir,
             &self.root_qcow2_staging,
-            "cid-123",
+            TEST_CONTAINER_ID,
             Some(&self.guest_rootfs),
             &self.base_disk,
         )
@@ -939,7 +941,7 @@ fn publish_and_validate_roundtrip_enforces_layout_and_permissions() {
     assert_eq!(meta.schema_version, APP_TEMPLATE_SCHEMA_VERSION);
     assert_eq!(meta.template_kind, APP_TEMPLATE_KIND);
     assert_eq!(meta.key, key);
-    assert_eq!(meta.container_id, "cid-123");
+    assert_eq!(meta.container_id, TEST_CONTAINER_ID);
     assert_eq!(meta.state_bytes, b"state-payload".len() as u64);
     assert_eq!(meta.memory_bytes, b"memory-payload".len() as u64);
     assert_eq!(meta.guest_rootfs_path, Some(fx.guest_rootfs.clone()));
@@ -1278,7 +1280,7 @@ fn publish_rejects_mismatched_backing_disk_and_preserves_old_generation_root() {
             &key,
             &fx.box_tmp_dir,
             &new_staging,
-            "cid-gen2",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde2",
             Some(&fx.guest_rootfs),
             &fx.base_disk,
         )
@@ -1336,7 +1338,7 @@ fn publish_replaces_corrupt_target_and_rejects_invalid_inputs_cleanly() {
             &key,
             &fx2.box_tmp_dir,
             &fx2.root_qcow2_staging,
-            "cid-other",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde3",
             Some(&fx2.guest_rootfs),
             &fx.base_disk,
         )
@@ -1381,7 +1383,7 @@ fn publish_replaces_corrupt_target_and_rejects_invalid_inputs_cleanly() {
             &key,
             &fx.box_tmp_dir,
             &fx.root_qcow2_staging,
-            "cid-diskless",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde4",
             None,
             &fx.base_disk,
         )
@@ -1700,4 +1702,68 @@ async fn read_boot_assets_digests_accepts_real_store_manifest_and_matches_templa
     .unwrap();
 
     assert_eq!(key_with_boot_dir, key_without_boot_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn validate_app_template_dir_rejects_non_private_dirs_and_invalid_container_id() {
+    let fx = PublishFixture::new();
+    let key = compute_app_template_key(&sample_key_input());
+    fx.publish(&key).unwrap();
+    let roots_dir = fx.root.join(TEMPLATE_ROOTS_DIR);
+    let target_dir = fx.root.join(&key);
+
+    let missing = fx.root.join("does-not-exist");
+    assert!(check_existing_private_dir_if_exists(&missing, "snapshot template dir").is_ok());
+
+    for bad_dir in [&fx.root, &roots_dir, &target_dir] {
+        for bad_mode in [0o755, 0o770] {
+            set_mode(bad_dir, bad_mode).unwrap();
+            assert!(
+                validate_app_template_dir(&fx.root, &target_dir, &key, &fx.base_disk).is_none(),
+                "validate_app_template_dir must reject {} with mode {bad_mode:04o}",
+                bad_dir.display()
+            );
+            assert_eq!(
+                fs::metadata(bad_dir).unwrap().permissions().mode() & 0o777,
+                bad_mode,
+                "validate_app_template_dir must not chmod {}",
+                bad_dir.display()
+            );
+
+            let err = check_existing_private_dir_if_exists(bad_dir, "snapshot template dir")
+                .expect_err("non-private existing dir must return Config error");
+            assert!(matches!(err, BoxliteError::Config(_)), "{err:?}");
+            assert_eq!(
+                fs::metadata(bad_dir).unwrap().permissions().mode() & 0o777,
+                bad_mode,
+                "check_existing_private_dir_if_exists must not chmod {}",
+                bad_dir.display()
+            );
+
+            set_mode(bad_dir, 0o700).unwrap();
+        }
+    }
+
+    assert!(validate_app_template_dir(&fx.root, &target_dir, &key, &fx.base_disk).is_some());
+
+    let meta_path = target_dir.join(TEMPLATE_META_FILE);
+    for bad_cid in [
+        "",
+        "cid-123",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg",
+        "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+    ] {
+        set_mode(&meta_path, 0o600).unwrap();
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        meta["container_id"] = serde_json::json!(bad_cid);
+        fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        set_mode(&meta_path, 0o400).unwrap();
+
+        assert!(
+            validate_app_template_dir(&fx.root, &target_dir, &key, &fx.base_disk).is_none(),
+            "validate_app_template_dir must reject invalid container_id {bad_cid:?}"
+        );
+    }
 }

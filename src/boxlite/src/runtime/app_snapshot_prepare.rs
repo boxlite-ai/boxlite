@@ -28,7 +28,7 @@ use crate::experimental::custom_kernel::KernelOptions;
 use crate::images::ContainerImageConfig;
 use crate::litebox::init::tasks::snapshot_template::AppTemplateKeyParts;
 #[cfg(not(test))]
-use crate::litebox::init::tasks::snapshot_template::compute_app_template_key_from_parts;
+use crate::litebox::init::tasks::snapshot_template::compute_app_template_key_and_kernel_digests;
 #[cfg(test)]
 use crate::litebox::init::tasks::snapshot_template::{
     compute_app_template_key_from_parts_with_shim, fake_shim_override_for_test,
@@ -220,6 +220,34 @@ pub(crate) async fn compute_expected_template_key(
         None,
     )
     .await
+    .map(|(key, _)| key)
+}
+
+#[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+async fn compute_expected_template_key_with_kernel_digests(
+    profile: &AppSnapshotProfile,
+    options: &BoxOptions,
+    kernel: Option<PreparedKernel>,
+    guest_rootfs: Option<&crate::rootfs::guest::GuestRootfs>,
+    image_manifest_digest: String,
+    base_disk_path: std::path::PathBuf,
+    base_disk_size: u64,
+    image_config: ContainerImageConfig,
+) -> BoxliteResult<(String, Option<(String, Option<String>)>)> {
+    compute_expected_template_key_inner(
+        profile,
+        options,
+        kernel,
+        guest_rootfs,
+        image_manifest_digest,
+        base_disk_path,
+        base_disk_size,
+        image_config,
+        #[cfg(test)]
+        None,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -247,6 +275,7 @@ async fn compute_expected_template_key_with_shim(
         shim_path_override,
     )
     .await
+    .map(|(key, _)| key)
 }
 
 #[cfg_attr(
@@ -267,7 +296,7 @@ async fn compute_expected_template_key_inner(
     base_disk_size: u64,
     image_config: ContainerImageConfig,
     #[cfg(test)] shim_path_override: Option<std::path::PathBuf>,
-) -> BoxliteResult<String> {
+) -> BoxliteResult<(String, Option<(String, Option<String>)>)> {
     let guest_rootfs_path = match guest_rootfs {
         Some(guest_rootfs) => match &guest_rootfs.strategy {
             Strategy::Disk { disk_path, .. } => Some(disk_path.clone()),
@@ -317,11 +346,13 @@ async fn compute_expected_template_key_inner(
     };
     #[cfg(test)]
     {
-        compute_app_template_key_from_parts_with_shim(parts, shim_path_override).await
+        compute_app_template_key_from_parts_with_shim(parts, shim_path_override)
+            .await
+            .map(|key| (key, None))
     }
     #[cfg(not(test))]
     {
-        compute_app_template_key_from_parts(parts).await
+        compute_app_template_key_and_kernel_digests(parts).await
     }
 }
 
@@ -698,6 +729,33 @@ async fn run_warmup_cmd(
     Ok(())
 }
 
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+fn verify_staged_boot_assets_match_expected(
+    boot_dir: &Path,
+    expected_kernel_sha256: &str,
+    expected_initramfs_sha256: Option<&str>,
+) -> BoxliteResult<()> {
+    let actual = crate::litebox::init::tasks::read_staged_boot_assets_digests(boot_dir)?;
+    if actual.kernel_sha256 != expected_kernel_sha256 {
+        return Err(BoxliteError::Engine(format!(
+            "app snapshot builder staged kernel digest mismatch in {}: expected {expected_kernel_sha256}, got {}",
+            boot_dir.display(),
+            actual.kernel_sha256
+        )));
+    }
+    if actual.initramfs_sha256.as_deref() != expected_initramfs_sha256 {
+        return Err(BoxliteError::Engine(format!(
+            "app snapshot builder staged initramfs digest mismatch in {}: expected {expected_initramfs_sha256:?}, got {:?}",
+            boot_dir.display(),
+            actual.initramfs_sha256
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 async fn prepare_single_profile(
     runtime: &SharedRuntimeImpl,
@@ -708,7 +766,8 @@ async fn prepare_single_profile(
 ) -> BoxliteResult<PreparedAppSnapshot> {
     use crate::litebox::app_snapshot_capture::AppSnapshotCaptureTarget;
     use crate::litebox::init::tasks::snapshot_template::{
-        lock_template_key, validate_app_template_dir,
+        TEMPLATE_ROOTS_DIR, check_existing_private_dir_if_exists, lock_template_key,
+        validate_app_template_dir,
     };
     use crate::litebox::init::tasks::{image_for_new_disk, pinned_ref};
     use crate::runtime::rt_impl::sanitize_local_options;
@@ -727,20 +786,26 @@ async fn prepare_single_profile(
     )
     .await?;
 
-    let expected_key = compute_expected_template_key(
-        profile,
-        &builder_options,
-        kernel.cloned(),
-        None,
-        expected_digest.clone(),
-        base_disk_path.clone(),
-        base_disk_size,
-        image_config,
-    )
-    .await?;
+    let (expected_key, expected_kernel_digests) =
+        compute_expected_template_key_with_kernel_digests(
+            profile,
+            &builder_options,
+            kernel.cloned(),
+            None,
+            expected_digest.clone(),
+            base_disk_path.clone(),
+            base_disk_size,
+            image_config,
+        )
+        .await?;
     let template_dir = template_root.join(&expected_key);
 
     let lock = lock_template_key(template_root, &expected_key).await?;
+    check_existing_private_dir_if_exists(
+        &template_root.join(TEMPLATE_ROOTS_DIR),
+        "snapshot template roots dir",
+    )?;
+    check_existing_private_dir_if_exists(&template_dir, "snapshot template dir")?;
     if validate_app_template_dir(template_root, &template_dir, &expected_key, &base_disk_path)
         .is_some()
     {
@@ -776,6 +841,16 @@ async fn prepare_single_profile(
                 "app snapshot builder box resolved unexpected image digest for {}: expected {}, got {:?}",
                 profile.image, expected_digest, actual_digest
             )));
+        }
+
+        if let Some((expected_kernel_sha256, expected_initramfs_sha256)) =
+            expected_kernel_digests.as_ref()
+        {
+            verify_staged_boot_assets_match_expected(
+                &builder_box.layout.boot_dir(),
+                expected_kernel_sha256,
+                expected_initramfs_sha256.as_deref(),
+            )?;
         }
 
         if let Some(cmd) = profile.warmup_cmd.as_deref() {
@@ -1989,5 +2064,56 @@ mod tests {
             rt.disk_lock_manager.retrieve(lock_id),
             Err(BoxliteError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn verify_staged_boot_assets_match_expected_accepts_match_and_rejects_mismatch() {
+        let dir = TempDir::new_in("/tmp").expect("temp dir");
+        let boot_dir = dir.path().join("boot");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+
+        let kernel_sha = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let initramfs_sha =
+            "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+        let other_sha = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+
+        // Missing manifest fails closed.
+        let missing_err = verify_staged_boot_assets_match_expected(&boot_dir, kernel_sha, None)
+            .expect_err("missing manifest must fail");
+        assert!(matches!(missing_err, BoxliteError::Engine(_)));
+
+        let write_manifest = |k: &str, i: Option<&str>| {
+            let mut obj = serde_json::json!({
+                "version": 1,
+                "generation": "gen_123456",
+                "format": "elf",
+                "kernel_sha256": k,
+            });
+            if let Some(val) = i {
+                obj["initramfs_sha256"] = serde_json::json!(val);
+            }
+            std::fs::write(boot_dir.join("current.json"), obj.to_string()).unwrap();
+        };
+
+        write_manifest(kernel_sha, None);
+        assert!(verify_staged_boot_assets_match_expected(&boot_dir, kernel_sha, None).is_ok());
+
+        let swapped_kernel = verify_staged_boot_assets_match_expected(&boot_dir, other_sha, None)
+            .expect_err("swapped kernel digest must fail");
+        assert!(matches!(swapped_kernel, BoxliteError::Engine(_)));
+
+        write_manifest(kernel_sha, Some(initramfs_sha));
+        assert!(
+            verify_staged_boot_assets_match_expected(&boot_dir, kernel_sha, Some(initramfs_sha))
+                .is_ok()
+        );
+        let swapped_initrd =
+            verify_staged_boot_assets_match_expected(&boot_dir, kernel_sha, Some(other_sha))
+                .expect_err("swapped initramfs digest must fail");
+        assert!(matches!(swapped_initrd, BoxliteError::Engine(_)));
+        let unexpected_initrd =
+            verify_staged_boot_assets_match_expected(&boot_dir, kernel_sha, None)
+                .expect_err("unexpected initramfs digest must fail");
+        assert!(matches!(unexpected_initrd, BoxliteError::Engine(_)));
     }
 }

@@ -148,6 +148,59 @@ struct BootAssetsManifest {
     initramfs_sha256: Option<String>,
 }
 
+/// Verified SHA-256 digests recorded in `boot/current.json` for a staged
+/// custom kernel generation.
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native", target_os = "linux", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StagedBootAssetsDigests {
+    pub(crate) kernel_sha256: String,
+    pub(crate) initramfs_sha256: Option<String>,
+}
+
+/// Read the verified SHA-256 digests recorded in `boot/current.json`.
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native", target_os = "linux", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn read_staged_boot_assets_digests(
+    boot_dir: &Path,
+) -> BoxliteResult<StagedBootAssetsDigests> {
+    let manifest_path = boot_dir.join(MANIFEST_FILE);
+    let bytes = std::fs::read(&manifest_path).map_err(|error| {
+        BoxliteError::Engine(format!(
+            "failed to read staged boot assets manifest {}: {error}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest: BootAssetsManifest = serde_json::from_slice(&bytes).map_err(|error| {
+        BoxliteError::Engine(format!(
+            "invalid staged boot assets manifest {}: {error}",
+            manifest_path.display()
+        ))
+    })?;
+    if manifest.version != MANIFEST_VERSION {
+        return Err(BoxliteError::Engine(format!(
+            "unsupported staged boot assets manifest version {} at {}",
+            manifest.version,
+            manifest_path.display()
+        )));
+    }
+    validate_generation_name(&manifest.generation)?;
+    Ok(StagedBootAssetsDigests {
+        kernel_sha256: manifest.kernel_sha256,
+        initramfs_sha256: manifest.initramfs_sha256,
+    })
+}
+
 struct BootAssetStore {
     layout: BoxFilesystemLayout,
 }
