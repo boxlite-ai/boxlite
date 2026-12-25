@@ -190,7 +190,7 @@ fn send(root: &Path, endpoint: &str, claim: Claim) -> io::Result<()> {
     if config::allowed(root)?.is_none_or(|now| now.endpoint.as_str() != endpoint) {
         return Ok(());
     }
-    let id = state::identity(root)?;
+    let id = state::Identity::load(root)?.installation_id;
     let body = |payload| {
         serde_json::to_vec(&Request {
             v: USAGE_VERSION,

@@ -96,31 +96,35 @@ pub(super) fn prepare(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-// The first creator wins. A damaged file is an error, never a new value.
-fn random(path: &Path) -> io::Result<Uuid> {
-    if let Some(id) = read::<Uuid>(path)? {
-        return Ok(id);
-    }
-    publish(path, &serde_json::to_vec(&Uuid::new_v4())?)?;
-    read(path)?.ok_or_else(|| io::Error::other("missing telemetry identity"))
+/// What identifies this user, in `identity.json`. `installation_id` goes on
+/// the wire. `salt` is a private seed that gives each user a different
+/// pseudonym, even for the same public Box ID. Never put the seed or a raw ID
+/// on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Identity {
+    pub installation_id: Uuid,
+    salt: Uuid,
 }
 
-pub(super) fn identity(root: &Path) -> io::Result<Uuid> {
-    random(&root.join("identity.json"))
-}
-
-/// A private random seed gives each user a different pseudonym, even for the
-/// same public Box ID. Never put the seed or raw ID on the wire.
-pub(super) struct Salt(Uuid);
-
-impl Salt {
+impl Identity {
+    /// The first creator wins. A damaged file is an error, never a new value.
     pub fn load(root: &Path) -> io::Result<Self> {
-        random(&root.join("salt.json")).map(Self)
+        let path = root.join("identity.json");
+        if let Some(identity) = read(&path)? {
+            return Ok(identity);
+        }
+        let new = Self {
+            installation_id: Uuid::new_v4(),
+            salt: Uuid::new_v4(),
+        };
+        publish(&path, &serde_json::to_vec(&new)?)?;
+        read(&path)?.ok_or_else(|| io::Error::other("missing telemetry identity"))
     }
 
     pub fn reference(&self, namespace: &str, id: &str) -> Uuid {
         let hash = Sha256::new()
-            .chain_update(self.0.as_bytes())
+            .chain_update(self.salt.as_bytes())
             .chain_update(namespace.as_bytes())
             .chain_update([0])
             .chain_update(id.as_bytes())
@@ -140,15 +144,20 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("state");
         prepare(&root).unwrap();
-        let id = std::thread::scope(|s| {
+        let identity = std::thread::scope(|s| {
             let tasks: Vec<_> = (0..8)
-                .map(|_| s.spawn(|| identity(&root).unwrap()))
+                .map(|_| s.spawn(|| Identity::load(&root).unwrap()))
                 .collect();
-            let ids: Vec<_> = tasks.into_iter().map(|task| task.join().unwrap()).collect();
-            assert!(ids.iter().all(|id| *id == ids[0]));
-            ids[0]
+            let all: Vec<_> = tasks.into_iter().map(|task| task.join().unwrap()).collect();
+            assert!(all.iter().all(|identity| *identity == all[0]));
+            all[0]
         });
-        assert_eq!(identity(&root).unwrap(), id);
+        assert_eq!(Identity::load(&root).unwrap(), identity);
+        assert_ne!(identity.installation_id, identity.salt);
+        let file: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("identity.json")).unwrap()).unwrap();
+        assert_eq!(file.as_object().unwrap().len(), 2);
+        assert!(!root.join("salt.json").exists());
     }
 
     #[test]
@@ -157,7 +166,8 @@ mod tests {
         let root = tmp.path().join("state");
         prepare(&root).unwrap();
         fs::write(root.join("identity.json"), b"bad").unwrap();
-        assert!(identity(&root).is_err());
+        assert!(Identity::load(&root).is_err());
+        assert_eq!(fs::read(root.join("identity.json")).unwrap(), b"bad");
         let alias = tmp.path().join("alias");
         std::os::unix::fs::symlink(&root, &alias).unwrap();
         assert!(prepare(&alias).is_err());
@@ -166,14 +176,11 @@ mod tests {
     #[test]
     fn references_are_stable_and_scoped() {
         let tmp = tempfile::tempdir().unwrap();
-        let salt = Salt::load(tmp.path()).unwrap();
-        let id = salt.reference("local", "original-box-id");
-        assert_eq!(
-            id,
-            Salt::load(tmp.path())
-                .unwrap()
-                .reference("local", "original-box-id")
-        );
-        assert_ne!(id, salt.reference("cloud", "original-box-id"));
+        let identity = Identity::load(tmp.path()).unwrap();
+        let id = identity.reference("local", "original-box-id");
+        let again = Identity::load(tmp.path()).unwrap();
+        assert_eq!(id, again.reference("local", "original-box-id"));
+        assert_ne!(id, identity.reference("cloud", "original-box-id"));
+        assert_ne!(id, identity.installation_id);
     }
 }

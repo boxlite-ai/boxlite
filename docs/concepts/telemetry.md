@@ -347,8 +347,7 @@ The directory holds these files.
 | File | Content | Written by |
 | --- | --- | --- |
 | `config.json` | The saved preference, receiver and interval | The CLI |
-| `identity.json` | The user UUID | The first flush or upload |
-| `salt.json` | The private seed for Box references | The first flush with an event |
+| `identity.json` | `installation_id`, the user UUID that is sent, and `salt`, the private seed for Box references that is never sent | The first flush or upload |
 | `spool/<receiver>/pending/counts.json` | One JSON object: summed counts per UTC day and backend, and that day's active clients | Every flush |
 | `spool/<receiver>/pending/trace.jsonl` | One Box event per line, at most 4 MiB | Every flush with events |
 | `spool/<receiver>/sending/` | The data one upload attempt claimed | The uploading process |

@@ -249,13 +249,13 @@ impl Recorder {
         };
         if !counts.is_empty() || !traces.is_empty() {
             state::prepare(&self.root)?;
-            // Counts and daily activity survive a missing or damaged seed.
-            match state::Salt::load(&self.root) {
-                Ok(salt) => {
+            // Counts and daily activity survive a damaged identity file.
+            match state::Identity::load(&self.root) {
+                Ok(identity) => {
                     for trace in &mut traces {
                         let own = trace.event.box_ref.take();
                         trace.event.box_ref =
-                            own.map(|id| salt.reference("client", &id.to_string()));
+                            own.map(|id| identity.reference("client", &id.to_string()));
                     }
                 }
                 Err(err) => {
@@ -414,15 +414,15 @@ mod tests {
         std::fs::write(root.join("config.json"), br#"{"enabled":false}"#).unwrap();
         drain(&recorder);
         assert!(!root.join("spool").exists());
-        assert!(!root.join("salt.json").exists());
+        assert!(!root.join("identity.json").exists());
     }
 
     #[test]
-    fn a_damaged_seed_keeps_counts_and_daily_activity() {
+    fn a_damaged_identity_keeps_counts_and_daily_activity() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("state");
         state::prepare(&root).unwrap();
-        std::fs::write(root.join("salt.json"), b"corrupt").unwrap();
+        std::fs::write(root.join("identity.json"), b"corrupt").unwrap();
         let recorder = Recorder::new(&root, FLUSH_INTERVAL);
         record(&recorder, &["box.start"], 1);
         drain(&recorder);

@@ -337,7 +337,7 @@ fn telemetry_disable_preserves_identity_and_discards_pending_data() {
     let home = user.path().join("runtime");
     let root = state(&home);
     cli(&home).arg("enable").assert().success();
-    let uuid = r#""599dfba6-6874-4f83-b22c-61b1d6a5ffbf""#;
+    let uuid = r#"{"installation_id":"599dfba6-6874-4f83-b22c-61b1d6a5ffbf","salt":"0f8fad5b-d9cb-469f-a165-70867728950e"}"#;
     fs::write(root.join("identity.json"), uuid).unwrap();
     for dir in ["pending", "sending"] {
         let dir = root.join("spool/receiver").join(dir);
