@@ -1,6 +1,7 @@
 use super::*;
-use delivery::Inbox;
+use delivery::{Inbox, ReceiptSlots};
 use store::Decision;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 pub(super) struct Scheduler {
@@ -9,6 +10,10 @@ pub(super) struct Scheduler {
     waiting: Semaphore,
     pending: Mutex<HashMap<Key, String>>,
     owners: Mutex<HashMap<String, Weak<Owner>>>,
+    #[cfg(test)]
+    pub panic_before_admission: AtomicBool,
+    #[cfg(test)]
+    pub panic_after_commit: AtomicBool,
 }
 
 #[derive(Default)]
@@ -41,6 +46,10 @@ impl Scheduler {
             waiting: Semaphore::new(c.waiters),
             pending: Mutex::default(),
             owners: Mutex::default(),
+            #[cfg(test)]
+            panic_before_admission: AtomicBool::new(false),
+            #[cfg(test)]
+            panic_after_commit: AtomicBool::new(false),
         }
     }
     pub fn idle(&self) -> bool {
@@ -64,11 +73,11 @@ impl State {
     pub fn dispatch(
         self: &Arc<Self>,
         items: Vec<OperationSubmission>,
-        dest: Weak<Inbox>,
+        mut slots: ReceiptSlots,
     ) -> io::Result<()> {
         if self.stop.is_cancelled() {
             for i in items {
-                Inbox::receipt(&dest, i.reject(Reject::NotAdmitting), i.kind());
+                slots.send(i.reject(Reject::NotAdmitting), i.kind());
             }
             return Ok(());
         }
@@ -77,13 +86,15 @@ impl State {
         self.workers.spawn(async move {
             let Ok(rows) = lookup.await else {
                 for i in items {
-                    Inbox::receipt(&dest, i.reject(Reject::NotAdmitting), i.kind());
+                    slots.send(i.reject(Reject::NotAdmitting), i.kind());
                 }
                 return;
             };
+            let mut tasks = JoinSet::new();
+            let mut operations = HashMap::new();
             for (i, reply) in rows {
                 if let Some(r) = reply {
-                    Inbox::receipt(&dest, r, i.kind());
+                    slots.send(r, i.kind());
                     continue;
                 }
                 let k = key(&i);
@@ -95,28 +106,88 @@ impl State {
                     } else {
                         i.reject(Reject::InputConflict)
                     };
-                    Inbox::receipt(&dest, reply, i.kind());
+                    slots.send(reply, i.kind());
                     continue;
                 }
                 pending.insert(k.clone(), hash);
                 let state = s.clone();
-                let inbox = dest.clone();
-                s.workers.spawn(async move {
+                let receipt = slots.take_one();
+                let identity = (k, i.box_id.clone(), i.attempt_no);
+                let task = tasks.spawn(async move {
                     tokio::select! {
                         _=state.abort.cancelled()=>{},
-                        _=state.schedule(i,inbox)=>{}
+                        _=state.schedule(i,receipt)=>{}
                     }
-                    state.scheduler.pending.lock().unwrap().remove(&k);
-                    state.check_retired();
                 });
+                operations.insert(task.id(), identity);
+            }
+            while let Some(result) = tasks.join_next_with_id().await {
+                let (id, failed) = match result {
+                    Ok((id, ())) => (id, false),
+                    Err(e) => (e.id(), e.is_panic()),
+                };
+                let Some((k, box_id, attempt)) = operations.remove(&id) else {
+                    if failed {
+                        tracing::error!(
+                            "executor recovery panicked; leaving operation for reconciliation"
+                        );
+                    }
+                    continue;
+                };
+                s.scheduler.pending.lock().unwrap().remove(&k);
+                s.check_retired();
+                if failed && !s.abort.is_cancelled() {
+                    tracing::error!(%box_id, operation_id=%k.1, attempt, "executor panicked");
+                    let state = s.clone();
+                    let inbox = slots.inbox.clone();
+                    // Supervise recovery too, but never restart a panicking recovery in a loop.
+                    tasks.spawn(async move {
+                        tokio::select! {
+                            _ = state.abort.cancelled() => {},
+                            _ = state.recover_interrupted(k, box_id, attempt, inbox) => {},
+                        }
+                    });
+                }
             }
         });
         Ok(())
     }
 
-    async fn schedule(self: &Arc<Self>, i: OperationSubmission, dest: Weak<Inbox>) {
+    async fn recover_interrupted(
+        self: &Arc<Self>,
+        k: Key,
+        box_id: String,
+        attempt: u32,
+        inbox: Weak<Inbox>,
+    ) {
+        let owner = self.scheduler.owner(&box_id);
+        let guard = loop {
+            let released = owner.released.notified();
+            if let Some(guard) = owner.claim() {
+                break guard;
+            }
+            released.await;
+        };
+        // A panic before acceptance or after completion has no unfinished work.
+        match self
+            .db
+            .run(false, move |tx| tx.interrupted(k, attempt))
+            .await
+        {
+            Ok(Some(work)) => {
+                self.perform(work, true, inbox).await;
+            }
+            Ok(None) => {}
+            Err(error) => tracing::error!(%error, %box_id, "cannot read interrupted operation"),
+        }
+        drop(guard);
+        owner.reconciled.notify_waiters();
+        self.check_retired();
+    }
+
+    async fn schedule(self: &Arc<Self>, i: OperationSubmission, mut receipts: ReceiptSlots) {
         let kind = i.kind();
-        let reject = |why| Inbox::receipt(&dest, i.reject(why), kind);
+        let mut reject = |why| receipts.send(i.reject(why), kind);
         let launch = matches!(kind, Kind::Create | Kind::Start);
         let budget = if launch {
             Duration::from_millis(i.deadline_ms.saturating_sub(now())).min(self.cfg.wait_max)
@@ -140,6 +211,14 @@ impl State {
                 return reject(Reject::Expired);
             }
             if let Some(guard) = owner.claim() {
+                #[cfg(test)]
+                assert!(
+                    !self
+                        .scheduler
+                        .panic_before_admission
+                        .swap(false, Ordering::SeqCst),
+                    "injected panic before admission"
+                );
                 let item = i.clone();
                 let s = self.clone();
                 let decision = self
@@ -148,21 +227,30 @@ impl State {
                         if s.stop.is_cancelled() {
                             return Ok(Decision::Reply(item.reject(Reject::NotAdmitting)));
                         }
-                        tx.accept(item, &s.cfg, s.accepting())
+                        tx.accept(item, &s.cfg, s.accepting(), |name| s.runtime.mint_id(name))
                     })
                     .await;
                 match decision {
                     Err(_) => return reject(Reject::NotAdmitting),
-                    Ok(Decision::Reply(reply)) => return Inbox::receipt(&dest, reply, kind),
+                    Ok(Decision::Reply(reply)) => return receipts.send(reply, kind),
                     Ok(Decision::Accepted(work, receipt)) => {
                         drop(slot);
                         self.scheduler.pending.lock().unwrap().remove(&key(&i));
                         if kind == Kind::Destroy || kind == Kind::Stop && !i.auto_stop {
                             self.activity.block(&i.box_id, work.epoch);
                         }
-                        Inbox::receipt(&dest, receipt, kind);
+                        receipts.send(receipt, kind);
                         self.trigger();
-                        self.perform(work, false, dest).await;
+                        self.perform(work, false, std::mem::take(&mut receipts.inbox))
+                            .await;
+                        #[cfg(test)]
+                        assert!(
+                            !self
+                                .scheduler
+                                .panic_after_commit
+                                .swap(false, Ordering::SeqCst),
+                            "injected panic after commit"
+                        );
                         drop(guard);
                         owner.reconciled.notify_waiters();
                         return;
@@ -195,7 +283,7 @@ impl State {
             }
             let query = i.clone();
             match self.db.run(false, move |tx| tx.lookup(&query)).await {
-                Ok(Some(reply)) => return Inbox::receipt(&dest, reply, kind),
+                Ok(Some(reply)) => return receipts.send(reply, kind),
                 Err(_) => return reject(Reject::NotAdmitting),
                 _ => {}
             }

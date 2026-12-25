@@ -45,10 +45,11 @@ pub use snapshot::SnapshotHandle;
 pub use ssh::{
     SshAccount, SshCaConfig, SshConfig, SshHandle, SshStatus, SshUsageBatch, SshUsageEvent,
 };
-pub use state::{BoxResources, BoxState, BoxStatus, HealthState, HealthStatus};
+pub use state::{BoxResources, BoxState, BoxStatus, HealthState, HealthStatus, RunnerLaunch};
 
 pub(crate) use box_impl::SharedBoxImpl;
 pub(crate) use init::BoxBuilder;
+pub(crate) use init::SpawnJournal;
 pub(crate) use local_snapshot::LocalSnapshotBackend;
 pub(crate) use watcher::BoxWatchers;
 
@@ -110,6 +111,33 @@ impl LiteBox {
     /// Get metadata for this box.
     pub async fn info(&self) -> BoxliteResult<BoxInfo> {
         self.box_backend.info().await
+    }
+
+    fn local_box(&self) -> BoxliteResult<SharedBoxImpl> {
+        self.box_backend
+            .clone()
+            .as_any_arc()
+            .downcast::<box_impl::BoxImpl>()
+            .map_err(|_| BoxliteError::Unsupported("local instance required".into()))
+    }
+
+    /// Read lifecycle metadata and the Runner launch marker from one snapshot.
+    pub fn local_launch_info(&self) -> BoxliteResult<(BoxInfo, Option<RunnerLaunch>)> {
+        let bx = self.local_box()?;
+        let state = bx.state.read();
+        if state.status.is_active()
+            && crate::util::PidFileReader::at(bx.layout.pid_file_path())
+                .verified_shim()
+                .is_none_or(|shim| Some(shim.identity().pid) != state.pid)
+        {
+            return Err(BoxliteError::InvalidState("unverified live shim".into()));
+        }
+        Ok((BoxInfo::new(&bx.config, &state), state.runner_launch))
+    }
+
+    /// Start an instance reserved by the local journal for a new run epoch.
+    pub async fn start_for_epoch(&self, epoch: u64) -> BoxliteResult<()> {
+        self.local_box()?.start_with_epoch(Some(epoch)).await
     }
 
     /// Start the box (initialize VM).

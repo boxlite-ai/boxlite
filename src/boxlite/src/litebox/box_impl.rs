@@ -394,8 +394,12 @@ impl BoxImpl {
     ///
     /// A Running VM may still have an unstarted container; this starts its main command once.
     pub(crate) async fn start(&self) -> BoxliteResult<()> {
+        self.start_with_epoch(None).await
+    }
+
+    pub(crate) async fn start_with_epoch(&self, epoch: Option<u64>) -> BoxliteResult<()> {
         let t0 = Instant::now();
-        match self.start_inner(t0).await {
+        match self.start_inner(t0, epoch).await {
             Ok(bootstrapped) => {
                 if bootstrapped {
                     for listener in &self.event_listeners {
@@ -420,7 +424,7 @@ impl BoxImpl {
     }
 
     /// Returns true if this call started init as part of Bootstrap.
-    async fn start_inner(&self, t0: Instant) -> BoxliteResult<bool> {
+    async fn start_inner(&self, t0: Instant, epoch: Option<u64>) -> BoxliteResult<bool> {
         let admission = Arc::new(self.enter_operation().await?);
         // Check if already shutdown (via stop() or runtime shutdown)
         if self.shutdown_token.is_cancelled() {
@@ -429,7 +433,27 @@ impl BoxImpl {
             ));
         }
 
-        let status = self.state.read().status;
+        let status = {
+            let state = self.state.read();
+            if let Some(epoch) = epoch
+                && (!state.status.can_start()
+                    || state.pid.is_some()
+                    || match state.runner_launch {
+                        Some(last) => {
+                            last.epoch() >= epoch
+                                || matches!(last, super::RunnerLaunch::Spawning(_))
+                        }
+                        // Only a newly admitted restart of a pre-journal instance
+                        // can introduce its first marker. Recovery needs evidence.
+                        None => epoch <= 1,
+                    })
+            {
+                return Err(BoxliteError::InvalidState(
+                    "unverified Runner launch".into(),
+                ));
+            }
+            state.status
+        };
 
         // `Running` is admitted alongside `can_start()` on purpose: a box brought
         // up by a bare `attach()` reports Running with its container *created but
@@ -445,7 +469,7 @@ impl BoxImpl {
         // A fresh default-command boot can start init inside Bootstrap. User
         // commands and containers already created by attach use Container.Start.
         let (live, started_here) = self
-            .ensure_booted_with_start_locked(true, Some(&admission))
+            .ensure_booted_with_start_locked(true, Some(&admission), epoch)
             .await?;
         if started_here || self.is_started() {
             return Ok(started_here);
@@ -879,7 +903,7 @@ impl BoxImpl {
         }
         self.live
             .get_or_try_init(|| async {
-                let (live, _) = self.init_live_state(None, false).await?;
+                let (live, _) = self.init_live_state(None, false, None).await?;
                 Ok(live)
             })
             .await
@@ -1476,7 +1500,7 @@ impl BoxImpl {
         admission: Option<&Arc<OwnedLockGuard>>,
     ) -> BoxliteResult<&LiveState> {
         let (live, _) = self
-            .ensure_booted_with_start_locked(start_container, admission)
+            .ensure_booted_with_start_locked(start_container, admission, None)
             .await?;
         Ok(live)
     }
@@ -1486,6 +1510,7 @@ impl BoxImpl {
         &self,
         start_container: bool,
         admission: Option<&Arc<OwnedLockGuard>>,
+        epoch: Option<u64>,
     ) -> BoxliteResult<(&LiveState, bool)> {
         if self.live.initialized() && self.state.read().status != BoxStatus::Running {
             return Err(BoxliteError::Stopped(format!(
@@ -1501,8 +1526,9 @@ impl BoxImpl {
         let live = self
             .live
             .get_or_try_init(|| async {
-                let (live, container_started) =
-                    self.init_live_state(admission, start_container).await?;
+                let (live, container_started) = self
+                    .init_live_state(admission, start_container, epoch)
+                    .await?;
                 started_here = container_started;
                 Ok::<_, BoxliteError>(live)
             })
@@ -1649,6 +1675,7 @@ impl BoxImpl {
         &self,
         admission: Option<&Arc<OwnedLockGuard>>,
         start_container: bool,
+        epoch: Option<u64>,
     ) -> BoxliteResult<(LiveState, bool)> {
         use super::BoxBuilder;
         use std::sync::Arc;
@@ -1671,15 +1698,25 @@ impl BoxImpl {
         // Running adoption disarms cleanup before reconnecting to the live VM.
         let mut state = state;
         let persisted = self.runtime.box_manager.update_box(self.id())?;
+        if epoch.is_some()
+            && (persisted.runner_launch != state.runner_launch
+                || persisted.pid.is_some()
+                || !persisted.status.can_start())
+        {
+            return Err(BoxliteError::InvalidState(
+                "Runner launch state changed during admission".into(),
+            ));
+        }
         state.outbound_policy = persisted.outbound_policy;
         let mut config = self.config.clone();
         config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
-        let builder = BoxBuilder::new(
+        let mut builder = BoxBuilder::new(
             Arc::clone(&self.runtime),
             config,
             state,
             Some(Arc::clone(&self.state)),
         )?;
+        builder.runner_epoch = epoch;
         let auto_start = start_container && !self.has_user_main_command();
         let built = builder
             .build(

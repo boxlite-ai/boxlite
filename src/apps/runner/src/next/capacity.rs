@@ -1,6 +1,35 @@
 use super::*;
 use tokio::time::{Instant, sleep};
 
+// A u32-sized nested message needs one tag byte and at most five length bytes.
+// Poll has two wrappers and the request ID. Reports also carry timeout, trace
+// (16-byte trace ID), stream/sequence and two length-delimited identifiers.
+const POLL_HEADER: usize = 2 * 6 + 11;
+const REPORT_HEADER: usize = 128;
+
+impl Settings {
+    fn report_budget(&self) -> usize {
+        self.rpc.frame_bytes
+            - REPORT_HEADER
+            - self.registration.runner_id.len()
+            - self.registration.runner_process_id.len()
+    }
+
+    pub(super) fn can_report(&self, item: &OperationSubmission) -> bool {
+        // Allow for six string headers, the repeated field header, resources
+        // and maximum-width event numbers, including a future ledger epoch.
+        const EVENT_OVERHEAD: usize = 6 * 6 + 6 + (6 + 3 * 11) + 3 * 11 + 6 + 2;
+        item.hold_id.len()
+            + item.org_id.len()
+            + item.operation_id.len()
+            + item.box_id.len()
+            + self.registration.runner_id.len()
+            + self.registration.runner_process_id.len()
+            + EVENT_OVERHEAD
+            <= self.report_budget()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Capacity {
     cooldown: tokio::sync::Mutex<Option<Instant>>,
@@ -52,19 +81,20 @@ impl State {
             self.capacity.report.notify_one();
         }
     }
-    async fn prefix(&self, attach: bool) -> io::Result<Vec<CapacityEvent>> {
+    async fn prefix(&self, attach: bool, budget: usize) -> io::Result<Vec<CapacityEvent>> {
         let host = self.cfg.registration.runner_id.clone();
         let ledger = self.ledger.load(Ordering::Acquire);
         self.db
-            .run(false, move |tx| tx.prefix(&host, ledger, attach))
+            .run(false, move |tx| tx.prefix(&host, ledger, attach, budget))
             .await
     }
-    pub async fn attach(&self, release: bool) -> io::Result<Vec<CapacityEvent>> {
+    pub async fn attach(&self, release: bool, used: usize) -> io::Result<Vec<CapacityEvent>> {
         let mut cooldown = self.capacity.cooldown.lock().await;
         if !release && cooldown.is_some_and(|end| Instant::now() < end) {
             return Ok(vec![]);
         }
-        let events = self.prefix(true).await?;
+        let budget = self.cfg.rpc.frame_bytes.saturating_sub(POLL_HEADER + used);
+        let events = self.prefix(true, budget).await?;
         if !release && !events.is_empty() {
             *cooldown = Some(Instant::now() + Duration::from_millis(20));
             self.capacity.report.notify_one();
@@ -72,7 +102,7 @@ impl State {
         Ok(events)
     }
     async fn report(&self) -> io::Result<bool> {
-        let events = self.prefix(false).await?;
+        let events = self.prefix(false, self.cfg.report_budget()).await?;
         let Some(first) = events.first() else {
             return Ok(false);
         };

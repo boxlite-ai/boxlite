@@ -1,5 +1,17 @@
 use super::*;
 
+// Keep both statements static. Opening a v1 journal must not migrate it or
+// discard its unfinished operations. Only v2 has independent failure columns.
+macro_rules! journal_update {
+    ($tx:expr, $set:literal, $failure:literal, $condition:literal) => {
+        if $tx.stats.schema_version == 1 {
+            concat!($set, " WHERE ", $condition)
+        } else {
+            concat!($set, ", last_fail_status=", $failure, " WHERE ", $condition)
+        }
+    };
+}
+
 #[derive(Clone)]
 pub(crate) enum Finish {
     Running(String),
@@ -65,8 +77,12 @@ impl Tx<'_> {
 
     fn done(&self, w: &Work, seq: Option<u64>) -> Result<()> {
         self.conn.execute(
-            "UPDATE cleanup_intent SET state='DONE',done_at_ms=?,release_seq=?
-             WHERE instance_id=? AND state!='DONE'",
+            journal_update!(
+                self,
+                "UPDATE cleanup_intent SET state='DONE',done_at_ms=?,release_seq=?",
+                "NULL",
+                "instance_id=? AND state!='DONE'"
+            ),
             params![now(), seq, w.id],
         )?;
         Ok(())
@@ -81,8 +97,9 @@ impl Tx<'_> {
         if partial {
             // The oldest outstanding intent owns the remaining disk, even if
             // several independent destroy operations tried to remove it.
-            self.conn.execute("UPDATE cleanup_intent SET residual_cpu_milli=0,residual_mem_mib=0,residual_disk_bytes=?,
-                state='PENDING' WHERE rowid=(SELECT min(rowid) FROM cleanup_intent WHERE instance_id=? AND state!='DONE')",
+            self.conn.execute(journal_update!(self,
+                "UPDATE cleanup_intent SET residual_cpu_milli=0,residual_mem_mib=0,residual_disk_bytes=?,state='PENDING'",
+                "'REMOVE_FAILED'", "rowid=(SELECT min(rowid) FROM cleanup_intent WHERE instance_id=? AND state!='DONE')"),
                 params![amount.disk_bytes,w.id])?;
             amount.disk_bytes = 0;
         }
@@ -100,7 +117,7 @@ impl Tx<'_> {
             self.conn.execute("INSERT INTO instance(box_id,org_id,instance_id,owner_version,box_version,run_epoch,state,
                 spec_cpu_milli,spec_mem_mib,allocated_cpu_milli,allocated_mem_mib,allocated_disk_bytes,auto_stop_idle_ms,updated_at_ms)
                 VALUES(?1,?2,?3,?4,?5,?6,'STARTED',?7,?8,?7,?8,?9,?10,?11)",
-                params![i.box_id,i.org_id,w.id,i.owner_version,i.box_version,w.epoch,r.cpu_milli,r.mem_mib,r.disk_bytes,w.idle_ms,now()])?;
+                params![i.box_id,i.org_id,w.id,INITIAL_OWNER_VERSION,i.box_version,w.epoch,r.cpu_milli,r.mem_mib,r.disk_bytes,w.idle_ms,now()])?;
             self.stats.started += 1;
         } else {
             self.set_state(w, "STARTED")?;
@@ -212,8 +229,9 @@ impl Tx<'_> {
             ExecutionOutcome::Failed
         } as i32;
         let bytes = result.encode_to_vec();
-        self.conn.execute("UPDATE operation SET outcome=?,error_code=?,result_id=?,result_version=?,result_bytes=?,result_at_ms=?,instance_id=?,release_seq=?
-            WHERE org_id=? AND operation_id=? AND outcome IS NULL AND accepted_attempt_no=?",
+        self.conn.execute(journal_update!(self,
+            "UPDATE operation SET outcome=?,error_code=?,result_id=?,result_version=?,result_bytes=?,result_at_ms=?,instance_id=?,release_seq=?",
+            "nullif(?2,'')", "org_id=? AND operation_id=? AND outcome IS NULL AND accepted_attempt_no=?"),
             params![if success{"SUCCEEDED"}else{"FAILED"},result.error_code,result.result_id,result.result_version,bytes,
                 result.occurred_at_ms,w.id,seq,i.org_id,i.operation_id,i.attempt_no])?;
         self.stats.inflight -= 1;
@@ -237,8 +255,10 @@ impl Tx<'_> {
             "UPDATE cleanup_intent SET state='IN_PROGRESS'
              WHERE org_id=?1 AND operation_id=?2 AND state!='DONE'
              AND NOT EXISTS(SELECT 1 FROM operation WHERE box_id=?3 AND accepted_attempt_no IS NOT NULL AND outcome IS NULL)
-             AND coalesce((SELECT state FROM instance WHERE instance_id=?4 AND run_epoch=?5),'RESIDUAL')=?6",
-            params![w.item.org_id, w.item.operation_id, w.item.box_id, w.id, w.epoch, w.before],
+             AND coalesce((SELECT state FROM instance WHERE instance_id=?4 AND run_epoch=?5),'RESIDUAL')=?6
+             AND (?6!='RESIDUAL' OR (residual_cpu_milli,residual_mem_mib,residual_disk_bytes)=(?7,?8,?9))",
+            params![w.item.org_id, w.item.operation_id, w.item.box_id, w.id, w.epoch, w.before,
+                w.resources.cpu_milli, w.resources.mem_mib, w.resources.disk_bytes],
         )?;
         Ok((changed == 1).then_some(o))
     }
@@ -269,13 +289,22 @@ impl Tx<'_> {
                 Finish::Removed | Finish::DiskLeft => {
                     self.remove(w, matches!(f, Finish::DiskLeft))?;
                 }
-                _ => {
-                    self.conn.execute(
-                        "UPDATE cleanup_intent SET state='PENDING' WHERE org_id=? AND operation_id=? AND state='IN_PROGRESS'",
-                        params![w.item.org_id, w.item.operation_id],
-                    )?;
+                Finish::Uncertain(code) | Finish::Failed(code) => {
+                    let (org, op) = (&w.item.org_id, &w.item.operation_id);
+                    if self.stats.schema_version == 1 {
+                        self.conn.execute(
+                            "UPDATE cleanup_intent SET state='PENDING' WHERE org_id=? AND operation_id=? AND state='IN_PROGRESS'",
+                            params![org, op])?;
+                    } else {
+                        self.conn.execute(
+                            "UPDATE cleanup_intent SET state='PENDING',last_fail_status=?
+                             WHERE org_id=? AND operation_id=? AND state='IN_PROGRESS'",
+                            params![code, org, op],
+                        )?;
+                    }
                     return Ok(false);
                 }
+                Finish::Running(_) => return Err(rusqlite::Error::InvalidQuery),
             }
         } else {
             if w.before == "STARTED" {

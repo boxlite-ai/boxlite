@@ -296,6 +296,7 @@ fn emit_redacted_box_config_trace(engine: VmmKind, box_id: &str, config_json: &s
 /// for runtime operations. The subprocess isolation ensures that VM process
 /// takeover doesn't affect the host application.
 pub struct ShimController {
+    pub(crate) journal: Option<crate::litebox::SpawnJournal>,
     binary_path: PathBuf,
     engine_type: VmmKind,
     box_id: BoxID,
@@ -334,6 +335,7 @@ impl ShimController {
         }
 
         Ok(Self {
+            journal: None,
             binary_path,
             engine_type,
             box_id,
@@ -511,7 +513,7 @@ impl ShimController {
         } else {
             crate::jailer::StagedShim::Unstaged
         };
-        let spawner = ShimSpawner::new(
+        let mut spawner = ShimSpawner::new(
             &self.binary_path,
             &self.layout,
             self.box_id.as_str(),
@@ -522,6 +524,7 @@ impl ShimController {
         .with_nested_virtualization(config.nested_virtualization)
         .with_volume_access(config.volume_access.clone())
         .with_extra_ro_paths(collect_extra_ro_paths(config));
+        spawner.journal = self.journal.as_ref();
         let spawned = spawner.spawn_async(&config_json, config.detach).await?;
         // spawn_duration: time to create Box subprocess
         let shim_spawn_duration = shim_spawn_start.elapsed();

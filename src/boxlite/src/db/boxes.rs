@@ -158,6 +158,27 @@ impl BoxStore {
         Self::write_state(&self.db.conn(), box_id, state, None)
     }
 
+    /// Caller holds lifecycle admission and has refreshed the prior epoch.
+    /// Change only the launch marker; the regular state write records its outcome.
+    pub(crate) fn prewrite_spawn(&self, id: &str, epoch: u64) -> BoxliteResult<()> {
+        let epoch = i64::try_from(epoch).map_err(|_| {
+            BoxliteError::InvalidArgument("Runner epoch exceeds SQLite range".into())
+        })?;
+        let changed = db_err!(self.db.conn().execute(
+            "UPDATE box_state SET json=json_set(json,'$.runner_launch',json_object('Spawning',?2))
+             WHERE id=?1 AND pid IS NULL AND coalesce(
+                json_extract(json,'$.runner_launch.Started'),
+                json_extract(json,'$.runner_launch.NotSpawned'),
+                json_extract(json,'$.runner_launch.Failed'),
+                CASE WHEN json_type(json,'$.runner_launch') IS NULL AND ?2>1 THEN 0 END) < ?2",
+            params![id, epoch],
+        ))?;
+        if changed != 1 {
+            return Err(BoxliteError::InvalidState("unverified Runner epoch".into()));
+        }
+        Ok(())
+    }
+
     /// The exit watcher retries after releasing lifecycle admission. A busy
     /// writer must therefore yield here without holding the SDK connection.
     pub(crate) fn try_write_exit(
@@ -489,6 +510,39 @@ mod tests {
     use crate::vmm::VmmKind;
     use std::path::PathBuf;
     use tempfile::tempdir;
+
+    #[test]
+    fn runner_launch_commits_before_spawn_and_survives_stop() {
+        use crate::litebox::RunnerLaunch::*;
+        let (store, dir) = create_test_db();
+        let mut state = BoxState::new();
+        state.runner_launch = Some(NotSpawned(0));
+        store.save(&create_test_config(TEST_ID_1), &state).unwrap();
+        let other = BoxStore::new(Database::open(&dir.path().join("test.db")).unwrap());
+        let read = || other.load_state(TEST_ID_1).unwrap().unwrap();
+        assert!(store.prewrite_spawn(TEST_ID_1, 0).is_err());
+        assert!(store.prewrite_spawn(TEST_ID_1, u64::MAX).is_err());
+        store.prewrite_spawn(TEST_ID_1, 1).unwrap();
+        let mut state = read();
+        assert_eq!(state.runner_launch, Some(Spawning(1)));
+        assert_eq!(state.status, BoxStatus::Configured);
+        assert!(store.prewrite_spawn(TEST_ID_1, 1).is_err());
+        assert!(store.prewrite_spawn(TEST_ID_1, 2).is_err());
+        state.set_pid(Some(123));
+        state.set_status(BoxStatus::Running);
+        state.mark_started();
+        store.update_state(TEST_ID_1, &state).unwrap();
+        assert_eq!(read().runner_launch, Some(Started(1)));
+        assert!(store.prewrite_spawn(TEST_ID_1, 2).is_err());
+        state.mark_stop();
+        store.update_state(TEST_ID_1, &state).unwrap();
+        assert_eq!(read().runner_launch, Some(Started(1)));
+        assert!(store.prewrite_spawn(TEST_ID_1, 1).is_err());
+        store.prewrite_spawn(TEST_ID_1, 2).unwrap();
+        let second = read();
+        assert_eq!(second.started_at, state.started_at);
+        assert_eq!(second.runner_launch, Some(Spawning(2)));
+    }
 
     #[test]
     fn stale_lifecycle_writer_preserves_directory_mounts() {

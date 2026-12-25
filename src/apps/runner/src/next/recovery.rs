@@ -45,6 +45,7 @@ impl Runner {
             || cfg.registration.physical.is_none()
             || [
                 cfg.queue,
+                cfg.rpc.pending_items,
                 cfg.starts,
                 cfg.admission,
                 cfg.processing,
@@ -135,9 +136,9 @@ impl Runner {
             return Err(invalid("recovery already started"));
         }
         s.resume().await?;
-        s.observe(true, true).await?;
+        let mut protect = s.observe(true, true).await?;
         s.observe(false, true).await?;
-        let protect = s.db.run(false, |tx| tx.protect()).await?;
+        protect.extend(s.db.run(false, |tx| tx.protect()).await?);
         if s.timed(s.runtime.sweep(protect)).await.is_err() {
             tracing::warn!("deferred orphan sweep failed");
         }
@@ -167,6 +168,19 @@ impl Runner {
         &self,
         mut term: tokio::signal::unix::Signal,
     ) -> io::Result<bool> {
+        tokio::select! {
+            biased;
+            _ = self.0.db.closed() => {
+                // A dead writer cannot commit even a draining worker's result.
+                self.0.abort.cancel();
+                self.0.stop.cancel();
+                Err(io::Error::other("runner journal writer exited"))
+            }
+            result = self.serve(&mut term) => result,
+        }
+    }
+
+    async fn serve(&self, term: &mut tokio::signal::unix::Signal) -> io::Result<bool> {
         let result = tokio::select! {
             recovered = self.recover() => {
                 if recovered.is_ok() {
@@ -242,10 +256,10 @@ impl State {
             sleep(interval).await;
             let result = match job {
                 Maintenance::Verify => match self.resume().await {
-                    Ok(()) => self.observe(false, false).await,
+                    Ok(()) => self.observe(false, false).await.map(drop),
                     Err(e) => Err(e),
                 },
-                Maintenance::Cleanup => self.observe(true, false).await,
+                Maintenance::Cleanup => self.observe(true, false).await.map(drop),
                 Maintenance::Digest => self.digests().await,
             };
             if let Err(e) = result {
@@ -279,13 +293,19 @@ impl State {
         }
         Ok(())
     }
-    pub(super) async fn observe(&self, cleanup: bool, startup: bool) -> io::Result<()> {
+    pub(super) async fn observe(&self, cleanup: bool, startup: bool) -> io::Result<Vec<String>> {
+        let mut protect = Vec::new();
         for o in self
             .db
             .run(false, move |tx| tx.observations(cleanup))
             .await?
         {
             let w = &o.work;
+            // The global sweep cannot verify exit. Keep cleanup targets under
+            // journal control even when their instance row is already gone.
+            if startup && cleanup && w.before != "PENDING_VERIFY" {
+                protect.push(w.id.clone());
+            }
             if !startup && !cleanup && !matches!(w.before.as_str(), "STARTED" | "PENDING_VERIFY") {
                 continue;
             }
@@ -309,12 +329,31 @@ impl State {
                 let _slot = self.scheduler.processing.acquire().await;
                 if o.reason == "START_FAILED" {
                     match self.timed(self.runtime.get(id, false)).await {
-                        Ok(bx) => match self.timed(bx.info()).await {
-                            Ok(Observation::Stopped | Observation::Configured) => Finish::Stopped,
-                            Ok(Observation::Running(_)) => self.stop_verified(&*bx).await,
-                            _ => Finish::Uncertain("START_FAILED"),
-                        },
+                        Ok(bx) => {
+                            let launch = self
+                                .timed(bx.launch_info(epoch))
+                                .await
+                                .unwrap_or(Launch::Unknown);
+                            self.settle_failed_start(&*bx, launch, Finish::Stopped)
+                                .await
+                        }
                         Err(_) => Finish::Uncertain("START_FAILED"),
+                    }
+                } else if w.before == "RESIDUAL"
+                    && w.resources.cpu_milli == 0
+                    && w.resources.mem_mib == 0
+                {
+                    // Only a disk-only cleanup intent can authorize a targeted
+                    // orphan removal. Runtime checks exact database absence.
+                    match self.timed(self.runtime.evidence(id.clone())).await {
+                        Ok(proof) if proof.empty => {
+                            if self.timed(self.runtime.remove_orphan(id)).await.is_ok() {
+                                Finish::Removed
+                            } else {
+                                Finish::Uncertain("REMOVE_FAILED")
+                            }
+                        }
+                        _ => Finish::Uncertain("REMOVE_FAILED"),
                     }
                 } else {
                     self.destroy(&id).await
@@ -342,6 +381,9 @@ impl State {
                         continue;
                     }
                     Ok(Observation::Stopped | Observation::Configured) => Finish::Stopped,
+                    // A failed Runtime init remains Failed even after the
+                    // cleanup transaction verified exit and released compute.
+                    Ok(Observation::Failed) if w.before == "STOPPED" => continue,
                     _ if w.before == "PENDING_VERIFY" => continue,
                     _ => Finish::Uncertain("PENDING_VERIFY"),
                 }
@@ -365,7 +407,7 @@ impl State {
             drop(guard);
             owner.reconciled.notify_waiters();
         }
-        Ok(())
+        Ok(protect)
     }
     pub(super) async fn digests(&self) -> io::Result<()> {
         for mut d in self.db.run(false, |tx| tx.digests()).await? {

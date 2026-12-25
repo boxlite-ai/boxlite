@@ -235,6 +235,7 @@ pub struct SpawnedShim {
 /// Stable inputs grouped into the struct; variable inputs (`config_json`, `detach`)
 /// are passed to [`spawn()`](Self::spawn).
 pub struct ShimSpawner<'a> {
+    pub(crate) journal: Option<&'a crate::litebox::SpawnJournal>,
     binary_path: &'a Path,
     layout: &'a BoxFilesystemLayout,
     shim_cache_dir: Option<PathBuf>,
@@ -254,6 +255,7 @@ impl<'a> ShimSpawner<'a> {
         options: &'a BoxOptions,
     ) -> Self {
         Self {
+            journal: None,
             binary_path,
             layout,
             shim_cache_dir: None,
@@ -423,6 +425,12 @@ impl<'a> ShimSpawner<'a> {
         // 4. Build isolated command / Linux no-fork spawn — no CLI args, config sent via stdin pipe
         let no_args: &[String] = &[];
         let stderr_file = self.create_stderr_file()?;
+
+        // Both launch paths cross this point once, after jail preparation.
+        // No child may be created if the journal commit fails.
+        if let Some(journal) = self.journal {
+            journal.prewrite(self.box_id)?;
+        }
 
         #[cfg(target_os = "linux")]
         if let Some(spawned) = self.try_spawn_no_fork_child(jail, no_args, &stderr_file)? {

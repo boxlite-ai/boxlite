@@ -91,10 +91,69 @@ pub struct BoxliteRuntime {
 pub struct DeferredSweep(Arc<RuntimeImpl>);
 
 impl DeferredSweep {
+    /// Manage IDs reserved by the same exclusive owner as the startup inventory.
+    pub fn inventory(&self) -> LocalInventory {
+        LocalInventory(self.0.clone())
+    }
+
     /// Run after reconciliation, before allowing any new creates.
     /// `protect` contains complete instance IDs, never paths.
     pub fn sweep_orphan_directories(self, protect: &[String]) -> BoxliteResult<usize> {
         self.0.sweep_orphan_directories(protect)
+    }
+}
+
+/// Local operations for an external journal. The owner serializes operations
+/// on each ID and never reassigns an ID, including after removal.
+#[derive(Clone)]
+pub struct LocalInventory(Arc<RuntimeImpl>);
+
+impl LocalInventory {
+    fn validate(id: &crate::BoxID) -> BoxliteResult<()> {
+        if id.as_str().len() != crate::BoxIDMint::MINT_LENGTH
+            || !id.as_str().bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(BoxliteError::InvalidArgument(
+                "expected a locally minted ID".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Use the journal's minted ID only for a new box. An existing namesake
+    /// retains its own ID and is returned with `created = false`.
+    pub async fn get_or_create(
+        &self,
+        id: crate::BoxID,
+        name: String,
+        options: crate::BoxOptions,
+    ) -> BoxliteResult<(LiteBox, bool)> {
+        Self::validate(&id)?;
+        options.sanitize_create()?;
+        self.0.create_reserved(options, name, id).await
+    }
+
+    /// Finish a journaled removal after verifying process exit. Only the
+    /// exact directory of an absent ID is eligible. This call blocks.
+    pub fn remove_orphan(&self, id: &crate::BoxID) -> BoxliteResult<()> {
+        Self::validate(id)?;
+        if self.0.box_manager.has_box(id)? {
+            return Err(BoxliteError::InvalidState(
+                "expected an absent local box".into(),
+            ));
+        }
+        let path = self.0.layout.boxes_dir().join(id.as_str());
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        if path.try_exists()? {
+            return Err(BoxliteError::InvalidState(
+                "box directory still exists".into(),
+            ));
+        }
+        Ok(())
     }
 }
 

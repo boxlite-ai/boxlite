@@ -102,9 +102,13 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         let box_id = task_start(&ctx, task_name).await;
 
         // Gather all inputs from previous tasks, and the declared directories of this start
-        let (inputs, declared) = {
+        let (inputs, declared, journal) = {
             let mut ctx = ctx.lock().await;
-            (VmmSpawnInputs::from_context(&ctx)?, ctx.declared.take())
+            (
+                VmmSpawnInputs::from_context(&ctx)?,
+                ctx.declared.take(),
+                ctx.guard.spawn_journal()?,
+            )
         };
 
         // Build config and get outputs
@@ -120,7 +124,7 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
             .network_backend_spec
             .as_ref()
             .and_then(|s| s.ca_cert_pem.clone());
-        let vm = spawn_vm(&box_id, instance_spec, &inputs)
+        let vm = spawn_vm(&box_id, instance_spec, &inputs, journal)
             .await
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
@@ -546,6 +550,7 @@ async fn spawn_vm(
     box_id: &BoxID,
     config: InstanceSpec,
     inputs: &VmmSpawnInputs,
+    journal: Option<crate::litebox::SpawnJournal>,
 ) -> BoxliteResult<VmHandle> {
     #[cfg(test)]
     if let Ok(result) = tests::START_VM.try_with(|start| start(&config)) {
@@ -558,7 +563,7 @@ async fn spawn_vm(
         }));
     }
 
-    let controller = ShimController::new(
+    let mut controller = ShimController::new(
         find_binary("boxlite-shim")?,
         inputs.engine_kind,
         box_id.clone(),
@@ -566,6 +571,7 @@ async fn spawn_vm(
         inputs.layout.clone(),
     )?;
 
+    controller.journal = journal;
     Ok(VmHandle::start(&controller, config).await?)
 }
 

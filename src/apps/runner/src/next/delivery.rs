@@ -1,11 +1,12 @@
 use super::*;
 use prost::Message;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::atomic::AtomicUsize};
 use tokio::time::Instant;
 
 #[derive(Default)]
 pub(super) struct Inbox {
     queue: Mutex<Queue>,
+    pending: AtomicUsize,
     wake: Notify,
     poll: tokio::sync::Mutex<()>,
 }
@@ -15,14 +16,70 @@ struct Queue {
     results: HashMap<Key, (ExecutionResult, bool, Instant)>,
 }
 
-impl Inbox {
-    pub fn receipt(dest: &Weak<Self>, r: AdmissionReceipt, kind: Kind) {
-        if let Some(q) = dest.upgrade() {
+// A slot follows each submission from lookup to dequeue. The weak reference
+// lets a disconnected session discard its queue even while a VM is starting.
+pub(super) struct ReceiptSlots {
+    pub inbox: Weak<Inbox>,
+    remaining: usize,
+}
+
+impl ReceiptSlots {
+    pub fn take_one(&mut self) -> Self {
+        self.remaining -= 1;
+        Self {
+            inbox: self.inbox.clone(),
+            remaining: 1,
+        }
+    }
+
+    pub fn send(&mut self, r: AdmissionReceipt, kind: Kind) {
+        if let Some(q) = self.inbox.upgrade() {
             let attach = kind == Kind::Start && r.outcome() == AdmissionOutcome::Accepted;
             q.queue.lock().unwrap().receipts.push_back((r, attach));
+            self.remaining -= 1;
             q.wake.notify_one();
         }
     }
+}
+
+impl Drop for ReceiptSlots {
+    fn drop(&mut self) {
+        // A failed lookup, cancellation or panic may leave slots unfilled.
+        if self.remaining != 0
+            && let Some(q) = self.inbox.upgrade()
+        {
+            q.pending.fetch_sub(self.remaining, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Inbox {
+    pub fn reserve(self: &Arc<Self>, count: usize, limit: usize) -> io::Result<ReceiptSlots> {
+        let mut pending = self.pending.load(Ordering::Relaxed);
+        loop {
+            if count > limit.saturating_sub(pending) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "receipt queue full; poll or split the batch",
+                ));
+            }
+            // The counter owns only the quota. The queue mutex publishes data.
+            match self.pending.compare_exchange_weak(
+                pending,
+                pending + count,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => pending = current,
+            }
+        }
+        Ok(ReceiptSlots {
+            inbox: Arc::downgrade(self),
+            remaining: count,
+        })
+    }
+
     pub fn result(&self, k: Key, r: ExecutionResult, kind: Kind) {
         self.queue
             .lock()
@@ -45,9 +102,9 @@ impl Inbox {
             let mut due = end;
             let mut ordinary = false;
             let mut release = false;
+            let mut left = s.cfg.rpc.frame_bytes / 2;
             {
                 let mut q = self.queue.lock().unwrap();
-                let mut left = s.cfg.rpc.frame_bytes / 2;
                 while let Some((r, _)) = q.receipts.front() {
                     let len = r.encoded_len() + 6;
                     if len > left {
@@ -57,6 +114,10 @@ impl Inbox {
                     let (receipt, start) = q.receipts.pop_front().unwrap();
                     ordinary |= start;
                     response.receipts.push(receipt);
+                }
+                if !response.receipts.is_empty() {
+                    self.pending
+                        .fetch_sub(response.receipts.len(), Ordering::Relaxed);
                 }
                 let now = Instant::now();
                 for (result, create, at) in q.results.values_mut() {
@@ -77,7 +138,8 @@ impl Inbox {
             }
             if !response.receipts.is_empty() || !response.results.is_empty() {
                 if ordinary || release {
-                    response.capacity_events = s.attach(release).await?;
+                    response.capacity_events =
+                        s.attach(release, s.cfg.rpc.frame_bytes / 2 - left).await?;
                 }
                 return Ok(response);
             }

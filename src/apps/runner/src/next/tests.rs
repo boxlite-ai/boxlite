@@ -8,9 +8,12 @@ use tempfile::TempDir;
 use tokio::time::timeout;
 
 mod api;
+mod delivery_limits;
+mod recovery;
 
 #[derive(Default)]
 struct Peer {
+    next_id: Mutex<Option<String>>,
     instances: Mutex<HashMap<String, Arc<Vm>>>,
     reports: Mutex<Vec<ReportCapacityEventsRequest>>,
     reported: Notify,
@@ -20,10 +23,15 @@ struct Peer {
     beats: Mutex<Vec<String>>,
     fail_beat: AtomicBool,
     remaining_disk: AtomicBool,
+    missing_evidence: AtomicBool,
+    processes_alive: AtomicBool,
     remove_failed: AtomicBool,
     hold_remove: AtomicBool,
     removed: Notify,
     fail_start: AtomicBool,
+    fail_before_spawn: AtomicBool,
+    fail_after_spawn: AtomicBool,
+    panic_after_start: AtomicBool,
     starts: AtomicUsize,
     removes: AtomicUsize,
     block: AtomicBool,
@@ -35,6 +43,7 @@ struct Peer {
 #[derive(Default)]
 struct Vm {
     id: String,
+    epoch: AtomicU64,
     status: AtomicUsize,
     peer: Weak<Peer>,
     digest: Mutex<String>,
@@ -44,18 +53,44 @@ impl Instance for Arc<Vm> {
     fn id(&self) -> String {
         self.id.clone()
     }
-    fn start(&self) -> VmResult<'_, ()> {
+    fn launch_info(&self, epoch: u64) -> VmResult<'_, Launch> {
+        Box::pin(async move {
+            let seen = self.epoch.load(Ordering::SeqCst);
+            Ok(match self.status.load(Ordering::SeqCst) {
+                0 | 2 | 4 | 5 if seen < epoch => Launch::Unattempted,
+                1 if seen == epoch => Launch::Started(self.digest.lock().unwrap().clone()),
+                2 if seen == epoch => Launch::Exited(self.digest.lock().unwrap().clone()),
+                4 if seen == epoch => Launch::NotSpawned,
+                5 if seen == epoch => Launch::Failed,
+                _ => Launch::Unknown,
+            })
+        })
+    }
+    fn start(&self, epoch: u64) -> VmResult<'_, ()> {
         Box::pin(async move {
             let p = self.peer.upgrade().unwrap();
+            self.epoch.store(epoch, Ordering::SeqCst);
             p.starts.fetch_add(1, Ordering::SeqCst);
             if p.block.load(Ordering::SeqCst) {
                 p.release.notified().await;
+            }
+            if p.fail_before_spawn.load(Ordering::SeqCst) {
+                self.status.store(4, Ordering::SeqCst);
+                return Err(RuntimeError::Unknown);
+            }
+            if p.fail_after_spawn.load(Ordering::SeqCst) {
+                self.status.store(5, Ordering::SeqCst);
+                return Err(RuntimeError::Unknown);
             }
             if p.fail_start.load(Ordering::SeqCst) {
                 self.status.store(3, Ordering::SeqCst);
                 return Err(RuntimeError::Unknown);
             }
             self.status.store(1, Ordering::SeqCst);
+            assert!(
+                !p.panic_after_start.swap(false, Ordering::SeqCst),
+                "injected panic after launch"
+            );
             Ok(())
         })
     }
@@ -68,7 +103,8 @@ impl Instance for Arc<Vm> {
             Ok(match self.status.load(Ordering::SeqCst) {
                 0 => Observation::Configured,
                 1 => Observation::Running(self.digest.lock().unwrap().clone()),
-                2 => Observation::Stopped,
+                2 | 4 => Observation::Stopped,
+                5 => Observation::Failed,
                 _ => Observation::Unknown,
             })
         })
@@ -76,8 +112,25 @@ impl Instance for Arc<Vm> {
 }
 struct Runtime(Arc<Peer>);
 impl InstanceRuntime for Runtime {
+    fn mint_id(&self, name: &str) -> String {
+        self.0
+            .next_id
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| format!("vm-{name}"))
+    }
+    fn remove_orphan(&self, _: String) -> VmResult<'_, ()> {
+        Box::pin(async {
+            if self.0.remaining_disk.load(Ordering::SeqCst) {
+                return Err(RuntimeError::Unknown);
+            }
+            Ok(())
+        })
+    }
     fn create(
         &self,
+        id: String,
         name: String,
         o: boxlite::BoxOptions,
     ) -> VmResult<'_, (Box<dyn Instance>, bool)> {
@@ -91,7 +144,7 @@ impl InstanceRuntime for Runtime {
             let new = !vms.contains_key(&name);
             let vm = vms.entry(name.clone()).or_insert_with(|| {
                 Arc::new(Vm {
-                    id: format!("vm-{name}"),
+                    id,
                     peer: Arc::downgrade(&self.0),
                     ..Default::default()
                 })
@@ -126,11 +179,17 @@ impl InstanceRuntime for Runtime {
     }
     fn evidence(&self, _: String) -> VmResult<'_, Evidence> {
         Box::pin(async {
+            if self.0.missing_evidence.load(Ordering::SeqCst) {
+                return Err(RuntimeError::Unknown);
+            }
             Ok(Evidence {
-                empty: true,
+                empty: !self.0.processes_alive.load(Ordering::SeqCst),
                 directory_gone: !self.0.remaining_disk.load(Ordering::SeqCst),
             })
         })
+    }
+    fn directory_gone(&self, _: String) -> VmResult<'_, bool> {
+        Box::pin(async { Ok(!self.0.remaining_disk.load(Ordering::SeqCst)) })
     }
     fn sweep(&self, ids: Vec<String>) -> VmResult<'_, usize> {
         self.0.protected.lock().unwrap().push(ids);
@@ -296,7 +355,7 @@ pub(super) fn create(id: &str) -> OperationSubmission {
         kind: Kind::Create as i32,
         box_id: id.into(),
         box_version: 1,
-        owner_version: 1,
+        owner_version: 0,
         hold_id: format!("hold-{id}"),
         dispatch_token: "token".into(),
         deadline_ms: now() + 60000,
@@ -315,6 +374,7 @@ fn target(id: &str, kind: Kind, version: u64, epoch: u64) -> OperationSubmission
     OperationSubmission {
         kind: kind as i32,
         operation_id: format!("{kind:?}-{id}-{version}"),
+        owner_version: 1,
         box_version: version,
         reserved: None,
         hold_id: String::new(),
@@ -584,7 +644,9 @@ async fn replay_after_restart_and_independent_confirmations() {
     assert_ne!(a.runner_process_id, r.process_id());
     assert_eq!(r.progress().stream_epoch, epoch);
     assert_eq!(r.progress().fault, None);
-    assert_eq!(peer.protected.lock().unwrap().last().unwrap().len(), 2);
+    let mut protected = peer.protected.lock().unwrap().last().unwrap().clone();
+    protected.sort();
+    assert_eq!(protected, [a.instance_id.clone(), b.instance_id.clone()]);
     let page = replay(&r, p.next_cursor).await;
     assert_eq!(page.results[0].encode_to_vec(), b.encode_to_vec());
     assert!(page.next_cursor.is_empty());
@@ -881,7 +943,9 @@ async fn capacity_prefix_trigger_retry_and_paging() {
             .run(false, move |tx| {
                 for n in first..last {
                     let i = create(&n.to_string());
-                    let store::Decision::Accepted(w, _) = tx.accept(i, &c, true)? else {
+                    let store::Decision::Accepted(w, _) =
+                        tx.accept(i, &c, true, |_| boxlite::BoxIDMint::mint().to_string())?
+                    else {
                         panic!()
                     };
                     if n != 8 {
@@ -913,11 +977,11 @@ async fn capacity_prefix_trigger_retry_and_paging() {
         }
     }
     assert_eq!(r.progress().event_seq, 513);
-    let prefix = r.0.attach(false).await.unwrap();
+    let prefix = r.0.attach(false, 0).await.unwrap();
     assert_eq!(prefix.len(), 16);
     assert_eq!(prefix[0].event_seq, 1);
-    assert!(r.0.attach(false).await.unwrap().is_empty());
-    assert_eq!(r.0.attach(true).await.unwrap(), prefix);
+    assert!(r.0.attach(false, 0).await.unwrap().is_empty());
+    assert_eq!(r.0.attach(true, 0).await.unwrap(), prefix);
     assert_eq!(r.progress().attached, 16);
     peer.ack.store(513, Ordering::SeqCst);
     peer.wrong_echo.store(false, Ordering::SeqCst);
@@ -1086,6 +1150,8 @@ async fn draining_leaves_unfinished_create_for_next_process() {
     let (ok, rejected) = tokio::join!(r.shutdown(), poll(&r, &s, 1000));
     assert!(!ok);
     assert_eq!(rejected.receipts[0].reason(), Reject::NotAdmitting);
+    assert!(r.0.scheduler.idle());
+    assert_eq!(p.starts.load(Ordering::SeqCst), 1);
     assert_eq!(r.progress().inflight, 1);
     balanced(&r);
     drop(s);
@@ -1323,7 +1389,7 @@ async fn retained_instance_reports_cleanup_until_release_and_replacement() {
     peer.remove_failed.store(false, Ordering::SeqCst);
     r.0.observe(true, false).await.unwrap();
     r.0.observe(true, false).await.unwrap();
-    let events = r.0.attach(true).await.unwrap();
+    let events = r.0.attach(true, 0).await.unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[1].kind(), CapacityEventKind::Release);
     assert_eq!(events[1].resources, amount);
@@ -1603,10 +1669,31 @@ async fn cleanup_claim_is_durable_and_failed_start_keeps_the_disk() {
         .unwrap()
     };
     assert_eq!(intent(), "IN_PROGRESS");
+    let last_failure = || {
+        db.query_row(
+            "SELECT last_fail_status FROM cleanup_intent WHERE reason='DESTROY'",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(last_failure(), None);
     balanced(&r);
+    p.remove_failed.store(true, Ordering::SeqCst);
+    p.removed.notify_one();
+    cleanup.await.unwrap().unwrap();
+    assert_eq!(intent(), "PENDING");
+    assert_eq!(last_failure().as_deref(), Some("REMOVE_FAILED"));
+    p.remove_failed.store(false, Ordering::SeqCst);
+    let runner = r.clone();
+    let cleanup = tokio::spawn(async move { runner.0.observe(true, false).await });
+    wait_for(|| p.removes.load(Ordering::SeqCst) == 3).await;
+    assert_eq!(intent(), "IN_PROGRESS");
+    assert_eq!(last_failure().as_deref(), Some("REMOVE_FAILED"));
     p.removed.notify_one();
     cleanup.await.unwrap().unwrap();
     assert_eq!(intent(), "DONE");
+    assert_eq!(last_failure(), None);
     assert_eq!(r.progress().allocated, Resources::default());
     balanced(&r);
     r.shutdown().await;
@@ -1658,7 +1745,7 @@ async fn earlier_unfinished_create_blocks_later_capacity_confirmation() {
     wait_for(|| p.starts.load(Ordering::SeqCst) == 1).await;
     p.block.store(false, Ordering::SeqCst);
     let later = run(&r, create("second")).await;
-    let prefix = r.0.attach(true).await.unwrap();
+    let prefix = r.0.attach(true, 0).await.unwrap();
     assert_eq!(prefix.len(), 2);
     assert_eq!(p.commit_create(&prefix[0], None), None);
     assert_eq!(p.commit_create(&prefix[1], Some(&later)), None);
@@ -1737,7 +1824,7 @@ async fn event_gap_never_skips_missing_sequence() {
         drop(db);
         let r = open(cfg(&dir), &p).await;
         assert_eq!(r.progress().fault, Some("event_log_gap"));
-        let prefix = r.0.attach(true).await.unwrap();
+        let prefix = r.0.attach(true, 0).await.unwrap();
         assert_eq!(prefix.len(), gap - 1);
         assert!(
             prefix

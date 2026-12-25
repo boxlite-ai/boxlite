@@ -41,6 +41,7 @@ impl Tx<'_> {
         i: OperationSubmission,
         cfg: &Settings,
         ready: bool,
+        mint: impl FnOnce(&str) -> String,
     ) -> Result<Decision> {
         if let Some(reply) = self.lookup(&i)? {
             return Ok(Decision::Reply(reply));
@@ -70,7 +71,7 @@ impl Tx<'_> {
         let mut amount = i.reserved.unwrap_or_default();
         let mut epoch = 1;
         let mut idle_ms = 0;
-        let mut id = String::new();
+        let id;
         let mut before = String::new();
         let physical = cfg.registration.physical.unwrap_or_default();
         let oversized =
@@ -86,6 +87,7 @@ impl Tx<'_> {
                   UNION ALL SELECT 1 FROM cleanup_intent WHERE box_id=?1 AND state!='DONE'",[&i.box_id])? {
                 return reject(Reject::VersionMismatch)
             }
+            id = mint(&i.box_id);
         } else {
             let Some(Payload::Target(t)) = &i.payload else {
                 return reject(Reject::VersionMismatch);
@@ -156,6 +158,13 @@ impl Tx<'_> {
         } else {
             None
         };
+        // The wire request has no owner yet. The first local binding (including
+        // a failed Create's cleanup target) uses the API's initial version.
+        let owner = if kind == Kind::Create {
+            INITIAL_OWNER_VERSION
+        } else {
+            i.owner_version
+        };
         self.conn.execute("INSERT INTO operation(org_id,operation_id,kind,box_id,box_version,owner_version,input_fingerprint,input_bytes,
             dispatch_token,hold_id,reserved_cpu_milli,reserved_mem_mib,reserved_disk_bytes,accepted_attempt_no,accepted_seq,accepted_at_ms,
             run_epoch,instance_id,prior_state,closed_through_attempt,closed_at_ms)
@@ -168,7 +177,7 @@ impl Tx<'_> {
             reserved_mem_mib=excluded.reserved_mem_mib,reserved_disk_bytes=excluded.reserved_disk_bytes,
             accepted_attempt_no=excluded.accepted_attempt_no,accepted_seq=excluded.accepted_seq,accepted_at_ms=excluded.accepted_at_ms,
             run_epoch=excluded.run_epoch,instance_id=excluded.instance_id,prior_state=excluded.prior_state",
-            params![i.org_id,i.operation_id,name,i.box_id,i.box_version,i.owner_version,fingerprint(&i),i.encode_to_vec(),
+            params![i.org_id,i.operation_id,name,i.box_id,i.box_version,owner,fingerprint(&i),i.encode_to_vec(),
                 i.dispatch_token,i.hold_id,amount.cpu_milli,amount.mem_mib,amount.disk_bytes,i.attempt_no,seq,now(),epoch,id,before])?;
         self.stats.inflight += 1;
         if before == "STARTED" {

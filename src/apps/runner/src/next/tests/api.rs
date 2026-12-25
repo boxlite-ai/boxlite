@@ -327,6 +327,117 @@ async fn exercise(dir: &TempDir, peer: Arc<Peer>, native: Option<(PathBuf, PathB
 }
 
 #[tokio::test]
+async fn reconnect_finds_unconfirmed_work_without_resubmitting() {
+    let dir = TempDir::new().unwrap();
+    let peer = Arc::new(Peer::default());
+    peer.block.store(true, Ordering::SeqCst);
+    let runner = open(cfg(&dir), &peer).await;
+    let server = runner.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let addr = server.addr();
+    // Cut just the established socket. Keep both listeners bound so a
+    // parallel test cannot claim the client's port during reconnection.
+    let listener = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let relay = || {
+        let listener = listener.clone();
+        tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut upstream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            tokio::io::copy_bidirectional(&mut client, &mut upstream).await
+        })
+    };
+    let first = relay();
+    let api = ApiMock {
+        client: DispatchClient::new(listener.local_addr().unwrap(), Default::default()).unwrap(),
+        registration: peer.registrations.lock().unwrap()[0].clone(),
+        peer: peer.clone(),
+    };
+    let item = create("interrupted");
+    let A::Submit(sent) = api
+        .rpc(Q::Submit(SubmitRequest {
+            target_runner_process_id: api.process(),
+            items: vec![item.clone()],
+            ..Default::default()
+        }))
+        .await
+    else {
+        panic!()
+    };
+    assert_eq!(sent.outcomes, [SubmitOutcome::Queued as i32]);
+    wait_for(|| peer.starts.load(Ordering::SeqCst) == 1).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    peer.release.notify_one();
+    wait_for(|| runner.progress().pending_results == 1).await;
+    // Reuse the same client. A call racing EOF can fail on the old channel.
+    let second = relay();
+    let poll = RunnerRequest {
+        msg: Some(Q::PollRunner(PollRunnerRequest {
+            runner_process_id: api.process(),
+            ..Default::default()
+        })),
+    };
+    let page = timeout(Duration::from_secs(4), async {
+        loop {
+            if let Ok(response) = api.client.call(poll.clone()).await {
+                break response.msg;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(page, Some(A::PollRunner(Default::default())));
+    let A::QueryOperationProgress(status) = api
+        .rpc(Q::QueryOperationProgress(QueryOperationProgressRequest {
+            runner_process_id: api.process(),
+            org_id: item.org_id,
+            operation_id: item.operation_id.clone(),
+            attempt_no: item.attempt_no,
+        }))
+        .await
+    else {
+        panic!()
+    };
+    assert_eq!(status.state(), OperationProgressState::Finished);
+    let A::ListUnconfirmedResults(page) = api
+        .rpc(Q::ListUnconfirmedResults(ListUnconfirmedResultsRequest {
+            runner_process_id: api.process(),
+            limit: 10,
+            ..Default::default()
+        }))
+        .await
+    else {
+        panic!()
+    };
+    let [result]: [ExecutionResult; 1] = page.into_typed().unwrap().results.try_into().unwrap();
+    assert_eq!(
+        status.progress.unwrap().decode_result().unwrap().as_ref(),
+        Some(&result)
+    );
+    assert_eq!(result.operation_id, item.operation_id);
+    assert_eq!(result.outcome(), ExecutionOutcome::Succeeded);
+    let A::ConfirmResult(reply) = api
+        .rpc(Q::ConfirmResult(ConfirmResultRequest {
+            runner_process_id: api.process(),
+            org_id: result.org_id,
+            operation_id: result.operation_id,
+            attempt_no: result.attempt_no,
+            result_version: result.result_version,
+        }))
+        .await
+    else {
+        panic!()
+    };
+    assert_eq!(reply.outcome(), ConfirmOutcome::Confirmed);
+    assert_eq!(runner.progress().pending_results, 0);
+    assert_eq!(peer.starts.load(Ordering::SeqCst), 1);
+    second.abort();
+    let _ = second.await;
+    server.shutdown().await.unwrap();
+    runner.shutdown().await;
+}
+
+#[tokio::test]
 async fn api_mock_tcp_create_stop_start_destroy() {
     let peer = Arc::new(Peer::default());
     exercise(&TempDir::new().unwrap(), peer.clone(), None).await;

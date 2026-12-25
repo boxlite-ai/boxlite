@@ -83,7 +83,6 @@ fn valid(i: &OperationSubmission) -> bool {
         || !identifier(&i.box_id)
         || i.attempt_no == 0
         || !number(i.box_version)
-        || !number(i.owner_version)
         || i.auto_stop && i.kind() != Kind::Stop
         || i.required_caps.iter().any(String::is_empty)
     {
@@ -91,7 +90,8 @@ fn valid(i: &OperationSubmission) -> bool {
     }
     match (i.kind(), &i.payload) {
         (Kind::Create, Some(Payload::Create(spec))) => {
-            !spec.runtime_spec.is_empty()
+            i.owner_version == 0
+                && !spec.runtime_spec.is_empty()
                 && i.reserved.is_some_and(|r| {
                     number(r.cpu_milli)
                         && number(r.mem_mib)
@@ -99,7 +99,8 @@ fn valid(i: &OperationSubmission) -> bool {
                 })
         }
         (Kind::Start | Kind::Stop | Kind::Destroy, Some(Payload::Target(t))) => {
-            identifier(&t.instance_id)
+            number(i.owner_version)
+                && identifier(&t.instance_id)
                 && (i.kind() != Kind::Stop || number(t.run_epoch))
                 && i.hold_id.is_empty()
                 && i.dispatch_token.is_empty()
@@ -174,15 +175,18 @@ impl Session {
                 s.update(r.control, r.position).await?;
                 let mut items = Vec::new();
                 for item in r.items {
-                    response.outcomes.push(if valid(&item) {
-                        items.push(item);
-                        SubmitOutcome::Queued
-                    } else {
-                        SubmitOutcome::Malformed
-                    } as i32);
+                    response
+                        .outcomes
+                        .push(if valid(&item) && s.cfg.can_report(&item) {
+                            items.push(item);
+                            SubmitOutcome::Queued
+                        } else {
+                            SubmitOutcome::Malformed
+                        } as i32);
                 }
                 if !items.is_empty() {
-                    s.dispatch(items, Arc::downgrade(&self.inbox))?;
+                    let slots = self.inbox.reserve(items.len(), s.cfg.rpc.pending_items)?;
+                    s.dispatch(items, slots)?;
                 }
                 Ok(Reply::Submit(response))
             }

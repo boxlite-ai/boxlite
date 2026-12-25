@@ -185,6 +185,7 @@ use tasks::{
 };
 pub(super) use tasks::{ContainerRootfsTask, GuestInitTask, VmmSpawnTask};
 pub(crate) use types::InitPipelineContext;
+pub(crate) use types::SpawnJournal;
 
 /// A canceled waiter can discard a successful result on an async thread.
 /// Keep a share of lifecycle admission until the armed context finishes cleanup.
@@ -337,6 +338,7 @@ fn box_metrics_from_pipeline(pipeline_metrics: &PipelineMetrics) -> BoxMetricsSt
 ///     .await?;
 /// ```
 pub(crate) struct BoxBuilder {
+    pub(super) runner_epoch: Option<u64>,
     runtime: SharedRuntimeImpl,
     config: BoxConfig,
     state: BoxState,
@@ -377,6 +379,7 @@ impl BoxBuilder {
         validate_persisted_options(&runtime.experimental_features, options)?;
 
         Ok(Self {
+            runner_epoch: None,
             runtime,
             config,
             state,
@@ -387,6 +390,7 @@ impl BoxBuilder {
     /// Prepare the initialization pipeline context from persisted config and state.
     pub(super) fn prepare_context(self) -> BoxliteResult<(BoxStatus, InitPipelineContext)> {
         let BoxBuilder {
+            runner_epoch,
             runtime,
             mut config,
             state,
@@ -428,6 +432,7 @@ impl BoxBuilder {
             ctx.verified_shim = runtime.watchers.verified_shim(&ctx.config.id, run);
         }
         ctx.never_started = state.started_at.is_none();
+        ctx.guard.runner_epoch = runner_epoch;
         ctx.declared = declared;
         if let Some(box_state) = box_state {
             ctx.guard.set_box_state(box_state);
