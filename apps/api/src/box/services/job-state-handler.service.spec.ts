@@ -4,12 +4,14 @@
  */
 
 import { JobStateHandlerService } from './job-state-handler.service'
+import { ImagePullFailureService } from '../../image/services/image-pull-failure.service'
 import { Job } from '../entities/job.entity'
 import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
+import { BoxConflictError } from '../errors/box-conflict.error'
 import { BOX_CREATE_TIMEOUT_ERROR_REASON, BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { getStateChangeLockKey } from '../utils/lock-key.util'
 
@@ -165,6 +167,44 @@ describe('JobStateHandlerService failed pulls', () => {
       expect.objectContaining({ id: BOX.id, image: BOX.image }),
       'failed to pull manifest [MANIFEST_UNKNOWN]: manifest unknown',
     )
+  })
+
+  it.each([JobType.CREATE_BOX, JobType.START_BOX])('classifies a registry refusal on extended %s', async (type) => {
+    const box = { ...BOX, runnerId: 'runner-1', imageIsOrgOwned: true }
+    const repository = {
+      findOne: jest.fn().mockResolvedValue(box),
+      updateWhere: jest.fn().mockResolvedValue(box),
+    }
+    const service = new JobStateHandlerService(
+      repository as never,
+      {} as never,
+      {} as never,
+      new ImagePullFailureService({} as never, {} as never),
+      {} as never,
+    )
+    const errorReason = 'failed to pull manifest [UNAUTHORIZED]: authentication required'
+    const report = JSON.stringify({ recoverable: false, errorReason })
+    await service.settleStartup(failed(type, report), jest.fn())
+
+    expect(repository.updateWhere.mock.calls[0][1].updateData).toMatchObject({
+      state: BoxState.ERROR,
+      failureCode: 'image_pull_failed',
+      errorReason: expect.stringContaining('quay.io refused the pull'),
+      runnerReported: true,
+      recoverable: false,
+    })
+  })
+
+  it('does not explain a pull against a Box that left the reporting Runner', async () => {
+    const h = makeService()
+    h.boxRepository.findOne.mockResolvedValue(null)
+    h.boxRepository.updateWhere = jest.fn().mockResolvedValue(BOX)
+    await expect(h.service.settleStartup(failed(JobType.CREATE_BOX), jest.fn())).rejects.toThrow(BoxConflictError)
+    expect(h.boxRepository.findOne).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ id: BOX.id, runnerId: 'runner-1', pending: true }) }),
+    )
+    expect(h.imagePullFailureService.reasonFor).not.toHaveBeenCalled()
+    expect(h.boxRepository.updateWhere).not.toHaveBeenCalled()
   })
 
   // The cold read above only feeds reasonFor; the CREATE_BOX failure lands

@@ -3147,6 +3147,11 @@ A request that reaches the [Box startup timeout](#box-startup-timeouts) can use
 the returned `boxId` to observe that same Box. The explicit start endpoint also
 waits for readiness.
 
+Creation and startup use the same image pull classification for ordinary and
+extended outbound policies. If the Runner supplies no error code and the API
+can explain a registry refusal or missing image, it records `image_pull_failed`.
+A generic startup failure alone cannot identify a failed pull.
+
 The Listener retains the original ID and registers a JIT runner after it observes
 `running`.
 
