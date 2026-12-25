@@ -763,7 +763,10 @@ async fn partial_destroy_after_failed_start_releases_the_remaining_disk_once() {
     else {
         panic!("expected progress for the failed Start")
     };
-    assert_eq!(reply.progress.unwrap().result, Some(failed));
+    assert_eq!(
+        reply.progress.unwrap().decode_result().unwrap(),
+        Some(failed)
+    );
     balanced(&r);
     r.shutdown().await;
 }

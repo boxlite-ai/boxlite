@@ -26,8 +26,11 @@ Missing samples cannot authorize a create or scale-in.
 Host identity, ledger generation and capacity stream generation advance
 independently. An ACK proves admission. Only verified contiguous capacity
 events advance CapacityAck. Only a verified primary commit permits a 201.
-Replay preserves the
-original result bytes even when a new RPC request ID is assigned.
+Replay preserves the original result bytes even when a new RPC request
+ID is assigned. In `dispatch`, `OperationProgress.result` exposes the
+encoded bytes from the journal. Use `decode_result()` for a typed view.
+The wire field remains a length-delimited `ExecutionResult` at tag 2,
+including when the progress is nested in a duplicate receipt.
 
 ## Compatibility
 

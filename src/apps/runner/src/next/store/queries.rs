@@ -76,7 +76,7 @@ impl Tx<'_> {
             } as i32,
             progress: Some(OperationProgress {
                 receipt: Some(receipt),
-                result: bytes.map(decode).transpose()?,
+                result: bytes,
             }),
         })
     }

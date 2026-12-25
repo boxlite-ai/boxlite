@@ -1,5 +1,5 @@
 use super::*;
-use delivery::Inbox;
+use delivery::{Inbox, ReceiptSlots};
 use store::Decision;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -73,11 +73,11 @@ impl State {
     pub fn dispatch(
         self: &Arc<Self>,
         items: Vec<OperationSubmission>,
-        dest: Weak<Inbox>,
+        mut slots: ReceiptSlots,
     ) -> io::Result<()> {
         if self.stop.is_cancelled() {
             for i in items {
-                Inbox::receipt(&dest, i.reject(Reject::NotAdmitting), i.kind());
+                slots.send(i.reject(Reject::NotAdmitting), i.kind());
             }
             return Ok(());
         }
@@ -86,7 +86,7 @@ impl State {
         self.workers.spawn(async move {
             let Ok(rows) = lookup.await else {
                 for i in items {
-                    Inbox::receipt(&dest, i.reject(Reject::NotAdmitting), i.kind());
+                    slots.send(i.reject(Reject::NotAdmitting), i.kind());
                 }
                 return;
             };
@@ -94,7 +94,7 @@ impl State {
             let mut operations = HashMap::new();
             for (i, reply) in rows {
                 if let Some(r) = reply {
-                    Inbox::receipt(&dest, r, i.kind());
+                    slots.send(r, i.kind());
                     continue;
                 }
                 let k = key(&i);
@@ -106,17 +106,17 @@ impl State {
                     } else {
                         i.reject(Reject::InputConflict)
                     };
-                    Inbox::receipt(&dest, reply, i.kind());
+                    slots.send(reply, i.kind());
                     continue;
                 }
                 pending.insert(k.clone(), hash);
                 let state = s.clone();
-                let inbox = dest.clone();
+                let receipt = slots.take_one();
                 let identity = (k, i.box_id.clone(), i.attempt_no);
                 let task = tasks.spawn(async move {
                     tokio::select! {
                         _=state.abort.cancelled()=>{},
-                        _=state.schedule(i,inbox)=>{}
+                        _=state.schedule(i,receipt)=>{}
                     }
                 });
                 operations.insert(task.id(), identity);
@@ -139,7 +139,7 @@ impl State {
                 if failed && !s.abort.is_cancelled() {
                     tracing::error!(%box_id, operation_id=%k.1, attempt, "executor panicked");
                     let state = s.clone();
-                    let inbox = dest.clone();
+                    let inbox = slots.inbox.clone();
                     // Supervise recovery too, but never restart a panicking recovery in a loop.
                     tasks.spawn(async move {
                         tokio::select! {
@@ -185,9 +185,9 @@ impl State {
         self.check_retired();
     }
 
-    async fn schedule(self: &Arc<Self>, i: OperationSubmission, dest: Weak<Inbox>) {
+    async fn schedule(self: &Arc<Self>, i: OperationSubmission, mut receipts: ReceiptSlots) {
         let kind = i.kind();
-        let reject = |why| Inbox::receipt(&dest, i.reject(why), kind);
+        let mut reject = |why| receipts.send(i.reject(why), kind);
         let launch = matches!(kind, Kind::Create | Kind::Start);
         let budget = if launch {
             Duration::from_millis(i.deadline_ms.saturating_sub(now())).min(self.cfg.wait_max)
@@ -232,16 +232,17 @@ impl State {
                     .await;
                 match decision {
                     Err(_) => return reject(Reject::NotAdmitting),
-                    Ok(Decision::Reply(reply)) => return Inbox::receipt(&dest, reply, kind),
+                    Ok(Decision::Reply(reply)) => return receipts.send(reply, kind),
                     Ok(Decision::Accepted(work, receipt)) => {
                         drop(slot);
                         self.scheduler.pending.lock().unwrap().remove(&key(&i));
                         if kind == Kind::Destroy || kind == Kind::Stop && !i.auto_stop {
                             self.activity.block(&i.box_id, work.epoch);
                         }
-                        Inbox::receipt(&dest, receipt, kind);
+                        receipts.send(receipt, kind);
                         self.trigger();
-                        self.perform(work, false, dest).await;
+                        self.perform(work, false, std::mem::take(&mut receipts.inbox))
+                            .await;
                         #[cfg(test)]
                         assert!(
                             !self
@@ -282,7 +283,7 @@ impl State {
             }
             let query = i.clone();
             match self.db.run(false, move |tx| tx.lookup(&query)).await {
-                Ok(Some(reply)) => return Inbox::receipt(&dest, reply, kind),
+                Ok(Some(reply)) => return receipts.send(reply, kind),
                 Err(_) => return reject(Reject::NotAdmitting),
                 _ => {}
             }

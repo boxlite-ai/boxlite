@@ -175,15 +175,18 @@ impl Session {
                 s.update(r.control, r.position).await?;
                 let mut items = Vec::new();
                 for item in r.items {
-                    response.outcomes.push(if valid(&item) {
-                        items.push(item);
-                        SubmitOutcome::Queued
-                    } else {
-                        SubmitOutcome::Malformed
-                    } as i32);
+                    response
+                        .outcomes
+                        .push(if valid(&item) && s.cfg.can_report(&item) {
+                            items.push(item);
+                            SubmitOutcome::Queued
+                        } else {
+                            SubmitOutcome::Malformed
+                        } as i32);
                 }
                 if !items.is_empty() {
-                    s.dispatch(items, Arc::downgrade(&self.inbox))?;
+                    let slots = self.inbox.reserve(items.len(), s.cfg.rpc.pending_items)?;
+                    s.dispatch(items, slots)?;
                 }
                 Ok(Reply::Submit(response))
             }

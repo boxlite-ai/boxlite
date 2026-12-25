@@ -45,6 +45,7 @@ impl Runner {
             || cfg.registration.physical.is_none()
             || [
                 cfg.queue,
+                cfg.rpc.pending_items,
                 cfg.starts,
                 cfg.admission,
                 cfg.processing,

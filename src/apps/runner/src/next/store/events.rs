@@ -79,7 +79,13 @@ impl Tx<'_> {
             .unwrap_or(0);
         Ok(true)
     }
-    pub fn prefix(&mut self, host: &str, ledger: u64, attach: bool) -> Result<Vec<CapacityEvent>> {
+    pub fn prefix(
+        &mut self,
+        host: &str,
+        ledger: u64,
+        attach: bool,
+        mut budget: usize,
+    ) -> Result<Vec<CapacityEvent>> {
         let s = &mut self.stats;
         let mut stmt=self.conn.prepare("SELECT seq,runner_process_id,kind,org_id,operation_id,attempt_no,hold_id,box_id,cpu_milli,mem_mib,disk_bytes
             FROM capacity_event WHERE seq>? ORDER BY seq LIMIT ?")?;
@@ -90,7 +96,7 @@ impl Tx<'_> {
             if seq != s.acked_seq + 1 + out.len() as u64 {
                 break;
             }
-            out.push(CapacityEvent {
+            let event = CapacityEvent {
                 runner_id: host.into(),
                 ledger_epoch: ledger,
                 stream_epoch: s.stream_epoch,
@@ -107,7 +113,16 @@ impl Tx<'_> {
                 hold_id: row.get(6)?,
                 box_id: row.get(7)?,
                 resources: Some(resources(row, 8)?),
-            });
+            };
+            // Both repeated tags (3 and 5) occupy one byte. Never skip an
+            // event: the next batch starts at the first unacknowledged seq.
+            let size = event.encoded_len();
+            let cost = 1 + prost::length_delimiter_len(size) + size;
+            if cost > budget {
+                break;
+            }
+            budget -= cost;
+            out.push(event);
         }
         if attach && let Some(last) = out.last() {
             s.attached = last.event_seq;

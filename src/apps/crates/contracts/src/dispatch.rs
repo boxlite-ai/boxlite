@@ -200,8 +200,19 @@ pub enum AdmissionRejectReason {
 pub struct OperationProgress {
     #[prost(message, optional, tag = "1")]
     pub receipt: Option<AdmissionReceipt>,
-    #[prost(message, optional, tag = "2")]
-    pub result: Option<ExecutionResult>,
+    /// The nested ExecutionResult at tag 2 is length-delimited. Keep its
+    /// journal encoding through both query and Duplicate responses.
+    #[prost(bytes, optional, tag = "2")]
+    pub result: Option<Vec<u8>>,
+}
+
+impl OperationProgress {
+    pub fn decode_result(&self) -> Result<Option<ExecutionResult>, prost::DecodeError> {
+        self.result
+            .as_deref()
+            .map(ExecutionResult::decode)
+            .transpose()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]

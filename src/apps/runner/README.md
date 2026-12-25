@@ -62,6 +62,27 @@ Other writes use these replay rules:
 | Registration and heartbeats | Retry registration with the same process ID. Heartbeats replace an expiring snapshot, so a restart publishes current state. |
 | Startup orphan sweep | Recompute protected IDs from the journal. Runtime skips registered instances; the next startup retries remaining orphans. |
 
+### Delivery limits and reconnects
+
+Each connection reserves one receipt per valid item before dispatch,
+including duplicates. `rpc.pending_items` (default 4096) counts both
+outstanding reservations and queued receipts. If the batch cannot fit,
+`Submit` returns an error before dispatching any item. Poll for receipts
+or split the batch and retry. A failed lookup or canceled task returns
+unused slots.
+
+Capacity events start at `acked_seq + 1`. Runner fits a contiguous prefix
+within the frame, up to 16 events on a poll or 512 on a report. Polls
+reserve space for receipts and results first. Two events with 5 MiB
+hold IDs need separate reports with the default 8 MiB frame. A Create
+whose event exceeds the single-report budget returns `Malformed`.
+
+After a disconnect, a new connection starts with an empty queue. Query
+`QueryOperationProgress` for a specific attempt. When heartbeats show
+`pending_results`, page through `ListUnconfirmedResults` and confirm
+each result after committing it. The [TCP reconnect test](src/next/tests/api.rs)
+exercises both paths with one client and one VM launch.
+
 ### Recovering a launch
 
 Create and Start record the run epoch with the reservation. After preparing
@@ -95,8 +116,8 @@ journal update.
 A cleanup scan has to match the remaining allocation when it takes
 ownership: a concurrent Destroy may already have released CPU and memory.
 When only disk remains, the cleanup worker verifies process exit and asks
-Runtime to remove the
-exact directory only if its database record is absent. The startup sweep
+Runtime to remove the exact directory only if its database record is
+absent. The startup sweep
 leaves these targets to the worker. Failed Starts retain their disks.
 
 The binary writes its logs to stdout. If an executor panics, the scheduler
@@ -114,7 +135,9 @@ process evidence in this test comes from temporary files.
 `ListUnconfirmedResults` returns an `EncodedResultPage`. Its repeated
 field 1 holds the original encoded `ExecutionResult` messages, including
 fields unknown to this process. Call `into_typed()` to read the recognized
-fields. Use the original bytes when forwarding a page.
+fields. Query and duplicate receipts carry the same bytes in
+`OperationProgress.result` at tag 2. Rust callers use `decode_result()`
+to read the recognized fields. Forward the original bytes for replay.
 
 ### Host integration
 

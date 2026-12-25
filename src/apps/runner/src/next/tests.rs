@@ -8,6 +8,7 @@ use tempfile::TempDir;
 use tokio::time::timeout;
 
 mod api;
+mod delivery_limits;
 mod recovery;
 
 #[derive(Default)]
@@ -976,11 +977,11 @@ async fn capacity_prefix_trigger_retry_and_paging() {
         }
     }
     assert_eq!(r.progress().event_seq, 513);
-    let prefix = r.0.attach(false).await.unwrap();
+    let prefix = r.0.attach(false, 0).await.unwrap();
     assert_eq!(prefix.len(), 16);
     assert_eq!(prefix[0].event_seq, 1);
-    assert!(r.0.attach(false).await.unwrap().is_empty());
-    assert_eq!(r.0.attach(true).await.unwrap(), prefix);
+    assert!(r.0.attach(false, 0).await.unwrap().is_empty());
+    assert_eq!(r.0.attach(true, 0).await.unwrap(), prefix);
     assert_eq!(r.progress().attached, 16);
     peer.ack.store(513, Ordering::SeqCst);
     peer.wrong_echo.store(false, Ordering::SeqCst);
@@ -1388,7 +1389,7 @@ async fn retained_instance_reports_cleanup_until_release_and_replacement() {
     peer.remove_failed.store(false, Ordering::SeqCst);
     r.0.observe(true, false).await.unwrap();
     r.0.observe(true, false).await.unwrap();
-    let events = r.0.attach(true).await.unwrap();
+    let events = r.0.attach(true, 0).await.unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[1].kind(), CapacityEventKind::Release);
     assert_eq!(events[1].resources, amount);
@@ -1744,7 +1745,7 @@ async fn earlier_unfinished_create_blocks_later_capacity_confirmation() {
     wait_for(|| p.starts.load(Ordering::SeqCst) == 1).await;
     p.block.store(false, Ordering::SeqCst);
     let later = run(&r, create("second")).await;
-    let prefix = r.0.attach(true).await.unwrap();
+    let prefix = r.0.attach(true, 0).await.unwrap();
     assert_eq!(prefix.len(), 2);
     assert_eq!(p.commit_create(&prefix[0], None), None);
     assert_eq!(p.commit_create(&prefix[1], Some(&later)), None);
@@ -1823,7 +1824,7 @@ async fn event_gap_never_skips_missing_sequence() {
         drop(db);
         let r = open(cfg(&dir), &p).await;
         assert_eq!(r.progress().fault, Some("event_log_gap"));
-        let prefix = r.0.attach(true).await.unwrap();
+        let prefix = r.0.attach(true, 0).await.unwrap();
         assert_eq!(prefix.len(), gap - 1);
         assert!(
             prefix
