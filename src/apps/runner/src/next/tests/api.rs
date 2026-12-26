@@ -28,6 +28,7 @@ impl ApiMock {
             .rpc(Q::PollRunner(PollRunnerRequest {
                 runner_process_id: self.process(),
                 wait_ms: if position.is_some() { 0 } else { 1000 },
+                ledger_epoch: position.map_or(REGISTERED_LEDGER, |p| p.ledger_epoch),
                 position,
                 ..Default::default()
             }))
@@ -120,6 +121,7 @@ impl ApiMock {
             self.peer.ack.store(seq, Ordering::SeqCst);
         }
         self.poll(Some(CapacityPosition {
+            ledger_epoch: REGISTERED_LEDGER,
             stream_epoch: event.stream_epoch,
             acked_seq: seq,
         }))

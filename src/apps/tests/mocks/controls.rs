@@ -24,8 +24,7 @@ impl Api {
                 && target["project_id"] == r.project_id
                 && target["name"] == h.name
                 && target["zone"] == r.zone
-                && target["process_id"] == r.process_id
-                && target["host_epoch"] == r.host_epoch
+                && target["runner_process_id"] == r.runner_process_id
                 && target["data_disk_ref"] == r.data_disk_ref,
         )?;
         // Ownership is checked before changing the revision. Admission still

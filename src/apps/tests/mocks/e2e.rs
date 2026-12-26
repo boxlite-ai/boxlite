@@ -211,7 +211,8 @@ async fn release_stop_survives_restart_and_wrong_owner() -> Result<()> {
     let _runner = s.runner()?;
     let stopped = s
         .wait(|v| {
-            v["accepting"] == false && v["identity"]["process_id"] != old["identity"]["process_id"]
+            v["accepting"] == false
+                && v["identity"]["runner_process_id"] != old["identity"]["runner_process_id"]
         })
         .await;
     let current = sample(&stopped)?;

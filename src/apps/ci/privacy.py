@@ -35,8 +35,10 @@ def inspect(data):
         raise ValueError("private project or account")
 
 
-def metadata(author, committer, message):
-    if not all(NOREPLY.fullmatch(x) for x in [author, committer, *MAIL.findall(message)]):
+def metadata(author, committer, message, *, synthetic_merge=False):
+    if not synthetic_merge and not NOREPLY.fullmatch(author):
+        raise ValueError("use GitHub noreply addresses")
+    if not all(NOREPLY.fullmatch(x) for x in [committer, *MAIL.findall(message)]):
         raise ValueError("use GitHub noreply addresses")
     inspect(message)
 
@@ -64,17 +66,24 @@ def staged(message):
     scan("git", "--staged")
 
 
-def history(base, head):
+def history(base, head, *, pr_merge=None):
     if not all(re.fullmatch("[0-9a-f]{40}", x) and x != "0" * 40 for x in (base, head)):
         raise ValueError("invalid commit range")
-    git("merge-base", "--is-ancestor", base, head)
+    # GitHub may refresh the merge ref after the event's base SHA was recorded.
+    # Validate the base side of the merge, but scan from the original base.
+    git("merge-base", "--is-ancestor", base, head + "^1" if head == pr_merge else head)
     revs = base + ".." + head
     messages = []
     for commit in git("rev-list", revs).splitlines():
-        fields = git("show", "-s", "--format=%ae%x00%ce%x00%B", commit).split(b"\0", 2)
-        metadata(*fields)
+        fields = git("show", "-s", "--format=%P%x00%ae%x00%ce%x00%B", commit)
+        parent_ids, author, committer, message = fields.split(b"\0", 3)
+        parents = parent_ids.split()
+        # GitHub chooses the author on refs/pull/<number>/merge.
+        synthetic = (commit.decode() == head == pr_merge and
+                     len(parents) == 2 and parents[1] != base.encode())
+        metadata(author, committer, message, synthetic_merge=synthetic)
         inspect(git("show", "-s", "--format=%an%n%cn", commit))
-        messages.append(fields[-1])
+        messages.append(message)
         patch(git("show", "-m", "--format=", "--no-ext-diff", "--no-textconv", "-U0", commit))
     if messages:
         scan("stdin", data=b"\n".join(messages))
@@ -129,7 +138,11 @@ def main(args):
             if ref == BRANCH:
                 history(base, head)
     elif mode == "ci":
-        history(os.environ["CP_BASE_SHA"], git("rev-parse", "HEAD").decode().strip())
+        pr_merge = None
+        if (os.getenv("GITHUB_EVENT_NAME") == "pull_request" and
+                re.fullmatch(r"refs/pull/[1-9][0-9]*/merge", os.getenv("GITHUB_REF", ""))):
+            pr_merge = os.getenv("GITHUB_SHA")
+        history(os.environ["CP_BASE_SHA"], git("rev-parse", "HEAD").decode().strip(), pr_merge=pr_merge)
     elif mode == "artifact" and values:
         for path in values:
             artifact(Path(path))

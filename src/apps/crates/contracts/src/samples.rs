@@ -146,6 +146,76 @@ pub fn queued(i: u32, now: u64) -> CreateOperation {
         hold_id: None,
     }
 }
+
+/// Synthetic records for native dispatch consumers. The producer assigns
+/// the process once and uses it for all three independent hashes.
+pub fn native_host(
+    now: u64,
+    state: State,
+) -> (
+    crate::redis::native::RunnerInfo,
+    crate::redis::native::RunnerSnapshot,
+    crate::redis::native::RunnerLedger,
+) {
+    use crate::redis::native::*;
+    let (r, s, l) = host(now, state);
+    let process = "00000000-0000-4000-8000-000000000008".to_string();
+    (
+        RunnerInfo {
+            runner_id: r.runner_id,
+            project_id: r.project_id,
+            vm_instance_id: r.vm_instance_id,
+            region_id: r.region_id,
+            zone: r.zone,
+            tag: r.tag,
+            physical: r.physical,
+            data_disk_ref: r.data_disk_ref,
+            runner_process_id: process.clone(),
+            boot_seq: 1,
+            control_rev: r.control_rev,
+            draining: r.draining,
+            rpc_addr: r.rpc_addr,
+            route_until_ms: r.route_until_ms,
+            runtime_version: r.runtime_version,
+            rpc_version: "dispatch-v1".into(),
+            supported_wire_formats: r.supported_wire_formats,
+            capabilities: r.capabilities,
+            image_digest: format!("sha256:{}", "cc".repeat(32)),
+            binary_digest: r.binary_digest,
+        },
+        RunnerSnapshot {
+            runner_id: s.runner_id,
+            region_id: s.region_id,
+            runner_process_id: process.clone(),
+            ledger_epoch: s.ledger_epoch,
+            stream_epoch: s.stream_epoch,
+            heartbeat_seq: s.heartbeat_seq,
+            heartbeat_at_ms: s.heartbeat_at_ms,
+            heartbeat_valid_until_ms: s.heartbeat_valid_until_ms,
+            snapshot_seq: s.snapshot_seq,
+            snapshot_at_ms: s.snapshot_at_ms,
+            snapshot_valid_until_ms: s.snapshot_valid_until_ms,
+            health: s.health,
+            applied_control_rev: s.applied_control_rev,
+            accepting_create: s.accepting_create,
+            accepting_start: s.accepting_start,
+            physical: s.physical,
+            usage: s.usage,
+            ..Default::default()
+        },
+        RunnerLedger {
+            runner_id: l.runner_id,
+            region_id: l.region_id,
+            runner_process_id: process,
+            ledger_epoch: l.ledger_epoch,
+            stream_epoch: l.stream_epoch,
+            revision: l.revision,
+            applied_snapshot_seq: l.applied_snapshot_seq,
+            policy_version: l.policy_version,
+            ..Default::default()
+        },
+    )
+}
 pub fn quota() -> OrganizationQuota {
     OrganizationQuota {
         org_id: ORG.into(),

@@ -5,8 +5,13 @@ async fn prewrite(r: &Runner, op: OperationSubmission) -> Work {
     let runtime = r.0.runtime.clone();
     r.0.db
         .run(false, move |tx| {
-            let store::Decision::Accepted(work, _) =
-                tx.accept(op, &settings, true, |name| runtime.mint_id(name))?
+            let store::Decision::Accepted(work, _) = tx.accept(
+                op,
+                &settings,
+                settings.registration.physical.unwrap(),
+                true,
+                |name| runtime.mint_id(name),
+            )?
             else {
                 panic!("expected a new journal entry")
             };
@@ -104,6 +109,7 @@ async fn ambiguous_spawn_holds_the_reservation_until_the_epoch_is_verified() {
         OperationProgressState::Accepted
     );
     assert_eq!(r.progress().allocated.cpu_milli, 2000);
+    assert_eq!(r.progress().pending_start, work.resources);
     assert_eq!(peer.starts.load(Ordering::SeqCst), 1);
     assert_eq!(r.progress().event_seq, 3);
     vm.status.store(1, Ordering::SeqCst);
@@ -116,6 +122,7 @@ async fn ambiguous_spawn_holds_the_reservation_until_the_epoch_is_verified() {
     );
     assert_eq!(peer.starts.load(Ordering::SeqCst), 1);
     assert_eq!(r.progress().event_seq, 3);
+    assert_eq!(r.progress().pending_start, Resources::default());
     balanced(&r);
     r.shutdown().await;
 }
@@ -242,7 +249,41 @@ async fn create_failed_before_jail_needs_directory_proof_but_no_process_file() {
 }
 
 #[tokio::test]
-async fn legacy_journal_reopens_and_retries_without_schema_changes() {
+async fn unsupported_journals_are_rejected_before_registration() {
+    for version in [1, 2, 4] {
+        let dir = TempDir::new().unwrap();
+        let p = Arc::new(Peer::default());
+        let r = open(cfg(&dir), &p).await;
+        let stream = r.progress().stream_epoch;
+        r.shutdown().await;
+        drop(r);
+        let db = rusqlite::Connection::open(cfg(&dir).journal).unwrap();
+        db.execute("UPDATE host_meta SET schema_version=?", [version])
+            .unwrap();
+        let attempt = Runner::register(
+            cfg(&dir),
+            async { Ok(Arc::new(Runtime(p.clone())) as Arc<dyn InstanceRuntime>) },
+            p.clone(),
+            p.clone(),
+            p.clone(),
+        )
+        .await;
+        assert!(attempt.is_err(), "accepted schema version {version}");
+        assert_eq!(p.registrations.lock().unwrap().len(), 1);
+        assert_eq!(
+            db.query_row(
+                "SELECT schema_version,stream_epoch FROM host_meta",
+                [],
+                |r| Ok((r.get::<_, i32>(0)?, r.get::<_, u64>(1)?))
+            )
+            .unwrap(),
+            (version, stream)
+        );
+    }
+}
+
+#[tokio::test]
+async fn journal_reopens_and_retries_cleanup_after_restart() {
     let dir = TempDir::new().unwrap();
     let p = Arc::new(Peer::default());
     let r = open(cfg(&dir), &p).await;
@@ -250,13 +291,6 @@ async fn legacy_journal_reopens_and_retries_without_schema_changes() {
     let stream = r.progress().stream_epoch;
     r.shutdown().await;
     drop(r);
-    let db = rusqlite::Connection::open(cfg(&dir).journal).unwrap();
-    db.execute_batch(
-        "ALTER TABLE operation DROP COLUMN last_fail_status;
-        ALTER TABLE cleanup_intent DROP COLUMN last_fail_status;
-        UPDATE host_meta SET schema_version=1;",
-    )
-    .unwrap();
     let r = open(cfg(&dir), &p).await;
     assert_eq!(r.progress().stream_epoch, stream);
     assert_eq!(replay(&r, String::new()).await.results, [created]);
@@ -267,16 +301,6 @@ async fn legacy_journal_reopens_and_retries_without_schema_changes() {
     p.remaining_disk.store(false, Ordering::SeqCst);
     r.0.observe(true, false).await.unwrap();
     assert_eq!(r.progress().allocated, Resources::default());
-    assert_eq!(
-        db.query_row("SELECT schema_version FROM host_meta", [], |row| row
-            .get::<_, u32>(0))
-            .unwrap(),
-        1
-    );
-    assert!(
-        db.prepare("SELECT last_fail_status FROM operation")
-            .is_err()
-    );
     balanced(&r);
     r.shutdown().await;
 }
@@ -453,7 +477,13 @@ async fn live_shim_before_runtime_start_commit_is_not_a_success() {
     r.0.db
         .run(false, move |tx| {
             assert!(matches!(
-                tx.accept(create("early"), &settings, true, |_| reserved)?,
+                tx.accept(
+                    create("early"),
+                    &settings,
+                    settings.registration.physical.unwrap(),
+                    true,
+                    |_| reserved
+                )?,
                 store::Decision::Accepted(..)
             ));
             Ok(())

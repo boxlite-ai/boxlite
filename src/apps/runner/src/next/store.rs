@@ -32,7 +32,9 @@ pub struct Stats {
     event_bytes: u64,
     oldest_event: u64,
     launching: usize,
-    schema_version: u32,
+    pub boot_seq: u64,
+    pub ledger_epoch: u64,
+    pub pending_start: Resources,
 }
 
 impl Stats {
@@ -143,7 +145,7 @@ impl Store {
         Ok(rx)
     }
 
-    pub async fn open(cfg: &Settings) -> io::Result<Self> {
+    pub async fn open(cfg: &Settings, fresh: bool) -> io::Result<Self> {
         let path = cfg.journal.clone();
         let host = cfg.registration.runner_id.clone();
         let (queue, mut rx) = mpsc::channel::<Job>(cfg.queue);
@@ -156,7 +158,7 @@ impl Store {
         let health = Arc::new(Notify::new());
         let health_change = health.clone();
         let writer = move || {
-            let (mut conn, mut stats) = match open(path, &host) {
+            let (mut conn, mut stats) = match open(path, &host, fresh) {
                 Ok(pair) => pair,
                 Err(e) => {
                     let _ = init.send(Err(io::Error::other(e)));
@@ -256,34 +258,53 @@ fn decode<T: Message + Default>(bytes: Vec<u8>) -> Result<T> {
     T::decode(bytes.as_slice()).map_err(|_| rusqlite::Error::InvalidQuery)
 }
 
-fn open(path: PathBuf, host: &str) -> Result<(Connection, Stats)> {
-    let mut db = Connection::open(path)?;
+fn open(
+    path: PathBuf,
+    host: &str,
+    fresh: bool,
+) -> std::result::Result<(Connection, Stats), Box<dyn std::error::Error + Send + Sync>> {
+    use rusqlite::OpenFlags;
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if fresh {
+        flags |= OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let mut db = Connection::open_with_flags(path, flags)?;
     let count: i64 = db.query_row(
         "SELECT count(*) FROM sqlite_schema WHERE type='table'",
         [],
         |r| r.get(0),
     )?;
-    if count != 0 && !db.table_exists(None, "host_meta")? {
-        return Err(rusqlite::Error::InvalidQuery);
+    if (count == 0) != fresh {
+        return Err(invalid("journal does not match initialized Runner disk").into());
+    }
+    if !fresh {
+        let version: u32 = db.query_row(
+            "SELECT schema_version FROM host_meta WHERE id=1 AND runner_id=?",
+            [host],
+            |row| row.get(0),
+        )?;
+        if version != 3 {
+            return Err(invalid("unsupported Runner journal schema; expected v3").into());
+        }
     }
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
     let wal: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
     let sync: i32 = db.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
     if wal != "wal" || sync != 2 {
-        return Err(rusqlite::Error::InvalidQuery);
+        return Err(invalid("Runner journal requires WAL and synchronous=FULL").into());
     }
     if count == 0 {
         let tx = db.transaction()?;
         tx.execute_batch(include_str!("store/schema.sql"))?;
         let epoch = (uuid::Uuid::new_v4().as_u128() % ((1 << 53) - 1) + 1) as u64;
-        tx.execute("INSERT INTO host_meta(id,schema_version,runner_id,stream_epoch,created_at_ms) VALUES(1,2,?,?,?)",params![host,epoch,now()])?;
+        tx.execute("INSERT INTO host_meta(id,schema_version,runner_id,stream_epoch,created_at_ms) VALUES(1,3,?,?,?)",params![host,epoch,now()])?;
         tx.commit()?;
     }
     let mut s=db.query_row("SELECT stream_epoch,event_seq,acked_seq,control_version,draining,retiring,
-        allocated_cpu_milli,allocated_mem_mib,allocated_disk_bytes,schema_version FROM host_meta WHERE id=1 AND runner_id=? AND schema_version IN (1,2)",[host],|r|Ok(Stats{
+        allocated_cpu_milli,allocated_mem_mib,allocated_disk_bytes FROM host_meta WHERE id=1 AND runner_id=? AND schema_version=3",[host],|r|Ok(Stats{
         stream_epoch:r.get(0)?,event_seq:r.get(1)?,acked_seq:r.get(2)?,attached:r.get(2)?,
         control:ControlState{control_version:r.get(3)?,draining:r.get(4)?,retiring:r.get(5)?},
-        allocated:resources(r,6)?,schema_version:r.get(9)?,..Default::default()
+        allocated:resources(r,6)?,..Default::default()
     }))?;
     let totals=db.query_row("SELECT coalesce(sum(c),0),coalesce(sum(m),0),coalesce(sum(d),0) FROM (
         SELECT allocated_cpu_milli c,allocated_mem_mib m,allocated_disk_bytes d FROM instance
@@ -303,7 +324,16 @@ fn open(path: PathBuf, host: &str) -> Result<(Connection, Stats)> {
         s.fault = Some("event_log_gap");
     }
     (s.pending_results,s.result_bytes,s.oldest_result)=db.query_row("SELECT count(*),coalesce(sum(length(result_bytes)),0),coalesce(min(result_at_ms),0) FROM operation WHERE result_bytes IS NOT NULL",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-    (s.inflight,s.launching)=db.query_row("SELECT count(*),count(*) FILTER(WHERE kind IN ('CREATE','START')) FROM operation WHERE accepted_attempt_no IS NOT NULL AND outcome IS NULL",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    // Admission records the instance specification for Start in the same
+    // columns as the Create reservation. Only unfinished launches contribute.
+    (s.inflight, s.launching, s.pending_start) = db.query_row(
+        "SELECT count(*), count(*) FILTER(WHERE kind IN ('CREATE','START')),
+          coalesce(sum(reserved_cpu_milli) FILTER(WHERE kind IN ('CREATE','START')),0),
+          coalesce(sum(reserved_mem_mib) FILTER(WHERE kind IN ('CREATE','START')),0), 0
+         FROM operation WHERE accepted_attempt_no IS NOT NULL AND outcome IS NULL",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, resources(r, 2)?)),
+    )?;
     s.started = db.query_row(
         "SELECT count(*) FROM instance WHERE state='STARTED'",
         [],
@@ -314,6 +344,11 @@ fn open(path: PathBuf, host: &str) -> Result<(Connection, Stats)> {
         stats: &mut s,
     };
     tx.refresh_events()?;
+    s.boot_seq = db.query_row(
+        "UPDATE host_meta SET boot_seq=boot_seq+1 WHERE id=1 AND boot_seq<? RETURNING boot_seq",
+        [cp_contracts::types::MAX_LUA],
+        |r| r.get(0),
+    )?;
     Ok((db, s))
 }
 
@@ -325,7 +360,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let mut cfg = crate::next::tests::cfg(&dir);
         cfg.queue = 129;
-        let db = Store::open(&cfg).await.unwrap();
+        let db = Store::open(&cfg, true).await.unwrap();
         let (entered, waiting) = oneshot::channel();
         let (resume, gate) = std::sync::mpsc::channel();
         db.queue

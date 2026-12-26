@@ -2,8 +2,8 @@
 //! inherits every stop until its owner explicitly releases it.
 use super::{Result, ensure};
 use cp_contracts::{
-    runner::{RunnerInfo, RunnerLedger, RunnerSnapshot},
-    samples::{State, host, unit},
+    redis::native::{RunnerInfo, RunnerLedger, RunnerSnapshot},
+    samples::{State, native_host as host, unit},
     types::Resources,
 };
 use serde::Deserialize;
@@ -81,9 +81,9 @@ impl Host {
         info.region_id = region.to_owned();
         info.zone = b.zone;
         info.data_disk_ref = b.disk;
-        info.process_id = b.process;
+        info.runner_process_id = b.process;
         info.binary_digest = b.binary;
-        info.host_epoch = b.epoch;
+        info.boot_seq = b.epoch;
         info.physical = b.physical;
         info.runtime_version = b.version;
         info.control_rev = prior.map_or(1, |p| p.info.control_rev);
@@ -95,8 +95,7 @@ impl Host {
             info.check_successor(&p.info)?;
             ensure(
                 b.name == p.name
-                    && info.physical == p.info.physical
-                    && (info.host_epoch != p.info.host_epoch || b.sequence > p.snap.heartbeat_seq),
+                    && (info.boot_seq != p.info.boot_seq || b.sequence > p.snap.heartbeat_seq),
             )?;
         }
         let applied =
@@ -106,21 +105,30 @@ impl Host {
         snap.accepting_start = snap.accepting_create;
         snap.runner_id = runner.clone();
         snap.region_id = region.to_owned();
-        snap.host_epoch = b.epoch;
+        snap.runner_process_id = info.runner_process_id.clone();
         snap.physical = b.physical;
         snap.usage = load;
         snap.heartbeat_seq = b.sequence;
         snap.snapshot_seq = b.sequence;
         ledger.runner_id = runner;
         ledger.region_id = region.to_owned();
-        ledger.host_epoch = b.epoch;
-        ledger.applied_snapshot_seq = b.sequence;
+        ledger.runner_process_id = info.runner_process_id.clone();
+        ledger.applied_snapshot_seq = 0;
+        if let Some(p) = prior.filter(|p| p.info.runner_process_id == info.runner_process_id) {
+            info.physical = p.info.physical;
+            info.route_until_ms = p.info.route_until_ms;
+            ledger.applied_snapshot_seq = p.ledger.applied_snapshot_seq;
+            ledger.revision = p.ledger.revision;
+        }
         ledger.policy_version = policy;
         if fault == "reserved" {
             ledger.held = unit();
             ledger.held_estimate = unit();
         }
         snap.pending_exec_events = u32::from(fault == "pending");
+        if applied {
+            ensure(info.adopt(&snap, &mut ledger, now, &mut BTreeMap::new()))?;
+        }
         let initial_digest =
             prior.map_or_else(|| info.binary_digest.clone(), |p| p.initial_digest.clone());
         Ok(Self {
@@ -150,9 +158,9 @@ impl Host {
 
     pub fn version(&self) -> Value {
         let r = &self.info;
-        json!({"runner_id":r.runner_id, "process_id":r.process_id,"vm_instance_id":r.vm_instance_id,
+        json!({"runner_id":r.runner_id, "runner_process_id":r.runner_process_id,"vm_instance_id":r.vm_instance_id,
         "data_disk_ref":r.data_disk_ref,"control_rev":r.control_rev.to_string(),
-        "host_epoch":r.host_epoch.to_string(),"binary_digest":r.binary_digest})
+        "boot_seq":r.boot_seq.to_string(),"binary_digest":r.binary_digest})
     }
 
     pub fn fence(&mut self, owner: &str, stop: bool) {

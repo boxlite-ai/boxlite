@@ -1,5 +1,5 @@
 use super::*;
-use cp_contracts::samples::{State, host};
+use cp_contracts::samples::{State, native_host as host};
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -18,7 +18,11 @@ impl Control for Mock {
         Ok(Report {
             target: target.clone(),
             action: action.into(),
-            control_rev: if resumed { 3 } else { 2 },
+            control_rev: if resumed || (action == "retire" && self.fault != "same_stop") {
+                3
+            } else {
+                2
+            },
             fence_owner: if self.fault == "owner" {
                 "foreign".into()
             } else {
@@ -61,6 +65,25 @@ fn stopped() -> Sample {
 }
 
 #[tokio::test]
+async fn stop_revision_cannot_confirm_retirement() {
+    let ready = host(0, State::Ready);
+    let api = Mock {
+        fault: "same_stop",
+        ..Default::default()
+    };
+    let t = Target::new("plan", "vm", &ready.0).unwrap();
+    let draining = advance(&api, &t, &ready, 1, Intent::Proceed).await.unwrap();
+    let mut sample = stopped();
+    sample.1.retiring = true;
+    sample.1.retired = true;
+    assert!(
+        advance(&api, &draining, &sample, 1, Intent::Proceed)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn uncertain_evidence_never_authorizes_deletion_or_blind_retry() {
     let ready = host(0, State::Ready);
     let api = Mock::default();
@@ -72,6 +95,21 @@ async fn uncertain_evidence_never_authorizes_deletion_or_blind_retry() {
         .await
         .unwrap();
     assert_eq!(draining, recovered);
+    assert!(
+        advance(&api, &draining, &sample, 1, Intent::Proceed)
+            .await
+            .is_err()
+    );
+    let mut sample = sample;
+    sample.0.control_rev = 3;
+    sample.1.applied_control_rev = Some(3);
+    sample.1.retiring = true;
+    assert!(
+        advance(&api, &draining, &sample, 1, Intent::Proceed)
+            .await
+            .is_err()
+    );
+    sample.1.retired = true;
     for fault in [
         "timeout",
         "owner",
@@ -94,9 +132,9 @@ async fn uncertain_evidence_never_authorizes_deletion_or_blind_retry() {
         );
     }
     for issue in 0..5 {
-        let mut next = stopped();
+        let mut next = sample.clone();
         match issue {
-            0 => next.0.host_epoch += 1,
+            0 => next.0.runner_process_id = "other".into(),
             1 => next.0.vm_instance_id = "other".into(),
             2 => next.1.event_seq += 1,
             3 => next.1.heartbeat_valid_until_ms = 1,
@@ -118,6 +156,7 @@ async fn uncertain_evidence_never_authorizes_deletion_or_blind_retry() {
         .await
         .unwrap();
     assert_eq!(deleting.stage, Stage::Deleting);
+    assert_eq!(deleting.control_rev, 3);
     let before = api.calls.lock().unwrap().clone();
     let persisted: Target =
         serde_json::from_slice(&serde_json::to_vec(&deleting).unwrap()).unwrap();

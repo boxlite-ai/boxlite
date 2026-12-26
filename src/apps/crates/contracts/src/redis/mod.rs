@@ -1,3 +1,5 @@
+pub mod native;
+
 /// Redis Cluster CRC16/XMODEM. The first nonempty pair at the first opening brace wins.
 pub fn slot(key: &str) -> u16 {
     let key = key

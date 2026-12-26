@@ -1,6 +1,7 @@
 CREATE TABLE host_meta (
   id                     INTEGER PRIMARY KEY CHECK (id = 1),
   schema_version         INTEGER NOT NULL,
+  boot_seq               INTEGER NOT NULL DEFAULT 0 CHECK (boot_seq >= 0),
   runner_id              TEXT NOT NULL,
   region_id              TEXT NOT NULL DEFAULT '',
   runner_process_id      TEXT NOT NULL DEFAULT '',

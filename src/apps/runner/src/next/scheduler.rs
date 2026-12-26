@@ -227,7 +227,9 @@ impl State {
                         if s.stop.is_cancelled() {
                             return Ok(Decision::Reply(item.reject(Reject::NotAdmitting)));
                         }
-                        tx.accept(item, &s.cfg, s.accepting(), |name| s.runtime.mint_id(name))
+                        tx.accept(item, &s.cfg, s.physical(), s.accepting(), |name| {
+                            s.runtime.mint_id(name)
+                        })
                     })
                     .await;
                 match decision {

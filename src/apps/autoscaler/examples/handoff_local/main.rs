@@ -3,9 +3,9 @@ mod handoff;
 use cp_autoscaler::{Sample, Waiting, assess, effective};
 use cp_contracts::{
     config::PoolConfig,
+    redis::native::*,
     redis::{Fields, HashRecord, Key},
-    runner::*,
-    samples::*,
+    samples::{native_host as host, *},
     scheduling::*,
 };
 use cp_database::Database;

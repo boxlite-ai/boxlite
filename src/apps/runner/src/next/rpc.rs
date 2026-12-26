@@ -192,10 +192,8 @@ impl Session {
             }
             Request::PollRunner(r) => {
                 self.check(&r.runner_process_id)?;
-                s.update(r.control, r.position).await?;
-                if r.ledger_epoch > 0 {
-                    s.ledger.fetch_max(r.ledger_epoch, Ordering::AcqRel);
-                }
+                s.update_ledger(r.ledger_epoch, r.control, r.position)
+                    .await?;
                 Ok(Reply::PollRunner(
                     self.inbox
                         .poll(s, Duration::from_millis(r.wait_ms.into()))

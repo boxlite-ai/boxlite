@@ -284,7 +284,7 @@ impl Controller {
             .ok_or("missing growth target")?;
         if rt.cloud.size_gib(&vm).await? == size
             && obs.index().get(vm.id.as_str()).is_some_and(|(i, s, l)| {
-                i.can_create(s, l, obs.at) && i.physical.disk_bytes >= size << 30
+                i.can_create(s, l, obs.at) && s.physical.disk_bytes >= size << 30
             })
         {
             rt.store

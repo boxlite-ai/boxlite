@@ -106,14 +106,16 @@ class Platform:
         for node in self.nodes:
             key = node["id"]
             m = self.machines[key]
-            base = dict(runner_id=f"runner-{key}", region_id=self.region, host_epoch=str(m["epoch"]))
             allow = str(int(not m["draining"]))
             pid = 1 if self.fault == "old-process" else m["epoch"]
-            reg = dict(base, vm_instance_id=key, process_id=f"proc-{pid}", project_id=self.project,
+            base = dict(runner_id=f"runner-{key}", region_id=self.region,
+                        runner_process_id=f"00000000-0000-4000-8000-{pid:012x}")
+            reg = dict(base, vm_instance_id=key, boot_seq=str(m["epoch"]), project_id=self.project,
                        zone=node["zone"].split("/")[-1], data_disk_ref=f"disk-{key}", control_rev=str(m["rev"]),
                        binary_digest=m["digest"], draining=str(int(m["draining"])), route_until_ms="99999999")
             shared = dict(base, stream_epoch="1", ledger_epoch="1", sampled_through="4")
-            snap = dict(shared, health="ready", accepting_create=allow, accepting_start=allow, event_seq="5",
+            snap = dict(shared, health="ready", accepting_create=allow, accepting_start=allow, event_seq="4",
+                        retiring="0", retired="0",
                         acked_seq="4", applied_control_rev=str(m["rev"]))
             for kind in ("heartbeat", "snapshot"):
                 snap.update({kind + "_seq": str(self.now), kind + "_at_ms": str(self.now*1000),
@@ -207,7 +209,7 @@ class ReleaseTests(unittest.TestCase):
     def test_compliance_bound_to_actual_process_and_exact_revision(self):
         self.assertEqual(self.job().run(), "SUCCESS")
         result = verify_batch(self.c, self.path, NEW, ["11"], clock=self.c)
-        self.assertEqual(result["11"]["host_epoch"], "2")
+        self.assertEqual(result["11"]["boot_seq"], "2")
         with self.assertRaises(Blocked):
             verify_batch(self.c, self.path, NEW, ["11", "100"], clock=self.c)
         self.c.machines["11"]["epoch"] += 1
@@ -339,12 +341,31 @@ class ReleaseTests(unittest.TestCase):
             self.job().run()
         self.assertFalse(self.c.sent)
 
+    def test_ready_rejects_matching_but_invalid_process_or_epoch(self):
+        for field, value in [
+            ("runner_process_id", " "), ("runner_process_id", "proc-1"),
+            ("runner_process_id", "00000000-0000-0000-0000-000000000000"),
+            ("stream_epoch", "0"), ("ledger_epoch", "0"),
+            ("stream_epoch", "-1"), ("ledger_epoch", str(1 << 53)),
+        ]:
+            with self.subTest(field=field, value=value):
+                c = Platform()
+                records = c.registry()
+                for record in records["11"]:
+                    if field in record:
+                        record[field] = value
+                c.registry = lambda: records
+                with self.assertRaises(Blocked):
+                    ready(c, 1, 0, ids=["11"], clock=c)
+
     def test_ready_rejects_inconsistent_snapshot_or_ledger(self):
         for kind, field, value in [
             (1, "heartbeat_at_ms", "999999999"), (1, "snapshot_valid_until_ms", "5"),
             (2, "applied_through", "2"), (2, "allocated_cpu_milli", "1"),
+            (1, "retiring", "1"), (1, "retired", "1"), (0, "boot_seq", "0"),
+            (1, "heartbeat_seq", "42"), (1, "snapshot_at_ms", "1"),
             (1, "applied_control_rev", "0"), (1, "accepting_start", "0"),
-            (0, "binary_digest", ""), (0, "process_id", ""), (2, "host_epoch", "555"),
+            (0, "binary_digest", ""), (0, "runner_process_id", ""), (2, "runner_process_id", "555"),
         ]:
             with self.subTest(field=field):
                 c = Platform()

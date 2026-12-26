@@ -1,6 +1,6 @@
 use super::*;
 use crate::gcp::Candidate;
-use cp_contracts::samples::{State, host, queued, quota, unit};
+use cp_contracts::samples::{State, native_host as host, queued, quota, unit};
 
 fn budget() -> Budget {
     Budget {

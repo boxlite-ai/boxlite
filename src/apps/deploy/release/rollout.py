@@ -307,8 +307,8 @@ class Rollout:
                     prev = batch["before"][i]
                     value = check_version(self.state["hosts"][i], reg[i], plans[i],
                                           int(self.clock.time()*1000), digest=prev["binary_digest"], stopped=True)
-                    require(value["host_epoch"] == prev["host_epoch"]
-                            and value["process_id"] == prev["process_id"]
+                    require(value["boot_seq"] == prev["boot_seq"]
+                            and value["runner_process_id"] == prev["runner_process_id"]
                             and int(value["control_rev"]) > int(prev["control_rev"])
                             and value["control_rev"] == str(reply["control_revs"][i]),
                             f"Wrong fence revision for {i}")
@@ -337,8 +337,8 @@ class Rollout:
             evidence = self.checked(ids, target)
             for i, rec in evidence.items():
                 original = batch["recovered"][i]
-                require(rec["process_id"] == original["process_id"]
-                        and rec["host_epoch"] == original["host_epoch"]
+                require(rec["runner_process_id"] == original["runner_process_id"]
+                        and rec["boot_seq"] == original["boot_seq"]
                         and int(rec["control_rev"]) > int(original["control_rev"]),
                         f"Runner did not confirm resume for {i}")
             self.probe(evidence, stopped=False)
@@ -521,8 +521,8 @@ def verify_batch(clients, path, target, ids, clock=time):
             and batch.get("compliant") == {i: batch["revision"] for i in ids}, "Missing compliance evidence")
     current = ready(clients, len(ids), 0, digest=target["runner"]["binary_digest"], ids=ids, clock=clock)
     require(current == batch["ready"] and all(
-        r["process_id"] != batch["before"][i]["process_id"]
-        and int(r["host_epoch"]) > int(batch["before"][i]["host_epoch"])
+        r["runner_process_id"] != batch["before"][i]["runner_process_id"]
+        and int(r["boot_seq"]) > int(batch["before"][i]["boot_seq"])
         and r["data_disk_ref"] == batch["before"][i]["data_disk_ref"] for i, r in current.items()),
         "Actual Runner differs from the accepted batch")
     return current

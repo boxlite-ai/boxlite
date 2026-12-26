@@ -97,6 +97,8 @@ pub struct CapacityPosition {
     pub stream_epoch: u64,
     #[prost(uint64, tag = "2")]
     pub acked_seq: u64,
+    #[prost(uint64, tag = "3")]
+    pub ledger_epoch: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Message)]
@@ -491,6 +493,14 @@ pub struct RegisterRunnerRequest {
     pub acked_seq: u64,
     #[prost(bool, tag = "13")]
     pub recovered: bool,
+    #[prost(string, tag = "14")]
+    pub image_digest: String,
+    #[prost(string, tag = "15")]
+    pub binary_digest: String,
+    #[prost(uint64, tag = "16")]
+    pub boot_seq: u64,
+    #[prost(string, repeated, tag = "17")]
+    pub supported_wire_formats: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Message)]

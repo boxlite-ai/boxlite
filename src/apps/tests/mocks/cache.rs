@@ -18,7 +18,7 @@ if ARGV[1] == 'new' then
     for _, key in ipairs(KEYS) do
         if redis.call('EXISTS', key) ~= 0 then return 0 end
     end
-elseif redis.call('HGET', KEYS[1], 'process_id') ~= ARGV[1] then
+elseif redis.call('HGET', KEYS[1], 'runner_process_id') ~= ARGV[1] then
     return 0
 end
 local pos = 2
@@ -134,7 +134,8 @@ impl Cache {
             .into_iter()
             .map(|k| k.name(&self.label))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mut args = vec![prior.map_or_else(|| "new".into(), |p| p.info.process_id.clone())];
+        let mut args =
+            vec![prior.map_or_else(|| "new".into(), |p| p.info.runner_process_id.clone())];
         for record in fields {
             args.push((record.len() * 2).to_string());
             for (k, v) in record {

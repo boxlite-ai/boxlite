@@ -3,8 +3,8 @@
 use crate::{Result, Sample, Waiting};
 use cp_contracts::{
     config::PoolConfig,
+    redis::native::*,
     redis::{Fields, HashRecord, Key},
-    runner::*,
     scheduling::*,
 };
 use cp_valkey::{Effect, Valkey};
@@ -213,8 +213,8 @@ impl Source<'_> {
                 || !instances.insert(info.vm_instance_id.clone())
                 || snap.runner_id != *id
                 || ledger.runner_id != *id
-                || snap.host_epoch != info.host_epoch
-                || ledger.host_epoch != info.host_epoch
+                || snap.runner_process_id != info.runner_process_id
+                || ledger.runner_process_id != info.runner_process_id
                 || snap.stream_epoch == 0
                 || snap.ledger_epoch == 0
                 || snap.heartbeat_seq == 0

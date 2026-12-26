@@ -5,6 +5,7 @@ import re
 import socket
 import ssl
 from urllib.parse import urlsplit
+from uuid import UUID
 
 
 class Blocked(RuntimeError):
@@ -193,6 +194,14 @@ def registrations(env, region):
         return result
 
 
+def valid_process(value):
+    try:
+        process = UUID(value)
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return process.int != 0 and value == str(process)
+
+
 def check_version(vm, records, plan, now_ms, *, digest=None, stopped=False, previous=None):
     reg, snap, ledger = records
     key = vm["id"]
@@ -201,28 +210,36 @@ def check_version(vm, records, plan, now_ms, *, digest=None, stopped=False, prev
             and plan["plan_id"] == vm["plan"] and plan["vm_instance_id"] == key
             and plan["verified"] is True and plan["retiring"] is False,
             f"Unverified plan, ownership or retirement for {key}")
-    require(all(reg["physical_" + key] == snap["physical_" + key] and (
-                    ledger["sampled_through"] != ledger["applied_through"] or
-                    snap["allocated_" + key] == ledger["allocated_" + key])
-                for key in ("cpu_milli", "mem_mib", "disk_bytes"))
+    require(all(reg["physical_" + unit] == snap["physical_" + unit]
+                and int(snap["physical_" + unit]) > 0 for unit in ("cpu_milli", "mem_mib", "disk_bytes"))
+            and (snap["event_seq"] != ledger["applied_through"]
+                 or all(snap["allocated_" + unit] == ledger["allocated_" + unit]
+                        for unit in ("cpu_milli", "mem_mib")))
             and int(snap["acked_seq"]) <= min(int(snap["event_seq"]), int(ledger["applied_through"]))
             and int(snap["sampled_through"]) <= min(int(snap["event_seq"]), int(ledger["applied_through"])),
             f"Runner capacity reconciliation incomplete for {key}")
     require(reg["runner_id"] == snap["runner_id"] == ledger["runner_id"]
             and reg["region_id"] == snap["region_id"] == ledger["region_id"]
-            and reg["host_epoch"] == snap["host_epoch"] == ledger["host_epoch"]
-            and int(reg["host_epoch"]) > 0 and reg["process_id"] and reg["data_disk_ref"]
+            and reg["runner_process_id"] == snap["runner_process_id"] == ledger["runner_process_id"]
+            and valid_process(reg["runner_process_id"]) and reg["data_disk_ref"]
+            and 0 < int(reg["boot_seq"]) < 1 << 53
             and int(reg["control_rev"]) > 0
             and reg["control_rev"] == snap["applied_control_rev"]
+            and snap["retiring"] == snap["retired"] == "0"
+            and snap["heartbeat_seq"] == snap["snapshot_seq"]
+            and snap["heartbeat_at_ms"] == snap["snapshot_at_ms"]
+            and snap["heartbeat_valid_until_ms"] == snap["snapshot_valid_until_ms"]
             and snap["snapshot_seq"] == ledger["applied_snapshot_seq"]
             and snap["sampled_through"] == ledger["sampled_through"]
-            and snap["stream_epoch"] == ledger["stream_epoch"]
-            and snap["ledger_epoch"] == ledger["ledger_epoch"]
+            and all(snap[k] == ledger[k] and 0 < int(snap[k]) < 1 << 53
+                    for k in ("stream_epoch", "ledger_epoch"))
             and snap["health"] == "ready" and int(reg["route_until_ms"]) > now_ms,
             f"Inconsistent Runner registration or ledger for {key}")
     for kind in ("heartbeat", "snapshot"):
         require(int(snap[f"{kind}_seq"]) > 0
-                and int(snap[f"{kind}_at_ms"]) <= now_ms < int(snap[f"{kind}_valid_until_ms"]),
+                and int(snap[f"{kind}_at_ms"]) < int(snap[f"{kind}_valid_until_ms"])
+                and int(snap[f"{kind}_at_ms"]) <= now_ms <= int(snap[f"{kind}_valid_until_ms"])
+                <= int(snap[f"{kind}_at_ms"]) + 60_000,
                 f"Expired {kind} for {key}")
     actual = reg["binary_digest"]
     require(re.fullmatch("sha256:[a-f0-9]{64}", actual) and actual == (digest or plan["binary_digest"]),
@@ -231,11 +248,11 @@ def check_version(vm, records, plan, now_ms, *, digest=None, stopped=False, prev
             and snap["accepting_create"] == snap["accepting_start"] == str(int(not stopped)),
             f"Incorrect admission state for {key}")
     if previous:
-        require(previous["process_id"] != reg["process_id"]
-                and int(previous["host_epoch"]) < int(reg["host_epoch"])
+        require(previous["runner_process_id"] != reg["runner_process_id"]
+                and int(previous["boot_seq"]) < int(reg["boot_seq"])
                 and int(reg["control_rev"]) >= int(previous["control_rev"])
                 and previous["runner_id"] == reg["runner_id"]
                 and previous["data_disk_ref"] == reg["data_disk_ref"],
                 f"Restart did not replace the original process for {key}")
-    return {k: reg[k] for k in ("runner_id", "process_id", "host_epoch", "control_rev",
+    return {k: reg[k] for k in ("runner_id", "runner_process_id", "boot_seq", "control_rev",
                                  "binary_digest", "data_disk_ref", "vm_instance_id")}
