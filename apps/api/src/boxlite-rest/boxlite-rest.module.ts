@@ -109,6 +109,6 @@ import { OpenAiClient } from '../agent-accounts/openai.client'
     CiSecretsService,
     CiWebhookService,
   ],
-  exports: [BoxliteWsProxyService, CommerceBoxLimitService],
+  exports: [AgentAccountsService, AgentModelService, BoxliteWsProxyService, CommerceBoxLimitService],
 })
 export class BoxliteRestModule {}

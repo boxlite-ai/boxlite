@@ -2409,26 +2409,25 @@ Each agent runs in its own Box.
 
 ### Server endpoints
 
-Besides the hosted agent routes above, the page uses the API's [agent account routes](../api/README.md#agent-accounts).
-**Agent accounts** lists, tests and removes accounts. It cannot connect one yet:
+Besides the hosted agent routes above, the page uses the API's [agent start routes](../api/README.md#agent-starts) and
+[agent account routes](../api/README.md#agent-accounts). Keep the switch off outside development, because the page
+cannot connect an account yet:
 
 - It does not send the key that `POST /agent-accounts/openai/connect` requires.
 - It does not finish a ChatGPT sign-in through `POST /agent-accounts/chatgpt/complete`.
 
-The page also calls these routes, which the API does not serve yet. Until it does, starting an agent reports an error.
-Keep the switch off outside development.
-
 | Route under `/v1/{organizationId}` | Use |
 | --- | --- |
 | `POST /agent-starts`, `GET /agent-starts/{id}` | Start an agent, then follow its phase until `done` or `error` |
-| `POST /boxes/{boxId}/agent-account` | Give a running agent the renewed sign-in |
+| `GET /agent-accounts` | List your own accounts and the models that each one offers |
+| `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | Test or remove an account |
 
 The Dashboard never receives an account's token. The person signs in on the provider's own page.
 
-The server must enforce two rules when these routes ship. They keep one person's sign-in out of another person's Box:
+After a reconnect the page also calls `POST /boxes/{boxId}/agent-account`, which the API does not have. The agent does not
+need it: the [relay](../api/README.md#agent-model-relay) uses the reconnected account at once.
 
-- `GET /agents` may return `account` only to the person who started the agent. Without it the page never asks for a sign-in.
-- `POST /boxes/{boxId}/agent-account` must refuse anyone else.
+`GET /agents` returns `account` only to the person who started the agent, so nobody else is asked to sign in for it.
 
 ### Radix versions
 

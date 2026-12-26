@@ -111,6 +111,15 @@ function setup() {
     seen.push({ user: req.user, params: {}, body: undefined, query: req.query })
     res.json({ items: [] })
   })
+  app.put(
+    '/api/v1/org-1/files',
+    passport.authenticate(MCP_DELEGATION_STRATEGY, { session: false }),
+    express.raw({ type: 'application/x-tar' }),
+    (req, res) => {
+      seen.push({ user: req.user, params: {}, body: req.body, query: req.query })
+      res.status(204).end()
+    },
+  )
   const dispatcher = new McpDispatcher({ httpAdapter: { getInstance: () => app } } as never, delegation, {
     matchAttachPath: () => null,
   } as never)
@@ -163,6 +172,19 @@ describe('McpDispatcher', () => {
     expect(seen[0].authorization).toBeUndefined()
     expect(seen[0].ip).toBe('203.0.113.7')
     expect(seen[0].body).toEqual({ command: 'echo' })
+  })
+
+  it('runs a REST route as a given user, with a JSON or a tar body', async () => {
+    const { dispatcher, seen } = setup()
+    const user = { userId: 'user-1', organizationId: 'org-1' } as never
+
+    const made = await dispatcher.request(user, 'POST', '/api/v1/boxes/my-box/exec', { command: 'echo' })
+    const put = await dispatcher.request(user, 'PUT', '/api/v1/org-1/files?path=%2Fhome', Buffer.from('an archive'))
+
+    expect([made.status, made.json, put.status]).toEqual([201, { execution_id: 'exec-1' }, 204])
+    expect(seen.map((request) => request.user)).toEqual([user, user])
+    expect(seen[0].body).toEqual({ command: 'echo' })
+    expect(seen[1]).toMatchObject({ body: Buffer.from('an archive'), query: { path: '/home' } })
   })
 
   it('keeps a path argument inside its own segment', async () => {

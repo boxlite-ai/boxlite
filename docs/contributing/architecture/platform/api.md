@@ -1049,6 +1049,10 @@ The [agent model relay](../../../../apps/api/README.md#agent-model-relay) serves
 `GET /agent-model/v1/models` to agents inside Boxes. It accepts only the key of a running
 Box, never a user's token or API key.
 
+[Agent starts](../../../../apps/api/README.md#agent-starts) add `POST /v1/{prefix}/agent-starts` and
+`GET /v1/{prefix}/agent-starts/{id}` for the Dashboard. They require `write:boxes`, and only the
+person who started one can read it.
+
 The twelve [hosted Agent operations](../../../reference/agents.md#hosted-api)
 use the same Box lookup and runner credentials. Each requires `write:boxes`.
 

@@ -30,6 +30,6 @@ import { McpTools } from './mcp-tools'
     McpScopeGuard,
     McpTools,
   ],
-  exports: [McpTools],
+  exports: [McpDispatcher, McpTools],
 })
 export class McpModule {}

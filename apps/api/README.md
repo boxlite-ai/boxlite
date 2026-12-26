@@ -412,6 +412,33 @@ How a request is passed on:
 - A streaming reply counts as Box activity every 50 seconds, so a working Box is not auto-stopped.
 - Logs name the Box, route, status, size and time, never the content or a credential.
 
+## Agent starts
+
+`POST /v1/{org}/agent-starts` makes a Box with an agent at work in it and answers `202` with an
+`id`. `GET /v1/{org}/agent-starts/{id}` reports progress, and only the person who started it can read it.
+
+```json
+{ "task": "Fix the build", "agent": "codex", "account": "openai", "model": "gpt-6", "repository": "octocat/Hello-World" }
+```
+
+The job moves through `box`, `install`, `repository`, `agent` and `done`. It calls the public Box and agent routes as that
+person through `McpDispatcher`, so quotas, billing, permissions and audit apply.
+
+- **Sharing:** members share the Box, like every other one. `GET /v1/{org}/agents` names the account only to the person who started the agent.
+- **Failure:** the response carries `error`, and the job deletes its Box.
+- **Interruption:** the row is refreshed every 15 seconds. After two minutes of silence, `cleanUp` ends the start.
+- **Retries:** a client that lost the answer repeats its [`Idempotency-Key`](#request-idempotency-and-replay) and gets the same `id`.
+- **Late Boxes:** the Box name is saved before the Box exists, so `cleanUp` also deletes one that appears afterwards. Once its ID is known, only that Box is deleted.
+- **Retention:** rows are deleted after a day.
+
+| Setting                        | Use                                                                              |
+| ------------------------------ | -------------------------------------------------------------------------------- |
+| `AGENTS_CONSOLE_ENABLED`       | Turns on the agent routes, starts and the relay                                  |
+| `AGENT_ACCOUNT_ENCRYPTION_KEYS` | Encrypts [agent accounts](#agent-accounts)                                      |
+| `AGENT_MODEL_URL`              | The relay's address as a Box reaches it, ending in `/api/agent-model/v1`         |
+
+Without `AGENT_MODEL_URL`, starts answer `503`. The Box image must hold the agent programs under `/opt/boxlite/agents`.
+
 ## Box lookup cache and exec admission snapshots
 
 Box lookups by ID, name and auth token are served through TypeORM query-result
