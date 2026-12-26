@@ -1055,6 +1055,8 @@ const configuration = {
   },
   agentAccounts: {
     encryptionKeys: process.env.AGENT_ACCOUNT_ENCRYPTION_KEYS,
+    // The relay, as an agent inside a Box reaches it: this API's `/api/agent-model/v1`.
+    modelUrl: process.env.AGENT_MODEL_URL || undefined,
     // Where an API key is used. A local stack can name any server that speaks OpenAI's Responses API.
     openaiApiUrl: process.env.OPENAI_API_URL || undefined,
     openaiClientId: process.env.OPENAI_SIGN_IN_CLIENT_ID || undefined,

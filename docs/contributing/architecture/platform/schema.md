@@ -226,7 +226,7 @@ the most widely joined column in the system — is a bare `uuid` or
 `character varying` column with no constraint behind it.
 
 Deleting an `organization` row cascades its roles, users, invitations, role
-assignments, and agent accounts. Its boxes, API keys, audit entries, regions,
+assignments, agent accounts and agent starts. Its boxes, API keys, audit entries, regions,
 volumes, and usage history stay, and so do the organizations it referred. They
 then point at an id that no longer resolves.
 
@@ -240,6 +240,11 @@ then point at an id that no longer resolves.
 | `organization_role_assignment`           | `roleId`                     | `organization_role.id`         | foreign key | `NO ACTION` |
 | `organization_role_assignment_invitation`| `invitationId`               | `organization_invitation.id`   | foreign key | `CASCADE` |
 | `organization_role_assignment_invitation`| `roleId`                     | `organization_role.id`         | foreign key | `NO ACTION` |
+| `agent_account`                          | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
+| `agent_account_attempt`                  | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
+| `agent_model_key`                        | `box_id`                     | `box.id`                       | foreign key | `CASCADE` |
+| `agent_model_key`                        | `org_id`, `user_id`, `provider` | `agent_account` (PK)        | foreign key | `CASCADE` |
+| `agent_start`                            | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
 | `box_last_activity`                      | `boxId`                      | `box.id`                       | foreign key | `CASCADE` |
 | `box_migration`                          | `boxId`                      | `box.id`                       | foreign key | `CASCADE` |
 | `tunnel`                                 | `box_id`                     | `box.id`                       | foreign key | `CASCADE` |
@@ -659,6 +664,28 @@ The key with which an agent in a Box reaches the [model relay](../../../../apps/
 | `org_id`, `user_id`, `provider` | `uuid`, `character varying`, `text` | the account it uses; references `agent_account`, cascades |
 
 **Index:** `agent_model_key_account_idx (org_id, user_id, provider)`.
+
+### `agent_start`
+
+One [agent start](../../../../apps/api/README.md#agent-starts): the job that makes a Box with an agent at work in it. Rows are
+deleted after a day.
+
+| Column | Type | Notes |
+| ------ | ---- | ----- |
+| `id` | `uuid` | primary key |
+| `org_id` | `uuid` | references `organization`, cascades |
+| `user_id` | `character varying` | who started it, and the only one who can read it |
+| `task`, `agent` | `text` | what the person asked for |
+| `phase` | `text` | `box` \| `install` \| `repository` \| `agent` \| `done`, default `box` |
+| `error` | `text` | nullable; set when the start failed, which also ends it |
+| `box_name` | `character varying` | saved before the Box exists, so clean-up can find it |
+| `box_id`, `agent_id` | `character varying`, `text` | nullable until they exist |
+| `worker` | `uuid` | the API instance's job that may write the row |
+| `seen_at` | `timestamptz` | refreshed while the job runs |
+| `created_at` | `timestamptz` | default `now()` |
+
+A start also fills `account` and `repository` of `console_agent`, the Dashboard's list of agents.
+Both are null for agents made another way.
 
 ### `runner`
 
