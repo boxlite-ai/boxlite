@@ -211,7 +211,7 @@ fn send(root: &Path, endpoint: &str, claim: Claim) -> io::Result<()> {
     if !reports.is_empty() {
         bodies.push(body(Payload::UsageCounts(reports))?);
     }
-    let traces = events::sample(claim.traces, events::LIMIT)?;
+    let traces = events::grouped(claim.traces);
     if !traces.is_empty() {
         bodies.push(body(Payload::Events(&traces))?);
     }

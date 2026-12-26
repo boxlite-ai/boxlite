@@ -1,6 +1,6 @@
 //! One per process and telemetry directory. Calls add to memory under a mutex.
-//! One thread moves memory to the shared spool every minute, when the trace
-//! queue is full, and when asked to drain, then uploads if an upload is due.
+//! One thread moves memory to the shared spool every minute and when asked
+//! to drain, then uploads if an upload is due.
 use chrono::{DateTime, Utc};
 use std::{
     io,
@@ -30,8 +30,6 @@ struct Memory {
     // `box_ref` holds the client's own reference until a flush salts it.
     traces: Vec<Trace>,
     trace_bytes: usize,
-    // Set when an event did not fit, so the thread flushes at once.
-    full: bool,
     running: bool,
     // Drains asked for, and the newest one a finished flush has answered.
     drains_requested: u64,
@@ -45,7 +43,6 @@ impl Memory {
 
     fn take(&mut self) -> (Counts, Vec<Trace>) {
         self.trace_bytes = 0;
-        self.full = false;
         (
             std::mem::take(&mut self.counts),
             std::mem::take(&mut self.traces),
@@ -166,8 +163,8 @@ impl Recorder {
                 event,
             };
             let size = serde_json::to_vec(&trace).map_or(usize::MAX, |line| line.len() + 1);
-            if memory.trace_bytes.saturating_add(size) > LIMIT {
-                memory.full = true;
+            // A full queue drops the event and waits for the timed flush.
+            if memory.trace_bytes.saturating_add(size) >= LIMIT {
                 continue;
             }
             memory.trace_bytes += size;
@@ -175,9 +172,6 @@ impl Recorder {
         }
         if !memory.running {
             memory.running = self.start();
-        }
-        if memory.full {
-            self.wake.notify_one();
         }
     }
 
@@ -200,9 +194,7 @@ impl Recorder {
                 let Ok(memory) = self.memory.lock() else {
                     return;
                 };
-                let waiting = |memory: &mut Memory| {
-                    memory.drains_requested == memory.drains_served && !memory.full
-                };
+                let waiting = |memory: &mut Memory| memory.drains_requested == memory.drains_served;
                 let Ok((mut memory, _)) =
                     self.wake.wait_timeout_while(memory, self.interval, waiting)
                 else {
@@ -355,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_trace_queue_flushes_at_once_and_drops_the_overflow() {
+    fn a_full_trace_queue_drops_the_overflow_without_an_early_flush() {
         let tmp = tempfile::tempdir().unwrap();
         let recorder = Recorder::new(&tmp.path().join("state"), FLUSH_INTERVAL);
         let context = Context::new(Sdk::Rust, Backend::Local).unwrap();
@@ -366,17 +358,11 @@ mod tests {
         .unwrap()
         .len()
             + 1;
-        let fits = LIMIT / line;
+        let fits = (LIMIT - 1) / line;
         // One call past the limit: its count is kept and its event is dropped.
         record(&recorder, &["box.create"], fits + 1);
-        let started = Instant::now();
-        while spool(&recorder).flushed().traces.is_empty() {
-            assert!(
-                started.elapsed() < Duration::from_secs(10),
-                "no early flush"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!recorder.root.join("spool").exists(), "flushed early");
         drain(&recorder);
         let flushed = spool(&recorder).flushed();
         assert_eq!(flushed.traces.len(), fits);

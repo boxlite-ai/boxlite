@@ -149,7 +149,7 @@ impl Spool {
         let _guard = self.locked()?;
         let dir = self.pending();
         fs::create_dir_all(&dir)?;
-        let trace = append(&dir.join("trace.jsonl"), traces);
+        let trace = append(&dir.join("trace.jsonl"), traces, LIMIT);
         if !delta.is_empty() {
             let path = dir.join("counts.json");
             // A damaged file is replaced by this flush.
@@ -202,8 +202,9 @@ fn remove(dir: &Path) -> io::Result<()> {
     }
 }
 
-// Lines past the size limit are dropped.
-fn append(path: &Path, traces: &[Trace]) -> io::Result<()> {
+// Lines past the size limit are dropped. The file stays one byte below the
+// limit: the uploaded array is the file plus one bracket.
+fn append(path: &Path, traces: &[Trace], limit: usize) -> io::Result<()> {
     if traces.is_empty() {
         return Ok(());
     }
@@ -228,7 +229,7 @@ fn append(path: &Path, traces: &[Trace]) -> io::Result<()> {
     for trace in traces {
         let mut line = serde_json::to_vec(trace)?;
         line.push(b'\n');
-        if size as usize + block.len() + line.len() > LIMIT {
+        if size as usize + block.len() + line.len() >= limit {
             dropped += 1;
         } else {
             block.extend(line);
@@ -320,14 +321,35 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let spool = Spool::new(tmp.path(), "url");
         let size = serde_json::to_vec(&trace()).unwrap().len() + 1;
-        let fits = LIMIT / size;
+        let fits = (LIMIT - 1) / size;
         let block: Vec<_> = (0..fits + 50).map(|_| trace()).collect();
         spool.write(&counts(1), &block).unwrap();
         spool.write(&counts(7), &[trace()]).unwrap();
         assert_eq!(spool.flushed().traces.len(), fits);
         assert_eq!(total(&spool), 8);
-        let file = spool.pending().join("trace.jsonl");
-        assert!(fs::metadata(file).unwrap().len() <= LIMIT as u64);
+        let stored = fs::metadata(spool.pending().join("trace.jsonl"))
+            .unwrap()
+            .len() as usize;
+        assert!(stored < LIMIT);
+        // The events array an upload sends is the file plus one byte.
+        let array = serde_json::to_vec(&spool.flushed().traces).unwrap().len();
+        assert_eq!(array, stored + 1);
+    }
+
+    #[test]
+    fn a_file_that_would_end_exactly_at_the_limit_drops_its_last_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trace.jsonl");
+        let one = trace();
+        let traces = [one.clone(), one.clone(), one];
+        let size = serde_json::to_vec(&traces[0]).unwrap().len() + 1;
+        // Three lines are exactly the limit, and their array is one byte more.
+        let limit = 3 * size;
+        assert_eq!(serde_json::to_vec(&traces).unwrap().len(), limit + 1);
+        append(&path, &traces, limit).unwrap();
+        let stored = read_lines(&path).unwrap();
+        assert_eq!(stored.len(), 2);
+        assert!(serde_json::to_vec(&stored).unwrap().len() <= limit);
     }
 
     #[test]

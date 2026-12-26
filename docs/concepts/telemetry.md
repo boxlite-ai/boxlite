@@ -299,9 +299,8 @@ execution records, durations and exit codes.
 Limit the uncompressed UTF-8 events array including punctuation to
 4,194,304 bytes.
 
-Sample whole Box groups within an upload using random
-local references. Omit oversized groups. Count successful calls regardless
-of sampling.
+Send events grouped by Box, in the order of their random local references.
+Count successful calls whether or not their events fit the limit.
 
 Never send resource IDs, arguments, file contents or credentials.
 
@@ -364,7 +363,7 @@ no file lock and makes no network request.
  ┌───────────┐                     ┌───────────┐
  │ recorder  │                     │ recorder  │
  └─────┬─────┘                     └─────┬─────┘
-       │ flush thread: 60 s, full queue, close, exit
+       │ flush thread: 60 s, close, exit
        ▼                                 ▼
    spool.lock ─► merge counts.json, append trace.jsonl
                               │
@@ -385,7 +384,6 @@ The thread flushes memory to the spool when one of these happens.
 | Trigger | Detail |
 | --- | --- |
 | Timer | Every 60 seconds |
-| Full queue | Queued events reach 4 MiB. Events that do not fit are dropped; their counts are kept |
 | Close | The last runtime or handle of the process using this recorder is dropped |
 | Exit | A process exit hook runs. Go programs skip such hooks, so close the runtime |
 
@@ -393,6 +391,9 @@ A flush merges its counts into `counts.json` with a temporary file and a
 rename, so the file is always one complete JSON object. An unreadable
 `counts.json` is replaced by the new increments. Event lines are appended only while
 `trace.jsonl` stays within 4 MiB, and the rest are dropped.
+
+A process queues at most 4 MiB of events between flushes. A full queue
+does not start a flush: later events are dropped and their counts are kept.
 
 After each flush the thread uploads if `upload.json` has no entry for the
 receiver or its next time has passed. A new installation therefore uploads at
@@ -478,9 +479,11 @@ OS preemption counts toward the measured latency.
 
 ## Local limits and release checks
 
-One process queues at most 4 MiB of events between flushes. One user stores
-at most 4 MiB of events per receiver between uploads, and one upload sends
-at most 4 MiB. Counts are not limited: they are one small object per receiver.
+One 4 MiB constant bounds events, and it is not a setting. A process queues
+at most that much between flushes, and a user stores at most that much per
+receiver between uploads. An upload sends the stored file whole.
+
+Counts are not limited: they are one small object per receiver.
 
 Runtime versions supply the version label for bindings
 built together. Independent SDK package versions are not detected.
