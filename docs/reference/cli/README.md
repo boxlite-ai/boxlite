@@ -13,43 +13,7 @@ For a quick start, see [`src/cli/README.md`](../../../src/cli/README.md).
 - [Global Options](#global-options)
 - [Environment Variables](#environment-variables)
 - [Connecting to the cloud](#connecting-to-the-cloud)
-- [Commands](#commands)
-  - [`boxlite app`](#boxlite-app)
-  - [`boxlite api`](#boxlite-api)
-  - [`boxlite context`](#boxlite-context)
-  - [`boxlite auth login`](#boxlite-auth-login)
-  - [`boxlite auth logout`](#boxlite-auth-logout)
-  - [`boxlite auth status`](#boxlite-auth-status)
-  - [`boxlite auth whoami`](#boxlite-auth-whoami)
-  - [`boxlite secret`](#boxlite-secret)
-  - [`boxlite run`](#boxlite-run)
-  - [`boxlite exec`](#boxlite-exec)
-  - [`boxlite top`](#boxlite-top)
-  - [`boxlite attach`](#boxlite-attach)
-  - [`boxlite kill`](#boxlite-kill)
-  - [`boxlite signal`](#boxlite-signal)
-  - [`boxlite create`](#boxlite-create)
-  - [`boxlite list`](#boxlite-list)
-  - [`boxlite rm`](#boxlite-rm)
-  - [`boxlite start`](#boxlite-start)
-  - [`boxlite stop`](#boxlite-stop)
-  - [`boxlite restart`](#boxlite-restart)
-  - [`boxlite pull`](#boxlite-pull)
-  - [`boxlite images`](#boxlite-images)
-  - [`boxlite inspect`](#boxlite-inspect)
-  - [`boxlite cp`](#boxlite-cp)
-  - [`boxlite info`](#boxlite-info)
-  - [`boxlite logs`](#boxlite-logs)
-  - [`boxlite stats`](#boxlite-stats)
-  - [`boxlite network tunnel`](#boxlite-network-tunnel)
-  - [`boxlite network inbound / outbound`](#boxlite-network-inbound--outbound)
-  - [`boxlite ssh`](#boxlite-ssh)
-  - [`boxlite agent`](#boxlite-agent)
-  - [`boxlite serve`](#boxlite-serve)
-  - [`boxlite mount`](#boxlite-mount)
-  - [`boxlite volume`](#boxlite-volume)
-  - [`boxlite domain`](#boxlite-domain)
-  - [`boxlite completion`](#boxlite-completion)
+- [Commands](#commands), listed by group in the table below
 - [Shared Flag Groups](#shared-flag-groups)
 - [Volume Mount Syntax](#volume-mount-syntax)
 - [Port Publish Syntax](#port-publish-syntax)
@@ -57,6 +21,17 @@ For a quick start, see [`src/cli/README.md`](../../../src/cli/README.md).
 - [Configuration File](#configuration-file)
 - [Exit Codes](#exit-codes)
 - [See Also](#see-also)
+
+Commands by group:
+
+| Group | Commands |
+| --- | --- |
+| Cloud and accounts | [`app`](#boxlite-app), [`api`](#boxlite-api), [`context`](#boxlite-context), [`auth login`](#boxlite-auth-login), [`auth logout`](#boxlite-auth-logout), [`auth status`](#boxlite-auth-status), [`auth whoami`](#boxlite-auth-whoami), [`secret`](#boxlite-secret) |
+| Run and manage boxes | [`run`](#boxlite-run), [`exec`](#boxlite-exec), [`top`](#boxlite-top), [`attach`](#boxlite-attach), [`kill`](#boxlite-kill), [`signal`](#boxlite-signal), [`create`](#boxlite-create), [`list`](#boxlite-list), [`rm`](#boxlite-rm), [`start`](#boxlite-start), [`stop`](#boxlite-stop), [`restart`](#boxlite-restart) |
+| Images and files | [`pull`](#boxlite-pull), [`images`](#boxlite-images), [`cp`](#boxlite-cp), [`mount`](#boxlite-mount), [`volume`](#boxlite-volume) |
+| Inspect | [`inspect`](#boxlite-inspect), [`info`](#boxlite-info), [`logs`](#boxlite-logs), [`stats`](#boxlite-stats) |
+| Network and access | [`network tunnel`](#boxlite-network-tunnel), [`network inbound / outbound`](#boxlite-network-inbound--outbound), [`ssh`](#boxlite-ssh), [`domain`](#boxlite-domain) |
+| Agents, server and shell | [`agent`](#boxlite-agent), [`serve`](#boxlite-serve), [`completion`](#boxlite-completion) |
 
 ---
 
@@ -172,6 +147,7 @@ Commands without shared options omit the global section.
 |----------|---------|-------------|
 | `BOXLITE_HOME` | `--home` | Runtime data, credentials, and context preferences; equivalent to `--home` |
 | `BOXLITE_REST_URL` | `--url` | REST server endpoint; equivalent to `--url` |
+| `BOXLITE_TELEMETRY_URL` | local reporting | Full HTTP or HTTPS receiver URL. Overrides `endpoint` in the user's telemetry `config.json`. |
 | `BOXLITE_API_KEY` | REST runtime | Long-lived API key sent as `Authorization: Bearer`. Overrides any stored credentials. |
 | `BOXLITE_CONTEXT` | context selection | Override the saved current context |
 | `BOXLITE_PROFILE` | context selection | Legacy fallback when `BOXLITE_CONTEXT` is unset or empty |

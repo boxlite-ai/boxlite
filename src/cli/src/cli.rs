@@ -64,7 +64,13 @@ where
 // ============================================================================
 
 #[derive(Parser, Debug)]
-#[command(name = "boxlite", author, version, about = "BoxLite CLI")]
+#[command(
+    name = "boxlite",
+    author,
+    version,
+    about = "BoxLite CLI",
+    after_help = "Usage reporting is on by default. Set BOXLITE_TELEMETRY=off or DO_NOT_TRACK=1 to opt out."
+)]
 pub struct Cli {
     #[command(flatten, next_help_heading = "Global options")]
     pub global: GlobalFlags,
@@ -1208,10 +1214,14 @@ impl GlobalFlags {
         &self,
         options: BoxliteOptions,
     ) -> anyhow::Result<BoxliteRuntime> {
-        RuntimeBuilder::new(options)
-            .with_features(self.experimental_features.clone())
+        self.runtime_builder(options)
+            .with_sdk(boxlite::telemetry::Sdk::Cli)
             .build()
             .map_err(Into::into)
+    }
+
+    pub(crate) fn runtime_builder(&self, options: BoxliteOptions) -> RuntimeBuilder {
+        RuntimeBuilder::new(options).with_features(self.experimental_features.clone())
     }
 
     /// Whether this invocation talks to a server rather than the embedded
@@ -1233,7 +1243,9 @@ impl GlobalFlags {
 
     pub fn create_runtime(&self) -> anyhow::Result<BoxliteRuntime> {
         match self.rest_options()? {
-            Some(opts) => BoxliteRuntime::rest(opts).map_err(Into::into),
+            Some(opts) => {
+                BoxliteRuntime::rest_for(opts, boxlite::telemetry::Sdk::Cli).map_err(Into::into)
+            }
             None => {
                 // No URL anywhere → local runtime, unchanged behavior.
                 let options = self.resolve_runtime_options()?;

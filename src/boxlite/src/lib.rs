@@ -21,6 +21,8 @@ pub mod net;
 pub mod pipeline;
 pub mod runtime;
 pub mod system_check;
+#[doc(hidden)]
+pub mod telemetry;
 pub mod util;
 pub mod vmm;
 

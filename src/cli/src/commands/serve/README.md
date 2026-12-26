@@ -28,7 +28,7 @@ let rt = BoxliteRuntime::rest(BoxliteRestOptions::new("http://localhost:8100"))?
 execute(ServeArgs, GlobalFlags)
   │
   ├─ GlobalFlags::resolve_runtime_options() — resolve local runtime settings
-  ├─ GlobalFlags::create_runtime_with_options()
+  ├─ GlobalFlags::runtime_builder().with_sdk(Sdk::Serve).build()
   │                                          — build local BoxliteRuntime
   │
   ├─ Arc::new(AppState { runtime, boxes, executions,

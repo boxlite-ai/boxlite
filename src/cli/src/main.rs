@@ -68,6 +68,9 @@ fn main() {
 /// status. Errors print their cause chain and return one without exiting early.
 async fn run_cli(mut cli: Cli) -> i32 {
     let initialization = contexts::initialize(&mut cli);
+    if initialization.is_ok() {
+        show_usage_notice(&cli);
+    }
     if let cli::Commands::App(args) = cli.command {
         let json = args.json;
         if let Err(error) = initialization {
@@ -325,6 +328,35 @@ where
             .with_filter(build_filter(debug, "info", rust_log))
             .boxed(),
     )
+}
+
+const USAGE_NOTICE: &str = concat!(
+    "BoxLite reports daily usage and sampled Box operations by default to telemetry.boxlite.ai ",
+    "or your configured receiver. The same random user UUID covers local and Cloud clients. ",
+    "Daily activity includes client OS, architecture, available time zone and detected WSL2. ",
+    "The service stores full exit IP, country, subdivision, city and city coordinates without a fixed expiry. ",
+    "Guest command text, arguments and output stay local. Set BOXLITE_TELEMETRY=off or DO_NOT_TRACK=1 ",
+    "to opt out."
+);
+
+fn show_usage_notice(cli: &Cli) {
+    use std::io::IsTerminal;
+    if matches!(cli.command, cli::Commands::Completion(_))
+        || !std::io::stderr().is_terminal()
+        || !std::io::stdout().is_terminal()
+        || std::env::var_os("CI").is_some()
+        || std::env::args_os().any(|s| {
+            matches!(
+                s.to_str(),
+                Some("--quiet" | "-q" | "--json" | "--format" | "--format=json")
+            )
+        })
+    {
+        return;
+    }
+    if boxlite::telemetry::usage::claim_notice().unwrap_or(false) {
+        eprintln!("{USAGE_NOTICE}");
+    }
 }
 
 #[cfg(test)]

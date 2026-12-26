@@ -1992,7 +1992,10 @@ mod tests {
             }
             requests
         });
-        let handle = crate::litebox::NetworkHandle::new(Arc::new(rest_box_for(port, "policy-box")));
+        let handle = crate::litebox::NetworkHandle::new(
+            Arc::new(rest_box_for(port, "policy-box")),
+            &Default::default(),
+        );
         handle
             .update_inbound(InboundNetworkConfig {
                 mode: NetworkMode::Enabled,
@@ -4268,7 +4271,10 @@ mod tests {
             }
         });
 
-        let network = crate::litebox::NetworkHandle::new(Arc::new(rest_box_for(port, "tun-box")));
+        let network = crate::litebox::NetworkHandle::new(
+            Arc::new(rest_box_for(port, "tun-box")),
+            &Default::default(),
+        );
         let tunnel = network
             .tunnel(LOCAL_3000.parse().unwrap(), TunnelOptions::default())
             .await
@@ -4334,7 +4340,10 @@ mod tests {
                     return (head, body);
                 }
             });
-            let network = crate::litebox::NetworkHandle::new(Arc::new(rest_box_for(port, "box1")));
+            let network = crate::litebox::NetworkHandle::new(
+                Arc::new(rest_box_for(port, "box1")),
+                &Default::default(),
+            );
             network
                 .tunnel(LOCAL_3000.parse().unwrap(), options.unwrap_or_default())
                 .await
@@ -4422,7 +4431,7 @@ mod tests {
             &BoxliteRestOptions::new(format!("http://127.0.0.1:{port}")).with_api_key("owner-key"),
         )
         .unwrap();
-        let network = crate::litebox::NetworkHandle::new(Arc::new(rest_box));
+        let network = crate::litebox::NetworkHandle::new(Arc::new(rest_box), &Default::default());
         let tunnel = network
             .tunnel(
                 LOCAL_3000.parse().unwrap(),
@@ -4752,7 +4761,10 @@ mod tests {
             "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
         );
 
-        let network = crate::litebox::NetworkHandle::new(Arc::new(rest_box_for(port, "tun-box")));
+        let network = crate::litebox::NetworkHandle::new(
+            Arc::new(rest_box_for(port, "tun-box")),
+            &Default::default(),
+        );
         network.revoke_tunnel(3000).await.unwrap();
 
         let head = tokio::time::timeout(std::time::Duration::from_secs(5), server)
@@ -4776,7 +4788,10 @@ mod tests {
             "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         );
 
-        let network = crate::litebox::NetworkHandle::new(Arc::new(rest_box_for(port, "gone-box")));
+        let network = crate::litebox::NetworkHandle::new(
+            Arc::new(rest_box_for(port, "gone-box")),
+            &Default::default(),
+        );
         let err = network
             .revoke_tunnel(3000)
             .await

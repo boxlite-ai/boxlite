@@ -70,6 +70,9 @@ The BoxLite Python SDK provides a Pythonic API for creating and managing isolate
 
 ## Installation
 
+Usage reporting is on by default across backends. Set `BOXLITE_TELEMETRY=off`
+before using BoxLite to disable it. See [what is sent and how to opt out](../../docs/concepts/telemetry.md).
+
 ```bash
 pip install boxlite
 ```

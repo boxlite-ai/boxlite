@@ -129,6 +129,7 @@ trait AgentBackend: Send + Sync + std::fmt::Debug {
 /// Box-owned agent namespace, obtained from [`crate::LiteBox::agents`].
 #[derive(Clone)]
 pub struct Agents {
+    usage: crate::telemetry::usage::Usage,
     box_backend: Arc<dyn BoxBackend>,
     network_backend: Arc<dyn BoxNetworkBackend>,
     #[cfg(feature = "test-support")]
@@ -147,12 +148,14 @@ impl std::fmt::Debug for Agents {
 /// Box-owned agent instance with its conversation.
 #[derive(Debug, Clone)]
 pub struct Agent {
+    usage: crate::telemetry::usage::Usage,
     backend: Arc<dyn AgentBackend>,
 }
 
 /// One submitted task.
 #[derive(Debug, Clone)]
 pub struct AgentTurn {
+    usage: crate::telemetry::usage::Usage,
     backend: Arc<dyn AgentBackend>,
     state: AgentTurnState,
 }
@@ -161,8 +164,10 @@ impl Agents {
     pub(crate) fn new(
         box_backend: Arc<dyn BoxBackend>,
         network_backend: Arc<dyn BoxNetworkBackend>,
+        usage: &crate::telemetry::usage::Usage,
     ) -> Self {
         Self {
+            usage: usage.clone(),
             box_backend,
             network_backend,
             #[cfg(feature = "test-support")]
@@ -182,6 +187,12 @@ impl Agents {
     /// Select `"opencode"` for the managed OpenCode service or `"codex"`
     /// for a Box whose Runner prepared the Codex app-server.
     pub async fn create(&self, agent: &str, options: AgentCreateOptions) -> BoxliteResult<Agent> {
+        let mut agent = self.create_inner(agent, options).await?;
+        self.usage.count(&["agent.create"]);
+        agent.usage = self.usage.clone();
+        Ok(agent)
+    }
+    async fn create_inner(&self, agent: &str, options: AgentCreateOptions) -> BoxliteResult<Agent> {
         #[cfg(feature = "test-support")]
         if self.test_backend {
             return Ok(Agent::for_test());
@@ -210,6 +221,12 @@ impl Agents {
 
     /// Look up an agent without replaying work.
     pub async fn get(&self, agent_id: &str) -> BoxliteResult<Agent> {
+        let mut agent = self.get_inner(agent_id).await?;
+        self.usage.count(&["agent.get"]);
+        agent.usage = self.usage.clone();
+        Ok(agent)
+    }
+    async fn get_inner(&self, agent_id: &str) -> BoxliteResult<Agent> {
         #[cfg(feature = "test-support")]
         if self.test_backend {
             return Ok(Agent::for_test());
@@ -313,6 +330,7 @@ impl Agent {
 
     fn new(backend: impl AgentBackend + 'static) -> Self {
         Self {
+            usage: Default::default(),
             backend: Arc::new(backend),
         }
     }
@@ -329,29 +347,40 @@ impl Agent {
 
     /// Stop admissions and close the agent loop.
     pub async fn close(&self, options: AgentControlOptions) -> BoxliteResult<()> {
-        self.backend.close(&options).await
+        self.backend
+            .close(&options)
+            .await
+            .inspect(|_| self.usage.count(&["agent.close"]))
     }
 
     /// Submit text. The default `queue` mode waits until the agent is idle.
     pub async fn send(&self, text: &str, options: AgentSendOptions) -> BoxliteResult<AgentTurn> {
         let state = self.backend.send(text, &options).await?;
+        self.usage.count(&["agent.send"]);
         Ok(self.turn(state))
     }
 
     /// Look up a turn without executing it.
     pub async fn get_turn(&self, turn_id: &str) -> BoxliteResult<AgentTurn> {
         let state = self.backend.turn(turn_id).await?;
+        self.usage.count(&["turn.get"]);
         Ok(self.turn(state))
     }
 
     /// Open the agent's live events; events emitted before opening are not replayed.
     pub async fn events(&self, options: AgentEventsOptions) -> BoxliteResult<AgentEventStream> {
-        self.backend.events(&options).await
+        self.backend
+            .events(&options)
+            .await
+            .inspect(|_| self.usage.count(&["agent.events"]))
     }
 
     /// Read outstanding questions and permissions.
     pub async fn requests(&self) -> BoxliteResult<Vec<AgentRequest>> {
-        self.backend.requests().await
+        self.backend
+            .requests()
+            .await
+            .inspect(|_| self.usage.count(&["agent.requests"]))
     }
 
     /// Answer a typed request; a terminal question may create an answering turn.
@@ -361,13 +390,17 @@ impl Agent {
         response: AgentResponse,
         options: AgentControlOptions,
     ) -> BoxliteResult<AgentTurn> {
+        let keys = crate::telemetry::usage::options::respond(&response);
         let state = self.backend.respond(request_id, response, &options).await?;
+        self.usage.count(keys);
         Ok(self.turn(state))
     }
 
     /// Read a consistent snapshot.
     pub fn state(&self) -> BoxliteResult<AgentState> {
-        self.backend.state()
+        self.backend
+            .state()
+            .inspect(|_| self.usage.count(&["agent.state"]))
     }
 
     /// Read the agent's state now: its status, the running turn, queued turns
@@ -386,16 +419,19 @@ impl Agent {
 
     /// Read the configuration the agent reported when this handle was obtained.
     pub fn config(&self) -> BoxliteResult<AgentConfig> {
+        self.usage.count(&["agent.config"]);
         Ok(self.backend.config().clone())
     }
 
     /// Read adapter guarantees and limits.
     pub fn capabilities(&self) -> BoxliteResult<AgentCapabilities> {
+        self.usage.count(&["agent.capabilities"]);
         Ok(self.backend.capabilities())
     }
 
     fn turn(&self, state: AgentTurnState) -> AgentTurn {
         AgentTurn {
+            usage: self.usage.clone(),
             backend: Arc::clone(&self.backend),
             state,
         }
@@ -419,6 +455,7 @@ impl AgentTurn {
                 );
                 if let Some(result) = state.result {
                     if has_known_outcome && state.status == result.status {
+                        self.usage.count(&["turn.wait"]);
                         return Ok(result);
                     }
                     return Err(BoxliteError::InvalidState(format!(
@@ -450,7 +487,10 @@ impl AgentTurn {
 
     /// Open this turn's view of the agent's events.
     pub async fn events(&self, options: AgentEventsOptions) -> BoxliteResult<AgentEventStream> {
-        self.backend.turn_events(&self.state.id, &options).await
+        self.backend
+            .turn_events(&self.state.id, &options)
+            .await
+            .inspect(|_| self.usage.count(&["turn.events"]))
     }
 
     /// Steer this turn, never silently queue a new one.
@@ -459,16 +499,23 @@ impl AgentTurn {
         text: &str,
         options: AgentControlOptions,
     ) -> BoxliteResult<AgentSteeringReceipt> {
-        self.backend.steer(&self.state.id, text, &options).await
+        self.backend
+            .steer(&self.state.id, text, &options)
+            .await
+            .inspect(|_| self.usage.count(&["turn.steer"]))
     }
 
     /// Confirm interruption of this agent loop, not background processes in the Box.
     pub async fn interrupt(&self, options: AgentControlOptions) -> BoxliteResult<()> {
-        self.backend.interrupt(&self.state.id, &options).await
+        self.backend
+            .interrupt(&self.state.id, &options)
+            .await
+            .inspect(|_| self.usage.count(&["turn.interrupt"]))
     }
 
     /// Read the snapshot taken when this handle was obtained.
     pub fn state(&self) -> BoxliteResult<AgentTurnState> {
+        self.usage.count(&["turn.state"]);
         Ok(self.state.clone())
     }
 }
