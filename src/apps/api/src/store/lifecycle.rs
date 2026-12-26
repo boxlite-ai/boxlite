@@ -169,6 +169,16 @@ impl LifecycleStore {
     }
 
     pub async fn intend(&self, op: &Operation) -> ResultOf<()> {
+        // No INSERT can reach the primary until acquisition succeeds. Once
+        // execution starts, a lost reply must leave the intent recoverable.
+        let mut connection = self.db.pool().acquire().await.map_err(|error| {
+            tracing::warn!(
+                operation = op.id,
+                pool_timeout = matches!(error, sqlx::Error::PoolTimedOut),
+                "could not acquire a connection for lifecycle intent"
+            );
+            UNAVAILABLE
+        })?;
         let inserted = sqlx::query(
             "INSERT INTO box_lifecycle_intent
                 (org_id,box_id,operation_id,creation_operation_id,desired_state,target_version,request_hash,
@@ -183,7 +193,7 @@ impl LifecycleStore {
         ).bind(&op.org).bind(&op.box_id).bind(&op.id).bind(&op.creation)
             .bind(desired(op.action)?).bind(number(op.version)?).bind(&op.hash).bind(number(op.owner)?)
             .bind(op.instance.is_empty() && matches!(op.action,Action::Stop|Action::Delete))
-            .execute(self.db.pool()).await.map_err(|_|UNKNOWN)?;
+            .execute(&mut *connection).await.map_err(|_|UNKNOWN)?;
         if inserted.rows_affected() != 1 {
             return Err(CONFLICT);
         }

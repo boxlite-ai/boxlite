@@ -1,5 +1,5 @@
 use super::Cache;
-use crate::{Action, ApiError, CONFLICT, INVALID, ResultOf, UNKNOWN, now};
+use crate::{Action, ApiError, CONFLICT, INVALID, ResultOf, UNAVAILABLE, UNKNOWN, now};
 use cp_contracts::{
     redis::{HashRecord, Key},
     scheduling::CreateOperation,
@@ -152,6 +152,12 @@ impl Operation {
         self.target.as_ref().ok_or(UNKNOWN)
     }
 
+    // A 503 alone cannot distinguish an unsent intent from a capacity rejection.
+    pub fn reject_unavailable(&mut self) {
+        self.status = UNAVAILABLE.status;
+        self.body = serde_json::json!({"code": UNAVAILABLE.code});
+    }
+
     pub fn replay(&self, org: &str, hash: &str) -> ResultOf<Value> {
         let original = self.recovery.as_ref();
         if self.org != org || original.map_or(&self.hash, |r| &r.hash) != hash {
@@ -167,6 +173,7 @@ impl Operation {
                     503 if original.is_some() || self.result_version > 0 => {
                         Err(ApiError::new(503, "startup_failed"))
                     }
+                    503 if self.body["code"] == UNAVAILABLE.code => Err(UNAVAILABLE),
                     503 => Err(NO_CAPACITY),
                     _ => Err(ApiError::new(502, "runner_operation_failed")),
                 }

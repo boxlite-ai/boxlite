@@ -423,12 +423,15 @@ impl Core {
         }
         self.ops.save(&mut op, Phase::Waiting).await?;
         if let Err(error) = self.lifecycle.intend(&op).await {
-            if error.status == 409 {
+            if error.code == UNAVAILABLE.code {
+                op.reject_unavailable();
+            } else if error.status == 409 {
                 op.status = 409;
-                self.ops.save(&mut op, Phase::Done).await?;
-                return op.replay(&op.org, &op.hash);
+            } else {
+                return Err(error);
             }
-            return Err(error);
+            self.ops.save(&mut op, Phase::Done).await?;
+            return op.replay(&op.org, &op.hash);
         }
         if op.instance.is_empty() {
             self.ops.save(&mut op, Phase::Following).await?;
