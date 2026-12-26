@@ -69,7 +69,9 @@ def staged(message):
 def history(base, head, *, pr_merge=None):
     if not all(re.fullmatch("[0-9a-f]{40}", x) and x != "0" * 40 for x in (base, head)):
         raise ValueError("invalid commit range")
-    git("merge-base", "--is-ancestor", base, head)
+    # GitHub may refresh the merge ref after the event's base SHA was recorded.
+    # Validate the base side of the merge, but scan from the original base.
+    git("merge-base", "--is-ancestor", base, head + "^1" if head == pr_merge else head)
     revs = base + ".." + head
     messages = []
     for commit in git("rev-list", revs).splitlines():
@@ -78,7 +80,7 @@ def history(base, head, *, pr_merge=None):
         parents = parent_ids.split()
         # GitHub chooses the author on refs/pull/<number>/merge.
         synthetic = (commit.decode() == head == pr_merge and
-                     len(parents) == 2 and parents[0] == base.encode())
+                     len(parents) == 2 and parents[1] != base.encode())
         metadata(author, committer, message, synthetic_merge=synthetic)
         inspect(git("show", "-s", "--format=%an%n%cn", commit))
         messages.append(message)

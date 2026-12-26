@@ -22,9 +22,11 @@ The existing API client drift workflow continues to check external schemas.
 For `milion-boxes` pull requests, GitHub creates a temporary merge commit
 on `refs/pull/<number>/merge`. Only its author email is exempt from the
 GitHub noreply rule. The checkout must match the event SHA and have exactly
-two parents, with the PR base first. The committer, message, merged changes
-and all contributor commits still undergo the usual checks. Pushes and
-manual checks require noreply addresses even on merge commits.
+two parents. The first parent must equal or descend from the event's base
+commit. If the base branch advanced, the scan still starts at the original
+base so it covers the intervening commits. The committer, message, merged
+changes and all contributor commits still undergo the usual checks. Pushes
+and manual checks require noreply addresses even on merge commits.
 
 ## Next-pool tests
 

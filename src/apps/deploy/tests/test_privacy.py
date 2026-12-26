@@ -2,6 +2,7 @@
 import contextlib
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 from unittest import TestCase
 from unittest.mock import patch
@@ -43,6 +44,21 @@ class PullRequestPrivacy(TestCase):
         self.check(self.merge)
         self.assertIn(b"Synthetic merge", self.scan.call_args_list[0].kwargs["data"])
         self.scan.assert_called_with("git", "--log-opts=-m --full-history " + self.base + ".." + self.merge)
+
+    def test_merge_can_include_new_base_commits_after_the_event_base(self):
+        updated = self.commit(self.base, message="New base commit")
+        merge = self.commit(updated, self.tip, author=PERSON)
+        self.check(merge)
+        self.assertIn(b"New base commit", self.scan.call_args_list[0].kwargs["data"])
+        self.scan.assert_called_with("git", "--log-opts=-m --full-history " + self.base + ".." + merge)
+        private = self.commit(self.base, author=PERSON, message="New base commit")
+        with self.assertRaisesRegex(ValueError, "noreply"):
+            self.check(self.commit(private, self.tip, author=PERSON))
+
+    def test_event_base_must_be_in_the_first_parents_history(self):
+        unrelated = self.commit(message="Unrelated root")
+        with self.assertRaises((subprocess.CalledProcessError, ValueError)):
+            self.check(self.commit(unrelated, self.tip, author=PERSON))
 
     def test_only_the_current_pr_merge_qualifies(self):
         for env in (dict(GITHUB_EVENT_NAME="push"), dict(GITHUB_EVENT_NAME="workflow_dispatch"),
