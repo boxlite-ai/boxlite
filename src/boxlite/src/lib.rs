@@ -75,6 +75,10 @@ pub use runtime::advanced_options::{
     AdvancedBoxOptions, ContainerCapabilities, HealthCheckOptions, NetworkRateLimit,
     ResourceLimits, SecurityOptions,
 };
+pub use runtime::app_snapshot::{
+    AppSnapshotConfig, AppSnapshotProfile, DEFAULT_WARMUP_TIMEOUT_SECS, PrepareAppSnapshotsOptions,
+    PreparedAppSnapshot,
+};
 pub use runtime::options::{
     BoxArchive, BoxOptions, BoxliteOptions, CloneOptions, CreateBoxOptions, ExportOptions,
     ImageRegistry, ImageRegistryAuth, ImageRegistryProxy, InboundNetworkConfig, NetworkMode,

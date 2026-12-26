@@ -66,6 +66,46 @@ without calling `fsync`, so box startup does not wait for a disk flush. The OS
 page cache retains completed writes across an application crash, but a host crash
 or power loss before writeback can lose the new header.
 
+## Application snapshot COW chains
+
+Boxes fast-restored from an application snapshot template (see
+[Native VMM engine](../guides/native-vmm.md#application-level-snapshot-fast-create))
+use a three-layer copy-on-write chain for the container root disk (`vda`):
+
+```text
+boxes/{box-id}/disks/disk.qcow2                    # Per-box writable COW layer
+  └─▶ app-snapshots/roots/{key}-{gen_uuid}.qcow2   # Immutable generation layer (mode 0400)
+        └─▶ images/disk-images/{base}.ext4         # Shared immutable image ext4 base
+```
+
+- The immutable intermediate layer `app-snapshots/roots/{key}-{gen_uuid}.qcow2`
+  is captured and published only by explicit template preparation
+  (`prepare_app_snapshots*()`). After a temporary builder box completes cold
+  boot and any configured `warmup_cmd` succeeds, BoxLite runs
+  `quiesce -> thaw -> pause` (verifying `thawed >= frozen`), saves VMM state
+  and memory, copies the builder box's `disk.qcow2` to a temporary staging file
+  in the builder's temp directory, resumes the VM, and only after a successful
+  resume publishes the layer atomically into `roots/` before tearing the builder
+  box down. The published layer therefore captures both container startup and
+  `warmup_cmd` writes.
+- Each restored box writes only to its own `disks/disk.qcow2`; the immutable
+  generation disk referenced by `meta.json`'s `root_qcow2_file` and the base
+  ext4 image stay read-only and shared across instances.
+- Replacing a corrupted `app-snapshots/{key}/` directory or changing
+  `warmup_cmd` (which produces a new key) never deletes older generation files
+  under `app-snapshots/roots/`. Existing stopped boxes keep their recorded
+  backing file intact and continue to restart safely.
+- Diskless native application-snapshot boxes boot from the built-in initramfs
+  embedded in `boxlite-shim` with no `/dev/vdb` guest rootfs disk; when a
+  template metadata record carries optional `guest_rootfs_path` /
+  `guest_rootfs_bytes`, restore validation verifies that file exists with the
+  recorded byte length.
+- Because stopped restored boxes keep their `app-snapshots/roots/{key}-{gen_uuid}.qcow2`
+  file as their backing layer, remove those boxes before deleting the template
+  root or its `roots/` directory. See
+  [File formats](../reference/file-formats.md#application-snapshot-templates)
+  for the template layout.
+
 ## Online disk snapshots
 
 A local libkrun box can take a snapshot of its managed ext4 container disk while it runs.

@@ -31,6 +31,7 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             transport,
             ready_listener,
             skip_guest_wait,
+            skip_ready_wait,
             is_checkpoint_restore,
             shim_pid,
             exit_file,
@@ -59,8 +60,12 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             // of a box idle for days; re-ensuring here (cheap, idempotent)
             // covers reattach, where FilesystemTask::prepare never runs.
             layout.sockets().ensure()?;
-            // Reattach and checkpoint restore have no ready listener.
-            let ready_listener = if ctx.skip_guest_wait || ctx.checkpoint_restore {
+            // Reattach, checkpoint restore, and already-verified app snapshot
+            // restores have no ready listener left to wait on.
+            let ready_listener = if ctx.skip_guest_wait
+                || ctx.skip_ready_wait
+                || ctx.checkpoint_restore
+            {
                 None
             } else {
                 Some(ctx.ready_listener.take().ok_or_else(|| {
@@ -71,6 +76,7 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
                 ctx.config.transport(),
                 ready_listener,
                 ctx.skip_guest_wait,
+                ctx.skip_ready_wait,
                 ctx.checkpoint_restore,
                 ctx.guard.vm_pid(),
                 exit_file,
@@ -83,6 +89,13 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             // Skip for reattach (Running status) - guest already signaled ready at boot
             tracing::debug!(box_id = %box_id, "Skipping guest ready wait (reattach)");
             GuestSession::new(transport)
+        } else if skip_ready_wait {
+            // VmmSpawnTask already waited on ready.sock for an app snapshot restore;
+            // preconnect immediately so the gRPC channel is warm.
+            tracing::debug!(box_id = %box_id, "Skipping duplicate ready wait (app snapshot restore)");
+            let session = GuestSession::new(transport);
+            session.preconnect();
+            session
         } else if is_checkpoint_restore {
             // Restored guests do not emit a cold-boot ready signal on ready.sock.
             // Poll Guest.Ping over box.sock instead, racing against shim exit.
@@ -186,7 +199,7 @@ pub(super) fn bind_ready_listener(ready_transport: &BoxTransport) -> BoxliteResu
 /// 1. Guest connects to ready socket (success)
 /// 2. Shim process exits unexpectedly (fast failure with diagnostic)
 /// 3. `timeout` expires (slow failure fallback with on-host evidence)
-async fn wait_for_guest_ready(
+pub(super) async fn wait_for_guest_ready(
     listener: UnixListener,
     shim_pid: Option<u32>,
     exit_file: &Path,
@@ -628,6 +641,18 @@ pub(super) mod tests {
         Box::new(GuestConnectTask).run(ctx).await.unwrap();
         let acc = tokio::time::timeout(Duration::from_millis(150), listener.accept()).await;
         assert!(acc.is_err(), "reattach must not preconnect");
+    }
+
+    #[tokio::test]
+    async fn test_guest_connect_skip_ready_wait_preconnects_without_ready_listener() {
+        let (_dir, ctx, _guard, [_, guest]) = test_connect_ctx(false);
+        ctx.lock().await.skip_ready_wait = true;
+        let listener = tokio::net::UnixListener::bind(&guest).unwrap();
+        Box::new(GuestConnectTask).run(ctx.clone()).await.unwrap();
+        let acc = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await;
+        acc.expect("skip_ready_wait must preconnect immediately")
+            .unwrap();
+        assert!(ctx.lock().await.guest_session.take().is_some());
     }
 
     /// When the shim process dies (invalid PID), the death branch fires

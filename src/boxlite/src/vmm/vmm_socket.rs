@@ -887,15 +887,8 @@ pub(super) fn exchange_for_run(
     exchange_checked(&path, op, directory, timeout, Some(identity))
 }
 
-fn exchange_checked(
-    path: &Path,
-    op: ControlOp,
-    directory: Option<&File>,
-    timeout: Duration,
-    identity: Option<&super::VmIdentity>,
-) -> io::Result<ControlResponse> {
-    let deadline = std::time::Instant::now() + timeout;
-    let (route, body, max_body) = match op {
+fn encode_control_op(op: ControlOp) -> io::Result<(&'static str, Vec<u8>, usize)> {
+    Ok(match op {
         ControlOp::Vcpus { target } => (
             CPU_PATH,
             serde_json::to_vec(&CpuRequest { target })?,
@@ -919,8 +912,96 @@ fn exchange_checked(
         ),
         #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
         op => (MOUNT_PATH, serde_json::to_vec(&op)?, MAX_MOUNT_BODY),
-    };
+    })
+}
+
+fn exchange_checked(
+    path: &Path,
+    op: ControlOp,
+    directory: Option<&File>,
+    timeout: Duration,
+    identity: Option<&super::VmIdentity>,
+) -> io::Result<ControlResponse> {
+    let deadline = std::time::Instant::now() + timeout;
+    let (route, body, max_body) = encode_control_op(op)?;
     exchange_blocking_http(path, route, body, max_body, directory, deadline, identity)
+}
+
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+const CONNECT_RETRY_INITIAL: Duration = Duration::from_millis(5);
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+const CONNECT_RETRY_MAX: Duration = Duration::from_millis(50);
+
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+fn exchange_retry_with<F>(timeout: Duration, mut attempt: F) -> io::Result<ControlResponse>
+where
+    F: FnMut(std::time::Instant) -> io::Result<ControlResponse>,
+{
+    let deadline = std::time::Instant::now() + timeout;
+    let mut backoff = CONNECT_RETRY_INITIAL;
+    loop {
+        match attempt(deadline) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    return Err(error);
+                };
+                if remaining <= backoff {
+                    if !remaining.is_zero() {
+                        std::thread::sleep(remaining);
+                    }
+                    return Err(error);
+                }
+                std::thread::sleep(backoff);
+                if std::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
+                backoff = (backoff * 2).min(CONNECT_RETRY_MAX);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Same as [`exchange`], retrying transient `NotFound`/`ConnectionRefused`
+/// errors while a freshly spawned shim is still binding `vmm.sock`.
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+#[allow(dead_code)]
+pub(crate) fn exchange_retry(
+    path: &Path,
+    op: ControlOp,
+    directory: Option<&File>,
+    timeout: Duration,
+) -> io::Result<ControlResponse> {
+    let (route, body, max_body) = encode_control_op(op)?;
+    exchange_retry_with(timeout, |deadline| {
+        exchange_blocking_http(
+            path,
+            route,
+            body.clone(),
+            max_body,
+            directory,
+            deadline,
+            None,
+        )
+    })
 }
 
 fn exchange_blocking_http(
@@ -968,6 +1049,128 @@ fn exchange_blocking_http(
     })
 }
 
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+fn map_control_error(error: ControlError) -> BoxliteError {
+    match error {
+        ControlError::Unsupported(message) => BoxliteError::Unsupported(message),
+        ControlError::InvalidInput(message) => BoxliteError::InvalidArgument(message),
+        ControlError::InvalidState(message) => BoxliteError::InvalidState(message),
+        ControlError::TimedOut(message) => BoxliteError::Engine(format!("timed out: {message}")),
+        ControlError::PauseCancelled(message) => BoxliteError::Engine(message),
+        ControlError::Failed(message) | ControlError::ShimShutdown(message) => {
+            BoxliteError::Engine(message)
+        }
+        #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+        ControlError::Mount(errno) => BoxliteError::Engine(format!("mount control errno {errno}")),
+    }
+}
+
+/// Sends a [`VmCommand`] over `vmm.sock`, retrying transient socket bind races.
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+#[allow(dead_code)]
+pub(crate) async fn vm_command(
+    path: &Path,
+    command: VmCommand,
+    exchange_timeout: Duration,
+) -> boxlite_shared::BoxliteResult<VmReply> {
+    if exchange_timeout.is_zero() {
+        return Err(BoxliteError::InvalidArgument(
+            "invalid control timeout".into(),
+        ));
+    }
+    let sock_path = path.to_path_buf();
+    let response = tokio::task::spawn_blocking(move || {
+        exchange_retry(
+            &sock_path,
+            ControlOp::Vm { command },
+            None,
+            exchange_timeout,
+        )
+    })
+    .await
+    .map_err(|error| BoxliteError::Engine(format!("vm_command task failed: {error}")))?
+    .map_err(BoxliteError::from)?;
+    match response.map_err(map_control_error)? {
+        ControlReply::Vm(reply) => Ok(reply),
+        _ => Err(BoxliteError::Engine(format!(
+            "unexpected shim reply for {command:?}"
+        ))),
+    }
+}
+
+/// Pause the native VM via `vmm.sock`.
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+#[allow(dead_code)]
+pub(crate) async fn pause(
+    path: &Path,
+    exchange_timeout: Duration,
+) -> boxlite_shared::BoxliteResult<()> {
+    match vm_command(path, VmCommand::Pause, exchange_timeout).await? {
+        VmReply::Paused => Ok(()),
+        other => Err(BoxliteError::Engine(format!(
+            "unexpected shim reply for pause: {other:?}"
+        ))),
+    }
+}
+
+/// Timeout budget for synchronous checkpoint capture scaled by guest RAM size.
+///
+/// Assumes a conservative ~8 MiB/s floor plus 20s overhead, with a 30s minimum,
+/// so 512 MiB gets 84s and 8 GiB gets 1044s.
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+#[allow(dead_code)]
+pub(crate) fn snapshot_save_timeout(memory_mib: u32) -> Duration {
+    Duration::from_secs(30.max(u64::from(memory_mib) / 8 + 20))
+}
+
+/// Capture the paused native VM checkpoint via `vmm.sock`.
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+#[allow(dead_code)]
+pub(crate) async fn save(
+    path: &Path,
+    exchange_timeout: Duration,
+) -> boxlite_shared::BoxliteResult<()> {
+    match vm_command(path, VmCommand::Save, exchange_timeout).await? {
+        VmReply::Saved => Ok(()),
+        other => Err(BoxliteError::Engine(format!(
+            "unexpected shim reply for save: {other:?}"
+        ))),
+    }
+}
+
+/// Resume the paused native VM via `vmm.sock`.
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+#[allow(dead_code)]
+pub(crate) async fn resume(
+    path: &Path,
+    exchange_timeout: Duration,
+) -> boxlite_shared::BoxliteResult<()> {
+    match vm_command(path, VmCommand::Resume, exchange_timeout).await? {
+        VmReply::Resumed => Ok(()),
+        other => Err(BoxliteError::Engine(format!(
+            "unexpected shim reply for resume: {other:?}"
+        ))),
+    }
+}
+
 /// Sends a control operation to the shim with a deadline covering the whole exchange.
 #[cfg(test)]
 pub(crate) fn request(
@@ -981,18 +1184,7 @@ pub(crate) fn request(
             path.display()
         ))
     })?;
-    response.map_err(|error| match error {
-        ControlError::Unsupported(message) => BoxliteError::Unsupported(message),
-        ControlError::InvalidInput(message) => BoxliteError::InvalidArgument(message),
-        ControlError::InvalidState(message) => BoxliteError::InvalidState(message),
-        ControlError::TimedOut(message) => BoxliteError::Engine(format!("timed out: {message}")),
-        ControlError::PauseCancelled(message) => BoxliteError::Engine(message),
-        ControlError::Failed(message) | ControlError::ShimShutdown(message) => {
-            BoxliteError::Engine(message)
-        }
-        #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
-        ControlError::Mount(errno) => BoxliteError::Engine(format!("mount control errno {errno}")),
-    })
+    response.map_err(map_control_error)
 }
 
 #[cfg(test)]

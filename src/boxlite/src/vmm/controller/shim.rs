@@ -9,7 +9,7 @@ use crate::{
     BoxID,
     runtime::layout::{BoxFilesystemLayout, FilesystemLayout},
     util::{PidRecord, ProcessMonitor},
-    vmm::{InstanceSpec, VmHandle, VmIdentity, VmmKind, VmmResult},
+    vmm::{InstanceSpec, VmHandle, VmIdentity, VmmError, VmmKind, VmmResult},
 };
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
@@ -627,6 +627,7 @@ fn build_serializable_config(
         exit_file: config.exit_file.clone(),
         detach: config.detach,
         checkpoint_restore: config.checkpoint_restore.clone(),
+        signal_ready_on_restore: config.signal_ready_on_restore,
     }
 }
 
@@ -647,17 +648,72 @@ fn collect_extra_ro_paths(config: &InstanceSpec) -> Vec<PathBuf> {
     paths
 }
 
+/// Error returned by [`VmHandle::start_inner`] distinguishing failures where
+/// no shim remains running from failures where stopping a spawned shim failed.
+#[derive(Debug)]
+pub(crate) enum StartError {
+    /// Failed before shim spawn, or after the spawned shim was confirmed stopped.
+    Stopped(VmmError),
+    /// Shim was spawned, identity verification failed, and stopping it failed.
+    /// Callers must preserve the disk and PID file and avoid cold-boot fallback.
+    StopFailed { pid: u32, error: VmmError },
+}
+
+impl StartError {
+    pub(crate) fn into_vmm_error(self) -> VmmError {
+        match self {
+            Self::Stopped(error) | Self::StopFailed { error, .. } => error,
+        }
+    }
+}
+
+fn classify_post_spawn_stop(
+    pid: u32,
+    verify_error: BoxliteError,
+    exited_before_stop: bool,
+    layout: &BoxFilesystemLayout,
+    box_id: &str,
+    stop_result: Result<BoxliteResult<()>, tokio::task::JoinError>,
+) -> StartError {
+    match stop_result {
+        Ok(Ok(())) => {
+            if exited_before_stop {
+                let report = crate::litebox::CrashReport::from_exit_file(
+                    &layout.exit_file_path(),
+                    &layout.console_output_path(),
+                    &layout.stderr_file_path(),
+                    box_id,
+                    None,
+                );
+                StartError::Stopped(report.into_start_error().into())
+            } else {
+                StartError::Stopped(verify_error.into())
+            }
+        }
+        Ok(Err(stop_err)) => StartError::StopFailed {
+            pid,
+            error: stop_err.into(),
+        },
+        Err(join_err) => StartError::StopFailed {
+            pid,
+            error: join_err.into(),
+        },
+    }
+}
+
 impl VmHandle {
     /// A successful spawn does not imply guest readiness.
     pub async fn start(ctx: &ShimController, spec: InstanceSpec) -> VmmResult<Self> {
-        Self::start_inner(ctx, spec, None).await
+        Self::start_inner(ctx, spec, None)
+            .await
+            .map_err(StartError::into_vmm_error)
     }
 
     pub(crate) async fn start_restore(
         ctx: &ShimController,
         spec: InstanceSpec,
         permit: impl FnOnce(u32) -> BoxliteResult<()> + Send,
-    ) -> VmmResult<Self> {
+    ) -> Result<Self, StartError> {
         Self::start_inner(ctx, spec, Some(Box::new(permit))).await
     }
 
@@ -665,12 +721,17 @@ impl VmHandle {
         ctx: &ShimController,
         spec: InstanceSpec,
         permit: Option<super::spawn::BeforeWrite<'_>>,
-    ) -> VmmResult<Self> {
+    ) -> Result<Self, StartError> {
         if spec.box_id != ctx.box_id.as_str() || spec.engine != ctx.engine_type {
-            return Err(BoxliteError::InvalidArgument("invalid instance identity".into()).into());
+            return Err(StartError::Stopped(
+                BoxliteError::InvalidArgument("invalid instance identity".into()).into(),
+            ));
         }
-        spec.validate_capabilities()?;
-        let mut handler = ctx.spawn_inner(&spec, permit).await?;
+        spec.validate_capabilities().map_err(StartError::Stopped)?;
+        let mut handler = ctx
+            .spawn_inner(&spec, permit)
+            .await
+            .map_err(|e| StartError::Stopped(e.into()))?;
         let pid = handler.pid();
         let identity = VmIdentity {
             box_id: ctx.box_id.clone(),
@@ -682,19 +743,16 @@ impl VmHandle {
             },
         };
         if let Err(error) = identity.verify_strict() {
-            let exited = !crate::util::is_process_alive(pid);
-            tokio::task::spawn_blocking(move || handler.stop()).await??;
-            if exited {
-                let report = crate::litebox::CrashReport::from_exit_file(
-                    &ctx.layout.exit_file_path(),
-                    &ctx.layout.console_output_path(),
-                    &ctx.layout.stderr_file_path(),
-                    ctx.box_id.as_str(),
-                    None,
-                );
-                return Err(report.into_start_error().into());
-            }
-            return Err(error.into());
+            let exited_before_stop = !crate::util::is_process_alive(pid);
+            let stop_result = tokio::task::spawn_blocking(move || handler.stop()).await;
+            return Err(classify_post_spawn_stop(
+                pid,
+                error,
+                exited_before_stop,
+                &ctx.layout,
+                ctx.box_id.as_str(),
+                stop_result,
+            ));
         }
         tracing::debug!(pid, "VmHandle started shim");
         Ok(Self::new(identity, handler))
@@ -1002,6 +1060,92 @@ mod tests {
              log through `emit_redacted_box_config_trace` instead.\n  {}",
             offenders.join("\n  ")
         );
+    }
+
+    #[tokio::test]
+    async fn classify_post_spawn_stop_distinguishes_stopped_and_stop_failed() {
+        use crate::runtime::layout::FsLayoutConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = BoxFilesystemLayout::new(
+            dir.path().join("box"),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        std::fs::create_dir_all(layout.root()).unwrap();
+        std::fs::write(
+            layout.exit_file_path(),
+            r#"{"exit_code":1,"type":"error","message":"boom","error_kind":"unsupported"}"#,
+        )
+        .unwrap();
+
+        // Confirmed stop while alive -> Stopped with verify error.
+        let alive_stopped = classify_post_spawn_stop(
+            1234,
+            BoxliteError::InvalidState("shim identity mismatch".into()),
+            false,
+            &layout,
+            "test-box",
+            Ok(Ok(())),
+        );
+        assert!(matches!(
+            alive_stopped,
+            StartError::Stopped(VmmError::Runtime(BoxliteError::InvalidState(msg)))
+                if msg == "shim identity mismatch"
+        ));
+
+        // Confirmed stop after exit -> Stopped with crash report start error.
+        let exited_stopped = classify_post_spawn_stop(
+            1234,
+            BoxliteError::InvalidState("shim identity mismatch".into()),
+            true,
+            &layout,
+            "test-box",
+            Ok(Ok(())),
+        );
+        assert!(matches!(
+            exited_stopped,
+            StartError::Stopped(VmmError::Runtime(BoxliteError::Unsupported(msg)))
+                if msg.contains("boom")
+        ));
+
+        // handler.stop() failed -> StopFailed carrying PID.
+        let stop_err = classify_post_spawn_stop(
+            5678,
+            BoxliteError::InvalidState("shim identity mismatch".into()),
+            false,
+            &layout,
+            "test-box",
+            Ok(Err(BoxliteError::Engine("still alive".into()))),
+        );
+        assert!(matches!(
+            stop_err,
+            StartError::StopFailed {
+                pid: 5678,
+                error: VmmError::Runtime(BoxliteError::Engine(msg)),
+            } if msg == "still alive"
+        ));
+
+        // spawn_blocking panicked -> StopFailed carrying PID.
+        let join_err = tokio::task::spawn_blocking(|| -> BoxliteResult<()> {
+            panic!("stop task panicked");
+        })
+        .await;
+        let panic_err = classify_post_spawn_stop(
+            9012,
+            BoxliteError::InvalidState("shim identity mismatch".into()),
+            false,
+            &layout,
+            "test-box",
+            join_err,
+        );
+        assert!(matches!(
+            panic_err,
+            StartError::StopFailed {
+                pid: 9012,
+                error: VmmError::Worker(_),
+            }
+        ));
     }
 }
 

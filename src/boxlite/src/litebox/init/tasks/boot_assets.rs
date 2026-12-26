@@ -27,45 +27,115 @@ impl PipelineTask<InitCtx> for BootAssetsTask {
     async fn run(self: Box<Self>, ctx: InitCtx) -> BoxliteResult<()> {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
-        let (layout, configured) = {
+        let (layout, configured, can_defer_boot_assets) = {
             let ctx = ctx.lock().await;
             let layout = ctx
                 .layout
                 .clone()
                 .ok_or_else(|| BoxliteError::Internal("filesystem task must run first".into()))?;
-            (layout, ctx.config.options.advanced.kernel.clone())
+            let can_defer_boot_assets =
+                super::snapshot_template::app_snapshot_preflight_eligible(&ctx);
+            (
+                layout,
+                ctx.config.options.advanced.kernel.clone(),
+                can_defer_boot_assets,
+            )
         };
 
-        let kernel = match configured {
-            None => None,
+        let (kernel, deferred_stage) = match configured {
+            None => (None, false),
             Some(configured) => {
-                // Hold `InitCtx` across the blocking write so direct cancellation
+                // Hold `InitCtx` across the blocking work so direct cancellation
                 // cannot drop `CleanupGuard` and release `op_lock` while boot
                 // assets are still being written or pruned.
                 let ctx_guard = std::sync::Arc::clone(&ctx);
-                Some(
-                    tokio::task::spawn_blocking(move || {
+                let (prepared, deferred) = tokio::task::spawn_blocking(move || {
+                    let result = (|| {
+                        if can_defer_boot_assets
+                            && let Some(prepared) = try_defer_boot_assets(&configured, &layout)?
+                        {
+                            return Ok((prepared, true));
+                        }
                         let store = BootAssetStore::new(layout);
-                        let result = store.prepare(&configured);
-                        drop(ctx_guard);
-                        result
-                    })
-                    .await
-                    .map_err(|error| {
-                        BoxliteError::Internal(format!("boot assets task panicked: {error}"))
-                    })?
-                    .inspect_err(|error| log_task_error(&box_id, task_name, error))?,
-                )
+                        store.prepare(&configured).map(|prepared| (prepared, false))
+                    })();
+                    drop(ctx_guard);
+                    result
+                })
+                .await
+                .map_err(|error| {
+                    BoxliteError::Internal(format!("boot assets task panicked: {error}"))
+                })?
+                .inspect_err(|error| log_task_error(&box_id, task_name, error))?;
+                (Some(prepared), deferred)
             }
         };
 
-        ctx.lock().await.boot_assets = Some(PreparedBootAssets { kernel });
+        ctx.lock().await.boot_assets = Some(PreparedBootAssets {
+            kernel,
+            deferred_stage,
+        });
         Ok(())
     }
 
     fn name(&self) -> &str {
         "boot_assets_prepare"
     }
+}
+
+/// Stage custom boot assets in a blocking worker while holding `InitCtx` so
+/// direct cancellation cannot drop `CleanupGuard` and release `op_lock` before
+/// the write finishes.
+pub(super) async fn stage_boot_assets_blocking(
+    ctx: &InitCtx,
+    layout: BoxFilesystemLayout,
+    configured: KernelOptions,
+) -> BoxliteResult<PreparedKernel> {
+    let ctx_guard = std::sync::Arc::clone(ctx);
+    tokio::task::spawn_blocking(move || {
+        let store = BootAssetStore::new(layout);
+        let result = store.prepare(&configured);
+        drop(ctx_guard);
+        result
+    })
+    .await
+    .map_err(|error| BoxliteError::Internal(format!("boot assets task panicked: {error}")))?
+}
+
+fn has_existing_boot_entry(path: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// Validate an app-snapshot-eligible ELF kernel without copying or hashing it
+/// into the box directory. Returns `Ok(None)` when staging must run eagerly.
+fn try_defer_boot_assets(
+    configured: &KernelOptions,
+    layout: &BoxFilesystemLayout,
+) -> BoxliteResult<Option<PreparedKernel>> {
+    if configured.initramfs.is_some() {
+        return Ok(None);
+    }
+    let boot_dir = layout.boot_dir();
+    if has_existing_boot_entry(&boot_dir.join(MANIFEST_FILE))
+        || has_existing_boot_entry(&boot_dir.join(LEGACY_KERNEL_FILE))
+    {
+        return Ok(None);
+    }
+    configured.sanitize()?;
+    let format = configured.resolve_format()?;
+    if format != KernelFormat::Elf {
+        return Ok(None);
+    }
+    let kernel_source = canonical_source(&configured.path, "kernel")?;
+    Ok(Some(PreparedKernel::new(
+        kernel_source,
+        KernelFormat::Elf,
+        None,
+        configured.command_line.clone(),
+    )?))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -76,6 +146,59 @@ struct BootAssetsManifest {
     kernel_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     initramfs_sha256: Option<String>,
+}
+
+/// Verified SHA-256 digests recorded in `boot/current.json` for a staged
+/// custom kernel generation.
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native", target_os = "linux", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StagedBootAssetsDigests {
+    pub(crate) kernel_sha256: String,
+    pub(crate) initramfs_sha256: Option<String>,
+}
+
+/// Read the verified SHA-256 digests recorded in `boot/current.json`.
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native", target_os = "linux", target_arch = "x86_64")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn read_staged_boot_assets_digests(
+    boot_dir: &Path,
+) -> BoxliteResult<StagedBootAssetsDigests> {
+    let manifest_path = boot_dir.join(MANIFEST_FILE);
+    let bytes = std::fs::read(&manifest_path).map_err(|error| {
+        BoxliteError::Engine(format!(
+            "failed to read staged boot assets manifest {}: {error}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest: BootAssetsManifest = serde_json::from_slice(&bytes).map_err(|error| {
+        BoxliteError::Engine(format!(
+            "invalid staged boot assets manifest {}: {error}",
+            manifest_path.display()
+        ))
+    })?;
+    if manifest.version != MANIFEST_VERSION {
+        return Err(BoxliteError::Engine(format!(
+            "unsupported staged boot assets manifest version {} at {}",
+            manifest.version,
+            manifest_path.display()
+        )));
+    }
+    validate_generation_name(&manifest.generation)?;
+    Ok(StagedBootAssetsDigests {
+        kernel_sha256: manifest.kernel_sha256,
+        initramfs_sha256: manifest.initramfs_sha256,
+    })
 }
 
 struct BootAssetStore {
@@ -709,6 +832,188 @@ mod tests {
                 runtime.box_manager.update_box(&id).unwrap().status,
                 crate::litebox::BoxStatus::Failed
             );
+        });
+    }
+
+    #[test]
+    fn try_defer_boot_assets_canonicalizes_elf_and_skips_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = BoxFilesystemLayout::new(
+            temp.path().join("box"),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        let real_kernel = temp.path().join("vmlinux");
+        std::fs::write(&real_kernel, b"\x7fELF-deferred").unwrap();
+        #[cfg(unix)]
+        let kernel_arg = {
+            let link = temp.path().join("vmlinux-link");
+            std::os::unix::fs::symlink(&real_kernel, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let kernel_arg = real_kernel.clone();
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let configured = KernelOptions::new(&kernel_arg)
+                .with_format(KernelFormat::Elf)
+                .with_command_line("console=hvc0");
+            let prepared = try_defer_boot_assets(&configured, &layout)
+                .unwrap()
+                .expect("ELF kernel without initramfs or staged assets must defer");
+            assert_eq!(prepared.path, real_kernel.canonicalize().unwrap());
+            assert_eq!(prepared.format, KernelFormat::Elf);
+            assert!(prepared.initramfs.is_none());
+            assert_eq!(prepared.command_line.as_deref(), Some("console=hvc0"));
+            assert!(!layout.boot_dir().exists());
+
+            // Non-ELF format must not defer.
+            let raw = KernelOptions::new(&kernel_arg).with_format(KernelFormat::Raw);
+            assert!(try_defer_boot_assets(&raw, &layout).unwrap().is_none());
+        }
+
+        // Presence of initramfs must not defer.
+        let initramfs = temp.path().join("initramfs.img");
+        std::fs::write(&initramfs, b"initramfs").unwrap();
+        let with_initramfs = KernelOptions::new(&kernel_arg)
+            .with_format(valid_format())
+            .with_initramfs(&initramfs);
+        assert!(
+            try_defer_boot_assets(&with_initramfs, &layout)
+                .unwrap()
+                .is_none()
+        );
+
+        // Existing manifest or legacy kernel (including dangling symlink) must not defer.
+        let configured = KernelOptions::new(&kernel_arg).with_format(valid_format());
+        std::fs::create_dir_all(layout.boot_dir()).unwrap();
+        std::fs::write(layout.boot_dir().join(MANIFEST_FILE), b"{}").unwrap();
+        assert!(
+            try_defer_boot_assets(&configured, &layout)
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_file(layout.boot_dir().join(MANIFEST_FILE)).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                temp.path().join("missing-target"),
+                layout.boot_dir().join(MANIFEST_FILE),
+            )
+            .unwrap();
+            assert!(
+                try_defer_boot_assets(&configured, &layout)
+                    .unwrap()
+                    .is_none()
+            );
+            std::fs::remove_file(layout.boot_dir().join(MANIFEST_FILE)).unwrap();
+        }
+
+        std::fs::write(layout.boot_dir().join(LEGACY_KERNEL_FILE), b"legacy").unwrap();
+        assert!(
+            try_defer_boot_assets(&configured, &layout)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stage_boot_assets_blocking_retains_init_ctx_and_op_lock_when_cancelled() {
+        use std::future::Future;
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Waker};
+        use std::time::Duration;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let (_temp, layout, configured, _kernel, _initramfs) = fixture();
+            let home = tempfile::tempdir().unwrap();
+            let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(
+                crate::runtime::options::BoxliteOptions {
+                    home_dir: home.path().into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            let id = crate::runtime::id::BoxIDMint::mint();
+            let mut options = crate::runtime::options::BoxOptions::default();
+            options.advanced.kernel = Some(configured.clone());
+            let config = crate::litebox::config::BoxConfig {
+                id: id.clone(),
+                name: None,
+                created_at: chrono::Utc::now(),
+                container: crate::litebox::config::ContainerRuntimeConfig {
+                    id: crate::runtime::types::ContainerID::new(),
+                },
+                options,
+                engine_kind: crate::vmm::VmmKind::Libkrun,
+                box_home: layout.root().to_path_buf(),
+            };
+            let mut state = crate::runtime::types::BoxState::new();
+            let lock_id = runtime.lock_manager.allocate().unwrap();
+            state.set_lock_id(lock_id);
+            runtime.box_manager.add_box(&config, &state).unwrap();
+
+            let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+            let op_lock = crate::lock::OwnedLockGuard::new_async(Arc::clone(&locker)).await;
+
+            let mut ctx = crate::litebox::init::types::InitPipelineContext::new(
+                config,
+                runtime.clone(),
+                false,
+                false,
+                None,
+            );
+            ctx.layout = Some(layout.clone());
+            ctx.guard.set_operation_lock(op_lock);
+            let ctx = Arc::new(tokio::sync::Mutex::new(ctx));
+            let ctx_weak = Arc::downgrade(&ctx);
+
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            });
+            started_rx.await.unwrap();
+
+            let mut fut = Box::pin(stage_boot_assets_blocking(&ctx, layout.clone(), configured));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+
+            drop(fut);
+            drop(ctx);
+
+            assert_eq!(ctx_weak.strong_count(), 1);
+            assert!(crate::lock::LockGuard::try_new(locker.as_ref()).is_none());
+            assert!(!layout.boot_dir().join(MANIFEST_FILE).exists());
+
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if crate::lock::LockGuard::try_new(locker.as_ref()).is_some()
+                    && runtime
+                        .box_manager
+                        .update_box(&id)
+                        .is_ok_and(|s| s.status == crate::litebox::BoxStatus::Failed)
+                {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(layout.boot_dir().join(MANIFEST_FILE).is_file());
+            assert_eq!(ctx_weak.strong_count(), 0);
         });
     }
 }

@@ -345,12 +345,10 @@ impl GuestService for GuestServer {
     ) -> Result<Response<QuiesceResponse>, Status> {
         info!("Received quiesce request — freezing filesystems");
 
-        let frozen = crate::storage::fsfreeze::freeze_filesystems();
-        let frozen_count = frozen.len() as u32;
-
-        // Store frozen mount points for the subsequent Thaw call
+        // Hold the lock across freeze so concurrent quiesce/thaw calls are
+        // serialized and previously frozen mount points are never overwritten.
         let mut stored = self.frozen_mounts.lock().await;
-        *stored = frozen;
+        let frozen_count = crate::storage::fsfreeze::freeze_filesystems_into(&mut stored);
 
         Ok(Response::new(QuiesceResponse { frozen_count }))
     }

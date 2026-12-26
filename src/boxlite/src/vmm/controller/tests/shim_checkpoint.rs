@@ -61,6 +61,7 @@ fn make_test_spec(
         exit_file: PathBuf::from("/tmp/exit"),
         detach: false,
         checkpoint_restore,
+        signal_ready_on_restore: false,
     }
 }
 
@@ -110,6 +111,42 @@ fn collect_extra_ro_paths_skips_cold_boot_and_deduplicates() {
         rootfs_path.clone(),
     );
     assert_eq!(collect_extra_ro_paths(&dup_spec), vec![rootfs_path]);
+}
+
+#[test]
+fn shim_config_serialization_defaults_and_forwards_signal_ready_on_restore() {
+    use crate::jailer::SecurityOptions;
+
+    let box_id = BoxID::parse("01TESTBOXID000000000000000").unwrap();
+    let rootfs_path = PathBuf::from("/tmp/box/checkpoint/guest-rootfs.ext4");
+    let spec = make_test_spec(None, rootfs_path.clone());
+    assert!(!spec.signal_ready_on_restore);
+
+    // Omitting the field from legacy JSON must deserialize as false.
+    let mut raw: serde_json::Value = serde_json::to_value(&spec).unwrap();
+    raw.as_object_mut()
+        .unwrap()
+        .remove("signal_ready_on_restore");
+    let decoded_default: InstanceSpec = serde_json::from_value(raw).unwrap();
+    assert!(!decoded_default.signal_ready_on_restore);
+
+    // Forwarding through build_serializable_config preserves true.
+    let mut restore_spec = make_test_spec(
+        Some(CheckpointFiles::in_dir("/tmp/box/checkpoint")),
+        rootfs_path,
+    );
+    restore_spec.signal_ready_on_restore = true;
+    let serialized_spec = build_serializable_config(
+        VmmKind::Native,
+        &box_id,
+        &SecurityOptions::default(),
+        &restore_spec,
+        restore_spec.guest_entrypoint.clone(),
+    );
+    assert!(serialized_spec.signal_ready_on_restore);
+    let json = serde_json::to_string(&serialized_spec).unwrap();
+    let decoded: InstanceSpec = serde_json::from_str(&json).unwrap();
+    assert!(decoded.signal_ready_on_restore);
 }
 
 #[tokio::test]

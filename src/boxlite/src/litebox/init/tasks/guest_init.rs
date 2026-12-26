@@ -81,9 +81,13 @@ impl MemoryBootstrap {
         if ctx.config.engine_kind != crate::vmm::VmmKind::Native {
             return Ok(None);
         }
+        let mut config = ctx.config.clone();
+        if let Some(ref override_cid) = ctx.app_snapshot_container_id {
+            config.container.id = override_cid.clone();
+        }
         Ok(Some(Self {
             runtime: ctx.runtime.clone(),
-            config: ctx.config.clone(),
+            config,
             layout: ctx
                 .layout
                 .clone()
@@ -103,18 +107,45 @@ impl PipelineTask<InitCtx> for GuestInitTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        let (guest_session, container_id, detach) = {
+        let (skip_guest_init, guest_session, container_id, detach) = {
             let ctx = ctx.lock().await;
-            let guest_session = ctx
-                .guest_session
-                .clone()
-                .ok_or_else(|| BoxliteError::Internal("connect task must run first".into()))?;
-            (
-                guest_session,
-                ctx.config.container.id.as_str().to_owned(),
-                ctx.config.options.detach,
-            )
+            let effective_cid = ctx
+                .app_snapshot_container_id
+                .as_ref()
+                .unwrap_or(&ctx.config.container.id)
+                .as_str()
+                .to_owned();
+            if ctx.skip_guest_init {
+                (true, None, effective_cid, false)
+            } else {
+                let guest_session = ctx
+                    .guest_session
+                    .clone()
+                    .ok_or_else(|| BoxliteError::Internal("connect task must run first".into()))?;
+                (
+                    false,
+                    Some(guest_session),
+                    effective_cid,
+                    ctx.config.options.detach,
+                )
+            }
         };
+
+        if skip_guest_init {
+            // Warm app-snapshot boots start from a clean template with an empty
+            // hotplug window and boot-sized cgroup limit; baseline capture is
+            // deferred to the first online memory resize call.
+            tracing::debug!(
+                box_id = %box_id,
+                container_id = %container_id,
+                "Skipping guest_init and memory baseline restore for warm boot"
+            );
+            self.started.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let guest_session = guest_session
+            .ok_or_else(|| BoxliteError::Internal("connect task must run first".into()))?;
 
         if self.auto_start && self.shutdown_token.is_cancelled() {
             guest_session.reset().await;
@@ -139,7 +170,7 @@ impl PipelineTask<InitCtx> for GuestInitTask {
         };
 
         let outcome = run_guest_init_with_interface(
-            guest_session,
+            guest_session.clone(),
             guest_interface,
             bootstrap,
             self.auto_start,
@@ -416,7 +447,7 @@ async fn run_guest_init_rpc(
 /// really gets: unset options fall back to the VM defaults, and the CPU quota
 /// is the host jailer's, legacy `max_cpu_time` cap included. No guest pids
 /// limit is exposed yet, so `pids.max` stays `max`.
-fn container_resources(options: &BoxOptions) -> BoxliteResult<ContainerResources> {
+pub(crate) fn container_resources(options: &BoxOptions) -> BoxliteResult<ContainerResources> {
     let cpus = match options.cpu_count()? {
         Some(cpus) => cpus,
         None => CpuCount::new(f64::from(DEFAULT_CPUS))?,
@@ -1082,6 +1113,37 @@ mod tests {
             assert!(acc.is_err(), "preconnect must stop (cancel={cancel})");
             drop(ctx);
         }
+    }
+
+    #[tokio::test]
+    async fn warm_skip_guest_init_sets_started_without_rpc_or_db_access() {
+        use super::super::guest_connect::tests::test_connect_ctx;
+
+        let (_dir, ctx, _guard, _paths) = test_connect_ctx(false);
+        let runtime = {
+            let mut guard = ctx.lock().await;
+            guard.config.engine_kind = crate::vmm::VmmKind::Native;
+            guard.skip_guest_init = true;
+            // Leave guest_session and guard.vm unset and box_state empty so any
+            // guest RPC, VMM IPC, or DB write would fail or leave a row.
+            Arc::clone(&guard.runtime)
+        };
+        let started = Arc::new(AtomicBool::new(false));
+        let task = Box::new(GuestInitTask {
+            auto_start: true,
+            started: Arc::clone(&started),
+            shutdown_token: CancellationToken::new(),
+        });
+
+        task.run(ctx).await.expect("warm skip_guest_init succeeds");
+        assert!(started.load(Ordering::Relaxed));
+        let rows: i64 = runtime
+            .box_manager
+            .db()
+            .conn()
+            .query_row("SELECT COUNT(*) FROM box_state", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
     #[test]

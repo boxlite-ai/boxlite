@@ -13,10 +13,10 @@ use vm_memory::{Bytes, GuestAddress};
 use super::{image, state};
 use crate::{
     Error, Vm, VmStatus,
-    memory::{GuestRam, MMIO_HOLE_START, X86_LAYOUT},
+    memory::{GuestRam, MMIO_HOLE_START, RestoreBackingMode, X86_LAYOUT},
     mock_vm::{Call, MockVm},
     snapshot::{
-        restore::{check_gpa_limit, from_paths_with, from_readers},
+        restore::{check_gpa_limit, from_paths_with_mode, from_readers},
         state::{MachineState, VcpuRecord},
     },
 };
@@ -610,13 +610,62 @@ fn file_import_maps_memory_with_private_file_backing() {
     fs::write(&state_path, &state).unwrap();
     fs::write(&memory_path, &memory).unwrap();
 
-    let vm = from_paths_with(&state_path, &memory_path, |_| Ok(|| Ok(MockVm::new()))).unwrap();
+    let vm = from_paths_with_mode(
+        &state_path,
+        &memory_path,
+        RestoreBackingMode::FilePrivate,
+        |_| Ok(|| Ok(MockVm::new())),
+    )
+    .unwrap();
     let regions: Vec<_> = vm.ram().boot_memory().iter().collect();
     assert_eq!(regions.len(), 1);
     let region = regions[0];
     assert!(region.file_offset().is_some());
     assert_ne!(region.flags() & libc::MAP_PRIVATE, 0);
     assert_eq!(region.flags() & libc::MAP_ANONYMOUS, 0);
+    assert_eq!(region.flags() & libc::MAP_SHARED, 0);
+    assert_eq!(
+        vm.ram()
+            .boot_memory()
+            .read_obj::<u8>(GuestAddress(0))
+            .unwrap(),
+        0x5a
+    );
+    assert_eq!(
+        vm.ram()
+            .boot_memory()
+            .read_obj::<u8>(GuestAddress((PAGE - 1) as u64))
+            .unwrap(),
+        0xa5
+    );
+}
+
+#[test]
+fn file_import_supports_anon_thp_backing() {
+    use vm_memory::GuestMemoryBackend as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("state");
+    let memory_path = dir.path().join("memory");
+    let (state, mut memory) = snapshot(1, &machine(1).encode().unwrap());
+    memory[0] = 0x5a;
+    memory[PAGE - 1] = 0xa5;
+    fs::write(&state_path, &state).unwrap();
+    fs::write(&memory_path, &memory).unwrap();
+
+    let vm = from_paths_with_mode(
+        &state_path,
+        &memory_path,
+        RestoreBackingMode::AnonThp,
+        |_| Ok(|| Ok(MockVm::new())),
+    )
+    .unwrap();
+    let regions: Vec<_> = vm.ram().boot_memory().iter().collect();
+    assert_eq!(regions.len(), 1);
+    let region = regions[0];
+    assert!(region.file_offset().is_none());
+    assert_ne!(region.flags() & libc::MAP_PRIVATE, 0);
+    assert_ne!(region.flags() & libc::MAP_ANONYMOUS, 0);
     assert_eq!(region.flags() & libc::MAP_SHARED, 0);
     assert_eq!(
         vm.ram()
@@ -781,7 +830,13 @@ fn from_file_with_len_maps_boot_prefix_private_and_enforces_exact_length() {
 
     // Exact expected length maps only the boot prefix [0..PAGE) with MAP_PRIVATE.
     let file = fs::File::open(&path).unwrap();
-    let ram = GuestRam::from_file_with_len(&[(GuestAddress(0), PAGE)], file, total_len).unwrap();
+    let ram = GuestRam::from_file_with_len_in_mode(
+        &[(GuestAddress(0), PAGE)],
+        file,
+        total_len,
+        RestoreBackingMode::FilePrivate,
+    )
+    .unwrap();
     let regions: Vec<_> = ram.boot_memory().iter().collect();
     assert_eq!(regions.len(), 1);
     let region = regions[0];
@@ -796,6 +851,38 @@ fn from_file_with_len_maps_boot_prefix_private_and_enforces_exact_length() {
     );
     assert_eq!(
         ram.boot_memory()
+            .read_obj::<u8>(GuestAddress((PAGE - 1) as u64))
+            .unwrap(),
+        0xc3
+    );
+
+    // AnonThp mode copies only the boot prefix [0..PAGE) into private anonymous RAM.
+    let file = fs::File::open(&path).unwrap();
+    let anon_ram = GuestRam::from_file_with_len_in_mode(
+        &[(GuestAddress(0), PAGE)],
+        file,
+        total_len,
+        RestoreBackingMode::AnonThp,
+    )
+    .unwrap();
+    let anon_regions: Vec<_> = anon_ram.boot_memory().iter().collect();
+    assert_eq!(anon_regions.len(), 1);
+    let anon_region = anon_regions[0];
+    assert_eq!(anon_region.len(), PAGE as u64);
+    assert!(anon_region.file_offset().is_none());
+    assert_ne!(anon_region.flags() & libc::MAP_PRIVATE, 0);
+    assert_ne!(anon_region.flags() & libc::MAP_ANONYMOUS, 0);
+    assert_eq!(anon_region.flags() & libc::MAP_SHARED, 0);
+    assert_eq!(
+        anon_ram
+            .boot_memory()
+            .read_obj::<u8>(GuestAddress(0))
+            .unwrap(),
+        0x3c
+    );
+    assert_eq!(
+        anon_ram
+            .boot_memory()
             .read_obj::<u8>(GuestAddress((PAGE - 1) as u64))
             .unwrap(),
         0xc3

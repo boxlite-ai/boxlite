@@ -28,12 +28,14 @@ use tonic::{Request, Response, Status};
 #[derive(Clone)]
 struct MockMetricsGuest {
     responses: Arc<Mutex<VecDeque<Result<GetMetricsResponse, Status>>>>,
+    captured_container_ids: Arc<Mutex<Vec<Option<String>>>>,
 }
 
 impl MockMetricsGuest {
     fn new(responses: Vec<Result<GetMetricsResponse, Status>>) -> Self {
         Self {
             responses: Arc::new(Mutex::new(responses.into())),
+            captured_container_ids: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -112,8 +114,11 @@ impl Guest for MockMetricsGuest {
     }
     async fn get_metrics(
         &self,
-        _: Request<GetMetricsRequest>,
+        request: Request<GetMetricsRequest>,
     ) -> Result<Response<GetMetricsResponse>, Status> {
+        self.captured_container_ids
+            .lock()
+            .push(request.into_inner().container_id);
         match self.responses.lock().pop_front() {
             Some(Ok(resp)) => Ok(Response::new(resp)),
             Some(Err(status)) => Err(status),
@@ -433,6 +438,42 @@ async fn metrics_omits_network_when_disabled_and_disk_when_non_disk_strategy() {
     assert_eq!(m.network_bytes_received, None);
     assert_eq!(m.network_tcp_connections, None);
     assert_eq!(m.network_tcp_errors, None);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn metrics_sends_container_id_override_to_guest() {
+    let guest = MockMetricsGuest::new(vec![Ok(GetMetricsResponse {
+        memory_used_bytes: Some(16 * 1024 * 1024),
+        memory_total_bytes: Some(256 * 1024 * 1024),
+        disk_used_bytes: None,
+        disk_total_bytes: None,
+    })]);
+    let captured = Arc::clone(&guest.captured_container_ids);
+    let tmp = TempDir::new_in("/tmp").unwrap();
+    let (session, server) = spawn_guest(tmp.path(), guest).await;
+    let override_cid = ContainerID::new();
+    let live = LiveState::new(
+        dummy_vm_handle(tmp.path()),
+        session,
+        None,
+        None,
+        BoxMetricsStorage::new(),
+        Disk::new(PathBuf::from("/tmp/dummy.qcow2"), DiskFormat::Qcow2, true),
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+    .with_container_id_override(Some(override_cid.clone()));
+    let bx = make_box_impl(&tmp, BoxStatus::Running, BoxOptions::default(), Some(live));
+    assert_ne!(bx.config.container.id.as_str(), override_cid.as_str());
+
+    bx.metrics().await.expect("metrics succeeds");
+    assert_eq!(
+        *captured.lock(),
+        vec![Some(override_cid.as_str().to_string())]
+    );
 
     server.abort();
 }

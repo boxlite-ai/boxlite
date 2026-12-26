@@ -11,7 +11,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use self::{device::VirtioBlk, imago::ImagoBackend};
+use self::{backend::DiskBackend, device::VirtioBlk, imago::ImagoBackend};
 use super::{
     DeviceContext, VirtioDevice,
     mmio::{self, Slot},
@@ -32,7 +32,7 @@ pub(crate) mod request;
 
 /// The chipset names of the disks, by index.
 #[cfg_attr(
-    not(all(target_os = "linux", target_arch = "x86_64")),
+    not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
     expect(dead_code, reason = "Only the Linux x86_64 Vm::new adds disks yet.")
 )]
 const CHIPSET_NAMES: [&str; MAX_DISKS] = [
@@ -60,23 +60,55 @@ pub(crate) fn add_disk(
     index: usize,
     slot: Slot,
 ) -> Result<()> {
+    add_disk_with_opened(chipset, ctx, disk, index, slot, None)
+}
+
+/// Adds `disk` using `opened` if provided (bypassing path-based opening),
+/// otherwise opening `disk.path`.
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+    expect(dead_code, reason = "Only the Linux x86_64 Vm::new adds disks yet.")
+)]
+pub(crate) fn add_disk_with_opened(
+    chipset: &mut ChipsetBuilder,
+    ctx: &mut DeviceContext<'_>,
+    disk: &DiskConfig,
+    index: usize,
+    slot: Slot,
+    opened: Option<crate::control::OpenedDisk>,
+) -> Result<()> {
     let name = CHIPSET_NAMES
         .get(index)
         .ok_or(Error::InvalidDiskCount(index + 1))?;
-    let backend =
-        ImagoBackend::open(&disk.path, disk.format, disk.read_only).map_err(|source| {
-            Error::OpenDisk {
+    let backend: Box<dyn DiskBackend> = if let Some(opened) = opened {
+        let backend = opened.into_backend();
+        if backend.disk_info().read_only != disk.read_only {
+            return Err(Error::OpenDisk {
                 path: disk.path.clone(),
-                source,
-            }
-        })?;
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "pre-opened disk read_only mode does not match DiskConfig",
+                ),
+            });
+        }
+        backend
+    } else {
+        Box::new(
+            ImagoBackend::open(&disk.path, disk.format, disk.read_only).map_err(|source| {
+                Error::OpenDisk {
+                    path: disk.path.clone(),
+                    source,
+                }
+            })?,
+        )
+    };
     let controls = ctx
         .controls
         .register_disk(&disk.block_id)
         .map_err(Error::DiskControl)?;
     let device: Arc<Mutex<dyn VirtioDevice>> = Arc::new(Mutex::new(VirtioBlk::new(
         disk.block_id.clone(),
-        Box::new(backend),
+        backend,
         controls,
     )));
     mmio::add_device(chipset, ctx, name, slot, device)

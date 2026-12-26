@@ -245,6 +245,35 @@ impl BoxManager {
             .mark_rootfs_initialized(id.as_str(), resolved_image)
     }
 
+    /// Atomically persist or clear the active container ID override without
+    /// modifying lifecycle columns (`status`, `pid`).
+    pub fn set_container_id(
+        &self,
+        id: &BoxID,
+        container_id: Option<&crate::runtime::types::ContainerID>,
+    ) -> BoxliteResult<()> {
+        self.store.set_container_id(id.as_str(), container_id)
+    }
+
+    /// Atomically record app-snapshot restore launch metadata (`container_id`,
+    /// `rootfs_initialized = true`, and `resolved_image` when present) before
+    /// launching the detached restore shim.
+    pub fn record_app_restore_launch(
+        &self,
+        id: &BoxID,
+        container_id: &crate::runtime::types::ContainerID,
+        resolved_image: Option<&crate::images::ResolvedImage>,
+    ) -> BoxliteResult<()> {
+        self.store
+            .record_app_restore_launch(id.as_str(), container_id, resolved_image)
+    }
+
+    /// Atomically reset app-snapshot restore launch metadata after confirmed
+    /// stop and disk removal ahead of cold-boot fallback.
+    pub fn clear_app_restore_launch(&self, id: &BoxID) -> BoxliteResult<()> {
+        self.store.clear_app_restore_launch(id.as_str())
+    }
+
     // ========================================================================
     // Recovery helpers
     // ========================================================================

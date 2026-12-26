@@ -39,7 +39,7 @@
 //!
 //! `CleanupGuard` cleans up failed starts; reconnect failures leave the live VM intact.
 
-mod tasks;
+pub(crate) mod tasks;
 mod types;
 pub(super) use tasks::build_network_backend;
 
@@ -70,6 +70,9 @@ pub(crate) struct BuiltBox {
     pub(crate) resolved_image: Option<crate::images::ResolvedImage>,
     /// The directory mounts a new VM confirmed at start.
     pub(crate) mounts: std::collections::BTreeMap<String, crate::litebox::mounts::MountProgress>,
+    /// Restored container ID overriding `config.container.id` for app-level
+    /// snapshot boxes and their reattached handles.
+    pub(crate) container_id_override: Option<crate::runtime::types::ContainerID>,
 }
 
 impl BuiltBox {
@@ -131,6 +134,7 @@ impl BuiltBox {
             container_started,
             resolved_image: ctx.resolved_image.take(),
             mounts: std::mem::take(&mut ctx.confirmed),
+            container_id_override: ctx.app_snapshot_container_id.take(),
         })
     }
 
@@ -180,7 +184,8 @@ impl BuiltBox {
             self.guest_disk,
             #[cfg(target_os = "linux")]
             bind_mount,
-        );
+        )
+        .with_container_id_override(self.container_id_override);
         if let Some(disks) = self.guard.checkpoint_disks.take() {
             let _ = live_state.checkpoint_disks.set(Arc::new(disks));
         }
@@ -387,6 +392,7 @@ pub(crate) struct BoxBuilder {
     state: BoxState,
     box_state: Option<Arc<parking_lot::RwLock<BoxState>>>,
     operation_lock: Option<crate::lock::OwnedLockGuard>,
+    skip_app_snapshot: bool,
 }
 
 fn validate_persisted_options(
@@ -462,7 +468,14 @@ impl BoxBuilder {
             state,
             box_state,
             operation_lock: None,
+            skip_app_snapshot: false,
         })
+    }
+
+    /// Skip app-level snapshot template lookup and fast restore for this build.
+    pub(crate) fn with_skip_app_snapshot(mut self, skip: bool) -> Self {
+        self.skip_app_snapshot = skip;
+        self
     }
 
     /// Transfer ownership of the box's exclusive lifecycle lock into this
@@ -476,19 +489,30 @@ impl BoxBuilder {
     fn resolve_init_flags(state: &BoxState, disk_exists: bool) -> (bool, bool, bool) {
         let status = state.status;
         let checkpoint_restore = status != BoxStatus::Running && state.pending_memory_restore;
-        let reuse_rootfs = status == BoxStatus::Stopped
+        let uncommitted_app_restore =
+            status != BoxStatus::Running && state.pending_app_restore && state.started_at.is_none();
+        let reuse_rootfs = (status == BoxStatus::Stopped && !uncommitted_app_restore)
             || (status == BoxStatus::Configured
                 && !checkpoint_restore
+                && !uncommitted_app_restore
                 && disk_exists
                 && state.rootfs_initialized == Some(true))
             || (status == BoxStatus::Failed
                 && !checkpoint_restore
+                && !uncommitted_app_restore
                 && disk_exists
                 && (state.rootfs_initialized.unwrap_or(true)
                     || state.started_at.is_some()
                     || state.resolved_image.is_some()));
         let skip_guest_wait = status == BoxStatus::Running;
         (reuse_rootfs, skip_guest_wait, checkpoint_restore)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_context_for_test(
+        self,
+    ) -> BoxliteResult<(BoxStatus, InitPipelineContext)> {
+        self.prepare_context()
     }
 
     /// Prepare the initialization pipeline context from persisted config and state.
@@ -499,6 +523,7 @@ impl BoxBuilder {
             state,
             box_state,
             operation_lock,
+            skip_app_snapshot,
         } = self;
 
         // Pure DB + PID-file precheck: never arm a fresh cleanup guard over an
@@ -509,6 +534,11 @@ impl BoxBuilder {
         {
             return Err(BoxliteError::InvalidState(
                 "unresolved checkpoint restore".into(),
+            ));
+        }
+        if status != BoxStatus::Running && state.pending_app_restore {
+            return Err(BoxliteError::InvalidState(
+                "unresolved app snapshot restore; stop box first".into(),
             ));
         }
         let pid_reader = crate::util::PidFileReader::at(config.box_home.join("shim.pid"));
@@ -584,12 +614,14 @@ impl BoxBuilder {
             skip_guest_wait,
             state.resolved_image.clone(),
         );
-        if status == BoxStatus::Running
-            && let Some(run) = crate::litebox::box_impl::BoxRun::from_state(&state)
-        {
-            ctx.verified_shim = runtime.watchers.verified_shim(&ctx.config.id, run);
+        if status == BoxStatus::Running {
+            ctx.app_snapshot_container_id = state.container_id.clone();
+            if let Some(run) = crate::litebox::box_impl::BoxRun::from_state(&state) {
+                ctx.verified_shim = runtime.watchers.verified_shim(&ctx.config.id, run);
+            }
         }
         ctx.never_started = state.started_at.is_none();
+        ctx.skip_app_snapshot = skip_app_snapshot;
         ctx.declared = declared;
         ctx.outbound_policy = state.outbound_policy.clone();
         ctx.checkpoint_restore = checkpoint_restore;
@@ -644,7 +676,8 @@ impl BoxBuilder {
             )));
         }
 
-        let (status, ctx) = self.prepare_context()?;
+        let (status, mut ctx) = self.prepare_context()?;
+        ctx.auto_start = auto_start;
         let checkpoint_restore = ctx.checkpoint_restore;
         let runtime = ctx.runtime.clone();
         let cancel_handoff = Arc::clone(&ctx.cancel_handoff);

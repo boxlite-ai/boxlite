@@ -7,7 +7,8 @@ use boxlite_shared::{BoxTransport, errors::BoxliteError};
 
 use super::engine::{
     build_cmdline, build_config, build_config_with, build_restore_config, map_control_error,
-    map_vm_status, map_vmm_error, needs_vsock_bridge, unsupported_requests,
+    map_vm_status, map_vmm_error, needs_vsock_bridge, preopen_restore_disks,
+    signal_ready_nonblocking, unsupported_requests,
 };
 use crate::experimental::custom_kernel::KernelFormat;
 use crate::jailer::SecurityOptions;
@@ -110,6 +111,7 @@ impl TestBox {
             exit_file: self.layout.exit_file_path(),
             detach: false,
             checkpoint_restore: None,
+            signal_ready_on_restore: false,
         }
     }
 
@@ -509,6 +511,214 @@ fn build_restore_config_rebinds_non_empty_fs_shares_and_maps_devices() {
     let empty = build_restore_config(&empty_spec).unwrap();
     assert!(!empty.rebind_fs_roots);
     assert!(empty.filesystem.unwrap().shares.is_empty());
+}
+
+#[test]
+fn build_restore_config_has_no_thp_field_and_sets_rebind_fs_roots() {
+    use super::engine::NativeVmmInstance;
+    use crate::vmm::VmInstance;
+
+    let test_box = TestBox::new();
+
+    // Pure SHARED enables rebinding and RestoreConfig destructures exhaustively
+    // without any THP field.
+    let mut shared_spec = runtime_like_spec(&test_box, None);
+    shared_spec.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir("/tmp/checkpoint"));
+    shared_spec.signal_ready_on_restore = true;
+    let restored = build_restore_config(&shared_spec).unwrap();
+    let boxlite_vmm::RestoreConfig {
+        disks,
+        filesystem,
+        rebind_fs_roots,
+        vsock,
+        network,
+    } = restored;
+    assert_eq!(disks.len(), 1);
+    assert!(filesystem.is_some());
+    assert!(rebind_fs_roots);
+    assert!(vsock.is_some());
+    assert!(network.is_none());
+    assert!(NativeVmmInstance::create(shared_spec).is_ok());
+
+    // Any non-empty fs_shares set enables rebinding (including a non-SHARED
+    // share alone); an empty share list keeps rebinding disabled.
+    let mut user_only_spec = test_box.spec(None);
+    user_only_spec.checkpoint_restore =
+        Some(crate::vmm::CheckpointFiles::in_dir("/tmp/checkpoint"));
+    user_only_spec
+        .fs_shares
+        .add("uservol", PathBuf::from("/user-volume"), true);
+    let user_only = build_restore_config(&user_only_spec).unwrap();
+    assert!(user_only.rebind_fs_roots);
+
+    let mut empty_spec = test_box.spec(None);
+    empty_spec.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir("/tmp/checkpoint"));
+    let empty = build_restore_config(&empty_spec).unwrap();
+    assert!(!empty.rebind_fs_roots);
+}
+
+#[test]
+fn preopen_restore_disks_opens_qcow2_and_raw_and_errors_on_missing_disk() {
+    let dir = tempfile::TempDir::new_in("/tmp").unwrap();
+    let raw_path = dir.path().join("guest.ext4");
+    fs::File::create(&raw_path)
+        .unwrap()
+        .set_len(1 << 20)
+        .unwrap();
+    let qcow2_path = dir.path().join("disk.qcow2");
+    let _qcow2_disk = crate::disk::Qcow2Helper::create_cow_child_disk(
+        &raw_path,
+        crate::disk::BackingFormat::Raw,
+        &qcow2_path,
+        1 << 20,
+    )
+    .unwrap();
+
+    let config = boxlite_vmm::RestoreConfig {
+        disks: vec![
+            boxlite_vmm::DiskConfig {
+                block_id: "vda".into(),
+                path: qcow2_path,
+                format: boxlite_vmm::DiskFormat::Qcow2,
+                read_only: false,
+            },
+            boxlite_vmm::DiskConfig {
+                block_id: "vdb".into(),
+                path: raw_path,
+                format: boxlite_vmm::DiskFormat::Raw,
+                read_only: true,
+            },
+            boxlite_vmm::DiskConfig {
+                block_id: "empty".into(),
+                path: PathBuf::new(),
+                format: boxlite_vmm::DiskFormat::Raw,
+                read_only: true,
+            },
+        ],
+        ..boxlite_vmm::RestoreConfig::default()
+    };
+
+    let opened = preopen_restore_disks(&config).unwrap();
+    assert_eq!(opened.len(), 2);
+    assert!(opened.contains_key("vda"));
+    assert!(opened.contains_key("vdb"));
+    assert!(!opened.contains_key("empty"));
+
+    let missing_path = dir.path().join("missing.ext4");
+    let missing_config = boxlite_vmm::RestoreConfig {
+        disks: vec![boxlite_vmm::DiskConfig {
+            block_id: "vdb".into(),
+            path: missing_path.clone(),
+            format: boxlite_vmm::DiskFormat::Raw,
+            read_only: true,
+        }],
+        ..boxlite_vmm::RestoreConfig::default()
+    };
+    let error = preopen_restore_disks(&missing_config).expect_err("missing disk must fail");
+    assert!(
+        matches!(&error, BoxliteError::Engine(message)
+            if message.contains("failed to open the disk image")
+                && message.contains(&missing_path.display().to_string())),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
+fn signal_ready_nonblocking_wakes_listener_and_does_not_block() {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixListener;
+    use std::time::Instant;
+
+    let dir = tempfile::TempDir::new_in("/tmp").unwrap();
+    let missing_path = dir.path().join("missing.sock");
+    let start = Instant::now();
+    let missing_err = signal_ready_nonblocking(&missing_path).expect_err("no listener");
+    assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    let sock_path = dir.path().join("ready.sock");
+    let bytes = sock_path.as_os_str().as_bytes();
+    // SAFETY: a zeroed sockaddr_un provides a NUL-terminated pathname buffer.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    assert!(bytes.len() < address.sun_path.len());
+    address.sun_family = libc::AF_UNIX as _;
+    for (destination, source) in address.sun_path.iter_mut().zip(bytes) {
+        *destination = *source as libc::c_char;
+    }
+    let length =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+
+    // SAFETY: socket/bind/listen operate on a freshly created Unix stream fd.
+    let listener = unsafe {
+        let fd = libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        );
+        assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
+        let listener = UnixListener::from_raw_fd(fd);
+        assert_eq!(
+            libc::bind(fd, (&address as *const libc::sockaddr_un).cast(), length),
+            0,
+            "bind: {}",
+            io::Error::last_os_error()
+        );
+        assert_eq!(
+            libc::listen(fd, 1),
+            0,
+            "listen: {}",
+            io::Error::last_os_error()
+        );
+        listener
+    };
+
+    // Active listener receives the ready signal immediately.
+    signal_ready_nonblocking(&sock_path).expect("signal active listener");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match listener.accept() {
+            Ok((_peer, _addr)) => break,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("expected accepted ready connection, got {err}"),
+        }
+    }
+
+    // Saturate the accept queue without draining it and confirm the helper returns promptly.
+    let mut queue_full = false;
+    for _ in 0..64 {
+        // SAFETY: socket/connect operate on a freshly created non-blocking fd.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        assert!(fd >= 0);
+        // SAFETY: `_stream` owns the fresh fd and closes it on drop.
+        let _stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+        // SAFETY: `address` covers `length` bytes including trailing NUL.
+        let rc =
+            unsafe { libc::connect(fd, (&address as *const libc::sockaddr_un).cast(), length) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EINPROGRESS)
+            {
+                queue_full = true;
+                break;
+            }
+            panic!("unexpected connect error while filling backlog: {err}");
+        }
+    }
+    assert!(queue_full, "expected listen(1) backlog to saturate");
+
+    let start = Instant::now();
+    signal_ready_nonblocking(&sock_path).expect("full backlog must not fail or block");
+    assert!(start.elapsed() < Duration::from_secs(1));
 }
 
 #[test]
