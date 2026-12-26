@@ -4,9 +4,11 @@
  */
 
 import { isInsufficientBalance } from '@/api/errors'
+import { StatusIndicator } from '@/components/ResourceLayout'
 import { Button } from '@/components/ui/button'
+import { ArrowDownToLine, Eraser, Maximize2, Minimize2, RefreshCw } from '@/components/ui/icon'
+import { Kbd } from '@/components/ui/kbd'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { ArrowDown, Maximize2, Minimize2, RefreshCw, Trash2 } from '@/components/ui/icon'
 import { useApi } from '@/hooks/useApi'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { cn } from '@/lib/utils'
@@ -28,6 +30,39 @@ const STATUS_LINE: Record<Exclude<Status, 'insufficient-balance'>, string> = {
   'timed-out': 'Connection timed out',
 }
 const FONT_SIZES = [12, 13, 14, 16]
+
+function statusColor(status: Status) {
+  switch (status) {
+    case 'connecting':
+      return 'hsl(var(--warning))'
+    case 'open':
+      return 'hsl(var(--success))'
+    case 'exited':
+      return 'hsl(var(--muted-foreground))'
+    default:
+      return 'hsl(var(--destructive))'
+  }
+}
+
+// A phone keyboard can shrink and pan the visible area without resizing the page.
+function followVisibleViewport(region: HTMLElement) {
+  const viewport = window.visualViewport
+  if (!viewport) return
+  const sync = () => {
+    const fit = viewport.scale === 1 && viewport.height > 0
+    region.style.top = fit ? `${viewport.offsetTop}px` : ''
+    region.style.height = fit ? `${viewport.height}px` : ''
+  }
+  sync()
+  viewport.addEventListener('resize', sync)
+  viewport.addEventListener('scroll', sync)
+  return () => {
+    viewport.removeEventListener('resize', sync)
+    viewport.removeEventListener('scroll', sync)
+    region.style.top = ''
+    region.style.height = ''
+  }
+}
 
 /**
  * An interactive shell in the box: a TTY execution over the `/v1` attach
@@ -71,7 +106,8 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
       disableStdin: true,
       fontSize: fontSizeRef.current,
       fontFamily: 'ui-monospace, monospace',
-      theme: { background: '#000000' },
+      lineHeight: 1.2,
+      theme: { background: '#000000', foreground: '#f0f6fa', cursor: '#98e3fc', selectionBackground: '#1d4860' },
     })
     terminalRef.current = terminal
     const fit = new FitAddon()
@@ -230,7 +266,9 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
     const previousGutter = document.documentElement.style.scrollbarGutter
     document.body.style.overflow = 'hidden'
     document.documentElement.style.scrollbarGutter = 'auto'
+    const releaseViewport = followVisibleViewport(regionRef.current)
     return () => {
+      releaseViewport?.()
       for (const [element, wasInert] of background) {
         if (!wasInert) element.removeAttribute('inert')
       }
@@ -252,27 +290,31 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
         viewportButtonRef.current?.focus()
       }}
       data-maximized={maximized || undefined}
-      className={cn('flex min-h-0 min-w-0 flex-col bg-black', className, maximized && 'fixed inset-0 z-50')}
+      className={cn(
+        'flex min-h-0 min-w-0 flex-col overflow-hidden bg-card tracking-normal',
+        className,
+        maximized ? 'fixed inset-0 z-[55]' : 'rounded-surface border border-border',
+      )}
     >
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-card p-2 font-sans text-meta text-foreground">
-        <div role="status" className="flex min-w-0 grow items-center gap-2 whitespace-nowrap">
-          {maximized && (
-            <span className="mr-3 min-w-0 max-w-[40vw] truncate font-mono text-foreground" title={boxName ?? boxId}>
-              {boxName ?? boxId}
-            </span>
-          )}
-          <span
-            aria-hidden="true"
-            className={cn('size-1.5 shrink-0', status === 'open' ? 'bg-success' : 'bg-muted-foreground')}
+      <div className="flex max-h-[70%] shrink-0 flex-wrap items-center gap-x-2 gap-y-1 overflow-y-auto border-b border-border px-2 py-1.5 font-sans text-meta text-foreground sm:pl-3">
+        {maximized && (
+          <span className="max-w-[40vw] truncate font-mono font-semibold" title={boxName ?? boxId}>
+            {boxName ?? boxId}
+          </span>
+        )}
+        <div className="flex min-w-0 items-center gap-3">
+          <StatusIndicator
+            role="status"
+            color={statusColor(status)}
+            className="min-w-0 [&>span]:whitespace-normal [overflow-wrap:anywhere]"
+            normalizeLabel={false}
+            label={status === 'insufficient-balance' ? balanceMessage : STATUS_LINE[status]}
           />
-          <span>{status === 'insufficient-balance' ? balanceMessage : STATUS_LINE[status]}</span>
-          {maximized && <span className="ml-2 text-muted-foreground">Ctrl+Shift+F6: toolbar</span>}
-        </div>
-        <div role="group" aria-label="Terminal controls" className="flex flex-wrap items-center gap-1">
           {status !== 'connecting' && status !== 'open' && (
             <Button
               variant="outline"
               size="sm"
+              className="[@media(pointer:coarse)]:min-h-11"
               title="Start a fresh shell session"
               onClick={() => setAttempt((n) => n + 1)}
             >
@@ -280,6 +322,18 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
               Reconnect
             </Button>
           )}
+        </div>
+        {maximized && (
+          <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+            Toolbar
+            <Kbd className="normal-case tracking-normal">Ctrl+Shift+F6</Kbd>
+          </span>
+        )}
+        <div
+          role="group"
+          aria-label="Terminal controls"
+          className="ml-auto flex items-center gap-1 [@media(pointer:coarse)]:gap-0 [@media(pointer:coarse)]:[&>button]:min-h-11 [@media(pointer:coarse)]:[&>button]:min-w-11"
+        >
           <Select
             defaultValue="13"
             onValueChange={(value) => {
@@ -296,7 +350,7 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
               aria-label="Terminal text size"
               title="Terminal text size"
               size="xs"
-              className="w-20 gap-2 px-2 text-meta"
+              className="w-[4.5rem] gap-1 px-2 text-meta tabular-nums max-[359px]:w-11 max-[359px]:gap-0 max-[359px]:px-1 max-[359px]:[&_.unit]:hidden"
             >
               <SelectValue />
             </SelectTrigger>
@@ -309,14 +363,15 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
               }}
             >
               {FONT_SIZES.map((size) => (
-                <SelectItem key={size} value={String(size)}>
-                  {size} px
+                <SelectItem key={size} value={String(size)} className="[@media(pointer:coarse)]:min-h-11">
+                  {size}
+                  <span className="unit"> px</span>
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
           <Button
-            variant="ghost"
+            variant="quiet"
             size="icon-sm"
             aria-label="Clear terminal"
             title="Clear display and scrollback; keep the current line and shell"
@@ -325,10 +380,10 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
               terminalRef.current?.focus()
             }}
           >
-            <Trash2 className="size-4" />
+            <Eraser className="size-4" />
           </Button>
           <Button
-            variant="ghost"
+            variant="quiet"
             size="icon-sm"
             aria-label="Scroll to bottom"
             title="Scroll to bottom"
@@ -337,10 +392,11 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
               terminalRef.current?.focus()
             }}
           >
-            <ArrowDown className="size-4" />
+            <ArrowDownToLine className="size-4" />
           </Button>
+          <span aria-hidden="true" className="mx-1 h-4 w-px bg-border max-[359px]:hidden" />
           <Button
-            variant="ghost"
+            variant="quiet"
             size="icon-sm"
             ref={viewportButtonRef}
             aria-keyshortcuts="Control+Shift+F6"
@@ -356,8 +412,12 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
           </Button>
         </div>
       </div>
-      <div className="relative min-h-0 flex-1">
-        <div ref={containerRef} className="absolute inset-0 p-2" />
+      <div className="relative min-h-0 flex-1 bg-black">
+        {/* FitAddon measures the host's full box, so keep the gutters outside it. */}
+        <div
+          ref={containerRef}
+          className="absolute inset-2 sm:inset-3 [@media(pointer:coarse)]:[&_.xterm-helper-textarea]:[font-size:1rem]"
+        />
       </div>
     </div>
   )

@@ -711,7 +711,7 @@ Terminal uses the available content height. Its toolbar includes the themed text
 selector, Clear terminal, Scroll to bottom, Maximize and Restore controls.
 Sizes are 12, 13, 14 and 16px; resizing and maximizing preserve the mounted shell buffer.
 Covered application controls become inert while maximized. Escape remains terminal input.
-The shared header provides Start to authorized members when the Box state permits it.
+For a stopped Box, members with write access can choose **Start Box** in the terminal panel.
 See [Terminal viewport controls](#terminal-viewport-controls) for font and restoration behavior.
 
 Only an explicit execution-exit frame reports **Session ended**. A dropped
@@ -2054,6 +2054,16 @@ the small-screen breakpoint; account type and actions follow on a second row.
 Desktop rows retain aligned columns. Expanded repository details span both layouts.
 
 ### Terminal viewport controls
+
+The Box page, Boxes inspector and Agent terminal share the same controls.
+On touchscreens, the buttons have 44px targets. At narrow widths the display controls wrap together and connection errors stay readable beside **Reconnect**.
+The eraser clears the display and scrollback while keeping the current line and shell. The down arrow returns to the latest output.
+
+On phones, choose **Maximize terminal** to fit the shell above the on-screen keyboard.
+At normal zoom, the maximized terminal follows the browser’s visible viewport as the keyboard opens or closes.
+Pinch zoom stays under browser control.
+
+Keep the display gutters outside the element measured by xterm. Padding that element can push the last row beyond the frame.
 
 Terminal text size uses the shared themed selector. Changing size refits the existing xterm instance without reconnecting or replacing its buffer. The terminal loads the configured monospace font before applying it; a failed font request keeps a usable fallback and the active shell.
 
