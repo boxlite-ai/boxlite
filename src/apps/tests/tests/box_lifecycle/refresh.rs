@@ -252,6 +252,71 @@ async fn change_before_reservation(change: Change, expected: u16) -> Test {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn start_can_run_while_another_api_holds_the_last_create_slot() -> Test {
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 1500,
+            mem_mib: 1536,
+            disk_bytes: 8 << 30,
+        },
+        Duration::from_secs(4),
+    )
+    .await?;
+    let first = response(rig.post("").json(&json!({"image":"alpine"})), 201).await?;
+    let id = first["box_id"].as_str().unwrap();
+    response(rig.post(&format!("/{id}/stop")), 200).await?;
+
+    // Pause the other API between the host reservation and Runner submission.
+    let listener = TcpListener::bind(support::LOCAL).await?;
+    let proxy = format!("redis://{}", listener.local_addr()?);
+    let (held, ready) = oneshot::channel();
+    let (resume, go) = oneshot::channel();
+    let mut pause = Some((held, go));
+    let task = tokio::spawn(queue::intercept_writes(listener, async move |op: Value| {
+        if op["phase"] == "Dispatched"
+            && let Some((held, go)) = pause.take()
+        {
+            held.send(()).unwrap();
+            go.await?;
+        }
+        Ok(true)
+    }));
+    let (cache, api, http) = queue::api_via(&rig, &proxy).await?;
+    let request = rig
+        .client
+        .post(format!("http://{}/v1/boxes", http.addr()))
+        .bearer_auth("owner")
+        .json(&json!({"image":"alpine"}));
+    let create = tokio::spawn(request.send());
+    tokio::time::timeout(Duration::from_secs(2), ready).await??;
+    assert_eq!(rig.ledger().await?["held_cpu_milli"], "1000");
+    assert_eq!(
+        response(rig.post(&format!("/{id}/start")), 200).await?["box_id"],
+        id
+    );
+    let ledger = rig.ledger().await?;
+    assert_eq!(ledger["holds"], "1");
+    assert_eq!(ledger["held_cpu_milli"], "1000");
+    assert_eq!(ledger["held_mem_mib"], "1024");
+    assert_eq!(ledger["allocated_cpu_milli"], "1000");
+    assert_eq!(ledger["allocated_mem_mib"], "1024");
+    resume.send(()).unwrap();
+    let second = create.await??;
+    assert_eq!(second.status(), 201);
+    assert_ne!(second.json::<Value>().await?["box_id"], id);
+    let ledger = rig.ledger().await?;
+    assert_eq!(ledger["holds"], "0");
+    assert_eq!(ledger["allocated_cpu_milli"], "2000");
+    assert_eq!(ledger["allocated_mem_mib"], "2048");
+    http.shutdown().await?;
+    api.shutdown().await;
+    cache.close().await?;
+    task.abort();
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn refreshed_capacity_replaces_all_three_candidates_before_queueing() -> Test {
     let slot = Resources {
         cpu_milli: 1500,
