@@ -166,6 +166,18 @@ class Lifecycle(TestCase):
         self.assertFalse(rehearsal.enabled.get())
         self.run_env("destroy")
 
+    def test_rehearsal_reads_quoted_integers_from_pulumi_checkpoints(self):
+        for module, key, option, old, new in (
+            ("gke", "nodeLimit", "node_limit", 3, 2),
+            ("alloydb", "readNodes", "read_nodes", 1, 2),
+            ("valkey", "replicas", "replicas", 1, 2),
+        ):
+            config = f'config:\n  cp:environment: ultra\n  cp:{key}: "{old}"\n'
+            changed = rehearsal.sized(module, config, {option: new})
+            self.assertIn(f"cp:{key}: {new}\n", changed)
+            with self.assertRaisesRegex(ValueError, "unrecognized"):
+                rehearsal.sized(module, config.replace(f'"{old}"', '"99"'), {option: new})
+
     def test_rehearsal_capacity_changes_are_bounded_and_temporary_until_confirmed(self):
         path = run.ROOT / "alloydb/Pulumi.ultra.yaml"
         original = path.read_text()

@@ -61,7 +61,9 @@ def sized(module, raw, options):
         if current is None:
             before = options_for_field[0]
         else:
-            before = next((v for v in options_for_field if current in (str(v), json.dumps(v))), None)
+            # Pulumi can serialize an integer config value as a quoted scalar.
+            # Match only the exact forms of a reviewed size, preserving its type.
+            before = next((v for v in options_for_field if current in (str(v), json.dumps(str(v)))), None)
         if before is None or type(before) is not type(value):
             raise ValueError("unrecognized rehearsal size")
         changes += before != value

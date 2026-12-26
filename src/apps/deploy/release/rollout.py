@@ -286,12 +286,20 @@ class Rollout:
         if "before" not in batch:
             reg, plans = self.snapshot()
             before = {}
+            held = {}
             for i in ids:
                 current = reg[i][0]
                 stopped = batch["action"] == "rollback" and current["draining"] == "1"
                 before[i] = check_version(self.state["hosts"][i], reg[i], plans[i],
                                           int(self.clock.time()*1000), digest=current["binary_digest"],
                                           stopped=stopped)
+                if stopped:
+                    held[i] = before[i]
+            if held:
+                # A failed upgrade can leave its own dispatch fence in place.
+                # Capture the exact stopped process before sending any new stop.
+                self.probe(held, stopped=True)
+                batch["held"] = held
             if batch["action"] == "deploy":
                 expected = self.state["initial"].copy()
                 for done in self.state["batches"]:
@@ -307,15 +315,22 @@ class Rollout:
             batch.update(before=before, deadline=deadline, stop_id=str(uuid.uuid4()))
             self.save()
         if "stopped" not in batch:
-            reply = self.c.api("stop", hosts=batch["before"], request_id=batch["stop_id"])
+            held = batch.get("held", {})
+            if held:
+                self.probe(held, stopped=True)
+            pending = {i: entry for i, entry in batch["before"].items() if i not in held}
+            if not pending:
+                batch["stopped"] = held
+                self.save()
+                return
+            reply = self.c.api("stop", hosts=pending, request_id=batch["stop_id"])
             require(reply["request_id"] == batch["stop_id"] and reply["reservations_closed"] is True,
                     "API has not fenced the batch")
 
             def stopped():
                 reg, plans = self.snapshot()
-                evidence = {}
-                for i in ids:
-                    prev = batch["before"][i]
+                evidence = held.copy()
+                for i, prev in pending.items():
                     value = check_version(self.state["hosts"][i], reg[i], plans[i],
                                           int(self.clock.time()*1000), digest=prev["binary_digest"], stopped=True)
                     require(value["boot_seq"] == prev["boot_seq"]

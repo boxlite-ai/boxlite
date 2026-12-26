@@ -74,6 +74,17 @@ class Actions(TestCase):
         self.assertEqual(sum(c.kwargs.get("method") == "POST" for c in self.api.call_args_list), 1)
         self.assertEqual(self.api.call_args_list[0].kwargs["body"], {"requestId": self.req["request_id"]})
 
+    def test_full_view_without_ids_requires_both_zones_to_switch(self):
+        before = dict(topology(None), writer_zone="us-east5-a", standby=[], hot_standby_zone="us-east5-c")
+        self.live.return_value = before
+        facts = ops.preview(self.req, self.client)
+        self.api.side_effect = [dict(name=OP), operation(DB, False)] + [operation(DB)] * 3
+        self.assertEqual(ops.execute(self.req, self.client, facts)["status"], "ACCEPTED")
+        for standby in ("us-east5-c", "us-east5-b", "us-east5-a"):
+            self.live.return_value = dict(before, writer_zone="us-east5-c", hot_standby_zone=standby)
+            expected = "VERIFIED" if standby == before["writer_zone"] else "UNKNOWN"
+            self.assertEqual(ops.reconcile(self.req, self.client, facts)["status"], expected)
+
     def test_lost_reply_and_unrelated_operation_remain_unknown(self):
         self.live.return_value = topology("primary")
         facts = ops.preview(self.req, self.client)
@@ -170,6 +181,22 @@ class Probes(TestCase):
         api.return_value = dict(primary, ipAddress="10.0.0.2")
         with self.assertRaises(ValueError):
             inspection.alloydb(client, data)
+
+    @patch("release.runner_clients.request")
+    def test_only_explicit_regional_hot_standby_can_replace_missing_node_ids(self, api):
+        client = Mock(env="ultra", project=isolation.PROJECT, region="us-east5")
+        data = dict(cluster=DB.split("/instances/")[0], database_ip="192.0.2.10")
+        peer = dict(zoneId="us-east5-c", isHotStandby=True)
+        api.return_value = dict(name=DB, uid="identity", state="READY", instanceType="PRIMARY",
+                                availabilityType="REGIONAL", ipAddress=data["database_ip"],
+                                machineConfig=dict(cpuCount=2), writableNode={"zoneId": "us-east5-a"}, nodes=[peer])
+        result = inspection.alloydb(client, data)
+        self.assertTrue(result["healthy"])
+        self.assertEqual(result["hot_standby_zone"], peer["zoneId"])
+        for nodes in ([], [peer, peer], [dict(peer, isHotStandby=False)], [dict(peer, zoneId="us-east5-a")],
+                      [dict(peer, state="UNHEALTHY")], [dict(peer, zoneId="elsewhere-b")]):
+            api.return_value["nodes"] = nodes
+            self.assertFalse(inspection.alloydb(client, data)["healthy"])
 
     @patch("release.runner_clients.request")
     def test_standby_must_be_healthy_and_cross_zone(self, api):

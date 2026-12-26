@@ -194,6 +194,20 @@ class ReleaseTests(unittest.TestCase):
     def job(self):
         return Rollout(self.c, self.path, OLD, NEW, {}, self.c)
 
+    def test_adapter_does_not_change_when_the_checkout_rebuilds(self):
+        from ci.install_local import pin_binary
+        from release.candidate import digest
+        binary = self.path.parent.resolve() / "helper"
+        binary.write_bytes(b"original")
+        binary.chmod(0o700)
+        original, checksum = pin_binary(binary, binary.parent)
+        binary.write_bytes(b"rebuilt")
+        replacement, _ = pin_binary(binary, binary.parent)
+        self.assertNotEqual(original, replacement)
+        self.assertEqual(Path(original).read_bytes(), b"original")
+        self.assertEqual(digest(original), checksum)
+        self.assertEqual(Path(original).stat().st_mode & 0o777, 0o700)
+
     def test_personal_dispatch_uses_verified_manifest_digests_and_next_pool(self):
         def manifest(target):
             return dict(tag=target["tag"], runner={"binary_digest": "legacy"}, runner_next=target["runner"])
@@ -271,6 +285,22 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.job().run("rollback"), "ROLLED_BACK")
         self.assertFalse([a for a, _ in self.c.events if a == "set-stable"])
         self.assertEqual(len(self.c.sent), 2)
+
+    def test_rollback_checks_ownership_without_stopping_the_same_process_twice(self):
+        self.c.fault = "dispatch"
+        with self.assertRaises(TimeoutError):
+            self.job().run()
+        self.assertTrue(self.c.machines["11"]["draining"])
+        self.c.fault = "foreign-stop"
+        with self.assertRaisesRegex(Blocked, "stop ownership"):
+            self.job().run("rollback")
+        self.assertEqual(len(self.c.sent), 1)
+        self.assertTrue(self.c.machines["11"]["draining"])
+        self.c.fault = ""
+        self.assertEqual(self.job().run("rollback"), "ROLLED_BACK")
+        self.assertEqual(sum(action == "api-stop" for action, _ in self.c.events), 1)
+        self.assertFalse(self.c.machines["11"]["draining"])
+        self.assertEqual(self.c.machines["11"]["digest"], OLD["runner"]["binary_digest"])
 
     def test_rollback_switched(self):
         self.assertEqual(self.job().run(defer_resume=True), "PAUSED")

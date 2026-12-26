@@ -49,13 +49,24 @@ def alloydb(client, stack, *, reader=False):
         # Report instance readiness separately from eligibility for promotion.
         zone = writer.get("zoneId") or ""
         regional = obj.get("availabilityType") == "REGIONAL"
+        # Some regional FULL responses expose only the writer zone and one
+        # explicit hot standby. Keep zone evidence distinct from node IDs.
+        nodes = obj.get("nodes", [])
+        peer = nodes[0] if len(nodes) == 1 else {}
+        standby_zone = peer.get("zoneId") or ""
+        by_zone = (regional and set(writer) == {"zoneId"}
+                   and set(peer) == {"zoneId", "isHotStandby"} and peer["isHotStandby"] is True
+                   and bool(re.fullmatch(re.escape(client.region) + "-[a-z]", standby_zone))
+                   and standby_zone != zone)
         result.update(writer=writer.get("id"), writer_zone=zone, ha=regional,
                       standby=replicas if regional and writer.get("id") else [])
+        if by_zone:
+            result["hot_standby_zone"] = standby_zone
         in_region = bool(re.fullmatch(re.escape(client.region) + "-[a-z]", zone))
         result["healthy"] &= (in_region and ip_address(obj["ipAddress"]).is_private
                               and writer.get("state") in (None, "HEALTHY", "RUNNING:HEALTHY")
                               and (obj.get("availabilityType") == "ZONAL" or
-                                   (regional and bool(writer.get("id")))))
+                                   (regional and bool(writer.get("id"))) or by_zone))
     return result
 
 

@@ -15,7 +15,19 @@ from cpctrl import workstation as mac
 MARKER = "# cpctrl local ultra launcher v1"
 
 
-def launcher(binding_hash, pin, loader):
+def pin_binary(source, directory):
+    if not source.is_file():
+        return "", ""
+    if source.is_symlink() or source.resolve() != source or not os.access(source, os.X_OK):
+        raise ValueError("unsafe local adapter")
+    data = source.read_bytes()
+    digest = bundle.sha256(data)
+    path = directory / (source.name + "-" + digest)
+    write(path, data, 0o700)
+    return str(path), digest
+
+
+def launcher(binding_hash, pin, loader, scaler, probe):
     # The verified loader lives inside this private launcher. Never import an
     # unverified Python file from a checkout that could have changed overnight.
     return f"""#!{sys.executable} -IB
@@ -33,10 +45,10 @@ try:
     if os.environ.get('CP_ULTRA_PROJECT', project) != project:
         sys.exit('cpctrl: unexpected project')
     os.environ.update(CP_ULTRA_PROJECT=project, CP_OPS_SHA256={pin!r})
-    os.environ["CP_LOCAL_SCALER"] = {str(APPS / "target/debug/cp-scaler")!r}
-    os.environ["CP_LOCAL_SCALER_HASH"] = {bundle.sha256((APPS / "target/debug/cp-scaler").read_bytes()) if (APPS / "target/debug/cp-scaler").is_file() else ""!r}
-    os.environ["CP_LOCAL_PROBE"] = {str(APPS / "target/debug/examples/ultra_probe")!r}
-    os.environ["CP_LOCAL_PROBE_HASH"] = {bundle.sha256((APPS / "target/debug/examples/ultra_probe").read_bytes()) if (APPS / "target/debug/examples/ultra_probe").is_file() else ""!r}
+    os.environ["CP_LOCAL_SCALER"] = {scaler[0]!r}
+    os.environ["CP_LOCAL_SCALER_HASH"] = {scaler[1]!r}
+    os.environ["CP_LOCAL_PROBE"] = {probe[0]!r}
+    os.environ["CP_LOCAL_PROBE_HASH"] = {probe[1]!r}
     sys.argv[1:1] = ['run', '--local-ultra']
     exec(compile({loader!r}, 'cpctrl-loader', 'exec'))
 except Exception:
@@ -84,7 +96,11 @@ def install():
     tool = dict(commit=manifest["commit"], sha256=pin, python=manifest["python"])
     mode = os.getenv("CP_LOCAL_MODE", "read-only")
     config = (json.dumps(mac.binding(email, tool, mode), sort_keys=True) + "\n").encode()
-    script = launcher(bundle.sha256(config), pin, files["src/apps/ci/ops_bundle.py"])
+    # A subsequent workspace build must not replace a running release's tools.
+    adapters = mac.private(base / "adapters")
+    scaler = pin_binary(APPS / "target/debug/cp-scaler", adapters)
+    probe = pin_binary(APPS / "target/debug/examples/ultra_probe", adapters)
+    script = launcher(bundle.sha256(config), pin, files["src/apps/ci/ops_bundle.py"], scaler, probe)
     write(path, config, 0o600)
     write(command, script.encode(), 0o700)
     print("Installed ultra command", mode, manifest["commit"])

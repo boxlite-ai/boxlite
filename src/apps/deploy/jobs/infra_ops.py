@@ -95,7 +95,7 @@ def preview(request, client):
         with rehearsal.preview_config(module, request["options"]):
             facts["pulumi"] = capacity.plan(client.env, module, action, request["options"])
     elif action == "failover":
-        if not before["ha"] or len(before["standby"]) != 1:
+        if not before["ha"] or (len(before["standby"]) != 1 and not before.get("hot_standby_zone")):
             raise ValueError("NO_STANDBY")
         facts["migrations"] = _database(inspection.stack(client, module))[1]
     elif action == "simulate-maintenance":
@@ -230,9 +230,13 @@ def reconcile(request, client, facts):
                 return {"status": "UNKNOWN"}
     elif action == "failover":
         offset, checksum = _database(inspection.stack(client, module))
-        if (not after["ha"] or after["writer"] not in before["standby"]
-                or before["writer"] not in after["standby"] or checksum != facts["migrations"]
-                or offset < record["offset"]):
+        if before.get("hot_standby_zone"):
+            switched = (after.get("hot_standby_zone") == before["writer_zone"]
+                        and after["writer_zone"] == before["hot_standby_zone"])
+            proof["verification"] = "writer_and_hot_standby_zones"
+        else:
+            switched = after["writer"] in before["standby"] and before["writer"] in after["standby"]
+        if not after["ha"] or not switched or checksum != facts["migrations"] or offset < record["offset"]:
             return dict(status="UNKNOWN", **proof)
         proof.update(wal_advanced_bytes=offset - record["offset"], migrations=checksum)
     elif action == "simulate-maintenance":
