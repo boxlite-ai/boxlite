@@ -40,6 +40,7 @@ impl Tx<'_> {
         &mut self,
         i: OperationSubmission,
         cfg: &Settings,
+        physical: Resources,
         ready: bool,
         mint: impl FnOnce(&str) -> String,
     ) -> Result<Decision> {
@@ -73,7 +74,6 @@ impl Tx<'_> {
         let mut idle_ms = 0;
         let id;
         let mut before = String::new();
-        let physical = cfg.registration.physical.unwrap_or_default();
         let oversized =
             |r: Resources| physical.cpu_milli <= r.cpu_milli || physical.mem_mib <= r.mem_mib;
         if kind == Kind::Create {
@@ -154,6 +154,8 @@ impl Tx<'_> {
             let seq = self.event(&i, amount, true)?;
             receipt.event_seq = seq;
             self.stats.launching += 1;
+            self.stats.pending_start.cpu_milli += amount.cpu_milli;
+            self.stats.pending_start.mem_mib += amount.mem_mib;
             Some(seq)
         } else {
             None

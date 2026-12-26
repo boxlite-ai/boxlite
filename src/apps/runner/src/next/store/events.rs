@@ -49,9 +49,20 @@ impl Tx<'_> {
         (self.stats.event_bytes,self.stats.oldest_event)=self.conn.query_row("SELECT coalesce(sum(event_bytes),0),coalesce(min(created_at_ms),0) FROM capacity_event",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         Ok(())
     }
-    pub fn advance(&mut self, pos: CapacityPosition) -> Result<bool> {
+    // The journal writer orders epoch changes with prefix deletion. Submit
+    // carries only a position and cannot authorize a change of ledger.
+    pub fn position(&mut self, epoch: u64, position: Option<CapacityPosition>) -> Result<bool> {
         let s = &mut self.stats;
-        if s.stream_epoch != pos.stream_epoch
+        if epoch > cp_contracts::types::MAX_LUA || (epoch != 0 && epoch < s.ledger_epoch) {
+            return Ok(false);
+        }
+        s.ledger_epoch = s.ledger_epoch.max(epoch);
+        let Some(pos) = position else {
+            return Ok(false);
+        };
+        if pos.ledger_epoch == 0
+            || pos.ledger_epoch != s.ledger_epoch
+            || s.stream_epoch != pos.stream_epoch
             || pos.acked_seq <= s.acked_seq
             || pos.acked_seq > s.event_seq
             || s.fault == Some("event_log_gap")
@@ -82,7 +93,6 @@ impl Tx<'_> {
     pub fn prefix(
         &mut self,
         host: &str,
-        ledger: u64,
         attach: bool,
         mut budget: usize,
     ) -> Result<Vec<CapacityEvent>> {
@@ -98,7 +108,7 @@ impl Tx<'_> {
             }
             let event = CapacityEvent {
                 runner_id: host.into(),
-                ledger_epoch: ledger,
+                ledger_epoch: s.ledger_epoch,
                 stream_epoch: s.stream_epoch,
                 event_seq: seq,
                 runner_process_id: row.get(1)?,

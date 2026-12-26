@@ -167,10 +167,15 @@ no stage credentials or service addresses. The build specification uses the foll
 CI packages the same executable that it injects into the disk, then reads
 it back with guestfish. Keep all referenced packages, manifests and images
 for unresolved plans and rollback. Candidate publication never updates a
-stable pool pointer. The Runner registration path must invoke
-`cp_runner::registration::identify` at startup and supply the digest on
-every registration. The service owner must validate the measured digest
-against trusted registration evidence.
+stable pool pointer. Native Runner hashes the running executable at startup
+and supplies that digest on each registration retry. The service owner must
+validate the measured digest against trusted registration evidence.
+
+For a restart, release verification requires a new `runner_process_id` and
+a larger `boot_seq` on the same Runner and disk. The registration, snapshot
+and ledger must agree on the process. A stale sample or an active retirement
+blocks rollout. Check [journal requirements](../runner/README.md) before
+selecting a rollback binary: Native Runner accepts only schema version 3.
 
 ## Environment selection and recovery
 

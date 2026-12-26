@@ -14,7 +14,7 @@ mod tests;
 pub use cp_contracts::dispatch as protocol;
 use futures::future::BoxFuture;
 pub use heartbeat::{
-    Access, Activity, HeartbeatSink, HostInfo, HostSample, LinuxSampler, RedisHeartbeat,
+    Access, Activity, HeartbeatSink, HostInfo, HostSample, LinuxSampler, Load, RedisHeartbeat,
     SampleSource,
 };
 use protocol::*;
@@ -125,6 +125,7 @@ struct State {
     api: Arc<dyn ControlPlane>,
     heartbeat: Arc<dyn HeartbeatSink>,
     sample: Arc<dyn SampleSource>,
+    measurements: heartbeat::Measurements,
     activity: Activity,
     scheduler: scheduler::Scheduler,
     capacity: capacity::Capacity,
@@ -132,7 +133,6 @@ struct State {
     recovering: AtomicBool,
     draining: AtomicBool,
     healthy: AtomicBool,
-    ledger: AtomicU64,
     beat: Notify,
     changed: Notify,
     stop: CancellationToken,

@@ -5,7 +5,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-async fn disk(cfg: &Settings) -> io::Result<()> {
+async fn disk(cfg: &Settings) -> io::Result<bool> {
     let root = cfg
         .journal
         .parent()
@@ -16,7 +16,7 @@ async fn disk(cfg: &Settings) -> io::Result<()> {
         return Err(invalid("invalid journal or disk identity"));
     }
     match tokio::fs::read_to_string(&marker).await {
-        Ok(saved) if saved == *disk => Ok(()),
+        Ok(saved) if saved == *disk => Ok(false),
         Ok(_) => Err(invalid("wrong runner disk")),
         Err(e)
             if e.kind() == io::ErrorKind::NotFound
@@ -24,7 +24,8 @@ async fn disk(cfg: &Settings) -> io::Result<()> {
         {
             let mut file = tokio::fs::File::create_new(marker).await?;
             file.write_all(disk.as_bytes()).await?;
-            file.sync_all().await
+            file.sync_all().await?;
+            Ok(true)
         }
         Err(e) => Err(e),
     }
@@ -42,6 +43,7 @@ impl Runner {
     ) -> io::Result<Self> {
         if !rpc::identifier(&cfg.registration.runner_id)
             || !rpc::identifier(&cfg.environment)
+            || !cp_contracts::runner::valid_binary_digest(&cfg.registration.image_digest)
             || cfg.registration.physical.is_none()
             || [
                 cfg.queue,
@@ -59,11 +61,15 @@ impl Runner {
         {
             return Err(invalid("invalid runner settings"));
         }
-        disk(&cfg).await?;
-        let db = Store::open(&cfg).await?;
+        let fresh = disk(&cfg).await?;
+        let db = Store::open(&cfg, fresh).await?;
         let stats = db.stats();
         let r = &mut cfg.registration;
         r.runner_process_id = uuid::Uuid::new_v4().to_string();
+        r.boot_seq = stats.boot_seq;
+        r.binary_digest =
+            tokio::task::spawn_blocking(crate::registration::executable_digest).await??;
+        r.supported_wire_formats = vec!["prost-v1".into()];
         r.recovered = false;
         r.event_seq = stats.event_seq;
         r.acked_seq = stats.acked_seq;
@@ -75,8 +81,10 @@ impl Runner {
                 && reply.runner_id == r.runner_id
                 && reply.runner_process_id == r.runner_process_id
                 && !reply.region_id.is_empty()
+                && (1..=cp_contracts::types::MAX_LUA).contains(&reply.ledger_epoch)
                 && reply.position.is_none_or(|p| {
-                    p.stream_epoch == r.stream_epoch
+                    p.ledger_epoch == reply.ledger_epoch
+                        && p.stream_epoch == r.stream_epoch
                         && (r.acked_seq..=r.event_seq).contains(&p.acked_seq)
                 })
             {
@@ -91,9 +99,7 @@ impl Runner {
             if let Some(c) = response.control {
                 tx.control(c)?;
             }
-            if let Some(p) = response.position {
-                tx.advance(p)?;
-            }
+            tx.position(response.ledger_epoch, response.position)?;
             tx.register(&process, &region)
         })
         .await?;
@@ -103,6 +109,7 @@ impl Runner {
             api,
             heartbeat,
             sample,
+            measurements: Default::default(),
             region: response.region_id,
             scheduler: scheduler::Scheduler::new(&cfg),
             activity: Activity::default(),
@@ -111,7 +118,6 @@ impl Runner {
             recovering: false.into(),
             draining: false.into(),
             healthy: true.into(),
-            ledger: response.ledger_epoch.into(),
             beat: Notify::new(),
             changed: Notify::new(),
             stop: CancellationToken::new(),
@@ -121,7 +127,12 @@ impl Runner {
             routes: Mutex::default(),
             cfg,
         });
-        let first = state.publish(1, true).await.is_err();
+        let ready = state.refresh_load().await;
+        let first = !ready || state.publish(1, true).await.is_err();
+        let s = state.clone();
+        state.tasks.spawn(async move {
+            s.sample_load().await;
+        });
         let s = state.clone();
         state.tasks.spawn(async move {
             s.heartbeats(first).await;

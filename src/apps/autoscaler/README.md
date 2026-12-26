@@ -47,6 +47,13 @@ intents may be cancelled and recomputed. A pending delete requires evidence
 about the original instance, disk and credentials. A lost stop or resume
 acknowledgment requires a matching API fence and fresh Runner evidence.
 
+For scale-in, the plan keeps the stop revision until the API confirms
+retirement. For example, after stop 42 the API can issue retirement 43.
+Only a fresh snapshot with `retiring=1`, `retired=1` and
+`applied_control_rev=43` from the same process, matching registration,
+ledger and API inventory can advance that plan to deletion. A report for
+42 or a report owned by another plan leaves the VM protected.
+
 ## Fixed-time example
 
 Run `make cp-autoscaler` without endpoint variables for the fixed-time example.

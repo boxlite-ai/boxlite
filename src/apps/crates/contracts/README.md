@@ -19,6 +19,31 @@ Use `Key::name` with a separate environment identifier, `HashRecord` for
 typed fields, and `Key::kind` and `ttl_ms` for storage policy. Keep a
 pending operation until reconciled. The prototype retains resolved operations
 for 24 hours. Route and Commerce cache lifetimes are provisional.
+
+### Native dispatch and Redis records
+
+Use `dispatch` on both RPC connections and `redis::native` for the three
+Runner hashes. The prototype has its own messages and hash records. Only
+the registration carries the persistent `boot_seq`; all three hashes bind
+the same `runner_process_id`, a non-nil UUID in lowercase hyphenated form.
+A new process needs a higher counter to register a restart. Equal
+counters only admit a retry from the same process with the same identity.
+
+`RunnerInfo::adopt` checks a fresh sample against the registered process
+and requires `sampled_through <= applied_through`. The API must supply the
+complete index of outstanding estimates by acceptance sequence and persist
+the updated index, registration and ledger together. A repeat cannot
+extend the route. An expired route requires identity verification.
+
+Only Create carries a hold. Start uses the existing instance specification
+and disk. The API accounts for CPU and memory; Runner tracks disk retention
+and reports the actual released resources. Autoscaler checks the adopted
+sequence and event position. Host overhead and reserved capacity have CPU
+and memory fields only. Disk usage includes system files, and startup
+estimates have zero disk bytes. Native Runner does not report
+`orphan_candidates` yet. The Redis reader ignores any value retained from
+an earlier writer; retirement still requires independent inventory checks.
+
 Times ending in `_ms` are milliseconds. Resource vectors use millicores,
 MiB and bytes. Reject integers beyond exact Lua precision in hashes.
 Missing samples cannot authorize a create or scale-in.

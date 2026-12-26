@@ -42,6 +42,14 @@ impl State {
         control: Option<ControlState>,
         pos: Option<CapacityPosition>,
     ) -> io::Result<bool> {
+        self.update_ledger(0, control, pos).await
+    }
+    pub async fn update_ledger(
+        &self,
+        epoch: u64,
+        control: Option<ControlState>,
+        pos: Option<CapacityPosition>,
+    ) -> io::Result<bool> {
         let stats = self.db.stats();
         let control = control.filter(|c| {
             c.control_version > stats.control.control_version
@@ -49,10 +57,11 @@ impl State {
         });
         let pos = pos.filter(|p| {
             p.stream_epoch == stats.stream_epoch
+                && p.ledger_epoch == stats.ledger_epoch.max(epoch)
                 && p.acked_seq > stats.acked_seq
                 && p.acked_seq <= stats.event_seq
         });
-        if control.is_none() && pos.is_none() {
+        if control.is_none() && pos.is_none() && epoch <= stats.ledger_epoch {
             return Ok(false);
         }
         let advanced = self
@@ -61,10 +70,7 @@ impl State {
                 if let Some(c) = control {
                     tx.control(c)?;
                 }
-                match pos {
-                    Some(p) => tx.advance(p),
-                    None => Ok(false),
-                }
+                tx.position(epoch, pos)
             })
             .await?;
         if control.is_some() {
@@ -83,9 +89,8 @@ impl State {
     }
     async fn prefix(&self, attach: bool, budget: usize) -> io::Result<Vec<CapacityEvent>> {
         let host = self.cfg.registration.runner_id.clone();
-        let ledger = self.ledger.load(Ordering::Acquire);
         self.db
-            .run(false, move |tx| tx.prefix(&host, ledger, attach, budget))
+            .run(false, move |tx| tx.prefix(&host, attach, budget))
             .await
     }
     pub async fn attach(&self, release: bool, used: usize) -> io::Result<Vec<CapacityEvent>> {
@@ -101,7 +106,7 @@ impl State {
         }
         Ok(events)
     }
-    async fn report(&self) -> io::Result<bool> {
+    pub(super) async fn report(&self) -> io::Result<bool> {
         let events = self.prefix(false, self.cfg.report_budget()).await?;
         let Some(first) = events.first() else {
             return Ok(false);
@@ -117,13 +122,14 @@ impl State {
         let reply =
             tokio::time::timeout(self.cfg.rpc.timeout, self.api.capacity(request)).await??;
         if !reply.ok
+            || !(1..=cp_contracts::types::MAX_LUA).contains(&reply.ledger_epoch)
             || r.runner_id != reply.runner_id
             || r.runner_process_id != reply.runner_process_id
         {
             return Err(invalid("invalid capacity response"));
         }
-        self.ledger.fetch_max(reply.ledger_epoch, Ordering::AcqRel);
-        self.update(None, reply.position).await
+        self.update_ledger(reply.ledger_epoch, None, reply.position)
+            .await
     }
     pub async fn reports(&self, replay: bool) {
         let mut backoff = 500;

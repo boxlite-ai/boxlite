@@ -1,17 +1,5 @@
 use super::*;
 
-// Keep both statements static. Opening a v1 journal must not migrate it or
-// discard its unfinished operations. Only v2 has independent failure columns.
-macro_rules! journal_update {
-    ($tx:expr, $set:literal, $failure:literal, $condition:literal) => {
-        if $tx.stats.schema_version == 1 {
-            concat!($set, " WHERE ", $condition)
-        } else {
-            concat!($set, ", last_fail_status=", $failure, " WHERE ", $condition)
-        }
-    };
-}
-
 #[derive(Clone)]
 pub(crate) enum Finish {
     Running(String),
@@ -77,12 +65,8 @@ impl Tx<'_> {
 
     fn done(&self, w: &Work, seq: Option<u64>) -> Result<()> {
         self.conn.execute(
-            journal_update!(
-                self,
-                "UPDATE cleanup_intent SET state='DONE',done_at_ms=?,release_seq=?",
-                "NULL",
-                "instance_id=? AND state!='DONE'"
-            ),
+            "UPDATE cleanup_intent SET state='DONE',done_at_ms=?,release_seq=?,last_fail_status=NULL
+             WHERE instance_id=? AND state!='DONE'",
             params![now(), seq, w.id],
         )?;
         Ok(())
@@ -97,9 +81,9 @@ impl Tx<'_> {
         if partial {
             // The oldest outstanding intent owns the remaining disk, even if
             // several independent destroy operations tried to remove it.
-            self.conn.execute(journal_update!(self,
-                "UPDATE cleanup_intent SET residual_cpu_milli=0,residual_mem_mib=0,residual_disk_bytes=?,state='PENDING'",
-                "'REMOVE_FAILED'", "rowid=(SELECT min(rowid) FROM cleanup_intent WHERE instance_id=? AND state!='DONE')"),
+            self.conn.execute(
+                "UPDATE cleanup_intent SET residual_cpu_milli=0,residual_mem_mib=0,residual_disk_bytes=?,state='PENDING',
+                 last_fail_status='REMOVE_FAILED' WHERE rowid=(SELECT min(rowid) FROM cleanup_intent WHERE instance_id=? AND state!='DONE')",
                 params![amount.disk_bytes,w.id])?;
             amount.disk_bytes = 0;
         }
@@ -229,14 +213,16 @@ impl Tx<'_> {
             ExecutionOutcome::Failed
         } as i32;
         let bytes = result.encode_to_vec();
-        self.conn.execute(journal_update!(self,
-            "UPDATE operation SET outcome=?,error_code=?,result_id=?,result_version=?,result_bytes=?,result_at_ms=?,instance_id=?,release_seq=?",
-            "nullif(?2,'')", "org_id=? AND operation_id=? AND outcome IS NULL AND accepted_attempt_no=?"),
+        self.conn.execute(
+            "UPDATE operation SET outcome=?,error_code=?,result_id=?,result_version=?,result_bytes=?,result_at_ms=?,instance_id=?,release_seq=?,
+             last_fail_status=nullif(?2,'') WHERE org_id=? AND operation_id=? AND outcome IS NULL AND accepted_attempt_no=?",
             params![if success{"SUCCEEDED"}else{"FAILED"},result.error_code,result.result_id,result.result_version,bytes,
                 result.occurred_at_ms,w.id,seq,i.org_id,i.operation_id,i.attempt_no])?;
         self.stats.inflight -= 1;
         if matches!(i.kind(), Kind::Create | Kind::Start) {
             self.stats.launching -= 1;
+            self.stats.pending_start.cpu_milli -= w.resources.cpu_milli;
+            self.stats.pending_start.mem_mib -= w.resources.mem_mib;
         }
         if self.stats.pending_results == 0 {
             self.stats.oldest_result = result.occurred_at_ms;
@@ -291,17 +277,11 @@ impl Tx<'_> {
                 }
                 Finish::Uncertain(code) | Finish::Failed(code) => {
                     let (org, op) = (&w.item.org_id, &w.item.operation_id);
-                    if self.stats.schema_version == 1 {
-                        self.conn.execute(
-                            "UPDATE cleanup_intent SET state='PENDING' WHERE org_id=? AND operation_id=? AND state='IN_PROGRESS'",
-                            params![org, op])?;
-                    } else {
-                        self.conn.execute(
-                            "UPDATE cleanup_intent SET state='PENDING',last_fail_status=?
+                    self.conn.execute(
+                        "UPDATE cleanup_intent SET state='PENDING',last_fail_status=?
                              WHERE org_id=? AND operation_id=? AND state='IN_PROGRESS'",
-                            params![code, org, op],
-                        )?;
-                    }
+                        params![code, org, op],
+                    )?;
                     return Ok(false);
                 }
                 Finish::Running(_) => return Err(rusqlite::Error::InvalidQuery),

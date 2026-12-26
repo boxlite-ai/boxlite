@@ -43,14 +43,25 @@ cleanup intent. A failed Create or Start that still needs cleanup records
 that intent with its result. A worker claims the intent as `IN_PROGRESS`
 before attempting a retry, including during startup recovery.
 
-New journals use schema version 2. `operation.last_fail_status` stores the
+Native Runner requires a version 3 journal. A fresh volume starts at
+`boot_seq = 1`. Opening an existing journal increments the counter durably
+before registration. A missing journal on an initialized disk, an unsupported
+schema or a different Runner ID stops startup. Preserve the journal for
+inspection; Runner does not migrate it or reset the counter.
+
+An interruption during first boot can leave `runner.disk` without a
+complete journal. Keep the host out of service and preserve the volume.
+Verify its identity and registration history before recovery. If this
+was a new host that never registered or accepted work, provision a fresh
+volume and identity. Otherwise keep it isolated for reconciliation.
+Do not delete the marker to force initialization.
+
+`operation.last_fail_status` stores the
 failure code with the result. `cleanup_intent.last_fail_status` records a
 failed cleanup attempt. A retry preserves the last failure until the same
 row succeeds, then clears it in the business transaction. For example, a
 successful cleanup clears the intent's failure and sets `DONE`; the failed
-Start result remains available for replay. Version 1 journals stay usable
-without automatic migration. They keep `error_code` and cleanup state but
-lack the two independent failure fields. Unknown versions fail to open.
+Start result remains available for replay.
 
 Other writes use these replay rules:
 
@@ -59,7 +70,7 @@ Other writes use these replay rules:
 | Result delivery and capacity reports | Retry from committed result bytes and events until the corresponding acknowledgment. |
 | Image digest report | A running row with a missing digest schedules the next attempt. Only an acknowledged digest completes it. |
 | Attempt closure, control versions, acknowledgments and exit observations | Each changes only local state in one transaction. The version, attempt, sequence or run identity guards repeats. |
-| Registration and heartbeats | Retry registration with the same process ID. Heartbeats replace an expiring snapshot, so a restart publishes current state. |
+| Registration and heartbeats | Retry with the same process UUID, startup counter and executable digest. A restart generates a fresh UUID and increments the counter. |
 | Startup orphan sweep | Recompute protected IDs from the journal. Runtime skips registered instances; the next startup retries remaining orphans. |
 
 ### Delivery limits and reconnects
@@ -172,7 +183,8 @@ make cp-run CRATE=cp-runner CP_RUN_ARGS='--bin cp-runner -- /path/to/runner.json
 - Set `cgroup_parent` to Runtime's BoxLite cgroup v2 directory. Runner
   reads `<cgroup_parent>/<instance_id>/cgroup.procs` and checks the instance
   directory independently. Missing process evidence keeps capacity charged.
-- Supply the provisioned physical capacities, `host` metadata, `identity_proof`
+- Supply the Runner `image_digest` (`sha256:` followed by 64 lowercase hex
+  digits), initial physical capacities, `host` metadata, `identity_proof`
   as a byte array, `capabilities`, `runner_id`, `environment`, and `listen`
   and `api` socket addresses. Only expose the listener to trusted control
   plane peers. Deploy transport authentication outside this process.
@@ -180,7 +192,31 @@ make cp-run CRATE=cp-runner CP_RUN_ARGS='--bin cp-runner -- /path/to/runner.json
   `items`, `bytes` and `age_seconds`. Hitting a budget pauses creates and
   starts. Confirming a result reclaims the operation input and result
   payloads while retaining its fingerprint and outcome. Capacity events
-  remain until the API acknowledges a continuous prefix of the same stream.
+  remain until the API acknowledges a continuous prefix of the same stream
+  in the current ledger. For example, after a switch to ledger 8, an
+  acknowledgement for ledger 7 cannot delete events. Replayed events retain
+  the producer UUID and carry the sending ledger's epoch.
+
+### Native resource snapshots
+
+Each `runner_id` belongs to one VM with a fixed CPU and memory configuration.
+Replacing the VM requires a new Runner ID and migration of the old Runner's
+Boxes. A process restart on the same VM keeps the Runner ID. The data disk
+can grow in place.
+
+The Linux sampler reads CPU and memory counters every second. The first CPU
+reading establishes a baseline. Samples retain the committed event position
+and the total CPU and memory of pending launches at collection time. An
+accepted Create contributes its reservation and a Start contributes the
+instance specification until completion. This can briefly overestimate load.
+
+Every 15 seconds Runner refreshes host capacity, filesystem usage, pressure
+and cgroup overhead, then publishes a full snapshot and idle deadline changes
+in one pipeline. An expanded volume contributes capacity after its filesystem
+grows. A missing reading cannot extend the previous sample's 60-second lifetime.
+Consumers check process identity, sample time, sequence and ledger progress
+before using a snapshot. A retirement confirmation also requires an applied
+control revision newer than the drain request and separate inventory checks.
 
 For upgrades, wait for the old process to exit before launching its replacement.
 Registration acquires the Runtime home lock before announcing the new

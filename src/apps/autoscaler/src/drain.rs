@@ -2,7 +2,7 @@
 //! A successor observing Deleting reconciles the original request instead.
 use crate::observations::idle;
 use crate::{Result, Sample};
-use cp_contracts::runner::RunnerInfo;
+use cp_contracts::redis::native::RunnerInfo;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -25,8 +25,7 @@ pub struct Target {
     pub name: String,
     pub vm_instance_id: String,
     pub runner_id: String,
-    pub host_epoch: u64,
-    pub process_id: String,
+    pub runner_process_id: String,
     pub data_disk_ref: String,
     pub control_rev: u64,
     pub stage: Stage,
@@ -43,12 +42,12 @@ impl Target {
             &info.zone,
             &info.vm_instance_id,
             &info.runner_id,
-            &info.process_id,
+            &info.runner_process_id,
             &info.data_disk_ref,
         ]
         .iter()
         .any(|s| s.trim().is_empty())
-            || info.host_epoch == 0
+            || info.boot_seq == 0
             || info.draining
             || info.control_rev == u64::MAX
         {
@@ -61,8 +60,7 @@ impl Target {
             name: name.to_owned(),
             vm_instance_id: info.vm_instance_id.clone(),
             runner_id: info.runner_id.clone(),
-            host_epoch: info.host_epoch,
-            process_id: info.process_id.clone(),
+            runner_process_id: info.runner_process_id.clone(),
             data_disk_ref: info.data_disk_ref.clone(),
             control_rev: info.control_rev,
             stage: Stage::Planned,
@@ -95,12 +93,11 @@ impl Target {
     }
 
     fn matches(&self, info: &RunnerInfo) -> bool {
-        self.host_epoch == info.host_epoch
-            && self.vm_instance_id == info.vm_instance_id
+        self.vm_instance_id == info.vm_instance_id
             && self.runner_id == info.runner_id
             && self.project_id == info.project_id
             && self.zone == info.zone
-            && self.process_id == info.process_id
+            && self.runner_process_id == info.runner_process_id
             && self.data_disk_ref == info.data_disk_ref
     }
 }
@@ -277,14 +274,22 @@ async fn advance(
             target.transition(Stage::Draining, r.control_rev)
         }
         Stage::Draining => {
-            if info.control_rev != revision || !info.drain_confirmed(snap, now_ms) {
+            // The plan retains its original stop revision across retries.
+            // Only the plan owner can attest to the later retirement command.
+            if info.control_rev < revision || !info.drain_confirmed(snap, now_ms) {
                 return Err("Runner has not applied the plan fence".into());
             }
             if intent == Intent::Cancel {
+                if info.control_rev != revision || snap.retiring || snap.retired {
+                    return Err("cannot cancel a superseded stop".into());
+                }
                 target.transition(Stage::Cancelling, revision)
             } else {
                 let r = report(api, "retire", target).await?;
-                if r.control_rev != revision
+                if r.control_rev <= revision
+                    || r.control_rev != info.control_rev
+                    || !snap.retiring
+                    || !snap.retired
                     || !r.reservations_closed
                     || !r.prior_dispatches_checked
                     || !r.migration_settled
@@ -293,7 +298,7 @@ async fn advance(
                 {
                     return Err("retirement not confirmed by API and Runner".into());
                 }
-                target.transition(Stage::Deleting, revision)
+                target.transition(Stage::Deleting, r.control_rev)
             }
         }
         Stage::Cancelling => {

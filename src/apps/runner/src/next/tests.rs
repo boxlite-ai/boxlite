@@ -8,6 +8,7 @@ use tempfile::TempDir;
 use tokio::time::timeout;
 
 mod api;
+mod contract;
 mod delivery_limits;
 mod recovery;
 
@@ -19,9 +20,15 @@ struct Peer {
     reported: Notify,
     digests: Mutex<Vec<ReportImageDigestRequest>>,
     registrations: Mutex<Vec<RegisterRunnerRequest>>,
+    registration_epoch: Option<u64>,
     protected: Mutex<Vec<Vec<String>>>,
     beats: Mutex<Vec<String>>,
     fail_beat: AtomicBool,
+    missing_load: AtomicBool,
+    pause_host_read: AtomicBool,
+    resume_host_read: Notify,
+    disk_expanded: AtomicBool,
+    stale_registration: AtomicBool,
     remaining_disk: AtomicBool,
     missing_evidence: AtomicBool,
     processes_alive: AtomicBool,
@@ -212,8 +219,33 @@ impl HeartbeatSink for Peer {
     }
 }
 impl SampleSource for Peer {
-    fn read(&self) -> BoxFuture<'_, io::Result<HostSample>> {
-        Box::pin(async { Ok(HostSample::default()) })
+    fn load(&self) -> BoxFuture<'_, io::Result<Option<Load>>> {
+        Box::pin(async {
+            if self.missing_load.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            Ok(Some(Load {
+                cpu_milli: 8000,
+                memory_mib: 16384,
+                ..Default::default()
+            }))
+        })
+    }
+    fn read(&self, _: Load) -> BoxFuture<'_, io::Result<HostSample>> {
+        Box::pin(async {
+            if self.pause_host_read.swap(false, Ordering::SeqCst) {
+                self.resume_host_read.notified().await;
+            }
+            let disk_total_bytes = if self.disk_expanded.load(Ordering::SeqCst) {
+                2 << 40
+            } else {
+                1 << 40
+            };
+            Ok(HostSample {
+                disk_total_bytes,
+                ..Default::default()
+            })
+        })
     }
 }
 impl Peer {
@@ -256,7 +288,15 @@ impl ControlPlane for Peer {
                 runner_id: r.runner_id,
                 runner_process_id: r.runner_process_id,
                 region_id: "r1".into(),
-                ledger_epoch: 8,
+                ledger_epoch: self.registration_epoch.unwrap_or(8),
+                position: self
+                    .stale_registration
+                    .swap(false, Ordering::SeqCst)
+                    .then_some(CapacityPosition {
+                        stream_epoch: r.stream_epoch,
+                        ledger_epoch: 7,
+                        acked_seq: r.event_seq,
+                    }),
                 ..Default::default()
             })
         })
@@ -280,6 +320,7 @@ impl ControlPlane for Peer {
                 runner_process_id: id,
                 ledger_epoch: 9,
                 position: Some(CapacityPosition {
+                    ledger_epoch: 9,
                     stream_epoch: r.stream_epoch,
                     acked_seq: self.ack.load(Ordering::SeqCst).min(last),
                 }),
@@ -311,6 +352,7 @@ pub(super) fn cfg(dir: &TempDir) -> Settings {
     let r = RegisterRunnerRequest {
         runner_id: "host".into(),
         disk_identity: "disk".into(),
+        image_digest: format!("sha256:{}", "ab".repeat(32)),
         physical: Some(Resources {
             cpu_milli: 8000,
             mem_mib: 16384,
@@ -671,6 +713,7 @@ async fn replay_after_restart_and_independent_confirmations() {
             r.0.update(
                 None,
                 Some(CapacityPosition {
+                    ledger_epoch: r.progress().ledger_epoch,
                     stream_epoch,
                     acked_seq
                 })
@@ -748,13 +791,18 @@ async fn blocked_start_allows_stop_elsewhere_and_close_waiter() {
 #[tokio::test]
 async fn redis_retry_idle_gate_exit_and_digest() {
     let dir = TempDir::new().unwrap();
-    let peer = Arc::new(Peer::default());
+    // Background capacity replies use ledger 9. Keep it stable while
+    // checking Redis retries and idle-index changes between samples.
+    let peer = Arc::new(Peer {
+        registration_epoch: Some(9),
+        ..Default::default()
+    });
     peer.fail_beat.store(true, Ordering::SeqCst);
     let r = open(cfg(&dir), &peer).await;
     wait_for(|| peer.beats.lock().unwrap().len() >= 2).await;
     for beat in &peer.beats.lock().unwrap()[..2] {
         assert!(beat.contains("\r\nDEL\r\n") && beat.contains("\r\nHDEL\r\n"));
-        assert!(beat.contains("*92\r\n$4\r\nHSET\r\n"));
+        assert!(beat.contains("*122\r\n$4\r\nHSET\r\n"));
     }
     let a = run(&r, create("a")).await;
     let access = r.activity().enter("a", &a.instance_id, 1).unwrap();
@@ -910,6 +958,7 @@ async fn typed_tcp_both_directions_and_connection_local_poll() {
     assert_eq!(p.commit_create(event, Some(result)), Some(201));
     assert_eq!(p.commit.lock().unwrap().len(), 1);
     let pos = CapacityPosition {
+        ledger_epoch: runner.progress().ledger_epoch,
         stream_epoch: event.stream_epoch,
         acked_seq: p.ack.load(Ordering::SeqCst),
     };
@@ -944,7 +993,9 @@ async fn capacity_prefix_trigger_retry_and_paging() {
                 for n in first..last {
                     let i = create(&n.to_string());
                     let store::Decision::Accepted(w, _) =
-                        tx.accept(i, &c, true, |_| boxlite::BoxIDMint::mint().to_string())?
+                        tx.accept(i, &c, c.registration.physical.unwrap(), true, |_| {
+                            boxlite::BoxIDMint::mint().to_string()
+                        })?
                     else {
                         panic!()
                     };
@@ -1113,6 +1164,7 @@ async fn control_retire_and_backlog_do_not_discard_work() {
     r.0.update(
         None,
         Some(CapacityPosition {
+            ledger_epoch: r.progress().ledger_epoch,
             stream_epoch: r.progress().stream_epoch,
             acked_seq: 2,
         }),
@@ -1245,6 +1297,17 @@ async fn replay_journal_from_another_process() {
     drop(db);
     let r = open(cfg(&dir), &p).await;
     assert_ne!(r.process_id(), process);
+    assert_eq!(r.progress().boot_seq, 2);
+    let registration = p.registrations.lock().unwrap()[0].clone();
+    assert_eq!(registration.boot_seq, 2);
+    assert_eq!(registration.supported_wire_formats, ["prost-v1"]);
+    assert_eq!(
+        registration.image_digest,
+        cfg(&dir).registration.image_digest
+    );
+    assert!(cp_contracts::runner::valid_binary_digest(
+        &registration.binary_digest
+    ));
     assert_eq!(r.progress().stream_epoch, epoch);
     assert_eq!(inventory(&r).await[0].state(), InstanceState::PendingVerify);
     assert_eq!(
@@ -1359,6 +1422,7 @@ async fn result_resend_and_separate_event_limit() {
         Reject::NotAdmitting
     );
     let pos = CapacityPosition {
+        ledger_epoch: r.progress().ledger_epoch,
         stream_epoch: r.progress().stream_epoch,
         acked_seq: 1,
     };
@@ -1836,6 +1900,7 @@ async fn event_gap_never_skips_missing_sequence() {
             !r.0.update(
                 None,
                 Some(CapacityPosition {
+                    ledger_epoch: r.progress().ledger_epoch,
                     stream_epoch: r.progress().stream_epoch,
                     acked_seq: 9
                 })
@@ -1869,6 +1934,7 @@ async fn byte_and_age_limits_resume_only_after_the_matching_ack() {
             let r = open(c, &p).await;
             let first = run(&r, create("a")).await;
             let position = Some(CapacityPosition {
+                ledger_epoch: r.progress().ledger_epoch,
                 stream_epoch: r.progress().stream_epoch,
                 acked_seq: 1,
             });

@@ -29,6 +29,7 @@ struct Config {
     cgroup_parent: PathBuf,
     runner_id: String,
     disk_identity: String,
+    image_digest: String,
     identity_proof: Vec<u8>,
     environment: String,
     listen: SocketAddr,
@@ -78,6 +79,7 @@ async fn main() -> io::Result<()> {
         runner_id: c.runner_id,
         disk_identity: c.disk_identity,
         identity_proof: c.identity_proof,
+        image_digest: c.image_digest,
         rpc_addr: c.listen.to_string(),
         capabilities: c.capabilities,
         protocol_version: "dispatch-v1".into(),
@@ -109,7 +111,6 @@ async fn main() -> io::Result<()> {
     let sampler = Arc::new(LinuxSampler::new(
         c.data_dir.clone(),
         c.cgroup_parent.clone(),
-        c.cpu_milli / 1000,
     ));
     let runtime = async move {
         let options = boxlite::BoxliteOptions {

@@ -1,7 +1,11 @@
 mod sample;
 use super::*;
-use cp_contracts::redis::{Fields, Key as RedisKey};
-pub use sample::{HostSample, LinuxSampler, SampleSource};
+use cp_contracts::redis::{
+    Fields, HashRecord, Key as RedisKey,
+    native::{RunnerSnapshot, SAMPLE_TTL_MS},
+};
+use cp_contracts::types::Resources as Usage;
+pub use sample::{HostSample, LinuxSampler, Load, SampleSource};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Default, serde::Deserialize)]
@@ -173,7 +177,102 @@ impl Activity {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Reading {
+    at: u64,
+    through: u64,
+    ledger_epoch: u64,
+    pending: Resources,
+    load: Load,
+}
+
+#[derive(Default)]
+pub(super) struct Measurements {
+    latest: Mutex<Option<Reading>>,
+    cpu: AtomicU64,
+    memory: AtomicU64,
+    valid_until: AtomicU64,
+}
+
+// Both values deny admission. Only a publisher holding `latest` can start
+// a new attempt after a failed load, even if a fresh load has arrived since.
+const INVALIDATED: u64 = 0;
+const PENDING: u64 = 1;
+
+impl Measurements {
+    fn begin(&self) -> io::Result<(Reading, u64)> {
+        let latest = self.latest.lock().unwrap();
+        let reading = latest.as_ref().ok_or(invalid("no valid load sample"))?;
+        let mut deadline = self.valid_until.load(Ordering::Acquire);
+        if deadline == INVALIDATED {
+            deadline = PENDING;
+            self.valid_until.store(deadline, Ordering::Release);
+        }
+        Ok((*reading, deadline))
+    }
+}
+
+fn usage(r: Resources) -> Usage {
+    Usage {
+        cpu_milli: r.cpu_milli,
+        memory_mib: r.mem_mib,
+        disk_bytes: r.disk_bytes,
+    }
+}
+
 impl State {
+    pub(super) fn physical(&self) -> Resources {
+        Resources {
+            cpu_milli: self.measurements.cpu.load(Ordering::Acquire),
+            mem_mib: self.measurements.memory.load(Ordering::Acquire),
+            disk_bytes: 0,
+        }
+    }
+
+    pub(super) async fn refresh_load(&self) -> bool {
+        // Freeze both counters from the same committed writer snapshot before
+        // reading the kernel. A later completion belongs to the next sample.
+        let stats = self.db.stats();
+        let at = now();
+        let reading = self
+            .sample
+            .load()
+            .await
+            .ok()
+            .flatten()
+            .filter(|l| l.cpu_milli > 0 && l.memory_mib > 0)
+            .map(|load| Reading {
+                at,
+                load,
+                through: stats.event_seq,
+                ledger_epoch: stats.ledger_epoch,
+                pending: stats.pending_start,
+            });
+        let mut latest = self.measurements.latest.lock().unwrap();
+        if reading.is_none() {
+            self.measurements
+                .valid_until
+                .store(INVALIDATED, Ordering::Release);
+        }
+        let became_ready = reading.is_some()
+            && latest.as_ref().map(|r| r.ledger_epoch) != Some(stats.ledger_epoch);
+        *latest = reading;
+        became_ready
+    }
+
+    pub(super) async fn sample_load(&self) {
+        let mut tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = self.stop.cancelled() => return,
+                _ = tick.tick() => if self.refresh_load().await { self.beat.notify_one(); }
+            }
+        }
+    }
     fn retired(&self, s: Stats) -> bool {
         s.control.retiring
             && s.pending_results == 0
@@ -188,7 +287,10 @@ impl State {
     }
     pub fn accepting(&self) -> bool {
         let s = self.db.stats();
+        let deadline = self.measurements.valid_until.load(Ordering::Acquire);
         self.ready.load(Ordering::Acquire)
+            && deadline > PENDING
+            && now() <= deadline
             && self.healthy.load(Ordering::Acquire)
             && self.db.writable()
             && !self.draining.load(Ordering::Acquire)
@@ -196,12 +298,21 @@ impl State {
             && !s.control.retiring
             && !s.full(&self.cfg)
     }
-    fn fields(&self, n: u64, sample: HostSample) -> io::Result<Fields> {
+    fn fields(
+        &self,
+        n: u64,
+        reading: Reading,
+        deadline: u64,
+        sample: HostSample,
+    ) -> io::Result<Fields> {
         let s = self.db.stats();
         let r = &self.cfg.registration;
         let host = &self.cfg.host;
-        let phys = r.physical.unwrap_or_default();
-        let mut map = Fields::new();
+        let load = reading.load;
+        let until = reading.at.saturating_add(SAMPLE_TTL_MS);
+        if now() > until || reading.ledger_epoch != s.ledger_epoch || sample.disk_total_bytes == 0 {
+            return Err(invalid("missing or stale resource sample"));
+        }
         let runtime = self.healthy.load(Ordering::Acquire);
         let disk = self.db.writable() && s.fault.is_none();
         let reason = if s.control.retiring {
@@ -215,52 +326,91 @@ impl State {
         } else {
             ""
         };
-        if !reason.is_empty() {
-            map.insert("draining_reason".into(), reason.into());
-        }
         let health = serde_json::json!([
             {"service_name":"runtime","healthy":runtime,"error_reason":""},
             {"service_name":"disk","healthy":disk,"error_reason":s.fault.unwrap_or("")}
         ]);
-        let accepting = self.accepting();
+        self.measurements
+            .cpu
+            .store(load.cpu_milli, Ordering::Release);
+        self.measurements
+            .memory
+            .store(load.memory_mib, Ordering::Release);
+        // Host I/O can span a failed load. Never undo its invalidation.
+        self.measurements
+            .valid_until
+            .compare_exchange(deadline, until, Ordering::Release, Ordering::Relaxed)
+            .map_err(|_| invalid("load invalidated during heartbeat"))?;
+        let accepting = reason.is_empty() && self.accepting();
+        let mut map = RunnerSnapshot {
+            runner_id: r.runner_id.clone(),
+            region_id: self.region.clone(),
+            runner_process_id: r.runner_process_id.clone(),
+            stream_epoch: s.stream_epoch,
+            ledger_epoch: s.ledger_epoch,
+            sampled_through: reading.through,
+            heartbeat_seq: n,
+            heartbeat_at_ms: reading.at,
+            heartbeat_valid_until_ms: until,
+            snapshot_seq: n,
+            snapshot_at_ms: reading.at,
+            snapshot_valid_until_ms: until,
+            health: if runtime && disk { "ready" } else { "degraded" }.into(),
+            applied_control_rev: Some(s.control.control_version),
+            retiring: s.control.retiring,
+            retired: self.retired(s),
+            accepting_create: accepting,
+            accepting_start: accepting,
+            physical: Usage {
+                cpu_milli: load.cpu_milli,
+                memory_mib: load.memory_mib,
+                disk_bytes: sample.disk_total_bytes,
+            },
+            host_overhead: Usage {
+                cpu_milli: sample.host_overhead_cpu_milli,
+                memory_mib: sample.host_overhead_mem_mib,
+                disk_bytes: 0,
+            },
+            reserved: Usage {
+                cpu_milli: host.reserved_cpu_milli,
+                memory_mib: host.reserved_mem_mib,
+                disk_bytes: 0,
+            },
+            allocated: usage(s.allocated),
+            usage: Usage {
+                cpu_milli: load.usage_cpu_milli,
+                memory_mib: load.usage_mem_mib,
+                disk_bytes: sample.disk_used_bytes,
+            },
+            pending_start: usage(reading.pending),
+            pending_write_bytes: 0,
+            event_seq: s.event_seq,
+            acked_seq: s.acked_seq,
+            pending_exec_events: 0,
+            orphan_candidates: None,
+        }
+        .fields()
+        .map_err(invalid)?;
+        if !reason.is_empty() {
+            map.insert("draining_reason".into(), reason.into());
+        }
         macro_rules! put { ($($name:literal:$v:expr),*)=>{$(map.insert($name.into(),($v).to_string());)*}; }
-        put!("runner_id":r.runner_id,"region_id":self.region,"runner_process_id":r.runner_process_id,
-            "app_version":env!("CARGO_PKG_VERSION"),"capabilities":serde_json::to_string(&r.capabilities)?,
+        put!("app_version":env!("CARGO_PKG_VERSION"),"capabilities":serde_json::to_string(&r.capabilities)?,
             "service_health":health,"domain":host.domain,"api_url":host.api_url,"proxy_url":host.proxy_url,
             "data_disk_provider":host.data_disk_provider,"data_disk_name":host.data_disk_name,"data_disk_type":host.data_disk_type,
             "data_disk_project":host.data_disk_project,"data_disk_zone":host.data_disk_zone);
         for (name, value) in [
-            ("stream_epoch", s.stream_epoch),
-            ("heartbeat_seq", n),
-            ("heartbeat_ts", now()),
             ("supports_privileged", host.supports_privileged as u64),
             (
                 "nested_virtualization_enabled",
                 host.nested_virtualization_enabled as u64,
             ),
-            ("accepting_create", accepting as u64),
-            ("accepting_start", accepting as u64),
             ("draining", (!reason.is_empty()) as u64),
-            ("retiring", s.control.retiring as u64),
-            ("retired", self.retired(s) as u64),
-            ("physical_cpu_milli", phys.cpu_milli),
-            ("physical_mem_mib", phys.mem_mib),
-            ("physical_disk_bytes", phys.disk_bytes),
-            ("reserved_cpu_milli", host.reserved_cpu_milli),
-            ("reserved_mem_mib", host.reserved_mem_mib),
-            ("allocated_cpu_milli", s.allocated.cpu_milli),
-            ("allocated_mem_mib", s.allocated.mem_mib),
-            ("allocated_disk_bytes", s.allocated.disk_bytes),
             ("started_boxes", s.started),
-            ("event_seq", s.event_seq),
-            ("acked_seq", s.acked_seq),
             ("pending_results", s.pending_results),
-            ("host_overhead_cpu_milli", sample.host_overhead_cpu_milli),
-            ("host_overhead_mem_mib", sample.host_overhead_mem_mib),
             ("cpu_load_avg", sample.cpu_load_avg),
-            ("cpu_util_pct", sample.cpu_util_pct),
-            ("mem_util_pct", sample.mem_util_pct),
-            ("disk_used_bytes", sample.disk_used_bytes),
+            ("cpu_util_pct", load.cpu_util_pct),
+            ("mem_util_pct", load.mem_util_pct),
             ("disk_total_bytes", sample.disk_total_bytes),
             ("cpu_psi_some", sample.cpu_psi_some),
             ("mem_psi_some", sample.mem_psi_some),
@@ -277,7 +427,9 @@ impl State {
         let key = |k: RedisKey<'_>| k.name(&self.cfg.environment).map_err(invalid);
         let index = key(RedisKey::AutoStop(id))?;
         let snapshot = key(RedisKey::Snapshot(id))?;
-        let fields = self.fields(n, self.sample.read().await?)?;
+        let (reading, deadline) = self.measurements.begin()?;
+        let sample = self.sample.read(reading.load).await?;
+        let fields = self.fields(n, reading, deadline, sample)?;
         let changes: Vec<_> = self
             .activity
             .0

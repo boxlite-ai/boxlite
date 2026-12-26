@@ -63,7 +63,7 @@ pub(crate) struct History {
 }
 
 struct Host {
-    epoch: u64,
+    boot_seq: u64,
     process: String,
     seq: u64,
     snapshot: u64,
@@ -137,8 +137,8 @@ impl History {
             if reg.region_id != region
                 || reg.vm_instance_id.is_empty()
                 || reg.runner_id.is_empty()
-                || reg.host_epoch == 0
-                || reg.process_id.is_empty()
+                || reg.boot_seq == 0
+                || reg.runner_process_id.is_empty()
                 || !valid_binary_digest(&reg.binary_digest)
                 || !instances.insert(&reg.vm_instance_id)
                 || !runners.insert(&reg.runner_id)
@@ -156,15 +156,16 @@ impl History {
             }
             let previous = self.hosts.get(&reg.vm_instance_id);
             if previous.is_some_and(|p| {
-                reg.host_epoch < p.epoch
-                    || reg.host_epoch == p.epoch
-                        && (reg.process_id != p.process
+                reg.boot_seq < p.boot_seq
+                    || (reg.boot_seq > p.boot_seq && reg.runner_process_id == p.process)
+                    || reg.boot_seq == p.boot_seq
+                        && (reg.runner_process_id != p.process
                             || snap.heartbeat_seq < p.seq
                             || snap.snapshot_seq < p.snapshot)
             }) {
                 return Err("regressed Runner observation".into());
             }
-            let same = previous.filter(|h| h.epoch == reg.host_epoch);
+            let same = previous.filter(|h| h.process == reg.runner_process_id);
             let ready = reg.can_create(snap, ledger, now) && snap.accepting_start;
             let since = |old: Option<u64>| old.unwrap_or(now);
             let ready_since = ready.then(|| since(same.and_then(|h| h.ready_since)));
@@ -172,8 +173,8 @@ impl History {
             self.hosts.insert(
                 reg.vm_instance_id.clone(),
                 Host {
-                    epoch: reg.host_epoch,
-                    process: reg.process_id.clone(),
+                    boot_seq: reg.boot_seq,
+                    process: reg.runner_process_id.clone(),
                     seq: snap.heartbeat_seq,
                     snapshot: snap.snapshot_seq,
                     ready_since,
@@ -186,17 +187,7 @@ impl History {
             if !ready {
                 continue;
             }
-            // usage includes system overhead. Logical reservations and the
-            // API's oversell factors never enter the physical watermark.
-            let pending = Resources {
-                disk_bytes: snap.pending_write_bytes,
-                ..snap.pending_start
-            };
-            let used = snap
-                .usage
-                .checked_add(pending)
-                .and_then(|u| u.checked_add(ledger.held_estimate))
-                .ok_or("host usage overflow")?;
+            let used = crate::physical_usage(snap, ledger).ok_or("host usage overflow")?;
             fleet.ready = fleet.ready.checked_add(1).ok_or("host count overflow")?;
             fleet.used = fleet.used.checked_add(used).ok_or("usage overflow")?;
             fleet.capacity = fleet

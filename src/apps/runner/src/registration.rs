@@ -13,14 +13,24 @@ fn digest(mut reader: impl io::Read) -> io::Result<String> {
 /// Call at startup before sending the first registration. Retries reuse the
 /// same bytes. A failed read permanently prevents this process from registering.
 pub fn identify(request: &mut RegisterRunner) -> io::Result<()> {
-    static RUNNING: OnceLock<io::Result<String>> = OnceLock::new();
     request.binary_digest.clear();
-    let result = RUNNING.get_or_init(|| digest(std::fs::File::open("/proc/self/exe")?));
-    request.binary_digest = result
-        .as_ref()
-        .map_err(|e| io::Error::new(e.kind(), "cannot identify running executable"))?
-        .clone();
+    request.binary_digest = executable_digest()?;
     Ok(())
+}
+
+pub(crate) fn executable_digest() -> io::Result<String> {
+    static RUNNING: OnceLock<io::Result<String>> = OnceLock::new();
+    let result = RUNNING.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        let path = "/proc/self/exe";
+        #[cfg(not(target_os = "linux"))]
+        let path = std::env::current_exe()?;
+        digest(std::fs::File::open(path)?)
+    });
+    result
+        .as_ref()
+        .cloned()
+        .map_err(|e| io::Error::new(e.kind(), "cannot identify running executable"))
 }
 
 #[test]
