@@ -578,8 +578,11 @@ missing root cannot satisfy the same diagnostic. With the local mock enabled,
 missing Filestore configuration or a different instance fails the test.
 E2E does not stop Ganesha. Release all mounts before stopping it separately.
 A killed stack leaves the runner's NFS mount and its mount records in place;
-the runner prunes records naming no local Box and reclaims their mounts at the
-next startup, so `make test:e2e` self-heals without manual cleanup.
+the next startup prunes records naming no local Box, and the cleanup that
+follows reclaims their mounts only when `VOLUME_CLEANUP_DRY_RUN=false` — the
+CI workflow sets it, while the local default `true` logs the proposed
+reclamation and keeps the mount mounted. Stale records self-heal under either
+setting, so a killed stack needs no manual record cleanup.
 
 ### Instance selection and coverage
 

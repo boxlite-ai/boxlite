@@ -1125,9 +1125,9 @@ read-only mount cannot create the volume directory.
   no longer exists would wedge the instance's reclaim forever. Startup removes
   that state once, before the runner can dispatch anything: records naming no
   local Box are pruned and the orphan cleanup that follows reclaims the mounts
-  they kept mounted. A refused runtime listing keeps every record, and the
-  prune never runs mid-flight, where a record could belong to a create that
-  has not reached the runtime yet.
+  they kept mounted, honoring the cleanup's dry-run mode. A refused runtime
+  listing keeps every record, and the prune never runs mid-flight, where a
+  record could belong to a create that has not reached the runtime yet.
 
 ### Runner/API version skew
 
