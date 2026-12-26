@@ -244,6 +244,13 @@ How BoxLite embeds a runtime and runs OCI containers inside micro-VMs. Details �
 - [Examples](./examples/) — Sample code for common use cases
 - [Concepts](./docs/concepts/) — How BoxLite works
 
+## Engineering Deep Dives
+
+- [Building a VMM from scratch: Why BoxLite is replacing libkrun](https://boxlite.ai/blog/building-a-vmm-from-scratch-0-why-boxlite-is-replacing-libkrun?utm_source=github&utm_campaign=readme)
+- [Let a coding agent call an API without putting the key in its environment](https://boxlite.ai/blog/let-coding-agent-call-api-without-key-in-env?utm_source=github&utm_campaign=readme)
+- [Compare BoxLite and E2B for agent sandboxes](https://boxlite.ai/blog/boxlite-vs-e2b-for-agents?utm_source=github&utm_campaign=readme)
+- [What are open-source agent sandboxes?](https://boxlite.ai/blog/open-source-agent-sandboxes?utm_source=github&utm_campaign=readme)
+
 ## Supported Platforms
 
 | Platform       | Architecture          | Status           |
