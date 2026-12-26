@@ -83,8 +83,9 @@ impl VmControl {
     /// in-kernel timers, so platform capture is non-atomic; PIT restore loses
     /// sub-tick phase and can re-arm one-shot modes (0, 1, and 4).
     ///
-    /// The pause must include every possible vCPU. If a worker is absent,
-    /// export returns `InvalidState` before capture or file creation.
+    /// Export saves all vCPUs and preserves the current worker grant. The
+    /// granted workers must be paused and every other slot must be parked.
+    /// A lost slot or failed retirement returns `InvalidState` before capture.
     ///
     /// While export is pending or active, `request_pause`, `resume`, and another
     /// `export` are rejected. File writeout is synchronous and is not interrupted

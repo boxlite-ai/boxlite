@@ -18,9 +18,12 @@ type outboundSnapshot struct {
 
 type snapshotSource func() *outboundSnapshot
 
-func (p *outboundPolicyController) compile(policy outboundPolicy) (*outboundSnapshot, error) {
+func (p *outboundPolicyController) compile(policy outboundPolicy, replacement bool) (*outboundSnapshot, error) {
 	policy.AllowNet = append([]string{}, policy.AllowNet...)
-	filter := NewAllowNetFilter(policy.AllowNet, p.config.GatewayIP, p.guestIP)
+	filter, err := policy.filter(replacement, p.config.GatewayIP, p.guestIP)
+	if err != nil {
+		return nil, err
+	}
 	dialer, err := p.newDialer(filter)
 	if err != nil {
 		return nil, err

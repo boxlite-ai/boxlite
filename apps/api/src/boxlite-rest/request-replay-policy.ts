@@ -9,6 +9,7 @@ import type { IncomingHttpHeaders } from 'node:http'
 import type { Request } from 'express'
 import { routeShape } from '../mcp/mcp-routes'
 import { isAgentApiPath } from './agent-path'
+import { isFileUploadRoute } from './file-upload-http'
 
 export const REPLAY_LIFETIME = 'PT24H'
 export const REPLAY_ONLY = Symbol('replay-only')
@@ -33,6 +34,7 @@ export function replayPolicy(
   if (/\/files(?:\/|$)/.test(route) || (method.toUpperCase() === 'POST' && /\/network\/tunnel$/.test(route)))
     return 'excluded'
   if (!WRITES[method.toUpperCase()]) return 'read'
+  if (isFileUploadRoute(route)) return 'excluded'
   return 'supported'
 }
 

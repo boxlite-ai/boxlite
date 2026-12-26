@@ -581,6 +581,10 @@ BoxliteErrorCode boxlite_create_box(
 | `out_box` | `CBoxHandle**` | Output: box handle |
 | `out_error` | `CBoxliteError*` | Output: error information |
 
+New Cloud Boxes have idle shutdown disabled by default. Before creating a Box,
+call `boxlite_options_set_auto_stop_interval(opts, 900)` for a 15-minute idle
+timer. Pass `0` to disable it explicitly.
+
 #### Example
 
 ```c

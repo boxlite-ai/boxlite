@@ -4,9 +4,10 @@ import { BoxState } from '../../enums/box-state.enum'
 import { BoxDesiredState } from '../../enums/box-desired-state.enum'
 import { RunnerState } from '../../enums/runner-state.enum'
 import { LockCode } from '../../common/redis-lock.provider'
+import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../constants/box.constants'
 
-describe('Cloud create-only nesting', () => {
-  function fixture(allowlisted: boolean, supported: unknown) {
+describe('Cloud Box creation policy', () => {
+  function fixture(allowlisted: boolean, supported: unknown, nativeVmm = false) {
     const box = Object.assign(new Box('region', 'saved'), {
       id: 'box',
       organizationId: 'org',
@@ -20,7 +21,9 @@ describe('Cloud create-only nesting', () => {
     const createBox = jest.fn().mockResolvedValue(undefined)
     const runnerInfo = jest.fn().mockResolvedValue({ nestedVirtualizationEnabled: supported })
     const update = jest.fn(async (_id, { updateData }) => Object.assign(box, updateData))
-    const policy = jest.fn().mockResolvedValue(allowlisted)
+    const policy = jest
+      .fn()
+      .mockResolvedValue({ nestedVirtualizationEnabled: allowlisted, nativeVmmEnabled: nativeVmm })
     const getCode = jest.fn().mockResolvedValue(lock)
     const action = new BoxStartAction(
       { findOneOrFail: jest.fn().mockResolvedValue({ id: 'runner', state: RunnerState.READY }) } as any,
@@ -33,7 +36,7 @@ describe('Cloud create-only nesting', () => {
         }),
       } as any,
       { update } as any,
-      { findOne: jest.fn().mockResolvedValue({ boxMetadata: {} }), readNestedVirtualizationPolicy: policy } as any,
+      { findOne: jest.fn().mockResolvedValue({ boxMetadata: {} }), readBoxCreationPolicy: policy } as any,
       { getOrThrow: () => 0.01 } as any,
       { getCode } as any,
       {} as any,
@@ -48,9 +51,66 @@ describe('Cloud create-only nesting', () => {
     f.box.state = BoxState.UNKNOWN
     f.box.image = 'alpine'
     await f.action.run(f.box, { lockCode: f.lock })
-    expect(f.createBox).toHaveBeenCalledWith(f.box, 'alpine', {}, supported === true)
+    expect(f.createBox).toHaveBeenCalledWith(
+      f.box,
+      'alpine',
+      {},
+      { nestedVirtualization: supported === true, nativeVmm: false, fenceCommittedSnapshot: false },
+    )
     expect(f.box.state).toBe(BoxState.CREATING)
     expect(f.box).not.toHaveProperty('nestedVirtualization')
+  })
+
+  it.each([false, true])('dispatches Native independently of nesting=%s', async (nested) => {
+    const f = fixture(nested, true, true)
+    f.box.state = BoxState.UNKNOWN
+    f.box.image = 'alpine'
+    await f.action.run(f.box, { lockCode: f.lock })
+    expect(f.policy).toHaveBeenCalledWith('org', 'dispatch')
+    expect(f.runnerInfo).toHaveBeenCalledTimes(nested ? 1 : 0)
+    expect(f.createBox).toHaveBeenCalledWith(
+      f.box,
+      'alpine',
+      {},
+      {
+        nativeVmm: true,
+        nestedVirtualization: nested,
+        fenceCommittedSnapshot: false,
+      },
+    )
+    expect(f.box).not.toHaveProperty('nativeVmm')
+
+    f.policy.mockResolvedValue({ nativeVmmEnabled: false, nestedVirtualizationEnabled: false })
+    f.box.state = BoxState.UNKNOWN
+    await f.action.run(f.box, { lockCode: f.lock })
+    expect(f.createBox).toHaveBeenLastCalledWith(
+      f.box,
+      'alpine',
+      {},
+      {
+        nativeVmm: false,
+        nestedVirtualization: false,
+        fenceCommittedSnapshot: false,
+      },
+    )
+  })
+
+  it('keeps shared warm pool allocations on libkrun even if the placeholder row opts in', async () => {
+    const f = fixture(false, false, true)
+    f.box.organizationId = BOX_WARM_POOL_UNASSIGNED_ORGANIZATION
+    f.box.state = BoxState.UNKNOWN
+    f.box.image = 'alpine'
+    await f.action.run(f.box, { lockCode: f.lock })
+    expect(f.createBox).toHaveBeenCalledWith(f.box, 'alpine', {}, expect.objectContaining({ nativeVmm: false }))
+  })
+
+  it('stops dispatch when the organization policy cannot be read', async () => {
+    const f = fixture(false, true)
+    f.box.state = BoxState.UNKNOWN
+    f.box.image = 'alpine'
+    f.policy.mockRejectedValue(new Error('policy unavailable'))
+    await expect(f.action.run(f.box, { lockCode: f.lock })).rejects.toThrow('policy unavailable')
+    expect(f.createBox).not.toHaveBeenCalled()
   })
 
   it.each([true, false])('keeps start independent of current organization policy %p', async (allowed) => {
@@ -69,6 +129,11 @@ describe('Cloud create-only nesting', () => {
     if (mode === 'error') f.runnerInfo.mockRejectedValue(new Error('unavailable'))
     else f.runnerInfo.mockImplementation(() => new Promise(() => {}))
     await f.action.run(f.box, { lockCode: f.lock })
-    expect(f.createBox).toHaveBeenCalledWith(f.box, 'alpine', {}, false)
+    expect(f.createBox).toHaveBeenCalledWith(
+      f.box,
+      'alpine',
+      {},
+      { nestedVirtualization: false, nativeVmm: false, fenceCommittedSnapshot: false },
+    )
   })
 })

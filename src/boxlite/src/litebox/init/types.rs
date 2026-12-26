@@ -536,6 +536,7 @@ impl CleanupPayload {
             Ok(mut state) => {
                 if self.checkpoint_restore_spawned {
                     state.pending_memory_restore = false;
+                    state.pending_memory_restore_guest_rootfs = None;
                 }
                 if self.checkpoint_restore_spawned && !stopped {
                     state.set_status(crate::runtime::types::BoxStatus::Paused);
@@ -1104,6 +1105,9 @@ pub struct InitPipelineContext {
     pub verified_shim: Option<crate::util::PidRecord>,
     /// Restore from box-staged memory checkpoint artifacts instead of cold booting.
     pub checkpoint_restore: bool,
+    /// Expected presence of `checkpoint/guest-rootfs.ext4` for a pending
+    /// restore (`None` for legacy rows defaults to expecting the file).
+    pub checkpoint_restore_guest_rootfs: Option<bool>,
 
     pub layout: Option<BoxFilesystemLayout>,
     pub boot_assets: Option<PreparedBootAssets>,
@@ -1168,6 +1172,7 @@ impl InitPipelineContext {
             skip_guest_wait,
             verified_shim: None,
             checkpoint_restore: false,
+            checkpoint_restore_guest_rootfs: None,
             layout: None,
             boot_assets: None,
             container_image_config: None,

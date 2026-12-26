@@ -31,9 +31,10 @@ The BoxLite CLI (`boxlite`) lets you create, run, and manage BoxLite boxes from 
 - **Output formats** — Table, JSON, or YAML for list/images
 - **Shell completion** — Bash, Zsh, Fish
 
-The `boxlite agent` namespace groups nine commands for agents and turns,
-including steering. BOX is positional; creation uses `--agent IMPLEMENTATION`.
+The `boxlite agent` namespace groups eleven commands for agents and turns,
+including steering. BOX is positional; `create` and `ls` use `--agent IMPLEMENTATION`.
 Other commands use `--agent ID` and `--turn TURN` to select existing work.
+
 See the [agent CLI reference](../../docs/reference/cli/README.md#boxlite-agent)
 for commands, grouped options and error behavior.
 

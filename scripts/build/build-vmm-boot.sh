@@ -8,6 +8,7 @@ cache="$root/target/vmm/boot/.cache"
 output="${_BOXLITE_BOOT_OUTPUT_ARG:-$root/target/vmm/boot/x86_64}"
 jobs="${_BOXLITE_BOOT_JOBS_ARG:-}"
 work= partial=
+cc_tool= ld_tool= cross_compile=
 artifacts=(vmlinux kernel.config build-info.txt)
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -30,12 +31,34 @@ parse_args() {
 check_host() {
     [[ $(uname -s) == Linux ]] || fail "Linux host required; use make vmm:boot to build inside a BoxLite box"
     local tool
-    for tool in gcc x86_64-linux-gnu-gcc x86_64-linux-gnu-ld x86_64-linux-gnu-as \
-        make bc bison flex curl xz tar perl readelf sha256sum; do
+    for tool in gcc make bc bison flex curl xz tar perl readelf sha256sum; do
         command -v "$tool" >/dev/null || fail "missing $tool; see src/vmm/boot/README.md for prerequisites"
     done
-    [[ $(x86_64-linux-gnu-gcc -dumpmachine) == x86_64*-linux-gnu* ]] ||
-        fail "x86_64-linux-gnu-gcc must target x86_64 Linux"
+    if command -v x86_64-linux-gnu-gcc >/dev/null &&
+        command -v x86_64-linux-gnu-ld >/dev/null &&
+        command -v x86_64-linux-gnu-as >/dev/null; then
+        [[ $(x86_64-linux-gnu-gcc -dumpmachine) == x86_64*-linux-gnu* ]] ||
+            fail "x86_64-linux-gnu-gcc must target x86_64 Linux"
+        cc_tool=x86_64-linux-gnu-gcc
+        ld_tool=x86_64-linux-gnu-ld
+        cross_compile=x86_64-linux-gnu-
+    elif [[ $(uname -m) == x86_64 && $(gcc -dumpmachine) == x86_64*-linux-gnu* ]] &&
+        command -v ld >/dev/null &&
+        command -v as >/dev/null; then
+        cc_tool=gcc
+        ld_tool=ld
+        cross_compile=
+    elif command -v x86_64-linux-gnu-gcc >/dev/null; then
+        for tool in x86_64-linux-gnu-ld x86_64-linux-gnu-as; do
+            command -v "$tool" >/dev/null || fail "missing $tool; see src/vmm/boot/README.md for prerequisites"
+        done
+    elif [[ $(uname -m) == x86_64 && $(gcc -dumpmachine) == x86_64*-linux-gnu* ]]; then
+        for tool in ld as; do
+            command -v "$tool" >/dev/null || fail "missing $tool; see src/vmm/boot/README.md for prerequisites"
+        done
+    else
+        fail "missing x86_64-linux-gnu-gcc; see src/vmm/boot/README.md for prerequisites"
+    fi
     [[ ! -e $output || -d $output ]] || fail "output is not a directory: $output"
     jobs=${jobs:-$(getconf _NPROCESSORS_ONLN)}
 }
@@ -121,7 +144,7 @@ verify_elf() {
 
 build_kernel() {
     local -a kernel_make=(make -C "$work/linux-$KERNEL_VERSION" "O=$work/build"
-        ARCH=x86 CROSS_COMPILE=x86_64-linux-gnu- HOSTCC=gcc CC=x86_64-linux-gnu-gcc
+        ARCH=x86 "CROSS_COMPILE=$cross_compile" HOSTCC=gcc "CC=$cc_tool"
         "KCFLAGS=-ffile-prefix-map=$work=.")
     "${kernel_make[@]}" "KCONFIG_ALLCONFIG=$work/inputs/kernel.config" allnoconfig
     check_config
@@ -131,10 +154,13 @@ build_kernel() {
 
 write_metadata() {
     local tool version digest
+    local -a metadata_tools=(gcc)
+    [[ $cc_tool == gcc ]] || metadata_tools+=("$cc_tool")
+    metadata_tools+=("$ld_tool" make)
     printf 'kernel_version=%s\nkernel_sha256=%s\nsource_date_epoch=%s\n' \
         "$KERNEL_VERSION" "$KERNEL_SHA256" "$SOURCE_DATE_EPOCH"
     printf 'host_arch=%s\ntarget=x86_64-linux-gnu\n' "$(uname -m)"
-    for tool in gcc x86_64-linux-gnu-gcc x86_64-linux-gnu-ld make; do
+    for tool in "${metadata_tools[@]}"; do
         version=$("$tool" --version)
         printf '%s=%s\n' "$tool" "${version%%$'\n'*}"
     done

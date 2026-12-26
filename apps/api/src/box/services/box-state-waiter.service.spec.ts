@@ -20,6 +20,9 @@ import { BoxService } from './box.service'
 import { BOX_EVENT_CHANNEL } from '../../common/constants/constants'
 import { NotificationService } from '../../notification/services/notification.service'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
+import { BoxliteBoxController } from '../../boxlite-rest/boxlite-box.controller'
+import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
+import { Context } from '../../common/context/context'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -92,6 +95,63 @@ describe('BoxStateWaiterService', () => {
       response: { boxId: 'box-1', code: 'internal' },
     })
     expect(boxService.toBoxDto).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('keeps the creating request private until admission settles (allow=%s)', async (allow) => {
+    const { waiter, boxService } = makeWaiter()
+    const row = { id: 'box-1', state: BoxState.STARTED, creationAdmission: BoxCreationAdmission.PENDING }
+    boxService.create = jest.fn().mockResolvedValue({ ...row, state: BoxState.STARTING })
+    boxService.findOneByIdOrName.mockRejectedValue(new Error('not commercially admitted'))
+    boxService.findCreatingBox = jest.fn().mockResolvedValue(row)
+    const decision = deferred<typeof row>()
+    const admission = {
+      isEnabled: () => true,
+      start: async () => ({
+        maxCreatedBoxes: Promise.resolve(10),
+        resourceLimits: Promise.resolve({}),
+        persistedAdmission: BoxCreationAdmission.PENDING,
+        done: jest.fn(),
+      }),
+      finalize: () => decision.promise,
+      reject: jest.fn().mockResolvedValue(undefined),
+    }
+    const controller = new BoxliteBoxController(
+      boxService,
+      waiter,
+      {} as never,
+      {} as never,
+      {} as never,
+      admission as never,
+    )
+    const auth = { role: 'admin', organization: { id: 'org-1' }, organizationId: 'org-1' } as any
+    const pending = controller.createBox(auth, { image: 'alpine:latest' } as any, Context.user())
+    const settled = jest.fn()
+    void pending.then(settled, settled)
+    await nextTurn()
+    if (allow) decision.resolve(row)
+    else decision.reject(new Error('quota denied'))
+    expect(settled).not.toHaveBeenCalled()
+    if (allow) await expect(pending).resolves.toMatchObject({ box_id: row.id })
+    else await expect(pending).rejects.toThrow('quota denied')
+    expect(boxService.findCreatingBox).toHaveBeenCalledWith(row.id, 'org-1')
+    expect(boxService.findOneByIdOrName).not.toHaveBeenCalled()
+  })
+
+  it('can observe a pending speculative startup without granting public access or reading by name', async () => {
+    const { waiter, boxService } = makeWaiter()
+    const row = { id: 'box-1', organizationId: 'org-1', creationAdmission: 'pending', state: BoxState.STARTED }
+    const findOne = jest.fn(async ({ where }) =>
+      where.id === row.id && where.organizationId === row.organizationId ? row : null,
+    )
+    boxService.boxRepository = { findOne }
+    boxService.findOneByIdOrName = BoxService.prototype.findOneByIdOrName
+    await expect(boxService.findOneByIdOrName(row.id, row.organizationId)).rejects.toThrow(/not commercially admitted/)
+    const initial = { id: row.id, admitted: true, speculative: true } as const
+    await expect(waiter.waitForStarted(row.id, row.organizationId, 1, undefined, initial)).resolves.toMatchObject({
+      id: row.id,
+    })
+    await expect(waiter.waitForStarted(row.id, 'foreign', 1, undefined, initial)).rejects.toThrow()
+    expect(findOne.mock.calls.some(([options]) => options.where.name)).toBe(false)
   })
 
   it('keeps the post-subscription gap check cached and defers the fresh read', async () => {

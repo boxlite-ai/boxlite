@@ -16,6 +16,7 @@ Name | Type | Description | Notes
 **image** | **string** |  | [default to undefined]
 **memoryQuota** | **number** |  | [optional] [default to undefined]
 **metadata** | **{ [key: string]: string; }** |  | [optional] [default to undefined]
+**nativeVmm** | **boolean** | Selects Native for a new Box. Replays keep the saved VMM. | [optional] [default to undefined]
 **nestedVirtualization** | **boolean** | Requires explicit authorization on the Runner process; omitted means off. | [optional] [default to undefined]
 **organizationId** | **string** | Nullable for backward compatibility | [optional] [default to undefined]
 **osUser** | **string** |  | [default to undefined]
@@ -49,6 +50,7 @@ const instance: CreateBoxDTO = {
     image,
     memoryQuota,
     metadata,
+    nativeVmm,
     nestedVirtualization,
     organizationId,
     osUser,

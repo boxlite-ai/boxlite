@@ -1,13 +1,14 @@
 // Copyright 2026 BoxLite Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <errno.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <linux/vm_sockets.h>
 
 /* Freestanding CPU scaling init: no shell, libc, or guest service.
- * It uses sysfs for CPU state and waits for the host's revoke ACK over vsock. */
+ * It uses sysfs for CPU state and waits for host acknowledgements over vsock. */
 typedef unsigned long word;
 static long call(long n, long a, long b, long c, long d, long e, long f) {
     register long r10 __asm__("r10") = d;
@@ -39,10 +40,6 @@ static word millis(void) {
     if (call(228, 1 /* CLOCK_MONOTONIC */, (long)time, 0, 0, 0, 0) < 0) finish("clock");
     return time[0] * 1000 + time[1] / 1000000;
 }
-static void sleep_millis(word ms) {
-    word time[2] = {ms / 1000, (ms % 1000) * 1000000};
-    call(35, (long)time, 0, 0, 0, 0, 0);
-}
 static char path[] = "/sys/devices/system/cpu/cpuN/online";
 /* Writes `value` to cpu<cpu>/online; returns 0 or the negative errno. */
 static long set_cpu(int cpu, const char *value) {
@@ -63,24 +60,29 @@ static void show_online(const char *marker) {
     text[count] = 0;
     print(marker); print(" "); print(text);
 }
-static void wait_for_revoke(void) {
+/* Cold restore resets an open vsock stream. Reconnect and report the
+ * restored Linux online set before accepting the host's next grant. */
+static void wait_for_host(const char *marker) {
     const struct sockaddr_vm host = {
         .svm_family = AF_VSOCK,
         .svm_port = 2700,
         .svm_cid = VMADDR_CID_HOST,
     };
-    long fd = call(SYS_socket, AF_VSOCK, SOCK_STREAM, 0, 0, 0, 0);
-    if (fd < 0 || call(SYS_connect, fd, (long)&host, sizeof(host), 0, 0, 0) != 0)
-        finish("connect revoke ACK");
-
-    show_online("CPU_OFFLINED");
-    struct pollfd waiting = {.fd = (int)fd, .events = POLLIN};
-    if (call(SYS_poll, (long)&waiting, 1, 20000, 0, 0, 0) != 1)
-        finish("wait for revoke ACK");
-    char ack;
-    if (call(SYS_read, fd, (long)&ack, 1, 0, 0, 0) != 1 || ack != 'R')
-        finish("read revoke ACK");
-    call(SYS_close, fd, 0, 0, 0, 0, 0);
+    for (;;) {
+        long fd = call(SYS_socket, AF_VSOCK, SOCK_STREAM, 0, 0, 0, 0);
+        if (fd < 0 || call(SYS_connect, fd, (long)&host, sizeof(host), 0, 0, 0) != 0)
+            finish("connect ACK");
+        show_online(marker);
+        struct pollfd waiting = {.fd = (int)fd, .events = POLLIN};
+        if (call(SYS_poll, (long)&waiting, 1, 20000, 0, 0, 0) != 1)
+            finish("wait for ACK");
+        char ack;
+        long n = call(SYS_read, fd, (long)&ack, 1, 0, 0, 0);
+        call(SYS_close, fd, 0, 0, 0, 0, 0);
+        if (n == 0 || n == -ECONNRESET) continue;
+        if (n != 1 || ack != 'R') finish("read ACK");
+        return;
+    }
 }
 /* Onlines an ungranted CPU as guest root would, and reports how it failed. */
 static void bypass(const char *marker, int cpu) {
@@ -88,27 +90,39 @@ static void bypass(const char *marker, int cpu) {
     long result = set_cpu(cpu, "1");
     print(marker); print(" "); decimal(result); print(" "); decimal(millis() - start); print("\n");
 }
-__attribute__((noreturn)) void run(void) {
+static void grow_then_shrink(int first, int target) {
+    for (int cpu = first; cpu < 4; cpu++)
+        if (set_cpu(cpu, "1") != 0) finish("online after grant");
+    show_online("CPU_GROWN");
+    for (int cpu = 3; cpu >= target; cpu--)
+        if (set_cpu(cpu, "0") != 0) finish("offline");
+}
+__attribute__((noreturn)) void run(word argc, const char **argv) {
     call(83, (long)"/sys", 0755, 0, 0, 0, 0);
     if (call(165, (long)"sysfs", (long)"/sys", (long)"sysfs", 0, 0, 0) < 0) finish("mount");
-    show_online("CPU_BOOT");
-    bypass("CPU_BYPASS", 3);
-    print("CPU_WAIT_GRANT\n");
-    for (int cpu = 1; cpu <= 3; cpu++) {
-        long result = -1;
-        /* The host grants on the marker; retry in case the grant is late. */
-        for (int attempt = 0; attempt < 3 && result != 0; attempt++) {
-            sleep_millis(1000);
-            result = set_cpu(cpu, "1");
-        }
-        if (result != 0) finish("online after grant");
+    if (argc > 2) finish("unexpected argument");
+    const int snapshot = argc == 2;
+    if (snapshot) {
+        const char *flag = "--cpu-snapshot-test";
+        const char *arg = argv[1];
+        while (*flag && *flag == *arg) { flag++; arg++; }
+        if (*flag || *arg) finish("unknown test");
+        wait_for_host("CPU_BOOT");
+    } else {
+        show_online("CPU_BOOT");
+        bypass("CPU_BYPASS", 3);
+        wait_for_host("CPU_WAIT_GRANT");
     }
-    show_online("CPU_GROWN");
-    for (int cpu = 3; cpu >= 2; cpu--)
-        if (set_cpu(cpu, "0") != 0) finish("offline");
-    wait_for_revoke();
+    grow_then_shrink(1, 2);
+    wait_for_host("CPU_OFFLINED");
     bypass("CPU_BYPASS_REVOKED", 3);
+    if (snapshot) {
+        wait_for_host("CPU_STILL_TWO");
+        grow_then_shrink(2, 1);
+        wait_for_host("CPU_SHRUNK");
+    }
     finish(0);
 }
 /* The kernel enters with a 16-byte aligned stack; align it as a call expects. */
-__asm__(".global _start\n_start:\n xor %rbp,%rbp\n and $-16,%rsp\n call run\n");
+__asm__(".global _start\n_start:\n xor %rbp,%rbp\n"
+        " mov (%rsp),%rdi\n lea 8(%rsp),%rsi\n and $-16,%rsp\n call run\n");

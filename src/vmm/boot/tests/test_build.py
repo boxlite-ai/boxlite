@@ -26,12 +26,15 @@ fixture = pathlib.Path(os.environ["BOOT_TEST_FIXTURE"])
 with (fixture / "calls").open("a") as stream:
     stream.write(json.dumps([name, args]) + "\n")
 if name == "uname":
-    print("Darwin" if mode == "macos" and args == ["-s"] else "Linux" if args == ["-s"] else "x86_64")
+    if args == ["-s"]:
+        print("Darwin" if mode == "macos" else "Linux")
+    else:
+        print("aarch64" if mode == "arm64-native" else "x86_64")
 elif args == ["--version"]:
     print(name + " fixture 1.0")
 elif name in ("gcc", "x86_64-linux-gnu-gcc"):
     if args == ["-dumpmachine"]:
-        print("x86_64-linux-gnu")
+        print(os.environ.get("BOOT_TEST_MACHINE", "x86_64-linux-gnu"))
     else:
         pathlib.Path(args[args.index("-o") + 1]).write_bytes(b"fixture probe")
 elif name == "readelf":
@@ -99,9 +102,12 @@ class BootBuildContract(unittest.TestCase):
             (self.bin / name).chmod(0o755)
         self.env = {"PATH": str(self.bin), "TMPDIR": str(self.tmp), "BOOT_TEST_FIXTURE": str(self.fixture)}
 
-    def run_build(self, *args, mode="", expected=0):
+    def run_build(self, *args, mode="", expected=0, extra_env=None):
+        env = {**self.env, "BOOT_TEST_MODE": mode}
+        if extra_env:
+            env.update(extra_env)
         result = subprocess.run(["/bin/bash", str(self.script), "--jobs", "2", *args], cwd=self.repo,
-                                env={**self.env, "BOOT_TEST_MODE": mode}, text=True, capture_output=True, timeout=20)
+                                env=env, text=True, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result
 
@@ -177,6 +183,71 @@ class BootBuildContract(unittest.TestCase):
         self.assertEqual(artifacts["vmlinux"], b"fixture kernel stripped")
         checksums = dict(line.split()[::-1] for line in artifacts["SHA256SUMS"].decode().splitlines())
         self.assertEqual(checksums["vmlinux"], hashlib.sha256(artifacts["vmlinux"]).hexdigest())
+
+    def _remove_cross_tools(self):
+        for name in ("x86_64-linux-gnu-gcc", "x86_64-linux-gnu-ld", "x86_64-linux-gnu-as"):
+            (self.bin / name).unlink()
+
+    def _install_native_binutils(self):
+        for name in ("ld", "as"):
+            (self.bin / name).write_text(TOOL)
+            (self.bin / name).chmod(0o755)
+
+    def test_native_x86_64_linux_falls_back_to_native_toolchain(self):
+        self._remove_cross_tools()
+        self._install_native_binutils()
+        self.run_build(extra_env={"BOOT_TEST_MACHINE": "x86_64-unknown-linux-gnu"})
+        make_calls = [args for args in self.calls("make") if args != ["--version"]]
+        self.assertEqual(len(make_calls), 2)
+        for args in make_calls:
+            self.assertIn("CC=gcc", args)
+            self.assertIn("CROSS_COMPILE=", args)
+            self.assertNotIn("CC=x86_64-linux-gnu-gcc", args)
+            self.assertNotIn("CROSS_COMPILE=x86_64-linux-gnu-", args)
+        metadata = (self.output / "build-info.txt").read_text().splitlines()
+        self.assertEqual([line for line in metadata if line.startswith("gcc=")], ["gcc=gcc fixture 1.0"])
+        self.assertIn("ld=ld fixture 1.0", metadata)
+        self.assertIn("make=make fixture 1.0", metadata)
+        self.assertFalse(any(line.startswith("x86_64-linux-gnu-") for line in metadata))
+
+    def test_native_fallback_rejects_mismatched_host_or_machine(self):
+        self._remove_cross_tools()
+        self._install_native_binutils()
+        for label, mode, machine in (("non-x86_64", "arm64-native", "x86_64-unknown-linux-gnu"),
+                                     ("musl-target", "", "x86_64-linux-musl"),
+                                     ("arm64-target", "", "aarch64-linux-gnu")):
+            with self.subTest(label=label):
+                result = self.run_build(mode=mode, extra_env={"BOOT_TEST_MACHINE": machine}, expected=1)
+                self.assertIn("missing x86_64-linux-gnu-gcc", result.stderr)
+                self.assertFalse(self.output.exists())
+
+    def test_native_fallback_requires_ld_and_as(self):
+        self._remove_cross_tools()
+        self._install_native_binutils()
+        for missing in ("ld", "as"):
+            with self.subTest(missing=missing):
+                (self.bin / missing).unlink()
+                result = self.run_build(extra_env={"BOOT_TEST_MACHINE": "x86_64-unknown-linux-gnu"}, expected=1)
+                self.assertIn(f"missing {missing}", result.stderr)
+                self.assertFalse(self.output.exists())
+                (self.bin / missing).write_text(TOOL)
+                (self.bin / missing).chmod(0o755)
+
+    def test_partial_cross_toolchain_falls_back_to_complete_native_toolchain(self):
+        (self.bin / "x86_64-linux-gnu-ld").unlink()
+        self._install_native_binutils()
+        self.run_build(extra_env={"BOOT_TEST_MACHINE": "x86_64-unknown-linux-gnu"})
+        make_calls = [args for args in self.calls("make") if args != ["--version"]]
+        self.assertEqual(len(make_calls), 2)
+        for args in make_calls:
+            self.assertIn("CC=gcc", args)
+            self.assertIn("CROSS_COMPILE=", args)
+            self.assertNotIn("CC=x86_64-linux-gnu-gcc", args)
+            self.assertNotIn("CROSS_COMPILE=x86_64-linux-gnu-", args)
+        metadata = (self.output / "build-info.txt").read_text().splitlines()
+        self.assertEqual([line for line in metadata if line.startswith("gcc=")], ["gcc=gcc fixture 1.0"])
+        self.assertIn("ld=ld fixture 1.0", metadata)
+        self.assertFalse(any(line.startswith("x86_64-linux-gnu-") for line in metadata))
 
 
 if __name__ == "__main__":

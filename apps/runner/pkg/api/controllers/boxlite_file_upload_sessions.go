@@ -56,6 +56,7 @@ func NewFileUploadSessions(
 func (m *FileUploadSessions) Register(routes *gin.RouterGroup) {
 	routes.POST("/:boxId/file-uploads", m.create)
 	routes.GET("/:boxId/file-uploads/:uploadId", m.status)
+	routes.HEAD("/:boxId/file-uploads/:uploadId", m.status)
 	routes.PATCH("/:boxId/file-uploads/:uploadId", m.append)
 	routes.POST("/:boxId/file-uploads/:uploadId/complete", m.complete)
 	routes.DELETE("/:boxId/file-uploads/:uploadId", m.cancel)
@@ -280,13 +281,20 @@ func (m *FileUploadSessions) status(ctx *gin.Context) {
 	closeUnreadUploadBody(ctx)
 	session.mu.Lock()
 	session.expireLocked(time.Now())
-	body := gin.H{"next_offset": session.offset, "state": session.state}
-	if session.err != nil {
-		class, message := uploadErrorDetails(session.err)
-		body["error"] = gin.H{"message": message, "type": class.errorType, "code": class.code}
-	}
+	offset, state, err := session.offset, session.state, session.err
 	session.mu.Unlock()
 	ctx.Header("Cache-Control", "no-store")
+	if ctx.Request.Method == http.MethodHead {
+		ctx.Header(uploadOffsetHeader, strconv.FormatUint(offset, 10))
+		ctx.Header("Content-Type", "application/json; charset=utf-8")
+		ctx.Status(http.StatusOK)
+		return
+	}
+	body := gin.H{"next_offset": offset, "state": state}
+	if err != nil {
+		class, message := uploadErrorDetails(err)
+		body["error"] = gin.H{"message": message, "type": class.errorType, "code": class.code}
+	}
 	ctx.JSON(http.StatusOK, body)
 }
 
@@ -368,7 +376,7 @@ func (m *FileUploadSessions) append(ctx *gin.Context) {
 			respondUploadError(ctx, finishErr)
 		case finishErr != nil && !errors.Is(finishErr, context.Canceled):
 			respondUploadError(ctx, finishErr)
-		case errors.Is(readErr, os.ErrDeadlineExceeded):
+		case errors.Is(readErr, os.ErrDeadlineExceeded), errors.Is(readErr, context.DeadlineExceeded):
 			respondUploadError(ctx, context.DeadlineExceeded)
 		default:
 			respondError(ctx, http.StatusBadRequest, "incomplete upload chunk", "InvalidArgumentError", "incomplete_upload_chunk")

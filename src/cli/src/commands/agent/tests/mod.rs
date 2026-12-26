@@ -315,7 +315,7 @@ fn agents_parser_rejects_invalid_options_and_missing_targets() {
 }
 
 #[test]
-fn agents_help_and_completion_include_nine_flat_commands() {
+fn agents_help_and_completion_include_every_flat_command() {
     let mut command = crate::cli::command();
     command.build();
     let agent = command.find_subcommand_mut("agent").unwrap();
@@ -324,10 +324,12 @@ fn agents_help_and_completion_include_nine_flat_commands() {
             .get_subcommands()
             .filter(|command| command.get_name() != "help")
             .count(),
-        9
+        11
     );
     for name in [
         "create",
+        "ls",
+        "items",
         "close",
         "send",
         "inspect",
@@ -456,4 +458,34 @@ async fn agents_events_print_every_record_before_the_stream_error() {
         .map(|line| serde_json::from_str::<Value>(line).unwrap()["kind"].clone())
         .collect();
     assert_eq!(kinds, [json!("session.status"), json!("session.idle")]);
+}
+
+#[test]
+fn agents_ls_and_items_take_paging_and_state_is_a_view() {
+    let AgentCommand::Ls {
+        target,
+        agent,
+        options,
+    } = parse(&["ls", "box", "--agent", "codex", "--page-size", "10"])
+    else {
+        panic!("expected ls")
+    };
+    assert_eq!((target.target.as_str(), agent.as_str()), ("box", "codex"));
+    let options = options.into_core();
+    assert_eq!((options.page_size, options.page_token), (Some(10), None));
+
+    let AgentCommand::Items { target, options } =
+        parse(&["items", "box", "--agent", "ses_1", "--page-token", "next"])
+    else {
+        panic!("expected items")
+    };
+    assert_eq!(target.agent_id, "ses_1");
+    assert_eq!(options.into_core().page_token.as_deref(), Some("next"));
+
+    let AgentCommand::Inspect { options, .. } =
+        parse(&["inspect", "box", "--agent", "ses_1", "--view", "state"])
+    else {
+        panic!("expected inspect")
+    };
+    assert_eq!(options.view, Some(AgentView::State));
 }

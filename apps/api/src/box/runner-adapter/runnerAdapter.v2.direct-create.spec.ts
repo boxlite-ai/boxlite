@@ -96,6 +96,19 @@ describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
     expect(post).not.toHaveBeenCalled()
   })
 
+  it('leaves an extended dispatch reserved until the runner itself acknowledges it', async () => {
+    const { adapter, job, jobService } = makeAdapter()
+    await initDirectRunner(adapter, { capabilities: ['direct-create-v1', 'extended-outbound'] })
+    Object.assign(adapter, { runner: { ...(adapter as any).runner, apiVersion: '2' } })
+    job.payload = JSON.stringify({ outbound: { mode: 'enabled', allow_net: [], deny_net: ['example.com'] } })
+    await adapter.createBox({ id: 'box-1', outboundEnabled: true, outboundDenyNet: ['example.com'] } as any, 'alpine')
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(jobService.markDirectCreateAccepted).not.toHaveBeenCalled()
+    const payload = jobService.createJob.mock.calls[0][5]
+    expect(payload).toMatchObject({ outbound: { mode: 'enabled', allow_net: [], deny_net: ['example.com'] } })
+    expect(payload).not.toHaveProperty('outboundEnabled')
+  })
+
   it('creates IN_PROGRESS once and dispatches the same complete local Job without polling or notifying', async () => {
     const { adapter, job, jobRepository, jobService } = makeAdapter()
     await initDirectRunner(adapter)

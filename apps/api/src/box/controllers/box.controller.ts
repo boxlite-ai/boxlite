@@ -49,6 +49,7 @@ import { AuthContext } from '../../common/decorators/auth-context.decorator'
 import { UserContext } from '../../common/decorators/user-context.decorator'
 import { Context } from '../../common/context/context'
 import { OrganizationAuthContext, AuthContextType } from '../../common/interfaces/auth-context.interface'
+import { SystemRole } from '../../user/enums/system-role.enum'
 import { isProxyContext } from '../../common/interfaces/proxy-context.interface'
 import { RequiredOrganizationResourcePermissions } from '../../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../../organization/enums/organization-resource-permission.enum'
@@ -68,6 +69,11 @@ import { AttachTicketDto, CreateAttachTicketDto } from '../dto/attach-ticket.dto
 import { ATTACH_TICKET_TTL_SECONDS, AttachTicketService } from '../services/attach-ticket.service'
 import { RegionBoxAccessGuard } from '../guards/region-box-access.guard'
 import { BoxStateWaiterService } from '../services/box-state-waiter.service'
+
+function startupOverride(value: unknown): string[] | undefined {
+  if (value == null) return []
+  return Array.isArray(value) && value.every((arg) => typeof arg === 'string') ? value : undefined
+}
 
 @ApiTags('box')
 @Controller('box')
@@ -225,7 +231,11 @@ export class BoxController {
   ): Promise<BoxDto> {
     const box = await this.boxService.findOneByIdOrName(boxIdOrName, authContext.organizationId)
 
-    return this.boxService.toBoxDtoWithExitCode(box)
+    const detail = await this.boxService.toBoxDtoWithExitCode(box)
+    // Assigned runners also read this route. Only the owning organization needs the saved arguments here.
+    const isUser = authContext.role === SystemRole.USER || authContext.role === SystemRole.ADMIN
+    if (!isUser || !authContext.organizationId || authContext.organizationId !== box.organizationId) return detail
+    return { ...detail, entrypoint: startupOverride(box.entrypoint), cmd: startupOverride(box.cmd) }
   }
 
   @Post(':boxIdOrName/recover')

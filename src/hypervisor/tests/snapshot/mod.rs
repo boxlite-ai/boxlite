@@ -272,9 +272,21 @@ fn fpu_postcard_rejects_non_abi_lengths() {
 
 #[test]
 fn snapshot_defaults_fail_closed_for_an_unsnapshotable_backend() {
-    use crate::{IoCompletion, MemoryRegion, Vcpu, VcpuExit, VcpuHandle, Vm, X86Vcpu, X86Vm};
+    use crate::{
+        IoCompletion, MemoryRegion, Vcpu, VcpuExit, VcpuHandle, Vm, X86DetachedVcpu, X86Vcpu, X86Vm,
+    };
     struct Backend;
     struct Cpu;
+    struct Parked;
+    impl X86DetachedVcpu for Parked {
+        type Vcpu = Cpu;
+        fn is_quiescent(&self) -> crate::Result<bool> {
+            panic!("unexpected MP state read")
+        }
+        fn bind(self: Box<Self>) -> crate::Result<Cpu> {
+            panic!("unexpected worker binding")
+        }
+    }
     #[derive(Clone)]
     struct Handle;
     impl VcpuHandle for Handle {
@@ -384,6 +396,10 @@ fn snapshot_defaults_fail_closed_for_an_unsnapshotable_backend() {
         (
             "save CPU state (unsupported backend)",
             Cpu.save_state().unwrap_err(),
+        ),
+        (
+            "save CPU state (unsupported backend)",
+            Parked.save_state().unwrap_err(),
         ),
         (
             "restore CPU state (unsupported backend)",

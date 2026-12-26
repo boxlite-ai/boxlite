@@ -1,6 +1,7 @@
 //! Codex 0.177.4. The Runner owns provisioning and startup. Only the
 //! app-server protocol crosses the Box tunnel.
 
+mod history;
 mod protocol;
 #[cfg(test)]
 mod tests;
@@ -24,6 +25,9 @@ const ADAPTER: &str = "Codex 0.177.4";
 const MAX_CONNECTIONS: usize = 2048;
 const MAX_ADMISSIONS: usize = 32;
 const RETENTION: Duration = Duration::from_secs(600);
+/// No sandbox inside the Box: the Box is the boundary. The Codex sandbox would
+/// block the network and leave commands that look denied out of the history.
+const SANDBOX: &str = "danger-full-access";
 
 pub(super) fn is_agent_id(id: &str) -> bool {
     protocol::thread_id(id).is_some()
@@ -43,6 +47,8 @@ struct Key {
 type Slot = Arc<OnceCell<Arc<Session>>>;
 static SESSIONS: LazyLock<Mutex<HashMap<Key, Slot>>> = LazyLock::new(Default::default);
 static PERMITS: Semaphore = Semaphore::const_new(MAX_CONNECTIONS);
+
+pub(super) use history::list;
 
 struct Session {
     agent: String,
@@ -77,7 +83,7 @@ fn start_params(options: &AgentCreateOptions) -> BoxliteResult<Value> {
             "custom tools, MCP, permissions, limits, output schema or retry keys",
         );
     }
-    let mut params = json!({"approvalPolicy":"never","sandbox":"workspace-write"});
+    let mut params = json!({"approvalPolicy":"never","sandbox":SANDBOX});
     if let Some(cwd) = &options.cwd {
         params["cwd"] = json!(cwd);
     }
@@ -228,7 +234,7 @@ impl Session {
                 let params = json!({
                     "threadId": self.thread,
                     "approvalPolicy": "never",
-                    "sandbox": "workspace-write",
+                    "sandbox": SANDBOX,
                 });
                 let result = self.client.call("thread/resume", params).await?;
                 if result["thread"]["id"] != self.thread {
@@ -286,8 +292,11 @@ impl AgentBackend for Session {
             operations: [
                 "agents.create",
                 "agents.get",
+                "agents.list",
                 "agent.send",
                 "agent.get_turn",
+                "agent.get_state",
+                "agent.items",
                 "agent.events",
                 "agent.config",
                 "agent.capabilities",
@@ -353,6 +362,14 @@ impl AgentBackend for Session {
             self.client.reconcile_finished_turn(id);
         }
         Ok(state)
+    }
+
+    async fn get_state(&self) -> BoxliteResult<AgentState> {
+        self.read_state().await
+    }
+
+    async fn items(&self, options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
+        super::within_deadline("agent.items", self.read_items(options)).await
     }
 
     async fn events(&self, options: &AgentEventsOptions) -> BoxliteResult<AgentEventStream> {

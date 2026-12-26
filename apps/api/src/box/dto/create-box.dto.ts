@@ -136,6 +136,9 @@ export class CreateBoxDto {
   @IsString({ each: true })
   outboundAllowNet?: string[]
 
+  // Internal projection of network.outbound.deny_net from the public request.
+  outboundDenyNet?: string[]
+
   @ApiPropertyOptional({
     description: 'The box class type',
     enum: BoxClass,
@@ -195,8 +198,8 @@ export class CreateBoxDto {
   disk?: number
 
   @ApiPropertyOptional({
-    description: 'Auto-stop interval in seconds (0 means disabled, otherwise at least 60)',
-    example: 900,
+    description: 'Idle shutdown is off by default. Set 0 to disable it or at least 60 seconds to enable it.',
+    example: 0,
     type: 'integer',
   })
   @IsOptional()

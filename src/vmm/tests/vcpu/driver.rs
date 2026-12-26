@@ -85,6 +85,19 @@ fn with_test_vm(host_vm: MockVm, boot_count: u8, run: impl FnOnce(&mut TestVm<'_
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn capture_requires_the_granted_prefix_to_be_attached_and_paused() {
+    with_test_vm(MockVm::new(), 2, |vm| {
+        assert!(vm.driver.can_capture(0b0011));
+        assert!(!vm.driver.can_capture(0b0101));
+        vm.driver.slots.swap(1, 2);
+        assert!(!vm.driver.can_capture(0b0101));
+        assert!(!vm.driver.can_capture(0b0011));
+        vm.driver.slots.swap(1, 2);
+    });
+}
+
+#[test]
 fn revoke_diagnostic_distinguishes_startup_and_runnable_states() {
     for (state, warning_count) in [
         (MockMpState::AwaitingStartup, 0),

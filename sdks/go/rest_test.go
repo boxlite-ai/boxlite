@@ -2,6 +2,7 @@ package boxlite
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -13,6 +14,53 @@ import (
 	"testing"
 	"time"
 )
+
+func TestAutoStopCreateRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []BoxOption
+		want any
+	}{
+		{"omitted", nil, nil},
+		{"disabled", []BoxOption{WithAutoStopInterval(0)}, float64(0)},
+		{"enabled", []BoxOption{WithAutoStopInterval(900)}, float64(900)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var creates atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "POST" || r.URL.Path != "/v1/boxes" {
+					http.NotFound(w, r)
+					return
+				}
+				creates.Add(1)
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if got, sent := body["auto_stop"]; sent != (tc.want != nil) || got != tc.want {
+					t.Errorf("unexpected auto_stop in %v, want %v", body, tc.want)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"box_id":"demo","status":"running","image":"alpine","cpus":1,"memory_mib":512,
+					"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`)
+			}))
+			defer server.Close()
+			rt, err := NewRest(BoxliteRestOptions{URL: server.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rt.Close()
+			box, err := rt.Create(context.Background(), "alpine", tc.opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer box.Close()
+			if creates.Load() != 1 {
+				t.Fatalf("got %d create requests", creates.Load())
+			}
+		})
+	}
+}
 
 // REST runtime construction performs no network I/O (the HTTP
 // connection is lazy), so these are unit tests: they cross the CGO

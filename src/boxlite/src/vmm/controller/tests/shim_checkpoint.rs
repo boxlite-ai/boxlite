@@ -43,7 +43,7 @@ fn make_test_spec(
         },
         transport: boxlite_shared::BoxTransport::unix(PathBuf::from("/tmp/box.sock")),
         ready_transport: boxlite_shared::BoxTransport::unix(PathBuf::from("/tmp/ready.sock")),
-        guest_rootfs: GuestRootfs {
+        guest_rootfs: Some(GuestRootfs {
             path: PathBuf::new(),
             strategy: Strategy::Disk {
                 disk_path: rootfs_path,
@@ -52,7 +52,7 @@ fn make_test_spec(
             kernel: None,
             initrd: None,
             env: Vec::new(),
-        },
+        }),
         network_backend_spec: None,
         network_backend_endpoint: None,
         disable_network: true,
@@ -281,16 +281,23 @@ fn vm_contract_capabilities_describe_wired_operations() {
     assert!(
         krun.builtin_kernel && krun.shared_rootfs && krun.disk_rootfs && krun.online_disk_snapshot
     );
-    assert!(!krun.control_stop && !krun.clock_sync && !krun.disk_resize && !krun.hot_mounts);
+    assert!(
+        !krun.control_stop
+            && !krun.builtin_initramfs
+            && !krun.clock_sync
+            && !krun.disk_resize
+            && !krun.hot_mounts
+    );
     assert!(
         native.control_stop
-            && !native.builtin_kernel
+            && !native.disk_rootfs
             && !native.shared_rootfs
             && !native.online_disk_snapshot
     );
     let supported = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+    assert_eq!(native.builtin_kernel, supported);
     assert_eq!(native.nested_virtualization, supported);
-    assert_eq!(native.disk_rootfs, supported);
+    assert_eq!(native.builtin_initramfs, supported);
     assert_eq!(native.clock_sync, supported);
     assert_eq!(native.disk_resize, supported);
     assert_eq!(
@@ -354,6 +361,7 @@ fn vm_contract_boot_layout_and_nested_cold_start() {
     assert_eq!(native.persisted_mounts, supported);
     assert!(!krun.aggregate_mounts && !krun.persisted_mounts);
     spec.engine = VmmKind::Native;
+    spec.guest_rootfs = None;
     spec.nested_virtualization = true;
     if supported {
         spec.validate_capabilities().unwrap();
@@ -370,13 +378,33 @@ fn vm_contract_boot_layout_and_nested_cold_start() {
     ));
     spec.checkpoint_restore = None;
     spec.nested_virtualization = false;
-    spec.guest_rootfs.strategy = crate::rootfs::guest::Strategy::Direct;
     spec.kernel = None;
+    if supported {
+        spec.validate_capabilities().unwrap();
+    } else {
+        assert!(matches!(
+            spec.validate_capabilities(),
+            Err(VmmError::Unsupported("builtin initramfs"))
+        ));
+    }
+    spec.guest_rootfs = make_test_spec(None, "rootfs".into()).guest_rootfs;
     assert!(matches!(
         spec.validate_capabilities(),
-        Err(VmmError::Unsupported(message))
-            if message.contains("advanced.kernel") && message.contains("virtio-fs root")
+        Err(VmmError::Unsupported("disk rootfs"))
     ));
+    spec.guest_rootfs.as_mut().unwrap().strategy = crate::rootfs::guest::Strategy::Direct;
+    if supported {
+        assert!(matches!(
+            spec.validate_capabilities(),
+            Err(VmmError::Unsupported("shared rootfs"))
+        ));
+    } else {
+        assert!(matches!(
+            spec.validate_capabilities(),
+            Err(VmmError::Unsupported(message))
+                if message.contains("advanced.kernel") && message.contains("virtio-fs root")
+        ));
+    }
     spec.engine = VmmKind::Firecracker;
     assert!(matches!(
         spec.validate_capabilities(),

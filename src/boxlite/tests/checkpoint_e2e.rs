@@ -506,11 +506,19 @@ async fn read_tcp_line_with_retry(port: u16, expected_prefix: &str, timeout: Dur
 #[tokio::test]
 #[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL and a boxlite-shim built with native"]
 async fn full_checkpoint_preserves_and_resizes_virtio_mem() {
+    for max_cpus in [2, 4] {
+        restore_and_resize(max_cpus).await;
+    }
+}
+
+async fn restore_and_resize(max_cpus: u8) {
     let home = PerTestBoxHome::isolated();
     let runtime = native_runtime(&home);
 
     let mut options = native_kernel_opts();
     options.memory_mib = Some(512);
+    options.cpus = Some(2.0);
+    options.max_cpus = Some(max_cpus);
     let source = runtime
         .create(options, Some("ckpt-mem-source".to_string()))
         .await
@@ -547,6 +555,8 @@ async fn full_checkpoint_preserves_and_resizes_virtio_mem() {
         .await
         .expect("import full checkpoint with grown virtio-mem");
     start_box_or_panic(&home, &restored, "mem restored box").await;
+    let online = "cat /sys/devices/system/cpu/online";
+    assert_eq!(shell_output(&restored, online).await.trim(), "0-1");
 
     // Box B must keep the grown memory and expose a live baseline for further resize.
     assert_eq!(guest_mem_total_bytes(&restored).await, grown_guest_bytes);
@@ -559,6 +569,20 @@ async fn full_checkpoint_preserves_and_resizes_virtio_mem() {
     assert_eq!(queried_b.requested_memory_mib, Some(768));
     assert_eq!(queried_b.plugged_hotplug_memory_mib, Some(256));
     assert_eq!(queried_b.pending_memory_mib, None);
+    assert_eq!(queried_b.max_cpus, max_cpus);
+    assert_eq!(queried_b.cpus.unwrap().cores(), 2.0);
+    if max_cpus == 4 {
+        for (cores, ids) in [(4.0, "0-3"), (2.0, "0-1")] {
+            restored
+                .resize(ResizeOptions {
+                    cpus: Some(cores),
+                    ..Default::default()
+                })
+                .await
+                .expect("resize restored CPUs");
+            assert_eq!(shell_output(&restored, online).await.trim(), ids);
+        }
+    }
 
     // Resize Box B upward: 768 -> 896 MiB.
     let grown_b = restored

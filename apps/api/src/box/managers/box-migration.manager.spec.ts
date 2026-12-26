@@ -8,6 +8,7 @@ import { BoxState } from '../enums/box-state.enum'
 import { BoxMigrationState as State } from '../enums/box-migration-state.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { RunnerState } from '../enums/runner-state.enum'
+import { migrationTargets, restoreRequest } from '../utils/runner-migration'
 
 function sourceBox() {
   const box = Object.assign(new Box('us'), {
@@ -95,6 +96,40 @@ it('reclaims the export when the archive receipt is missing', async () => {
   await manager.submitMigrationJobs()
   expect(em.save).toHaveBeenCalledWith(BoxMigration, expect.objectContaining({ state: State.PENDING_ROLLBACK }))
   expect(jobs.createJob).not.toHaveBeenCalled()
+})
+
+it('requires outbound and migration capabilities together on a native IPv6 target', () => {
+  const { box, source, m } = sourceBox()
+  box.outboundDenyNet = ['2001:db8::1']
+  const target = Object.assign(source, {
+    id: 'b',
+    draining: false,
+    class: box.class,
+    cpu: 8,
+    memoryGiB: 32,
+    diskGiB: 100,
+    gpu: 0,
+  })
+  const { accepts } = migrationTargets(box)
+  expect(accepts(target)).toBe(false)
+  target.capabilities = ['checkpoint-migration', 'extended-outbound']
+  expect(accepts(target)).toBe(false)
+  target.capabilities.push('extended_dual_stack')
+  expect(accepts(target)).toBe(true)
+  expect(restoreRequest(m, box)).toMatchObject({ outbound: { deny_net: ['2001:db8::1'] } })
+  target.capabilities = ['extended-outbound', 'extended_dual_stack']
+  expect(accepts(target)).toBe(false)
+})
+
+it('keeps migration rollback available when a target loses outbound support', async () => {
+  const { manager, box, m, jobs } = sourceBox()
+  box.outboundDenyNet = ['2001:db8::1']
+  Object.assign(m, { state: State.PENDING_ROLLBACK, runnerId: 'b', targetSequence: 2 })
+  await manager.submitRollbackJobs()
+  expect(jobs.createJob).toHaveBeenCalledTimes(1)
+  const payload = (jobs.createJob.mock.calls[0] as unknown[])[5]
+  expect(payload).toMatchObject({ operationId: m.operationId, targetSequence: 2, targetBoxId: box.id })
+  expect(payload).not.toHaveProperty('outbound')
 })
 
 it('keeps the source when there is no compatible target', async () => {

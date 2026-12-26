@@ -100,6 +100,19 @@ type AdminAPI interface {
 	AdminGetOrganizationAppHostingPermissionsExecute(r AdminAPIAdminGetOrganizationAppHostingPermissionsRequest) (*OrganizationAppHostingPermissionsDto, *http.Response, error)
 
 	/*
+	AdminGetOrganizationNativeVmm Read the Native VMM setting for new Boxes
+
+	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+	@param organizationId
+	@return AdminAPIAdminGetOrganizationNativeVmmRequest
+	*/
+	AdminGetOrganizationNativeVmm(ctx context.Context, organizationId string) AdminAPIAdminGetOrganizationNativeVmmRequest
+
+	// AdminGetOrganizationNativeVmmExecute executes the request
+	//  @return AdminOrganizationNativeVmm
+	AdminGetOrganizationNativeVmmExecute(r AdminAPIAdminGetOrganizationNativeVmmRequest) (*AdminOrganizationNativeVmm, *http.Response, error)
+
+	/*
 	AdminGetOrganizationNestedVirtualization Read organization nesting allowlist
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
@@ -285,6 +298,19 @@ type AdminAPI interface {
 	// AdminSetOrganizationAppHostingPermissionsExecute executes the request
 	//  @return OrganizationAppHostingPermissionsDto
 	AdminSetOrganizationAppHostingPermissionsExecute(r AdminAPIAdminSetOrganizationAppHostingPermissionsRequest) (*OrganizationAppHostingPermissionsDto, *http.Response, error)
+
+	/*
+	AdminSetOrganizationNativeVmm Set the Native VMM policy for new Boxes
+
+	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+	@param organizationId
+	@return AdminAPIAdminSetOrganizationNativeVmmRequest
+	*/
+	AdminSetOrganizationNativeVmm(ctx context.Context, organizationId string) AdminAPIAdminSetOrganizationNativeVmmRequest
+
+	// AdminSetOrganizationNativeVmmExecute executes the request
+	//  @return AdminOrganizationNativeVmm
+	AdminSetOrganizationNativeVmmExecute(r AdminAPIAdminSetOrganizationNativeVmmRequest) (*AdminOrganizationNativeVmm, *http.Response, error)
 
 	/*
 	AdminSetOrganizationNestedVirtualization Set organization nesting allowlist
@@ -884,6 +910,107 @@ func (a *AdminAPIService) AdminGetOrganizationAppHostingPermissionsExecute(r Adm
 	}
 
 	localVarPath := localBasePath + "/admin/organizations/{organizationId}/app-hosting-permissions"
+	localVarPath = strings.Replace(localVarPath, "{"+"organizationId"+"}", url.PathEscape(parameterValueToString(r.organizationId, "organizationId")), -1)
+
+	localVarHeaderParams := make(map[string]string)
+	localVarQueryParams := url.Values{}
+	localVarFormParams := url.Values{}
+
+	// to determine the Content-Type header
+	localVarHTTPContentTypes := []string{}
+
+	// set Content-Type header
+	localVarHTTPContentType := selectHeaderContentType(localVarHTTPContentTypes)
+	if localVarHTTPContentType != "" {
+		localVarHeaderParams["Content-Type"] = localVarHTTPContentType
+	}
+
+	// to determine the Accept header
+	localVarHTTPHeaderAccepts := []string{"application/json"}
+
+	// set Accept header
+	localVarHTTPHeaderAccept := selectHeaderAccept(localVarHTTPHeaderAccepts)
+	if localVarHTTPHeaderAccept != "" {
+		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
+	}
+	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
+
+	localVarHTTPResponse, err := a.client.callAPI(req)
+	if err != nil || localVarHTTPResponse == nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
+	localVarHTTPResponse.Body.Close()
+	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
+	if err != nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	if localVarHTTPResponse.StatusCode >= 300 {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: localVarHTTPResponse.Status,
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	err = a.client.decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+	if err != nil {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: err.Error(),
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	return localVarReturnValue, localVarHTTPResponse, nil
+}
+
+type AdminAPIAdminGetOrganizationNativeVmmRequest struct {
+	ctx context.Context
+	ApiService AdminAPI
+	organizationId string
+}
+
+func (r AdminAPIAdminGetOrganizationNativeVmmRequest) Execute() (*AdminOrganizationNativeVmm, *http.Response, error) {
+	return r.ApiService.AdminGetOrganizationNativeVmmExecute(r)
+}
+
+/*
+AdminGetOrganizationNativeVmm Read the Native VMM setting for new Boxes
+
+ @param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+ @param organizationId
+ @return AdminAPIAdminGetOrganizationNativeVmmRequest
+*/
+func (a *AdminAPIService) AdminGetOrganizationNativeVmm(ctx context.Context, organizationId string) AdminAPIAdminGetOrganizationNativeVmmRequest {
+	return AdminAPIAdminGetOrganizationNativeVmmRequest{
+		ApiService: a,
+		ctx: ctx,
+		organizationId: organizationId,
+	}
+}
+
+// Execute executes the request
+//  @return AdminOrganizationNativeVmm
+func (a *AdminAPIService) AdminGetOrganizationNativeVmmExecute(r AdminAPIAdminGetOrganizationNativeVmmRequest) (*AdminOrganizationNativeVmm, *http.Response, error) {
+	var (
+		localVarHTTPMethod   = http.MethodGet
+		localVarPostBody     interface{}
+		formFiles            []formFile
+		localVarReturnValue  *AdminOrganizationNativeVmm
+	)
+
+	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "AdminAPIService.AdminGetOrganizationNativeVmm")
+	if err != nil {
+		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
+	}
+
+	localVarPath := localBasePath + "/admin/organizations/{organizationId}/native-vmm"
 	localVarPath = strings.Replace(localVarPath, "{"+"organizationId"+"}", url.PathEscape(parameterValueToString(r.organizationId, "organizationId")), -1)
 
 	localVarHeaderParams := make(map[string]string)
@@ -2825,6 +2952,118 @@ func (a *AdminAPIService) AdminSetOrganizationAppHostingPermissionsExecute(r Adm
 	}
 	// body params
 	localVarPostBody = r.organizationAppHostingPermissionsDto
+	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
+
+	localVarHTTPResponse, err := a.client.callAPI(req)
+	if err != nil || localVarHTTPResponse == nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
+	localVarHTTPResponse.Body.Close()
+	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
+	if err != nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	if localVarHTTPResponse.StatusCode >= 300 {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: localVarHTTPResponse.Status,
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	err = a.client.decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+	if err != nil {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: err.Error(),
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	return localVarReturnValue, localVarHTTPResponse, nil
+}
+
+type AdminAPIAdminSetOrganizationNativeVmmRequest struct {
+	ctx context.Context
+	ApiService AdminAPI
+	organizationId string
+	adminSetOrganizationNativeVmmRequest *AdminSetOrganizationNativeVmmRequest
+}
+
+func (r AdminAPIAdminSetOrganizationNativeVmmRequest) AdminSetOrganizationNativeVmmRequest(adminSetOrganizationNativeVmmRequest AdminSetOrganizationNativeVmmRequest) AdminAPIAdminSetOrganizationNativeVmmRequest {
+	r.adminSetOrganizationNativeVmmRequest = &adminSetOrganizationNativeVmmRequest
+	return r
+}
+
+func (r AdminAPIAdminSetOrganizationNativeVmmRequest) Execute() (*AdminOrganizationNativeVmm, *http.Response, error) {
+	return r.ApiService.AdminSetOrganizationNativeVmmExecute(r)
+}
+
+/*
+AdminSetOrganizationNativeVmm Set the Native VMM policy for new Boxes
+
+ @param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+ @param organizationId
+ @return AdminAPIAdminSetOrganizationNativeVmmRequest
+*/
+func (a *AdminAPIService) AdminSetOrganizationNativeVmm(ctx context.Context, organizationId string) AdminAPIAdminSetOrganizationNativeVmmRequest {
+	return AdminAPIAdminSetOrganizationNativeVmmRequest{
+		ApiService: a,
+		ctx: ctx,
+		organizationId: organizationId,
+	}
+}
+
+// Execute executes the request
+//  @return AdminOrganizationNativeVmm
+func (a *AdminAPIService) AdminSetOrganizationNativeVmmExecute(r AdminAPIAdminSetOrganizationNativeVmmRequest) (*AdminOrganizationNativeVmm, *http.Response, error) {
+	var (
+		localVarHTTPMethod   = http.MethodPut
+		localVarPostBody     interface{}
+		formFiles            []formFile
+		localVarReturnValue  *AdminOrganizationNativeVmm
+	)
+
+	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "AdminAPIService.AdminSetOrganizationNativeVmm")
+	if err != nil {
+		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
+	}
+
+	localVarPath := localBasePath + "/admin/organizations/{organizationId}/native-vmm"
+	localVarPath = strings.Replace(localVarPath, "{"+"organizationId"+"}", url.PathEscape(parameterValueToString(r.organizationId, "organizationId")), -1)
+
+	localVarHeaderParams := make(map[string]string)
+	localVarQueryParams := url.Values{}
+	localVarFormParams := url.Values{}
+	if r.adminSetOrganizationNativeVmmRequest == nil {
+		return localVarReturnValue, nil, reportError("adminSetOrganizationNativeVmmRequest is required and must be specified")
+	}
+
+	// to determine the Content-Type header
+	localVarHTTPContentTypes := []string{"application/json"}
+
+	// set Content-Type header
+	localVarHTTPContentType := selectHeaderContentType(localVarHTTPContentTypes)
+	if localVarHTTPContentType != "" {
+		localVarHeaderParams["Content-Type"] = localVarHTTPContentType
+	}
+
+	// to determine the Accept header
+	localVarHTTPHeaderAccepts := []string{"application/json"}
+
+	// set Accept header
+	localVarHTTPHeaderAccept := selectHeaderAccept(localVarHTTPHeaderAccepts)
+	if localVarHTTPHeaderAccept != "" {
+		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
+	}
+	// body params
+	localVarPostBody = r.adminSetOrganizationNativeVmmRequest
 	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
 	if err != nil {
 		return localVarReturnValue, nil, err

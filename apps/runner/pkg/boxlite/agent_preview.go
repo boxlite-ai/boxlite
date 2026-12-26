@@ -146,26 +146,72 @@ func (w *historyWindow) add(t HistoryTurn) bool {
 		return true
 	}
 	if t.Status == "" {
-		t.Status = "unknown"
-		for _, m := range t.Items {
-			if m["type"] != "idle" {
-				continue
-			}
-			switch m["outcome"] {
-			case "succeeded":
-				t.Status = "completed"
-			case "failed":
-				t.Status = "failed"
-			case "interrupted":
-				t.Status = "cancelled"
-			}
-			break
-		}
+		t.Status = openCodeStatus(t.Items)
 	}
 	t.Input = map[string]string{"text": inputText(t.Items)}
 	w.Turns = append(w.Turns, t)
 	return w.Turn != "" || w.StatusOnly
 }
+
+// openCodeStatus reads a turn's outcome from its messages, oldest first. The
+// first idle marker decides. OpenCode 2.2.2 writes none when a declined tool
+// call ends the turn, so without one the last step decides, unless a synthetic
+// message shows that a restart resumed the turn.
+func openCodeStatus(items []map[string]any) string {
+	declined := false
+	for _, m := range items {
+		switch m["type"] {
+		case "assistant":
+			declined = isDeclinedStep(m)
+		case "synthetic":
+			declined = false
+		case "idle":
+			switch m["outcome"] {
+			case "succeeded":
+				return "completed"
+			case "failed":
+				return "failed"
+			case "interrupted":
+				return "cancelled"
+			}
+			return "unknown"
+		}
+	}
+	if declined {
+		return "cancelled"
+	}
+	return "unknown"
+}
+
+// isDeclinedStep applies the rule of is_declined in
+// src/boxlite/src/agents/opencode/history.rs. Keep both in step.
+func isDeclinedStep(step map[string]any) bool {
+	failure, _ := step["error"].(map[string]any)
+	times, _ := step["time"].(map[string]any)
+	_, completed := times["completed"].(float64)
+	if step["finish"] != "error" || failure["type"] != "aborted" || !completed {
+		return false
+	}
+	declined := false
+	parts, _ := step["content"].([]any)
+	for _, part := range parts {
+		tool, _ := part.(map[string]any)
+		if tool["type"] != "tool" {
+			continue
+		}
+		state, _ := tool["state"].(map[string]any)
+		if state["status"] == "streaming" || state["status"] == "running" {
+			return false
+		}
+		reason, _ := state["error"].(map[string]any)
+		if tool["executed"] == false && state["status"] == "error" && reason["type"] == "aborted" &&
+			reason["message"] == "The user declined this tool call" {
+			declined = true
+		}
+	}
+	return declined
+}
+
 func (w *historyWindow) result() (any, error) {
 	if w.Before != "" {
 		return nil, ErrMissingTurn

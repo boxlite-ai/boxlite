@@ -8,6 +8,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ConfigContext } from '@/contexts/ConfigContext'
 import { ConsoleNavigation } from './ConsoleNavigation'
 import { BoxFiltersControl } from './BoxTable/BoxFiltersControl'
 
@@ -252,6 +253,21 @@ describe('ConsoleNavigation primary navigation', () => {
     expect(document.querySelector('a[href="/dashboard/billing"]')).not.toBeNull()
   })
 
+  it.each([undefined, false, true])('lists Agents only when it is on (%s)', (agentsConsoleEnabled) => {
+    const host = document.body.appendChild(document.createElement('div'))
+    act(() => {
+      root = createRoot(host)
+      root.render(
+        <ConfigContext.Provider value={{ agentsConsoleEnabled } as never}>
+          <MemoryRouter initialEntries={['/dashboard/boxes']}>
+            <ConsoleNavigation isBannerVisible={false} />
+          </MemoryRouter>
+        </ConfigContext.Provider>,
+      )
+    })
+    expect(document.querySelectorAll('a[href="/dashboard/agents"]')).toHaveLength(agentsConsoleEnabled ? 1 : 0)
+  })
+
   it('keeps Boxes current at Quickstart', () => {
     renderRoute('/dashboard/quickstart')
     expect(document.querySelector('nav [aria-current="page"]')?.textContent).toBe('Boxes')
@@ -355,7 +371,7 @@ describe('ConsoleNavigation primary navigation', () => {
         trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
       })
       const shortcut = required(document.querySelector<HTMLElement>('[role="menuitemcheckbox"]'))
-      expect(shortcut.textContent).toContain('Use / to search Boxes')
+      expect(shortcut.textContent).toContain('Use / to search Boxes and Secrets')
       await act(async () => shortcut.click())
       expect(document.querySelector('[role="menu"]')).toBeNull()
       await vi.waitFor(() => expect(document.activeElement).toBe(trigger))

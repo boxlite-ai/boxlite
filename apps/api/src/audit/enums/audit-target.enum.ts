@@ -19,4 +19,5 @@ export enum AuditTarget {
   IMAGE = 'image',
   DOMAIN = 'domain',
   REGISTRY_CREDENTIAL = 'registry_credential',
+  AGENT_ACCOUNT = 'agent_account',
 }

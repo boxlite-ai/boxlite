@@ -55,9 +55,9 @@ class PackageRuntimeTest(unittest.TestCase):
             "out_dir": str(runtime.parent),
         })
 
-    def package(self):
+    def package(self, target="linux-x64-gnu"):
         return subprocess.run(
-            ["bash", str(self.scripts / "package-runtime.sh"), "linux-x64-gnu"],
+            ["bash", str(self.scripts / "package-runtime.sh"), target],
             env=self.env, capture_output=True, text=True, timeout=30, umask=0o077,
         )
 
@@ -76,6 +76,8 @@ class PackageRuntimeTest(unittest.TestCase):
             self.assertTrue(firmware.isfile())
             with archive.extractfile(firmware) as contents:
                 self.assertEqual(contents.read(), b"runtime data")
+            self.assertNotIn("boxlite-runtime/guest-initramfs.cpio", archive.getnames())
+            self.assertNotIn("boxlite-runtime/guest-vmlinux", archive.getnames())
 
     def test_local_archive_uses_cargo_without_tomllib(self):
         (self.workspace / "Cargo.toml").write_text("[workspace.package]\nversion = '0.16.3'\n")
@@ -99,3 +101,33 @@ class PackageRuntimeTest(unittest.TestCase):
         result = self.package()
         self.assertEqual(result.returncode, 23, result.stderr)
         self.assertEqual(set(self.workspace.iterdir()), before)
+
+    def test_sidecar_assets_are_not_required_even_with_builder_files(self):
+        boxlite_dir = self.workspace / "src" / "boxlite"
+        boxlite_dir.mkdir(parents=True)
+        (boxlite_dir / "build_initramfs.rs").write_text("// fixture\n")
+        (boxlite_dir / "build_kernel.rs").write_text("// fixture\n")
+        for target in ("linux-x64-gnu", "linux-arm64-gnu", "darwin-arm64"):
+            with self.subTest(target=target):
+                result = self.package(target)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                archive_path = self.workspace / f"boxlite-runtime-v0.1.0-{target}.tar.gz"
+                with tarfile.open(archive_path) as archive:
+                    for executable in BINARIES:
+                        self.assertTrue(archive.getmember(f"boxlite-runtime/{executable}").isfile())
+                    self.assertNotIn("boxlite-runtime/guest-initramfs.cpio", archive.getnames())
+                    self.assertNotIn("boxlite-runtime/guest-vmlinux", archive.getnames())
+                archive_path.unlink()
+
+    def test_excludes_stale_boot_sidecars_from_archive(self):
+        runtime = self.workspace / "out" / "runtime"
+        (runtime / "guest-vmlinux").write_bytes(b"stale kernel")
+        (runtime / "guest-initramfs.cpio").write_bytes(b"stale initramfs")
+        result = self.package()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with tarfile.open(self.archive) as archive:
+            names = archive.getnames()
+            for executable in BINARIES:
+                self.assertTrue(archive.getmember(f"boxlite-runtime/{executable}").isfile())
+            self.assertNotIn("boxlite-runtime/guest-initramfs.cpio", names)
+            self.assertNotIn("boxlite-runtime/guest-vmlinux", names)

@@ -1176,19 +1176,26 @@ run, so while `events` streams, other commands on that home fail until it ends.
 |---|---|---|
 | Lifecycle | `create BOX --agent IMPLEMENTATION` | Create an instance with the selected implementation and initial configuration. |
 | Lifecycle | `close BOX --agent AGENT` | End the agent. |
+| Lifecycle | `ls BOX --agent IMPLEMENTATION` | List the Box's conversations of one implementation, newest first. |
 | Work | `send BOX --agent AGENT TEXT` | Submit a new turn. |
 | Work | `wait BOX --agent AGENT --turn TURN` | Wait for an existing turn's result. |
 | Observe | `inspect BOX --agent AGENT [--turn TURN]` | Read agent or turn state. |
+| Observe | `items BOX --agent AGENT` | Read one page of the conversation, newest item first. |
 | Observe | `events BOX --agent AGENT [--turn TURN]` | Follow agent or turn events. |
 | Interact | `steer BOX --agent AGENT --turn TURN TEXT` | Redirect that turn without submitting another. |
 | Interact | `interrupt BOX --agent AGENT --turn TURN` | Interrupt that turn's agent loop. |
 | Interact | `respond BOX --agent AGENT --request REQUEST JSON` | Answer a question or approve/deny a permission request. |
 
-`BOX` is positional, as in `boxlite exec`. Creation requires `--agent IMPLEMENTATION`.
+`BOX` is positional, as in `boxlite exec`. `create` and `ls` require `--agent IMPLEMENTATION`.
+
 For example, `boxlite agent create dev --agent opencode` selects implementation
 `opencode` inside Box `dev`. Other commands use `--agent ID` for a created instance.
-Mutations never infer an active turn. `inspect --view config|capabilities|requests` selects an agent-only
-read and cannot be combined with `--turn`; omission reads state. The SDK's
+
+Mutations never infer an active turn. `inspect --view state|config|capabilities|requests` selects an agent-only
+read and cannot be combined with `--turn`.
+
+`state` asks the agent now; omission reads the
+snapshot the handle holds, which OpenCode and Codex do not keep. The SDK's
 `get`/`get_turn` handle lookups are implicit in CLI targeting.
 
 The optional flags are grouped by operation:
@@ -1200,7 +1207,8 @@ The optional flags are grouped by operation:
 | `AgentControlOptions` | close, respond, steer, interrupt | `--idempotency-key KEY` |
 | `AgentWaitOptions` | `wait` | `--timeout-seconds SECONDS` (nonnegative whole seconds; omitted means no deadline) |
 | `AgentEventsOptions` | `events` | `--after CURSOR` |
-| `AgentInspectOptions` | `inspect` | `--view config\|capabilities\|requests` |
+| `AgentInspectOptions` | `inspect` | `--view state\|config\|capabilities\|requests` |
+| `AgentPageOptions` | `ls`, `items` | `--page-size COUNT` (1 to 100, default 50), `--page-token TOKEN` |
 
 `--agent-config` is distinct from the global runtime `--config FILE`. Config,
 data and response arguments must be valid JSON. Response JSON uses either
@@ -1216,7 +1224,8 @@ Output is JSON on stdout, in the
 | `create` | `{"id":"ses_…"}`, the ID later commands pass as `--agent` | 0 |
 | `send`, `respond`, `inspect --turn` | Turn snapshot | 0 |
 | `inspect` | Agent snapshot | 0 |
-| `inspect --view config\|capabilities\|requests` | Config, capabilities, request array | 0 |
+| `inspect --view state\|config\|capabilities\|requests` | Agent snapshot, config, capabilities, request array | 0 |
+| `ls`, `items` | One agent page or item page; pass `next_page_token` as `--page-token` for the next | 0 |
 | `wait` | Result, including for `failed` and `cancelled` turns; branch on its `status` | 0; 1 when `--timeout-seconds` expires or the turn is `unknown`, which never interrupts it |
 | `steer` | Steering receipt | 0 |
 | `events` | One event record per line, flushed as it arrives, until the stream ends | 1 when the stream ends with an error, after every earlier record |
@@ -1527,7 +1536,7 @@ does not expose remove-on-stop.
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--name NAME` | — | Assign a name to the box |
-| `--auto-stop DURATION` | — | Stop the box after this much inactivity; `0` disables |
+| `--auto-stop DURATION` | — | Idle shutdown is off by default in Cloud. Use `15m` for 15 idle minutes or `0` to disable. Cloud requires at least 60 seconds when enabled. |
 | `--auto-delete DURATION` | — | Delete the box this long after it stops; `0` disables |
 | `--no-auto-resume` | — | Ask a REST server to refuse implicit resume after a box has run; first boot is unaffected, and the embedded runtime records but does not enforce it |
 | `--security <enable\|disable>` | — | Sandbox security for the embedded runtime (env `BOXLITE_SECURITY`, default `enable`); REST servers own this policy and do not accept a client override |

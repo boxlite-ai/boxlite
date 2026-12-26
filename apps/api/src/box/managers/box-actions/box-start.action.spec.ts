@@ -36,6 +36,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
       },
     ] as any
     const lockCode = new LockCode('lock-filestore-start')
+    const locks = { getCode: jest.fn(async () => lockCode) }
     const update = jest.fn(async () => box)
     const filestoreInstanceResolver = {
       resolve: jest.fn().mockResolvedValue({ server: '10.0.0.9', export: '/vol2' }),
@@ -45,6 +46,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
       {
         findOneOrFail: jest.fn(async () => ({
           id: 'runner-1',
+          apiVersion: '2',
           state: RunnerState.READY,
           capabilities: runnerCapabilities,
         })),
@@ -53,13 +55,41 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
       { update } as any,
       organizationService as any,
       { getOrThrow: () => 1 } as any,
-      { getCode: jest.fn(async () => lockCode) } as any,
+      locks as any,
       {} as any,
       {} as any,
       filestoreInstanceResolver as any,
     )
-    return { box, lockCode, action, update, filestoreInstanceResolver, organizationService }
+    return { box, lockCode, action, update, filestoreInstanceResolver, organizationService, locks }
   }
+
+  it('defers a native restart until the runner is ready, then dispatches once', async () => {
+    const caps = ['extended-outbound']
+    const startBox = jest.fn()
+    const { box, lockCode, action, update } = stoppedFilestoreFixture(
+      { startBox, assertFilestoreVolumeSupport: jest.fn() },
+      false,
+      caps,
+    )
+    box.outboundDenyNet = ['2001:db8::1']
+    await expect(action.run(box, { lockCode })).resolves.toBe(DONT_SYNC_AGAIN)
+    expect(startBox).not.toHaveBeenCalled()
+    expect(update).not.toHaveBeenCalled()
+    caps.push('extended_dual_stack')
+    await expect(action.run(box, { lockCode })).resolves.toBe(SYNC_AGAIN)
+    expect(startBox).toHaveBeenCalledTimes(1)
+  })
+
+  it('skips restart when preparation outlives the lock', async () => {
+    const startBox = jest.fn()
+    const { box, lockCode, action, update, locks } = stoppedFilestoreFixture({
+      startBox,
+      assertFilestoreVolumeSupport: async () => locks.getCode.mockResolvedValue(new LockCode('replacement')),
+    })
+    await expect(action.run(box, { lockCode })).resolves.toBe(DONT_SYNC_AGAIN)
+    expect(startBox).not.toHaveBeenCalled()
+    expect(update).not.toHaveBeenCalled()
+  })
 
   it('uses the shared organization cache for start metadata', async () => {
     const startBox = jest.fn(async () => undefined)
@@ -177,7 +207,9 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     }
     const organizationService = {
       findOne: jest.fn(async () => ({ boxMetadata: {} })),
-      readNestedVirtualizationPolicy: jest.fn().mockResolvedValue(false),
+      readBoxCreationPolicy: jest
+        .fn()
+        .mockResolvedValue({ nestedVirtualizationEnabled: false, nativeVmmEnabled: false }),
     }
 
     const action = new BoxStartAction(
@@ -519,7 +551,9 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     const redisLockProvider = { getCode: jest.fn(async () => lockCode) }
     const organizationService = {
       findOne: jest.fn(async () => ({ boxMetadata: {} })),
-      readNestedVirtualizationPolicy: jest.fn().mockResolvedValue(false),
+      readBoxCreationPolicy: jest
+        .fn()
+        .mockResolvedValue({ nestedVirtualizationEnabled: false, nativeVmmEnabled: false }),
     }
 
     const action = new BoxStartAction(
@@ -566,7 +600,9 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
       { update: jest.fn(async () => box) } as any,
       {
         findOne: jest.fn(async () => ({ boxMetadata: {} })),
-        readNestedVirtualizationPolicy: jest.fn().mockResolvedValue(false),
+        readBoxCreationPolicy: jest
+          .fn()
+          .mockResolvedValue({ nestedVirtualizationEnabled: false, nativeVmmEnabled: false }),
       } as any,
       { getOrThrow: () => 1 } as any,
       { getCode: jest.fn(async () => lockCode) } as any,
@@ -611,7 +647,9 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
     const redisLockProvider = { getCode: jest.fn(async () => lockCode) }
     const organizationService = {
       findOne: jest.fn(async () => ({ boxMetadata: {} })),
-      readNestedVirtualizationPolicy: jest.fn().mockResolvedValue(false),
+      readBoxCreationPolicy: jest
+        .fn()
+        .mockResolvedValue({ nestedVirtualizationEnabled: false, nativeVmmEnabled: false }),
     }
 
     const action = new BoxStartAction(
@@ -632,22 +670,30 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
   it('boots an unknown box via runnerAdapter.createBox and moves it to CREATING', async () => {
     const { action, box, lockCode, createBox, updatedFields } = createFixture('2')
     const result = await action.run(box, { lockCode })
-    expect(createBox).toHaveBeenCalledWith(box, 'boxlite/base', expect.any(Object), false)
+    expect(createBox).toHaveBeenCalledWith(box, 'boxlite/base', expect.any(Object), {
+      nestedVirtualization: false,
+      nativeVmm: false,
+      fenceCommittedSnapshot: false,
+    })
     expect(result).toBe(SYNC_AGAIN)
     expect(updatedFields.some((u) => u.state === BoxState.CREATING)).toBe(true)
   })
 
   it('does not write CREATING if the lock changed owners during reconnect', async () => {
     const { action, box, lockCode, createBox, boxRepository, redisLockProvider } = createFixture('2')
-    redisLockProvider.getCode.mockResolvedValue(new LockCode('new-owner'))
+    createBox.mockImplementationOnce(async () => {
+      redisLockProvider.getCode.mockResolvedValue(new LockCode('new-owner'))
+    })
     await action.run(box, { lockCode }, true)
     expect(createBox).toHaveBeenCalledTimes(1)
     expect(boxRepository.update).not.toHaveBeenCalled()
   })
 
   it.each(['0', '2'] as const)('propagates a terminal lock read failure on v%s', async (version) => {
-    const { action, box, lockCode, redisLockProvider } = createFixture(version)
-    redisLockProvider.getCode.mockRejectedValue(new Error('lock read failed'))
+    const { action, box, lockCode, createBox, redisLockProvider } = createFixture(version)
+    createBox.mockImplementationOnce(async () => {
+      redisLockProvider.getCode.mockRejectedValue(new Error('lock read failed'))
+    })
     await expect(action.run(box, { lockCode })).rejects.toThrow('lock read failed')
   })
 
@@ -683,7 +729,9 @@ describe('BoxStartAction.handleRunnerBoxUnknownStateOnDesiredStateStart', () => 
     const redisLockProvider = { getCode: jest.fn(async () => lockCode) }
     const organizationService = {
       findOne: jest.fn(async () => ({ boxMetadata: {} })),
-      readNestedVirtualizationPolicy: jest.fn().mockResolvedValue(false),
+      readBoxCreationPolicy: jest
+        .fn()
+        .mockResolvedValue({ nestedVirtualizationEnabled: false, nativeVmmEnabled: false }),
     }
 
     const action = new BoxStartAction(
@@ -709,7 +757,7 @@ describe('BoxStartAction image dispatch', () => {
   const CURATED = 'ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0'
   const PINNED = `ghcr.io/boxlite-ai/boxlite-agent-base@sha256:${'a'.repeat(64)}`
 
-  async function dispatch(image: string, imageIsOrgOwned: boolean) {
+  async function dispatch(image: string, imageIsOrgOwned: boolean, replaceLock = false) {
     const box = new Box('region-1', 'fresh-box')
     box.runnerId = 'runner-1'
     box.image = image
@@ -720,24 +768,35 @@ describe('BoxStartAction image dispatch', () => {
     const createBox = jest.fn(async () => undefined)
     const curatedImagePins = { refFor: jest.fn(async () => PINNED) }
     const lockCode = new LockCode('lock-dispatch')
+    let owner = lockCode
+    const update = jest.fn(async () => box)
     const action = new BoxStartAction(
       { findOneOrFail: jest.fn(async () => ({ id: 'runner-1', state: RunnerState.READY })) } as any,
       { create: jest.fn(async () => ({ createBox })) } as any,
-      { update: jest.fn(async () => box) } as any,
+      { update } as any,
       {
         findOne: jest.fn(async () => ({ boxMetadata: {} })),
-        readNestedVirtualizationPolicy: jest.fn().mockResolvedValue(false),
+        readBoxCreationPolicy: async () => {
+          if (replaceLock) owner = new LockCode('replacement')
+          return { nestedVirtualizationEnabled: false, nativeVmmEnabled: false }
+        },
       } as any,
       { getOrThrow: () => 1 } as any,
-      { getCode: jest.fn(async () => lockCode) } as any,
+      { getCode: async () => owner } as any,
       {} as any,
       curatedImagePins as any,
       {} as any,
     )
 
     await (action as BoxAction).run(box, { lockCode })
-    return { box, createBox, curatedImagePins }
+    return { box, createBox, curatedImagePins, update }
   }
+
+  it('skips creation when the lock changes during the organization policy lookup', async () => {
+    const { createBox, update } = await dispatch(CURATED, false, true)
+    expect(createBox).not.toHaveBeenCalled()
+    expect(update).not.toHaveBeenCalled()
+  })
 
   /**
    * A runner re-resolves a tag for every new disk. Handing it the build it
@@ -747,7 +806,11 @@ describe('BoxStartAction image dispatch', () => {
     const { box, createBox, curatedImagePins } = await dispatch(CURATED, false)
 
     expect(curatedImagePins.refFor).toHaveBeenCalledWith('runner-1', CURATED)
-    expect(createBox).toHaveBeenCalledWith(box, PINNED, expect.any(Object), false)
+    expect(createBox).toHaveBeenCalledWith(box, PINNED, expect.any(Object), {
+      nestedVirtualization: false,
+      nativeVmm: false,
+      fenceCommittedSnapshot: false,
+    })
     expect(box.image).toBe(CURATED)
   })
 
@@ -755,6 +818,10 @@ describe('BoxStartAction image dispatch', () => {
     const { box, createBox, curatedImagePins } = await dispatch('quay.io/acme/app:v1', true)
 
     expect(curatedImagePins.refFor).not.toHaveBeenCalled()
-    expect(createBox).toHaveBeenCalledWith(box, 'quay.io/acme/app:v1', expect.any(Object), false)
+    expect(createBox).toHaveBeenCalledWith(box, 'quay.io/acme/app:v1', expect.any(Object), {
+      nestedVirtualization: false,
+      nativeVmm: false,
+      fenceCommittedSnapshot: false,
+    })
   })
 })

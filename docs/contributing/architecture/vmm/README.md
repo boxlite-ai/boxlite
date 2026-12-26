@@ -4,7 +4,8 @@ BoxLite is replacing libkrun and libkrunfw with a virtualization stack it owns:
 
 - a Rust VMM in two crates, `boxlite-hypervisor` and `boxlite-vmm`, linked into
   `boxlite-shim`;
-- a pinned Linux LTS guest kernel, shipped as a file;
+- a pinned Linux LTS guest kernel, embedded into `boxlite-shim` on Linux x86_64
+  (and overridable via a file path);
 - `boxlite-guest` as the guest's PID 1.
 
 This document is the design the VMM milestones build on
@@ -750,19 +751,32 @@ setup. Its empty disk registry makes `resize_disk()` return `InvalidInput`.
 paused, snapshot-capable VM on Linux x86_64. While export is pending or active,
 `request_pause`, `resume`, and another `export` are rejected.
 
-Export requires all possible vCPUs to participate in the pause. A partial
-grant returns `InvalidState` before device capture or file creation.
+For a grant of G out of N vCPUs, the paused and attached workers must both
+cover IDs 0 through G−1. The driver must own a detached descriptor for each
+remaining ID. A mismatch or a failed retirement that closed resizing returns
+`InvalidState` before device capture or file creation.
 
 Legacy devices, reporting balloon, virtio-blk, virtio-console, virtio-net,
-vsock and active virtio-fs support snapshots. Virtio-mem remains unsupported.
+vsock, active virtio-fs and virtio-mem support snapshots.
 
 Pause parks vCPUs after pending I/O, pauses workers and quiesces devices.
 The driver captures device states, then VM platform state. If capture fails,
 the driver releases the slot and returns the error without dispatching vCPU capture.
 
-On success, each vCPU saves its state on its owning thread.
-The driver collects all replies, including failures. It writes platform state,
-device snapshots and ID-ordered vCPU records only if every capture succeeds.
+On success, each paused worker saves its own vCPU. The driver collects all
+replies, including failures. If they all succeed it reads parked descriptors
+in ID order outside the lifecycle lock.
+
+Each CPU uses the same VM clock
+anchor. The driver verifies all N records before writing either file.
+
+```text
+After shrinking from four CPUs to two
+Driver       save devices and clock → request worker state
+Workers 0–1                           save in parallel → reply
+Driver                                                  read CPUs 2–3 → write files
+Restore      configure CPUs 0–3 → park 2–3 → restore IRQ chips and PIT → release 0–1
+```
 
 Following `boxlite-hypervisor`'s capture exclusions, x86 machine state excludes
 nested virtualization, Hyper-V SynIC, and guest-debug state. Pausing stops vCPUs
@@ -771,26 +785,36 @@ capture is non-atomic. PIT restore loses sub-tick phase and can re-arm one-shot
 modes (0, 1, and 4).
 
 The state file has a 32-byte little-endian header with eight-byte magic
-`BXLVMST1` and `u32` version `2`. Remaining fields are `u32` vCPU count, `u64`
-RAM length, and `u64` machine-state length. Postcard encodes the vCPU, platform
-and named device states.
+`BXLVMST1` and a `u32` version. Remaining fields are `u32` capacity N, `u64`
+boot RAM length and `u64` machine-state length. Postcard encodes the vCPU,
+platform and named device states.
+
+Full grants (G = N) use V2 or, with virtio-mem, V3 with a required hotplug
+record. V4 appends an optional hotplug record and a `u8` grant.
+It requires 1 ≤ G < N ≤ 64.
 
 MMIO permits 4096 bytes plus each device's payload bound, including 64 MiB for
 fs. The complete `MachineState` encoding is capped at 32 MiB on write and read.
 Oversized exports fail before creating either file.
 
-The memory file contains raw RAM from offset zero in `ram.ranges()` order,
-skipping `[3 GiB, 4 GiB)`. Its length equals the header's RAM length.
+The memory file contains raw boot RAM from offset zero in `ram.ranges()` order,
+skipping `[3 GiB, 4 GiB)`. Plugged virtio-mem blocks follow the boot RAM in
+ascending `(slot, block)` order. Snapshot export writes `memory` as a sparse
+file (4 KiB blocks, skipping all-zero blocks and setting the final file length
+with `set_len`) to reduce disk usage and subsequent reads while preserving the
+exact logical size.
 
 The driver creates both files exclusively with `create_new` and mode `0600`
 (subject to the process `umask`) and writes them synchronously without
 interruption by stop requests. Relative paths are resolved against the current
 working directory when the export is admitted. The driver handles a stop after
-an in-flight platform `save_state` or file writeout finishes. If stop is requested
-during a vCPU's `save_state`, the driver abandons the capture request so
-`export()` returns `TerminalOutcome` without waiting, but `run()` still waits
-for the vCPU thread to exit. `finish_export` releases the control slot and
-returns `TerminalOutcome` if the VM is terminal. The driver skips `fsync`, and
+an in-flight platform read, parked vCPU read or file writeout finishes.
+
+During worker capture, a stop lets the driver abandon outstanding replies.
+`finish_export` releases the control slot and returns `TerminalOutcome` if the
+VM is terminal. `run()` still waits for the workers to exit.
+
+The driver skips `fsync`, and
 dropping the files ignores delayed `close(2)` errors. `Ok(())` provides no
 guarantee of power-loss durability.
 
@@ -804,15 +828,17 @@ by exporting into a temporary directory and atomically renaming it on success.
 
 On Linux x86_64,
 `Vm::from_state(state_path, memory_path, config: RestoreConfig, console)` opens
-the two files produced by `VmControl::export`. It validates the v2 header,
+the two files produced by `VmControl::export`. It validates the header, grant,
 vCPU and IRQ chip order, device configuration, RAM layout, and KVM GPA limit.
 Each file must end at its declared payload boundary.
 
 The constructor checks that `memory_path` is a regular file matching the
-header's `ram_len` and maps it read-only with `MAP_PRIVATE`
-(`PROT_READ | PROT_WRITE`) on demand, so multiple restored VMs share clean
-file pages while guest writes stay isolated via copy-on-write without modifying
-the snapshot file. It then creates the host VM, registers RAM, and restores
+header's `ram_len` plus the plugged blocks. It reads those blocks into
+anonymous memory and maps boot RAM from the read-only file with `MAP_PRIVATE`
+(`PROT_READ | PROT_WRITE`). Restored VMs share clean pages on demand and
+isolate writes through copy-on-write.
+
+The constructor creates the host VM, registers RAM, and restores
 devices with worker dispatch paused. A successful import returns a VM in
 `Created`.
 
@@ -839,7 +865,8 @@ configuration lists them as shares too.
    starts the vCPU threads.
 2. Each vCPU owner creates its vCPU, calls `restore_state` with the saved CPU
    state, and calls `notify_guest_stopped` to notify the guest clock. It then
-   waits for `Lifecycle` to release it.
+   waits for release if granted. The driver joins other owners after they
+   detach their CPUs and exit.
 3. The driver handles queued terminal events first. Once every vCPU is ready,
    if the stop latch is clear, the driver calls `restore_after_vcpus` to restore
    the IRQ chips and PIT. The driver resumes devices and workers before opening
@@ -869,12 +896,25 @@ exercise the same restore paths under coverage.
 - **The native adapter** (`src/boxlite/src/vmm/native/`, Linux x86_64, feature
   `native`, registered through `inventory` like `krun/`) is strict like libkrun:
   a request it cannot serve fails `create` with `Unsupported` (on cold boot,
-  no kernel or a non-ELF kernel; a virtio-fs root; datagram network backends;
-  or nested virtualization on restore). It converts filesystem
+  a non-ELF kernel; a disk guest rootfs; a virtio-fs root; datagram network
+  backends; or nested virtualization on restore). It converts filesystem
   shares, the Linux gvproxy endpoint and host Unix RPC/ready sockets into device
-  configuration. On cold boot it takes its kernel from `InstanceSpec.kernel`,
-  preserves disk attach order (`vda` container, `vdb` guest root), and defaults
-  to `console=hvc0`.
+  configuration. On Linux x86_64, `boxlite-shim` embeds both the pinned ELF64
+  guest kernel (sourced from `VMM_KERNEL` or `target/vmm/boot/x86_64/vmlinux`)
+  and the uncompressed `newc` cpio initramfs directly into its `.rodata` section
+  at compile time via `include_bytes!`; neither asset is emitted as a sidecar
+  file in `runtime/` or `shim_cache`, and neither is duplicated into
+  `libboxlite`. `EngineCapabilities` advertises `builtin_kernel` and
+  `builtin_initramfs` as `true` for Native on Linux x86_64 while keeping Libkrun
+  unchanged (`builtin_initramfs: false`). On cold boot, when
+  `InstanceSpec.kernel` (`advanced.kernel`) is unset, the adapter uses the
+  embedded kernel, and an explicit `advanced.kernel` always overrides it. It
+  attaches only the `vda` container disk, rejects disk-backed
+  `InstanceSpec.guest_rootfs`, and defaults to `console=hvc0`. It always boots
+  from the embedded initramfs (overridable by `kernel.initramfs`) via `rdinit=`
+  (omitted when a custom `kernel.initramfs` is supplied without an explicit
+  `rdinit=`), and the runtime init pipeline skips guest rootfs preparation for
+  native boxes.
   The single filesystem device exports logical shares below its aggregate root;
   matching mount instructions are sent only for the native engine.
 - **Runtime control.** The host-only `vmm.sock` serves HTTP/1.1 over a serial
@@ -939,15 +979,18 @@ exercise the same restore paths under coverage.
 
 ```text
 Installed shim + libkrunfw → content digest → <home>/shims/<digest>/
-                                                  ├─ read-only → Box A shim
-                                                  └─ read-only → Box B shim
+                                               ├─ read-only → Box A shim
+                                               └─ read-only → Box B shim
 ```
 
 The cache hashes filenames, lengths, and contents in filename order. The
 runtime can reuse a digest in-process when source file metadata matches and the
 timestamps were stable before hashing. A cold start copies into a staging
 directory and renames it into place after writing the completion stamp. Boxes
-using the same shim and firmware share one published directory.
+using the same shim and firmware share one published directory; on Linux x86_64,
+the embedded Native VMM kernel and initramfs live in `boxlite-shim`'s `.rodata`
+and are therefore covered by the shim binary's digest without separate sidecar
+files.
 
 - **Inline hot path.** `ShimController::start` calls `stage_shim_async`,
   which first runs `try_stage_shim_cached` inline on the caller thread without
@@ -980,11 +1023,11 @@ from the new VMM.
 
 | Item | libkrun today | New VMM | Milestone |
 | --- | --- | --- | --- |
-| Kernel | libkrunfw: Linux 6.12 with 32 patches, loaded as a shared library | a pinned LTS kernel file with BoxLite's config: `Image` on arm64; `bzImage` or ELF `vmlinux` on x86_64; the native engine takes it from `advanced.kernel` until the runtime bundles it | M1 |
+| Kernel | libkrunfw: Linux 6.12 with 32 patches, loaded as a shared library | a pinned LTS kernel file with BoxLite's config: `Image` on arm64; `bzImage` or ELF `vmlinux` on x86_64. On Linux x86_64, `boxlite-shim` embeds the pinned ELF64 kernel directly into `.rodata` via `include_bytes!` (no sidecar file in `runtime/` or `shim_cache`, not duplicated into `libboxlite`; `EngineCapabilities.builtin_kernel` is `true`), and `advanced.kernel` explicitly overrides it | M1 |
 | PID 1 | `init.krun`, which starts the agent as its child | `boxlite-guest` | M2 |
-| Root filesystem | a throwaway virtio-fs root; `init.krun` then mounts `/dev/vdb` | the kernel mounts `/dev/vdb` (ext4) read-only, and the disk reports itself read-only | M2 |
-| Command line | libkrun's defaults (`libkrun/src/vmm/src/vmm_config/kernel_cmdline.rs:7-11`), `init=/init.krun` and `KRUN_*` variables | `console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock root=/dev/vdb rootfstype=ext4 ro init=/boxlite/bin/boxlite-guest`, then the agent's environment as quoted `"KEY=value"` parameters (an entry holding `"` is skipped), then `-- --listen vsock://2695 --notify vsock://2696`; on x86_64, one `virtio_mmio.device=` per device at the front | M2 |
-| Disks | `vda` is the container disk (qcow2, read-write) and `vdb` the guest root (raw, read-only); names follow attach order | unchanged | M2 |
+| Root filesystem | a throwaway virtio-fs root; `init.krun` then mounts `/dev/vdb` | uncompressed `newc` cpio initramfs embedded directly into `boxlite-shim`'s `.rodata` via `include_bytes!` on Linux x86_64 (`InstanceSpec.guest_rootfs` is `None`, `EngineCapabilities.builtin_initramfs` is `true`, `disk_rootfs` is `false`, no sidecar file in `runtime/` or `shim_cache`, not duplicated into `libboxlite`, overridable via `kernel.initramfs`; promoted from initial rootfs and remounted read-only by `boxlite-guest`) | M2 |
+| Command line | libkrun's defaults (`libkrun/src/vmm/src/vmm_config/kernel_cmdline.rs:7-11`), `init=/init.krun` and `KRUN_*` variables | `console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock page_reporting.page_reporting_order=6` (256 KiB balloon free-page reporting order so fragmented blocks freed by `free_initrd_mem()` are reclaimed; per Linux `mm/page_reporting.c`, `PAGE_REPORTING_CAPACITY (32) << order` puts the expected zone watermark at 8 MiB vs. 128 MiB at order 10) with `rdinit=/boxlite/bin/boxlite-guest` (omitted when a custom `kernel.initramfs` is supplied or custom cmdline sets `rdinit=`), then the agent's environment as quoted `"KEY=value"` parameters (entries with an empty key, `=` in the key, or `"` are skipped, and `rdinit` is filtered), then `-- --listen vsock://2695 --notify vsock://2696`; on x86_64, one `virtio_mmio.device=` per device at the front | M2 |
+| Disks | `vda` is the container disk (qcow2, read-write) and `vdb` the guest root (raw, read-only); names follow attach order | `vda` container disk (qcow2, read-write); no guest root disk | M2 |
 | virtio-fs | one device per share: `BoxLiteShared` (read-write) and one per volume | one device, with each share as an export under it | M2 (SHARED), M3 (volumes) |
 | vsock | guest CID 3; host `box.sock` to guest port 2695 for gRPC, guest to host port 2696 as the ready signal (`src/shared/src/constants.rs:20-26`) | unchanged | M2 |
 | Network | virtio-net to gvproxy in the shim (a stream socket with 4-byte length prefixes on Linux, datagrams with the `VFKT` handshake on macOS), with 192.168.127.2/24 set by the agent | unchanged; no TSI | M2 |
@@ -1020,6 +1063,10 @@ As PID 1, `boxlite-guest` takes on these duties in M2:
     (`src/boxlite/src/litebox/init/tasks/guest_entrypoint.rs:36-41`).
   - It also caps the number of boot environment entries: 32 under libkrunfw's
     `CONFIG_INIT_ENV_ARG_LIMIT`.
+  - Non-ASCII or oversized boot environment entries are skipped from the kernel
+    command line with character-boundary-safe redaction in warning logs
+    (`src/boxlite/src/litebox/init/tasks/guest_entrypoint.rs`), while the full
+    container environment still arrives over gRPC.
   - Everything else keeps arriving over gRPC.
 
 These three boot/runtime integration patch groups come from BoxLite's pinned
@@ -1094,9 +1141,10 @@ The kernel then boots itself (Linux v6.12):
    `:1580`). The virtio-mmio probe reads each device's magic value and ID
    (`drivers/virtio/virtio_mmio.c:640`, `:656`), and each read is an MMIO exit
    to the VMM's device.
-4. **Root and init.** `prepare_namespace` mounts `/dev/vdb` read-only as `/`
-   (`init/main.c:1593`, `init/do_mounts.c:60-69`), and `kernel_init` executes
-   the `init=` program as PID 1 (`init/main.c:594-605`, `:1509`).
+4. **Root and init.** The native VMM boots from an initramfs root: the kernel
+   unpacks the initramfs into rootfs and `kernel_init` executes the `rdinit=`
+   program as PID 1 (`init/main.c:594-605`, `:1509`), which promotes `/` and
+   remounts both the initial and promoted rootfs mounts read-only.
 5. **Agent.** `boxlite-guest` applies its sysctl hardening and forks its zygote
    before any thread (`src/guest/src/main.rs:106-120`). It then serves gRPC on
    vsock port 2695, connects to port 2696 to report ready, and waits for

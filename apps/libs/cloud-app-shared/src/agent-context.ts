@@ -345,7 +345,7 @@ export function contextFindings(c: Omit<AgentContext, 'next_actions'>): Finding[
     out.push({
       id: 'box_asleep',
       severity: 'info',
-      title: 'the app is asleep (it stops after 15 min without traffic)',
+      title: 'the app is asleep',
       fix: 'nothing to do: the next request wakes it in a few seconds',
     })
   if (c.access.level === 'public' && !c.auth.enabled)

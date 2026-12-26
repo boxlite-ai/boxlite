@@ -274,6 +274,8 @@ const MOUNT_SCOPES: &[CommandScope] = &[
 
 const AGENT_SCOPES: &[CommandScope] = &[
     box_command_scope("create", &[]),
+    box_command_scope("ls", &[]),
+    box_command_scope("items", &[]),
     box_command_scope("close", &[]),
     box_command_scope("send", &[]),
     box_command_scope("inspect", &[]),
@@ -1823,7 +1825,7 @@ pub struct ManagementFlags {
     #[arg(long)]
     pub name: Option<String>,
 
-    /// Stop the box after this much inactivity; `0` disables.
+    /// Stop the box after this much inactivity. Off by default in Cloud (`0`).
     ///
     /// Seconds when bare, or a suffixed duration: `30s`, `15m`, `2h`, `7d`.
     /// Requires a server (`--url`, or a configured context): the deadline is

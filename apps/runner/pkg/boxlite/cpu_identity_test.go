@@ -267,22 +267,30 @@ func TestClientMemoryCheckpointEnabled(t *testing.T) {
 		vmm        boxlite.Vmm
 		kernelPath string
 		cpu        HostCPUIdentity
-		wants      bool
+		wantsLinux bool
 	}{
-		{"unset vmm with kernel and valid cpu", "", "/boot/vmlinux", validCPU, wantHostSupported},
-		{"libkrun with kernel and valid cpu", boxlite.VmmLibkrun, "/boot/vmlinux", validCPU, wantHostSupported},
-		{"native with kernel and valid cpu", boxlite.VmmNative, "/boot/vmlinux", validCPU, wantHostSupported},
-		{"native with empty kernel", boxlite.VmmNative, "", validCPU, false},
-		{"native with whitespace kernel", boxlite.VmmNative, "   \t ", validCPU, false},
+		{"unset vmm with kernel and valid cpu", "", "/boot/vmlinux", validCPU, true},
+		{"unset vmm with empty kernel", "", "", validCPU, false},
+		{"libkrun with kernel and valid cpu", boxlite.VmmLibkrun, "/boot/vmlinux", validCPU, true},
+		{"native with kernel and valid cpu", boxlite.VmmNative, "/boot/vmlinux", validCPU, true},
+		{"native with empty kernel", boxlite.VmmNative, "", validCPU, true},
+		{"native with whitespace kernel", boxlite.VmmNative, "   \t ", validCPU, true},
 		{"libkrun with empty kernel", boxlite.VmmLibkrun, "", validCPU, false},
+		{"native with empty cpu", boxlite.VmmNative, "", HostCPUIdentity{}, false},
+		{"native with missing cpu model", boxlite.VmmNative, "", HostCPUIdentity{Fingerprint: validCPU.Fingerprint}, false},
+		{"native with missing cpu fingerprint", boxlite.VmmNative, "", HostCPUIdentity{Model: validCPU.Model}, false},
 		{"kernel with empty cpu", boxlite.VmmNative, "/boot/vmlinux", HostCPUIdentity{}, false},
 		{"kernel with missing cpu model", boxlite.VmmNative, "/boot/vmlinux", HostCPUIdentity{Fingerprint: validCPU.Fingerprint}, false},
 		{"kernel with missing cpu fingerprint", boxlite.VmmNative, "/boot/vmlinux", HostCPUIdentity{Model: validCPU.Model}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if got := memoryCheckpointEnabled("linux", "amd64", tc.vmm, tc.kernelPath, tc.cpu); got != tc.wantsLinux {
+				t.Fatalf("memoryCheckpointEnabled(linux, amd64) = %t, want %t", got, tc.wantsLinux)
+			}
 			c := &Client{vmm: tc.vmm, kernelPath: tc.kernelPath, hostCPU: tc.cpu}
-			if got := c.MemoryCheckpointEnabled(); got != tc.wants {
-				t.Fatalf("MemoryCheckpointEnabled() = %t, want %t", got, tc.wants)
+			wantHost := tc.wantsLinux && wantHostSupported
+			if got := c.MemoryCheckpointEnabled(); got != wantHost {
+				t.Fatalf("MemoryCheckpointEnabled() = %t, want %t", got, wantHost)
 			}
 		})
 	}

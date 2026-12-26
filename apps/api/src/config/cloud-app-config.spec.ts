@@ -20,6 +20,11 @@ describe('Cloud App deployment configuration', () => {
     expect(cloudAppConfig(enabled).publicUrl).toBe('https://api.example/api/internal/apps')
   })
 
+  it('disables idle shutdown unless the operator sets a timer', () => {
+    expect(cloudAppConfig({}).autoStopSeconds).toBe(0)
+    expect(cloudAppConfig({ CLOUD_APP_AUTO_STOP_SECONDS: '900' }).autoStopSeconds).toBe(900)
+  })
+
   it('uses the official Neon API and injected platform image references', () => {
     const configured = cloudAppConfig({
       ...enabled,

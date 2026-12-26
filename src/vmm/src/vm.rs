@@ -120,7 +120,7 @@ impl Vm<boxlite_hypervisor::KvmVm> {
     /// sharing read-only file pages across VMs and isolating guest writes via
     /// copy-on-write without modifying the snapshot file). `memory_path` must
     /// be a regular file whose length matches the snapshot header's `ram_len`
-    /// plus any plugged virtio-mem blocks in v3 snapshots. Any virtio-mem
+    /// plus any plugged virtio-mem blocks in V3 or V4 snapshots. Any virtio-mem
     /// device in the snapshot is restored automatically with its original
     /// hotplug window and plugged blocks (loaded into private anonymous slots).
     /// Because boot RAM pages are faulted on demand rather than pre-read, underlying
@@ -360,7 +360,7 @@ impl<H: HostVm> Vm<H> {
         let mut virtio_mem = None;
         let mut vm = Self::with_ram(
             ram,
-            machine.vcpus.len() as u8,
+            machine.granted,
             create,
             true,
             Nesting::Disabled,
@@ -402,7 +402,7 @@ impl<H: HostVm> Vm<H> {
                 vm.devices_paused = true;
             }
         }
-        vm.control.max_vcpus = vm.vcpu_count;
+        vm.control.max_vcpus = machine.vcpus.len() as u8;
         vm.restore = Some(Box::new(machine));
         Ok(vm)
     }
@@ -599,13 +599,7 @@ impl<H: boxlite_hypervisor::X86Vm> Vm<H> {
                     }
                 }
                 #[cfg(target_os = "linux")]
-                export::drive(
-                    vcpus.lifecycle,
-                    vcpus.chipset,
-                    vcpus.host_vm,
-                    &self.ram,
-                    self.control.max_vcpus,
-                );
+                export::drive(&vcpus, &mut workers, &self.ram);
             }
         })?;
         exit_from_event(event)

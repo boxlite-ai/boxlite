@@ -15,7 +15,10 @@ mod linux {
         events::EventLoop,
         lifecycle::Lifecycle,
         memory::{GuestRam, MMIO_HOLE_START, X86_LAYOUT},
-        snapshot::image::{Header, MAX_MACHINE_STATE_LEN, create_new_file, write_to},
+        snapshot::image::{
+            Header, MAX_MACHINE_STATE_LEN, SPARSE_WRITE_BLOCK, VERSION_V2, VERSION_V3,
+            create_new_file, write_sparse_chunk, write_to, write_to_file,
+        },
     };
 
     const MIB: usize = 1 << 20;
@@ -73,6 +76,7 @@ mod linux {
             &mut state_writer,
             &mut memory_writer,
             2,
+            VERSION_V2,
             machine,
             &ram,
             None,
@@ -100,7 +104,7 @@ mod linux {
         let ram = GuestRam::new(&[(GuestAddress(0), PAGE)]).unwrap();
         let mut state = Vec::new();
         let mut memory = Vec::new();
-        write_to(&mut state, &mut memory, 2, b"state", &ram, None).unwrap();
+        write_to(&mut state, &mut memory, 2, VERSION_V2, b"state", &ram, None).unwrap();
         let header = Header::read(&mut state.as_slice()).unwrap();
         assert_eq!(
             (header.vcpus, header.ram_len, header.machine_len),
@@ -114,7 +118,7 @@ mod linux {
         for (field, value) in [
             (0..1, &[0][..]), // magic
             (8..9, &[1]),     // legacy v1 version rejected
-            (8..9, &[4]),     // unknown future version
+            (8..9, &[5]),     // unknown future version
             (12..13, &[0]),   // zero vCPUs
             (12..13, &[65]),
             (16..24, &0u64.to_le_bytes()), // RAM length
@@ -175,7 +179,7 @@ mod linux {
                 fail_flush,
             };
             assert!(matches!(
-                write_to(&mut state, &mut memory, 1, b"state", &ram, None),
+                write_to(&mut state, &mut memory, 1, VERSION_V2, b"state", &ram, None),
                 Err(Error::Snapshot(error)) if error.to_string() == message
             ));
             drop((state, memory));
@@ -220,7 +224,7 @@ mod linux {
                 writer: create_new_file(&memory_path).unwrap(),
                 stop: stop_during_write.then_some(&lifecycle),
             };
-            let result = write_to(&mut state, &mut memory, 1, b"state", &ram, None);
+            let result = write_to(&mut state, &mut memory, 1, VERSION_V2, b"state", &ram, None);
             assert!(result.is_ok());
             drop((state, memory));
             if !stop_during_write {
@@ -276,7 +280,16 @@ mod linux {
 
         let mut state = Vec::new();
         let mut memory = Vec::new();
-        write_to(&mut state, &mut memory, 1, b"state", &ram, Some(&hp_snap)).unwrap();
+        write_to(
+            &mut state,
+            &mut memory,
+            1,
+            VERSION_V3,
+            b"state",
+            &ram,
+            Some(&hp_snap),
+        )
+        .unwrap();
         assert_eq!(&state[8..12], &3u32.to_le_bytes());
         assert_eq!(memory.len(), PAGE + 2 * BLOCK_SIZE as usize);
         assert_eq!(
@@ -296,9 +309,162 @@ mod linux {
         };
         let mut state0 = Vec::new();
         let mut mem0 = Vec::new();
-        write_to(&mut state0, &mut mem0, 1, b"state", &ram, Some(&empty_snap)).unwrap();
+        write_to(
+            &mut state0,
+            &mut mem0,
+            1,
+            VERSION_V3,
+            b"state",
+            &ram,
+            Some(&empty_snap),
+        )
+        .unwrap();
         assert_eq!(&state0[8..12], &3u32.to_le_bytes());
         assert_eq!(mem0.len(), PAGE);
+    }
+
+    #[test]
+    fn write_to_file_creates_sparse_memory_with_exact_logical_length_and_contents() {
+        use std::os::unix::fs::MetadataExt;
+
+        // 4 MiB total (1 MiB aligned for 4/16/64 KiB host pages): non-zero head,
+        // middle zero hole crossing the 1 MiB CHUNK boundary, non-zero page, and
+        // trailing zero hole across both regions.
+        let low_len = 3 * MIB;
+        let high_len = MIB;
+        let total_len = low_len + high_len;
+        let ranges = [
+            (GuestAddress(0), low_len),
+            (GuestAddress(1 << 32), high_len),
+        ];
+        let ram = GuestRam::new(&ranges).unwrap();
+
+        let mut expected = vec![0u8; total_len];
+        expected[..PAGE].fill(0x41);
+        expected[PAGE..2 * PAGE].fill(0x42);
+        expected[2 * MIB..2 * MIB + PAGE].fill(0x7e);
+
+        ram.boot_memory()
+            .write_slice(&expected[..low_len], GuestAddress(0))
+            .unwrap();
+        ram.boot_memory()
+            .write_slice(&expected[low_len..], GuestAddress(1 << 32))
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state");
+        let memory_path = dir.path().join("memory");
+        let mut state_file = create_new_file(&state_path).unwrap();
+        let mut memory_file = create_new_file(&memory_path).unwrap();
+        write_to_file(
+            &mut state_file,
+            &mut memory_file,
+            1,
+            VERSION_V2,
+            b"state",
+            &ram,
+            None,
+        )
+        .unwrap();
+        drop((state_file, memory_file));
+
+        let meta = fs::metadata(&memory_path).unwrap();
+        assert_eq!(meta.len(), total_len as u64);
+        assert!(
+            meta.blocks() * 512 < total_len as u64,
+            "expected sparse memory file to allocate fewer blocks than logical length: blocks={} len={}",
+            meta.blocks(),
+            total_len
+        );
+        assert_eq!(fs::read(&memory_path).unwrap(), expected);
+
+        // Compatible with existing MAP_PRIVATE file-backed restore path.
+        let restored = GuestRam::from_file(&ranges, File::open(&memory_path).unwrap()).unwrap();
+        let mut low = vec![0u8; low_len];
+        let mut high = vec![0u8; high_len];
+        restored
+            .boot_memory()
+            .read_slice(&mut low, GuestAddress(0))
+            .unwrap();
+        restored
+            .boot_memory()
+            .read_slice(&mut high, GuestAddress(1 << 32))
+            .unwrap();
+        assert_eq!(low, &expected[..low_len]);
+        assert_eq!(high, &expected[low_len..]);
+
+        // Compatible with existing sequential-read restore path.
+        let read_ram = GuestRam::new(&ranges).unwrap();
+        read_ram
+            .read_image(&mut File::open(&memory_path).unwrap())
+            .unwrap();
+        low.fill(0);
+        high.fill(0);
+        read_ram
+            .boot_memory()
+            .read_slice(&mut low, GuestAddress(0))
+            .unwrap();
+        read_ram
+            .boot_memory()
+            .read_slice(&mut high, GuestAddress(1 << 32))
+            .unwrap();
+        assert_eq!(low, &expected[..low_len]);
+        assert_eq!(high, &expected[low_len..]);
+    }
+
+    #[test]
+    fn write_sparse_chunk_handles_unaligned_blocks_leading_holes_and_trailing_zeros() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unaligned");
+        let mut file = create_new_file(&path).unwrap();
+        let mut logical_pos = 0u64;
+        let mut file_pos = 0u64;
+
+        // Chunk 1: empty (no-op).
+        write_sparse_chunk(&mut file, &mut logical_pos, &mut file_pos, &[]).unwrap();
+        assert_eq!((logical_pos, file_pos), (0, 0));
+
+        // Chunk 2: leading zero block, non-zero middle block, trailing zero block.
+        let mut chunk1 = vec![0u8; SPARSE_WRITE_BLOCK * 3];
+        chunk1[SPARSE_WRITE_BLOCK..SPARSE_WRITE_BLOCK * 2].fill(0x33);
+        write_sparse_chunk(&mut file, &mut logical_pos, &mut file_pos, &chunk1).unwrap();
+
+        // Chunk 3: starts immediately with non-zero block after prior trailing hole,
+        // followed by a zero block and a non-zero unaligned tail.
+        let mut chunk2 = vec![0u8; SPARSE_WRITE_BLOCK * 2 + 123];
+        chunk2[..SPARSE_WRITE_BLOCK].fill(0x55);
+        chunk2[SPARSE_WRITE_BLOCK * 2..].fill(0x77);
+        write_sparse_chunk(&mut file, &mut logical_pos, &mut file_pos, &chunk2).unwrap();
+
+        // Chunk 4: unaligned trailing all-zero tail.
+        let chunk3 = vec![0u8; SPARSE_WRITE_BLOCK + 77];
+        write_sparse_chunk(&mut file, &mut logical_pos, &mut file_pos, &chunk3).unwrap();
+
+        assert_ne!(file_pos, logical_pos);
+        file.set_len(logical_pos).unwrap();
+        drop(file);
+
+        let mut expected = chunk1;
+        expected.extend_from_slice(&chunk2);
+        expected.extend_from_slice(&chunk3);
+        assert_eq!(fs::metadata(&path).unwrap().len(), expected.len() as u64);
+        assert_eq!(fs::read(&path).unwrap(), expected);
+
+        // All-zero file sets exact logical length with zero writes.
+        let zero_path = dir.path().join("zeros");
+        let mut zero_file = create_new_file(&zero_path).unwrap();
+        let (mut z_logical, mut z_file_pos) = (0u64, 0u64);
+        let zero_chunk = vec![0u8; SPARSE_WRITE_BLOCK * 4 + 19];
+        write_sparse_chunk(&mut zero_file, &mut z_logical, &mut z_file_pos, &zero_chunk).unwrap();
+        assert_eq!(z_file_pos, 0);
+        assert_eq!(z_logical, zero_chunk.len() as u64);
+        zero_file.set_len(z_logical).unwrap();
+        drop(zero_file);
+        assert_eq!(
+            fs::metadata(&zero_path).unwrap().len(),
+            zero_chunk.len() as u64
+        );
+        assert_eq!(fs::read(&zero_path).unwrap(), zero_chunk);
     }
 }
 

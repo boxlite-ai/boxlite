@@ -13,28 +13,31 @@ use crate::runtime::constants::vm_defaults::{DEFAULT_CPUS, DEFAULT_MEMORY_MIB};
 use crate::vmm::controller::mount_control::Registry;
 pub(crate) use crate::vmm::native_cmdline::{build_cmdline, needs_vsock_bridge};
 use crate::vmm::{
-    CheckpointFiles, CheckpointTarget, ControlMount, DiskFormat, InstanceSpec, MemoryStatus,
-    MountRegistration, MountRequestId, RunContext, VmControl, VmExitReason, VmInstance, VmStatus,
-    Vmm, VmmConfig, VmmError, VmmInstance, VmmKind, VmmResult,
-    lifecycle::{VmRegistration, VmRun},
-    registry::EngineFactoryRegistration,
+    BuiltinBootAssets, CheckpointFiles, CheckpointTarget, ControlMount, DiskFormat, InstanceSpec,
+    MemoryStatus, MountRegistration, MountRequestId, RunContext, VmControl, VmExitReason,
+    VmInstance, VmStatus, Vmm, VmmConfig, VmmError, VmmInstance, VmmKind, VmmResult,
+    lifecycle::VmRun, registry::EngineFactoryRegistration,
 };
 use boxlite_shared::constants::mount_tags::AGGREGATE;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use boxlite_vmm::{
-    DiskConfig, FsConfig, FsShareConfig, NetConfig, RestoreConfig, Vm, VmConfig, VmExit,
+    BootBlob, DiskConfig, FsConfig, FsShareConfig, NetConfig, RestoreConfig, Vm, VmConfig, VmExit,
     VsockConfig,
 };
 use parking_lot::{Mutex, MutexGuard};
 
-/// The native engine. Stateless: everything lives in the instance.
+/// The native engine; carries built-in boot asset slices supplied by the shim.
 #[derive(Debug)]
-pub struct Native;
+pub struct Native {
+    builtin_boot_assets: BuiltinBootAssets,
+}
 
 impl Native {
     /// Create the engine; `boxlite-vmm` probes the host in `Vm::new`.
-    pub fn new(_options: VmmConfig) -> BoxliteResult<Self> {
-        Ok(Self)
+    pub fn new(options: VmmConfig) -> BoxliteResult<Self> {
+        Ok(Self {
+            builtin_boot_assets: options.builtin_boot_assets,
+        })
     }
 }
 
@@ -50,11 +53,15 @@ enum LaunchMode {
 pub(super) struct NativeVmmInstance {
     mode: LaunchMode,
     console: Option<PathBuf>,
+    release_builtin_assets: bool,
 }
 
-impl VmInstance for NativeVmmInstance {
-    fn create(spec: InstanceSpec) -> VmmResult<Self> {
-        let mode = match spec.checkpoint_restore.clone() {
+impl NativeVmmInstance {
+    pub(super) fn create_with_assets(
+        spec: InstanceSpec,
+        builtin_boot_assets: BuiltinBootAssets,
+    ) -> VmmResult<Self> {
+        let (mode, release_builtin_assets) = match spec.checkpoint_restore.clone() {
             Some(files) => {
                 let config = build_restore_config(&spec)?;
                 tracing::info!(
@@ -64,28 +71,40 @@ impl VmInstance for NativeVmmInstance {
                     memory = %files.memory_path.display(),
                     "native VM restore configured"
                 );
-                LaunchMode::Restore { files, config }
+                (LaunchMode::Restore { files, config }, false)
             }
             None => {
-                let config = build_config(&spec)?;
+                let release_builtin_assets = builtin_boot_assets.is_rodata_backed();
+                let config = build_config_with(&spec, builtin_boot_assets)?;
                 tracing::info!(
                     vcpus = config.vcpu_count,
                     memory_mib = config.memory_mib,
                     disks = config.disks.len(),
-                    kernel = %config.kernel.display(),
+                    kernel = %config.kernel,
                     "native VM configured"
                 );
-                LaunchMode::Boot(config)
+                (LaunchMode::Boot(config), release_builtin_assets)
             }
         };
         Ok(Self {
             mode,
             console: spec.console_output,
+            release_builtin_assets,
         })
+    }
+}
+
+impl VmInstance for NativeVmmInstance {
+    fn create(spec: InstanceSpec) -> VmmResult<Self> {
+        Self::create_with_assets(spec, BuiltinBootAssets::default())
     }
 
     fn run(self: Box<Self>, ctx: RunContext) -> VmmResult<VmExitReason> {
-        let Self { mode, console } = *self;
+        let Self {
+            mode,
+            console,
+            release_builtin_assets,
+        } = *self;
         let sink: Box<dyn io::Write + Send> = match &console {
             Some(path) => Box::new(File::create(path).map_err(|error| {
                 BoxliteError::Engine(format!(
@@ -99,7 +118,22 @@ impl VmInstance for NativeVmmInstance {
         let (mut vm, has_vsock) = match mode {
             LaunchMode::Boot(config) => {
                 let has_vsock = config.vsock.is_some();
+                let builtin_kernel = release_builtin_assets
+                    .then(|| config.kernel.as_bytes())
+                    .flatten();
+                let builtin_initramfs = release_builtin_assets
+                    .then(|| config.initramfs.as_ref().and_then(BootBlob::as_bytes))
+                    .flatten();
                 let vm = Vm::new(config, sink).map_err(map_vmm_error)?;
+                // `Vm::new` has copied embedded boot assets into guest RAM; drop
+                // their clean file-backed `.rodata` page-table entries before
+                // entering the VM.
+                if release_builtin_assets {
+                    release_builtin_asset_pages([
+                        ("kernel", builtin_kernel),
+                        ("initramfs", builtin_initramfs),
+                    ]);
+                }
                 (vm, has_vsock)
             }
             LaunchMode::Restore { files, config } => {
@@ -122,6 +156,49 @@ impl VmInstance for NativeVmmInstance {
             VmExit::GuestReset => VmExitReason::GuestReset,
             _ => VmExitReason::Unknown,
         })
+    }
+}
+
+/// Drops clean file-backed page-table entries for embedded boot assets after
+/// `Vm::new` finishes copying them into guest RAM.
+fn release_builtin_asset_pages(assets: [(&'static str, Option<&'static [u8]>); 2]) {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` queries a read-only system parameter.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        tracing::debug!(
+            page_size,
+            "Skipping builtin asset page release: invalid page size"
+        );
+        return;
+    }
+    let page_size = page_size as usize;
+
+    for (name, asset) in assets {
+        let Some(bytes) = asset else {
+            continue;
+        };
+        let Some((start, len)) = crate::vmm::engine::interior_page_aligned_range(
+            bytes.as_ptr() as usize,
+            bytes.len(),
+            page_size,
+        ) else {
+            continue;
+        };
+        // SAFETY: Called only when `BuiltinBootAssets::from_embedded_rodata`
+        // asserted that every slice points at an immutable, read-only,
+        // file-backed `.rodata` mapping (such as `include_bytes!` in a
+        // `pub static` item), and `[start, start + len)` is a strictly
+        // interior page-aligned subrange of `bytes`. Calling
+        // `madvise(MADV_DONTNEED)` drops only the clean file-backed page-table
+        // entries for that subrange; any later read would transparently
+        // re-fault identical bytes from the binary image. Never apply this to
+        // anonymous heap memory, where `MADV_DONTNEED` discards contents and
+        // zero-fills on re-fault.
+        let rc = unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_DONTNEED) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            tracing::debug!(asset = name, len, %err, "madvise(MADV_DONTNEED) failed");
+        }
     }
 }
 
@@ -241,13 +318,20 @@ pub(crate) fn unsupported_requests(spec: &InstanceSpec) -> Vec<&'static str> {
             requests.push("checkpoint restore with nested virtualization");
         }
     } else {
-        match &spec.kernel {
-            None => requests.push("booting without advanced.kernel"),
-            Some(kernel) if kernel.format != KernelFormat::Elf => requests.push("non-ELF kernels"),
-            Some(_) => {}
+        if matches!(&spec.kernel, Some(kernel) if kernel.format != KernelFormat::Elf) {
+            requests.push("non-ELF kernels");
+        }
+        if matches!(
+            spec.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy),
+            Some(Strategy::Disk { .. })
+        ) {
+            requests.push("disk rootfs");
         }
     }
-    if !matches!(spec.guest_rootfs.strategy, Strategy::Disk { .. }) {
+    if matches!(
+        spec.guest_rootfs.as_ref().map(|rootfs| &rootfs.strategy),
+        Some(strategy) if !matches!(strategy, Strategy::Disk { .. })
+    ) {
         requests.push("a virtio-fs root");
     }
     if matches!(
@@ -328,21 +412,56 @@ fn should_rebind_fs_roots(spec: &InstanceSpec) -> bool {
 }
 
 /// The VM the spec asks for: resources, disks in attach order, the staged
-/// kernel and the command line.
+/// kernel path or embedded boot bytes, initramfs, and the command line.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_config(spec: &InstanceSpec) -> BoxliteResult<VmConfig> {
-    let kernel = spec
-        .kernel
-        .as_ref()
-        .ok_or_else(|| unsupported(&["booting without advanced.kernel"]))?;
+    build_config_with(spec, BuiltinBootAssets::default())
+}
+
+pub(crate) fn build_config_with(
+    spec: &InstanceSpec,
+    builtin_boot_assets: BuiltinBootAssets,
+) -> BoxliteResult<VmConfig> {
+    if let Some(rootfs) = &spec.guest_rootfs {
+        return Err(match rootfs.strategy {
+            Strategy::Disk { .. } => unsupported(&["disk rootfs"]),
+            _ => unsupported(&["a virtio-fs root"]),
+        });
+    }
+    let kernel = match spec.kernel.as_ref() {
+        Some(prepared) => BootBlob::Path(prepared.path.clone()),
+        None => BootBlob::Bytes(builtin_boot_assets.kernel().ok_or_else(|| {
+            BoxliteError::Engine(
+                "missing built-in native guest kernel in boxlite-shim; \
+                 rebuild boxlite-shim on Linux x86_64 with the guest kernel \
+                 (`make vmm:boot:host` or `VMM_KERNEL`) or pass `advanced.kernel`"
+                    .to_string(),
+            )
+        })?),
+    };
+    let initramfs = Some(
+        match spec.kernel.as_ref().and_then(|k| k.initramfs.as_ref()) {
+            Some(path) => BootBlob::Path(path.clone()),
+            None => BootBlob::Bytes(builtin_boot_assets.initramfs().ok_or_else(|| {
+                BoxliteError::Engine(
+                    "missing built-in native guest initramfs in boxlite-shim; \
+                 rebuild boxlite-shim on Linux x86_64 with the guest binaries \
+                 (boxlite-guest, mke2fs, resize2fs) or pass `advanced.kernel.initramfs`"
+                        .to_string(),
+                )
+            })?),
+        },
+    );
+    let custom_cmdline = spec.kernel.as_ref().and_then(|k| k.command_line.as_deref());
     let vcpu_count = spec.cpus.unwrap_or(DEFAULT_CPUS);
     Ok(VmConfig {
         vcpu_count,
         max_vcpus: spec.max_cpus.unwrap_or(vcpu_count),
         nested_virtualization: spec.nested_virtualization,
         memory_mib: spec.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
-        kernel: kernel.path.clone(),
-        cmdline: build_cmdline(spec, kernel.command_line.as_deref()),
-        initramfs: kernel.initramfs.clone(),
+        kernel,
+        cmdline: build_cmdline(spec, custom_cmdline),
+        initramfs,
         disks: build_disks(spec),
         filesystem: Some(build_filesystem(spec)),
         vsock: build_vsock(spec)?,
@@ -482,15 +601,13 @@ impl Vmm for Native {
         if !requests.is_empty() {
             return Err(unsupported(&requests));
         }
-        Ok(VmmInstance::new(VmRun::create(config)?))
-    }
-}
-
-// Register the VM at compile time; the run looks it up by `VmmKind`.
-inventory::submit! {
-    VmRegistration {
-        kind: VmmKind::Native,
-        create: |spec| Ok(Box::new(NativeVmmInstance::create(spec)?)),
+        let builtin_boot_assets = self.builtin_boot_assets;
+        Ok(VmmInstance::new(VmRun::create_with(config, move |spec| {
+            Ok(Box::new(NativeVmmInstance::create_with_assets(
+                spec,
+                builtin_boot_assets,
+            )?))
+        })?))
     }
 }
 

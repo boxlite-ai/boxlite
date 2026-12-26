@@ -11,6 +11,7 @@ import { Runner } from '../entities/runner.entity'
 import { JobType } from '../enums/job-type.enum'
 import { RunnerState } from '../enums/runner-state.enum'
 import { memoryGiBOf } from './memory-allocation'
+import { outboundJobFields, requiresExtendedOutbound, supportsExtendedOutbound } from './extended-outbound'
 
 export const DRAIN_AFTER_SECONDS = 72 * 60 * 60
 export const MIGRATION_CAPABILITY = 'checkpoint-migration'
@@ -35,7 +36,9 @@ export function exportBlockReason(box: Box, source: Runner, prefix?: string): st
   if (box.volumes?.length) return 'Box has attached volumes'
   if (box.secrets?.length) return 'Box has secrets'
   if (!prefix) return 'Checkpoint archive storage is not configured'
-  if (!supportsMigration(source)) return CAPTURE_BLOCK
+  if (!supportsMigration(source) || (requiresExtendedOutbound(box) && !supportsExtendedOutbound(source))) {
+    return CAPTURE_BLOCK
+  }
   return null
 }
 
@@ -186,6 +189,7 @@ export function canReceive(box: Box, runner: Runner | null): boolean {
   return (
     !!runner &&
     supportsMigration(runner) &&
+    (!requiresExtendedOutbound(box) || supportsExtendedOutbound(runner, box)) &&
     !runner.unschedulable &&
     !runner.draining &&
     runner.id !== box.runnerId &&
@@ -216,8 +220,9 @@ export async function lockMigration(manager: EntityManager, boxId: string, onLoc
   return { box, migration, undisturbed }
 }
 
-export function restoreRequest(m: BoxMigration, box: Box) {
+export function restoreRequest(m: BoxMigration, box: Box, rollback = false) {
   return {
+    ...(!rollback && outboundJobFields(box)),
     operationId: m.operationId,
     targetSequence: m.targetSequence,
     targetBoxId: box.id,

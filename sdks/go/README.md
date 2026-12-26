@@ -380,6 +380,9 @@ password field, and `NewRegistryCredential` prints `Password:[redacted]` with
 
 ## Box Options
 
+Cloud leaves idle shutdown off by default. Use `WithAutoStopInterval(900)`
+for a 15-minute idle timer or `WithAutoStopInterval(0)` to disable it explicitly.
+
 - `WithNetwork(boxlite.NetworkSpec{Outbound: boxlite.OutboundNetworkSpec{Mode: boxlite.NetworkModeEnabled, AllowNet: []string{"api.openai.com"}}})` restricts outbound traffic while keeping networking enabled.
 - `WithNetwork(boxlite.NetworkSpec{Outbound: boxlite.OutboundNetworkSpec{Mode: boxlite.NetworkModeDisabled}})` disables the guest network interface entirely.
 - `WithNetwork(boxlite.NetworkSpec{Inbound: boxlite.InboundNetworkSpec{Mode: boxlite.NetworkModeEnabled}})` permits proxy access subject to each tunnel's policy. Inbound access is disabled by default, including when `Inbound.Mode` is unset. The two directions are independent.

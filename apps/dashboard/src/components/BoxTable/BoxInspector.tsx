@@ -8,12 +8,11 @@ import { generatePath } from 'react-router-dom'
 import { type Box, BoxState, NetworkMode, OrganizationRolePermissionsEnum as Permission } from '@boxlite-ai/api-client'
 import {
   AlertCircle,
+  ArrowUpRight,
   ChevronUp,
   ChevronDown,
   Check,
   Copy,
-  Maximize2,
-  Minimize2,
   Play,
   RotateCcw,
   Square,
@@ -21,7 +20,9 @@ import {
   X,
 } from '@/components/ui/icon'
 import { BoxStatusIndicator } from '@/components/boxes/box-presentation'
-import { duration } from '@/components/boxes/BoxLifecycle'
+import { BoxResourceIcon } from '@/components/ResourceStateIcon'
+import { BoxDetailField } from '@/components/boxes/BoxDetailFields'
+import { BoxResourceSummary } from '@/components/boxes/BoxResourceSummary'
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { useRegions } from '@/hooks/useRegions'
@@ -47,15 +48,8 @@ interface InspectorProps extends Pick<BoxTableProps, 'handleStart' | 'handleStop
   setTab: (tab: Tab) => void
   isPageLocked: boolean
   busy: boolean
-  expanded: boolean
   onMove: (delta: number) => void
-  onExpand: () => void
   onClose: () => void
-}
-
-function policy(seconds: number | undefined, suffix: string) {
-  if (seconds == null || !Number.isSafeInteger(seconds) || seconds < 0) return 'Not available'
-  return seconds === 0 ? 'Disabled' : `After ${duration(seconds)} ${suffix}`
 }
 
 function outboundPolicy(box: Box) {
@@ -68,33 +62,25 @@ function outboundPolicy(box: Box) {
 function Overview({ box }: { box: Box }) {
   const { getRegionName } = useRegions()
   return (
-    <>
+    <div className="space-y-3">
+      <div>
+        <h3 className="mb-2 text-body font-semibold">Allocated resources</h3>
+        <BoxResourceSummary box={box} />
+      </div>
       <BoxUsage box={box} />
-      <section>
-        <h3>Configuration</h3>
+      <section className="rounded-surface border border-border bg-card px-4 py-3">
+        <h3 className="mb-1 text-body font-semibold">Configuration</h3>
         <dl>
-          <dt>Image</dt>
-          <dd>{box.image ?? '—'}</dd>
-          <dt>Region</dt>
-          <dd>{getRegionName(box.target) ?? box.target ?? '—'}</dd>
-          <dt>Disk</dt>
-          <dd>{box.disk ?? '—'} GiB</dd>
-          <dt>Network</dt>
-          <dd>{outboundPolicy(box)}</dd>
+          <BoxDetailField label="Image">{box.image || '—'}</BoxDetailField>
+          <BoxDetailField label="Region">
+            {(getRegionName(box.target) ?? box.target ?? '—').toUpperCase()}
+          </BoxDetailField>
+          <BoxDetailField label="Network" className="font-sans">
+            {outboundPolicy(box)}
+          </BoxDetailField>
         </dl>
       </section>
-      <section>
-        <h3>Lifecycle</h3>
-        <dl>
-          <dt>Created</dt>
-          <dd title={box.createdAt}>{getRelativeTimeString(box.createdAt, '—').relativeTimeString}</dd>
-          <dt>Auto-stop</dt>
-          <dd>{policy(box.autoStop, 'idle')}</dd>
-          <dt>Auto-delete</dt>
-          <dd>{policy(box.autoDelete, 'idle if stopped')}</dd>
-        </dl>
-      </section>
-    </>
+    </div>
   )
 }
 
@@ -145,9 +131,7 @@ export function BoxInspector({
   box,
   index,
   total,
-  expanded,
   onMove,
-  onExpand,
   onClose,
   isPageLocked,
   busy: operationBusy,
@@ -161,9 +145,9 @@ export function BoxInspector({
   const write = can(Permission.WRITE_BOXES)
   const audit = can(Permission.READ_AUDIT_LOGS)
   const name = getBoxDisplayName(box)
+  const detailPath = generatePath(RoutePath.BOX_DETAILS, { boxId: encodeURIComponent(getBoxRouteId(box)) })
   const id = getBoxPublicIdLabel(box)
   const [copied, copy] = useCopyToClipboard({ timeout: 1300 })
-  const expandLabel = expanded ? 'Restore panel' : 'Expand details'
   const refreshFocus = useRefreshFocus(isPageLocked, box.id)
   const busy = isPageLocked || operationBusy
   const scroll = useRef<HTMLElement>(null)
@@ -201,21 +185,22 @@ export function BoxInspector({
         <span className="ml-1 mr-auto tabular-nums" aria-live="polite">
           {index + 1} of {total}
         </span>
-        <button type="button" className="box-expand" aria-label={expandLabel} title={expandLabel} onClick={onExpand}>
-          {expanded ? <Minimize2 /> : <Maximize2 />}
-        </button>
+        <a
+          href={detailPath}
+          className="mr-1 inline-flex min-h-8 items-center gap-1 whitespace-nowrap rounded-inset px-2 text-meta font-semibold text-primary hover:bg-muted"
+        >
+          <span>Open full page</span>
+          <ArrowUpRight aria-hidden="true" />
+        </a>
         <button type="button" aria-label="Close details" title="Close details" onClick={onClose}>
           <X />
         </button>
       </div>
       <div className="box-panel-body">
         <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2">
-          <h2 tabIndex={-1}>
-            <a
-              title="Open full Box details"
-              className="hover:underline"
-              href={generatePath(RoutePath.BOX_DETAILS, { boxId: encodeURIComponent(getBoxRouteId(box)) })}
-            >
+          <h2 tabIndex={-1} className="flex min-w-0 items-center gap-2 font-mono text-section font-semibold">
+            <BoxResourceIcon box={box} className="size-6 shrink-0" />
+            <a title="Open full Box details" className="min-w-0 hover:underline" href={detailPath}>
               {name}
             </a>
           </h2>

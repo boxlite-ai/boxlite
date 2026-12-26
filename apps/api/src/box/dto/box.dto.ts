@@ -219,6 +219,20 @@ export class BoxDto {
   @IsOptional()
   image?: string
 
+  @ApiPropertyOptional({
+    description: 'Saved ENTRYPOINT override on organization Box detail reads. Empty means no override.',
+    type: [String],
+    readOnly: true,
+  })
+  entrypoint?: string[]
+
+  @ApiPropertyOptional({
+    description: 'Saved CMD override on organization Box detail reads. Empty means no override.',
+    type: [String],
+    readOnly: true,
+  })
+  cmd?: string[]
+
   @ApiProperty({
     description: 'The CPU quota for the box',
     example: 2,

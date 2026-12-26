@@ -15,13 +15,12 @@ On phones, select a Box to fill the workspace and close it to return to the same
 | Goal | Action |
 | --- | --- |
 | Find a Box | Press `/` and enter a name prefix or an exact UUID |
-| Turn off the shortcut | Uncheck **Use / to search Boxes** in the profile menu. This browser remembers your choice |
+| Turn off the shortcut | Uncheck **Use / to search Boxes and Secrets** in the profile menu. This browser remembers your choice |
 | Narrow the results | Choose one or more statuses in **Filter**. Starting includes image pulls and restores |
 | Recover from zero matches | Choose **Clear filter** to clear both search and statuses |
 | Inspect another Box | Select a row or card, or use the arrows in the panel to move through the current page |
-| Give the panel more room | Select **Expand details**. **Restore panel** brings the list back |
 | Return to the list | Close details, press Escape outside the terminal or select the same row again |
-| Open the full page | Follow the Box name in the panel for SSH, network settings and mounted volumes |
+| Open the full page | Choose **Open full page** in the panel header or follow the Box name for [startup settings](#box-startup-settings), lifecycle, activity, SSH, network settings and mounted volumes |
 | Work in a running Box | Choose **Terminal** in the panel or use the shortcut in the list |
 | Resume work | Choose **Start** or **Recover** when available |
 | Stop, checkpoint or delete a Box | Open its actions menu |
@@ -51,7 +50,7 @@ An offline retry keeps the selection until the request finishes.
 While results are pending or a request has failed, the list and panel actions stay disabled, including **Delete** in an open confirmation dialog.
 
 An open actions menu and the current terminal stay open during a refresh.
-You can still switch panel tabs, copy the Box ID, expand the panel or close it.
+You can still switch panel tabs, copy the Box ID, open the full page or close the panel.
 
 After a refresh, keyboard focus returns to the same list or panel control if it’s still available.
 For example, **Next Box** and **Stop** regain focus only if the panel still shows the same Box and the button is enabled.
@@ -64,11 +63,11 @@ A missing UUID still shows any Boxes whose names start with the search text.
 | --- | --- |
 | Name, status and last event | Sort across all matching pages |
 | Allocated CPU and memory | Sort when all matches fit on one page |
-| Usage | The last hour of CPU and memory utilization when both measurements are available |
-| Allocated resources | Shown in place of charts when measurements are missing |
+| Usage | Both views show the last hour of CPU and memory utilization for a running Box when both measurements are available |
+| Allocated resources | CPU, memory and disk remain visible even when measurements are missing |
 | Audit | Recent events and full history for members with audit access |
 
-Leaving the terminal closes its shell session. Expanding and restoring the panel preserve it.
+Leaving the terminal closes its shell session. Use **Maximize terminal** for more space in the same session.
 Use the terminal link’s browser menu to open a dedicated terminal in a separate tab.
 
 A fresh organization count of zero opens Quickstart.
@@ -2276,6 +2275,32 @@ For local authentication transition review, the mock target accepts
 mock navigation by 2.5 seconds. Account switching still reports that the real
 sign-in service is required; these fixtures do not simulate an identity provider.
 
+### Box startup settings
+
+Select a Box, choose **Open full page** and look under **Overview → Configuration**.
+**Entrypoint** and **Command** show the overrides saved when the Box was created, even while it is stopped.
+Each quoted string is one argument.
+
+| Entrypoint | Command | Meaning |
+| --- | --- | --- |
+| `["node"]` | `["server.js", "--port", "3000"]` | Start Node with three arguments |
+| `["/init"]` | No override | Run the saved entrypoint without the image's command |
+| No override | No override | The Box supplies neither override |
+| Not available | Not available | The server did not report either setting |
+
+These settings describe startup configuration. They cannot confirm what is running or whether an application is ready.
+Starting a process in Terminal leaves them unchanged.
+
+Anyone who can read Box details in the organization can see the arguments.
+Keep credentials in [Secrets](#organization-secrets).
+
+Configuration also shows the main command's exit code (including zero), privilege mode,
+allocated GPUs, labels and environment variable names when available.
+Environment values stay hidden.
+
+**Last activity** shows the most recent recorded use of the Box.
+**Last event** shows when its record changed.
+
 ### Existing Box lifecycle policy
 
 Overview includes a read-only Lifecycle group within Configuration. Values come
@@ -2321,8 +2346,11 @@ Owners can cancel from Billing Overview or the Plans current-plan card using one
 ## Organization secrets
 
 Open **Infrastructure → Secrets** to manage credentials for the selected organization.
-Members with `read:secrets` can page through names and allowed hosts. Expand a row for
-its immutable ID, request header templates and guest placeholder. System
+Members with `read:secrets` can see names, allowed hosts and request header names.
+Press **/** to search the current page by name or any allowed host. The search
+stays active when you change pages. A provider icon identifies a single matching
+host. Select a row to see all hosts, the immutable ID, request header templates
+and guest placeholder. System
 administrators can manage organization secrets with the same access as the API.
 
 With `write:secrets`, choose **Create secret** and select OpenAI, Anthropic,
@@ -2347,7 +2375,7 @@ Each template takes one literal `{value}`.
 Closing the form, creating the secret or
 switching organizations clears the draft. Saved records show routing metadata.
 
-To remove a secret, choose **Delete** on its row and confirm the name.
+To remove a secret, open the row menu, choose **Delete** and confirm the name.
 A Box that references the secret prevents removal, even while stopped. Destroy the
 referencing Box before retrying.
 
@@ -2401,60 +2429,106 @@ this check.
 Run the [cloud smoke test](../e2e/README.md#agents-console-rollout) to verify
 the organization list as well.
 
+**Agents** opens on a prompt. Describe a task, pick an account, and select **Start**.
+Each agent runs in its own Box.
 
-With Box write access, open **Agents → New agent**, choose a running Box
-with model credentials and select OpenCode. Send “Run pwd and report the path”.
-Check the reply, rename the session and reopen it.
+### Server endpoints
 
-### Guide a task
+The page reads the hosted agent routes above and these. [Agent accounts](../api/README.md#agent-accounts) and
+[Agent starts](../api/README.md#agent-starts) describe how the API answers them.
 
-- **Steer now** sends an immediate instruction. **Stop** interrupts the task.
-- In OpenCode, **Queue next** saves a follow-up. **Promote** moves it into
-  the active turn.
-- Ctrl+Enter or Command+Enter follows **Send** or **Queue next**. If the
-  button is disabled, the shortcut leaves the draft in place.
+| Route under `/v1/{organizationId}` | Use |
+| --- | --- |
+| `GET /agent-accounts` | The person's own accounts, their state and their models |
+| `POST /agent-accounts/{provider}/connect` | Saves the `key` it is given, or answers with a sign-in address |
+| `POST /agent-accounts/chatgpt/complete` | Finishes the sign-in when ChatGPT sends the person back to **Agent accounts** |
+| `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | **Test** and **Remove** |
+| `POST /agent-starts`, `GET /agent-starts/{id}` | Start an agent, then follow its phase until `done` or `error` |
 
-### Find a session
+The Dashboard never receives an account's token. The person signs in on the provider's own page, or enters a key
+that the page sends once and does not keep.
 
-Search by session, provider or Box. Counts reflect your search and the latest
-completed status scan.
+How the page reads `GET /agents`:
 
-- **Recent** lists each session once, excluding closed sessions and deleted
-  Boxes. It includes stopped Boxes and sessions with unavailable status.
-- **Needs you** takes priority over **Working** when an agent is waiting
-  for input, even if another instruction is queued.
+- **`account`:** only the person who started the agent gets it. Without it the page never asks for a sign-in.
+- **After a new sign-in:** a running agent works again without a change to its Box.
+- **`key_revoked`:** when it is `true`, the agent has lost its account for good, so the page offers a new agent.
 
-### Review a request
+### Radix versions
 
-Opening a session shows the pending request without sending a response.
-Review the requested file before choosing **Allow once** or **Deny**.
-If a response fails, check the latest status before retrying.
+assistant-ui brings its own, newer Radix packages. `apps/package.json` therefore lists `react-focus-scope`,
+`react-dismissable-layer` and `react-focus-guards` at the versions the Console's own dialogs and menus use.
 
-OpenCode accepts a text reply for a single string field with a key.
-Other forms require structured answers that the dashboard cannot send.
-If OpenCode rejects a reply, the dashboard shows the error without retrying.
+Without them Yarn installs several copies, and a menu inside a dialog loses focus to the dialog.
+Change them together with the other `@radix-ui` packages.
 
-Expand a command or tool to read its recorded details. A completed turn
-alone does not establish that a test passed. **Terminal** opens the selected
-running Box in a separate tab.
+### Preview sample agents
+
+`npm run start:mock` (from `apps/`) lists two sample agents, so you can review the page without a Box or an account.
+`src/mocks/agent-fixtures.ts` holds their records in the shapes the Runner forwards.
+
+| Agent | What it covers |
+| --- | --- |
+| OpenCode in `agile-otter` | A running turn with a plan, an edit, a failed command and a pending approval |
+| Codex in `web-api` | A finished turn with reasoning, a plan, file changes and a command |
+
+- **Start** walks through every phase and opens a sample agent. No agent runs, so a turn stays active until you select **Stop**.
+- The sample sign-in shows a made-up code and connects at once. It asks for nothing and stores nothing.
+- Samples exist only in mock mode and reset on reload.
+
+### Follow an agent
+
+Agents are grouped as **Needs input**, **Working**, **Idle** and **Failed**. An agent whose Box is asleep is idle.
+When a status read fails, the agent stays in its last known group until a read works again.
+
+| While the agent | Control | Effect |
+| --- | --- | --- |
+| Works | **Queue** (Enter) | Sends the message when the turn ends |
+| Works | **Send now** | The agent reads the message at its next step |
+| Works | **Stop** | Ends the turn; the conversation stays |
+| Waits for you | **Allow once**, **Deny**, or an answer | Carries on from there |
+| Sleeps | A message, or **Wake** | Starts the Box |
+
+- A reply appears while the agent writes it. The saved copy replaces it once the reply is complete.
+- A message that cannot be sent returns to the message field.
+- **Terminal** and **Preview** stay open while you switch views.
+- Codex has no queue and never asks for approval, so its commands run without one, with [every right of the Box user](../../docs/reference/agents.md#what-a-codex-agent-can-do-in-its-box).
+- Codex does not save a reply you stop. It stays on the page until the next turn or a reload.
+
+### When a Box stops
+
+The page listens to an agent only while it works, because an open event stream keeps the Box running.
+An idle or waiting agent's Box can therefore stop by itself, and the agent then shows as **Idle**.
+
+- History is saved in the Box, so a sleeping Box shows its conversation once it wakes.
+- If an approval was waiting, OpenCode asks for it again after the wake.
 
 ### Read history
 
-New activity keeps your reading position. Choose **Latest** to jump to the
-bottom or **Back** on a phone to return to your filtered list. Opening
-another session releases the event subscription and preserves history.
+`GET …/agents/{agentId}/turns` returns turns newest first, or oldest first with `order=asc`.
+Set `pageSize` to 1–100 (default 20) and pass `next_page_token` back as `pageToken`.
 
-For a running Box, open a session and select **Load earlier turns** to read
-older messages. Both providers use `GET …/agents/{agentId}/turns` (newest
-first or `order=asc` for oldest first, default 20, `pageSize` 1–100). Pass `next_page_token` back as
-`pageToken`. Each turn includes its items in chronological order. Read one
-turn with `GET …/agents/{agentId}/turns/{turnId}/items`. History stays in
-the Box. Codex reads a native thread snapshot (64 MiB maximum). OpenCode
-uses native message pages (16 MiB per page). If the service is offline or
-the read exceeds its limits, the page reports unavailable history.
+Each turn holds its items in order. `GET …/agents/{agentId}/turns/{turnId}/items` reads one turn.
 
-Renaming an OpenCode session updates its native title before saving the
-console label. If the second write fails, retry the same title. A change made
-directly in OpenCode does not refresh the saved label.
+History reads never wake a Box or start the agent's service. They fail with 502 while that service is down.
+The page then requests `GET …/agents/{agentId}` once, which starts it, and reads again.
 
-Codex labels are console-only. **Queue next** and **Promote** are OpenCode actions.
+That request counts as using the Box, so for an idle or waiting agent the page repeats a failed read only a few times.
+It then waits for **Try again** or for the person to come back to the tab.
+
+An approval or question comes from the status, so the person can answer it even then.
+
+Codex threads over 64 MiB and OpenCode pages over 16 MiB are refused.
+
+### Preview an app
+
+**Preview** lists the ports that something in the Box listens on. It opens nothing by itself.
+
+- **Make a public link** turns on inbound access for the Box and creates a public tunnel. Anyone with the link can open the app.
+- Turning on inbound access also opens the Box's earlier public links again, so the page says so first.
+  It reads the setting again on each click, and asks once more if someone turned inbound access off meanwhile.
+- While inbound access is off, a remembered link is not shown, but **Stop sharing** still revokes it.
+- If only the link fails, inbound access stays on, and the page then shows it as on.
+- **Stop sharing** revokes the port's current tunnel, even one made elsewhere since; inbound access stays on.
+- The API cannot list tunnels, so each browser remembers the links it made.
+- **Turn it off** revokes the port's tunnel when it was made elsewhere, including a private one.

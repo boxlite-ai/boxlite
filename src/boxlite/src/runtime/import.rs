@@ -101,7 +101,7 @@ async fn import_box_inner(
                 mode: NetworkMode::Disabled,
                 allow_net: Vec::new(),
             });
-            Some((cid, outbound))
+            Some((cid, outbound, mem.guest_rootfs_checksum.is_some()))
         }
     };
 
@@ -121,18 +121,22 @@ async fn import_box_inner(
     let staging_dir = staging_temp.path().to_path_buf();
     let temp_path = temp_dir.path().to_path_buf();
     let staging_clone = staging_dir.clone();
+    let has_guest_rootfs = memory_checkpoint
+        .as_ref()
+        .is_some_and(|(_, _, has_guest_rootfs)| *has_guest_rootfs);
     let has_memory_checkpoint = memory_checkpoint.is_some();
     tokio::task::spawn_blocking(move || {
         install_disks(&temp_path, &staging_clone)?;
         if has_memory_checkpoint {
-            install_checkpoint_artifacts(&temp_path, &staging_clone)?;
+            install_checkpoint_artifacts(&temp_path, &staging_clone, has_guest_rootfs)?;
         }
         Ok::<(), BoxliteError>(())
     })
     .await
     .map_err(|e| BoxliteError::Internal(format!("Import install task panicked: {}", e)))??;
 
-    let litebox = if let Some((container_id, outbound_policy)) = memory_checkpoint {
+    let litebox = if let Some((container_id, outbound_policy, has_guest_rootfs)) = memory_checkpoint
+    {
         runtime
             .provision_box_with_restore(
                 staging_dir,
@@ -143,6 +147,7 @@ async fn import_box_inner(
                 None,
                 Some(container_id),
                 outbound_policy,
+                Some(has_guest_rootfs),
             )
             .await?
     } else {
@@ -492,13 +497,32 @@ fn extract_and_validate_with_policy(
             )));
         }
 
-        if !extracted_guest_rootfs.exists() {
-            return Err(BoxliteError::Storage(format!(
-                "Invalid archive: {} not found",
-                GUEST_ROOTFS_FILENAME
-            )));
+        match &mem.guest_rootfs_checksum {
+            Some(_) => {
+                if !extracted_guest_rootfs.exists() {
+                    return Err(BoxliteError::Storage(format!(
+                        "Invalid archive: {} not found",
+                        GUEST_ROOTFS_FILENAME
+                    )));
+                }
+                ensure_within_extraction_dir(&extracted_guest_rootfs, temp_dir.path())?;
+            }
+            None => match extracted_guest_rootfs.symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(BoxliteError::Storage(format!(
+                        "Invalid archive: unexpected {} when guest_rootfs_checksum is omitted",
+                        GUEST_ROOTFS_FILENAME
+                    )));
+                }
+                Err(error) => {
+                    return Err(BoxliteError::Storage(format!(
+                        "Failed to inspect extracted {}: {error}",
+                        GUEST_ROOTFS_FILENAME
+                    )));
+                }
+            },
         }
-        ensure_within_extraction_dir(&extracted_guest_rootfs, temp_dir.path())?;
     }
 
     // Phase 2: verify all checksums in parallel (`disk`, `state`, `memory`, `guest-rootfs`).
@@ -542,12 +566,14 @@ fn extract_and_validate_with_policy(
             })
         });
 
-        let guest_rootfs_res = if let Some(mem) = mem_checkpoint {
+        let guest_rootfs_res = if let Some(expected) =
+            mem_checkpoint.and_then(|mem| mem.guest_rootfs_checksum.as_deref())
+        {
             let actual = sha256_file(&extracted_guest_rootfs)?;
-            if actual != mem.guest_rootfs_checksum {
+            if actual != expected {
                 Err(BoxliteError::Storage(format!(
                     "Guest rootfs checksum mismatch: expected {}, got {}",
-                    mem.guest_rootfs_checksum, actual
+                    expected, actual
                 )))
             } else {
                 Ok(())
@@ -578,7 +604,11 @@ fn extract_and_validate_with_policy(
 }
 
 /// Validate and stage memory checkpoint artifacts into `box_home/checkpoint/`.
-fn install_checkpoint_artifacts(temp_dir: &Path, box_home: &Path) -> BoxliteResult<()> {
+fn install_checkpoint_artifacts(
+    temp_dir: &Path,
+    box_home: &Path,
+    has_guest_rootfs: bool,
+) -> BoxliteResult<()> {
     let checkpoint_dir = BoxFilesystemLayout::checkpoint_dir_for(box_home);
     std::fs::create_dir_all(&checkpoint_dir).map_err(|e| {
         BoxliteError::Storage(format!(
@@ -588,10 +618,15 @@ fn install_checkpoint_artifacts(temp_dir: &Path, box_home: &Path) -> BoxliteResu
         ))
     })?;
 
-    for filename in [STATE_FILENAME, MEMORY_FILENAME, GUEST_ROOTFS_FILENAME] {
+    for filename in [STATE_FILENAME, MEMORY_FILENAME] {
         let extracted = temp_dir.join(filename);
         ensure_within_extraction_dir(&extracted, temp_dir)?;
         move_file(&extracted, &checkpoint_dir.join(filename))?;
+    }
+    if has_guest_rootfs {
+        let extracted = temp_dir.join(GUEST_ROOTFS_FILENAME);
+        ensure_within_extraction_dir(&extracted, temp_dir)?;
+        move_file(&extracted, &checkpoint_dir.join(GUEST_ROOTFS_FILENAME))?;
     }
     Ok(())
 }

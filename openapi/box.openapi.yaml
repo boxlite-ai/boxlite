@@ -1772,6 +1772,39 @@ paths:
     parameters:
       - $ref: "#/components/parameters/prefix"
       - $ref: "#/components/parameters/boxId"
+    get:
+      operationId: listAgents
+      tags: [Agents]
+      summary: List agents of one implementation
+      description: |
+        Read the Box's conversations from the agent's own store, newest first.
+        Subagent conversations are left out. Codex lists a conversation only
+        after its first message. The Box must be running: this read never
+        starts one and does not count as activity.
+      parameters:
+        - name: agent
+          in: query
+          required: true
+          description: Agent implementation, as given to createAgent
+          schema: {type: string, minLength: 1}
+          example: opencode
+        - $ref: "#/components/parameters/agentPageSize"
+        - $ref: "#/components/parameters/pageToken"
+      responses:
+        "200":
+          description: One page of agents
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentPage"}
+              example: {agents: [{id: ses_01, agent: opencode, title: Fix the build}], next_page_token: null}
+        "400": {$ref: "#/components/responses/AgentBadRequest"}
+        "401": {$ref: "#/components/responses/AgentUnauthorized"}
+        "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
+        "503": {$ref: "#/components/responses/AgentUnavailable"}
     post:
       operationId: createAgent
       tags: [Agents]
@@ -1832,6 +1865,74 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/AgentResource"}
               example: *agentExample
+        "400": {$ref: "#/components/responses/AgentBadRequest"}
+        "401": {$ref: "#/components/responses/AgentUnauthorized"}
+        "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
+        "503": {$ref: "#/components/responses/AgentUnavailable"}
+
+  /{prefix}/boxes/{box_id}/agents/{agent_id}/state:
+    parameters:
+      - $ref: "#/components/parameters/prefix"
+      - $ref: "#/components/parameters/boxId"
+      - $ref: "#/components/parameters/agentId"
+    get:
+      operationId: getAgentState
+      tags: [Agents]
+      summary: Read an agent's state now
+      description: |
+        A fresh, bounded read of the agent's own service. The Box must be
+        running: this read never starts one and does not count as activity.
+        A Codex agent never waits on requests, so its list is empty.
+      responses:
+        "200":
+          description: Current state
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentState"}
+              example: {id: ses_01, status: busy, cursor: null, active_turn_id: msg_01, queued_turn_ids: [], requests: [], steering: []}
+        "400": {$ref: "#/components/responses/AgentBadRequest"}
+        "401": {$ref: "#/components/responses/AgentUnauthorized"}
+        "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
+        "503": {$ref: "#/components/responses/AgentUnavailable"}
+
+  /{prefix}/boxes/{box_id}/agents/{agent_id}/items:
+    parameters:
+      - $ref: "#/components/parameters/prefix"
+      - $ref: "#/components/parameters/boxId"
+      - $ref: "#/components/parameters/agentId"
+    get:
+      operationId: listAgentItems
+      tags: [Agents]
+      summary: Read the conversation
+      description: |
+        Items come newest first, within a page and across pages, from the
+        agent's own history. An item keeps its id across reads, so a client
+        replaces the items it holds with the ones it reads again. A page may
+        hold fewer items than asked for, or none, and still have a next page.
+        The Box must be running: this read never starts one and does not count
+        as activity.
+      parameters:
+        - $ref: "#/components/parameters/agentPageSize"
+        - $ref: "#/components/parameters/pageToken"
+      responses:
+        "200":
+          description: One page of items, at most 2 MiB
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentItemPage"}
+              example:
+                items:
+                  - {id: "msg_02:call_7", turn_id: msg_01, parent_id: null, type: tool_call, status: completed, text: null, tool: {name: shell, kind: execute, title: cargo test, input: {command: cargo test}, output: ok, changes: []}, plan: null, error: null, truncated: false}
+                  - {id: msg_01, turn_id: msg_01, parent_id: null, type: user_message, status: completed, text: Run the tests, tool: null, plan: null, error: null, truncated: false}
+                next_page_token: null
         "400": {$ref: "#/components/responses/AgentBadRequest"}
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
         "404": {$ref: "#/components/responses/AgentNotFound"}
@@ -2809,6 +2910,12 @@ components:
         maximum: 1000
         default: 100
 
+    agentPageSize:
+      name: pageSize
+      in: query
+      description: Maximum number of entries per page
+      schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+
     pageToken:
       name: pageToken
       in: query
@@ -3253,6 +3360,83 @@ components:
         queued_turn_ids: {type: array, items: {type: string}}
         requests: {type: array, items: {$ref: "#/components/schemas/AgentRequest"}}
         steering: {type: array, items: {$ref: "#/components/schemas/AgentSteeringReceipt"}}
+
+    AgentPage:
+      type: object
+      required: [agents, next_page_token]
+      properties:
+        agents:
+          type: array
+          items:
+            type: object
+            required: [id, agent, title]
+            properties:
+              id: {type: string}
+              agent: {type: string}
+              title: {type: [string, 'null']}
+        next_page_token: {type: [string, 'null']}
+
+    AgentItemPage:
+      type: object
+      required: [items, next_page_token]
+      properties:
+        items: {type: array, items: {$ref: "#/components/schemas/AgentItem"}}
+        next_page_token: {type: [string, 'null']}
+
+    AgentItem:
+      type: object
+      description: |
+        One message, reasoning block, tool call, plan or compaction marker, at
+        most 512 KiB. Fields that do not apply to the type are null.
+      required: [id, turn_id, parent_id, type, status, text, tool, plan, error, truncated]
+      properties:
+        id: {type: string, description: Stable across reads}
+        turn_id: {type: [string, 'null']}
+        parent_id: {type: [string, 'null']}
+        type: {type: string, enum: [user_message, agent_message, reasoning, tool_call, plan, compaction]}
+        status:
+          type: string
+          enum: [pending, in_progress, completed, failed]
+          description: The last two are final. An unfinished item of an ended turn is failed.
+        text: {type: [string, 'null']}
+        tool:
+          oneOf:
+            - $ref: "#/components/schemas/AgentToolCall"
+            - {type: 'null'}
+        plan:
+          type: [array, 'null']
+          items:
+            type: object
+            required: [content, status]
+            properties:
+              content: {type: string}
+              status: {type: string, enum: [pending, in_progress, completed]}
+        error:
+          type: [object, 'null']
+          required: [message]
+          properties:
+            message: {type: string}
+        truncated: {type: boolean, description: Some content was cut to keep the item within its bounds}
+
+    AgentToolCall:
+      type: object
+      required: [name, kind, title, input, output, changes]
+      properties:
+        name: {type: string}
+        kind: {type: string, enum: [read, edit, delete, move, search, execute, think, fetch, switch_mode, other]}
+        title: {type: [string, 'null']}
+        input: {description: The arguments. Oversized arguments become the start of their JSON text.}
+        output: {type: [string, 'null']}
+        changes:
+          type: array
+          items:
+            type: object
+            required: [kind, path, old_path, patch]
+            properties:
+              kind: {type: string, enum: [add, delete, modify, move, copy]}
+              path: {type: string}
+              old_path: {type: [string, 'null']}
+              patch: {type: [string, 'null'], description: Null when it was cut}
 
     AgentTurnState:
       type: object
@@ -3786,7 +3970,7 @@ components:
         auto_stop:
           type: integer
           minimum: 0
-          default: 900
+          default: 0
           description: Idle time in seconds before AutoStop; 0 disables AutoStop
         auto_delete:
           type: integer
@@ -4079,7 +4263,7 @@ components:
         auto_stop:
           type: integer
           minimum: 0
-          default: 900
+          default: 0
           description: |
             Idle time in seconds before AutoStop; 0 disables AutoStop. A floor
             on non-zero values is vendor-specific — boxlite cloud rejects

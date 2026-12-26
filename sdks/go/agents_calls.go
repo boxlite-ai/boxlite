@@ -91,6 +91,57 @@ func (a *Agents) Get(ctx context.Context, agentID string) (*Agent, error) {
 	}, func(h *agentSession) { h.release() }))
 }
 
+// List returns the Box's conversations of one implementation, newest first.
+// Subagent conversations are left out.
+func (a *Agents) List(ctx context.Context, agent string, options AgentPageOptions) (*AgentPage, error) {
+	defer runtime.KeepAlive(a)
+	if err := agentContextError(ctx); err != nil {
+		return nil, err
+	}
+	var args agentArguments
+	defer args.free()
+	name := args.string(agent, "agent", false)
+	opts := args.page(options)
+	if args.err != nil {
+		return nil, args.err
+	}
+	h, err := a.namespace()
+	if err != nil {
+		return nil, err
+	}
+	return agentJSONCall(ctx, h, func(p *C.struct_CAgents, token C.uintptr_t, e *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.go_agents_list(p, name, &opts, token, e)
+	}, parseAgentPage)
+}
+
+func (s *Agent) getStateWithPresence(ctx context.Context) (*agentStateWithPresence, error) {
+	defer runtime.KeepAlive(s)
+	return agentJSONCall(ctx, agentSessionOf(s), func(p *C.struct_CAgent, token C.uintptr_t, e *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.go_agent_get_state(p, token, e)
+	}, parseAgentStateWithPresence)
+}
+
+// GetState reads the agent's state from its native service now. State returns
+// the snapshot the handle holds instead.
+func (s *Agent) GetState(ctx context.Context) (*AgentState, error) {
+	state, err := s.getStateWithPresence(ctx)
+	return state.legacy(), err
+}
+
+// Items reads one page of the conversation, newest item first.
+func (s *Agent) Items(ctx context.Context, options AgentPageOptions) (*AgentItemPage, error) {
+	defer runtime.KeepAlive(s)
+	var args agentArguments
+	defer args.free()
+	opts := args.page(options)
+	if args.err != nil {
+		return nil, args.err
+	}
+	return agentJSONCall(ctx, agentSessionOf(s), func(p *C.struct_CAgent, token C.uintptr_t, e *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.go_agent_items(p, &opts, token, e)
+	}, parseAgentItemPage)
+}
+
 func (s *Agent) Close(ctx context.Context, options AgentControlOptions) error {
 	defer runtime.KeepAlive(s)
 	var args agentArguments

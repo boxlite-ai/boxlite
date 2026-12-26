@@ -18,11 +18,20 @@ function fixture(runner: unknown = { id: 'runner1' }) {
   const runnerService = { findOne: jest.fn().mockResolvedValue(runner) }
   Object.assign(service, { boxRepository, runnerService })
   jest.spyOn(service, 'findOneByIdOrName').mockResolvedValue({ id: 'box1' } as any)
-  return { service, boxRepository, runnerService }
+  return { service, boxRepository, runnerService, locked }
 }
 
 describe('BoxService outbound policy replacement', () => {
   afterEach(() => jest.restoreAllMocks())
+
+  it('checks the locked predecessor before sending a policy it cannot roll back', async () => {
+    const send = jest.spyOn(networkPolicy, 'setRunnerOutbound').mockResolvedValue(undefined)
+    const { service, locked } = fixture({ id: 'runner1', apiVersion: '2', capabilities: ['extended-outbound'] })
+    Object.assign(locked, { outboundDenyNet: ['2001:db8::1'] })
+    const policy = { mode: 'enabled' as const, allow_net: [], deny_net: [] }
+    await expect(service.setOutboundNetwork('box1', policy, 'org1')).rejects.toThrow('Native IPv6')
+    expect(send).not.toHaveBeenCalled()
+  })
 
   it('resolves the name and applies the policy through the box runner', async () => {
     const send = jest.spyOn(networkPolicy, 'setRunnerOutbound').mockResolvedValue(undefined)

@@ -16,6 +16,7 @@ import {
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common'
+import { DUAL_STACK, supportsExtendedOutbound } from '../utils/extended-outbound'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { randomUUID } from 'crypto'
@@ -63,7 +64,8 @@ import {
   MOUNT_BLOCK,
 } from '../utils/runner-migration'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
-import { RunnerDataDiskRef } from '../common/runner-data-disk-ref'
+import { isDiskCapacityExpandable, RunnerDataDiskRef } from '../common/runner-data-disk-ref'
+import { validUsage } from './runner-disk-expansion-policy'
 import { Singleflight } from '../../common/utils/singleflight.util'
 import { TtlLruCache } from '../../common/utils/ttl-lru-cache.util'
 import { copyEntity } from '../../common/utils/entity-copy.util'
@@ -90,6 +92,8 @@ export class GetRunnerParams {
   requiresPrivileged?: boolean
   accepts?: (runner: Runner) => boolean
   requiredCapability?: string
+  requiresExtendedOutbound?: boolean
+  requiresNativeIPv6?: boolean
   requiredCpuFingerprint?: string
 }
 
@@ -436,7 +440,11 @@ export class RunnerService {
       }
       const { requiredCapability } = params
       const eligible = candidates.filter(
-        (runner) => requiredCapability === undefined || runner.capabilities?.includes(requiredCapability),
+        (runner) =>
+          (!params.requiresExtendedOutbound || supportsExtendedOutbound(runner)) &&
+          (!params.requiresNativeIPv6 ||
+            (supportsExtendedOutbound(runner) && runner.capabilities?.includes(DUAL_STACK))) &&
+          (requiredCapability === undefined || runner.capabilities?.includes(requiredCapability)),
       )
       if (requiredCapability !== undefined && eligible.length === 0 && candidates.length > 0) {
         this.logger.warn(
@@ -531,6 +539,7 @@ export class RunnerService {
     },
     dataDiskRef?: RunnerDataDiskRef,
   ): Promise<void> {
+    const receivedAt = new Date()
     const runner = await this.findOne(runnerId)
     // A timed-out attempt can resume here after its retry has committed.
     context?.signal?.throwIfAborted()
@@ -546,7 +555,14 @@ export class RunnerService {
 
     const updateData: Partial<Runner> = {
       state: RunnerState.READY,
-      lastChecked: new Date(),
+      lastChecked: receivedAt,
+      diskMetricsAt:
+        isDiskCapacityExpandable(dataDiskRef) &&
+        metrics?.diskGiB !== undefined &&
+        metrics.currentAllocatedDiskGiB !== undefined &&
+        validUsage(metrics.diskGiB, metrics.currentAllocatedDiskGiB)
+          ? receivedAt
+          : null,
     }
 
     if (!context?.infoFailed) {
@@ -1129,7 +1145,10 @@ export class RunnerService {
     const availableRunners = await this.findAvailableRunners(params)
 
     if (availableRunners.length === 0) {
-      throw new ServiceUnavailableException({ message: NO_AVAILABLE_RUNNERS, code: 'upstream_unavailable' })
+      throw new ServiceUnavailableException({
+        message: params.requiresNativeIPv6 ? 'No available v2 runner with native IPv6 support' : NO_AVAILABLE_RUNNERS,
+        code: 'upstream_unavailable',
+      })
     }
 
     const candidates = availableRunners.sort((a, b) => (a.id < b.id ? -1 : 1))

@@ -1,12 +1,13 @@
 // Copyright 2026 BoxLite Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Version 2 pairs a framed machine state file with a raw packed boot RAM file;
-//! version 3 appends plugged virtio-mem blocks in ascending `(slot, block)` order.
+//! V2 pairs framed machine state with packed boot RAM. V3 appends plugged
+//! virtio-mem blocks in ascending `(slot, block)` order. V4 records a partial
+//! vCPU grant and uses the corresponding RAM layout with or without virtio-mem.
 
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
 };
@@ -24,8 +25,10 @@ use crate::{
 pub(super) const MAGIC: &[u8; 8] = b"BXLVMST1";
 pub(crate) const VERSION_V2: u32 = 2;
 pub(crate) const VERSION_V3: u32 = 3;
+pub(crate) const VERSION_V4: u32 = 4;
 pub(super) const HEADER_LEN: usize = 32;
 pub(super) const CHUNK: usize = 1 << 20;
+const SPARSE_WRITE_BLOCK: usize = 4 << 10;
 // Bound allocation before decoding, with room for 64 vCPUs at the decoder's
 // XSAVE, MSR and CPUID limits, including Postcard's varint overhead.
 pub(super) const MAX_MACHINE_STATE_LEN: u64 = 32 << 20;
@@ -42,7 +45,7 @@ impl Header {
         let mut bytes = [0; HEADER_LEN];
         reader.read_exact(&mut bytes).map_err(Error::Snapshot)?;
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        if &bytes[..8] != MAGIC || !matches!(version, VERSION_V2 | VERSION_V3) {
+        if &bytes[..8] != MAGIC || !matches!(version, VERSION_V2 | VERSION_V3 | VERSION_V4) {
             return Err(invalid_data("unknown snapshot magic or version"));
         }
         let header = Self {
@@ -83,19 +86,146 @@ fn invalid_data(message: &'static str) -> Error {
     Error::Snapshot(io::Error::new(io::ErrorKind::InvalidData, message))
 }
 
+enum MemorySink<'a> {
+    #[cfg(test)]
+    Stream(&'a mut dyn Write),
+    SparseFile {
+        file: &'a mut File,
+        logical_pos: u64,
+        file_pos: u64,
+    },
+}
+
+impl MemorySink<'_> {
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<()> {
+        match self {
+            #[cfg(test)]
+            Self::Stream(writer) => writer.write_all(chunk).map_err(Error::Snapshot),
+            Self::SparseFile {
+                file,
+                logical_pos,
+                file_pos,
+            } => write_sparse_chunk(file, logical_pos, file_pos, chunk).map_err(Error::Snapshot),
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        match self {
+            #[cfg(test)]
+            Self::Stream(writer) => writer.flush().map_err(Error::Snapshot),
+            Self::SparseFile {
+                file,
+                logical_pos,
+                file_pos,
+            } => {
+                if file_pos != logical_pos {
+                    file.set_len(logical_pos).map_err(Error::Snapshot)?;
+                }
+                file.flush().map_err(Error::Snapshot)
+            }
+        }
+    }
+}
+
+fn write_sparse_chunk(
+    file: &mut File,
+    logical_pos: &mut u64,
+    file_pos: &mut u64,
+    chunk: &[u8],
+) -> io::Result<()> {
+    let flush_run =
+        |file: &mut File, file_pos: &mut u64, target: u64, data: &[u8]| -> io::Result<()> {
+            if *file_pos != target {
+                file.seek(SeekFrom::Start(target))?;
+                *file_pos = target;
+            }
+            file.write_all(data)?;
+            *file_pos += data.len() as u64;
+            Ok(())
+        };
+
+    let mut off = 0usize;
+    let mut run_start: Option<usize> = None;
+    while off < chunk.len() {
+        let block_end = (off + SPARSE_WRITE_BLOCK).min(chunk.len());
+        if crate::memory::is_all_zero(&chunk[off..block_end]) {
+            if let Some(start) = run_start.take() {
+                flush_run(
+                    file,
+                    file_pos,
+                    *logical_pos + start as u64,
+                    &chunk[start..off],
+                )?;
+            }
+        } else if run_start.is_none() {
+            run_start = Some(off);
+        }
+        off = block_end;
+    }
+    if let Some(start) = run_start {
+        flush_run(file, file_pos, *logical_pos + start as u64, &chunk[start..])?;
+    }
+    *logical_pos += chunk.len() as u64;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn write_to(
     state_writer: &mut dyn Write,
     memory_writer: &mut dyn Write,
     count: u32,
+    version: u32,
     machine: &[u8],
     ram: &GuestRam,
     hotplug: Option<&HotplugSnapshot>,
 ) -> Result<()> {
-    let version = if hotplug.is_some() {
-        VERSION_V3
-    } else {
-        VERSION_V2
-    };
+    write_to_sink(
+        state_writer,
+        MemorySink::Stream(memory_writer),
+        count,
+        version,
+        machine,
+        ram,
+        hotplug,
+    )
+}
+
+/// Writes snapshot state and sparsely writes guest memory to a newly created
+/// file, leaving all-zero 4 KiB blocks as holes while preserving exact logical
+/// file length via `set_len`.
+pub(crate) fn write_to_file(
+    state_writer: &mut dyn Write,
+    memory_file: &mut File,
+    count: u32,
+    version: u32,
+    machine: &[u8],
+    ram: &GuestRam,
+    hotplug: Option<&HotplugSnapshot>,
+) -> Result<()> {
+    write_to_sink(
+        state_writer,
+        MemorySink::SparseFile {
+            file: memory_file,
+            logical_pos: 0,
+            file_pos: 0,
+        },
+        count,
+        version,
+        machine,
+        ram,
+        hotplug,
+    )
+}
+
+fn write_to_sink(
+    state_writer: &mut dyn Write,
+    mut memory_sink: MemorySink<'_>,
+    count: u32,
+    version: u32,
+    machine: &[u8],
+    ram: &GuestRam,
+    hotplug: Option<&HotplugSnapshot>,
+) -> Result<()> {
     let header = Header {
         version,
         vcpus: count,
@@ -117,7 +247,7 @@ pub(crate) fn write_to(
             ram.boot_memory()
                 .read_slice(chunk, GuestAddress(start.0 + offset as u64))
                 .map_err(|source| Error::Snapshot(io::Error::other(source)))?;
-            memory_writer.write_all(chunk).map_err(Error::Snapshot)?;
+            memory_sink.write_chunk(chunk)?;
         }
     }
     if let Some(hp) = hotplug {
@@ -131,13 +261,13 @@ pub(crate) fn write_to(
                 for offset in (0..BLOCK_SIZE).step_by(CHUNK) {
                     view.read_slice(&mut buffer, GuestAddress(gpa + offset))
                         .map_err(|source| Error::Snapshot(io::Error::other(source)))?;
-                    memory_writer.write_all(&buffer).map_err(Error::Snapshot)?;
+                    memory_sink.write_chunk(&buffer)?;
                 }
             }
         }
     }
     state_writer.flush().map_err(Error::Snapshot)?;
-    memory_writer.flush().map_err(Error::Snapshot)
+    memory_sink.finish()
 }
 
 pub(crate) fn create_new_file(path: &Path) -> Result<File> {

@@ -3,7 +3,9 @@ package boxlite
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -55,6 +57,59 @@ func TestAgentPreviewOpenCodeOutcomes(t *testing.T) {
 		})
 		if err != nil || v.(HistoryPage).Turns[0].Status != want {
 			t.Fatalf("%s: %v %v", outcome, v, err)
+		}
+	}
+}
+
+// OpenCode 2.2.2 writes no idle marker after the user declines a tool call.
+func TestAgentPreviewDeclinedToolCall(t *testing.T) {
+	user := map[string]any{"type": "user", "id": "msg_a"}
+	next := map[string]any{"type": "user", "id": "msg_b"}
+	synthetic := map[string]any{"type": "synthetic"}
+	step := func(message, completed string, siblings ...string) map[string]any {
+		raw := `{"type":"assistant","finish":"error","error":{"type":"aborted","message":"Step interrupted"},"time":{"created":1` + completed + `},
+			"content":[{"type":"text","text":"let me try"},{"type":"tool","executed":false,"state":{"status":"error","error":{"type":"aborted","message":"` + message + `"}}}` + strings.Join(siblings, "") + `]}`
+		var m map[string]any
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	declined := step("The user declined this tool call", `,"completed":2`)
+	for name, tc := range map[string]struct {
+		want string
+		rows []map[string]any
+	}{
+		"declined":              {"cancelled", []map[string]any{user, declined}},
+		"declined, next prompt": {"cancelled", []map[string]any{user, declined, next}},
+		"not completed":         {"unknown", []map[string]any{user, step("The user declined this tool call", "")}},
+		"malformed completion":  {"unknown", []map[string]any{user, step("The user declined this tool call", `,"completed":false`)}},
+		"shutdown":              {"unknown", []map[string]any{user, step("Interaction cancelled because the location shut down", `,"completed":2`)}},
+		"unsettled sibling":     {"unknown", []map[string]any{user, step("The user declined this tool call", `,"completed":2`, `,{"type":"tool","state":{"status":"running"}}`)}},
+		"resuming":              {"unknown", []map[string]any{user, declined, synthetic}},
+		"later step":            {"unknown", []map[string]any{user, declined, {"type": "assistant"}}},
+		"resumed and done":      {"completed", []map[string]any{user, declined, synthetic, {"type": "assistant"}, {"type": "idle", "outcome": "succeeded"}}},
+		"explicit failure":      {"failed", []map[string]any{user, declined, {"type": "idle", "outcome": "failed"}}},
+	} {
+		for _, ascending := range []bool{true, false} {
+			rows := slices.Clone(tc.rows)
+			if !ascending {
+				slices.Reverse(rows)
+			}
+			v, err := openCodeHistory(HistoryQuery{Limit: 5, Ascending: ascending}, nil, func(string) (*nativePage, error) {
+				return &nativePage{Data: rows}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			turns := v.(HistoryPage).Turns
+			i := slices.IndexFunc(turns, func(turn HistoryTurn) bool { return turn.ID == "msg_a" })
+			if i < 0 {
+				t.Fatalf("%s, ascending %v: the turn is missing", name, ascending)
+			}
+			if turns[i].Status != tc.want {
+				t.Errorf("%s, ascending %v: got %s, want %s", name, ascending, turns[i].Status, tc.want)
+			}
 		}
 	}
 }

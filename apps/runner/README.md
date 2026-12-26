@@ -20,6 +20,18 @@ as `{"text":"Review the change"}`. OpenCode uses queue mode. On success the
 runner returns 201 with the turn snapshot. Follow its `Location` with GET to
 read the turn under the same Box and agent.
 
+Three GET routes read a conversation from the agent's own store:
+
+- `state`, under the agent, returns its status and active turn now.
+- `items`, under the agent, returns messages and tool calls newest first.
+- `GET /v1/boxes/{boxId}/agents?agent={implementation}` lists the Box's conversations.
+
+`items` and the list accept `pageSize` (1 to 100) and `pageToken`. An unknown,
+repeated or empty parameter returns 400 before the Box lookup.
+
+These routes answer 409 with `invalid_state` unless the Box is running. The other
+Agent routes start a stopped one.
+
 Agent POST routes accept up to 2 MiB of JSON, including whitespace.
 Requests that exceed the limit return HTTP 413 with `resource_exhausted`.
 When authentication or input validation rejects an HTTP/1 request with a
@@ -169,12 +181,44 @@ tunnel to port 47098. Never publish this port. Keep `CODEX_HOME` private
 to the Box, including conversation history and provider credentials.
 See [the SDK contract](../../docs/reference/agents.md#codex-on-a-provisioned-runner).
 
+## Native VMM selection
+
+The [organization rollout](../../docs/contributing/architecture/platform/api.md#native-vmm-rollout-by-organization)
+sets the internal create field `nativeVmm` for a new Native Box. This selects
+the kernel and initramfs embedded in the Linux x86_64 shim by default and
+ignores `BOXLITE_KERNEL_PATH`; if `BOXLITE_NATIVE_KERNEL_PATH` is configured,
+new Native Boxes use that override kernel instead.
+
+Without that request, new Boxes use the Runner's `BOXLITE_VMM` setting
+(default `libkrun`) and its effective kernel path (`BOXLITE_KERNEL_PATH` on
+`libkrun`, or the embedded kernel / `BOXLITE_NATIVE_KERNEL_PATH` on
+`native`). Keep the Runner default at `libkrun` for an organization rollout.
+
+Nested virtualization and guest privilege remain independent of engine selection.
+
+Under the target lease the Runner checks for an existing Box before choosing
+the engine for `GetOrCreate`. A previous allocation keeps its saved engine
+even when the organization policy or Runner default changes.
+
+Lookup errors other than confirmed absence stop creation. If a public name
+matches another Box by runtime ID or prefix, the Runner rejects the ambiguous
+lookup. A replay requiring an existing Box cannot create a replacement.
+
+For a checkpoint replacement, the Runner verifies the recorded identity first.
+A new allocation through `RunnerCreate` uses the requested engine and saves
+the replacement key. Redelivery can recover the same Box and engine even if
+the Runner stopped before publishing the replacement ID.
+
+After a successful start during creation, the `started box` log records
+`boxId` and the observed `vmm` from the runtime when Box information is
+available. Failure to read this information does not fail the operation.
+
 ## Nested virtualization capability
 
 Cloud requests nesting when creating a Box. Runner captures its process
 `BOXLITE_EXPERIMENTAL` at startup and combines authorization with current Linux
-Intel/AMD KVM nested settings. Missing permission or unsupported hosts select an
-ordinary new Box. Guest privilege remains independent.
+Intel/AMD KVM nested settings. Missing permission or unsupported hosts select a
+Box without nesting. Guest privilege remains independent.
 
 V0 `/info` reports `nestedVirtualizationEnabled`; Cloud carries the report through
 its authenticated V2 heartbeat. Actual creation uses the standard Go
@@ -830,6 +874,7 @@ a feature.
 | `GET` | `/v1/boxes/:boxId/files?path=<src>` | `BoxliteFileDownload` | Stream guest tar as `application/x-tar` |
 | `POST` | `/v1/boxes/:boxId/file-uploads` | `FileUploadSessions` | Create a chunked upload session for a running box |
 | `GET` | `/v1/boxes/:boxId/file-uploads/:uploadId` | `FileUploadSessions` | Query session offset, state, and terminal error |
+| `HEAD` | `/v1/boxes/:boxId/file-uploads/:uploadId` | `FileUploadSessions` | Return `Cache-Control: no-store` and `Upload-Offset` without a body |
 | `PATCH` | `/v1/boxes/:boxId/file-uploads/:uploadId` | `FileUploadSessions` | Append one ordered binary chunk at `Upload-Offset` |
 | `POST` | `/v1/boxes/:boxId/file-uploads/:uploadId/complete` | `FileUploadSessions` | Finalize an upload session with `total_bytes` |
 | `DELETE` | `/v1/boxes/:boxId/file-uploads/:uploadId` | `FileUploadSessions` | Cancel an active upload session |
@@ -907,7 +952,7 @@ a bounded `4 × 1 MiB` queue (`fileUploadSlots = 4`, `fileUploadChunkBytes = 1 M
 #### Upload session handlers
 
 [`NewFileUploadSessions`](pkg/api/controllers/boxlite_file_upload_sessions.go)
-registers the five chunked upload routes on the authenticated `/v1/boxes` group
+registers the chunked upload routes on the authenticated `/v1/boxes` group
 in [`server.go`](pkg/api/server.go) using `PrepareBoxliteFileUpload`. When
 request logging is enabled, `PreserveFileUploadReadWriter` runs before
 `sloggin.New` so the underlying `gin.ResponseWriter` stays accessible for
@@ -926,8 +971,7 @@ a session is canceled or expires.
   (`upload_timeout`), by session cancellation or box stop returns `409`
   (`upload_state_conflict`), and by a truncated body returns `400`
   (`incomplete_upload_chunk`). `POST .../complete` accepts a single JSON object (`<= 8 KiB`)
-  with positive `total_bytes`. Successful `GET` status responses include
-  `Cache-Control: no-store`, and `429` (`upload_capacity`) responses include `Retry-After: 5`.
+  with positive `total_bytes`. Successful `GET` status responses include `Cache-Control: no-store`, `HEAD` returns `Cache-Control: no-store` and `Upload-Offset` with an empty body, and `429` (`upload_capacity`) responses include `Retry-After: 5`.
 - **Quota pre-reservation:** Before calling `PrepareBoxliteFileUpload` to lock
   the box or probe the guest, `create` acquires `FileUploadSessions.mu` and
   counts in-flight reservations (`pendingAll`, `pendingOrg`) together with
@@ -1468,20 +1512,32 @@ Each healthcheck reports host `cpuModel` and `cpuFingerprint` when detected
 (omitting empty fields so the control plane fails closed for full checkpoint
 restores). The runner advertises the `memory_checkpoint` capability when the
 host is `linux/amd64`, both `cpuModel` and `cpuFingerprint` are valid and
-non-empty, and `BOXLITE_KERNEL_PATH` is configured. Reporting does not depend
-on `BOXLITE_VMM`. Restoring a full memory checkpoint selects the native VMM
-automatically from the archive manifest; archives with a custom kernel require
-an accessible kernel file on the target runner and `custom-kernel` runtime
-support enabled by `BOXLITE_KERNEL_PATH`. Non-`linux/amd64` hosts, hosts with
-missing CPU identity, or runners without `BOXLITE_KERNEL_PATH` keep the
-capability list equal to `CompiledCapabilities()`.
+non-empty, and either `BOXLITE_VMM=native` or a `libkrun` runner has
+`BOXLITE_KERNEL_PATH` configured. Restoring a full memory checkpoint selects the
+native VMM automatically from the archive manifest. When restoring an archive
+that records a custom kernel, import preserves and validates that original
+kernel path (it must exist and be readable on the target runner) and does not
+override it with `BOXLITE_NATIVE_KERNEL_PATH` or `BOXLITE_KERNEL_PATH`. Those
+environment variables (or an explicit `BOXLITE_EXPERIMENTAL=custom-kernel`)
+enable the runtime's `custom-kernel` opt-in required to restore custom-kernel
+archives and run existing custom-kernel boxes. Non-`linux/amd64` hosts, hosts
+with missing CPU identity, or `libkrun` runners without `BOXLITE_KERNEL_PATH`
+keep the capability list equal to `CompiledCapabilities()`.
 
-Select the VMM backend for newly created boxes with `BOXLITE_VMM`: empty
-(default) or `libkrun` uses `libkrun`, and `native` selects the native BoxLite
-VMM. Creating a new native source box for full checkpoint capture uses
-`BOXLITE_VMM=native` with a readable absolute `BOXLITE_KERNEL_PATH` at startup.
-Invalid `BOXLITE_VMM` values, and missing kernel paths when
-`BOXLITE_VMM=native`, fail fast before runtime startup.
+Select the [default VMM for new Boxes](#native-vmm-selection) with `BOXLITE_VMM`.
+When `BOXLITE_KERNEL_PATH` is set on `libkrun`, it must be a readable absolute
+regular file, applies to newly created `libkrun` boxes, and enables
+`custom-kernel` runtime support. On `native` (and for per-box `nativeVmm`
+requests on `libkrun`), newly created native boxes use the embedded
+`boxlite-shim` kernel by default unless `BOXLITE_NATIVE_KERNEL_PATH` is set to
+a readable absolute regular file, which overrides the kernel for newly created
+native boxes and enables `custom-kernel` runtime support. A legacy
+`BOXLITE_KERNEL_PATH` on `native` is ignored for newly created boxes (logged
+while keeping the process environment variable intact for host health checks),
+but still keeps `custom-kernel` runtime support enabled to stay compatible with
+existing custom-kernel archives and boxes. Invalid `BOXLITE_VMM` values, invalid
+`BOXLITE_KERNEL_PATH` values on `libkrun`, and invalid
+`BOXLITE_NATIVE_KERNEL_PATH` values fail fast before runtime startup.
 
 Checkpoint capture separates native export from upload. `EXPORT_CHECKPOINT`
 owns the source `BOX` job slot; it reports an immutable archive record and never
@@ -1760,6 +1816,7 @@ the Swagger UI (development only).
 | `GET`    | `/v1/boxes/:boxId/files?path=<src>`          | Download tar                                                                        |
 | `POST`   | `/v1/boxes/:boxId/file-uploads`              | Create chunked upload session for a running box                                     |
 | `GET`    | `/v1/boxes/:boxId/file-uploads/:uploadId`    | Query upload session offset, state, and terminal error                              |
+| `HEAD`   | `/v1/boxes/:boxId/file-uploads/:uploadId`    | Return `Cache-Control: no-store` and `Upload-Offset` without a body                 |
 | `PATCH`  | `/v1/boxes/:boxId/file-uploads/:uploadId`    | Append ordered binary chunk at `Upload-Offset`                                      |
 | `POST`   | `/v1/boxes/:boxId/file-uploads/:uploadId/complete` | Finalize upload session with `total_bytes`                                    |
 | `DELETE` | `/v1/boxes/:boxId/file-uploads/:uploadId`    | Cancel active upload session                                                        |
