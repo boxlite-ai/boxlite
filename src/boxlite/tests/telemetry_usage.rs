@@ -13,7 +13,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
-use support::{advance_deadline, child, only, package_client, receive_all, until, upload};
+use support::{advance_deadline, child, isolated_client, only, receive_all, until, upload};
 
 const OK: &str = "204 No Content";
 
@@ -69,7 +69,7 @@ fn exit_flushes_and_one_upload_per_interval_sends_the_sum() {
         }
         return;
     }
-    let (_tmp, root, listener, state) = package_client();
+    let (_tmp, root, listener, state) = isolated_client();
     let launch = || run(&root, &listener, NAME, "BOXLITE_QUERY_CHILD");
     let uploading = || client(&root, &listener, NAME, "BOXLITE_QUERY_CHILD");
 
@@ -131,7 +131,7 @@ fn client_backend_matrix() {
         return;
     }
 
-    let (_tmp, root, listener, state) = package_client();
+    let (_tmp, root, listener, state) = isolated_client();
     let mut user = None;
     for (i, (_, name)) in CLIENTS.iter().enumerate() {
         if i > 0 {
@@ -180,7 +180,7 @@ fn a_refused_upload_is_not_retried_and_later_data_is_kept() {
         Usage::new(Sdk::Go, None).count(&["box.create"]);
         return;
     }
-    let (_tmp, root, listener, state) = package_client();
+    let (_tmp, root, listener, state) = isolated_client();
     let launch = || run(&root, &listener, NAME, "BOXLITE_REFUSED_CHILD");
     let uploading = || client(&root, &listener, NAME, "BOXLITE_REFUSED_CHILD");
     upload(uploading(), &listener, 2, "503 Service Unavailable");
@@ -217,7 +217,7 @@ fn many_processes_share_one_counts_object_and_one_of_them_uploads() {
         });
         return;
     }
-    let (_tmp, root, listener, state) = package_client();
+    let (_tmp, root, listener, state) = isolated_client();
     let burst = |requests| {
         let children: Vec<_> = (0..PROCESSES)
             .map(|_| {
@@ -262,7 +262,7 @@ fn an_exit_waits_for_a_silent_receiver_only_within_its_bound() {
         return;
     }
     // Connections queue on the listener and are never answered.
-    let (_tmp, root, listener, state) = package_client();
+    let (_tmp, root, listener, state) = isolated_client();
     let silent = || {
         let status = client(&root, &listener, NAME, "BOXLITE_SILENT_CHILD")
             .status()
@@ -298,7 +298,7 @@ fn a_user_opt_out_discards_unflushed_calls_and_stored_data() {
         }
         return;
     }
-    let (_tmp, root, listener, state) = package_client();
+    let (_tmp, root, listener, state) = isolated_client();
     let first = client(&root, &listener, NAME, "BOXLITE_OPTOUT_CHILD");
     upload(first, &listener, 2, OK);
     run(&root, &listener, NAME, "BOXLITE_OPTOUT_CHILD");
@@ -325,7 +325,7 @@ fn an_environment_opt_out_creates_no_state() {
         return;
     }
     for (name, value) in [("DO_NOT_TRACK", "1"), ("BOXLITE_TELEMETRY", "off")] {
-        let (_tmp, root, listener, state) = package_client();
+        let (_tmp, root, listener, state) = isolated_client();
         let status = child(&root, &listener, NAME)
             .env("BOXLITE_ENV_CHILD", "1")
             .env(name, value)
@@ -375,7 +375,7 @@ fn latency_budget() {
         }
         return;
     }
-    let (_tmp, root, listener, state) = package_client();
+    let (_tmp, root, listener, state) = isolated_client();
     // Set the mark first, so the measured processes only flush at exit.
     let first = client(
         &root,

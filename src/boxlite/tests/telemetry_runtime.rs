@@ -8,7 +8,7 @@ use boxlite::{BoxliteRestOptions, BoxliteRuntime};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{env, fs, os::unix::fs::PermissionsExt};
-use support::{advance_deadline, child, only, package_client, receive_all, upload};
+use support::{advance_deadline, child, isolated_client, only, receive_all, upload};
 
 // Exercise the public API without contacting a live backend.
 async fn list_server() -> String {
@@ -61,7 +61,7 @@ async fn user_config_controls_existing_and_future_runtimes_and_uploads() {
         return;
     }
 
-    let (_tmp, root, listener, state) = package_client();
+    let (_tmp, root, listener, state) = isolated_client();
     fs::create_dir_all(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     let config = state.join("config.json");
@@ -135,7 +135,7 @@ async fn many_runtimes_share_one_daily_marker_and_one_upload() {
         drop(runtimes);
         return;
     }
-    let (_tmp, root, listener, _state) = package_client();
+    let (_tmp, root, listener, _state) = isolated_client();
     let mut proc = child(&root, &listener, NAME)
         .arg("--nocapture")
         .env("BOXLITE_MANY_RUNTIMES", "1")
@@ -163,7 +163,7 @@ async fn a_process_opt_out_discards_the_calls_made_before_it() {
         rt.list_info().await.unwrap();
         return;
     }
-    let (_tmp, root, listener, _state) = package_client();
+    let (_tmp, root, listener, _state) = isolated_client();
     let mut proc = child(&root, &listener, NAME)
         .env("BOXLITE_OPTOUT_CHILD", "1")
         .spawn()

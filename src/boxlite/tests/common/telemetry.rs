@@ -65,17 +65,11 @@ pub fn receive(listener: &TcpListener, status: &str) -> Value {
     body
 }
 
-fn package(source: &Path, destination: &Path) {
-    fs::copy(source, destination).unwrap();
-    fs::set_permissions(destination, fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-pub fn package_client() -> (tempfile::TempDir, PathBuf, TcpListener, PathBuf) {
+/// A private home, a loopback receiver and the telemetry directory under that home.
+pub fn isolated_client() -> (tempfile::TempDir, PathBuf, TcpListener, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    let client = root.join("client");
-    package(&env::current_exe().unwrap(), &client);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let state = if cfg!(target_os = "macos") {
@@ -87,7 +81,7 @@ pub fn package_client() -> (tempfile::TempDir, PathBuf, TcpListener, PathBuf) {
 }
 
 pub fn child(root: &Path, listener: &TcpListener, test: &str) -> Command {
-    let mut cmd = Command::new(root.join("client"));
+    let mut cmd = Command::new(env::current_exe().unwrap());
     cmd.stdout(std::process::Stdio::null());
     cmd.args(["--exact", test])
         .env_clear()
