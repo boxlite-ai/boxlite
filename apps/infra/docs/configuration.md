@@ -236,6 +236,21 @@ npm run mstage env set -- 'HUBSPOT_ACCESS_TOKEN={"address":"projects/PROJECT/sec
 
 Set the reference only after deploying a release that lists the key in `env.selectGroup.secret`. An earlier release would pass the address to HubSpot as the token.
 
+## Agents
+
+`AGENT_ACCOUNT_ENCRYPTION_KEYS` turns on [agent accounts](../../api/README.md#agent-accounts). It is a [secret reference](../mstage/README.md#secret-references), and mdeploy rejects plain text. mdeploy then points agents at the API host's [model relay](../../api/README.md#agent-model-relay).
+
+Store a new key in the stage's secret store with `openssl rand -base64 32`, write its pinned address, and redeploy the API:
+
+```bash
+npm run mstage env set -- 'AGENT_ACCOUNT_ENCRYPTION_KEYS={"address":"projects/PROJECT/secrets/NAME/versions/1"}' --json --stage dev
+npm run mstage env set -- AGENTS_CONSOLE_ENABLED=true --stage dev
+```
+
+- **Order:** set the reference only after deploying a release that lists the key in `env.selectGroup.secret`.
+- **Replacing the key:** follow the steps under [agent accounts](../../api/README.md#agent-accounts), because losing the old key disconnects every account.
+- **ChatGPT plans:** `OPENAI_SIGN_IN_CLIENT_ID` is the client ID OpenAI approved. Register `https://<api host>/api/agent-accounts/chatgpt/callback` with it. Without the setting, people can connect API keys only.
+
 ## Invitation link lifetime
 
 Set `ORGANIZATION_INVITATION_TTL_SECONDS` in the stage store to change the default
