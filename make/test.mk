@@ -805,10 +805,10 @@ test\:unit\:go:
 	@$(MAKE) dev:go GO_CARGO_FEATURES="--features test-support"
 	@cd sdks/go && $(GO_DEV_ENV) go test -a -count=1 -tags $(GO_DEV_TAGS),boxlite_agent_test $(GOTEST_RACE) -v $(GOTEST_FILTER) ./...
 
-# The native runtime constructor requires host virtualization for archive and SSH usage tests.
-test\:integration\:go: dev\:go
-	@echo "🧪 Running Go SDK archive and SSH usage integration tests..."
-	@cd sdks/go && $(GO_DEV_ENV) go test -count=1 -tags=$(GO_DEV_TAGS),boxlite_integration -v $(GOTEST_FILTER) ./integration/archive
+# The native runtime constructor requires host virtualization for archive, execution startup and SSH usage tests.
+test\:integration\:go: dev\:go $(if $(WITH_LOCAL_REGISTRY),_local-registry)
+	@echo "🧪 Running Go SDK archive, execution startup and SSH usage integration tests..."
+	@cd sdks/go && $(GO_DEV_ENV) $(WITH_LOCAL_REGISTRY) go test -count=1 -tags=$(GO_DEV_TAGS),boxlite_integration $(GOTEST_RACE) -v $(GOTEST_FILTER) ./integration/archive ./integration/exec
 	@cd sdks/go && $(GO_DEV_ENV) go test -count=1 -tags=$(GO_DEV_TAGS),boxlite_runner,boxlite_integration -v $(if $(FILTER),$(GOTEST_FILTER),-run TestSSHUsage) .
 
 # Go SDK full suite.
