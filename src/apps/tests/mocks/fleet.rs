@@ -117,7 +117,21 @@ impl Host {
         ledger.applied_snapshot_seq = 0;
         if let Some(p) = prior.filter(|p| p.info.runner_process_id == info.runner_process_id) {
             info.physical = p.info.physical;
-            info.route_until_ms = p.info.route_until_ms;
+            // Only restore() clears both deadlines. A new, acknowledged beat
+            // from that exact process may re-establish the route once.
+            if p.snap.heartbeat_valid_until_ms == 0 && p.snap.snapshot_valid_until_ms == 0 {
+                ensure(
+                    applied
+                        && b.physical == p.info.physical
+                        && p.snap.physical == p.info.physical
+                        && p.owner.is_some() == p.info.draining
+                        && p.snap.runner_process_id == p.info.runner_process_id
+                        && p.ledger.runner_process_id == p.info.runner_process_id
+                        && b.sequence > p.snap.snapshot_seq,
+                )?;
+            } else {
+                info.route_until_ms = p.info.route_until_ms;
+            }
             ledger.applied_snapshot_seq = p.ledger.applied_snapshot_seq;
             ledger.revision = p.ledger.revision;
         }
@@ -186,5 +200,114 @@ impl Host {
             disk_bytes: usage("disk", p.disk_bytes)?,
         };
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod restored_heartbeat {
+    use super::*;
+
+    fn beat(sequence: u64) -> Beat {
+        let (r, _, _) = host(1, State::Ready);
+        Beat {
+            id: r.vm_instance_id,
+            name: "ultra-next-test-0001".into(),
+            zone: r.zone,
+            disk: r.data_disk_ref,
+            epoch: r.boot_seq,
+            process: r.runner_process_id,
+            binary: r.binary_digest,
+            version: "mock-v1".into(),
+            physical: r.physical,
+            sequence,
+            applied: 1,
+            accepting: true,
+        }
+    }
+
+    fn registered() -> Host {
+        Host::beat(beat(7), None, "local", "us-east5", 1, 1).unwrap()
+    }
+
+    fn restored() -> Host {
+        let mut h = registered();
+        h.snap.heartbeat_valid_until_ms = 0;
+        h.snap.snapshot_valid_until_ms = 0;
+        h
+    }
+
+    fn after_expiry(h: &Host, b: Beat) -> Result<Host> {
+        Host::beat(
+            b,
+            Some(h),
+            "local",
+            "us-east5",
+            1,
+            h.info.route_until_ms + 1,
+        )
+    }
+
+    #[test]
+    fn only_a_new_acknowledged_beat_can_restore_the_route_once() {
+        let old = restored();
+        let now = old.info.route_until_ms + 1;
+        assert!(!old.current(now));
+        let new = after_expiry(&old, beat(8)).unwrap();
+        assert_eq!(new.version(), old.version());
+        assert_eq!(new.ledger.revision, old.ledger.revision + 1);
+        assert_eq!(new.ledger.applied_snapshot_seq, 8);
+        assert_eq!(new.info.route_until_ms, new.snap.heartbeat_valid_until_ms);
+        assert!(new.info.route_until_ms > now && new.admitting(now));
+        assert!(after_expiry(&new, beat(9)).is_err());
+    }
+
+    #[test]
+    fn restored_route_never_releases_an_owned_stop() {
+        let mut old = restored();
+        old.fence("release:test", true);
+        assert!(after_expiry(&old, beat(8)).is_err());
+        let new = after_expiry(
+            &old,
+            Beat {
+                applied: 2,
+                accepting: false,
+                ..beat(8)
+            },
+        )
+        .unwrap();
+        let now = old.info.route_until_ms + 1;
+        assert_eq!(new.owner, old.owner);
+        assert!(new.info.draining && new.current(now));
+        assert!(!new.admitting(now));
+    }
+
+    #[test]
+    fn reject_stale_counters_and_changed_hardware() {
+        let old = restored();
+        assert!(after_expiry(&old, beat(7)).is_err());
+        let mut stale = old.clone();
+        stale.snap.snapshot_seq = 8;
+        assert!(after_expiry(&stale, beat(8)).is_err());
+        stale = old.clone();
+        stale.ledger.applied_snapshot_seq = 8;
+        assert!(after_expiry(&stale, beat(8)).is_err());
+        let mut changed = beat(8);
+        changed.disk.push_str("-other");
+        assert!(after_expiry(&old, changed).is_err());
+        let mut changed = beat(8);
+        changed.physical.cpu_milli += 1;
+        assert!(after_expiry(&old, changed).is_err());
+    }
+
+    #[test]
+    fn expired_route_requires_both_checkpoint_markers() {
+        let old = registered();
+        assert!(after_expiry(&old, beat(8)).is_err());
+        let mut partial = old.clone();
+        partial.snap.heartbeat_valid_until_ms = 0;
+        assert!(after_expiry(&partial, beat(8)).is_err());
+        let mut partial = old;
+        partial.snap.snapshot_valid_until_ms = 0;
+        assert!(after_expiry(&partial, beat(8)).is_err());
     }
 }
