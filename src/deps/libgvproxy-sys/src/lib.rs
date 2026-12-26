@@ -33,13 +33,14 @@ extern "C" {
     /// * `str` - Pointer to string returned by gvproxy functions
     pub fn gvproxy_free_string(str: *mut c_char);
 
-    /// Destroy a gvproxy instance and free resources
+    /// Wait for a gvproxy instance's cleanup.
     ///
     /// # Arguments
     /// * `id` - Instance ID to destroy
     ///
     /// # Returns
-    /// 0 on success, non-zero on error
+    /// 0 after cleanup succeeds, -1 for an unknown ID, -2 while cleanup is
+    /// still running after a timeout (retry with the same ID), -3 on failure.
     pub fn gvproxy_destroy(id: c_longlong) -> c_int;
 
     /// Get network statistics for a gvproxy instance

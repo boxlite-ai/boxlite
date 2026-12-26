@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"sync"
 	"time"
 
 	logrus "github.com/sirupsen/logrus"
@@ -21,7 +22,7 @@ var upstreamDialTimeout = 30 * time.Second
 // the peeked hostname, so the credential travels to the host the name resolves
 // to, never to an address the guest picked.
 // upstreamTLSConfig overrides the TLS config for upstream connections (nil = system defaults).
-func mitmAndForward(guestConn net.Conn, hostname string, dial upstreamDial, ca *BoxCA, secrets []SecretConfig, upstreamTLSConfig ...*tls.Config) {
+func mitmAndForward(ctx context.Context, guestConn net.Conn, hostname string, dial upstreamDial, ca *BoxCA, secrets []SecretConfig, upstreamTLSConfig ...*tls.Config) {
 	cert, err := ca.GenerateHostCert(hostname)
 	if err != nil {
 		logrus.WithError(err).WithField("hostname", hostname).Error("MITM: cert generation failed")
@@ -36,14 +37,26 @@ func mitmAndForward(guestConn net.Conn, hostname string, dial upstreamDial, ca *
 		NextProtos: []string{"h2", "http/1.1"},
 	})
 
+	requests := newNetworkTasks(ctx)
+	defer requests.stop()
 	upstreamTransport := &http.Transport{
 		ForceAttemptHTTP2: true,
 		TLSClientConfig:   resolveUpstreamTLS(hostname, upstreamTLSConfig...),
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dial(ctx)
+			// HTTP transports can detach dials from the request context.
+			dialCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			stop := context.AfterFunc(requests.ctx, cancel)
+			defer stop()
+			c, err := dial(dialCtx)
+			if err != nil {
+				return nil, err
+			}
+			return closeOnCancel(requests.ctx, c), nil
 		},
 	}
 
+	defer upstreamTransport.CloseIdleConnections()
 	proxy := &httputil.ReverseProxy{
 		// Rewrite runs after hop-by-hop headers are stripped, so a guest's
 		// `Connection: Authorization` cannot remove an injected header.
@@ -68,7 +81,7 @@ func mitmAndForward(guestConn net.Conn, hostname string, dial upstreamDial, ca *
 		},
 	}
 
-	if err := tlsGuest.Handshake(); err != nil {
+	if err := tlsGuest.HandshakeContext(ctx); err != nil {
 		logrus.WithError(err).WithField("hostname", hostname).Debug("MITM: TLS handshake failed")
 		guestConn.Close()
 		return
@@ -76,24 +89,34 @@ func mitmAndForward(guestConn net.Conn, hostname string, dial upstreamDial, ca *
 
 	if tlsGuest.ConnectionState().NegotiatedProtocol == "h2" {
 		h2srv := &http2.Server{}
-		h2srv.ServeConn(tlsGuest, &http2.ServeConnOpts{Handler: proxy})
+		h2srv.ServeConn(tlsGuest, &http2.ServeConnOpts{Context: requests.ctx, Handler: requests.handler(proxy)})
+		requests.stop()
 	} else {
-		// HTTP/1.1: use http.Server with a proper shutdown mechanism.
-		// After the single connection closes, shut down the server to avoid
-		// leaking a goroutine blocked in Accept().
+		// The final state callback wakes the second Accept.
 		listener := newSingleConnListener(tlsGuest)
-		srv := &http.Server{Handler: proxy}
+		srv := &http.Server{
+			BaseContext: func(net.Listener) context.Context { return requests.ctx },
+			Handler:     requests.handler(proxy),
+			ConnState: func(_ net.Conn, state http.ConnState) {
+				if state == http.StateClosed || state == http.StateHijacked {
+					listener.Close()
+				}
+			},
+		}
 		srv.Serve(listener) //nolint:errcheck
-		// Serve returns when the connection closes — shut down to release resources
 		srv.Close()
 	}
+	// HTTP/1.1 upgrades can outlive Serve. HTTP/2 dispatches streams
+	// independently, so wait for all admitted requests on both paths.
+	requests.workers.Wait()
 }
 
 // singleConnListener serves exactly one pre-accepted connection as a net.Listener.
 type singleConnListener struct {
-	ch     chan net.Conn
-	addr   net.Addr
-	closed chan struct{}
+	ch        chan net.Conn
+	addr      net.Addr
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 func newSingleConnListener(conn net.Conn) *singleConnListener {
@@ -116,11 +139,7 @@ func (l *singleConnListener) Accept() (net.Conn, error) {
 }
 
 func (l *singleConnListener) Close() error {
-	select {
-	case <-l.closed:
-	default:
-		close(l.closed)
-	}
+	l.closeOnce.Do(func() { close(l.closed) })
 	return nil
 }
 

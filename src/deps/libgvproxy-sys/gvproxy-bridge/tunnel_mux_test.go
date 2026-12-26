@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
-	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
 )
 
 // tunnelHandshake speaks the control socket's /tunnel handshake, as the
@@ -44,9 +43,9 @@ func tunnelHandshake(t *testing.T, server *httptest.Server, wait time.Duration) 
 	return conn, string(reply[:n])
 }
 
-func newControlTestNetwork(t *testing.T) *virtualnetwork.VirtualNetwork {
+func newControlTestNetwork(t *testing.T) *virtualNetwork {
 	t.Helper()
-	vn, err := virtualnetwork.New(&types.Configuration{
+	vn, err := newVirtualNetwork(&types.Configuration{
 		Subnet:            "192.168.127.0/24",
 		GatewayIP:         "192.168.127.1",
 		GatewayMacAddress: "5a:94:ef:e4:0c:dd",
@@ -57,8 +56,9 @@ func newControlTestNetwork(t *testing.T) *virtualnetwork.VirtualNetwork {
 		Protocol:          types.VfkitProtocol,
 	})
 	if err != nil {
-		t.Fatalf("virtualnetwork.New() failed: %v", err)
+		t.Fatalf("newVirtualNetwork() failed: %v", err)
 	}
+	t.Cleanup(func() { _ = vn.Close() })
 	return vn
 }
 

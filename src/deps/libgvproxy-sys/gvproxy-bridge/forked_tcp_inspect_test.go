@@ -60,7 +60,7 @@ func startGuestStack(t *testing.T, tap *guestTap, cfg GvproxyConfig) guestDialer
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
 	})
-	t.Cleanup(s.Close)
+	t.Cleanup(s.Destroy)
 
 	ch := channel.New(512, uint32(cfg.MTU), tcpip.LinkAddress(guestMAC))
 	const nicID = tcpip.NICID(1)

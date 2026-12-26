@@ -549,6 +549,40 @@ closed-peer regressions of the guest connection and the Box tunnel, and
 delayed-listener, timeout, preconnect, channel-reset, and permanent-error
 regressions.
 
+### Embedded gvproxy lifetime
+
+Each embedded gvproxy instance owns the guest link, DNS and DHCP servers,
+forwarded ports, control connections and gVisor stack for one Box. The
+[Go bridge](../../../src/deps/libgvproxy-sys/gvproxy-bridge/forked_network.go)
+assembles them using the pinned gvisor-tap-vsock module so it can keep the
+handles needed for shutdown. On an upgrade, check the local service adapters
+and the filter timer against the new versions of both dependencies.
+
+Call [`GvproxyInstance::close`](../../../src/boxlite/src/net/gvproxy/instance.rs)
+before reusing a port or socket. For example, A stays connected while B
+releases its TCP and UDP ports.
+
+```text
+A          ─────────────── traffic continues ────────────────────►
+B owner    close() ─────────────────────────────────── success → rebind
+B bridge      └─ reject work → interrupt I/O → join workers → unlink
+```
+
+| Event | Outcome |
+| --- | --- |
+| Startup fails | The bridge releases the resources acquired during that attempt. |
+| A socket path changes owners | The replacement stays in place and close reports an error. |
+| Close times out after five seconds | Cleanup continues with names reserved. Retry with the same handle. The bridge keeps the last 64 timed-out results. |
+| Close succeeds | Subsequent calls on the same Rust handle succeed immediately. |
+| The Rust handle drops | Drop makes a best-effort cleanup attempt. |
+
+If the shim exits without running cleanup, the serialized restart path checks
+for a stopped shim before reclaiming stale sockets. The backend checks both
+paths and only removes a refused socket whose device and inode still match.
+
+Run `make test:unit:gvproxy FILTER='^Test(Release|CreatePreserves|Port|NetworkServices)'`
+to exercise shutdown, rollback and port reuse without a VM.
+
 ### Guest agent
 
 Runs inside the Box, receives commands from host via gRPC.

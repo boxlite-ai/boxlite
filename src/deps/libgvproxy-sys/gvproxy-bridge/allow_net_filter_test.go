@@ -2,7 +2,6 @@ package main
 
 import (
 	"net"
-	"sync"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -128,7 +127,7 @@ func TestResolveTCPDestination_HostAliasUsesPreNATIPForPolicy(t *testing.T) {
 		hostAlias: loopback,
 	}
 
-	policyIP, dialAddress := resolveTCPDestination(hostAlias, nat, &sync.Mutex{})
+	policyIP, dialAddress := resolveDestination(hostAlias, nat)
 
 	if !policyIP.Equal(net.ParseIP("192.168.127.254")) {
 		t.Fatalf("expected policy IP to remain host alias, got %v", policyIP)

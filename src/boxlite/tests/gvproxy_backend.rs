@@ -140,6 +140,74 @@ fn wait_for_socket_file(control_sock: PathBuf) -> Result<(), String> {
 }
 
 #[tokio::test]
+async fn live_gvproxy_close_releases_only_its_own_network() {
+    let a = tempfile::tempdir_in("/tmp").unwrap();
+    let (_other, survivor, _, _) = backend_for(&a);
+    let b = tempfile::tempdir_in("/tmp").unwrap();
+    let (mut instance, backend, _, control) = backend_for(&b);
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    backend
+        .expose(
+            &addr.to_string(),
+            "192.168.127.2:80",
+            TransportProtocol::Tcp,
+        )
+        .await
+        .unwrap();
+
+    instance.close().unwrap();
+    let _rebound = TcpListener::bind(addr).expect("close must release the published port");
+    assert!(!instance.socket_path().try_exists().unwrap());
+    assert!(!control.try_exists().unwrap());
+    assert!(instance.get_stats().is_err());
+    instance.close().expect("closing twice is harmless");
+
+    let (_replacement, replacement, _, _) = backend_for(&b);
+    drop(instance);
+    replacement.list_forwards().await.unwrap();
+    survivor.list_forwards().await.unwrap();
+}
+
+#[test]
+fn live_gvproxy_close_reports_a_replaced_socket() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let (mut instance, _, _, control) = backend_for(&dir);
+    std::fs::rename(&control, dir.path().join("old.sock")).unwrap();
+    let _replacement = UnixListener::bind(&control).unwrap();
+    let inode = control.metadata().unwrap().ino();
+
+    let error = instance
+        .close()
+        .expect_err("another listener owns the path");
+    assert!(error.to_string().contains("cleanup failed"), "{error}");
+    drop(instance);
+    assert_eq!(control.metadata().unwrap().ino(), inode);
+}
+
+#[tokio::test]
+async fn live_gvproxy_drop_releases_forward_without_explicit_close() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let (instance, backend, _, _) = backend_for(&dir);
+    let local = dir.path().join("forward.sock");
+    backend
+        .expose(
+            local.to_str().unwrap(),
+            "tcp://192.168.127.2:80",
+            TransportProtocol::Unix,
+        )
+        .await
+        .unwrap();
+    drop(instance);
+    std::os::unix::net::UnixListener::bind(local).expect("drop must release the forward");
+}
+
+#[tokio::test]
 async fn live_gvproxy_backend_expose_list_unexpose_roundtrip() {
     let dir = tempfile::Builder::new()
         .prefix("bl-live-gvproxy-")

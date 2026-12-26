@@ -2,37 +2,51 @@ package main
 
 // forked_udp.go — UDP forwarding gated by the allow_net allowlist.
 //
-// Unlike the TCP path, this is not a fork of upstream's forwarder. The policy
-// check runs at the protocol-handler level, before upstream's forwarder
-// creates an endpoint, and allowed datagrams are handed to that forwarder
-// untouched — same shape as Tailscale's wrapUDPProtocolHandler.
-//
-// Traffic that never reaches here: upstream's DNS server (bound to
-// GatewayIP:53, services.go:62) and DHCP (bound to :67, dhcp.go:93) are
-// registered endpoints, and gVisor's demuxer matches those before falling back
+// Adapted from gvisor-tap-vsock v0.8.7 pkg/services/forwarder/udp.go.
+// DNS (gateway port 53) and DHCP (port 67) are registered endpoints.
+// gVisor matches them before falling back
 // to this default handler (gvisor stack/nic.go:863-871). The global mode gate
 // precedes endpoint demultiplexing, so disabled mode also blocks those services.
 // In enabled mode, DNS stays outside allow_net destination matching.
 
 import (
 	"net"
+	"strconv"
 	"sync"
 
-	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
 	logrus "github.com/sirupsen/logrus"
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
-// UDPWithFilter returns a UDP protocol handler that drops datagrams whose
-// destination is outside the allowlist and forwards the rest through
-// upstream's forwarder. Enabled snapshots without an allowlist delegate to
-// that forwarder; disabled snapshots consume the packet without forwarding.
-func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
-	natLock *sync.Mutex, snapshot snapshotSource) func(stack.TransportEndpointID, *stack.PacketBuffer) bool {
+// UDPWithFilter checks the original destination before NAT and owns each relay.
+func UDPWithFilter(tasks *networkTasks, s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
+	snapshot snapshotSource) func(stack.TransportEndpointID, *stack.PacketBuffer) bool {
 
-	upstream := forwarder.UDP(s, nat, natLock)
+	upstream := udp.NewForwarder(s, func(r *udp.ForwarderRequest) {
+		id := r.ID()
+		if !tasks.enter() {
+			return
+		}
+		var wq waiter.Queue
+		ep, err := r.CreateEndpoint(&wq)
+		if err != nil {
+			tasks.workers.Done()
+			return
+		}
+		_, translated := resolveDestination(id.LocalAddress, nat)
+		target := net.JoinHostPort(translated.String(), strconv.Itoa(int(id.LocalPort)))
+		go func() {
+			defer tasks.workers.Done()
+			_ = proxyUDP(tasks.ctx, gonet.NewUDPConn(&wq, ep), true, func() (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(tasks.ctx, "udp", target)
+			})
+		}()
+	})
 	blocked := newBlockedDestinationLog()
 	return func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
 		current := snapshot()
@@ -40,12 +54,6 @@ func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 			return true
 		}
 		filter := current.filter
-		if filter == nil {
-			return upstream.HandlePacket(id, pkt)
-		}
-		// Policy sees the pre-NAT destination, matching the TCP path
-		// (resolveTCPDestination, forked_tcp.go:83). Upstream applies NAT
-		// itself once the datagram is allowed through.
 		if !udpDestinationAllowed(id.LocalAddress, id.LocalPort, filter) {
 			blocked.note(id.LocalAddress, id.LocalPort)
 			// Consumed: a silent drop. Returning false would make gVisor

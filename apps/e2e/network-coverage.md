@@ -176,8 +176,9 @@ Two server boundaries independently discard the reply:
   control detaching that context receives it. This control is evidence, not
   a production fix that discards cancellation requirements.
 - The [guest tunnel adapter](../../src/deps/libgvproxy-sys/gvproxy-bridge/tunnel_mux.go)
-  delegates to `gvisor-tap-vsock v0.8.7`'s `tcpproxy.DialProxy.HandleConn`.
-  It returns after either copy direction ends and closes both sockets. An
+  uses the [bridge relay](../../src/deps/libgvproxy-sys/gvproxy-bridge/forked_tcp.go).
+  It closes both sockets when either copy direction ends or the network
+  shuts down, then waits for both copies to finish. An
   independent test through `dialFirstTunnel` confirms that a guest reply sent
   after request EOF never reaches the client.
 

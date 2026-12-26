@@ -57,26 +57,20 @@ pub fn create_instance(config: &GvproxyConfig) -> BoxliteResult<i64> {
     Ok(id)
 }
 
-/// Destroy a gvproxy instance and free resources
-///
-/// # Arguments
-/// * `id` - Instance ID to destroy
-///
-/// # Returns
-/// Ok(()) on success, error otherwise
+/// Wait for the bridge to release the instance's sockets and workers.
 pub fn destroy_instance(id: i64) -> BoxliteResult<()> {
-    let result = unsafe { gvproxy_destroy(id) };
-
-    if result != 0 {
-        return Err(BoxliteError::Network(format!(
-            "gvproxy_destroy failed for instance {}: code {}",
-            id, result
-        )));
-    }
-
-    tracing::info!(id, "Destroyed gvproxy instance via FFI");
-
-    Ok(())
+    // SAFETY: the bridge looks up an integer handle and rejects unknown IDs.
+    let code = unsafe { gvproxy_destroy(id) };
+    let reason = match code {
+        0 => return Ok(()),
+        -1 => "unknown instance ID",
+        -2 => "cleanup timed out, retry close",
+        -3 => "cleanup failed",
+        _ => "unexpected result",
+    };
+    Err(BoxliteError::Network(format!(
+        "gvproxy_destroy for instance {id}: {reason} (code {code})"
+    )))
 }
 
 /// Get the gvproxy version string

@@ -5,8 +5,6 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-
-	"github.com/containers/gvisor-tap-vsock/pkg/tcpproxy"
 )
 
 // controlMux is what the control socket serves: gvproxy's ServicesMux with
@@ -55,6 +53,8 @@ func dialFirstTunnel(dial func(ctx context.Context, addr string) (net.Conn, erro
 			guest.Close()
 			return
 		}
+		stop := context.AfterFunc(r.Context(), func() { _ = conn.Close() })
+		defer stop()
 		defer conn.Close()
 		if err := bufrw.Flush(); err != nil {
 			guest.Close()
@@ -64,9 +64,6 @@ func dialFirstTunnel(dial func(ctx context.Context, addr string) (net.Conn, erro
 			guest.Close()
 			return
 		}
-		// Same relay as gvproxy's /tunnel, fed the connection dialed above.
-		(&tcpproxy.DialProxy{
-			DialContext: func(context.Context, string, string) (net.Conn, error) { return guest, nil },
-		}).HandleConn(conn)
+		relay(r.Context(), conn, guest)
 	}
 }

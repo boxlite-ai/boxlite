@@ -433,6 +433,47 @@ impl NetworkBackend for GvproxyBackend {
         "gvisor-tap-vsock"
     }
 
+    fn prepare_restart(&self) -> BoxliteResult<()> {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        use std::os::unix::net::UnixDatagram;
+
+        let mut stale = Vec::new();
+        for path in [&self.control_socket_path, &self.config.socket_path] {
+            let metadata = match path.symlink_metadata() {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            // A stream connection could take QEMU's only accept. A datagram
+            // connect sends no payload and fails on a live stream with EPROTOTYPE.
+            // Only an explicit refusal identifies a stale socket.
+            if !metadata.file_type().is_socket()
+                || !matches!(UnixDatagram::unbound()?.connect(path), Err(e) if e.kind() == ErrorKind::ConnectionRefused)
+            {
+                return Err(BoxliteError::Network(format!(
+                    "Cannot verify stale gvproxy socket at {}",
+                    path.display()
+                )));
+            }
+            stale.push((path, metadata.dev(), metadata.ino()));
+        }
+
+        // Check both endpoints before deleting either. Recheck identity at unlink.
+        for (path, device, inode) in stale {
+            let current = path.symlink_metadata()?;
+            if !current.file_type().is_socket() || current.dev() != device || current.ino() != inode
+            {
+                return Err(BoxliteError::Network(format!(
+                    "gvproxy socket replaced at {}",
+                    path.display()
+                )));
+            }
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
     fn spec(&self) -> NetworkBackendSpec {
         let cfg = &self.config;
         let mut spec = NetworkBackendSpec {

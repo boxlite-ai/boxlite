@@ -1,40 +1,37 @@
 package main
 
-import (
-	"net/http/httptest"
+// Adapted from gvisor-tap-vsock v0.8.7/pkg/virtualnetwork/stats.go (Apache-2.0).
+// The tap updates both byte counters atomically on the packet path.
 
-	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
+import (
+	"encoding/json"
+	"reflect"
+	"sync/atomic"
+
+	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
-// collectNetworkStats extracts statistics from VirtualNetwork instance.
-//
-// Design:
-// - Uses formal HTTP endpoint: Invokes VirtualNetwork's /stats handler directly
-// - No reflection on unexported fields: Uses official API surface
-// - Future-proof: Will get all new stats automatically from upstream
-//
-// Why this approach:
-// - VirtualNetwork exposes ServicesMux() with /stats endpoint
-// - We invoke the handler directly without starting HTTP server (httptest)
-// - Same code path as HTTP clients, guaranteed to work
-//
-// Naming alternatives considered:
-// - getStats, fetchStats, extractStats, readStats, collectStats ✅
-func collectNetworkStats(vn *virtualnetwork.VirtualNetwork) string {
-	if vn == nil {
-		return ""
+func iterateFields(ret map[string]interface{}, valueOf reflect.Value) {
+	for i := 0; i < valueOf.NumField(); i++ {
+		field := valueOf.Field(i)
+		fieldName := valueOf.Type().Field(i).Name
+		if field.Kind() == reflect.Struct {
+			m := make(map[string]interface{})
+			ret[fieldName] = m
+			iterateFields(m, field)
+			continue
+		}
+		if counter, ok := field.Interface().(*tcpip.StatCounter); ok {
+			ret[fieldName] = counter.Value()
+		}
 	}
+}
 
-	// Get the HTTP mux with /stats endpoint
-	mux := vn.ServicesMux()
-
-	// Create fake HTTP request/response (no actual network involved)
-	req := httptest.NewRequest("GET", "/stats", nil)
-	rec := httptest.NewRecorder()
-
-	// Invoke the /stats handler directly
-	mux.ServeHTTP(rec, req)
-
-	// Return the JSON response body
-	return rec.Body.String()
+func (v *virtualNetwork) statsJSON() string {
+	root := make(map[string]interface{})
+	iterateFields(root, reflect.ValueOf(v.stack.Stats()))
+	root["BytesSent"] = atomic.LoadUint64(&v.link.Sent)
+	root["BytesReceived"] = atomic.LoadUint64(&v.link.Received)
+	data, _ := json.Marshal(root)
+	return string(data)
 }

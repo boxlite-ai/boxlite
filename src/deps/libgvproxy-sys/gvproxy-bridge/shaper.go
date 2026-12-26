@@ -422,6 +422,7 @@ type shapedConn struct {
 
 	stop      chan struct{} // closed once by Close; every wait in the shaper selects on it
 	closeOnce sync.Once
+	writer    sync.WaitGroup
 	stats     shaperStats
 }
 
@@ -452,7 +453,7 @@ func newShapedConn(conn net.Conn, prefixLen int, cfg *RateLimitConfig, now func(
 		queueBytes, queueFrames := queueBounds(cfg.RX)
 		c.maxQueueBytes = queueBytes
 		c.queue = make(chan []byte, queueFrames)
-		go c.pace()
+		c.writer.Go(c.pace)
 	}
 	return c
 }
