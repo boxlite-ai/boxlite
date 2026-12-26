@@ -34,6 +34,7 @@
 
 mod box_metrics;
 mod runtime_metrics;
+pub(crate) mod usage;
 
 pub(crate) use box_metrics::LiveMetricsSample;
 pub use box_metrics::{BoxMetrics, BoxMetricsStorage};
