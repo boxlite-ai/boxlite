@@ -8,6 +8,9 @@ use clap::Args;
 /// Create a new box
 #[derive(Args, Debug)]
 pub struct CreateArgs {
+    #[command(flatten)]
+    pub secrets: super::secret::Bindings,
+
     /// Image to create from
     #[arg(index = 1)]
     pub image: Option<String>,
@@ -78,10 +81,11 @@ pub async fn execute(args: CreateArgs, global: &GlobalFlags) -> anyhow::Result<(
                 rt,
             )
         }
-        None => (args.to_box_options(global)?, global.create_runtime()?),
+        None => (args.to_box_options(global)?, args.secrets.runtime(global)?),
     };
 
-    let litebox = rt.create(box_options, args.management.name.clone()).await?;
+    let options = args.secrets.bind(box_options);
+    let litebox = rt.create(options, args.management.name).await?;
     println!("{}", litebox.id());
 
     Ok(())

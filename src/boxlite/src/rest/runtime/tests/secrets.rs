@@ -228,6 +228,122 @@ async fn bad_second_page_and_repeated_tokens_discard_the_first_page() {
 }
 
 #[tokio::test]
+async fn list_stops_after_the_thousandth_page_unless_it_is_terminal() {
+    for terminal in [true, false] {
+        let result = list_pages(1_000, |n| {
+            let next = if n == 1_000 && terminal {
+                String::new()
+            } else {
+                n.to_string()
+            };
+            (PAGE.replace("a+/=", &next), 0)
+        })
+        .await;
+        if terminal {
+            assert_eq!(result.unwrap().len(), 1_000);
+        } else {
+            assert!(matches!(result, Err(BoxliteError::ResourceExhausted(_))));
+        }
+    }
+}
+
+#[tokio::test]
+async fn cursor_limit_is_checked_before_requesting_another_page() {
+    let pages = |n| {
+        (
+            PAGE.replace("a+/=", &"x".repeat(if n == 1 { 2_048 } else { 0 })),
+            0,
+        )
+    };
+    assert_eq!(list_pages(2, pages).await.unwrap().len(), 2);
+    let result = list_pages(1, |_| (PAGE.replace("a+/=", &"x".repeat(2_049)), 0)).await;
+    assert!(matches!(result, Err(BoxliteError::Internal(_))));
+}
+
+#[tokio::test]
+async fn list_limits_individual_pages_and_the_combined_body_size() {
+    const MAX: usize = 16 * 1024 * 1024;
+    for (last, excess) in [(5, 0), (5, 1), (2, 1)] {
+        let result = list_pages(last, |n| {
+            let size = match (last, n) {
+                (2, 1) => 1024,
+                (2, 2) => MAX + excess,
+                (5, 4) => MAX - 1024,
+                (5, 5) => 1024 + excess,
+                _ => MAX,
+            };
+            let next = if n == last {
+                String::new()
+            } else {
+                n.to_string()
+            };
+            let mut body = PAGE.replace("a+/=", &next);
+            body.extend(std::iter::repeat_n(' ', size - body.len()));
+            (body, 0)
+        })
+        .await;
+        if excess == 0 {
+            assert_eq!(result.unwrap().len(), last);
+        } else {
+            assert!(matches!(result, Err(BoxliteError::ResourceExhausted(_))));
+        }
+    }
+}
+
+#[tokio::test]
+async fn list_deadline_spans_requests_that_individually_finish_in_time() {
+    for seconds in [19, 21] {
+        let result = list_pages(15, |n| {
+            if n == 15 {
+                (PAGE.replace("a+/=", ""), seconds)
+            } else {
+                (PAGE.replace("a+/=", &n.to_string()), 20)
+            }
+        })
+        .await;
+        if seconds == 19 {
+            assert_eq!(result.unwrap().len(), 15);
+        } else {
+            assert!(
+                matches!(result, Err(BoxliteError::Network(message)) if message.contains("listing"))
+            );
+        }
+    }
+}
+
+// Generate one response at a time so that large lists never require a second
+// copy of the full dataset. Advance time only after receiving a real request.
+async fn list_pages(
+    expected: usize,
+    page: impl Fn(usize) -> (String, u64),
+) -> BoxliteResult<Vec<crate::SecretMetadata>> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let handle = store(listener.local_addr().unwrap().port());
+    let mut count = 0;
+    let server = async {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            count += 1;
+            assert!(count <= expected, "unexpected extra request");
+            let (body, seconds) = page(count);
+            if seconds > 0 {
+                tokio::time::pause();
+                tokio::time::advance(std::time::Duration::from_secs(seconds)).await;
+                tokio::time::resume();
+            }
+            reply(&mut socket, 200, &body).await;
+        }
+    };
+    let result = tokio::select! {
+        result = handle.list() => result,
+        () = server => unreachable!(),
+    };
+    assert_eq!(count, expected);
+    result
+}
+
+#[tokio::test]
 async fn secret_management_requires_an_authenticated_safe_endpoint() {
     for url in [
         "http://example.org",

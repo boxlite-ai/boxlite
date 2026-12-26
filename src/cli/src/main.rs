@@ -166,6 +166,7 @@ async fn run_cli(mut cli: Cli) -> i32 {
         cli::Commands::Context(args) => contexts::execute(args, &global).map(|_| 0),
         cli::Commands::Volume(args) => commands::volume::execute(args, &global).await.map(|_| 0),
         cli::Commands::Domain(args) => commands::domain::execute(args, &global).await.map(|_| 0),
+        cli::Commands::Secret(args) => commands::secret::execute(args, &global).await.map(|_| 0),
         // Handled in main() before tokio; never reaches run_cli
         cli::Commands::Completion(_) => {
             unreachable!("completion subcommand is handled before tokio in main()")

@@ -1,4 +1,7 @@
 //! Platform requests preserve response bytes and scope credentials to the selected organization.
+#[path = "api/secrets.rs"]
+mod secrets;
+
 use assert_cmd::Command;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
