@@ -24,7 +24,7 @@ mod types;
 pub use items::{
     AgentFileChange, AgentFileChangeKind, AgentItem, AgentItemError, AgentItemKind, AgentItemPage,
     AgentItemStatus, AgentPage, AgentPageOptions, AgentPlanEntry, AgentPlanStatus, AgentSummary,
-    AgentToolCall, AgentToolKind,
+    AgentToolCall, AgentToolKind, AgentTurnSummary,
 };
 pub use types::*;
 

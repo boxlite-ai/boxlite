@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! state ─► thread/read (no turns) ─► active? ─► thread/turns/list, limit 1
-//! items ─► thread/items/list ─ refused ─► thread/read (all turns)
+//! items ─► thread/items/list ─► thread/read (no turns) ─► thread/turns/list
+//!                    └─ refused ─► thread/read (all turns)
 //! list  ─► thread/list, root conversations only
 //! ```
 
@@ -16,7 +17,7 @@ use crate::agents::items::{PageBuilder, bounded_id, carried_cursor, invalid_page
 use crate::agents::{
     AgentFileChange, AgentFileChangeKind, AgentItem, AgentItemError, AgentItemKind, AgentItemPage,
     AgentItemStatus, AgentPage, AgentPageOptions, AgentState, AgentStatus, AgentSummary,
-    AgentToolCall, AgentToolKind, Agents,
+    AgentToolCall, AgentToolKind, AgentTurnStatus, Agents,
 };
 use crate::{BoxliteError, BoxliteResult};
 
@@ -27,6 +28,8 @@ const NATIVE_PAGE: usize = 50;
 /// so a read with a small page size still finds the record its token names, and
 /// passes records that carry no item.
 const MAX_NATIVE_RECORDS: usize = 1000;
+/// Turns one `items` read may look through for the ones on its page.
+const MAX_NATIVE_TURNS: usize = 1000;
 /// Root conversations, however they were started. Without a filter Codex lists
 /// interactive sources only.
 const ROOT_SOURCES: [&str; 5] = ["cli", "vscode", "exec", "appServer", "unknown"];
@@ -38,16 +41,7 @@ impl Session {
     /// interactive requests, so `requests` is always empty. Codex queues no
     /// turn either: a queued Send waits in BoxLite until the thread is idle.
     pub(super) async fn read_state(&self) -> BoxliteResult<AgentState> {
-        let params = json!({"threadId":self.thread,"includeTurns":false});
-        let reply = self.client.read("thread/read", params).await?;
-        if reply["thread"]["id"] != self.thread {
-            return Err(invalid("thread identity mismatch"));
-        }
-        let status = match protocol::field(&reply["thread"]["status"], "type")? {
-            "active" => AgentStatus::Busy,
-            "idle" | "notLoaded" => AgentStatus::Ready,
-            _ => AgentStatus::Unknown,
-        };
+        let status = self.read_status().await?;
         let active_turn_id = if status == AgentStatus::Busy {
             self.newest_open_turn().await?
         } else {
@@ -64,15 +58,30 @@ impl Session {
         })
     }
 
+    async fn read_status(&self) -> BoxliteResult<AgentStatus> {
+        let params = json!({"threadId":self.thread,"includeTurns":false});
+        let reply = self.client.read("thread/read", params).await?;
+        if reply["thread"]["id"] != self.thread {
+            return Err(invalid("thread identity mismatch"));
+        }
+        thread_status(&reply["thread"])
+    }
+
+    /// One page of turns without their items, newest first.
+    async fn turns_page(&self, cursor: Option<&str>, limit: usize) -> BoxliteResult<Value> {
+        let params = json!({
+            "threadId": self.thread, "cursor": cursor, "limit": limit,
+            "sortDirection": "desc", "itemsView": "notLoaded",
+        });
+        self.client.read("thread/turns/list", params).await
+    }
+
     /// The turn an active thread is running, by the ID its items carry, or
     /// `None` when Codex cannot page this thread's turns. The whole-thread read
     /// is no fallback: its size has no bound, and overflowing the frame limit
     /// ends the shared connection.
     async fn newest_open_turn(&self) -> BoxliteResult<Option<String>> {
-        let params = json!({
-            "threadId": self.thread, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded",
-        });
-        let reply = match self.client.read("thread/turns/list", params).await {
+        let reply = match self.turns_page(None, 1).await {
             Err(BoxliteError::Unsupported(_)) => return Ok(None),
             reply => reply?,
         };
@@ -115,10 +124,48 @@ impl Session {
     }
 
     async fn read_item_page(&self, options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
-        match self.read_paged_items(options).await {
-            Err(BoxliteError::Unsupported(_)) => self.read_whole_thread(options).await,
-            page => page,
+        let mut page = match self.read_paged_items(options).await {
+            Err(BoxliteError::Unsupported(_)) => return self.read_whole_thread(options).await,
+            page => page?,
+        };
+        self.settle_turns(&mut page).await?;
+        Ok(page)
+    }
+
+    /// Find how the page's turns stand; one behind the bound stays unknown.
+    ///
+    /// The status is read between the items and the turns. A turn with items
+    /// that is not running by then has ended, so the turns read shows how.
+    async fn settle_turns(&self, page: &mut AgentItemPage) -> BoxliteResult<()> {
+        let mut missing = page.turns.len();
+        if missing == 0 {
+            return Ok(());
         }
+        let mut status = Some(self.read_status().await?);
+        let mut cursor = None;
+        for _ in 0..MAX_NATIVE_TURNS / NATIVE_PAGE {
+            let reply = match self.turns_page(cursor.as_deref(), NATIVE_PAGE).await {
+                Err(BoxliteError::Unsupported(_)) => return Ok(()),
+                reply => reply?,
+            };
+            let turns = reply["data"]
+                .as_array()
+                .ok_or_else(|| invalid("missing turn page"))?;
+            if turns.len() > NATIVE_PAGE {
+                return Err(invalid("oversized turn page"));
+            }
+            for turn in turns {
+                missing -= usize::from(settle_turn(page, turn, status.take())?);
+                if missing == 0 {
+                    return Ok(());
+                }
+            }
+            match reply["nextCursor"].as_str() {
+                Some(next) if !turns.is_empty() => cursor = Some(carried_cursor(next)?),
+                _ => return Ok(()),
+            }
+        }
+        Ok(())
     }
 
     async fn read_paged_items(&self, options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
@@ -167,18 +214,24 @@ impl Session {
         let turns = reply["thread"]["turns"]
             .as_array()
             .ok_or_else(|| invalid("missing turns"))?;
-        for turn in turns.iter().rev() {
+        'turns: for turn in turns.iter().rev() {
             // Once per turn: its items may be many and its ID long.
             let id = bounded_id(protocol::field(turn, "id")?);
             for item in turn["items"].as_array().into_iter().flatten().rev() {
                 offer(&mut page, None, &id, item)?;
                 if page.is_full() {
-                    // An empty last page is cheaper than searching for older items.
-                    return page.finish(true);
+                    break 'turns;
                 }
             }
         }
-        page.finish(false)
+        // An empty last page is cheaper than searching for older items.
+        let more = page.is_full();
+        let mut page = page.finish(more)?;
+        let mut status = Some(thread_status(&reply["thread"])?);
+        for turn in turns.iter().rev() {
+            settle_turn(&mut page, turn, status.take())?;
+        }
+        Ok(page)
     }
 }
 
@@ -226,6 +279,39 @@ pub(super) async fn list_threads(
             .map(carried_cursor)
             .transpose()?,
     })
+}
+
+fn thread_status(thread: &Value) -> BoxliteResult<AgentStatus> {
+    Ok(match protocol::field(&thread["status"], "type")? {
+        "active" => AgentStatus::Busy,
+        "idle" | "notLoaded" => AgentStatus::Ready,
+        _ => AgentStatus::Unknown,
+    })
+}
+
+/// Settle the page's turn that this native one describes, if it has one.
+/// `newest` is the thread's status when this is its newest turn, the only one
+/// that can still run. Codex can show that turn as interrupted before the
+/// first model response, so an active thread overrules it.
+fn settle_turn(
+    page: &mut AgentItemPage,
+    native: &Value,
+    newest: Option<AgentStatus>,
+) -> BoxliteResult<bool> {
+    use AgentTurnStatus::{Cancelled, Completed, Failed, Running, Unknown};
+    let id = bounded_id(protocol::field(native, "id")?);
+    let Some(turn) = page.turns.iter_mut().find(|turn| turn.id == id) else {
+        return Ok(false);
+    };
+    let status = match (native["status"].as_str(), newest) {
+        (Some("completed"), _) => Completed,
+        (Some("failed"), _) => Failed,
+        (Some("inProgress" | "interrupted"), Some(AgentStatus::Busy)) => Running,
+        (Some("interrupted"), _) => Cancelled,
+        _ => Unknown,
+    };
+    turn.settle(status, Some(protocol::failure(&native["error"])));
+    Ok(true)
 }
 
 /// Offer one native item of the turn with this already bounded ID.

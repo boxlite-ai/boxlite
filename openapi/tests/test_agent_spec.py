@@ -160,6 +160,8 @@ class AgentSpecTest(unittest.TestCase):
                 self.assertEqual(set(SCHEMAS[schema]["properties"]), set(record))
                 validate(schema, record)
 
+        for turn in records["items"]["turns"]:
+            self.assertEqual(set(SCHEMAS["AgentTurnSummary"]["properties"]), set(turn))
         for item in records["items"]["items"]:
             self.assertEqual(set(SCHEMAS["AgentItem"]["properties"]), set(item))
             if item["tool"]:
