@@ -1391,11 +1391,11 @@ where
                         "app snapshot restore failed ({err}) and jailed cgroup reap verification failed ({reap_err})"
                     ))));
                 }
-                if let Err(db_err) = box_manager.set_container_id(box_id, None) {
+                if let Err(db_err) = box_manager.clear_app_restore_launch(box_id) {
                     tracing::warn!(
                         box_id = %box_id,
                         error = %db_err,
-                        "Failed to clear app snapshot container_id after stopped restore attempt"
+                        "Failed to clear app snapshot launch metadata after stopped restore attempt"
                     );
                 }
                 guard.clear_preserve_unstopped_vm_on_stop_failure();
@@ -1453,6 +1453,12 @@ where
                     reap_error = %reap_err,
                     "Failed to verify jailed app snapshot restore cgroup is empty after stop; aborting without cold-boot fallback"
                 );
+                {
+                    let mut ctx_guard = ctx.lock().await;
+                    let _ = ctx_guard.guard.take_vm();
+                    ctx_guard.guard.mark_preserve_unstopped_vm_on_stop_failure();
+                    ctx_guard.guard.record_unstopped_restore_pid(pid);
+                }
                 return RestoreFailure::StopFailed(BoxliteError::Engine(format!(
                     "app snapshot restore failed ({ready_err}) and jailed cgroup reap verification failed ({reap_err})"
                 )));
@@ -1464,11 +1470,11 @@ where
                     .guard
                     .clear_preserve_unstopped_vm_on_stop_failure();
             }
-            if let Err(db_err) = box_manager.set_container_id(box_id, None) {
+            if let Err(db_err) = box_manager.clear_app_restore_launch(box_id) {
                 tracing::warn!(
                     box_id = %box_id,
                     error = %db_err,
-                    "Failed to clear app snapshot container_id after readiness failure stop"
+                    "Failed to clear app snapshot launch metadata after readiness failure stop"
                 );
             }
             remove_file_ignore_not_found(disk_path);
@@ -1610,11 +1616,11 @@ async fn try_restore_from_app_template(
                 before_write_ran = true;
                 ctx_guard.guard.mark_preserve_unstopped_vm_on_stop_failure();
                 ctx_guard.guard.record_unstopped_restore_pid(pid);
-                spawn
-                    .inputs
-                    .runtime
-                    .box_manager
-                    .set_container_id(spawn.box_id, Some(&restored_cid))?;
+                spawn.inputs.runtime.box_manager.record_app_restore_launch(
+                    spawn.box_id,
+                    &restored_cid,
+                    spawn.base_disk.resolved_image.as_ref(),
+                )?;
                 Ok(())
             })
             .await;
@@ -1704,10 +1710,10 @@ async fn fallback_from_failed_restore(
         .inputs
         .runtime
         .box_manager
-        .set_container_id(spawn.box_id, None)
+        .clear_app_restore_launch(spawn.box_id)
         .map_err(|e| {
             BoxliteError::Database(format!(
-                "failed to clear app snapshot container_id before cold fallback for {}: {e}",
+                "failed to clear app snapshot launch metadata before cold fallback for {}: {e}",
                 spawn.box_id
             ))
         })?;
@@ -1798,6 +1804,17 @@ async fn spawn_vm(
     config: InstanceSpec,
     inputs: &VmmSpawnInputs,
 ) -> BoxliteResult<VmHandle> {
+    // Clear any stale template container_id override before launching a cold
+    // VM so a crash prior to committing Running cannot adopt the old override.
+    // Formal checkpoint restore bypasses `spawn_vm` and preserves its CID.
+    match inputs.runtime.box_manager.set_container_id(box_id, None) {
+        Ok(()) => {}
+        // Synthetic unit-test contexts do not always seed a DB row.
+        #[cfg(test)]
+        Err(BoxliteError::NotFound(_)) => {}
+        Err(err) => return Err(err),
+    }
+
     #[cfg(test)]
     if let Ok(result) = tests::START_VM.try_with(|start| start(&config)) {
         result?;
@@ -2716,6 +2733,14 @@ mod tests {
         })
         .unwrap();
 
+        let restored_cid = ContainerID::new();
+        let resolved_image_b = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    .to_string(),
+            total_layer_size: 4096,
+        };
+
         let seed = |cid: &ContainerID| {
             let box_id = BoxIDMint::mint();
             let layout = BoxFilesystemLayout::new(
@@ -2741,16 +2766,14 @@ mod tests {
                 .unwrap();
             runtime
                 .box_manager
-                .set_container_id(&box_id, Some(cid))
+                .record_app_restore_launch(&box_id, cid, Some(&resolved_image_b))
                 .unwrap();
             let disk_path = layout.disk_path();
             std::fs::write(&disk_path, b"disk-payload").unwrap();
             (box_id, layout, disk_path)
         };
 
-        let restored_cid = ContainerID::new();
-
-        // 1. StartError::Stopped after before_write with jailed reap failure -> StopFailed, keep disk/guard/cid.
+        // 1. StartError::Stopped after before_write with jailed reap failure -> StopFailed, keep disk/guard/launch metadata.
         let (box_id1, layout1, disk1) = seed(&restored_cid);
         let mut guard1 = CleanupGuard::new(runtime.clone(), box_id1.clone());
         guard1.set_layout(layout1);
@@ -2776,8 +2799,10 @@ mod tests {
         assert_eq!(state1.status, BoxStatus::Paused);
         assert_eq!(state1.pid, Some(11111));
         assert_eq!(state1.container_id.as_ref(), Some(&restored_cid));
+        assert_eq!(state1.rootfs_initialized, Some(true));
+        assert_eq!(state1.resolved_image.as_ref(), Some(&resolved_image_b));
 
-        // 2. StartError::Stopped after before_write with jailed reap success -> CanFallback, delete disk, clear cid.
+        // 2. StartError::Stopped after before_write with jailed reap success -> CanFallback, delete disk, reset launch metadata.
         let (box_id2, layout2, disk2) = seed(&restored_cid);
         let mut guard2 = CleanupGuard::new(runtime.clone(), box_id2.clone());
         guard2.set_layout(layout2);
@@ -2800,10 +2825,20 @@ mod tests {
         assert!(!disk2.exists());
         let state2 = runtime.box_manager.update_box(&box_id2).unwrap();
         assert_eq!(state2.container_id, None);
+        assert_eq!(state2.rootfs_initialized, Some(false));
+        assert_eq!(state2.resolved_image, None);
         guard2.disarm();
 
-        // 3. Readiness failure after vm.stop()==Ok with jailed reap failure -> StopFailed, keep disk/guard/cid.
+        // 3. Readiness failure after vm.stop()==Ok with jailed reap failure while guard holds
+        //    the stopped launcher VmHandle -> take_vm() prevents CleanupGuard from downgrading to Failed.
         let (box_id3, layout3, disk3) = seed(&restored_cid);
+        let (mut child3, vm3) =
+            crate::vmm::controller::stand_in_shim(&layout3, &box_id3, VmmKind::Native);
+        let child3_pid = child3.id();
+        // Simulate the outer launcher exiting (vm.stop() returned Ok(())) while a
+        // jailed descendant remains alive in the cgroup (verify_cgroup_empty returns Err).
+        let _ = child3.kill();
+        let _ = child3.wait();
         let mut init_ctx3 = InitPipelineContext::new(
             BoxConfig {
                 id: box_id3.clone(),
@@ -2822,8 +2857,9 @@ mod tests {
             None,
         );
         init_ctx3.guard.set_layout(layout3);
+        init_ctx3.guard.set_vm(vm3);
         init_ctx3.guard.mark_preserve_unstopped_vm_on_stop_failure();
-        init_ctx3.guard.record_unstopped_restore_pid(33333);
+        init_ctx3.guard.record_unstopped_restore_pid(child3_pid);
         let ctx3 = std::sync::Arc::new(tokio::sync::Mutex::new(init_ctx3));
         let fail3 = finish_app_restore_ready_failure_with_reap(
             &runtime.box_manager,
@@ -2832,7 +2868,7 @@ mod tests {
             &ctx3,
             BoxliteError::Engine("ready timeout".into()),
             Ok(()),
-            33333,
+            child3_pid,
             true,
             |_id, _timeout| async { Err(BoxliteError::InvalidState("cgroup busy".into())) },
         )
@@ -2842,10 +2878,12 @@ mod tests {
         let _ = ctx3.lock().await.guard.cleanup().await;
         let state3 = runtime.box_manager.update_box(&box_id3).unwrap();
         assert_eq!(state3.status, BoxStatus::Paused);
-        assert_eq!(state3.pid, Some(33333));
+        assert_eq!(state3.pid, Some(child3_pid));
         assert_eq!(state3.container_id.as_ref(), Some(&restored_cid));
+        assert_eq!(state3.rootfs_initialized, Some(true));
+        assert_eq!(state3.resolved_image.as_ref(), Some(&resolved_image_b));
 
-        // 4. Readiness failure after vm.stop()==Ok with jailed reap success -> CanFallback, delete disk, clear cid.
+        // 4. Readiness failure after vm.stop()==Ok with jailed reap success -> CanFallback, delete disk, reset launch metadata.
         let (box_id4, layout4, disk4) = seed(&restored_cid);
         let mut init_ctx4 = InitPipelineContext::new(
             BoxConfig {
@@ -2884,6 +2922,242 @@ mod tests {
         assert!(!disk4.exists());
         let state4 = runtime.box_manager.update_box(&box_id4).unwrap();
         assert_eq!(state4.container_id, None);
+        assert_eq!(state4.rootfs_initialized, Some(false));
+        assert_eq!(state4.resolved_image, None);
         ctx4.lock().await.guard.disarm();
+    }
+
+    #[tokio::test]
+    async fn cold_restart_clears_stale_template_container_id_before_spawn_while_checkpoint_restore_preserves_it()
+     {
+        use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
+        use crate::litebox::state::BoxState;
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::layout::FsLayoutConfig;
+        use crate::runtime::options::BoxliteOptions;
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use crate::runtime::types::BoxStatus;
+        use chrono::Utc;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir.path().join("home"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Stopped box carrying a stale template container_id override.
+        let cold_id = BoxIDMint::mint();
+        let cold_layout = BoxFilesystemLayout::new(
+            dir.path().join(cold_id.as_str()),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        cold_layout.prepare().unwrap();
+        let original_cid = ContainerID::new();
+        let stale_template_cid = ContainerID::new();
+        let cold_config = BoxConfig {
+            id: cold_id.clone(),
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: original_cid.clone(),
+            },
+            options: BoxOptions {
+                network: crate::runtime::options::NetworkSpec::Disabled,
+                ..Default::default()
+            },
+            engine_kind: VmmKind::Native,
+            box_home: cold_layout.root().to_path_buf(),
+        };
+        let mut cold_state = BoxState::new();
+        cold_state.set_status(BoxStatus::Stopped);
+        cold_state.container_id = Some(stale_template_cid);
+        runtime
+            .box_manager
+            .add_box(&cold_config, &cold_state)
+            .unwrap();
+
+        let disk_path = cold_layout.disk_path();
+        std::fs::write(&disk_path, b"cold-disk").unwrap();
+        let inputs = VmmSpawnInputs {
+            outbound_policy: None,
+            options: cold_config.options.clone(),
+            layout: cold_layout.clone(),
+            container_image_config: Some(ContainerImageConfig::default()),
+            prepared_kernel: None,
+            boot_assets_deferred: false,
+            container_disk_path: disk_path,
+            container_base_disk: None,
+            container_id: original_cid.clone(),
+            engine_kind: VmmKind::Native,
+            runtime: runtime.clone(),
+            reuse_rootfs: true,
+            checkpoint_restore: false,
+            checkpoint_restore_guest_rootfs: None,
+            never_started: false,
+            auto_start: true,
+            skip_app_snapshot: false,
+        };
+        let (spec, _, _, _, _, _) = build_config(&cold_id, &inputs, None).await.unwrap();
+        // Simulate crash right after detached cold-start shim launch (before Running commit).
+        START_VM
+            .scope(|_| Ok(()), spawn_vm(&cold_id, spec, &inputs))
+            .await
+            .unwrap();
+        let mut recovered = runtime.box_manager.update_box(&cold_id).unwrap();
+        assert_eq!(
+            recovered.container_id, None,
+            "cold spawn must clear stale template container_id before launching VM"
+        );
+        recovered.adopt_recovered_shim(77777);
+        assert_eq!(recovered.status, BoxStatus::Running);
+        assert_eq!(recovered.container_id, None);
+
+        // 2. Formal checkpoint restore bypasses spawn_vm and preserves its container_id.
+        let ckpt_id = BoxIDMint::mint();
+        let ckpt_layout = BoxFilesystemLayout::new(
+            dir.path().join(ckpt_id.as_str()),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        ckpt_layout.prepare().unwrap();
+        let ckpt_cid = ContainerID::new();
+        let ckpt_config = BoxConfig {
+            id: ckpt_id.clone(),
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ckpt_cid.clone(),
+            },
+            options: BoxOptions::default(),
+            engine_kind: VmmKind::Native,
+            box_home: ckpt_layout.root().to_path_buf(),
+        };
+        let mut ckpt_state = BoxState::new();
+        ckpt_state.set_status(BoxStatus::Paused);
+        ckpt_state.container_id = Some(ckpt_cid.clone());
+        ckpt_state.pending_memory_restore = true;
+        runtime
+            .box_manager
+            .add_box(&ckpt_config, &ckpt_state)
+            .unwrap();
+
+        let mut ckpt_ctx =
+            InitPipelineContext::new(ckpt_config, runtime.clone(), false, false, None);
+        ckpt_ctx.layout = Some(ckpt_layout);
+        ckpt_ctx.checkpoint_restore = true;
+        ckpt_ctx.guard.disarm();
+        let err = Box::new(VmmSpawnTask)
+            .run(std::sync::Arc::new(tokio::sync::Mutex::new(ckpt_ctx)))
+            .await
+            .expect_err("missing checkpoint disk fails before launch");
+        assert!(matches!(err, BoxliteError::Storage(_)));
+        let ckpt_after = runtime.box_manager.update_box(&ckpt_id).unwrap();
+        assert_eq!(
+            ckpt_after.container_id.as_ref(),
+            Some(&ckpt_cid),
+            "formal checkpoint restore must preserve container_id"
+        );
+    }
+
+    #[tokio::test]
+    async fn app_restore_launch_state_persists_before_ready_and_resets_on_confirmed_stop() {
+        use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
+        use crate::litebox::init::types::CleanupGuard;
+        use crate::litebox::state::BoxState;
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::layout::FsLayoutConfig;
+        use crate::runtime::options::BoxliteOptions;
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use crate::runtime::types::BoxStatus;
+        use chrono::Utc;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir.path().join("home"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let restored_cid = ContainerID::new();
+        let resolved_image_b = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    .to_string(),
+            total_layer_size: 8192,
+        };
+
+        let make_box = || {
+            let box_id = BoxIDMint::mint();
+            let layout = BoxFilesystemLayout::new(
+                dir.path().join(box_id.as_str()),
+                FsLayoutConfig::without_bind_mount(),
+                false,
+            );
+            layout.prepare().unwrap();
+            let config = BoxConfig {
+                id: box_id.clone(),
+                name: None,
+                created_at: Utc::now(),
+                container: ContainerRuntimeConfig {
+                    id: ContainerID::new(),
+                },
+                options: BoxOptions::default(),
+                engine_kind: VmmKind::Native,
+                box_home: layout.root().to_path_buf(),
+            };
+            runtime
+                .box_manager
+                .add_box(&config, &BoxState::new())
+                .unwrap();
+            runtime
+                .box_manager
+                .record_app_restore_launch(&box_id, &restored_cid, Some(&resolved_image_b))
+                .unwrap();
+            (box_id, layout)
+        };
+
+        // (a) Before Ready crash adoption preserves container_id + rootfs_initialized + resolved_image.
+        let (box_a, _layout_a) = make_box();
+        let mut recovered = runtime.box_manager.update_box(&box_a).unwrap();
+        assert_eq!(recovered.container_id.as_ref(), Some(&restored_cid));
+        assert_eq!(recovered.rootfs_initialized, Some(true));
+        assert_eq!(recovered.resolved_image.as_ref(), Some(&resolved_image_b));
+        recovered.adopt_recovered_shim(88888);
+        assert_eq!(recovered.status, BoxStatus::Running);
+        assert_eq!(recovered.container_id.as_ref(), Some(&restored_cid));
+        assert_eq!(recovered.rootfs_initialized, Some(true));
+        assert_eq!(recovered.resolved_image.as_ref(), Some(&resolved_image_b));
+
+        // (b) clear_app_restore_launch atomically resets all three fields.
+        runtime
+            .box_manager
+            .clear_app_restore_launch(&box_a)
+            .unwrap();
+        let cleared = runtime.box_manager.update_box(&box_a).unwrap();
+        assert_eq!(cleared.container_id, None);
+        assert_eq!(cleared.rootfs_initialized, Some(false));
+        assert_eq!(cleared.resolved_image, None);
+
+        // (c) CleanupGuard with stopped == true and preserve_unstopped_vm_on_stop_failure
+        //     clears all three fields even when guard recorded rootfs_initialized / resolved_image.
+        let (box_b, layout_b) = make_box();
+        let (mut child_b, vm_b) =
+            crate::vmm::controller::stand_in_shim(&layout_b, &box_b, VmmKind::Native);
+        let _ = child_b.kill();
+        let _ = child_b.wait();
+        let mut guard_b = CleanupGuard::new(runtime.clone(), box_b.clone());
+        guard_b.set_layout(layout_b);
+        guard_b.set_vm(vm_b);
+        guard_b.mark_preserve_unstopped_vm_on_stop_failure();
+        guard_b.mark_rootfs_initialized();
+        guard_b.set_resolved_image(Some(resolved_image_b));
+        let _ = guard_b.cleanup().await;
+        let failed = runtime.box_manager.update_box(&box_b).unwrap();
+        assert_eq!(failed.status, BoxStatus::Failed);
+        assert_eq!(failed.container_id, None);
+        assert_eq!(failed.rootfs_initialized, Some(false));
+        assert_eq!(failed.resolved_image, None);
     }
 }

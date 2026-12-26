@@ -556,15 +556,24 @@ impl CleanupPayload {
                     state.set_status(crate::runtime::types::BoxStatus::Paused);
                     state.set_pid(paused_pid);
                     state.error_reason = Some(reason.to_owned());
+                    state.record_resolved_image(self.resolved_image.take());
+                    if self.rootfs_initialized {
+                        state.rootfs_initialized = Some(true);
+                    }
                 } else {
                     if stopped && self.preserve_unstopped_vm_on_stop_failure {
                         state.container_id = None;
+                        state.rootfs_initialized = Some(false);
+                        state.resolved_image = None;
+                        self.resolved_image = None;
+                        self.rootfs_initialized = false;
+                    } else {
+                        state.record_resolved_image(self.resolved_image.take());
+                        if self.rootfs_initialized {
+                            state.rootfs_initialized = Some(true);
+                        }
                     }
                     state.mark_failed(reason);
-                }
-                state.record_resolved_image(self.resolved_image.take());
-                if self.rootfs_initialized {
-                    state.rootfs_initialized = Some(true);
                 }
                 match runtime.box_manager.save_box(&self.box_id, &state) {
                     Ok(()) => Some(state),

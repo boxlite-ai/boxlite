@@ -319,16 +319,20 @@ type KeyWithKernelDigests = (String, Option<BootAssetsDigests>);
 /// `(kernel_sha256, initramfs_sha256)` digests hashed into the key when a
 /// custom kernel is present.
 #[cfg_attr(
-    not(all(feature = "native", target_os = "linux", target_arch = "x86_64")),
+    not(any(
+        test,
+        all(feature = "native", target_os = "linux", target_arch = "x86_64")
+    )),
     allow(dead_code)
 )]
 pub(crate) async fn compute_app_template_key_and_kernel_digests(
     parts: AppTemplateKeyParts,
+    #[cfg(test)] shim_path_override: Option<PathBuf>,
 ) -> BoxliteResult<KeyWithKernelDigests> {
     compute_app_template_key_from_parts_inner(
         parts,
         #[cfg(test)]
-        None,
+        shim_path_override,
     )
     .await
 }
@@ -338,7 +342,7 @@ pub(crate) async fn compute_app_template_key_from_parts_with_shim(
     parts: AppTemplateKeyParts,
     shim_path_override: Option<PathBuf>,
 ) -> BoxliteResult<String> {
-    compute_app_template_key_from_parts_inner(parts, shim_path_override)
+    compute_app_template_key_and_kernel_digests(parts, shim_path_override)
         .await
         .map(|(key, _)| key)
 }

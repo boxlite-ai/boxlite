@@ -456,6 +456,50 @@ impl BoxStore {
         Ok(())
     }
 
+    /// Atomically record app-snapshot restore launch metadata (`container_id`,
+    /// `rootfs_initialized = true`, and `resolved_image` when present) before
+    /// launching the detached restore shim.
+    pub fn record_app_restore_launch(
+        &self,
+        box_id: &str,
+        container_id: &crate::runtime::types::ContainerID,
+        resolved_image: Option<&crate::images::ResolvedImage>,
+    ) -> BoxliteResult<()> {
+        let changed = match resolved_image {
+            Some(img) => {
+                let image_json = serde_json::to_string(img).map_err(|e| {
+                    BoxliteError::Database(format!("Failed to serialize resolved_image: {e}"))
+                })?;
+                db_err!(self.db.conn().execute(
+                    "UPDATE box_state SET json = json_set(json, '$.container_id', ?1, '$.rootfs_initialized', json('true'), '$.resolved_image', json(?2)) WHERE id = ?3",
+                    params![container_id.as_str(), image_json, box_id],
+                ))?
+            }
+            None => db_err!(self.db.conn().execute(
+                "UPDATE box_state SET json = json_set(json, '$.container_id', ?1, '$.rootfs_initialized', json('true')) WHERE id = ?2",
+                params![container_id.as_str(), box_id],
+            ))?,
+        };
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Atomically reset app-snapshot restore launch metadata (`container_id`,
+    /// `rootfs_initialized`, and `resolved_image`) after confirmed stop and
+    /// disk removal ahead of cold-boot fallback.
+    pub fn clear_app_restore_launch(&self, box_id: &str) -> BoxliteResult<()> {
+        let changed = db_err!(self.db.conn().execute(
+            "UPDATE box_state SET json = json_set(json, '$.container_id', json('null'), '$.rootfs_initialized', json('false'), '$.resolved_image', json('null')) WHERE id = ?1",
+            params![box_id],
+        ))?;
+        if changed == 0 {
+            return Err(BoxliteError::NotFound(box_id.to_string()));
+        }
+        Ok(())
+    }
+
     /// Save a completed resize target in box state.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn update_disk_size(&self, box_id: &str, disk_size_gb: u64) -> BoxliteResult<()> {
