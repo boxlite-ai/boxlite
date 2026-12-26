@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { withQueryState } from '@/pages/tests/withQueryState'
 import { BoxliteError } from '@/api/errors'
 import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 import React, { act } from 'react'
@@ -126,7 +127,7 @@ async function renderCatalog() {
   document.body.appendChild(host)
   const created = createRoot(host)
   root = created
-  await act(async () => created.render(React.createElement(MemoryRouter, null, React.createElement(ImageCatalog))))
+  await act(async () => created.render(React.createElement(MemoryRouter, null, withQueryState(<ImageCatalog />))))
 }
 
 function buttonWithTitle(prefix: string) {

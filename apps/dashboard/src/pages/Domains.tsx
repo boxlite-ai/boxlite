@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { useResourceFilter } from '@/hooks/useResourceFilter'
 import { QuotaTicks } from '@/components/QuotaTicks'
 import { TechnicalText } from '@/components/TechnicalText'
 import { DomainResourceIcon } from '@/components/ResourceStateIcon'
@@ -53,7 +54,7 @@ function OrganizationDomains({
   const queryClient = useQueryClient()
   const [open, setOpen] = useState(false)
   const [name, setName] = useState('')
-  const [filter, setFilter] = useState('')
+  const [filter, setFilter] = useResourceFilter()
   const query = useQuery({
     queryKey: queryKeys.domains.list(organizationId),
     queryFn: () => api.listDomains(organizationId),

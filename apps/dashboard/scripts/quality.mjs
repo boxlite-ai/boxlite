@@ -9,6 +9,7 @@ import { preview } from 'vite'
 import { auditDevice, fleetUrl } from './lighthouse.mjs'
 import { checkInspectorFocus } from './tests/box-focus.mjs'
 import { checkPanelRetry } from './tests/box-retry.mjs'
+import { checkFilterLinks } from './tests/filter-links.mjs'
 
 const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('../../dist/dashboard-quality/', import.meta.url))
@@ -441,6 +442,7 @@ try {
     await checkAccountEntry(browser)
     await checkSidebar(browser)
     await checkMobileRoutes(browser)
+    await checkFilterLinks(browser, 'http://127.0.0.1:4173/dashboard/')
     await checkInspectorFocus(browser, fleetUrl)
     for (const width of [1280, 375]) {
       for (const theme of ['light', 'dark']) await checkView(browser, width, theme)

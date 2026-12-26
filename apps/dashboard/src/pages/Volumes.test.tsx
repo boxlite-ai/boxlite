@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { withQueryState } from '@/pages/tests/withQueryState'
 import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 import { BoxliteError } from '@/api/errors'
 import { act } from 'react'
@@ -201,13 +202,13 @@ describe('Volumes row action "New Box"', () => {
   it('retains cached volumes and disables retry only while refreshing', () => {
     renderPage()
     state.error = new Error('refresh failed')
-    act(() => root!.render(<Volumes />))
+    act(() => root!.render(withQueryState(<Volumes />)))
     expect(document.body.textContent).toContain(READY_VOLUME.name)
     const retry = rowAction('Retry') as HTMLButtonElement
     expect(retry).toBeDefined()
     expect(retry.disabled).toBe(false)
     state.fetching = true
-    act(() => root!.render(<Volumes />))
+    act(() => root!.render(withQueryState(<Volumes />)))
     expect(document.body.textContent).toContain(READY_VOLUME.name)
     expect(retry.disabled).toBe(true)
   })
@@ -217,7 +218,7 @@ describe('Volumes row action "New Box"', () => {
     document.body.appendChild(host)
     act(() => {
       root = createRoot(host)
-      root.render(<Volumes />)
+      root.render(withQueryState(<Volumes />))
     })
   }
 
@@ -268,7 +269,7 @@ describe('Volumes row action "New Box"', () => {
     expect(document.body.textContent).not.toContain('No volumes yet')
     state.error = undefined
     state.loading = true
-    act(() => root!.render(<Volumes />))
+    act(() => root!.render(withQueryState(<Volumes />)))
     expect(document.querySelector('[role="status"]')?.textContent).toContain('Loading volumes')
     expect(document.body.textContent).not.toContain('No volume matches')
   })
@@ -457,7 +458,7 @@ describe('Volumes storage selection', () => {
     document.body.appendChild(host)
     act(() => {
       root = createRoot(host)
-      root.render(<Volumes />)
+      root.render(withQueryState(<Volumes />))
     })
   }
 

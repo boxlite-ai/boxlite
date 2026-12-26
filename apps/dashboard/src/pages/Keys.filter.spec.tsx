@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { withQueryState } from '@/pages/tests/withQueryState'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -47,7 +48,7 @@ const initialKeys = [...state.keys]
 
 /** Renders the real page and table with data provided at the query boundary. */
 async function render() {
-  await act(async () => root.render(<Keys />))
+  await act(async () => root.render(withQueryState(<Keys />)))
 }
 
 /** Enters a query through the visible filter's normal input event. */

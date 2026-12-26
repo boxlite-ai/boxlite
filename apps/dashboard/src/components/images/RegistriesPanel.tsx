@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { useResourceFilter } from '@/hooks/useResourceFilter'
 import {
   ResourceFilterEmptyState,
   ResourceEmptyState,
@@ -50,7 +51,7 @@ import { conflictBoxIds } from '@/lib/image-ref'
 import { cn } from '@/lib/utils'
 import { OrganizationRolePermissionsEnum, RegistryCredential } from '@boxlite-ai/api-client'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { useQueryState } from 'nuqs'
 import { toast } from 'sonner'
 
 /** Presets with instructions for obtaining a pull credential. */
@@ -173,8 +174,8 @@ function normalizePrefix(value: string): string {
  * nor test it, so the row shows what was given, not whether it still works.
  */
 export function RegistriesPanel() {
-  const [filter, setFilter] = useState('')
-  const [searchParams, setSearchParams] = useSearchParams()
+  const [filter, setFilter] = useResourceFilter()
+  const [connect, setConnect] = useQueryState('connect')
   const { selectedOrganization, organizationMembers, authenticatedUserHasPermission } = useSelectedOrganization()
   const { data: inventory, error: listError, isFetching, refetch } = useRegistriesQuery()
   const credentials = inventory ?? []
@@ -204,13 +205,13 @@ export function RegistriesPanel() {
 
   // A box's pull error links here with the host it failed on.
   useEffect(() => {
-    const host = searchParams.get('connect')?.trim().toLowerCase()
+    const host = connect?.trim().toLowerCase()
     if (host && canWrite && REGISTRY_HOSTNAME.test(host)) {
       setForm({ ...EMPTY_FORM, registryHost: host })
       setFormOpen(true)
-      setSearchParams({}, { replace: true })
+      void setConnect(null)
     }
-  }, [searchParams, canWrite, setSearchParams])
+  }, [connect, canWrite, setConnect])
 
   const membersById = useMemo(
     () => new Map(organizationMembers.map((member) => [member.userId, member.name || member.email])),

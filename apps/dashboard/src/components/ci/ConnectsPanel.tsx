@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { useResourceFilter } from '@/hooks/useResourceFilter'
 import { Fragment, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
@@ -62,7 +63,7 @@ export function ConnectsPanel() {
   const [editing, setEditing] = useState<CiSettings['connections'][number] | null>(null)
   const [editAllowPrivate, setEditAllowPrivate] = useState(false)
   const [expanded, setExpanded] = useState<string[]>([])
-  const [filter, setFilter] = useState('')
+  const [filter, setFilter] = useResourceFilter()
   const [connectionRevision, setConnectionRevision] = useState(0)
   const submitting = useRef(false)
   const hasInventory = settings.data !== undefined

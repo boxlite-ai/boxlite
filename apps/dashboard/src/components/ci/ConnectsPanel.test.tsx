@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { withQueryState } from '@/pages/tests/withQueryState'
 import { act, StrictMode } from 'react'
 import { createRoot, Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
@@ -100,9 +101,7 @@ describe('CI connects panel', () => {
       root.render(
         <StrictMode>
           <QueryClientProvider client={cache}>
-            <MemoryRouter initialEntries={[path]}>
-              <ConnectsPanel />
-            </MemoryRouter>
+            <MemoryRouter initialEntries={[path]}>{withQueryState(<ConnectsPanel />)}</MemoryRouter>
           </QueryClientProvider>
         </StrictMode>,
       )

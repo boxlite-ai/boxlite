@@ -1,4 +1,5 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { useResourceFilter } from '@/hooks/useResourceFilter'
 import { BoxResourceIcon } from '@/components/ResourceStateIcon'
 import { useEffect, useState } from 'react'
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -30,7 +31,12 @@ export function RunnersPanel() {
   const { selectedOrganization } = useSelectedOrganization()
   const organization = selectedOrganization!.id
   const [page, setPage] = useState(1)
-  const [filter, setFilter] = useState('')
+  const [filter, setFilter] = useResourceFilter(128)
+  const [previousFilter, setPreviousFilter] = useState(filter)
+  if (filter !== previousFilter) {
+    setPreviousFilter(filter)
+    setPage(1)
+  }
   const name = filter.trim()
   const runners = useQuery({
     queryKey: ['ci-runners', organization, name, page],
@@ -60,20 +66,13 @@ export function RunnersPanel() {
   }, [runners.data, runners.isPlaceholderData, page])
   const hasInventory = runners.data !== undefined
   const empty = hasInventory && !runners.isPlaceholderData && !runners.data.items.length
-  const clearFilter = () => {
-    setFilter('')
-    setPage(1)
-  }
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="resource-toolbar">
         <ResourceFilter
           label="Filter runners"
           value={filter}
-          onChange={(value) => {
-            setFilter(value)
-            setPage(1)
-          }}
+          onChange={setFilter}
           maxLength={128}
           disabled={runners.isPending}
           count={runners.isPending || runners.isPlaceholderData ? '…' : (runners.data?.total ?? '—')}
@@ -172,7 +171,7 @@ export function RunnersPanel() {
           ))}
         {empty &&
           (name ? (
-            <ResourceFilterEmptyState title={`No runners match “${name}”.`} onClear={clearFilter} />
+            <ResourceFilterEmptyState title={`No runners match “${name}”.`} onClear={() => setFilter('')} />
           ) : (
             <CiRunnerEmptyState />
           ))}

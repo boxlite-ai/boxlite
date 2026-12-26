@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { NuqsTestingAdapter } from 'nuqs/adapters/testing'
+import { screen } from '@testing-library/dom'
 import { act } from 'react'
 import { createRoot, Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -102,11 +104,13 @@ describe('CI page', () => {
       root!.render(
         <QueryClientProvider client={cache}>
           <MemoryRouter initialEntries={[path]}>
-            <Routes>
-              <Route path="/dashboard/ci" element={<CiPage tab="runners" />} />
-              <Route path="/dashboard/ci/connects" element={<CiPage tab="connects" />} />
-            </Routes>
-            <Location />
+            <NuqsTestingAdapter hasMemory searchParams={path.split('?')[1]}>
+              <Routes>
+                <Route path="/dashboard/ci" element={<CiPage tab="runners" />} />
+                <Route path="/dashboard/ci/connects" element={<CiPage tab="connects" />} />
+              </Routes>
+              <Location />
+            </NuqsTestingAdapter>
           </MemoryRouter>
         </QueryClientProvider>,
       ),
@@ -685,6 +689,15 @@ describe('CI page', () => {
     expect(document.querySelector('tbody')?.textContent).toContain('page-1')
     expect(document.body.textContent).not.toContain('No runners match')
     expect(input.value).toBe('')
+  })
+  it('resets the runner page when navigation replaces a valid filter with an oversized one', async () => {
+    const name = 'x'.repeat(128)
+    mocks.api.getCiRunners.mockResolvedValue({ items: [runner], total: 26, totalPages: 2, capacity })
+    await render('/dashboard/ci?q=' + name)
+    await act(async () => screen.getByRole('button', { name: 'Next' }).click())
+    expect(mocks.api.getCiRunners).toHaveBeenLastCalledWith('account-a', 2, 25, name)
+    await render('/dashboard/ci?q=' + name + 'x')
+    expect(mocks.api.getCiRunners.mock.calls.slice(2)).toEqual([['account-a', 1, 25]])
   })
   it('requests the next bounded page', async () => {
     mocks.api.getCiRunners.mockImplementation(async (_org, page) => ({

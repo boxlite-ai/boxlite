@@ -1,5 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
+import { usePageTitle } from '@/hooks/usePageTitle'
 import { ConsoleTemplatePicker } from './ConsoleTemplatePicker'
 import { Code2, Container, Terminal } from '@/components/ui/icon'
 import { useState } from 'react'
@@ -9,6 +10,7 @@ import { OnboardingGuideDialog } from '@/components/OnboardingGuideDialog'
 import { quickstartRecipeFor } from '@/lib/quickstart/recipes'
 
 export function FirstBoxQuickstart() {
+  usePageTitle('Quickstart')
   const navigate = useNavigate()
   const [params] = useSearchParams()
   const [method, setMethod] = useState<'sdk' | 'console' | 'prompt'>(

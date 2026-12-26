@@ -946,6 +946,32 @@ Choose a resource from the sidebar, then search and act on the collection. Boxes
 Search and actions belong to their resource collections. The console has no command
 palette duplicating those controls.
 
+## Sharing filtered lists
+
+Copy the address after filtering Keys, Volumes, Checkpoints, Apps, Domains,
+Images, Private registries, Runners or Connections. For example, opening
+`/dashboard/volumes?q=training` restores the search for `training`.
+Anyone with the link can read the filter text.
+
+Typing replaces the current history entry. Clearing the field removes `q`
+and leaves other parameters intact.
+
+Opening an app preserves the latest search for Back, even when you open it
+immediately after typing. A different Runners search starts on page one.
+
+Organization Audit links use `targetType`, `action`, `targetId`, `from` and `to`.
+Back undoes a resource, action or time range choice. Typing an ID updates the current entry.
+
+A quick range saves its exact UTC endpoints so a teammate can inspect the same interval later.
+Invalid ranges, multiline IDs and unsupported actions in links fall back to the defaults.
+
+For a custom interval, enter both times and choose an end at or after the start to enable **Apply time range**.
+If the clock repeats an hour, applying an unchanged range preserves the original UTC instants.
+
+Each filter change returns to page one. Cursors stay local, as do all filters on an individual Box's Audit tab.
+
+Browser tabs identify Quickstart and show the loaded app's name on app pages.
+
 ## Wallet history
 
 Invoices and credit activity use separate, paginated tabs.

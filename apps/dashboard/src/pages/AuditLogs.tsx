@@ -15,10 +15,11 @@ import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { useAuditLogsQuery, type AuditLogsQueryParams } from '@/hooks/queries/useAuditLogsQuery'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
+import { singleLineFilter } from '@/hooks/useResourceFilter'
 import { handleApiError } from '@/lib/error-handling'
 import { OrganizationRolePermissionsEnum, PaginatedAuditLogs } from '@boxlite-ai/api-client'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { DateRange } from 'react-day-picker'
+import { createParser, type inferParserType, parseAsString, parseAsStringLiteral, useQueryStates } from 'nuqs'
 import { CONSOLE_AUDIT_EVENTS, type ConsoleAuditTarget } from '../../../shared/audit-events'
 
 const EMPTY_AUDIT_LOGS: PaginatedAuditLogs = {
@@ -60,22 +61,21 @@ interface AuditLogsPaginationState {
   cursors: Record<number, string>
 }
 
-function useAuditLogsPagination(initialPageSize: number) {
+function useAuditLogsPagination(scope: string) {
+  const [previousScope, setPreviousScope] = useState(scope)
   const [pagination, setPagination] = useState<AuditLogsPaginationState>({
     pageIndex: 0,
-    pageSize: initialPageSize,
+    pageSize: DEFAULT_PAGE_SIZE,
     cursors: {},
   })
 
-  const currentCursor = pagination.cursors[pagination.pageIndex]
+  // Back and Forward change scope without firing the controls' change handlers.
+  if (scope !== previousScope) {
+    setPreviousScope(scope)
+    setPagination({ pageIndex: 0, pageSize: DEFAULT_PAGE_SIZE, cursors: {} })
+  }
 
-  const resetPagination = useCallback(() => {
-    setPagination({
-      pageIndex: 0,
-      pageSize: initialPageSize,
-      cursors: {},
-    })
-  }, [initialPageSize])
+  const currentCursor = pagination.cursors[pagination.pageIndex]
 
   const setOffsetPage = useCallback((pageIndex: number, pageSize: number) => {
     setPagination({
@@ -120,7 +120,6 @@ function useAuditLogsPagination(initialPageSize: number) {
   return {
     pagination,
     currentCursor,
-    resetPagination,
     setOffsetPage,
     goNextWithCursor,
     goPreviousPage,
@@ -151,40 +150,107 @@ export function AuditLogsView({ target, refreshSignal }: AuditLogsViewProps) {
         Ask your organization administrator for audit log read permission to view Audit.
       </p>
     )
-  return <AuditLogsContent target={target} refreshSignal={refreshSignal} />
+  return target ? (
+    <BoxAudit target={target} refreshSignal={refreshSignal} />
+  ) : (
+    <OrganizationAudit refreshSignal={refreshSignal} />
+  )
 }
 
-/**
- * Filters narrow from resource type to that type's actions and one resource ID. A `target`
- * fixes the type and ID, leaving only its actions.
- */
-function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
-  const { selectedOrganization } = useSelectedOrganization()
-  const [dateRange, setDateRange] = useState<DateRange>({ from: undefined, to: undefined })
-  const [chosenType, setChosenType] = useState<ConsoleAuditTarget | typeof ALL>(ALL)
-  const [action, setAction] = useState(ALL)
-  const [targetIdInput, setTargetIdInput] = useState('')
-  const [targetId, setTargetId] = useState('')
-  const { pagination, currentCursor, resetPagination, setOffsetPage, goNextWithCursor, goPreviousPage } =
-    useAuditLogsPagination(DEFAULT_PAGE_SIZE)
+// Date accepts inputs such as "1" and rolls February 30 into March. Only accept UTC instants that round-trip.
+const instant = createParser({
+  parse: (value) => {
+    const date = new Date(value)
+    return Number.isFinite(date.getTime()) && date.toISOString() === value.replace(/(T\d\d:\d\d:\d\d)Z$/, '$1.000Z')
+      ? date
+      : null
+  },
+  serialize: (date: Date) => date.toISOString(),
+  eq: (a, b) => a.getTime() === b.getTime(),
+})
+const auditParams = {
+  targetType: parseAsStringLiteral([
+    ...(Object.keys(CONSOLE_AUDIT_EVENTS) as ConsoleAuditTarget[]),
+    ALL,
+  ] as const).withDefault(ALL),
+  action: parseAsString.withDefault(ALL),
+  targetId: singleLineFilter(),
+  from: instant,
+  to: instant,
+}
+type AuditFilters = inferParserType<typeof auditParams>
+type FilterProps = {
+  filters: AuditFilters
+  update: (changes: Partial<AuditFilters>) => void
+}
 
+function OrganizationAudit({ refreshSignal }: AuditLogsViewProps) {
+  const [filters, setFilters] = useQueryStates(auditParams)
+  return (
+    <AuditLogsContent
+      filters={filters}
+      refreshSignal={refreshSignal}
+      update={(changes) =>
+        void setFilters(changes, { history: 'targetId' in changes && !changes.targetType ? 'replace' : 'push' })
+      }
+    />
+  )
+}
+
+// Embedded Audit never reads or writes the enclosing Box page's search parameters.
+function BoxAudit(props: AuditLogsViewProps) {
+  const [filters, setFilters] = useState<AuditFilters>({
+    targetType: ALL,
+    action: ALL,
+    targetId: '',
+    from: null,
+    to: null,
+  })
+  return (
+    <AuditLogsContent
+      {...props}
+      filters={filters}
+      update={(changes) => setFilters((current) => ({ ...current, ...changes }))}
+    />
+  )
+}
+
+function AuditLogsContent({ target, refreshSignal = 0, filters, update }: AuditLogsViewProps & FilterProps) {
+  const { selectedOrganization } = useSelectedOrganization()
+  const { from, to, targetType: chosenType } = filters
+  const dateRange = useMemo(
+    () => (from && to && from <= to ? { from, to } : { from: undefined, to: undefined }),
+    [from, to],
+  )
   const targetType = (target?.type as ConsoleAuditTarget | undefined) ?? chosenType
   const actions = targetType === ALL ? undefined : CONSOLE_AUDIT_EVENTS[targetType]?.actions
-
+  const action = actions && Object.hasOwn(actions, filters.action) ? filters.action : ALL
+  const targetIdInput = chosenType === ALL ? '' : filters.targetId
+  const targetId = targetIdInput.trim()
+  const [settledId, setSettledId] = useState(targetId)
   useEffect(() => {
-    const timer = setTimeout(() => {
-      const next = targetIdInput.trim()
-      if (next === targetId) return
-      setTargetId(next)
-      resetPagination()
-    }, TARGET_ID_DEBOUNCE_MS)
+    if (targetId === settledId) return
+    const timer = setTimeout(() => setSettledId(targetId), TARGET_ID_DEBOUNCE_MS)
     return () => clearTimeout(timer)
-  }, [targetIdInput, targetId, resetPagination])
+  }, [targetId, settledId])
 
   const queryTarget = useMemo<AuditLogsQueryParams['target']>(
     () => target ?? (chosenType === ALL ? undefined : { type: chosenType, id: targetId || undefined }),
     [target, chosenType, targetId],
   )
+  const filterScopeKey = useMemo(
+    () =>
+      JSON.stringify({
+        organizationId: selectedOrganization?.id,
+        from: dateRange.from?.toISOString(),
+        to: dateRange.to?.toISOString(),
+        target: queryTarget,
+        action: action === ALL ? undefined : action,
+      }),
+    [selectedOrganization?.id, dateRange.from, dateRange.to, queryTarget, action],
+  )
+  const { pagination, currentCursor, setOffsetPage, goNextWithCursor, goPreviousPage } =
+    useAuditLogsPagination(filterScopeKey)
   const queryParams = useMemo<AuditLogsQueryParams>(
     () => ({
       page: pagination.pageIndex + 1,
@@ -198,27 +264,16 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
     [pagination.pageIndex, pagination.pageSize, dateRange.from, dateRange.to, currentCursor, queryTarget, action],
   )
 
-  const filterScopeKey = useMemo(
-    () =>
-      JSON.stringify({
-        organizationId: selectedOrganization?.id,
-        from: dateRange.from?.toISOString(),
-        to: dateRange.to?.toISOString(),
-        target: queryTarget,
-        action: action === ALL ? undefined : action,
-      }),
-    [selectedOrganization?.id, dateRange.from, dateRange.to, queryTarget, action],
-  )
   const targetFilterInput = chosenType === ALL ? undefined : getTargetFilterInput(chosenType)
 
   const {
     data = EMPTY_AUDIT_LOGS,
-    isLoading,
+    isPending: isLoading,
     isRefetching,
     isPlaceholderData,
     error,
     refetch,
-  } = useAuditLogsQuery(queryParams)
+  } = useAuditLogsQuery(queryParams, { enabled: !targetId || targetId === settledId })
 
   const refreshedSignal = useRef(refreshSignal)
   useEffect(() => {
@@ -285,34 +340,6 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
     }
   }, [isLoading, data.items.length, pagination.pageIndex, goPreviousPage])
 
-  const handleDateRangeChange = useCallback(
-    (range: DateRange) => {
-      setDateRange(range)
-      resetPagination()
-    },
-    [resetPagination],
-  )
-
-  // Actions and IDs belong to one resource type, so a new type clears them.
-  const handleTargetTypeChange = useCallback(
-    (value: string) => {
-      setChosenType(value as ConsoleAuditTarget | typeof ALL)
-      setAction(ALL)
-      setTargetIdInput('')
-      setTargetId('')
-      resetPagination()
-    },
-    [resetPagination],
-  )
-
-  const handleActionChange = useCallback(
-    (value: string) => {
-      setAction(value)
-      resetPagination()
-    },
-    [resetPagination],
-  )
-
   const hasMore = data.hasMore === true
   // While the server reports rows past the pinned total, extend the page count
   // so sequential Next keeps following real rows; jumps stay bounded by the
@@ -329,15 +356,21 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
         <div className="flex flex-wrap gap-2 items-center">
           <DateRangePicker
             className="h-auto min-h-10 w-[300px] max-w-full shrink-0 whitespace-normal"
+            key={JSON.stringify(dateRange)}
             value={dateRange}
-            onChange={handleDateRangeChange}
+            onChange={({ from, to }) => update({ from: from ?? null, to: to ?? null })}
             quickRangesEnabled
             quickRanges={AUDIT_LOG_QUICK_RANGES}
             timeSelection
             disabled={isLoading}
           />
           {!target && (
-            <Select value={chosenType} onValueChange={handleTargetTypeChange}>
+            <Select
+              value={chosenType}
+              onValueChange={(value) =>
+                update({ targetType: value as AuditFilters['targetType'], action: ALL, targetId: '' })
+              }
+            >
               <SelectTrigger aria-label="Resource type" className="w-[160px] shrink-0">
                 <SelectValue />
               </SelectTrigger>
@@ -352,7 +385,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
             </Select>
           )}
           {actions && (
-            <Select value={action} onValueChange={handleActionChange}>
+            <Select value={action} onValueChange={(action) => update({ action })}>
               <SelectTrigger aria-label="Action" className="w-[160px] shrink-0">
                 <SelectValue />
               </SelectTrigger>
@@ -371,7 +404,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
               aria-label={targetFilterInput.ariaLabel}
               placeholder={targetFilterInput.placeholder}
               value={targetIdInput}
-              onChange={(event) => setTargetIdInput(event.target.value)}
+              onChange={(event) => update({ targetId: event.target.value })}
               className="w-[200px] shrink-0 font-mono"
             />
           )}

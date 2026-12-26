@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { useResourceFilter } from '@/hooks/useResourceFilter'
 import { QuotaTicks } from '@/components/QuotaTicks'
 import { TechnicalText, FormattedBytes } from '@/components/TechnicalText'
 import {
@@ -81,7 +82,7 @@ export function ImageCatalog() {
   const canDelete = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.DELETE_IMAGES)
   const canCreateBox = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.WRITE_BOXES)
 
-  const [filter, setFilter] = useState('')
+  const [filter, setFilter] = useResourceFilter()
   const [pendingRemove, setPendingRemove] = useState<(Image & { templateId?: string }) | null>(null)
   const [newBoxImage, setNewBoxImage] = useState<string | null>(null)
 

@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
+import { withBrowserQueryState } from '@/pages/tests/withQueryState'
+import { fireEvent, screen } from '@testing-library/dom'
 import { ApiClient } from '@/api/apiClient'
 import AppDetailsPage from '@/components/apps/AppDetails'
 import { LiveCard } from '@/components/apps/OverviewHero'
@@ -9,7 +11,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import axios, { type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { act, type ComponentProps, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AppDetail, EnvironmentSummary } from './types'
 
@@ -98,17 +100,18 @@ describe('cloud App URL availability', () => {
   const adapter = axios.defaults.adapter
 
   function render(path = '/dashboard/apps', children?: ReactNode) {
+    window.history.replaceState(null, '', path)
     act(() =>
       root.render(
         <QueryClientProvider client={cache}>
-          <MemoryRouter initialEntries={[path]}>
-            {children ?? (
+          {withBrowserQueryState(
+            children ?? (
               <Routes>
                 <Route path="/dashboard/apps" element={<AppsPage />} />
                 <Route path="/dashboard/apps/:appId" element={<AppDetailsPage />} />
               </Routes>
-            )}
-          </MemoryRouter>
+            ),
+          )}
         </QueryClientProvider>,
       ),
     )
@@ -213,6 +216,21 @@ describe('cloud App URL availability', () => {
     await settled()
     expect(host.querySelector('h1')?.textContent).toBe('demo')
     expect(requests.find((request) => request.url === '/v1/org-a/apps/demo/view')?.params).toEqual({ env: 'staging' })
+  })
+
+  it.each(['demo', ''])('keeps q="%s" on Back when opening an app immediately after typing', async (value) => {
+    render('/dashboard/apps?q=d&keep=1')
+    await settled()
+    act(() => {
+      fireEvent.input(screen.getByLabelText('Filter apps'), { target: { value } })
+    })
+    act(() => screen.getByRole('link', { name: 'Open demo' }).click())
+    await act(async () => vi.waitFor(() => expect(window.location.pathname).toBe('/dashboard/apps/demo')))
+    await act(async () => {
+      window.history.back()
+      await vi.waitFor(() => expect(window.location.pathname).toBe('/dashboard/apps'))
+    })
+    expect(window.location.search).toBe(value ? '?q=demo&keep=1' : '?keep=1')
   })
 
   it('keeps Domains management available without a primary URL or copy/open controls', async () => {

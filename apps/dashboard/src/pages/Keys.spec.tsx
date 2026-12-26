@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { withQueryState } from '@/pages/tests/withQueryState'
 import { CreateApiKeyPermissionsEnum as P } from '@boxlite-ai/api-client'
 import { SUPPORTED_API_KEY_PERMISSIONS } from '@/lib/api-key-permissions'
 import { act } from 'react'
@@ -76,7 +77,7 @@ describe('console member key defaults', () => {
     document.body.appendChild(host)
     await act(async () => {
       root = createRoot(host)
-      root.render(<Keys />)
+      root.render(withQueryState(<Keys />))
     })
     await act(async () => document.querySelector<HTMLButtonElement>('button[title="New API key"]')?.click())
     const name = document.querySelector<HTMLInputElement>('input[placeholder="Name"]')
@@ -101,7 +102,7 @@ describe('console member key defaults', () => {
     document.body.appendChild(host)
     await act(async () => {
       root = createRoot(host)
-      root.render(<Keys />)
+      root.render(withQueryState(<Keys />))
     })
     await act(async () => document.querySelector<HTMLButtonElement>('button[title="New API key"]')!.click())
     const input = document.querySelector<HTMLInputElement>('input[placeholder="Name"]')!
@@ -110,7 +111,7 @@ describe('console member key defaults', () => {
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })
     mocks.member = { userId: 'user', role: 'owner', assignedRoles: [] }
-    await act(async () => root.render(<Keys />))
+    await act(async () => root.render(withQueryState(<Keys />)))
     expect(document.querySelector<HTMLInputElement>('input[placeholder="Name"]')?.value).toBe('draft-agent')
   })
 
@@ -120,7 +121,7 @@ describe('console member key defaults', () => {
     document.body.appendChild(host)
     await act(async () => {
       root = createRoot(host)
-      root.render(<Keys />)
+      root.render(withQueryState(<Keys />))
     })
     await act(async () => document.querySelector<HTMLButtonElement>('button[title="New API key"]')!.click())
     const retry = [...document.querySelectorAll('button')].find(

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { withQueryState } from '@/pages/tests/withQueryState'
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -53,7 +54,7 @@ vi.mock('react-oidc-context', () => ({
 
 function TrackedDomains() {
   useConsoleAnalytics(state.organizationId, new Date(0).toISOString())
-  return <Domains />
+  return withQueryState(<Domains />)
 }
 
 const list: DomainList = {
@@ -121,9 +122,7 @@ describe('Domains page', () => {
     act(() =>
       root.render(
         <QueryClientProvider client={client}>
-          <MemoryRouter>
-            <Domains />
-          </MemoryRouter>
+          <MemoryRouter>{withQueryState(<Domains />)}</MemoryRouter>
         </QueryClientProvider>,
       ),
     )

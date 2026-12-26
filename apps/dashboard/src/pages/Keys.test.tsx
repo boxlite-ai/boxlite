@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { withQueryState } from '@/pages/tests/withQueryState'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -48,7 +49,7 @@ afterEach(() => {
 
 it('offers retry without mounting an empty key inventory after initial failure', async () => {
   query.isError = true
-  act(() => root.render(<Keys />))
+  act(() => root.render(withQueryState(<Keys />)))
   const retry = [...host.querySelectorAll('button')].find((button) => button.textContent === 'Retry')
   expect(retry).toBeDefined()
   expect(host.querySelector('[data-testid="inventory"]')).toBeNull()
@@ -61,13 +62,13 @@ it('keeps cached keys visible while a failed refresh is retried', async () => {
   query.isError = true
   query.isRefetching = true
   query.isFetching = true
-  act(() => root.render(<Keys />))
+  act(() => root.render(withQueryState(<Keys />)))
   expect(host.querySelector('[data-testid="inventory"]')?.textContent).toBe('deploy-key')
   const retry = [...host.querySelectorAll('button')].find((button) => button.textContent === 'Retrying…')
   expect(retry?.disabled).toBe(true)
   query.isFetching = false
   query.isRefetching = false
-  act(() => root.render(<Keys />))
+  act(() => root.render(withQueryState(<Keys />)))
   await act(async () => [...host.querySelectorAll('button')].find((button) => button.textContent === 'Retry')?.click())
   expect(query.refetch).toHaveBeenCalledTimes(1)
 })

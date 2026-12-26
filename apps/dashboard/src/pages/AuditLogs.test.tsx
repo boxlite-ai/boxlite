@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { NuqsTestingAdapter } from 'nuqs/adapters/testing'
+import { fireEvent, screen } from '@testing-library/dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -14,6 +16,7 @@ const state = vi.hoisted(() => ({
   status: 'ready' as 'loading' | 'ready' | 'error',
   permissions: new Set<string>(['read:audit_logs']),
   getOrganizationAuditLogs: vi.fn(),
+  url: vi.fn(),
 }))
 vi.mock('@/hooks/useApi', () => ({
   useApi: () => ({ auditApi: { getOrganizationAuditLogs: state.getOrganizationAuditLogs } }),
@@ -32,11 +35,13 @@ describe('AuditLogsView', () => {
 
   let client: QueryClient
 
-  async function render(target?: { type: string; id: string }, refreshSignal?: number) {
+  async function render(target?: { type: string; id: string }, refreshSignal?: number, searchParams = '') {
     await act(async () =>
       root.render(
         <QueryClientProvider client={client}>
-          <AuditLogsView target={target} refreshSignal={refreshSignal} />
+          <NuqsTestingAdapter hasMemory searchParams={searchParams} onUrlUpdate={state.url}>
+            <AuditLogsView target={target} refreshSignal={refreshSignal} />
+          </NuqsTestingAdapter>
         </QueryClientProvider>,
       ),
     )
@@ -46,6 +51,7 @@ describe('AuditLogsView', () => {
     globalThis.IS_REACT_ACT_ENVIRONMENT = true
     HTMLElement.prototype.scrollIntoView = vi.fn()
     state.status = 'ready'
+    state.url.mockClear()
     state.permissions = new Set(['read:audit_logs'])
     state.getOrganizationAuditLogs
       .mockReset()
@@ -59,6 +65,93 @@ describe('AuditLogsView', () => {
   afterEach(() => {
     act(() => root.unmount())
     host.remove()
+  })
+
+  it('restores the exact audit interval and resource in the first request, ignoring URL cursors', async () => {
+    const from = '2026-12-01T13:00:00.000Z'
+    const to = '2026-12-03T14:30:00.000Z'
+    await render(
+      undefined,
+      undefined,
+      '?targetType=box&action=stop&targetId=abc&cursor=ignored&from=' + from + '&to=' + to,
+    )
+    expect(state.getOrganizationAuditLogs.mock.calls[0]).toEqual([
+      'org-1',
+      1,
+      25,
+      new Date(from),
+      new Date(to),
+      undefined,
+      true,
+      'box',
+      'abc',
+      'stop',
+    ])
+  })
+
+  it.each([
+    'targetType=volume&targetId=a%0Ab',
+    'targetType=volume&targetId=a%0Db',
+    'targetType=volume&action=start&from=bad&to=2026-12-01T00:00:00.000Z',
+    'targetType=volume&action=constructor&from=2026-12-03T00:00:00.000Z&to=2026-12-01T00:00:00.000Z',
+  ])('keeps the valid resource and drops malformed filters in %s', async (params) => {
+    await render(undefined, undefined, params)
+    expect(state.getOrganizationAuditLogs.mock.calls[0]).toEqual([
+      'org-1',
+      1,
+      25,
+      undefined,
+      undefined,
+      undefined,
+      true,
+      'volume',
+      undefined,
+      undefined,
+    ])
+  })
+
+  async function openTimeRange(name: string | RegExp) {
+    const picker = screen.getByRole<HTMLButtonElement>('button', { name })
+    await act(async () => vi.waitFor(() => expect(picker.disabled).toBe(false)))
+    await act(async () => picker.click())
+    return screen.getByRole<HTMLButtonElement>('button', { name: 'Apply time range' })
+  }
+
+  it('keeps exact audit endpoints across the repeated hour when applying an unchanged interval', async () => {
+    const from = '2026-11-01T05:45:00.123Z'
+    const to = '2026-11-01T06:15:00.456Z'
+    await render(undefined, undefined, `?from=${from}&to=${to}`)
+    const apply = await openTimeRange(/2026/)
+    expect(apply.disabled).toBe(false)
+    await act(async () => apply.click())
+    await act(async () => vi.waitFor(() => expect(state.url).toHaveBeenCalledOnce()))
+    expect(Object.fromEntries(state.url.mock.calls[0][0].searchParams)).toEqual({ from, to })
+  })
+
+  it('prevents incomplete and reversed audit times, then applies equal times together', async () => {
+    await render()
+    const apply = await openTimeRange('Select date range')
+    const edit = (label: string, value: string) =>
+      act(() => {
+        fireEvent.change(screen.getByLabelText(label), { target: { value } })
+      })
+    edit('From', '')
+    expect(apply.disabled).toBe(true)
+    expect(screen.getByText('Enter both times.')).toBeTruthy()
+    edit('From', '10:30')
+    edit('To', '09:00')
+    expect(apply.disabled).toBe(true)
+    expect(screen.getByText('End must be at or after start.')).toBeTruthy()
+    expect(state.url).not.toHaveBeenCalled()
+    edit('To', '10:30')
+    await act(async () => apply.click())
+    await act(async () => vi.waitFor(() => expect(state.url).toHaveBeenCalledOnce()))
+    const { searchParams, options } = state.url.mock.calls[0][0]
+    const [, , , from, to] = state.getOrganizationAuditLogs.mock.calls[1]
+    expect([from.getHours(), from.getMinutes()]).toEqual([10, 30])
+    expect(to).toEqual(from)
+    expect(Object.fromEntries(searchParams)).toEqual({ from: from.toISOString(), to: to.toISOString() })
+    expect(options.history).toBe('push')
   })
 
   it('asks for permission instead of reading logs without read:audit_logs', async () => {
@@ -140,6 +233,7 @@ describe('AuditLogsView', () => {
       setValue.call(input, ' box-9 ')
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })
+    expect(host.textContent).toContain('Loading audit events…')
     await act(async () => new Promise((resolve) => setTimeout(resolve, 400)))
     await act(async () =>
       vi.waitFor(() =>

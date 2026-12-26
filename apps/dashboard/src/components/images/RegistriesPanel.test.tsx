@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { withBrowserQueryState } from '@/pages/tests/withQueryState'
 import { BoxliteError } from '@/api/errors'
-import React, { act } from 'react'
+import { screen } from '@testing-library/dom'
+import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RegistriesPanel } from './RegistriesPanel'
 
@@ -84,9 +85,8 @@ async function renderPanel(entry = '/dashboard/images/registries') {
   host = document.createElement('div')
   document.body.appendChild(host)
   root = createRoot(host)
-  await act(async () =>
-    root?.render(React.createElement(MemoryRouter, { initialEntries: [entry] }, React.createElement(RegistriesPanel))),
-  )
+  window.history.replaceState(null, '', entry)
+  await act(async () => root?.render(withBrowserQueryState(<RegistriesPanel />)))
 }
 
 beforeEach(() => {
@@ -431,6 +431,18 @@ describe('connecting a registry', () => {
 
     expect(field('registry-host')?.value).toBe('registry.example.com')
     expect(document.body.textContent).toContain('Bearer token endpoint on the same host')
+  })
+
+  it('keeps a filter typed before permission to connect arrives', async () => {
+    state.canWrite = false
+    await renderPanel('/dashboard/images/registries?connect=ghcr.io&q=old&keep=1')
+    const input = screen.getByLabelText<HTMLInputElement>('Filter registries')
+    act(() => typeInto(input, 'new'))
+    await act(async () => vi.waitFor(() => expect(window.location.search).toContain('q=new')))
+    state.canWrite = true
+    await act(async () => root?.render(withBrowserQueryState(<RegistriesPanel />)))
+    expect(field('registry-host').value).toBe('ghcr.io')
+    await act(async () => vi.waitFor(() => expect(window.location.search).toBe('?q=new&keep=1')))
   })
 
   it('ignores a connect link containing a URL instead of a hostname', async () => {
