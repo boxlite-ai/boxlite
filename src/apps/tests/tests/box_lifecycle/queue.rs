@@ -136,7 +136,8 @@ async fn requeue(fault: Fault) -> Test {
         }
         if matches!(fault, Fault::PeerFinished) && op["phase"] == "Done" {
             // Let the other API's reconciler commit the cancellation first.
-            let record = Key::Operation(&intercepted[..1], &intercepted).name(&environment)?;
+            let record =
+                Key::Operation(&operation_slice(&intercepted), &intercepted).name(&environment)?;
             tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
                     let data: String = db.hget(&record, "data").await?;
@@ -154,9 +155,10 @@ async fn requeue(fault: Fault) -> Test {
     }));
     let (cache, api, http) = api_via(&rig, &proxy).await?;
     let occupied = u64::from(matches!(fault, Fault::Full | Fault::PeerFinished));
-    let limit = Key::QueueLimit(&op[..1], &rig.inventory.org).name(&rig.cfg.environment)?;
+    let slice = operation_slice(&op);
+    let limit = Key::QueueLimit(&slice, &rig.inventory.org).name(&rig.cfg.environment)?;
     if !matches!(fault, Fault::MissingGrant) {
-        grant(&rig, &op[..1], occupied).await?;
+        grant(&rig, &slice, occupied).await?;
     }
     let request = |url| {
         rig.client
@@ -187,7 +189,7 @@ async fn requeue(fault: Fault) -> Test {
         Fault::MissingGrant => (503, 503, "no_capacity"),
     };
     assert_eq!(first.status().as_u16(), status);
-    let record = Key::Operation(&op[..1], &op);
+    let record = Key::Operation(&slice, &op);
     let mut saved;
     let until = tokio::time::Instant::now() + Duration::from_secs(7);
     loop {
@@ -284,8 +286,8 @@ pub(super) async fn grant(rig: &Rig, bucket: &str, occupied: u64) -> Test<String
 }
 
 pub(super) async fn grant_each_slice(rig: &Rig, occupied: u64) -> Test {
-    for bucket in 0..16 {
-        grant(rig, &format!("{bucket:x}"), occupied).await?;
+    for slice in queue_slices() {
+        grant(rig, &slice, occupied).await?;
     }
     Ok(())
 }
@@ -304,8 +306,9 @@ async fn a_peer_expiring_the_waiter_first_preserves_no_capacity() -> Test {
     .await?;
     let key = Uuid::new_v4().to_string();
     let id = operation_id(&rig.inventory.org, "owner", Some(&key))?;
-    let limit = grant(&rig, &id[..1], 0).await?;
-    let record = Key::Operation(&id[..1], &id).name(&rig.cfg.environment)?;
+    let slice = operation_slice(&id);
+    let limit = grant(&rig, &slice, 0).await?;
+    let record = Key::Operation(&slice, &id).name(&rig.cfg.environment)?;
     let listener = TcpListener::bind(support::LOCAL).await?;
     let proxy = format!("redis://{}", listener.local_addr()?);
     let mut db = rig.redis.clone();
@@ -392,9 +395,10 @@ async fn missing_grant_without_a_candidate_leaves_the_key_free_to_retry() -> Tes
             .json(&spec)
     };
     assert_eq!(response(request(), 503).await?["code"], "no_capacity");
-    assert!(rig.fields(Key::Operation(&op[..1], &op)).await?.is_empty());
+    let slice = operation_slice(&op);
+    assert!(rig.fields(Key::Operation(&slice, &op)).await?.is_empty());
     assert!(
-        rig.fields(Key::QueueLimit(&op[..1], &rig.inventory.org))
+        rig.fields(Key::QueueLimit(&slice, &rig.inventory.org))
             .await?
             .is_empty()
     );
@@ -463,7 +467,7 @@ async fn two_api_pods_share_one_queue_grant_and_only_the_waiter_dispatches() -> 
     let org = &rig.inventory.org;
     let key = Uuid::new_v4().to_string();
     let op = operation_id(org, "owner", Some(&key))?;
-    let bucket = &op[..1];
+    let bucket = &operation_slice(&op);
     let record = Key::Operation(bucket, &op).name(&rig.cfg.environment)?;
     let limit = grant(&rig, bucket, 0).await?;
     let mut db = rig.redis.clone();
@@ -530,7 +534,9 @@ async fn two_api_pods_share_one_queue_grant_and_only_the_waiter_dispatches() -> 
     );
     let other_key = (1..=1024)
         .map(|i| Uuid::from_u128(i).to_string())
-        .find(|k| operation_id(org, "owner", Some(k)).is_ok_and(|id| id.starts_with(bucket)))
+        .find(|k| {
+            operation_id(org, "owner", Some(k)).is_ok_and(|id| operation_slice(&id) == *bucket)
+        })
         .unwrap();
     let submit = |k: &str| rig.post("").header("Idempotency-Key", k).json(&spec);
     response(submit(&key), 409).await?;
@@ -590,7 +596,7 @@ async fn a_peer_cleans_an_abandoned_waiter_at_its_queue_deadline_without_dispatc
     .await?;
     let key = Uuid::new_v4().to_string();
     let op = operation_id(&rig.inventory.org, "owner", Some(&key))?;
-    let bucket = &op[..1];
+    let bucket = &operation_slice(&op);
     let limit = grant(&rig, bucket, 0).await?;
     let record = Key::Operation(bucket, &op).name(&rig.cfg.environment)?;
     let request = |url| {
@@ -666,7 +672,7 @@ async fn delayed_queue_write(delay: Delay) -> Test {
     rig.cfg.execution_reserve = Duration::from_millis(4850);
     let key = Uuid::new_v4().to_string();
     let op = operation_id(&rig.inventory.org, "owner", Some(&key))?;
-    let bucket = &op[..1];
+    let bucket = &operation_slice(&op);
     let record = Key::Operation(bucket, &op).name(&rig.cfg.environment)?;
     let limit = grant(&rig, bucket, 0).await?;
     let listener = TcpListener::bind(support::LOCAL).await?;

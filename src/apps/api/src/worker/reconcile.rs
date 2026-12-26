@@ -33,12 +33,7 @@ impl Reconciler {
             if jobs.len() >= 64 {
                 continue;
             }
-            let Ok(ids) = self
-                .0
-                .ops
-                .due(&char::from(bucket).to_string(), 64 - jobs.len())
-                .await
-            else {
+            let Ok(ids) = self.0.ops.due(bucket, 64 - jobs.len()).await else {
                 continue;
             };
             for id in ids {

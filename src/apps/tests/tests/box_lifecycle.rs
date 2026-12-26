@@ -23,6 +23,15 @@ use std::{sync::atomic::Ordering, time::Duration};
 use support::{Rig, Test};
 use uuid::Uuid;
 
+fn operation_slice(id: &str) -> String {
+    let index = u8::from_str_radix(&id[..1], 16).unwrap();
+    format!("{index:02}")
+}
+
+fn queue_slices() -> Vec<String> {
+    (0..16).map(|i| format!("{i:02}")).collect()
+}
+
 async fn response(req: reqwest::RequestBuilder, status: u16) -> Test<Value> {
     let res = req.send().await?;
     let code = res.status().as_u16();
@@ -854,8 +863,9 @@ async fn no_eligible_runner_removes_only_its_waiter_and_preserves_replay() -> Te
     let key = Uuid::new_v4().to_string();
     let org = &rig.inventory.org;
     let op = operation_id(org, "owner", Some(&key))?;
-    let limit = queue::grant(&rig, &op[..1], 0).await?;
-    let record = Key::Operation(&op[..1], &op).name(&rig.cfg.environment)?;
+    let slice = operation_slice(&op);
+    let limit = queue::grant(&rig, &slice, 0).await?;
+    let record = Key::Operation(&slice, &op).name(&rig.cfg.environment)?;
     let submit = || {
         rig.client
             .post(&url)
@@ -873,7 +883,7 @@ async fn no_eligible_runner_removes_only_its_waiter_and_preserves_replay() -> Te
     })
     .await??;
     let pod: String = redis.hget(&record, "pod").await?;
-    let queue = Key::Queue(&op[..1], &pod).name(&rig.cfg.environment)?;
+    let queue = Key::Queue(&slice, &pod).name(&rig.cfg.environment)?;
     assert_eq!(redis.zcard::<_, u64>(&queue).await?, 1);
     assert_eq!(redis.hget::<_, _, u64>(&limit, "queued_count").await?, 1);
     assert_eq!(redis.pttl::<_, i64>(&record).await?, -1);

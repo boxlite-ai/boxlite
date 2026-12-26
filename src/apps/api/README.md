@@ -332,9 +332,17 @@ The [reader tests](../tests/tests/box_lifecycle/native.rs) supply Pod UIDs,
 entitlements and quota grants. Missing quota data or conflicting queue
 owners make the reading incomplete.
 
-The tests pass the API's hexadecimal slice names directly to the reader.
-The [service configuration](../autoscaler/src/service.rs) accepts digits
-only. A configured service cannot observe queues in slices `a` through `f`.
+For a fresh pool, configure [Autoscaler slices](../autoscaler/src/service.rs)
+with all 16 strings from `"00"` through `"15"`. The reader scans only the
+listed names. Redis treats `"7"` and `"07"` as distinct keys.
+
+The [API](src/store/operation.rs) maps the first hex digit of each
+operation ID to a decimal slice. For an ID starting with `b`, the operation,
+Pod queue, quota, queue limit and [recovery checks](src/worker/reconcile.rs)
+share the `{o:11}` hash tag.
+
+Keep the same mapping across Pods and retries. Renaming slices in a
+populated pool would hide pending operations.
 
 ### Recovery across retries and restarts
 

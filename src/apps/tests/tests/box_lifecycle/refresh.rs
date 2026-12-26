@@ -222,11 +222,12 @@ async fn change_before_reservation(change: Change, expected: u16) -> Test {
         .json(&json!({"image":"alpine"}));
     response(request, expected).await?;
     let op = operation_id(&rig.inventory.org, "owner", Some(&key))?;
+    let slice = operation_slice(&op);
     // Result confirmation is asynchronous after the HTTP response.
     let saved = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let saved: Value =
-                serde_json::from_str(&rig.fields(Key::Operation(&op[..1], &op)).await?["data"])?;
+                serde_json::from_str(&rig.fields(Key::Operation(&slice, &op)).await?["data"])?;
             if saved["phase"] == "Done" {
                 return Test::Ok(saved);
             }
@@ -394,14 +395,11 @@ async fn refreshed_capacity_replaces_all_three_candidates_before_queueing() -> T
     );
     assert!(tried[3..].iter().all(|id| !available.contains(id)));
     let op = operation_id(&org, "owner", Some(&key))?;
+    let slice = operation_slice(&op);
     let saved: Value =
-        serde_json::from_str(&rig.fields(Key::Operation(&op[..1], &op)).await?["data"])?;
+        serde_json::from_str(&rig.fields(Key::Operation(&slice, &op)).await?["data"])?;
     assert_eq!(saved["target"]["runner"], tried.last().unwrap().as_str());
-    assert!(
-        rig.fields(Key::QueueLimit(&op[..1], &org))
-            .await?
-            .is_empty()
-    );
+    assert!(rig.fields(Key::QueueLimit(&slice, &org)).await?.is_empty());
     assert_eq!(response(request(), 201).await?, created);
     assert_eq!(
         pool.iter()
