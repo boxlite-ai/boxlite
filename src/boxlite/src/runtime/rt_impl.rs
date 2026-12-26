@@ -1969,6 +1969,36 @@ impl RuntimeImpl {
         self.remove_box_locked_inner(id, force, || {})
     }
 
+    /// Benchmark branch: keep each Box's boot-timing evidence (shim.stderr,
+    /// logs/console.log) after DELETE by renaming the two files into
+    /// `<home>/boxlogs-graveyard/<box_id>/` just before the box home is
+    /// removed. Same-filesystem renames, so removal stays fast; a missing
+    /// file is normal (box never booted) and anything else logs a warning
+    /// without blocking removal.
+    fn preserve_box_timing_logs(&self, box_home: &std::path::Path, box_id: &BoxID) {
+        let boxes_dir = self.layout.boxes_dir();
+        let Some(home) = boxes_dir.parent() else {
+            return;
+        };
+        let graveyard = home.join("boxlogs-graveyard").join(box_id.as_str());
+        if let Err(e) = std::fs::create_dir_all(&graveyard) {
+            tracing::warn!(box_id = %box_id, path = %graveyard.display(), error = %e,
+                "Failed to create boot-timing graveyard directory");
+            return;
+        }
+        for (from, name) in [
+            (box_home.join("shim.stderr"), "shim.stderr"),
+            (box_home.join("logs").join("console.log"), "console.log"),
+        ] {
+            if let Err(e) = std::fs::rename(&from, graveyard.join(name))
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(box_id = %box_id, from = %from.display(), error = %e,
+                    "Failed to preserve boot timing log");
+            }
+        }
+    }
+
     fn remove_box_locked_inner<F>(
         &self,
         id: &BoxID,
@@ -2115,6 +2145,7 @@ impl RuntimeImpl {
             // Delete box directory + its socket binding symlink
             box_impl.config.sockets().remove();
             let box_home = &box_impl.config.box_home;
+            self.preserve_box_timing_logs(box_home, id);
             if box_home.exists()
                 && let Err(e) = std::fs::remove_dir_all(box_home)
             {
@@ -2383,6 +2414,7 @@ impl RuntimeImpl {
         // Delete box directory + its socket binding symlink
         config.sockets().remove();
         let box_home = config.box_home;
+        self.preserve_box_timing_logs(&box_home, id);
         if box_home.exists()
             && let Err(e) = std::fs::remove_dir_all(&box_home)
         {
