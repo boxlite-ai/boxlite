@@ -198,8 +198,11 @@ export class OrganizationRoleService {
   }
 
   private async clearCaches({ memberships, lost }: RoleChange): Promise<void> {
-    await Promise.all(lost.map((event) => event.runAfterCommitTasks()))
-    await invalidateMembershipAccessCaches(this.redis, memberships)
+    // Together, so that clearing keys does not lengthen the time in which the old membership can create a new one.
+    await Promise.all([
+      invalidateMembershipAccessCaches(this.redis, memberships),
+      ...lost.map((event) => event.runAfterCommitTasks()),
+    ])
   }
 
   /**

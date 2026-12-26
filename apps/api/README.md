@@ -154,7 +154,7 @@ When anyone loses `write:boxes`, the organization's [Box keys](#agent-model-rela
 - `PERMISSIONS_UNASSIGNED` carries the lost permissions of one member. Listeners delete keys in the transaction that changes
   the role, so a failure changes nothing. Caches clear after the commit, within the [limits below](#request-metadata-caches).
 - Role edits and deletions in one organization wait for each other. Otherwise two at once could each count on the other role.
-- **Limit:** giving a member a role while that role is being edited can still miss a key.
+- **Limit:** a key can still be missed if a role is edited while its owner's roles change, or while the key is created.
 - **Older keys:** keys that outlived a role edit made by an earlier API version stay. Delete them on the API Keys page.
 
 ## Organization suspension

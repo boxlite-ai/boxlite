@@ -4,6 +4,7 @@
  */
 
 import { OrganizationResourcePermission } from '../enums/organization-resource-permission.enum'
+import { TransactionalEvent } from '../../common/events/transactional.event'
 import { OrganizationRole } from '../entities/organization-role.entity'
 import { OrganizationRoleService } from './organization-role.service'
 
@@ -23,7 +24,7 @@ const MEMBERS = [
 
 // The service only reads and writes roles and Redis here: these members lose nothing, so
 // no event is sent. The controller's integration suite covers lost permissions.
-function makeService(found: OrganizationRole | null) {
+function makeService(found: OrganizationRole | null, eventEmitter: unknown = {}) {
   const manager = {
     query: jest.fn(),
     findOne: jest.fn(async (entity: unknown) => (entity === OrganizationRole ? found : null)),
@@ -36,7 +37,7 @@ function makeService(found: OrganizationRole | null) {
     manager: { transaction: jest.fn(async (operation) => operation(manager)) },
   }
   const redis = { eval: jest.fn().mockResolvedValue(1) }
-  const service = new OrganizationRoleService(organizationRoleRepository as never, {} as never)
+  const service = new OrganizationRoleService(organizationRoleRepository as never, eventEmitter as never)
   ;(service as any).redis = redis
   return { service, organizationRoleRepository, redis, manager }
 }
@@ -176,6 +177,23 @@ describe('OrganizationRoleService access cache invalidation', () => {
     await expect(service.delete('org-1', 'role-1')).rejects.toThrow('The role is being assigned')
     expect(organizationRoleRepository.manager.transaction).toHaveBeenCalledTimes(3)
     expect(redis.eval).not.toHaveBeenCalled()
+  })
+
+  it('invalidates the memberships without waiting for the lost keys to leave their caches', async () => {
+    const found = Object.assign(role(MEMBERS), { permissions: [OrganizationResourcePermission.WRITE_BOXES] })
+    let clearKeys: () => void = () => {}
+    const slow = new Promise<void>((resolve) => (clearKeys = resolve))
+    const emitAsync = async (_name: string, event: TransactionalEvent) => event.afterCommit(() => slow)
+    const { service, redis, manager } = makeService(found, { emitAsync })
+    manager.find.mockResolvedValue([{ userId: 'user-1', assignedRoles: [] }])
+
+    const update = service.update('org-1', 'role-1', { name: 'ops', description: '', permissions: [] })
+    await new Promise(setImmediate)
+    const invalidated = redis.eval.mock.calls.length
+    clearKeys()
+    await update
+
+    expect(invalidated).toBe(MEMBERS.length)
   })
 
   it('touches no cache when the role has no assigned members', async () => {
