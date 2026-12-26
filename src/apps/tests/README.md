@@ -32,6 +32,18 @@ provisioning inventory.
 - [Queue](tests/box_lifecycle/queue.rs) waits for the owning shard's
   clock to pass the deadline before delivering a delayed command.
 
+#### When a peer finishes a queue rejection
+
+The [queue test](tests/box_lifecycle/queue.rs) keeps the original HTTP
+request open while a second API finishes the cancellation.
+
+| Step | Initiating API and its cache proxy | Peer API |
+| --- | --- | --- |
+| 1 | The proxy pauses the requeue write. | Keeps scanning. |
+| 2 | The test signals local workers to stop, then releases the write while they drain. | Can claim the cancellation once it appears. |
+| 3 | The queue is full. The proxy holds the final write until it sees the same result. | Saves `Done` for the rejection. |
+| 4 | The original request returns 429 `queue_full`. | Replays 429 `queue_full` for the same key. |
+
 ## Telemetry
 
 The Collector's ClickHouse exporter writes the three signals. The [query helpers](src/telemetry.rs)
