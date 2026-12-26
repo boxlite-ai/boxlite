@@ -372,18 +372,21 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
     ])
   })
 
-  it('attributes a consumed MCP delegation and drops denied or polling requests', async () => {
-    const nonce = new McpDelegation().issue({
-      role: SystemRole.USER,
-      userId: 'owner',
-      email: 'fixture@example.test',
-      organizationId,
-    })
+  it.each(['mcp', 'dashboard'] as const)('attributes a request delegated by %s and drops others', async (source) => {
+    const nonce = new McpDelegation().issue(
+      {
+        role: SystemRole.USER,
+        userId: 'owner',
+        email: 'fixture@example.test',
+        organizationId,
+      },
+      source,
+    )
     const response = await request('/v1/checkpoints', undefined, { source_box_id: 'private-box' }, 'POST', {
       [MCP_DELEGATION_HEADER]: nonce,
     })
     expect(response.status).toBe(201)
-    expect(capture.mock.calls[0][0].properties['client.source']).toBe('mcp')
+    expect(capture.mock.calls[0][0].properties['client.source']).toBe(source)
     capture.mockClear()
     expect((await request('/v1/checkpoints', 'checkpoint-read-key', { source_box_id: 'private-box' })).status).toBe(403)
     expect((await request('/v1/checkpoints', 'checkpoint-read-key')).status).toBe(200)

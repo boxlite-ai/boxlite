@@ -15,7 +15,7 @@ import { PlatformReason } from '../common/context/platform-reason.enum'
 import type { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
 import { TypedConfigService } from '../config/typed-config.service'
 import { McpDispatcher } from '../mcp/mcp-dispatcher'
-import { type AgentKind, PROGRAMS, settingsFiles } from './agent-settings'
+import { type AgentKind, BOX_ENV, PROGRAMS, settingsFiles } from './agent-settings'
 
 export type StartInput = { task: string; agent: AgentKind; account: Provider; model: string; repository?: string }
 export type AgentStart = {
@@ -134,6 +134,7 @@ export class AgentStartsService {
         memory_mib: 2048,
         disk_size_gb: 8,
         auto_stop: IDLE_SECONDS,
+        env: BOX_ENV,
         network: { outbound: { mode: 'enabled' } },
       })
       boxId = box.box_id
@@ -152,20 +153,20 @@ export class AgentStartsService {
 
       await save({ phase: 'install', box_id: boxId })
       await run('This Box did not get the agent program. Try again later.', 'test -x "$1"', PROGRAMS[input.agent])
+      const cwd = input.repository ? `/workspace/${input.repository.split('/')[1]}` : '/workspace'
       const { api } = await this.accounts.credential(who, input.account)
       const files = settingsFiles(input.agent, {
         key: await this.models.issueKey(who, boxId, input.account),
         url: this.config.getOrThrow('agentAccounts.modelUrl'),
         model: modelId(input),
         api,
+        cwd,
       })
       // Files, because command arguments end up in logs.
       await call('PUT', `${at}/files?path=${encodeURIComponent(HOME)}`, await pack(files))
 
-      let cwd = '/workspace'
       if (input.repository) {
         await save({ phase: 'repository' })
-        cwd += `/${input.repository.split('/')[1]}`
         await run(
           `Could not get ${input.repository}. Only public GitHub repositories work.`,
           'GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 -- "$1" "$2"',

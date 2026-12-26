@@ -1,7 +1,17 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
-import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, UseGuards } from '@nestjs/common'
+import {
+  Body,
+  Controller,
+  ForbiddenException,
+  Get,
+  HttpCode,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  UseGuards,
+} from '@nestjs/common'
 import { ApiExcludeController } from '@nestjs/swagger'
 import { IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator'
 import { type Provider, PROVIDERS } from '../agent-accounts/agent-accounts.service'
@@ -46,6 +56,8 @@ export class AgentStartsController {
   @HttpCode(202)
   start(@AuthContext() who: OrganizationAuthContext, @Body() input: StartAgentInput) {
     requireConsole()
+    // An API key may sit in a Box or a script. With it, nobody may spend a person's connected account.
+    if (who.apiKey) throw new ForbiddenException('Sign in to the Dashboard to start an agent.')
     return this.starts.start(who, input)
   }
 

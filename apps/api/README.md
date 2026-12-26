@@ -424,7 +424,15 @@ How a request is passed on:
 The job moves through `box`, `install`, `repository`, `agent` and `done`. It calls the public Box and agent routes as that
 person through `McpDispatcher`, so quotas, billing, permissions and audit apply.
 
+Who can do what:
+
 - **Sharing:** members share the Box, like every other one. `GET /v1/{org}/agents` names the account only to the person who started the agent.
+- **API keys:** they cannot start an agent, because that would spend the person's connected account.
+- **Repository settings:** OpenCode ignores a repository's own settings and plugins, which could send the Box's key elsewhere. It still reads its `AGENTS.md`.
+- **Analytics:** the job's calls have `client.source` `dashboard`, not `mcp`.
+
+When something goes wrong:
+
 - **Failure:** the response carries `error`, and the job deletes its Box.
 - **Interruption:** the row is refreshed every 15 seconds. After two minutes of silence, `cleanUp` ends the start.
 - **Retries:** a client that lost the answer repeats its [`Idempotency-Key`](#request-idempotency-and-replay) and gets the same `id`.

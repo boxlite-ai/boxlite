@@ -99,10 +99,10 @@ export class McpDispatcher implements OnModuleDestroy {
     return this.send(op.method.toUpperCase(), search ? `${path}?${search}` : path, headers, mcpRequest, payload)
   }
 
-  /** Runs any REST route in this process as `user`, whom the caller of this method has authenticated. */
+  /** Runs any REST route in this process for a Dashboard job, as `user`, whom the caller has authenticated. */
   request(user: AuthContextType, method: string, url: string, body?: object | Buffer): Promise<McpRestResponse> {
     const payload = body && (Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body)))
-    const headers: Record<string, string> = { [MCP_DELEGATION_HEADER]: this.delegation.issue(user) }
+    const headers: Record<string, string> = { [MCP_DELEGATION_HEADER]: this.delegation.issue(user, 'dashboard') }
     if (payload) headers['content-type'] = Buffer.isBuffer(body) ? 'application/x-tar' : 'application/json'
     return this.send(method, url, headers, undefined, payload)
   }
