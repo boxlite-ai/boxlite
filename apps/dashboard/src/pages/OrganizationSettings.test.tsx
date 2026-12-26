@@ -7,6 +7,7 @@
 import { BoxliteError } from '@/api/errors'
 import type { OrganizationTag } from '@/billing-api'
 import { keepPreviousData, QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { fireEvent, screen } from '@testing-library/dom'
 import { AxiosError } from 'axios'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -19,6 +20,7 @@ import Webhooks from './Webhooks'
 const mocks = vi.hoisted(() => ({
   copyToClipboard: vi.fn(async () => true),
   api: {
+    axiosInstance: { patch: vi.fn() },
     getOrganizationReferralCount: vi.fn<(organizationId: string, signal: AbortSignal) => Promise<number>>(),
     billingApi: {
       getOrganizationTag:
@@ -588,6 +590,25 @@ describe('Organization settings', () => {
     expect(document.querySelector('output')?.textContent).toBe('/dashboard/settings?source=profile')
     expect(document.querySelector<HTMLInputElement>('#organization-name')?.value).toBe('Acme')
     expect(document.querySelector('table')).toBeNull()
+  })
+
+  it('shows a pending rename and disables editing until the request finishes', async () => {
+    const rename = Promise.withResolvers<void>()
+    mocks.api.axiosInstance.patch.mockReturnValueOnce(rename.promise)
+    await renderPage()
+    const name = screen.getByRole('textbox', { name: 'Organization name' })
+    const save = screen.getByRole('button', { name: 'Save' })
+    act(() => {
+      fireEvent.change(name, { target: { value: '  Acme Labs  ' } })
+    })
+    act(() => save.click())
+    expect(mocks.api.axiosInstance.patch).toHaveBeenCalledWith('/organizations/org-1/name', { name: 'Acme Labs' })
+    expect(save.textContent).toBe('Saving…')
+    expect(save.hasAttribute('disabled')).toBe(true)
+    expect(name.hasAttribute('disabled')).toBe(true)
+    await act(async () => rename.resolve())
+    expect(save.textContent).toBe('Save')
+    expect(name.hasAttribute('disabled')).toBe(false)
   })
 
   it('copies the selected organization ID from General', async () => {

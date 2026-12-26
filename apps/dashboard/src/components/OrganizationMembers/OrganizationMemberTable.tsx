@@ -5,8 +5,7 @@
  */
 
 import { ResourceIdentity, ResourceLoadingState, StatusIndicator } from '@/components/ResourceLayout'
-import { useMatchMedia } from '@/hooks/useMatchMedia'
-import { type RefCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { MoreHorizontal, UserRound, Users } from '@/components/ui/icon'
 import {
   ColumnDef,
@@ -14,7 +13,6 @@ import {
   getCoreRowModel,
   getPaginationRowModel,
   getSortedRowModel,
-  type Row,
   SortingState,
   useReactTable,
 } from '@tanstack/react-table'
@@ -25,7 +23,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { TableHeader, TableRow, TableHead, TableBody, TableCell, Table } from '@/components/ui/table'
 import { RemoveOrganizationMemberDialog } from '@/components/OrganizationMembers/RemoveOrganizationMemberDialog'
 import { CancelOrganizationInvitationDialog } from '@/components/OrganizationMembers/CancelOrganizationInvitationDialog'
-import { capitalize } from '@/lib/utils'
+import { capitalize, cn } from '@/lib/utils'
 import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { TableEmptyState } from '../TableEmptyState'
 
@@ -51,30 +49,11 @@ function MemberIdentity({ email }: { email: string }) {
   )
 }
 
-function CompactMember({ row }: { row: Row<MemberRow> }) {
-  const cells = row.getVisibleCells()
-  const action = cells.find((cell) => cell.column.id === 'actions')
-  return (
-    <li className="px-4 py-3">
-      <div className="flex min-h-9 items-center justify-between gap-2">
-        <MemberIdentity email={row.original.email} />
-        {action && flexRender(action.column.columnDef.cell, action.getContext())}
-      </div>
-      <dl className="mt-2 grid grid-cols-[4rem_minmax(0,1fr)] gap-x-2 gap-y-1.5 text-meta">
-        {cells.map((cell) => {
-          const { id, columnDef } = cell.column
-          if (id === 'email' || typeof columnDef.header !== 'string') return null
-          if (row.original.kind === 'member' && (id === 'invitedBy' || id === 'expiresAt')) return null
-          return (
-            <div key={cell.id} className="contents">
-              <dt className="text-muted-foreground">{columnDef.header}</dt>
-              <dd className="min-w-0 [overflow-wrap:anywhere]">{flexRender(columnDef.cell, cell.getContext())}</dd>
-            </div>
-          )
-        })}
-      </dl>
-    </li>
-  )
+function compactCell(column: string, row: MemberRow) {
+  if (column === 'email') return 'max-md:min-w-0 max-md:self-center'
+  if (column === 'actions') return 'max-md:col-start-2 max-md:row-start-1'
+  if (row.kind === 'member' && (column === 'invitedBy' || column === 'expiresAt')) return 'max-md:sr-only'
+  return 'max-md:col-span-full max-md:grid max-md:grid-cols-[4rem_minmax(0,1fr)] max-md:gap-2'
 }
 
 /** Combines members and pending invitations while preserving permission-gated role and invitation actions. */
@@ -89,7 +68,6 @@ export function OrganizationMemberTable({
   onResendInvitation,
   loadingInvitationAction,
 }: DataTableProps) {
-  const compact = useMatchMedia('(max-width: 767px)')
   const [sorting, setSorting] = useState<SortingState>([])
   const [action, setAction] = useState<MemberRow | null>(null)
   const rows = useMemo<MemberRow[]>(
@@ -103,19 +81,7 @@ export function OrganizationMemberTable({
   const isLoading = (row: MemberRow) =>
     row.kind === 'member' ? loadingMemberAction[row.userId] : loadingInvitationAction[row.id]
 
-  // A breakpoint change replaces the focused menu trigger. Restore only the same row in this commit.
-  const focusedMenu = useRef<string | null>(null)
-  useLayoutEffect(() => {
-    focusedMenu.current = null
-  })
   const columns = getColumns({
-    menuRef: (id) => (button) => {
-      if (!button) return
-      if (focusedMenu.current === id && document.activeElement === document.body) button.focus()
-      return () => {
-        if (document.activeElement === button) focusedMenu.current = id
-      }
-    },
     onAction: setAction,
     onResendInvitation,
     isLoading,
@@ -151,24 +117,16 @@ export function OrganizationMemberTable({
   return (
     <>
       <div>
-        {compact && !loadingData && pageRows.length ? (
-          <ul
-            aria-label="Members and invitations"
-            className="divide-y divide-border rounded-surface border border-border"
-          >
-            {pageRows.map((row) => (
-              <CompactMember key={row.id} row={row} />
-            ))}
-          </ul>
-        ) : (
+        <div className="max-md:overflow-hidden max-md:rounded-surface max-md:border max-md:border-border">
           <Table
+            aria-label="Members and invitations"
             className={
               ownerMode
-                ? 'resource-table w-full table-fixed md:min-w-[640px] [&_td:last-child]:px-2'
+                ? 'resource-table w-full table-fixed md:min-w-[640px] md:[&_td:last-child]:px-2'
                 : 'resource-table w-full table-fixed md:min-w-[400px]'
             }
           >
-            <colgroup>
+            <colgroup className="max-md:hidden">
               <col className={ownerMode ? 'w-[31%]' : 'w-[60%]'} />
               <col className={ownerMode ? 'w-[13%]' : 'w-[20%]'} />
               <col className={ownerMode ? 'w-[11%]' : 'w-[20%]'} />
@@ -180,7 +138,7 @@ export function OrganizationMemberTable({
                 </>
               )}
             </colgroup>
-            <TableHeader className={loadingData || pageRows.length === 0 ? 'hidden' : undefined}>
+            <TableHeader className={loadingData || pageRows.length === 0 ? 'hidden' : 'max-md:sr-only'}>
               {table.getHeaderGroups().map((headerGroup) => (
                 <TableRow key={headerGroup.id}>
                   {headerGroup.headers.map((header) => {
@@ -193,7 +151,7 @@ export function OrganizationMemberTable({
                 </TableRow>
               ))}
             </TableHeader>
-            <TableBody>
+            <TableBody className="max-md:block">
               {loadingData ? (
                 <TableRow>
                   <TableCell colSpan={columns.length}>
@@ -205,11 +163,24 @@ export function OrganizationMemberTable({
                   <TableRow
                     key={row.id}
                     data-state={row.getIsSelected() && 'selected'}
-                    className={isLoading(row.original) ? 'opacity-50 pointer-events-none' : undefined}
+                    className={cn(
+                      'max-md:grid max-md:!h-auto max-md:grid-cols-[minmax(0,1fr)_auto] max-md:gap-x-2 max-md:gap-y-1.5 max-md:px-4 max-md:py-3 max-md:[&_td]:p-0',
+                      isLoading(row.original) && 'opacity-50 pointer-events-none',
+                    )}
                   >
-                    {row.getVisibleCells().map((cell) => (
-                      <TableCell key={cell.id}>{flexRender(cell.column.columnDef.cell, cell.getContext())}</TableCell>
-                    ))}
+                    {row.getVisibleCells().map((cell) => {
+                      const { id, columnDef } = cell.column
+                      return (
+                        <TableCell key={cell.id} className={compactCell(id, row.original)}>
+                          {id !== 'email' && typeof columnDef.header === 'string' && (
+                            <span aria-hidden="true" className="text-meta text-muted-foreground md:hidden">
+                              {columnDef.header}
+                            </span>
+                          )}
+                          {flexRender(columnDef.cell, cell.getContext())}
+                        </TableCell>
+                      )
+                    })}
                   </TableRow>
                 ))
               ) : (
@@ -222,7 +193,7 @@ export function OrganizationMemberTable({
               )}
             </TableBody>
           </Table>
-        )}
+        </div>
         <Pagination table={table} entityName="Members" />
       </div>
 
@@ -252,13 +223,11 @@ export function OrganizationMemberTable({
 }
 
 const getColumns = ({
-  menuRef,
   onAction,
   onResendInvitation,
   isLoading,
   ownerMode,
 }: {
-  menuRef: (id: string) => RefCallback<HTMLButtonElement>
   onAction: (row: MemberRow) => void
   onResendInvitation: (invitation: OrganizationInvitation) => Promise<boolean>
   isLoading: (row: MemberRow) => boolean
@@ -325,7 +294,7 @@ const getColumns = ({
           <div className="text-right">
             <DropdownMenu>
               <DropdownMenuTrigger asChild disabled={isLoading(item)}>
-                <Button ref={menuRef(row.id)} variant="quiet" size="icon-sm" className="max-md:size-11">
+                <Button variant="quiet" size="icon-sm" className="max-md:size-11">
                   <span className="sr-only">Open menu for {item.email}</span>
                   <MoreHorizontal className="h-4 w-4" />
                 </Button>

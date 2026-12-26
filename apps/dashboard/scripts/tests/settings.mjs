@@ -11,13 +11,21 @@ export async function checkSettings(browser, base) {
       const email = page.getByText('jordan@example.test', { exact: true })
       await email.waitFor()
       await page.evaluate(() => document.fonts.ready)
-      const fits = await email.evaluate((element) => {
+      const overflow = await email.evaluate((element) => {
+        const root = document.documentElement
+        if (root.scrollWidth > innerWidth) return 'document'
+        // The desktop navigation clips its viewport-wide header outside the Members page.
         for (let node = element; node; node = node.parentElement) {
-          if (node.clientWidth && node.scrollWidth > node.clientWidth + 1) return false
+          const { left, right } = node.getBoundingClientRect()
+          if (node.matches('tr') && node.scrollHeight > node.clientHeight + 1) return 'row height'
+          if (left < -1 || right > root.clientWidth + 1 || node.scrollWidth > node.clientWidth + 1) {
+            return `${node.tagName} (${node.scrollWidth}px inside ${node.clientWidth}px)`
+          }
+          if (node.matches('main')) return null
         }
-        return true
+        return 'missing main'
       })
-      assert.ok(fits, `Member email and details should fit at ${width}px`)
+      assert.equal(overflow, null, `Member email and details should fit at ${width}px: ${overflow}`)
       await page.getByRole('tab', { name: 'General' }).click()
       await page.getByRole('heading', { name: 'Referrals' }).waitFor()
       await page.getByRole('button', { name: /Open profile menu/ }).click()

@@ -1303,7 +1303,7 @@ Eligible owners can also see [Referrals](#referral-links).
 
 **Members** lists members and outgoing invitations with Member, Invited, and Expired statuses.
 Below 768px, each entry stacks the email, status and role, plus the sender and expiration for invitations.
-Resizing keeps the same page and available actions.
+Resizing keeps the same page, open action menu and keyboard focus.
 
 Owners can invite people, remove members and cancel invitations.
 Expired invitations offer **Remove** with confirmation and **Resend**.
@@ -1885,13 +1885,18 @@ sequenceDiagram
     Note over D,A: Browser metadata never grants binding authority
 ```
 
-Browser connect recovery keeps routing metadata after an ambiguous network failure;
-**Retry authorization status** reads the existing grant without exchanging the OAuth
-code again. A late response can clear only its own attempt. Opening Back to GitHub connections
-in another tab preserves the current grant. If browser storage cannot select the
-original BoxLite organization, the callback retains the result and offers an explicit
-retry. A failed cancellation offers **Discard local authorization** with a warning
-that the server grant may remain active until expiry.
+Browser connect recovery keeps routing metadata after an ambiguous network failure.
+**Retry authorization status** reads the existing grant without exchanging the OAuth code again.
+A late response can clear only its own attempt.
+
+| When you choose **Back to GitHub connections** | What happens |
+| --- | --- |
+| During initial verification | Leaving in the same tab requests cancellation. |
+| After a verification failure or during a status retry | The tab keeps the unfinished attempt so you can recover it. |
+| In a new tab | The original tab keeps the grant. |
+
+If browser storage cannot select the original BoxLite organization, the callback retains the result and offers a retry.
+If cancellation fails in GitHub connections, **Discard local authorization** warns that the server grant may remain active until expiry.
 
 A recovered pending connection checks authorization status once per second until
 GitHub completes it or the browser grant expires. Closing the dialog or switching
@@ -1973,7 +1978,9 @@ Images and Private registries offer Retry on an initial failure. A failed refres
 
 Keep transport details out of messages and disable local filters until data arrives.
 
-Resource tables retain a minimum readable width in narrow desktop containers. Boxes keep the sticky header and records in one scrolling region so horizontal scrolling cannot misalign columns. Members uses a table from 768px up and a stacked list on smaller screens.
+Resource tables retain a minimum readable width in narrow desktop containers.
+The Boxes table keeps the sticky header and records in one scrolling region so horizontal scrolling cannot misalign columns.
+The Members table stacks fields below 768px without replacing the focused row.
 
 Boxes, Volumes, Domains, and API Keys use the same request-state distinction. First-request failures offer Retry instead of an empty inventory. Background refresh errors retain loaded records, and an active retry disables its recovery button. Domain permission messages remain separate from request failures.
 

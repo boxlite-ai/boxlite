@@ -2,9 +2,10 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { act, StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
+import { getByRole } from '@testing-library/dom'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { expect, it, vi } from 'vitest'
-import { captureCiCallback, prepareCiRedirect } from '@/lib/ci-connect'
+import { captureCiCallback, getCiConnectSession, prepareCiRedirect } from '@/lib/ci-connect'
 import CiConnectCallback from './CiConnectCallback'
 
 const api = vi.hoisted(() => ({
@@ -51,11 +52,16 @@ it('CI callback performs one authenticated completion under real React StrictMod
     })
     expect(window.location.search).toBe('')
     expect(window.sessionStorage.getItem('boxlite.ci.connect')).toBeNull()
+    const assign = vi.fn()
+    vi.stubGlobal('location', Object.assign(new URL(window.location.href), { assign }))
+    await act(async () => getByRole(host, 'button', { name: 'Continue to GitHub connections' }).click())
+    expect(assign).toHaveBeenCalledExactlyOnceWith('/dashboard/ci/connects')
     await act(async () =>
       [...document.querySelectorAll('button')].find((button) => button.textContent === 'Set up a job')!.click(),
     )
     expect(document.querySelector('[aria-label="GitHub connection"]')?.textContent).toBe('GitHub connected.')
   } finally {
+    vi.unstubAllGlobals()
     await act(async () => root.unmount())
     host.remove()
     window.sessionStorage.clear()
@@ -174,7 +180,8 @@ it.each(['modifier', 'storage'])('handles callback recovery: %s', async (scenari
   }
 })
 
-it.each(['retry', 'back', 'failed', 'install'])('keeps callback recovery actionable: %s', async (scenario) => {
+const recoveryCases = ['retry', 'back', 'failed', 'install', 'leave after failure', 'leave during retry']
+it.each(recoveryCases)('keeps callback recovery actionable: %s', async (scenario) => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
   api.completeCiConnect.mockReset()
   api.cancelCiConnect.mockReset().mockResolvedValue(undefined)
@@ -190,9 +197,11 @@ it.each(['retry', 'back', 'failed', 'install'])('keeps callback recovery actiona
   })
   history.replaceState({}, '', '/settings/ci/callback?' + new URLSearchParams({ code: 'code', state }))
   captureCiCallback()
-  if (scenario === 'retry') {
+  const leaveRecovery = scenario === 'leave after failure' || scenario === 'leave during retry'
+  if (scenario === 'retry' || leaveRecovery) {
     api.completeCiConnect.mockRejectedValueOnce(Error('response lost'))
-    api.getCiConnect.mockResolvedValueOnce({ id, status: 'selection_required' })
+    if (scenario === 'retry') api.getCiConnect.mockResolvedValueOnce({ id, status: 'selection_required' })
+    else api.getCiConnect.mockImplementationOnce(() => new Promise(() => {}))
   } else if (scenario === 'back') api.completeCiConnect.mockImplementationOnce(() => new Promise(() => {}))
   else
     api.completeCiConnect.mockResolvedValueOnce(
@@ -214,12 +223,18 @@ it.each(['retry', 'back', 'failed', 'install'])('keeps callback recovery actiona
         </MemoryRouter>,
       ),
     )
-    if (scenario === 'retry') {
-      const button = [...host.querySelectorAll('button')].find(
-        (item) => item.textContent === 'Retry authorization status',
-      )!
-      expect(button).toBeDefined()
-      await act(async () => button.click())
+    if (leaveRecovery) {
+      const retry = getByRole(host, 'button', { name: 'Retry authorization status' })
+      if (scenario === 'leave during retry') {
+        await act(async () => retry.click())
+        expect(api.getCiConnect).toHaveBeenCalledExactlyOnceWith(organization, id)
+      }
+      await act(async () => getByRole(host, 'link', { name: 'Back to GitHub connections' }).click())
+      expect(host.textContent).toBe('GitHub connections')
+      expect(api.cancelCiConnect).not.toHaveBeenCalled()
+      expect(getCiConnectSession()).toMatchObject({ organization, attempt: id })
+    } else if (scenario === 'retry') {
+      await act(async () => getByRole(host, 'button', { name: 'Retry authorization status' }).click())
       expect(api.getCiConnect).toHaveBeenCalledExactlyOnceWith(organization, id)
       expect(api.completeCiConnect).toHaveBeenCalledTimes(1)
       expect(host.textContent).toBe('GitHub connections')

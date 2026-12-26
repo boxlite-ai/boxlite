@@ -36,7 +36,7 @@ export default function CiConnectCallback() {
     },
     [userId],
   )
-  const leave = (event: MouseEvent<HTMLAnchorElement>) => {
+  const cancelInitialVerification = (event: MouseEvent<HTMLAnchorElement>) => {
     if (
       event.defaultPrevented ||
       event.button !== 0 ||
@@ -83,7 +83,7 @@ export default function CiConnectCallback() {
       <div className="space-y-5">
         {(result?.status !== 'connected' || storageFailed) && (
           <Link
-            onClick={leave}
+            onClick={!view && !failed && retry === 0 ? cancelInitialVerification : undefined}
             className="resource-guide-link inline-flex min-h-11 items-center gap-1.5 text-body"
             to={RoutePath.CI_CONNECTS}
           >
