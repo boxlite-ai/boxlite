@@ -34,6 +34,9 @@ def parser():
     for verb in ("create", "destroy", "status", "preview", "recover"):
         env = lifecycle.add_parser(verb, allow_abbrev=False)
         env.add_argument("environment", choices=["ultra"])
+        if verb == "recover":
+            env.add_argument("--complete-rbac", action="store_true",
+                             help="create only the missing autoscaler Role and RoleBinding")
         if verb == "destroy":
             env.add_argument("--keep-network", action="store_true",
                              help="remove dependent stacks before detaching a private management host")
@@ -164,7 +167,8 @@ def invoke(args):
                 stack.callback(isolation.writer.reset, isolation.writer.set(ctx.actor))
                 if args.command == "env":
                     return lifecycle.manage(ctx, args.verb, getattr(args, "module", None),
-                                            keep_network=getattr(args, "keep_network", False))
+                                            keep_network=getattr(args, "keep_network", False),
+                                            complete_rbac=getattr(args, "complete_rbac", False))
                 if args.command not in ("preflight", "capabilities"):
                     if args.command in ("apply", "resume") and not args.digest:
                         raise ValueError("pinned plan digest required")

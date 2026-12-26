@@ -152,6 +152,76 @@ class Lifecycle(TestCase):
         self.assertEqual(self.run_env("create", "--module", "gke")["changed"], ["gke"])
         self.assertEqual(self.run_env("destroy")["changed"], ["gke", "network"])
 
+    def test_partial_gke_recovery_preserves_every_existing_resource(self):
+        self.run_env("create", "--module", "network")
+        self.timeout = "up"
+        self.run_env("create", "--module", "gke", code=5)
+        self.history["gke"]["result"] = "failed"
+        self.timeout = None
+        original, = self.data["gke"]
+        group = "rbac.authorization.k8s.io"
+        name = "autoscaler-next"
+        meta = dict(name=name, namespace="ultra")
+        resources = []
+        for obj, grant in (
+                ("Role", dict(rules=[
+                    dict(apiGroups=["coordination.k8s.io"], resources=["leases"],
+                         resourceNames=[name], verbs=["get", "update"]),
+                    dict(apiGroups=[""], resources=["pods"], verbs=["list"])])),
+                ("RoleBinding", dict(roleRef=dict(apiGroup=group, kind="Role", name=name),
+                                     subjects=[dict(kind="ServiceAccount", **meta)]))):
+            kind = f"kubernetes:{group}/v1:{obj}"
+            resources.append(dict(type=kind, urn=f"urn:pulumi:ultra::cp-gke::{kind}::scaler",
+                                  inputs=dict(metadata=meta, kind=obj, **grant)))
+
+        def partial(command, cwd, **kw):
+            if command[1] in ("preview", "up"):
+                self.assertIn("--refresh", command)
+                self.assertEqual(cwd.name, "gke")
+            if command[1] == "preview":
+                steps = [dict(op="refresh", urn=original["urn"], oldState=original, newState=original)]
+                steps.extend(dict(op="create", urn=r["urn"], newState=r) for r in resources)
+                output = dict(steps=steps, changeSummary=dict(create=2, same=1))
+                return subprocess.CompletedProcess(command, 0, json.dumps(output))
+            result = self.pulumi(command, cwd, **kw)
+            if command[1] == "up":
+                self.data["gke"].extend(dict(r, id=r["type"]) for r in resources)
+            return result
+
+        with patch.object(subprocess, "run", side_effect=partial):
+            result = self.run_env("recover", "--complete-rbac")
+            self.assertEqual(result["changed"], ["gke"])
+            self.assertEqual(self.run_env("status")["phase"], "ready")
+            self.run_env("recover", "--complete-rbac", code=3)
+        self.assertEqual(self.data["gke"][0], original)
+        self.assertEqual(len(self.writes), 3)
+
+    def test_rbac_recovery_refuses_drift_escalation_and_unrelated_resources(self):
+        from release.lifecycle import check_rbac_recovery
+
+        prefix = "urn:pulumi:ultra::cp-gke::"
+        original = prefix + "gcp:container/cluster:Cluster::cluster"
+        expected = {original: ["cluster-id"]}
+        live = dict(urn=original, op="refresh", oldState=dict(id="cluster-id"), newState=dict(id="cluster-id"))
+        name = "autoscaler-next"
+        group = "rbac.authorization.k8s.io"
+        details = dict(kind="RoleBinding", metadata=dict(name=name, namespace="ultra"),
+                       roleRef=dict(apiGroup=group, kind="Role", name=name),
+                       subjects=[dict(kind="ServiceAccount", name=name, namespace="ultra")])
+        binding = dict(urn=prefix+f"kubernetes:{group}/v1:RoleBinding::scaler", op="create",
+                       newState=dict(inputs=details))
+        self.assertEqual(check_rbac_recovery([live, binding], expected), {binding["urn"]})
+        for steps in ([binding], [live], [live, binding, binding], [live, dict(binding, op="replace")],
+                      [live, dict(binding, urn=original)], [dict(live, newState=dict(id="other")), binding]):
+            with self.assertRaises(ValueError):
+                check_rbac_recovery(steps, expected)
+        details["roleRef"]["kind"] = "ClusterRole"
+        with self.assertRaises(ValueError):
+            check_rbac_recovery([live, binding], expected)
+        self.run_env("create", "--module", "gke")
+        self.run_env("recover", "--complete-rbac", code=3)
+        self.assertEqual(len(self.writes), 2)
+
     def test_kubernetes_tunnel_accepts_only_loopback_high_ports(self):
         with patch.dict(os.environ, CP_ULTRA_KUBE_PROXY_PORT="12456"):
             self.assertEqual(isolation.private_proxy(), {"proxy-url": "socks5://127.0.0.1:12456"})

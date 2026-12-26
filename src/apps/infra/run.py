@@ -129,6 +129,8 @@ def execute(env, module, action, *, approved=None, check=None, request_id=None, 
         ]))
         steps = preview.get("steps", [])
         safe = {"same", "create", "update", "read"}
+        if refresh and check and action == "apply" and module == "gke" and isolation.personal():
+            safe.add("refresh")
         summary = preview.get("changeSummary", {})
         if (not steps and (not summary or set(summary) - {"same"})) or set(summary) - safe:
             raise ValueError("incomplete or destructive Pulumi preview")
@@ -156,6 +158,8 @@ def execute(env, module, action, *, approved=None, check=None, request_id=None, 
             raise ValueError("Pulumi preview changed since approval")
         if action == "apply":
             command = ["up", "--yes", "--skip-preview", "--plan", plan]
+            if refresh:
+                command.append("--refresh")
             if request_id:
                 command.extend(["--message", f"cpctrl/{request_id}"])
             try:

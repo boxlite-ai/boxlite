@@ -181,6 +181,13 @@ def reconcile(module, entry):
     if entry["operation"] == "destroy" and any(
             entry["inventory"].get(k) != v for k, v in found.items()):
         raise ValueError("unexpected remaining resources")
+    if "rbac_additions" in entry:
+        expected = entry["inventory"]
+        allowed = expected.keys() | set(entry["rbac_additions"])
+        if (not found.keys() <= allowed or any(found.get(k) != v for k, v in expected.items())
+                or (history[0]["result"] == "succeeded" and found.keys() != allowed)):
+            raise ValueError("GKE recovery changed existing resources")
+        del entry["rbac_additions"]
     entry["inventory"] = found
     if history[0]["result"] == "failed":
         entry["phase"] = "partial" if found else "empty"
@@ -216,7 +223,47 @@ def recover_failed_stack(record):
     record["phase"] = "creating"
 
 
-def manage(ctx, verb, modules=None, *, keep_network=False):
+def check_rbac_recovery(steps, expected):
+    group = "rbac.authorization.k8s.io"
+    name = "autoscaler-next"
+    role = dict(apiGroup=group, kind="Role", name=name)
+    grants = dict(Role=dict(rules=[
+        dict(apiGroups=["coordination.k8s.io"], resources=["leases"], resourceNames=[name], verbs=["get", "update"]),
+        dict(apiGroups=[""], resources=["pods"], verbs=["list"])]),
+        RoleBinding=dict(roleRef=role, subjects=[dict(kind="ServiceAccount", name=name, namespace="ultra")]))
+    seen, added = set(), set()
+    for step in steps:
+        urn, op = step["urn"], step["op"]
+        kind = urn.split("::")[2]
+        if op == "refresh":
+            before, after = step["oldState"], step["newState"]
+            if before.get("id") != after.get("id") or step.get("detailedDiff"):
+                raise ValueError("resource changed during refresh")
+            if kind not in ("pulumi:pulumi:Stack", "pulumi:pulumi:StackReference"):
+                if urn not in expected or expected[urn][0] != after.get("id") or urn in seen:
+                    raise ValueError("unexpected live resource")
+                seen.add(urn)
+        elif op == "same" or (op == "read" and kind == "pulumi:pulumi:StackReference"):
+            continue
+        elif op == "create" and not step.get("oldState") and urn not in expected and urn not in added:
+            values = step["newState"]["inputs"]
+            obj = values["kind"]
+            if (obj not in grants or urn != f"urn:pulumi:ultra::cp-gke::kubernetes:{group}/v1:{obj}::scaler"
+                    or values["metadata"]["name"] != name or values["metadata"]["namespace"] != "ultra"
+                    or any(values.get(k) != v for k, v in grants[obj].items())
+                    or step["newState"].get("protect") or step["newState"].get("retainOnDelete")):
+                raise ValueError("unapproved RBAC grant")
+            added.add(urn)
+        else:
+            raise ValueError("recovery cannot mutate existing resources")
+    if seen != set(expected) or not seen or not added:
+        raise ValueError("incomplete RBAC recovery preview")
+    return added
+
+
+def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False):
+    if complete_rbac and verb != "recover":
+        raise ValueError("RBAC recovery requires an explicit recovery command")
     if keep_network and verb != "destroy":
         raise ValueError("network retention only applies to destruction")
     with state.locked(ctx.directory) as fence:
@@ -316,7 +363,37 @@ def manage(ctx, verb, modules=None, *, keep_network=False):
                 and cloud.inventory() != record["network"]):
             raise ValueError("partial network identity changed")
         changed = []
-        if verb == "recover":
+        if complete_rbac:
+            entry = stacks.get("gke", {})
+            if (record["phase"] != "creating" or set(stacks) != {"network", "gke"}
+                    or stacks["network"]["phase"] != "ready" or entry.get("phase") != "partial"
+                    or entry.get("operation") != "update"):
+                raise ValueError("expected a confirmed failed GKE creation")
+            cloud.ready({"gke"}, False)
+            expected = entry["inventory"]
+            request = str(uuid.uuid4())
+            additions = set()
+
+            def approve_rbac(steps):
+                additions.update(check_rbac_recovery(steps, expected))
+                if inventory("gke") != expected:
+                    raise ValueError("GKE ownership changed")
+                entry.update(phase="pending", request=request, rbac_additions=sorted(additions))
+                save()
+
+            try:
+                run.execute("ultra", "gke", "apply", check=approve_rbac, request_id=request, refresh=True)
+            except run.UnconfirmedApply:
+                return dict(status="UNKNOWN", module="gke", changed=[])
+            observe("gke", entry)
+            found = entry["inventory"]
+            if (entry["phase"] != "ready" or found.keys() != expected.keys() | additions
+                    or any(found[k] != v for k, v in expected.items())):
+                raise ValueError("unexpected GKE recovery outcome")
+            record["phase"] = "ready"
+            save()
+            changed.append("gke")
+        elif verb == "recover":
             recover_failed_stack(record)
             save()
         elif verb == "destroy":
