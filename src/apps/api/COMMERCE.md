@@ -1,36 +1,221 @@
-# Commerce admission
+# Commerce in the typed Box pool
 
-Create one `cp_api::commerce::Commerce` per environment. Its constructor takes
-the same endpoints, credential provider and HTTP configuration as the
-[shared Commerce client](../crates/clients/commerce/README.md).
-Close the client at shutdown. The caller owns the shared Valkey client.
+## TL;DR
+
+The API admits each new Box against one organisation grant and reports closed usage periods asynchronously.
+
+## Embed the API
+
+1. Apply [the migrations](../migrations/) in order. All regions of a pool share
+   the primary, the cache namespace and the same organisation limit.
+2. Create one [Commerce client](../crates/clients/commerce/README.md) with
+   `cp_api::commerce::Commerce::new(public, internal, credentials, config)`.
+   Pass a clone to [`Boxes::new`](src/app/boxes.rs). The service attaches the
+   shared Valkey client and starts its [background tasks](src/worker/commerce.rs).
+3. Implement `Access::box_limits` using the verified organisation record.
+   Authenticate and authorise requests even on a cache hit. The API uses
+   the lowercase, hyphenated organisation UUID for the optional path prefix,
+   operation IDs, quota keys and balance decisions.
+4. Stop the listeners, call `Boxes::shutdown`, then close the shared clients.
+
+Use a new pool. The migration adds columns for exact specifications and open
+intervals without inferring starts or ownership from existing data.
+Running two independent pools against one organisation limit would double
+the available grant.
 
 ## Admission
 
-Use `with_shared_cache(valkey, env)` for multiple Pods. Call
-`entitlements(org, quota_version, admin_limits)` with the current control-plane
-version and administrator limits from the organization record. A nondefault triple
-overrides the entire resource grant for this call. Defaults are 4 vCPU, 8 GiB of
-memory and 10 GiB of disk. An empty subscription object or a suspended plan uses the
-first catalog entry for the Box count. Only explicit `concurrencyLimit: null`
-grants unlimited Boxes. Zero denies new Boxes. An unknown active plan triggers
-one catalog refresh. An unverified response stops admission.
+A subscription and the public catalog share a deadline of at most 30 seconds
+across [the process and Valkey](src/commerce.rs). Concurrent requests share
+one loader per organisation in each API. A missing active plan triggers one
+catalog refresh.
 
-Concurrent requests in one process share a catalog loader and one loader per
-organization. Valkey stores completed results. Both layers keep the same absolute
-deadline, at most 30 seconds and bounded by catalog expiry. A single-key script
-rejects older versions before writing the entitlement hash. Cache refresh leaves
-reserved, used and queued counts untouched.
+An empty subscription or a suspended plan uses the first
+catalog entry for the Box count. Only an explicit `concurrencyLimit: null`
+means unlimited, while zero denies new Boxes.
 
-The current Commerce API supplies neither the control-plane quota version nor a
-slice allocation. The caller coordinates version changes across slices, verifies
-membership and rechecks expiry and slice version at reservation, including after
-a queue wait. Balance polling and publication of an admission snapshot belong to
-the elected collector. Treat an ERROR balance as unverified.
+A nondefault administrator limit replaces all three per-Box limits. Defaults
+are 4 vCPU, 8 GiB of memory and 10 GiB of disk. An unverified entitlement
+blocks new grants while permitting keyed replay.
+
+```mermaid
+sequenceDiagram
+    participant A as API
+    participant V as Valkey
+    participant R as Runner
+    participant P as PostgreSQL
+    A->>V: Check replay, authorisation and operation revision
+    alt Waiting for capacity
+        A->>V: Take a queue position only
+        A->>A: Recheck eligibility and select a host
+    end
+    A->>V: Bind the candidate and hold one organisation grant
+    A->>V: Reserve host resources
+    A->>R: Submit Create
+    R-->>A: Journal receipt, capacity events and terminal result
+    A->>P: Commit owner, original specification and start time
+    P-->>A: Commit or verified readback
+    A->>V: Convert the matching hold to used
+    Note over A,V: A peer can finish the same operation after an interruption
+```
+
+For example, two APIs see one grant left. The first successful
+[operation script](src/store/operation.lua) reserves it. The second request
+receives `429 resource_exhausted`.
+
+Stop retains the grant, Start reuses it,
+and only a confirmed Delete releases it in the original creation slice.
+A late Create confirmation cannot restore an already deleted owner.
+
+| Evidence | What it proves |
+| --- | --- |
+| `quota_hold_id` and Box ID | Which provisional organisation grant belongs to this operation |
+| Runner hold and contiguous `seq` | Which host resources have been accounted for |
+| Primary ownership and execution proof | Which candidate may become an owner |
+| Commerce `eventKey` | Which completed interval can be retried safely |
+
+### Changing the grant
+
+Configure all 16 [Autoscaler slices](README.md#how-the-autoscaler-reads-waiting-requests)
+for a fresh pool. An operation ID starting with `b` uses slice `11` for
+queueing, allocation and repair, and bit 11 in the request mask.
+The version issuer and the allocator share one authorisation record on slice `00`.
+
+1. The API [allocates an authorisation version](src/commerce/cache.rs)
+   before fetching a subscription. A late loader cannot replace a newer
+   publication. The pinned `entitlements` API still requires the requested version.
+2. The [allocator](src/store/quota/allocation.rs) freezes new holds across
+   all 16 slices, counts owners and holds, then splits free capacity evenly.
+   A downgrade preserves existing Boxes and blocks new ones while usage
+   meets or exceeds the limit.
+3. Slices requesting grants in this round take priority for any remainder.
+   Publishing one immutable plan clears the temporary request mask.
+4. A peer can complete an interrupted install and close any damaged
+   slice for repair. The operation script checks local grant, expiry and
+   version after each distribution, including the final retry.
+5. The [repair path](src/store/quota/recovery.rs) compares primary ownership,
+   queue membership and pending operations in batches of 128. A revision
+   change invalidates the read. Incomplete evidence keeps the slice closed.
+
+### Recovering a damaged slice
+
+The [operation check index](src/store/operation.rs) keeps reconciliation
+deadlines at nonnegative scores. Negative scores record the sizes of each
+organisation's nonempty pending and owner indexes separately. A counter
+reset to zero cannot hide a missing index while this evidence survives.
+
+| Evidence | Recovery |
+| --- | --- |
+| Counts lost, pending index intact | Match the operation records against the queue and primary owners |
+| Owner index missing | Rebuild from primary owners, including stopped Boxes |
+| Pending index incomplete | Scan the affected slice in bounded pages, return only this organisation's checks and verify every missing operation |
+| Evidence missing or inconsistent | Keep the slice closed and retry after reconciliation |
+
+For example, a Runner has accepted the last grant when the counters and
+pending receipts disappear. The [surviving operation](../tests/tests/box_lifecycle/commerce/recovery.rs)
+still consumes the grant, so a competing Create gets 429.
+
+This repair requires a surviving operation check index. Loss of the entire
+cache requires fencing dispatch and reconciling Runner state before admission.
+
+## Usage and recovery
+
+The [creation writer](src/backend/lifecycle/writer.rs) opens a period for
+a successful owner. A [lifecycle change](src/store/lifecycle/change.sql)
+closes it in the same statement that stores the new state and result.
+
+| Change | End of the prior period | Next allocation |
+| --- | --- | --- |
+| Stop | Running CPU, memory and disk | Retained disk |
+| Start | Retained disk | Full specification, next run epoch |
+| Delete | Last live allocation | None |
+| Daily rollover | Current allocation after 24 hours | Same allocation and epoch |
+
+The daily job skips busy Boxes and processes up to 64 at once. A lifecycle
+writer that waited for the same row uses the updated start. Equal boundaries
+produce no zero-length event.
+
+The [outbox insert](src/store/usage/close.sql)
+splits gaps longer than 45 days and keeps exact CPU, MiB and byte values.
+
+```mermaid
+sequenceDiagram
+    participant A as Sending API
+    participant P as PostgreSQL
+    participant C as Commerce
+    participant B as Another API
+    A->>P: Claim up to 512 due periods for 60 seconds
+    P-->>A: Release row locks and return immutable periods
+    A->>C: POST /internal/usage-events
+    Note over A,C: Response lost
+    B->>P: Reclaim after expiry or retry delay
+    B->>C: Retry the same events and keys
+    C-->>B: Accepted or deduplicated
+    B->>P: Acknowledge only its own unexpired claim
+```
+
+PostgreSQL plans each [claim](src/store/usage.rs) against the current
+backlog. A plan cached while the outbox is empty can scan all pending and
+delivered rows to lease one batch of 512.
+
+The [sender](src/worker/commerce/delivery.rs) limits payload size and splits
+explicitly rejected batches to isolate bad events. An unconfirmed send
+backs off up to 15 minutes. HTTP runs outside database statements.
+
+[Runner retirement](src/store/usage/drained.sql) requires contiguous durable
+periods and no open allocation or pending lifecycle intent. Another API can
+finish delivering a durable backlog.
+
+## Snapshots and balances
+
+Two independent [database claims](src/store/usage/collection.rs) elect
+one sender per task across regions. Each claim expires after 60 seconds.
+
+- Every five minutes, read all allocations at one database cutoff. Send an
+  empty list only for a verified empty pool. Withhold unverified snapshots
+  and those above 100,000 allocations, and log a warning.
+- Publishing slices individually would overwrite the global view. An
+  oversized snapshot leaves the balance estimate stale until the next
+  complete snapshot succeeds.
+- Refresh billing states every 30 seconds. APIs read the last shared
+  decision on startup and poll for changes every five seconds.
+- A known negative balance blocks Create and Start. Only a verified ZERO or
+  POSITIVE clears it. Missing rows, errors and timeouts retain the decision.
+
+Snapshot freshness does not affect confirmed usage or organisation grants.
 
 ## Local checks
 
-Run `make cp-test CRATE=cp-api CP_TEST_ARGS='--test commerce'` for entitlement
-policy and cache checks. Use the [local environment](../local/README.md) and
-`make cp-integration CP_GROUP=api` for the Envoy cache test, including a late
-version 10 response racing a version 11 publication. Both use loopback HTTP.
+From the repository root with Docker and Compose, run `make cp-local-check`.
+The [lifecycle tests](../tests/tests/box_lifecycle/commerce.rs) use HTTP,
+Runner RPC, SQLite, PostgreSQL and Envoy with both Redis and Valkey.
+They supply test identities, inventory, fixed host samples, a simulated VM
+and a loopback Commerce service.
+
+The [slice checks](../tests/tests/box_lifecycle/commerce/authorization.rs)
+move a single grant through all 16 slices. Each Create must record the
+operation on the expected slice and leave one used grant with zero holds.
+After Delete the same slice must show zero used grants and zero holds.
+
+The cold-start test also reads the authorisation record on `00` after both
+APIs return. Its `issued` and `version` fields must match the published
+`quota_version` in that successful run.
+
+For a larger database-only run, use an isolated local stack. Allow room for
+one million lifecycle rows, the outbox, indexes and write-ahead logs.
+
+```sh
+make cp-local-up
+python3 -B src/apps/local/with_endpoints.py make cp-test CRATE=cp-api \
+  CP_COMMERCE_BENCH_ROWS=1000000 CP_COMMERCE_STOP_ROUNDS=1000 \
+  CP_TEST_ARGS='--lib worker::commerce::tests:: -- --ignored --test-threads=1 --nocapture'
+make cp-local-down
+```
+
+The [benchmark](src/worker/commerce/tests/bench.rs) runs five tasks against
+one pool. It times daily rollover and then claiming with simulated
+acknowledgments. It checks every interval and expects zero outstanding rows.
+
+The [contention test](src/worker/commerce/tests/lifecycle.rs) measures
+Stop intent and commit time with and without a competing daily batch.
+Neither measure includes remote Commerce latency or VM startup.

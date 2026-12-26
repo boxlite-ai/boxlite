@@ -1,4 +1,7 @@
-use super::Cache;
+use super::{
+    Cache,
+    quota::{Denial, Quota, Refresh, Settlement},
+};
 use crate::{Action, ApiError, CONFLICT, INVALID, ResultOf, UNAVAILABLE, UNKNOWN, now};
 use cp_contracts::{
     redis::{HashRecord, Key},
@@ -86,6 +89,8 @@ pub(crate) struct Operation {
     pub status: u16,
     pub result_version: u64,
     pub keyed: bool,
+    pub quota_hold_id: Option<String>,
+    pub denial: Option<Denial>,
     pub recovery: Option<Recovery>,
 }
 
@@ -128,7 +133,7 @@ impl Operation {
             deadline_ms: waiting.then_some(self.queue_deadline),
             round_id: self.round_id,
             attempt_no: self.attempt,
-            quota_hold_id: None,
+            quota_hold_id: self.quota_hold_id.clone(),
             target_region_id: target.map(|_| region.into()),
             runner_id: target.map(|t| t.runner.clone()),
             hold_id: target.map(|t| t.hold.clone()),
@@ -145,7 +150,14 @@ impl Operation {
     }
 
     pub fn check_id(&self) -> String {
-        format!("{}:{}:{}", self.id, self.attempt, self.rev)
+        let member = format!("{}:{}:{}", self.id, self.attempt, self.rev);
+        if self.action == Action::Create
+            && (self.phase == Phase::Waiting || self.quota_hold_id.is_some())
+        {
+            format!("{member}:create:{}:{}", self.org, self.box_id)
+        } else {
+            member
+        }
     }
 
     pub fn target(&self) -> ResultOf<&Target> {
@@ -165,6 +177,11 @@ impl Operation {
         }
         match self.phase {
             Phase::Quarantined | Phase::Confirming | Phase::Done => {
+                if original.is_none()
+                    && let Some(reason) = self.denial
+                {
+                    return Err(reason.error());
+                }
                 match original.map_or(self.status, |r| r.status) {
                     200 | 201 | 204 => Ok(original.map_or(&self.body, |r| &r.body).clone()),
                     404 => Err(crate::NOT_FOUND),
@@ -186,11 +203,22 @@ impl Operation {
 }
 
 #[derive(Clone)]
-pub(crate) struct OperationStore(pub Cache);
+pub(crate) struct OperationStore {
+    cache: Cache,
+    quota: std::sync::Arc<Quota>,
+}
+
+enum Write {
+    Saved,
+    Replay(Box<Operation>),
+    Stale,
+    Redistribute { depleted: bool },
+    Repair,
+}
 
 // A Create and its Box lookup share the same hex prefix. Both use the
 // two-digit decimal slice that the Autoscaler scans.
-fn bucket(id: &str) -> ResultOf<&'static str> {
+pub(super) fn bucket(id: &str) -> ResultOf<&'static str> {
     let &prefix = id.as_bytes().first().ok_or(INVALID)?;
     let index = match prefix {
         b'0'..=b'9' => prefix - b'0',
@@ -211,20 +239,29 @@ fn operation_buckets_match_the_autoscaler_slice_names() {
     }
 }
 
+pub(super) fn checks(cache: &Cache, bucket: &str) -> ResultOf<String> {
+    Ok(format!(
+        "{}:checks",
+        cache.key(Key::Queue(bucket, "sched"))?
+    ))
+}
+
 impl OperationStore {
-    fn checks(&self, bucket: &str) -> ResultOf<String> {
-        Ok(format!(
-            "{}:checks",
-            self.0.key(Key::Queue(bucket, "sched"))?
-        ))
+    pub fn new(cache: Cache, quota: std::sync::Arc<Quota>) -> Self {
+        Self { cache, quota }
     }
+
+    pub async fn release(&self, op: &Operation) -> ResultOf<()> {
+        self.quota.release(op).await
+    }
+
     fn key(&self, id: &str) -> ResultOf<String> {
-        self.0.key(Key::Operation(bucket(id)?, id))
+        self.cache.key(Key::Operation(bucket(id)?, id))
     }
 
     pub async fn find(&self, id: &str) -> ResultOf<Option<Operation>> {
         let raw: Option<String> = self
-            .0
+            .cache
             .read(redis::cmd("HGET").arg(self.key(id)?).arg("data"))
             .await?;
         raw.map(|s| serde_json::from_str(&s).map_err(|_| UNKNOWN))
@@ -240,7 +277,7 @@ impl OperationStore {
         let commands = ids
             .map(|id| Ok(redis::cmd("HGET").arg(self.key(id)?).arg("data").clone()))
             .collect::<ResultOf<Vec<_>>>()?;
-        let rows = self.0.batch::<Option<String>>(commands).await?;
+        let rows = self.cache.batch::<Option<String>>(commands).await?;
         Ok(rows
             .into_iter()
             .map(|row| serde_json::from_str(&row.ok_or(UNKNOWN)?).map_err(|_| UNKNOWN))
@@ -252,7 +289,7 @@ impl OperationStore {
             return Ok(None);
         }
         let key = format!("{}:creating", self.key(box_id)?);
-        let id: Option<String> = self.0.read(redis::cmd("GET").arg(key)).await?;
+        let id: Option<String> = self.cache.read(redis::cmd("GET").arg(key)).await?;
         let Some(id) = id else { return Ok(None) };
         Ok(self
             .find(&id)
@@ -272,11 +309,61 @@ impl OperationStore {
         } else {
             Phase::Waiting
         };
-        self.transition(op, phase, target).await
+        if op.action == Action::Start {
+            self.quota
+                .check_balance(&op.org)
+                .await
+                .map_err(Denial::error)?;
+        }
+        self.persist(op, phase, target).await
     }
 
     pub async fn save(&self, op: &mut Operation, phase: Phase) -> ResultOf<()> {
-        self.transition(op, phase, None).await.map(|_| ())
+        self.persist(op, phase, None).await.map(|_| ())
+    }
+
+    async fn persist(
+        &self,
+        op: &mut Operation,
+        phase: Phase,
+        target: Option<Target>,
+    ) -> ResultOf<Option<Operation>> {
+        let admission = op.action == Action::Create
+            && (phase == Phase::Waiting || (phase == Phase::Binding && op.quota_hold_id.is_none()));
+        // Recheck replay and revision after every competing publication. Only
+        // admission needs an entitlement. Recovery must work during an outage.
+        let mut stale = None;
+        // A refresh is preparation for another CAS. Use the last published
+        // grant before reporting that we could not verify admission.
+        for remaining in (0..=4).rev() {
+            let grant = if admission {
+                Some(self.quota.authorize(op, stale.take()).await)
+            } else {
+                None
+            };
+            let reply = self
+                .transition(op, phase, target.as_ref(), grant.as_ref())
+                .await?;
+            match reply {
+                Write::Saved => return Ok(None),
+                Write::Replay(original) => return Ok(Some(*original)),
+                Write::Repair | Write::Stale if remaining == 0 => break,
+                Write::Repair => self.quota.repair_slice(&op.org, bucket(&op.id)?).await?,
+                Write::Stale | Write::Redistribute { .. } => {
+                    let grant = grant.ok_or(UNKNOWN)?.map_err(Denial::error)?;
+                    let refresh = match reply {
+                        Write::Redistribute { depleted } => {
+                            self.quota.allocate(op, &grant, depleted, remaining).await?
+                        }
+                        _ => Refresh::Authorization,
+                    };
+                    if refresh == Refresh::Authorization {
+                        stale = Some(grant.quota_version);
+                    }
+                }
+            }
+        }
+        Err(Denial::Unavailable.error())
     }
 
     /// Compare the owner and revision on every transition, including leave,
@@ -285,8 +372,9 @@ impl OperationStore {
         &self,
         op: &mut Operation,
         phase: Phase,
-        target: Option<Target>,
-    ) -> ResultOf<Option<Operation>> {
+        target: Option<&Target>,
+        grant: Option<&Result<crate::commerce::Entitlement, Denial>>,
+    ) -> ResultOf<Write> {
         let keyed = op.keyed && op.rev == 0 && matches!(phase, Phase::Waiting | Phase::Binding);
         let mut next = op.clone();
         next.rev += 1;
@@ -295,14 +383,24 @@ impl OperationStore {
         // the next candidate or the return to the queue.
         if let Some(target) = target {
             next.attempt = op.attempt.checked_add(1).ok_or(CONFLICT)?;
-            next.target = Some(target);
+            next.target = Some(target.clone());
         } else if phase == Phase::Waiting {
             next.target = None;
             if op.rev != 0 && op.phase != Phase::Waiting {
                 next.round_id = op.round_id.checked_add(1).ok_or(CONFLICT)?;
             }
         }
+        let charge = Settlement::for_transition(op, &mut next);
         let bucket = bucket(&op.id)?;
+        let quota = self.cache.key(Key::Quota(bucket, &op.org))?;
+        let permission = match grant {
+            Some(Ok(value)) => value.quota_version.to_string(),
+            Some(Err(reason)) => reason.error().code.to_owned(),
+            None => String::new(),
+        };
+        let expires = grant
+            .and_then(|g| g.as_ref().ok())
+            .map_or(0, |v| v.expires_at_ms);
         let key = self.key(&op.id)?;
         let mapping = if op.action == Action::Create {
             format!("{}:creating", self.key(&op.box_id)?)
@@ -317,19 +415,25 @@ impl OperationStore {
             _ => at,
         };
         let code: String = self
-            .0
+            .cache
             .eval(
                 concat!(
                     include_str!("../backend/core.lua"),
+                    "\n",
+                    include_str!("quota/evidence.lua"),
                     "\n",
                     include_str!("operation.lua")
                 ),
                 &[
                     key,
-                    self.checks(bucket)?,
+                    checks(&self.cache, bucket)?,
                     mapping,
-                    self.0.key(Key::Queue(bucket, &op.pod))?,
-                    self.0.key(Key::QueueLimit(bucket, &op.org))?,
+                    self.cache.key(Key::Queue(bucket, &op.pod))?,
+                    self.cache.key(Key::QueueLimit(bucket, &op.org))?,
+                    format!("{quota}:held"),
+                    format!("{quota}:used"),
+                    format!("{quota}:pending"),
+                    quota,
                 ],
                 &[
                     &op.rev.to_string(),
@@ -353,15 +457,26 @@ impl OperationStore {
                         "any"
                     },
                     &next.check_id(),
-                    &next.create_fields(bucket, &self.0.region, at)?,
+                    &next.create_fields(bucket, &self.cache.region, at)?,
+                    charge.code(),
+                    &op.box_id,
+                    &permission,
+                    &expires.to_string(),
                 ],
             )
             .await?;
         match code.as_str() {
             "saved" => {
                 *op = next;
-                Ok(None)
+                Ok(Write::Saved)
             }
+            "quota_refresh" => Ok(Write::Redistribute { depleted: false }),
+            "quota_stale" => Ok(Write::Stale),
+            "quota_depleted" => Ok(Write::Redistribute { depleted: true }),
+            "quota_repair" => Ok(Write::Repair),
+            "resource_exhausted" => Err(Denial::Exhausted.error()),
+            "insufficient_balance" => Err(Denial::Balance.error()),
+            "commerce_unavailable" => Err(Denial::Unavailable.error()),
             "full" => Err(QUEUE_FULL),
             "expired" | "missing_grant" => Err(NO_CAPACITY),
             "unknown" => Err(UNKNOWN),
@@ -392,7 +507,7 @@ impl OperationStore {
                     return Err(CONFLICT);
                 }
                 *op = current;
-                Ok(None)
+                Ok(Write::Saved)
             }
             "conflict" => Err(CONFLICT),
             _ if keyed => {
@@ -400,21 +515,22 @@ impl OperationStore {
                 if stored.id != op.id {
                     return Err(UNKNOWN);
                 }
-                Ok(Some(stored))
+                Ok(Write::Replay(Box::new(stored)))
             }
             _ => Err(UNKNOWN),
         }
     }
 
     /// Moving the next check forward bounds competing workers after a Pod
-    /// disappears. A worker crash leaves the item discoverable on the next pass.
+    /// disappears. Negative scores record the size of active Create indexes.
+    /// A worker crash leaves the item discoverable on the next pass.
     pub async fn due(&self, bucket: &str, limit: usize) -> ResultOf<Vec<String>> {
-        self.0
+        self.cache
             .eval(
-                "local ids=redis.call('zrangebyscore',KEYS[1],'-inf',ARGV[1],'LIMIT',0,ARGV[3])
+                "local ids=redis.call('zrangebyscore',KEYS[1],0,ARGV[1],'LIMIT',0,ARGV[3])
              for _,id in ipairs(ids) do redis.call('zadd',KEYS[1],ARGV[2],id) end
              return ids",
-                &[self.checks(bucket)?],
+                &[checks(&self.cache, bucket)?],
                 &[
                     &now().to_string(),
                     &(now() + 1500).to_string(),

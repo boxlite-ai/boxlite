@@ -33,6 +33,7 @@ struct Creation {
     state: String,
     instance_id: Option<String>,
     typed: bool,
+    allocation: Option<[i64; 3]>,
     digest: String,
     proof: Vec<u8>,
     response: Value,
@@ -82,6 +83,7 @@ impl Creation {
             state: terminal.kind,
             instance_id: terminal.instance_id,
             typed: false,
+            allocation: None,
             digest: format!("{:x}", Sha256::digest(&event.result_bytes)),
             proof,
             response,
@@ -117,9 +119,9 @@ impl std::fmt::Debug for Writer {
 }
 
 impl Writer {
-    /// Build one queue per dispatcher group. Every row binds thirteen PG parameters.
+    /// Build one queue per dispatcher group. Each row binds at most seventeen PG parameters.
     pub fn new(db: Database, policy: BatchPolicy, bound: usize) -> Result<Self, ApiError> {
-        if !(1..=u16::MAX as usize / 13).contains(&policy.max_rows)
+        if !(1..=u16::MAX as usize / 17).contains(&policy.max_rows)
             || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&bound)
         {
             return Err(ApiError::new(500, "invalid_commit_limits"));
@@ -184,6 +186,11 @@ impl Writer {
             state: if success { "STARTED" } else { "FAILED" }.into(),
             instance_id: success.then(|| result.instance_id.clone()),
             typed: true,
+            allocation: success.then_some([
+                bigint(op.amount.cpu_milli)?,
+                bigint(op.amount.memory_mib)?,
+                bigint(op.amount.disk_bytes)?,
+            ]),
             digest: format!("{:x}", Sha256::digest(&raw)),
             proof,
             response: op.body.clone(),
@@ -296,7 +303,7 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
     let mut insert=QueryBuilder::<Postgres>::new("INSERT INTO box_lifecycle
         (box_id,org_id,operation_id,request_hash,attempt_no,creation_result_id,creation_result_hash,
          creation_response,region_id,runner_id,owner_version,box_version,run_epoch,instance_id,state,
-         created_at,updated_at) ");
+         created_at,updated_at,usage_start_ms,usage_epoch,spec_cpu_milli,spec_mem_mib,spec_disk_bytes) ");
     insert.push_values(rows, |mut values, row| {
         let r = &row.binding;
         values
@@ -317,8 +324,23 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
             .push_bind(row.run_epoch)
             .push_bind(&row.instance_id)
             .push_bind(&row.state)
-            .push("now()")
-            .push("now()");
+            .push("statement_timestamp()")
+            .push("statement_timestamp()");
+        if let Some([cpu, mem, disk]) = row.allocation {
+            values
+                .push("floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint")
+                .push_bind(row.run_epoch)
+                .push_bind(cpu)
+                .push_bind(mem)
+                .push_bind(disk);
+        } else {
+            values
+                .push("NULL")
+                .push("NULL")
+                .push("NULL")
+                .push("NULL")
+                .push("NULL");
+        }
     });
     insert.push(
         " ON CONFLICT (org_id,operation_id) DO NOTHING
