@@ -24,7 +24,7 @@ Check that the new Linux x64 Clippy job requests `ubuntu-latest` and starts on a
 ARM64, macOS, the GCP E2E pool and recovery jobs keep their usual runners.
 Hosted Ubuntu can have less disk space than the larger BoxLite workers.
 
-Hosted jobs use `ubuntu-latest` except for the infrastructure checks.
+Jobs switched from BoxLite use `ubuntu-latest` except for the infrastructure checks.
 Those use `ubuntu-24.04` because its GNU `mktemp` accepts the non-UTF-8 paths in the firmware cache tests.
 Before upgrading that image, run `make test:unit:scripts` on the candidate image.
 
