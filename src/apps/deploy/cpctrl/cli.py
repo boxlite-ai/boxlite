@@ -35,7 +35,10 @@ def parser():
         env = lifecycle.add_parser(verb, allow_abbrev=False)
         env.add_argument("environment", choices=["ultra"])
         if verb == "recover":
-            env.add_argument("--complete-rbac", action="store_true",
+            recovery = env.add_mutually_exclusive_group()
+            recovery.add_argument("--complete-telemetry", action="store_true",
+                                  help="complete a partial telemetry stack without replacing any resources")
+            recovery.add_argument("--complete-rbac", action="store_true",
                              help="create only the missing autoscaler Role and RoleBinding")
         if verb == "destroy":
             env.add_argument("--keep-network", action="store_true",
@@ -168,7 +171,8 @@ def invoke(args):
                 if args.command == "env":
                     return lifecycle.manage(ctx, args.verb, getattr(args, "module", None),
                                             keep_network=getattr(args, "keep_network", False),
-                                            complete_rbac=getattr(args, "complete_rbac", False))
+                                            complete_rbac=getattr(args, "complete_rbac", False),
+                                            complete_telemetry=getattr(args, "complete_telemetry", False))
                 if args.command not in ("preflight", "capabilities"):
                     if args.command in ("apply", "resume") and not args.digest:
                         raise ValueError("pinned plan digest required")

@@ -227,6 +227,44 @@ class Lifecycle(TestCase):
         self.run_env("recover", "--complete-rbac", code=3)
         self.assertEqual(len(self.writes), 2)
 
+    def test_masked_ca_resolves_only_the_public_certificate(self):
+        import base64
+        self.run_env("create", "--module", "gke")
+        cert = base64.b64encode(b"-----BEGIN CERTIFICATE-----").decode()
+        data = dict(run.read("ultra", "gke"), certificate="[secret]")
+
+        def single_output(command, **kw):
+            if command[1:3] == ["stack", "output"]:
+                self.assertEqual(command[3:6], ["certificate", "--json", "--show-secrets"])
+                return subprocess.CompletedProcess(command, 0, json.dumps(cert))
+            return self.pulumi(command, **kw)
+
+        with patch.object(run, "read", return_value=data), patch.object(subprocess, "run", side_effect=single_output):
+            self.assertEqual(self.run_env("status")["phase"], "ready")
+            config = json.loads((run.ROOT / "ultra.json").read_text())
+            self.assertEqual(config["clusters"][0]["cluster"]["certificate-authority-data"], cert)
+            cert = "[secret]"
+            self.run_env("status", code=3)
+
+    def test_telemetry_recovery_rejects_new_disks_or_foreign_services(self):
+        from release.lifecycle import check_recovery
+
+        prefix = "urn:pulumi:ultra::cp-observability::"
+        disk = prefix + "gcp:compute/disk:Disk::telemetry"
+        expected = {disk: ["disk"], prefix + "pulumi:providers:random::default_4_0_0": ["provider"]}
+        live = dict(urn=disk, op="refresh", oldState=dict(id="disk"), newState=dict(id="disk"))
+        meta = dict(namespace="ultra", name="otel-collector-internal")
+        svc = dict(op="create", urn=prefix + "kubernetes:core/v1:Service::otel",
+                   newState=dict(inputs=dict(metadata=meta)))
+        self.assertEqual(check_recovery("observability", [live, svc], expected), {svc["urn"]})
+        for step in (dict(svc, urn=disk + "-extra"), dict(svc, op="replace"),
+                     dict(svc, newState=dict(inputs=dict(metadata=dict(name="api-internal"))))):
+            with self.assertRaises(ValueError):
+                check_recovery("observability", [live, step], expected)
+        self.run_env("create", "--module", "observability")
+        self.run_env("recover", "--complete-telemetry", code=3)
+        self.assertEqual(len(self.writes), 3)
+
     def test_kubernetes_tunnel_accepts_only_loopback_high_ports(self):
         with patch.dict(os.environ, CP_ULTRA_KUBE_PROXY_PORT="12456"):
             self.assertEqual(isolation.private_proxy(), {"proxy-url": "socks5://127.0.0.1:12456"})
