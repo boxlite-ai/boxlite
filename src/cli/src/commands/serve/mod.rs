@@ -4030,10 +4030,20 @@ mod tests {
                 )
                 .delete({
                     let deletes = Arc::clone(&deletes);
-                    move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    move |axum::extract::Path(id): axum::extract::Path<String>,
+                          axum::extract::Query(query): axum::extract::Query<
+                        HashMap<String, bool>,
+                    >| {
                         let deletes = Arc::clone(&deletes);
                         async move {
                             if id == STUB_BOX_ID || id == STUB_BOX_NAME {
+                                if status == "running" && query.get("force") != Some(&true) {
+                                    return error_from_boxlite(
+                                        &boxlite::BoxliteError::InvalidState(
+                                            "box is running".into(),
+                                        ),
+                                    );
+                                }
                                 deletes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                 StatusCode::NO_CONTENT.into_response()
                             } else {
@@ -4055,6 +4065,41 @@ mod tests {
             deletes,
             execs,
         }
+    }
+
+    #[tokio::test]
+    async fn api_conformance_remove_running_box() {
+        let upstream = stub_upstream("running", true).await;
+        let state = AppState {
+            runtime: BoxliteRuntime::rest(boxlite::BoxliteRestOptions::new(upstream.url.clone()))
+                .unwrap(),
+            ..lifecycle_state()
+        };
+        let (base, server) = serve_router(Arc::new(state)).await;
+        let client = reqwest::Client::new();
+        let delete = |query: &str| {
+            client
+                .delete(format!("{base}/v1/boxes/{STUB_BOX_ID}{query}"))
+                .timeout(Duration::from_secs(5))
+                .send()
+        };
+        let denied = delete("?force=false").await.unwrap();
+        assert_eq!(denied.status(), StatusCode::CONFLICT);
+        assert_eq!(upstream.deletes(), 0);
+        let outcome = match delete("").await.unwrap().status() {
+            StatusCode::CONFLICT if upstream.deletes() == 0 => "pass",
+            StatusCode::NO_CONTENT if upstream.deletes() == 1 => "forced",
+            other => panic!("unexpected unforced deletion: {other}"),
+        };
+        let before = upstream.deletes();
+        assert_eq!(
+            delete("?force=true").await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(upstream.deletes(), before + 1);
+        println!("CONFORMANCE remove.serve {outcome}");
+        server.abort();
+        upstream.task.abort();
     }
 
     /// Serve the guarded app, as `execute` does for a loopback bind, and send

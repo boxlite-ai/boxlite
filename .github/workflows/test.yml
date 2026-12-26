@@ -41,6 +41,7 @@ on:
       - 'scripts/ci/**'
       - 'scripts/test/coverage-bindings.sh'
       - 'tests/scripts/**'
+      - 'tests/api_conformance/**'
       - 'Makefile'
       - 'make/**'
       - 'flake.nix'
@@ -48,6 +49,10 @@ on:
       - 'rust-toolchain.toml'
       - 'sdks/**'
       - 'apps/api/**'
+      - 'apps/libs/cloud-app-shared/**'
+      - 'apps/jest.preset.js'
+      - 'apps/tsconfig*.json'
+      - 'apps/.yarnrc.yml'
       - 'apps/shared/**'
       - 'apps/libs/ci-listener/**'
       - 'apps/github-ci-runner/**'
@@ -128,6 +133,7 @@ jobs:
       node: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.node == 'true' }}
       go: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.go == 'true' }}
       api: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.api == 'true' }}
+      conformance: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.conformance == 'true' }}
       dashboard: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.dashboard == 'true' }}
       plugins: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.plugins == 'true' }}
       setup: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.setup == 'true' }}
@@ -170,6 +176,33 @@ jobs:
           # runs, and src/**/*.rs: a core unit test scans every Rust source
           # under src/ (no_config_json_in_tracing_sigil_workspace_wide).
           filters: |
+            conformance:
+              - 'tests/api_conformance/**/!(*.md)'
+              - 'tests/scripts/test_api_conformance.py'
+              - 'src/**/*.rs'
+              - 'src/{boxlite,shared,guest,test-utils}/**/!(*.md)'
+              - 'src/cli/src/**/!(*.md)'
+              - 'sdks/{c,go,node,python}/src/**/!(*.md)'
+              - 'sdks/{go,c}/*.{go,h,mod,sum}'
+              - 'sdks/c/include/**'
+              - 'sdks/node/lib/**/!(*.md)'
+              - 'sdks/node/package.json'
+              - 'sdks/python/boxlite/**/*.py'
+              - 'sdks/*/build.rs'
+              - 'openapi/box.openapi.yaml'
+              - 'apps/{api,runner,shared,libs/cloud-app-shared}/**/!(*.md)'
+              - 'apps/{package.json,yarn.lock,.yarnrc.yml,jest.preset.js,tsconfig*.json}'
+              - 'scripts/build/**/!(*.md)'
+              - 'scripts/{colors,common,util}.sh'
+              - 'make/{test,vars,dev,build}.mk'
+              - 'Makefile'
+              - '.cargo/**'
+              - '**/Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - '.github/actions/**/!(*.md)'
+              - '.github/ci-config.json'
+              - '.github/workflows/test.yml'
             rust:
               - 'src/boxlite/**/!(*.md)'
               - 'src/cli/**/!(*.md)'
@@ -380,6 +413,7 @@ jobs:
               - 'make/changes.mk'
               # tests/scripts and the scripts it drives.
               - 'tests/scripts/**'
+              - 'tests/api_conformance/**/!(*.md)'
               - 'scripts/ci/**/!(*.md)'
               - 'scripts/build/download-archive.sh'
               - 'scripts/release/select-release.sh'
@@ -450,6 +484,38 @@ jobs:
           fail_ci_if_error: true
       - name: Test CI and coverage scripts against fake tools
         run: make test:unit:scripts
+
+  api-conformance:
+    name: API conformance
+    needs: changes
+    if: ${{ needs.changes.outputs.conformance == 'true' }}
+    runs-on: boxlite-4vcpu-16gbmem-64gbdisk
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      YARN_ENABLE_IMMUTABLE_INSTALLS: 'true'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-boxlite-runner
+        with:
+          native-build: 'true'
+      - run: sudo apt-get install -y -o Acquire::Retries=3 --no-install-recommends libseccomp-dev llvm protobuf-compiler
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: ${{ needs.changes.outputs.rust-toolchain }}
+      - uses: ./.github/actions/sccache
+      - uses: ./.github/actions/setup-go
+      - uses: ./.github/actions/setup-python
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: corepack enable
+      - run: make test:api-conformance
 
   # Each host waits for its own artifacts. The two ARM64 hosts share one guest.
   build-test-guest:
@@ -1548,6 +1614,7 @@ jobs:
     needs:
       - changes
       - infra
+      - api-conformance
       - build-test-guest
       - build-test-guest-arm64
       - build-test-runtime
@@ -1577,7 +1644,10 @@ jobs:
       - name: All test jobs passed or were skipped
         run: |
           jq -C <<< '${{ toJSON(needs) }}'
-          jq --exit-status 'all(.result == "success" or .result == "skipped")' <<< '${{ toJSON(needs) }}'
+          jq --exit-status '
+            all(.result == "success" or .result == "skipped") and
+            (.changes.outputs.conformance != "true" or .["api-conformance"].result == "success")
+          ' <<< '${{ toJSON(needs) }}'
 
       - name: Report CI sampling decision
         if: github.event_name == 'merge_group' && needs.changes.outputs.run-ci == 'false'

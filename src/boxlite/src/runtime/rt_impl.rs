@@ -4097,6 +4097,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn api_conformance_reuse_requires_requested_capabilities() {
+        let (runtime, _dir) = create_test_runtime();
+        let mut config = test_box_config_in_layout(false, &runtime);
+        config.name = Some("named".into());
+        runtime
+            .box_manager
+            .add_box(&config, &BoxState::new())
+            .unwrap();
+        let mut options = BoxOptions::default();
+        options
+            .advanced
+            .set_capabilities(Some(crate::ContainerCapabilities {
+                drop: vec!["NET_RAW".into()],
+                ..Default::default()
+            }))
+            .unwrap();
+        let result = runtime.get_or_create(options, Some("named".into())).await;
+        assert!(matches!(result, Err(BoxliteError::InvalidArgument(_))));
+        println!("CONFORMANCE reuse.native pass");
+    }
+
+    #[tokio::test]
     async fn get_or_create_rejects_incompatible_existing_options() {
         let (runtime, _dir) = create_test_runtime();
         let mut config = test_box_config_in_layout(false, &runtime);
@@ -5058,12 +5080,22 @@ mod tests {
 
     #[test]
     fn test_remove_box_refuses_live_pid_without_force_even_unknown() {
+        check_remove_live_pid(BoxStatus::Unknown);
+    }
+
+    #[test]
+    fn api_conformance_remove_running_box() {
+        check_remove_live_pid(BoxStatus::Running);
+        println!("CONFORMANCE remove.native pass");
+    }
+
+    fn check_remove_live_pid(status: BoxStatus) {
         let (runtime, _dir) = create_test_runtime();
 
         let (pid, mut child) = spawn_dummy_process();
         let config = test_box_config_in_layout(false, &runtime);
         let mut state = BoxState::new();
-        state.set_status(BoxStatus::Unknown);
+        state.set_status(status);
         state.set_pid(Some(pid));
         let lock_id = runtime
             .lock_manager
@@ -5081,7 +5113,7 @@ mod tests {
             .expect("Failed to add box");
 
         let result = runtime.remove_box(&config.id, false);
-        assert!(result.is_err());
+        assert!(matches!(result, Err(BoxliteError::InvalidState(_))));
         assert!(
             crate::util::is_process_alive(pid),
             "Non-force remove must not orphan or kill the live process"

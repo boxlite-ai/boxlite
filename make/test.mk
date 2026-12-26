@@ -16,6 +16,40 @@ PHONY_TARGETS += test\:integration\:c\:agents
 PHONY_TARGETS += test\:integration\:agent-sdk-parity
 PHONY_TARGETS += test\:integration\:lifecycle-race
 
+# The conformance runner checks each suite's observations and process status.
+CONFORMANCE_SUITES = rest native serve cloud node wrappers c go
+PHONY_TARGETS += test\:api-conformance $(addprefix test\:api-conformance\:,$(CONFORMANCE_SUITES))
+
+test\:api-conformance: export BOXLITE_DEPS_STUB = 1
+test\:api-conformance:
+	@python3 -B tests/api_conformance/check.py
+
+test\:api-conformance\:rest:
+	@cargo test $(RUST_UNIT_REST_ARGS) rest::runtime::tests::api_conformance -- --show-output
+
+test\:api-conformance\:native:
+	@cargo test $(RUST_UNIT_CORE_ARGS) runtime::rt_impl::tests::api_conformance -- --show-output
+	@cargo test $(RUST_UNIT_SHARED_ARGS) -- --show-output no_overwrite_reports_typed_file_conflict pack_follow_symlinks_
+
+test\:api-conformance\:serve:
+	@cargo test -p boxlite-cli --bin boxlite api_conformance -- --show-output
+
+test\:api-conformance\:cloud: _ensure-apps-deps
+	@cd apps && yarn jest --config api/jest.config.mjs --runInBand --runTestsByPath api/src/boxlite-rest/boxlite-box.controller.spec.ts -t api_conformance
+
+test\:api-conformance\:node:
+	@cargo test -p boxlite-node --lib api_conformance -- --show-output
+
+test\:api-conformance\:wrappers:
+	@python3 -B tests/api_conformance/wrappers.py
+	@node --experimental-transform-types tests/api_conformance/wrappers.mjs
+
+test\:api-conformance\:c:
+	@cargo test -p boxlite-c --lib api_conformance -- --show-output
+
+test\:api-conformance\:go: build\:go\:archive
+	@cd sdks/go && $(GO_DEV_ENV) go test -a -count=1 -tags $(GO_DEV_TAGS) -timeout 90s -v -run '^TestAPIConformance' .
+
 # Mirrors GitHub Actions strategy.fail-fast. Default false: aggregator
 # targets run every sub-suite even if an earlier one fails, then exit
 # non-zero with a summary of which suites failed. Set FAIL_FAST=true to

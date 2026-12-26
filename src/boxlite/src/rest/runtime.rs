@@ -747,6 +747,7 @@ mod tests {
     use super::*;
     use crate::runtime::options::{PortProtocol, PortSpec};
 
+    mod api_conformance;
     mod runtime_mounts;
 
     #[test]

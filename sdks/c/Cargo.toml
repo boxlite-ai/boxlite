@@ -29,6 +29,7 @@ tracing = "0.1"
 boxlite = { workspace = true, features = ["native"] }
 
 [dev-dependencies]
+axum = { version = "0.8", features = ["ws"] }
 boxlite = { workspace = true, features = ["rest", "test-support"] }
 boxlite-test-utils = { path = "../../src/test-utils" }
 

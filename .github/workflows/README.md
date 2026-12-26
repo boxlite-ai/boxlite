@@ -24,7 +24,7 @@ The connection needs permission to register workers and quota for the requested
 | `boxlite-2vcpu-8gbmem-30gbdisk` | Dashboard tests and API client drift |
 | `boxlite-4vcpu-8gbmem-30gbdisk` | Go CodeQL autobuild |
 | `boxlite-4vcpu-16gbmem-30gbdisk` | Go SDK release checks, Node SDK release tests and Node release packaging |
-| `boxlite-4vcpu-16gbmem-64gbdisk` | JavaScript/TypeScript and Rust CodeQL, Clippy, the shared Linux x64 debug runtime build, REST volume lifecycle E2E, Nix CLI build and boot, Linux x64 C SDK, Node addon, Python wheel and runtime/CLI builds, standalone guest artifacts and the non-publishing multiarch Box image build |
+| `boxlite-4vcpu-16gbmem-64gbdisk` | JavaScript/TypeScript and Rust CodeQL, Clippy, API conformance, the shared Linux x64 debug runtime build, REST volume lifecycle E2E, Nix CLI build and boot, Linux x64 C SDK, Node addon, Python wheel and runtime/CLI builds, standalone guest artifacts and the non-publishing multiarch Box image build |
 | GitHub-hosted Ubuntu | CodeRabbit admission, API tests, CI Listener tests, Go SDK coverage, Rust coverage, selected-ref C SDK builds, protected publishing and runner recovery |
 
 In `mbuild-release`, release planning, E2E waiver reviews and failure reporting use `boxlite`. The two draft transfer jobs each use `boxlite-2vcpu-4gbmem-30gbdisk`.
@@ -229,6 +229,49 @@ On ready PRs and main pushes, Python runs all four supported versions on Linux x
 and bypass change filters. Combined Rust and CLI coverage includes non-VM integration tests and Linux guest tests. Linux CI also runs the volume REST lifecycle
 against a real `boxlite serve` process. Codecov requires 90% coverage of changed lines
 and reports total coverage.
+
+### API conformance
+
+Run `make test:api-conformance` to check the same caller expectations across
+the native runtime, local HTTP server, Cloud API and SDKs. The target builds the Go archive,
+uses stubbed VM dependencies and installs the apps workspace if needed.
+
+Use the development toolchain with Python 3.12, Node 24, Go, Rust, LLVM and
+protoc. Enable Corepack before the first run.
+
+The [Test workflow](test.yml) selects this job on changes to the implementations,
+fixtures, contract or build inputs and on scheduled and manual runs. Drafts and
+merge queue sampling follow the usual Test rules. A selected job must succeed
+for `Test (conclusion)` to pass.
+
+| Operation | What the suite measures |
+| --- | --- |
+| Remove a running Box | Native refusal, REST force flag, local HTTP response and Cloud destroy request |
+| Copy and reuse | Protected file contents, requested capability drops and nonrecursive uploads |
+| Execute and attach | Stdin EOF, failed waits, archived Box errors and exact output across chunk boundaries |
+| Create a Box | UDP spelling, conflicting volume origins and explicit zero or fractional capacity |
+| Download, clone and look up | Symlink handling for path and stream, excess clone names and immediate handle names |
+
+The Cloud check calls the controller and service with a recording repository.
+HTTP and WebSocket fixtures bind to loopback. These checks need no credentials
+and leave guest behavior and deployed routing to [Cloud E2E](e2e-cloud.yml).
+
+#### Reading and updating the results
+
+The job summary lists each required observation. Missing, duplicate, unexpected
+or changed results and runner errors fail CI.
+
+- `PASS` means the contract held.
+- `XFAIL` means the implementation reproduced its exact known difference.
+  Run `CONFORMANCE_STRICT=1 make test:api-conformance` to fail on those too.
+- `XPASS` means the expected difference disappeared. Remove its `KNOWN`
+  entry from the [inventory](../../tests/api_conformance/check.py).
+
+For example, once C preserves split output, remove `chunks.c` from `KNOWN`.
+Keep the test and its `REQUIRED` entry so a later inserted newline fails the job.
+
+For a new behavior, exercise the affected implementations, check the actual
+result or side effect in each adapter and add each observation to `REQUIRED`.
 
 ### CodeRabbit admission
 

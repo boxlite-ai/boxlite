@@ -210,6 +210,36 @@ test('a draft PR defers every job without reporting a passing required Test chec
   }
 })
 
+test('API conformance runs for each implementation and a selected job must succeed', () => {
+  const { jobs } = workflow()
+  const job = jobs['api-conformance']
+  const conclusion = jobs['test-conclusion']
+  assert.ok(job.steps.some((step: any) => step.run === 'make test:api-conformance'))
+  assert.ok(conclusion.needs.includes('api-conformance'))
+  const filter = jobs.changes.steps.find((step: any) => step.id === 'filter')
+  const matches = picomatch((loadYaml(filter.with.filters) as any).conformance)
+  for (const path of ['src/boxlite/src/rest/runtime.rs', 'src/cli/src/commands/serve/mod.rs',
+    'apps/api/src/boxlite-rest/boxlite-box.controller.ts', 'sdks/python/boxlite/simplebox.py', 'sdks/node/lib/simplebox.ts',
+    'sdks/go/exec.go', 'sdks/c/src/exec/simple.rs', 'tests/api_conformance/check.py', 'make/test.mk', '.github/workflows/test.yml',
+    'sdks/node/package.json', 'scripts/build/fix-go-symbols.sh', 'scripts/common.sh', 'scripts/colors.sh']) {
+    assert.ok(matches(path), path)
+  }
+  assert.equal(matches('docs/README.md'), false)
+  for (const selected of [true, false]) {
+    const ctx = context('pull_request')
+    const steps = { filter: { outputs: { conformance: String(selected) } } }
+    const conformance = evaluate(jobs.changes.outputs.conformance, { github: ctx.github, steps })
+    ctx.needs.changes.outputs.conformance = String(conformance)
+    assert.equal(evaluate(job.if, ctx), selected)
+    for (const result of ['success', 'skipped', 'failure', 'cancelled']) {
+      const needs = { ...ctx.needs, 'api-conformance': { result } }
+      const script = conclusion.steps[0].run.replaceAll('${{ toJSON(needs) }}', JSON.stringify(needs))
+      const run = spawnSync('bash', ['-ec', script], { encoding: 'utf8', timeout: 10_000 })
+      assert.equal(run.status === 0, result === 'success' || (!selected && result === 'skipped'), run.stderr)
+    }
+  }
+})
+
 test('the required conclusion propagates infrastructure regression failures', () => {
   const conclusion = workflow().jobs['test-conclusion']
   assert.ok(conclusion.needs.includes('infra'), 'hosted regression failures must block the required conclusion')

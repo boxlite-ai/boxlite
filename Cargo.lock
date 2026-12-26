@@ -608,6 +608,7 @@ dependencies = [
 name = "boxlite-c"
 version = "0.17.4"
 dependencies = [
+ "axum 0.8.9",
  "boxlite",
  "boxlite-test-utils",
  "cbindgen",
