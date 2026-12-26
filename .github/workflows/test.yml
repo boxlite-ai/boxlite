@@ -1469,6 +1469,13 @@ jobs:
         run: |
           if [[ "$RUNNER_ENVIRONMENT" == "github-hosted" ]]; then
             export CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox
+            # chrome-launcher adds --disable-setuid-sandbox on Linux after its shared defaults.
+            flags=$(cd apps && node --input-type=module -e '
+              import { Launcher } from "chrome-launcher"
+              console.log(Launcher.defaultFlags().join(" "))
+            ')
+            export LHCI_SETTINGS__CHROME_IGNORE_DEFAULT_FLAGS=true
+            export LHCI_SETTINGS__CHROME_FLAGS="$flags --disable-dev-shm-usage"
           fi
           make test:apps:dashboard:quality
       - name: Save dashboard quality reports

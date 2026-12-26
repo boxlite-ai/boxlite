@@ -129,18 +129,29 @@ for (const [name, job, downloads] of [
   })
 }
 
-test('only the GitHub-hosted dashboard quality check supplies the system Chrome sandbox', () => {
+test('hosted Lighthouse keeps common Chrome flags and enables the system sandbox helper', t => {
   const step = workflow('test.yml').jobs.dashboard.steps.find((step: any) => step.id === 'quality')
-  const record = `make() { printf '%s\\n' "$@"; printenv CHROME_DEVEL_SANDBOX || echo unset; }`
-  for (const [runner, helper] of [
-    ['github-hosted', '/opt/google/chrome/chrome-sandbox'],
-    ['self-hosted', 'unset'],
-  ]) {
+  const root = mkdtempSync(join(tmpdir(), 'dashboard-launcher-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const launcher = join(root, 'apps/node_modules/chrome-launcher')
+  mkdirSync(launcher, { recursive: true })
+  writeFileSync(join(launcher, 'index.js'), 'exports.Launcher = { defaultFlags: () => ["--mute-audio", "--no-first-run"] }')
+  const record = `make() {
+    printf '%s\\n' "$@"
+    env | grep -E '^(CHROME_DEVEL_SANDBOX|LHCI_)' | sort
+  }`
+  const hosted = [
+    'CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox',
+    'LHCI_SETTINGS__CHROME_FLAGS=--mute-audio --no-first-run --disable-dev-shm-usage',
+    'LHCI_SETTINGS__CHROME_IGNORE_DEFAULT_FLAGS=true',
+  ]
+  for (const runner of ['github-hosted', 'self-hosted']) {
     const result = spawnSync('bash', ['-e', '-c', record + '\n' + step.run], {
-      env: { RUNNER_ENVIRONMENT: runner }, encoding: 'utf8', timeout: 5000,
+      cwd: root, env: { PATH: process.env.PATH, RUNNER_ENVIRONMENT: runner }, encoding: 'utf8', timeout: 5000,
     })
     assert.equal(result.status, 0, result.stderr)
-    assert.equal(result.stdout.trim(), 'test:apps:dashboard:quality\n' + helper, runner)
+    const expected = runner === 'github-hosted' ? hosted : []
+    assert.deepEqual(result.stdout.trim().split('\n'), ['test:apps:dashboard:quality', ...expected], runner)
   }
 })
 
