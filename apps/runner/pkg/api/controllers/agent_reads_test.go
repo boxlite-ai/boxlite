@@ -15,6 +15,7 @@ import (
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/models"
 	"github.com/boxlite-ai/runner/pkg/models/enums"
+	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
 )
 
@@ -109,6 +110,21 @@ func TestAgentReadsOfAStoppedBoxMakeNoHandle(t *testing.T) {
 			if (out.Code == http.StatusConflict) != refused || (handles == 0) != refused {
 				t.Errorf("%s of a Box that is %s: status %d, %d handles", path, state, out.Code, handles)
 			}
+		}
+	}
+}
+
+// A state the Runner cannot read is not a stopped Box: the lookup reports why.
+func TestAgentReadsReportAFailedStateRead(t *testing.T) {
+	if _, err := runner.GetInstance(nil); err == nil {
+		t.Skip("an integration test already initialized the runner")
+	}
+	router := gin.New()
+	RegisterAgentRoutes(router.Group("/v1/boxes"), t.Context())
+	for _, path := range []string{"/agents?agent=opencode", "/agents/ses_1/state", "/agents/ses_1/items"} {
+		out := agentRead(router, "/v1/boxes/box1"+path)
+		if out.Code != http.StatusInternalServerError || strings.Contains(out.Body.String(), "not running") {
+			t.Errorf("%s: status %d: %s", path, out.Code, out.Body)
 		}
 	}
 }

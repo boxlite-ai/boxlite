@@ -486,6 +486,37 @@ async fn a_small_page_asks_codex_for_few_records() {
 }
 
 #[tokio::test]
+async fn a_read_without_items_stops_at_its_record_budget() {
+    // Codex answers in full with records that carry no item, and never ends.
+    let (client, mut socket) = pair().await;
+    let agent = session_for_lookup(client);
+    let mut limits = Vec::new();
+    let server = async {
+        loop {
+            let request = receive(&mut socket, "thread/items/list").await;
+            let limit = request["params"]["limit"].as_u64().unwrap();
+            limits.push(limit);
+            let entries = (0..limit)
+                .map(|_| entry("t", json!({"type":"sleep","id":"z"})))
+                .collect();
+            let reply = json!({"id":request["id"],"result":page(entries, Some("next")).unwrap()});
+            write(&mut socket, reply).await;
+        }
+    };
+    let options = AgentPageOptions {
+        page_size: Some(30),
+        page_token: None,
+    };
+    let read = tokio::select! {
+        result = agent.items(options) => result.unwrap(),
+        () = server => unreachable!(),
+    };
+    assert!(read.items.is_empty() && read.next_page_token.is_some());
+    assert_eq!(limits.iter().sum::<u64>(), 1000, "{limits:?}");
+    assert_eq!(limits.last(), Some(&10));
+}
+
+#[tokio::test]
 async fn state_and_items_shorten_a_long_turn_id_alike() {
     let long = "t".repeat(2000);
     let (client, socket) = pair().await;

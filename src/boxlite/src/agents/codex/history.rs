@@ -124,8 +124,11 @@ impl Session {
     async fn read_paged_items(&self, options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
         let mut page = PageBuilder::new(options)?;
         let mut cursor = page.start_cursor().map(str::to_owned);
-        let limit = options.size()?.min(NATIVE_PAGE);
-        for _ in 0..MAX_NATIVE_RECORDS.div_ceil(limit) {
+        let size = options.size()?.min(NATIVE_PAGE);
+        let mut remaining = MAX_NATIVE_RECORDS;
+        while remaining > 0 {
+            let limit = size.min(remaining);
+            remaining -= limit;
             let params = json!({
                 "threadId": self.thread, "cursor": cursor, "limit": limit,
                 "sortDirection": "desc",
