@@ -1,0 +1,400 @@
+mod runner;
+use cp_api::{Access, Action, ApiError, Boxes, HttpServer, Identity, Settings, VerifiedRunner};
+use cp_contracts::{
+    dispatch::{ControlPlaneRequest, ControlState, RegisterRunnerRequest, Resources},
+    redis::{Fields, Key},
+};
+use cp_database::Database;
+use cp_rpc::{DispatchClient, Server};
+use cp_runner::next::{BacklogLimit, HeartbeatSink, InstanceRuntime, RedisHeartbeat, Runner};
+use cp_valkey::Valkey;
+use redis::AsyncCommands;
+use reqwest::{Client, RequestBuilder};
+use runner::{MockRuntime, Sample};
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+pub type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub const LOCAL: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+
+pub struct Inventory {
+    pub org: String,
+    pub other: String,
+    pub runner: RegisterRunnerRequest,
+    pub verified: VerifiedRunner,
+}
+
+impl Access for Inventory {
+    fn authenticate(&self, token: &str) -> Result<Identity, ApiError> {
+        let org = match token {
+            "owner" | "reader" => &self.org,
+            "other" => &self.other,
+            _ => return Err(ApiError::new(401, "unauthorized")),
+        };
+        Ok(Identity {
+            org_id: org.clone(),
+            caller_id: token.into(),
+        })
+    }
+    fn authorize(&self, who: &Identity, action: Action) -> Result<(), ApiError> {
+        if who.caller_id == "reader" && action != Action::Get {
+            return Err(ApiError::new(403, "forbidden"));
+        }
+        Ok(())
+    }
+    fn verify_runner(&self, r: &RegisterRunnerRequest) -> Result<VerifiedRunner, ApiError> {
+        let known = &self.runner;
+        (r.runner_id == known.runner_id
+            && r.rpc_addr == known.rpc_addr
+            && r.disk_identity == known.disk_identity
+            && r.identity_proof == known.identity_proof
+            && r.capabilities == known.capabilities
+            && r.image_digest == known.image_digest
+            && r.physical == known.physical)
+            .then(|| self.verified.clone())
+            .ok_or(ApiError::new(403, "runner_forbidden"))
+    }
+    fn authorize_drain(&self, change: &cp_api::DrainChange) -> Result<(), ApiError> {
+        if change.runner_id != self.runner.runner_id || change.plan_id == "unauthorized" {
+            Err(ApiError::new(403, "plan_forbidden"))
+        } else {
+            Ok(())
+        }
+    }
+    fn verify_retirement(
+        &self,
+        change: &cp_api::DrainChange,
+        info: &cp_contracts::redis::native::RunnerInfo,
+        sample: &cp_contracts::redis::native::RunnerSnapshot,
+    ) -> Result<cp_api::RetirementChecks, ApiError> {
+        if info.vm_instance_id != self.verified.vm_instance_id
+            || info.data_disk_ref != self.verified.data_disk_ref
+            || sample.runner_process_id != change.runner_process_id
+        {
+            return Err(ApiError::new(403, "wrong_inventory"));
+        }
+        Ok(cp_api::RetirementChecks {
+            prior_dispatches_checked: true,
+            authorized_attempts: 0,
+            accepted_operations: 0,
+            active_sessions: 0,
+            retained_data: 0,
+            pending_cleanup: 0,
+            migration_settled: true,
+            other_stops_cleared: true,
+            usage_persisted: change.plan_id != "unsettled",
+        })
+    }
+}
+
+pub struct Rig {
+    pub pod_uid: Uuid,
+    pub api: Boxes,
+    pub http: HttpServer,
+    pub control: Server,
+    pub server: Option<Server>,
+    pub runner: Runner,
+    runner_settings: cp_runner::next::Settings,
+    sink: Arc<dyn HeartbeatSink>,
+    pub runtime: Arc<MockRuntime>,
+    pub cfg: Settings,
+    pub inventory: Arc<Inventory>,
+    pub client: Client,
+    pub db: Database,
+    pub cache: Arc<Valkey>,
+    pub redis: redis::aio::ConnectionManager,
+    pub journal: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+fn endpoint(name: &str, scheme: &str) -> Test<String> {
+    let s = std::env::var(name)?;
+    let url = url::Url::parse(&s)?;
+    assert_eq!(url.scheme(), scheme);
+    assert_eq!(url.host_str(), Some("127.0.0.1"));
+    assert!(url.port().is_some() && url.query().is_none());
+    Ok(s)
+}
+
+impl Rig {
+    pub async fn start(physical: Resources, timeout: Duration) -> Test<Self> {
+        Self::in_pool(
+            physical,
+            timeout,
+            Uuid::new_v4().simple().to_string(),
+            Uuid::new_v4().to_string(),
+        )
+        .await
+    }
+
+    pub async fn in_pool(
+        physical: Resources,
+        timeout: Duration,
+        environment: String,
+        org: String,
+    ) -> Test<Self> {
+        Self::with_sink(physical, timeout, environment, org, |conn| {
+            Arc::new(RedisHeartbeat(conn))
+        })
+        .await
+    }
+
+    pub async fn with_sink(
+        physical: Resources,
+        timeout: Duration,
+        environment: String,
+        org: String,
+        sink: impl FnOnce(redis::aio::ConnectionManager) -> Arc<dyn HeartbeatSink>,
+    ) -> Test<Self> {
+        let db = Database::connect(
+            &endpoint("CP_DATABASE_URL", "postgres")?,
+            &Default::default(),
+        )
+        .await?;
+        let url = endpoint("CP_VALKEY_URL", "redis")?;
+        let cache = Arc::new(Valkey::connect(&url, &Default::default()).await?);
+        let mut redis = redis::Client::open(url)?.get_connection_manager().await?;
+        let mut pool = cp_contracts::samples::pool();
+        pool.regions[0].region_id = "local".into();
+        pool.regions[0].zones = vec!["local-a".into()];
+        pool.regions[0].policy_version = 4;
+        redis::cmd("HSET")
+            .arg(Key::Regions.name(&environment)?)
+            .arg(pool.fields()?)
+            .query_async::<()>(&mut redis)
+            .await?;
+        let addr = TcpListener::bind(LOCAL).await?.local_addr()?;
+        // The test inventory and the Runner share a process. Pin its startup
+        // digest even if a concurrent build replaces the executable on disk.
+        let mut executable = Default::default();
+        cp_runner::registration::identify(&mut executable)?;
+        let verified = VerifiedRunner {
+            binary_digest: executable.binary_digest,
+            project_id: "test-project".into(),
+            zone: "local-a".into(),
+            vm_instance_id: (Uuid::new_v4().as_u64_pair().0).to_string(),
+            data_disk_ref: format!("disks/{}", Uuid::new_v4()),
+            drain_plan_id: None,
+            control: ControlState {
+                control_version: 1,
+                ..Default::default()
+            },
+        };
+        let inventory = Arc::new(Inventory {
+            org,
+            other: Uuid::new_v4().to_string(),
+            runner: RegisterRunnerRequest {
+                runner_id: verified.runner_id(&environment),
+                disk_identity: Uuid::new_v4().to_string(),
+                identity_proof: Uuid::new_v4().as_bytes().to_vec(),
+                rpc_addr: addr.to_string(),
+                physical: Some(physical),
+                image_digest: format!("sha256:{}", "b".repeat(64)),
+                capabilities: vec!["image".into()],
+                protocol_version: "dispatch-v1".into(),
+                runtime_version: env!("CARGO_PKG_VERSION").into(),
+                ..Default::default()
+            },
+            verified,
+        });
+        let cfg = Settings {
+            environment,
+            ledger_epoch: 12,
+            operation_timeout: timeout,
+            execution_reserve: timeout / 2,
+            required_capabilities: vec!["image".into()],
+            ..Default::default()
+        };
+        let pod_uid = Uuid::new_v4();
+        let api = Boxes::new(
+            cfg.clone(),
+            pod_uid,
+            db.clone(),
+            cache.clone(),
+            inventory.clone(),
+        )?;
+        let http =
+            HttpServer::bind_with_audit(LOCAL, Default::default(), api.clone(), io::sink()).await?;
+        let control = api.listen(LOCAL).await?;
+        let dir = tempfile::tempdir()?;
+        let journal = dir.path().join("runner.sqlite");
+        let limit = BacklogLimit {
+            items: 1000,
+            bytes: 1 << 24,
+            age: Duration::from_secs(60),
+        };
+        let mut settings = cp_runner::next::Settings::new(
+            journal.clone(),
+            inventory.runner.clone(),
+            cfg.environment.clone(),
+            limit,
+            limit,
+            128,
+        );
+        settings.report_interval = Duration::from_millis(80);
+        settings.heartbeat_interval = Duration::from_millis(750);
+        settings.resend = Duration::from_millis(100);
+        settings.drain_wait = Duration::from_secs(2);
+        let runtime = MockRuntime::new();
+        let sink = sink(redis.clone());
+        let runner = register(&settings, &runtime, &control, sink.clone(), &cfg).await?;
+        let server = Some(runner.listen(addr).await?);
+        runner.recover().await?;
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(12))
+            .build()?;
+        let rig = Self {
+            pod_uid,
+            api,
+            http,
+            control,
+            server,
+            runner,
+            runner_settings: settings,
+            sink,
+            runtime,
+            cfg,
+            inventory,
+            client,
+            db,
+            cache,
+            redis,
+            journal,
+            _dir: dir,
+        };
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let sample = rig
+                    .fields(Key::Snapshot(&rig.inventory.runner.runner_id))
+                    .await?;
+                if sample.get("accepting_create").is_some_and(|v| v == "1")
+                    && sample.contains_key("snapshot_seq")
+                    && rig.ledger().await?.get("applied_snapshot_seq") == sample.get("snapshot_seq")
+                {
+                    return Test::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        Ok(rig)
+    }
+
+    /// Keep the journal and guest state. Expose the new listener only when
+    /// the test is ready for API recovery to query the new process.
+    pub async fn restart(&mut self) -> Test {
+        self.runner = register(
+            &self.runner_settings,
+            &self.runtime,
+            &self.control,
+            self.sink.clone(),
+            &self.cfg,
+        )
+        .await?;
+        self.runner.recover().await?;
+        Ok(())
+    }
+
+    pub async fn peer(&self, cfg: Settings) -> Test<(Boxes, HttpServer)> {
+        let api = Boxes::new(
+            cfg,
+            Uuid::new_v4(),
+            self.db.clone(),
+            self.cache.clone(),
+            self.inventory.clone(),
+        )?;
+        let http =
+            HttpServer::bind_with_audit(LOCAL, Default::default(), api.clone(), io::sink()).await?;
+        Ok((api, http))
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}/v1/boxes", self.http.addr())
+    }
+    pub fn post(&self, path: &str) -> RequestBuilder {
+        self.client
+            .post(format!("{}{path}", self.url()))
+            .bearer_auth("owner")
+    }
+
+    pub async fn fields(&self, key: Key<'_>) -> Test<Fields> {
+        let name = key.name(&self.cfg.environment)?;
+        Ok(self.redis.clone().hgetall(name).await?)
+    }
+
+    pub async fn ledger(&self) -> Test<Fields> {
+        self.fields(Key::Ledger(&self.inventory.runner.runner_id))
+            .await
+    }
+
+    pub fn registration(&self) -> RegisterRunnerRequest {
+        let stats = self.runner.progress();
+        RegisterRunnerRequest {
+            runner_process_id: self.runner.process_id().into(),
+            stream_epoch: stats.stream_epoch,
+            boot_seq: stats.boot_seq,
+            event_seq: stats.event_seq,
+            acked_seq: stats.acked_seq,
+            binary_digest: self.inventory.verified.binary_digest.clone(),
+            supported_wire_formats: vec!["prost-v1".into()],
+            ..self.inventory.runner.clone()
+        }
+    }
+
+    pub fn sqlite(&self) -> Test<rusqlite::Connection> {
+        Ok(rusqlite::Connection::open_with_flags(
+            &self.journal,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?)
+    }
+
+    pub async fn wait_until(&self, ready: impl Fn() -> bool) -> Test {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while !ready() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn shutdown(self) -> Test {
+        self.http.shutdown().await?;
+        assert!(self.runner.shutdown().await);
+        if let Some(server) = self.server {
+            server.shutdown().await?;
+        }
+        self.control.shutdown().await?;
+        self.api.shutdown().await;
+        self.cache.close().await?;
+        self.db.close().await?;
+        Ok(())
+    }
+}
+
+async fn register(
+    settings: &cp_runner::next::Settings,
+    runtime: &Arc<MockRuntime>,
+    control: &Server,
+    sink: Arc<dyn HeartbeatSink>,
+    cfg: &Settings,
+) -> Test<Runner> {
+    let register = Runner::register(
+        settings.clone(),
+        async { Ok(runtime.clone() as Arc<dyn InstanceRuntime>) },
+        Arc::new(DispatchClient::<ControlPlaneRequest>::new(
+            control.addr(),
+            cfg.rpc.clone(),
+        )?),
+        sink,
+        Arc::new(Sample(settings.registration.physical.unwrap())),
+    );
+    Ok(tokio::time::timeout(Duration::from_secs(8), register).await??)
+}

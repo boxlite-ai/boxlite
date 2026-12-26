@@ -1,0 +1,323 @@
+mod registration;
+#[cfg(test)]
+mod tests;
+
+use super::Cache;
+use crate::{Overcommit, ResultOf, UNAVAILABLE};
+use cp_contracts::{
+    dispatch::{CapacityPosition, ControlState},
+    redis::{Fields, Key},
+    types::MAX_LUA,
+};
+use std::net::SocketAddr;
+
+#[derive(Debug, Clone)]
+pub(crate) struct Host {
+    pub id: String,
+    pub addr: SocketAddr,
+    pub process: String,
+    pub position: CapacityPosition,
+    pub control: ControlState,
+}
+
+pub(crate) struct Snapshot {
+    pub host: Host,
+    pub registration: Fields,
+    pub sample: Fields,
+    pub ledger: Fields,
+}
+
+/// Heartbeat sequence numbers are local to one process.
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct HostVersion {
+    process: Option<String>,
+    heartbeat: Option<String>,
+    revision: Option<String>,
+}
+
+impl Snapshot {
+    pub fn version(&self) -> HostVersion {
+        HostVersion {
+            process: self.sample.get("runner_process_id").cloned(),
+            heartbeat: self.sample.get("heartbeat_seq").cloned(),
+            revision: self.ledger.get("revision").cloned(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RunnerStore {
+    pub cache: Cache,
+    pub catalog: super::catalog::Catalog,
+    pub overcommit: Overcommit,
+    pub minimum_score: u8,
+}
+
+impl RunnerStore {
+    pub async fn directory(&self) -> ResultOf<Vec<String>> {
+        self.cache
+            .read(redis::cmd("SMEMBERS").arg(self.cache.key(Key::Directory(&self.cache.region))?))
+            .await
+    }
+
+    pub async fn host(&self, id: &str) -> ResultOf<Host> {
+        let snapshot = self
+            .snapshots(&[id.to_owned()])
+            .await?
+            .pop()
+            .ok_or(UNAVAILABLE)?;
+        let deadline = snapshot
+            .registration
+            .get("route_until_ms")
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or(UNAVAILABLE)?;
+        let now = crate::now();
+        (deadline > now && deadline <= now + 60_000)
+            .then_some(snapshot.host)
+            .ok_or(UNAVAILABLE)
+    }
+
+    pub async fn versions(&self, ids: &[String]) -> ResultOf<Vec<HostVersion>> {
+        let mut cmds = Vec::with_capacity(ids.len() * 3);
+        for id in ids {
+            let hb = self.cache.key(Key::Snapshot(id))?;
+            cmds.push(redis::cmd("HGET").arg(&hb).arg("runner_process_id").clone());
+            cmds.push(redis::cmd("HGET").arg(&hb).arg("heartbeat_seq").clone());
+            cmds.push(
+                redis::cmd("HGET")
+                    .arg(self.cache.key(Key::Ledger(id))?)
+                    .arg("revision")
+                    .clone(),
+            );
+        }
+        let mut fields = self.cache.batch::<Option<String>>(cmds).await?.into_iter();
+        ids.iter()
+            .map(|_| {
+                Ok(HostVersion {
+                    process: fields.next().ok_or(UNAVAILABLE)?,
+                    heartbeat: fields.next().ok_or(UNAVAILABLE)?,
+                    revision: fields.next().ok_or(UNAVAILABLE)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Sample progress is independent of the journal acknowledgement. If the
+    /// sample leads the prefix, the next capacity update retries this cut.
+    pub async fn reconcile_sample(&self, snapshot: &mut Snapshot) -> ResultOf<()> {
+        let sample = &snapshot.sample;
+        let Some(seq) = sample.get("snapshot_seq") else {
+            return Ok(());
+        };
+        if Some(seq) == snapshot.ledger.get("applied_snapshot_seq") {
+            return Ok(());
+        }
+        let host = &snapshot.host;
+        let id = &host.id;
+        let updated: Option<Fields> = self
+            .cache
+            .eval(
+                concat!(
+                    include_str!("../backend/core.lua"),
+                    "\n",
+                    include_str!("sample.lua"),
+                    "\nif adopt(KEYS[1],KEYS[2],KEYS[3],KEYS[4],unpack(ARGV)) then
+                        return redis.call('hgetall',KEYS[3])
+                    end return false"
+                ),
+                &[
+                    self.cache.key(Key::Registration(id))?,
+                    self.cache.key(Key::Snapshot(id))?,
+                    self.cache.key(Key::Ledger(id))?,
+                    self.cache.key(Key::Uncovered(id))?,
+                ],
+                &[
+                    id,
+                    &host.process,
+                    &host.position.ledger_epoch.to_string(),
+                    &host.position.stream_epoch.to_string(),
+                    &self.cache.region,
+                    seq,
+                    &crate::now().to_string(),
+                    &self
+                        .catalog
+                        .version(crate::Action::Start)
+                        .map(|v| v.to_string())
+                        .unwrap_or_default(),
+                ],
+            )
+            .await?;
+        if let Some(ledger) = updated {
+            snapshot.registration.insert(
+                "physical_disk_bytes".into(),
+                sample
+                    .get("physical_disk_bytes")
+                    .ok_or(UNAVAILABLE)?
+                    .clone(),
+            );
+            snapshot.host.position.acked_seq = ledger
+                .get("applied_through")
+                .and_then(|s| s.parse().ok())
+                .ok_or(UNAVAILABLE)?;
+            snapshot.ledger = ledger;
+        }
+        Ok(())
+    }
+
+    pub async fn snapshots(&self, ids: &[String]) -> ResultOf<Vec<Snapshot>> {
+        let mut hosts = Vec::new();
+        for batch in ids.chunks(64) {
+            let mut cmds = Vec::with_capacity(batch.len() * 3);
+            for id in batch {
+                for key in [Key::Registration(id), Key::Snapshot(id), Key::Ledger(id)] {
+                    cmds.push(redis::cmd("HGETALL").arg(self.cache.key(key)?).clone());
+                }
+            }
+            let mut fields = self.cache.batch::<Fields>(cmds).await?.into_iter();
+            for id in batch {
+                let mut registration = fields.next().ok_or(UNAVAILABLE)?;
+                let sample = fields.next().ok_or(UNAVAILABLE)?;
+                let ledger = fields.next().ok_or(UNAVAILABLE)?;
+                if let Some(host) = self.parse_host(id, &registration, &ledger) {
+                    // Keep the version even before the first usable heartbeat.
+                    // The replica can then probe only for changes.
+                    self.renew_route(&host, &mut registration, &sample).await?;
+                    hosts.push(Snapshot {
+                        host,
+                        registration,
+                        sample,
+                        ledger,
+                    });
+                }
+            }
+        }
+        Ok(hosts)
+    }
+
+    async fn renew_route(&self, host: &Host, reg: &mut Fields, sample: &Fields) -> ResultOf<()> {
+        let Some(seq) = sample.get("heartbeat_seq") else {
+            return Ok(());
+        };
+        if sample.get("runner_process_id") != Some(&host.process)
+            || reg.get("last_heartbeat") == Some(seq)
+        {
+            return Ok(());
+        }
+        let now = crate::now();
+        let id = &host.id;
+        let expiry: u64 = self.cache.eval(
+            concat!(include_str!("route.lua"), "\n",
+                    "if redis.call('hget',KEYS[2],'heartbeat_seq') ~= ARGV[6] then return 0 end\n",
+                    "return route(KEYS[1],KEYS[2],ARGV[1],ARGV[2],ARGV[3],ARGV[4],ARGV[7],tonumber(ARGV[5]))"),
+            &[self.cache.key(Key::Registration(id))?,self.cache.key(Key::Snapshot(id))?],
+            &[&host.process,&host.position.stream_epoch.to_string(),id,&self.cache.region,&now.to_string(),seq,&host.position.ledger_epoch.to_string()],
+        ).await?;
+        if expiry > 0 {
+            reg.insert("route_until_ms".into(), expiry.to_string());
+            reg.insert("last_heartbeat".into(), seq.clone());
+        }
+        Ok(())
+    }
+
+    fn parse_host(&self, id: &str, reg: &Fields, ledger: &Fields) -> Option<Host> {
+        if reg.get("runner_id")? != id
+            || ledger.get("runner_id")? != id
+            || reg.get("region_id")? != &self.cache.region
+            || ledger.get("region_id")? != &self.cache.region
+            || reg.get("stream_epoch")? != ledger.get("stream_epoch")?
+            || reg.get("runner_process_id")? != ledger.get("runner_process_id")?
+        {
+            return None;
+        }
+        let addr: SocketAddr = reg.get("rpc_addr")?.parse().ok()?;
+        if !addr.ip().is_loopback()
+            || addr.port() == 0
+            || ledger.get("ledger_epoch")?.parse::<u64>().ok()? != self.cache.epoch
+        {
+            return None;
+        }
+        Some(Host {
+            id: id.to_owned(),
+            addr,
+            process: reg.get("runner_process_id")?.clone(),
+            control: ControlState {
+                control_version: reg
+                    .get("control_rev")?
+                    .parse()
+                    .ok()
+                    .filter(|v| (1..=MAX_LUA).contains(v))?,
+                draining: parse_flag(reg.get("draining")?)?,
+                retiring: parse_flag(reg.get("retiring")?)?,
+            },
+            position: CapacityPosition {
+                ledger_epoch: self.cache.epoch,
+                stream_epoch: ledger.get("stream_epoch")?.parse().ok()?,
+                acked_seq: ledger.get("applied_through")?.parse().ok()?,
+            },
+        })
+    }
+
+    fn stream_keys(&self) -> ResultOf<[String; 2]> {
+        let root = self.cache.key(Key::Directory(&self.cache.region))?;
+        let tag = format!("{root}:{{changes.{}}}", self.cache.region);
+        Ok([format!("{tag}:seq"), format!("{tag}:events")])
+    }
+
+    /// Host state and the regional feed live in different slots. Replicas
+    /// also check known hosts' versions to repair a missed publication.
+    pub async fn notify(&self, id: &str) {
+        if self.publish(id).await.is_err() {
+            tracing::warn!(runner = id, "runner change hint lost");
+        }
+    }
+
+    async fn publish(&self, id: &str) -> ResultOf<()> {
+        self.cache
+            .eval::<String>(
+                "local n=redis.call('incr',KEYS[1])
+             return redis.call('xadd',KEYS[2],'MAXLEN','~',8192,n..'-0','host',ARGV[1])",
+                &self.stream_keys()?,
+                &[id],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn watermark(&self) -> ResultOf<u64> {
+        let seq: Option<u64> = self
+            .cache
+            .read(redis::cmd("GET").arg(&self.stream_keys()?[0]))
+            .await?;
+        Ok(seq.unwrap_or(0))
+    }
+
+    pub async fn changes(&self, cursor: u64, through: u64) -> ResultOf<Vec<(u64, String)>> {
+        let rows: Vec<(u64, String)> = self
+            .cache
+            .eval(
+                "local rows=redis.call('xrange',KEYS[2],ARGV[1],ARGV[2],'COUNT',256)
+             local out={}
+             for _,entry in ipairs(rows) do
+                table.insert(out,{string.match(entry[1],'^%d+'),entry[2][2]})
+             end
+             return out",
+                &self.stream_keys()?,
+                &[&format!("{}-0", cursor + 1), &format!("{through}-0")],
+            )
+            .await?;
+        for (expected, (seq, _)) in (cursor + 1..).zip(&rows) {
+            if expected != *seq {
+                return Err(UNAVAILABLE);
+            }
+        }
+        Ok(rows)
+    }
+}
+
+fn parse_flag(value: &str) -> Option<bool> {
+    match value {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}

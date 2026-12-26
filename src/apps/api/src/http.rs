@@ -14,7 +14,7 @@ pub use server::HttpServer;
 use tokio_tungstenite::tungstenite::handshake::server::create_response_with_body;
 
 use crate::{
-    ApiError, Backend, Create, Exec, Identity,
+    Action, ApiError, Backend, Create, Exec, Identity, Lifecycle,
     middleware::{Output, State, json_response},
 };
 const BAD_REQUEST: ApiError = ApiError::new(400, "invalid_argument");
@@ -76,7 +76,7 @@ pub(crate) async fn route<B: Backend>(
         ["v1", "config"] if request.method() == "GET" => {
             return Ok(json_response(
                 200,
-                json!({"capabilities":{"sync_exec_enabled":true}}),
+                json!({"capabilities":{"sync_exec_enabled":B::SYNC_EXEC}}),
             ));
         }
         _ => return Err(ApiError::new(404, "not_found")),
@@ -145,14 +145,41 @@ pub(crate) async fn route<B: Backend>(
                 .await?;
             Ok(json_response(if sync { 200 } else { 201 }, output))
         }
-        ("POST", [id, "stop"]) if segment(id) => {
-            audit.action = "stop";
+        ("POST", [id, "stop" | "start"]) | ("GET" | "DELETE", [id]) if segment(id) => {
+            let (action, name) = match (request.method().as_str(), fields) {
+                ("GET", _) => (Action::Get, "get"),
+                ("DELETE", _) => (Action::Delete, "delete"),
+                (_, [_, "start"]) => (Action::Start, "start"),
+                _ => (Action::Stop, "stop"),
+            };
+            audit.action = name;
             audit.box_id = Some((*id).to_owned());
-            body(request, limit, true).await?;
-            Ok(json_response(
-                200,
-                state.backend.stop(who, id.to_string()).await?,
-            ))
+            let force = match (action, request.uri().query()) {
+                (_, None | Some("")) | (Action::Delete, Some("force=false")) => false,
+                (Action::Delete, Some("force=true")) => true,
+                _ => return Err(BAD_REQUEST),
+            };
+            let operation_id = replay::operation_id(&who, name, key)?;
+            if action != Action::Get {
+                audit.operation_id = Some(operation_id.clone());
+            }
+            if body(request, limit, true).await? != json!({}) {
+                return Err(BAD_REQUEST);
+            }
+            let change = Lifecycle {
+                action,
+                force,
+                operation_id,
+                traceparent,
+                request_hash: replay::fingerprint("", &json!([name, id, force]))?,
+            };
+            let result = state.backend.lifecycle(who, id.to_string(), change).await?;
+            if action == Action::Delete {
+                let mut response = http::Response::new(Full::<Bytes>::default());
+                *response.status_mut() = http::StatusCode::NO_CONTENT;
+                return Ok(response);
+            }
+            Ok(json_response(200, result))
         }
         ("GET", [id, "executions", exec, "attach"]) if segment(id) && segment(exec) => {
             audit.action = "attach";
