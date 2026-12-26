@@ -241,8 +241,9 @@ export class AgentAccountsService {
   }
 
   /**
-   * What a request to the provider needs. Every use of an account comes through here. After the provider answers 401, pass the token it `refused`
-   * to get a newer one.
+   * What a request to the provider needs. Every use of an account comes through here. After the provider
+   * answers 401, pass the token it `refused` to get a newer one. Do so only for a request that BoxLite
+   * wrote; for any other, `test` the account.
    */
   async credential(who: Person, provider: Provider, refused?: string): Promise<{ api: string; token: string }> {
     this.requireAvailable(provider)
