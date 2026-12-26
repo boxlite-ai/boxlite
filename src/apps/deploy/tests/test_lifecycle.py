@@ -4,12 +4,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import uuid
 from unittest import TestCase
 from unittest.mock import patch
 
 import test_workstation as fixture
 from test_cpctrl import Pool
-from infra import isolation, run
+from infra import isolation, rehearsal, run
 from release import engine, mac_cloud
 
 
@@ -60,7 +61,10 @@ class Lifecycle(TestCase):
         self.assertEqual(env["CP_PERSONAL_RUN"], env["CP_LOCAL_RUN"])
         self.assertTrue(env["PULUMI_BACKEND_URL"].startswith(self.volume.as_uri() + "/"))
         self.assertNotIn("ephemeral", command)
-        self.assertIn("organization/cp-" + module + "/ultra", command)
+        if command[1:3] == ["stack", "ls"]:
+            self.assertEqual(command[3:], ["--json", "--fully-qualify-stack-names", "--non-interactive"])
+        else:
+            self.assertIn("organization/cp-" + module + "/ultra", command)
         op = command[1]
         self.commands.append(op)
         kind = "gcp:compute/network:Network"
@@ -71,6 +75,10 @@ class Lifecycle(TestCase):
             if command[2] == "init":
                 self.assertNotIn(module, self.data)
                 self.data[module] = []
+                if self.timeout == "init-" + module:
+                    raise subprocess.TimeoutExpired(command, 60)
+            elif command[2] == "ls":
+                output = [dict(name=run.scope("ultra", key)) for key in self.data]
             elif command[2] == "export":
                 output = dict(deployment=dict(manifest={"version": "test"}, resources=self.data[module],
                                               pending_operations=["busy"] if self.ambiguous else []))
@@ -121,6 +129,80 @@ class Lifecycle(TestCase):
         self.assertEqual(self.run_env("destroy")["changed"], order[::-1])
         self.assertEqual(self.run_env("destroy")["changed"], [])
         self.assertEqual(len(self.writes), 2 * len(order))
+
+    def test_rehearsal_bootstrap_is_single_candidate_and_generation(self):
+        release = str(uuid.uuid4())
+        setup = ("--rehearsal-release", release)
+        with patch.dict(os.environ, CP_RELEASE_BUCKET="ultra-regular"):
+            self.run_env("create", *setup, code=3)
+        self.assertFalse(self.writes)
+        self.run_env("create", *setup, "--module", "network")
+        self.run_env("create", "--rehearsal-release", str(uuid.uuid4()), code=3)
+        self.run_env("create", *setup)
+        record = json.loads((self.volume / "environment.json").read_text())
+        db = record["stacks"]["alloydb"]["config"]
+        self.assertIn('cp:availabilityType: "REGIONAL"', db)
+        self.assertIn("cp:readPool: true", db)
+        self.assertIn("cp:readNodes: 1", db)
+        with patch.dict(os.environ, CP_RELEASE_BUCKET="ultra-mock-other"):
+            self.run_env("create", code=3)
+        def bootstrap(component, tag="mock-v1", rid=release):
+            return self.invoke("plan", component, "deploy", "--tag", tag, "--sha256", "a"*64,
+                               "--release-id", rid, "--options", '{"bootstrap":true}')
+        with patch("release.dispatch.perform", return_value={"migrations": {}}) as deploy:
+            self.assertEqual(bootstrap("migrate", rid=str(uuid.uuid4()))[0], 3)
+            self.assertEqual(bootstrap("migrate", tag="v1")[0], 3)
+            deploy.assert_not_called()
+            code, plan = bootstrap("migrate")
+            self.assertEqual(code, 0, plan)
+            args = ("apply", plan["plan_id"], "--reason", "initial", "--digest", plan["digest"])
+            self.assertEqual(self.invoke(*args)[0], 0)
+            self.assertEqual(self.invoke(*args)[0], 0)
+            self.assertEqual(sum(x.args[0]["action"] == "deploy" for x in deploy.call_args_list), 1)
+            self.assertEqual(bootstrap("migrate")[0], 3)
+            self.assertEqual(bootstrap("api", tag="mock-v2")[0], 3)
+            (self.volume / record["id"] / "initialized").write_text("{}")
+            self.assertEqual(bootstrap("envoy")[0], 3)
+        self.assertFalse(rehearsal.enabled.get())
+        self.run_env("destroy")
+
+    def test_rehearsal_capacity_changes_are_bounded_and_temporary_until_confirmed(self):
+        path = run.ROOT / "alloydb/Pulumi.ultra.yaml"
+        original = path.read_text()
+        self.run_env("create", "--module", "alloydb")
+        self.run_env("create", "--rehearsal-release", str(uuid.uuid4()), code=3)
+        self.assertEqual(path.read_text(), original)
+        token = rehearsal.enabled.set(True)
+        self.addCleanup(rehearsal.enabled.reset, token)
+        with patch.object(isolation, "personal", return_value=True):
+            with self.assertRaisesRegex(ValueError, "outside reviewed"):
+                with rehearsal.preview_config("alloydb", {"cpus": 16}):
+                    self.fail("oversized change")
+            with self.assertRaises(TimeoutError):
+                with rehearsal.preview_config("alloydb", {"cpus": 4}):
+                    self.assertIn("cp:cpus: 4", path.read_text())
+                    raise TimeoutError()
+        self.assertEqual(path.read_text(), original)
+        raw = (run.ROOT / "observability/Pulumi.ultra.yaml").read_text()
+        with self.assertRaises(ValueError):
+            rehearsal.sized("observability", raw, {"storage_gib": 110})
+        with self.assertRaisesRegex(ValueError, "one resource dimension"):
+            rehearsal.sized("observability", raw, {"cpu": "1100m", "memory": "2304Mi"})
+        updated = rehearsal.sized("observability", raw, {"cpu": "1100m", "memory": "2Gi"})
+        self.assertIn('cp:cpu: "1100m"', updated)
+        self.assertIn("cp:storageGiB: 100", updated)
+
+    def test_interrupted_stack_init_restores_approved_regional_shape(self):
+        self.timeout = "init-alloydb"
+        path = run.ROOT / "alloydb/Pulumi.ultra.yaml"
+        default = path.read_text()
+        self.run_env("create", "--module", "alloydb", "--rehearsal-release", str(uuid.uuid4()), code=3)
+        self.timeout = None
+        path.write_text(default)
+        self.run_env("create", "--module", "alloydb")
+        self.assertIn('cp:availabilityType: "REGIONAL"', path.read_text())
+        self.assertIn("cp:readPool: true", path.read_text())
+        self.assertEqual(self.writes.count(("up", "alloydb")), 1)
 
     def test_private_cluster_cleanup_retains_network_until_host_detaches(self):
         order = self.run_env("create", "--module", "observability")["changed"]

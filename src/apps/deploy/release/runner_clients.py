@@ -87,9 +87,13 @@ class Clients:
         require(url.scheme == "https" and url.hostname == f"api.{self.env}.internal"
                 and not any((url.username, url.password, url.path, url.query, url.fragment)),
                 "Runner operations require the private API endpoint with TLS")
-        result = request(endpoint + "/internal/runner/release/" + action, os.environ["CP_API_TOKEN"],
-                         method="POST", body=dict(env=self.env, region=self.region, project=self.project,
-                                                  release_id=self.release_id, **payload))
+        from release import private_link
+        body = dict(env=self.env, region=self.region, project=self.project, release_id=self.release_id, **payload)
+        path = "/internal/runner/release/" + action
+        if private_link.active():
+            result = private_link.api(url, path, os.environ["CP_API_TOKEN"], body)
+        else:
+            result = request(endpoint + path, os.environ["CP_API_TOKEN"], method="POST", body=body)
         require(result["release_id"] == self.release_id and result["verified"] is True,
                 f"Missing API evidence for {action}")
         return result

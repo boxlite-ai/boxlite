@@ -23,6 +23,9 @@ PATTERNS = (
     "deploy/kubernetes/*.py", "deploy/envoy/config.json", "deploy/observability/collector.yaml",
     "deploy/observability/hyperdx.json", "infra/*.py", "infra/*/*.py", "infra/*/Pulumi*.yaml",
     "infra/requirements.txt", "migrations/*.sql",
+    "deploy/runner-image/runner-next.service", "deploy/runner-image/runner-metadata",
+    "deploy/runner-image/mock-runner-env", "deploy/runner-image/ultra-first-boot",
+    "deploy/scripts/install-runner-next",
 )
 
 

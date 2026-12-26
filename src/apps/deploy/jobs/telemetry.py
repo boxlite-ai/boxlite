@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 
 def probe(endpoint, env, image):
+    from release import private_link
     dest = urlsplit(endpoint)
     trace = secrets.token_hex(16)
     span = secrets.token_hex(8)
@@ -30,6 +31,8 @@ def probe(endpoint, env, image):
             {"resource": resource, "scope" + category: [{"scope": scope, item: [data]}]}]}
         conn = HTTPConnection(dest.hostname, dest.port, timeout=10)
         try:
+            if private_link.active():
+                conn.sock = private_link.connect(dest.hostname, dest.port)
             conn.request("POST", "/v1/" + signal.lower(), body=json.dumps(payload),
                          headers={"Content-Type": "application/json"})
             response = conn.getresponse()

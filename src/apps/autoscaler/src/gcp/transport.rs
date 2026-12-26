@@ -61,6 +61,7 @@ impl Metadata {
 pub(super) struct Transport {
     clients: [Client; 4],
     metadata: Option<Arc<Metadata>>,
+    pub(super) mac_delivery: bool,
     #[cfg(test)]
     pub(super) mock: Option<Arc<Responder>>,
 }
@@ -79,6 +80,7 @@ impl Transport {
                 client("https://storage.googleapis.com")?,
             ],
             metadata: None,
+            mac_delivery: false,
             #[cfg(test)]
             mock: None,
         })
@@ -89,6 +91,7 @@ impl Transport {
         Ok(Self {
             clients: std::array::from_fn(|_| client.clone()),
             metadata: None,
+            mac_delivery: false,
             #[cfg(test)]
             mock: None,
         })
@@ -124,6 +127,9 @@ impl Transport {
         params: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<Vec<u8>> {
+        if self.mac_delivery && method != Method::GET {
+            return Err("Mac rehearsal workload has read-only cloud access".into());
+        }
         #[cfg(test)]
         if let Some(responder) = &self.mock {
             return responder(method, &path.join("/"), params, body);

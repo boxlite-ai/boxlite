@@ -298,7 +298,11 @@ impl Controller {
         } else {
             self.budget(rt, obs, &charged).await?
         };
-        let disk = Self::growth_candidate(rt, obs, &state, &budget);
+        let disk = if rt.cloud.mac_delivery() {
+            None
+        } else {
+            Self::growth_candidate(rt, obs, &state, &budget)
+        };
         limits.grow_disk = disk.is_some();
         let d = self
             .engine
@@ -346,6 +350,9 @@ impl Controller {
             return self.grow(rt, g, obs, &state, vm, d.grow_bytes).await;
         }
         if d.add.iter().any(|n| *n > 0) && rt.settings.pool.regions[0].allow_scale_out {
+            // A one-host multi-zone rehearsal must check every eligible zone
+            // against the headroom before this decision was charged.
+            let rehearsal = rt.cloud.mac_delivery().then(|| budget.clone());
             // Verify all dimensions before authorizing the first batch.
             let mut total = limits
                 .existing
@@ -360,7 +367,8 @@ impl Controller {
             if total > limits.max {
                 return Err("solver exceeded pool limit".into());
             }
-            self.expand(rt, g, obs, state, budget, d.add).await?;
+            self.expand(rt, g, obs, state, rehearsal.unwrap_or(budget), d.add)
+                .await?;
         } else if let Some(id) = d.drain.first()
             && !limits.pause_in
             && !state.has_inflight()

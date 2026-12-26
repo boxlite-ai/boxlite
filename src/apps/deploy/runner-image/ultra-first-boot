@@ -1,0 +1,92 @@
+#!/usr/bin/python3
+"""Install one verified mock on a fresh stock GCE Linux disk. Never replace an upgrade."""
+import hashlib
+import io
+import os
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
+
+# Filled only in the private Pulumi stack; no token is stored in metadata.
+PROJECT, BUCKET, ASSETS = __REHEARSAL_INPUTS__
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+http = build_opener(ProxyHandler({}), NoRedirect())
+
+
+def metadata(name, pattern):
+    url = "http://metadata.google.internal/computeMetadata/v1/" + name
+    with http.open(Request(url, headers={"Metadata-Flavor": "Google"}), timeout=10) as response:
+        value = response.read(8193).decode("ascii").strip()
+        if response.headers.get("Metadata-Flavor") != "Google" or not re.fullmatch(pattern, value):
+            raise ValueError("unverified metadata")
+        return value
+
+
+def package():
+    import json
+    path = "instance/attributes/boxlite-mock-"
+    tag = metadata(path + "tag", r"mock-[a-z0-9.-]{1,118}")
+    checksum = metadata(path + "archive", "[a-f0-9]{64}")
+    digest = metadata(path + "binary", "sha256:[a-f0-9]{64}")
+    auth = json.loads(metadata("instance/service-accounts/default/token", r"\{[^\n]{1,8100}\}"))["access_token"]
+    url = f"https://storage.googleapis.com/{BUCKET}/releases/{tag}/runner-next.tar.gz"
+    with http.open(Request(url, headers={"Authorization": "Bearer " + auth}), timeout=90) as response:
+        raw = response.read(32 * 1024**2 + 1)
+    if len(raw) > 32 * 1024**2 or hashlib.sha256(raw).hexdigest() != checksum:
+        raise ValueError("invalid mock archive")
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+        [item] = archive.getmembers()
+        if item.name != "runner-next" or not item.isfile() or not 0 < item.size <= 64 * 1024**2:
+            raise ValueError("unexpected archive member")
+        program = archive.extractfile(item).read()
+        if "sha256:" + hashlib.sha256(program).hexdigest() != digest:
+            raise ValueError("invalid executable digest")
+        return program
+
+
+def install(path, data, mode):
+    tmp = path.with_suffix(".install")
+    with tmp.open("xb") as out:
+        out.write(data)
+        os.fchmod(out.fileno(), mode)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(tmp, path)
+
+
+def start():
+    import base64
+    os.umask(0o077)
+    metadata("project/project-id", re.escape(PROJECT))
+    metadata("instance/name", "ultra-next-[a-z0-9-]+-[0-9]{4}")
+    metadata("instance/service-accounts/default/email",
+             re.escape("ultra-runner@" + PROJECT + ".iam.gserviceaccount.com"))
+    root = Path("/opt/boxlite")
+    binary = root / "bin/runner-next"
+    unit = Path("/etc/systemd/system/runner-next.service")
+    if not binary.exists():
+        program = package()
+        (root / "bin").mkdir(parents=True, exist_ok=False)
+        Path("/var/lib/boxlite").mkdir(parents=True, exist_ok=True)
+        install(root / "ultra-project", PROJECT.encode(), 0o600)
+        for key, value in ASSETS.items():
+            service = key == unit.name
+            install(unit if service else root / "bin" / key, base64.b64decode(value, validate=True),
+                    0o644 if service else 0o755)
+        install(binary, program, 0o755)
+    elif (root / "ultra-project").read_text() != PROJECT or not unit.exists():
+        raise RuntimeError("unexpected installation")
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "enable", "--now", unit.name], check=True)
+
+
+if __name__ == "__main__":
+    start()

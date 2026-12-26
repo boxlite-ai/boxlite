@@ -5,7 +5,7 @@ import pulumi
 import pulumi_gcp as gcp
 from infra.isolation import check_disk, require_bucket
 from infra.shared import (
-    cfg, env, member, namespace, options, prerequisite, project, protected, publish,
+    cfg, env, generation, member, namespace, options, prerequisite, project, protected, publish,
     region, shared_project, workload_account,
 )
 
@@ -72,6 +72,12 @@ def disk(boot):
             "provisioned_throughput": 140 if boot else 290}
 
 
+startup = "#!/bin/sh\nexec systemctl start runner-next"
+if generation and shared_project and cfg.get_bool("mockFirstBoot"):
+    from infra.rehearsal import first_boot
+    startup = first_boot(project, bucket)
+
+
 template = gcp.compute.InstanceTemplate(
     f"runner-{version}", name=f"{namespace}-runner-{version}", region=region,
     machine_type=cfg.require("defaultMachine"), tags=[f"{namespace}-runner"],
@@ -80,7 +86,7 @@ template = gcp.compute.InstanceTemplate(
     network_interfaces=[{"network": net["network_id"], "subnetwork": net["subnet_id"]}],
     service_account={"email": runner_email, "scopes": ["cloud-platform"]},
     metadata={"enable-osconfig": "TRUE", "enable-oslogin": "TRUE",
-              "block-project-ssh-keys": "TRUE", "startup-script": "#!/bin/sh\nexec systemctl start runner-next"},
+              "block-project-ssh-keys": "TRUE", "startup-script": startup},
     shielded_instance_config={"enable_vtpm": True, "enable_integrity_monitoring": True},
     opts=protected)
 publish(template=template.name, template_version=version, bucket=bucket, snapshot_bucket=snapshots.name)

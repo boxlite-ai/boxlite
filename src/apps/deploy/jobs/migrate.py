@@ -90,10 +90,12 @@ def apply(sql, database, checksums):
     env.update(PGHOST=u.hostname, PGPORT=str(u.port or 5432), PGUSER=unquote(u.username),
                PGPASSWORD=unquote(u.password), PGDATABASE=unquote(u.path[1:]),
                PGSSLMODE=params.get("sslmode", ["require"])[0])
-    result = subprocess.run(
-        ["psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1"],
-        input=sql, text=True, check=True, capture_output=True, timeout=360,
-        env=env)
+    from release import private_link
+    with private_link.database(database, env) as connection:
+        result = subprocess.run(
+            ["psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1"],
+            input=sql, text=True, check=True, capture_output=True, timeout=360,
+            env=connection)
     results = dict(line.split("|", 1) for line in result.stdout.splitlines() if "|" in line)
     if results != checksums:
         raise RuntimeError("migration readback mismatch")

@@ -157,7 +157,9 @@ def registrations(env, region):
     u = urlsplit(os.environ["CP_VALKEY_URL"])
     require(u.scheme in ("redis", "rediss") and u.hostname == f"envoy.{env}.internal"
             and u.port and not u.username and not u.password, "Unexpected Valkey endpoint")
-    raw = socket.create_connection((u.hostname, u.port), timeout=10)
+    from release import private_link
+    raw = private_link.connect(u.hostname, u.port) if private_link.active() else socket.create_connection(
+        (u.hostname, u.port), timeout=10)
     sock = ssl.create_default_context().wrap_socket(raw, server_hostname=u.hostname) if u.scheme == "rediss" else raw
     with sock, sock.makefile("rb") as stream:
         def pipeline(commands):

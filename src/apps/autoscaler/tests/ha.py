@@ -119,7 +119,61 @@ def verify_migrations(container, evidence):
         if db == "upgrade" and psql(db, "SELECT status FROM scaling_plan WHERE plan_id='legacy'") != "pending":
             raise AssertionError("migration damaged an unscoped plan")
         receipts[db] = hashes
+    verify_delivery_intent(psql)
     (evidence / "migrations.json").write_text(json.dumps(receipts, indent=2))
+
+
+def verify_delivery_intent(psql):
+    sys.path.insert(0, str(FIXTURES.parents[2]))
+    from release.delivery import EMPTY, INTENT
+
+    # Use a separate database to leave the migration and handoff fixtures intact.
+    psql("postgres", "CREATE DATABASE dispatch_test")
+    def sql(text):
+        return psql("dispatch_test", text)
+
+    for path in sorted((FIXTURES.parents[2] / "migrations").glob("*.sql")):
+        sql(path.read_text())
+    sql("""SELECT cp_init_next_pool('ultra','us-east5');
+        UPDATE pool_control SET writer_term='term', stable_candidate_tag='mock-v1',
+            stable_manifest_sha256=repeat('a',64);
+        INSERT INTO scaling_plan (plan_id,request_id,region_id,target_count,status,revision,env,pool_id,
+            action,config_version,expires_at,summary,request_spec)
+        SELECT 'plan','request',region_id,1,'submitting',1,env,pool_id,'create',1,now()+interval '5 min',
+            '{"executor":"mac"}',jsonb_build_object('tag',stable_candidate_tag,
+            'manifest_sha256',stable_manifest_sha256,'config_version',1) FROM pool_control;""")
+    query = "\\set plan plan\n\\set request request\n" + INTENT
+    if json.loads(sql(query))["fresh"] is not True:
+        raise AssertionError("fresh decision not authorized")
+    for change in ("UPDATE scaling_plan SET expires_at=now()", "UPDATE scaling_plan SET operation_id='op'"):
+        sql(change)
+        if json.loads(sql(query))["fresh"] is not False:
+            raise AssertionError("unsafe resubmission")
+        sql("UPDATE scaling_plan SET expires_at=now()+interval '5 min',operation_id=NULL")
+    for change in ("UPDATE pool_control SET writer_term=NULL",
+                   "UPDATE pool_control SET stable_candidate_tag='mock-other'",
+                   "UPDATE scaling_plan SET target_count=2",
+                   "UPDATE scaling_plan SET summary='{}'",
+                   "UPDATE pool_control SET pause_state='paused',release_id='x',pause_request_id='y',"
+                   "paused_at=now(),renew_until=now()+interval '1 min'"):
+        # Temporary faults must not survive the transaction.
+        if sql("BEGIN; " + change + ";\n" + query.replace("BEGIN READ ONLY;", "").replace("COMMIT;", "ROLLBACK;")):
+            raise AssertionError("unsafe or foreign decision was accepted")
+    empty = query.replace(INTENT, EMPTY)
+    if sql(empty) != "f":
+        raise AssertionError("unconfirmed host can never be retired")
+    sql("UPDATE scaling_plan SET status='delivered'")
+    terminal = json.loads(sql(query))
+    if terminal["fresh"] is not False or terminal["phase"] != "delivered":
+        raise AssertionError("terminal decision must allow only readback")
+    if sql(empty) != "t":
+        raise AssertionError("cannot verify empty disposable pool")
+    sql("""UPDATE scaling_plan SET status='failed',summary=summary ||
+        '{"failed":1,"delivered":0,"unknown":0,"operation_id":"op","operation_group_id":"g"}'::jsonb""")
+    failed = json.loads(sql(query))
+    if failed["fresh"] is not False or failed["failure"] != dict(operation_id="op", operation_group_id="g"):
+        raise AssertionError("failure must identify the exact operation")
+    print("Mac delivery SQL guards verified")
 
 
 def check():

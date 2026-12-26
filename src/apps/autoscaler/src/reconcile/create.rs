@@ -66,6 +66,10 @@ impl Controller {
             .as_deref()
             .ok_or("stable hash unavailable")?;
         let release = rt.cloud.prepare(tag, sha).await?;
+        let delegated = rt.cloud.mac_delivery();
+        if delegated && counts.iter().copied().filter(|&n| n != 0).ne([1]) {
+            return Err("expected exactly one delegated host".into());
+        }
         for (c, count) in budget.candidates.iter().zip(counts).flat_map(|(c, n)| {
             (0..n)
                 .step_by(5000)
@@ -74,7 +78,11 @@ impl Controller {
             obs.fresh()?;
             let plan_id = Uuid::new_v4().to_string();
             let request_id = Uuid::new_v4().to_string();
-            let b = release.batch(&plan_id, &request_id, c, count)?;
+            let b = if delegated {
+                release.rehearsal_batch(&plan_id, &request_id, &budget)?
+            } else {
+                release.batch(&plan_id, &request_id, c, count)?
+            };
             let spec = NewPlan {
                 plan_id,
                 request_id,
@@ -89,11 +97,21 @@ impl Controller {
             state
                 .plans
                 .sort_by(|a, b| a.spec.plan_id.cmp(&b.spec.plan_id));
+            let intent = if delegated {
+                json!({"executor":"mac"})
+            } else {
+                json!({})
+            };
             let p = rt
                 .store
-                .advance_checked(g, &p, "submitting", json!({}), &state)
+                .advance_checked(g, &p, "submitting", intent, &state)
                 .await?;
             self.quota = None;
+            if delegated {
+                // The Mac consumes this exact durable intent. The elected
+                // controller still owns reconciliation and terminal status.
+                return Ok(());
+            }
             g.check()?;
             eprintln!(
                 "submitting plan={} request={} count={}",
@@ -164,10 +182,16 @@ impl Controller {
             .count();
         // Label completion is independent of registration. Never resubmit
         // bulkInsert on a setLabels failure, conflict or ambiguous response.
-        let mut labels = stream::iter(report.delivered.iter().filter(|v| !v.labeled()))
-            .map(|vm| rt.cloud.label_guarded(vm, || g.check()))
-            .buffer_unordered(16);
-        let mut complete = true;
+        let delegated = plan.summary["executor"] == "mac";
+        let mut labels = stream::iter(
+            report
+                .delivered
+                .iter()
+                .filter(|v| !delegated && !v.labeled()),
+        )
+        .map(|vm| rt.cloud.label_guarded(vm, || g.check()))
+        .buffer_unordered(16);
+        let mut complete = !delegated || report.delivered.iter().all(Vm::labeled);
         while let Some(result) = labels.next().await {
             complete &= result.is_ok();
         }
@@ -183,6 +207,9 @@ impl Controller {
         summary["delivered"] = json!(report.delivered.len());
         summary["failures"] = json!(report.failures);
         summary["labels_complete"] = json!(complete);
+        if delegated {
+            summary["executor"] = json!("mac");
+        }
         let phase = if report.unknown != 0 || !complete || ready != report.delivered.len() {
             "submitting"
         } else if ready == 0 {

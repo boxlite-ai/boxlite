@@ -31,9 +31,12 @@ def parser():
     command.add_argument("--output", choices=["json", "text"], default="text")
     commands = command.add_subparsers(dest="command", required=True)
     lifecycle = commands.add_parser("env").add_subparsers(dest="verb", required=True)
-    for verb in ("create", "destroy", "status", "preview", "recover"):
+    for verb in ("create", "destroy", "status", "preview", "recover", "deliver", "retire-mock"):
         env = lifecycle.add_parser(verb, allow_abbrev=False)
         env.add_argument("environment", choices=["ultra"])
+        if verb in ("deliver", "retire-mock"):
+            env.add_argument("--plan-id", required=True)
+            env.add_argument("--request-id", required=True)
         if verb == "recover":
             recovery = env.add_mutually_exclusive_group()
             recovery.add_argument("--complete-telemetry", action="store_true",
@@ -45,6 +48,8 @@ def parser():
                              help="remove dependent stacks before detaching a private management host")
         if verb == "create":
             env.add_argument("--module", action="append", choices=sorted(state.INFRA - {"all"}))
+            env.add_argument("--rehearsal-release", metavar="UUID",
+                             help="new ultra mock generation only, regional database and one read node")
     commands.add_parser("status")
     commands.add_parser("preflight", help="check the ultra project without changing resources")
     for name in ("health", "capabilities"):
@@ -169,7 +174,11 @@ def invoke(args):
                 from release import lifecycle
                 stack.callback(isolation.writer.reset, isolation.writer.set(ctx.actor))
                 if args.command == "env":
+                    if args.verb in ("deliver", "retire-mock"):
+                        from release import delivery
+                        return delivery.execute(ctx, args.plan_id, args.request_id, retire=args.verb == "retire-mock")
                     return lifecycle.manage(ctx, args.verb, getattr(args, "module", None),
+                                            rehearsal_release=getattr(args, "rehearsal_release", None),
                                             keep_network=getattr(args, "keep_network", False),
                                             complete_rbac=getattr(args, "complete_rbac", False),
                                             complete_telemetry=getattr(args, "complete_telemetry", False))
@@ -177,6 +186,11 @@ def invoke(args):
                     if args.command in ("apply", "resume") and not args.digest:
                         raise ValueError("pinned plan digest required")
                     lifecycle.connect(ctx)
+                    record = lifecycle.current(ctx)
+                    if "rehearsal" in record:
+                        from infra import rehearsal
+                        lifecycle.check_channel(record)
+                        stack.callback(rehearsal.enabled.reset, rehearsal.enabled.set(True))
             elif iam:
                 raise ValueError("binding changed")
             return execute(args, ctx)

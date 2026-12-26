@@ -35,6 +35,8 @@ try:
     os.environ.update(CP_ULTRA_PROJECT=project, CP_OPS_SHA256={pin!r})
     os.environ["CP_LOCAL_SCALER"] = {str(APPS / "target/debug/cp-scaler")!r}
     os.environ["CP_LOCAL_SCALER_HASH"] = {bundle.sha256((APPS / "target/debug/cp-scaler").read_bytes()) if (APPS / "target/debug/cp-scaler").is_file() else ""!r}
+    os.environ["CP_LOCAL_PROBE"] = {str(APPS / "target/debug/examples/ultra_probe")!r}
+    os.environ["CP_LOCAL_PROBE_HASH"] = {bundle.sha256((APPS / "target/debug/examples/ultra_probe").read_bytes()) if (APPS / "target/debug/examples/ultra_probe").is_file() else ""!r}
     sys.argv[1:1] = ['run', '--local-ultra']
     exec(compile({loader!r}, 'cpctrl-loader', 'exec'))
 except Exception:

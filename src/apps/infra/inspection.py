@@ -75,8 +75,9 @@ def valkey(client, data):
 
 def slots(data):
     # Read only the cluster topology at discovery. Application data stays behind Envoy.
-    raw = command(["redis-cli", "--json", "-h", data["valkey_host"], "-p",
-                   str(data["valkey_port"]), "CLUSTER", "SLOTS"], timeout=15)
+    from release import private_link
+    with private_link.forward(data["valkey_host"], data["valkey_port"], stack=data) as (host, port):
+        raw = command(["redis-cli", "--json", "-h", host, "-p", str(port), "CLUSTER", "SLOTS"], timeout=15)
     result, start = [], 0
     for first, last, owner, *replicas in sorted(json.loads(raw)):
         if first != start or not first <= last < 16384 or not replicas or not owner[2]:

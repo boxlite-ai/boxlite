@@ -8,7 +8,7 @@ import subprocess
 import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from infra import capacity, inspection, isolation, run
+from infra import capacity, inspection, isolation, rehearsal, run
 from release import runner_clients, state
 
 ACTIONS = {
@@ -39,7 +39,7 @@ def _scope(request, client):
     return module, action
 
 
-def _database(data):
+def _connection(data):
     # Only a fixed, read-only query with a dedicated probe identity. Check
     # committed migration fingerprints, not just whether PostgreSQL accepts TCP.
     u = urlsplit(os.environ["CP_DATABASE_URL"])
@@ -54,11 +54,18 @@ def _database(data):
     env.update(PGHOST=u.hostname, PGPORT=str(u.port or 5432), PGUSER=unquote(u.username),
                PGPASSWORD=unquote(u.password), PGDATABASE=u.path[1:], PGCONNECT_TIMEOUT="10",
                PGSSLMODE=params.get("sslmode", ["require"])[0])
+    return env
+
+
+def _database(data):
+    env = _connection(data)
     sql = """SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only')='off',
         pg_current_wal_flush_lsn() - '0/0'::pg_lsn,
         (SELECT string_agg(name || ':' || sha256, ',' ORDER BY name) FROM cp_migrations);"""
-    result = subprocess.run(["psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1"],
-                            input=sql, text=True, capture_output=True, env=env, check=True, timeout=20)
+    from release import private_link
+    with private_link.database(data, env) as connection:
+        result = subprocess.run(["psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1"],
+                                input=sql, text=True, capture_output=True, env=connection, check=True, timeout=20)
     capable, offset, migration_set = result.stdout.strip().split("|")
     if capable != "t" or not migration_set:
         raise ValueError("primary or committed migration set unverified")
@@ -85,7 +92,8 @@ def preview(request, client):
     if action in {"resize", "scale"}:
         if "storage_gib" in request["options"] and not before.get("expandable"):
             raise ValueError("VOLUME_EXPANSION_UNSUPPORTED")
-        facts["pulumi"] = capacity.plan(client.env, module, action, request["options"])
+        with rehearsal.preview_config(module, request["options"]):
+            facts["pulumi"] = capacity.plan(client.env, module, action, request["options"])
     elif action == "failover":
         if not before["ha"] or len(before["standby"]) != 1:
             raise ValueError("NO_STANDBY")
@@ -166,8 +174,9 @@ def execute(request, client, facts):
         raise ValueError("infrastructure changed since approval")
     module, action = facts["module"], facts["action"]
     if action in {"resize", "scale"}:
-        capacity.plan(client.env, module, action, request["options"], approved=facts["pulumi"],
-                      request_id=request["request_id"])
+        with rehearsal.preview_config(module, request["options"]):
+            capacity.plan(client.env, module, action, request["options"], approved=facts["pulumi"],
+                          request_id=request["request_id"])
     elif action == "recover":
         k = inspection.cluster(client)
         # PDB admission, UID preconditions and StatefulSet termination ordering
@@ -216,8 +225,9 @@ def reconcile(request, client, facts):
         if any(after.get(k) != v for k, v in opts.items()):
             return {"status": "UNKNOWN"}
         # A cloud update alone doesn't prove Pulumi committed its checkpoint.
-        if not run.confirm(client.env, module, request["request_id"]):
-            return {"status": "UNKNOWN"}
+        with rehearsal.preview_config(module, opts):
+            if not run.confirm(client.env, module, request["request_id"]):
+                return {"status": "UNKNOWN"}
     elif action == "failover":
         offset, checksum = _database(inspection.stack(client, module))
         if (not after["ha"] or after["writer"] not in before["standby"]

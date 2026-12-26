@@ -125,6 +125,17 @@ def resources(request, manifest, stacks):
         host, upstream = stacks["valkey"]["valkey_host"], stacks["valkey"]["valkey_port"]
         if not host or type(upstream) is not int or not 1 <= upstream <= 65535:
             raise ValueError("invalid Valkey seed")
+        if mock:
+            from infra import rehearsal
+            if rehearsal.enabled.get():
+                from release.private_link import probe_image
+                pod["automountServiceAccountToken"] = False
+                pod["containers"].append(dict(
+                    name="cache-probe", image=probe_image(), command=["sleep", "infinity"],
+                    securityContext={"allowPrivilegeEscalation": False, "runAsNonRoot": True,
+                                     "runAsUser": 65532, "readOnlyRootFilesystem": True,
+                                     "capabilities": {"drop": ["ALL"]}},
+                    resources={"requests": {"cpu": "10m", "memory": "16Mi"}}))
         seed.update(address=host, port_value=upstream)
         mount = config("envoy.json", json.dumps(settings, sort_keys=True))
         args = ["-c", "/etc/boxlite/envoy.json"]
@@ -180,6 +191,9 @@ Promise.all([fetch("http://127.0.0.1:8080/"),
             {"name": "CP_RELEASE_CHANNEL", "value": "mock" if mock else "release"},
         ]
     if mock and component == "autoscaler":
+        from infra import rehearsal
+        if rehearsal.enabled.get():
+            container["env"].append({"name": "CP_ULTRA_MAC_DELIVERY", "value": "1"})
         pod["volumes"].append({"name": "ca", "secret": {"secretName": "ultra-api-ca"}})
         container["volumeMounts"].append({"name": "ca", "mountPath": "/etc/boxlite/ultra", "readOnly": True})
         container["env"].append({"name": "CP_API_CA_FILE", "value": "/etc/boxlite/ultra/ca.crt"})

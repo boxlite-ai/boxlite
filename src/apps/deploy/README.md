@@ -46,6 +46,57 @@ worktree metadata. They preserve pre-commit, check proposed commit identities,
 messages and staged patches, and rescan outgoing commits before a fast-forward
 push. A CI check runs after publication and cannot retract a public commit.
 
+### Personal IAM for one disposable ultra generation
+
+The writing launcher requires an existing personal IAM binding and a private
+local state directory. Before installing, run `make cp-build CRATE=cp-autoscaler`
+and `make cp-build CRATE=cp-autoscaler CP_BUILD_ARGS='--example ultra_probe'`.
+Verify the archive as above and select `CP_LOCAL_MODE=iam` for installation.
+The launcher pins both binaries. Keep the original binaries, operator binding,
+checkout and private state for the lifetime of the generation.
+
+Reserve a fresh release UUID and mock-only bucket. Use
+`cpctrl env create ultra --module network --rehearsal-release "$RELEASE_ID"`
+only after checking the identity, cleanup rights, private connectivity and
+cost. Create GKE next, then observability, then the remaining modules. The
+private management tunnel uses `CP_ULTRA_KUBE_PROXY_PORT`. Provide
+`CP_API_CA_FILE` and the digest-pinned private Redis CLI image in
+`CP_CACHE_PROBE_IMAGE`. Secrets remain local or in the dedicated cluster.
+The rehearsal uses a regional database with a reader. Bootstrap the services
+in observe mode from one mock candidate. The first verified online operation
+closes bootstrap. A stock Linux boot disk must already have the GCE guest
+agent, systemd, OS Config, Python and ext4 tooling. Only this profile installs
+a verified mock package at first boot.
+
+The GKE Autoscaler reads GCP inventory and persists its single-host intent.
+Only the Mac can execute a cloud write. Use the plan and request UUIDs of that
+exact intent, keeping both unchanged if the result is unknown.
+
+```sh
+cpctrl env deliver ultra --plan-id "$PLAN_ID" --request-id "$REQUEST_ID"
+```
+
+An acknowledged delivery proves the machine label. Wait for the controller
+to confirm registration and the running binary. Never remove local claims
+or issue a replacement request for an unconfirmed delivery. Repeat the same
+command to read back a completed plan after interruption. A failed insert
+releases its reservation only when the controller and cloud agree on the
+operation, zero deliveries and zero unknown results. Finish upgrades
+and restore the original mock version before cleanup. Return to idle observe
+mode. Use the same identifiers for each cleanup query.
+
+```sh
+cpctrl env retire-mock ultra --plan-id "$PLAN_ID" --request-id "$REQUEST_ID"
+```
+
+This separate cleanup path requires empty database and ledger evidence,
+an acknowledged dispatch fence, the original process and disks, and a
+confirmed VM stop before deletion. It cannot mark a controller drain complete.
+Check all deliveries before `cpctrl env destroy ultra --keep-network`. Revoke
+the scoped tunnel grant and detach the management VM before removing the
+remaining network with `cpctrl env destroy ultra`. Recheck the resource
+inventory and revoke temporary access.
+
 ### Execution identity and storage
 
 Use a restricted management account with an authenticated session. The host

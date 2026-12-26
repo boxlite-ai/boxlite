@@ -169,6 +169,18 @@ async fn submit(cloud: &Cloud, dir: &Path, b: &Batch) -> Result<()> {
     {
         return Err("existing operation or machine, reconcile only".into());
     }
+    // The controller may change leaders or pause during the GCP preflight.
+    // Require a fresh authorization over this child process's private pipe.
+    if env::var_os("CP_ULTRA_FENCE").is_some() {
+        use std::io::{self, Write};
+        println!("ready {}", b.request_id);
+        io::stdout().flush()?;
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        if line != format!("submit {}\n", b.request_id) {
+            return Err("missing final delivery authorization".into());
+        }
+    }
     mark(dir, &path, &fingerprint(b)?)?;
     emit(cloud.submit(b).await?)
 }

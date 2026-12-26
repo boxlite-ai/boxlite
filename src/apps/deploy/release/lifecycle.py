@@ -8,7 +8,7 @@ import subprocess
 import shutil
 import uuid
 
-from infra import isolation, run
+from infra import isolation, rehearsal, run
 from release import state
 from release.mac_cloud import Cloud, verify_permissions
 from release.rollout import write_record
@@ -23,6 +23,49 @@ def current(ctx):
         raise ValueError("foreign lifecycle state")
     state.identifier(record["id"])
     return record
+
+
+def check_channel(record):
+    if os.getenv("CP_RELEASE_BUCKET") != record["rehearsal"]["bucket"]:
+        raise ValueError("rehearsal bucket changed")
+
+
+def rehearsal_ticket(ctx, req, *, reserve=False):
+    record = current(ctx)
+    check_channel(record)
+    base = ctx.directory / record["id"]
+    if (record["phase"] != "ready" or set(record["stacks"]) != set(run.DEPENDENCIES)
+            or any(s["phase"] != "ready" for s in record["stacks"].values())
+            or req["release_id"] != record["rehearsal"]["release_id"]
+            or req["component"] not in state.SERVICES - {"runner"}
+            or req["action"] != "deploy" or not req["tag"].startswith("mock-")
+            or (base / "initialized").exists()):
+        raise ValueError("initial mock deployment requires a fresh rehearsal generation")
+    candidate = dict(tag=req["tag"], sha256=req["sha256"])
+    # All first installs use the same candidate. Persist before dispatch so an
+    # interrupted request can resume, but a second deploy cannot bypass pause.
+    for name, value in (("candidate", candidate), (req["component"], req["request_id"])):
+        path = base / ("bootstrap-" + name + ".json")
+        if path.exists():
+            if state.read(path) != value:
+                raise ValueError("bootstrap already reserved for another request or candidate")
+        elif reserve:
+            state.publish(path, value)
+
+
+def finish_rehearsal(ctx, req):
+    record = current(ctx)
+    check_channel(record)
+    if req["options"].get("bootstrap"):
+        return
+    if req["action"] in ("resize", "scale") and req["component"] in state.INFRA | {"clickhouse"}:
+        module = "observability" if req["component"] == "clickhouse" else req["component"]
+        entry = record["stacks"][module]
+        if inventory(module) != entry["inventory"]:
+            raise ValueError("resource identity changed during sizing")
+        entry["config"] = rehearsal.sized(module, entry["config"], req["options"])
+        write_record(ctx.directory / "environment.json", record)
+    write_record(ctx.directory / record["id"] / "initialized", {"release_id": req["release_id"]})
 
 
 def check_backend(env, module, args):
@@ -307,7 +350,8 @@ def check_recovery(module, steps, expected):
     return added
 
 
-def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, complete_telemetry=False):
+def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, complete_telemetry=False,
+           rehearsal_release=None):
     if (complete_rbac or complete_telemetry) and (verb != "recover" or complete_rbac == complete_telemetry):
         raise ValueError("expected one recovery target")
     if keep_network and verb != "destroy":
@@ -331,6 +375,22 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
         if verb not in ("create", "destroy", "preview", "recover") or (verb == "recover" and not record):
             raise ValueError("unsupported environment operation")
         fresh = not record or record["phase"] == "absent"
+        if verb == "destroy" and not fresh and "rehearsal" in record:
+            deliveries = ctx.directory / record["id"] / "deliveries"
+            from release.delivery import rejected
+            if deliveries.exists() and any((p / "claimed").exists() and not (p / "removed").exists()
+                                           and not rejected(p) for p in deliveries.iterdir()):
+                raise ValueError("reconcile all mock deliveries before destroying their infrastructure")
+        if rehearsal_release is not None:
+            from release.candidate import MOCK_BUCKET, match
+            if verb != "create":
+                raise ValueError("rehearsal must be selected at creation")
+            ticket = dict(release_id=state.identifier(rehearsal_release),
+                          bucket=match(MOCK_BUCKET, os.getenv("CP_RELEASE_BUCKET", "")))
+            if fresh and (ctx.directory / rehearsal_release).exists():
+                raise ValueError("use a fresh rehearsal release ID")
+            if not fresh and record.get("rehearsal") != ticket:
+                raise ValueError("cannot change an existing generation")
         if verb == "recover" and fresh:
             raise ValueError("no retained environment")
         if verb == "destroy" and fresh:
@@ -341,6 +401,10 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
         if fresh:
             record = dict(id=str(uuid.uuid4()), environment="ultra", project=isolation.PROJECT,
                           region=ctx.region, owner=ctx.actor, mount=ctx.mount, stacks={}, phase="creating")
+            if rehearsal_release is not None:
+                record["rehearsal"] = ticket
+        if verb == "create" and "rehearsal" in record:
+            check_channel(record)
         if verb == "preview":
             if not fresh:
                 raise ValueError("fresh network preview requires an absent environment")
@@ -399,7 +463,10 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
                     cli(key, "stack", "init", "--no-select")
                 if inventory(key):
                     raise ValueError("unexpected nonempty stack")
-                entry["phase"] = "initialized"
+                config = run.ROOT / key / "Pulumi.ultra.yaml"
+                if "rehearsal" in record and "config" not in entry:
+                    raise ValueError("missing original rehearsal configuration")
+                entry.update(phase="initialized", config=config.read_text())
                 save()
             if entry["phase"] in ("ready", "partial") and inventory(key) != entry["inventory"]:
                 raise ValueError("unexpected stack drift")
@@ -495,10 +562,12 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
                 for dep in run.DEPENDENCIES[module]:
                     run.read("ultra", dep)
                 if not entry:
-                    entry = stacks[module] = dict(phase="initializing", inventory={})
+                    config = run.ROOT / module / "Pulumi.ultra.yaml"
+                    if "rehearsal" in record:
+                        config.write_text(rehearsal.initial(module, config.read_text()))
+                    entry = stacks[module] = dict(phase="initializing", inventory={}, config=config.read_text())
                     save()
                     cli(module, "stack", "init", "--no-select")
-                    config = run.ROOT / module / "Pulumi.ultra.yaml"
                     if inventory(module):
                         raise ValueError("unexpected nonempty stack")
                     entry.update(phase="initialized", config=config.read_text())

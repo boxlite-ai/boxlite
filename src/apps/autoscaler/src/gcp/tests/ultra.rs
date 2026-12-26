@@ -86,6 +86,24 @@ async fn mock_artifacts_and_batches_are_scoped() {
     let release = c.prepare(MOCK, &sha).await.unwrap();
     let candidate = cloud().capacity(NOW).await.unwrap().candidates.remove(1);
     let b = release.batch("p1", REQUEST, &candidate, 1).unwrap();
+    let items = b.body["instanceProperties"]["metadata"]["items"]
+        .as_array()
+        .unwrap();
+    for (key, expected) in [
+        ("boxlite-mock-tag", MOCK),
+        (
+            "boxlite-mock-archive",
+            manifest()["runner_next"]["package_sha256"]
+                .as_str()
+                .unwrap(),
+        ),
+        ("boxlite-mock-binary", b.binary_digest.as_str()),
+    ] {
+        assert_eq!(
+            items.iter().find(|v| v["key"] == key).unwrap()["value"],
+            expected
+        );
+    }
     for count in [2, 4, 5] {
         assert!(release.batch("p1", REQUEST, &candidate, count).is_err());
         let mut oversized = b.clone();
@@ -243,4 +261,20 @@ async fn one_rehearsal_request_covers_each_approved_zone() {
     budget.reserve(&batch.candidate, 1).unwrap();
     assert_eq!(budget.remaining["iops/us-east5-c"], 0);
     assert!(release.rehearsal_batch("p2", REQUEST, &budget).is_err());
+}
+
+#[tokio::test]
+async fn delegated_controller_can_verify_but_never_mutate_cloud() {
+    let (mut c, sha) = isolated(manifest());
+    c.transport.mac_delivery = true;
+    assert!(c.mac_delivery());
+    c.prepare(MOCK, &sha).await.unwrap();
+    for method in [Method::POST, Method::DELETE, Method::PATCH, Method::PUT] {
+        let err = c
+            .transport
+            .bytes(Service::Compute, method, &["instances"], &[], None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("read-only"));
+    }
 }

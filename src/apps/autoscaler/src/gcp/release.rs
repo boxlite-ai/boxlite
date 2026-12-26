@@ -236,7 +236,9 @@ fn properties(c: &Config, p: &Value, a: &Artifact) -> Result<Value> {
         {
             return Err("sensitive template metadata cannot be frozen in a plan".into());
         }
-        if !keys.insert(key) || matches!(key, "boxlite-api" | "boxlite-envoy" | "boxlite-otlp") {
+        if !keys.insert(key.to_owned())
+            || matches!(key, "boxlite-api" | "boxlite-envoy" | "boxlite-otlp")
+        {
             return Err("duplicate or prebound Runner endpoint".into());
         }
     }
@@ -246,6 +248,21 @@ fn properties(c: &Config, p: &Value, a: &Artifact) -> Result<Value> {
         ("otlp", &c.endpoints.otlp),
     ] {
         items.push(json!({"key":format!("boxlite-{role}"),"value":url}));
+    }
+    if c.is_mock_pool() {
+        for (key, value) in [
+            (
+                "boxlite-mock-tag",
+                a.package_uri.rsplit('/').nth(1).ok_or("missing mock tag")?,
+            ),
+            ("boxlite-mock-archive", a.package_sha256.as_str()),
+            ("boxlite-mock-binary", a.binary_digest.as_str()),
+        ] {
+            if keys.contains(key) {
+                return Err("prebound mock payload".into());
+            }
+            items.push(json!({"key":key,"value":value}));
+        }
     }
     // JSON merge patch replaces arrays wholesale. Preserve attachment,
     // encryption and retention settings from the infrastructure template.

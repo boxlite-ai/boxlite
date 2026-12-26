@@ -7,7 +7,7 @@ import subprocess
 import time
 import uuid
 
-from infra import run as infra
+from infra import rehearsal, run as infra
 from jobs import runner_ops
 from release import candidate, dispatch, plan, smoke, state, targets
 from release.rollout import write_record
@@ -140,6 +140,8 @@ def preview(ctx, req):
     if ctx.audit()["entry"] == "local-ultra":
         from cpctrl.workstation import preview_network
         return preview_network(ctx, client, req)
+    if rehearsal.enabled.get():
+        _ticket(ctx, req)
     before = targets.inspect(req, client, ctx.directory)
     now = int(time.time())
     document = dict(version=1, plan_id=str(uuid.uuid4()), scope=scope, request=req,
@@ -157,8 +159,12 @@ def _paths(ctx, req):
     return work, ctx.directory / f"intent-{rid}.json", work / f"{rid}.json"
 
 
-def _ticket(ctx, req):
+def _ticket(ctx, req, *, reserve=False):
     if not req["options"].get("bootstrap"):
+        return
+    if rehearsal.enabled.get():
+        from release.lifecycle import rehearsal_ticket
+        rehearsal_ticket(ctx, req, reserve=reserve)
         return
     if req["action"] == "mock-smoke":
         smoke.authorize(ctx.directory, req, time.time())
@@ -230,6 +236,10 @@ def _finish(ctx, receipt, result, owner, fence):
     fence()
     if state.read(active) != owner:
         raise RuntimeError("release ownership lost")
+    if rehearsal.enabled.get() and result["status"] == "VERIFIED":
+        from release.lifecycle import finish_rehearsal
+        req = state.read(ctx.directory / ("intent-" + owner["request_id"] + ".json"))["request"]
+        finish_rehearsal(ctx, req)
     write_record(receipt, result)
     if result["status"] in ("VERIFIED", "FAILED"):
         active.unlink()
@@ -288,6 +298,8 @@ def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None):
         write_record(active, owner)
         if not prior:
             state.publish(intent, dict(event, request=req))
+        if rehearsal.enabled.get():
+            _ticket(ctx, req, reserve=True)
         event.update(lock_us=(acquired - started) // 1000, recheck_us=(time.monotonic_ns() - acquired) // 1000)
         try:
             ctx.check_mount()
@@ -300,7 +312,8 @@ def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None):
                 state.check_pause(req, after)
                 if after["pause_state"] != "active":
                     raise RuntimeError("release remains paused")
-                write_record(ctx.directory / "initialized", {"release_id": req["release_id"]})
+                if not rehearsal.enabled.get():
+                    write_record(ctx.directory / "initialized", {"release_id": req["release_id"]})
         except (RuntimeError, ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             status, evidence = "UNKNOWN", {"error": type(exc).__name__}
         result = dict(event, status=status, evidence=plan.sanitize(evidence), finished=int(time.time()),
@@ -352,7 +365,8 @@ def operation(ctx, request_id):
                 state.check_pause(req, after)
                 if after["pause_state"] != "active":
                     return dict(result, status="UNKNOWN")
-                write_record(ctx.directory / "initialized", {"release_id": req["release_id"]})
+                if not rehearsal.enabled.get():
+                    write_record(ctx.directory / "initialized", {"release_id": req["release_id"]})
             final = dict(result, status=evidence["status"], evidence=plan.sanitize(evidence),
                          checked=int(time.time()))
             return _finish(ctx, path, final, owner, fence)

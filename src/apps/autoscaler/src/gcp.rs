@@ -204,10 +204,18 @@ impl Cloud {
 
     pub fn workload(config: Config) -> Result<Self> {
         config.validate()?;
-        Ok(Self {
-            config,
-            transport: Transport::workload()?,
-        })
+        let mut transport = Transport::workload()?;
+        if let Some(mode) = std::env::var_os("CP_ULTRA_MAC_DELIVERY") {
+            if mode != "1" || config.environment != "ultra" || !config.is_mock_pool() {
+                return Err("Mac delivery requires an ultra mock pool".into());
+            }
+            transport.mac_delivery = true;
+        }
+        Ok(Self { config, transport })
+    }
+
+    pub(crate) fn mac_delivery(&self) -> bool {
+        self.transport.mac_delivery
     }
 
     pub fn local(config: Config, origin: &str) -> Result<Self> {

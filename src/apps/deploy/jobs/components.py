@@ -78,8 +78,19 @@ class Cluster:
 
     def redis(self, *args, origin=None):
         u = urlsplit(origin or self.internal)
-        return json.loads(command(["redis-cli", "--json", "-2", "-h", u.hostname, "-p",
-                                   str(u.port), *args], timeout=10))
+        from release import private_link
+        if private_link.active() and u.hostname == "envoy.ultra.svc" and u.port == 6379:
+            spec = self.get("Deployment", "envoy")["spec"]["template"]["spec"]
+            if (spec.get("automountServiceAccountToken") is not False
+                    or [c["image"] for c in spec["containers"] if c["name"] == "cache-probe"]
+                    != [private_link.probe_image()]):
+                raise ValueError("isolated cache probe required")
+            return json.loads(self.kube("exec", "deployment/envoy", "-c", "cache-probe", "--",
+                                        "redis-cli", "--json", "-2", "-h", u.hostname, "-p",
+                                        str(u.port), *args, timeout=12))
+        with private_link.forward(u.hostname, u.port) as (host, port):
+            return json.loads(command(["redis-cli", "--json", "-2", "-h", host, "-p",
+                                       str(port), *args], timeout=10))
 
     def probe_cache(self):
         # Use a single-slot, expiring key in a reserved prefix. Each command
