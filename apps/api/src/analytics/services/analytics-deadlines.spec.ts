@@ -190,6 +190,39 @@ it('bounds a stalled signup SQL read and keeps its slot until the query settles'
   await expect(consent.withFreeSqlSlot(async () => 'free')).resolves.toBe('free')
 }, 8000)
 
+it('returns a fresh SQL consent decision when the cache fill stalls', async () => {
+  const never = () => new Promise<never>(() => {})
+  const redis = {
+    status: 'ready',
+    get: jest.fn(async () => null),
+    set: jest.fn(never),
+  } as unknown as Redis
+  const query = jest.fn(async (sql: string) => {
+    if (sql.includes('SELECT CASE WHEN NOT allowed')) return [{ value: 'default' }]
+    return []
+  })
+  const db = { options: { extra: { max: 10 } }, query } as unknown as DataSource
+  const consent = new AnalyticsConsentService(db, redis, { getOrThrow: () => 1000 } as unknown as TypedConfigService)
+  const send = jest.fn(async () => {})
+  const started = Date.now()
+  await expect(consent.dispatch({ users: ['member'], organizations: [] }, new Date(), send)).resolves.toBe(true)
+  const elapsed = Date.now() - started
+  expect(send).toHaveBeenCalledTimes(1)
+  expect(redis.set).toHaveBeenCalledTimes(1)
+  const setArgs = (redis.set as jest.Mock).mock.calls[0]
+  expect(setArgs.slice(0, 5)).toEqual([
+    analyticsConsentCacheKey('grant', 'member'),
+    'default',
+    'PXAT',
+    expect.any(Number),
+    'NX',
+  ])
+  expect(setArgs[3]).toBeGreaterThanOrEqual(started + 29_000)
+  expect(setArgs[3]).toBeLessThanOrEqual(Date.now() + 30_000)
+  expect(elapsed).toBeGreaterThanOrEqual(800)
+  expect(elapsed).toBeLessThan(2500)
+}, 8000)
+
 it('bounds a stalled ordinary cache-miss SQL read', async () => {
   const redis = {
     status: 'ready',
