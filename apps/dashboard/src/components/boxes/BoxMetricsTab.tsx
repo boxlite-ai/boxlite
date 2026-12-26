@@ -11,22 +11,24 @@ import { ChartContainer, ChartTooltip, ChartConfig } from '@/components/ui/chart
 import { Skeleton } from '@/components/ui/skeleton'
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, ReferenceLine } from 'recharts'
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
-import { RefreshCw, BarChart3 } from '@/components/ui/icon'
+import { RefreshCw, BarChart3, Cpu, Globe, HardDrive, MemoryStick, type LucideIcon } from '@/components/ui/icon'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { format, subMinutes, subHours, subDays } from 'date-fns'
+import { cn } from '@/lib/utils'
 import type { MetricSeries } from '@/types/telemetry'
 
 const BYTES_TO_GIB = 1024 * 1024 * 1024
 const SYNC_ID = 'box-metrics-sync'
 const EMPTY_CONFIG: ChartConfig = {}
 
+const BLUE = 'color-mix(in srgb, hsl(var(--chart-1)), hsl(var(--foreground)) 26%)'
 const COLOR = {
-  cpu: 'hsl(var(--chart-1))',
-  cpuPeak: 'hsl(var(--chart-5))',
-  memory: 'hsl(var(--chart-2))',
-  disk: 'hsl(var(--chart-3))',
-  rx: 'hsl(var(--chart-1))',
-  tx: 'hsl(var(--chart-3))',
+  cpu: BLUE,
+  cpuPeak: 'hsl(var(--primary))',
+  memory: 'hsl(var(--success))',
+  disk: 'hsl(var(--warning-foreground))',
+  rx: BLUE,
+  tx: 'hsl(var(--warning-foreground))',
   limit: 'hsl(var(--muted-foreground))',
 } as const
 
@@ -49,6 +51,8 @@ interface UnifiedPoint {
   memPct: number | null
   memUsed: number | null
   memTotal: number | null
+  memPeak: number | null
+  memPeakGiB: number | null
   memUsedGiB: number | null
   memTotalGiB: number | null
   diskPct: number | null
@@ -102,11 +106,10 @@ function fmtTooltipTime(label: unknown): string {
   }
 }
 
-function meterColor(pct: number | null, fallback: string): string {
-  if (pct == null) return fallback
-  if (pct >= 90) return 'hsl(var(--destructive))'
-  if (pct >= 80) return 'hsl(var(--warning))'
-  return fallback
+function readingColor(pct: number | null) {
+  if (pct != null && pct >= 90) return 'text-destructive-foreground'
+  if (pct != null && pct >= 80) return 'text-warning-foreground'
+  return 'text-foreground'
 }
 
 function toGiB(bytes: number | null): number | null {
@@ -130,6 +133,7 @@ function buildUnifiedData(series: MetricSeries[]): UnifiedPoint[] {
     .map((timestamp) => {
       const memUsed = read('memory.usage', timestamp)
       const memTotal = read('memory.limit', timestamp)
+      const memPeak = read('memory.peak', timestamp)
       const diskUsed = read('filesystem.usage', timestamp)
       const diskTotal = read('filesystem.total', timestamp)
       return {
@@ -139,6 +143,8 @@ function buildUnifiedData(series: MetricSeries[]): UnifiedPoint[] {
         memPct: read('memory.utilization', timestamp),
         memUsed,
         memTotal,
+        memPeak,
+        memPeakGiB: toGiB(memPeak),
         memUsedGiB: toGiB(memUsed),
         memTotalGiB: toGiB(memTotal),
         diskPct: read('filesystem.utilization', timestamp),
@@ -187,6 +193,7 @@ function summarize(points: UnifiedPoint[]) {
     memPctCur: last('memPct'),
     memUsedCur: last('memUsed'),
     memTotalCur: last('memTotal'),
+    memPeak: peak('memPeak'),
     diskPctCur: last('diskPct'),
     diskUsedCur: last('diskUsed'),
     diskTotalCur: last('diskTotal'),
@@ -209,16 +216,16 @@ function RichTooltip({
   if (!active || !payload?.length || !payload[0]?.payload) return null
   const pt = payload[0].payload
   return (
-    <div className="border border-border bg-background px-2.5 py-2 text-meta">
+    <div className="max-w-[13rem] whitespace-normal rounded-control border border-border bg-popover px-2.5 py-2 text-meta">
       <div className="mb-1.5 font-mono text-muted-foreground">{fmtTooltipTime(label)}</div>
       <div className="flex flex-col gap-1">
         {rows(pt).map((r) => (
-          <div key={r.label} className="flex items-center justify-between gap-4">
+          <div key={r.label} className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-              {r.color && <span className="inline-block size-2" style={{ backgroundColor: r.color }} />}
+              {r.color && <span className="inline-block size-2 rounded-full" style={{ backgroundColor: r.color }} />}
               {r.label}
             </span>
-            <span className="font-mono font-medium tabular-nums text-foreground">{r.value}</span>
+            <span className="text-right font-mono font-medium tabular-nums text-foreground">{r.value}</span>
           </div>
         ))}
       </div>
@@ -226,66 +233,232 @@ function RichTooltip({
   )
 }
 
-function HeaderMeterDivider({ pct, color }: { pct: number | null; color: string }) {
-  const width = pct == null ? 0 : Math.min(100, Math.max(0, pct))
-  return (
-    <div className="h-[2px] w-full bg-border/50">
-      <div className="h-full" style={{ width: `${width}%`, backgroundColor: meterColor(pct, color) }} />
-    </div>
-  )
-}
+const PANEL = 'min-w-0 rounded-surface border border-border bg-card'
+const GRID = 'grid grid-cols-1 md:grid-cols-2 gap-4'
+const CHOICES = 'rounded-control border border-border bg-background p-0.5'
+const CHOICE =
+  'h-7 min-w-8 rounded-inset px-2 font-semibold text-muted-foreground data-[state=on]:bg-selection data-[state=on]:text-primary focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [@media(pointer:coarse)]:size-11'
 
-function UnitToggle({ value, onChange }: { value: UnitMode; onChange: (mode: UnitMode) => void }) {
+function UnitToggle({
+  label,
+  value,
+  onChange,
+}: {
+  label: string
+  value: UnitMode
+  onChange: (mode: UnitMode) => void
+}) {
   return (
     <ToggleGroup
       type="single"
+      aria-label={`${label} unit`}
       value={value}
-      onValueChange={(v) => {
-        if (v) onChange(v as UnitMode)
-      }}
-      variant="outline"
+      spacing={0.5}
       size="sm"
+      className={CHOICES}
+      onValueChange={(v) => {
+        if (v === '%' || v === 'GiB') onChange(v)
+      }}
     >
-      <ToggleGroupItem value="%" className="h-5 px-1.5 font-mono text-meta">
+      <ToggleGroupItem value="%" className={CHOICE}>
         %
       </ToggleGroupItem>
-      <ToggleGroupItem value="GiB" className="h-5 px-1.5 font-mono text-meta">
+      <ToggleGroupItem value="GiB" className={CHOICE}>
         GiB
       </ToggleGroupItem>
     </ToggleGroup>
   )
 }
 
-function MetricsSkeleton({ compact = false }: { compact?: boolean }) {
-  if (compact) {
-    return (
-      <div className="overflow-hidden rounded-surface border border-border/70">
-        <div className="grid grid-cols-2 border-b border-border/60">
-          {[0, 1, 2, 3].map((i) => (
-            <div key={i} className="flex items-center justify-between px-3 py-2">
-              <Skeleton className="h-3.5 w-12" />
-              <Skeleton className="h-3.5 w-10" />
-            </div>
-          ))}
-        </div>
-        <div className="p-3">
-          <Skeleton className="h-[172px] w-full" />
-        </div>
-      </div>
-    )
-  }
+function MetricsSkeleton({ compact }: { compact: boolean }) {
   return (
-    <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-      {[0, 1, 2, 3].map((i) => (
-        <div key={i} className="border border-border/50 p-3">
-          <div className="mb-3 flex items-center justify-between">
-            <Skeleton className="h-4 w-24" />
-            <Skeleton className="h-4 w-32" />
-          </div>
-          <Skeleton className="h-[164px] w-full" />
+    <div className={compact ? PANEL : GRID} role="status" aria-label="Loading metrics">
+      {Array.from({ length: compact ? 1 : 4 }, (_, i) => (
+        <div key={i} className={cn('space-y-3 p-4', !compact && PANEL)}>
+          <Skeleton className="h-5 w-24 rounded-inset" />
+          <Skeleton className="h-6 w-40 rounded-inset" />
+          <Skeleton className="h-44 rounded-control" />
         </div>
       ))}
     </div>
+  )
+}
+
+type SeriesKey = Exclude<keyof UnifiedPoint, 'timestamp'>
+interface MetricPanel {
+  key: MetricKey
+  title: string
+  icon: LucideIcon
+  color: string
+  percent?: number | null
+  summary: React.ReactNode
+  controls?: React.ReactNode
+  series: SeriesKey
+  overlay?: { series: SeriesKey; color: string }
+  axis: UnitMode | 'rate'
+  capacity?: number | null
+  threshold?: number
+  rows: React.ComponentProps<typeof RichTooltip>['rows']
+}
+
+function peakPanel(key: 'cpu' | 'memory', peak: number): MetricPanel {
+  const cpu = key === 'cpu'
+  const title = cpu ? 'CPU peak' : 'Memory peak'
+  const color = COLOR[key]
+  return {
+    key,
+    title,
+    icon: cpu ? Cpu : MemoryStick,
+    color,
+    summary: (
+      <span className="font-mono text-section font-medium text-foreground">{cpu ? fmtPct(peak) : fmtGiB(peak)}</span>
+    ),
+    series: cpu ? 'cpuPeak' : 'memPeakGiB',
+    axis: cpu ? '%' : 'GiB',
+    threshold: cpu ? 80 : undefined,
+    rows: (pt) => [{ label: title, value: cpu ? fmtPct(pt.cpuPeak) : fmtGiB(pt.memPeak), color }],
+  }
+}
+
+function capacityPanel(
+  key: 'memory' | 'disk',
+  stats: ReturnType<typeof summarize>,
+  unit: UnitMode,
+  setUnit: (value: UnitMode) => void,
+): MetricPanel {
+  const memory = key === 'memory'
+  const title = memory ? 'Memory' : 'Disk'
+  const used = memory ? stats.memUsedCur : stats.diskUsedCur
+  const total = memory ? stats.memTotalCur : stats.diskTotalCur
+  return {
+    key,
+    title,
+    icon: memory ? MemoryStick : HardDrive,
+    color: COLOR[key],
+    percent: memory ? stats.memPctCur : stats.diskPctCur,
+    summary: `${fmtGiB(used)} / ${fmtGiB(total)}`,
+    controls: <UnitToggle label={title} value={unit} onChange={setUnit} />,
+    series: memory ? (unit === '%' ? 'memPct' : 'memUsedGiB') : unit === '%' ? 'diskPct' : 'diskUsedGiB',
+    overlay: unit === 'GiB' ? { series: memory ? 'memTotalGiB' : 'diskTotalGiB', color: COLOR.limit } : undefined,
+    axis: unit,
+    capacity: total,
+    threshold: memory ? 80 : 85,
+    rows: (pt) => [
+      {
+        label: memory ? 'Utilization' : 'Disk used',
+        value: fmtPct(memory ? pt.memPct : pt.diskPct),
+        color: COLOR[key],
+      },
+      { label: 'Used', value: fmtGiB(memory ? pt.memUsed : pt.diskUsed) },
+      { label: memory ? 'Limit' : 'Total', value: fmtGiB(memory ? pt.memTotal : pt.diskTotal) },
+    ],
+  }
+}
+
+function NetworkRates({ stats }: { stats: ReturnType<typeof summarize> }) {
+  return (
+    <span className="flex flex-wrap gap-x-4 gap-y-1">
+      {(['rx', 'tx'] as const).map((direction) => (
+        <span key={direction} className="inline-flex items-center gap-1.5">
+          <span
+            aria-hidden
+            className={cn('w-4 border-t-2', direction === 'tx' && 'border-dashed')}
+            style={{ borderColor: COLOR[direction] }}
+          />
+          {direction === 'rx' ? 'Down' : 'Up'}
+          <span className="font-mono text-body font-medium text-foreground">
+            {fmtRate(direction === 'rx' ? stats.rxCur : stats.txCur)}
+          </span>
+        </span>
+      ))}
+    </span>
+  )
+}
+
+/** Every panel uses the same points, including nulls. Recharts synchronizes hover by array index. */
+function HistoryChart({
+  metric,
+  points,
+  formatTime,
+  compact,
+}: {
+  metric: MetricPanel
+  points: UnifiedPoint[]
+  formatTime: (time: string) => string
+  compact: boolean
+}) {
+  const gradient = React.useId()
+  const { color, overlay, axis, capacity, series } = metric
+  const max = axis === '%' ? 100 : capacity ? Number((capacity / BYTES_TO_GIB).toFixed(2)) : 'auto'
+  const peakOnly = series === 'cpuPeak' || series === 'memPeakGiB'
+
+  function isolatedPeak({ index, cx, cy }: { index: number; cx: number; cy: number | null }) {
+    if (cy == null || points[index - 1]?.[series] != null || points[index + 1]?.[series] != null) {
+      return <React.Fragment key={index} />
+    }
+    return <circle key={index} cx={cx} cy={cy} r={3} fill={color} />
+  }
+
+  return (
+    <ChartContainer
+      config={EMPTY_CONFIG}
+      className={cn('aspect-auto w-full', compact ? 'h-40' : 'h-44 md:h-[clamp(9rem,50svh_-_14.5rem,14rem)]')}
+    >
+      <AreaChart data={points} syncId={SYNC_ID} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+        <defs>
+          <linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={color} stopOpacity={0.18} />
+            <stop offset="100%" stopColor={color} stopOpacity={0.01} />
+          </linearGradient>
+        </defs>
+        <CartesianGrid vertical={false} strokeDasharray="3 3" className="stroke-border" />
+        <XAxis
+          dataKey="timestamp"
+          tickFormatter={formatTime}
+          minTickGap={24}
+          tickLine={false}
+          axisLine={false}
+          tickMargin={8}
+          className="text-meta"
+        />
+        <YAxis
+          width={56}
+          domain={[0, max]}
+          tickFormatter={(v: number) => (axis === 'rate' ? fmtRateAxis(v) : axis === '%' ? `${v}%` : v.toFixed(1))}
+          tickLine={false}
+          axisLine={false}
+          className="font-mono text-meta"
+        />
+        {axis === '%' && (
+          <ReferenceLine y={metric.threshold} stroke="hsl(var(--warning))" strokeOpacity={0.45} strokeDasharray="3 3" />
+        )}
+        <ChartTooltip isAnimationActive={false} content={(props) => <RichTooltip {...props} rows={metric.rows} />} />
+        <Area
+          type="linear"
+          dataKey={series}
+          stroke={color}
+          strokeWidth={2}
+          fill={`url(#${gradient})`}
+          dot={peakOnly ? isolatedPeak : false}
+          activeDot={{ r: 3 }}
+          connectNulls={false}
+          isAnimationActive={false}
+        />
+        {overlay && (
+          <Area
+            type="linear"
+            dataKey={overlay.series}
+            stroke={overlay.color}
+            strokeWidth={1.75}
+            strokeDasharray="5 3"
+            fill="none"
+            dot={false}
+            connectNulls={false}
+            isAnimationActive={false}
+          />
+        )}
+      </AreaChart>
+    </ChartContainer>
   )
 }
 
@@ -316,30 +489,60 @@ export function BoxMetricsTab({ boxId, compact = false }: { boxId: string; compa
   const stats = useMemo(() => summarize(points), [points])
   const xFmt = useCallback((ts: string) => fmtTime(ts, multiDay), [multiDay])
 
-  const hasCpu = points.some((p) => p.cpu != null)
   const hasMemory = points.some((p) => p.memPct != null || p.memUsed != null)
   const hasNetwork = points.some((p) => p.rx != null || p.tx != null)
   const hasDisk = points.some((p) => p.diskPct != null || p.diskUsed != null)
 
-  const compactMetrics = useMemo(() => {
-    const items: Array<{ key: MetricKey; label: string; value?: string; color: string }> = []
-    if (hasCpu) items.push({ key: 'cpu', label: 'CPU', value: fmtPct(stats.cpuCur), color: COLOR.cpu })
-    if (hasMemory) items.push({ key: 'memory', label: 'Memory', value: fmtPct(stats.memPctCur), color: COLOR.memory })
-    if (hasNetwork) items.push({ key: 'network', label: 'Network', color: COLOR.rx })
-    if (hasDisk) items.push({ key: 'disk', label: 'Disk', value: fmtPct(stats.diskPctCur), color: COLOR.disk })
-    return items
-  }, [hasCpu, hasMemory, hasNetwork, hasDisk, stats.cpuCur, stats.memPctCur, stats.diskPctCur])
+  const panels: MetricPanel[] = []
+  if (stats.cpuCur != null)
+    panels.push({
+      key: 'cpu',
+      title: 'CPU',
+      icon: Cpu,
+      color: COLOR.cpu,
+      percent: stats.cpuCur,
+      summary: `Avg ${fmtPct(stats.cpuAvg)} · Peak ${fmtPct(stats.cpuPeak)}`,
+      series: 'cpu',
+      axis: '%',
+      threshold: 80,
+      overlay: showPeak ? { series: 'cpuPeak', color: COLOR.cpuPeak } : undefined,
+      rows: (pt) => [
+        { label: showPeak ? 'CPU Avg' : 'CPU', value: fmtPct(pt.cpu), color: COLOR.cpu },
+        ...(showPeak && pt.cpuPeak != null
+          ? [{ label: 'CPU Peak', value: fmtPct(pt.cpuPeak), color: COLOR.cpuPeak }]
+          : []),
+      ],
+    })
+  else if (stats.cpuPeak != null) panels.push(peakPanel('cpu', stats.cpuPeak))
+  if (hasMemory) panels.push(capacityPanel('memory', stats, memUnit, setMemUnit))
+  else if (stats.memPeak != null) panels.push(peakPanel('memory', stats.memPeak))
+  if (hasNetwork)
+    panels.push({
+      key: 'network',
+      title: 'Network',
+      icon: Globe,
+      color: COLOR.rx,
+      summary: <NetworkRates stats={stats} />,
+      series: 'rx',
+      axis: 'rate',
+      overlay: { series: 'tx', color: COLOR.tx },
+      rows: (pt) => [
+        { label: 'Download (RX)', value: fmtRate(pt.rx), color: COLOR.rx },
+        { label: 'Upload (TX)', value: fmtRate(pt.tx), color: COLOR.tx },
+      ],
+    })
+  if (hasDisk) panels.push(capacityPanel('disk', stats, diskUnit, setDiskUnit))
 
-  const activeMetric: MetricKey = compactMetrics.some((item) => item.key === selectedMetric)
-    ? selectedMetric
-    : (compactMetrics[0]?.key ?? 'cpu')
-  const showPanel = (key: MetricKey, hasData: boolean) => hasData && (!compact || activeMetric === key)
+  const active = panels.find((panel) => panel.key === selectedMetric) ?? panels[0]
+  const switcher = compact && panels.length > 1
+  const Heading = compact ? 'h3' : 'h2'
 
   return (
-    <div className="flex h-full min-w-0 flex-col gap-3 pt-1">
-      <div className="flex shrink-0 flex-wrap items-center gap-2">
+    <div className="min-w-0 space-y-4 pt-1">
+      <div className="flex flex-wrap items-center gap-2">
         <ToggleGroup
           type="single"
+          aria-label="Time range"
           value={preset}
           onValueChange={(v) => {
             if (v) {
@@ -347,525 +550,111 @@ export function BoxMetricsTab({ boxId, compact = false }: { boxId: string; compa
               setNow(new Date())
             }
           }}
-          variant={compact ? 'default' : 'outline'}
+          spacing={0.5}
           size="sm"
-          className={compact ? 'rounded-control bg-muted/60 p-0.5' : undefined}
+          className={CHOICES}
         >
           {PRESETS.map((p) => (
-            <ToggleGroupItem
-              key={p.key}
-              value={p.key}
-              className={
-                compact
-                  ? 'h-6 rounded-inset px-2 font-mono text-meta data-[state=on]:bg-background data-[state=on]:text-foreground'
-                  : 'h-7 px-2.5 font-mono text-meta'
-              }
-            >
+            <ToggleGroupItem key={p.key} value={p.key} className={cn(CHOICE, 'min-w-10')}>
               {p.label}
             </ToggleGroupItem>
           ))}
         </ToggleGroup>
-
-        {!compact && (
-          <span className="inline-flex items-center gap-1.5 font-mono text-meta text-muted-foreground">
-            <span className="inline-block size-1.5 rounded-full bg-success" />
-            Live · {granularityLabel}
-          </span>
-        )}
-
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          onClick={() => setNow(new Date())}
-          className="ml-auto"
-          aria-label="Refresh metrics"
-        >
-          <RefreshCw className="size-3.5" />
-        </Button>
+        <div className="ml-auto flex items-center gap-3 max-sm:contents">
+          {!compact && !isLoading && !isError && panels.length > 0 && (
+            <span className="inline-flex items-center gap-1.5 text-meta text-muted-foreground max-sm:order-last max-sm:w-full">
+              <span className="size-1.5 rounded-full bg-success" />
+              Live · {granularityLabel}
+            </span>
+          )}
+          <Button
+            variant="outline"
+            size="icon"
+            onClick={() => setNow(new Date())}
+            className="max-sm:ml-auto [@media(pointer:coarse)]:size-11"
+            aria-label="Refresh metrics"
+            title="Refresh metrics"
+          >
+            <RefreshCw className="size-4" />
+          </Button>
+        </div>
       </div>
 
       {isLoading ? (
         <MetricsSkeleton compact={compact} />
       ) : isError ? (
-        <div className="flex min-h-0 flex-1 border border-border/50">
-          <Empty className="flex-1 border-0">
-            <EmptyHeader>
-              <EmptyTitle>Failed to load metrics</EmptyTitle>
-              <EmptyDescription>Something went wrong while fetching metrics.</EmptyDescription>
-            </EmptyHeader>
-            <Button variant="outline" size="sm" onClick={() => refetch()}>
-              <RefreshCw className="size-4" />
-              Retry
-            </Button>
-          </Empty>
-        </div>
-      ) : !points.length ? (
-        <div className="flex min-h-0 flex-1 border border-border/50">
-          <Empty className="flex-1 border-0">
-            <EmptyHeader>
-              <EmptyMedia variant="icon">
-                <BarChart3 className="size-4" />
-              </EmptyMedia>
-              <EmptyTitle>No metrics available</EmptyTitle>
-              <EmptyDescription>Metrics may take a moment to appear after the box starts.</EmptyDescription>
-            </EmptyHeader>
-          </Empty>
-        </div>
+        <Empty role="alert" className="border border-solid border-border">
+          <EmptyHeader>
+            <EmptyTitle>Failed to load metrics</EmptyTitle>
+          </EmptyHeader>
+          <Button variant="outline" size="sm" className="[@media(pointer:coarse)]:min-h-11" onClick={() => refetch()}>
+            <RefreshCw className="size-4" />
+            Retry
+          </Button>
+        </Empty>
+      ) : !panels.length ? (
+        <Empty role="status" className="border border-solid border-border">
+          <EmptyHeader>
+            <EmptyMedia variant="icon">
+              <BarChart3 className="size-4" />
+            </EmptyMedia>
+            <EmptyTitle>No metrics available</EmptyTitle>
+            <EmptyDescription>Metrics may take a moment to appear after the Box starts.</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
       ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          <div
-            className={
-              compact
-                ? 'overflow-hidden rounded-surface border border-border/70 bg-background'
-                : 'grid grid-cols-1 gap-3 pb-2 lg:grid-cols-2'
-            }
-          >
-            {compact && compactMetrics.length > 1 && (
-              <div
-                className="grid grid-cols-2 border-b border-border/60 bg-muted/20"
-                role="group"
-                aria-label="Metric chart"
-              >
-                {compactMetrics.map((item, idx) => {
-                  const active = item.key === activeMetric
-                  return (
-                    <button
-                      key={item.key}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => setSelectedMetric(item.key)}
-                      className={[
-                        'relative flex items-center justify-between gap-2 px-3 py-2 text-left text-meta transition-colors',
-                        idx % 2 === 0 ? 'border-r border-border/50' : '',
-                        idx < 2 ? 'border-b border-border/50' : '',
-                        active
-                          ? 'bg-background text-foreground'
-                          : 'text-muted-foreground hover:bg-background/60 hover:text-foreground',
-                      ].join(' ')}
-                    >
-                      {active && (
-                        <span
-                          className="absolute inset-x-0 bottom-0 h-[2px]"
-                          style={{ backgroundColor: item.color }}
-                          aria-hidden="true"
-                        />
-                      )}
-                      <span className="inline-flex items-center gap-1.5 font-medium">
-                        <span className="inline-block size-1.5 shrink-0" style={{ backgroundColor: item.color }} />
-                        {item.label}
-                      </span>
-                      {item.value != null && (
-                        <span className="whitespace-nowrap font-mono font-medium tabular-nums text-foreground">
-                          {item.value}
-                        </span>
-                      )}
-                    </button>
-                  )
-                })}
-              </div>
-            )}
-            {/* 1. CPU */}
-            {showPanel('cpu', hasCpu) && (
-              <section className={compact ? 'min-w-0 bg-background' : 'min-w-0 border border-border/50 bg-background'}>
-                {!compact && (
-                  <>
-                    <div className="flex flex-wrap items-center gap-2 px-3.5 py-2">
-                      <span className="inline-flex items-center gap-1.5 text-body font-medium text-foreground">
-                        <span className="inline-block size-2" style={{ backgroundColor: COLOR.cpu }} />
-                        CPU
-                      </span>
-                      <div className="ml-auto flex items-baseline gap-2.5 font-mono tabular-nums">
-                        <span className="text-em font-medium text-foreground">{fmtPct(stats.cpuCur)}</span>
-                        <span className="text-meta text-muted-foreground">
-                          Avg {fmtPct(stats.cpuAvg)} · Peak {fmtPct(stats.cpuPeak)}
-                        </span>
-                      </div>
-                    </div>
-                    <HeaderMeterDivider pct={stats.cpuCur} color={COLOR.cpu} />
-                  </>
-                )}
-                <div className="px-2.5 py-2.5">
-                  <ChartContainer config={EMPTY_CONFIG} className="aspect-auto h-[164px] w-full">
-                    <AreaChart data={points} syncId={SYNC_ID} margin={{ top: 6, right: 8, left: 0, bottom: 0 }}>
-                      <defs>
-                        <linearGradient id="bm-cpu" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor={COLOR.cpu} stopOpacity={0.22} />
-                          <stop offset="100%" stopColor={COLOR.cpu} stopOpacity={0.01} />
-                        </linearGradient>
-                      </defs>
-                      <CartesianGrid vertical={false} strokeDasharray="3 3" className="stroke-border/40" />
-                      <XAxis
-                        dataKey="timestamp"
-                        tickFormatter={xFmt}
-                        minTickGap={40}
-                        tickLine={false}
-                        axisLine={false}
-                        className="text-meta"
-                      />
-                      <YAxis
-                        width={38}
-                        domain={[0, 100]}
-                        tickFormatter={(v) => `${v}%`}
-                        tickLine={false}
-                        axisLine={false}
-                        className="font-mono text-meta"
-                      />
-                      <ReferenceLine y={80} stroke="hsl(var(--warning))" strokeOpacity={0.35} strokeDasharray="3 3" />
-                      <ChartTooltip
-                        content={(props) => (
-                          <RichTooltip
-                            {...props}
-                            rows={(pt) => [
-                              { label: showPeak ? 'CPU Avg' : 'CPU', value: fmtPct(pt.cpu), color: COLOR.cpu },
-                              ...(showPeak && pt.cpuPeak != null
-                                ? [{ label: 'CPU Peak', value: fmtPct(pt.cpuPeak), color: COLOR.cpuPeak }]
-                                : []),
-                            ]}
-                          />
-                        )}
-                      />
-                      {showPeak && (
-                        <Area
-                          type="linear"
-                          dataKey="cpuPeak"
-                          stroke={COLOR.cpuPeak}
-                          strokeWidth={1.25}
-                          strokeDasharray="4 3"
-                          fill="none"
-                          dot={false}
-                          connectNulls={false}
-                          isAnimationActive={false}
-                        />
-                      )}
-                      <Area
-                        type="linear"
-                        dataKey="cpu"
-                        stroke={COLOR.cpu}
-                        strokeWidth={1.75}
-                        fill="url(#bm-cpu)"
-                        dot={false}
-                        activeDot={{ r: 3 }}
-                        connectNulls={false}
-                        isAnimationActive={false}
-                      />
-                    </AreaChart>
-                  </ChartContainer>
-                </div>
-              </section>
-            )}
-
-            {/* 2. Memory */}
-            {showPanel('memory', hasMemory) && (
-              <section className={compact ? 'min-w-0 bg-background' : 'min-w-0 border border-border/50 bg-background'}>
-                <div className="flex flex-wrap items-center gap-2 px-3.5 py-2">
-                  {compact ? (
-                    <>
-                      <span className="font-mono text-meta text-muted-foreground">
-                        {fmtGiB(stats.memUsedCur)} / {fmtGiB(stats.memTotalCur)}
-                      </span>
-                      <div className="ml-auto">
-                        <UnitToggle value={memUnit} onChange={setMemUnit} />
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <span className="inline-flex items-center gap-1.5 text-body font-medium text-foreground">
-                        <span className="inline-block size-2" style={{ backgroundColor: COLOR.memory }} />
-                        Memory
-                      </span>
-                      <UnitToggle value={memUnit} onChange={setMemUnit} />
-                      <div className="ml-auto flex items-baseline gap-2.5 font-mono tabular-nums">
-                        <span className="text-em font-medium text-foreground">{fmtPct(stats.memPctCur)}</span>
-                        <span className="text-meta text-muted-foreground">
-                          {fmtGiB(stats.memUsedCur)} / {fmtGiB(stats.memTotalCur)}
-                        </span>
-                      </div>
-                    </>
-                  )}
-                </div>
-                {!compact && <HeaderMeterDivider pct={stats.memPctCur} color={COLOR.memory} />}
-                <div className="px-2.5 py-2.5">
-                  <ChartContainer config={EMPTY_CONFIG} className="aspect-auto h-[164px] w-full">
-                    <AreaChart data={points} syncId={SYNC_ID} margin={{ top: 6, right: 8, left: 0, bottom: 0 }}>
-                      <defs>
-                        <linearGradient id="bm-mem" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor={COLOR.memory} stopOpacity={0.22} />
-                          <stop offset="100%" stopColor={COLOR.memory} stopOpacity={0.01} />
-                        </linearGradient>
-                      </defs>
-                      <CartesianGrid vertical={false} strokeDasharray="3 3" className="stroke-border/40" />
-                      <XAxis
-                        dataKey="timestamp"
-                        tickFormatter={xFmt}
-                        minTickGap={40}
-                        tickLine={false}
-                        axisLine={false}
-                        className="text-meta"
-                      />
-                      <YAxis
-                        width={memUnit === '%' ? 38 : 42}
-                        domain={
-                          memUnit === '%'
-                            ? [0, 100]
-                            : [0, stats.memTotalCur ? Number((stats.memTotalCur / BYTES_TO_GIB).toFixed(2)) : 'auto']
-                        }
-                        tickFormatter={(v) => (memUnit === '%' ? `${v}%` : `${Number(v).toFixed(1)}`)}
-                        tickLine={false}
-                        axisLine={false}
-                        className="font-mono text-meta"
-                      />
-                      {memUnit === '%' && (
-                        <ReferenceLine y={80} stroke="hsl(var(--warning))" strokeOpacity={0.35} strokeDasharray="3 3" />
-                      )}
-                      <ChartTooltip
-                        content={(props) => (
-                          <RichTooltip
-                            {...props}
-                            rows={(pt) => [
-                              { label: 'Utilization', value: fmtPct(pt.memPct), color: COLOR.memory },
-                              { label: 'Used / Limit', value: `${fmtGiB(pt.memUsed)} / ${fmtGiB(pt.memTotal)}` },
-                            ]}
-                          />
-                        )}
-                      />
-                      {memUnit === 'GiB' && (
-                        <Area
-                          type="linear"
-                          dataKey="memTotalGiB"
-                          stroke={COLOR.limit}
-                          strokeWidth={1.25}
-                          strokeDasharray="4 3"
-                          fill="none"
-                          dot={false}
-                          connectNulls={false}
-                          isAnimationActive={false}
-                        />
-                      )}
-                      <Area
-                        type="linear"
-                        dataKey={memUnit === '%' ? 'memPct' : 'memUsedGiB'}
-                        stroke={COLOR.memory}
-                        strokeWidth={1.75}
-                        fill="url(#bm-mem)"
-                        dot={false}
-                        activeDot={{ r: 3 }}
-                        connectNulls={false}
-                        isAnimationActive={false}
-                      />
-                    </AreaChart>
-                  </ChartContainer>
-                </div>
-              </section>
-            )}
-
-            {/* 3. Network */}
-            {showPanel('network', hasNetwork) && (
-              <section className={compact ? 'min-w-0 bg-background' : 'min-w-0 border border-border/50 bg-background'}>
-                <div
-                  className={
-                    compact
-                      ? 'flex items-center gap-3 px-3.5 pt-2 font-mono text-meta tabular-nums text-muted-foreground'
-                      : 'flex flex-wrap items-center gap-2 border-b border-border/50 px-3.5 py-2'
-                  }
+        <div className={compact ? PANEL : GRID}>
+          {switcher && (
+            <div className="grid grid-cols-2 gap-1 border-b border-border p-1.5" role="group" aria-label="Metric chart">
+              {panels.map(({ key, title, icon: Icon, percent }) => (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={active.key === key}
+                  onClick={() => setSelectedMetric(key)}
+                  className="flex min-h-9 flex-wrap items-center gap-x-1.5 rounded-control px-2 py-1.5 text-meta font-semibold text-muted-foreground hover:bg-control-hover aria-pressed:bg-selection aria-pressed:text-primary [&:nth-child(odd):last-child]:col-span-2"
                 >
-                  {compact ? (
-                    <>
-                      <span className="inline-flex items-center gap-1.5">
-                        <span className="inline-block size-1.5" style={{ backgroundColor: COLOR.rx }} />↓{' '}
-                        {fmtRate(stats.rxCur)}
-                      </span>
-                      <span className="inline-flex items-center gap-1.5">
-                        <span className="inline-block size-1.5" style={{ backgroundColor: COLOR.tx }} />↑{' '}
-                        {fmtRate(stats.txCur)}
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="inline-flex items-center gap-1.5 text-body font-medium text-foreground">
-                        <span className="inline-block size-2" style={{ backgroundColor: COLOR.rx }} />
-                        Network
-                      </span>
-                      <div className="ml-auto flex items-center gap-3 font-mono text-meta tabular-nums">
-                        <span className="inline-flex items-center gap-1.5 text-foreground">
-                          <span className="inline-block size-1.5" style={{ backgroundColor: COLOR.rx }} />↓{' '}
-                          {fmtRate(stats.rxCur)}
-                        </span>
-                        <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-                          <span className="inline-block size-1.5" style={{ backgroundColor: COLOR.tx }} />↑{' '}
-                          {fmtRate(stats.txCur)}
-                        </span>
-                      </div>
-                    </>
+                  <Icon className="size-4 shrink-0" aria-hidden />
+                  {title}
+                  {percent !== undefined && (
+                    <span className="ml-auto font-mono font-medium tabular-nums">{fmtPct(percent)}</span>
                   )}
+                </button>
+              ))}
+            </div>
+          )}
+          {(compact && active ? [active] : panels).map((metric) => {
+            const Icon = metric.icon
+            return (
+              <section key={metric.key} aria-label={metric.title} className={cn('min-w-0 pb-2', !compact && PANEL)}>
+                <div className={cn('flex flex-wrap items-center gap-x-3 gap-y-1 px-4 pb-3 pt-3', switcher && 'px-3')}>
+                  <Heading
+                    className={switcher ? 'sr-only' : 'mr-auto flex min-h-9 items-center gap-2 text-em font-semibold'}
+                  >
+                    <Icon aria-hidden className="size-5" style={{ color: metric.color }} />
+                    {metric.title}
+                  </Heading>
+                  {metric.controls}
+                  <div
+                    className={cn(
+                      'flex min-h-7 flex-wrap items-baseline gap-x-3 gap-y-1 text-meta tabular-nums text-muted-foreground',
+                      switcher ? 'order-first mr-auto' : 'w-full',
+                    )}
+                  >
+                    {!switcher && metric.percent !== undefined && (
+                      <span className={cn('font-mono text-section font-medium', readingColor(metric.percent))}>
+                        {fmtPct(metric.percent)}
+                      </span>
+                    )}
+                    {metric.summary}
+                  </div>
                 </div>
-                <div className="px-2.5 py-2.5">
-                  <ChartContainer config={EMPTY_CONFIG} className="aspect-auto h-[164px] w-full">
-                    <AreaChart data={points} syncId={SYNC_ID} margin={{ top: 6, right: 8, left: 0, bottom: 0 }}>
-                      <defs>
-                        <linearGradient id="bm-rx" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor={COLOR.rx} stopOpacity={0.22} />
-                          <stop offset="100%" stopColor={COLOR.rx} stopOpacity={0.01} />
-                        </linearGradient>
-                      </defs>
-                      <CartesianGrid vertical={false} strokeDasharray="3 3" className="stroke-border/40" />
-                      <XAxis
-                        dataKey="timestamp"
-                        tickFormatter={xFmt}
-                        minTickGap={40}
-                        tickLine={false}
-                        axisLine={false}
-                        className="text-meta"
-                      />
-                      <YAxis
-                        width={54}
-                        tickFormatter={(v) => fmtRateAxis(Number(v))}
-                        tickLine={false}
-                        axisLine={false}
-                        className="font-mono text-meta"
-                      />
-                      <ChartTooltip
-                        content={(props) => (
-                          <RichTooltip
-                            {...props}
-                            rows={(pt) => [
-                              { label: 'Download (RX)', value: fmtRate(pt.rx), color: COLOR.rx },
-                              { label: 'Upload (TX)', value: fmtRate(pt.tx), color: COLOR.tx },
-                            ]}
-                          />
-                        )}
-                      />
-                      <Area
-                        type="linear"
-                        dataKey="rx"
-                        stroke={COLOR.rx}
-                        strokeWidth={1.75}
-                        fill="url(#bm-rx)"
-                        dot={false}
-                        activeDot={{ r: 3 }}
-                        connectNulls={false}
-                        isAnimationActive={false}
-                      />
-                      <Area
-                        type="linear"
-                        dataKey="tx"
-                        stroke={COLOR.tx}
-                        strokeWidth={1.5}
-                        fill="none"
-                        dot={false}
-                        activeDot={{ r: 3 }}
-                        connectNulls={false}
-                        isAnimationActive={false}
-                      />
-                    </AreaChart>
-                  </ChartContainer>
+                <div className="px-2">
+                  <HistoryChart metric={metric} points={points} formatTime={xFmt} compact={compact} />
                 </div>
               </section>
-            )}
-
-            {/* 4. Filesystem */}
-            {showPanel('disk', hasDisk) && (
-              <section className={compact ? 'min-w-0 bg-background' : 'min-w-0 border border-border/50 bg-background'}>
-                <div className="flex flex-wrap items-center gap-2 px-3.5 py-2">
-                  {compact ? (
-                    <>
-                      <span className="font-mono text-meta text-muted-foreground">
-                        {fmtGiB(stats.diskUsedCur)} / {fmtGiB(stats.diskTotalCur)}
-                      </span>
-                      <div className="ml-auto">
-                        <UnitToggle value={diskUnit} onChange={setDiskUnit} />
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <span className="inline-flex items-center gap-1.5 text-body font-medium text-foreground">
-                        <span className="inline-block size-2" style={{ backgroundColor: COLOR.disk }} />
-                        Filesystem
-                      </span>
-                      <UnitToggle value={diskUnit} onChange={setDiskUnit} />
-                      <div className="ml-auto flex items-baseline gap-2.5 font-mono tabular-nums">
-                        <span className="text-em font-medium text-foreground">{fmtPct(stats.diskPctCur)}</span>
-                        <span className="text-meta text-muted-foreground">
-                          {fmtGiB(stats.diskUsedCur)} / {fmtGiB(stats.diskTotalCur)}
-                        </span>
-                      </div>
-                    </>
-                  )}
-                </div>
-                {!compact && <HeaderMeterDivider pct={stats.diskPctCur} color={COLOR.disk} />}
-                <div className="px-2.5 py-2.5">
-                  <ChartContainer config={EMPTY_CONFIG} className="aspect-auto h-[164px] w-full">
-                    <AreaChart data={points} syncId={SYNC_ID} margin={{ top: 6, right: 8, left: 0, bottom: 0 }}>
-                      <defs>
-                        <linearGradient id="bm-disk" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor={COLOR.disk} stopOpacity={0.22} />
-                          <stop offset="100%" stopColor={COLOR.disk} stopOpacity={0.01} />
-                        </linearGradient>
-                      </defs>
-                      <CartesianGrid vertical={false} strokeDasharray="3 3" className="stroke-border/40" />
-                      <XAxis
-                        dataKey="timestamp"
-                        tickFormatter={xFmt}
-                        minTickGap={40}
-                        tickLine={false}
-                        axisLine={false}
-                        className="text-meta"
-                      />
-                      <YAxis
-                        width={diskUnit === '%' ? 38 : 42}
-                        domain={
-                          diskUnit === '%'
-                            ? [0, 100]
-                            : [0, stats.diskTotalCur ? Number((stats.diskTotalCur / BYTES_TO_GIB).toFixed(2)) : 'auto']
-                        }
-                        tickFormatter={(v) => (diskUnit === '%' ? `${v}%` : `${Number(v).toFixed(1)}`)}
-                        tickLine={false}
-                        axisLine={false}
-                        className="font-mono text-meta"
-                      />
-                      {diskUnit === '%' && (
-                        <ReferenceLine y={85} stroke="hsl(var(--warning))" strokeOpacity={0.35} strokeDasharray="3 3" />
-                      )}
-                      <ChartTooltip
-                        content={(props) => (
-                          <RichTooltip
-                            {...props}
-                            rows={(pt) => [
-                              { label: 'Disk Used', value: fmtPct(pt.diskPct), color: COLOR.disk },
-                              { label: 'Used / Total', value: `${fmtGiB(pt.diskUsed)} / ${fmtGiB(pt.diskTotal)}` },
-                            ]}
-                          />
-                        )}
-                      />
-                      {diskUnit === 'GiB' && (
-                        <Area
-                          type="linear"
-                          dataKey="diskTotalGiB"
-                          stroke={COLOR.limit}
-                          strokeWidth={1.25}
-                          strokeDasharray="4 3"
-                          fill="none"
-                          dot={false}
-                          connectNulls={false}
-                          isAnimationActive={false}
-                        />
-                      )}
-                      <Area
-                        type="linear"
-                        dataKey={diskUnit === '%' ? 'diskPct' : 'diskUsedGiB'}
-                        stroke={COLOR.disk}
-                        strokeWidth={1.75}
-                        fill="url(#bm-disk)"
-                        dot={false}
-                        activeDot={{ r: 3 }}
-                        connectNulls={false}
-                        isAnimationActive={false}
-                      />
-                    </AreaChart>
-                  </ChartContainer>
-                </div>
-              </section>
-            )}
-          </div>
+            )
+          })}
         </div>
       )}
     </div>

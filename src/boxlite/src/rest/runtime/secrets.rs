@@ -16,17 +16,29 @@ struct Page {
     next_page_token: Option<String>,
 }
 
-fn invalid_reply() -> BoxliteError {
-    BoxliteError::Internal("invalid secret store response".into())
+const UNCONFIRMED_CREATE: &str =
+    "could not confirm secret creation. Check the organization's secret list before retrying";
+
+fn invalid_reply(expected: StatusCode) -> BoxliteError {
+    let message = if expected == StatusCode::CREATED {
+        UNCONFIRMED_CREATE
+    } else {
+        "invalid secret store response"
+    };
+    BoxliteError::Internal(message.into())
 }
 
 // Both an error and a malformed success can echo the submitted credential.
 // Keep server text, response headers and request URLs out of diagnostics.
 async fn send(request: RequestBuilder, expected: StatusCode) -> BoxliteResult<Vec<u8>> {
-    let mut response = request
-        .send()
-        .await
-        .map_err(|_| BoxliteError::Network("secret store request failed".into()))?;
+    let mut response = request.send().await.map_err(|_| {
+        let message = match expected {
+            StatusCode::CREATED => UNCONFIRMED_CREATE,
+            StatusCode::NO_CONTENT => "could not confirm secret removal. Retry with the same UUID",
+            _ => "secret store request failed",
+        };
+        BoxliteError::Network(message.into())
+    })?;
     let status = response.status();
     if status == expected {
         if status == StatusCode::NO_CONTENT {
@@ -36,15 +48,17 @@ async fn send(request: RequestBuilder, expected: StatusCode) -> BoxliteResult<Ve
             .await
             .map_err(|err| match err {
                 BoxliteError::ResourceExhausted(_) => err,
-                _ => invalid_reply(),
+                _ => invalid_reply(expected),
             });
     }
     Err(match (status, expected) {
         (StatusCode::CONFLICT, StatusCode::CREATED) => {
-            BoxliteError::AlreadyExists("secret name already exists (HTTP 409)".into())
+            BoxliteError::AlreadyExists(
+                "secret name already exists after normalization (HTTP 409). Names such as api-key and API_KEY are equivalent".into(),
+            )
         }
         (StatusCode::CONFLICT, StatusCode::NO_CONTENT) => BoxliteError::InvalidState(
-            "a Box still references this secret (HTTP 409), including stopped Boxes".into(),
+            "a Box still references this secret (HTTP 409). Wait for destruction of all referencing Boxes, including stopped Boxes, then retry with the same UUID".into(),
         ),
         (StatusCode::NOT_FOUND, StatusCode::NO_CONTENT) => {
             BoxliteError::NotFound("secret ID not found (HTTP 404)".into())
@@ -75,9 +89,9 @@ impl SecretBackend for RestRuntime {
         let request = self.client.secret_request(Method::POST, "/secrets").await?;
         let body = send(request.json(secret), StatusCode::CREATED).await?;
         let identity: SecretIdentity =
-            serde_json::from_slice(&body).map_err(|_| invalid_reply())?;
+            serde_json::from_slice(&body).map_err(|_| invalid_reply(StatusCode::CREATED))?;
         if !is_secret_id(&identity.id) || identity.name != secret.name {
-            return Err(invalid_reply());
+            return Err(invalid_reply(StatusCode::CREATED));
         }
         Ok(identity)
     }
@@ -115,9 +129,10 @@ impl RestRuntime {
             remaining = remaining.checked_sub(body.len()).ok_or_else(|| {
                 BoxliteError::ResourceExhausted("secret list exceeds 64 MiB".into())
             })?;
-            let page: Page = serde_json::from_slice(&body).map_err(|_| invalid_reply())?;
+            let page: Page =
+                serde_json::from_slice(&body).map_err(|_| invalid_reply(StatusCode::OK))?;
             if page.secrets.iter().any(|item| !is_secret_id(&item.id)) {
-                return Err(invalid_reply());
+                return Err(invalid_reply(StatusCode::OK));
             }
             secrets.extend(page.secrets);
             let Some(next) = page.next_page_token.filter(|s| !s.is_empty()) else {

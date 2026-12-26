@@ -177,8 +177,8 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
       {agentsEnabled && link({ label: 'Agents', path: RoutePath.AGENTS, icon: 'agent' })}
       {link(boxes)}
       {groups.map((group) => (
-        <div key={group.label} role="group" aria-label={group.label} className="mt-[17px]">
-          <div className="mb-1.5 px-3 text-meta font-semibold text-muted-foreground">{group.label}</div>
+        <div key={group.label} role="group" aria-label={group.label} className="mt-4">
+          <div className="mb-1 px-3 text-meta font-semibold text-muted-foreground">{group.label}</div>
           {group.items.map(link)}
         </div>
       ))}
@@ -219,7 +219,7 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
             <SheetContent
               side="left"
               aria-describedby={undefined}
-              className="flex w-[min(18rem,calc(100vw_-_2rem))] flex-col gap-0 p-0"
+              className="workspace-sheet flex w-[min(18rem,calc(100vw_-_2rem))] flex-col gap-0 p-0 [&>button]:right-2.5 [&>button]:top-2.5 [&>button]:size-11"
               onCloseAutoFocus={(event) => {
                 if (desktopToggle.current) {
                   event.preventDefault()
@@ -227,7 +227,10 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
                 }
               }}
             >
-              <SheetTitle className="shrink-0 px-6 py-4 text-body">Navigation</SheetTitle>
+              <SheetTitle className="flex h-16 shrink-0 items-center gap-2.5 border-b px-6 font-sans text-em">
+                <PanelLeft aria-hidden className="size-[18px] text-muted-foreground" />
+                Navigation
+              </SheetTitle>
               {destinations}
             </SheetContent>
           </Sheet>

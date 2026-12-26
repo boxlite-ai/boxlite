@@ -33,8 +33,12 @@ Requires Go 1.24+ with CGO enabled. The setup step downloads the prebuilt native
 ### Organization secrets
 
 Use an authenticated hosted runtime from `NewRest`. Save a credential once,
-then bind its name to a Box with `WithSecretReference`. Choose only trusted
-hosts that keep injected headers private.
+then bind its name to a Box with `WithSecretReference`.
+
+Use a bare hostname such as `api.example.org` or a single-level wildcard such
+as `*.example.org`. Choose trusted services that keep injected headers private.
+With outbound networking enabled, binding can grant HTTPS access on port 443
+even when `AllowNet` omits the host.
 
 ```go
 secrets, err := rt.Secrets()
@@ -54,10 +58,16 @@ defer worker.Close()
 
 - `Create` requires `write:secrets` and returns the immutable ID and name.
   An empty `Placeholder` selects `<BOXLITE_SECRET:{name}>`.
+  Names such as `api-key` and `API_KEY`
+  [normalize to the same key](../../docs/reference/configuration.md#organization-secrets).
+  Check for a conflict with `boxlite.IsAlreadyExists(err)`.
 - `secrets.List(ctx)` requires `read:secrets`. It collects all pages as
   `[]SecretMetadata`, including routing policy and placeholder. Values stay private.
-- `secrets.Remove(ctx, saved.ID)` requires `write:secrets`. Destroy every
-  referencing Box first. Stopped Boxes retain their references.
+  If a create reply is lost, check the list before retrying. A matching name
+  cannot confirm which value was saved.
+- `secrets.Remove(ctx, saved.ID)` requires `write:secrets`. Destroy all
+  referencing Boxes first, including stopped Boxes. If `boxlite.IsInvalidState(err)`
+  returns true while destruction is pending, wait and retry the same ID.
 
 Close the handle when finished. Operations check context cancellation before
 starting the native call. An in-flight request runs to completion or timeout.

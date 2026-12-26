@@ -134,6 +134,17 @@ static void test_secret_handle(void) {
   assert(result == NULL && error.message != NULL);
   assert(strstr(error.message, "sensitive-marker") == NULL);
   boxlite_error_free(&error);
+  const char *url_host =
+      "{\"name\":\"one\",\"value\":\"secret-marker\","
+      "\"hosts\":[\"https://api.example.org/v1?key=url-marker\"],"
+      "\"headers\":{\"X-Key\":\"{value}\"}}";
+  result = &sentinel;
+  assert(boxlite_secret_create(secrets, url_host, &result, &error) ==
+         InvalidArgument);
+  assert(result == NULL && error.code == InvalidArgument);
+  assert(error.message != NULL && strstr(error.message, "url-marker") == NULL);
+  assert(strstr(error.message, "secret-marker") == NULL);
+  boxlite_error_free(&error);
   const char *duplicate = "{\"name\":\"one\",\"value\":\"test\","
                           "\"hosts\":[\"trusted.example\"],"
                           "\"headers\":{\"X-Key\":\"{value}\","

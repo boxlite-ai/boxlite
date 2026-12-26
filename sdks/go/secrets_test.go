@@ -16,6 +16,13 @@ import (
 
 const organizationSecretID = "9755b7d2-4a7a-4ef5-acf4-6ed175118d1a"
 
+func writeSecretResponse(t *testing.T, w http.ResponseWriter, body string) {
+	t.Helper()
+	if _, err := io.WriteString(w, body); err != nil {
+		t.Errorf("write secret test response: %v", err)
+	}
+}
+
 func hostedSecrets(t *testing.T, handler http.HandlerFunc) (*Runtime, *Secrets) {
 	t.Helper()
 	server := httptest.NewServer(handler)
@@ -40,11 +47,6 @@ func TestOrganizationSecretsAcrossNativeAPI(t *testing.T) {
 	const policy = `"hosts":["trusted.example"],"headers":{"X-Key":"{value}"}`
 	var calls atomic.Int32
 	_, secrets := hostedSecrets(t, func(w http.ResponseWriter, r *http.Request) {
-		write := func(body string) {
-			if _, err := io.WriteString(w, body); err != nil {
-				t.Errorf("write mock secrets response: %v", err)
-			}
-		}
 		if r.Header.Get("Authorization") != "Bearer test" {
 			t.Error("missing bearer credential")
 		}
@@ -66,17 +68,17 @@ func TestOrganizationSecretsAcrossNativeAPI(t *testing.T) {
 				t.Error("create request changed across C ABI")
 			}
 			w.WriteHeader(http.StatusCreated)
-			write(identity)
+			writeSecretResponse(t, w, identity)
 		case 3:
 			if r.Method != "GET" || r.URL.Path != "/v1/secrets" || r.URL.Query().Has("pageToken") {
 				t.Error("invalid first page request")
 			}
-			write(`{"secrets":[{"id":"` + organizationSecretID + `","name":"provider",` + policy + `,"placeholder":"custom"}],"next_page_token":"a+/="}`)
+			writeSecretResponse(t, w, `{"secrets":[{"id":"`+organizationSecretID+`","name":"provider",`+policy+`,"placeholder":"custom"}],"next_page_token":"a+/="}`)
 		case 4:
 			if r.Method != "GET" || r.URL.Path != "/v1/secrets" || r.URL.Query().Get("pageToken") != "a+/=" {
 				t.Error("invalid continuation request")
 			}
-			write(`{"secrets":[]}`)
+			writeSecretResponse(t, w, `{"secrets":[]}`)
 		case 5:
 			if r.Method != "DELETE" || r.URL.Path != "/v1/secrets/"+organizationSecretID {
 				t.Error("invalid secret removal request")
@@ -147,6 +149,27 @@ func TestOrganizationSecretsRejectInvalidInputAndClosedHandles(t *testing.T) {
 	secrets.Close()
 	if err := secrets.Remove(ctx, organizationSecretID); !IsInvalidState(err) {
 		t.Errorf("Remove after handle close: %v", err)
+	}
+}
+
+func TestOrganizationSecretRejectsURLHostBeforeDispatch(t *testing.T) {
+	_, secrets := hostedSecrets(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("secret with a URL host reached the API")
+		w.WriteHeader(http.StatusCreated)
+		writeSecretResponse(t, w, `{"id":"`+organizationSecretID+`","name":"one"}`)
+	})
+	spec := Secret{
+		Name:    "one",
+		Value:   "secret-marker",
+		Hosts:   []string{"trusted.example", "https://api.example.org/v1?key=url-marker"},
+		Headers: map[string]string{"X-Key": "{value}"},
+	}
+	result, err := secrets.Create(context.Background(), spec)
+	if result != nil || !IsInvalidArgument(err) {
+		t.Fatal("expected InvalidArgument for a URL host")
+	}
+	if strings.Contains(err.Error(), "url-marker") || strings.Contains(err.Error(), spec.Value) {
+		t.Fatal("expected a redacted InvalidArgument error for a URL host")
 	}
 }
 

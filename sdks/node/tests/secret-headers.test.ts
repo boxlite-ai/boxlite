@@ -9,6 +9,84 @@ const nativeBuilt =
   readdirSync(nativeDirectory).some((file) => file.endsWith(".node"));
 
 describe.skipIf(!nativeBuilt)("secret headers native boundary", () => {
+  test("secret access without credentials reports a configuration error", async () => {
+    const { JsBoxlite, BoxliteRestOptions } = await import("../lib/index.js");
+    const runtime = JsBoxlite.rest(
+      new BoxliteRestOptions({ url: "http://127.0.0.1" }),
+    );
+    try {
+      expect(() => runtime.secrets).toThrow(
+        expect.objectContaining({ code: "config_error" }),
+      );
+    } finally {
+      runtime.close();
+    }
+  });
+
+  test.each([
+    ["invalid UUID", 0, "invalid_argument"],
+    ["duplicate name", 409, "already_exists"],
+    ["list denied", 403, "config_error"],
+    ["secret in use", 409, "invalid_state"],
+    ["URL as host", 0, "invalid_argument"],
+  ] as const)(
+    "organization secrets report %s",
+    async (scenario, status, code) => {
+      const { ApiKeyCredential, JsBoxlite, BoxliteRestOptions, errorCode } =
+        await import("../lib/index.js");
+      const value = "synthetic-secret";
+      const urlHost = "https://api.example.org/path";
+      const requests: string[] = [];
+      const server = createServer((req, res) => {
+        requests.push(`${req.method} ${req.url}`);
+        res.writeHead(status || 400).end(JSON.stringify({ message: value }));
+      });
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      const runtime = JsBoxlite.rest(
+        new BoxliteRestOptions({
+          url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+          credential: new ApiKeyCredential("test-token"),
+        }),
+      );
+      try {
+        const secrets = runtime.secrets;
+        const operation = () => {
+          switch (scenario) {
+            case "invalid UUID":
+              return secrets.remove("../boxes");
+            case "list denied":
+              return secrets.list();
+            case "secret in use":
+              return secrets.remove("00000000-0000-4000-8000-000000000001");
+            default:
+              return secrets.create({
+                name: "bot",
+                hosts: [
+                  scenario === "URL as host" ? urlHost : "api.example.org",
+                ],
+                headers: { Authorization: "Bearer {value}" },
+                value,
+              });
+          }
+        };
+        const result = operation();
+        await expect(result).rejects.not.toThrow(value);
+        await expect(result).rejects.not.toThrow(urlHost);
+        expect(requests).toHaveLength(status ? 1 : 0);
+        await expect(result).rejects.toMatchObject({ code });
+        const error = await result.catch((err) => err);
+        error.message = "Application-specific message";
+        expect(errorCode(error)).toBe(code);
+      } finally {
+        runtime.close();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+  );
+
   test("organization secrets use authenticated requests and return metadata", async () => {
     const { ApiKeyCredential, JsBoxlite, BoxliteRestOptions } =
       await import("../lib/index.js");
