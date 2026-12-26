@@ -74,6 +74,8 @@ pub(crate) struct PyOutboundNetworkInfo {
     pub(crate) mode: String,
     #[pyo3(get)]
     pub(crate) allow_net: Vec<String>,
+    #[pyo3(get)]
+    pub(crate) deny_net: Option<Vec<String>>,
 }
 
 impl From<OutboundNetworkInfo> for PyOutboundNetworkInfo {
@@ -81,16 +83,21 @@ impl From<OutboundNetworkInfo> for PyOutboundNetworkInfo {
         Self {
             mode: network_mode_to_string(direction.mode),
             allow_net: direction.allow_net,
+            deny_net: direction.deny_net,
         }
     }
 }
 
 impl PyOutboundNetworkInfo {
     fn json_value(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "mode": self.mode,
             "allow_net": self.allow_net,
-        })
+        });
+        if let Some(rules) = &self.deny_net {
+            value["deny_net"] = serde_json::json!(rules);
+        }
+        value
     }
 }
 
@@ -548,6 +555,7 @@ mod tests {
     fn box_info_conversion_preserves_network_and_publication_state() {
         let resolved = PyBoxInfo::from(core_info(Some(NetworkInfo::new(
             OutboundNetworkInfo {
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: vec!["api.example.com".to_string()],
             },
@@ -576,6 +584,7 @@ mod tests {
 
         let resolved_empty = PyBoxInfo::from(core_info(Some(NetworkInfo::new(
             OutboundNetworkInfo {
+                deny_net: None,
                 mode: NetworkMode::Disabled,
                 allow_net: Vec::new(),
             },
@@ -596,6 +605,7 @@ mod tests {
 
         let unresolved = PyBoxInfo::from(core_info(Some(NetworkInfo::new(
             OutboundNetworkInfo {
+                deny_net: None,
                 mode: NetworkMode::Enabled,
                 allow_net: Vec::new(),
             },

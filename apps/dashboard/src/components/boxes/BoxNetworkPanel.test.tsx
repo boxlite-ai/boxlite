@@ -54,7 +54,7 @@ describe('BoxNetworkPanel', () => {
   it('reports both directions, with the outbound allowlist size', () => {
     render(network(NetworkMode.DISABLED, NetworkMode.ENABLED, ['api.openai.com', '10.0.0.0/8']))
 
-    expect(container.querySelector('summary')?.textContent).toBe('Restricted · 2 rules')
+    expect(container.querySelector('summary')?.textContent).toBe('Allowed · 2 rules')
     expect([...container.querySelectorAll('details li')].map((item) => item.textContent)).toEqual([
       'api.openai.com',
       '10.0.0.0/8',
@@ -70,9 +70,35 @@ describe('BoxNetworkPanel', () => {
     expect(row('inbound')).toBe('inboundenabled')
   })
 
-  it('labels an enabled empty allowlist unrestricted', () => {
+  it('shows saved denials even with no allow rules', () => {
+    const info = network(NetworkMode.DISABLED, NetworkMode.ENABLED)
+    info.outbound.deny_net = ['203.0.113.7:443', '[2001:db8::1]:53']
+    render(info)
+
+    expect(row('outbound')).not.toContain('unrestricted')
+    const denied = container.querySelectorAll('[aria-label="Denied outbound destinations"] li')
+    expect([...denied].map((item) => item.textContent)).toEqual(info.outbound.deny_net)
+  })
+
+  it('separates allowed and denied rules', () => {
+    const info = network(NetworkMode.DISABLED, NetworkMode.ENABLED, ['example.org'])
+    info.outbound.deny_net = ['example.org:443']
+    render(info)
+    expect(container.querySelector('[aria-label="Allowed outbound destinations"]')?.textContent).toBe('example.org')
+    expect(container.querySelector('[aria-label="Denied outbound destinations"]')?.textContent).toBe('example.org:443')
+  })
+
+  it('shows saved denials as inactive while disabled', () => {
+    const info = network(NetworkMode.DISABLED, NetworkMode.DISABLED)
+    info.outbound.deny_net = ['example.org']
+    render(info)
+    expect(row('outbound')).toContain('disabled · saved rules')
+    expect(container.querySelector('[aria-label="Denied outbound destinations"]')?.textContent).toBe('example.org')
+  })
+
+  it('distinguishes no user rules from unrestricted access', () => {
     render(network(NetworkMode.DISABLED, NetworkMode.ENABLED))
-    expect(row('outbound')).toBe('outboundunrestricted')
+    expect(row('outbound')).toBe('outboundenabled · no user rules')
   })
 
   it('does not present saved rules as active when outbound is disabled', () => {

@@ -137,7 +137,7 @@ impl NetworkBackend for MockNetwork {
         NetworkBackendSpec {
             outbound_disabled: false,
             socket_path: PathBuf::new(),
-            allow_net: vec![],
+            allow_net: vec![].into(),
             secrets: vec![],
             ca_cert_pem: None,
             ca_key_pem: None,

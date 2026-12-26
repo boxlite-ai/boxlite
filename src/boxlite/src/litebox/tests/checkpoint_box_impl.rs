@@ -763,6 +763,7 @@ async fn do_export_full_finalize_and_import_round_trip() {
         outbound_policy: Some(OutboundNetworkConfig {
             mode: NetworkMode::Disabled,
             allow_net: Vec::new(),
+            deny_net: None,
         }),
     };
     let out_dir = tempfile::tempdir().unwrap();

@@ -6,7 +6,8 @@
 Name | Type | Description | Notes
 ------------ | ------------- | ------------- | -------------
 **mode** | [**NetworkMode**](NetworkMode.md) | Whether the guest may reach out | [default to undefined]
-**allow_net** | **Array&lt;string&gt;** | Outbound allowlist in force; empty means unrestricted egress | [default to undefined]
+**allow_net** | **Array&lt;string&gt;** | Allowed destinations. An empty list still honors exclusions. | [default to undefined]
+**deny_net** | **Array&lt;string&gt;** | Denied destinations take precedence over allowed ones. | [optional] [default to undefined]
 
 ## Example
 
@@ -16,6 +17,7 @@ import { OutboundNetworkSpec } from './api';
 const instance: OutboundNetworkSpec = {
     mode,
     allow_net,
+    deny_net,
 };
 ```
 

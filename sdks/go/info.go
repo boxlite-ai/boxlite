@@ -42,6 +42,7 @@ type PublishedPort struct {
 type OutboundNetworkInfo struct {
 	Mode     NetworkMode
 	AllowNet []string
+	DenyNet  []string
 }
 
 // InboundNetworkInfo is the network configuration for inbound
@@ -189,6 +190,16 @@ func (r *Runtime) ListInfo(ctx context.Context) ([]BoxInfo, error) {
 
 // GetInfo retrieves info for a box by ID or name without attaching a handle.
 func (r *Runtime) GetInfo(ctx context.Context, idOrName string) (*BoxInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Native submission takes ownership of its own runtime reference.
+	// Keep the handle alive through that call, never across callback delivery.
+	r.agentMu.RLock()
+	if r.agentClosed || r.handle == nil {
+		r.agentMu.RUnlock()
+		return nil, ErrRuntimeClosed
+	}
 	r.ensureDrainRunning()
 
 	cID := toCString(idOrName)
@@ -199,6 +210,7 @@ func (r *Runtime) GetInfo(ctx context.Context, idOrName string) (*BoxInfo, error
 
 	var cerr C.CBoxliteError
 	code := C.boxlite_get_info(r.handle, cID, C.cbInfo(), handleToPtr(h), &cerr)
+	r.agentMu.RUnlock()
 	if code != C.Ok {
 		deleteHandleForDispatch(h)
 		return nil, freeError(&cerr)
@@ -341,6 +353,12 @@ func cNetworkInfoToGo(network *C.CNetworkInfo) *NetworkInfo {
 	}
 
 	outbound := cOutboundNetworkInfoToGo(network.outbound)
+	if network.deny_net != nil {
+		outbound.DenyNet = make([]string, 0, int(network.deny_net_count))
+		for _, host := range unsafe.Slice(network.deny_net, int(network.deny_net_count)) {
+			outbound.DenyNet = append(outbound.DenyNet, cString(host))
+		}
+	}
 	return &NetworkInfo{
 		Outbound:       outbound,
 		Inbound:        cInboundNetworkInfoToGo(network.inbound),

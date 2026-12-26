@@ -419,9 +419,9 @@ impl NetworkHandle {
             .inspect(|_| self.usage.count(&["network.inbound_update"]))
     }
 
-    /// Replace outbound policy, including the entire allowlist.
+    /// Replace the outbound policy. Explicitly include the deny list when one exists.
     ///
-    /// Enabled with an empty list removes allowlist restrictions. Existing
+    /// An empty allowlist permits destinations outside the deny list. Existing
     /// connections retain their policy; disabled suspends network traffic.
     pub async fn update_outbound(&self, config: OutboundNetworkConfig) -> BoxliteResult<()> {
         config.validate()?;

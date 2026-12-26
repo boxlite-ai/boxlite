@@ -12,6 +12,7 @@ All URIs are relative to *http://localhost:3000*
 # **getJob**
 > Job getJob()
 
+Pass worker capabilities as a comma-separated string in options.params.capabilities.
 
 ### Example
 
@@ -62,7 +63,7 @@ const { status, data } = await apiInstance.getJob(
 # **listJobs**
 > PaginatedJobs listJobs()
 
-Returns a paginated list of jobs for the runner, optionally filtered by status.
+Returns a paginated list of jobs for the runner, optionally filtered by status.  Pass worker capabilities as a comma-separated string in options.params.capabilities.
 
 ### Example
 

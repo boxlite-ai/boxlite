@@ -100,6 +100,7 @@ export function createBoxToCreateBox(dto: RestCreateBoxDto, target?: string): Cr
     const allowNet = dto.network.outbound?.allow_net?.map((entry) => entry.trim()).filter(Boolean)
     createDto.outboundEnabled = dto.network.outbound?.mode !== 'disabled'
     createDto.outboundAllowNet = allowNet?.length ? allowNet : undefined
+    createDto.outboundDenyNet = dto.network.outbound?.deny_net?.map((entry) => entry.trim())
   }
   return createDto
 }

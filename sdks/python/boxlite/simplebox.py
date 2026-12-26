@@ -74,7 +74,7 @@ class NetworkHandle:
         await self._owner._box.network.update_inbound(spec)
 
     async def update_outbound(self, spec: "OutboundNetworkSpec") -> None:
-        """Replace outbound policy, including the entire allowlist."""
+        """Replace outbound policy. Include existing denials or pass deny_net=[] to clear them."""
         if not self._owner._started:
             raise RuntimeError("Box not started; call await box.start() first.")
         await self._owner._box.network.update_outbound(spec)

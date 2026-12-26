@@ -8,6 +8,7 @@ import "C"
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"unicode/utf8"
 	"unsafe"
@@ -91,6 +92,8 @@ const (
 type OutboundNetworkSpec struct {
 	Mode     NetworkMode
 	AllowNet []string
+	// DenyNet takes precedence over allows. On update use an empty slice to clear.
+	DenyNet []string
 }
 
 // InboundNetworkSpec configures whether services running inside the box are
@@ -129,7 +132,7 @@ type NetworkSpec struct {
 // error when a caller supplies both shapes.
 func (s NetworkSpec) resolve() (NetworkSpec, error) {
 	legacySet := s.Mode != "" || len(s.AllowNet) > 0
-	nestedSet := s.Outbound.Mode != "" || len(s.Outbound.AllowNet) > 0
+	nestedSet := s.Outbound.Mode != "" || len(s.Outbound.AllowNet) > 0 || s.Outbound.DenyNet != nil
 	if legacySet && nestedSet {
 		return NetworkSpec{}, fmt.Errorf("network cannot mix Outbound with deprecated Mode/AllowNet")
 	}
@@ -510,6 +513,7 @@ func WithNetwork(spec NetworkSpec) BoxOption {
 			Outbound: OutboundNetworkSpec{
 				Mode:     spec.Outbound.Mode,
 				AllowNet: outboundAllowNet,
+				DenyNet:  slices.Clone(spec.Outbound.DenyNet),
 			},
 			Inbound: InboundNetworkSpec{
 				Mode:     spec.Inbound.Mode,
@@ -786,6 +790,18 @@ func buildCOptions(image string, cfg *boxConfig) (*C.CBoxliteOptions, error) {
 		default:
 			C.boxlite_options_free(cOpts)
 			return nil, fmt.Errorf("invalid outbound network mode %q", cfg.network.Outbound.Mode)
+		}
+		if cfg.network.Outbound.DenyNet != nil {
+			C.boxlite_options_add_network_deny(cOpts, nil)
+			for _, host := range cfg.network.Outbound.DenyNet {
+				if strings.ContainsRune(host, 0) || !utf8.ValidString(host) {
+					C.boxlite_options_free(cOpts)
+					return nil, fmt.Errorf("invalid deny_net entry")
+				}
+				cHost := toCString(host)
+				C.boxlite_options_add_network_deny(cOpts, cHost)
+				C.free(unsafe.Pointer(cHost))
+			}
 		}
 		// The field exists for shape symmetry with Outbound, but no layer
 		// enforces an inbound allowlist yet — reject rather than accept a

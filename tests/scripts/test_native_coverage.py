@@ -340,6 +340,7 @@ with (root / "calls.jsonl").open("a") as output:
                     "registry logins",
                     "secret headers native boundary",
                     "native box privilege metadata",
+                    "outbound REST requests",
                     "box.ssh over a REST transport",
                     "SimpleBox.ssh over a REST transport",
                     "checkpoint native methods reject an unwrapped receiver",

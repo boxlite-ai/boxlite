@@ -7,7 +7,7 @@
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import { Box, BoxDesiredState, BoxProgressPhase, BoxState } from '@boxlite-ai/api-client'
+import { Box, BoxDesiredState, BoxProgressPhase, BoxState, NetworkMode } from '@boxlite-ai/api-client'
 import { BoxTable } from './index'
 import { BoxBrowser } from './BoxBrowser'
 import { type BoxTableProps } from './types'
@@ -282,6 +282,21 @@ describe('BoxTable pagination controls', () => {
     }
     renderInspector({ selectedId: 'none' })
     expect(document.querySelector('aside')).toBeNull()
+  })
+
+  it.each([
+    [NetworkMode.ENABLED, [], ['bad.test'], 'Restricted outbound'],
+    [NetworkMode.ENABLED, ['good.test'], ['bad.test'], 'Restricted outbound'],
+    [NetworkMode.ENABLED, [], [], 'Enabled · No user rules'],
+    [NetworkMode.DISABLED, [], ['bad.test'], 'Outbound disabled'],
+    [undefined, [], [], 'Not available'],
+  ] as const)('shows saved outbound policy %s %j %j in the inspector', (mode, allowed, denied, label) => {
+    const network = mode && {
+      outbound: { mode, allow_net: [...allowed], deny_net: [...denied] },
+      inbound: { mode: NetworkMode.DISABLED, allow_net: [] },
+    }
+    renderInspector({ data: [{ ...running[0], network }] })
+    expect(getRequiredElement('aside').textContent).toContain(label)
   })
 
   it('keeps the inspector toolbar focused on Box selection and closing', () => {

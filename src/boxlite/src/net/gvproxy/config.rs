@@ -1,5 +1,6 @@
 //! Gvproxy configuration structures
 
+use crate::net::StartupRules;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -87,8 +88,8 @@ pub struct GvproxyConfig {
     /// Network allowlist. IP and CIDR rules match the destination address;
     /// hostname rules are matched on the peeked TLS SNI / HTTP Host and dialed
     /// by name by the gateway. DNS is not filtered.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allow_net: Vec<String>,
+    #[serde(default, skip_serializing_if = "StartupRules::is_empty")]
+    pub allow_net: StartupRules,
 
     /// Secrets for MITM proxy injection into outbound HTTPS requests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -251,7 +252,7 @@ fn defaults_with_socket_path(socket_path: PathBuf) -> GvproxyConfig {
         dns_search_domains: DNS_SEARCH_DOMAINS.iter().map(|s| s.to_string()).collect(),
         debug: false,
         capture_file: None,
-        allow_net: Vec::new(),
+        allow_net: Default::default(),
         secrets: Vec::new(),
         ca_cert_pem: None,
         ca_key_pem: None,
@@ -351,8 +352,8 @@ impl GvproxyConfig {
     }
 
     /// Set the network allowlist (see the `allow_net` field).
-    pub fn with_allow_net(mut self, allow_net: Vec<String>) -> Self {
-        self.allow_net = allow_net;
+    pub fn with_allow_net(mut self, allow_net: impl Into<StartupRules>) -> Self {
+        self.allow_net = allow_net.into();
         self
     }
 

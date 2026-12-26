@@ -257,6 +257,7 @@ async fn full_checkpoint_import_stages_dual_files_without_receipts_or_extra_memb
 
     let mut manifest = manifest_for_files(&disk, &state, &memory, &guest_rootfs);
     manifest.memory_checkpoint.outbound_disabled = true;
+    manifest.box_options.deny_net = Some(vec!["blocked.example:443".into()]);
     let archive_path = dir.path().join("checkpoint.boxlite");
     build_zstd_tar_archive(
         &archive_path,
@@ -297,6 +298,11 @@ async fn full_checkpoint_import_stages_dual_files_without_receipts_or_extra_memb
     assert_eq!(
         box_state.outbound_policy.as_ref().map(|p| p.mode.clone()),
         Some(NetworkMode::Disabled)
+    );
+    assert_eq!(config.options.deny_net, manifest.box_options.deny_net);
+    assert_eq!(
+        box_state.outbound_policy.unwrap().deny_net,
+        manifest.box_options.deny_net
     );
 
     let checkpoint_dir = BoxFilesystemLayout::checkpoint_dir_for(&config.box_home);

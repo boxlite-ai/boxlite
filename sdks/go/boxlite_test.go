@@ -895,6 +895,18 @@ func TestWithDetach(t *testing.T) {
 	}
 }
 
+func TestWithNetworkCopiesDenials(t *testing.T) {
+	cfg := &boxConfig{}
+	denies := []string{"example.com:443"}
+	WithNetwork(NetworkSpec{Outbound: OutboundNetworkSpec{
+		Mode: NetworkModeEnabled, DenyNet: denies,
+	}})(cfg)
+	denies[0] = "other.example"
+	if got := cfg.network.Outbound.DenyNet; len(got) != 1 || got[0] != "example.com:443" {
+		t.Fatalf("WithNetwork mutated deny_net: %v", got)
+	}
+}
+
 func TestWithNetwork(t *testing.T) {
 	cfg := &boxConfig{}
 	WithNetwork(NetworkSpec{

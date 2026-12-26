@@ -32,6 +32,7 @@ type CreateBoxDTO struct {
 	// it is rejected rather than started with a guessed policy.
 	OutboundEnabled  *bool             `json:"outboundEnabled" validate:"required"`
 	OutboundAllowNet []string          `json:"outboundAllowNet,omitempty"`
+	OutboundDenyNet  []string          `json:"-"`
 	Metadata         map[string]string `json:"metadata,omitempty"`
 	AuthToken        *string           `json:"authToken,omitempty"`
 	OtelEndpoint     *string           `json:"otelEndpoint,omitempty"`

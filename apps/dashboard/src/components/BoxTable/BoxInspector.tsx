@@ -5,7 +5,7 @@
 
 import { lazy, Suspense, useRef, useLayoutEffect } from 'react'
 import { generatePath } from 'react-router-dom'
-import { type Box, BoxState, NetworkMode, OrganizationRolePermissionsEnum as Permission } from '@boxlite-ai/api-client'
+import { type Box, BoxState, OrganizationRolePermissionsEnum as Permission } from '@boxlite-ai/api-client'
 import {
   AlertCircle,
   ArrowUpRight,
@@ -30,7 +30,7 @@ import { useAuditLogsQuery } from '@/hooks/queries/useAuditLogsQuery'
 import { RoutePath } from '@/enums/RoutePath'
 import { getBoxDisplayName, getBoxPublicIdLabel, getBoxRouteId } from '@/lib/box-identity'
 import { getRelativeTimeString } from '@/lib/utils'
-import { isRecoverable, isStartable, isStoppable } from '@/lib/utils/box'
+import { isRecoverable, isStartable, isStoppable, outboundPolicyState } from '@/lib/utils/box'
 import type { BoxTableProps } from './types'
 import { BoxUsage } from './BoxUsage'
 import { useRefreshFocus } from './useRefreshFocus'
@@ -55,11 +55,11 @@ interface InspectorProps extends Pick<BoxTableProps, 'handleStart' | 'handleStop
   onClose: () => void
 }
 
-function outboundPolicy(box: Box) {
-  const policy = box.network?.outbound
-  if (policy?.mode === NetworkMode.DISABLED) return 'Outbound disabled'
-  if (policy?.mode !== NetworkMode.ENABLED) return 'Not available'
-  return policy.allow_net.length ? 'Restricted outbound' : 'Unrestricted outbound'
+const outboundLabels = {
+  disabled: 'Outbound disabled',
+  unknown: 'Not available',
+  restricted: 'Restricted outbound',
+  empty: 'Enabled · No user rules',
 }
 
 function Overview({ box, onOpenMetrics }: { box: Box; onOpenMetrics: () => void }) {
@@ -79,7 +79,7 @@ function Overview({ box, onOpenMetrics }: { box: Box; onOpenMetrics: () => void 
             {(getRegionName(box.target) ?? box.target ?? '—').toUpperCase()}
           </BoxDetailField>
           <BoxDetailField label="Network" className="font-sans">
-            {outboundPolicy(box)}
+            {outboundLabels[outboundPolicyState(box.network?.outbound)]}
           </BoxDetailField>
         </dl>
       </section>
