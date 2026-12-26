@@ -1067,36 +1067,60 @@ async fn capacity_prefix_trigger_retry_and_paging() {
 
 #[tokio::test]
 async fn cooldown_reports_new_unattached_event_and_release_bypasses_window() {
+    async fn with_frozen_time(work: impl Future<Output = ()>) {
+        // SQLite runs on its own thread. A blocking task keeps paused Tokio time
+        // from jumping to the next timer while we wait for the journal.
+        let (done, wait) = std::sync::mpsc::channel();
+        let mut guard =
+            tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(3)));
+        tokio::time::pause();
+        tokio::select! {
+            () = work => {}
+            _ = &mut guard => panic!("cooldown setup timed out"),
+        }
+        tokio::time::resume();
+        let _ = done.send(());
+        guard.await.unwrap().expect("cooldown setup timed out");
+    }
+
     let dir = TempDir::new().unwrap();
     let peer = Arc::new(Peer::default());
     let mut c = cfg(&dir);
     c.report_interval = Duration::from_secs(300);
     let r = open(c, &peer).await;
     let s = r.session();
-    run(&r, create("one")).await;
-    assert_eq!(r.progress().attached, 1);
-    peer.block.store(true, Ordering::SeqCst);
-    submit(&r, &s, vec![create("two")]).await;
-    assert_eq!(
-        poll(&r, &s, 1000).await.receipts[0].outcome(),
-        AdmissionOutcome::Accepted
-    );
+    with_frozen_time(async {
+        run(&r, create("one")).await;
+        assert_eq!(r.progress().attached, 1);
+        peer.block.store(true, Ordering::SeqCst);
+        submit(&r, &s, vec![create("two")]).await;
+        assert_eq!(
+            poll(&r, &s, 1000).await.receipts[0].outcome(),
+            AdmissionOutcome::Accepted
+        );
+        assert_eq!(r.progress().event_seq, 2);
+        assert!(peer.reports.lock().unwrap().is_empty());
+    })
+    .await;
     wait_for(|| !peer.reports.lock().unwrap().is_empty()).await;
     assert_eq!(peer.reports.lock().unwrap()[0].events.len(), 2);
     assert_eq!(r.progress().attached, 1);
-    peer.release.notify_one();
-    let result = poll(&r, &s, 1000).await;
-    assert_eq!(result.capacity_events.len(), 2);
-    submit(&r, &s, vec![target("one", Kind::Stop, 2, 1)]).await;
-    let mut stopped = poll(&r, &s, 1000).await;
-    if stopped.results.is_empty() {
-        stopped = poll(&r, &s, 1000).await;
-    }
-    assert_eq!(
-        stopped.capacity_events.last().unwrap().kind(),
-        CapacityEventKind::Release
-    );
-    assert_eq!(r.progress().attached, 3);
+    with_frozen_time(async {
+        peer.release.notify_one();
+        let result = poll(&r, &s, 1000).await;
+        assert_eq!(result.capacity_events.len(), 2);
+        submit(&r, &s, vec![target("one", Kind::Stop, 2, 1)]).await;
+        let mut stopped = poll(&r, &s, 1000).await;
+        if stopped.results.is_empty() {
+            stopped = poll(&r, &s, 1000).await;
+        }
+        assert_eq!(
+            stopped.capacity_events.last().unwrap().kind(),
+            CapacityEventKind::Release
+        );
+        assert_eq!(r.progress().attached, 3);
+    })
+    .await;
     peer.block.store(false, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(25)).await;
     submit(&r, &s, vec![target("one", Kind::Start, 3, 1)]).await;

@@ -22,6 +22,13 @@ inventory, capacity events and result confirmation after each operation.
 Stop retains the disk; Start reuses the instance with a new run epoch.
 Destroy leaves four acknowledged events and no allocated resources.
 
+For the capacity cooldown test, select `--lib cooldown_reports_new_unattached_event`.
+The test freezes Tokio time while SQLite records the second Create and again
+while Stop releases capacity. This keeps both operations inside their respective
+20 ms windows even on a busy host. The clock runs during the three-second wait
+for the report. Keep the periodic interval at 300 seconds so a periodic report
+cannot hide a missed cooldown report.
+
 Create sends `owner_version = 0` because the Box has no owner yet.
 The first local binding uses version 1, including for cleanup after a
 failed Create. Stop, Start and Destroy must match the binding and advance
