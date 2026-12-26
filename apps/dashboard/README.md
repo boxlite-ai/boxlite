@@ -2409,14 +2409,17 @@ Each agent runs in its own Box.
 
 ### Server endpoints
 
-The page reads the hosted agent routes above and these, which the API does not serve yet.
-Until it does, starting an agent and **Agent accounts** report an error, so keep the switch off outside development.
+Besides the hosted agent routes above, the page uses the API's [agent account routes](../api/README.md#agent-accounts).
+**Agent accounts** lists, tests and removes accounts. It cannot connect one yet:
+
+- It does not send the key that `POST /agent-accounts/openai/connect` requires.
+- It does not finish a ChatGPT sign-in through `POST /agent-accounts/chatgpt/complete`.
+
+The page also calls these routes, which the API does not serve yet. Until it does, starting an agent reports an error.
+Keep the switch off outside development.
 
 | Route under `/v1/{organizationId}` | Use |
 | --- | --- |
-| `GET /agent-accounts` | The person's own accounts, their state and their models |
-| `POST /agent-accounts/{provider}/connect` | A sign-in address and, if the provider needs one, a one-time code |
-| `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | **Test** and **Remove** |
 | `POST /agent-starts`, `GET /agent-starts/{id}` | Start an agent, then follow its phase until `done` or `error` |
 | `POST /boxes/{boxId}/agent-account` | Give a running agent the renewed sign-in |
 
