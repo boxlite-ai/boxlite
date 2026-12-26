@@ -1,4 +1,4 @@
-use super::score::Pressure;
+use super::{replica::Hosts, score::Pressure};
 use crate::{
     Action, Overcommit, now,
     store::{
@@ -125,18 +125,20 @@ impl Candidate {
         })
     }
 
-    fn fits(&self, need: Resources, at: u64) -> bool {
-        self.sampled <= at
-            && at < self.expires
-            && self.physical.cpu_milli > need.cpu_milli
+    fn current(&self, at: u64) -> bool {
+        self.sampled <= at && at < self.expires
+    }
+
+    fn fits(&self, need: Resources) -> bool {
+        self.physical.cpu_milli > need.cpu_milli
             && self.physical.memory_mib > need.memory_mib
             && self.available.cpu_milli >= need.cpu_milli
             && self.available.memory_mib >= need.memory_mib
     }
 }
 
-pub(super) fn rank<'a>(
-    candidates: impl Iterator<Item = &'a Candidate>,
+pub(super) fn targets(
+    hosts: &Hosts,
     op: &Operation,
     min: u8,
     policy_version: Option<u64>,
@@ -145,21 +147,29 @@ pub(super) fn rank<'a>(
         return Vec::new();
     };
     let at = now();
-    let mut best = Vec::with_capacity(4);
-    for c in candidates {
-        let eligible = match op.action {
-            Action::Start => c.start && c.target.runner == op.runner,
-            Action::Create => c.create && c.score >= min,
-            _ => false,
-        };
-        if !eligible
-            || policy_version < c.target.policy_version
-            || !c.fits(op.amount, at)
-            || !op
+    let ready = |c: &Candidate| {
+        c.current(at)
+            && policy_version >= c.target.policy_version
+            && op
                 .required_caps
                 .iter()
                 .all(|cap| c.capabilities.contains(cap))
-        {
+    };
+    // A stopped Box already has an owner. Only Create competes for headroom.
+    if op.action == Action::Start {
+        let Some(host) = hosts.get(&op.runner).filter(|c| c.start && ready(c)) else {
+            return Vec::new();
+        };
+        let mut target = host.target.clone();
+        target.policy_version = policy_version;
+        return vec![target];
+    }
+    if op.action != Action::Create {
+        return Vec::new();
+    }
+    let mut best = Vec::with_capacity(4);
+    for c in hosts.values() {
+        if !c.create || c.score < min || !c.fits(op.amount) || !ready(c) {
             continue;
         }
         let tie = Sha256::new()
@@ -174,10 +184,8 @@ pub(super) fn rank<'a>(
         .map(|(_, t)| {
             let mut target = t.clone();
             target.policy_version = policy_version;
-            if op.action == Action::Create {
-                target.hold = Uuid::new_v4().to_string();
-                target.token = Uuid::new_v4().to_string();
-            }
+            target.hold = Uuid::new_v4().to_string();
+            target.token = Uuid::new_v4().to_string();
             target
         })
         .collect()
@@ -224,17 +232,18 @@ mod tests {
                 ..need
             },
         };
-        assert!(candidate.fits(need, 60_009));
-        assert!(!candidate.fits(need, 60_010));
-        assert!(!candidate.fits(need, 9));
-        assert!(!candidate.fits(need, 60_011));
+        assert!(candidate.current(60_009));
+        assert!(!candidate.current(60_010));
+        assert!(!candidate.current(9));
+        assert!(!candidate.current(60_011));
+        assert!(candidate.fits(need));
         candidate.available.memory_mib -= 1;
-        assert!(!candidate.fits(need, 10));
+        assert!(!candidate.fits(need));
         candidate.available = need;
         candidate.physical.cpu_milli = need.cpu_milli;
-        assert!(!candidate.fits(need, 10));
+        assert!(!candidate.fits(need));
         candidate.physical.cpu_milli += 1;
         candidate.physical.memory_mib = need.memory_mib;
-        assert!(!candidate.fits(need, 10));
+        assert!(!candidate.fits(need));
     }
 }

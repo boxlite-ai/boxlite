@@ -73,24 +73,24 @@ if kind == 'Create' or kind == 'Start' then
     for _,cap in ipairs(array(caps)) do supported[cap] = true end
     for _,cap in ipairs(cjson.decode(required)) do if not supported[cap] then return {0,0} end end
 
-    local function usage(dim, need, bps)
-        local total = uint(reg,'physical_'..dim)
-        local fixed, overhead = uint(hb,'reserved_'..dim), uint(hb,'host_overhead_'..dim)
-        local allocated, held = uint(ledger,'allocated_'..dim), uint(ledger,'held_'..dim)
-        if not total or total <= need or total ~= uint(hb,'physical_'..dim)
-            or not fixed or not overhead or not allocated or not held then return nil end
-        local net = math.max(0, total - fixed - overhead)
-        -- Split before multiplying to preserve integer precision at large capacities.
-        local budget = math.floor(net / 10000) * bps + math.floor((net % 10000) * bps / 10000)
-        local used = allocated + held
-        if budget <= 9007199254740991 and budget - used >= need then
-            return used / math.max(1,budget)
-        end
-    end
-    local cpu_usage = usage('cpu_milli',tonumber(cpu),cpu_bps)
-    local mem_usage = usage('mem_mib',tonumber(mem),mem_bps)
-    if not cpu_usage or not mem_usage then return {0,0} end
     if kind == 'Create' then
+        local function usage(dim, need, bps)
+            local total = uint(reg,'physical_'..dim)
+            local fixed, overhead = uint(hb,'reserved_'..dim), uint(hb,'host_overhead_'..dim)
+            local allocated, held = uint(ledger,'allocated_'..dim), uint(ledger,'held_'..dim)
+            if not total or total <= need or total ~= uint(hb,'physical_'..dim)
+                or not fixed or not overhead or not allocated or not held then return nil end
+            local net = math.max(0, total - fixed - overhead)
+            -- Split before multiplying to preserve integer precision at large capacities.
+            local budget = math.floor(net / 10000) * bps + math.floor((net % 10000) * bps / 10000)
+            local used = allocated + held
+            if budget <= 9007199254740991 and budget - used >= need then
+                return used / math.max(1,budget)
+            end
+        end
+        local cpu_usage = usage('cpu_milli',tonumber(cpu),cpu_bps)
+        local mem_usage = usage('mem_mib',tonumber(mem),mem_bps)
+        if not cpu_usage or not mem_usage then return {0,0} end
         local score = host_score(uint(hb,'usage_cpu_milli') / uint(hb,'physical_cpu_milli'),
             uint(hb,'usage_mem_mib') / uint(hb,'physical_mem_mib'),
             uint(hb,'usage_disk_bytes'), uint(hb,'physical_disk_bytes'), uint(hb,'cpu_load_avg'),

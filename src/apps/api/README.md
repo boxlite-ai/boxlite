@@ -235,7 +235,7 @@ sequenceDiagram
     end
 ```
 
-- The [scheduler](src/scheduler.rs) ranks up to three candidates using
+- For Create, the [scheduler](src/scheduler.rs) ranks up to three candidates using
   samples from the last 60 seconds. Disk pressure affects ranking. Host
   CPU and memory must each exceed the request, while available commitments
   can match it exactly.
@@ -245,8 +245,8 @@ sequenceDiagram
   changed view or after at most 500 ms.
 - The [operation bucket](src/store/operation.lua) checks replay before
   admitting either a candidate or a waiter. The [host slot](src/store/bind.lua)
-  rechecks the snapshot and holds CPU and memory for Create. Start waits
-  on the current host without a hold or a Create queue position.
+  rechecks the snapshot and holds CPU and memory for Create. Start uses
+  the original Runner without a hold or a Create queue position.
 - [RunnerSession](src/runner/session.rs) bounds batches by item count and
   encoded size. A malformed item leaves queued neighbours intact. The API
   matches receipts and results by organisation, operation and attempt.
@@ -275,11 +275,11 @@ Pending attempts do not expire. Completed responses remain for 24 hours.
 3. Runner heartbeats go directly to Redis. Every 100 ms the API checks
    process IDs, heartbeat sequences and ledger revisions for up to 64
    hosts. This finds first samples and detects missed capacity updates.
-4. The [host script](src/store/bind.lua) rechecks the current record before
-   reserving resources, even when its version advanced. A replaced process,
-   expired sample, unhealthy host or insufficient capacity prevents dispatch.
-   The [score check](src/store/score.lua) applies the
-   same Create threshold as [local ranking](src/scheduler/score.rs).
+4. The [host script](src/store/bind.lua) rechecks the current record even
+   when its version advanced. A replaced process, expired sample or unhealthy
+   host blocks Create and Start. Only Create needs enough available CPU
+   and memory and a [score](src/store/score.lua) that meets the
+   [local ranking](src/scheduler/score.rs) threshold.
 
 ### Waiting for a Runner
 
@@ -353,7 +353,7 @@ returns, C can replay the result and the ACK advances to one.
 ### CPU and memory on each Runner
 
 Both factors in [`Settings::overcommit`](src/app/boxes.rs) default to
-10,000 basis points (1×) for the default tag. For each Runner,
+10,000 basis points (1×) for the default tag. For Create,
 [ranking](src/scheduler/candidates.rs) and the [reservation script](src/store/bind.lua)
 compute each dimension independently.
 
@@ -367,12 +367,15 @@ available = floor(net × basis points / 10000) − allocated − held
 | CPU | 16 cores | `cpu_bps: 20_000` (2×) | 32 cores |
 | Memory | 32 GiB | `memory_bps: 15_000` (1.5×) | 48 GiB |
 
-The Runner receives each Box's original request. Start waits on the original
-host without reserving CPU or memory. Two launches can see the same headroom
-before a Start reports its occupancy.
+Start looks up the original Runner by ID. It checks the route and the
+Runner's readiness to accept Start, skips scoring and free-capacity checks,
+and sends the retained instance ID and run epoch. It can proceed even
+when another API [holds the last slot](../tests/tests/box_lifecycle/refresh.rs).
 
-When usage exceeds a [reduced limit](../tests/tests/box_lifecycle/overcommit.rs),
-Create waits for capacity. Existing Boxes can still stop or be deleted.
+The [ledger](src/store/events.lua) charges the actual CPU and memory once
+on the Runner's Start acceptance event. Usage can exceed the Create budget
+after a Start or a [limit reduction](../tests/tests/box_lifecycle/overcommit.rs).
+Stop and Delete can free capacity for further Creates.
 
 ### Retrying Create after the response expires
 

@@ -511,7 +511,7 @@ async fn recover_create_after_stop(early: bool) -> Test {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
-async fn start_waits_for_cpu_and_memory_then_reuses_the_stopped_instance() -> Test {
+async fn start_reuses_the_stopped_instance_even_when_create_has_filled_the_host() -> Test {
     let rig = Rig::start(
         Resources {
             cpu_milli: 1500,
@@ -540,22 +540,27 @@ async fn start_waits_for_cpu_and_memory_then_reuses_the_stopped_instance() -> Te
         .to_string();
     assert_ne!(first, second);
     let start = || rig.post(&format!("/{first}/start"));
+    assert_eq!(response(start(), 200).await?["box_id"], first);
+    assert_eq!(rig.runner.progress().event_seq, 4);
+    let ledger = rig.ledger().await?;
+    assert_eq!(ledger["holds"], "0");
+    assert_eq!(ledger["allocated_cpu_milli"], "2000");
+    assert_eq!(ledger["allocated_mem_mib"], "2048");
+    assert_eq!(response(create(), 503).await?["code"], "no_capacity");
+
+    // A concurrent Start of the same Box still conflicts during guest startup.
+    response(rig.post(&format!("/{first}/stop")), 200).await?;
+    rig.runtime.blocked.send_replace(true);
     let job = tokio::spawn(response(start(), 200));
-    tokio::time::timeout(Duration::from_secs(1),async {
-        loop {
-            let start:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM box_lifecycle_intent WHERE box_id=$1 AND desired_state='STARTED')")
-                .bind(&first).fetch_one(rig.db.pool()).await?;
-            if start {return Test::Ok(())}
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await??;
+    rig.wait_until(|| rig.runtime.starts.load(Ordering::Relaxed) == 4)
+        .await?;
     response(start(), 409).await?;
     assert!(!job.is_finished());
     assert_eq!(rig.ledger().await?["holds"], "0");
-    assert_eq!(rig.runner.progress().event_seq, 3);
-    response(rig.post(&format!("/{second}/stop")), 200).await?;
+    rig.runtime.blocked.send_replace(false);
     assert_eq!(job.await??["box_id"], first);
-    assert_eq!(rig.runner.progress().event_seq, 5);
+    assert_eq!(rig.runner.progress().event_seq, 6);
+    response(rig.post(&format!("/{second}/stop")), 200).await?;
     assert_eq!(rig.ledger().await?["allocated_cpu_milli"], "1000");
     rig.shutdown().await
 }

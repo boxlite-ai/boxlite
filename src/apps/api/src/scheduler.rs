@@ -69,8 +69,8 @@ impl Scheduler {
                     self.replica.refresh().await?;
                 }
                 let hosts = changes.borrow_and_update().clone();
-                let targets = candidates::rank(
-                    hosts.values().map(AsRef::as_ref),
+                let targets = candidates::targets(
+                    &hosts,
                     op,
                     self.runners.minimum_score,
                     self.runners.catalog.version(op.action),
