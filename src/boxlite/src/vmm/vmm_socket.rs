@@ -938,6 +938,45 @@ const CONNECT_RETRY_INITIAL: Duration = Duration::from_millis(5);
 ))]
 const CONNECT_RETRY_MAX: Duration = Duration::from_millis(50);
 
+#[cfg(any(
+    test,
+    all(feature = "native", target_os = "linux", target_arch = "x86_64")
+))]
+fn exchange_retry_with<F>(timeout: Duration, mut attempt: F) -> io::Result<ControlResponse>
+where
+    F: FnMut(std::time::Instant) -> io::Result<ControlResponse>,
+{
+    let deadline = std::time::Instant::now() + timeout;
+    let mut backoff = CONNECT_RETRY_INITIAL;
+    loop {
+        match attempt(deadline) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    return Err(error);
+                };
+                if remaining <= backoff {
+                    if !remaining.is_zero() {
+                        std::thread::sleep(remaining);
+                    }
+                    return Err(error);
+                }
+                std::thread::sleep(backoff);
+                if std::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
+                backoff = (backoff * 2).min(CONNECT_RETRY_MAX);
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Same as [`exchange`], retrying transient `NotFound`/`ConnectionRefused`
 /// errors while a freshly spawned shim is still binding `vmm.sock`.
 #[cfg(any(
@@ -951,11 +990,9 @@ pub(crate) fn exchange_retry(
     directory: Option<&File>,
     timeout: Duration,
 ) -> io::Result<ControlResponse> {
-    let deadline = std::time::Instant::now() + timeout;
     let (route, body, max_body) = encode_control_op(op)?;
-    let mut backoff = CONNECT_RETRY_INITIAL;
-    loop {
-        match exchange_blocking_http(
+    exchange_retry_with(timeout, |deadline| {
+        exchange_blocking_http(
             path,
             route,
             body.clone(),
@@ -963,26 +1000,8 @@ pub(crate) fn exchange_retry(
             directory,
             deadline,
             None,
-        ) {
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
-                else {
-                    return Err(error);
-                };
-                if remaining.is_zero() {
-                    return Err(error);
-                }
-                std::thread::sleep(backoff.min(remaining));
-                backoff = (backoff * 2).min(CONNECT_RETRY_MAX);
-            }
-            other => return other,
-        }
-    }
+        )
+    })
 }
 
 fn exchange_blocking_http(

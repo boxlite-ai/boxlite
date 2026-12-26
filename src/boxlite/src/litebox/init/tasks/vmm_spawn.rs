@@ -340,13 +340,14 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         drop(ctx);
 
         if persist_deferred_after_vm && let Some(base_disk) = inputs.container_base_disk.as_ref() {
-            super::container_rootfs::persist_rootfs_initialized(
+            persist_deferred_rootfs_if_needed(
                 &inputs.runtime,
                 &box_id,
+                task_name,
                 base_disk.resolved_image.clone(),
+                persist_deferred_after_vm,
             )
-            .await
-            .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
+            .await?;
         }
         Ok(())
     }
@@ -1057,6 +1058,42 @@ where
     verify_cgroup_empty(box_id.clone(), APP_RESTORE_REAP_TIMEOUT).await
 }
 
+async fn persist_deferred_rootfs_if_needed(
+    runtime: &SharedRuntimeImpl,
+    box_id: &BoxID,
+    task_name: &str,
+    resolved_image: Option<crate::images::ResolvedImage>,
+    persist_after_vm: bool,
+) -> BoxliteResult<()> {
+    if persist_after_vm {
+        super::container_rootfs::persist_rootfs_initialized(runtime, box_id, resolved_image)
+            .await
+            .inspect_err(|e| log_task_error(box_id, task_name, e))?;
+    }
+    Ok(())
+}
+
+fn build_app_restore_outcome(
+    vm: VmHandle,
+    persistent_disk: crate::disk::Disk,
+    restored_cid: ContainerID,
+) -> AppSpawnOutcome {
+    AppSpawnOutcome {
+        vm,
+        ready_listener: None,
+        disk: Some(persistent_disk),
+        pinned_disks: None,
+        // `record_app_restore_launch` already atomically persisted
+        // `container_id`, `rootfs_initialized`, and `resolved_image` before
+        // launching the restore shim; re-persisting after Ready could race
+        // with and overwrite a pre-save rollback.
+        persist_after_vm: false,
+        skip_ready_wait: true,
+        skip_guest_init: true,
+        app_snapshot_container_id: Some(restored_cid),
+    }
+}
+
 struct AppSpawnOutcome {
     vm: VmHandle,
     ready_listener: Option<tokio::net::UnixListener>,
@@ -1369,6 +1406,9 @@ where
             let pid = vm.pid();
             guard.set_vm(vm.clone());
             guard.mark_preserve_unstopped_vm_on_stop_failure();
+            if jailer_enabled {
+                guard.mark_require_cgroup_empty_on_stop();
+            }
             guard.record_unstopped_restore_pid(pid);
             Ok(vm)
         }
@@ -1448,6 +1488,9 @@ where
                 let mut ctx_guard = ctx.lock().await;
                 let _ = ctx_guard.guard.take_vm();
                 ctx_guard.guard.mark_preserve_unstopped_vm_on_stop_failure();
+                if jailer_enabled {
+                    ctx_guard.guard.mark_require_cgroup_empty_on_stop();
+                }
                 ctx_guard.guard.record_unstopped_restore_pid(pid);
             }
             if let Err(reap_err) = confirm_app_restore_stopped_for_fallback(
@@ -1619,6 +1662,9 @@ async fn try_restore_from_app_template(
             VmHandle::start_restore(&controller, clone_instance_spec(instance_spec), |pid| {
                 before_write_ran = true;
                 ctx_guard.guard.mark_preserve_unstopped_vm_on_stop_failure();
+                if jailer_enabled {
+                    ctx_guard.guard.mark_require_cgroup_empty_on_stop();
+                }
                 ctx_guard.guard.record_unstopped_restore_pid(pid);
                 spawn.inputs.runtime.box_manager.record_app_restore_launch(
                     spawn.box_id,
@@ -1662,6 +1708,7 @@ async fn try_restore_from_app_template(
             let mut ctx_guard = spawn.ctx.lock().await;
             let _ = ctx_guard.guard.take_vm();
             ctx_guard.guard.mark_preserve_unstopped_vm_on_stop_failure();
+            ctx_guard.guard.mark_require_cgroup_empty_on_stop();
             ctx_guard.guard.record_unstopped_restore_pid(vm.pid());
         }
         let stop_result = vm.stop().await.map_err(BoxliteError::from);
@@ -1695,16 +1742,7 @@ async fn try_restore_from_app_template(
         "App snapshot template restore completed"
     );
 
-    Ok(AppSpawnOutcome {
-        vm,
-        ready_listener: None,
-        disk: Some(persistent_disk),
-        pinned_disks: None,
-        persist_after_vm: true,
-        skip_ready_wait: true,
-        skip_guest_init: true,
-        app_snapshot_container_id: Some(restored_cid),
-    })
+    Ok(build_app_restore_outcome(vm, persistent_disk, restored_cid))
 }
 
 async fn fallback_from_failed_restore(
@@ -3289,5 +3327,83 @@ mod tests {
         assert_eq!(persisted.rootfs_initialized, Some(true));
         assert_eq!(persisted.resolved_image.as_ref(), Some(&resolved_image));
         assert!(disk_path.exists());
+    }
+
+    #[tokio::test]
+    async fn app_restore_outcome_does_not_overwrite_presave_rollback_with_async_persist() {
+        use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
+        use crate::litebox::state::BoxState;
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::layout::FsLayoutConfig;
+        use crate::runtime::options::BoxliteOptions;
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use crate::runtime::types::BoxStatus;
+        use chrono::Utc;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir.path().join("home"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let box_id = BoxIDMint::mint();
+        let layout = BoxFilesystemLayout::new(
+            dir.path().join(box_id.as_str()),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+        let box_config = BoxConfig {
+            id: box_id.clone(),
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions::default(),
+            engine_kind: VmmKind::Native,
+            box_home: layout.root().to_path_buf(),
+        };
+        let mut rolled_back = BoxState::new();
+        rolled_back.mark_failed("pre-save rollback");
+        rolled_back.container_id = None;
+        rolled_back.rootfs_initialized = Some(false);
+        rolled_back.resolved_image = None;
+        runtime
+            .box_manager
+            .add_box(&box_config, &rolled_back)
+            .unwrap();
+
+        let (mut child, vm) =
+            crate::vmm::controller::stand_in_shim(&layout, &box_id, VmmKind::Native);
+        let _ = child.kill();
+        let _ = child.wait();
+        let disk = crate::disk::Disk::new(layout.disk_path(), crate::disk::DiskFormat::Qcow2, true);
+        let img = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                    .to_string(),
+            total_layer_size: 4096,
+        };
+        let outcome = build_app_restore_outcome(vm, disk, ContainerID::new());
+        persist_deferred_rootfs_if_needed(
+            &runtime,
+            &box_id,
+            "vmm_spawn",
+            Some(img),
+            outcome.persist_after_vm,
+        )
+        .await
+        .unwrap();
+
+        let after = runtime.box_manager.update_box(&box_id).unwrap();
+        assert_eq!(after.status, BoxStatus::Failed);
+        assert_eq!(
+            after.rootfs_initialized,
+            Some(false),
+            "app restore must not re-persist rootfs_initialized after pre-save rollback"
+        );
+        assert_eq!(after.resolved_image, None);
     }
 }

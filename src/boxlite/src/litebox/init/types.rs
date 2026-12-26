@@ -374,6 +374,10 @@ pub struct PreparedBootAssets {
 ///
 /// The caller is expected to call `set_last_error()` before the error
 /// propagates so Drop can record what went wrong.
+#[cfg(test)]
+type CgroupEmptyVerifier =
+    std::sync::Arc<dyn Fn(&BoxID, std::time::Duration) -> BoxliteResult<()> + Send + Sync>;
+
 pub struct CleanupGuard {
     runtime: SharedRuntimeImpl,
     box_id: BoxID,
@@ -404,9 +408,15 @@ pub struct CleanupGuard {
     /// so rollback preserves an unstopped VM's PID and `Paused` state without
     /// granting permission to delete shared restore files.
     preserve_unstopped_vm_on_stop_failure: bool,
+    /// Set for jailed app snapshot restores so generic rollback (`Drop` /
+    /// `cleanup()`) must verify the box cgroup is empty before declaring
+    /// `stopped = true` and releasing isolation.
+    require_cgroup_empty_on_stop: bool,
     /// PID captured synchronously in `before_write` or from `StartError::StopFailed`
     /// so rollback keeps `Paused + Some(pid)` even if `shim.pid` is missing or corrupt.
     unstopped_pid: Option<u32>,
+    #[cfg(test)]
+    cgroup_empty_verifier: Option<CgroupEmptyVerifier>,
     pub(crate) checkpoint_disks: Option<crate::litebox::checkpoint::RunningDisks>,
     /// Captured cause for the eventual `Failed` state. Populated by the init
     /// pipeline caller via `set_last_error()` before the error propagates.
@@ -497,7 +507,10 @@ struct CleanupPayload {
     rootfs_initialized: bool,
     checkpoint_restore_spawned: bool,
     preserve_unstopped_vm_on_stop_failure: bool,
+    require_cgroup_empty_on_stop: bool,
     unstopped_pid: Option<u32>,
+    #[cfg(test)]
+    cgroup_empty_verifier: Option<CgroupEmptyVerifier>,
     #[cfg(target_os = "linux")]
     bind_mount: Option<BindMountHandle>,
     post_stop_drop: Option<Box<dyn Send>>,
@@ -636,7 +649,10 @@ impl CleanupPayload {
             rootfs_initialized: self.rootfs_initialized,
             checkpoint_restore_spawned: self.checkpoint_restore_spawned,
             preserve_unstopped_vm_on_stop_failure: self.preserve_unstopped_vm_on_stop_failure,
+            require_cgroup_empty_on_stop: self.require_cgroup_empty_on_stop,
             unstopped_pid: self.unstopped_pid,
+            #[cfg(test)]
+            cgroup_empty_verifier: self.cgroup_empty_verifier.clone(),
             #[cfg(target_os = "linux")]
             bind_mount: self.bind_mount.take(),
             post_stop_drop: self.post_stop_drop.take(),
@@ -645,6 +661,36 @@ impl CleanupPayload {
             pending_rollback: self.pending_rollback.take(),
             last_error: self.last_error.take(),
             completed: false,
+        }
+    }
+
+    fn verify_cgroup_empty_if_required(&self) -> bool {
+        if !self.require_cgroup_empty_on_stop {
+            return true;
+        }
+        const CLEANUP_CGROUP_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+        let verify_result = {
+            #[cfg(test)]
+            if let Some(verifier) = &self.cgroup_empty_verifier {
+                verifier(&self.box_id, CLEANUP_CGROUP_REAP_TIMEOUT)
+            } else {
+                verify_jailed_cgroup_empty_sync(&self.box_id, CLEANUP_CGROUP_REAP_TIMEOUT)
+            }
+            #[cfg(not(test))]
+            {
+                verify_jailed_cgroup_empty_sync(&self.box_id, CLEANUP_CGROUP_REAP_TIMEOUT)
+            }
+        };
+        match verify_result {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::error!(
+                    box_id = %self.box_id,
+                    error = %err,
+                    "Failed to verify jailed restore cgroup is empty during rollback; keeping Paused isolation"
+                );
+                false
+            }
         }
     }
 
@@ -678,7 +724,11 @@ impl CleanupPayload {
                     crate::util::PidFileReader::at(layout.pid_file_path()).live_shim()
                 });
                 if vm_stopped && live.is_none() {
-                    (true, None)
+                    if self.verify_cgroup_empty_if_required() {
+                        (true, None)
+                    } else {
+                        (false, target_pid.or(self.unstopped_pid))
+                    }
                 } else if let Some(live) = live {
                     (false, Some(live.identity().pid))
                 } else {
@@ -700,7 +750,11 @@ impl CleanupPayload {
                         .read_shim()
                         .is_ok_and(|record| record.identity().start_time.is_some()) =>
                     {
-                        (true, None)
+                        if self.verify_cgroup_empty_if_required() {
+                            (true, None)
+                        } else {
+                            (false, None)
+                        }
                     }
                     None => (false, None),
                 },
@@ -821,6 +875,36 @@ impl CleanupPayload {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn verify_jailed_cgroup_empty_sync(
+    box_id: &BoxID,
+    timeout: std::time::Duration,
+) -> BoxliteResult<()> {
+    crate::jailer::reap_box(box_id);
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match crate::jailer::verify_jailed_restore_ready(box_id) {
+            Ok(()) => return Ok(()),
+            Err(err @ BoxliteError::InvalidState(_)) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(err);
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_jailed_cgroup_empty_sync(
+    _box_id: &BoxID,
+    _timeout: std::time::Duration,
+) -> BoxliteResult<()> {
+    Ok(())
+}
+
 impl Drop for CleanupPayload {
     fn drop(&mut self) {
         if self.completed {
@@ -841,7 +925,10 @@ impl Drop for CleanupPayload {
             rootfs_initialized: self.rootfs_initialized,
             checkpoint_restore_spawned: self.checkpoint_restore_spawned,
             preserve_unstopped_vm_on_stop_failure: self.preserve_unstopped_vm_on_stop_failure,
+            require_cgroup_empty_on_stop: self.require_cgroup_empty_on_stop,
             unstopped_pid: self.unstopped_pid,
+            #[cfg(test)]
+            cgroup_empty_verifier: self.cgroup_empty_verifier.take(),
             #[cfg(target_os = "linux")]
             bind_mount: self.bind_mount.take(),
             post_stop_drop: self.post_stop_drop.take(),
@@ -895,7 +982,10 @@ impl CleanupGuard {
             armed: true,
             checkpoint_restore_spawned: false,
             preserve_unstopped_vm_on_stop_failure: false,
+            require_cgroup_empty_on_stop: false,
             unstopped_pid: None,
+            #[cfg(test)]
+            cgroup_empty_verifier: None,
             checkpoint_disks: None,
             last_error: None,
         }
@@ -935,6 +1025,21 @@ impl CleanupGuard {
         self.preserve_unstopped_vm_on_stop_failure = true;
     }
 
+    /// Require generic rollback (`Drop` / `cleanup()`) to verify the jailed
+    /// restore cgroup is empty before reporting `stopped = true`.
+    pub fn mark_require_cgroup_empty_on_stop(&mut self) {
+        self.require_cgroup_empty_on_stop = true;
+    }
+
+    /// Inject a deterministic cgroup-empty verifier for rollback unit tests.
+    #[cfg(test)]
+    pub fn set_cgroup_empty_verifier_for_test<F>(&mut self, verifier: F)
+    where
+        F: Fn(&BoxID, std::time::Duration) -> BoxliteResult<()> + Send + Sync + 'static,
+    {
+        self.cgroup_empty_verifier = Some(std::sync::Arc::new(verifier));
+    }
+
     /// Record the spawned restore shim PID synchronously so rollback preserves
     /// `Paused + Some(pid)` even if `shim.pid` is missing or corrupt.
     pub fn record_unstopped_restore_pid(&mut self, pid: u32) {
@@ -944,6 +1049,7 @@ impl CleanupGuard {
     /// Clear unstopped-VM isolation once a restore VM has been confirmed stopped.
     pub fn clear_preserve_unstopped_vm_on_stop_failure(&mut self) {
         self.preserve_unstopped_vm_on_stop_failure = false;
+        self.require_cgroup_empty_on_stop = false;
         self.unstopped_pid = None;
     }
 
@@ -1064,7 +1170,10 @@ impl CleanupGuard {
             rootfs_initialized: self.rootfs_initialized,
             checkpoint_restore_spawned: self.checkpoint_restore_spawned,
             preserve_unstopped_vm_on_stop_failure: self.preserve_unstopped_vm_on_stop_failure,
+            require_cgroup_empty_on_stop: self.require_cgroup_empty_on_stop,
             unstopped_pid: self.unstopped_pid,
+            #[cfg(test)]
+            cgroup_empty_verifier: self.cgroup_empty_verifier.take(),
             #[cfg(target_os = "linux")]
             bind_mount: self.bind_mount.take(),
             #[cfg(test)]
@@ -1740,10 +1849,6 @@ mod tests {
             Err(BoxliteError::Engine("simulated stop failure".into()))
         }
 
-        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
-            Ok(crate::vmm::controller::VmmMetrics::default())
-        }
-
         fn is_running(&self) -> bool {
             true
         }
@@ -1844,10 +1949,6 @@ mod tests {
     impl crate::vmm::controller::VmmHandler for SucceedingStopHandler {
         fn stop(&mut self) -> BoxliteResult<()> {
             Ok(())
-        }
-
-        fn metrics(&self) -> BoxliteResult<crate::vmm::controller::VmmMetrics> {
-            Ok(crate::vmm::controller::VmmMetrics::default())
         }
 
         fn is_running(&self) -> bool {
@@ -1965,5 +2066,115 @@ mod tests {
         let persisted_stopped = runtime.box_manager.update_box(&box_id_stopped).unwrap();
         assert_eq!(persisted_stopped.status, BoxStatus::Failed);
         assert_eq!(persisted_stopped.container_id, None);
+    }
+
+    #[tokio::test]
+    async fn jailed_app_restore_ready_cancel_keeps_paused_when_cgroup_not_empty() {
+        use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::options::{BoxOptions, BoxliteOptions, RootfsSpec};
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use crate::runtime::types::{BoxState, BoxStatus, ContainerID};
+        use crate::vmm::VmmKind;
+        use boxlite_test_utils::home::PerTestBoxHome;
+        use chrono::Utc;
+
+        let home = PerTestBoxHome::isolated_in("/tmp");
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home.path.clone(),
+            image_registries: vec![],
+            ..Default::default()
+        })
+        .expect("create runtime");
+
+        let seed = |cid: &ContainerID, img: &crate::images::ResolvedImage| {
+            let box_id = BoxIDMint::mint();
+            let layout = runtime
+                .layout
+                .box_layout(box_id.as_str(), false)
+                .expect("box layout");
+            layout.prepare().unwrap();
+            let config = BoxConfig {
+                id: box_id.clone(),
+                name: None,
+                created_at: Utc::now(),
+                container: ContainerRuntimeConfig {
+                    id: ContainerID::new(),
+                },
+                options: BoxOptions {
+                    rootfs: RootfsSpec::Image("test:latest".to_string()),
+                    ..Default::default()
+                },
+                engine_kind: VmmKind::Native,
+                box_home: layout.root().to_path_buf(),
+            };
+            runtime
+                .box_manager
+                .add_box(&config, &BoxState::new())
+                .expect("seed box");
+            runtime
+                .box_manager
+                .record_app_restore_launch(&box_id, cid, Some(img))
+                .expect("record restore launch");
+            let (mut child, vm) =
+                crate::vmm::controller::stand_in_shim(&layout, &box_id, VmmKind::Native);
+            let child_pid = child.id();
+            // Simulate outer launcher already exited while jailed descendants remain.
+            let _ = child.kill();
+            let _ = child.wait();
+            (box_id, layout, vm, child_pid)
+        };
+
+        let restored_cid = ContainerID::new();
+        let img = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+                    .to_string(),
+            total_layer_size: 4096,
+        };
+
+        // Case 1: Generic rollback (cancelling wait_for_guest_ready) with non-empty cgroup
+        // must fail closed to Paused + Some(pid) and preserve launch metadata.
+        let (box_id_busy, layout_busy, vm_busy, pid_busy) = seed(&restored_cid, &img);
+        let mut guard_busy = CleanupGuard::new(runtime.clone(), box_id_busy.clone());
+        guard_busy.set_layout(layout_busy);
+        guard_busy.set_vm(vm_busy);
+        guard_busy.mark_preserve_unstopped_vm_on_stop_failure();
+        guard_busy.mark_require_cgroup_empty_on_stop();
+        guard_busy.record_unstopped_restore_pid(pid_busy);
+        guard_busy.set_cgroup_empty_verifier_for_test(|_id, _timeout| {
+            Err(BoxliteError::InvalidState("cgroup not empty".into()))
+        });
+        guard_busy.set_last_error(&BoxliteError::Engine("cancelled during ready wait".into()));
+        let _ = guard_busy.cleanup().await;
+
+        let state_busy = runtime.box_manager.update_box(&box_id_busy).unwrap();
+        assert_eq!(
+            state_busy.status,
+            BoxStatus::Paused,
+            "generic rollback of jailed app restore must keep Paused when cgroup is not empty"
+        );
+        assert_eq!(state_busy.pid, Some(pid_busy));
+        assert_eq!(state_busy.container_id.as_ref(), Some(&restored_cid));
+        assert_eq!(state_busy.rootfs_initialized, Some(true));
+        assert_eq!(state_busy.resolved_image.as_ref(), Some(&img));
+
+        // Case 2: Generic rollback when cgroup verification succeeds allows Failed transition.
+        let (box_id_empty, layout_empty, vm_empty, pid_empty) = seed(&restored_cid, &img);
+        let mut guard_empty = CleanupGuard::new(runtime.clone(), box_id_empty.clone());
+        guard_empty.set_layout(layout_empty);
+        guard_empty.set_vm(vm_empty);
+        guard_empty.mark_preserve_unstopped_vm_on_stop_failure();
+        guard_empty.mark_require_cgroup_empty_on_stop();
+        guard_empty.record_unstopped_restore_pid(pid_empty);
+        guard_empty.set_cgroup_empty_verifier_for_test(|_id, _timeout| Ok(()));
+        guard_empty.set_last_error(&BoxliteError::Engine("cancelled during ready wait".into()));
+        let _ = guard_empty.cleanup().await;
+
+        let state_empty = runtime.box_manager.update_box(&box_id_empty).unwrap();
+        assert_eq!(state_empty.status, BoxStatus::Failed);
+        assert_eq!(state_empty.container_id, None);
+        assert_eq!(state_empty.rootfs_initialized, Some(false));
+        assert_eq!(state_empty.resolved_image, None);
     }
 }
