@@ -28,6 +28,14 @@ failed Create. Stop, Start and Destroy must match the binding and advance
 `box_version`. For example, a Stop after the initial Create uses owner
 version 1, Box version 2 and run epoch 1.
 
+Stop and Destroy require a `run_epoch` from 1 through `MAX_LUA` at submission.
+Runner returns `Malformed` for values outside that range. Before accepting a
+new Destroy, Runner compares the target epoch with the local instance or,
+for residual cleanup, the operation that owns the remaining resources.
+After Stop and Start, a Destroy at Box version 4 targeting run 1 returns
+`VersionMismatch` if the same instance is running again at epoch 2.
+The rejection leaves the journal, VM and capacity unchanged.
+
 Runner reserves the native instance ID in the acceptance transaction.
 On recovery it looks up that full ID before it starts a VM. A matching
 name alone cannot authorize a start. Older unfinished Creates without an

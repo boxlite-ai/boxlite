@@ -138,6 +138,9 @@ impl Tx<'_> {
             } else {
                 return reject(Reject::VersionMismatch);
             }
+            if kind == Kind::Destroy && t.run_epoch != epoch {
+                return reject(Reject::VersionMismatch);
+            }
         }
         if kind == Kind::Start && oversized(amount) {
             return reject(Reject::PhysicalExceeded);

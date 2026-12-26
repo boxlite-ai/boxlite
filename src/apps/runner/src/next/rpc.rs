@@ -101,7 +101,7 @@ fn valid(i: &OperationSubmission) -> bool {
         (Kind::Start | Kind::Stop | Kind::Destroy, Some(Payload::Target(t))) => {
             number(i.owner_version)
                 && identifier(&t.instance_id)
-                && (i.kind() != Kind::Stop || number(t.run_epoch))
+                && (i.kind() == Kind::Start || number(t.run_epoch))
                 && i.hold_id.is_empty()
                 && i.dispatch_token.is_empty()
                 && i.reserved.is_none()
