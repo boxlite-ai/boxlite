@@ -6,6 +6,7 @@
 import axios from 'axios'
 import { Logger } from '@nestjs/common'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
+import { Box } from '../entities/box.entity'
 import { Job } from '../entities/job.entity'
 import { RunnerState } from '../enums/runner-state.enum'
 import { RunnerAdapterV2 } from './runnerAdapter.v2'
@@ -66,6 +67,27 @@ async function initDirectRunner(adapter: RunnerAdapterV2, options: Parameters<ty
 }
 
 describe('RunnerAdapterV2 direct CREATE_BOX dispatch', () => {
+  it('resolves fresh per-box limits on create and cold start without changing allocation', async () => {
+    const { adapter, jobService } = makeAdapter({ enabled: false })
+    await initDirectRunner(adapter, { capabilities: ['box-resize'] })
+    const box = Object.assign(new Box('us', 'test'), { cpu: 1, memoryMib: 512, organizationId: 'org-1' })
+    const plan = { maxCpuPerBox: 8, maxMemoryPerBox: 32 }
+    Object.assign(adapter, {
+      organizationService: { findOne: () => ({ id: box.organizationId }) },
+      organizationBoxLimits: { resolve: () => plan },
+    })
+    await adapter.createBox(box, 'alpine')
+    plan.maxCpuPerBox = 16
+    plan.maxMemoryPerBox = 64
+    await adapter.startBox(box.id, 'token', {}, box)
+    expect(jobService.createJob.mock.calls[0][5]).toMatchObject({
+      cpuQuota: 1,
+      memoryQuota: 0.5,
+      bootLimits: { cpus: 8, memoryMib: 32768 },
+    })
+    expect(jobService.createJob.mock.calls[1][5].bootLimits).toEqual({ cpus: 16, memoryMib: 65536 })
+  })
+
   beforeEach(() => {
     post.mockReset().mockResolvedValue({ status: 202 })
     // The automock drops axios's own guard; restore the real check on the payload flag.

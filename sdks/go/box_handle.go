@@ -8,6 +8,7 @@ import (
 	"context"
 	"runtime/cgo"
 	"sync"
+	"unsafe"
 )
 
 // errBoxClosed is returned by every Box method once Close has released the
@@ -73,6 +74,10 @@ func (b *Box) Name() string {
 	return b.name
 }
 
+// The runner build supplies a per-job submission function for a cold boot.
+type runnerStartKey struct{}
+type runnerStart func(*C.CBoxHandle, C.CBoxStartBoxCb, unsafe.Pointer, *C.CBoxliteError) C.enum_BoxliteErrorCode
+
 // Start starts (or restarts) the box.
 func (b *Box) Start(ctx context.Context) error {
 	handle, unlock, err := b.acquire()
@@ -86,7 +91,12 @@ func (b *Box) Start(ctx context.Context) error {
 	h := registerHandleForDispatch(cgo.NewHandle(ch))
 
 	var cerr C.CBoxliteError
-	code := C.boxlite_start_box(handle, C.cbStartBox(), handleToPtr(h), &cerr)
+	var code C.enum_BoxliteErrorCode
+	if submit, ok := ctx.Value(runnerStartKey{}).(runnerStart); ok {
+		code = submit(handle, C.cbStartBox(), handleToPtr(h), &cerr)
+	} else {
+		code = C.boxlite_start_box(handle, C.cbStartBox(), handleToPtr(h), &cerr)
+	}
 	unlock()
 	if code != C.Ok {
 		deleteHandleForDispatch(h)

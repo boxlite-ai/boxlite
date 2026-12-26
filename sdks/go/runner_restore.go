@@ -5,6 +5,8 @@ package boxlite
 /*
 #include "bridge.h"
 #include <stdlib.h>
+extern enum BoxliteErrorCode boxlite_internal_runner_start(
+    CBoxHandle*, uint8_t, uint32_t, CBoxStartBoxCb, void*, CBoxliteError*);
 extern enum BoxliteErrorCode boxlite_internal_runner_create(
     CBoxliteRuntime*, CBoxliteOptions*, const char*, CBoxCreateBoxCb, void*, CBoxliteError*);
 extern enum BoxliteErrorCode boxlite_internal_runner_restore(
@@ -17,6 +19,22 @@ import (
 	"runtime/cgo"
 	"unsafe"
 )
+
+// RunnerBootLimits carries the organization's effective limits for one boot job.
+type RunnerBootLimits struct {
+	CPUs      uint8  `json:"cpus"`
+	MemoryMiB uint32 `json:"memoryMib"`
+}
+
+// WithContext scopes the reservation to this job, including its first Start after Create.
+func (limits RunnerBootLimits) WithContext(ctx context.Context) context.Context {
+	if limits == (RunnerBootLimits{}) {
+		return ctx
+	}
+	return context.WithValue(ctx, runnerStartKey{}, runnerStart(func(handle *C.CBoxHandle, cb C.CBoxStartBoxCb, data unsafe.Pointer, err *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.boxlite_internal_runner_start(handle, C.uint8_t(limits.CPUs), C.uint32_t(limits.MemoryMiB), cb, data, err)
+	}))
+}
 
 // RunnerCreate persists the replacement key with a fresh native Box.
 func (r *Runtime) RunnerCreate(ctx context.Context, image, key string, opts ...BoxOption) (*Box, error) {

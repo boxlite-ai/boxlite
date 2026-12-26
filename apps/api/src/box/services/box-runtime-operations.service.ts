@@ -30,7 +30,7 @@ import { JobService } from './job.service'
 import { VolumeService } from './volume.service'
 import { FilestoreInstanceResolver } from './filestore-instance.resolver'
 import { billingAdmission } from './billing-admission'
-import { assertWithinPerBoxLimits, PerBoxLimits } from './per-box-limits'
+import { assertWithinPerBoxLimits } from './per-box-limits'
 import { memoryMibOf } from '../utils/memory-allocation'
 import { boxVolumeForDispatch, normalizeLegacySubPath } from '../utils/box-volume.util'
 import { validateMountPaths, validateSubpaths } from '../utils/volume-mount-path-validation.util'
@@ -114,8 +114,7 @@ export class BoxRuntimeOperationsService {
     const targetCpu = dto.cpus ?? found.cpu
     const targetMemoryMib = dto.memory_mib ?? memoryMibOf(found)
     const targetDisk = dto.disk_size_gb ?? found.disk
-    const limits = (await this.organizationBoxLimits.resolve(organization, { forCreation: true })) as PerBoxLimits
-    assertWithinPerBoxLimits(targetCpu, targetMemoryMib / 1024, targetDisk, limits)
+    const limits = await this.organizationBoxLimits.resolve(organization, { forCreation: true })
 
     const { job, runnerId } = await this.enqueueBoxOperation(
       found.id,
@@ -133,6 +132,19 @@ export class BoxRuntimeOperationsService {
             code: 'unsupported',
           })
         }
+      },
+      (box) => {
+        // A downgrade can leave existing allocations above the new limits. Only growth consumes a grant.
+        const memory = memoryMibOf(box)
+        const cpu = dto.cpus ?? box.cpu
+        const memoryMib = dto.memory_mib ?? memory
+        const disk = dto.disk_size_gb ?? box.disk
+        assertWithinPerBoxLimits(cpu, memoryMib / 1024, disk, {
+          ...limits,
+          maxCpuPerBox: cpu > box.cpu ? limits.maxCpuPerBox : 0,
+          maxMemoryPerBox: memoryMib > memory ? limits.maxMemoryPerBox : 0,
+          maxDiskPerBox: disk > box.disk ? limits.maxDiskPerBox : 0,
+        })
       },
     )
 

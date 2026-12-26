@@ -9,27 +9,21 @@ use tokio::time::timeout;
 const CPU_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl BoxImpl {
-    pub(crate) fn validate_cpu_resize(&self, target: CpuCount, online: bool) -> BoxliteResult<()> {
-        self.validate_cpu_resize_for_options(&self.config.options, target, online)
-    }
-
-    pub(crate) fn validate_cpu_resize_for_options(
+    pub(crate) fn validate_cpu_resize(
         &self,
         options: &BoxOptions,
         target: CpuCount,
         online: bool,
     ) -> BoxliteResult<()> {
-        let max_allowed = if online {
-            options.native_cpu_ceiling(self.config.engine_kind)?.min(64)
-        } else {
-            64
-        };
-        if target.vcpus() > max_allowed {
-            return Err(BoxliteError::InvalidArgument(if online {
-                format!("cpus exceeds max_cpus ({max_allowed})")
-            } else {
-                "cpus exceeds native limit (64)".into()
-            }));
+        if target.vcpus() > 64 {
+            return Err(BoxliteError::InvalidArgument(
+                "cpus exceeds native limit (64)".into(),
+            ));
+        }
+        if online && target.vcpus() > options.native_cpu_ceiling(self.config.engine_kind)? {
+            return Err(BoxliteError::InvalidState(
+                "CPU target exceeds the online limit. Stop the box before resizing.".into(),
+            ));
         }
         if target.is_fractional() && !options.advanced.security.jailer_enabled {
             return Err(BoxliteError::Unsupported(
@@ -56,7 +50,7 @@ impl BoxImpl {
             .as_ref()
             .map(|cfg| &cfg.options)
             .unwrap_or(&self.config.options);
-        self.validate_cpu_resize_for_options(boot_options, target, true)?;
+        self.validate_cpu_resize(boot_options, target, true)?;
         timeout(CPU_TIMEOUT, async {
             let manager = &self.runtime.box_manager;
             let vm = &live.vm;

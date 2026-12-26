@@ -306,6 +306,9 @@ pub struct BoxState {
     /// Read-only projection of `$.memory_resize` for `BoxInfo` reporting.
     #[serde(default, skip_serializing)]
     pub(crate) memory_resize: Option<MemoryResizeSummary>,
+    /// Fixed for the lifetime of the VM, including Runner reattachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) boot_limits: Option<BootLimits>,
     /// Last completed CPU target.
     #[serde(default)]
     pub cpu_allocation: Option<CpuCount>,
@@ -470,6 +473,28 @@ pub enum HealthState {
     Unhealthy,
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(crate) struct BootLimits {
+    pub cpus: u8,
+    pub memory_mib: u32,
+}
+
+impl BootLimits {
+    pub(super) fn apply(
+        self,
+        options: &mut crate::BoxOptions,
+        current_mib: u32,
+    ) -> BoxliteResult<()> {
+        if self.cpus > 0 {
+            options.max_cpus = Some(self.cpus.min(64).max(options.allocation()?.vcpus()));
+        }
+        if self.memory_mib > 0 {
+            options.advanced.boot_memory_limit_mib = Some(self.memory_mib.max(current_mib));
+        }
+        Ok(())
+    }
+}
+
 impl BoxState {
     /// Resolve the effective memory allocation in MiB (online resize > offline override > config > default).
     pub(crate) fn effective_memory_mib(&self, configured: Option<u32>) -> u32 {
@@ -510,6 +535,7 @@ impl BoxState {
             disk_size_gb: None,
             memory_mib: None,
             memory_resize: None,
+            boot_limits: None,
             cpu_allocation: None,
             pid: None,
             container_id: None,
@@ -677,6 +703,33 @@ impl Default for BoxState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn resize_boot_limits_preserve_allocation_and_align_hotplug() {
+        let mut opts = crate::BoxOptions {
+            cpus: Some(2.0),
+            memory_mib: Some(512),
+            ..Default::default()
+        };
+        for (cpus, memory_mib, expected) in [
+            (16, 32768, (16, 32256)),
+            (1, 1024, (2, 1536)),
+            (4, 2112, (4, 1536)),
+        ] {
+            BootLimits { cpus, memory_mib }
+                .apply(&mut opts, 2048)
+                .unwrap();
+            assert_eq!(
+                (
+                    opts.max_cpus.unwrap(),
+                    opts.native_hotplug_mib(crate::vmm::VmmKind::Native)
+                ),
+                expected
+            );
+            assert_eq!((opts.cpus, opts.memory_mib), (Some(2.0), Some(512)));
+        }
+    }
 
     #[test]
     fn test_status_is_active() {

@@ -243,7 +243,7 @@ func mountTestMetadataFor(w http.ResponseWriter, r *http.Request, status string)
 	case "/v1/config":
 		_, _ = fmt.Fprint(w, `{"capabilities":{"runtime_mounts_enabled":true}}`)
 	case "/v1/boxes/box1":
-		_, _ = fmt.Fprintf(w, `{"box_id":"box1","status":%q,"image":"alpine:latest","cpus":1,"memory_mib":256,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`, status)
+		_, _ = fmt.Fprintf(w, `{"box_id":"box1","status":%q,"image":"alpine:latest","cpus":1,"memory_mib":256,"disk_size_gb":10,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`, status)
 	default:
 		return false
 	}
@@ -251,6 +251,12 @@ func mountTestMetadataFor(w http.ResponseWriter, r *http.Request, status string)
 }
 
 func openTestMount(t *testing.T, ctx context.Context, url string) (*Runtime, *Mount) {
+	t.Helper()
+	runtime, box := openTestRestBox(t, ctx, url)
+	return runtime, box.Mount()
+}
+
+func openTestRestBox(t *testing.T, ctx context.Context, url string) (*Runtime, *Box) {
 	t.Helper()
 	runtime, err := NewRest(BoxliteRestOptions{URL: url})
 	if err != nil {
@@ -262,5 +268,5 @@ func openTestMount(t *testing.T, ctx context.Context, url string) (*Runtime, *Mo
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = box.Close() })
-	return runtime, box.Mount()
+	return runtime, box
 }

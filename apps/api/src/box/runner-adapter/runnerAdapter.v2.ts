@@ -24,6 +24,10 @@ import { ResourceType } from '../enums/resource-type.enum'
 import { JobService } from '../services/job.service'
 import { RunnerCapabilityCacheService } from '../services/runner-capability-cache.service'
 import { BoxRepository } from '../repositories/box.repository'
+import { OrganizationService } from '../../organization/services/organization.service'
+import { OrganizationBoxLimitsService } from '../../organization/services/organization-box-limits.service'
+import { MAX_CPU_PER_BOX, MAX_MEMORY_PER_BOX_GB } from '../services/per-box-limits'
+import { runnerSupportsBoxResize } from '../utils/runner-box-operations'
 import {
   hasExtendedOutbound,
   supportsExtendedOutbound,
@@ -92,6 +96,23 @@ export class RunnerAdapterV2 implements RunnerAdapter {
   @Optional()
   @Inject(RunnerCapabilityCacheService)
   private readonly capabilityCache?: RunnerCapabilityCacheService
+
+  @Inject(OrganizationService)
+  private readonly organizationService: OrganizationService
+
+  @Inject(OrganizationBoxLimitsService)
+  private readonly organizationBoxLimits: OrganizationBoxLimitsService
+
+  private async bootLimits(box: Box) {
+    if (!runnerSupportsBoxResize(this.runner)) return undefined
+    const org = await this.organizationService.findOne(box.organizationId)
+    if (!org) throw new Error(`Organization ${box.organizationId} not found`)
+    const { maxCpuPerBox, maxMemoryPerBox } = await this.organizationBoxLimits.resolve(org)
+    return {
+      cpus: maxCpuPerBox > 0 ? Math.min(maxCpuPerBox, MAX_CPU_PER_BOX) : undefined,
+      memoryMib: maxMemoryPerBox > 0 ? Math.min(maxMemoryPerBox, MAX_MEMORY_PER_BOX_GB) * 1024 : undefined,
+    }
+  }
 
   constructor(
     private readonly boxRepository: BoxRepository,
@@ -511,6 +532,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       image,
       osUser: box.osUser,
       cpuQuota: box.cpu,
+      bootLimits: await this.bootLimits(box),
       gpuQuota: box.gpu,
       memoryQuota: memoryGiBOf(box),
       storageQuota: box.disk,
@@ -579,7 +601,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       this.runner.id,
       ResourceType.BOX,
       boxId,
-      { authToken, metadata, ...outboundJobFields(boxSnapshot) },
+      { authToken, metadata, bootLimits: await this.bootLimits(boxSnapshot), ...outboundJobFields(boxSnapshot) },
       { boxSnapshot },
     )
     return undefined

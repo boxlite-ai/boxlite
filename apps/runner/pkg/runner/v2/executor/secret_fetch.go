@@ -17,6 +17,7 @@ import (
 
 	"cloud.google.com/go/compute/metadata"
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/go-playground/validator/v10"
 )
@@ -25,6 +26,7 @@ import (
 // DTOs, whose secrets must continue to require inline values.
 type createBoxJobPayload struct {
 	dto.CreateBoxDTO
+	BootLimits       boxlite.RunnerBootLimits `json:"bootLimits"`
 	SecretCredential *struct {
 		Token     string    `json:"token"`
 		ExpiresAt time.Time `json:"expiresAt"`

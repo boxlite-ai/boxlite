@@ -738,6 +738,9 @@ impl NetworkRateLimit {
 /// Only modify these if you understand the security implications.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct AdvancedBoxOptions {
+    /// Resolved on the boot copy only. Never accepted in user options or exported.
+    #[serde(skip)]
+    pub(crate) boot_memory_limit_mib: Option<u32>,
     /// Linux capability policy for the container process.
     ///
     /// `None` means the caller left it unspecified. That's a distinct state
@@ -870,6 +873,7 @@ impl Clone for AdvancedBoxOptions {
     fn clone(&self) -> Self {
         Self {
             capabilities: self.capabilities.clone(),
+            boot_memory_limit_mib: self.boot_memory_limit_mib,
             security: self.security.clone(),
             isolate_mounts: self.isolate_mounts,
             health_check: self.health_check.clone(),

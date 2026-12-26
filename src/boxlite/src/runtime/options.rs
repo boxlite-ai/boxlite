@@ -391,10 +391,12 @@ pub(crate) fn default_native_max_cpus(initial_vcpus: u8) -> u8 {
         .min(64)
 }
 
-pub(crate) fn default_hotplug_mib(boot_mib: u32) -> u32 {
-    let target_ceiling = boot_mib
-        .saturating_mul(DEFAULT_MEMORY_CEILING_MULTIPLIER)
-        .min(DEFAULT_MEMORY_CEILING_CAP_MIB);
+fn hotplug_mib(boot_mib: u32, limit: Option<u32>) -> u32 {
+    let target_ceiling = limit.unwrap_or_else(|| {
+        boot_mib
+            .saturating_mul(DEFAULT_MEMORY_CEILING_MULTIPLIER)
+            .min(DEFAULT_MEMORY_CEILING_CAP_MIB)
+    });
     let raw_hotplug = target_ceiling.saturating_sub(boot_mib);
     (raw_hotplug / MEMORY_RESIZE_INCREMENT_MIB) * MEMORY_RESIZE_INCREMENT_MIB
 }
@@ -806,7 +808,7 @@ impl<S> CreateBoxOptions<S> {
         let boot_mib = self
             .memory_mib
             .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB);
-        default_hotplug_mib(boot_mib)
+        hotplug_mib(boot_mib, self.advanced.boot_memory_limit_mib)
     }
 
     #[allow(dead_code)]
@@ -4191,7 +4193,7 @@ mod tests {
         ];
         for (boot_mib, expected_hotplug) in cases {
             assert_eq!(
-                default_hotplug_mib(boot_mib),
+                hotplug_mib(boot_mib, None),
                 expected_hotplug,
                 "unexpected default_hotplug_mib for boot_mib={boot_mib}"
             );

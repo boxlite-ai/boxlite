@@ -1189,6 +1189,15 @@ for storage and lifecycle details.
 <details>
 <summary><b>Execution, files, metrics, networking, and SSH</b> · 16 routes</summary>
 
+Cloud reserves CPU and memory hotplug capacity at creation and each cold start
+using the organization's effective per-box limits, subject to platform limits.
+The reservation does not increase the allocation or its bill. Memory growth
+uses 128 MiB steps from boot RAM. Unset limits use the local Native defaults.
+After a plan upgrade, a target beyond the running VM's reservation returns
+`409 invalid_state`. Stop, resize, then start to pick up the new limits.
+A downgrade preserves existing allocations and permits reductions. Growth
+above the current plan returns `400 invalid_argument`.
+
 | Method   | Path                                                          | What it does                                            |
 | -------- | ------------------------------------------------------------- | ------------------------------------------------------- |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/resize`                     | Resizes CPU, memory, and/or root disk (or queries current allocation when empty) via a `RESIZE_BOX` runner job. |

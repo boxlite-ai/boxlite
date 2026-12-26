@@ -87,6 +87,21 @@ pub struct LiteBox {
 }
 
 impl LiteBox {
+    /// Apply the Runner's allocation limits only when starting a new VM.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub async fn start_for_runner(&self, cpus: u8, memory_mib: u32) -> BoxliteResult<()> {
+        let local = Arc::clone(&self.box_backend)
+            .as_any_arc()
+            .downcast::<box_impl::BoxImpl>()
+            .map_err(|_| {
+                boxlite_shared::BoxliteError::Unsupported("Runner requires a local Box".into())
+            })?;
+        local
+            .start_with_limits(Some(state::BootLimits { cpus, memory_mib }))
+            .await
+    }
+
     /// Check host-only restore provenance against this exact native identity.
     #[cfg(feature = "runner-internal")]
     #[doc(hidden)]

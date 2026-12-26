@@ -5,8 +5,6 @@ package executor
 
 import (
 	"context"
-	"encoding/json"
-	"io"
 	"log/slog"
 	"testing"
 
@@ -47,39 +45,24 @@ func TestExecutorResizeAndMountJobs(t *testing.T) {
 		resizeResult: boxlite.BoxResources{DiskSizeGB: 20, CPUs: &cpus, MemoryMiB: &mem},
 		mountResult:  boxlite.MountInfo{Target: "/mnt/data", ReadOnly: true, State: boxlite.MountMounted},
 	}
-	exec := &Executor{log: slog.New(slog.NewTextHandler(io.Discard, nil)), backend: stub}
-
-	resizePayload := `{"cpus":4,"memoryMib":2048,"diskSizeGb":20}`
-	meta, err := exec.executeJob(t.Context(), &apiclient.Job{
-		Id: "j1", Type: apiclient.JOBTYPE_RESIZE_BOX, ResourceType: "BOX", ResourceId: "box-1", Payload: &resizePayload,
-	})
-	if err != nil {
-		t.Fatalf("RESIZE_BOX failed: %v", err)
+	exec := &Executor{log: slog.Default(), backend: stub}
+	run := func(kind apiclient.JobType, payload string) any {
+		t.Helper()
+		meta, err := exec.executeJob(t.Context(), &apiclient.Job{Type: kind, ResourceType: "BOX", ResourceId: "box-1", Payload: &payload})
+		if err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		return meta
 	}
-	raw, _ := json.Marshal(meta)
-	var decoded map[string]any
-	_ = json.Unmarshal(raw, &decoded)
-	if stub.gotResizeBoxID != "box-1" || *stub.gotResizeOpts.CPUs != 4 || decoded["disk_size_gb"] != float64(20) {
-		t.Fatalf("unexpected resize result: opts=%+v meta=%+v", stub.gotResizeOpts, decoded)
+	res := run(apiclient.JOBTYPE_RESIZE_BOX, `{"cpus":4,"memoryMib":2048,"diskSizeGb":20}`).(map[string]any)
+	if stub.gotResizeBoxID != "box-1" || *stub.gotResizeOpts.CPUs != 4 || res["disk_size_gb"] != uint64(20) {
+		t.Fatalf("resize: %+v, %v", stub.gotResizeOpts, res)
 	}
-
-	mountPayload := `{"volumeId":"vol-1","mountPath":"/mnt/data","subpath":"team/app","readOnly":true}`
-	meta, err = exec.executeJob(t.Context(), &apiclient.Job{
-		Id: "j2", Type: apiclient.JOBTYPE_MOUNT_VOLUME, ResourceType: "BOX", ResourceId: "box-1", Payload: &mountPayload,
-	})
-	if err != nil {
-		t.Fatalf("MOUNT_VOLUME failed: %v", err)
+	mount := run(apiclient.JOBTYPE_MOUNT_VOLUME, `{"volumeId":"vol-1","mountPath":"/mnt/data","subpath":"team/app","readOnly":true}`).(map[string]any)
+	if stub.gotMountBoxID != "box-1" || stub.gotMountVol.VolumeId != "vol-1" || *stub.gotMountVol.Subpath != "team/app" || mount["state"] != "mounted" {
+		t.Fatalf("mount: %+v, %v", stub.gotMountVol, mount)
 	}
-	if stub.gotMountBoxID != "box-1" || stub.gotMountVol.VolumeId != "vol-1" || *stub.gotMountVol.Subpath != "team/app" || meta.(map[string]any)["state"] != "mounted" {
-		t.Fatalf("unexpected mount result: vol=%+v meta=%+v", stub.gotMountVol, meta)
-	}
-
-	unmountPayload := `{"mountPath":"/mnt/data","volumeId":"vol-1"}`
-	if _, err := exec.executeJob(t.Context(), &apiclient.Job{
-		Id: "j3", Type: apiclient.JOBTYPE_UNMOUNT_VOLUME, ResourceType: "BOX", ResourceId: "box-1", Payload: &unmountPayload,
-	}); err != nil {
-		t.Fatalf("UNMOUNT_VOLUME failed: %v", err)
-	}
+	run(apiclient.JOBTYPE_UNMOUNT_VOLUME, `{"mountPath":"/mnt/data","volumeId":"vol-1"}`)
 	if stub.gotUnmountBoxID != "box-1" || stub.gotUnmountPath != "/mnt/data" {
 		t.Fatalf("unexpected unmount args: box=%q path=%q", stub.gotUnmountBoxID, stub.gotUnmountPath)
 	}

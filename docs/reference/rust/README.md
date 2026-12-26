@@ -686,13 +686,14 @@ for disk-only export.
 #### Online memory resize
 
 Local Linux x86_64 native Boxes enable online memory resize automatically with an internal default ceiling of `min(boot_mib * 8, 32768)` MiB, rounded down to 128 MiB increments from boot RAM (for example, 512 MiB → 4096 MiB, 1024 MiB → 8192 MiB).
-When `memory_mib` is already at or above 32768 MiB, or leaves less than 128 MiB of headroom below 32768 MiB, the internal hotplug window is 0 (virtio-mem is not attached automatically, and explicit memory resize requests return `InvalidArgument`).
+When less than 128 MiB remains below the local ceiling, the Box keeps its boot RAM until the next cold start.
+Cloud uses the organization's effective single-Box limits at creation and cold start. A plan upgrade can require a restart to expand an existing VM's reservation.
 Use the [qualified BoxLite ELF kernel](../../../src/vmm/boot/README.md) and a guest agent with memory observation and container cgroup limit update support.
 
 A custom kernel without automatic memory onlining can still boot normally when there is no prior completed resize target to restore; calling `resize` with a `memory_mib` target returns `Unsupported`.
 
-The largest target is the default ceiling, and boot RAM is the smallest target.
-Targets are absolute VM totals in 128 MiB increments from boot RAM; targets above the ceiling or not aligned to 128 MiB increments return `InvalidArgument`.
+Targets below 128 MiB and misaligned online increments return `InvalidArgument`.
+For a valid target outside the running VM's range, `InvalidState` indicates that you can stop the Box, resize it, then start it again.
 
 This example uses a Box that boots with 512 MiB (default ceiling 4096 MiB).
 
@@ -1320,7 +1321,7 @@ pub struct BoxOptions {
     /// CPU allocation (default: 1); fractions require a Linux execution host
     pub cpus: Option<f64>,
 
-    /// Native vCPU ceiling, defaulting to the initial rounded count
+    /// Optional local Native vCPU ceiling. The default reserves up to eight host CPUs or the initial count, whichever is larger.
     pub max_cpus: Option<u8>,
 
     /// Memory in MiB (default: 1024)

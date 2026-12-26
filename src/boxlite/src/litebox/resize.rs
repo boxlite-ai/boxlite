@@ -23,7 +23,7 @@ pub struct ResizeOptions {
     /// Root disk capacity in binary GiB, from 1 through 1024; growth only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_size_gb: Option<u64>,
-    /// Total nominal VM memory in MiB, in 128 MiB increments from boot RAM up to the default online resize ceiling.
+    /// At least 128 MiB. Online targets use 128 MiB increments from boot RAM.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_mib: Option<u32>,
     /// CPU cores, including fractions, within the original vCPU ceiling.
@@ -45,10 +45,10 @@ impl ResizeOptions {
             crate::runtime::cpu_count::CpuCount::new(cpus)?;
         }
         if let Some(memory_mib) = self.memory_mib
-            && memory_mib == 0
+            && memory_mib < 128
         {
             return Err(BoxliteError::InvalidArgument(
-                "memory_mib must be greater than 0".into(),
+                "memory_mib must be at least 128".into(),
             ));
         }
         if let Some(size) = self.disk_size_gb
@@ -162,7 +162,7 @@ impl super::box_impl::BoxImpl {
         let boot_config = live.boot_config.as_ref().unwrap_or(&self.config);
         if let Some(cores) = options.cpus {
             let cpu = crate::runtime::cpu_count::CpuCount::new(cores)?;
-            self.validate_cpu_resize_for_options(&boot_config.options, cpu, true)?;
+            self.validate_cpu_resize(&boot_config.options, cpu, true)?;
         }
         let mut current = BoxResources::from_disk(
             &self.layout.disk_path(),
@@ -266,7 +266,7 @@ impl super::box_impl::BoxImpl {
 
         if let Some(cores) = options.cpus {
             let cpu = crate::runtime::cpu_count::CpuCount::new(cores)?;
-            self.validate_cpu_resize(cpu, false)?;
+            self.validate_cpu_resize(&self.config.options, cpu, false)?;
         }
         let disk_target = if let Some(disk_size_gb) = options.disk_size_gb {
             Some(

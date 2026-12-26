@@ -4,162 +4,104 @@
  */
 
 import { BadRequestException, ConflictException, NotImplementedException } from '@nestjs/common'
-import { BoxRuntimeOperationsService } from './box-runtime-operations.service'
+import { Organization } from '../../organization/entities/organization.entity'
+import { JobStatus, JobType } from '../dto/job.dto'
 import { BoxState } from '../enums/box-state.enum'
-import { BoxDesiredState } from '../enums/box-desired-state.enum'
-import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
-import { JobStatus, JobType, ResourceType } from '../dto/job.dto'
 import { RunnerState } from '../enums/runner-state.enum'
 import { BOX_RESIZE_CAPABILITY, RUNTIME_MOUNTS_CAPABILITY } from '../utils/runner-box-operations'
-import { Box } from '../entities/box.entity'
-import { Organization } from '../../organization/entities/organization.entity'
-import { VolumeState } from '../enums/volume-state.enum'
-import { Job } from '../entities/job.entity'
+import { BoxRuntimeOperationsService } from './box-runtime-operations.service'
 
-function makeBox(overrides: Partial<Box> = {}): Box {
-  const box = Object.assign(new Box('us', 'demo'), {
-    id: 'box-1',
-    organizationId: 'org-1',
+const org = { id: 'org-1' } as Organization
+const id = 'box-1'
+const target = '/mnt/data'
+const volume = { volumeId: 'vol-1', mountPath: target, readOnly: true }
+const mount = { source: '', managed_volume: volume.volumeId, target, read_only: true }
+
+function fixture(state = BoxState.STARTED, capabilities = [BOX_RESIZE_CAPABILITY, RUNTIME_MOUNTS_CAPABILITY]) {
+  const box = {
+    id,
+    organizationId: org.id,
     runnerId: 'runner-1',
-    state: BoxState.STARTED,
-    desiredState: BoxDesiredState.STARTED,
-    pending: false,
-    creationAdmission: BoxCreationAdmission.ADMITTED,
+    state,
+    desiredState: state,
     cpu: 2,
-    mem: 2,
     memoryMib: 2048,
-    disk: 10,
-    volumes: [],
-  })
-  return Object.assign(box, overrides)
-}
-
-function createFixture(box: Box, runnerCaps = [BOX_RESIZE_CAPABILITY, RUNTIME_MOUNTS_CAPABILITY]) {
-  const createdJobs: Array<{ type: JobType; payload: any }> = []
-  const qb = {
-    update: jest.fn().mockReturnThis(),
-    set: jest.fn().mockReturnThis(),
-    where: jest.fn().mockReturnThis(),
-    execute: jest.fn().mockResolvedValue({}),
+    disk: 20,
+    volumes: [] as (typeof volume)[],
   }
   const manager = {
-    findOne: jest.fn().mockResolvedValue(box),
-    findOneBy: jest.fn().mockResolvedValue({
-      id: box.runnerId,
-      state: RunnerState.READY,
-      apiVersion: '2',
-      draining: false,
-      capabilities: runnerCaps,
+    findOne: () => box,
+    findOneBy: () => ({ id: box.runnerId, state: RunnerState.READY, capabilities }),
+    exists: () => false,
+    createQueryBuilder: () => ({
+      update: jest.fn().mockReturnThis(),
+      set: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      execute: jest.fn(),
     }),
-    exists: jest.fn().mockResolvedValue(false),
-    createQueryBuilder: jest.fn().mockReturnValue(qb),
   }
-  const completedJob = new Job({
-    id: 'job-1',
-    type: JobType.RESIZE_BOX,
-    status: JobStatus.COMPLETED,
-    runnerId: 'runner-1',
-    resourceType: ResourceType.BOX,
-    resourceId: box.id,
-  })
-  const jobService = {
-    createJob: jest.fn(async (_m, type, _r, _rt, _rid, payload) => {
-      createdJobs.push({ type, payload })
-      completedJob.type = type
-      return completedJob
-    }),
-    notifyRunner: jest.fn().mockResolvedValue(undefined),
-    waitJobCompletion: jest.fn().mockResolvedValue(completedJob),
-  }
+  const jobs: { type: JobType; payload: unknown }[] = []
+  const result = { status: JobStatus.COMPLETED, getResultMetadata: jest.fn() }
   const service = new BoxRuntimeOperationsService(
-    { transaction: jest.fn((cb: (m: typeof manager) => Promise<any>) => cb(manager)) } as never,
-    { findOneByIdOrName: jest.fn().mockResolvedValue(box), assertCommerciallyAdmitted: jest.fn() } as never,
-    jobService as never,
+    { transaction: (run: (m: typeof manager) => unknown) => run(manager) } as never,
+    { findOneByIdOrName: () => box, assertCommerciallyAdmitted: jest.fn() } as never,
     {
-      validateVolumes: jest
-        .fn()
-        .mockResolvedValue(new Map([['my-vol', { id: 'vol-uuid-1', name: 'my-vol', state: VolumeState.READY }]])),
+      createJob: jest.fn((_manager, type, _runner, _resource, _id, payload) => {
+        jobs.push({ type, payload })
+        return { id: 'job-1' }
+      }),
+      notifyRunner: jest.fn(),
+      waitJobCompletion: () => result,
     } as never,
-    { resolve: jest.fn() } as never,
+    { validateVolumes: () => new Map([['my-vol', { id: volume.volumeId }]]) } as never,
+    {} as never,
     { assertOrganizationIsNotSuspended: jest.fn() } as never,
-    { resolve: jest.fn().mockResolvedValue({ maxCpuPerBox: 8, maxMemoryPerBox: 16, maxDiskPerBox: 100 }) } as never,
+    { resolve: () => ({ maxCpuPerBox: 8, maxMemoryPerBox: 16, maxDiskPerBox: 100 }) } as never,
   )
-  return { service, org: { id: 'org-1' } as Organization, jobService, completedJob, createdJobs }
+  return { box, jobs, result, service }
 }
 
 describe('BoxRuntimeOperationsService', () => {
-  it('handles empty query, rejects disk shrink, and enqueues RESIZE_BOX', async () => {
-    const { service, org, jobService, completedJob, createdJobs } = createFixture(makeBox({ disk: 20 }))
-    expect(await service.resizeBox('box-1', org, {})).toEqual({ disk_size_gb: 20, cpus: 2, memory_mib: 2048 })
-    await expect(service.resizeBox('box-1', org, { disk_size_gb: 10 })).rejects.toBeInstanceOf(BadRequestException)
-    expect(jobService.createJob).not.toHaveBeenCalled()
-
-    completedJob.resultMetadata = JSON.stringify({ cpus: 4, memory_mib: 4096, disk_size_gb: 30 })
-    const res = await service.resizeBox('box-1', org, { cpus: 4, memory_mib: 4096, disk_size_gb: 30 })
-    expect(createdJobs).toEqual([{ type: JobType.RESIZE_BOX, payload: { cpus: 4, memoryMib: 4096, diskSizeGb: 30 } }])
-    expect(res).toEqual({ disk_size_gb: 30, cpus: 4, memory_mib: 4096 })
+  it('allows reductions after downgrade and rejects further growth', async () => {
+    const { service, box, jobs } = fixture()
+    Object.assign(box, { cpu: 16, memoryMib: 32768, disk: 110 })
+    await expect(service.resizeBox(id, org, { cpus: 12 })).resolves.toMatchObject({ cpus: 12 })
+    await expect(service.resizeBox(id, org, { memory_mib: 32896 })).rejects.toBeInstanceOf(BadRequestException)
+    expect(jobs).toEqual([{ type: JobType.RESIZE_BOX, payload: { cpus: 12 } }])
   })
 
-  it('returns 501 when runner lacks box-resize capability', async () => {
-    const { service, org } = createFixture(makeBox(), [])
-    await expect(service.resizeBox('box-1', org, { cpus: 4 })).rejects.toBeInstanceOf(NotImplementedException)
+  it('enqueues only valid changes and returns the actual allocation', async () => {
+    const { service, result, jobs } = fixture()
+    expect(await service.resizeBox(id, org, {})).toEqual({ disk_size_gb: 20, cpus: 2, memory_mib: 2048 })
+    await expect(service.resizeBox(id, org, { disk_size_gb: 10 })).rejects.toBeInstanceOf(BadRequestException)
+    const request = { cpus: 4, memory_mib: 4096, disk_size_gb: 30 }
+    const actual = { ...request, disk_size_gb: 31 }
+    result.getResultMetadata.mockReturnValue(actual)
+    expect(await service.resizeBox(id, org, request)).toEqual(actual)
+    expect(jobs).toEqual([{ type: JobType.RESIZE_BOX, payload: { cpus: 4, memoryMib: 4096, diskSizeGb: 30 } }])
+    const old = fixture(BoxState.STARTED, [])
+    await expect(old.service.resizeBox(id, org, request)).rejects.toBeInstanceOf(NotImplementedException)
   })
 
-  it('validates and enqueues MOUNT_VOLUME, rejecting host source and duplicate target', async () => {
-    const { service, org, completedJob, createdJobs } = createFixture(makeBox())
-    await expect(service.addMount('box-1', org, { source: '/host', target: '/data' })).rejects.toBeInstanceOf(
-      BadRequestException,
-    )
-
-    completedJob.resultMetadata = JSON.stringify({ state: 'mounted' })
-    const info = await service.addMount('box-1', org, {
-      managed_volume: 'my-vol',
-      target: '/mnt/data/',
-      sub_path: 'team/app',
-      read_only: true,
-    })
-    expect(createdJobs).toEqual([
-      {
-        type: JobType.MOUNT_VOLUME,
-        payload: { volumeId: 'vol-uuid-1', mountPath: '/mnt/data', subpath: 'team/app', readOnly: true },
-      },
-    ])
-    expect(info).toEqual({
-      source: '',
-      managed_volume: 'vol-uuid-1',
-      sub_path: 'team/app',
-      target: '/mnt/data',
-      read_only: true,
-      state: 'mounted',
-    })
-
-    const dup = createFixture(makeBox({ volumes: [{ volumeId: 'vol-1', mountPath: '/mnt/data' }] }))
-    await expect(
-      dup.service.addMount('box-1', dup.org, { managed_volume: 'my-vol', target: '/mnt/data' }),
-    ).rejects.toBeInstanceOf(ConflictException)
+  it('rejects host and duplicate mounts and resolves a named volume', async () => {
+    const { service, jobs, box, result } = fixture()
+    await expect(service.addMount(id, org, { source: '/host', target })).rejects.toBeInstanceOf(BadRequestException)
+    const input = { managed_volume: 'my-vol', target: `${target}/`, sub_path: 'team/app', read_only: true }
+    result.getResultMetadata.mockReturnValue({ state: 'mounted' })
+    expect(await service.addMount(id, org, input)).toEqual({ ...mount, sub_path: 'team/app', state: 'mounted' })
+    box.volumes.push(volume)
+    await expect(service.addMount(id, org, input)).rejects.toBeInstanceOf(ConflictException)
+    expect(jobs).toEqual([{ type: JobType.MOUNT_VOLUME, payload: { ...volume, subpath: 'team/app' } }])
   })
 
-  it('lists, gets (null when missing), and removes mounts', async () => {
-    const box = makeBox({
-      state: BoxState.STOPPED,
-      desiredState: BoxDesiredState.STOPPED,
-      volumes: [{ volumeId: 'vol-uuid-1', mountPath: '/mnt/data', readOnly: true }],
-    })
-    const { service, org, createdJobs } = createFixture(box)
-    const expected = {
-      source: '',
-      managed_volume: 'vol-uuid-1',
-      target: '/mnt/data',
-      read_only: true,
-      state: 'configured',
-    }
-    expect(await service.listMounts('box-1', 'org-1')).toEqual([expected])
-    expect(await service.getMount('box-1', 'org-1', '/mnt/data')).toEqual(expected)
-    expect(await service.getMount('box-1', 'org-1', '/missing')).toBeNull()
-
-    await service.removeMount('box-1', org, '/mnt/data')
-    expect(createdJobs).toEqual([
-      { type: JobType.UNMOUNT_VOLUME, payload: { mountPath: '/mnt/data', volumeId: 'vol-uuid-1' } },
-    ])
+  it('lists, looks up and removes configured mounts', async () => {
+    const { service, box, jobs } = fixture(BoxState.STOPPED)
+    box.volumes.push(volume)
+    const expected = { ...mount, state: 'configured' }
+    expect(await service.listMounts(id, org.id)).toEqual([expected])
+    expect(await service.getMount(id, org.id, target)).toEqual(expected)
+    expect(await service.getMount(id, org.id, '/missing')).toBeNull()
+    await service.removeMount(id, org, target)
+    expect(jobs).toEqual([{ type: JobType.UNMOUNT_VOLUME, payload: { mountPath: target, volumeId: volume.volumeId } }])
   })
 })

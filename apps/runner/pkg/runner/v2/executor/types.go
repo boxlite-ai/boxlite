@@ -5,9 +5,12 @@
 
 package executor
 
+import boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+
 type StartBoxPayload struct {
-	AuthToken *string           `json:"authToken,omitempty"`
-	Metadata  map[string]string `json:"metadata,omitempty"`
+	BootLimits boxlite.RunnerBootLimits `json:"bootLimits"`
+	AuthToken  *string                  `json:"authToken,omitempty"`
+	Metadata   map[string]string        `json:"metadata,omitempty"`
 }
 
 type ResizeBoxPayload struct {

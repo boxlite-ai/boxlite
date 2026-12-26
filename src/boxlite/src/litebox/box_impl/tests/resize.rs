@@ -617,9 +617,17 @@ async fn resize_cpus_accepts_a_new_target_after_partial_failure() {
             ..Default::default()
         })
     };
-    for bad in [0.0, 1.5, 4.001] {
-        assert!(resize(bad).await.is_err());
+    assert!(resize(1.5).await.is_err());
+    for bad in [0.0, 65.0] {
+        assert!(matches!(
+            resize(bad).await,
+            Err(BoxliteError::InvalidArgument(_))
+        ));
     }
+    assert!(matches!(
+        resize(4.001).await,
+        Err(BoxliteError::InvalidState(_))
+    ));
     assert!(gate.cpu.lock().writes.is_empty());
     let stale = f.inner.state.read().clone();
     let result = resize(4.0).await.unwrap();
@@ -979,28 +987,26 @@ async fn resize_rejects_other_engines_and_supports_stopped_offline_resize() {
         fixture.bx.resize(Default::default()).await,
         Err(BoxliteError::Unsupported(_))
     ));
-    let paused_fixture = self::fixture(GuestGate::new(), VmmKind::Native).await;
-    // Mark paused directly in DB to confirm Paused returns InvalidState (409).
-    let mut paused = paused_fixture
-        .inner
-        .runtime
-        .box_manager
-        .update_box(paused_fixture.inner.id())
-        .unwrap();
-    paused.set_status(crate::BoxStatus::Paused);
-    paused_fixture
-        .inner
-        .runtime
-        .box_manager
-        .save_box(paused_fixture.inner.id(), &paused)
-        .unwrap();
+    let paused = self::fixture(GuestGate::new(), VmmKind::Native).await;
+    let manager = &paused.inner.runtime.box_manager;
+    let mut state = manager.update_box(paused.inner.id()).unwrap();
+    state.set_status(crate::BoxStatus::Paused);
+    manager.save_box(paused.inner.id(), &state).unwrap();
     assert!(matches!(
-        paused_fixture.bx.resize(Default::default()).await,
+        paused.bx.resize(Default::default()).await,
         Err(BoxliteError::InvalidState(_))
     ));
     // Stop a fresh Native box cleanly and perform offline multi-dim resize.
     let fixture = self::fixture(GuestGate::new(), VmmKind::Native).await;
     fixture.inner.stop().await.unwrap();
+    let small = crate::ResizeOptions {
+        memory_mib: Some(127),
+        ..Default::default()
+    };
+    assert!(matches!(
+        fixture.bx.resize(small).await,
+        Err(BoxliteError::InvalidArgument(_))
+    ));
     let offline = fixture
         .bx
         .resize(crate::ResizeOptions {
@@ -1584,13 +1590,11 @@ async fn memory_resize_accepts_aligned_endpoints_and_rejects_invalid_targets() {
 
     for target in [BOOT_MEMORY - 128, BOOT_MEMORY + 1, MAX_MEMORY + 128] {
         let result = fixture.bx.resize(request(target)).await;
-        assert!(
-            matches!(
-                &result,
-                Err(BoxliteError::InvalidArgument(msg)) if msg.contains(&MAX_MEMORY.to_string())
-            ),
-            "target {target} MiB returned {result:?}"
-        );
+        if target == BOOT_MEMORY + 1 {
+            assert!(matches!(result, Err(BoxliteError::InvalidArgument(_))));
+        } else {
+            assert!(matches!(result, Err(BoxliteError::InvalidState(_))));
+        }
         assert_eq!(memory.set_calls.load(Ordering::SeqCst), 0);
     }
     let state = fixture
@@ -2024,9 +2028,7 @@ async fn memory_resize_rejects_boot_memory_at_or_above_default_ceiling_cap() {
         .await
         .unwrap();
     assert_eq!(query.disk_size_gb, 10);
-    assert_eq!(query.memory_mib, None);
-
-    // Target resize returns InvalidArgument explaining the 32768 MiB ceiling cap.
+    assert_eq!(query.memory_mib, Some(32768));
     let err = fixture
         .bx
         .resize(crate::ResizeOptions {
@@ -2036,8 +2038,8 @@ async fn memory_resize_rejects_boot_memory_at_or_above_default_ceiling_cap() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, BoxliteError::InvalidArgument(msg) if msg.contains("32768")),
-        "expected InvalidArgument mentioning 32768, got {err:?}"
+        matches!(&err, BoxliteError::InvalidState(msg) if msg.contains("32768")),
+        "expected online limit conflict, got {err:?}"
     );
 }
 
@@ -2264,8 +2266,8 @@ async fn memory_resize_restore_rejects_persisted_target_above_default_ceiling_an
             .await
             .unwrap_err();
     assert!(
-        matches!(&err, BoxliteError::InvalidArgument(msg) if msg.contains("4224") && msg.contains("4096")),
-        "expected InvalidArgument for persisted 4224 MiB above 4096 MiB ceiling, got {err:?}"
+        matches!(&err, BoxliteError::InvalidState(msg) if msg.contains("4224") && msg.contains("4096")),
+        "expected conflict for persisted 4224 MiB above 4096 MiB ceiling, got {err:?}"
     );
     assert_eq!(memory.set_calls.load(Ordering::SeqCst), 0);
 
