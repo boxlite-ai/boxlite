@@ -1,5 +1,7 @@
 //! RestRuntime — implements RuntimeBackend for the REST API.
 
+mod secrets;
+
 use std::sync::Arc;
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
@@ -748,6 +750,7 @@ mod tests {
     use crate::runtime::options::{PortProtocol, PortSpec};
 
     mod runtime_mounts;
+    mod secrets;
 
     #[test]
     fn remote_runtime_rejects_host_port_publication_with_tunnel_guidance() {

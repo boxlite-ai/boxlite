@@ -14,6 +14,7 @@ use crate::runtime::images::ImageBackend;
 use crate::runtime::options::{BoxArchive, BoxliteOptions, CreateBoxOptions, SecretBindings};
 use crate::runtime::registries::RegistryBackend;
 use crate::runtime::rt_impl::{LocalRuntime, RuntimeImpl};
+use crate::runtime::secrets::{SecretBackend, SecretHandle};
 use crate::runtime::signal_handler::install_signal_handler;
 use crate::runtime::types::BoxInfo;
 use crate::runtime::volumes::VolumeBackend;
@@ -80,6 +81,7 @@ pub struct BoxliteRuntime {
     /// Organization domains — `Some` only for REST, like `auth_backend`.
     /// Surfaced via `domains()`.
     domain_backend: Option<Arc<dyn crate::runtime::domains::DomainBackend>>,
+    secret_backend: Option<Arc<dyn SecretBackend>>,
     /// Direct handle to the local `RuntimeImpl` for crate-internal unit tests.
     #[cfg(test)]
     local_impl: Option<Arc<RuntimeImpl>>,
@@ -149,6 +151,7 @@ impl BoxliteRuntime {
             auth_backend: None,
             registry_backend: None,
             domain_backend: None,
+            secret_backend: None,
             #[cfg(test)]
             local_impl,
         }
@@ -186,6 +189,7 @@ impl BoxliteRuntime {
         let domain_backend =
             Arc::clone(&rest_runtime) as Arc<dyn crate::runtime::domains::DomainBackend>;
         let checkpoint_backend = Arc::clone(&rest_runtime) as Arc<dyn CheckpointBackend>;
+        let secret_backend = Arc::clone(&rest_runtime) as Arc<dyn SecretBackend>;
         Ok(Self {
             backend: rest_runtime,
             checkpoint_backend: Some(checkpoint_backend),
@@ -194,6 +198,7 @@ impl BoxliteRuntime {
             auth_backend: Some(auth_backend),
             registry_backend: Some(registry_backend),
             domain_backend: Some(domain_backend),
+            secret_backend: Some(secret_backend),
             #[cfg(test)]
             local_impl: None,
         })
@@ -602,6 +607,17 @@ impl BoxliteRuntime {
         }
     }
 
+    /// Manage named organization secrets. Embedded runtimes only accept inline secrets.
+    pub fn secrets(&self) -> BoxliteResult<SecretHandle> {
+        let backend = self.secret_backend.as_ref().ok_or_else(|| {
+            BoxliteError::Unsupported(
+                "secret_store_not_supported: organization secrets require a hosted runtime".into(),
+            )
+        })?;
+        backend.check_secret_store()?;
+        Ok(SecretHandle::new(Arc::clone(backend)))
+    }
+
     /// Get a handle for the organization's domains.
     ///
     /// Returns a [`DomainHandle`](crate::DomainHandle) that lists the domains
@@ -725,6 +741,15 @@ mod tests {
             err.to_string().contains("remove-on-stop is incompatible"),
             "unexpected message: {err}"
         );
+    }
+
+    #[test]
+    fn secrets_are_unsupported_on_a_local_runtime() {
+        let (runtime, _dir) = local_runtime();
+        assert!(matches!(
+            runtime.secrets(),
+            Err(BoxliteError::Unsupported(_))
+        ));
     }
 
     /// A local runtime pulls with the logins in its options; it has no

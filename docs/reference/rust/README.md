@@ -16,6 +16,7 @@ The Rust SDK is the core implementation of BoxLite. It provides async-first APIs
 - [Runtime Management](#runtime-management)
   - [BoxliteRuntime](#boxliteruntime)
   - [ImageHandle](#imagehandle)
+  - [SecretHandle](#secrethandle)
   - [RegistryHandle](#registryhandle)
   - [CheckpointHandle](#checkpointhandle)
   - [CheckpointOptions](#checkpointoptions)
@@ -99,7 +100,7 @@ let runtime = BoxliteRuntime::default_runtime();
 | `default_runtime` | `fn default_runtime() -> &'static Self` | Get/create global singleton |
 | `try_default_runtime` | `fn try_default_runtime() -> Option<&'static Self>` | Get global if initialized |
 | `init_default_runtime` | `fn init_default_runtime(options: BoxliteOptions) -> BoxliteResult<()>` | Initialize global with options |
-| `create` | `async fn create(&self, options: CreateBoxOptions<impl Into<CreateSecret>>, name: Option<String>) -> BoxliteResult<LiteBox>` | Create a new box |
+| `create` | `async fn create(&self, options: CreateBoxOptions<impl Into<SecretBindings>>, name: Option<String>) -> BoxliteResult<LiteBox>` | Create a new box |
 | `get` | `async fn get(&self, id_or_name: &str) -> BoxliteResult<Option<LiteBox>>` | Get box by ID or name |
 | `get_info` | `async fn get_info(&self, id_or_name: &str) -> BoxliteResult<Option<BoxInfo>>` | Get box info without handle |
 | `list_info` | `async fn list_info(&self) -> BoxliteResult<Vec<BoxInfo>>` | List all boxes |
@@ -107,6 +108,7 @@ let runtime = BoxliteRuntime::default_runtime();
 | `metrics` | `async fn metrics(&self) -> RuntimeMetrics` | Get runtime-wide metrics |
 | `remove` | `async fn remove(&self, id_or_name: &str, force: bool) -> BoxliteResult<()>` | Remove box completely |
 | `images` | `fn images(&self) -> BoxliteResult<ImageHandle>` | The images this runtime can boot from; never fails |
+| `secrets` | `fn secrets(&self) -> BoxliteResult<SecretHandle>` | Manage [organization secrets](#secrethandle) on a hosted runtime |
 | `checkpoints` | `fn checkpoints(&self) -> CheckpointHandle` | Get the handle for managed checkpoints |
 
 Box names match exactly. If a box ID starts with `c4`, you can still create or
@@ -192,6 +194,40 @@ images.create_alias(&detail.name, "verified", &detail.versions[0].digest).await?
 images.delete_alias(&detail.name, "verified").await?;
 let logins = images.registries()?.list().await?;
 ```
+
+### SecretHandle
+
+Use `runtime.secrets()?` on an authenticated hosted runtime. The handle uses
+the credential's organization. An embedded runtime returns `Unsupported`.
+Use HTTPS for the REST endpoint. Only loopback tests can use HTTP.
+
+```rust
+use boxlite::{BoxOptions, Secret};
+
+let secrets = runtime.secrets()?;
+let saved = secrets.create(&Secret {
+    name: "service".into(),
+    value: std::env::var("SERVICE_TOKEN")?,
+    hosts: vec!["api.example.org".into()],
+    headers: Some([("Authorization".into(), "Bearer {value}".into())].into()),
+    placeholder: "<BOXLITE_SECRET:service>".into(),
+}).await?;
+let _policies = secrets.list().await?;
+let options = BoxOptions::default().with_secret_reference(saved.name);
+let worker = runtime.create(options, None).await?;
+```
+
+- `create(&Secret)` requires `write:secrets` and returns a `SecretIdentity` with the immutable ID and name. A duplicate name returns `AlreadyExists`.
+- `list()` requires `read:secrets` and returns `Vec<SecretMetadata>` in server order. Each entry includes ID, name, hosts, header templates and placeholder. Neither result includes the value.
+- `secrets.remove(&saved.id).await?` requires `write:secrets` and a hyphenated UUID. A stopped Box retains its reference, so removal returns `InvalidState` until all consumers are destroyed.
+
+Each request has a 30-second timeout and a 16 MiB response limit. Listing
+fails without partial results if a cursor repeats or the operation exceeds
+1,000 pages, 64 MiB of JSON or five minutes. After a lost create response,
+check the list before retrying.
+
+Binding by name needs no list request. Only bind
+[trusted hosts](../configuration.md#secrets) that keep injected headers private.
 
 ### RegistryHandle
 
@@ -1335,8 +1371,8 @@ pub struct BoxOptions {
 ```
 
 `BoxOptions.secrets` accepts inline `Secret` values directly. On a hosted
-runtime, call `with_secret_reference(name)` once for each saved organization
-secret. Both `create` and `get_or_create` accept the result. Each call appends
+runtime, call `with_secret_reference(name)` once for each saved
+[organization secret](#secrethandle). Both `create` and `get_or_create` accept the result. Each call appends
 a reference in order and the SDK sends the entries together when creating the Box.
 
 ```rust

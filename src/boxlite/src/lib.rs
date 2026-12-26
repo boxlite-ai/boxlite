@@ -46,7 +46,7 @@ pub use portal::GuestSession;
 pub use runtime::{
     AuthHandle, BoxliteRuntime, CheckpointHandle, CheckpointInfo, CheckpointKind,
     CheckpointOptions, CheckpointState, Domain, DomainHandle, DomainList, DomainTarget,
-    ImageHandle, Principal,
+    ImageHandle, Principal, SecretHandle, SecretIdentity, SecretMetadata,
 };
 
 pub use boxlite_shared::BoxByteStream;
