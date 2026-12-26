@@ -457,6 +457,9 @@ transaction. Key and membership caches are cleared and notification sockets
 leave those organization rooms only after commit. A shared default organization
 and its other members' keys remain; the existing fallback-owner rule still applies.
 
+A member can also [lose a permission](../../../../apps/api/README.md#permissions-a-member-loses), through another role or a
+change to theirs. The keys that hold it are deleted in the transaction that changes the role.
+
 Removal events capture membership identifiers before deleting the entity,
 because TypeORM clears its primary columns during removal.
 
@@ -484,7 +487,7 @@ A model account that one person connected for their own agents in one organizati
 | ------ | ---- | ----- |
 | `id` | `uuid` | primary key, default `gen_random_uuid()`; stays when the person connects the account again |
 | `org_id` | `uuid` | references `organization`, cascades |
-| `user_id` | `character varying` | the person; (`org_id`, `user_id`, `provider`) is unique |
+| `user_id` | `character varying` | the person; (`org_id`, `user_id`, `provider`) is unique. Linking this sign-in into another deletes the row |
 | `provider` | `text` | `chatgpt` \| `openai` |
 | `credential` | `text` | encrypted; starts with the ID of the key that encrypted it |
 | `status` | `text` | `connected` \| `expired` |

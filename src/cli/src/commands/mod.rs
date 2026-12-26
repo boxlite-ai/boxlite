@@ -22,6 +22,7 @@ pub mod pull;
 pub mod restart;
 pub mod rm;
 pub mod run;
+pub mod secret;
 pub mod serve;
 pub mod signal;
 pub mod ssh;

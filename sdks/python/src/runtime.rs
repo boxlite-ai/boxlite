@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use boxlite::experimental::{ExperimentalFeatures, RuntimeBuilder};
+use boxlite::telemetry::Sdk;
 use boxlite::{BoxArchive, BoxliteOptions, BoxliteRuntime};
 use pyo3::prelude::*;
 
@@ -10,6 +11,7 @@ use crate::images::PyImageHandle;
 use crate::info::PyBoxInfo;
 use crate::metrics::PyRuntimeMetrics;
 use crate::options::{PyBoxOptions, PyBoxliteRestOptions, PyOptions};
+use crate::secrets::PySecretHandle;
 use crate::util::map_err;
 use crate::volumes::PyVolumeHandle;
 
@@ -28,6 +30,7 @@ impl PyBoxlite {
         // Executable-owned logging init (the library no longer auto-installs a subscriber).
         let _ = boxlite::init_logging_for(&core_opts.home_dir);
         let runtime = RuntimeBuilder::new(core_opts)
+            .with_sdk(Sdk::Python)
             .with_features(features)
             .build()
             .map_err(map_err)?;
@@ -43,7 +46,7 @@ impl PyBoxlite {
         // subscriber). The default runtime uses `BoxliteOptions::default()`, so
         // we mirror its home_dir for the log location.
         let _ = boxlite::init_logging_for(&BoxliteOptions::default().home_dir);
-        let runtime = BoxliteRuntime::default_runtime();
+        let runtime = BoxliteRuntime::default_runtime_for(Sdk::Python);
         Ok(Self {
             runtime: Arc::new(runtime.clone()),
         })
@@ -63,7 +66,7 @@ impl PyBoxlite {
     ///     runtime = boxlite.Boxlite.rest(opts)
     #[staticmethod]
     fn rest(options: PyBoxliteRestOptions) -> PyResult<Self> {
-        let runtime = BoxliteRuntime::rest(options.into()).map_err(map_err)?;
+        let runtime = BoxliteRuntime::rest_for(options.into(), Sdk::Python).map_err(map_err)?;
         Ok(Self {
             runtime: Arc::new(runtime),
         })
@@ -73,7 +76,7 @@ impl PyBoxlite {
     fn init_default(options: PyOptions) -> PyResult<()> {
         let core_opts = options.into_core()?;
         let _ = boxlite::init_logging_for(&core_opts.home_dir);
-        BoxliteRuntime::init_default_runtime(core_opts).map_err(map_err)
+        BoxliteRuntime::init_default_runtime_for(core_opts, Sdk::Python).map_err(map_err)
     }
 
     #[pyo3(signature = (options, name=None))]
@@ -206,6 +209,12 @@ impl PyBoxlite {
         Ok(PyDomainHandle {
             handle: Arc::new(handle),
         })
+    }
+
+    /// Manage the organization's named secrets on a hosted runtime.
+    #[getter]
+    fn secrets(&self) -> PyResult<PySecretHandle> {
+        self.runtime.secrets().map(PySecretHandle).map_err(map_err)
     }
 
     /// Remove a box by ID or name.

@@ -6,10 +6,13 @@ import { Cron, CronExpression } from '@nestjs/schedule'
 import { createHash, randomBytes } from 'node:crypto'
 import { DataSource, type EntityManager } from 'typeorm'
 import { OnAsyncEvent } from '../common/decorators/on-async-event.decorator'
+import type { TransactionalEvent } from '../common/events/transactional.event'
 import { SealingKeys } from '../common/utils/sealed'
 import { TypedConfigService } from '../config/typed-config.service'
 import { OrganizationEvents } from '../organization/constants/organization-events.constant'
 import type { OrganizationUserRemovedEvent } from '../organization/events/organization-user-removed.event'
+import { UserEvents } from '../user/constants/user-events.constant'
+import type { UserLinkedEvent } from '../user/events/user-linked.event'
 import { CredentialRefused, FIRST_CLIENT_ID, OPENAI_API, OpenAiClient, type SignInAttempt } from './openai.client'
 
 export type Person = { organizationId: string; userId: string }
@@ -198,20 +201,28 @@ export class AgentAccountsService {
 
   @OnAsyncEvent({ event: OrganizationEvents.USER_REMOVED })
   async handleUserRemoved(event: OrganizationUserRemovedEvent): Promise<void> {
-    const who = { organizationId: event.organizationId, userId: event.userId }
-    const people = [who.organizationId, who.userId]
+    const people = [event.organizationId, event.userId]
     // The membership may still be there. The lock makes a sign-in that ends now wait, and then find it gone.
     await event.entityManager.query(
       'SELECT 1 FROM organization_user WHERE "organizationId" = $1 AND "userId" = $2 FOR UPDATE',
       people,
     )
-    await event.entityManager.query('DELETE FROM agent_account_attempt WHERE org_id = $1 AND user_id = $2', people)
-    const [rows] = await event.entityManager.query(
-      'DELETE FROM agent_account WHERE org_id = $1 AND user_id = $2 RETURNING *',
-      people,
-    )
+    await this.forget(event, 'org_id = $1 AND user_id = $2', people)
+  }
+
+  /** The memberships have moved by now, so a sign-in that ends meanwhile is not saved. */
+  @OnAsyncEvent({ event: UserEvents.LINKED })
+  async handleUserLinked(event: UserLinkedEvent): Promise<void> {
+    await this.forget(event, 'user_id = $1', [event.userId])
+  }
+
+  /** Deletes accounts with the caller's transaction, and ends their sessions once it is committed. */
+  private async forget(event: TransactionalEvent, where: string, values: string[]): Promise<void> {
+    await event.entityManager.query(`DELETE FROM agent_account_attempt WHERE ${where}`, values)
+    const [rows] = await event.entityManager.query(`DELETE FROM agent_account WHERE ${where} RETURNING *`, values)
     event.afterCommit(async () => {
-      for (const row of rows) await this.endSession(who, row.provider, row)
+      for (const row of rows)
+        await this.endSession({ organizationId: row.org_id, userId: row.user_id }, row.provider, row)
     })
   }
 

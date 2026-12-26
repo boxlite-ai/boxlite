@@ -63,6 +63,7 @@ async fn restart(final_status: &'static str) -> (std::process::Output, Vec<&'sta
     let home = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("boxlite"));
     cmd.env_clear()
+        .env("BOXLITE_TELEMETRY", "off")
         .env("HOME", home.path())
         .arg("--home")
         .arg(home.path())

@@ -15,7 +15,7 @@ import { Dialog, DialogDescription, DialogTitle, DialogTrigger } from '@/compone
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Switch } from '@/components/ui/switch'
 import { BoxPriceSummary } from './BoxPriceSummary'
-import { BoxSecrets, useBoxSecrets } from './BoxSecrets'
+import { BoxSecrets, useBoxSecrets, type Choice as BoxSecretChoice } from './BoxSecrets'
 import { RoutePath } from '@/enums/RoutePath'
 import { useCreateBoxMutation } from '@/hooks/mutations/useCreateBoxMutation'
 import { useConfig } from '@/hooks/useConfig'
@@ -533,9 +533,11 @@ export const CreateBoxDialog = ({
   children,
   open: controlledOpen,
   onOpenChange,
+  onCloseAutoFocus,
   onCreated,
   prefillVolume,
   prefillImage,
+  prefillSecret,
 }: {
   className?: string
   /**
@@ -546,6 +548,7 @@ export const CreateBoxDialog = ({
   children?: ReactNode
   open?: boolean
   onOpenChange?: (open: boolean) => void
+  onCloseAutoFocus?: () => void
   onCreated?: (box: Box) => void
   /**
    * Volume id to pre-mount at /data. The API takes a name too and resolves
@@ -556,6 +559,8 @@ export const CreateBoxDialog = ({
   prefillVolume?: string
   /** Image reference to start from, as the Images page hands it over from a row. */
   prefillImage?: string
+  /** The Secrets page mounts a fresh open dialog for each selected row. */
+  prefillSecret?: BoxSecretChoice
 }) => {
   const navigate = useNavigate()
   const [internalOpen, setInternalOpen] = useState(false)
@@ -573,7 +578,8 @@ export const CreateBoxDialog = ({
     if (open && selectedOrganization?.id) void refreshLimits({ cancelRefetch: false })
   }, [open, selectedOrganization?.id, refreshLimits])
   const createBoxMutation = useCreateBoxMutation()
-  const secrets = useBoxSecrets(open)
+  const secrets = useBoxSecrets(open, prefillSecret)
+  const secretPicker = <BoxSecrets key={JSON.stringify([secrets.org, secrets.write])} selection={secrets} />
   const { data: availableVolumes = [] } = useVolumesQuery()
   const { data: catalogImages = [] } = useImagesQuery()
 
@@ -819,7 +825,7 @@ export const CreateBoxDialog = ({
     <Dialog open={open} onOpenChange={setOpen}>
       {children && <DialogTrigger asChild>{children}</DialogTrigger>}
 
-      <DialogContent className={cn('sm:max-w-[760px]', className)}>
+      <DialogContent className={cn('sm:max-w-[760px]', className)} onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader>
           <DialogTitle data-replay-label="New Box">New Box</DialogTitle>
           <DialogDescription className="sr-only">Create a Box for your agent.</DialogDescription>
@@ -911,6 +917,8 @@ export const CreateBoxDialog = ({
               </div>
             </div>
           </div>
+
+          {prefillSecret && secretPicker}
 
           {/* size — pulled out of a collapsed "Advanced Options" whose only
               content was ever these three numbers. What a box can do and what
@@ -1065,7 +1073,7 @@ export const CreateBoxDialog = ({
             )}
           </fieldset>
 
-          <BoxSecrets key={JSON.stringify([secrets.org, secrets.write])} selection={secrets} />
+          {!prefillSecret && secretPicker}
 
           {/* volumes — the only moment a box and a volume can be connected:
               there is no attach/detach endpoint, so a running box can never

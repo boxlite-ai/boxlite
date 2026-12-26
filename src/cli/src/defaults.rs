@@ -8,4 +8,4 @@ pub const LOCAL_SERVE_PORT: u16 = 8100;
 pub const LOCAL_SERVE_HOST: &str = "127.0.0.1";
 
 /// REST API URL authentication commands use when no server is configured.
-pub const DEFAULT_REST_URL: &str = "https://api.boxlite.ai";
+pub use boxlite::runtime::constants::CLOUD_API_ORIGIN as DEFAULT_REST_URL;

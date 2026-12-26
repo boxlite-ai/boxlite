@@ -271,6 +271,8 @@ concurrency:
 
 env:
   BOXLITE_DEPS_STUB: '1'
+  # CI runs of the built clients stay out of usage reports.
+  BOXLITE_TELEMETRY: 'off'
   STAGE: ${{ inputs.stage || 'dev' }}
   RELEASE_TAG: ${{ inputs.tag || '' }}
 

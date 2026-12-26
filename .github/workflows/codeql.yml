@@ -33,7 +33,7 @@ concurrency:
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || matrix.runner }}
     permissions:
       # Required to upload code scanning results.
       security-events: write

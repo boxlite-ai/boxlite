@@ -308,6 +308,9 @@ API at boot. The key reaches the API on both deploy paths: SST declares
 `OIDC_ACCOUNT_LINK_SECRET` as a secret that defaults to empty, and mdeploy
 fetches it from the stage's optional API group.
 
+The call moves memberships and API keys. It deletes the folded user's
+[agent accounts](../../api/README.md#agent-accounts), which the person connects again.
+
 ### The Action's part
 
 The Post-Login Action looks at every interactive BoxLite browser login, through

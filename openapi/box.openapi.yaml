@@ -1917,6 +1917,7 @@ paths:
         agent's own history. An item keeps its id across reads, so a client
         replaces the items it holds with the ones it reads again. A page may
         hold fewer items than asked for, or none, and still have a next page.
+        Each page also tells how the turns of its items stand.
         The Box must be running: this read never starts one and does not count
         as activity.
       parameters:
@@ -1932,6 +1933,9 @@ paths:
                 items:
                   - {id: "msg_02:call_7", turn_id: msg_01, parent_id: null, type: tool_call, status: completed, text: null, tool: {name: shell, kind: execute, title: cargo test, input: {command: cargo test}, output: ok, changes: []}, plan: null, error: null, truncated: false}
                   - {id: msg_01, turn_id: msg_01, parent_id: null, type: user_message, status: completed, text: Run the tests, tool: null, plan: null, error: null, truncated: false}
+                turns:
+                  - {id: msg_05, status: queued, text: Then fix them, error: null}
+                  - {id: msg_01, status: cancelled, text: null, error: null}
                 next_page_token: null
         "400": {$ref: "#/components/responses/AgentBadRequest"}
         "401": {$ref: "#/components/responses/AgentUnauthorized"}
@@ -3378,10 +3382,29 @@ components:
 
     AgentItemPage:
       type: object
-      required: [items, next_page_token]
+      required: [items, turns, next_page_token]
       properties:
         items: {type: array, items: {$ref: "#/components/schemas/AgentItem"}}
+        turns:
+          type: array
+          description: |
+            The turns of these items, newest first, without one that an earlier
+            page listed. The newest page starts with the turns that still wait.
+          items: {$ref: "#/components/schemas/AgentTurnSummary"}
         next_page_token: {type: [string, 'null']}
+
+    AgentTurnSummary:
+      type: object
+      required: [id, status, text, error]
+      properties:
+        id: {type: string, description: The turn_id of its items}
+        status:
+          description: |
+            Unknown when this page cannot tell. A turn that waits for a person
+            is running; read the agent state for its requests.
+          $ref: "#/components/schemas/AgentTurnStatus"
+        text: {type: [string, 'null'], description: 'The message of a queued turn, which is not an item yet'}
+        error: {type: [string, 'null'], description: Why a failed turn failed}
 
     AgentItem:
       type: object

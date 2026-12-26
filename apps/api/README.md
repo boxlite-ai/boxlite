@@ -137,6 +137,26 @@ and drops a unique schema, requires a loopback database host, and skips without
 `DB_HOST`. It exercises the production authorization guard and repository queries;
 JWT identity setup, rate limiting, and Redis transport use test doubles.
 
+### Permissions a member loses
+
+A key keeps its own permissions, so it is deleted when its owner loses one of them. This happens when an owner of the
+organization gives a member another role, edits a role, or deletes one.
+
+For example, Ben and Cara both have the role Dev, and an owner removes `write:boxes` from it:
+
+| Member | Other roles | Result |
+| --- | --- | --- |
+| Ben | None | Every API key of Ben's that holds `write:boxes` is deleted, even if it holds other permissions too |
+| Cara | Ops, which has `write:boxes` | Cara's API keys stay |
+
+When anyone loses `write:boxes`, the organization's [Box keys](#agent-model-relay) are deleted too.
+
+- `PERMISSIONS_UNASSIGNED` carries the lost permissions of one member. Listeners delete keys in the transaction that changes
+  the role, so a failure changes nothing. Caches clear after the commit, within the [limits below](#request-metadata-caches).
+- Role edits and deletions in one organization wait for each other. Otherwise two at once could each count on the other role.
+- **Limit:** a key can still be missed if a role is edited while its owner's roles change, or while the key is created.
+- **Older keys:** keys that outlived a role edit made by an earlier API version stay. Delete them on the API Keys page.
+
 ## Organization suspension
 
 Organization access caches organization records as JSON for 30 minutes in Redis,
@@ -361,6 +381,7 @@ How an account is kept:
 - **Renewal:** `credential()` locks the row, because each refresh token works once. If OpenAI's answer is lost, the account becomes `expired`.
 - **Refusal:** after a `401` the token is renewed once. If the new one is refused too, the account becomes `expired`. A `403` is a policy or region limit, so the account stays.
 - **Leaving:** a person who leaves the organization loses the account in the same transaction. A sign-in that was still running is not saved.
+- **Linked sign-ins:** when one sign-in is linked into another, its accounts are deleted, because they are encrypted for the old user ID. The person connects again and starts new agents, while their BoxLite API keys keep working.
 - **Audit:** connecting and removing an account are recorded as `create` and `delete` of an `agent_account`.
 
 To replace the encryption key without asking anyone to connect again:
@@ -400,8 +421,7 @@ Teammates can open the Box, so they can use the account through its agent, and c
 - `AgentModelService.issueKey` ties a key to one person's account and replaces the Box's earlier key. Only its hash is stored.
 - Removing the account deletes its keys, so connecting again does not bring a copied key back. An account that only expired keeps them.
 - Asking to delete a Box ends its key at once.
-- When anyone leaves the organization, or is given a role without `write:boxes`, all its keys are deleted. Its agents get no more replies and have to be started again.
-- Editing or deleting a role deletes no keys. To end them after that, remove the account and connect it again.
+- When anyone leaves the organization or [loses `write:boxes`](#permissions-a-member-loses), all its keys are deleted. Its agents get no more replies and have to be started again.
 - An API version from before the relay does not delete keys. After rolling back to one, empty `agent_model_key` before updating again.
 
 How a request is passed on:

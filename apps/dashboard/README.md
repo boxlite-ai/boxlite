@@ -24,7 +24,7 @@ On phones, select a Box to fill the workspace and close it to return to the same
 | Work in a running Box | Choose **Terminal** in the panel or use the shortcut in the list |
 | Resume work | Choose **Start** or **Recover** when available |
 | Stop, checkpoint or delete a Box | Open its actions menu |
-| Get setup help | Open **Quickstart** in the profile menu |
+| Get setup help | Choose **Quickstart** beside the Boxes heading or in the profile menu |
 
 Choose **Copy name** to copy a Box name without opening the Box.
 Each successful copy keeps the check mark visible for 1.3 seconds, even when you copy the same name again.
@@ -150,6 +150,7 @@ It also checks Escape, focus return and accessibility in the open drawer at 375p
 At 375px, it waits for populated Checkpoints, Images, registries, image details, Quickstart, Applet, members and invitations before running axe.
 
 At 320px, it checks both Audit views, Applet details, provider sign-in, billing usage and history, and the profile menu.
+At 320px and 1280px, it checks that member details fit and that you can reach Referrals and all four Privacy switches.
 
 At the same width, it checks sign-in failures, account-switch failures and the static sign-in error page.
 The error page must ignore query text, load without scripts and expose a keyboard-accessible return link.
@@ -420,7 +421,9 @@ identity and organization. Browser storage never decides the entry page.
 
 ### Product analytics preferences
 
-Open **Management → Organization → Settings → Privacy Preferences** at `/dashboard/settings?tab=settings` to change the defaults for new and existing accounts.
+Open the profile menu and choose **Privacy** at `/dashboard/user/privacy`. On a phone, tap your avatar to open the menu.
+The bookmark `/dashboard/settings?tab=settings` redirects to the same page.
+
 Each switch shows the signed-in account's choice, which also applies to organizations the account created.
 
 | Switch | Default | What turning it off does |
@@ -986,6 +989,9 @@ server's result.
 
 ### Coupon links
 
+The bookmark `/dashboard/billing/wallet` opens `/dashboard/billing?tab=wallet`.
+It discards the query and fragment so opening a bookmark cannot submit a coupon.
+
 Share `https://<console>/redeem?code=CODE` to hand out a coupon. The `/redeem`
 route opens `/dashboard/billing?tab=wallet&code=CODE`. Signed-out visitors sign
 in first, and the sign-in return path keeps the query.
@@ -1291,17 +1297,23 @@ can be removed but not given another role. The member whose personal
 organization this is has no remove action, because the API refuses that
 removal.
 
-The Management navigation's Organization entry opens two tabs. General shows the editable
-name and copyable ID. Member combines members and outgoing invitations in one
-table, with Member, Invited, and Expired statuses. Owners can invite, remove members,
-and cancel invitations. Expired invitations offer Remove (with confirmation) and
-Resend. Resending creates a new invitation with the same permissions and the current
-default lifetime, then removes the expired record. Creation failure preserves the
-old row; cleanup failure reports that the new invitation exists and refreshes both
-rows, so the owner can remove the expired one. The old link remains unusable.
+**Management → Organization** opens two tabs. **General** shows the name and ID in Organization details.
+Eligible owners can also see [Referrals](#referral-links).
+
+**Members** lists members and outgoing invitations with Member, Invited, and Expired statuses.
+Below 768px, each entry stacks the email, status and role, plus the sender and expiration for invitations.
+Resizing keeps the same page, open action menu and keyboard focus.
+
+Owners can invite people, remove members and cancel invitations.
+Expired invitations offer **Remove** with confirmation and **Resend**.
+Resending creates an invitation with the same permissions and the current default lifetime, then removes the expired record.
+
+If creation fails, the old row stays.
+If cleanup fails, the Console confirms the new invitation and shows both rows so the owner can remove the expired one.
+The old link remains unusable.
+
 Use the organization switcher below the BoxLite name to change organizations.
-The Member tab can be bookmarked at
-`/dashboard/settings?tab=member`; older `/dashboard/members` links redirect there.
+Bookmark **Members** at `/dashboard/settings?tab=member`. Older `/dashboard/members` links redirect there.
 
 ## Accepting an invitation opens the organization
 
@@ -1312,9 +1324,9 @@ cancelled, or mismatched invitations show an error and keep the current organiza
 
 Email links are the only console entry for accepting invitations; there is no
 personal invitation list or pending-count badge. Successful acceptance refreshes
-the organization list, switches to the joined organization, and opens its Member tab.
+the organization list, switches to the joined organization, and opens its Members tab.
 Existing emailed URLs remain valid. Opening `/dashboard/user/invitations` without
-an invitation ID redirects to the current organization's Member tab without accepting anything.
+an invitation ID redirects to the current organization's Members tab without accepting anything.
 
 The new selection is saved only after membership validation succeeds. If switching
 fails, acceptance still succeeds. The page explains that joining succeeded and
@@ -1616,7 +1628,8 @@ The current destination keeps its route highlight, including on nested pages.
 
 Use **Boxes** to return to the list. When the sidebar is closed, the BoxLite logo opens the list.
 
-Open the profile menu for theme options, Quickstart, Docs, Discord, account switching and sign out.
+Open the profile menu for [Privacy](#product-analytics-preferences), theme options, the search shortcut,
+Agent accounts when enabled, Quickstart, Docs, Discord, account switching and sign out.
 Use the arrow keys to move through the menu, then press Enter to choose System, Light or Dark.
 
 The lock identifies Secrets and the key identifies API Keys.
@@ -1729,30 +1742,33 @@ Leave the maximum blank to inherit Commerce, or use zero to pause new workers.
 Other Boxes consume the same commercial account allowance. Repository limits are
 not exposed. GitHub owns job logs; use existing Box tools for worker inspection.
 
-**Connects** (`/dashboard/ci/connects`) uses a registry-style table for GitHub accounts;
-owners can connect a personal account or organization.
-Each connection has a quiet **Update** action beside its trash control.
-It edits private-repository permission on the existing verified binding; changing
-GitHub account identity still requires authorization. A changed policy refreshes
-the listener catalog. Delivered jobs continue and original cleanup remains available;
-workers awaiting JIT configuration may be retired under the new policy.
-Public repositories authorized for the App are enabled by default. **Allow private
-repositories** additionally permits installed private repositories; it starts unchecked. For Organization accounts,
-BoxLite automatically creates or synchronizes its dedicated GitHub runner group;
-users do not repeat the setting in GitHub. The existing inventory wake performs
-this asynchronously; the connection remains provisioning until remote policy and
-repository membership pass readback. A GitHub failure retries with the saved
-desired policy. Failed API saves retain the dialog and checkbox, and successful
-saves refresh only the original organization.
+On **GitHub connections** (`/dashboard/ci/connects`), owners can connect a personal account or organization.
+Choose **Update** beside the trash control to edit private repository access for a verified connection.
+Changing the GitHub account requires authorization.
+
+A policy change refreshes the listener catalog.
+Delivered jobs continue, and the original cleanup remains available.
+BoxLite may retire workers awaiting JIT configuration under the new policy.
+
+The App enables authorized public repositories by default.
+Select **Allow private repositories** to include installed private repositories. The checkbox starts unchecked.
+
+For organization accounts, BoxLite creates or synchronizes the dedicated GitHub runner group automatically.
+The inventory wake handles this in the background, so users can skip configuring the group in GitHub.
+Provisioning continues until BoxLite verifies remote policy and repository membership.
+
+After a GitHub failure, BoxLite retries with the saved policy.
+Failed API saves retain the dialog and checkbox.
+Successful saves refresh only the original organization.
 
 Deleting a connection requires confirmation and waits for the server before removing
 the row. It stops new admissions, cancels stored unfinished authorizations for that
 matching CI App plus every unfinished browser grant in this BoxLite organization, and preserves running-worker cleanup and the shared capacity setting.
 A new verified connection can reconnect later. Switching BoxLite organizations
 does not redirect an in-flight delete. Legacy Organization `?tab=ci` links and
-successful browser authorization lead to Connects. `start:mock` includes synthetic
+successful browser authorization lead to GitHub connections. `start:mock` includes synthetic
 JIT Boxes and deletable connections for local presentation checks.
-Neither CI page has a manual Refresh control. Connects fetches on entry and after
+Neither CI page has a manual Refresh control. The GitHub connections tab fetches on entry and after
 successful additions/updates/deletions; it does not poll the connection list.
 
 **How to run a job** follows the stable CI page description as an underlined button that opens
@@ -1772,16 +1788,22 @@ needed; existing workflow triggers remain unchanged.
 
 **Try a test workflow** optionally expands a complete manual test with default-branch
 instructions. **Troubleshooting** explains queueing, trigger and execution problems,
-and links to Connects for repository authorization or Runners for capacity.
+and links to GitHub connections for repository authorization or Runners for capacity.
 The guide has no repository selector or duplicate authorization inventory.
 Connection errors stay local and do not block reading or copying the configuration.
 Copying does not dispatch a job; results and logs remain in GitHub Actions.
 
-In `start:mock`, open the workflow guide next to the CI page description. Use Connects
+In `start:mock`, open the workflow guide next to the CI page description. Use GitHub connections
 to inspect the installed repositories and private repository policy.
-The empty Runners page checks owner-visible connection settings before choosing
-its next step. No connections leads to **Set up GitHub**, which opens Connects in a new tab and preserves the current guide; existing
-connections keep **No active runners** and show a collapsible **Configure a workflow** section, with repository checks still required. The empty inventory embeds the same copyable runner diff as the side sheet. No-connection owners see the existing new-tab Connects entry beside that diff. Loading, error, member and unavailable states retain their existing feedback. See [inline setup](docs/ci-inline-setup/README.md).
+The empty Runners page checks the connections visible to the owner.
+
+- Without a connection, **Set up GitHub** opens **GitHub connections** in a new tab and preserves the guide.
+- With connections, **No active runners** includes a collapsible **Configure a workflow** section. Repository checks still apply.
+
+The empty inventory shows the same copyable runner diff as the side sheet.
+Owners without a connection can open GitHub connections beside the diff.
+See [inline setup](docs/ci-inline-setup/README.md).
+
 Loading, permission uncertainty, members without owner access, failed reads
 (including failed refreshes of cached empty data), and disabled CI have distinct
 messages. They never imply that GitHub is connected or disconnected.
@@ -1800,7 +1822,7 @@ temporary Cancel beside it. Failures release the button for retry, and browser
 restoration invalidates late start results. After login, the
 normal CI page opens an account dialog using shared AsciiButton, form dialogs and thin-line
 icons. OAuth-visible personal/owner choices show **Install**, **Connect**, or a
-green Check for an existing connection. The Connects table contains only
+green Check for an existing connection. The GitHub connections table contains only
 connections and has no redundant Status column. Switch account is clickable text
 beside Signed in as; it cancels the unfinished grant and forces GitHub's account
 picker. Committed connections remain intact. Closing, Escape, Back and browser
@@ -1862,13 +1884,18 @@ sequenceDiagram
     Note over D,A: Browser metadata never grants binding authority
 ```
 
-Browser connect recovery keeps routing metadata after an ambiguous network failure;
-**Retry authorization status** reads the existing grant without exchanging the OAuth
-code again. A late response can clear only its own attempt. Opening Back to Connects
-in another tab preserves the current grant. If browser storage cannot select the
-original BoxLite organization, the callback retains the result and offers an explicit
-retry. A failed cancellation offers **Discard local authorization** with a warning
-that the server grant may remain active until expiry.
+Browser connect recovery keeps routing metadata after an ambiguous network failure.
+**Retry authorization status** reads the existing grant without exchanging the OAuth code again.
+A late response can clear only its own attempt.
+
+| When you choose **Back to GitHub connections** | What happens |
+| --- | --- |
+| During initial verification | Leaving in the same tab requests cancellation. |
+| After a verification failure or during a status retry | The tab keeps the unfinished attempt so you can recover it. |
+| In a new tab | The original tab keeps the grant. |
+
+If browser storage cannot select the original BoxLite organization, the callback retains the result and offers a retry.
+If cancellation fails in GitHub connections, **Discard local authorization** warns that the server grant may remain active until expiry.
 
 A recovered pending connection checks authorization status once per second until
 GitHub completes it or the browser grant expires. Closing the dialog or switching
@@ -1880,7 +1907,7 @@ later Runners page keeps Previous available so the user can return to loaded row
 
 ### CI repository access
 
-Expand an installed account in Connect GitHub, or a connected row in Connects,
+Expand an installed account in Connect GitHub, or a connected row in GitHub connections,
 to view repositories authorized for its original Personal or Org App. Lists load
 one page on demand and show both Public and Private repositories, independently
 of CI eligibility. The Update dialog shows only the installed repository total,
@@ -1950,7 +1977,9 @@ Images and Private registries offer Retry on an initial failure. A failed refres
 
 Keep transport details out of messages and disable local filters until data arrives.
 
-Resource tables retain a minimum readable width in narrow desktop containers. Boxes keep the sticky header and records in one scrolling region so horizontal scrolling cannot misalign columns. Member tables use a wider minimum for owner-only invitation columns.
+Resource tables retain a minimum readable width in narrow desktop containers.
+The Boxes table keeps the sticky header and records in one scrolling region so horizontal scrolling cannot misalign columns.
+The Members table stacks fields below 768px without replacing the focused row.
 
 Boxes, Volumes, Domains, and API Keys use the same request-state distinction. First-request failures offer Retry instead of an empty inventory. Background refresh errors retain loaded records, and an active retry disables its recovery button. Domain permission messages remain separate from request failures.
 
@@ -1989,7 +2018,9 @@ Owners edit the concurrency limit in a centered modal. Numeric text stays editab
 
 ### CI GitHub connection management
 
-Connects filters account names locally and uses the shared table, empty, loading and retry states. Refresh failures retain existing connections. Repository details expand within the account row, and policy updates use the themed checkbox and form dialog. Failed updates retain the draft; pending mutations remain scoped to the original organization. The callback recovery screen keeps the same authorization and storage-recovery behavior with aligned typography and buttons.
+The GitHub connections tab filters account names locally and uses the shared table, empty, loading and retry states. Refresh failures retain existing connections. Repository details expand within the account row, and policy updates use the themed checkbox and form dialog.
+
+Failed updates retain the draft; pending mutations remain scoped to the original organization. The callback recovery screen keeps the same authorization and storage-recovery behavior with aligned typography and buttons.
 
 Mock previews support `?preview=ci-empty` and `?preview=ci-repositories`; the latter includes enough repositories to exercise paging. These fixtures run only with dashboard mocking enabled and do not change production APIs.
 
@@ -2135,8 +2166,8 @@ Switching validates membership without changing the current permission context,
 saves the session, then performs a full document navigation. This discards in-memory
 query state and connections. Resource lists retain their section without query/hash;
 Box, Image and App details return to their lists. In Applet, the destination shows
-the selected organization's Apps or its access request page. Settings and billing switches land on
-Boxes, avoiding a destination that may require permissions the new member lacks.
+the selected organization's Apps or its access request page. Switching from Organization, Privacy or Billing opens
+Boxes unless you are [redeeming a coupon](#coupon-links) in Wallet.
 Non-list pages ask before discarding edits or terminal connections. Running Boxes
 continue running. This conservative route warning is not general form-dirty tracking;
 list-page modal editors already block access to the header.
@@ -2151,16 +2182,15 @@ the completed link in browser history.
 | Join organization | Accept once → refresh memberships → select organization → open Members | Check the invited address if acceptance fails. If only selection fails, use the organization switcher |
 
 GitHub CI authorization callbacks save the authenticated
-user’s organization session before returning to Connects, including attempts started
+user’s organization session before returning to GitHub connections, including attempts started
 before the session selection rollout. Storage failure keeps a retry action on the callback.
 
 ### Referral links
 
-In **Organization → General**, the organization's policy determines whether
-the Console shows a referral link and how it generates the link.
-If a link appears, you can choose a sharing channel and copy the full URL.
-The total below the link counts organizations that signed up through your
-organization's referrals. If the total fails to load, you can retry it and
+Owners of ambassador organizations can open **Organization → General → Referrals**
+to choose a sharing channel and copy the full URL.
+The total counts organizations referred across all channels.
+If the total fails to load, you can retry it and
 still copy the link.
 
 ### Local organization review
@@ -2204,7 +2234,7 @@ membership is confirmed. If access cannot be confirmed, choose an organization.
 Invitations, email verification, App permissions and details use delayed status
 in the workspace.
 
-GitHub authorization keeps **Back to Connects** available while the request runs.
+GitHub authorization keeps **Back to GitHub connections** available while the request runs.
 Account checks retain their request timeouts, and admitted Console sessions stay
 mounted during background refreshes.
 
@@ -2345,35 +2375,79 @@ Owners can cancel from Billing Overview or the Plans current-plan card using one
 
 ## Organization secrets
 
-Open **Infrastructure → Secrets** to manage credentials for the selected organization.
-Members with `read:secrets` can see names, allowed hosts and request header names.
+Open **Resources → Secrets** for the selected organization.
+
+Members with `read:secrets` can inspect routing details. Members with `write:secrets`
+can create secrets and delete those they can see. System administrators have both permissions.
+
+### Create a secret
+
+Choose **Create secret** and search by provider, service or host. When the organization
+has no secrets, members with both permissions can choose a shortcut or **Browse all 19 providers**.
+
+- **Provider preset** — Check the allowed host and request header shown in the form.
+  Paste the API key, token or other requested credential into **Secret value**.
+- **Custom secret** — Enter the value and at least one trusted host, one per line.
+  You can edit the first header, which defaults to `Authorization` and `Bearer {value}`.
+  **Add header** opens a blank row.
+
+Use a distinct name for each header and
+exactly one literal `{value}` per template, with no other braces.
+
+Use 1–64 ASCII letters, digits, hyphens or underscores for the name. Names
+like `registry-pull` and `registry_pull` conflict in the same organization.
+
+Choose **Create secret** to save. The value stays hidden after saving.
+The dashboard clears your draft when you choose **Back**, close the form,
+save or switch organizations.
+
+### HTTPS service presets
+
+Each preset replaces an existing header on HTTPS requests to its allowed host.
+Use the HTTP drivers listed below for databases. Native database connections
+and AWS request signing fall outside these presets.
+
+The six shortcuts cover OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter and GitHub.
+The full chooser also includes the services below.
+
+| Service | Allowed host | Enter | Request header |
+| --- | --- | --- | --- |
+| [AWS Bedrock Runtime](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html) | `bedrock-runtime.us-east-1.amazonaws.com` | Bedrock API key for US East (N. Virginia) | `Authorization: Bearer {value}` |
+| [Discord](https://docs.discord.com/developers/reference) | `discord.com` | Bot token | `Authorization: Bot {value}` |
+| [Google Cloud Storage](https://docs.cloud.google.com/storage/docs/getting-bucket-metadata) | `storage.googleapis.com` | OAuth access token | `Authorization: Bearer {value}` |
+| [Google Sheets](https://developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets/get) | `sheets.googleapis.com` | OAuth access token | `Authorization: Bearer {value}` |
+| [Hugging Face Hub](https://huggingface.co/docs/hub/en/security-tokens) | `huggingface.co` | Access token | `Authorization: Bearer {value}` |
+| [MongoDB Atlas Administration API](https://www.mongodb.com/docs/atlas/configure-api-access/) | `cloud.mongodb.com` | OAuth access token | `Authorization: Bearer {value}` |
+| [MySQL via PlanetScale HTTP](https://github.com/planetscale/database-js) | `<region>.connect.psdb.cloud` or `<provider>.connect.psdb.cloud` | Username and password | `Authorization: Basic {value}` |
+| [OpenTelemetry OTLP/HTTP](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/extension/bearertokenauthextension/README.md) | Your trusted HTTPS collector | Bearer token | `Authorization: Bearer {value}` |
+| [Postgres via Neon HTTP](https://github.com/neondatabase/serverless) | `api.<region>.<cloud>.neon.tech` | Postgres connection URI | `Neon-Connection-String: {value}` |
+| [Qdrant Cloud](https://qdrant.tech/documentation/cloud/cluster-access/) | `<cluster-id>.<region>.<provider>.cloud.qdrant.io` | Database API key | `api-key: {value}` |
+| [Slack Web API](https://docs.slack.dev/apis/web-api/) | `slack.com` | Access token | `Authorization: Bearer {value}` |
+| [Twilio](https://www.twilio.com/docs/usage/requests-to-twilio) | `api.twilio.com` | API key SID and secret | `Authorization: Basic {value}` |
+| [Weights & Biases](https://docs.coreweave.com/products/wandb/ref/python) | `api.forge.coreweave.com` | API key only | `Authorization: Basic {value}` |
+
+For PlanetScale, Neon, Qdrant and OpenTelemetry, enter one exact hostname
+without a scheme, port, path or wildcard. Choose a trusted collector that
+accepts bearer tokens. The collector controls its response and could echo
+the credential back to the Box.
+
+For Basic authentication, enter the original credentials. The dashboard
+encodes the ASCII `username:password` pair locally in Base64 before saving.
+Twilio uses the key SID as the username and Weights & Biases uses `api`.
+
+For Cloud Storage, Sheets and Atlas, enter an OAuth access token.
+The form rejects JSON keys. BoxLite does not refresh expired tokens.
+
+### Inspect or delete a secret
+
 Press **/** to search the current page by name or any allowed host. The search
-stays active when you change pages. A provider icon identifies a single matching
-host. Select a row to see all hosts, the immutable ID, request header templates
-and guest placeholder. System
-administrators can manage organization secrets with the same access as the API.
+stays active across pages. A provider icon identifies a single matching host.
 
-With `write:secrets`, choose **Create secret** and select OpenAI, Anthropic,
-Gemini, DeepSeek, OpenRouter or GitHub. Check the destination, paste your key
-or token and save.
+Select a row to see all hosts, request header templates, the guest placeholder
+and the immutable ID.
 
-**Advanced settings** shows the header template.
-Use **Back** to discard the draft and choose another template.
-
-Keep the suggested name or give it a name of 1–64 ASCII
-letters, digits, hyphens or underscores, such as `registry-pull_2`. The Dashboard
-asks you to correct spaces anywhere in the name before submitting. Names such
-as `registry-pull` and `registry_pull` conflict within the same organization.
-
-For other endpoints, choose **Custom secret**. Enter the value in the masked field
-and supply at least one trusted host and one header.
-
-For example, a template of
-`Bearer {value}` on the `Authorization` header applies the credential on matching hosts.
-Each template takes one literal `{value}`.
-
-Closing the form, creating the secret or
-switching organizations clears the draft. Saved records show routing metadata.
+**Copy variable name** copies only the environment variable
+name, such as `BOXLITE_SECRET_OPENAI`.
 
 To remove a secret, open the row menu, choose **Delete** and confirm the name.
 A Box that references the secret prevents removal, even while stopped. Destroy the
@@ -2388,28 +2462,34 @@ mock stores routing metadata and discards the entered credential value.
 
 ### Use saved secrets in New Box
 
-Choose **Add secret** to search the loaded names and hosts. Use **Load more secrets**
-for later pages. Check the secrets this Box needs and choose **Done**.
+With `read:secrets` and `write:boxes`, choose **New Box** on a secret’s row.
+The form shows that secret and its hosts above **Size**.
 
-Use **Remove** to undo a selection. With nothing selected, the request omits `secrets`.
+Choose **Remove** to undo the selection. With nothing selected, the request
+omits `secrets`.
 
-Readers with write access can choose **Create new secret** without leaving New Box.
+Choose **Add secret** in New Box to search loaded names and hosts.
+Use **Load more secrets** for later pages. Check the secrets you need and choose **Done**.
+
+Readers with `write:secrets` can also choose **Create new secret**.
 Saving selects the new secret and stores it in the organization even if you cancel
 the Box or creation fails. Switching organizations clears the selection.
 
-The API resolves names when creating the Box. Any process in that Box can use
-the credential on its allowed hosts.
+The API resolves names when creating the Box. A reused name can select a
+different credential or different hosts. Any process in the Box can use the
+credential on its allowed hosts.
 
-For example, with `openai`, set
-`OPENAI_API_KEY="$BOXLITE_SECRET_OPENAI"` for a client that requires an API key.
-This variable holds a placeholder.
+The guest variable holds a placeholder. For example, with the `openai` preset,
+set `OPENAI_API_KEY="$BOXLITE_SECRET_OPENAI"` for a client that requires an API key.
 
-The proxy replaces an existing Authorization
-header on HTTPS requests to `api.openai.com`. See the
+The client must send the configured `Authorization` header. The proxy replaces its
+value only on HTTPS requests to `api.openai.com`. See the
 [injection rules](../../docs/reference/configuration.md#secrets).
 
 Provider icons come from @lobehub/icons-static-svg 1.107.0 under the
-[MIT license](public/providers/LICENSE.txt).
+[MIT license](public/providers/LICENSE.txt) and Simple Icons 16.41.0 under
+[CC0](src/assets/templates/SIMPLE-ICONS-LICENSE.txt). Slack and Twilio use
+Simple Icons 11.15.0 under the same CC0 license.
 
 ## Agents preview
 

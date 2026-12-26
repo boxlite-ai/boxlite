@@ -537,6 +537,18 @@ impl PySecret {
     }
 }
 
+impl From<PySecret> for boxlite::Secret {
+    fn from(secret: PySecret) -> Self {
+        Self {
+            placeholder: secret.get_placeholder(),
+            name: secret.name,
+            hosts: secret.hosts,
+            value: secret.value,
+            headers: secret.headers,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum PyCreateSecret {
     Inline(PySecret),
@@ -871,15 +883,7 @@ impl TryFrom<PyBoxOptions> for CreateBoxOptions {
         for entry in py_opts.secrets {
             match entry {
                 PyCreateSecret::Named(name) => options.secrets.push_reference(name),
-                PyCreateSecret::Inline(s) => options.secrets.push(boxlite::Secret {
-                    placeholder: s
-                        .placeholder
-                        .unwrap_or_else(|| format!("<BOXLITE_SECRET:{}>", s.name)),
-                    name: s.name,
-                    hosts: s.hosts,
-                    value: s.value,
-                    headers: s.headers,
-                }),
+                PyCreateSecret::Inline(s) => options.secrets.push(s.into()),
             }
         }
         Ok(options)

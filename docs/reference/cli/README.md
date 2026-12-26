@@ -13,42 +13,7 @@ For a quick start, see [`src/cli/README.md`](../../../src/cli/README.md).
 - [Global Options](#global-options)
 - [Environment Variables](#environment-variables)
 - [Connecting to the cloud](#connecting-to-the-cloud)
-- [Commands](#commands)
-  - [`boxlite app`](#boxlite-app)
-  - [`boxlite api`](#boxlite-api)
-  - [`boxlite context`](#boxlite-context)
-  - [`boxlite auth login`](#boxlite-auth-login)
-  - [`boxlite auth logout`](#boxlite-auth-logout)
-  - [`boxlite auth status`](#boxlite-auth-status)
-  - [`boxlite auth whoami`](#boxlite-auth-whoami)
-  - [`boxlite run`](#boxlite-run)
-  - [`boxlite exec`](#boxlite-exec)
-  - [`boxlite top`](#boxlite-top)
-  - [`boxlite attach`](#boxlite-attach)
-  - [`boxlite kill`](#boxlite-kill)
-  - [`boxlite signal`](#boxlite-signal)
-  - [`boxlite create`](#boxlite-create)
-  - [`boxlite list`](#boxlite-list)
-  - [`boxlite rm`](#boxlite-rm)
-  - [`boxlite start`](#boxlite-start)
-  - [`boxlite stop`](#boxlite-stop)
-  - [`boxlite restart`](#boxlite-restart)
-  - [`boxlite pull`](#boxlite-pull)
-  - [`boxlite images`](#boxlite-images)
-  - [`boxlite inspect`](#boxlite-inspect)
-  - [`boxlite cp`](#boxlite-cp)
-  - [`boxlite info`](#boxlite-info)
-  - [`boxlite logs`](#boxlite-logs)
-  - [`boxlite stats`](#boxlite-stats)
-  - [`boxlite network tunnel`](#boxlite-network-tunnel)
-  - [`boxlite network inbound / outbound`](#boxlite-network-inbound--outbound)
-  - [`boxlite ssh`](#boxlite-ssh)
-  - [`boxlite agent`](#boxlite-agent)
-  - [`boxlite serve`](#boxlite-serve)
-  - [`boxlite mount`](#boxlite-mount)
-  - [`boxlite volume`](#boxlite-volume)
-  - [`boxlite domain`](#boxlite-domain)
-  - [`boxlite completion`](#boxlite-completion)
+- [Commands](#commands), listed by group in the table below
 - [Shared Flag Groups](#shared-flag-groups)
 - [Volume Mount Syntax](#volume-mount-syntax)
 - [Port Publish Syntax](#port-publish-syntax)
@@ -56,6 +21,17 @@ For a quick start, see [`src/cli/README.md`](../../../src/cli/README.md).
 - [Configuration File](#configuration-file)
 - [Exit Codes](#exit-codes)
 - [See Also](#see-also)
+
+Commands by group:
+
+| Group | Commands |
+| --- | --- |
+| Cloud and accounts | [`app`](#boxlite-app), [`api`](#boxlite-api), [`context`](#boxlite-context), [`auth login`](#boxlite-auth-login), [`auth logout`](#boxlite-auth-logout), [`auth status`](#boxlite-auth-status), [`auth whoami`](#boxlite-auth-whoami), [`secret`](#boxlite-secret) |
+| Run and manage boxes | [`run`](#boxlite-run), [`exec`](#boxlite-exec), [`top`](#boxlite-top), [`attach`](#boxlite-attach), [`kill`](#boxlite-kill), [`signal`](#boxlite-signal), [`create`](#boxlite-create), [`list`](#boxlite-list), [`rm`](#boxlite-rm), [`start`](#boxlite-start), [`stop`](#boxlite-stop), [`restart`](#boxlite-restart) |
+| Images and files | [`pull`](#boxlite-pull), [`images`](#boxlite-images), [`cp`](#boxlite-cp), [`mount`](#boxlite-mount), [`volume`](#boxlite-volume) |
+| Inspect | [`inspect`](#boxlite-inspect), [`info`](#boxlite-info), [`logs`](#boxlite-logs), [`stats`](#boxlite-stats) |
+| Network and access | [`network tunnel`](#boxlite-network-tunnel), [`network inbound / outbound`](#boxlite-network-inbound--outbound), [`ssh`](#boxlite-ssh), [`domain`](#boxlite-domain) |
+| Agents, server and shell | [`agent`](#boxlite-agent), [`serve`](#boxlite-serve), [`completion`](#boxlite-completion) |
 
 ---
 
@@ -171,6 +147,7 @@ Commands without shared options omit the global section.
 |----------|---------|-------------|
 | `BOXLITE_HOME` | `--home` | Runtime data, credentials, and context preferences; equivalent to `--home` |
 | `BOXLITE_REST_URL` | `--url` | REST server endpoint; equivalent to `--url` |
+| `BOXLITE_TELEMETRY_URL` | local reporting | Full HTTP or HTTPS receiver URL. Overrides `endpoint` in the user's telemetry `config.json`. |
 | `BOXLITE_API_KEY` | REST runtime | Long-lived API key sent as `Authorization: Bearer`. Overrides any stored credentials. |
 | `BOXLITE_CONTEXT` | context selection | Override the saved current context |
 | `BOXLITE_PROFILE` | context selection | Legacy fallback when `BOXLITE_CONTEXT` is unset or empty |
@@ -462,6 +439,52 @@ Scopes:          box:read, box:write, box:exec
 
 ---
 
+### `boxlite secret`
+
+Save an organization credential once and bind it to hosted Boxes by name.
+The authenticated credential selects the organization for secret management.
+`--path-prefix` routes Box requests only.
+Use HTTPS or loopback HTTP. Neither the embedded runtime nor `boxlite serve`
+provides an organization secret store.
+
+```sh
+# Start with a hosted login and a token supplied by your secret manager.
+id=$(boxlite secret create service --from-env SERVICE_TOKEN \
+  --host api.example.org --header 'Authorization=Bearer {value}')
+boxlite secret ls
+boxlite run --rm --secret service alpine echo ready
+box=$(boxlite create --secret service alpine)
+boxlite rm "$box"
+boxlite secret rm "$id"
+```
+
+| Command | Permission | Output |
+| --- | --- | --- |
+| `secret create NAME --host HOST --header 'NAME=TEMPLATE'` | `write:secrets` | New UUID |
+| `secret ls` or `secret list` | `read:secrets` | All UUIDs and escaped names, one tab-separated pair per line |
+| `secret rm UUID` or `secret delete UUID` | `write:secrets` | UUID after confirmed removal |
+
+Pipe the value to `secret create` or supply `--from-env VAR` with the
+name of an environment variable. Piped input loses one final LF or CRLF.
+With `--from-env`, the CLI ignores stdin and preserves the environment text.
+A missing variable fails without falling back to stdin. Supply 1–65,536
+UTF-8 bytes without ASCII control characters except tab. The CLI refuses
+empty values, terminal input and `NAME=VALUE` assignments.
+
+Repeat `--host` and `--header` as needed. Each template must contain
+exactly one literal `{value}`. Use `--placeholder TEXT` to override the
+guest's dummy credential, which defaults to `<BOXLITE_SECRET:NAME>`.
+The HTTPS proxy overwrites matching headers only when the guest sends
+them. **Trust each destination** because a server that echoes a header
+can return the credential to the guest.
+
+Repeat `--secret NAME` before the image on `run` or `create` to bind
+multiple secrets in order. Binding sends names directly without a list
+request. Stopped Boxes retain bindings. Destroy all referencing Boxes
+before deleting a secret, or removal fails with HTTP 409.
+
+---
+
 ### `boxlite run`
 
 **Synopsis:**
@@ -490,6 +513,7 @@ takes the command's exit code; `boxlite ps` shows it stopped and
 | `--vmm <libkrun\|native>` | — | Select the VMM (`libkrun` default, or `native` for BoxLite's own VMM); local runtime only |
 | `--entrypoint EXEC` | — | Override the image entrypoint |
 | `--detach` | `-d` | Run in the background and print the box ID |
+| `--secret NAME` | — | Bind a [hosted organization secret](#boxlite-secret) by name (repeatable) |
 | `--rm` | — | Remove the box when it stops; conflicts with lifecycle deadlines and is ignored with `--detach` |
 
 **Exit behavior:**
@@ -646,6 +670,7 @@ start it implicitly, because starting it runs that command. Start it deliberatel
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
 | `--vmm <libkrun\|native>` | — | Select the VMM (`libkrun` default, or `native` for BoxLite's own VMM); local runtime only, cannot be combined with `--checkpoint` |
 | `--env KEY[=VALUE]` | `-e` | Set environment variables; a bare key inherits its host value (repeatable) |
+| `--secret NAME` | — | Bind a [hosted organization secret](#boxlite-secret) by name (repeatable, incompatible with `--checkpoint`) |
 | `--workdir PATH` | `-w` | Working directory inside the box |
 | `--entrypoint EXEC` | — | Replace the image entrypoint with one executable |
 

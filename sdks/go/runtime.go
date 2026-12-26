@@ -4,6 +4,10 @@ package boxlite
 /*
 #include "bridge.h"
 #include <stdlib.h>
+
+extern enum BoxliteErrorCode boxlite_internal_go_runtime_new(
+    const char*, const struct BoxliteImageRegistry*, int,
+    const char*, CBoxliteRuntime**, CBoxliteError*);
 */
 import "C"
 import (
@@ -86,7 +90,7 @@ func NewRuntime(opts ...RuntimeOption) (*Runtime, error) {
 	features := strings.Join(cfg.experimentalFeatures, ",")
 	cFeatures := toCString(features)
 	defer C.free(unsafe.Pointer(cFeatures))
-	code := C.boxlite_runtime_new_experimental(
+	code := C.boxlite_internal_go_runtime_new(
 		homeDir,
 		cImageRegistries,
 		C.int(imageRegistriesCount),

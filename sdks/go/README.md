@@ -11,6 +11,16 @@ for session and turn methods, grouped options and error handling.
 
 ## Install
 
+**Usage reporting is on by default across local and remote clients.**
+Set `BOXLITE_TELEMETRY=off` before use to opt out. The service receives
+a persistent user UUID, counts and sampled Box operations.
+Daily activity includes client OS, architecture, the system time zone
+when available and a flag when BoxLite detects WSL2.
+
+The default receiver at `telemetry.boxlite.ai` can retain the full exit
+IP and city-level location without automatic expiry.
+[Reporting controls and fields](../../docs/concepts/telemetry.md).
+
 ```bash
 go get github.com/boxlite-ai/boxlite/sdks/go
 go run github.com/boxlite-ai/boxlite/sdks/go/cmd/setup
@@ -19,6 +29,38 @@ go run github.com/boxlite-ai/boxlite/sdks/go/cmd/setup
 Requires Go 1.24+ with CGO enabled. The setup step downloads the prebuilt native library and header into the module directory in your Go module cache (one-time). Set `GITHUB_TOKEN` to avoid API rate limits.
 
 ## Usage
+
+### Organization secrets
+
+Use an authenticated hosted runtime from `NewRest`. Save a credential once,
+then bind its name to a Box with `WithSecretReference`. Choose only trusted
+hosts that keep injected headers private.
+
+```go
+secrets, err := rt.Secrets()
+if err != nil { return err }
+defer secrets.Close()
+
+saved, err := secrets.Create(ctx, boxlite.Secret{
+    Name: "service", Value: os.Getenv("SERVICE_TOKEN"),
+    Hosts: []string{"api.example.org"},
+    Headers: map[string]string{"Authorization": "Bearer {value}"},
+})
+if err != nil { return err }
+worker, err := rt.Create(ctx, "alpine", boxlite.WithSecretReference(saved.Name))
+if err != nil { return err }
+defer worker.Close()
+```
+
+- `Create` requires `write:secrets` and returns the immutable ID and name.
+  An empty `Placeholder` selects `<BOXLITE_SECRET:{name}>`.
+- `secrets.List(ctx)` requires `read:secrets`. It collects all pages as
+  `[]SecretMetadata`, including routing policy and placeholder. Values stay private.
+- `secrets.Remove(ctx, saved.ID)` requires `write:secrets`. Destroy every
+  referencing Box first. Stopped Boxes retain their references.
+
+Close the handle when finished. Operations check context cancellation before
+starting the native call. An in-flight request runs to completion or timeout.
 
 ### Managed checkpoints
 

@@ -26,15 +26,18 @@ const REFRESH_LEEWAY: Duration = Duration::from_secs(60);
 /// File transfers cannot outlive the runner's 24-hour box lifetime cap.
 const FILE_REQUEST_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 const TUNNEL_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
-const AGENT_RESPONSE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const JSON_RESPONSE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-async fn read_agent_body(response: &mut reqwest::Response) -> BoxliteResult<Vec<u8>> {
+pub(super) async fn read_bounded_body(
+    response: &mut reqwest::Response,
+    resource: &str,
+) -> BoxliteResult<Vec<u8>> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
-        if chunk.len() > AGENT_RESPONSE_MAX_BYTES.saturating_sub(body.len()) {
-            return Err(BoxliteError::ResourceExhausted(
-                "agent response exceeds 16 MiB".into(),
-            ));
+        if chunk.len() > JSON_RESPONSE_MAX_BYTES.saturating_sub(body.len()) {
+            return Err(BoxliteError::ResourceExhausted(format!(
+                "{resource} response exceeds 16 MiB"
+            )));
         }
         body.extend_from_slice(&chunk);
     }
@@ -144,7 +147,7 @@ pub(crate) type WsHandshakeResponse = tokio_tungstenite::tungstenite::handshake:
 #[derive(Clone)]
 pub(crate) struct ApiClient {
     http: Client,
-    agent_writes: Client,
+    single_attempt: Client,
     stream_http: Client,
     tunnel_connector: TunnelConnector,
     base_url: String,
@@ -176,12 +179,12 @@ impl ApiClient {
             .build()
             .map_err(|e| BoxliteError::Config(format!("failed to create HTTP client: {}", e)))?;
         // A write may already have taken effect at the first destination.
-        let agent_writes = request_client()
+        let single_attempt = request_client()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()
             .map_err(|e| {
-                BoxliteError::Config(format!("failed to create agent write client: {e}"))
+                BoxliteError::Config(format!("failed to create single-attempt HTTP client: {e}"))
             })?;
         let stream_http = Client::builder()
             .default_headers(client_identity_headers())
@@ -202,7 +205,7 @@ impl ApiClient {
 
         Ok(Self {
             http,
-            agent_writes,
+            single_attempt,
             stream_http,
             tunnel_connector,
             base_url,
@@ -248,6 +251,52 @@ impl ApiClient {
     /// endpoints — `/v1/me`, `/v1/config`).
     fn url_root(&self, path: &str) -> String {
         format!("{}/v1{}", self.base_url, path)
+    }
+
+    pub(super) fn check_secret_store(&self) -> BoxliteResult<()> {
+        let invalid = || {
+            BoxliteError::Config(
+                "use HTTPS or loopback HTTP for secrets, without URL credentials, query or fragment"
+                    .into(),
+            )
+        };
+        let url = reqwest::Url::parse(&self.base_url).map_err(|_| invalid())?;
+        let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        if self.credential.is_none() {
+            return Err(BoxliteError::Config(
+                "secret management requires an authenticated hosted runtime".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Secret management uses the credential's organization, independently of Box routing.
+    pub(super) async fn secret_request(
+        &self,
+        method: Method,
+        path: &str,
+    ) -> BoxliteResult<RequestBuilder> {
+        let token = self
+            .current_bearer()
+            .await
+            .map_err(|_| BoxliteError::Config("failed to load secret store credential".into()))?
+            .filter(|token| !token.trim().is_empty())
+            .ok_or_else(|| {
+                BoxliteError::Config("secret management requires authentication".into())
+            })?;
+        Ok(self
+            .single_attempt
+            .request(method, self.url_root(path))
+            .timeout(Duration::from_secs(30))
+            .bearer_auth(token))
     }
 
     /// Return a usable bearer, re-requesting from the credential when the
@@ -424,7 +473,7 @@ impl ApiClient {
         body: &impl serde::Serialize,
         key: Option<&str>,
     ) -> BoxliteResult<T> {
-        let mut builder = self.agent_writes.post(self.url(path)).json(body);
+        let mut builder = self.single_attempt.post(self.url(path)).json(body);
         if let Some(key) = key {
             builder = builder.header("Idempotency-Key", key);
         }
@@ -442,7 +491,7 @@ impl ApiClient {
         let builder = self.authorize(builder).await?;
         let mut response = builder.send().await.map_err(transport_error)?;
         let status = response.status();
-        let body = read_agent_body(&mut response).await?;
+        let body = read_bounded_body(&mut response, "agent").await?;
         if !status.is_success() {
             return Err(map_http_body(status, &String::from_utf8_lossy(&body)));
         }
@@ -456,7 +505,7 @@ impl ApiClient {
         key: Option<&str>,
     ) -> BoxliteResult<()> {
         let mut builder = self
-            .agent_writes
+            .single_attempt
             .post(self.url(path))
             .json(&serde_json::json!({}));
         if let Some(key) = key {
@@ -468,7 +517,7 @@ impl ApiClient {
         if status == StatusCode::NO_CONTENT {
             return Ok(());
         }
-        let body = read_agent_body(&mut response).await?;
+        let body = read_bounded_body(&mut response, "agent").await?;
         if status.is_success() {
             return Err(BoxliteError::Internal(format!(
                 "agent control returned unexpected HTTP {status}"
@@ -498,7 +547,7 @@ impl ApiClient {
             let mut response = builder.send().await.map_err(transport_error)?;
             if !response.status().is_success() {
                 let status = response.status();
-                let body = read_agent_body(&mut response).await?;
+                let body = read_bounded_body(&mut response, "agent").await?;
                 return Err(map_http_body(status, &String::from_utf8_lossy(&body)));
             }
             let content_type = response

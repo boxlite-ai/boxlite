@@ -164,7 +164,8 @@ async fn recovered_exit_last_sdk_owner_releases_home_while_lifecycle_is_locked()
     let _guard = LockGuard::new(lock.as_ref());
     let watchers = runtime.watchers.clone();
     assert!(watchers.is_watching(&id));
-    let owner = crate::runtime::BoxliteRuntime::from_local(LocalRuntime(runtime));
+    let owner =
+        crate::runtime::BoxliteRuntime::from_local(LocalRuntime(runtime), Default::default());
     let last_owner = owner.clone();
     drop(owner);
     drop(child);
@@ -348,7 +349,7 @@ async fn recovered_exit_sqlite_contention_allows_queries_and_retries() {
 async fn recovered_exit_sqlite_contention_releases_home_on_shutdown() {
     let (runtime, _, home, id, child) = recover_detached();
     let writer = contend_exit_write(&runtime, &id, child).await;
-    let sdk = crate::runtime::BoxliteRuntime::from_local(LocalRuntime(runtime));
+    let sdk = crate::runtime::BoxliteRuntime::from_local(LocalRuntime(runtime), Default::default());
     sdk.shutdown(Some(1)).await.unwrap();
     drop(sdk);
     // Opening a whole runtime may need to write during startup. Probe its

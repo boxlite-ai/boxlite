@@ -118,7 +118,10 @@ unsafe fn runner_new(
         let options = BoxliteOptions::default();
         // Executable-owned logging init (the library no longer auto-installs a subscriber).
         let _ = boxlite::init_logging_for(&options.home_dir);
-        let runtime = match BoxliteRuntime::new(options) {
+        let runtime = match boxlite::experimental::RuntimeBuilder::new(options)
+            .with_sdk(boxlite::telemetry::Sdk::C)
+            .build()
+        {
             Ok(rt) => rt,
             Err(e) => {
                 write_error(out_error, e);
@@ -128,6 +131,7 @@ unsafe fn runner_new(
 
         let options = BoxOptions {
             rootfs: RootfsSpec::Image(image_str),
+            auto_delete: Some(1),
             // The Simple C API documents zero as the default sentinel.
             cpus: (cpus != 0.0).then_some(cpus),
             memory_mib: if memory_mib > 0 {
@@ -308,11 +312,12 @@ unsafe fn runner_free(runner: *mut BoxRunner) {
         unsafe {
             let mut runner_box = Box::from_raw(runner);
 
-            if let Some(handle) = runner_box.handle.take() {
-                let _ = runner_box.tokio_rt.block_on(handle.stop());
-            }
-
-            if let Some(box_id) = runner_box.box_id.take() {
+            // A successful stop already deleted this remove-on-stop box.
+            let removed = runner_box
+                .handle
+                .take()
+                .is_some_and(|handle| runner_box.tokio_rt.block_on(handle.stop()).is_ok());
+            if !removed && let Some(box_id) = runner_box.box_id.take() {
                 let _ = runner_box
                     .tokio_rt
                     .block_on(runner_box.runtime.remove(box_id.as_ref(), true));

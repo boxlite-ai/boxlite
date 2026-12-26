@@ -14,7 +14,7 @@ import { CreateBoxDialog } from '@/components/Box/CreateBoxDialog'
 import { BoxBrowser } from '@/components/BoxTable/BoxBrowser'
 import { useBoxListState } from '@/components/BoxTable/useBoxListState'
 import { BoxFiltersControl } from '@/components/BoxTable/BoxFiltersControl'
-import { LayoutGrid, List, Plus } from '@/components/ui/icon'
+import { Code2, LayoutGrid, List, Plus } from '@/components/ui/icon'
 
 import {
   AlertDialog,
@@ -53,7 +53,7 @@ import {
 import { QueryKey, useQuery, useQueryClient } from '@tanstack/react-query'
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useAuth } from 'react-oidc-context'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { getBoxDisplayName } from '@/lib/box-identity'
 import { toast } from 'sonner'
@@ -558,7 +558,14 @@ const Boxes: React.FC = () => {
   return (
     <main className="box-workspace flex h-[var(--app-content-height)] min-h-0 flex-col">
       <header className="box-toolbar">
-        <h1 className="resource-title mr-auto">Boxes</h1>
+        <h1 className="resource-title">Boxes</h1>
+        <Link
+          to={RoutePath.QUICKSTART}
+          className="resource-guide-link ml-1.5 mr-auto inline-flex min-h-8 items-center gap-1 rounded-inset text-meta [@media(pointer:coarse)]:min-h-11"
+        >
+          <Code2 className="hidden size-4 md:block" aria-hidden />
+          Quickstart
+        </Link>
         <BoxFiltersControl
           filters={filters}
           onChange={table.onFiltersChange}
