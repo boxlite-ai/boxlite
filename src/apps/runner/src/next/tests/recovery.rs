@@ -822,14 +822,17 @@ async fn destroy_waits_for_process_evidence_before_releasing_once() {
     assert_eq!(Some(r.progress().allocated), create("a").reserved);
     peer.missing_evidence.store(false, Ordering::SeqCst);
     peer.processes_alive.store(true, Ordering::SeqCst);
-    tokio::time::pause();
+    // Paused Tokio time can jump to the 30s maintenance sweep while SQLite
+    // runs on its writer thread. Exercise the real 5s process-exit timeout.
+    let owner = r.0.scheduler.owner("a");
+    wait_for(|| owner.claim().is_some()).await;
     r.0.observe(true, false).await.unwrap();
-    tokio::time::resume();
     assert_eq!(r.progress().event_seq, 1);
     assert_eq!(Some(r.progress().allocated), create("a").reserved);
     assert!(inventory(&r).await[0].cleanup_pending);
     peer.processes_alive.store(false, Ordering::SeqCst);
     r.0.observe(true, false).await.unwrap();
+    assert_eq!(r.progress().event_seq, 2);
     r.0.observe(true, false).await.unwrap();
     assert_eq!(r.progress().event_seq, 2);
     assert_eq!(r.progress().allocated, Resources::default());
