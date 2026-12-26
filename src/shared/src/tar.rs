@@ -1468,6 +1468,7 @@ mod tests {
             std::fs::read_link(&link_path).unwrap().to_str().unwrap(),
             "target.txt"
         );
+        println!("CONFORMANCE symlink.keep pass");
     }
 
     #[tokio::test]
@@ -1508,6 +1509,7 @@ mod tests {
             std::fs::read_to_string(&link_path).unwrap(),
             "deref content"
         );
+        println!("CONFORMANCE symlink.follow pass");
     }
 
     // ── pack: error cases ────────────────────────────────────────
@@ -2049,6 +2051,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, BoxliteError::AlreadyExists(_)), "{error:?}");
         assert_eq!(std::fs::read(dest).unwrap(), b"original");
+        println!("CONFORMANCE overwrite.native pass");
     }
 
     // ── unpack: mkdir_parents ────────────────────────────────────

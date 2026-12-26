@@ -61,6 +61,7 @@ help:
 	@echo "    make test                   - Run full test matrix (same as make test:all)"
 	@echo "    make test:all               - Run full test matrix (unit + integration)"
 	@echo "    make test:unit              - Run all unit suites"
+	@echo "    make test:api-conformance   - Compare local, Cloud and SDK behavior without VM or credentials"
 	@echo "    make test:integration       - Run all integration suites"
 	@echo "    make test:unit:plugins      - Run plugin packaging and local routing unit tests"
 	@echo "    make test:unit:core         - Run Rust/FFI/gvproxy unit suites"

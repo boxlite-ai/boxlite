@@ -852,6 +852,8 @@ mod tests {
     use super::*;
     use boxlite::runtime::options::NetworkSpec;
 
+    mod api_conformance;
+
     fn js_registry(host: &str) -> JsImageRegistry {
         JsImageRegistry {
             host: host.into(),

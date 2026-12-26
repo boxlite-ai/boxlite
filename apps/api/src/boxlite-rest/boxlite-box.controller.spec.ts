@@ -23,7 +23,45 @@ import { Context } from '../common/context/context'
 import { CreateBoxDto } from './dto/create-box.dto'
 import { Box } from '../box/entities/box.entity'
 import { BoxState } from '../box/enums/box-state.enum'
+import { BoxService } from '../box/services/box.service'
 import { Organization } from '../organization/entities/organization.entity'
+
+describe('api_conformance running Box removal', () => {
+  it.each(['omitted', 'false', 'true'])('checks deletion with force=%s', async (force) => {
+    const box = Object.assign(new Box('region-1', 'running-box'), {
+      id: 'box-1',
+      organizationId: 'org-1',
+      state: BoxState.STARTED,
+      pending: false,
+    })
+    const requestDestroy = jest.fn().mockResolvedValue(box)
+    // Run the controller and service through the last boundary before a database write.
+    const service = Object.assign(Object.create(BoxService.prototype), {
+      findOneByIdOrName: jest.fn().mockResolvedValue(box),
+      findOne: jest.fn().mockResolvedValue(box),
+      boxRepository: {
+        findWithCheckpointState: jest.fn().mockResolvedValue({ box }),
+        requestDestroy,
+      },
+      eventEmitter: { emit: jest.fn() },
+    })
+    const controller = new BoxliteBoxController(service, {} as any, {} as any, {} as any, {} as any)
+    const request = { query: force === 'omitted' ? {} : { force } }
+    const key = `remove.cloud-${force}`
+    try {
+      await controller.removeBox({ organizationId: box.organizationId } as any, box.id, {} as Context, request as any)
+    } catch (error) {
+      if (force === 'true' || !(error instanceof HttpException) || error.getStatus() !== 409) throw error
+      expect(requestDestroy).not.toHaveBeenCalled()
+      process.stdout.write(`CONFORMANCE ${key} pass\n`)
+      return
+    }
+    expect(service.findOne).toHaveBeenCalledWith(box.id, true)
+    expect(requestDestroy).toHaveBeenCalledTimes(1)
+    expect(requestDestroy).toHaveBeenCalledWith(box)
+    process.stdout.write(`CONFORMANCE ${key} ${force === 'true' ? 'pass' : 'destroyed'}\n`)
+  })
+})
 
 describe('BoxliteBoxController existing box lookup', () => {
   it.each([false, true])('reads the existing box for current policy=%s', async (enabled) => {
