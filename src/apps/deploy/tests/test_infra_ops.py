@@ -221,7 +221,10 @@ class Probes(TestCase):
         client.gce.return_value = {"name": "ultra-runner-v8", "id": "41"}
         inspection.health("runner-infra", client)
         client.gce.assert_called_once_with(
-            "compute/v1/projects/example-ultra/regions/us-east5/instanceTemplates/ultra-runner-v8")
+            "compute/v1/projects/example-ultra/global/instanceTemplates/ultra-runner-v8")
+        client.gce.return_value = {"name": "other-runner-v8", "id": "41"}
+        with self.assertRaises(ValueError):
+            inspection.health("runner-infra", client)
         client.gce.return_value = {"name": "ultra", "id": "42"}
         inspection.health("network", client)
         client.gce.assert_called_with("compute/v1/projects/example-ultra/global/networks/ultra")

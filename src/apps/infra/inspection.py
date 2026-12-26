@@ -178,7 +178,7 @@ def health(component, client, *, reader=False):
         name, path = ns, "global/networks/"
     elif module == "runner-infra" and re.fullmatch(r"[a-z0-9-]+", data["template_version"]):
         name = f"{ns}-runner-{data['template_version']}"
-        path = f"regions/{client.region}/instanceTemplates/"
+        path = "global/instanceTemplates/" if client.env == "ultra" else f"regions/{client.region}/instanceTemplates/"
     else:
         raise ValueError("unsupported stack")
     obj = client.gce(f"compute/v1/projects/{client.project}/{path}{name}")

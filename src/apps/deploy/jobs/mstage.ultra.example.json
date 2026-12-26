@@ -79,9 +79,9 @@
         },
         "runnerRollout": {
           "canaryInstances": 1,
-          "canaryWaitSeconds": 300,
+          "canaryWaitSeconds": 60,
           "zoneConcurrencyPercent": 10,
-          "minWaitSeconds": 30
+          "minWaitSeconds": 15
         }
       }
     }

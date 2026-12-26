@@ -87,7 +87,9 @@ def _runner(req, client, tmp, directory):
             facts["journal"] = plan.digest(record)
         elif path.exists():
             raise ValueError("use the original rollout plan")
-        facts["policy"] = rollout.options(rollout.rollout_options(state.read(regions.MSTAGE), client.env))
+        mock = rollout.mock_pair(client.env, rollout.rollout_target(old, opts["previous_sha256"]),
+                                 rollout.rollout_target(manifest, req["sha256"]))
+        facts["policy"] = rollout.options(rollout.rollout_options(state.read(regions.MSTAGE), client.env), mock=mock)
     facts["hosts"] = client.discover()
     if action == "bind" and facts["hosts"]:
         raise ValueError("unexpected Runner VM during first binding")

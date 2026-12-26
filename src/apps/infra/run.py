@@ -120,7 +120,40 @@ class UnconfirmedApply(RuntimeError):
     """A Pulumi update may have reached the provider."""
 
 
-def execute(env, module, action, *, approved=None, check=None, request_id=None, refresh=False):
+def _check_refresh(steps, summary, checkpoint):
+    # Pulumi can emit per-resource refresh steps even when the summary
+    # contains only "same". Bind these reads to the completed update.
+    if not summary or set(summary) - {"same", "read"}:
+        raise ValueError("unexpected changes during confirmation")
+    resources = {item["urn"]: item for item in checkpoint}
+    if len(resources) != len(checkpoint):
+        raise ValueError("duplicate checkpoint resource")
+    seen = set()
+    for step in steps:
+        if step["op"] != "refresh":
+            continue
+        urn = step["urn"]
+        old, new = step.get("oldState"), step.get("newState")
+        if urn in seen or urn not in resources or not old or not new:
+            raise ValueError("unconfirmed refresh resource")
+        seen.add(urn)
+        expected = resources[urn]
+        if (not expected.get("id") and expected["type"] != "pulumi:pulumi:Stack"
+                or old.get("id") != expected.get("id") or new.get("id") != expected.get("id")
+                or expected.get("delete") or expected.get("external")
+                or expected["type"].startswith(("gcp:", "kubernetes:")) and (
+                    not expected.get("inputs") or old.get("inputs") != expected["inputs"])
+                or old.get("inputs") != new.get("inputs") or old.get("delete") or new.get("delete")):
+            raise ValueError("refresh identity or inputs changed")
+    if any(item["type"].startswith(("gcp:", "kubernetes:")) and urn not in seen
+           for urn, item in resources.items()):
+        raise ValueError("incomplete cloud refresh")
+
+
+def execute(env, module, action, *, approved=None, check=None, request_id=None, refresh=False,
+            checkpoint=None):
+    if checkpoint is not None and (action != "preview" or not refresh or check or approved is not None):
+        raise ValueError("checkpoints may only confirm a read-only preview")
     # Saved plans contain provider inputs. Never place one in the release log.
     with tempfile.TemporaryDirectory(prefix="cp-infra-") as directory:
         plan = str(Path(directory) / "preview")
@@ -132,6 +165,9 @@ def execute(env, module, action, *, approved=None, check=None, request_id=None, 
         if refresh and check and module in {"gke", "observability"} and isolation.personal():
             safe.add("refresh")
         summary = preview.get("changeSummary", {})
+        if env == isolation.ENV and checkpoint is not None and any(s["op"] == "refresh" for s in steps):
+            _check_refresh(steps, summary, checkpoint)
+            safe.add("refresh")
         if (not steps and (not summary or set(summary) - {"same"})) or set(summary) - safe:
             raise ValueError("incomplete or destructive Pulumi preview")
         for step in steps:
@@ -231,8 +267,9 @@ def confirm(env, module, request_id):
     deployment = json.loads(cli(env, module, ["stack", "export"]))["deployment"]
     if not deployment.get("resources") or deployment.get("pending_operations"):
         return None
-    live = execute(env, module, "preview", refresh=True)
-    if any(op != "read" for op, _ in live["resources"]):
+    live = execute(env, module, "preview", refresh=True, checkpoint=deployment["resources"])
+    if set(live["changes"]) - {"same", "read"} or any(
+            op not in {"read", "refresh"} for op, _ in live["resources"]):
         return None
     return read(env, module)
 

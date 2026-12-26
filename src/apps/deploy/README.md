@@ -58,7 +58,10 @@ checkout and private state for the lifetime of the generation.
 Reserve a fresh release UUID and mock-only bucket. Use
 `cpctrl env create ultra --module network --rehearsal-release "$RELEASE_ID"`
 only after checking the identity, cleanup rights, private connectivity and
-cost. Create GKE next, then observability, then the remaining modules. The
+cost. After preparing the network, private access and required identities,
+run `cpctrl env create ultra --jobs 4`. GKE, AlloyDB, Valkey and Runner
+infrastructure can start together. Observability starts as soon as GKE
+is verified. Use repeatable `--module` flags to provision a subset. The
 private management tunnel uses `CP_ULTRA_KUBE_PROXY_PORT`. Provide
 `CP_API_CA_FILE` and the digest-pinned private Redis CLI image in
 `CP_CACHE_PROBE_IMAGE`. For mock HyperDX set `CP_HYPERDX_METADATA_IMAGE` to
@@ -76,6 +79,34 @@ heartbeats and verify the original stop owner. The first verified online operati
 closes bootstrap. A stock Linux boot disk must already have the GCE guest
 agent, systemd, OS Config, Python and ext4 tooling. Only this profile installs
 a verified mock package at first boot.
+
+### Batch checks and capacity plans
+
+The personal launcher holds one environment lock. Set `--jobs` from 1 to 8
+on create, test or destroy. The default is 4. Each stack has its own
+working directory. The coordinator records each request before dispatch.
+If an outcome is unknown, independent work can finish and dependent
+steps report `SKIPPED`. Reconcile the same generation before retrying.
+An interrupted command cannot continue scheduling while the Mac sleeps.
+
+After bootstrap, use `cpctrl --output json env test ultra` to check the
+infrastructure, database writer and reader, migrations, Valkey slots,
+ClickHouse tables, regional data through Envoy, deployments, Autoscaler
+leader and Runner pool. For a subset, repeat `--check`, for example
+`--check api --check autoscaler`. An empty Runner pool cannot prove
+readiness. Each result reports start offset and duration in microseconds.
+
+In an initialized mock generation, `cpctrl env test ultra --plan-sizing step`
+prepares separate plans for the GKE node cap (3 to 2), ClickHouse CPU
+(1 to 1.1), AlloyDB read nodes (1 to 2) and Valkey replicas (1 to 2).
+Review each plan ID and digest. Apply changes individually under the
+normal release lock. After verifying changes, prepare the reverse plans
+with `--plan-sizing restore`. A plan alone provides no evidence of a
+successful change. Neither test mode applies plans or tears down resources.
+
+Destroy only on explicit instruction. The reverse dependency graph lets
+GKE start removal after observability is gone while database and cache
+removals continue. Keep the network until private access is detached.
 
 The GKE Autoscaler reads GCP inventory and persists its single-host intent.
 Only the Mac can execute a cloud write. Use the plan and request UUIDs of that
@@ -313,8 +344,13 @@ starts in observe mode. Add at most one VM per step, after the previous
 delivery is ready for 15 seconds and no request is unresolved. Keep the
 next step disabled if identity, quota or funding is uncertain. Replace
 example evidence before enabling writes.
-Only the ultra mock bucket permits `testScaleIn: true`. Omit it for
-ordinary windows. Deploy dependencies on demand. Migration reads only
+Only the ultra mock bucket permits `testScaleIn: true`. This uses 60 seconds
+of continuous observations, 30 seconds each of readiness and idle time,
+and the existing one-minute rate limit. Omit it for ordinary windows.
+The example uses a 60-second Runner canary and 15-second follow-up
+batches only when both mock packages belong to the same mock bucket.
+Keep 300 and 30 seconds for regular releases. Cloud operation budgets
+are unchanged. Deploy dependencies on demand. Migration reads only
 AlloyDB, Envoy reads GKE and Valkey, and region publication reads GKE,
 network, runner-infra and observability. The API and Autoscaler jobs read
 GKE and the current pool ConfigMap.

@@ -31,9 +31,17 @@ def parser():
     command.add_argument("--output", choices=["json", "text"], default="text")
     commands = command.add_subparsers(dest="command", required=True)
     lifecycle = commands.add_parser("env").add_subparsers(dest="verb", required=True)
-    for verb in ("create", "destroy", "status", "preview", "recover", "deliver", "retire-mock"):
+    for verb in ("create", "destroy", "test", "status", "preview", "recover", "deliver", "retire-mock"):
         env = lifecycle.add_parser(verb, allow_abbrev=False)
         env.add_argument("environment", choices=["ultra"])
+        if verb in ("create", "destroy", "test"):
+            env.add_argument("--jobs", type=int, choices=range(1, 9), default=4)
+        if verb == "test":
+            from release.checks import CHECKS
+            mode = env.add_mutually_exclusive_group()
+            mode.add_argument("--check", action="append", choices=sorted(CHECKS))
+            mode.add_argument("--plan-sizing", choices=("step", "restore"),
+                              help="only prepare four individual rehearsal plans, never apply")
         if verb in ("deliver", "retire-mock"):
             env.add_argument("--plan-id", required=True)
             env.add_argument("--request-id", required=True)
@@ -174,10 +182,14 @@ def invoke(args):
                 from release import lifecycle
                 stack.callback(isolation.writer.reset, isolation.writer.set(ctx.actor))
                 if args.command == "env":
+                    if args.verb == "test":
+                        from release import checks
+                        return checks.execute(ctx, args.check, args.jobs, args.plan_sizing)
                     if args.verb in ("deliver", "retire-mock"):
                         from release import delivery
                         return delivery.execute(ctx, args.plan_id, args.request_id, retire=args.verb == "retire-mock")
                     return lifecycle.manage(ctx, args.verb, getattr(args, "module", None),
+                                            workers=getattr(args, "jobs", 4),
                                             rehearsal_release=getattr(args, "rehearsal_release", None),
                                             keep_network=getattr(args, "keep_network", False),
                                             complete_rbac=getattr(args, "complete_rbac", False),

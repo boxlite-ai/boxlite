@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from ci import candidate as builder
 from jobs import components, migrate, regions
 from kubernetes import manifests
-from release import candidate, entry
+from release import candidate, checks, entry
 from release.discovery import Blocked, discover
 from release.osconfig import assignment_id
 from test_components import stacks as peers
@@ -58,6 +58,35 @@ def node():
 
 
 class Ultra(TestCase):
+    @patch("infra.inspection.cluster")
+    def test_batch_reads_exact_published_region_and_requires_nonempty_ready_pool(self, cluster):
+        client = Mock(env="ultra", project=PROJECT, region="us-east5")
+        deploy = json.loads(EXAMPLE.read_bytes())["stages"]["ultra"]["deploy"]
+        settings = regions.compile_pool("ultra", deploy, stacks(), 7)
+        ops = cluster.return_value
+        published = []
+
+        def redis(command, *args):
+            if command == "EVAL":
+                meta, region, entry = args[-3:]
+                self.assertEqual(region, client.region)
+                published.extend([meta, entry])
+                return 1
+            self.assertEqual((command, *args), ("HMGET", "bl:v1:ultra:regions", "meta", client.region))
+            return published
+
+        ops.redis.side_effect = redis
+        regions.publish(settings, 6, ops)
+        ops.get.return_value = {"data": {"pool.json": ops.config.call_args.args[1]}}
+        self.assertTrue(checks.probe("regions", client))
+        published[1] = "{}"
+        self.assertFalse(checks.probe("regions", client))
+        for ready, count, expected in [(0, 0, False), (1, 2, False), (2, 2, True)]:
+            client.scaler.return_value = dict(pool_id="ultra-us-east5-next", region=client.region,
+                env=client.env, revision=2, verified=True, unresolved=False, pause_state="active",
+                ready=ready, instances=count, inflight=0)
+            self.assertIs(checks.probe("runner", client), expected)
+
     def test_dedicated_pool_settings_and_cap(self):
         deploy = json.loads(EXAMPLE.read_bytes())["stages"]["ultra"]["deploy"]
         pool = deploy["autoscaler"]["pools"]["next"]

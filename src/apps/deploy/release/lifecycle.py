@@ -1,5 +1,6 @@
 """Single-Mac ultra lifecycle. A generation never attaches to an existing stack."""
-from graphlib import TopologicalSorter
+from copy import deepcopy
+from threading import Lock
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import shutil
 import uuid
 
 from infra import isolation, rehearsal, run
-from release import state
+from release import batch, state
 from release.mac_cloud import Cloud, verify_permissions
 from release.rollout import write_record
 
@@ -351,7 +352,7 @@ def check_recovery(module, steps, expected):
 
 
 def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, complete_telemetry=False,
-           rehearsal_release=None):
+           rehearsal_release=None, workers=4):
     if (complete_rbac or complete_telemetry) and (verb != "recover" or complete_rbac == complete_telemetry):
         raise ValueError("expected one recovery target")
     if keep_network and verb != "destroy":
@@ -418,7 +419,6 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
             finally:
                 shutil.rmtree(ctx.directory / record["id"])
         stacks = record["stacks"]
-        order = tuple(TopologicalSorter(run.DEPENDENCIES).static_order())
         selected = set(stacks)
         if verb == "create":
             if record["phase"] == "destroying":
@@ -436,10 +436,20 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
                 Cloud(ReadOnly.token()).ready(pending, fresh)
         cloud = setup(ctx, record, fresh)
 
-        def save():
+        def save(snapshot=record):
             fence()
             ctx.check_mount()
-            write_record(path, record)
+            write_record(path, snapshot)
+
+        # A worker owns its detached entry. Never serialize another worker's
+        # uncommitted edits together with a durable intent.
+        mutex = Lock()
+
+        def commit(module, entry):
+            with mutex:
+                updated = deepcopy(entry)
+                save(dict(record, stacks={**stacks, module: updated}))
+                stacks[module] = updated
 
         def observe(module, entry):
             reconcile(module, entry)
@@ -452,7 +462,7 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
                             or any(record.get("network", live).get(k) != v for k, v in live.items())):
                         raise ValueError("partial network does not belong to this run")
                     record["network"] = live
-            save()
+            commit(module, entry)
 
         for key, entry in stacks.items():
             if entry["phase"] == "pending":
@@ -480,7 +490,9 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
             module = "gke" if complete_rbac else "observability"
             entry = stacks.get(module, {})
             upstream = run.prerequisites(module)
-            if (record["phase"] != "creating" or set(stacks) != upstream | {module}
+            if (record["phase"] != "creating" or any(v["phase"] != "ready" for k, v in stacks.items() if k != module)
+                    or any(module in run.prerequisites(k) for k in stacks)
+                    or not upstream <= stacks.keys()
                     or any(stacks[m]["phase"] != "ready" for m in upstream)
                     or entry.get("phase") != "partial" or entry.get("operation") != "update"):
                 raise ValueError("expected a confirmed failed module creation")
@@ -511,82 +523,84 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
         elif verb == "recover":
             recover_failed_stack(record)
             save()
-        elif verb == "destroy":
-            if keep_network and stacks.get("network", {}).get("phase") != "ready":
-                raise ValueError("cannot retain an incomplete network")
-            verify_permissions(cloud.token, stacks, cleanup=True)
-            record["phase"] = "destroying"
-            save()
-            for module in reversed(order):
-                if keep_network and module == "network":
-                    # Keep the generation closed to new releases until final destruction.
-                    cloud.check_network(record["id"], record["network"])
-                    return dict(status="VERIFIED", phase="destroying", retained=["network"], changed=changed)
-                entry = stacks.get(module)
-                if not entry or entry["phase"] == "empty":
-                    continue
-                if entry["phase"] == "initialized":
-                    if inventory(module):
-                        raise ValueError("unexpected resources before first apply")
-                    entry["phase"] = "empty"
-                    save()
-                    continue
-                destroy_preview(module, entry["inventory"])
-                if module == "network" and cloud.inventory() != record["network"]:
-                    raise ValueError("network changed during deletion preview")
-                entry.update(phase="pending", operation="destroy", request=str(uuid.uuid4()))
-                save()
-                try:
-                    cli(module, "destroy", "--yes", "--skip-preview", "--message", "cpctrl/" + entry["request"])
-                except (OSError, subprocess.SubprocessError):
-                    return dict(status="UNKNOWN", module=module, changed=changed)
-                observe(module, entry)
-                if entry["phase"] != "empty":
-                    return dict(status="FAILED", module=module, changed=changed)
-                changed.append(module)
-            if cloud.inventory():
-                raise ValueError("residual network resources")
-            record["phase"] = "absent"
-            save()
         else:
-            record["phase"] = "creating"
+            destroying = verb == "destroy"
+            if destroying:
+                if keep_network and stacks.get("network", {}).get("phase") != "ready":
+                    raise ValueError("cannot retain an incomplete network")
+                verify_permissions(cloud.token, stacks, cleanup=True)
+                if keep_network:
+                    selected.remove("network")
+            elif any(s["phase"] not in ("initialized", "ready") for s in stacks.values()):
+                raise ValueError("interrupted update requires reconciliation and cleanup")
+            graph = batch.dependencies(run.DEPENDENCIES, selected, reverse=destroying)
+            record["phase"] = "destroying" if destroying else "creating"
             save()
-            for module in order:
-                if module not in selected:
-                    continue
-                entry = stacks.get(module)
-                if entry and entry["phase"] == "ready":
-                    continue
-                if entry and entry["phase"] != "initialized":
-                    raise ValueError("interrupted update requires reconciliation and cleanup")
-                for dep in run.DEPENDENCIES[module]:
-                    run.read("ultra", dep)
-                if not entry:
-                    config = run.ROOT / module / "Pulumi.ultra.yaml"
-                    if "rehearsal" in record:
-                        config.write_text(rehearsal.initial(module, config.read_text()))
-                    entry = stacks[module] = dict(phase="initializing", inventory={}, config=config.read_text())
-                    save()
-                    cli(module, "stack", "init", "--no-select")
-                    if inventory(module):
-                        raise ValueError("unexpected nonempty stack")
-                    entry.update(phase="initialized", config=config.read_text())
-                    save()
-                request_id = str(uuid.uuid4())
-                def intent(steps):
-                    check_create(steps)
-                    if module == "network" and cloud.inventory():
-                        raise ValueError("network collision during preview")
-                    entry.update(phase="pending", operation="update", request=request_id)
-                    save()
+            initial = deepcopy(stacks)
+
+            def worker(module):
+                entry = initial.get(module, {})
                 try:
-                    run.execute("ultra", module, "apply", check=intent, request_id=request_id)
-                except run.UnconfirmedApply:
-                    return dict(status="UNKNOWN", module=module, changed=changed)
-                observe(module, entry)
-                if entry["phase"] != "ready":
-                    return dict(status="FAILED", module=module, changed=changed)
-                changed.append(module)
-            record["phase"] = "ready"
+                    if destroying:
+                        if entry["phase"] == "empty":
+                            return dict(status="VERIFIED", changed=False)
+                        if entry["phase"] == "initialized":
+                            if inventory(module):
+                                raise ValueError("unexpected resources before first apply")
+                            entry["phase"] = "empty"
+                            commit(module, entry)
+                            return dict(status="VERIFIED", changed=False)
+                        destroy_preview(module, entry["inventory"])
+                        if module == "network" and cloud.inventory() != record["network"]:
+                            raise ValueError("network changed during deletion preview")
+                        entry.update(phase="pending", operation="destroy", request=str(uuid.uuid4()))
+                        commit(module, entry)
+                        cli(module, "destroy", "--yes", "--skip-preview", "--message", "cpctrl/" + entry["request"])
+                    else:
+                        if entry.get("phase") == "ready":
+                            return dict(status="VERIFIED", changed=False)
+                        for dep in run.DEPENDENCIES[module]:
+                            run.read("ultra", dep)
+                        if not entry:
+                            config = run.ROOT / module / "Pulumi.ultra.yaml"
+                            if "rehearsal" in record:
+                                config.write_text(rehearsal.initial(module, config.read_text()))
+                            entry.update(phase="initializing", inventory={}, config=config.read_text())
+                            commit(module, entry)
+                            cli(module, "stack", "init", "--no-select")
+                            if inventory(module):
+                                raise ValueError("unexpected nonempty stack")
+                            entry.update(phase="initialized", config=config.read_text())
+                            commit(module, entry)
+                        request_id = str(uuid.uuid4())
+
+                        def intent(steps):
+                            check_create(steps)
+                            if module == "network" and cloud.inventory():
+                                raise ValueError("network collision during preview")
+                            entry.update(phase="pending", operation="update", request=request_id)
+                            commit(module, entry)
+
+                        run.execute("ultra", module, "apply", check=intent, request_id=request_id)
+                    observe(module, entry)
+                except (ValueError, RuntimeError, OSError, LookupError, subprocess.SubprocessError) as error:
+                    with mutex:
+                        pending = stacks.get(module, {}).get("phase") == "pending"
+                    return dict(status="UNKNOWN" if pending else "BLOCKED", error=type(error).__name__)
+                complete = entry["phase"] == ("empty" if destroying else "ready")
+                return dict(status="VERIFIED" if complete else "FAILED", changed=complete)
+
+            results = batch.run(graph, worker, workers)
+            result = batch.summary(results)
+            result.update(modules=results, changed=[m for m, r in results.items() if r.get("changed")])
+            if result["status"] != "VERIFIED":
+                return dict(result, phase=record["phase"])
+            if keep_network:
+                cloud.check_network(record["id"], record["network"])
+                return dict(result, phase="destroying", retained=["network"])
+            if destroying and cloud.inventory():
+                raise ValueError("residual network resources")
+            record["phase"] = "absent" if destroying else "ready"
             save()
+            return dict(result, phase=record["phase"])
         return dict(status="VERIFIED", phase=record["phase"], changed=changed)

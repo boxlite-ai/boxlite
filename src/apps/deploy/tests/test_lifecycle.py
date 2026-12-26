@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import threading
+import time
 import uuid
 from unittest import TestCase
 from unittest.mock import patch
@@ -11,7 +13,7 @@ from unittest.mock import patch
 import test_workstation as fixture
 from test_cpctrl import Pool
 from infra import isolation, rehearsal, run
-from release import engine, mac_cloud
+from release import checks, engine, lifecycle, mac_cloud
 
 
 class Lifecycle(TestCase):
@@ -129,6 +131,145 @@ class Lifecycle(TestCase):
         self.assertEqual(self.run_env("destroy")["changed"], order[::-1])
         self.assertEqual(self.run_env("destroy")["changed"], [])
         self.assertEqual(len(self.writes), 2 * len(order))
+
+    def test_parallel_create_destroy_respect_edges_without_waiting_for_slow_database(self):
+        for verb, op, first, next_job in (("create", "up", "gke", "observability"),
+                                         ("destroy", "destroy", "observability", "gke")):
+            together = threading.Barrier(4, timeout=5)
+            released = threading.Event()
+
+            def delayed(command, cwd, **kw):
+                if command[1] == op and "--preview-only" not in command:
+                    self.assertTrue(isolation.personal())
+                    if cwd.name in (first, "alloydb", "valkey", "runner-infra"):
+                        together.wait()
+                    if cwd.name == "alloydb":
+                        self.assertTrue(released.wait(5))
+                    if cwd.name == next_job:
+                        self.assertIn((op, first), self.writes)
+                        released.set()
+                return self.pulumi(command, cwd, **kw)
+
+            with patch.object(subprocess, "run", side_effect=delayed):
+                result = self.run_env(verb, "--jobs", "4")
+            self.assertEqual(len(result["changed"]), 6)
+            self.assertTrue(released.is_set())
+            self.assertEqual(self.writes[0 if verb == "create" else -1], (op, "network"))
+
+    def test_lost_response_blocks_only_successors_and_never_resends_or_tears_down(self):
+        for verb, op, successor in (("create", "up", "observability"), ("destroy", "destroy", "network")):
+            def lost(command, cwd, **kw):
+                result = self.pulumi(command, cwd, **kw)
+                if cwd.name == "gke" and command[1] == op and "--preview-only" not in command:
+                    raise subprocess.TimeoutExpired(command, 10)
+                return result
+
+            with patch.object(subprocess, "run", side_effect=lost):
+                result = self.run_env(verb, code=5)
+            self.assertEqual(result["modules"][successor]["status"], "SKIPPED")
+            self.assertNotIn((op, successor), self.writes)
+            self.assertIn((op, "valkey"), self.writes)
+            self.assertEqual(self.run_env(verb)["changed"], [successor])
+            self.assertEqual(self.writes.count((op, "gke")), 1)
+            if verb == "create":
+                self.assertEqual({action for action, _ in self.writes}, {"up"})
+
+    def test_failed_intent_write_cannot_leak_into_another_workers_checkpoint(self):
+        persist = lifecycle.write_record
+
+        def fail_intent(path, snapshot):
+            gke = snapshot.get("stacks", {}).get("gke", {})
+            if gke.get("phase") == "pending":
+                raise OSError("no space")
+            persist(path, snapshot)
+
+        with patch.object(lifecycle, "write_record", side_effect=fail_intent):
+            result = self.run_env("create", code=3)
+        self.assertEqual(result["modules"]["gke"]["status"], "BLOCKED")
+        self.assertEqual(result["modules"]["observability"]["blocked_by"], ["gke"])
+        self.assertNotIn(("up", "gke"), self.writes)
+        checkpoint = json.loads((self.volume / "environment.json").read_text())["stacks"]
+        self.assertEqual(checkpoint["gke"]["phase"], "initialized")
+        for name in ("runner-infra", "valkey", "alloydb"):
+            self.assertEqual(checkpoint[name]["phase"], "ready")
+        self.assertEqual(self.run_env("create")["changed"], ["gke", "observability"])
+
+    def test_parallel_checks_deduplicate_and_do_not_write_or_disclose_exceptions(self):
+        self.run_env("create")
+        original = list(self.writes)
+        together = threading.Barrier(3, timeout=5)
+
+        def probe(name, client):
+            together.wait()
+            if name == "api":
+                raise ValueError("private diagnostic")
+            return name == "gke"
+
+        with patch.object(checks, "probe", side_effect=probe) as call:
+            result = self.run_env("test", "--check", "api", "--check", "api", "--check", "gke",
+                                  "--check", "runner", code=4)
+        self.assertEqual(call.call_count, 3)
+        self.assertNotIn("private diagnostic", json.dumps(result))
+        self.assertEqual({k: v["status"] for k, v in result["checks"].items()},
+                         dict(api="BLOCKED", gke="VERIFIED", runner="FAILED"))
+        self.assertEqual(self.writes, original)
+        self.assertEqual(self.run_env("status")["phase"], "ready")
+        (self.volume / "active.json").write_text("{}")
+        with patch.object(checks, "probe") as call:
+            self.run_env("test", code=3)
+            call.assert_not_called()
+
+    def test_four_independent_sizing_plans_never_apply(self):
+        self.run_env("create", "--rehearsal-release", str(uuid.uuid4()))
+        record = json.loads((self.volume / "environment.json").read_text())
+        before = list(self.writes)
+        self.run_env("test", "--plan-sizing", "step", code=3)
+        (self.volume / record["id"] / "initialized").write_text("{}")
+        together = threading.Barrier(4, timeout=5)
+
+        def preview(req, client):
+            self.assertTrue(rehearsal.enabled.get())
+            self.assertEqual(req["release_id"], client.release_id)
+            together.wait()
+            return {"evidence": "checked"}
+
+        with (patch.object(checks.dispatch, "source", return_value=("a"*40, "b"*64)),
+              patch.object(checks.runner_ops, "pool", return_value=Pool().data),
+              patch.object(checks.infra_ops, "preview", side_effect=preview)):
+            for direction in ("step", "restore"):
+                result = self.run_env("test", "--plan-sizing", direction)
+                self.assertEqual(result["status"], "PLANNED")
+                self.assertEqual(set(result["plans"]), {"clickhouse", "valkey", "alloydb", "gke"})
+                for name, plan in result["plans"].items():
+                    doc = json.loads((self.volume / ("plan-" + plan["plan_id"] + ".json")).read_text())
+                    self.assertEqual(doc["request"]["component"], name)
+                    self.assertEqual(fixture.plan.digest(doc), plan["digest"])
+                    if name == "gke":
+                        self.assertEqual(doc["request"]["options"], {"node_limit": 2 if direction == "step" else 3})
+        self.assertFalse(rehearsal.enabled.get())
+        self.assertEqual(self.writes, before)
+
+    def test_injected_latency_baseline(self):
+        def delayed(command, cwd, **kw):
+            if command[1] in ("up", "destroy") and "--preview-only" not in command:
+                time.sleep(0.04)
+            return self.pulumi(command, cwd, **kw)
+
+        def probe(name, client):
+            time.sleep(0.04)
+            return True
+
+        with patch.object(subprocess, "run", side_effect=delayed), patch.object(checks, "probe", side_effect=probe):
+            for jobs in ("1", "4"):
+                elapsed = {}
+                for verb in ("create", "test", "destroy"):
+                    result = self.run_env(verb, "--jobs", jobs)
+                    timing = result["checks" if verb == "test" else "modules"]
+                    self.assertEqual(len(timing), len(checks.CHECKS) if verb == "test" else 6)
+                    self.assertTrue(all(t["elapsed_us"] > 0 for t in timing.values()))
+                    elapsed[verb] = result["command_us"] // 1000
+                print("ultra injected 40ms jobs=" + jobs, elapsed)
+                self.data.clear()  # separate disposable Pulumi backend per generation
 
     def test_rehearsal_bootstrap_is_single_candidate_and_generation(self):
         release = str(uuid.uuid4())

@@ -43,14 +43,23 @@ def rollout_options(data, env):
     return deploy.get("runnerRollout", {})
 
 
-def options(custom):
+def mock_pair(env, previous, candidate):
+    from release.candidate import MOCK_BUCKET
+    bucket = os.getenv("CP_RELEASE_BUCKET", "")
+    return (env == "ultra" and bool(re.fullmatch(MOCK_BUCKET, bucket))
+            and all(item["tag"].startswith("mock-") and item["runner"].get("package_uri", "").startswith(
+                f"gs://{bucket}/releases/{item['tag']}/") for item in (previous, candidate)))
+
+
+def options(custom, *, mock=False):
     require(isinstance(custom, dict), "Invalid runnerRollout settings")
     cfg = dict(canaryInstances=1, canaryWaitSeconds=300, zoneConcurrencyPercent=10, minWaitSeconds=30)
     require(custom.keys() <= cfg.keys(), "Unknown runnerRollout option")
     cfg.update(custom)
+    first, later = (60, 15) if mock else (300, 30)
     require(all(type(v) is int for v in cfg.values()) and cfg["canaryInstances"] == 1
-            and 1 <= cfg["zoneConcurrencyPercent"] <= 100 and 300 <= cfg["canaryWaitSeconds"] < 900
-            and 30 <= cfg["minWaitSeconds"] < 900, "Invalid Runner rollout limits")
+            and 1 <= cfg["zoneConcurrencyPercent"] <= 100 and first <= cfg["canaryWaitSeconds"] < 900
+            and later <= cfg["minWaitSeconds"] < 900, "Invalid Runner rollout limits")
     return cfg
 
 
@@ -95,15 +104,16 @@ class Rollout:
         require(pair(previous) != pair(candidate), "Already stable")
         self.old, self.new = previous, candidate
         self.release = clients.release_id
+        mock = mock_pair(clients.env, previous, candidate)
         identity = dict(release_id=self.release, env=clients.env, project=clients.project,
                         region=clients.region, previous=previous, candidate=candidate)
         if self.path.exists():
             self.state = json.loads(self.path.read_bytes())
             require(self.state["identity"] == identity, "Release id, environment or artifacts changed")
         else:
-            self.state = dict(identity=identity, config=options(cfg), commands=[], batches=[],
+            self.state = dict(identity=identity, config=options(cfg, mock=mock), commands=[], batches=[],
                               actions_run_id=os.getenv("GITHUB_RUN_ID"))
-        self.cfg = options(self.state["config"])
+        self.cfg = options(self.state["config"], mock=mock)
 
     def save(self):
         write_record(self.path, self.state)
@@ -256,6 +266,7 @@ class Rollout:
         groups = batches([self.state["hosts"][i] for i in ids], self.cfg)
         for index, (group, seconds) in enumerate(groups):
             self.state["batches"].append(dict(action=action, ids=group, wait=seconds,
+                wait_budget=max(seconds, 300 if index == 0 else 30),
                 zone=self.state["hosts"][group[0]]["zone"],
                 assignment=assignment_id(self.release, [action, index], self.c.env)))
         self.state["direction"] = action
@@ -273,7 +284,7 @@ class Rollout:
             self.save()
         # OS Config also rolls out policy removal. Allow its configured
         # minimum wait in addition to the polling and convergence budget.
-        limit = self.clock.time() + batch["wait"] + 300
+        limit = self.clock.time() + batch.get("wait_budget", batch["wait"]) + 300
         while self.c.os.inspect(batch) is not None:
             self.guard()
             require(self.clock.time() < limit, "Policy retirement unconfirmed")
@@ -311,7 +322,7 @@ class Rollout:
             # Budget separately for OS Config deployment, continuous local
             # observation and OS Config removal. Persist once, never extend
             # on resume. The pool pause still requires independent renewal.
-            deadline = self.clock.time() + 900 + 3 * batch["wait"]
+            deadline = self.clock.time() + 900 + 3 * batch.get("wait_budget", batch["wait"])
             batch.update(before=before, deadline=deadline, stop_id=str(uuid.uuid4()))
             self.save()
         if "stopped" not in batch:
@@ -449,6 +460,9 @@ class Rollout:
                 # A failed upgrade may have restored the original process.
                 # It must still pass the same ownership and admission gates.
                 b = self.state.setdefault("already_restored", {}).setdefault(i, dict(action="rollback", ids=[i]))
+                # The original executable is already running. No OS policy
+                # will be issued, but stop ownership must still be proven.
+                b.setdefault("wait", 0)
                 self.stop(b)
                 b["recovered"] = b["stopped"]
                 self.reopen(b, self.old)

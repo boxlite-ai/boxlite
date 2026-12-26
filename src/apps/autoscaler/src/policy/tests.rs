@@ -381,6 +381,37 @@ async fn small_ultra_pool_only_reclaims_after_complete_window_and_idle_period() 
 }
 
 #[tokio::test]
+async fn short_mock_window_requires_continuous_samples_and_preserves_the_rate_limit() {
+    let b = budget();
+    for case in ["idle", "gap", "busy", "reclaimed"] {
+        let mut engine = Engine::configured(0.3, ScaleIn::ULTRA_FAST).unwrap();
+        for tick in 0..=12 {
+            if case == "gap" && tick == 6 {
+                continue;
+            }
+            let now = tick * 5_000;
+            let mut pair = hosts(now);
+            pair.truncate(2);
+            pair[1].1.allocated = unit();
+            pair[1].2.allocated = unit();
+            if case == "busy" && tick == 9 {
+                pair[0].1.allocated = unit();
+                pair[0].2.allocated = unit();
+            }
+            let mut i = input(now, &pair, &b);
+            i.limits.min = 1;
+            i.limits.reclaimed = u32::from(case == "reclaimed");
+            let d = engine.decide(i).await.unwrap();
+            if case == "idle" && tick == 12 {
+                assert_eq!(d.drain, ["1"]);
+            } else {
+                assert!(d.drain.is_empty(), "{case} tick={tick}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn one_minute_peak_expires_before_the_next_test_drain() {
     let b = budget();
     let mut engine = Engine::configured(0.3, ScaleIn::ULTRA_TEST).unwrap();

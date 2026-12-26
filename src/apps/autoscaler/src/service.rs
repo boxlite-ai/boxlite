@@ -105,7 +105,7 @@ impl Settings {
     pub(crate) fn scale_in(&self) -> crate::observations::ScaleIn {
         use crate::observations::ScaleIn;
         if self.test_scale_in && self.gcp.environment == "ultra" && self.gcp.is_mock_pool() {
-            ScaleIn::ULTRA_TEST
+            ScaleIn::ULTRA_FAST
         } else {
             ScaleIn::STANDARD
         }

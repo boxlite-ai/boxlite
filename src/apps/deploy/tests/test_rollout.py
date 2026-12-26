@@ -194,6 +194,31 @@ class ReleaseTests(unittest.TestCase):
     def job(self):
         return Rollout(self.c, self.path, OLD, NEW, {}, self.c)
 
+    @patch.dict("os.environ", CP_RELEASE_BUCKET="ultra-mock-test")
+    def test_short_wait_binds_both_artifacts_and_resume_to_mock_channel(self):
+        fast = dict(canaryWaitSeconds=60, minWaitSeconds=15)
+        old, new = image("mock-old", "a"), image("mock-new", "b")
+        for item in old, new:
+            item["runner"]["package_uri"] = item["runner"]["package_uri"].replace("artifacts", "ultra-mock-test")
+        with self.assertRaises(Blocked):
+            Rollout(self.c, self.path, old, new, fast)
+        self.c.env = "ultra"
+        for before, after in [(OLD, new), (old, NEW)]:
+            with self.assertRaises(Blocked):
+                Rollout(self.c, self.path, before, after, fast)
+        for invalid in (dict(canaryWaitSeconds=59), dict(minWaitSeconds=14)):
+            with self.assertRaises(Blocked):
+                Rollout(self.c, self.path, old, new, invalid)
+        job = Rollout(self.c, self.path, old, new, fast)
+        self.assertEqual([wait for _, wait in batches(self.c.nodes, job.cfg)], [60, 15, 15])
+        job.state["hosts"] = {node["id"]: node for node in self.c.nodes}
+        job.schedule("deploy", list(job.state["hosts"]))
+        self.assertEqual([b["wait_budget"] for b in job.state["batches"]], [300, 30, 30])
+        self.assertEqual(Rollout(self.c, self.path, old, new, {}).cfg, job.cfg)
+        with patch.dict("os.environ", CP_RELEASE_BUCKET="ultra-mock-other"):
+            with self.assertRaises(Blocked):
+                Rollout(self.c, self.path, old, new, {})
+
     def test_adapter_does_not_change_when_the_checkout_rebuilds(self):
         from ci.install_local import pin_binary
         from release.candidate import digest
@@ -301,6 +326,22 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(sum(action == "api-stop" for action, _ in self.c.events), 1)
         self.assertFalse(self.c.machines["11"]["draining"])
         self.assertEqual(self.c.machines["11"]["digest"], OLD["runner"]["binary_digest"])
+
+    def test_rollback_when_original_executable_is_still_stopped(self):
+        job = self.job()
+        job.pause()
+        job.freeze()
+        job.schedule("deploy", ["11"])
+        job.stop(job.state["batches"][0])
+        self.c.fault = "foreign-stop"
+        with self.assertRaisesRegex(Blocked, "stop ownership"):
+            self.job().run("rollback")
+        self.assertTrue(self.c.machines["11"]["draining"])
+        self.c.fault = ""
+        self.assertEqual(self.job().run("rollback"), "ROLLED_BACK")
+        self.assertFalse(self.c.sent)
+        self.assertFalse(self.c.machines["11"]["draining"])
+        self.assertEqual(sum(action == "api-stop" for action, _ in self.c.events), 1)
 
     def test_rollback_switched(self):
         self.assertEqual(self.job().run(defer_resume=True), "PAUSED")

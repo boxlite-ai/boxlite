@@ -37,6 +37,13 @@ impl ScaleIn {
         idle_ms: 90_000,
         minimum_budget: 1,
     };
+
+    pub const ULTRA_FAST: Self = Self {
+        window_ms: MINUTE,
+        ready_ms: 30_000,
+        idle_ms: 30_000,
+        ..Self::ULTRA_TEST
+    };
 }
 impl Default for ScaleIn {
     fn default() -> Self {

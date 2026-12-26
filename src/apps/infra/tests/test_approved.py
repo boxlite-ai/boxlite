@@ -114,6 +114,49 @@ class Approval(TestCase):
         run.run(dict(op, approved_preview=approved), {}, {})
         self.assertEqual(sum(c.args[2][0] == "up" for c in cli.call_args_list), 1)
 
+    @patch("infra.run.cli")
+    def test_confirmation_checks_refresh_identity_without_repeating_update(self, cli):
+        resource = nodes(3)
+        urn = resource["urn"]
+        item = dict(urn=urn, id="pool", type=capacity.NODE.split("::")[0],
+                    inputs=resource["newState"]["inputs"])
+        refresh = dict(op="refresh", urn=urn, oldState=item, newState=item)
+        stack = dict(urn="urn:pulumi:ultra::cp-gke::pulumi:pulumi:Stack::root",
+                     type="pulumi:pulumi:Stack")
+        root = dict(op="refresh", urn=stack["urn"], oldState=stack, newState=stack)
+
+        def confirm(steps, summary=None, checkpoint=None):
+            cli.side_effect = [
+                json.dumps([dict(kind="update", message="cpctrl/r", result="succeeded")]),
+                json.dumps(dict(deployment=dict(resources=checkpoint or [item, stack]))),
+                json.dumps(dict(steps=steps, changeSummary=summary or {"same": 2})),
+                json.dumps(ultra_outputs("gke")),
+            ]
+            return run.confirm("ultra", "gke", "r")
+
+        self.assertEqual(confirm([root, refresh]), ultra_outputs("gke"))
+        for change in (dict(id="another"), dict(inputs={}), dict(delete=True)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                confirm([dict(refresh, newState=dict(item, **change))])
+        for steps in ([root], [refresh, refresh], [dict(refresh, newState=None)],
+                      [dict(refresh, urn=urn + "-foreign")]):
+            with self.assertRaises(ValueError):
+                confirm(steps)
+        with self.assertRaises(ValueError):
+            confirm([refresh], {"update": 1})
+        with self.assertRaises(ValueError):
+            confirm([refresh], checkpoint=[dict(item, id="other")])
+        with self.assertRaises(ValueError):
+            confirm([refresh], checkpoint=[dict(item, inputs={"unrelated": True})])
+        self.assertIsNone(confirm([refresh, resource]))
+        self.assertFalse(any(c.args[2][0] == "up" for c in cli.call_args_list))
+
+    @patch("infra.run.cli")
+    def test_refresh_confirmation_never_authorizes_apply(self, cli):
+        with self.assertRaisesRegex(ValueError, "read-only preview"):
+            run.execute("ultra", "gke", "apply", checkpoint=[{}], refresh=True)
+        cli.assert_not_called()
+
     def test_resource_update_only_changes_selected_field(self):
         capacity.check_scope([nodes(3)], {"node_limit": 3})
         cache = step(capacity.CACHE, {"shardCount": 1}, {"shardCount": 2}, "valkey")
