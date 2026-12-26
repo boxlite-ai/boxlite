@@ -267,6 +267,7 @@ pub(super) async fn api_via(
         rig.db.clone(),
         cache.clone(),
         rig.inventory.clone(),
+        rig.commerce.clone(),
     )?;
     let http = cp_api::HttpServer::bind_with_audit(
         support::LOCAL,
@@ -592,6 +593,7 @@ async fn a_peer_cleans_an_abandoned_waiter_at_its_queue_deadline_without_dispatc
         rig.db.clone(),
         rig.cache.clone(),
         rig.inventory.clone(),
+        rig.commerce.clone(),
     )?;
     let http = cp_api::HttpServer::bind_with_audit(
         support::LOCAL,

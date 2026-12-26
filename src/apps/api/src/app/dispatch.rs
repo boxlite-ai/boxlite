@@ -4,6 +4,7 @@ use crate::{
     scheduler::Placement,
     store::{
         operation::{NO_CAPACITY, Operation, Phase, QUEUE_FULL},
+        quota::Denial,
         runner::Host,
     },
 };
@@ -160,7 +161,11 @@ impl Core {
                 Ok(Placement::Bound(host)) => host,
                 Ok(Placement::Replay(reply)) => return reply,
                 Ok(Placement::Unavailable) => return self.reject_unplaced(op, NO_CAPACITY).await,
-                Err(e) if e.code == NO_CAPACITY.code || e.code == QUEUE_FULL.code => {
+                Err(e)
+                    if e.code == NO_CAPACITY.code
+                        || e.code == QUEUE_FULL.code
+                        || Denial::from_error(e).is_some() =>
+                {
                     return self.reject_unplaced(op, e).await;
                 }
                 Err(e) => return Err(e),
@@ -207,6 +212,7 @@ impl Core {
             return op.replay(&op.org, &op.hash);
         }
         op.status = reason.status;
+        op.denial = Denial::from_error(reason);
         self.abandon(op).await?;
         op.replay(&op.org, &op.hash)
     }
@@ -340,6 +346,11 @@ impl Core {
             (_, _, Action::Delete) => 204,
             _ => 200,
         };
+        // A Delete operation may be in a different slot. Release in the
+        // original Create slot before confirming, so a retry repeats it safely.
+        if op.status == 204 {
+            self.ops.release(op).await?;
+        }
         self.ops.save(op, Phase::Confirming).await?;
         op.replay(&op.org, &op.hash)
     }

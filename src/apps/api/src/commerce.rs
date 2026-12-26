@@ -46,7 +46,7 @@ impl Entitlement {
 
 #[derive(Clone)]
 pub struct Commerce {
-    client: Client,
+    pub(crate) client: Client,
     local: Arc<Cache>,
     shared: Option<Shared>,
 }
@@ -107,10 +107,13 @@ impl Commerce {
         }
         let expires = now() + TTL_MS;
         let plans = self.client.plans().await?;
-        let catalog = Arc::new(Catalog { plans, expires });
-        if let Some(shared) = &self.shared {
-            shared.put_catalog(&catalog).await?;
+        let mut catalog = Catalog { plans, expires };
+        if let Some(shared) = &self.shared
+            && !shared.put_catalog(&catalog).await?
+        {
+            catalog = shared.catalog().await?.ok_or_else(stale)?;
         }
+        let catalog = Arc::new(catalog);
         *slot = Some(catalog.clone());
         Ok(catalog)
     }
@@ -127,25 +130,62 @@ impl Commerce {
         quota_version: u64,
         admin: PerBoxLimits,
     ) -> Result<Entitlement, Error> {
-        if !(1..=MAX_LUA).contains(&quota_version) || org.trim().is_empty() {
+        self.load(org, Some(quota_version), admin).await
+    }
+
+    /// The scheduler follows the live authorization. A denied old version
+    /// invalidates only that entry, never a newer load from a concurrent request.
+    pub(crate) async fn current(
+        &self,
+        org: &str,
+        admin: PerBoxLimits,
+        stale_version: Option<u64>,
+    ) -> Result<Entitlement, Error> {
+        if let Some(version) = stale_version {
+            let cell = self.local.organization(org).await?;
+            let mut cached = cell.lock().await;
+            if cached.as_ref().is_some_and(|v| v.quota_version == version) {
+                *cached = None;
+            }
+        }
+        self.load(org, None, admin).await
+    }
+
+    async fn load(
+        &self,
+        org: &str,
+        requested: Option<u64>,
+        admin: PerBoxLimits,
+    ) -> Result<Entitlement, Error> {
+        if requested.is_some_and(|v| !(1..=MAX_LUA).contains(&v)) || org.trim().is_empty() {
             return Err(invalid());
         }
         let cell = self.local.organization(org).await?;
         let mut slot = cell.lock().await;
         if let Some(value) = slot.as_ref() {
-            if value.quota_version > quota_version {
+            if requested.is_some_and(|v| value.quota_version > v) {
                 return Err(stale());
             }
-            if value.quota_version == quota_version && value.expires_at_ms > now() {
+            if requested.is_none_or(|v| value.quota_version == v) && value.expires_at_ms > now() {
                 return value.clone().effective(admin);
             }
         }
         if let Some(shared) = &self.shared
-            && let Some(value) = shared.entitlement(org, quota_version).await?
+            && let Some(value) = shared.entitlement(org, requested).await?
         {
             *slot = Some(value.clone());
             return value.effective(admin);
         }
+        let quota_version = match requested {
+            Some(v) => v,
+            None => {
+                self.shared
+                    .as_ref()
+                    .ok_or_else(invalid)?
+                    .next_version(org)
+                    .await?
+            }
+        };
         // Start the subscription TTL after the catalog read. A cold catalog
         // and all of its dependent grants then share one absolute deadline.
         let mut catalog = self.catalog(None).await?;
@@ -163,7 +203,7 @@ impl Commerce {
         } else {
             catalog.plans.first().ok_or_else(invalid)?
         };
-        let value = Entitlement {
+        let mut value = Entitlement {
             plan_id: selected.id.clone(),
             entitlements: subscription
                 .as_ref()
@@ -174,8 +214,15 @@ impl Commerce {
             quota_version,
             expires_at_ms: expires.min(catalog.expires),
         };
-        if let Some(shared) = &self.shared {
-            shared.put_entitlement(org, &value).await?;
+        if let Some(shared) = &self.shared
+            && !shared.put_entitlement(org, &value).await?
+        {
+            // A peer published while HTTP was in flight. Follow its current
+            // decision, preserving strict equality for version-pinned callers.
+            value = shared
+                .entitlement(org, requested)
+                .await?
+                .ok_or_else(stale)?;
         }
         *slot = Some(value.clone());
         value.effective(admin)
