@@ -6,6 +6,7 @@ import Redis from 'ioredis'
 import { DataSource } from 'typeorm'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { analyticsNoticeVersion, type AnalyticsSetting } from '../../../../shared/console-analytics'
+import { beforeDeadline, deadlineElapsed } from './analytics-deadline'
 
 export interface AnalyticsSubjects {
   users: string[]
@@ -28,8 +29,11 @@ type ScopedDecision = Decision & {
   attributable: boolean
 }
 type Subject = 'creator' | 'grant'
+type DatabaseRead = { value: string; expiresAt: number }
 export type AnalyticsPurpose = 'signup' | 'product'
 const ttlMs = 30_000
+const redisDeadlineMs = 1000
+const sqlDeadlineMs = 1000
 // Only ordinary usage delivery may rely on cached decisions.
 export const analyticsConsentCacheKey = (kind: Subject, id: string) =>
   `analytics:consent:v${analyticsNoticeVersion}:s3:${kind}:${id}`
@@ -58,7 +62,8 @@ function sharedRead<T>(reads: Map<string, Promise<T>>, key: string, read: () => 
 @Injectable()
 export class AnalyticsConsentService {
   private readonly cacheReads = new Map<string, Promise<string | null>>()
-  private readonly databaseReads = new Map<string, Promise<string>>()
+  private readonly cacheFills = new Map<string, Promise<void>>()
+  private readonly databaseReads = new Map<string, Promise<DatabaseRead | null>>()
   private readonly sqlWaiters: (() => void)[] = []
   private readonly maxColdEvents: number
   private readonly maxSqlReads: number
@@ -239,44 +244,156 @@ export class AnalyticsConsentService {
     purpose: AnalyticsPurpose,
   ): Promise<string | null> {
     // Signup must not reuse a read that started before a withdrawal, even if Redis invalidation failed.
-    if (purpose === 'signup') return this.maxSqlReads && admitCold() ? this.readDatabase(kind, id) : null
+    if (purpose === 'signup') {
+      if (!this.maxSqlReads || !admitCold()) return null
+      const deadlineAt = Date.now() + sqlDeadlineMs
+      const read = await this.boundedSqlRead(this.readDatabase(kind, id, deadlineAt), deadlineAt)
+      return read?.value ?? null
+    }
     const key = analyticsConsentCacheKey(kind, id)
-    const cached = await sharedRead(this.cacheReads, key, () => this.redis.get(key))
+    const cached = await beforeDeadline(
+      sharedRead(this.cacheReads, key, () => this.redis.get(key)),
+      Date.now() + redisDeadlineMs,
+    )
+    if (cached === deadlineElapsed) {
+      // Redis is silent: read the stored decision within one deadline and skip the cache fill.
+      if (!this.maxSqlReads || !admitCold()) return null
+      const deadlineAt = Date.now() + sqlDeadlineMs
+      return this.sharedSqlRead(kind, id, undefined, deadlineAt)
+    }
     if (cached !== null) return cached
     if (!this.maxSqlReads || !admitCold()) return null
-    return sharedRead(this.databaseReads, key, () => this.readDatabase(kind, id, key))
+    const deadlineAt = Date.now() + sqlDeadlineMs
+    return this.sharedSqlRead(kind, id, key, deadlineAt)
+  }
+
+  private async boundedSqlRead<T>(read: Promise<T>, deadlineAt: number): Promise<T | null> {
+    const value = await beforeDeadline(read, deadlineAt)
+    return value === deadlineElapsed ? null : value
+  }
+
+  /** Shares one bounded SQL read per key; joiners still wait only until their own deadline. */
+  private async sharedSqlRead(
+    kind: Subject,
+    id: string,
+    key: string | undefined,
+    deadlineAt: number,
+  ): Promise<string | null> {
+    const read = await this.boundedSqlRead(
+      sharedRead(this.databaseReads, analyticsConsentCacheKey(kind, id), () => this.readDatabase(kind, id, deadlineAt)),
+      deadlineAt,
+    )
+    if (!read || Date.now() >= read.expiresAt) return null
+    if (key) await this.fillCache(key, read.value, read.expiresAt)
+    return Date.now() >= read.expiresAt ? null : read.value
+  }
+
+  /** Cache filling is best effort: a slow or failed write must not discard the SQL decision. */
+  private fillCache(key: string, value: string, expiresAt: number): Promise<void> {
+    return sharedRead(this.cacheFills, key, () =>
+      beforeDeadline(
+        this.redis.set(key, value, 'PXAT', expiresAt, 'NX'),
+        Math.min(expiresAt, Date.now() + redisDeadlineMs),
+      ).then(
+        () => undefined,
+        () => undefined,
+      ),
+    )
   }
 
   /** Runs `read` in one of the few SQL slots analytics may hold, so requests keep the rest of the pool. */
   async withSqlSlot<T>(read: () => Promise<T>): Promise<T> {
     if (!this.maxSqlReads) throw new Error('The database pool leaves no connection for analytics')
-    if (this.activeSqlReads < this.maxSqlReads) this.activeSqlReads++
-    else await new Promise<void>((resolve) => this.sqlWaiters.push(resolve))
+    if (!(await this.acquireSqlSlot(Date.now() + sqlDeadlineMs))) {
+      throw new Error('Timed out waiting for an analytics SQL slot')
+    }
     try {
       return await read()
     } finally {
-      const next = this.sqlWaiters.shift()
-      if (next) next()
-      else this.activeSqlReads--
+      this.handoffSqlSlot()
     }
   }
 
-  private async readDatabase(kind: Subject, id: string, key?: string): Promise<string | null> {
+  /**
+   * Takes a SQL slot, waiting for one unless a deadline expires first. An
+   * expired waiter is removed from the queue so it cannot occupy a slot later.
+   */
+  private acquireSqlSlot(deadlineAt: number): Promise<boolean> {
+    if (this.activeSqlReads < this.maxSqlReads) {
+      this.activeSqlReads++
+      return Promise.resolve(true)
+    }
+    if (deadlineAt <= Date.now()) return Promise.resolve(false)
+    return new Promise<boolean>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const grant = () => {
+        if (timer) clearTimeout(timer)
+        resolve(true)
+      }
+      timer = setTimeout(
+        () => {
+          const index = this.sqlWaiters.indexOf(grant)
+          if (index >= 0) this.sqlWaiters.splice(index, 1)
+          resolve(false)
+        },
+        Math.max(0, deadlineAt - Date.now()),
+      )
+      this.sqlWaiters.push(grant)
+    })
+  }
+
+  /** Runs `read` only when a slot is free now; returns `undefined` instead of queueing. */
+  async withFreeSqlSlot<T>(read: () => Promise<T>): Promise<T | undefined> {
+    if (!this.maxSqlReads || this.activeSqlReads >= this.maxSqlReads) return undefined
+    this.activeSqlReads++
+    try {
+      return await read()
+    } finally {
+      this.handoffSqlSlot()
+    }
+  }
+
+  private handoffSqlSlot(): void {
+    const next = this.sqlWaiters.shift()
+    if (next) next()
+    else this.activeSqlReads--
+  }
+
+  private async readDatabase(kind: Subject, id: string, deadlineAt: number): Promise<DatabaseRead | null> {
     const sql =
       kind === 'creator'
         ? 'SELECT "createdBy" AS value FROM organization WHERE id = $1'
         : `SELECT CASE WHEN NOT allowed THEN 'off' WHEN NOT signup THEN 'usage' ELSE 'default' END AS value
            FROM "user" u LEFT JOIN product_analytics_consent c ON c.user_id = u.id WHERE u.id = $1`
-    // The slot is free again before any cache write or HTTP work.
-    const { value, expiresAt } = await this.withSqlSlot(async () => {
+    if (!(await this.acquireSqlSlot(deadlineAt))) return null
+    let queryOwnsSlot = false
+    let slotReleased = false
+    const releaseSlot = () => {
+      if (slotReleased) return
+      slotReleased = true
+      this.handoffSqlSlot()
+    }
+    try {
+      if (Date.now() >= deadlineAt) return null
       const expiresAt = Date.now() + ttlMs
-      const [row]: { value: string | null }[] = await this.db.query(sql, [id])
-      return { value: row?.value ?? '', expiresAt }
-    })
-    // Cache misses and denials, too. Slow reads must not extend a stale decision's lifetime.
-    if (Date.now() >= expiresAt) return null
-    if (key) await this.redis.set(key, value, 'PXAT', expiresAt, 'NX')
-    return value
+      const pending = this.db.query(sql, [id]) as Promise<{ value: string | null }[]>
+      const read = await beforeDeadline(pending, deadlineAt)
+      if (read === deadlineElapsed) {
+        // Keep the slot charged to the stalled query until it settles, but stop waiting now.
+        queryOwnsSlot = true
+        void pending.then(releaseSlot, releaseSlot)
+        return null
+      }
+      const [row] = read
+      const value = row?.value ?? ''
+      // The query is settled, so another consent read may use the slot during optional Redis work.
+      releaseSlot()
+      // Cache misses and denials, too. Slow reads must not extend a stale decision's lifetime.
+      if (Date.now() >= expiresAt) return null
+      return { value, expiresAt }
+    } finally {
+      if (!queryOwnsSlot) releaseSlot()
+    }
   }
 
   /** Calls `send` once the subjects' choices allow the event for `purpose`. */

@@ -161,6 +161,49 @@ databaseSuite('Account facts on delivered analytics events', () => {
     expect(facts()).toHaveLength(2)
   })
 
+  it('retries within a minute after releasing a failed facts read claim fails', async () => {
+    const query = db.query.bind(db)
+    jest.spyOn(db, 'query').mockImplementation((sql: string, ...rest: unknown[]) => {
+      if (sql.includes('"emailVerified"')) throw new Error('read failed')
+      return query(sql, ...(rest as []))
+    })
+    const release = jest.spyOn(redis, 'eval').mockRejectedValueOnce(new Error('redis failed'))
+    await send()
+    expect(facts()).toHaveLength(0)
+    const ttl = await redis.ttl(accountFactsKey(ana))
+    expect(ttl).toBeGreaterThan(0)
+    expect(ttl).toBeLessThanOrEqual(60)
+    release.mockRestore()
+    jest.restoreAllMocks()
+    await redis.pexpire(accountFactsKey(ana), 10)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(await redis.exists(accountFactsKey(ana))).toBe(0)
+    await send()
+    expect(facts()).toHaveLength(1)
+  })
+
+  it('keeps the 60-second claim when releasing a refused delivery fails, then retries after a minute', async () => {
+    reply = () => ({ status: 503, body: {} })
+    const evaluate = redis.eval.bind(redis) as (...args: unknown[]) => Promise<unknown>
+    jest.spyOn(redis, 'eval').mockImplementation(((...args: unknown[]) => {
+      if (String(args[0]).includes("'del'")) return Promise.reject(new Error('redis failed'))
+      return evaluate(...args)
+    }) as never)
+    await send()
+    expect(facts()).toHaveLength(1)
+    const ttl = await redis.ttl(accountFactsKey(ana))
+    expect(ttl).toBeGreaterThan(0)
+    expect(ttl).toBeLessThanOrEqual(60)
+
+    jest.restoreAllMocks()
+    await redis.pexpire(accountFactsKey(ana), 10)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(await redis.exists(accountFactsKey(ana))).toBe(0)
+    reply = accepted
+    await send()
+    expect(facts()).toHaveLength(2)
+  })
+
   it('sends the event without facts when their read fails, then retries', async () => {
     const query = db.query.bind(db)
     jest.spyOn(db, 'query').mockImplementation((sql: string, ...rest: unknown[]) => {

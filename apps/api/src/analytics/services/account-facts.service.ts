@@ -1,9 +1,11 @@
 /* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
+import { randomUUID } from 'node:crypto'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Injectable } from '@nestjs/common'
 import Redis from 'ioredis'
 import { DataSource } from 'typeorm'
 import { AnalyticsConsentService } from './analytics-consent.service'
+import { beforeDeadline, deadlineElapsed } from './analytics-deadline'
 
 export type AccountFacts = {
   email?: string
@@ -24,7 +26,25 @@ type AccountRow = {
   owner: boolean
 }
 
+type Claim = {
+  token: string
+  facts?: AccountFacts
+}
+
 const windowSeconds = 24 * 60 * 60
+const claimSeconds = 60
+const factsDeadlineMs = 1000
+const redisDeadlineMs = 1000
+const extendClaimScript = `
+if redis.call('get', KEYS[1]) == ARGV[1] then
+  return redis.call('expire', KEYS[1], ARGV[2])
+end
+return 0`
+const releaseClaimScript = `
+if redis.call('get', KEYS[1]) == ARGV[1] then
+  return redis.call('del', KEYS[1])
+end
+return 0`
 export const accountFactsKey = (userId: string) => `analytics:account-facts:${userId}`
 
 /** Keeps PostHog people named without a browser: one delivered event per user and day carries their facts. */
@@ -38,33 +58,82 @@ export class AccountFactsService {
 
   /** `deliver` reports whether PostHog accepted the event. A refusal lets a later event carry the facts. */
   async attach(userId: string, deliver: (facts?: AccountFacts) => Promise<boolean>): Promise<void> {
-    const facts = await this.claim(userId)
+    const claim = await this.gather(userId)
     let accepted = false
     try {
-      accepted = await deliver(facts)
+      accepted = await deliver(claim?.facts)
     } finally {
-      if (facts && !accepted) await this.release(userId)
+      if (claim) {
+        if (accepted && claim.facts) await this.promote(userId, claim.token)
+        else await this.release(userId, claim.token)
+      }
     }
   }
 
-  /** The facts when this event is the first in the window. A failed read never blocks the event. */
-  private async claim(userId: string): Promise<AccountFacts | undefined> {
+  /**
+   * The facts when this event owns the minute-long claim and can read them
+   * inside the gathering budget. A slow or failed read never blocks the event.
+   * The claim stays at 60 seconds until PostHog accepts, so a refused delivery
+   * or failed release retries on a later event within a minute.
+   */
+  private async gather(userId: string): Promise<Claim | undefined> {
+    const deadlineAt = Date.now() + factsDeadlineMs
+    const key = accountFactsKey(userId)
+    const token = randomUUID()
+    let claim: Promise<string | null>
     try {
-      if ((await this.redis.set(accountFactsKey(userId), '1', 'EX', windowSeconds, 'NX')) !== 'OK') return
+      claim = this.redis.set(key, token, 'EX', claimSeconds, 'NX')
     } catch {
       return
     }
     try {
-      const facts = await this.consent.withSqlSlot(() => this.read(userId))
-      if (facts) return facts
+      const result = await beforeDeadline(claim, deadlineAt)
+      if (result === deadlineElapsed) {
+        // A claim landing after the deadline is released only while this token still owns the key.
+        void claim.then(
+          (value) => {
+            if (value === 'OK') void this.release(userId, token)
+          },
+          () => {},
+        )
+        return
+      }
+      if (result !== 'OK') return
     } catch {
-      // Release below, so a later event tries again.
+      return
     }
-    await this.release(userId)
+    try {
+      const facts = await beforeDeadline(
+        this.consent.withFreeSqlSlot(() => this.read(userId)),
+        deadlineAt,
+      )
+      if (facts !== deadlineElapsed && facts) return { token, facts }
+    } catch {
+      // Release after delivery, so a later event tries again.
+    }
+    return { token }
   }
 
-  private async release(userId: string): Promise<void> {
-    await this.redis.del(accountFactsKey(userId)).catch(() => {})
+  private async promote(userId: string, token: string): Promise<void> {
+    try {
+      await beforeDeadline(
+        this.redis.eval(extendClaimScript, 1, accountFactsKey(userId), token, windowSeconds),
+        Date.now() + redisDeadlineMs,
+      )
+    } catch {
+      // The 60-second claim still expires on its own, so a later event may try the facts again.
+    }
+  }
+
+  private async release(userId: string, token: string): Promise<void> {
+    try {
+      await beforeDeadline(
+        this.redis.eval(releaseClaimScript, 1, accountFactsKey(userId), token),
+        Date.now() + redisDeadlineMs,
+      )
+    } catch {
+      // The stored marker expires on its own, so a later event tries the facts.
+    }
   }
 
   private async read(userId: string): Promise<AccountFacts | undefined> {
