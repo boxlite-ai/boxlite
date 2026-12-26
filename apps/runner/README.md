@@ -185,12 +185,14 @@ See [the SDK contract](../../docs/reference/agents.md#codex-on-a-provisioned-run
 
 The [organization rollout](../../docs/contributing/architecture/platform/api.md#native-vmm-rollout-by-organization)
 sets the internal create field `nativeVmm` for a new Native Box. This selects
-the kernel and initramfs embedded in the Linux x86_64 shim, even when the
-Runner has a configured `BOXLITE_KERNEL_PATH`.
+the kernel and initramfs embedded in the Linux x86_64 shim by default and
+ignores `BOXLITE_KERNEL_PATH`; if `BOXLITE_NATIVE_KERNEL_PATH` is configured,
+new Native Boxes use that override kernel instead.
 
 Without that request, new Boxes use the Runner's `BOXLITE_VMM` setting
-(default `libkrun`) and configured kernel path. Keep the Runner default at
-`libkrun` for an organization rollout.
+(default `libkrun`) and its effective kernel path (`BOXLITE_KERNEL_PATH` on
+`libkrun`, or the embedded kernel / `BOXLITE_NATIVE_KERNEL_PATH` on
+`native`). Keep the Runner default at `libkrun` for an organization rollout.
 
 Nested virtualization and guest privilege remain independent of engine selection.
 
@@ -1505,19 +1507,32 @@ Each healthcheck reports host `cpuModel` and `cpuFingerprint` when detected
 (omitting empty fields so the control plane fails closed for full checkpoint
 restores). The runner advertises the `memory_checkpoint` capability when the
 host is `linux/amd64`, both `cpuModel` and `cpuFingerprint` are valid and
-non-empty, and `BOXLITE_KERNEL_PATH` is configured. Reporting does not depend
-on `BOXLITE_VMM`. Restoring a full memory checkpoint selects the native VMM
-automatically from the archive manifest; archives with a custom kernel require
-an accessible kernel file on the target runner and `custom-kernel` runtime
-support enabled by `BOXLITE_KERNEL_PATH`. Non-`linux/amd64` hosts, hosts with
-missing CPU identity, or runners without `BOXLITE_KERNEL_PATH` keep the
-capability list equal to `CompiledCapabilities()`.
+non-empty, and either `BOXLITE_VMM=native` or a `libkrun` runner has
+`BOXLITE_KERNEL_PATH` configured. Restoring a full memory checkpoint selects the
+native VMM automatically from the archive manifest. When restoring an archive
+that records a custom kernel, import preserves and validates that original
+kernel path (it must exist and be readable on the target runner) and does not
+override it with `BOXLITE_NATIVE_KERNEL_PATH` or `BOXLITE_KERNEL_PATH`. Those
+environment variables (or an explicit `BOXLITE_EXPERIMENTAL=custom-kernel`)
+enable the runtime's `custom-kernel` opt-in required to restore custom-kernel
+archives and run existing custom-kernel boxes. Non-`linux/amd64` hosts, hosts
+with missing CPU identity, or `libkrun` runners without `BOXLITE_KERNEL_PATH`
+keep the capability list equal to `CompiledCapabilities()`.
 
 Select the [default VMM for new Boxes](#native-vmm-selection) with `BOXLITE_VMM`.
-Creating a new native source box for full checkpoint capture uses
-`BOXLITE_VMM=native` with a readable absolute `BOXLITE_KERNEL_PATH` at startup.
-Invalid `BOXLITE_VMM` values, and missing kernel paths when
-`BOXLITE_VMM=native`, fail fast before runtime startup.
+When `BOXLITE_KERNEL_PATH` is set on `libkrun`, it must be a readable absolute
+regular file, applies to newly created `libkrun` boxes, and enables
+`custom-kernel` runtime support. On `native` (and for per-box `nativeVmm`
+requests on `libkrun`), newly created native boxes use the embedded
+`boxlite-shim` kernel by default unless `BOXLITE_NATIVE_KERNEL_PATH` is set to
+a readable absolute regular file, which overrides the kernel for newly created
+native boxes and enables `custom-kernel` runtime support. A legacy
+`BOXLITE_KERNEL_PATH` on `native` is ignored for newly created boxes (logged
+while keeping the process environment variable intact for host health checks),
+but still keeps `custom-kernel` runtime support enabled to stay compatible with
+existing custom-kernel archives and boxes. Invalid `BOXLITE_VMM` values, invalid
+`BOXLITE_KERNEL_PATH` values on `libkrun`, and invalid
+`BOXLITE_NATIVE_KERNEL_PATH` values fail fast before runtime startup.
 
 Checkpoint capture separates native export from upload. `EXPORT_CHECKPOINT`
 owns the source `BOX` job slot; it reports an immutable archive record and never

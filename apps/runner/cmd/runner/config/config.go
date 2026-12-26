@@ -62,6 +62,7 @@ type Config struct {
 	BoxliteHomeDir                     string        `envconfig:"BOXLITE_HOME_DIR"`
 	BoxliteVMM                         string        `envconfig:"BOXLITE_VMM"`
 	KernelPath                         string        `envconfig:"BOXLITE_KERNEL_PATH"`
+	NativeKernelPath                   string        `envconfig:"BOXLITE_NATIVE_KERNEL_PATH"`
 	ExperimentalFeatures               string        `envconfig:"BOXLITE_EXPERIMENTAL"`
 	InsecureRegistries                 string        `envconfig:"INSECURE_REGISTRIES"`
 	RegistryProxyHost                  string        `envconfig:"REGISTRY_PROXY_HOST"`
