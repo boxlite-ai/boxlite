@@ -614,9 +614,7 @@ fn preopen_restore_disks_opens_qcow2_and_raw_and_errors_on_missing_disk() {
         }],
         ..boxlite_vmm::RestoreConfig::default()
     };
-    let error = preopen_restore_disks(&missing_config)
-        .err()
-        .expect("missing disk must fail");
+    let error = preopen_restore_disks(&missing_config).expect_err("missing disk must fail");
     assert!(
         matches!(&error, BoxliteError::Engine(message)
             if message.contains("failed to open the disk image")
