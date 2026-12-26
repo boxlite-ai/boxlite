@@ -728,6 +728,7 @@ a derived availability score.
 | `apiVersion`                   | `character varying` | default `0`                                                                                                       |
 | `serviceHealth`                | `jsonb`             | nullable                                                                                                          |
 | `lastChecked`                  | `timestamptz`       | nullable                                                                                                          |
+| `diskMetricsAt`                | `timestamptz`       | nullable; equals `lastChecked` on a heartbeat with expandable disk identity, capacity and valid usage together |
 | `createdAt` / `updatedAt`      | `timestamptz`       |                                                                                                                   |
 
 **Unique:** `(region, name)`. **Index:**
@@ -833,9 +834,9 @@ rate-limit cooldown, and per-runner history all query by it.
 
 ### `runner_disk_usage_sample`
 
-Per-runner disk usage history for the expansion water level, created by pre-deploy
+Per-runner disk usage history for expansion, created by pre-deploy
 migration `1794528003000-add-runner-disk-usage-sample`. Once per round the expansion
-cron samples each READY runner that reports an expandable disk, upserting into the
+cron samples each evaluated READY runner with an expandable disk, upserting into the
 runner's current bucket and keeping the maximum usage seen in it: a spike is
 preserved when a round still sees it as the runner's latest heartbeat state, while
 one that appears and recovers entirely between two rounds is lost. The expansion
@@ -847,6 +848,15 @@ Used figure the runner reports as `currentAllocatedDiskGiB`, not a sum of box si
 | `runnerId` / `bucketAt` | composite primary key | `bucketAt` is the bucket start, truncated to the sampling interval |
 | `usedGiB` | `double precision` | max `df` Used seen in the bucket |
 | `capacityGiB` | `double precision` | filesystem total at the time of the sample |
+| `recent` | `jsonb` | nullable; at most five candidates ordered by evaluation minute, one per minute in this bucket |
+
+Pre-deploy migration `1798200000000` adds `runner.diskMetricsAt` and `recent`
+without backfilling either column. Each candidate records `roundMinute`,
+`observedAtMs` (API heartbeat receipt), `diskKey` (provider, project, zone, name
+and normalized type), `capacityGiB` and `usedGiB`. Only fresh reports qualify.
+The controller reads across bucket boundaries, counts each heartbeat once and
+requires a continuous sequence for rate or duration decisions. The bucket peak
+is for inspection and cannot supply missing readings.
 
 **Foreign key:** `runnerId` cascades with the runner row.
 
