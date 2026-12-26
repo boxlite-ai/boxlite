@@ -40,6 +40,11 @@ describe('requiresFreshBox', () => {
     expect(requiresFreshBox({}, { boxLimitedNetworkEgress: true }, CURATED)).toBe(true)
   })
 
+  it('forces a fresh box when runtime logs are enabled for the organization', () => {
+    expect(requiresFreshBox({}, { runtimeLogsEnabled: false }, CURATED)).toBe(false)
+    expect(requiresFreshBox({}, { runtimeLogsEnabled: true }, CURATED)).toBe(true)
+  })
+
   // Secrets become placeholder env vars + an MITM CA when the box is built; a
   // warm box was built without them, so claiming one would silently drop them.
   it('forces a fresh box when secrets are requested', () => {

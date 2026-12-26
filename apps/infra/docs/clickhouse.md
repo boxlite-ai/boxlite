@@ -148,4 +148,26 @@ A healthy VM does not prove tables exist or that the collector can insert into t
 
 Inspect platform logs and application telemetry independently.
 
+## Box runtime logs storage and ingestion
+
+Box runtime logs (`main` and non-TTY `exec` / SSH command output) are stored in
+`otel.box_log` and ingested through the existing `otel-collector` service:
+
+- **Schema**: [box-log.sql](../clickhouse/box-log.sql) creates `otel.box_log`
+  (`MergeTree`, 7 columns: `organization_id`, `box_id`, `timestamp`, `source`,
+  `stream`, `execution_id`, `body`; `PARTITION BY toDate(timestamp)`,
+  `ORDER BY (organization_id, box_id, timestamp)`, `TTL toDateTime(timestamp) + INTERVAL 3 DAY DELETE`,
+  `ttl_only_drop_parts = 1`).
+- **Collector processor**: `apps/otel-collector/config.yaml` attaches the `boxlogs`
+  processor to the standard OTLP/HTTP (`4318`) `logs` pipeline. Requests without
+  `X-BoxLite-Logs: v1` pass straight through to `boxlite_exporter`. Runner runtime-log
+  batches are verified in bulk via `POST /api/runners/me/box-log-owners` (forwarding
+  the Runner bearer token), filtered to owned boxes in allowlisted organizations,
+  written synchronously via `async_insert=1&wait_for_async_insert=1` to `otel.box_log`,
+  and terminated before customer telemetry fan-out.
+- **Organization allowlist**: `organization.runtime_logs_enabled` defaults to `false`
+  and is managed exclusively by platform admins via
+  `GET/PUT /api/admin/organizations/{organizationId}/runtime-logs`. Enabled organizations
+  bypass the warm pool so log subscriptions arm before VM boot.
+
 Sources: [shared contract](../mdeploy/stack/clickhouse.ts), [schema renderer](../mdeploy/stack/clickhouse-host.ts), [collector](../../otel-collector/config.yaml).

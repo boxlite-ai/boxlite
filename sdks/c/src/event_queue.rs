@@ -317,6 +317,27 @@ pub(crate) type CTunnelForwarderWaitFn = extern "C" fn(*mut crate::CBoxliteError
 pub type CTunnelForwarderCloseCb = Option<extern "C" fn(*mut crate::CBoxliteError, *mut c_void)>;
 pub(crate) type CTunnelForwarderCloseFn = extern "C" fn(*mut crate::CBoxliteError, *mut c_void);
 
+/// Runner-private runtime logs configure completion (excluded from public header).
+pub type CBoxRunnerLogsConfigureCb = Option<
+    extern "C" fn(
+        *mut crate::runner_logs::RunnerRuntimeLogsReader,
+        *mut crate::CBoxliteError,
+        *mut c_void,
+    ),
+>;
+pub(crate) type CBoxRunnerLogsConfigureFn = extern "C" fn(
+    *mut crate::runner_logs::RunnerRuntimeLogsReader,
+    *mut crate::CBoxliteError,
+    *mut c_void,
+);
+
+/// Runner-private runtime logs next-batch completion (excluded from public header).
+/// Delivers null JSON with null error on clean EOF.
+pub type CBoxRunnerLogsBatchCb =
+    Option<extern "C" fn(*mut c_char, *mut crate::CBoxliteError, *mut c_void)>;
+pub(crate) type CBoxRunnerLogsBatchFn =
+    extern "C" fn(*mut c_char, *mut crate::CBoxliteError, *mut c_void);
+
 // ─── Owned FFI payload ─────────────────────────────────────────────────────
 //
 // Wraps a `Box::into_raw`'d FFI struct that will eventually be transferred
@@ -649,6 +670,17 @@ pub enum RuntimeEvent {
         cb: CTunnelForwarderCloseFn,
         user_data: usize,
         result: Result<(), BoxliteError>,
+    },
+    RunnerLogsConfigure {
+        cb: CBoxRunnerLogsConfigureFn,
+        user_data: usize,
+        result:
+            Result<Option<OwnedFfiPtr<crate::runner_logs::RunnerRuntimeLogsReader>>, BoxliteError>,
+    },
+    RunnerLogsBatch {
+        cb: CBoxRunnerLogsBatchFn,
+        user_data: usize,
+        result: Result<Option<CString>, BoxliteError>,
     },
 }
 

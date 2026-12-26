@@ -1,0 +1,547 @@
+//! Host-side per-box runtime log processor for the Runner private CGO bridge.
+//!
+//! Enforces a single per-box byte token bucket before line assembly, splits
+//! lines on `\n` with UTF-8 preservation and 32 KiB truncation, and batches
+//! entries to keep CGO handoff low-frequency.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use boxlite::BoxliteResult;
+use boxlite::litebox::logs::{LogEvent, LogOutput, LogRecord};
+use serde::{Deserialize, Serialize};
+
+pub(crate) const DEFAULT_BYTES_PER_SEC: f64 = 128.0 * 1024.0;
+pub(crate) const DEFAULT_BYTES_BURST: f64 = 512.0 * 1024.0;
+pub(crate) const DEFAULT_MAX_LINE_BYTES: usize = 32 * 1024;
+pub(crate) const DEFAULT_BATCH_FLUSH_MS: u64 = 200;
+const MAX_BATCH_RECORDS: usize = 128;
+const MAX_BATCH_BYTES: usize = 64 * 1024;
+const MAX_STREAM_STATES: usize = 128;
+const TRUNCATED_SUFFIX: &str = "...[truncated]";
+const RATE_LIMITED_NOTICE: &str = "[boxlite] logs rate-limited, some output dropped";
+
+/// Runner-supplied configuration for one Box run.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RunnerLogConfig {
+    pub enabled: bool,
+    pub bytes_per_sec: f64,
+    pub bytes_burst: f64,
+    pub max_line_bytes: usize,
+    pub batch_flush_ms: u64,
+}
+
+impl Default for RunnerLogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bytes_per_sec: DEFAULT_BYTES_PER_SEC,
+            bytes_burst: DEFAULT_BYTES_BURST,
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            batch_flush_ms: DEFAULT_BATCH_FLUSH_MS,
+        }
+    }
+}
+
+impl RunnerLogConfig {
+    pub fn normalized(mut self) -> Self {
+        if !self.bytes_per_sec.is_finite() || self.bytes_per_sec <= 0.0 {
+            self.bytes_per_sec = DEFAULT_BYTES_PER_SEC;
+        }
+        if !self.bytes_burst.is_finite() || self.bytes_burst < 1.0 {
+            self.bytes_burst = DEFAULT_BYTES_BURST;
+        }
+        if self.max_line_bytes == 0 {
+            self.max_line_bytes = DEFAULT_MAX_LINE_BYTES;
+        }
+        if self.batch_flush_ms == 0 {
+            self.batch_flush_ms = DEFAULT_BATCH_FLUSH_MS;
+        }
+        self
+    }
+}
+
+/// One assembled log line handed across the private CGO bridge.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerLogEntry {
+    pub timestamp_ms: i64,
+    pub source: String,
+    pub stream: String,
+    pub execution_id: String,
+    pub body: String,
+}
+
+impl RunnerLogEntry {
+    pub fn approx_bytes(&self) -> usize {
+        self.body.len() + self.execution_id.len() + 64
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerLogBatch {
+    pub entries: Vec<RunnerLogEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum StreamKind {
+    Stdout,
+    Stderr,
+}
+
+impl StreamKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StreamKey {
+    execution_id: String,
+    main: bool,
+    stream: StreamKind,
+}
+
+struct TokenBucket {
+    rate: f64,
+    burst: f64,
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    fn new(rate: f64, burst: f64, now: Instant) -> Self {
+        Self {
+            rate,
+            burst,
+            tokens: burst,
+            last_refill: now,
+        }
+    }
+
+    fn take(&mut self, cost: f64, now: Instant) -> bool {
+        if now > self.last_refill {
+            let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+            self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
+            self.last_refill = now;
+        }
+        if self.tokens >= cost {
+            self.tokens -= cost;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct StreamState {
+    utf8_pending: [u8; 4],
+    utf8_len: usize,
+    line_buf: String,
+    dropping_overlong: bool,
+    rate_limited: bool,
+    last_activity: Instant,
+}
+
+impl StreamState {
+    fn new(now: Instant) -> Self {
+        Self {
+            utf8_pending: [0; 4],
+            utf8_len: 0,
+            line_buf: String::new(),
+            dropping_overlong: false,
+            rate_limited: false,
+            last_activity: now,
+        }
+    }
+
+    fn clear_partial(&mut self) {
+        self.utf8_len = 0;
+        self.line_buf.clear();
+        self.dropping_overlong = false;
+    }
+}
+
+pub struct LogProcessor {
+    cfg: RunnerLogConfig,
+    limiter: TokenBucket,
+    streams: HashMap<StreamKey, StreamState>,
+    out_entries: Vec<RunnerLogEntry>,
+    out_bytes: usize,
+    batch_started: Option<Instant>,
+}
+
+impl LogProcessor {
+    pub fn new(cfg: RunnerLogConfig, now: Instant) -> Self {
+        let cfg = cfg.normalized();
+        let limiter = TokenBucket::new(cfg.bytes_per_sec, cfg.bytes_burst, now);
+        Self {
+            cfg,
+            limiter,
+            streams: HashMap::new(),
+            out_entries: Vec::new(),
+            out_bytes: 0,
+            batch_started: None,
+        }
+    }
+
+    pub fn batch_flush_interval(&self) -> Duration {
+        Duration::from_millis(self.cfg.batch_flush_ms)
+    }
+
+    /// Process one item yielded by `RuntimeLogs::recv()`.
+    pub fn handle_item(&mut self, item: BoxliteResult<LogEvent>, now: Instant, now_ms: i64) {
+        let event = match item {
+            Ok(event) => event,
+            Err(err) => {
+                tracing::warn!(error = %err, "runtime logs recv returned error; dropping item");
+                return;
+            }
+        };
+        match event.event {
+            Some(LogRecord::Output(output)) => match output.event {
+                Some(LogOutput::Stdout(chunk)) => self.handle_chunk(
+                    StreamKey {
+                        execution_id: event.execution_id,
+                        main: event.main,
+                        stream: StreamKind::Stdout,
+                    },
+                    &chunk.data,
+                    chunk.total_bytes.is_some(),
+                    now,
+                    now_ms,
+                ),
+                Some(LogOutput::Stderr(chunk)) => self.handle_chunk(
+                    StreamKey {
+                        execution_id: event.execution_id,
+                        main: event.main,
+                        stream: StreamKind::Stderr,
+                    },
+                    &chunk.data,
+                    chunk.total_bytes.is_some(),
+                    now,
+                    now_ms,
+                ),
+                None => {}
+            },
+            Some(LogRecord::Exit(_)) => {
+                for stream in [StreamKind::Stdout, StreamKind::Stderr] {
+                    let key = StreamKey {
+                        execution_id: event.execution_id.clone(),
+                        main: event.main,
+                        stream,
+                    };
+                    if let Some(mut state) = self.streams.remove(&key) {
+                        self.flush_eof(&key, &mut state, now, now_ms);
+                    }
+                }
+            }
+            Some(LogRecord::Skipped(_)) | Some(LogRecord::Drained(_)) | None => {}
+        }
+    }
+
+    fn handle_chunk(&mut self, key: StreamKey, data: &[u8], eof: bool, now: Instant, now_ms: i64) {
+        if !self.streams.contains_key(&key)
+            && self.streams.len() >= MAX_STREAM_STATES
+            && let Some(evict_key) = self
+                .streams
+                .iter()
+                .min_by_key(|(_, st)| st.last_activity)
+                .map(|(k, _)| k.clone())
+            && let Some(mut evicted) = self.streams.remove(&evict_key)
+        {
+            self.flush_eof(&evict_key, &mut evicted, now, now_ms);
+        }
+        let mut state = self
+            .streams
+            .remove(&key)
+            .unwrap_or_else(|| StreamState::new(now));
+        state.last_activity = now;
+
+        if !data.is_empty() {
+            if !self.limiter.take(data.len() as f64, now) {
+                state.clear_partial();
+                state.rate_limited = true;
+            } else {
+                if state.rate_limited {
+                    state.rate_limited = false;
+                    self.push_line(&key, RATE_LIMITED_NOTICE.into(), now, now_ms);
+                }
+                self.consume_bytes(&key, &mut state, data, now, now_ms);
+            }
+        }
+
+        if eof {
+            self.flush_eof(&key, &mut state, now, now_ms);
+        } else {
+            self.streams.insert(key, state);
+        }
+    }
+
+    fn consume_bytes(
+        &mut self,
+        key: &StreamKey,
+        state: &mut StreamState,
+        data: &[u8],
+        now: Instant,
+        now_ms: i64,
+    ) {
+        let mut combined: Vec<u8>;
+        let mut remaining: &[u8] = if state.utf8_len > 0 {
+            combined = Vec::with_capacity(state.utf8_len + data.len());
+            combined.extend_from_slice(&state.utf8_pending[..state.utf8_len]);
+            combined.extend_from_slice(data);
+            state.utf8_len = 0;
+            &combined
+        } else {
+            data
+        };
+
+        while !remaining.is_empty() {
+            match std::str::from_utf8(remaining) {
+                Ok(valid) => {
+                    self.consume_str(key, state, valid, now, now_ms);
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        // SAFETY: from_utf8 verified [..valid_up_to] is valid UTF-8.
+                        let valid =
+                            unsafe { std::str::from_utf8_unchecked(&remaining[..valid_up_to]) };
+                        self.consume_str(key, state, valid, now, now_ms);
+                    }
+                    remaining = &remaining[valid_up_to..];
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            self.consume_str(key, state, "\u{FFFD}", now, now_ms);
+                            remaining = &remaining[invalid_len..];
+                        }
+                        None => {
+                            let len = remaining.len().min(4);
+                            state.utf8_pending[..len].copy_from_slice(&remaining[..len]);
+                            state.utf8_len = len;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn consume_str(
+        &mut self,
+        key: &StreamKey,
+        state: &mut StreamState,
+        text: &str,
+        now: Instant,
+        now_ms: i64,
+    ) {
+        let max_line = self.cfg.max_line_bytes;
+        for ch in text.chars() {
+            if ch == '\n' {
+                if state.line_buf.ends_with('\r') {
+                    state.line_buf.pop();
+                }
+                let mut body = std::mem::take(&mut state.line_buf);
+                if state.dropping_overlong {
+                    body.push_str(TRUNCATED_SUFFIX);
+                    state.dropping_overlong = false;
+                }
+                self.push_line(key, body, now, now_ms);
+                continue;
+            }
+            if state.dropping_overlong {
+                continue;
+            }
+            if state.line_buf.len() + ch.len_utf8() > max_line {
+                state.dropping_overlong = true;
+                continue;
+            }
+            state.line_buf.push(ch);
+        }
+    }
+
+    fn flush_eof(&mut self, key: &StreamKey, state: &mut StreamState, now: Instant, now_ms: i64) {
+        if state.rate_limited {
+            state.rate_limited = false;
+            self.push_line(key, RATE_LIMITED_NOTICE.into(), now, now_ms);
+        }
+        if state.utf8_len > 0 {
+            state.utf8_len = 0;
+            if !state.dropping_overlong
+                && state.line_buf.len() + '\u{FFFD}'.len_utf8() <= self.cfg.max_line_bytes
+            {
+                state.line_buf.push('\u{FFFD}');
+            }
+        }
+        if !state.line_buf.is_empty() || state.dropping_overlong {
+            if state.line_buf.ends_with('\r') {
+                state.line_buf.pop();
+            }
+            let mut body = std::mem::take(&mut state.line_buf);
+            if state.dropping_overlong {
+                body.push_str(TRUNCATED_SUFFIX);
+                state.dropping_overlong = false;
+            }
+            self.push_line(key, body, now, now_ms);
+        }
+    }
+
+    fn push_line(&mut self, key: &StreamKey, body: String, now: Instant, now_ms: i64) {
+        let entry = RunnerLogEntry {
+            timestamp_ms: now_ms,
+            source: if key.main { "main" } else { "exec" }.into(),
+            stream: key.stream.as_str().into(),
+            execution_id: key.execution_id.clone(),
+            body,
+        };
+        if self.batch_started.is_none() {
+            self.batch_started = Some(now);
+        }
+        self.out_bytes += entry.approx_bytes();
+        self.out_entries.push(entry);
+    }
+
+    /// Flush all remaining stream buffers at end-of-stream.
+    pub fn finish(&mut self, now: Instant, now_ms: i64) {
+        let keys: Vec<StreamKey> = self.streams.keys().cloned().collect();
+        for key in keys {
+            if let Some(mut state) = self.streams.remove(&key) {
+                self.flush_eof(&key, &mut state, now, now_ms);
+            }
+        }
+    }
+
+    pub fn should_flush_batch(&self, now: Instant) -> bool {
+        if self.out_entries.is_empty() {
+            return false;
+        }
+        if self.out_entries.len() >= MAX_BATCH_RECORDS || self.out_bytes >= MAX_BATCH_BYTES {
+            return true;
+        }
+        self.batch_started
+            .is_some_and(|s| now.duration_since(s) >= self.batch_flush_interval())
+    }
+
+    pub fn take_batch(&mut self) -> Option<RunnerLogBatch> {
+        if self.out_entries.is_empty() {
+            return None;
+        }
+        self.out_bytes = 0;
+        self.batch_started = None;
+        Some(RunnerLogBatch {
+            entries: std::mem::take(&mut self.out_entries),
+        })
+    }
+}
+
+pub fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boxlite_shared::{ExecOutput, Stdout};
+
+    fn stdout_ev(exec_id: &str, main: bool, data: &[u8], eof: bool) -> LogEvent {
+        LogEvent {
+            execution_id: exec_id.into(),
+            main,
+            event: Some(LogRecord::Output(ExecOutput {
+                event: Some(LogOutput::Stdout(Stdout {
+                    data: data.to_vec(),
+                    offset: Some(0),
+                    total_bytes: eof.then_some(data.len() as u64),
+                })),
+            })),
+        }
+    }
+
+    #[test]
+    fn splits_lines_preserves_utf8_and_flushes_eof() {
+        let t0 = Instant::now();
+        let mut p = LogProcessor::new(
+            RunnerLogConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            t0,
+        );
+
+        let bytes = "你好\r\n".as_bytes();
+        p.handle_item(Ok(stdout_ev("m", true, &bytes[..4], false)), t0, 1000);
+        p.handle_item(Ok(stdout_ev("m", true, &bytes[4..], false)), t0, 1001);
+        p.handle_item(
+            Ok(stdout_ev("m", true, &[0xff, b'o', b'k'], true)),
+            t0,
+            1002,
+        );
+
+        let batch = p.take_batch().unwrap();
+        assert_eq!(batch.entries.len(), 2);
+        assert_eq!(batch.entries[0].body, "你好");
+        assert_eq!(batch.entries[1].body, "\u{FFFD}ok");
+    }
+
+    #[test]
+    fn truncates_overlong_lines_with_suffix() {
+        let t0 = Instant::now();
+        let mut p = LogProcessor::new(
+            RunnerLogConfig {
+                enabled: true,
+                max_line_bytes: 8,
+                ..Default::default()
+            },
+            t0,
+        );
+
+        p.handle_item(
+            Ok(stdout_ev("m", true, b"0123456789abcdef\nok\n", false)),
+            t0,
+            1000,
+        );
+        let batch = p.take_batch().unwrap();
+        assert_eq!(batch.entries.len(), 2);
+        assert_eq!(batch.entries[0].body, "01234567...[truncated]");
+        assert_eq!(batch.entries[1].body, "ok");
+    }
+
+    #[test]
+    fn enforces_byte_rate_limit_and_emits_plain_notice() {
+        let t0 = Instant::now();
+        let mut p = LogProcessor::new(
+            RunnerLogConfig {
+                enabled: true,
+                bytes_per_sec: 10.0,
+                bytes_burst: 10.0,
+                ..Default::default()
+            },
+            t0,
+        );
+
+        p.handle_item(Ok(stdout_ev("m", true, b"hello\n", false)), t0, 1000);
+        p.handle_item(
+            Ok(stdout_ev("m", true, b"dropped-flood\n", false)),
+            t0,
+            1001,
+        );
+        let t1 = t0 + Duration::from_secs(2);
+        p.handle_item(Ok(stdout_ev("m", true, b"recovered\n", false)), t1, 3000);
+
+        let entries = p.take_batch().unwrap().entries;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].body, "hello");
+        assert_eq!(entries[1].body, RATE_LIMITED_NOTICE);
+        assert_eq!(entries[1].source, "main");
+        assert_eq!(entries[1].stream, "stdout");
+        assert_eq!(entries[2].body, "recovered");
+    }
+}

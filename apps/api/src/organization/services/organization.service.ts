@@ -78,6 +78,8 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
   private defaultBoxLimitedNetworkEgress: boolean
   private readonly nestedVirtualizationCache = new TtlLruCache<string, boolean>(1_000, 60_000)
   private readonly nestedVirtualizationSingleflight = new Singleflight()
+  private readonly runtimeLogsCache = new TtlLruCache<string, boolean>(1_000, 60_000)
+  private readonly runtimeLogsSingleflight = new Singleflight()
   private organizationAccessCache?: OrganizationAccessCache
 
   constructor(
@@ -220,6 +222,64 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     }
     const enabled = organization.nestedVirtualizationEnabled === true
     if (cacheEnabled) this.nestedVirtualizationCache.set(canonicalOrganizationId(organizationId), enabled)
+    return enabled
+  }
+
+  async setRuntimeLogsEnabled(
+    organizationId: string,
+    enabled: boolean,
+  ): Promise<{ before: { runtimeLogsEnabled: boolean }; after: { runtimeLogsEnabled: boolean } }> {
+    const next = enabled === true
+    const prev = await this.organizationRepository.manager.transaction(async (manager) => {
+      const org = await manager.findOne(Organization, {
+        where: { id: organizationId },
+        select: { id: true, runtimeLogsEnabled: true },
+        lock: { mode: 'pessimistic_write' },
+      })
+      if (!org) throw new NotFoundException('Organization not found')
+      await manager.update(Organization, organizationId, { runtimeLogsEnabled: next })
+      return org.runtimeLogsEnabled === true
+    })
+    this.runtimeLogsCache.delete(canonicalOrganizationId(organizationId))
+    await invalidateOrganizationAccessCache(this.redis, organizationId)
+    return { before: { runtimeLogsEnabled: prev }, after: { runtimeLogsEnabled: next } }
+  }
+
+  /** Admission-time read (for warm-pool bypass): bounded by 60s cache, fail-closed on missing org. */
+  @WithInstrumentation('organization.runtime_logs_enabled')
+  async isRuntimeLogsEnabled(organizationId: string): Promise<boolean> {
+    const cacheEnabled = this.configService.get('apiModuleCache.enabled') === true
+    const cached = cacheEnabled ? this.runtimeLogsCache.get(canonicalOrganizationId(organizationId)) : undefined
+    if (cached !== undefined) return cached
+
+    return this.runtimeLogsSingleflight.run(organizationId, () => this.readRuntimeLogs(organizationId, cacheEnabled))
+  }
+
+  /** Dispatch-time read: hits Postgres directly so disabling takes effect immediately. */
+  readRuntimeLogsEnabled(organizationId: string): Promise<boolean> {
+    return this.runtimeLogsSingleflight.run(`${organizationId}:direct`, () =>
+      this.readRuntimeLogs(organizationId, false),
+    )
+  }
+
+  async findRuntimeLogsEnabledIds(organizationIds: string[]): Promise<Set<string>> {
+    if (organizationIds.length === 0) return new Set()
+    const rows = await this.organizationRepository.find({
+      where: { id: In(organizationIds), runtimeLogsEnabled: true },
+      select: { id: true },
+      cache: false,
+    })
+    return new Set(rows.map((row) => row.id))
+  }
+
+  private async readRuntimeLogs(organizationId: string, cacheEnabled: boolean): Promise<boolean> {
+    const organization = await this.organizationRepository.findOne({
+      where: { id: organizationId },
+      select: { id: true, runtimeLogsEnabled: true },
+      cache: false,
+    })
+    const enabled = organization?.runtimeLogsEnabled === true
+    if (cacheEnabled) this.runtimeLogsCache.set(canonicalOrganizationId(organizationId), enabled)
     return enabled
   }
 

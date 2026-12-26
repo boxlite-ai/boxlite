@@ -468,13 +468,18 @@ export class BoxService {
       ? Promise.resolve(undefined)
       : Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
     const nestedPromise = this.organizationService.isNestedVirtualizationEnabled(organization.id)
+    const runtimeLogsPromise =
+      typeof this.organizationService.isRuntimeLogsEnabled === 'function'
+        ? this.organizationService.isRuntimeLogsEnabled(organization.id).catch(() => false)
+        : Promise.resolve(false)
     const regionPromise = this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
     const limitsPromise = speculative
       ? Promise.resolve(null)
       : this.organizationBoxLimits.resolve(organization, { forCreation: true })
-    const [admission, nested, regionResult, limitsResult] = await Promise.allSettled([
+    const [admission, nested, runtimeLogs, regionResult, limitsResult] = await Promise.allSettled([
       admissionPromise,
       nestedPromise,
+      runtimeLogsPromise,
       regionPromise,
       limitsPromise,
     ])
@@ -482,8 +487,10 @@ export class BoxService {
     if (admission.status === 'rejected') throw admission.reason
     const maxCreatedBoxes = admission.value
     if (nested.status === 'rejected') throw nested.reason
+    const runtimeLogsEnabled = runtimeLogs.status === 'fulfilled' ? runtimeLogs.value : false
     organization = Object.assign(Object.create(Object.getPrototypeOf(organization)) as Organization, organization, {
       nestedVirtualizationEnabled: nested.value,
+      runtimeLogsEnabled,
     })
     const outboundEnabled = createBoxDto.outboundEnabled ?? !organization.boxLimitedNetworkEgress
     const extended = extendedRequest(createBoxDto)

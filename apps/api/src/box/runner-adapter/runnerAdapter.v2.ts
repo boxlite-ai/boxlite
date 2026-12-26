@@ -483,6 +483,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     metadata?: { [key: string]: string },
     nestedVirtualization = false,
     fenceCommittedSnapshot = false,
+    runtimeLogsEnabled = false,
   ): Promise<StartBoxResponse | undefined> {
     if (!image) {
       throw new Error(`Box ${box.id} has no image; cannot create on runner`)
@@ -508,6 +509,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     const payload = {
       id: box.id,
       ...(nestedVirtualization ? { nestedVirtualization: true } : {}),
+      ...(runtimeLogsEnabled ? { runtimeLogsEnabled: true } : {}),
       image,
       osUser: box.osUser,
       cpuQuota: box.cpu,
@@ -572,6 +574,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     authToken: string,
     metadata: Record<string, string>,
     boxSnapshot: Box,
+    runtimeLogsEnabled = false,
   ): Promise<StartBoxResponse | undefined> {
     await this.jobService.createJob(
       null,
@@ -579,7 +582,12 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       this.runner.id,
       ResourceType.BOX,
       boxId,
-      { authToken, metadata, ...outboundJobFields(boxSnapshot) },
+      {
+        authToken,
+        metadata,
+        ...outboundJobFields(boxSnapshot),
+        ...(runtimeLogsEnabled ? { runtimeLogsEnabled: true } : {}),
+      },
       { boxSnapshot },
     )
     return undefined

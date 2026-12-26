@@ -40,6 +40,8 @@ import type { AdminOrganizationNestedVirtualization } from '../models';
 // @ts-ignore
 import type { AdminOrganizationOverviewPage } from '../models';
 // @ts-ignore
+import type { AdminOrganizationRuntimeLogs } from '../models';
+// @ts-ignore
 import type { AdminRegionOverview } from '../models';
 // @ts-ignore
 import type { AdminRegionOverviewPage } from '../models';
@@ -47,6 +49,8 @@ import type { AdminRegionOverviewPage } from '../models';
 import type { AdminRunner } from '../models';
 // @ts-ignore
 import type { AdminSetOrganizationNestedVirtualizationRequest } from '../models';
+// @ts-ignore
+import type { AdminSetOrganizationRuntimeLogsRequest } from '../models';
 // @ts-ignore
 import type { AdminUsageError } from '../models';
 // @ts-ignore
@@ -400,6 +404,44 @@ export const AdminApiAxiosParamCreator = function (configuration?: Configuration
             if (include !== undefined) {
                 localVarQueryParameter['include'] = include;
             }
+
+            localVarHeaderParameter['Accept'] = 'application/json';
+
+            setSearchParams(localVarUrlObj, localVarQueryParameter);
+            let headersFromBaseOptions = baseOptions && baseOptions.headers ? baseOptions.headers : {};
+            localVarRequestOptions.headers = {...localVarHeaderParameter, ...headersFromBaseOptions, ...options.headers};
+
+            return {
+                url: toPathString(localVarUrlObj),
+                options: localVarRequestOptions,
+            };
+        },
+        /**
+         * 
+         * @summary Read organization runtime logs allowlist
+         * @param {string} organizationId 
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        adminGetOrganizationRuntimeLogs: async (organizationId: string, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
+            // verify required parameter 'organizationId' is not null or undefined
+            assertParamExists('adminGetOrganizationRuntimeLogs', 'organizationId', organizationId)
+            const localVarPath = `/admin/organizations/{organizationId}/runtime-logs`
+                .replace('{organizationId}', encodeURIComponent(String(organizationId)));
+            // use dummy base URL string because the URL constructor only accepts absolute URLs.
+            const localVarUrlObj = new URL(localVarPath, DUMMY_BASE_URL);
+            let baseOptions;
+            if (configuration) {
+                baseOptions = configuration.baseOptions;
+            }
+
+            const localVarRequestOptions = { method: 'GET', ...baseOptions, ...options};
+            const localVarHeaderParameter = {} as any;
+            const localVarQueryParameter = {} as any;
+
+            // authentication bearer required
+            // http bearer authentication required
+            await setBearerAuthToObject(localVarHeaderParameter, configuration)
 
             localVarHeaderParameter['Accept'] = 'application/json';
 
@@ -1141,6 +1183,49 @@ export const AdminApiAxiosParamCreator = function (configuration?: Configuration
             };
         },
         /**
+         * 
+         * @summary Set organization runtime logs allowlist
+         * @param {string} organizationId 
+         * @param {AdminSetOrganizationRuntimeLogsRequest} adminSetOrganizationRuntimeLogsRequest 
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        adminSetOrganizationRuntimeLogs: async (organizationId: string, adminSetOrganizationRuntimeLogsRequest: AdminSetOrganizationRuntimeLogsRequest, options: RawAxiosRequestConfig = {}): Promise<RequestArgs> => {
+            // verify required parameter 'organizationId' is not null or undefined
+            assertParamExists('adminSetOrganizationRuntimeLogs', 'organizationId', organizationId)
+            // verify required parameter 'adminSetOrganizationRuntimeLogsRequest' is not null or undefined
+            assertParamExists('adminSetOrganizationRuntimeLogs', 'adminSetOrganizationRuntimeLogsRequest', adminSetOrganizationRuntimeLogsRequest)
+            const localVarPath = `/admin/organizations/{organizationId}/runtime-logs`
+                .replace('{organizationId}', encodeURIComponent(String(organizationId)));
+            // use dummy base URL string because the URL constructor only accepts absolute URLs.
+            const localVarUrlObj = new URL(localVarPath, DUMMY_BASE_URL);
+            let baseOptions;
+            if (configuration) {
+                baseOptions = configuration.baseOptions;
+            }
+
+            const localVarRequestOptions = { method: 'PUT', ...baseOptions, ...options};
+            const localVarHeaderParameter = {} as any;
+            const localVarQueryParameter = {} as any;
+
+            // authentication bearer required
+            // http bearer authentication required
+            await setBearerAuthToObject(localVarHeaderParameter, configuration)
+
+            localVarHeaderParameter['Content-Type'] = 'application/json';
+            localVarHeaderParameter['Accept'] = 'application/json';
+
+            setSearchParams(localVarUrlObj, localVarQueryParameter);
+            let headersFromBaseOptions = baseOptions && baseOptions.headers ? baseOptions.headers : {};
+            localVarRequestOptions.headers = {...localVarHeaderParameter, ...headersFromBaseOptions, ...options.headers};
+            localVarRequestOptions.data = serializeDataIfNeeded(adminSetOrganizationRuntimeLogsRequest, localVarRequestOptions, configuration)
+
+            return {
+                url: toPathString(localVarUrlObj),
+                options: localVarRequestOptions,
+            };
+        },
+        /**
          *
          * @summary Start or cancel a runner drain
          * @param {string} id
@@ -1339,6 +1424,19 @@ export const AdminApiFp = function(configuration?: Configuration) {
             const localVarAxiosArgs = await localVarAxiosParamCreator.adminGetOrganizationOverview(organizationId, memberCursor, boxCursor, sectionLimit, include, options);
             const localVarOperationServerIndex = configuration?.serverIndex ?? 0;
             const localVarOperationServerBasePath = operationServerMap['AdminApi.adminGetOrganizationOverview']?.[localVarOperationServerIndex]?.url;
+            return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
+        },
+        /**
+         * 
+         * @summary Read organization runtime logs allowlist
+         * @param {string} organizationId 
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        async adminGetOrganizationRuntimeLogs(organizationId: string, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<AdminOrganizationRuntimeLogs>> {
+            const localVarAxiosArgs = await localVarAxiosParamCreator.adminGetOrganizationRuntimeLogs(organizationId, options);
+            const localVarOperationServerIndex = configuration?.serverIndex ?? 0;
+            const localVarOperationServerBasePath = operationServerMap['AdminApi.adminGetOrganizationRuntimeLogs']?.[localVarOperationServerIndex]?.url;
             return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
         },
         /**
@@ -1552,6 +1650,20 @@ export const AdminApiFp = function(configuration?: Configuration) {
             return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
         },
         /**
+         * 
+         * @summary Set organization runtime logs allowlist
+         * @param {string} organizationId 
+         * @param {AdminSetOrganizationRuntimeLogsRequest} adminSetOrganizationRuntimeLogsRequest 
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        async adminSetOrganizationRuntimeLogs(organizationId: string, adminSetOrganizationRuntimeLogsRequest: AdminSetOrganizationRuntimeLogsRequest, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<AdminOrganizationRuntimeLogs>> {
+            const localVarAxiosArgs = await localVarAxiosParamCreator.adminSetOrganizationRuntimeLogs(organizationId, adminSetOrganizationRuntimeLogsRequest, options);
+            const localVarOperationServerIndex = configuration?.serverIndex ?? 0;
+            const localVarOperationServerBasePath = operationServerMap['AdminApi.adminSetOrganizationRuntimeLogs']?.[localVarOperationServerIndex]?.url;
+            return (axios, basePath) => createRequestFunction(localVarAxiosArgs, globalAxios, BASE_PATH, configuration)(axios, localVarOperationServerBasePath || basePath);
+        },
+        /**
          *
          * @summary Start or cancel a runner drain
          * @param {string} id
@@ -1671,6 +1783,16 @@ export const AdminApiFactory = function (configuration?: Configuration, basePath
          */
         adminGetOrganizationOverview(organizationId: string, memberCursor?: string, boxCursor?: string, sectionLimit?: number, include?: string, options?: RawAxiosRequestConfig): AxiosPromise<AdminOrganizationDetail> {
             return localVarFp.adminGetOrganizationOverview(organizationId, memberCursor, boxCursor, sectionLimit, include, options).then((request) => request(axios, basePath));
+        },
+        /**
+         * 
+         * @summary Read organization runtime logs allowlist
+         * @param {string} organizationId 
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        adminGetOrganizationRuntimeLogs(organizationId: string, options?: RawAxiosRequestConfig): AxiosPromise<AdminOrganizationRuntimeLogs> {
+            return localVarFp.adminGetOrganizationRuntimeLogs(organizationId, options).then((request) => request(axios, basePath));
         },
         /**
          * 
@@ -1841,6 +1963,17 @@ export const AdminApiFactory = function (configuration?: Configuration, basePath
             return localVarFp.adminSetOrganizationNestedVirtualization(organizationId, adminSetOrganizationNestedVirtualizationRequest, options).then((request) => request(axios, basePath));
         },
         /**
+         * 
+         * @summary Set organization runtime logs allowlist
+         * @param {string} organizationId 
+         * @param {AdminSetOrganizationRuntimeLogsRequest} adminSetOrganizationRuntimeLogsRequest 
+         * @param {*} [options] Override http request option.
+         * @throws {RequiredError}
+         */
+        adminSetOrganizationRuntimeLogs(organizationId: string, adminSetOrganizationRuntimeLogsRequest: AdminSetOrganizationRuntimeLogsRequest, options?: RawAxiosRequestConfig): AxiosPromise<AdminOrganizationRuntimeLogs> {
+            return localVarFp.adminSetOrganizationRuntimeLogs(organizationId, adminSetOrganizationRuntimeLogsRequest, options).then((request) => request(axios, basePath));
+        },
+        /**
          *
          * @summary Start or cancel a runner drain
          * @param {string} id
@@ -1959,6 +2092,17 @@ export class AdminApi extends BaseAPI {
      */
     public adminGetOrganizationOverview(organizationId: string, memberCursor?: string, boxCursor?: string, sectionLimit?: number, include?: string, options?: RawAxiosRequestConfig) {
         return AdminApiFp(this.configuration).adminGetOrganizationOverview(organizationId, memberCursor, boxCursor, sectionLimit, include, options).then((request) => request(this.axios, this.basePath));
+    }
+
+    /**
+     * 
+     * @summary Read organization runtime logs allowlist
+     * @param {string} organizationId 
+     * @param {*} [options] Override http request option.
+     * @throws {RequiredError}
+     */
+    public adminGetOrganizationRuntimeLogs(organizationId: string, options?: RawAxiosRequestConfig) {
+        return AdminApiFp(this.configuration).adminGetOrganizationRuntimeLogs(organizationId, options).then((request) => request(this.axios, this.basePath));
     }
 
     /**
@@ -2141,6 +2285,18 @@ export class AdminApi extends BaseAPI {
      */
     public adminSetOrganizationNestedVirtualization(organizationId: string, adminSetOrganizationNestedVirtualizationRequest: AdminSetOrganizationNestedVirtualizationRequest, options?: RawAxiosRequestConfig) {
         return AdminApiFp(this.configuration).adminSetOrganizationNestedVirtualization(organizationId, adminSetOrganizationNestedVirtualizationRequest, options).then((request) => request(this.axios, this.basePath));
+    }
+
+    /**
+     * 
+     * @summary Set organization runtime logs allowlist
+     * @param {string} organizationId 
+     * @param {AdminSetOrganizationRuntimeLogsRequest} adminSetOrganizationRuntimeLogsRequest 
+     * @param {*} [options] Override http request option.
+     * @throws {RequiredError}
+     */
+    public adminSetOrganizationRuntimeLogs(organizationId: string, adminSetOrganizationRuntimeLogsRequest: AdminSetOrganizationRuntimeLogsRequest, options?: RawAxiosRequestConfig) {
+        return AdminApiFp(this.configuration).adminSetOrganizationRuntimeLogs(organizationId, adminSetOrganizationRuntimeLogsRequest, options).then((request) => request(this.axios, this.basePath));
     }
 
     /**

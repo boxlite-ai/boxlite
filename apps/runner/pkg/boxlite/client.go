@@ -23,6 +23,7 @@ import (
 	"time"
 
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/internal/runtimelogs"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/common"
 	"github.com/boxlite-ai/runner/pkg/models"
@@ -56,6 +57,8 @@ type Client struct {
 	// reported once. Held in memory only: an entry lost to a runner restart is
 	// simply gone, and the control plane re-resolves on the next create.
 	pendingImageReports map[string]PulledImage
+	runtimeLogs         *runtimelogs.Manager
+	pendingRuntimeLogs  map[string]bool
 	awsRegion           string
 	awsEndpointUrl      string
 	awsAccessKeyId      string
@@ -113,6 +116,7 @@ type ClientConfig struct {
 	VolumeCleanupInterval        time.Duration
 	VolumeCleanupDryRun          bool
 	VolumeCleanupExclusionPeriod time.Duration
+	RuntimeLogs                  *runtimelogs.Manager
 }
 
 // errMissingOutboundPolicy rejects a create or recover request that carries no
@@ -417,6 +421,8 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		kernelPath:          config.KernelPath,
 		boxes:               make(map[string]*boxlite.Box),
 		pendingImageReports: make(map[string]PulledImage),
+		runtimeLogs:         config.RuntimeLogs,
+		pendingRuntimeLogs:  make(map[string]bool),
 		awsRegion:           config.AWSRegion,
 		awsEndpointUrl:      config.AWSEndpointUrl,
 		awsAccessKeyId:      config.AWSAccessKeyId,
@@ -829,9 +835,14 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	// TestCreateHasNoFallibleStepAfterStart enforces this.
 	skipStart := boxDto.SkipStart != nil && *boxDto.SkipStart
 	if !skipStart {
+		// Arm opt-in runtime logs before boot; failures degrade cleanly and never fail Create.
+		armedLogs := c.armRuntimeLogsBeforeBoot(ctx, boxDto.Id, boxDto.RuntimeLogsEnabled, bx)
 		startSpanCtx, startSpan := otel.Tracer("runner").Start(ctx, "box.start")
 		startSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
 		if err := bx.Start(startSpanCtx); err != nil {
+			if armedLogs {
+				c.runtimeLogs.DetachBox(boxDto.Id)
+			}
 			startSpan.RecordError(err)
 			startSpan.SetStatus(codes.Error, "box start failed")
 			startSpan.End()
@@ -839,6 +850,10 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		}
 		startSpan.End()
 		c.recordPulledImage(ctx, boxDto.Id, bx)
+	} else if boxDto.RuntimeLogsEnabled {
+		c.mu.Lock()
+		c.pendingRuntimeLogs[boxDto.Id] = true
+		c.mu.Unlock()
 	}
 
 	return bx.ID(), "boxlite", nil
@@ -888,6 +903,21 @@ func boxLookupError(err error) error {
 	return err
 }
 
+// StartWithRuntimeLogs starts a stopped box after arming opt-in runtime logs when enabled.
+func (c *Client) StartWithRuntimeLogs(ctx context.Context, boxId string, authToken *string, metadata map[string]string, runtimeLogsEnabled bool) (string, error) {
+	if runtimeLogsEnabled {
+		c.mu.Lock()
+		c.pendingRuntimeLogs[boxId] = true
+		c.mu.Unlock()
+		defer func() {
+			c.mu.Lock()
+			delete(c.pendingRuntimeLogs, boxId)
+			c.mu.Unlock()
+		}()
+	}
+	return c.Start(ctx, boxId, authToken, metadata)
+}
+
 // Start starts a stopped box and returns the runtime version.
 func (c *Client) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
 	// Same boundary check as Create: Start replays the volume mount record
@@ -913,17 +943,80 @@ func (c *Client) Start(ctx context.Context, boxId string, authToken *string, met
 		c.logger.ErrorContext(ctx, "failed to ensure volume mounts", "box", boxId, "error", err)
 	}
 
-	bx, err := c.getOrFetchBox(ctx, boxId)
+	bx, err := c.getOrFetchBoxRaw(ctx, boxId)
 	if err != nil {
 		return "", err
 	}
+
+	c.mu.Lock()
+	runtimeLogsEnabled := c.pendingRuntimeLogs[boxId]
+	delete(c.pendingRuntimeLogs, boxId)
+	c.mu.Unlock()
+
+	armedLogs := c.armRuntimeLogsBeforeBoot(ctx, boxId, runtimeLogsEnabled, bx)
 	if err := bx.Start(ctx); err != nil {
+		if armedLogs {
+			c.runtimeLogs.DetachBox(boxId)
+		}
 		return "", classifyMountStartError(err)
 	}
 	// The other place a box is first started: one created with SkipStart has
 	// pulled nothing until now.
 	c.recordPulledImage(ctx, boxId, bx)
 	return "boxlite", nil
+}
+
+type runnerLogsReaderAdapter struct {
+	inner *boxlite.RunnerLogsReader
+}
+
+func (a *runnerLogsReaderAdapter) NextBatch(ctx context.Context) ([]runtimelogs.Entry, error) {
+	batch, err := a.inner.NextBatch(ctx)
+	if err != nil || batch == nil || len(batch.Entries) == 0 {
+		return nil, err
+	}
+	entries := make([]runtimelogs.Entry, len(batch.Entries))
+	for i, e := range batch.Entries {
+		entries[i] = runtimelogs.Entry{
+			TimestampMS: e.TimestampMS,
+			Source:      e.Source,
+			Stream:      e.Stream,
+			ExecutionID: e.ExecutionID,
+			Body:        e.Body,
+		}
+	}
+	return entries, nil
+}
+
+func (a *runnerLogsReaderAdapter) Close() error { return a.inner.Close() }
+
+func (c *Client) armRuntimeLogsBeforeBoot(ctx context.Context, boxId string, enabled bool, bx *boxlite.Box) bool {
+	if c.runtimeLogs == nil || !c.runtimeLogs.Enabled() || !enabled {
+		return false
+	}
+	c.mu.Lock()
+	delete(c.pendingRuntimeLogs, boxId)
+	c.mu.Unlock()
+
+	rl := c.runtimeLogs.RateLimitConfig()
+	rustCfg := boxlite.RunnerRuntimeLogConfig{
+		Enabled:      true,
+		BytesPerSec:  rl.BytesPerSec,
+		BytesBurst:   rl.BytesBurst,
+		MaxLineBytes: rl.MaxLineBytes,
+		BatchFlushMS: rl.BatchFlushMS,
+	}
+	reader, err := bx.RunnerConfigureRuntimeLogs(ctx, rustCfg)
+	if err != nil {
+		c.logger.WarnContext(ctx, "failed to configure runtime logs before boot; continuing without logs",
+			"box", boxId, "error", err)
+		return false
+	}
+	if reader == nil {
+		return false
+	}
+	c.runtimeLogs.AttachReader(boxId, &runnerLogsReaderAdapter{inner: reader})
+	return true
 }
 
 // Stop stops a running box.
@@ -934,7 +1027,7 @@ func (c *Client) Stop(ctx context.Context, boxId string, force bool) error {
 	}
 	defer operation.Close()
 	ctx = context.WithoutCancel(ctx)
-	bx, err := c.getOrFetchBox(ctx, boxId)
+	bx, err := c.getOrFetchBoxRaw(ctx, boxId)
 	if err != nil {
 		return err
 	}
@@ -1241,6 +1334,24 @@ func (c *Client) GetBox(ctx context.Context, boxId string) (*boxlite.Box, error)
 // That is the auto-restart the control plane depends on: its reaper stops idle
 // boxes and the next call is expected to bring them back.
 func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box, error) {
+	bx, err := c.getOrFetchBoxRaw(ctx, boxId)
+	if err != nil {
+		return nil, err
+	}
+	// Arm any pending runtime-logs flag before an implicit boot (e.g. Exec/Copy after SkipStart).
+	c.mu.Lock()
+	pending := c.pendingRuntimeLogs[boxId]
+	if pending {
+		delete(c.pendingRuntimeLogs, boxId)
+	}
+	c.mu.Unlock()
+	if pending {
+		c.armRuntimeLogsBeforeBoot(ctx, boxId, true, bx)
+	}
+	return bx, nil
+}
+
+func (c *Client) getOrFetchBoxRaw(ctx context.Context, boxId string) (*boxlite.Box, error) {
 	id, err := c.nativeBoxID(boxId)
 	if err != nil {
 		return nil, err
@@ -1297,8 +1408,12 @@ func (c *Client) forgetBox(boxId string) {
 	bx := c.boxes[boxId]
 	delete(c.boxes, boxId)
 	delete(c.pendingImageReports, boxId)
+	delete(c.pendingRuntimeLogs, boxId)
 	c.mu.Unlock()
 
+	if c.runtimeLogs != nil {
+		c.runtimeLogs.DetachBox(boxId)
+	}
 	if bx != nil {
 		bx.Close()
 	}

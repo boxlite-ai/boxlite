@@ -6,6 +6,7 @@
 package executor
 
 type StartBoxPayload struct {
-	AuthToken *string           `json:"authToken,omitempty"`
-	Metadata  map[string]string `json:"metadata,omitempty"`
+	AuthToken          *string           `json:"authToken,omitempty"`
+	Metadata           map[string]string `json:"metadata,omitempty"`
+	RuntimeLogsEnabled bool              `json:"runtimeLogsEnabled,omitempty"`
 }

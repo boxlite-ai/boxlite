@@ -12,6 +12,7 @@ import { SecretCredentialController } from './controllers/secret-credential.cont
 import { DataSource } from 'typeorm'
 import { BoxController } from './controllers/box.controller'
 import { FeatureUsageController } from './controllers/feature-usage.controller'
+import { BoxLogController } from './controllers/box-log.controller'
 import { BoxService } from './services/box.service'
 import { SecretServerClient } from './services/secret-server-client'
 import { BoxExitCodeService } from './services/box-exit-code.service'
@@ -131,6 +132,7 @@ import { BoxCreationCompensationService } from './services/box-creation-compensa
     ManagedDomainController,
     CustomDomainMaintenanceController,
     FeatureUsageController,
+    BoxLogController,
   ],
   providers: [
     BoxSecretCleanupService,

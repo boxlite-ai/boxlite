@@ -57,3 +57,8 @@ type MigrationCleaner interface {
 	CancelMigration(context.Context, checkpoint.RestoreRequest) error
 	DiscardMigrationSource(context.Context, string, string) error
 }
+
+// RuntimeLogsStarter starts a box with control-plane runtime logs enabled.
+type RuntimeLogsStarter interface {
+	StartWithRuntimeLogs(ctx context.Context, boxId string, authToken *string, metadata map[string]string, runtimeLogsEnabled bool) (string, error)
+}

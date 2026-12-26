@@ -40,6 +40,9 @@ type CreateBoxDTO struct {
 	// Requires explicit authorization on the Runner process; omitted means off.
 	NestedVirtualization bool `json:"nestedVirtualization,omitempty"`
 
+	// Control-plane authorized runtime logs flag for this boot.
+	RuntimeLogsEnabled bool `json:"runtimeLogsEnabled,omitempty"`
+
 	// Nullable for backward compatibility
 	OrganizationId *string `json:"organizationId,omitempty"`
 	RegionId       *string `json:"regionId,omitempty"`
