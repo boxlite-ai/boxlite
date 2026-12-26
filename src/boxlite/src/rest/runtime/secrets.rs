@@ -5,7 +5,7 @@ use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::Deserialize;
 
 use super::RestRuntime;
-use crate::rest::client::read_bounded_body;
+use crate::rest::client::{ApiClient, read_bounded_body};
 use crate::rest::error::map_plain_reply;
 use crate::runtime::secrets::{SecretBackend, is_secret_id};
 use crate::{BoxliteError, BoxliteResult, Secret, SecretIdentity, SecretMetadata};
@@ -30,19 +30,19 @@ fn invalid_reply(expected: StatusCode) -> BoxliteError {
 
 // Both an error and a malformed success can echo the submitted credential.
 // Keep server text, response headers and request URLs out of diagnostics.
-async fn send(builder: RequestBuilder, expected: StatusCode) -> BoxliteResult<Vec<u8>> {
-    // A request that failed to build cannot have reached the store.
-    let (client, request) = builder.build_split();
-    let request =
-        request.map_err(|_| BoxliteError::Config("failed to build secret store request".into()))?;
-    let mut response = client.execute(request).await.map_err(|_| {
-        let message = match expected {
-            StatusCode::CREATED => UNCONFIRMED_CREATE,
-            StatusCode::NO_CONTENT => "could not confirm secret removal. Retry with the same UUID",
-            _ => "secret store request failed",
-        };
-        BoxliteError::Network(message.into())
-    })?;
+async fn send(
+    client: &ApiClient,
+    builder: RequestBuilder,
+    expected: StatusCode,
+) -> BoxliteResult<Vec<u8>> {
+    let network_error = match expected {
+        StatusCode::CREATED => UNCONFIRMED_CREATE,
+        StatusCode::NO_CONTENT => "could not confirm secret removal. Retry with the same UUID",
+        _ => "secret store request failed",
+    };
+    let mut response = client
+        .execute_secret_request(builder, network_error)
+        .await?;
     let status = response.status();
     if status == expected {
         if status == StatusCode::NO_CONTENT {
@@ -91,7 +91,7 @@ impl SecretBackend for RestRuntime {
 
     async fn create_secret(&self, secret: &Secret) -> BoxliteResult<SecretIdentity> {
         let request = self.client.secret_request(Method::POST, "/secrets").await?;
-        let body = send(request.json(secret), StatusCode::CREATED).await?;
+        let body = send(&self.client, request.json(secret), StatusCode::CREATED).await?;
         let identity: SecretIdentity =
             serde_json::from_slice(&body).map_err(|_| invalid_reply(StatusCode::CREATED))?;
         if !is_secret_id(&identity.id) || identity.name != secret.name {
@@ -111,7 +111,7 @@ impl SecretBackend for RestRuntime {
             .client
             .secret_request(Method::DELETE, &format!("/secrets/{id}"))
             .await?;
-        send(request, StatusCode::NO_CONTENT).await?;
+        send(&self.client, request, StatusCode::NO_CONTENT).await?;
         Ok(())
     }
 }
@@ -129,7 +129,7 @@ impl RestRuntime {
             if let Some(cursor) = &token {
                 request = request.query(&[("pageToken", cursor)]);
             }
-            let body = send(request, StatusCode::OK).await?;
+            let body = send(&self.client, request, StatusCode::OK).await?;
             remaining = remaining.checked_sub(body.len()).ok_or_else(|| {
                 BoxliteError::ResourceExhausted("secret list exceeds 64 MiB".into())
             })?;

@@ -138,21 +138,31 @@ async fn invalid_bearer_fails_before_dispatch_without_exposing_credentials() {
 async fn lost_replies_give_operation_specific_recovery_guidance() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let handle = store(listener.local_addr().unwrap().port());
-    let server = tokio::spawn(async move {
-        for method in ["POST", "GET", "DELETE"] {
+    let mut methods = Vec::new();
+    let server = async {
+        loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let (headers, body) = read_request(&mut socket).await;
-            assert!(headers.starts_with(method));
+            let method = headers.split_whitespace().next().unwrap();
             if method == "POST" {
                 assert!(body.contains("dummy-input"));
             }
-            // Close after reading the request, before sending a response.
+            methods.push(method.to_owned());
+            // Drop every connection without replying, including any retries.
         }
-    });
-    let create = handle.create(&input()).await.unwrap_err();
-    let list = handle.list().await.unwrap_err();
-    let remove = handle.remove(ID).await.unwrap_err();
-    server.await.unwrap();
+    };
+    let operations = async {
+        [
+            handle.create(&input()).await.unwrap_err(),
+            handle.list().await.unwrap_err(),
+            handle.remove(ID).await.unwrap_err(),
+        ]
+    };
+    let [create, list, remove] = tokio::select! {
+        () = server => unreachable!(),
+        errors = operations => errors,
+    };
+    assert_eq!(methods, ["POST", "GET", "DELETE"]);
     assert!(create.to_string().contains("could not confirm"));
     assert!(list.to_string().contains("secret store request failed"));
     assert!(remove.to_string().contains("same UUID"));
