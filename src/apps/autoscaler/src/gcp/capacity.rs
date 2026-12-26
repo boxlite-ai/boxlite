@@ -6,6 +6,37 @@ use chrono::{DateTime, Utc};
 use cp_contracts::types::Resources;
 use futures_util::{StreamExt, TryStreamExt, stream};
 
+// A service producer has no VM interfaces in the consumer VPC. Only accept
+// the single private services connection used by the ultra database.
+pub(super) fn isolated_peerings(network: &Value) -> bool {
+    let Some(peers) = network.get("peerings") else {
+        return true;
+    };
+    let Some(peers) = peers.as_array() else {
+        return false;
+    };
+    let [peer] = peers.as_slice() else {
+        return peers.is_empty();
+    };
+    let tenant = peer["network"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("https://www.googleapis.com/compute/v1/projects/x"))
+        .and_then(|s| s.strip_suffix("p-tp/global/networks/servicenetworking"));
+    peer["name"] == "servicenetworking-googleapis-com"
+        && tenant.is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        && peer["state"] == "ACTIVE"
+        && peer["stackType"] == "IPV4_ONLY"
+        && peer["exchangeSubnetRoutes"] == true
+        && [
+            "importCustomRoutes",
+            "exportCustomRoutes",
+            "importSubnetRoutesWithPublicIp",
+            "exportSubnetRoutesWithPublicIp",
+        ]
+        .iter()
+        .all(|key| peer[*key] == false)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Candidate {
     pub machine: String,
@@ -373,11 +404,7 @@ impl Cloud {
         )?;
         let (limit, used) = if let Some(snapshot) = &live {
             // A project scan cannot see all interfaces of a Shared VPC.
-            if project["xpnProjectStatus"] == "HOST"
-                || !network
-                    .get("peerings")
-                    .is_none_or(|p| p.as_array().is_some_and(Vec::is_empty))
-            {
+            if project["xpnProjectStatus"] == "HOST" || !isolated_peerings(&network) {
                 return Err("ultra requires an isolated network".into());
             }
             let fallback = sparse::vpc_limit(&infos, network_id)?;

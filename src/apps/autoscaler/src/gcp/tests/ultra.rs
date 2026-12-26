@@ -81,6 +81,45 @@ fn no_existing_stage_can_select_ultra_resources() {
 }
 
 #[tokio::test]
+async fn mock_template_retains_data_when_gce_omits_default_false() {
+    for value in [
+        None,
+        Some(json!(true)),
+        Some(Value::Null),
+        Some(json!("false")),
+    ] {
+        let (mut c, sha) = isolated(manifest());
+        let original = c.transport.mock.take().unwrap();
+        let missing = value.is_none();
+        c.transport.mock = Some(Arc::new(move |method, path, q, b| {
+            let raw = original(method, path, q, b)?;
+            if !path.ends_with("instanceTemplates/ultra-runner-v1") {
+                return Ok(raw);
+            }
+            let mut template: Value = serde_json::from_slice(&raw)?;
+            let data = template["properties"]["disks"][1].as_object_mut().unwrap();
+            data.remove("boot");
+            data.remove("autoDelete");
+            if let Some(v) = &value {
+                data.insert("autoDelete".into(), v.clone());
+            }
+            Ok(serde_json::to_vec(&template)?)
+        }));
+        let result = c.prepare(MOCK, &sha).await;
+        if missing {
+            let candidate = cloud().capacity(NOW).await.unwrap().candidates.remove(1);
+            let batch = result.unwrap().batch("p1", REQUEST, &candidate, 1).unwrap();
+            assert_eq!(
+                batch.body["instanceProperties"]["disks"][1]["autoDelete"],
+                false
+            );
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[tokio::test]
 async fn mock_artifacts_and_batches_are_scoped() {
     let (c, sha) = isolated(manifest());
     let release = c.prepare(MOCK, &sha).await.unwrap();

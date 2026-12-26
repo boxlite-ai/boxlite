@@ -272,6 +272,11 @@ fn properties(c: &Config, p: &Value, a: &Artifact) -> Result<Value> {
     }
     for (i, disk) in disks.iter_mut().enumerate() {
         let boot = i == 0;
+        // GCE can omit false in a template GET. Our replacement array must
+        // explicitly retain the mock data disk, regardless of API defaults.
+        if !boot && c.is_mock_pool() && disk.get("autoDelete").is_none() {
+            disk["autoDelete"] = json!(false);
+        }
         if disk["boot"].as_bool().unwrap_or(false) != boot
             || !disk["deviceName"].is_string()
             || (!boot && (disk["deviceName"] != "data" || disk["autoDelete"] != false))

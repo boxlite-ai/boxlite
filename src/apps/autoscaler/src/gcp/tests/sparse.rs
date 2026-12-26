@@ -3,6 +3,33 @@ use super::*;
 const ZONE: &str = "us-east5-a";
 const NETWORK: &str = "projects/example-ultra/global/networks/ultra";
 
+#[test]
+fn only_the_private_service_peer_is_compatible_with_local_accounting() {
+    let peer = json!({"name":"servicenetworking-googleapis-com","state":"ACTIVE",
+      "network":"https://www.googleapis.com/compute/v1/projects/x0123456789abcdefp-tp/global/networks/servicenetworking",
+      "stackType":"IPV4_ONLY","exchangeSubnetRoutes":true,
+      "importCustomRoutes":false,"exportCustomRoutes":false,
+      "importSubnetRoutesWithPublicIp":false,"exportSubnetRoutesWithPublicIp":false});
+    let valid =
+        |peers: Value| super::super::capacity::isolated_peerings(&json!({"peerings":peers}));
+    assert!(valid(json!([peer])));
+    assert!(!valid(json!([peer, peer])));
+    assert!(!valid(Value::Null));
+    for (key, value) in [
+        ("state", json!("INACTIVE")),
+        ("network", json!(NETWORK)),
+        ("name", json!("other")),
+        ("importCustomRoutes", json!(true)),
+        ("exportCustomRoutes", Value::Null),
+        ("importSubnetRoutesWithPublicIp", json!(true)),
+        ("exportSubnetRoutesWithPublicIp", json!(true)),
+    ] {
+        let mut bad = peer.clone();
+        bad[key] = value;
+        assert!(!valid(json!([bad])));
+    }
+}
+
 fn quota_info(id: &str) -> Value {
     let (metric, location, value) = match id {
         "CPUS-ALL-REGIONS-per-project" => ("cpus_all_regions", "global", "3000"),
