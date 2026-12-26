@@ -161,6 +161,23 @@ databaseSuite('Account facts on delivered analytics events', () => {
     expect(facts()).toHaveLength(2)
   })
 
+  it('retries within a minute after releasing the facts claim fails', async () => {
+    reply = () => ({ status: 503, body: {} })
+    const release = jest.spyOn(redis, 'del').mockRejectedValueOnce(new Error('redis failed'))
+    await send()
+    expect(facts()).toHaveLength(1)
+    const ttl = await redis.ttl(accountFactsKey(ana))
+    expect(ttl).toBeGreaterThan(0)
+    expect(ttl).toBeLessThanOrEqual(60)
+    release.mockRestore()
+    await redis.pexpire(accountFactsKey(ana), 10)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(await redis.exists(accountFactsKey(ana))).toBe(0)
+    reply = accepted
+    await send()
+    expect(facts()).toHaveLength(2)
+  })
+
   it('sends the event without facts when their read fails, then retries', async () => {
     const query = db.query.bind(db)
     jest.spyOn(db, 'query').mockImplementation((sql: string, ...rest: unknown[]) => {

@@ -6,6 +6,7 @@ import Redis from 'ioredis'
 import { DataSource } from 'typeorm'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { analyticsNoticeVersion, type AnalyticsSetting } from '../../../../shared/console-analytics'
+import { beforeDeadline, deadlineElapsed } from './analytics-deadline'
 
 export interface AnalyticsSubjects {
   users: string[]
@@ -30,6 +31,7 @@ type ScopedDecision = Decision & {
 type Subject = 'creator' | 'grant'
 export type AnalyticsPurpose = 'signup' | 'product'
 const ttlMs = 30_000
+const redisDeadlineMs = 1000
 // Only ordinary usage delivery may rely on cached decisions.
 export const analyticsConsentCacheKey = (kind: Subject, id: string) =>
   `analytics:consent:v${analyticsNoticeVersion}:s3:${kind}:${id}`
@@ -57,7 +59,7 @@ function sharedRead<T>(reads: Map<string, Promise<T>>, key: string, read: () => 
 
 @Injectable()
 export class AnalyticsConsentService {
-  private readonly cacheReads = new Map<string, Promise<string | null>>()
+  private readonly cacheReads = new Map<string, Promise<string | null | typeof deadlineElapsed>>()
   private readonly databaseReads = new Map<string, Promise<string>>()
   private readonly sqlWaiters: (() => void)[] = []
   private readonly maxColdEvents: number
@@ -241,7 +243,14 @@ export class AnalyticsConsentService {
     // Signup must not reuse a read that started before a withdrawal, even if Redis invalidation failed.
     if (purpose === 'signup') return this.maxSqlReads && admitCold() ? this.readDatabase(kind, id) : null
     const key = analyticsConsentCacheKey(kind, id)
-    const cached = await sharedRead(this.cacheReads, key, () => this.redis.get(key))
+    const cached = await sharedRead(this.cacheReads, key, () =>
+      beforeDeadline(this.redis.get(key), Date.now() + redisDeadlineMs),
+    )
+    if (cached === deadlineElapsed) {
+      // Redis is silent: read the stored decision without spending another deadline on the cache fill.
+      if (!this.maxSqlReads || !admitCold()) return null
+      return sharedRead(this.databaseReads, key, () => this.readDatabase(kind, id))
+    }
     if (cached !== null) return cached
     if (!this.maxSqlReads || !admitCold()) return null
     return sharedRead(this.databaseReads, key, () => this.readDatabase(kind, id, key))
@@ -255,10 +264,25 @@ export class AnalyticsConsentService {
     try {
       return await read()
     } finally {
-      const next = this.sqlWaiters.shift()
-      if (next) next()
-      else this.activeSqlReads--
+      this.handoffSqlSlot()
     }
+  }
+
+  /** Runs `read` only when a slot is free now; returns `undefined` instead of queueing. */
+  async withFreeSqlSlot<T>(read: () => Promise<T>): Promise<T | undefined> {
+    if (!this.maxSqlReads || this.activeSqlReads >= this.maxSqlReads) return undefined
+    this.activeSqlReads++
+    try {
+      return await read()
+    } finally {
+      this.handoffSqlSlot()
+    }
+  }
+
+  private handoffSqlSlot(): void {
+    const next = this.sqlWaiters.shift()
+    if (next) next()
+    else this.activeSqlReads--
   }
 
   private async readDatabase(kind: Subject, id: string, key?: string): Promise<string | null> {
@@ -275,7 +299,10 @@ export class AnalyticsConsentService {
     })
     // Cache misses and denials, too. Slow reads must not extend a stale decision's lifetime.
     if (Date.now() >= expiresAt) return null
-    if (key) await this.redis.set(key, value, 'PXAT', expiresAt, 'NX')
+    if (key) {
+      // The SQL answer is already known, so a silent Redis cannot hold the event for the cache fill.
+      await beforeDeadline(this.redis.set(key, value, 'PXAT', expiresAt, 'NX'), Date.now() + redisDeadlineMs)
+    }
     return value
   }
 

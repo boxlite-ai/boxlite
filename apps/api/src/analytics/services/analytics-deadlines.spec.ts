@@ -1,0 +1,72 @@
+/* Copyright 2026 BoxLite AI. SPDX-License-Identifier: AGPL-3.0 */
+import { randomUUID } from 'node:crypto'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import type Redis from 'ioredis'
+import type { DataSource } from 'typeorm'
+import { readPostHogRequest } from '../../../test/posthog-request'
+import type { TypedConfigService } from '../../config/typed-config.service'
+import { AccountFactsService } from './account-facts.service'
+import { AnalyticsConsentService } from './analytics-consent.service'
+import { AnalyticsService } from './analytics.service'
+
+it('delivers the event and finishes shutdown while Redis accepts connections but never replies', async () => {
+  const received: { event: string; properties: Record<string, unknown> }[] = []
+  const server = createServer(async (request, response) => {
+    const { batch } = await readPostHogRequest(request)
+    received.push(...batch)
+    response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"results":{}}')
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const never = () => new Promise<never>(() => {})
+  const redis = {
+    status: 'ready',
+    get: jest.fn(never),
+    set: jest.fn(never),
+    del: jest.fn(never),
+    expire: jest.fn(never),
+  } as unknown as Redis
+  const db = {
+    options: { extra: { max: 10 } },
+    query: jest.fn(async (sql: string) => {
+      if (sql.includes('SELECT CASE WHEN NOT allowed')) return [{ value: 'default' }]
+      if (sql.includes('SELECT "createdBy"')) return [{ value: 'member' }]
+      return []
+    }),
+  } as unknown as DataSource
+  const consent = new AnalyticsConsentService(db, redis, { getOrThrow: () => 1000 } as unknown as TypedConfigService)
+  const accountFacts = new AccountFactsService(db, redis, consent)
+  const config = {
+    'posthog.apiKey': 'phc_test',
+    'posthog.host': 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
+    'posthog.environment': 'test',
+  }
+  const analytics = new AnalyticsService(
+    { get: (key: keyof typeof config) => config[key] } as unknown as TypedConfigService,
+    consent,
+    accountFacts,
+  )
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('analytics shutdown waited for Redis')), 5000)
+  })
+  try {
+    analytics.capture(
+      { event: 'deadline.test', distinctId: 'member', uuid: randomUUID() },
+      { users: ['member'], organizations: [] },
+    )
+    await Promise.race([analytics.onApplicationShutdown(), deadline])
+    expect(received).toHaveLength(1)
+    expect(received[0]).toMatchObject({
+      event: 'deadline.test',
+      properties: expect.objectContaining({ environment: 'test' }),
+    })
+    expect(received[0].properties).not.toHaveProperty('$set')
+    expect(redis.get).toHaveBeenCalledTimes(1)
+    expect(redis.set).toHaveBeenCalledTimes(1)
+  } finally {
+    if (timer) clearTimeout(timer)
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+}, 10000)
