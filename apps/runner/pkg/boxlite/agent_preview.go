@@ -188,7 +188,8 @@ func openCodeStatus(items []map[string]any) string {
 func isDeclinedStep(step map[string]any) bool {
 	failure, _ := step["error"].(map[string]any)
 	times, _ := step["time"].(map[string]any)
-	if step["finish"] != "error" || failure["type"] != "aborted" || times["completed"] == nil {
+	_, completed := times["completed"].(float64)
+	if step["finish"] != "error" || failure["type"] != "aborted" || !completed {
 		return false
 	}
 	declined := false

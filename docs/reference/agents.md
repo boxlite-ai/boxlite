@@ -132,7 +132,7 @@ An item read, or a state read from OpenCode, fails with `Network` after 60 s.
 `truncated` marks an item that lost content: its last patches go first and read as null, then
 its longest text is shortened.
 
-Codex differs in four ways:
+Codex differs in these ways:
 
 - `agent.items` shows a tool call only once it finishes, because Codex saves it then.
 - `agents.list` shows a conversation only after its first message.
@@ -141,6 +141,8 @@ Codex differs in four ways:
 - `active_turn_id` is null for a thread that Codex cannot page. `agent.items`
   then reads the whole thread, up to 64 MiB. A larger one ends the connection
   that the agent's event streams share.
+- `agent.items` asks Codex for `page_size` records at a time, at most 50. Use a
+  smaller page if large items reach the same 64 MiB limit.
 
 ### Failure contract
 
@@ -244,6 +246,9 @@ and the REST endpoint returns HTTP 404.
 If a Codex protocol request times out after 30 seconds, the adapter closes
 the connection and its event streams. A shorter caller-side wait timeout
 leaves the connection open.
+
+`get_state`, `items` and `list` reads that time out fail alone and leave the
+connection open.
 
 - If `thread/start` times out during `box.agents.create("codex")`, creation
   may have succeeded. The SDK received no Agent ID, so it cannot reopen

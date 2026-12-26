@@ -4,11 +4,19 @@
 package controllers
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"github.com/boxlite-ai/runner/pkg/models"
+	"github.com/boxlite-ai/runner/pkg/models/enums"
+	"github.com/boxlite-ai/runner/pkg/runner"
+	"github.com/gin-gonic/gin"
 )
 
 // Exercise each read through Go, C and the Rust REST backend.
@@ -74,6 +82,50 @@ func TestAgentReadsNeverReachAStoppedBox(t *testing.T) {
 				t.Fatalf("status %d: %s", out.Code, out.Body)
 			}
 		})
+	}
+}
+
+// Each lookup of a stopped Box makes a handle that the Runner never frees.
+func TestAgentReadsOfAStoppedBoxMakeNoHandle(t *testing.T) {
+	for state, refused := range map[enums.BoxState]bool{
+		enums.BoxStateStopped: true, enums.BoxStateStopping: true, enums.BoxStateCreating: true, enums.BoxStateError: true,
+		// The lookup reports a running Box that stops, and a missing one.
+		enums.BoxStateStarted: false, enums.BoxStateUnknown: false,
+	} {
+		for _, path := range []string{"/agents?agent=opencode", "/agents/ses_1/state", "/agents/ses_1/items"} {
+			router := gin.New()
+			handles := 0
+			lookup := func(context.Context, string) (*boxlite.Box, error) {
+				handles++
+				return nil, errors.New("no Box here")
+			}
+			info := func(_ context.Context, id string) (models.BoxInfo, error) {
+				if id != "box1" {
+					t.Errorf("state read of %q", id)
+				}
+				return models.BoxInfo{BoxState: state}, nil
+			}
+			registerAgentRoutes(router.Group("/v1/boxes"), t.Context(), lookup, refuseStoppedBox(info))
+			out := agentRead(router, "/v1/boxes/box1"+path)
+			if (out.Code == http.StatusConflict) != refused || (handles == 0) != refused {
+				t.Errorf("%s of a Box that is %s: status %d, %d handles", path, state, out.Code, handles)
+			}
+		}
+	}
+}
+
+// A state the Runner cannot read is not a stopped Box: the lookup reports why.
+func TestAgentReadsReportAFailedStateRead(t *testing.T) {
+	if _, err := runner.GetInstance(nil); err == nil {
+		t.Skip("an integration test already initialized the runner")
+	}
+	router := gin.New()
+	RegisterAgentRoutes(router.Group("/v1/boxes"), t.Context())
+	for _, path := range []string{"/agents?agent=opencode", "/agents/ses_1/state", "/agents/ses_1/items"} {
+		out := agentRead(router, "/v1/boxes/box1"+path)
+		if out.Code != http.StatusInternalServerError || strings.Contains(out.Body.String(), "not running") {
+			t.Errorf("%s: status %d: %s", path, out.Code, out.Body)
+		}
 	}
 }
 

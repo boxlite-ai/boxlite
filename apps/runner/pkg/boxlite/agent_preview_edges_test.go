@@ -83,6 +83,7 @@ func TestAgentPreviewDeclinedToolCall(t *testing.T) {
 		"declined":              {"cancelled", []map[string]any{user, declined}},
 		"declined, next prompt": {"cancelled", []map[string]any{user, declined, next}},
 		"not completed":         {"unknown", []map[string]any{user, step("The user declined this tool call", "")}},
+		"malformed completion":  {"unknown", []map[string]any{user, step("The user declined this tool call", `,"completed":false`)}},
 		"shutdown":              {"unknown", []map[string]any{user, step("Interaction cancelled because the location shut down", `,"completed":2`)}},
 		"unsettled sibling":     {"unknown", []map[string]any{user, step("The user declined this tool call", `,"completed":2`, `,{"type":"tool","state":{"status":"running"}}`)}},
 		"resuming":              {"unknown", []map[string]any{user, declined, synthetic}},
@@ -101,10 +102,13 @@ func TestAgentPreviewDeclinedToolCall(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, turn := range v.(HistoryPage).Turns {
-				if turn.ID == "msg_a" && turn.Status != tc.want {
-					t.Errorf("%s, ascending %v: got %s, want %s", name, ascending, turn.Status, tc.want)
-				}
+			turns := v.(HistoryPage).Turns
+			i := slices.IndexFunc(turns, func(turn HistoryTurn) bool { return turn.ID == "msg_a" })
+			if i < 0 {
+				t.Fatalf("%s, ascending %v: the turn is missing", name, ascending)
+			}
+			if turns[i].Status != tc.want {
+				t.Errorf("%s, ascending %v: got %s, want %s", name, ascending, turns[i].Status, tc.want)
 			}
 		}
 	}

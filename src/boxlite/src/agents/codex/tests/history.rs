@@ -470,6 +470,52 @@ async fn a_page_token_continues_with_a_smaller_page_size() {
     assert_eq!(second.await.unwrap().items[0].id, "i30");
 }
 
+/// A smaller page keeps the reply under the frame limit, which ends the
+/// connection that every reader of the Box shares.
+#[tokio::test]
+async fn a_small_page_asks_codex_for_few_records() {
+    for (page_size, limit) in [(Some(1), 1), (Some(30), 30), (None, 50), (Some(100), 50)] {
+        let options = AgentPageOptions {
+            page_size,
+            page_token: None,
+        };
+        let script = vec![("thread/items/list", page(vec![], None))];
+        let (_, params) = items_of(script, options).await;
+        assert_eq!(params[0]["limit"], limit, "{page_size:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_read_without_items_stops_at_its_record_budget() {
+    // Codex answers in full with records that carry no item, and never ends.
+    let (client, mut socket) = pair().await;
+    let agent = session_for_lookup(client);
+    let mut limits = Vec::new();
+    let server = async {
+        loop {
+            let request = receive(&mut socket, "thread/items/list").await;
+            let limit = request["params"]["limit"].as_u64().unwrap();
+            limits.push(limit);
+            let entries = (0..limit)
+                .map(|_| entry("t", json!({"type":"sleep","id":"z"})))
+                .collect();
+            let reply = json!({"id":request["id"],"result":page(entries, Some("next")).unwrap()});
+            write(&mut socket, reply).await;
+        }
+    };
+    let options = AgentPageOptions {
+        page_size: Some(30),
+        page_token: None,
+    };
+    let read = tokio::select! {
+        result = agent.items(options) => result.unwrap(),
+        () = server => unreachable!(),
+    };
+    assert!(read.items.is_empty() && read.next_page_token.is_some());
+    assert_eq!(limits.iter().sum::<u64>(), 1000, "{limits:?}");
+    assert_eq!(limits.last(), Some(&10));
+}
+
 #[tokio::test]
 async fn state_and_items_shorten_a_long_turn_id_alike() {
     let long = "t".repeat(2000);
@@ -513,15 +559,18 @@ async fn a_long_turn_id_is_not_processed_again_for_every_item() {
 
 #[tokio::test]
 async fn a_native_page_longer_than_requested_is_refused() {
-    let entries = (0..51)
-        .map(|n| entry("t", json!({"type":"plan","id":n.to_string(),"text":"x"})))
-        .collect();
-    let (result, _) = items_of(
-        vec![("thread/items/list", page(entries, None))],
-        Default::default(),
-    )
-    .await;
-    assert!(result.is_err());
+    for (page_size, count) in [(None, 51), (Some(1), 2)] {
+        let entries = (0..count)
+            .map(|n| entry("t", json!({"type":"plan","id":n.to_string(),"text":"x"})))
+            .collect();
+        let options = AgentPageOptions {
+            page_size,
+            page_token: None,
+        };
+        let script = vec![("thread/items/list", page(entries, None))];
+        let (result, _) = items_of(script, options).await;
+        assert!(result.is_err(), "{page_size:?}");
+    }
 }
 
 #[tokio::test]

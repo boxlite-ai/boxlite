@@ -57,7 +57,6 @@ func (sdk agentResourceSDK) register(group *gin.RouterGroup, lookup agentBoxLook
 		}
 		sdk.writeResource(c, agent, http.StatusCreated)
 	})
-	group.GET("/:boxId/agents", lookup.whileRunning().list)
 	group.GET("/:boxId/agents/:agentId", func(c *gin.Context) {
 		box, agent, err := lookup.resolve(c.Request.Context(), c.Param("boxId"), c.Param("agentId"))
 		if err != nil {
