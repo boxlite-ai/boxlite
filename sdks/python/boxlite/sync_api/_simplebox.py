@@ -7,6 +7,7 @@ Async-only metadata retrieval is not exposed.
 
 import asyncio
 import logging
+from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Optional
 
 from ..exec import ExecResult, _close_exec_stdin
@@ -343,6 +344,29 @@ class SyncSimpleBox:
         """Stop the box (preserves state for restart)."""
         self._box.stop()
         self._started = False
+
+    def _stream_opts(self, *, overwrite: bool = True, follow_symlinks: bool = False):
+        if not self._started or self._box is None:
+            raise RuntimeError("SimpleBox is not running")
+        from ..boxlite import CopyOptions
+
+        return CopyOptions(
+            recursive=True, overwrite=overwrite, follow_symlinks=follow_symlinks
+        )
+
+    def copy_in_stream(
+        self, stream: Iterable[bytes], container_dest: str, *, overwrite: bool = True
+    ) -> None:
+        """Stream a tar archive from an iterable of byte chunks into the container."""
+        opts = self._stream_opts(overwrite=overwrite)
+        self._box.copy_in_stream(stream, container_dest, opts)
+
+    def copy_out_stream(
+        self, container_src: str, *, follow_symlinks: bool = False
+    ) -> Iterator[bytes]:
+        """Stream a tar archive of container files/directories as byte chunks."""
+        opts = self._stream_opts(follow_symlinks=follow_symlinks)
+        return self._box.copy_out_stream(container_src, opts)
 
     def metrics(self):
         """Get box metrics (CPU, memory usage)."""

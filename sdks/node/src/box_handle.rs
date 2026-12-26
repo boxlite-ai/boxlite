@@ -5,6 +5,7 @@ use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 use crate::copy::{JsCopyOptions, into_copy_options};
+use crate::copy_stream::{JsCopyInWriter, JsCopyOutStream};
 use crate::exec::{JsExecution, JsSyncExecResult};
 use crate::info::JsBoxInfo;
 use crate::metrics::JsBoxMetrics;
@@ -293,6 +294,37 @@ impl JsBox {
             .copy_out(&container_src, std::path::Path::new(&host_dest), opts)
             .await
             .map_err(map_err)
+    }
+
+    /// Open a push-based tar writer for streaming files into the container.
+    #[napi(js_name = "openCopyIn")]
+    pub async fn open_copy_in(
+        &self,
+        container_dest: String,
+        options: Option<JsCopyOptions>,
+    ) -> Result<JsCopyInWriter> {
+        let opts = into_copy_options(options);
+        Ok(JsCopyInWriter::open(
+            Arc::clone(&self.handle),
+            container_dest,
+            opts,
+        ))
+    }
+
+    /// Stream files out of the container rootfs as raw tar byte chunks.
+    #[napi(js_name = "copyOutStream")]
+    pub async fn copy_out_stream(
+        &self,
+        container_src: String,
+        options: Option<JsCopyOptions>,
+    ) -> Result<JsCopyOutStream> {
+        let opts = into_copy_options(options);
+        let s = self
+            .handle
+            .copy_out_stream(&container_src, opts)
+            .await
+            .map_err(map_err)?;
+        Ok(JsCopyOutStream::new(s))
     }
 }
 

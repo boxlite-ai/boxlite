@@ -10,6 +10,7 @@ mod agents;
 mod box_handle;
 mod checkpoints;
 mod copy;
+mod copy_stream;
 mod domains;
 mod exec;
 mod executions;
@@ -32,6 +33,7 @@ pub use advanced_options::{JsAdvancedBoxOptions, JsContainerCapabilities, JsSecu
 pub use box_handle::JsBox;
 pub use checkpoints::{JsCheckpointHandle, JsCheckpointInfo, JsCheckpointOptions};
 pub use copy::JsCopyOptions;
+pub use copy_stream::{JsCopyInWriter, JsCopyOutStream};
 pub use domains::{JsDomain, JsDomainHandle, JsDomainList, JsDomainTarget};
 pub use exec::{
     JsExecResult, JsExecStderr, JsExecStdin, JsExecStdout, JsExecution, JsExecutionInfo,
