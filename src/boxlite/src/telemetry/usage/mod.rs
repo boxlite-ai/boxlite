@@ -24,9 +24,11 @@ pub fn claim_notice() -> std::io::Result<bool> {
 }
 
 fn claim_notice_at(root: &std::path::Path) -> std::io::Result<bool> {
-    if config::allowed(root)?.is_none() {
+    if !config::process_allowed() {
         return Ok(false);
     }
+    // An invalid saved config pauses reporting, so no notice is due.
+    config::settings(root)?;
     state::prepare(root)?;
     let path = root.join("notice.json");
     if path.try_exists()? {

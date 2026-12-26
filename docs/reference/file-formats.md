@@ -56,7 +56,7 @@ BoxLite keeps boxes, images, and its database under its home directory, `~/.boxl
 ```
 
 [Client usage reporting](../concepts/telemetry.md#user-state) stores its files in a separate directory per OS user.
-The optional `config.json` there holds `enabled`, `endpoint` and `interval`.
+The optional `config.json` there holds `endpoint` and `interval`.
 
 No command writes this file; edit it by hand. Environment overrides stay process-local.
 

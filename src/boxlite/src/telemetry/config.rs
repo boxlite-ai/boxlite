@@ -1,4 +1,5 @@
-//! Every client process reads the same environment controls and private user file.
+//! The environment decides whether a process records. The private user file
+//! sets the receiver and the interval.
 use std::{env, ffi::OsString, fs, io, os::unix::fs::OpenOptionsExt, path::Path, sync::OnceLock};
 
 use reqwest::Url;
@@ -10,7 +11,7 @@ const FILE: &str = "config.json";
 const ENV: &str = "BOXLITE_TELEMETRY_URL";
 const INTERVAL: &str = "BOXLITE_TELEMETRY_INTERVAL";
 
-// Missing fields inherit defaults. Explicit nulls must not silently enable reporting.
+// Missing fields inherit defaults. An explicit null is invalid.
 fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
@@ -18,8 +19,6 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
-    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    enabled: Option<bool>,
     #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     endpoint: Option<String>,
     #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -88,30 +87,20 @@ pub(super) fn environment() -> &'static Environment {
     })
 }
 
-fn process_disabled() -> bool {
-    environment().do_not_track || environment().telemetry_off
-}
-
 pub(crate) struct Settings {
     pub interval_hours: u8,
     pub endpoint: Url,
 }
 
-/// Whether a call may record at all. Reads memory only.
+/// Whether this process records. The environment is the only opt-out, and
+/// what a process recorded is flushed and uploaded without another check.
 pub(super) fn process_allowed() -> bool {
-    !process_disabled()
+    !(environment().do_not_track || environment().telemetry_off)
 }
 
-/// The effective settings, or `None` when the environment or the saved file opts out.
-pub(super) fn allowed(root: &Path) -> io::Result<Option<Settings>> {
-    if process_disabled() {
-        return Ok(None);
-    }
+/// The receiver and the interval for a flush and its upload.
+pub(super) fn settings(root: &Path) -> io::Result<Settings> {
     let config = load(root)?;
-    // The saved switch is honored before the receiver is validated.
-    if config.enabled == Some(false) {
-        return Ok(None);
-    }
     let saved = config
         .endpoint
         .as_deref()
@@ -126,10 +115,10 @@ pub(super) fn allowed(root: &Path) -> io::Result<Option<Settings>> {
         Some(value) => value.to_str(),
         None => config.interval.as_deref(),
     };
-    Ok(Some(Settings {
+    Ok(Settings {
         interval_hours: hours.and_then(interval_hours).unwrap_or(24),
         endpoint,
-    }))
+    })
 }
 
 // Reqwest converts URL credentials into an Authorization header.

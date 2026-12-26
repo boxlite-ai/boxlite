@@ -288,34 +288,32 @@ fn an_exit_waits_for_a_silent_receiver_only_within_its_bound() {
 }
 
 #[test]
-fn a_user_opt_out_discards_unflushed_calls_and_stored_data() {
-    const NAME: &str = "a_user_opt_out_discards_unflushed_calls_and_stored_data";
-    if env::var_os("BOXLITE_OPTOUT_CHILD").is_some() {
-        let usage = Usage::new(Sdk::Python, None);
-        usage.count(&["box.create"]);
-        if env::var_os("BOXLITE_OPTOUT_NOW").is_some() {
-            let state = boxlite::telemetry::usage::directory().unwrap();
-            fs::write(state.join("config.json"), r#"{"enabled":false}"#).unwrap();
-        }
+fn an_opted_out_process_leaves_stored_data_for_the_next_upload() {
+    const NAME: &str = "an_opted_out_process_leaves_stored_data_for_the_next_upload";
+    if env::var_os("BOXLITE_STORED_CHILD").is_some() {
+        Usage::new(Sdk::Python, None).count(&["box.create"]);
         return;
     }
     let (_tmp, root, listener, state) = isolated_client();
-    let first = client(&root, &listener, NAME, "BOXLITE_OPTOUT_CHILD");
+    let first = client(&root, &listener, NAME, "BOXLITE_STORED_CHILD");
     upload(first, &listener, 2, OK);
-    run(&root, &listener, NAME, "BOXLITE_OPTOUT_CHILD");
+    run(&root, &listener, NAME, "BOXLITE_STORED_CHILD");
     assert_eq!(pending_count(&state, "box.create"), 1);
 
+    // The opt-out covers what this process records, not what others stored.
+    advance_deadline(&state);
     let status = child(&root, &listener, NAME)
-        .env("BOXLITE_OPTOUT_CHILD", "1")
-        .env("BOXLITE_OPTOUT_NOW", "1")
+        .env("BOXLITE_STORED_CHILD", "1")
+        .env("BOXLITE_TELEMETRY", "off")
         .status()
         .unwrap();
     assert!(status.success());
-    assert!(!state.join("spool").exists());
-    assert!(state.join("identity.json").exists());
-    advance_deadline(&state);
-    run(&root, &listener, NAME, "BOXLITE_OPTOUT_CHILD");
-    assert!(!state.join("spool").exists());
+    assert!(listener.accept().is_err());
+    assert_eq!(pending_count(&state, "box.create"), 1);
+
+    let later = client(&root, &listener, NAME, "BOXLITE_STORED_CHILD");
+    let bodies = upload(later, &listener, 1, OK);
+    assert_eq!(only(&bodies, "usage_counts")[0]["counts"]["box.create"], 2);
 }
 
 #[test]

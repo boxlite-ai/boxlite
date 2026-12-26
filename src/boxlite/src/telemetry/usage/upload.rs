@@ -186,10 +186,6 @@ pub(super) fn run(root: &Path, settings: &config::Settings) -> io::Result<()> {
 }
 
 fn send(root: &Path, endpoint: &str, claim: Claim) -> io::Result<()> {
-    // The user may have opted out since the flush that made this upload due.
-    if config::allowed(root)?.is_none_or(|now| now.endpoint.as_str() != endpoint) {
-        return Ok(());
-    }
     let id = state::Identity::load(root)?.installation_id;
     let body = |payload| {
         serde_json::to_vec(&Request {
@@ -313,7 +309,7 @@ mod tests {
         state::prepare(root).unwrap();
         let config = serde_json::json!({ "endpoint": url });
         std::fs::write(root.join("config.json"), config.to_string()).unwrap();
-        config::allowed(root).unwrap().unwrap()
+        config::settings(root).unwrap()
     }
 
     fn flush(root: &Path, settings: &config::Settings, clients: &[Sdk]) {
@@ -334,7 +330,7 @@ mod tests {
             });
         }
         Spool::new(root, settings.endpoint.as_str())
-            .write(|| true, &counts, &traces)
+            .write(&counts, &traces)
             .unwrap();
     }
 
@@ -477,20 +473,6 @@ mod tests {
         // A process that was killed after its claim.
         Spool::new(root, &url).claim().unwrap();
         assert_eq!(spool_dirs(root), ["sending"]);
-        run(root, &settings).unwrap();
-        assert!(kinds(&received).is_empty());
-        assert!(spool_dirs(root).is_empty());
-    }
-
-    #[test]
-    fn an_opt_out_after_the_claim_sends_nothing() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = &tmp.path().join("state");
-        let (url, received) = receiver(Some("204 No Content"));
-        let settings = client(root, &url);
-        flush(root, &settings, &[Sdk::Python]);
-        let config = serde_json::json!({ "endpoint": url, "enabled": false });
-        std::fs::write(root.join("config.json"), config.to_string()).unwrap();
         run(root, &settings).unwrap();
         assert!(kinds(&received).is_empty());
         assert!(spool_dirs(root).is_empty());

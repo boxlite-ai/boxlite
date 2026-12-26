@@ -232,13 +232,7 @@ impl Recorder {
     }
 
     fn flush(&self, counts: Counts, mut traces: Vec<Trace>) -> io::Result<()> {
-        let Some(settings) = config::allowed(&self.root)? else {
-            // An opt-out also deletes what earlier flushes stored.
-            if self.root.join("spool").exists() {
-                Spool::clear(&self.root)?;
-            }
-            return Ok(());
-        };
+        let settings = config::settings(&self.root)?;
         if !counts.is_empty() || !traces.is_empty() {
             state::prepare(&self.root)?;
             // Counts and daily activity survive a damaged identity file.
@@ -255,14 +249,7 @@ impl Recorder {
                     traces.clear();
                 }
             }
-            let endpoint = settings.endpoint.as_str();
-            let allowed = || {
-                config::allowed(&self.root)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|now| now.endpoint == settings.endpoint)
-            };
-            Spool::new(&self.root, endpoint).write(allowed, &counts, &traces)?;
+            Spool::new(&self.root, settings.endpoint.as_str()).write(&counts, &traces)?;
         }
         if cfg!(test) {
             return Ok(());
@@ -397,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn an_opt_out_before_the_flush_discards_memory() {
+    fn an_invalid_config_at_the_flush_stores_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("state");
         let recorder = Recorder::new(&root, FLUSH_INTERVAL);

@@ -103,7 +103,7 @@ async fn user_config_controls_runtimes_and_uploads() {
     let ahead = next - Utc::now();
     assert!(ahead > chrono::Duration::minutes(179) && ahead <= chrono::Duration::hours(3));
 
-    // An opt-out holds even when an upload is due.
+    // An invalid config pauses reporting even when an upload is due.
     advance_deadline(&state);
     fs::write(&config, r#"{"enabled":false}"#).unwrap();
     assert!(launch().status().unwrap().success());

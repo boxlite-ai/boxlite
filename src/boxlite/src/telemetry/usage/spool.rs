@@ -144,18 +144,9 @@ impl Spool {
         Ok(file)
     }
 
-    /// Add one flush. `allowed` runs under the lock that an opt-out also takes,
-    /// so nothing is written after the user's data was deleted.
-    pub fn write(
-        &self,
-        allowed: impl FnOnce() -> bool,
-        delta: &Counts,
-        traces: &[Trace],
-    ) -> io::Result<()> {
+    /// Add one flush.
+    pub fn write(&self, delta: &Counts, traces: &[Trace]) -> io::Result<()> {
         let _guard = self.locked()?;
-        if !allowed() {
-            return Ok(());
-        }
         let dir = self.pending();
         fs::create_dir_all(&dir)?;
         let trace = append(&dir.join("trace.jsonl"), traces);
@@ -190,13 +181,6 @@ impl Spool {
     /// Delete the claimed data, delivered or not.
     pub fn discard(&self) -> io::Result<()> {
         remove(&self.sending())
-    }
-
-    /// Delete every receiver's data once no flush is in progress.
-    pub fn clear(root: &Path) -> io::Result<()> {
-        let lock = state::open_private(&root.join("spool.lock"))?;
-        lock.lock()?;
-        remove(&root.join("spool"))
     }
 
     #[cfg(test)]
@@ -308,7 +292,7 @@ mod tests {
                 scope.spawn(|| {
                     let spool = Spool::new(tmp.path(), "url");
                     for _ in 0..10 {
-                        spool.write(|| true, &counts(1), &[trace()]).unwrap();
+                        spool.write(&counts(1), &[trace()]).unwrap();
                     }
                 });
             }
@@ -325,9 +309,9 @@ mod tests {
     fn a_damaged_counts_file_is_replaced() {
         let tmp = tempfile::tempdir().unwrap();
         let spool = Spool::new(tmp.path(), "url");
-        spool.write(|| true, &counts(5), &[]).unwrap();
+        spool.write(&counts(5), &[]).unwrap();
         fs::write(spool.pending().join("counts.json"), b"{\"counts\":[{").unwrap();
-        spool.write(|| true, &counts(2), &[]).unwrap();
+        spool.write(&counts(2), &[]).unwrap();
         assert_eq!(total(&spool), 2);
     }
 
@@ -338,8 +322,8 @@ mod tests {
         let size = serde_json::to_vec(&trace()).unwrap().len() + 1;
         let fits = LIMIT / size;
         let block: Vec<_> = (0..fits + 50).map(|_| trace()).collect();
-        spool.write(|| true, &counts(1), &block).unwrap();
-        spool.write(|| true, &counts(7), &[trace()]).unwrap();
+        spool.write(&counts(1), &block).unwrap();
+        spool.write(&counts(7), &[trace()]).unwrap();
         assert_eq!(spool.flushed().traces.len(), fits);
         assert_eq!(total(&spool), 8);
         let file = spool.pending().join("trace.jsonl");
@@ -350,38 +334,26 @@ mod tests {
     fn a_partial_line_does_not_damage_the_next_flush() {
         let tmp = tempfile::tempdir().unwrap();
         let spool = Spool::new(tmp.path(), "url");
-        spool
-            .write(|| true, &Counts::default(), &[trace()])
-            .unwrap();
+        spool.write(&Counts::default(), &[trace()]).unwrap();
         let mut file = fs::OpenOptions::new()
             .append(true)
             .open(spool.pending().join("trace.jsonl"))
             .unwrap();
         file.write_all(b"{\"source\":\"sdk\"").unwrap();
-        spool
-            .write(|| true, &Counts::default(), &[trace()])
-            .unwrap();
+        spool.write(&Counts::default(), &[trace()]).unwrap();
         assert_eq!(spool.flushed().traces.len(), 2);
-    }
-
-    #[test]
-    fn a_refused_flush_writes_nothing() {
-        let tmp = tempfile::tempdir().unwrap();
-        let spool = Spool::new(tmp.path(), "url");
-        spool.write(|| false, &counts(1), &[trace()]).unwrap();
-        assert!(!tmp.path().join("spool").exists());
     }
 
     #[test]
     fn a_claim_takes_flushed_data_and_deletes_an_earlier_claim() {
         let tmp = tempfile::tempdir().unwrap();
         let spool = Spool::new(tmp.path(), "url");
-        spool.write(|| true, &counts(1), &[trace()]).unwrap();
+        spool.write(&counts(1), &[trace()]).unwrap();
         let first = spool.claim().unwrap();
         assert_eq!(first.traces.len(), 1);
         assert!(spool.sending().exists());
         // The earlier attempt never finished. Its data is not sent again.
-        spool.write(|| true, &counts(2), &[]).unwrap();
+        spool.write(&counts(2), &[]).unwrap();
         let next = spool.claim().unwrap();
         assert_eq!(next.counts.counts[0].counts["box.create"], 2);
         assert!(next.traces.is_empty());
@@ -391,10 +363,10 @@ mod tests {
     }
 
     #[test]
-    fn receivers_do_not_share_data_and_clear_removes_all() {
+    fn receivers_do_not_share_data() {
         let tmp = tempfile::tempdir().unwrap();
         Spool::new(tmp.path(), "one")
-            .write(|| true, &counts(1), &[])
+            .write(&counts(1), &[])
             .unwrap();
         assert!(
             Spool::new(tmp.path(), "two")
@@ -403,8 +375,12 @@ mod tests {
                 .counts
                 .is_empty()
         );
-        Spool::new(tmp.path(), "one").claim().unwrap();
-        Spool::clear(tmp.path()).unwrap();
-        assert!(!tmp.path().join("spool").exists());
+        assert!(
+            !Spool::new(tmp.path(), "one")
+                .claim()
+                .unwrap()
+                .counts
+                .is_empty()
+        );
     }
 }

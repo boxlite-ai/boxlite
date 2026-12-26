@@ -18,44 +18,44 @@ the CLI and all SDKs. Local, self-hosted and Cloud clients use the same settings
 Runtime options such as `--home`, `--config` and `BOXLITE_HOME` do not select a telemetry directory.
 
 ```text
-environment, config.json ──► client memory ──► local user state ──► receiver
-            │                      flush              upload
-            └── the file is checked again at each flush and upload
+environment ──► client memory ──► local user state ──► receiver
+ checked at          flush              upload
+ each call
 ```
 
-Reporting requires both controls to allow it.
+The environment is the only opt-out. Set `BOXLITE_TELEMETRY=off` or
+`DO_NOT_TRACK=1`, and every process that inherits the variable records nothing.
 
-| Control | How to disable | Scope |
-| --- | --- | --- |
-| Environment | `BOXLITE_TELEMETRY=off` or `DO_NOT_TRACK=1` | Processes inheriting the variable |
-| User file | `"enabled": false` in `config.json` | All clients sharing this user directory |
+The opt-out is checked when a call records. Calls that a process recorded
+are flushed and uploaded without another check.
 
 A process reads `BOXLITE_TELEMETRY`, `DO_NOT_TRACK`, `BOXLITE_TELEMETRY_URL` and
 `BOXLITE_TELEMETRY_INTERVAL` once, when it first creates a client.
 Changing them later in the same process has no effect.
 
 A program that embeds an SDK opts out by setting `BOXLITE_TELEMETRY=off`
-in its own environment before it creates a client. No SDK function or CLI
-command changes reporting.
+in its own environment before it creates a client. No SDK function, CLI
+command or saved file turns reporting off.
 
-`config.json` is optional and lives in the [telemetry directory](#user-state).
-Create or edit it by hand.
+For a persistent opt-out, export the variable from a shell profile. A process
+that opted out leaves data stored by other processes in place, and a later
+process with reporting on uploads it. Delete `spool/` in the
+[telemetry directory](#user-state) to remove that data.
+
+`config.json` is optional and lives in the telemetry directory. It sets the
+receiver and the upload interval. Create or edit it by hand.
 
 Missing fields and a missing file use the defaults below.
 An unreadable or malformed file pauses reporting.
 
-Use only these three fields.
+Use only these two fields. Any other field makes the file invalid.
 
 ```json
 {
-  "enabled": true,
   "endpoint": "https://telemetry.boxlite.ai/v1/sdk-usage",
   "interval": "24h"
 }
 ```
-
-With `"enabled": false`, a client discards its calls at the next flush.
-That flush also deletes the data earlier flushes stored. The user UUID is kept.
 
 `BOXLITE_TELEMETRY_INTERVAL` overrides `interval`. Use whole hours from `1h` to `24h`.
 
@@ -71,7 +71,7 @@ The CLI, local and remote SDKs use the first configured destination in this orde
 | 2 | `endpoint` in the user telemetry directory’s `config.json` | All clients sharing that directory |
 | 3 | `https://telemetry.boxlite.ai/v1/sdk-usage` | Default when both overrides are absent |
 
-The client checks reporting settings before each flush and each upload. To change the receiver for
+The client reads the receiver before each flush. To change the receiver for
 one shell session, run the following before creating a runtime.
 
 ```sh
@@ -82,7 +82,6 @@ For a persistent setting, edit `config.json` in the [telemetry directory](#user-
 
 ```json
 {
-  "enabled": true,
   "endpoint": "https://reports.example.org/v1/sdk-usage"
 }
 ```
@@ -93,7 +92,7 @@ and fragments are unsupported. An empty or invalid override pauses reporting unt
 
 The default receiver uses HTTPS. Use HTTP only for trusted local debugging. Anyone on the
 network path can read the event data and identifiers or change the response. A saved HTTP
-URL takes effect when reporting is enabled and there is no environment override.
+URL takes effect when there is no environment override.
 
 This example selects a local HTTP receiver.
 
@@ -104,8 +103,8 @@ export BOXLITE_TELEMETRY_URL=http://127.0.0.1:4318/v1/sdk-usage
 Run `unset BOXLITE_TELEMETRY_URL` to use the saved user setting. Remove the
 `endpoint` field to restore the default receiver for the user.
 
-An endpoint alone leaves reporting enabled by default. Both reporting
-controls still apply. `BOXLITE_REST_URL` only selects a REST server.
+The environment opt-out still applies with any receiver.
+`BOXLITE_REST_URL` only selects a REST server.
 
 Pending data is partitioned by a digest of the receiver URL. Switching
 receivers leaves existing data queued for the original destination.
@@ -320,7 +319,7 @@ The directory holds these files.
 
 | File | Content | Written by |
 | --- | --- | --- |
-| `config.json` | The optional saved switch, receiver and interval | The user, by hand |
+| `config.json` | The optional saved receiver and interval | The user, by hand |
 | `identity.json` | `installation_id`, the user UUID that is sent, and `salt`, the private seed for Box references that is never sent | The first flush or upload |
 | `spool/<receiver>/pending/counts.json` | One JSON object: summed counts per UTC day and backend, and that day's active clients | Every flush |
 | `spool/<receiver>/pending/trace.jsonl` | One Box event per line, at most 4 MiB | Every flush with events |
@@ -367,13 +366,13 @@ no file lock and makes no network request.
  └─────┬─────┘                     └─────┬─────┘
        │ flush thread: 60 s, full queue, close, exit
        ▼                                 ▼
-   spool.lock ─► check opt-out, merge counts.json, append trace.jsonl
+   spool.lock ─► merge counts.json, append trace.jsonl
                               │
                  upload due?  │  upload.lock: one winner
                               ▼
    1  rename pending/ to sending/, deleting an older sending/
    2  write upload.json
-   3  check opt-out, send all requests together, 8 s in total
+   3  send all requests together, 8 s in total
    4  delete sending/, accepted or not
 ```
 
@@ -405,7 +404,6 @@ The data left by an interrupted upload is deleted unsent by the next one.
 
 Each request has a 3-second timeout and the whole upload has 8 seconds.
 Redirects and automatic HTTP retries are disabled.
-The upload checks the destination and opt-out again before sending.
 
 A client or backend first used after that day's upload gets its marker
 with the next upload, carrying its own UTC day. Its counts carry
@@ -424,15 +422,11 @@ does not wait. A runtime created in the child records normally.
 
 | Lock file | Held by | For how long |
 | --- | --- | --- |
-| `spool.lock` | A flush, including one that deletes stored data after an opt-out, and an upload's rename | One local file update |
+| `spool.lock` | A flush and an upload's rename | One local file update |
 | `upload.lock` | The one uploading thread on the machine | One upload, at most 8 seconds |
 
 No recording call takes either lock. A flush waits for `spool.lock`, and
 a thread that finds `upload.lock` taken skips the upload.
-
-A flush that finds `"enabled": false` deletes `spool/` under `spool.lock`.
-Every flush reads the file under the same lock before it writes. A request
-already in flight is not recalled.
 
 The interactive CLI publishes its notice marker atomically without a lock file.
 
@@ -487,9 +481,6 @@ OS preemption counts toward the measured latency.
 One process queues at most 4 MiB of events between flushes. One user stores
 at most 4 MiB of events per receiver between uploads, and one upload sends
 at most 4 MiB. Counts are not limited: they are one small object per receiver.
-
-Disabling via CLI deletes the pending data. It preserves the user identity
-and the upload mark.
 
 Runtime versions supply the version label for bindings
 built together. Independent SDK package versions are not detected.

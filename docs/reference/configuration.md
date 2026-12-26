@@ -515,7 +515,7 @@ python script.py
 
 Set the full HTTP or HTTPS URL for [local usage reporting](../concepts/telemetry.md#choose-the-receiver).
 The default uses HTTPS. HTTP sends events in cleartext, so use it only for trusted local debugging.
-It overrides `endpoint` in the user telemetry directory’s `config.json`. Both reporting controls still apply.
+It overrides `endpoint` in the user telemetry directory’s `config.json`. The environment opt-out still applies.
 
 A process reads it once, when it first creates a client. Later changes in that process have no effect.
 
