@@ -23,7 +23,7 @@ fn source(rig: &Rig) -> Source<'_> {
 }
 
 // Read the three production hashes using the same Pod UID as the API.
-async fn observe(rig: &Rig, ready: impl Fn(&Sample) -> bool) -> Test<Sample> {
+pub(super) async fn observe(rig: &Rig, ready: impl Fn(&Sample) -> bool) -> Test<Sample> {
     let source = source(rig);
     let pods = [rig.pod_uid.to_string()];
     let slices = queue_slices();

@@ -14,6 +14,8 @@ use prost::Message;
 use serde_json::Value;
 use sqlx::{Row, postgres::PgRow};
 
+mod cleanup;
+pub(crate) use cleanup::{CleanupProgress, VerifiedRemoval};
 mod creation;
 pub(crate) use creation::Creation;
 #[cfg(test)]
@@ -280,31 +282,67 @@ impl LifecycleStore {
         } else {
             "PENDING_VERIFY"
         };
+        self.write_change(
+            op,
+            state,
+            result.run_epoch,
+            &result.image_digest,
+            &result.encode_to_vec(),
+        )
+        .await
+    }
+
+    // Cleanup and normal lifecycle outcomes use the very same ownership
+    // and version fence. A lost reply can only replay these exact bytes.
+    async fn write_change(
+        &self,
+        op: &Operation,
+        state: &str,
+        run_epoch: u64,
+        digest: &str,
+        terminal: &[u8],
+    ) -> ResultOf<()> {
+        let response = serde_json::to_vec(&op.body).map_err(|_| UNKNOWN)?;
         let changed = sqlx::query(
             "WITH changed AS (
               UPDATE box_lifecycle b SET box_version=i.target_version,state=$10,run_epoch=$11,
-                delete_requested=($10='DESTROYED'),updated_at=now(),image_digest=coalesce(nullif($14,''),image_digest)
+                delete_requested=(i.desired_state='DESTROYED'),updated_at=now(),image_digest=coalesce(nullif($14,''),image_digest)
               FROM box_lifecycle_intent i
               WHERE i.org_id=$1::text::uuid AND i.box_id=$2 AND i.operation_id=$3 AND i.request_hash=$4
                 AND i.terminal IS NULL AND i.target_version=$5 AND b.box_version=i.target_version-1
                 AND b.org_id=i.org_id AND b.box_id=i.box_id AND b.operation_id=i.creation_operation_id
                 AND b.runner_id=$6::text::uuid AND b.owner_version=$7 AND b.instance_id=$8 AND b.run_epoch=$9
+                AND b.operation_id=$15 AND b.region_id=$16 AND b.delete_requested=$17
+                AND (NOT $17 OR (b.state='PENDING_VERIFY' AND i.desired_state='DESTROYED'))
               RETURNING i.org_id,i.box_id,i.operation_id)
              UPDATE box_lifecycle_intent i SET terminal=$12,response=$13 FROM changed c
              WHERE i.org_id=c.org_id AND i.box_id=c.box_id AND i.operation_id=c.operation_id"
         ).bind(&op.org).bind(&op.box_id).bind(&op.id).bind(&op.hash).bind(number(op.version)?)
             .bind(&op.runner).bind(number(op.owner)?).bind(&op.instance).bind(number(op.epoch)?)
-            .bind(state).bind(number(result.run_epoch)?).bind(result.encode_to_vec())
-            .bind(serde_json::to_vec(&op.body).map_err(|_|UNKNOWN)?).bind(&result.image_digest)
+            .bind(state).bind(number(run_epoch)?).bind(terminal)
+            .bind(&response).bind(digest).bind(&op.creation).bind(&self.region).bind(op.cleaning())
             .execute(self.db.pool()).await;
         if changed.is_ok_and(|r| r.rows_affected() == 1) {
             return Ok(());
         }
-        let saved = self.committed(op).await?.ok_or(UNKNOWN)?;
-        if saved.result != *result || saved.response != op.body {
-            return Err(UNKNOWN);
-        }
-        Ok(())
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM box_lifecycle_intent WHERE org_id=$1::text::uuid
+              AND operation_id=$2 AND box_id=$3 AND creation_operation_id=$4 AND target_version=$5
+              AND request_hash=$6 AND terminal=$7 AND response=$8)",
+        )
+        .bind(&op.org)
+        .bind(&op.id)
+        .bind(&op.box_id)
+        .bind(&op.creation)
+        .bind(number(op.version)?)
+        .bind(&op.hash)
+        .bind(terminal)
+        .bind(&response)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .then_some(())
+        .ok_or(UNKNOWN)
     }
 
     pub async fn committed(&self, op: &Operation) -> ResultOf<Option<Committed>> {

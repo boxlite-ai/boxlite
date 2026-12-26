@@ -27,6 +27,28 @@ type Connect = (Host, oneshot::Sender<ResultOf<Handle>>);
 
 pub(crate) struct RunnerClient(mpsc::Sender<Connect>);
 
+// ListInstances uses a strict, bytewise box_id cursor. Start immediately
+// before the requested 12-character ID so a single entry covers the target.
+fn preceding_box(id: &str) -> ResultOf<String> {
+    let mut cursor = id.as_bytes().to_vec();
+    if cursor.len() != 12 || !cursor.iter().all(u8::is_ascii_alphanumeric) {
+        return Err(UNKNOWN);
+    }
+    for digit in cursor.iter_mut().rev() {
+        *digit = match *digit {
+            b'0' => {
+                *digit = b'z';
+                continue;
+            }
+            b'A' => b'9',
+            b'a' => b'Z',
+            value => value - 1,
+        };
+        return String::from_utf8(cursor).map_err(|_| UNKNOWN);
+    }
+    Ok(String::new())
+}
+
 impl RunnerClient {
     pub fn new(cfg: cp_rpc::Config, tasks: &TaskTracker, stop: CancellationToken) -> Self {
         let (tx, mut rx) = mpsc::channel::<Connect>(cfg.pending_items);
@@ -116,6 +138,36 @@ impl RunnerClient {
             .map_err(|_| UNKNOWN)?
             .msg
             .ok_or(UNKNOWN)
+    }
+
+    /// A live instance, a new run, and disk-only cleanup all occupy the
+    /// same key. A different Box on the host must not block this deletion.
+    pub async fn verify_absent(&self, host: &Host, op: &Operation) -> ResultOf<()> {
+        let request = Request::ListInstances(ListInstancesRequest {
+            runner_process_id: host.process.clone(),
+            cursor: preceding_box(&op.box_id)?,
+            limit: 1,
+        });
+        let Reply::ListInstances(page) = self.call(host, request).await? else {
+            return Err(UNKNOWN);
+        };
+        if page.runner_process_id != host.process || page.stream_epoch != op.target()?.stream {
+            return Err(UNKNOWN);
+        }
+        match page.entries.as_slice() {
+            [] if page.next_cursor.is_empty() => Ok(()),
+            [entry]
+                if entry.box_id > op.box_id
+                    && entry.box_id.len() == 12
+                    && entry.box_id.bytes().all(|c| c.is_ascii_alphanumeric())
+                    && !entry.instance_id.is_empty()
+                    && entry.instance_id != op.instance
+                    && (page.next_cursor.is_empty() || page.next_cursor == entry.box_id) =>
+            {
+                Ok(())
+            }
+            _ => Err(UNKNOWN),
+        }
     }
 
     /// Any first entry (including cleanup without a live instance) rules

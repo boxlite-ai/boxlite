@@ -49,6 +49,7 @@ even after Stop or Delete. Distinct unkeyed calls create separate Boxes.
 | 409 `stale_box_version` | Another request claimed the target version. The same key replays this terminal conflict |
 | 422 `idempotency_outcome_unknown` | A write or a dispatched result is unconfirmed. Keep the key while recovery checks the original operation |
 | 429 `queue_full` | No candidate accepted the request and the organisation's queue grant for this slice is full |
+| 502 `runner_operation_failed` | The Runner reported failure. Replaying that key returns the failure even if cleanup later succeeds |
 | 503 `scheduler_unavailable` | The API could not reach a scheduling dependency or finish an unbound lifecycle change |
 | 503 `no_capacity` | Waiting is unavailable, its budget ran out, or the Runner durably closed the attempt |
 | 503 `startup_failed` | Launch failed. Actual RELEASE events determine the refund |
@@ -96,6 +97,31 @@ compute while that state still says `running`.
    when the evidence matches the same owner, launch and run epoch.
 3. A forced Delete still waits for the disk release. Neither path returns
    compute twice. Missing or conflicting evidence keeps the request pending.
+
+### Recover a failed forced Delete
+
+If Delete Y fails at version 2, PostgreSQL retains the failure and marks the
+Box for deletion. The pending Box blocks retirement.
+
+Before confirming Y, the [API](src/app/cleanup.rs) records Destroy Z at
+version 3. Every retry targets the original creation, owner, Runner,
+instance and run.
+
+| Runner observation | API check | PostgreSQL outcome |
+| --- | --- | --- |
+| Z succeeds | Match the result, release and absence of the target | Store Z's result and set `DESTROYED` |
+| Local cleanup finishes first and Z returns `VersionMismatch` | Close Z as unaccepted, verify [Y's full release](src/store/deletion.lua) on the same journal and check the inventory | Store an API verification record for Z and set `DESTROYED` |
+| Evidence is incomplete or the owner changes | Keep checking and alert at the operation deadline | Leave the target pending |
+| Z also fails | Record the failure and alert for investigation | Keep `PENDING_VERIFY` |
+
+The [inventory query](src/runner/client.rs) requests one entry starting
+immediately before the Box ID. Any instance or cleanup at that ID blocks
+completion, even if display names repeat. A successful first Delete skips
+this query.
+
+After a lost reply a peer [reads both operations](src/store/lifecycle/cleanup.rs)
+before retrying. The [recovery tests](../tests/tests/box_lifecycle/cleanup.rs)
+cover both orders and the original key's 502 after cache expiry.
 
 ## Embed the service
 

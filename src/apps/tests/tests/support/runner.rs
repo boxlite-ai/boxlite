@@ -91,6 +91,7 @@ pub struct MockRuntime {
     tx: mpsc::Sender<Command>,
     pub blocked: watch::Sender<bool>,
     pub reject: AtomicBool,
+    pub fail_remove_once: AtomicBool,
     pub starts: Arc<AtomicUsize>,
 }
 
@@ -128,6 +129,7 @@ impl MockRuntime {
             blocked,
             starts,
             reject: AtomicBool::new(false),
+            fail_remove_once: AtomicBool::new(false),
         })
     }
 
@@ -187,6 +189,9 @@ impl InstanceRuntime for MockRuntime {
     }
     fn remove(&self, id: String) -> Reply<'_, ()> {
         Box::pin(async move {
+            if self.fail_remove_once.swap(false, Ordering::Relaxed) {
+                return Err(RuntimeError::Unknown);
+            }
             self.send(Request::Remove, id).await?;
             Ok(())
         })

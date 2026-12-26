@@ -346,6 +346,7 @@ impl Core {
             result_version: 0,
             keyed: false,
             recovery: None,
+            cleanup_alerted_at: None,
         })
     }
 
@@ -438,7 +439,7 @@ impl Core {
         while now() < op.deadline {
             tokio::time::sleep(Duration::from_millis(40)).await;
             let current = self.ops.find(&op.id).await?.ok_or(UNKNOWN)?;
-            if matches!(current.phase, Phase::Done | Phase::Confirming) {
+            if current.cleaning() || matches!(current.phase, Phase::Done | Phase::Confirming) {
                 return current.replay(&op.org, &op.hash);
             }
         }

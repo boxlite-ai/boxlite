@@ -1,4 +1,7 @@
-use super::{operation::Operation, runner::RunnerStore};
+use super::{
+    operation::Operation,
+    runner::{Host, RunnerStore},
+};
 use crate::{Action, INVALID, ResultOf, UNKNOWN, now};
 use cp_contracts::{
     dispatch::{
@@ -45,7 +48,7 @@ impl CapacityStore {
         }
         let _: i32 = db
             .eval(
-                "if redis.call('hget',KEYS[1],'residual')=='0' then
+                "if ARGV[1]=='cleaned' or redis.call('hget',KEYS[1],'residual')=='0' then
                 redis.call('expire',KEYS[1],86400)
                 if KEYS[2] and redis.call('hget',KEYS[1],'released_launch')==KEYS[2] then
                     redis.call('expire',KEYS[2],86400)
@@ -53,10 +56,74 @@ impl CapacityStore {
              end
              return 1",
                 &keys,
-                &[],
+                &[if op.cleaning() { "cleaned" } else { "terminal" }],
             )
             .await?;
         Ok(())
+    }
+
+    /// A restart can fall on either side of the private Destroy binding.
+    /// Keep its original admission process if that binding already exists.
+    pub async fn cleanup_process(&self, op: &mut Operation, host: &Host) -> ResultOf<()> {
+        let process: Option<String> = self
+            .runners
+            .cache
+            .read(redis::cmd("HGET").arg(self.binding(op)?).arg("process"))
+            .await?;
+        op.target.as_mut().ok_or(UNKNOWN)?.process =
+            process.unwrap_or_else(|| host.process.clone());
+        Ok(())
+    }
+
+    /// events.lua records released_launch only after checking the original
+    /// run, including a prior Stop. The disk must be released by this Delete.
+    pub async fn deletion_release(
+        &self,
+        op: &Operation,
+        failed: &ExecutionResult,
+        host: &Host,
+    ) -> ResultOf<u64> {
+        let target = op.target()?;
+        let disk = op.amount.disk_bytes;
+        if disk == 0
+            || failed
+                .residual
+                .as_ref()
+                .is_none_or(|r| r.retained_disk_bytes != disk)
+        {
+            return Err(UNKNOWN);
+        }
+        let db = &self.runners.cache;
+        let ledger = db.key(Key::Ledger(&target.runner))?;
+        let seq: u64 = db
+            .eval(
+                include_str!("deletion.lua"),
+                &[
+                    self.binding(op)?,
+                    format!("{ledger}:box:{}:{}", op.org, op.box_id),
+                    ledger,
+                    db.key(Key::Registration(&target.runner))?,
+                ],
+                &[
+                    &op.id,
+                    &op.org,
+                    &op.box_id,
+                    &op.owner.to_string(),
+                    &op.epoch.to_string(),
+                    &format!("{:x}", Sha256::digest(failed.encode_to_vec())),
+                    &disk.to_string(),
+                    &target.ledger.to_string(),
+                    &target.stream.to_string(),
+                    &host.process,
+                    &target.process,
+                    &op.amount.cpu_milli.to_string(),
+                    &op.amount.memory_mib.to_string(),
+                ],
+            )
+            .await?;
+        (seq > target.acked_before && seq <= host.position.acked_seq)
+            .then_some(seq)
+            .ok_or(UNKNOWN)
     }
 
     /// A successful bind returns the Runner's contiguous prefix at reservation.

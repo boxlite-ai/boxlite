@@ -54,6 +54,7 @@ async fn cancelling_before_or_after_intent_insert_releases_only_that_version()
         result_version: 0,
         keyed: true,
         recovery: None,
+        cleanup_alerted_at: None,
     };
     let started = ExecutionResult {
         org_id: org.clone(),

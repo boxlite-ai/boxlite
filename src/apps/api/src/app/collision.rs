@@ -175,6 +175,15 @@ impl Core {
     }
 
     pub(crate) async fn confirm_results(&self, op: &mut Operation, host: &Host) -> ResultOf<()> {
+        if op.action == Action::Delete && op.status == 502 {
+            // The failed reply can be pruned only after its cleanup target
+            // has an independent, durable intent on the primary.
+            self.lifecycle
+                .plan_cleanup(op, &op.cleanup(op.deadline)?)
+                .await?;
+            self.client.confirm(host, op).await?;
+            return self.ops.save(op, Phase::Cleaning).await;
+        }
         if let Some(version) = op.recovery.as_ref().and_then(|r| r.destroy_version) {
             let mut destroy = self.destroy_candidate(op)?;
             destroy.result_version = version;

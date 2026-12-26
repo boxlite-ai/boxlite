@@ -80,6 +80,22 @@ impl Reconciler {
                 return Ok(());
             }
             Phase::Following => return self.follow(&mut op).await,
+            Phase::Confirming | Phase::Cleaning | Phase::VerifyingRemoval
+                if op.action == Action::Delete
+                    && op.status == 502
+                    && op.cleanup_alerted_at.is_none()
+                    && op.deadline <= now() =>
+            {
+                let phase = op.phase;
+                op.cleanup_alerted_at = Some(now());
+                core.ops.save(&mut op, phase).await?;
+                tracing::warn!(
+                    operation = op.id,
+                    box_id = op.box_id,
+                    ?phase,
+                    "unresolved delete needs investigation"
+                );
+            }
             Phase::Quarantined if op.deadline <= now() => {
                 let recovery = op.recovery.as_mut().ok_or(UNKNOWN)?;
                 if !recovery.alerted {
@@ -93,6 +109,14 @@ impl Reconciler {
                 }
             }
             _ => {}
+        }
+        if op.cleaning() {
+            return tokio::time::timeout(
+                core.cfg.operation_timeout,
+                core.reconcile_delete(&mut op),
+            )
+            .await
+            .map_err(|_| UNKNOWN)?;
         }
         if !matches!(op.phase, Phase::Confirming | Phase::Quarantined) {
             if op.action == Action::Create {

@@ -24,6 +24,8 @@ pub(crate) enum Phase {
     Cancelling,
     Quarantined,
     Confirming,
+    Cleaning,
+    VerifyingRemoval,
     Done,
 }
 
@@ -87,6 +89,8 @@ pub(crate) struct Operation {
     pub result_version: u64,
     pub keyed: bool,
     pub recovery: Option<Recovery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleanup_alerted_at: Option<u64>,
 }
 
 impl Operation {
@@ -107,7 +111,7 @@ impl Operation {
             Phase::Quarantined => "quarantined",
             Phase::Confirming => "confirming",
             Phase::Done => "done",
-            Phase::Following => return Err(INVALID),
+            Phase::Following | Phase::Cleaning | Phase::VerifyingRemoval => return Err(INVALID),
         };
         let create = CreateOperation {
             operation_id: self.id.clone(),
@@ -152,6 +156,32 @@ impl Operation {
         self.target.as_ref().ok_or(UNKNOWN)
     }
 
+    /// Keep the public operation and its failure immutable. Every peer
+    /// derives the same private Destroy for just this instance and run.
+    pub fn cleanup(&self, deadline: u64) -> ResultOf<Self> {
+        if self.action != Action::Delete
+            || self.instance.is_empty()
+            || self.runner != self.target()?.runner
+            || self.creation.is_empty()
+        {
+            return Err(UNKNOWN);
+        }
+        let mut cleanup = self.clone();
+        cleanup.id = format!("{}-cleanup", self.id);
+        cleanup.version = self.version.checked_add(1).ok_or(UNKNOWN)?;
+        cleanup.phase = Phase::Cleaning;
+        cleanup.attempt = 1;
+        cleanup.deadline = deadline;
+        cleanup.result_version = 0;
+        cleanup.status = 0;
+        cleanup.body = Value::Null;
+        Ok(cleanup)
+    }
+
+    pub fn cleaning(&self) -> bool {
+        matches!(self.phase, Phase::Cleaning | Phase::VerifyingRemoval)
+    }
+
     // A 503 alone cannot distinguish an unsent intent from a capacity rejection.
     pub fn reject_unavailable(&mut self) {
         self.status = UNAVAILABLE.status;
@@ -164,20 +194,22 @@ impl Operation {
             return Err(ApiError::new(409, "idempotency_request_mismatch"));
         }
         match self.phase {
-            Phase::Quarantined | Phase::Confirming | Phase::Done => {
-                match original.map_or(self.status, |r| r.status) {
-                    200 | 201 | 204 => Ok(original.map_or(&self.body, |r| &r.body).clone()),
-                    404 => Err(crate::NOT_FOUND),
-                    409 => Err(ApiError::new(409, "stale_box_version")),
-                    429 => Err(QUEUE_FULL),
-                    503 if original.is_some() || self.result_version > 0 => {
-                        Err(ApiError::new(503, "startup_failed"))
-                    }
-                    503 if self.body["code"] == UNAVAILABLE.code => Err(UNAVAILABLE),
-                    503 => Err(NO_CAPACITY),
-                    _ => Err(ApiError::new(502, "runner_operation_failed")),
+            Phase::Quarantined
+            | Phase::Confirming
+            | Phase::Cleaning
+            | Phase::VerifyingRemoval
+            | Phase::Done => match original.map_or(self.status, |r| r.status) {
+                200 | 201 | 204 => Ok(original.map_or(&self.body, |r| &r.body).clone()),
+                404 => Err(crate::NOT_FOUND),
+                409 => Err(ApiError::new(409, "stale_box_version")),
+                429 => Err(QUEUE_FULL),
+                503 if original.is_some() || self.result_version > 0 => {
+                    Err(ApiError::new(503, "startup_failed"))
                 }
-            }
+                503 if self.body["code"] == UNAVAILABLE.code => Err(UNAVAILABLE),
+                503 => Err(NO_CAPACITY),
+                _ => Err(ApiError::new(502, "runner_operation_failed")),
+            },
             Phase::Uncertain => Err(UNKNOWN),
             _ if self.deadline <= now() => Err(UNKNOWN),
             _ => Err(CONFLICT),

@@ -1,3 +1,5 @@
+#[path = "box_lifecycle/cleanup.rs"]
+mod cleanup;
 #[path = "box_lifecycle/control.rs"]
 mod control;
 #[path = "box_lifecycle/expiry.rs"]
