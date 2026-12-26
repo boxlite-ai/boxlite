@@ -43,7 +43,7 @@ export type BoxStateWaitCaller = 'create' | 'start' | 'resume'
 // row is the platform losing the Box, not the caller naming one that never existed.
 type InitialWaitBox = BoxFailure &
   Pick<BoxDto, 'id'> &
-  Partial<Pick<BoxDto, 'state'>> & { admitted?: true; freshFromInsert?: boolean }
+  Partial<Pick<BoxDto, 'state'>> & { admitted?: true; freshFromInsert?: boolean; speculative?: true }
 type WaitBox = InitialWaitBox & Partial<Pick<BoxDto, 'desiredState'>>
 
 // What ends a wait before its target: the Box's recorded failure, a state it
@@ -228,6 +228,7 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
     if (signal?.aborted) throw this.abortError()
     // Only a fresh read skips the cache; the others stay on the normal returnDestroyed=false lane.
     const lookup = async (fresh = false) => {
+      if (initialBox?.speculative) return this.boxService.findCreatingBox(boxId, organizationId)
       try {
         if (!initialBox?.admitted) {
           return fresh
@@ -429,7 +430,11 @@ export class BoxStateWaiterService implements OnModuleInit, OnModuleDestroy {
   ): Promise<{ dto: BoxDto; reached: boolean }> {
     let box: Box | undefined
     try {
-      const found = await this.boxService.findOneByIdOrName(boxId, organizationId, true).catch((error) => {
+      const lookup = initialBox?.speculative
+        ? this.boxService.findCreatingBox(boxId, organizationId)
+        : this.boxService.findOneByIdOrName(boxId, organizationId, true)
+      const found = await lookup.catch((error) => {
+        if (initialBox?.speculative) throw error
         if (initialBox?.admitted && error instanceof NotFoundException) return undefined
         throw error
       })

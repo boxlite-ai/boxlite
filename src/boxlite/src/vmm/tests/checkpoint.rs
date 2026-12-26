@@ -501,3 +501,13 @@ fn capture_checkpoint_aborts_publish_when_peer_closed() {
         b"old-memory"
     );
 }
+
+#[test]
+fn instance_spec_checkpoint_restore_and_guest_rootfs_default_to_none_on_deserialize() {
+    let mut value = serde_json::to_value(crate::vmm::tests::instance_spec()).unwrap();
+    value.as_object_mut().unwrap().remove("checkpoint_restore");
+    value.as_object_mut().unwrap().remove("guest_rootfs");
+    let decoded: InstanceSpec = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded.checkpoint_restore, None);
+    assert!(decoded.guest_rootfs.is_none());
+}

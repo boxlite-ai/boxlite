@@ -6,6 +6,7 @@ function createConfig(values: {
   objectStorageConfigured?: boolean
   filestoreSupported?: boolean
   filestoreInstanceCount?: number
+  fileUploadChunksEnabled?: boolean
 }) {
   return {
     get: (key: string) => {
@@ -14,6 +15,7 @@ function createConfig(values: {
       if (key === 'checkpoint.archivePrefix') return values.checkpoint?.archivePrefix
       if (key === 's3.endpoint') return values.objectStorageConfigured ? 'http://object-storage.test' : undefined
       if (key === 'volume.filestoreSupported') return values.filestoreSupported ?? true
+      if (key === 'fileUploadChunksEnabled') return values.fileUploadChunksEnabled
       return undefined
     },
     getOrThrow: (key: string) => {
@@ -91,5 +93,16 @@ describe('exec capability discovery', () => {
   it('advertises sync_exec_enabled: true', () => {
     const controller = new BoxliteConfigController(createConfig({}))
     expect(controller.getConfig().capabilities.sync_exec_enabled).toBe(true)
+  })
+})
+
+describe('file upload chunks capability discovery', () => {
+  it.each([
+    { fileUploadChunksEnabled: undefined, expected: false },
+    { fileUploadChunksEnabled: false, expected: false },
+    { fileUploadChunksEnabled: true, expected: true },
+  ])('advertises file_upload_chunks_enabled only when enabled: %j', ({ fileUploadChunksEnabled, expected }) => {
+    const controller = new BoxliteConfigController(createConfig({ fileUploadChunksEnabled }))
+    expect(controller.getConfig().capabilities.file_upload_chunks_enabled).toBe(expected)
   })
 })

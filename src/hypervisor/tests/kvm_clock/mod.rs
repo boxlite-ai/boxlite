@@ -83,7 +83,7 @@ fn restore_with_clock_realtime_advances_the_vcpu_tsc_with_kvmclock() {
     let source = KvmVm::new().unwrap();
     let mut cpu = source.create_vcpu(0).unwrap();
     cpu.set_cpu_features(&snapshot_cpuid(&source), &[]).unwrap();
-    if !cpu.has_tsc_offset().unwrap() {
+    if !cpu.fd.has_tsc_offset().unwrap() {
         eprintln!("skipping clock realtime TSC test: KVM does not expose TSC offset controls");
         return;
     }

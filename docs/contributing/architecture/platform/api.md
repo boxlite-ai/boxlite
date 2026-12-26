@@ -1,5 +1,62 @@
 # BoxLite application API catalog
 
+## Native VMM rollout by organization
+
+System administrators can choose BoxLite's Native virtual machine monitor for
+new Cloud Boxes. For this rollout, keep `BOXLITE_VMM` unset or set to `libkrun`
+on each Runner so other organizations and warm pool refills use libkrun.
+The public Box creation request has no engine selector.
+
+Read the setting with `GET /api/admin/organizations/{organizationId}/native-vmm`.
+Send `{"enabled":true}` with PUT to the same URL to enable it, or
+`{"enabled":false}` to stop new dispatches from requesting Native.
+
+Both operations accept a system administrator JWT or Admin API key. PUT accepts
+only a boolean `enabled`, records the organization, actor and value in the audit
+log, and leaves nested virtualization unchanged. Unknown organizations return 404.
+
+| Event | Engine choice |
+| --- | --- |
+| Shared warm pool refill | Allocate libkrun Boxes regardless of the placeholder organization's Native setting. |
+| Create admission | Read both flags together. Either flag bypasses the shared warm pool. |
+| V0 HTTP or V2 job dispatch | Read both flags again, including for UNKNOWN reconciliation. Send `nativeVmm: true` only when enabled. |
+| Delivery of an already queued job | Use its original payload for a new allocation. |
+| Repeated create for an existing Box | Use the saved VMM, even if the organization setting changed. |
+| Stop and start | Keep the saved configuration. |
+
+Within one API process, concurrent requests for the same organization share a
+PostgreSQL query until it completes. Admission and dispatch use separate queries.
+A failed read aborts that stage and the next request can retry.
+
+Admission caches both flags for 60 seconds unless `ENABLE_API_MODULE_CACHE=false`.
+Updating either flag evicts the local entry and prevents new local requests from
+joining earlier reads. Other replicas can still claim a warm libkrun Box until
+their cached admission expires.
+
+Dispatch bypasses the admission cache. If another replica disables nesting while
+a dispatch query is in flight, requests joining that query can still receive the
+earlier permission. The next independent query sees the change.
+
+### Deployment and rollback
+
+Apply the organization migration first. Upgrade and qualify every eligible
+Linux x86_64 Runner on KVM before enabling the switch. Verify a Native Box
+starts, executes commands and restarts using the embedded kernel and initramfs
+with the ordinary Cloud kernel path configured.
+
+Upgrade the API and workers before selecting an internal organization.
+Older Runners can ignore the optional field, and placement does not probe
+for Native support.
+
+Compare cold starts and failure rates for similar workloads. Use the
+[Runner engine observation](../../../../apps/runner/README.md#native-vmm-selection)
+to confirm successful starts. A Native failure is returned without a libkrun
+retry.
+
+Disable the setting to end the rollout and keep compatible Runners for
+in-flight jobs and existing Native Boxes. This switch provides no additional
+checkpoint restore, live snapshot or cross-Runner recovery guarantees.
+
 ## Organization nested virtualization allowlist (RC)
 
 System administrators control this Cloud creation rollout through the organization
@@ -9,9 +66,9 @@ retain main's contract.
 
 | Current organization policy | Current Runner capability | New Box |
 | --- | --- | --- |
-| Disabled | Any | Ordinary; no capability request |
+| Disabled | Any | Nesting off, no nesting capability request |
 | Enabled | Confirmed true | Configure nested virtualization at creation |
-| Enabled | False, missing, stale, invalid, failed or timed out | Ordinary |
+| Enabled | False, missing, stale, invalid, failed or timed out | Nesting off |
 
 `GET` and `PUT /api/admin/organizations/{organizationId}/nested-virtualization`
 read or replace `{ "enabled": true }`. Both require a system administrator JWT
@@ -20,10 +77,10 @@ permission. PUT requires a strict boolean and rejects unknown properties.
 Unknown organizations return 404; audit records identify the target organization
 and administrator. Other organization writers update only their owned fields.
 
-At actual create dispatch, including UNKNOWN-state creation replay, the API reads
-current uncached organization policy and checks the selected Runner under the
-health deadline. Failed organization reads remain errors; capability discovery
-failures choose an ordinary creation. Allowlisted creates bypass ordinary warm VMs.
+At create dispatch, including UNKNOWN-state creation replay, the API uses the
+[shared dispatch query](#native-vmm-rollout-by-organization) and checks the selected
+Runner under the health deadline. Failed organization reads remain errors.
+Capability discovery failures leave nesting off without affecting the VMM.
 
 V0 reads live `/info`; V2 reads the uncached authenticated heartbeat and requires
 READY state with a report at most 60 seconds old. Runner rechecks authorization
@@ -38,7 +95,7 @@ compatibility rules remain unchanged.
 Start takes no new options or nesting parameter. It uses the saved Box configuration
 without querying organization policy. For example, enabling the organization does
 not upgrade an existing ordinary Box on stop/start; disabling it does not downgrade
-an existing nested Box. Future creates use the new policy. A previously nested Box
+an existing nested Box. A previously nested Box
 may fail to start if its assigned host later cannot provide the saved capability.
 
 The C start ABI, Rust default start, Go Start(ctx), CLI and other SDKs retain their
@@ -459,6 +516,15 @@ for metadata precedence and membership-cache timing.
 | `GET`  | `/preview/domains/{hostname}`                                       | Resolves a platform or eligible custom hostname to `{boxId, port}` or `{type:"app", environmentId}` for the proxy; `404` when its target cannot route. |
 | `POST` | `/preview/{boxId}/ensure-ready`                                     | Wakes a stopped box for the proxy, by auto-resume rules. |
 | `GET`  | `/preview/{boxId}/access`                                           | Checks whether the caller may preview a box.          |
+
+On `GET /box/{boxIdOrName}`, authorized readers with the owning organization selected can read the saved `entrypoint` and `cmd` string arrays.
+This includes system administrators with that organization selected.
+
+An empty array means no override. An omitted field means the value is unavailable.
+The API omits each malformed array independently.
+
+Only this detail read includes the arguments. Lists, notifications, mutation responses and runner reads omit them.
+See [Box startup settings](../../../../apps/dashboard/README.md#box-startup-settings) for examples.
 
 </details>
 
@@ -984,9 +1050,22 @@ scopes are `box:delete` and `volume:delete`, corresponding to `delete:boxes` and
 
 </details>
 
-The nine [hosted Agent operations](../../../reference/agents.md#hosted-api)
+[Agent accounts](../../../../apps/api/README.md#agent-accounts) add `/v1/{prefix}/agent-accounts` for the Dashboard. Each
+person manages only their own accounts, and the routes require `write:boxes`.
+They are left out of the OpenAPI document and answer 404 unless `AGENTS_CONSOLE_ENABLED=true`.
+
+The [agent model relay](../../../../apps/api/README.md#agent-model-relay) serves `POST /agent-model/v1/responses` and
+`GET /agent-model/v1/models` to agents inside Boxes. It accepts only the key of a running
+Box, never a user's token or API key.
+
+[Agent starts](../../../../apps/api/README.md#agent-starts) add `POST /v1/{prefix}/agent-starts` and
+`GET /v1/{prefix}/agent-starts/{id}` for the Dashboard. They require `write:boxes`, and only the
+person who started one can read it.
+
+The twelve [hosted Agent operations](../../../reference/agents.md#hosted-api)
 use the same Box lookup and runner credentials. Each requires `write:boxes`.
-MCP clients can call eight operations with an API key.
+
+MCP clients can call eleven operations with an API key.
 To subscribe to events, use the REST SSE route `GET /api/v1/{prefix}/boxes/{box_id}/agents/{agent_id}/events`.
 
 The events route streams directly from the runner. Agent POST routes accept one

@@ -26,7 +26,7 @@ fn sample_full_manifest(
     state_size_bytes: u64,
     memory_checksum: String,
     memory_size_bytes: u64,
-    guest_rootfs_checksum: String,
+    guest_rootfs_checksum: Option<String>,
     container_disk_checksum: String,
 ) -> FullCheckpointManifest {
     FullCheckpointManifest {
@@ -85,7 +85,7 @@ fn manifest_for_files(
         std::fs::metadata(state).unwrap().len(),
         sparse_sha256_file(memory).unwrap(),
         std::fs::metadata(memory).unwrap().len(),
-        sha256_file(guest_rootfs).unwrap(),
+        Some(sha256_file(guest_rootfs).unwrap()),
         sha256_file(disk).unwrap(),
     )
 }
@@ -126,7 +126,7 @@ fn checkpoint_manifest_is_checked_before_archive_members_are_extracted() {
         64,
         "sparse-sha256:memory".into(),
         128 * 1024,
-        "sha256:guest".into(),
+        Some("sha256:guest".into()),
         "sha256:disk".into(),
     );
 
@@ -215,7 +215,7 @@ fn full_checkpoint_manifest_with_secrets_is_rejected_before_extraction() {
         64,
         "sparse-sha256:memory".into(),
         128 * 1024,
-        "sha256:guest".into(),
+        Some("sha256:guest".into()),
         "sha256:disk".into(),
     );
     manifest
@@ -376,7 +376,7 @@ async fn full_checkpoint_import_rejects_tampering_size_mismatch_and_missing_memb
             _ => unreachable!(),
         }
 
-        build_full_archive(&archive_path, &base_manifest, &d, &s, &m, &g, 1).unwrap();
+        build_full_archive(&archive_path, &base_manifest, &d, &s, &m, Some(&g), 1).unwrap();
         let err = import_box_with_platform(
             &runtime,
             BoxArchive::new(&archive_path),
@@ -417,7 +417,7 @@ async fn full_checkpoint_import_rejects_tampering_size_mismatch_and_missing_memb
             &disk,
             &state,
             &memory,
-            &guest_rootfs,
+            Some(&guest_rootfs),
             1,
         )
         .unwrap();
@@ -483,7 +483,7 @@ async fn full_checkpoint_import_rejects_backing_reference_and_invalid_container_
         &backing_disk,
         &state,
         &memory,
-        &guest_rootfs,
+        Some(&guest_rootfs),
         1,
     )
     .unwrap();
@@ -508,7 +508,7 @@ async fn full_checkpoint_import_rejects_backing_reference_and_invalid_container_
         &clean_disk,
         &state,
         &memory,
-        &guest_rootfs,
+        Some(&guest_rootfs),
         1,
     )
     .unwrap();
@@ -537,7 +537,7 @@ async fn full_checkpoint_import_persists_and_validates_restore_key() {
         &disk,
         &state,
         &memory,
-        &guest_rootfs,
+        Some(&guest_rootfs),
         1,
     )
     .unwrap();
@@ -571,6 +571,7 @@ async fn full_checkpoint_import_persists_and_validates_restore_key() {
     let saved_state = store.load_state(bx.id().as_str()).unwrap().unwrap();
     assert_eq!(saved_state.status, BoxStatus::Configured);
     assert!(saved_state.pending_memory_restore);
+    assert_eq!(saved_state.pending_memory_restore_guest_rootfs, Some(true));
     assert_eq!(saved_state.rootfs_initialized, Some(true));
 }
 
@@ -590,7 +591,7 @@ fn checkpoint_cpu_fingerprint_is_validated_before_archive_extraction() {
         64,
         "sparse-sha256:memory".into(),
         128 * 1024,
-        "sha256:guest".into(),
+        Some("sha256:guest".into()),
         "sha256:disk".into(),
     );
     manifest.memory_checkpoint.cpu_model = Some(INTEL_MODEL.into());
@@ -670,7 +671,7 @@ fn checkpoint_cpu_fingerprint_is_validated_before_archive_extraction() {
         &disk,
         &state,
         &memory,
-        &guest_rootfs,
+        Some(&guest_rootfs),
         1,
     )
     .unwrap();
@@ -695,4 +696,73 @@ fn checkpoint_cpu_fingerprint_is_validated_before_archive_extraction() {
         }
         ImportedManifest::Disk(_) => panic!("expected full manifest"),
     }
+}
+
+#[tokio::test]
+async fn full_checkpoint_import_accepts_diskless_and_rejects_unexpected_guest_rootfs() {
+    let (runtime, dir) = new_test_runtime();
+    let (disk, state, memory, guest_rootfs) = build_fixture_files(dir.path());
+    let manifest = sample_full_manifest(
+        sha256_file(&state).unwrap(),
+        std::fs::metadata(&state).unwrap().len(),
+        sparse_sha256_file(&memory).unwrap(),
+        std::fs::metadata(&memory).unwrap().len(),
+        None,
+        sha256_file(&disk).unwrap(),
+    );
+    let manifest_json: serde_json::Value =
+        serde_json::from_slice(&manifest.to_json_bytes().unwrap()).unwrap();
+    assert!(
+        manifest_json["memory_checkpoint"]
+            .get("guest_rootfs_checksum")
+            .is_none()
+    );
+
+    // Unexpected guest-rootfs.ext4 member must fail closed when checksum is omitted.
+    let bad_archive = dir.path().join("diskless-with-guest.boxlite");
+    build_full_archive(
+        &bad_archive,
+        &manifest,
+        &disk,
+        &state,
+        &memory,
+        Some(&guest_rootfs),
+        1,
+    )
+    .unwrap();
+    let err =
+        import_box_with_platform(&runtime, BoxArchive::new(&bad_archive), None, TEST_PLATFORM)
+            .await
+            .err()
+            .expect("unexpected guest-rootfs.ext4 must fail import when checksum is omitted");
+    assert!(matches!(err, BoxliteError::Storage(_)), "{err:?}");
+    assert!(err.to_string().contains("unexpected"), "{err}");
+    assert!(runtime.list_info().await.unwrap().is_empty());
+
+    // Clean diskless initramfs checkpoint succeeds and stages only state + memory.
+    let good_archive = dir.path().join("diskless.boxlite");
+    build_full_archive(&good_archive, &manifest, &disk, &state, &memory, None, 1).unwrap();
+    let imported = import_box_with_platform(
+        &runtime,
+        BoxArchive::new(&good_archive),
+        Some("diskless-restored".into()),
+        TEST_PLATFORM,
+    )
+    .await
+    .expect("diskless full checkpoint import must succeed");
+    let (config, saved) = runtime
+        .box_manager
+        .box_by_id(imported.id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.status, BoxStatus::Configured);
+    assert!(saved.pending_memory_restore);
+    assert_eq!(saved.pending_memory_restore_guest_rootfs, Some(false));
+    let checkpoint_dir = BoxFilesystemLayout::checkpoint_dir_for(&config.box_home);
+    let mut entries: Vec<String> = std::fs::read_dir(&checkpoint_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec![MEMORY_FILENAME, STATE_FILENAME]);
 }

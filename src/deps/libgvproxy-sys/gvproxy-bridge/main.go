@@ -190,6 +190,7 @@ type GvproxyConfig struct {
 	Debug            bool           `json:"debug"`
 	CaptureFile      *string        `json:"capture_file,omitempty"`
 	AllowNet         []string       `json:"allow_net,omitempty"`
+	DenyNet          []string       `json:"-"`
 	OutboundDisabled bool           `json:"outbound_disabled,omitempty"`
 	Secrets          []SecretConfig `json:"secrets,omitempty"`
 	CACertPEM        string         `json:"ca_cert_pem,omitempty"`
@@ -241,23 +242,6 @@ func buildDNSZones(config GvproxyConfig) []types.Zone {
 		dnsZones = append(dnsZones, dnsZone)
 	}
 	return dnsZones
-}
-
-// newAllowNetFilter builds the egress allowlist for a box. It is the single
-// place that decides which addresses are exempt from allow_net, so the test
-// harness can build its filter the same way and a change here cannot pass
-// unnoticed.
-//
-// The gateway and guest addresses are the virtual network's own endpoints
-// rather than egress destinations. config.HostIP is deliberately not among
-// them: it NATs to the host's loopback (buildTapConfig below), which makes it
-// a real destination that must obey allow_net like any other. Its DNS record
-// is still served unconditionally — resolving the alias is not egress.
-//
-// Returns nil when allow_net is empty, which the transport handlers read as
-// "forward everything".
-func newAllowNetFilter(config GvproxyConfig) *AllowNetFilter {
-	return NewAllowNetFilter(config.AllowNet, config.GatewayIP, config.GuestIP)
 }
 
 func buildTapConfig(config GvproxyConfig, protocol types.Protocol) *types.Configuration {
@@ -461,7 +445,7 @@ func gvproxy_create(configJSON *C.char, errOut **C.char) C.longlong {
 		if config.OutboundDisabled {
 			mode = "disabled"
 		}
-		policy, err := newOutboundPolicyController(vn, tapConfig, config.GuestIP, instance.ca, instance.secretMatcher, outboundPolicy{Mode: mode, AllowNet: config.AllowNet}, egressTransport{})
+		policy, err := newOutboundPolicyController(vn, tapConfig, config.GuestIP, instance.ca, instance.secretMatcher, outboundPolicy{Mode: mode, AllowNet: config.AllowNet, DenyNet: config.DenyNet}, egressTransport{})
 		if err != nil {
 			initErr <- fmt.Errorf("initialize outbound policy: %w", err)
 			return

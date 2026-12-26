@@ -105,7 +105,7 @@ describe('API timing trace relationships', () => {
     })
     const service = {
       organizationService: {
-        isNestedVirtualizationEnabled: async () => false,
+        readBoxCreationPolicy: async () => ({ nestedVirtualizationEnabled: false, nativeVmmEnabled: false }),
         assertOrganizationIsNotSuspended: () => undefined,
       },
       getValidatedOrDefaultRegion: async () => ({ id: 'us' }),
@@ -121,6 +121,7 @@ describe('API timing trace relationships', () => {
       redis: { exists: async () => 0 },
       warmPoolService: { fetchWarmPoolBox: jest.fn() },
       assignWarmPoolBox: (BoxService.prototype as any).assignWarmPoolBox,
+      resolveOutboundAllowNet: BoxService.prototype['resolveOutboundAllowNet'],
       boxLookupCacheInvalidationService: { invalidateOrgId: jest.fn() },
       secretServerClient: { storeBoxSecrets: async () => [] },
       resolveLifecyclePolicy: () => ({ autoStop: 0, autoDelete: 0, autoResume: false }),

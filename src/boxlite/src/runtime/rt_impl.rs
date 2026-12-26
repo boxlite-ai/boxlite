@@ -1692,6 +1692,7 @@ impl RuntimeImpl {
                 state.set_pid(None);
                 state.started_at = None;
                 state.pending_memory_restore = false;
+                state.pending_memory_restore_guest_rootfs = None;
                 if let Err(error) = self.box_manager.save_box(&config.id, &state) {
                     self.sync_cleanup_pending.store(true, Ordering::Release);
                     tracing::warn!(
@@ -2321,6 +2322,7 @@ impl RuntimeImpl {
                 state.set_status(BoxStatus::Stopped);
                 state.set_pid(None);
                 state.pending_memory_restore = false;
+                state.pending_memory_restore_guest_rootfs = None;
                 self.box_manager.save_box(id, &state)?;
                 if let Some(run) = observed {
                     self.watchers.reap_committed_exit(id, run);
@@ -2479,6 +2481,7 @@ impl RuntimeImpl {
             clone_dependency,
             None,
             None,
+            None,
         )
         .await
     }
@@ -2494,6 +2497,7 @@ impl RuntimeImpl {
         clone_dependency: Option<CloneDependency>,
         restore_container_id: Option<ContainerID>,
         restore_outbound_policy: Option<crate::runtime::options::OutboundNetworkConfig>,
+        restore_guest_rootfs: Option<bool>,
     ) -> BoxliteResult<LiteBox> {
         use crate::litebox::config::ContainerRuntimeConfig;
 
@@ -2534,6 +2538,11 @@ impl RuntimeImpl {
         state.set_status(initial_status);
         state.resolved_image = resolved_image;
         state.pending_memory_restore = has_memory_restore;
+        state.pending_memory_restore_guest_rootfs = if has_memory_restore {
+            restore_guest_rootfs
+        } else {
+            None
+        };
         if has_memory_restore {
             state.rootfs_initialized = Some(true);
         }
@@ -2981,6 +2990,7 @@ impl RuntimeImpl {
                             state.set_pid(None);
                             state.started_at = None;
                             state.pending_memory_restore = false;
+                            state.pending_memory_restore_guest_rootfs = None;
                             self.box_manager.save_box(&box_id, &state)?;
                             let _ = std::fs::remove_file(&pid_path);
                             if has_checkpoint {
@@ -2998,6 +3008,7 @@ impl RuntimeImpl {
                             state.set_pid(Some(record.pid));
                             state.started_at = None;
                             state.pending_memory_restore = false;
+                            state.pending_memory_restore_guest_rootfs = None;
                             if state.status != original_status
                                 || state.pid != original_pid
                                 || state.started_at != original_started_at
@@ -3037,6 +3048,7 @@ impl RuntimeImpl {
                                     state.set_pid(None);
                                     state.started_at = None;
                                     state.pending_memory_restore = false;
+                                    state.pending_memory_restore_guest_rootfs = None;
                                     self.box_manager.save_box(&box_id, &state)?;
                                     let _ = std::fs::remove_file(&pid_path);
                                     if has_checkpoint {
@@ -3054,6 +3066,7 @@ impl RuntimeImpl {
                                     state.set_pid(None);
                                     state.started_at = None;
                                     state.pending_memory_restore = false;
+                                    state.pending_memory_restore_guest_rootfs = None;
                                     if state.status != original_status
                                         || state.pid != original_pid
                                         || state.started_at != original_started_at
@@ -3154,6 +3167,7 @@ impl RuntimeImpl {
 
         if retire_checkpoint {
             state.pending_memory_restore = false;
+            state.pending_memory_restore_guest_rootfs = None;
         }
         // Save updated state to database before removing checkpoint evidence.
         if state.status != original_status

@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   volumes: vi.fn(),
   organizationId: 'org-1',
 }))
+vi.mock('@/hooks/useBoxMetrics', () => ({ useBoxMetrics: () => ({}) }))
 vi.mock('@/hooks/queries/useBoxQuery', () => ({
   useBoxQuery: () => ({
     data: mocks.box,

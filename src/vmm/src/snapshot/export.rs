@@ -6,7 +6,12 @@ use std::{path::PathBuf, sync::mpsc};
 use boxlite_hypervisor::X86Vm;
 
 use super::image;
-use crate::{Result, chipset::Chipset, lifecycle::Lifecycle, memory::GuestRam};
+use crate::{
+    ControlReason, Error, Result,
+    lifecycle::export_terminated,
+    memory::GuestRam,
+    vcpu::{VcpuRun, Workers},
+};
 
 #[derive(Debug)]
 pub(crate) struct Request {
@@ -15,35 +20,48 @@ pub(crate) struct Request {
     pub(crate) reply: mpsc::Sender<Result<()>>,
 }
 
-pub(crate) fn drive(
-    lifecycle: &Lifecycle,
-    chipset: &Chipset,
-    host: &impl X86Vm,
+pub(crate) fn drive<H: X86Vm>(
+    vcpus: &Workers<'_, H>,
+    driver: &mut VcpuRun<'_, '_, H>,
     ram: &GuestRam,
-    count: u8,
 ) {
-    let Some((request, machine)) = lifecycle.advance_export(chipset, host, count) else {
+    let lifecycle = vcpus.lifecycle;
+    let Some((request, machine)) =
+        lifecycle.advance_export(vcpus.chipset, vcpus.host_vm, |paused| {
+            driver.can_capture(paused)
+        })
+    else {
         return;
     };
-    let result = machine
-        .and_then(|mut state| {
-            state.vcpus.sort_unstable_by_key(|record| record.id);
-            let count = state.vcpus.len() as u32;
-            state
-                .encode()
-                .map(|machine| (count, machine, state.hotplug))
-        })
-        .and_then(|(count, machine, hotplug)| {
-            let mut state_file = image::create_new_file(&request.state_path)?;
-            let mut memory_file = image::create_new_file(&request.memory_path)?;
-            image::write_to(
-                &mut state_file,
-                &mut memory_file,
-                count,
-                &machine,
-                ram,
-                hotplug.as_ref(),
-            )
-        });
+    let result = machine.and_then(|mut state| {
+        driver.capture_parked(&mut state.vcpus)?;
+        state.vcpus.sort_unstable_by_key(|record| record.id);
+        if state
+            .vcpus
+            .iter()
+            .map(|record| record.id)
+            .ne(0..vcpus.max_vcpus)
+        {
+            return Err(Error::Control {
+                operation: "export",
+                reason: ControlReason::InvalidState,
+            });
+        }
+        let machine = state.encode()?;
+        if !vcpus.sender.try_commit_control() {
+            return Err(export_terminated());
+        }
+        let mut state_file = image::create_new_file(&request.state_path)?;
+        let mut memory_file = image::create_new_file(&request.memory_path)?;
+        image::write_to(
+            &mut state_file,
+            &mut memory_file,
+            u32::from(vcpus.max_vcpus),
+            state.version(),
+            &machine,
+            ram,
+            state.hotplug.as_ref(),
+        )
+    });
     let _ = request.reply.send(lifecycle.finish_export(result));
 }

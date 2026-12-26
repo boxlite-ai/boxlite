@@ -14,6 +14,8 @@ module.exports = {
   content: [
     join(__dirname, 'auth-error.html'),
     join(__dirname, '{src,pages,components,app}/**/*!(*.spec).{ts,tsx,html}'),
+    // Agent replies are drawn by Streamdown, which ships its styles as class names.
+    join(__dirname, '../node_modules/streamdown/dist/*.js'),
     ...createGlobPatternsForDependencies(__dirname),
   ],
   theme: {

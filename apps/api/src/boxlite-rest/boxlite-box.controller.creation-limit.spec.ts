@@ -32,6 +32,7 @@ function makeController(speculativeAdmission?: any) {
   const boxService = {
     create: jest.fn().mockResolvedValue(startedBox),
     findOneByIdOrName: jest.fn().mockResolvedValue(startedBox),
+    findCreatingBox: jest.fn().mockResolvedValue(startedBox),
     start: jest.fn().mockResolvedValue(startedBox),
     stop: jest.fn().mockResolvedValue({ id: 'box-1' }),
     toBoxDto: jest.fn().mockResolvedValue(startedBox),
@@ -186,6 +187,7 @@ describe('BoxliteBoxController creation limit', () => {
       state: BoxState.CREATING,
       errorReason: undefined,
       admitted: true,
+      speculative: true,
       freshFromInsert: true,
     })
     expect(signal.aborted).toBe(true)
@@ -383,7 +385,7 @@ describe('BoxliteBoxController creation limit', () => {
     boxService.create.mockResolvedValue({ ...startedBox, state: BoxState.CREATING, disk: 1 })
     // The waiter never settles: the admission failure wins the race outright.
     boxStateWaiter.waitForStarted.mockReturnValue(new Promise(() => undefined))
-    boxService.findOneByIdOrName.mockResolvedValue({
+    boxService.findCreatingBox.mockResolvedValue({
       ...startedBox,
       state: BoxState.ERROR,
       errorReason: 'image pull failed',
@@ -400,8 +402,8 @@ describe('BoxliteBoxController creation limit', () => {
       message: expect.stringContaining('image pull failed'),
     })
     // Exactly the one error-path read, uncached, organization-scoped.
-    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
-    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith('box-1', organization.id, undefined, undefined, false)
+    expect(boxService.findCreatingBox).toHaveBeenCalledTimes(1)
+    expect(boxService.findCreatingBox).toHaveBeenCalledWith('box-1', organization.id)
   })
 
   // The cleanup must not gate the answer: reject() runs in the background, so

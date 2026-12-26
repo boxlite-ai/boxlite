@@ -498,8 +498,7 @@ increase startup and snapshot costs.
 Omit `max_cpus` for remote boxes. The Rust REST runtime rejects an explicit
 value with `Unsupported` before `create` or `get_or_create` sends a request.
 
-Parked vCPUs prevent [full checkpoint export](#exportoptions). Disk-only
-exports and clones still work.
+[Full checkpoints](#exportoptions) preserve the CPU grant and reserved capacity.
 
 For example, a box with `cpus: Some(1.5)` and `max_cpus: Some(4)` starts with
 two online vCPUs. Use one absolute target per call on a running container.
@@ -609,12 +608,16 @@ Other engines and remote backends return `Unsupported`; this API is not exposed 
 use `ExportOptions::full()` to request a full checkpoint. Local full export
 requires a running Native Linux x86_64 box and the original VM launch handle.
 
-Every configured vCPU must have a worker when the VMM pauses. For example,
-`cpus: Some(1.0)` and `max_cpus: Some(2)` leave the second vCPU parked.
-Full export returns `InvalidState` in this state, including after shrinking
-back to one vCPU.
+For example, shrink a four-CPU box to two CPUs and export it. The restored
+box starts with two workers and can grow back to four. Linux retains the
+online CPU set it had at export, which may be smaller than the worker grant.
 
-Support for exporting with parked vCPUs is deferred.
+Checkpoints with parked CPUs use Native state V4. Older runtimes can import
+the archive but fail when starting the box.
+
+To use an older runtime, grant
+all reserved CPUs on the source and export again. Full grants keep the V2
+format without virtio-mem and V3 with virtio-mem.
 
 REST full export returns `Unsupported` without sending a request.
 
@@ -623,7 +626,8 @@ REST full export returns `Unsupported` without sending a request.
 (`FullCheckpointManifest::FORMAT_VERSION = 1`) and `MemoryCheckpointMetadata`
 (carrying `memory_size_bytes`, `engine` (`"native"`), `platform`,
 `container_id`, `state_checksum` using `sha256:`, `state_size_bytes`,
-`memory_checksum` using `sparse-sha256:`, `guest_rootfs_checksum`, and optional
+`memory_checksum` using `sparse-sha256:`, optional `guest_rootfs_checksum`
+(omitted for initramfs native checkpoints), and optional
 `outbound_disabled`) are separate types for full memory checkpoint manifests;
 all three are exported at the crate root.
 Disk-only import rejects `format: "full"`
@@ -1309,6 +1313,10 @@ pub struct BoxOptions {
 
     /// Port mappings
     pub ports: Vec<PortSpec>,
+
+    /// Idle seconds. None uses the server default, off in Cloud.
+    /// Some(900) enables a 15-minute timer. Some(0) disables it.
+    pub auto_stop: Option<u32>,
 
     /// Seconds after stop before the box is deleted: `Some(0)` keeps it, and a
     /// local runtime deletes at stop for any other value. `None` (default) falls

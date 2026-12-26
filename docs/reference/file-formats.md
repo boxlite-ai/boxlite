@@ -116,8 +116,10 @@ v1) with `manifest.json` as the first archive member. Disk-only archives carry
 `disk.qcow2` with `sha256:` checksums; full memory checkpoint archives
 (`format: "full"`, `format_version: 1`) additionally carry `state`
 (`sha256:` checksum), raw guest `memory` (`sparse-sha256:` checksum), and
-`guest-rootfs.ext4` (`sha256:` checksum), in the member order `manifest.json`,
-`disk.qcow2`, `state`, `memory`, `guest-rootfs.ext4`. The two archive types use
+optionally `guest-rootfs.ext4` (`sha256:` checksum; omitted for initramfs native
+checkpoints whose rootfs resides in guest memory), in the member order
+`manifest.json`, `disk.qcow2`, `state`, `memory`, and (when present)
+`guest-rootfs.ext4`. The two archive types use
 separate manifest formats and version namespaces; see
 [Box archive formats](../concepts/storage.md#box-archive-formats).
 

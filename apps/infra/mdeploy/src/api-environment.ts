@@ -245,6 +245,19 @@ const billingFrom = (environment: Environment, delivered: Record<string, string>
   }
 }
 
+/**
+ * Where agents in Boxes reach the model relay, and where OpenAI sends a browser after sign-in. Both
+ * are this API's own routes, so a stage only stores the encryption keys and the approved client ID.
+ */
+const agentsFrom = (delivered: Record<string, string>, hosts: PublicHosts): Record<string, string> => ({
+  ...(held(delivered, 'AGENT_ACCOUNT_ENCRYPTION_KEYS')
+    ? { AGENT_MODEL_URL: `https://${hosts.api}/api/agent-model/v1` }
+    : {}),
+  ...(held(delivered, 'OPENAI_SIGN_IN_CLIENT_ID')
+    ? { OPENAI_SIGN_IN_REDIRECT_URI: `https://${hosts.api}/api/agent-accounts/chatgpt/callback` }
+    : {}),
+})
+
 /** The status sync, gated on the alert source id so an unconfigured stage carries none of it. */
 const statusSyncFrom = (
   environment: Environment,
@@ -464,6 +477,7 @@ export const apiEnvironmentFrom = ({
       ...dashboardFrom(environment, hosts),
       ...oidcFrom(environment, hosts),
       ...billingFrom(environment, delivered),
+      ...agentsFrom(delivered, hosts),
       ...statusSyncFrom(environment, delivered, stage),
       ...systemImagesFrom(environment),
       ...runnerDiskExpansionFrom(environment),

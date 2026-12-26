@@ -1,11 +1,12 @@
 import { RunnerAdapterV2 } from './runnerAdapter.v2'
+import { Box } from '../entities/box.entity'
 import { JobType } from '../enums/job-type.enum'
 import { resolveNestedVirtualization } from './nested-virtualization-policy'
 import { RunnerState } from '../enums/runner-state.enum'
 import { RunnerCapabilityCacheService } from '../services/runner-capability-cache.service'
 import { probeVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
 
-describe('V2 optional nesting contract', () => {
+describe('V2 optional creation policy', () => {
   function fixture(report: Record<string, unknown> = {}) {
     const jobs = { createJob: jest.fn().mockResolvedValue(undefined) }
     const repository = {
@@ -34,31 +35,40 @@ describe('V2 optional nesting contract', () => {
     [{ state: RunnerState.UNRESPONSIVE }, false],
   ])('uses the fresh current report %p for create', async (report, expected) => {
     const { adapter, jobs, repository } = fixture(report as Record<string, unknown>)
-    const allowed = await resolveNestedVirtualization(
-      'org',
-      {
-        readNestedVirtualizationPolicy: jest.fn().mockResolvedValue(true),
-      },
-      adapter,
-      50,
-    )
+    const allowed = await resolveNestedVirtualization(adapter, 50)
     expect(allowed).toBe(expected)
     expect(repository.findOne).toHaveBeenCalledWith({ where: { id: 'runner' }, cache: false })
-    await adapter.createBox({ id: 'box' } as any, 'base', {}, allowed)
+    await adapter.createBox({ id: 'box' } as any, 'base', {}, { nestedVirtualization: allowed, nativeVmm: true })
     expect(jobs.createJob.mock.calls.map((call) => call[1])).toEqual([JobType.CREATE_BOX])
     for (const call of jobs.createJob.mock.calls) {
+      expect(call[5]).toHaveProperty('nativeVmm', true)
       if (expected) expect(call[5]).toHaveProperty('nestedVirtualization', true)
       else expect(call[5]).not.toHaveProperty('nestedVirtualization')
     }
   })
 
-  it('leaves ordinary legacy requests unchanged without a capability lookup', async () => {
+  it('only adds nativeVmm to opted-in create jobs without a capability lookup', async () => {
     const { adapter, jobs, repository } = fixture()
-    await adapter.createBox({ id: 'box' } as any, 'base')
-    await adapter.startBox('box', 'token', {}, { id: 'box' } as never)
-    expect(jobs.createJob.mock.calls.map((call) => call[1])).toEqual([JobType.CREATE_BOX, JobType.START_BOX])
+    const box = new Box('local', 'test')
+    await adapter.createBox(box, 'base')
+    await adapter.createBox(box, 'base', undefined, { nativeVmm: false })
+    await adapter.createBox(box, 'base', undefined, { nativeVmm: true })
+    await adapter.startBox('box', 'token', {}, box)
+    const calls = jobs.createJob.mock.calls
+    expect(calls.map((call) => call[1])).toEqual([
+      JobType.CREATE_BOX,
+      JobType.CREATE_BOX,
+      JobType.CREATE_BOX,
+      JobType.START_BOX,
+    ])
     expect(repository.findOne).not.toHaveBeenCalled()
-    for (const call of jobs.createJob.mock.calls) expect(call[5]).not.toHaveProperty('nestedVirtualization')
+    const [ordinary, disabled, enabled, start] = calls.map((call) => call[5])
+    expect(ordinary).not.toHaveProperty('nativeVmm')
+    expect(disabled).toEqual(ordinary)
+    expect(enabled).toEqual({ ...ordinary, nativeVmm: true })
+    expect(start).not.toHaveProperty('nativeVmm')
+    for (const payload of [ordinary, disabled, enabled, start])
+      expect(payload).not.toHaveProperty('nestedVirtualization')
   })
 
   // Production adapters come from ModuleRef.create with the capability cache

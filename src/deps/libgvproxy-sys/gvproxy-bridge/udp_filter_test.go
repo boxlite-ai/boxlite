@@ -121,7 +121,7 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 	if err != nil {
 		t.Fatalf("virtualnetwork.New: %v", err)
 	}
-	policy, err := newOutboundPolicyController(vn, tapConfig, cfg.GuestIP, seams.ca, seams.secretMatcher, outboundPolicy{Mode: "enabled", AllowNet: cfg.AllowNet}, egressTransport{resolve: seams.resolve, dial: seams.dial, connect: seams.connect})
+	policy, err := newOutboundPolicyController(vn, tapConfig, cfg.GuestIP, seams.ca, seams.secretMatcher, outboundPolicy{Mode: "enabled", AllowNet: cfg.AllowNet, DenyNet: cfg.DenyNet}, egressTransport{resolve: seams.resolve, dial: seams.dial, connect: seams.connect})
 	if err != nil {
 		t.Fatal(err)
 	}

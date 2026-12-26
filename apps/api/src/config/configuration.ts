@@ -666,6 +666,7 @@ const configuration = {
   turnstile: turnstileConfig(),
   legal: legalConfig(),
   checkpoint: checkpointConfig(),
+  fileUploadChunksEnabled: process.env.FILE_UPLOAD_CHUNKS_ENABLED === 'true',
   customDomains: customDomainConfig(),
   cloudApps: cloudAppConfig(),
   production: process.env.NODE_ENV === 'production',
@@ -1051,6 +1052,15 @@ const configuration = {
     // a backstop for a lost job-completion callback, not a fast path: raise it
     // if legitimate startups ever get closed out ahead of their own callback.
     startConfirmationStallSeconds: parseInt(process.env.BOX_SYNC_START_CONFIRMATION_STALL_SECONDS || '60', 10),
+  },
+  agentAccounts: {
+    encryptionKeys: process.env.AGENT_ACCOUNT_ENCRYPTION_KEYS,
+    // The relay, as an agent inside a Box reaches it: this API's `/api/agent-model/v1`.
+    modelUrl: process.env.AGENT_MODEL_URL || undefined,
+    // Where an API key is used. A local stack can name any server that speaks OpenAI's Responses API.
+    openaiApiUrl: process.env.OPENAI_API_URL || undefined,
+    openaiClientId: process.env.OPENAI_SIGN_IN_CLIENT_ID || undefined,
+    openaiRedirectUri: process.env.OPENAI_SIGN_IN_REDIRECT_URI || undefined,
   },
   ci: {
     schedulerGeneration: process.env.CI_SCHEDULER_GENERATION,

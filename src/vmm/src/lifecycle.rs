@@ -355,7 +355,7 @@ impl Lifecycle {
         &self,
         chipset: &Chipset,
         host: &impl X86Vm,
-        max_vcpus: u8,
+        can_capture: impl FnOnce(u64) -> bool,
     ) -> Option<(Request, Result<MachineState>)> {
         let mut state = self.state();
         if state.is_terminal() {
@@ -366,7 +366,7 @@ impl Lifecycle {
         match state.command.take() {
             Some(Command::Export(request)) => {
                 state.command = Some(Command::Exporting);
-                if participants != crate::config::cpu_mask(max_vcpus) {
+                if state.cpu_resize_closed || !can_capture(participants) {
                     return Some((
                         request,
                         Err(control_error("export", ControlReason::InvalidState)),
@@ -416,6 +416,7 @@ impl Lifecycle {
                         .collect::<Result<_>>()
                         .map(|vcpus| MachineState {
                             vcpus,
+                            granted: count as u8,
                             platform,
                             devices,
                             hotplug,

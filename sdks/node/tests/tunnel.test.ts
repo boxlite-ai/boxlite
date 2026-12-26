@@ -15,8 +15,9 @@ describe("SimpleBox", () => {
     const { SimpleBox } = await import("../lib/simplebox.js");
     const createAgent = vi.fn().mockResolvedValue({ id: "agent" });
     const getAgent = vi.fn().mockResolvedValue({ id: "agent" });
+    const listAgents = vi.fn().mockResolvedValue({ agents: [] });
     const createBox = vi.fn().mockResolvedValue({
-      agents: { create: createAgent, get: getAgent },
+      agents: { create: createAgent, get: getAgent, list: listAgents },
     });
     const box = new SimpleBox({
       image: "alpine",
@@ -30,6 +31,8 @@ describe("SimpleBox", () => {
     expect(createBox).toHaveBeenCalledOnce();
     expect(createAgent).toHaveBeenCalledWith("opencode", options);
     expect(getAgent).toHaveBeenCalledWith("agent");
+    expect(await agents.list("codex", { pageSize: 1 })).toEqual({ agents: [] });
+    expect(listAgents).toHaveBeenCalledWith("codex", { pageSize: 1 });
   });
 
   test("private tunnel passes its access policy and exposes the issued metadata", async () => {

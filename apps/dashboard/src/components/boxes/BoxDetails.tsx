@@ -300,7 +300,7 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
               </span>
             </div>
 
-            <div className="flex flex-none flex-wrap items-center gap-2 sm:gap-[10px]">
+            <div className="flex flex-none flex-wrap items-center gap-2 max-[360px]:gap-1 max-[360px]:[&>button]:px-2 sm:gap-[10px]">
               {/* SSH comes first in every state, then the state action, then the menu and refresh. */}
               <BoxSshTab box={box} refreshSignal={refreshSignal} statusContainer={sshStatusContainer} />
               {writePermitted && isRecoverable(box) && (

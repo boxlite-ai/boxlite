@@ -92,8 +92,8 @@ describe('JobService recovery listing', () => {
 
     await service.findJobsForRunner('runner-1', JobStatus.IN_PROGRESS)
 
-    // A claimed row of any type replays normally after a restart, however
-    // fresh; only a dispatch whose POST may still be in flight stays hidden.
+    // Recovery uses dispatch and capability filters, independent of job age.
+    // Both direct and polled extended starts wait for acknowledgement.
     expect(findAndCount.mock.calls[0][0].where.directDispatching).toBe(false)
     expect(findAndCount.mock.calls[0][0].where.updatedAt).toBeUndefined()
   })

@@ -20,9 +20,10 @@ vi.mock('react-oidc-context', () => ({
   useAuth: () => ({ error: undefined, isAuthenticated: false, user: undefined, removeUser: vi.fn() }),
 }))
 vi.mock('posthog-js/react', () => ({ usePostHog: () => undefined }))
-vi.mock('./hooks/useConfig', () => ({ useConfig: () => ({}) }))
+vi.mock('./hooks/useConfig', () => ({ useConfig: () => ({ agentsConsoleEnabled: agents.enabled }) }))
 
-const { passThrough, registration, organizationMount, notificationMount } = vi.hoisted(() => ({
+const { agents, passThrough, registration, organizationMount, notificationMount } = vi.hoisted(() => ({
+  agents: { enabled: undefined as boolean | undefined },
   passThrough: ({ children }: { children?: React.ReactNode }) => children,
   registration: { required: false },
   organizationMount: vi.fn(),
@@ -64,6 +65,9 @@ vi.mock('./pages/ImagesPage', () => ({
     return <p>images page, {tab} tab</p>
   },
 }))
+vi.mock('./pages/Agents', () => ({ default: () => <p>agents page</p> }))
+vi.mock('./pages/Agent', () => ({ default: () => <p>agent page</p> }))
+vi.mock('./pages/AgentAccounts', () => ({ default: () => <p>agent accounts page</p> }))
 vi.mock('./pages/Domains', () => ({ default: () => <p>domains page</p> }))
 vi.mock('./pages/ImageDetails', () => ({
   default: function ImageDetailsMarker() {
@@ -89,6 +93,7 @@ describe('App routes', () => {
     root = null
     document.body.innerHTML = ''
     registration.required = false
+    agents.enabled = undefined
     organizationMount.mockClear()
     notificationMount.mockClear()
     vi.unstubAllGlobals()
@@ -135,6 +140,19 @@ describe('App routes', () => {
   // mount their pages.
   it('opens the image catalog', async () => {
     expect(await renderAt('/dashboard/images')).toBe('images page, images tab')
+  })
+
+  it.each([
+    ['/dashboard/agents', 'agents page'],
+    ['/dashboard/agents/starting/start-1', 'agent page'],
+    ['/dashboard/agents/box-1/agent-1', 'agent page'],
+    ['/dashboard/agent-accounts', 'agent accounts page'],
+  ])('opens %s only when Agents is on', async (path, text) => {
+    expect(await renderAt(path)).not.toContain(text)
+    act(() => root?.unmount())
+    document.body.innerHTML = ''
+    agents.enabled = true
+    expect(await renderAt(path)).toBe(text)
   })
 
   it('keeps organization and notification providers behind registration', async () => {

@@ -2,7 +2,7 @@ use boxlite::{
     Agent, AgentTurn, Agents,
     agents::{
         AgentControlOptions, AgentCreateOptions, AgentEventStream, AgentEventsOptions,
-        AgentSendMode, AgentSendOptions, AgentWaitOptions, records,
+        AgentPageOptions, AgentSendMode, AgentSendOptions, AgentWaitOptions, records,
     },
 };
 use futures::StreamExt;
@@ -106,6 +106,24 @@ impl PyAgents {
         })
     }
 
+    fn list<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        page_size: Option<u32>,
+        page_token: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let agents = self.agents.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let options = AgentPageOptions {
+                page_size,
+                page_token,
+            };
+            let page = agents.list(&name, options).await.map_err(map_err)?;
+            Ok(records::agents(&page).to_string())
+        })
+    }
+
     fn get<'py>(&self, py: Python<'py>, agent_id: String) -> PyResult<Bound<'py, PyAny>> {
         let agents = self.agents.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -178,6 +196,32 @@ impl PyAgent {
             Ok(PyAgentTurn {
                 turn: agent.get_turn(&id).await.map_err(map_err)?,
             })
+        })
+    }
+
+    // Not `get_state`: PyO3 already generates that name for the `state` getter.
+    fn read_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let agent = self.agent.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let state = agent.get_state().await.map_err(map_err)?;
+            Ok(records::agent_state(&state).to_string())
+        })
+    }
+
+    fn items<'py>(
+        &self,
+        py: Python<'py>,
+        page_size: Option<u32>,
+        page_token: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let agent = self.agent.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let options = AgentPageOptions {
+                page_size,
+                page_token,
+            };
+            let page = agent.items(options).await.map_err(map_err)?;
+            Ok(records::items(&page).to_string())
         })
     }
 

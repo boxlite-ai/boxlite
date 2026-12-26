@@ -1,0 +1,444 @@
+// Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { replaceEqualDeep, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { generatePath, Link, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { agentStatus, type AgentStatus } from '@/api/agents'
+import { Responding } from '@/components/agents/AgentBlocks'
+import { AgentChat, type ChatActions } from '@/components/agents/AgentChat'
+import { AgentPreview } from '@/components/agents/AgentPreview'
+import { harness, PHASES, problem, provider, STATUS } from '@/components/agents/catalog'
+import { ConnectAccountDialog } from '@/components/agents/ConnectAccountDialog'
+import {
+  errorMessage,
+  hasArrived,
+  saidIds,
+  toMessages,
+  toQueue,
+  userMessage,
+  withLive,
+  type Sending,
+} from '@/components/agents/messages'
+import { BoxTerminal } from '@/components/boxes/BoxTerminal'
+import { Button } from '@/components/ui/button'
+import { ArrowLeft, Container } from '@/components/ui/icon'
+import { Skeleton } from '@/components/ui/skeleton'
+import { RoutePath } from '@/enums/RoutePath'
+import {
+  agentKeys,
+  useAgentAccounts,
+  useAgentList,
+  useAgentsApi,
+  useConversation,
+  type ListedAgent,
+} from '@/hooks/useAgents'
+import { usePageTitle } from '@/hooks/usePageTitle'
+import { cn } from '@/lib/utils'
+
+const VIEWS = ['Chat', 'Terminal', 'Preview'] as const
+type View = (typeof VIEWS)[number]
+
+function Frame({
+  title,
+  status,
+  about,
+  children,
+  right,
+}: {
+  title: string
+  status?: AgentStatus
+  about?: (string | null | undefined)[]
+  right?: ReactNode
+  children: ReactNode
+}) {
+  usePageTitle(title)
+  return (
+    <main className="flex h-[var(--app-content-height)] min-h-0 flex-col">
+      <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-4 py-3">
+        <Button asChild variant="quiet" size="icon-sm">
+          <Link to={RoutePath.AGENTS} aria-label="Back to agents">
+            <ArrowLeft />
+          </Link>
+        </Button>
+        <div className="min-w-0 flex-1 basis-56">
+          <h1 className="truncate text-em font-semibold">{title}</h1>
+          {status && (
+            <p className="flex items-center gap-2 text-meta text-muted-foreground">
+              <span className={cn('size-2 shrink-0 rounded-full', STATUS[status].dot)} />
+              <span className="truncate">{[STATUS[status].name, ...(about ?? [])].filter(Boolean).join(' · ')}</span>
+            </p>
+          )}
+        </div>
+        {right}
+      </header>
+      {children}
+    </main>
+  )
+}
+
+const idleActions: ChatActions = {
+  send: async () => {},
+  steer: async () => {},
+  promote: () => {},
+  stop: async () => {},
+}
+
+function StartingAgent({ id }: { id: string }) {
+  const { api, org } = useAgentsApi()
+  const { state } = useLocation()
+  const { data, error } = useQuery({
+    queryKey: ['agent-start', org, id],
+    queryFn: ({ signal }) => api.starting(id, signal),
+    enabled: !!org,
+    // A read that failed may work later, but there is no hurry.
+    refetchInterval: ({ state }) =>
+      state.data?.error || state.data?.phase === 'done' ? false : state.error ? 5000 : 800,
+  })
+  const cache = useQueryClient()
+  const navigate = useNavigate()
+  useEffect(() => {
+    if (data?.phase !== 'done' || !data.box_id || !data.agent_id) return
+    cache.setQueryData(agentKeys.task(org, data.agent_id), data.task)
+    navigate(generatePath(RoutePath.AGENT_DETAILS, { boxId: data.box_id, agentId: data.agent_id }), { replace: true })
+  }, [data, cache, navigate, org])
+  const failure = data?.error ?? (error && problem(error))
+  return (
+    <Frame
+      title={data?.task.split('\n')[0] || 'New agent'}
+      status={failure ? 'failed' : 'working'}
+      about={[data && harness(data.agent).name]}
+    >
+      <AgentChat
+        messages={[
+          ...(data ? [userMessage('task', data.task)] : []),
+          ...(failure ? [errorMessage('failure', failure)] : []),
+        ]}
+        queue={[]}
+        working={!failure}
+        progress={failure ? undefined : PHASES[data?.phase ?? 'box']}
+        actions={idleActions}
+        readOnly
+        notice={
+          failure && (
+            <Button asChild variant="outline">
+              <Link to={RoutePath.AGENTS} state={state}>
+                Edit and try again
+              </Link>
+            </Button>
+          )
+        }
+      />
+    </Frame>
+  )
+}
+
+/** Keeps the parts of a value that did not change, so only the messages that did are drawn again. */
+function useUnchanged<T>(value: T): T {
+  const kept = useRef(value)
+  kept.current = replaceEqualDeep(kept.current, value)
+  return kept.current
+}
+
+function Pane({ open, children }: { open: boolean; children: ReactNode }) {
+  return <div className={open ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>{children}</div>
+}
+
+function OpenAgent({ agent }: { agent: ListedAgent }) {
+  const { box_id: boxId, agent_id: agentId } = agent
+  const { api, org } = useAgentsApi()
+  const cache = useQueryClient()
+  const [view, setView] = useState<View>('Chat')
+  // A view stays mounted once opened, so its shell or page survives a look at the chat.
+  const [opened, setOpened] = useState<View[]>(['Chat'])
+  const [signingIn, setSigningIn] = useState(false)
+  const awake = agent.box_state === 'started'
+  const task = cache.getQueryData<string>(agentKeys.task(org, agentId))
+  const { history, turn, live, expectReply, expectNoReply, refresh } = useConversation(boxId, agentId, awake, !!task)
+  const accounts = useAgentAccounts()
+
+  const refreshAll = () =>
+    Promise.all([
+      refresh(),
+      cache.invalidateQueries({ queryKey: agentKeys.list(org) }),
+      cache.invalidateQueries({ queryKey: agentKeys.statuses(org) }),
+    ])
+  const wake = useMutation({ mutationFn: () => api.wake(boxId), onSettled: refreshAll })
+  const act = useMutation({ mutationFn: (work: () => Promise<unknown>) => work(), onSettled: refreshAll })
+  // Shown until the saved history has it.
+  const [sent, setSending] = useState<Sending>()
+
+  const pages = useMemo(() => history.data?.pages ?? [], [history.data])
+  const messages = useUnchanged(useMemo(() => toMessages(pages, turn.data), [pages, turn.data]))
+  const saved = useMemo(() => toQueue(pages), [pages])
+  const { status } = turn.data ? agentStatus(agent.box_state, turn.data) : agent
+  // An account that was removed or expired since this page opened can be why the turn failed.
+  const failedTurn = status === 'failed' ? turn.data?.id : undefined
+  useEffect(() => {
+    if (failedTurn) void cache.invalidateQueries({ queryKey: agentKeys.accounts(org) })
+  }, [cache, org, failedTurn])
+  const active = status === 'working' || status === 'needs_input'
+  const current = turn.data?.id ?? ''
+  /** The turn that Stop and Send now act on. Unknown until the status names one that is running. */
+  const running = active ? turn.data?.id : undefined
+  // An agent can accept a message seconds before it saves it. A turn that ended has saved all it will.
+  const over = !act.isPending && !active && (sent?.as !== 'message' || sent.turn !== current)
+  const sending = sent && !over && !hasArrived(sent, messages, saved) ? sent : undefined
+  // A new agent opens before its first records and status are read.
+  const opening = !!task && !(messages.length && turn.data) && !history.error && !turn.error
+  const working = status === 'working' || (sent?.as === 'message' && (act.isPending || !!sending)) || opening
+
+  const [stopped, setStopped] = useState<string>()
+  // The mutation shows the error; the composer takes the text back.
+  const deliver = async (text: string, as: Sending['as'], work: () => Promise<unknown>) => {
+    setSending({ text, as, before: saidIds(messages, saved), turn: current })
+    if (as === 'message') expectReply()
+    try {
+      await act.mutateAsync(work)
+    } catch (error) {
+      setSending(undefined)
+      if (as === 'message') expectNoReply()
+      throw error
+    }
+  }
+  const actions: ChatActions = {
+    send: (text) =>
+      deliver(text, active ? 'queued' : 'message', async () => {
+        if (!awake) await api.wake(boxId)
+        await api.send(boxId, agentId, text)
+      }),
+    steer: async (text) => {
+      if (!running) throw new Error('No turn is running')
+      await deliver(text, 'steering', () => api.steer(boxId, agentId, running, text))
+    },
+    promote: (id) => act.mutate(() => api.promote(boxId, agentId, id)),
+    stop: async () => {
+      if (!running) return
+      setStopped(running)
+      act.mutate(() => api.interrupt(boxId, agentId, running), { onError: () => setStopped(undefined) })
+    },
+  }
+
+  const account = accounts.data?.find((item) => item.provider === agent.account)
+  const { short, keys } = provider(agent.account ?? '', account?.name)
+  const accountName = agent.account ? short : null
+  // The agent itself may only say that it could not finish.
+  const expired = account?.status === 'expired'
+  // Removing an account deletes the keys of its agents, and the list of agents can be older than that.
+  const ended = !!agent.key_revoked || account?.status === 'none'
+  // The newest one says why the last click did nothing.
+  const failed = [act, wake].filter(({ isError }) => isError).sort((a, b) => b.submittedAt - a.submittedAt)[0]
+  const failure = failed?.error ?? (history.data ? null : history.error)
+  // The history is not read forever: that read can start the agent's service, which counts as using the Box.
+  const again = awake && failure === history.error ? history.refetch : undefined
+  const queue =
+    sending && sending.as !== 'message'
+      ? [...saved, { id: 'sending', text: sending.text, steering: sending.as === 'steering' }]
+      : saved
+  const next = sending?.as === 'message' ? sending.text : undefined
+  const first = useMemo(() => (task ? [userMessage('task', task)] : []), [task])
+  const known = useMemo(
+    () => (messages.some(({ role }) => role === 'user') ? messages : [...first, ...messages]),
+    [messages, first],
+  )
+  const settled = useMemo(() => (next === undefined ? known : [...known, userMessage('sending', next)]), [known, next])
+  const shown = useMemo(() => withLive(settled, live), [settled, live])
+  const progress =
+    next !== undefined && act.isPending ? (awake ? 'Sending' : 'Waking the Box') : working ? 'Working' : undefined
+
+  return (
+    <Frame
+      title={agent.title || 'Untitled agent'}
+      status={working ? 'working' : status}
+      about={[harness(agent.provider).name, accountName, agent.repository]}
+      right={
+        <>
+          <div role="group" aria-label="View" className="flex gap-1">
+            {VIEWS.map((item) => (
+              <Button
+                key={item}
+                size="sm"
+                variant={item === view ? 'secondary' : 'quiet'}
+                aria-pressed={item === view}
+                onClick={() => {
+                  setView(item)
+                  setOpened((items) => (items.includes(item) ? items : [...items, item]))
+                }}
+              >
+                {item}
+              </Button>
+            ))}
+          </div>
+          <Button asChild size="sm" variant="quiet">
+            <Link
+              to={generatePath(RoutePath.BOX_DETAILS, { boxId })}
+              aria-label={`Open Box ${agent.box_name}`}
+              className="max-w-48"
+            >
+              <Container />
+              <span className="truncate">{agent.box_name}</span>
+            </Link>
+          </Button>
+        </>
+      }
+    >
+      {!awake && (
+        <div className="flex flex-wrap items-center gap-3 border-b border-border bg-muted px-4 py-2 text-body">
+          <p className="min-w-0 flex-1 basis-56">
+            {ended
+              ? 'This Box is asleep. Wake it to see its files.'
+              : shown.length
+                ? 'This Box is asleep. A message wakes it.'
+                : 'This Box is asleep. Its conversation is saved and shows once it wakes.'}
+          </p>
+          <Button size="sm" disabled={wake.isPending} onClick={() => wake.mutate()}>
+            {wake.isPending ? 'Waking…' : 'Wake'}
+          </Button>
+        </div>
+      )}
+      <Pane open={view === 'Chat'}>
+        <Responding.Provider
+          value={{
+            respond: (request, response) => act.mutate(() => api.respond(boxId, agentId, request, response)),
+            busy: act.isPending,
+          }}
+        >
+          <AgentChat
+            messages={shown}
+            queues={harness(agent.provider).queues}
+            queue={queue}
+            working={active || working}
+            reachable={!!running}
+            stopping={!!running && stopped === running}
+            progress={progress}
+            actions={actions}
+            readOnly={ended && !active}
+            before={
+              history.isLoading && awake && !shown.length ? (
+                <div role="status" aria-label="Loading conversation" className="grid gap-4">
+                  <Skeleton className="ml-auto h-10 w-2/3" />
+                  <Skeleton className="h-24" />
+                </div>
+              ) : (
+                history.hasNextPage && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="justify-self-center"
+                    disabled={history.isFetchingNextPage}
+                    onClick={() => history.fetchNextPage()}
+                  >
+                    {history.isFetchingNextPage ? 'Loading…' : 'Show earlier messages'}
+                  </Button>
+                )
+              )
+            }
+            notice={
+              <>
+                {failure && (
+                  <div role="alert" className="mb-2 flex flex-wrap items-center gap-3 text-body">
+                    <p className="min-w-0 flex-1 basis-56 text-destructive-foreground">{problem(failure)}</p>
+                    {again && (
+                      <Button size="sm" variant="outline" disabled={history.isFetching} onClick={() => again()}>
+                        Try again
+                      </Button>
+                    )}
+                  </div>
+                )}
+                {ended ? (
+                  <section
+                    aria-label="Agent ended"
+                    className="mb-3 flex flex-wrap items-center gap-3 rounded-control border border-warning-separator bg-warning-background p-3 text-body"
+                  >
+                    <p className="min-w-0 flex-1 basis-56 text-warning-foreground">
+                      This agent can no longer use its account. Start a new agent to carry on.
+                    </p>
+                    <Button asChild size="sm">
+                      <Link to={RoutePath.AGENTS}>New agent</Link>
+                    </Button>
+                  </section>
+                ) : account?.message ? (
+                  <p role="alert" className="mb-2 text-body text-destructive-foreground">
+                    {account.message}
+                  </p>
+                ) : (
+                  expired && (
+                    <section
+                      aria-label="Sign in"
+                      className="mb-3 flex flex-wrap items-center gap-3 rounded-control border border-warning-separator bg-warning-background p-3 text-body"
+                    >
+                      <p className="min-w-0 flex-1 basis-56 text-warning-foreground">
+                        Your {accountName} {keys ? 'stopped working. Enter a new one' : 'sign-in expired. Sign in'} to
+                        carry on with this agent.
+                      </p>
+                      <Button size="sm" onClick={() => setSigningIn(true)}>
+                        {keys ? 'Enter a key' : 'Sign in'}
+                      </Button>
+                    </section>
+                  )
+                )}
+              </>
+            }
+          />
+          <ConnectAccountDialog
+            account={signingIn && agent.account ? agent.account : null}
+            close={() => setSigningIn(false)}
+          />
+        </Responding.Provider>
+      </Pane>
+      {!awake && view !== 'Chat' && (
+        <p className="m-auto p-8 text-body text-muted-foreground">Wake the Box to use this.</p>
+      )}
+      {awake && opened.includes('Terminal') && (
+        <Pane open={view === 'Terminal'}>
+          <BoxTerminal boxId={boxId} boxName={agent.box_name} className="min-h-0 flex-1" />
+        </Pane>
+      )}
+      {awake && opened.includes('Preview') && (
+        <Pane open={view === 'Preview'}>
+          <AgentPreview boxId={boxId} active={view === 'Preview'} working={working} />
+        </Pane>
+      )}
+    </Frame>
+  )
+}
+
+function OpeningAgent({ task }: { task: string }) {
+  const messages = useMemo(() => [userMessage('task', task)], [task])
+  return <AgentChat messages={messages} queue={[]} working progress={PHASES.done} actions={idleActions} readOnly />
+}
+
+function FindAgent({ boxId, agentId }: { boxId: string; agentId: string }) {
+  const { agents, readAt, error, retry } = useAgentList()
+  const { org } = useAgentsApi()
+  const task = useQueryClient().getQueryData<string>(agentKeys.task(org, agentId))
+  // A list read before this page opened may be older than the agent.
+  const [opened] = useState(() => Date.now())
+  const agent = agents?.find((item) => item.box_id === boxId && item.agent_id === agentId)
+  if (agent) return <OpenAgent key={agentId} agent={agent} />
+  if (!error && (!agents || readAt < opened))
+    return (
+      <Frame title={task?.split('\n')[0] ?? 'Agent'} status={task ? 'working' : undefined}>
+        {task ? (
+          <OpeningAgent task={task} />
+        ) : (
+          <div role="status" aria-label="Loading agent" className="mx-auto grid w-full max-w-3xl gap-4 p-4">
+            <Skeleton className="h-24" />
+          </div>
+        )}
+      </Frame>
+    )
+  return (
+    <Frame title="Agent">
+      <div role="alert" className="m-auto grid justify-items-center gap-3 p-8 text-body">
+        <p>{error ? problem(error) : 'This agent does not exist, or its Box was deleted.'}</p>
+        <Button size="sm" variant="outline" onClick={() => retry()}>
+          Try again
+        </Button>
+      </div>
+    </Frame>
+  )
+}
+
+export default function Agent() {
+  const { startId, boxId = '', agentId = '' } = useParams()
+  return startId ? <StartingAgent id={startId} /> : <FindAgent boxId={boxId} agentId={agentId} />
+}

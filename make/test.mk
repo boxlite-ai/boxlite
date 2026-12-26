@@ -137,13 +137,15 @@ test\:skill\:boxlite-diagrams:
 	python3 -m unittest discover -s "$$tooling_root/.agents/skills/boxlite-diagrams/tests" -v
 
 # Smart test: only test components with changes, fall back to full matrix.
+# An apps change also needs the infra tests, which are the `ci` suite. Selecting that
+# suite by name lets `sort` drop the repeat when workflow files changed too.
 test\:changed:
 ifeq ($(CHANGED_COMPONENTS),)
 	@echo "📋 No changed components detected — skipping tests."
 	@echo "   (Use 'make test:all' to run the full test matrix)"
 else
 	@echo "📋 Changed components: $(CHANGED_COMPONENTS)"
-	$(call run_suites,$(addprefix test:changed:,$(sort $(CHANGED_COMPONENTS))))
+	$(call run_suites,$(addprefix test:changed:,$(sort $(CHANGED_COMPONENTS) $(if $(filter apps,$(CHANGED_COMPONENTS)),ci))))
 	@echo ""
 	@echo "✅ All changed-component tests passed"
 endif
@@ -178,16 +180,17 @@ test\:changed\:c:
 test\:changed\:go:
 	@$(MAKE) test:unit:go
 
+# The infra tests are left to `test:changed:ci`, so they still run when the Go build here fails.
 test\:changed\:apps:
-	@$(MAKE) test:apps
+	@$(MAKE) test:apps:projects
 
 # The Box API contract and the reference server that implements it.
 test\:changed\:openapi:
 	@$(MAKE) test:unit:openapi
 
-# Workflow and composite-action changes. Runs the infra suite rather than the whole apps matrix:
+# Workflow and composite-action changes, plus every apps change. Runs only the infra suite:
 # that suite is what asserts across .github (caller/callee permissions, Environment allowlists,
-# the deploy step list, and the composite actions' own shell), and it finishes in seconds.
+# the deploy step list, and the composite actions' own shell).
 test\:changed\:ci:
 	@$(MAKE) test:apps:infra
 
@@ -405,7 +408,7 @@ test\:integration\:vmm\:mounts: _ensure-kvm _ensure-vmm-kernel vmm\:guest-mount-
 
 # Boot the real kernel through the native engine inside boxlite-shim: the M1 initramfs to its marker,
 # a typed Unsupported failure into the exit file, and an alpine box through the runtime up to
-# PID 1 on the ext4 root, readiness, shebang exec, stop and removal.
+# PID 1 on the initramfs root, readiness, shebang exec, stop and removal.
 VMM_GUEST ?= $(if $(CARGO_TARGET_DIR),$(abspath $(CARGO_TARGET_DIR)),$(PROJECT_ROOT)/target)/x86_64-unknown-linux-musl/debug/boxlite-guest
 VMM_GUEST_PROBE ?= $(if $(CARGO_TARGET_DIR),$(abspath $(CARGO_TARGET_DIR)),$(PROJECT_ROOT)/target)/x86_64-unknown-linux-musl/debug/examples/guest-boot-probe
 export VMM_GUEST VMM_GUEST_PROBE
@@ -572,7 +575,7 @@ test\:unit\:codex-schema:
 	@uv run --no-project --with jsonschema python src/boxlite/tests/common/codex_schema.py "$(MAKE)"
 
 test\:integration\:codex: $(if $(SETUP_DONE),,runtime\:debug)
-	@test -x "$$BOXLITE_TEST_CODEX_BINARY" || { echo "Set BOXLITE_TEST_CODEX_BINARY to the Linux Codex 0.177.4 executable"; exit 1; }
+	@test -x "$$BOXLITE_TEST_CODEX_BINARY" || { echo "Set BOXLITE_TEST_CODEX_BINARY to bin/codex in an unpacked Linux Codex 0.177.4 package"; exit 1; }
 	@cargo test -p boxlite --features krun,gvproxy,test-support,native --test agents_codex -- --ignored --test-threads=1 --nocapture
 
 test\:integration\:agents: $(if $(SETUP_DONE),,runtime\:debug)
@@ -940,9 +943,13 @@ test\:apps\:secret-server\:credential-api:
 	@NODE_PATH="$${NODE_PATH:-$(PROJECT_ROOT)/apps/node_modules}" node apps/secret-server/tests/credential-api.cjs
 
 
-test\:apps: _ensure-apps-deps dev\:go
-	@echo "🧪 Running apps workspace test matrix..."
+test\:apps:
 	@$(MAKE) test:apps:infra
+	@$(MAKE) test:apps:projects
+
+PHONY_TARGETS += test\:apps\:projects
+test\:apps\:projects: _ensure-apps-deps dev\:go
+	@echo "🧪 Running apps workspace project tests..."
 	# One project at a time: each project's test runner already takes every
 	# core, and concurrent projects trip per-test timeouts on a loaded host.
 	@cd apps && GOFLAGS=-tags=boxlite_dev yarn nx run-many --target=test --all --parallel=1 $(if $(FILTER),-- --testNamePattern '$(FILTER)',)

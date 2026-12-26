@@ -102,6 +102,15 @@ pub struct CAgentEventsOptions {
     pub after: *const c_char,
 }
 
+/// Paging for boxlite_agents_list and boxlite_agent_items. A zero page_size
+/// selects the default of 50; a null page_token reads the newest page.
+#[repr(C)]
+#[derive(Debug)]
+pub struct CAgentPageOptions {
+    pub page_size: u32,
+    pub page_token: *const c_char,
+}
+
 /// On success, receives an owned agent; release it with boxlite_agent_free.
 /// The error pointer is borrowed for callback dispatch only.
 pub type CAgentCb = Option<unsafe extern "C" fn(*mut CAgent, *const CBoxliteError, *mut c_void)>;
@@ -162,6 +171,18 @@ unsafe fn control_options(
             Some(options) => optional_string(options.idempotency_key, "idempotency_key")?,
             None => None,
         },
+    })
+}
+
+unsafe fn page_options(
+    options: *const CAgentPageOptions,
+) -> Result<boxlite::agents::AgentPageOptions, BoxliteError> {
+    let Some(options) = options.as_ref() else {
+        return Ok(Default::default());
+    };
+    Ok(boxlite::agents::AgentPageOptions {
+        page_size: (options.page_size != 0).then_some(options.page_size),
+        page_token: optional_string(options.page_token, "page_token")?,
     })
 }
 
@@ -361,6 +382,108 @@ pub unsafe extern "C" fn boxlite_agents_get(
                     callback(agent, error, data as *mut c_void);
                 });
             },
+        );
+        BoxliteErrorCode::Ok
+    }
+}
+
+/// List the Box's conversations of one implementation, newest first.
+/// The callback receives {"agents": [...], "next_page_token": ...}.
+/// out_error may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_agents_list(
+    handle_arg: *mut CAgents,
+    agent_arg: *const c_char,
+    options_arg: *const CAgentPageOptions,
+    callback_arg: CAgentJsonCb,
+    user_data_arg: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe {
+        if handle_arg.is_null() || callback_arg.is_none() {
+            write_error(out_error, null_pointer_error("handle or callback"));
+            return BoxliteErrorCode::InvalidArgument;
+        }
+        let agent = checked!(required_string(agent_arg, "agent"), out_error);
+        let options = checked!(page_options(options_arg), out_error);
+        let handle = &*handle_arg;
+        let core = handle.core.clone();
+        let callback = callback_arg.unwrap();
+        let data = user_data_arg as usize;
+        schedule(
+            handle.runtime.clone(),
+            handle.queue.clone(),
+            async move {
+                let page = core.list(&agent, options).await?;
+                Ok(boxlite::agents::records::agents(&page))
+            },
+            move |result| deliver_json(result, callback, data),
+        );
+        BoxliteErrorCode::Ok
+    }
+}
+
+/// Read the agent's state from its native service now.
+/// The callback receives the record boxlite_agent_state returns.
+/// out_error may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_agent_get_state(
+    agent_arg: *mut CAgent,
+    callback_arg: CAgentJsonCb,
+    user_data_arg: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe {
+        if agent_arg.is_null() || callback_arg.is_none() {
+            write_error(out_error, null_pointer_error("agent or callback"));
+            return BoxliteErrorCode::InvalidArgument;
+        }
+        let handle = &*agent_arg;
+        let core = handle.core.clone();
+        let callback = callback_arg.unwrap();
+        let data = user_data_arg as usize;
+        schedule(
+            handle.runtime.clone(),
+            handle.queue.clone(),
+            async move {
+                let state = core.get_state().await?;
+                Ok(boxlite::agents::records::agent_state(&state))
+            },
+            move |result| deliver_json(result, callback, data),
+        );
+        BoxliteErrorCode::Ok
+    }
+}
+
+/// Read one page of the conversation, newest item first.
+/// The callback receives {"items": [...], "next_page_token": ...}.
+/// out_error may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_agent_items(
+    agent_arg: *mut CAgent,
+    options_arg: *const CAgentPageOptions,
+    callback_arg: CAgentJsonCb,
+    user_data_arg: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe {
+        if agent_arg.is_null() || callback_arg.is_none() {
+            write_error(out_error, null_pointer_error("agent or callback"));
+            return BoxliteErrorCode::InvalidArgument;
+        }
+        let options = checked!(page_options(options_arg), out_error);
+        let handle = &*agent_arg;
+        let core = handle.core.clone();
+        let callback = callback_arg.unwrap();
+        let data = user_data_arg as usize;
+        schedule(
+            handle.runtime.clone(),
+            handle.queue.clone(),
+            async move {
+                let page = core.items(options).await?;
+                Ok(boxlite::agents::records::items(&page))
+            },
+            move |result| deliver_json(result, callback, data),
         );
         BoxliteErrorCode::Ok
     }

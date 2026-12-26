@@ -268,6 +268,33 @@ describe('BoxTable pagination controls', () => {
     })
   }
 
+  it('links visibly to the selected full page, including for a read-only viewer', () => {
+    access.canMutate = false
+    const data = [running[0], { ...running[1], id: 'team/a' }]
+    for (const [selectedId, path] of [
+      ['a', 'a'],
+      ['team/a', 'team%2Fa'],
+    ]) {
+      renderInspector({ data, selectedId })
+      const open = [...document.querySelectorAll('aside a')].find((a) => a.textContent === 'Open full page')
+      expect(open?.getAttribute('href')).toBe(`/dashboard/boxes/${path}`)
+      expect(document.querySelector('aside h2 a')?.getAttribute('href')).toBe(open?.getAttribute('href'))
+    }
+    renderInspector({ selectedId: 'none' })
+    expect(document.querySelector('aside')).toBeNull()
+  })
+
+  it('keeps the inspector toolbar focused on Box selection and closing', () => {
+    renderInspector()
+    const toolbar = getRequiredElement('aside .box-panel-bar')
+    expect([...toolbar.querySelectorAll('button')].map((button) => button.getAttribute('aria-label'))).toEqual([
+      'Previous Box',
+      'Next Box',
+      'Close details',
+    ])
+    expect(toolbar.textContent).toContain('1 of 3')
+  })
+
   function interruptFocus(button: HTMLButtonElement, overrides: Partial<BoxTableProps> = { isPageLocked: true }) {
     button.focus()
     expect(document.activeElement).toBe(button)

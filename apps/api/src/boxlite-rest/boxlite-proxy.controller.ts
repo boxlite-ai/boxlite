@@ -14,8 +14,6 @@ import { Audit, AUDIT_TARGET_ID } from '../audit/decorators/audit.decorator'
 import { AuditAction } from '../audit/enums/audit-action.enum'
 import { AuditTarget } from '../audit/enums/audit-target.enum'
 import {
-  Patch,
-  Optional,
   Controller,
   All,
   Get,
@@ -36,6 +34,10 @@ import {
   Query,
   Body,
   Header,
+  Optional,
+  Patch,
+  BadGatewayException,
+  HttpException,
 } from '@nestjs/common'
 import { ApiTags, ApiBearerAuth, ApiExcludeController } from '@nestjs/swagger'
 import { createProxyMiddleware, fixRequestBody } from 'http-proxy-middleware'
@@ -80,6 +82,8 @@ import {
   runnerTransportError,
   transientRetryAfterSeconds,
 } from '../exceptions/dependency-outage.exception'
+import { respondToUploadCreation, unavailableFileUpload, UPLOAD_ID, validateFileUploadChunk } from './file-upload-http'
+import { TypedConfigService } from '../config/typed-config.service'
 
 const RUNNER_ROUTE = Symbol('runnerRoute')
 const EXECUTION_RUNNER_PATH = /^\/v1\/boxes\/[^/]+\/(?:exec|executions)(?:\/|$)/
@@ -93,6 +97,9 @@ type RunnerProxyRequest = Request & {
     boxId: string
     context: TelemetryContext
     metricAttributes?: Record<string, string>
+    upload?: 'create' | 'chunk' | 'session'
+    uploadHeaders?: Record<string, string>
+    uploadCreate?: { locationPath: string; next: NextFunction }
   }
 }
 
@@ -117,6 +124,14 @@ function requireExecReady(box: Box, boxId: string): void {
     if (box.state === BoxState.ERROR) throw new BoxReadinessError(box, box.id)
     throw new ConflictException(`Box ${boxId} is not running and auto-resume is disabled; start it first`)
   }
+}
+
+// A read that must never boot or wake a Box: the runner can implicitly start a
+// stopped one, so only a Box that runs and is meant to keep running is read.
+function requireRunning(box: Box, boxId: string): void {
+  if (reportedBoxState(box) === BoxState.STARTED && box.desiredState === BoxDesiredState.STARTED) return
+  if (box.state === BoxState.ERROR) throw new BoxReadinessError(box, box.id)
+  throw new ConflictException(`Box ${boxId} is not running; start it first`)
 }
 
 const RUNNER_ERROR_BODY_TIMEOUT_MS = 2_000
@@ -195,6 +210,12 @@ function sendRunnerError(
   })
 }
 
+function requireFileUploadReady(box: Box): void {
+  if (!box.autoResume && (reportedBoxState(box) !== BoxState.STARTED || box.desiredState !== BoxDesiredState.STARTED)) {
+    throw unavailableFileUpload()
+  }
+}
+
 // SSH configure may wake a box only the way auto-resume would, and only onto
 // the image's default command: a box with an explicit cmd/entrypoint must be
 // started first, as the SDKs require (openapi `configureSsh`). Joining a start
@@ -253,159 +274,184 @@ export class BoxliteProxyController {
 
   private readonly proxyCloseHandlers = new WeakMap<Request, () => void>()
 
-  private readonly runnerProxy = createProxyMiddleware<RunnerProxyRequest, Response>({
-    secure: false,
-    changeOrigin: true,
-    autoRewrite: true,
-    router: (req, _res, options) => {
-      // The middleware gives each request its own options copy before routing.
-      options.proxyTimeout = req[RUNNER_ROUTE].timeout
-      options.agent = req[RUNNER_ROUTE].agent
-      return req[RUNNER_ROUTE].target
-    },
-    pathRewrite: (_path, req) => req[RUNNER_ROUTE].path,
-    on: {
-      proxyReq: (outgoing, req, res, options) => {
-        const target = req[RUNNER_ROUTE].target
-        const protocol = target.toLowerCase().startsWith('https:') ? 'https' : 'http'
-        const attributes = {
-          component: BoxliteProxyController.name,
-          method: 'proxyToRunner',
-          box_id: req[RUNNER_ROUTE].boxId,
-          'runner.protocol': protocol,
-          ...(typeof req.params?.execId === 'string' ? { execution_id: req.params.execId } : {}),
+  private readonly runnerProxy = this.createRunnerProxy(false)
+
+  private readonly uploadCreateProxy = this.createRunnerProxy(true)
+
+  private createRunnerProxy(selfHandleResponse: boolean) {
+    return createProxyMiddleware<RunnerProxyRequest, Response>({
+      secure: false,
+      changeOrigin: true,
+      autoRewrite: true,
+      selfHandleResponse,
+      router: (req, _res, options) => {
+        // The middleware gives each request its own options copy before routing.
+        const route = req[RUNNER_ROUTE]
+        options.proxyTimeout = route.timeout
+        options.agent = route.agent
+        options.headers = {
+          ...options.headers,
+          authorization: `Bearer ${route.apiKey}`,
+          ...route.uploadHeaders,
         }
-        const metricAttributes: Record<string, string> = {
-          component: BoxliteProxyController.name,
-          method: 'proxyToRunner',
-          protocol,
-          reused_socket: 'unknown',
-          ...req[RUNNER_ROUTE].metricAttributes,
-        }
-        const parent = req[RUNNER_ROUTE].context
-        const upstream = startTimedOperation('box.runner_proxy_upstream', attributes, metricAttributes, parent)
-        this.proxyTimings.set(req, {
-          connection: startRunnerConnectionInstrumentation(
-            'box.runner_proxy_connect',
-            outgoing,
-            protocol,
-            attributes,
-            metricAttributes,
-            upstream.ctx,
-          ),
-          upstream,
-          ttfb: startTimedOperation('box.runner_proxy_ttfb', attributes, metricAttributes, parent),
-        })
-        const onClientClose = () => {
-          if (res.writableFinished) return
-          res.off('close', onClientClose)
-          const error = new Error('client closed before upstream response')
-          const timing = this.proxyTimings.get(req)
-          timing?.connection.finish('error', error)
-          timing?.ttfb.finish('error', error)
-          timing?.upstream.finish('error', error)
-        }
-        this.proxyCloseHandlers.set(req, onClientClose)
-        res.once('close', onClientClose)
-        if (res.destroyed && !res.writableFinished) onClientClose()
-        const recordSocket = () => {
-          const reused = outgoing.reusedSocket === true
-          metricAttributes.reused_socket = String(reused)
-          const timing = this.proxyTimings.get(req)
-          timing?.upstream.setAttributes({ 'runner.reused_socket': reused })
-          timing?.ttfb.setAttributes({ 'runner.reused_socket': reused })
-        }
-        outgoing.once('socket', recordSocket)
-        if (outgoing.socket) recordSocket()
-        outgoing.setHeader('Authorization', `Bearer ${req[RUNNER_ROUTE].apiKey}`)
-        outgoing.prependOnceListener('response', (upstream: IncomingMessage) => {
-          if ((upstream.statusCode ?? 502) < 400) return
-          // Detach the pre-response close handler before self-handling the error body so
-          // writing our own error response does not look like an early client/lease abort.
-          res.off('close', onClientClose)
-          this.proxyCloseHandlers.delete(req)
-          const timing = this.proxyTimings.get(req)
-          this.proxyTimings.delete(req)
-          const responseAttributes = { 'http.status_code': upstream.statusCode ?? 502 }
-          timing?.ttfb.finish('error', undefined, responseAttributes)
-          upstream.once('end', () => timing?.upstream.finish('error', undefined, responseAttributes))
-          upstream.once('error', (error) => timing?.upstream.finish('error', error))
-          upstream.once('close', () => {
-            if (!upstream.readableEnded) {
-              timing?.upstream.finish('error', new Error('upstream response closed early'))
-            }
-          })
-          // httpxy uses these per-request options after emitting the response event.
-          options.selfHandleResponse = true
-          void respondToRunnerError(
-            upstream,
-            res,
-            req[RUNNER_ROUTE].path.endsWith('/exec') && getRequestExecMode(req) === 'sync',
-            !EXECUTION_RUNNER_PATH.test(req[RUNNER_ROUTE].path),
-          )
-        })
-        propagation.inject(upstream.ctx, {}, { set: (_carrier, key, value) => outgoing.setHeader(key, value) })
-        outgoing.once('timeout', () => {
-          const error = new Error('upstream request timed out')
-          const timing = this.proxyTimings.get(req)
-          timing?.connection.finish('timeout', error)
-          timing?.ttfb.finish('timeout', error)
-          timing?.upstream.finish('timeout', error)
-          if (!res.headersSent && !res.destroyed) {
-            res.status(504).json({ error: STATUS_CODES[504], message: 'Runner request timed out', code: 'timeout' })
-          }
-        })
-        outgoing.once('error', (error) => {
-          res.off('close', onClientClose)
-          const timing = this.proxyTimings.get(req)
-          timing?.connection.finish('error', error)
-          timing?.ttfb.finish('error', error)
-          timing?.upstream.finish('error', error)
-        })
-        fixRequestBody(outgoing, req)
+        return route.target
       },
-      proxyRes: (proxyRes, request, response) => {
-        const timing = this.proxyTimings.get(request)
-        this.proxyTimings.delete(request)
-        const responseAttributes = { 'http.status_code': proxyRes.statusCode ?? 0 }
-        const onClientClose = this.proxyCloseHandlers.get(request)
-        this.proxyCloseHandlers.delete(request)
-        if (onClientClose) response.off('close', onClientClose)
-        trackReplayUpstream(proxyRes, request, response)
-        timing?.ttfb.finish((proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success', undefined, responseAttributes)
-        proxyRes.once('end', () => {
-          timing?.upstream.finish(
-            (proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success',
-            undefined,
-            responseAttributes,
-          )
-        })
-        proxyRes.once('error', (error) => {
-          timing?.ttfb.finish('error', error)
-          timing?.upstream.finish('error', error)
-        })
-        proxyRes.once('close', () => {
-          if (!proxyRes.readableEnded) {
-            const error = new Error('upstream response closed early')
+      pathRewrite: (_path, req) => req[RUNNER_ROUTE].path,
+      on: {
+        proxyReq: (outgoing, req, res, options) => {
+          const target = req[RUNNER_ROUTE].target
+          const protocol = target.toLowerCase().startsWith('https:') ? 'https' : 'http'
+          const attributes = {
+            component: BoxliteProxyController.name,
+            method: 'proxyToRunner',
+            box_id: req[RUNNER_ROUTE].boxId,
+            'runner.protocol': protocol,
+            ...(typeof req.params?.execId === 'string' ? { execution_id: req.params.execId } : {}),
+          }
+          const metricAttributes: Record<string, string> = {
+            component: BoxliteProxyController.name,
+            method: 'proxyToRunner',
+            protocol,
+            reused_socket: 'unknown',
+            ...req[RUNNER_ROUTE].metricAttributes,
+          }
+          const parent = req[RUNNER_ROUTE].context
+          const upstream = startTimedOperation('box.runner_proxy_upstream', attributes, metricAttributes, parent)
+          this.proxyTimings.set(req, {
+            connection: startRunnerConnectionInstrumentation(
+              'box.runner_proxy_connect',
+              outgoing,
+              protocol,
+              attributes,
+              metricAttributes,
+              upstream.ctx,
+            ),
+            upstream,
+            ttfb: startTimedOperation('box.runner_proxy_ttfb', attributes, metricAttributes, parent),
+          })
+          const onClientClose = () => {
+            if (res.writableFinished) return
+            res.off('close', onClientClose)
+            const error = new Error('client closed before upstream response')
+            const timing = this.proxyTimings.get(req)
+            timing?.connection.finish('error', error)
             timing?.ttfb.finish('error', error)
             timing?.upstream.finish('error', error)
           }
-        })
+          this.proxyCloseHandlers.set(req, onClientClose)
+          res.once('close', onClientClose)
+          if (res.destroyed && !res.writableFinished) onClientClose()
+          const recordSocket = () => {
+            const reused = outgoing.reusedSocket === true
+            metricAttributes.reused_socket = String(reused)
+            const timing = this.proxyTimings.get(req)
+            timing?.upstream.setAttributes({ 'runner.reused_socket': reused })
+            timing?.ttfb.setAttributes({ 'runner.reused_socket': reused })
+          }
+          outgoing.once('socket', recordSocket)
+          if (outgoing.socket) recordSocket()
+          outgoing.setHeader('Authorization', `Bearer ${req[RUNNER_ROUTE].apiKey}`)
+          if (!selfHandleResponse) {
+            outgoing.prependOnceListener('response', (upstream: IncomingMessage) => {
+              if ((upstream.statusCode ?? 502) < 400) return
+              // Detach the pre-response close handler before self-handling the error body so
+              // writing our own error response does not look like an early client/lease abort.
+              res.off('close', onClientClose)
+              this.proxyCloseHandlers.delete(req)
+              const timing = this.proxyTimings.get(req)
+              this.proxyTimings.delete(req)
+              const responseAttributes = { 'http.status_code': upstream.statusCode ?? 502 }
+              timing?.ttfb.finish('error', undefined, responseAttributes)
+              upstream.once('end', () => timing?.upstream.finish('error', undefined, responseAttributes))
+              upstream.once('error', (error) => timing?.upstream.finish('error', error))
+              upstream.once('close', () => {
+                if (!upstream.readableEnded) {
+                  timing?.upstream.finish('error', new Error('upstream response closed early'))
+                }
+              })
+              // httpxy uses these per-request options after emitting the response event.
+              options.selfHandleResponse = true
+              void respondToRunnerError(
+                upstream,
+                res,
+                req[RUNNER_ROUTE].path.endsWith('/exec') && getRequestExecMode(req) === 'sync',
+                !EXECUTION_RUNNER_PATH.test(req[RUNNER_ROUTE].path),
+              )
+            })
+          }
+          propagation.inject(upstream.ctx, {}, { set: (_carrier, key, value) => outgoing.setHeader(key, value) })
+          outgoing.once('timeout', () => {
+            const error = new Error('upstream request timed out')
+            const timing = this.proxyTimings.get(req)
+            timing?.connection.finish('timeout', error)
+            timing?.ttfb.finish('timeout', error)
+            timing?.upstream.finish('timeout', error)
+            if (!res.headersSent && !res.destroyed) {
+              res.status(504).json({ error: STATUS_CODES[504], message: 'Runner request timed out', code: 'timeout' })
+            }
+          })
+          outgoing.once('error', (error) => {
+            res.off('close', onClientClose)
+            const timing = this.proxyTimings.get(req)
+            timing?.connection.finish('error', error)
+            timing?.ttfb.finish('error', error)
+            timing?.upstream.finish('error', error)
+          })
+          if (req[RUNNER_ROUTE].upload !== 'chunk') fixRequestBody(outgoing, req)
+        },
+        proxyRes: (proxyRes, request, response) => {
+          const timing = this.proxyTimings.get(request)
+          this.proxyTimings.delete(request)
+          const responseAttributes = { 'http.status_code': proxyRes.statusCode ?? 0 }
+          const onClientClose = this.proxyCloseHandlers.get(request)
+          this.proxyCloseHandlers.delete(request)
+          if (onClientClose) response.off('close', onClientClose)
+          trackReplayUpstream(proxyRes, request, response)
+          timing?.ttfb.finish((proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success', undefined, responseAttributes)
+          proxyRes.once('end', () => {
+            timing?.upstream.finish(
+              (proxyRes.statusCode ?? 500) >= 400 ? 'error' : 'success',
+              undefined,
+              responseAttributes,
+            )
+          })
+          proxyRes.once('error', (error) => {
+            timing?.ttfb.finish('error', error)
+            timing?.upstream.finish('error', error)
+          })
+          proxyRes.once('close', () => {
+            if (!proxyRes.readableEnded) {
+              const error = new Error('upstream response closed early')
+              timing?.ttfb.finish('error', error)
+              timing?.upstream.finish('error', error)
+            }
+          })
+          const uploadCreate = selfHandleResponse ? request[RUNNER_ROUTE]?.uploadCreate : undefined
+          if (uploadCreate) {
+            void respondToUploadCreation(proxyRes, response, uploadCreate.locationPath).catch((error: unknown) => {
+              if (!response.destroyed && !response.headersSent) {
+                uploadCreate.next(
+                  error instanceof HttpException ? error : new BadGatewayException('Invalid Runner upload response'),
+                )
+              }
+            })
+          }
+        },
+        error: (error: Error & { code?: string }, req, res) => {
+          const timing = this.proxyTimings.get(req)
+          this.proxyTimings.delete(req)
+          const { status, message, code } = runnerTransportError(error)
+          const outcome = status === 504 ? 'timeout' : 'error'
+          timing?.connection.finish(outcome, error)
+          timing?.ttfb.finish(outcome, error)
+          timing?.upstream.finish(outcome, error)
+          if (res && 'status' in res && !res.headersSent && !res.destroyed) {
+            res.status(status).json({ error: STATUS_CODES[status], message, code })
+          }
+        },
       },
-      error: (error: Error & { code?: string }, req, res) => {
-        const timing = this.proxyTimings.get(req)
-        this.proxyTimings.delete(req)
-        const { status, message, code } = runnerTransportError(error)
-        const outcome = status === 504 ? 'timeout' : 'error'
-        timing?.connection.finish(outcome, error)
-        timing?.ttfb.finish(outcome, error)
-        timing?.upstream.finish(outcome, error)
-        if (res && 'status' in res && !res.headersSent && !res.destroyed) {
-          res.status(status).json({ error: STATUS_CODES[status], message, code })
-        }
-      },
-    },
-  })
+    })
+  }
 
   constructor(
     private readonly boxService: BoxService,
@@ -415,12 +461,28 @@ export class BoxliteProxyController {
     private readonly proxyAgents: RunnerProxyAgents,
     private readonly organizationService: OrganizationService,
     @Optional() private readonly agentIndex?: AgentIndex,
+    @Optional() private readonly config?: TypedConfigService,
   ) {}
 
   @AgentRoute(Post, '', AuditAction.CREATE_AGENT)
   @UseGuards(BillingAdmissionGuard)
   createAgent(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
     return this.proxyAgent(req, res, next, { policy: GUEST_WORK })
+  }
+
+  @AgentRoute(Get, '')
+  listAgents(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY, admit: requireRunning })
+  }
+
+  @AgentRoute(Get, '/:agentId/state')
+  getAgentState(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY, admit: requireRunning })
+  }
+
+  @AgentRoute(Get, '/:agentId/items')
+  listAgentItems(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    return this.proxyAgent(req, res, next, { policy: OBSERVATION_ONLY, admit: requireRunning })
   }
 
   @AgentRoute(Get, '/:agentId')
@@ -501,7 +563,11 @@ export class BoxliteProxyController {
     req: Request,
     res: Response,
     next: NextFunction,
-    { policy = USER_OPERATION, transfer = false }: { policy?: ProxyActivityPolicy; transfer?: boolean } = {},
+    {
+      policy = USER_OPERATION,
+      transfer = false,
+      admit = requireExecReady,
+    }: { policy?: ProxyActivityPolicy; transfer?: boolean; admit?: ProxyAdmission } = {},
   ) {
     // Express supplies the registered template and decoded path parameters.
     const template: string = req.route.path
@@ -516,7 +582,7 @@ export class BoxliteProxyController {
       res,
       next,
       policy,
-      { agent: true, admit: requireExecReady, transfer },
+      { agent: true, admit, transfer },
     )
   }
 
@@ -718,6 +784,114 @@ export class BoxliteProxyController {
       next,
       GUEST_WORK,
       { proxyTimeoutMs: 0, transfer: true, operation: req.method === 'PUT' ? 'box.file_upload' : undefined },
+    )
+  }
+
+  @Post(':boxId/file-uploads')
+  @UseGuards(BillingAdmissionGuard)
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  @Audit({
+    action: AuditAction.UPLOAD_FILES,
+    targetType: AuditTarget.BOX,
+    targetIdFromRequest: (req) => req.params.boxId,
+    methods: ['POST'],
+    completion: 'response',
+  })
+  createFileUpload(
+    @AuthContext() auth: OrganizationAuthContext,
+    @Req() req: Request,
+    @Res() res: Response,
+    @Next() next: NextFunction,
+  ) {
+    if (this.config?.get('fileUploadChunksEnabled') !== true) throw unavailableFileUpload()
+    return this.proxyFileUpload('create', auth, req, res, next)
+  }
+
+  @Patch(':boxId/file-uploads/:uploadId')
+  @UseGuards(BillingAdmissionGuard)
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  appendFileUploadChunk(
+    @AuthContext() auth: OrganizationAuthContext,
+    @Req() req: Request,
+    @Res() res: Response,
+    @Next() next: NextFunction,
+  ) {
+    validateFileUploadChunk(req)
+    return this.proxyFileUpload('chunk', auth, req, res, next)
+  }
+
+  @Get(':boxId/file-uploads/:uploadId')
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  getFileUpload(
+    @AuthContext() auth: OrganizationAuthContext,
+    @Req() req: Request,
+    @Res() res: Response,
+    @Next() next: NextFunction,
+  ) {
+    return this.proxyFileUpload('session', auth, req, res, next)
+  }
+
+  @Post(':boxId/file-uploads/:uploadId/complete')
+  @UseGuards(BillingAdmissionGuard)
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  completeFileUpload(
+    @AuthContext() auth: OrganizationAuthContext,
+    @Req() req: Request,
+    @Res() res: Response,
+    @Next() next: NextFunction,
+  ) {
+    return this.proxyFileUpload('session', auth, req, res, next, '/complete')
+  }
+
+  @Delete(':boxId/file-uploads/:uploadId')
+  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+  cancelFileUpload(
+    @AuthContext() auth: OrganizationAuthContext,
+    @Req() req: Request,
+    @Res() res: Response,
+    @Next() next: NextFunction,
+  ) {
+    return this.proxyFileUpload('session', auth, req, res, next)
+  }
+
+  private proxyFileUpload(
+    upload: 'create' | 'chunk' | 'session',
+    auth: OrganizationAuthContext,
+    req: Request,
+    res: Response,
+    next: NextFunction,
+    suffix = '',
+  ) {
+    const boxId = String(req.params.boxId)
+    const uploadId = String(req.params.uploadId)
+    if (upload !== 'create' && !UPLOAD_ID.test(uploadId)) throw new NotFoundException('Upload session not found')
+    const session = upload === 'create' ? '' : `/${uploadId}${suffix}`
+    const isGuestWrite = upload === 'create' || upload === 'chunk' || suffix === '/complete'
+    if (isGuestWrite) {
+      // Create skips auto-resume when box.autoResume is false, and chunk/complete always skip it.
+      this.organizationService.assertOrganizationIsNotSuspended(auth.organization)
+    }
+    const policy: ProxyActivityPolicy =
+      upload === 'create'
+        ? GUEST_WORK
+        : {
+            activity: req.method !== 'GET' && req.method !== 'HEAD',
+            autoResume: false,
+            ...(isGuestWrite ? { guestWork: true } : {}),
+          }
+    return this.proxyToRunner(
+      auth,
+      boxId,
+      (id) => `/v1/boxes/${encodeURIComponent(id)}/file-uploads${session}`,
+      req,
+      res,
+      next,
+      policy,
+      {
+        upload,
+        transfer: upload === 'chunk',
+        admit: upload === 'create' ? requireFileUploadReady : undefined,
+      },
     )
   }
 
@@ -949,6 +1123,7 @@ export class BoxliteProxyController {
       transfer?: boolean
       autoResumeEntry?: AutoResumeEntry
       metricAttributes?: Record<string, string>
+      upload?: 'create' | 'chunk' | 'session'
     },
   ) {
     if (res.destroyed || res.writableEnded) return
@@ -1008,7 +1183,15 @@ export class BoxliteProxyController {
       this.agentProxy ??= createAgentProxy()
       return this.agentProxy(request, res, next, request[RUNNER_ROUTE])
     }
-    return context.with(parentContext, () => this.runnerProxy(request, res, next))
+    if (opts?.upload === 'create') {
+      const prefix = req.params?.prefix ? `/${encodeURIComponent(String(req.params.prefix))}` : ''
+      request[RUNNER_ROUTE].uploadCreate = {
+        locationPath: `/api/v1${prefix}/boxes/${encodeURIComponent(request[RUNNER_ROUTE].boxId)}/file-uploads`,
+        next,
+      }
+    }
+    const proxy = opts?.upload === 'create' ? this.uploadCreateProxy : this.runnerProxy
+    return context.with(parentContext, () => proxy(request, res, next))
   }
 
   private async prepareRunnerProxy(
@@ -1030,6 +1213,7 @@ export class BoxliteProxyController {
       agent?: boolean
       autoResumeEntry?: AutoResumeEntry
       metricAttributes?: Record<string, string>
+      upload?: 'create' | 'chunk' | 'session'
     },
   ) {
     let fromExecSnapshot = false
@@ -1084,7 +1268,15 @@ export class BoxliteProxyController {
     }
 
     if (opts?.agent && res.destroyed) return
-    if (policy.activity && typeof box.autoStop === 'number' && box.autoStop > 0) {
+    if (
+      policy.activity &&
+      typeof box.autoStop === 'number' &&
+      box.autoStop > 0 &&
+      !res.destroyed &&
+      !res.closed &&
+      !res.writableEnded &&
+      !res.writableFinished
+    ) {
       // A long-running operation (a file upload/download, a streaming exec) is
       // still activity for its whole lifetime, not just its first request.
       // Refresh the idle timer periodically so the AutoStop sweeper does not
@@ -1094,6 +1286,9 @@ export class BoxliteProxyController {
       const stop = (): void => {
         if (stopped) return
         stopped = true
+        res.off('close', stop)
+        res.off('finish', stop)
+        res.off('error', stop)
         stopHeartbeat()
       }
       res.once('close', stop)
@@ -1147,6 +1342,16 @@ export class BoxliteProxyController {
       throw new InternalServerErrorException(`Runner endpoint for box ${boxId} not found`)
     }
 
+    if (req.headers) {
+      // Node already handled 100-continue. Forwarding Expect would suppress httpxy's proxyReq hook.
+      for (const key of Object.keys(req.headers)) {
+        const lower = key.toLowerCase()
+        if (lower === 'expect' || lower === 'x-boxlite-upload-organization' || lower === 'x-boxlite-upload-principal') {
+          delete req.headers[key]
+        }
+      }
+    }
+
     const request = Object.assign(req, {
       [RUNNER_ROUTE]: {
         target: targetUrl,
@@ -1158,6 +1363,13 @@ export class BoxliteProxyController {
         boxId: box.id,
         context: parentContext,
         metricAttributes: opts?.metricAttributes,
+        upload: opts?.upload,
+        uploadHeaders: opts?.upload
+          ? {
+              'x-boxlite-upload-organization': authContext.organizationId,
+              'x-boxlite-upload-principal': authContext.userId,
+            }
+          : undefined,
       },
     })
     return request

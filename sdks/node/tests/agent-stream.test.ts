@@ -264,6 +264,80 @@ test("maps nested turn records without renaming free JSON", async () => {
   });
 });
 
+test("maps items, state and list to camel case and keeps free JSON", async () => {
+  const items = vi.fn(async () => ({
+    items: [
+      {
+        id: "c",
+        turn_id: "t",
+        parent_id: null,
+        type: "tool_call",
+        status: "failed",
+        text: null,
+        tool: {
+          name: "edit",
+          kind: "edit",
+          title: null,
+          input: { old_path: null },
+          output: null,
+          changes: [{ kind: "move", path: "b", old_path: "a", patch: null }],
+        },
+        plan: null,
+        error: { message: "m" },
+        truncated: true,
+      },
+    ],
+    next_page_token: "n",
+  }));
+  const list = vi.fn(async () => ({
+    agents: [{ id: "a", agent: "codex", title: null }],
+    next_page_token: null,
+  }));
+  const native = {
+    create: vi.fn(),
+    get: async () => ({
+      items,
+      getState: async () => ({
+        id: "a",
+        status: "busy",
+        cursor: null,
+        active_turn_id: "t",
+        queued_turn_ids: [],
+        requests: [],
+        steering: [],
+      }),
+    }),
+    list,
+  } as unknown as NativeAgents;
+  const agents = wrapAgents(native);
+  const agent = await agents.get("a");
+  expect(await agent.items({ pageSize: 2 })).toStrictEqual({
+    items: [
+      {
+        id: "c",
+        turnId: "t",
+        type: "tool_call",
+        status: "failed",
+        tool: {
+          name: "edit",
+          kind: "edit",
+          input: { old_path: null },
+          changes: [{ kind: "move", path: "b", oldPath: "a" }],
+        },
+        error: { message: "m" },
+        truncated: true,
+      },
+    ],
+    nextPageToken: "n",
+  });
+  expect(items).toHaveBeenCalledWith({ pageSize: 2 });
+  expect((await agent.getState()).activeTurnId).toBe("t");
+  expect(await agents.list("codex", { pageToken: "p" })).toStrictEqual({
+    agents: [{ id: "a", agent: "codex" }],
+  });
+  expect(list).toHaveBeenCalledWith("codex", { pageToken: "p" });
+});
+
 test("forwards requests and responses without changing free JSON", async () => {
   const data = { turn_id: "inside", value: null };
   const respond = vi.fn().mockResolvedValue({});

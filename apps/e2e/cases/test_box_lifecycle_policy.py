@@ -21,10 +21,12 @@ import time
 import boxlite
 import pytest
 
+from box_cleanup import remove_box
 from conftest import (
     E2E_AUTO_DELETE_SECONDS,
     E2E_AUTO_STOP_SECONDS,
     drain,
+    e2e_box_name,
     with_bounded_lifetime,
 )
 from e2e_auth import auth_context, request_json
@@ -69,6 +71,29 @@ async def test_suite_default_lifetime_reaches_every_box(rt, image):
         )
     finally:
         await rt.remove(box.id, force=True)
+
+
+@pytest.mark.asyncio
+async def test_cloud_omitted_auto_stop_is_disabled(rt, image):
+    """An explicit delete interval keeps the suite from injecting its idle timer."""
+    name = e2e_box_name()
+    options = boxlite.BoxOptions(image=image, auto_delete=E2E_AUTO_DELETE_SECONDS)
+    try:
+        box = await rt.create(options, name=name)
+    except boxlite.errors.AlreadyExistsError:
+        raise
+    except BaseException:
+        # Startup can time out after the server accepts creation.
+        await remove_box(rt, name)
+        raise
+    try:
+        status, body = _get_box(box.id)
+        assert status == 200 and body is not None, (status, body)
+        assert body.get("auto_stop") == 0, body
+        assert body.get("auto_delete") == E2E_AUTO_DELETE_SECONDS, body
+        assert body.get("auto_resume") is True, body
+    finally:
+        await remove_box(rt, box.id)
 
 
 @pytest.mark.asyncio

@@ -81,6 +81,14 @@ func TestHealthcheckCPUMetadataAndMemoryCheckpointCapabilityWireContract(t *test
 		t.Run(tc.name, func(t *testing.T) {
 			payloads := make(chan map[string]any, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/runners/healthcheck" || r.URL.RawQuery != "" {
+					t.Errorf("unexpected healthcheck request: %s %s", r.Method, r.RequestURI)
+				}
+				for _, name := range []string{"Content-Type", "Accept"} {
+					if got := r.Header.Get(name); got != "application/json" {
+						t.Errorf("%s = %q, want application/json", name, got)
+					}
+				}
 				var payload map[string]any
 				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 					t.Error(err)

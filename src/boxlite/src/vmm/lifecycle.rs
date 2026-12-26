@@ -11,11 +11,13 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(any(test, feature = "krun"))]
 pub(crate) struct VmRegistration {
     pub kind: VmmKind,
     pub create: fn(InstanceSpec) -> VmmResult<Box<dyn VmInstance>>,
 }
 
+#[cfg(any(test, feature = "krun"))]
 inventory::collect!(VmRegistration);
 
 pub(crate) struct VmRun {
@@ -27,10 +29,27 @@ pub(crate) struct VmRun {
 }
 
 impl VmRun {
+    #[cfg(any(test, feature = "krun"))]
     pub(crate) fn create(spec: InstanceSpec) -> VmmResult<Self> {
         Self::from_registry(spec, inventory::iter::<VmRegistration>)
     }
 
+    pub(crate) fn create_with(
+        spec: InstanceSpec,
+        create: impl FnOnce(InstanceSpec) -> VmmResult<Box<dyn VmInstance>>,
+    ) -> VmmResult<Self> {
+        spec.validate_capabilities()?;
+        let paths = resolve_vmm_paths(&spec)?;
+        Ok(Self {
+            kind: spec.engine,
+            instance: create(spec)?,
+            socket: paths.vmm_socket_path,
+            tmp_dir: paths.box_tmp_dir,
+            controls: Controls::default(),
+        })
+    }
+
+    #[cfg(any(test, feature = "krun"))]
     fn from_registry<'a>(
         spec: InstanceSpec,
         entries: impl IntoIterator<Item = &'a VmRegistration>,
@@ -48,15 +67,7 @@ impl VmRun {
             ))
             .into());
         }
-        spec.validate_capabilities()?;
-        let paths = resolve_vmm_paths(&spec)?;
-        Ok(Self {
-            kind: factory.kind,
-            instance: (factory.create)(spec)?,
-            socket: paths.vmm_socket_path,
-            tmp_dir: paths.box_tmp_dir,
-            controls: Controls::default(),
-        })
+        Self::create_with(spec, factory.create)
     }
 
     pub(crate) fn stop_handle(&self) -> StopHandle {

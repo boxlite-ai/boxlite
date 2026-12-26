@@ -112,6 +112,10 @@ func (sdk agentResourceSDK) stateRecord(agent *boxlite.Agent) (gin.H, error) {
 		}
 		return nil, err
 	}
+	return agentStateRecord(state)
+}
+
+func agentStateRecord(state *boxlite.AgentStateWithPresence) (gin.H, error) {
 	requests, err := agentRequestRecords(state.Requests)
 	if err != nil {
 		return nil, err

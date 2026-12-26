@@ -21,7 +21,7 @@ import { AllExceptionsFilter } from '../filters/all-exceptions.filter'
 import { useApiBodyParsers } from '../mcp/mcp-body'
 import { OrganizationService } from '../organization/services/organization.service'
 import { OrganizationUserService } from '../organization/services/organization-user.service'
-import { AgentIndex } from './agent-console'
+import { AgentConsoleController, AgentIndex } from './agent-console'
 import { BoxliteProxyController } from './boxlite-proxy.controller'
 import { RunnerProxyAgents } from './runner-proxy-agents'
 import { RequestReplayInterceptor } from './request-replay.interceptor'
@@ -72,13 +72,15 @@ describe('hosted Agent proxy', () => {
     const apiUrl = `http://127.0.0.1:${(runner.address() as AddressInfo).port}`
     const module = await Test.createTestingModule({
       imports: [BodyParserErrorModule],
-      controllers: [BoxliteProxyController],
+      // Registered in the module's order: the first match answers a URL.
+      controllers: [AgentConsoleController, BoxliteProxyController],
       providers: [
         RunnerProxyAgents,
         {
           provide: AgentIndex,
           useValue: {
             observe: jest.fn(),
+            list: async (org: string) => ({ items: [{ org }] }),
             rename: async (
               org: string,
               box: string,
@@ -206,6 +208,12 @@ describe('hosted Agent proxy', () => {
       const result = await fetch(base + suffix, { method, headers: { 'x-read-only': 'true' } })
       expect(result.status).toBe(403)
       expect(calls).toBe(0)
+    })
+    it('lists the organization index beside the per-Box list', async () => {
+      const index = await fetch(base.replace('/boxes/my-box/agents', '/agents'))
+      expect(await index.json()).toEqual({ items: [{ org: 'org' }] })
+      const box = await fetch(base + '?agent=codex')
+      expect(await box.json()).toMatchObject({ url: '/v1/boxes/real-box/agents?agent=codex' })
     })
     it('keeps the preview routes private when disabled', async () => {
       delete process.env.AGENTS_CONSOLE_ENABLED
@@ -426,6 +434,29 @@ describe('hosted Agent proxy', () => {
     expect((await fetch(base + '/a')).status).toBe(404)
     expect(calls).toBe(0)
   })
+  it.each(['?agent=opencode&pageSize=2', '/a/state', '/a/items?pageToken=t'])(
+    'reads %s from a running Box without activity and never wakes one',
+    async (path) => {
+      const res = await fetch(base + path)
+      expect(res.status).toBe(200)
+      expect(await res.json()).toMatchObject({ method: 'GET', url: `/v1/boxes/real-box/agents${path}` })
+      expect(calls).toBe(1)
+      for (const autoResume of [true, false]) {
+        for (const box of [
+          { state: 'stopped', desiredState: 'stopped' },
+          { state: 'started', desiredState: 'stopped' },
+          { state: 'stopped', desiredState: 'started' },
+        ]) {
+          lookup.mockResolvedValue({ ...running, ...box, autoResume, autoStop: 60 })
+          expect((await fetch(base + path)).status).toBe(409)
+        }
+      }
+      expect((await fetch(base + path, { headers: { 'x-read-only': 'yes' } })).status).toBe(403)
+      expect(calls).toBe(1)
+      expect(resume).not.toHaveBeenCalled()
+      expect(activity).not.toHaveBeenCalled()
+    },
+  )
   it.each([
     [400, '{', 'invalid_argument'],
     [413, JSON.stringify('x'.repeat(110_000)), 'resource_exhausted'],

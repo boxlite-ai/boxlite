@@ -7,6 +7,7 @@
 import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
 import { BoxRepository } from '../../repositories/box.repository'
 import { Box } from '../../entities/box.entity'
+import { requiresExtendedOutbound, supportsExtendedOutbound } from '../../utils/extended-outbound'
 import type { BoxStateCause } from '../../events/box-state-updated.event'
 import { BoxState } from '../../enums/box-state.enum'
 import { BoxDesiredState } from '../../enums/box-desired-state.enum'
@@ -31,7 +32,7 @@ import {
   VOLUME_MOUNT_OPTIONS_CAPABILITY,
   VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE,
 } from '../../utils/runner-volume-mount-options'
-import { BOX_CREATE_TIMEOUT_ERROR_REASON } from '../../constants/box.constants'
+import { BOX_CREATE_TIMEOUT_ERROR_REASON, BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../constants/box.constants'
 
 import { resolveNestedVirtualization } from '../../runner-adapter/nested-virtualization-policy'
 
@@ -137,20 +138,29 @@ export class BoxStartAction extends BoxAction {
     }
 
     const dispatchBox = this.withVolumes(box, volumes)
-    const nestedVirtualization = await resolveNestedVirtualization(
-      box.organizationId,
-      this.organizationService,
-      runnerAdapter,
-      this.configService.getOrThrow('runnerHealthTimeout') * 1000,
-    )
-    if (fenceCommittedSnapshot) {
-      await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, true)
-    } else {
-      await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization)
-    }
+    const policy = await this.organizationService.readBoxCreationPolicy(box.organizationId, 'dispatch')
+    const nestedVirtualization =
+      policy.nestedVirtualizationEnabled &&
+      (await resolveNestedVirtualization(runnerAdapter, this.configService.getOrThrow('runnerHealthTimeout') * 1000))
+    if (!(await ownsBoxLock(this.redisLockProvider, box.id, context))) return DONT_SYNC_AGAIN
+    if (!this.outboundReady(runner, dispatchBox)) return DONT_SYNC_AGAIN
+    await runnerAdapter.createBox(dispatchBox, image, metadata, {
+      nestedVirtualization,
+      nativeVmm: box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION && policy.nativeVmmEnabled,
+      fenceCommittedSnapshot,
+    })
 
     await this.updateBoxState(box, BoxState.CREATING, context)
     return SYNC_AGAIN
+  }
+
+  private outboundReady(runner: Runner, box: Box): boolean {
+    if (!requiresExtendedOutbound(box)) return true
+    if (!supportsExtendedOutbound(runner)) {
+      throw new Error('Extended outbound policy requires a capable v2 runner')
+    }
+    // Route loss is transient. Leave the Box pending for the next sync.
+    return supportsExtendedOutbound(runner, box)
   }
 
   private async handleRunnerBoxStoppedStateOnDesiredStateStart(
@@ -203,6 +213,7 @@ export class BoxStartAction extends BoxAction {
       throw error
     }
     if (!(await ownsBoxLock(this.redisLockProvider, box.id, context))) return DONT_SYNC_AGAIN
+    if (!this.outboundReady(runner, dispatchBox)) return DONT_SYNC_AGAIN
     await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, box)
 
     await this.updateBoxState(box, BoxState.STARTING, context)
@@ -302,6 +313,9 @@ export class BoxStartAction extends BoxAction {
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
     const boxInfo = await runnerAdapter.boxInfo(box.id)
+    // Pending expiry and a terminal callback race at the job row. The
+    // activity timer cannot settle a Box whose job could still be claimed.
+    if (boxInfo.awaitingOutboundJob) return SYNC_AGAIN
 
     switch (boxInfo.state) {
       case BoxState.STARTED: {

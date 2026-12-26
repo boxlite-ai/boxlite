@@ -117,7 +117,7 @@ the private tunnel without publishing port 47098.
 Run `make test:apps:infra:mdeploy` with GNU coreutils and
 `BOXLITE_TEST_CODEX_ARCHIVE` set to the pinned archive to test publication
 and offline reuse. Run `make test:integration:codex` with
-`BOXLITE_TEST_CODEX_BINARY` pointing at the corresponding Linux executable
+`BOXLITE_TEST_CODEX_BINARY` pointing at `bin/codex` in the unpacked package
 for the local VM architecture to test the protocol without model charges.
 With Codex CLI 0.177.4 on PATH, run `make test:unit:codex-schema` to
 check captured adapter requests against the CLI's generated v2 schemas.
@@ -139,7 +139,7 @@ Investigate corrupt objects before restoring verified bytes. Never replace a liv
 
 1. Record the infrastructure SHA, Runner identity, image and both agent versions. Check the stage deployer can list, create and read the pinned objects.
 2. Check each zone’s current OS Config revision and both agent compliance reports on existing and newly provisioned hosts. Verify the Runner service account can read the objects under `runner/`.
-3. Check `codex-package.json`, `bin/`, `codex-path/rg` and `codex-resources/bwrap` under `codex/`. A successful version check alone cannot prove sandboxed commands work.
+3. Check `codex-package.json`, `bin/`, `codex-path/rg` and `codex-resources/bwrap` under `codex/`. A successful version check alone cannot prove that Codex can run commands.
 4. Verify the read-only mount and both adapters on a fresh Box and after a restart. Boxes with the fixed bind pick up the local files on the next boot. Recreate only Boxes that lack the bind and need managed agents.
 
 With the cloud E2E environment configured, set `BOXLITE_E2E_AGENT_SECRET` to an organization secret that supplies `OPENAI_API_KEY` for api.openai.com.
@@ -231,13 +231,17 @@ Runner environment convergence retains the target stage settings once their rewr
 is verified. A restart failure reports failure and requires service-log diagnosis;
 it does not restore previous endpoints that may no longer serve the stage.
 
-New Boxes inherit this kernel, including ordinary unprivileged Boxes. Docker still
-requires the separate guest privilege option. Each Box retains its prepared kernel
-across stop/start; changing the runner setting affects subsequently created Boxes.
-Runtime construction validates that the configured kernel is an absolute readable file.
+New Boxes using the Runner default inherit this kernel, including unprivileged
+Boxes. [Organization-selected Native Boxes](../../runner/README.md#native-vmm-selection)
+boot the kernel and initramfs embedded in the shim. Docker requires the separate
+guest privilege option.
+
+Each Box retains its prepared kernel across stops and starts. Changing the runner
+setting affects subsequent creations using the Runner default. Runtime
+construction validates that the configured kernel is an absolute readable file.
 
 For a self-hosted runner, set `BOXLITE_KERNEL_PATH` to an installed compatible kernel
-before starting the service. Leaving it unset keeps the bundled firmware default.
+before starting the service. Leaving it unset keeps the bundled libkrun firmware default.
 Keep it configured while managing existing custom-kernel Boxes so their runtime
 retains the feature opt-in required to restart them.
 Custom-kernel selection is a local runtime capability; REST clients cannot supply

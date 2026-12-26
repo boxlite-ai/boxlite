@@ -47,6 +47,17 @@ async def main():
     assert json.loads(await turn.wait(1))['text'] == 'hello'
     assert json.loads((await agent.get_turn('turn-1')).state)['id'] == 'turn-1'
     assert json.loads(await agent.requests())[0]['id'] == 'request-1'
+    assert json.loads(await agent.read_state())['active_turn_id'] == 'turn-1'
+    items = json.loads(await agent.items(7, 'token'))
+    assert items['next_page_token'] == 'after-7'
+    assert items['items'][1]['text'] == 'token'
+    try:
+        await agent.items(101, None)
+        raise AssertionError('page size was accepted')
+    except InvalidArgumentError:
+        pass
+    listed = json.loads(await agents.list('test', None, 'next'))
+    assert listed['agents'][0]['title'] == 'First' and listed['next_page_token'] == 'next'
     reply = await agent.respond('request-1', '{"type":"answer","text":"yes"}', None)
     assert json.loads(await reply.wait(None))['text'] == 'yes'
     payload = '[9007199254740993,1e400,-1e400]'

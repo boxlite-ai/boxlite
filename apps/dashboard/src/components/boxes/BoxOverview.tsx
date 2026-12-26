@@ -16,10 +16,41 @@ import { getBoxPublicId, getBoxPublicIdLabel } from '@/lib/box-identity'
 import { catalogNameOf, registryHostOf } from '@/lib/image-ref'
 import { copyToClipboard } from '@/lib/copy-text'
 import { getRelativeTimeString } from '@/lib/utils'
+import { BoxUsage } from '../BoxTable/BoxUsage'
 import { BoxLifecycle } from './BoxLifecycle'
 import { BoxResourceSummary } from './BoxResourceSummary'
 import { BoxNetworkSection } from './BoxNetworkSection'
 import { BoxDetailField, BoxDetailHeading } from './BoxDetailFields'
+
+function StartupField({ label, value }: { label: string; value?: string[] }) {
+  const valid = Array.isArray(value) && value.every((arg) => typeof arg === 'string')
+  return (
+    <BoxDetailField label={label} className="ph-no-capture">
+      {valid && value.length ? (
+        <code className="block w-fit max-w-full whitespace-pre-wrap rounded-inset bg-muted px-2 py-0.5 text-foreground">
+          <span className="text-muted-foreground">[</span>
+          {value.map((arg) => JSON.stringify(arg)).join(', ')}
+          <span className="text-muted-foreground">]</span>
+        </code>
+      ) : (
+        <span className="font-sans text-muted-foreground">{valid ? 'No override' : 'Not available'}</span>
+      )}
+    </BoxDetailField>
+  )
+}
+
+function MetadataField({ label, items }: { label: string; items: string[] }) {
+  if (!items.length) return null
+  return (
+    <BoxDetailField label={label} className="ph-no-capture flex flex-wrap gap-1.5">
+      {items.map((item) => (
+        <code key={item} className="min-w-0 rounded-inset bg-muted px-2 py-0.5">
+          {item}
+        </code>
+      ))}
+    </BoxDetailField>
+  )
+}
 
 /** Overview properties and network settings; catalog queries belong only to Overview. */
 export function BoxOverview({
@@ -109,9 +140,20 @@ export function BoxOverview({
                       '—'
                     )}
                   </BoxDetailField>
+                  <StartupField label="Entrypoint" value={box.entrypoint} />
+                  <StartupField label="Command" value={box.cmd} />
+                  {box.exitCode != null && <BoxDetailField label="Exit code">{box.exitCode}</BoxDetailField>}
                   <BoxDetailField label="Region">
                     {(getRegionName(box.target) ?? box.target ?? '—').toUpperCase()}
                   </BoxDetailField>
+                  {box.gpu > 0 && <BoxDetailField label="GPU">{box.gpu}</BoxDetailField>}
+                  {box.privileged != null && (
+                    <BoxDetailField label="Privileged" className="font-sans">
+                      {box.privileged ? 'Enabled' : 'Disabled'}
+                    </BoxDetailField>
+                  )}
+                  <MetadataField label="Labels" items={Object.entries(box.labels ?? {}).map(([k, v]) => `${k}=${v}`)} />
+                  <MetadataField label="Environment" items={Object.keys(box.env ?? {})} />
                 </dl>
               </div>
               <BoxLifecycle box={box} />
@@ -123,6 +165,12 @@ export function BoxOverview({
                   <dt>Created</dt>
                   <dd title={box.createdAt}>{getRelativeTimeString(box.createdAt).relativeTimeString}</dd>
                 </div>
+                {box.lastActivityAt && (
+                  <div className="flex items-baseline gap-1.5">
+                    <dt>Last activity</dt>
+                    <dd title={box.lastActivityAt}>{getRelativeTimeString(box.lastActivityAt).relativeTimeString}</dd>
+                  </div>
+                )}
                 <div className="flex items-baseline gap-1.5">
                   <dt>Last event</dt>
                   <dd title={box.updatedAt}>{getRelativeTimeString(box.updatedAt).relativeTimeString}</dd>
@@ -200,14 +248,14 @@ export function BoxOverview({
               </div>
             )}
           </div>
-          <section
-            aria-label="Box network"
-            className="min-w-0 rounded-surface border border-border bg-card px-4 pb-4 pt-2"
-          >
-            <BoxNetworkSection box={box} canManage={canManage}>
-              <div ref={sshStatusRef} />
-            </BoxNetworkSection>
-          </section>
+          <div className="min-w-0 space-y-4">
+            <BoxUsage box={box} />
+            <section aria-label="Box network" className="rounded-surface border border-border bg-card px-4 pb-4 pt-2">
+              <BoxNetworkSection box={box} canManage={canManage}>
+                <div ref={sshStatusRef} />
+              </BoxNetworkSection>
+            </section>
+          </div>
         </div>
       </div>
     </div>

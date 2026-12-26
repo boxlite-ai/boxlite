@@ -1,209 +1,1433 @@
 // @vitest-environment jsdom
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
+import { act, Fragment, StrictMode } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act } from 'react'
-import { createRoot } from 'react-dom/client'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import axios from 'axios'
+import { delay, http, HttpResponse } from 'msw'
+import { setupServer } from 'msw/node'
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
+import { BoxliteError } from '@/api/errors'
+import { RoutePath } from '@/enums/RoutePath'
+import { createAgentHandlers } from '@/mocks/agent-handlers'
+import Agent from './Agent'
+import Accounts from './AgentAccounts'
 import Agents from './Agents'
 
-const http = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }))
-vi.mock('@/hooks/useApi', () => ({ useApi: () => ({ axiosInstance: http }) }))
+const mocks = vi.hoisted(() => ({
+  api: {} as Record<string, unknown>,
+  getBox: vi.fn(),
+  setBoxInboundMode: vi.fn(),
+  prepareBoxTunnel: vi.fn(),
+  revokeBoxTunnel: vi.fn(),
+  drawPatch: vi.fn(),
+}))
+vi.mock('@/hooks/useApi', () => ({ useApi: () => mocks.api }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
-  useSelectedOrganization: () => ({ selectedOrganization: { id: 'org' } }),
+  useSelectedOrganization: () => ({ selectedOrganization: { id: 'org-1' } }),
+}))
+vi.mock('@/hooks/usePageTitle', () => ({ usePageTitle: () => undefined }))
+vi.mock('@/contexts/ThemeContext', () => ({ useTheme: () => ({ resolvedTheme: 'light' }) }))
+vi.mock('@/components/boxes/BoxTerminal', () => ({ BoxTerminal: () => <p>Terminal</p> }))
+vi.mock('@pierre/diffs/react', () => ({
+  PatchDiff: ({ patch }: { patch: string }) => {
+    mocks.drawPatch()
+    return <pre>{patch}</pre>
+  },
 }))
 
-describe('Agents workspace', () => {
-  const path = '/v1/org/boxes/box/agents/a'
-  const host = document.createElement('div')
-  let root: ReturnType<typeof createRoot>
-  let client: QueryClient
+const server = setupServer()
+let root: Root
+let client: QueryClient
 
-  beforeEach(() => {
-    globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    HTMLElement.prototype.scrollIntoView = vi.fn()
-    document.body.append(host)
-    root = createRoot(host)
-    client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-    http.post.mockReset().mockResolvedValue({ data: { id: 't', status: 'running' } })
+beforeAll(() => server.listen({ onUnhandledRequest: 'error' }))
+afterAll(() => server.close())
+beforeEach(() => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  )
+  Element.prototype.scrollTo = vi.fn() as never
+  Element.prototype.scrollIntoView = vi.fn()
+  localStorage.clear()
+  server.resetHandlers(...createAgentHandlers())
+  mocks.getBox.mockResolvedValue({ data: { network: { inbound: { mode: 'enabled' } } } })
+  mocks.prepareBoxTunnel.mockResolvedValue({ uri: 'https://8000-box.proxy.test/' })
+  const axiosInstance = axios.create({ baseURL: 'http://agents.test', adapter: 'fetch' })
+  axiosInstance.interceptors.response.use(undefined, (error) =>
+    Promise.reject(BoxliteError.fromError(error, { statusCode: error.response?.status })),
+  )
+  Object.assign(mocks.api, {
+    axiosInstance,
+    boxApi: { getBox: mocks.getBox },
+    setBoxInboundMode: mocks.setBoxInboundMode,
+    prepareBoxTunnel: mocks.prepareBoxTunnel,
+    revokeBoxTunnel: mocks.revokeBoxTunnel,
   })
-  afterEach(async () => {
-    await act(() => root.unmount())
-    client.clear()
-    host.remove()
-    vi.restoreAllMocks()
-    Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
-  })
-  const button = (label: string) =>
-    Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes(label))
-  async function click(label: string) {
-    const target = button(label)
-    if (!target) throw Error('Missing button: ' + label)
-    await act(() => target.click())
-  }
-  async function ready(test: () => boolean) {
-    for (let i = 0; i < 80 && !test(); i++)
-      await act(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 15))
-      })
-    expect(test()).toBe(true)
-  }
-  async function open(provider: string, requests: unknown[] = [], earlier = false) {
-    const session = {
-      box_id: 'box',
-      box_name: 'dev',
-      box_state: 'started',
-      agent_id: 'a',
-      provider,
-      title: 'Inspect retries',
-      turn_id: 't',
-    }
-    http.get.mockImplementation(async (url: string) => {
-      if (url === '/v1/org/agents') return { data: { items: [session] } }
-      if (url === path + '/status') return { data: { id: 't', status: 'running', requests } }
-      if (url === path + '/events') return { data: new ReadableStream() }
-      if (url === path + '/turns')
-        return {
-          data: {
-            items: [
-              {
-                id: 't',
-                items: [
-                  { type: 'commandExecution', command: 'pwd' },
-                  {
-                    type: 'assistant',
-                    content: [
-                      { type: 'tool', name: 'read', state: { status: 'failed' } },
-                      { type: 'unknown', value: 42 },
-                    ],
-                  },
-                ],
-              },
-            ],
-            next_page_token: earlier ? 'older' : undefined,
-            queue: [],
-          },
-        }
-      throw Error(url)
-    })
-    await act(() =>
-      root.render(
+})
+afterEach(() => {
+  act(() => root.unmount())
+  client.clear()
+  document.body.innerHTML = ''
+  vi.clearAllMocks()
+})
+
+let where = () => ''
+function Address() {
+  const { pathname, search } = useLocation()
+  where = () => pathname + search
+  return null
+}
+async function open(path: string, Mode: typeof StrictMode = Fragment) {
+  client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+  root = createRoot(document.body.appendChild(document.createElement('div')))
+  await act(async () =>
+    root.render(
+      <Mode>
         <QueryClientProvider client={client}>
-          <Agents />
-        </QueryClientProvider>,
-      ),
-    )
-    await ready(() => !!button('Inspect retries'))
-    await click('Inspect retries')
-    await ready(() => !!button('Stop') && !!host.textContent?.includes('Live'))
+          <MemoryRouter initialEntries={[path]}>
+            <Address />
+            <Routes>
+              <Route path={RoutePath.AGENTS} element={<Agents />} />
+              <Route path={RoutePath.AGENT_ACCOUNTS} element={<Accounts />} />
+              <Route path={RoutePath.AGENT_START} element={<Agent />} />
+              <Route path={RoutePath.AGENT_DETAILS} element={<Agent />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>
+      </Mode>,
+    ),
+  )
+}
+const page = () => document.body.textContent ?? ''
+const until = (check: () => void, timeout = 4000) => act(() => vi.waitFor(check, { timeout, interval: 25 }))
+const sees = (text: string) => until(() => expect(page()).toContain(text))
+const nameOf = (element: Element) => element.getAttribute('aria-label') ?? element.textContent ?? ''
+const button = (name: string) =>
+  [...document.querySelectorAll<HTMLElement>('button, a')].find((element) => nameOf(element) === name)
+async function click(name: string) {
+  await until(() => {
+    expect(button(name), name).toBeTruthy()
+    expect(button(name), name).not.toHaveProperty('disabled', true)
+  })
+  await act(async () => button(name)?.click())
+}
+async function type(label: string, text: string) {
+  const field = document.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${label}"]`)
+  if (!field) throw Error('No field ' + label)
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(field, text)
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+const field = (label: string) => document.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${label}"]`)?.value
+const OPENCODE = '/dashboard/agents/mock-box-agent-1/ses_mockretry'
+const url = (path: string) => 'http://agents.test/v1/org-1' + path
+
+it('groups agents by what they need', async () => {
+  await open(RoutePath.AGENTS)
+  await sees('Approval needed')
+  const groups = [...document.querySelectorAll('section h2')].map((heading) => heading.textContent)
+  expect(groups).toEqual(['Needs input1', 'Idle1'])
+})
+
+it('starts an agent with the chosen account and opens it', async () => {
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Account: ChatGPT')).toBeTruthy())
+  await type('Task', 'Add docs')
+  await click('Start')
+  await sees('Creating a Box')
+  await until(() => expect(button('Open Box web-api')).toBeTruthy(), 10_000)
+  await sees('Add docs')
+}, 15_000)
+
+/** What the conversation showed after every change of the page. */
+function watchConversation() {
+  const seen: string[] = []
+  const read = () => seen.push(document.querySelector('[aria-label="Conversation"]')?.textContent ?? '')
+  new MutationObserver(read).observe(document.body, { childList: true, subtree: true, characterData: true })
+  return seen
+}
+const slowList = () => server.use(http.get(url('/agents'), async () => void (await delay(200))))
+
+it('keeps the task on screen while a new agent opens', async () => {
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Account: ChatGPT')).toBeTruthy())
+  await type('Task', 'Add docs')
+  await click('Start')
+  await sees('Creating a Box')
+  slowList()
+  const seen = watchConversation()
+  await until(() => expect(button('Open Box web-api')).toBeTruthy(), 10_000)
+  await sees('Working…')
+  expect(seen.filter((text) => !text.includes('Add docs'))).toEqual([])
+}, 15_000)
+
+it('shows a sent message once', async () => {
+  await open('/dashboard/agents/mock-box-running/codex_mockretry')
+  await until(() => expect(button('Send')).toBeTruthy())
+  slowList()
+  const seen = watchConversation()
+  await type('Message', 'Then add docs')
+  await click('Send')
+  await sees('Working…')
+  await until(() => expect(seen.at(-1)).toContain('Then add docs'))
+  await act(() => delay(400))
+  expect(Math.max(...seen.map((text) => text.split('Then add docs').length - 1))).toBe(1)
+})
+
+it('draws only what changed in a conversation', async () => {
+  await open(OPENCODE)
+  await sees('Allow this command?')
+  const before = mocks.drawPatch.mock.calls.length
+  expect(before).toBeGreaterThan(0)
+  await click('Allow once')
+  await until(() => expect(page()).not.toContain('Allow this command?'))
+  expect(mocks.drawPatch.mock.calls.length).toBe(before)
+})
+
+it('sends and stores nothing but the choices when it starts an agent', async () => {
+  const sent: unknown[] = []
+  server.events.on('request:start', async ({ request }) => {
+    if (request.method === 'POST') sent.push(await request.clone().json())
+  })
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Account: ChatGPT')).toBeTruthy())
+  await type('Task', 'Add docs')
+  await click('Start')
+  await sees('Creating a Box')
+  server.events.removeAllListeners()
+  expect(sent).toEqual([{ task: 'Add docs', agent: 'opencode', account: 'chatgpt', model: expect.any(String) }])
+  expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toMatch(/token|secret|password/i)
+})
+
+it('keeps the choices as they are while a start is on its way', async () => {
+  server.use(http.post(url('/agent-starts'), () => delay('infinite')))
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Account: ChatGPT')).toBeTruthy())
+  await type('Task', 'Fix the tests')
+  await click('Start')
+  await until(() => expect(button('Starting…')).toBeTruthy())
+  const pickers = [...document.querySelectorAll<HTMLElement>('form [aria-haspopup]')]
+  expect(pickers.map(nameOf)).toEqual([
+    'Agent: OpenCode',
+    'Account: ChatGPT',
+    expect.stringMatching(/^Model: /),
+    'Repository: No repository',
+  ])
+  // A menu opens as soon as the pointer is down, before any click.
+  const down = () => new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 })
+  for (const picker of pickers) {
+    await act(async () => void (picker.dispatchEvent(down()), picker.click()))
+    expect(document.querySelector('[role="menu"], [role="dialog"]')).toBeNull()
   }
-  async function shortcut(modifier: 'ctrlKey' | 'metaKey') {
-    const input = host.querySelector('textarea')
-    const change = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
-    if (!input || !change) throw Error('Missing composer')
-    await act(() => {
-      change.call(input, 'Check retries')
+})
+
+it('keeps the task when a start fails', async () => {
+  server.use(
+    http.get(url('/agent-starts/:id'), () =>
+      HttpResponse.json({
+        id: 's',
+        task: 'Add docs',
+        agent: 'opencode',
+        phase: 'repository',
+        error: 'No such repository',
+      }),
+    ),
+  )
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Account: ChatGPT')).toBeTruthy())
+  await type('Task', 'Add docs')
+  await click('Start')
+  await sees('No such repository')
+  await click('Edit and try again')
+  expect(field('Task')).toBe('Add docs')
+})
+
+it('answers an approval and carries on', async () => {
+  await open(OPENCODE)
+  await sees('Allow this command?')
+  await click('Allow once')
+  await until(() => expect(page()).not.toContain('Allow this command?'))
+  await sees('Working')
+})
+
+async function pick(picker: string, option: string) {
+  await until(() => expect(button(picker), picker).toBeTruthy())
+  await act(async () => button(picker)?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+  const find = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((e) => nameOf(e) === option)
+  await until(() => expect(find(), option).toBeTruthy())
+  await act(async () => find()?.click())
+}
+
+it('takes a message while an approval waits', async () => {
+  await open(OPENCODE)
+  await until(() => expect(button('Allow once')).toBeTruthy())
+  await type('Message', 'Use the staging table instead')
+  await click('Queue')
+  await until(() =>
+    expect(document.querySelector('[aria-label="Queued messages"]')?.textContent).toContain('Use the staging table'),
+  )
+  expect(button('Allow once')).toBeTruthy()
+})
+
+it('starts Codex with its own name for the chosen model', async () => {
+  let asked: unknown
+  server.use(
+    http.post(url('/agent-starts'), async ({ request }) => {
+      asked = await request.json()
+      return HttpResponse.json({}, { status: 503 })
+    }),
+  )
+  await open(RoutePath.AGENTS)
+  await pick('Model: gpt-6.2', 'gpt-6.2-mini')
+  await pick('Agent: OpenCode', 'Codex')
+  await until(() => expect(button('Model: gpt-6.2-mini')).toBeTruthy())
+  await type('Task', 'Add docs')
+  await click('Start')
+  await until(() => expect(asked).toMatchObject({ agent: 'codex', account: 'chatgpt', model: 'gpt-6.2-mini' }))
+  await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  await pick('Agent: Codex', 'OpenCode')
+  await until(() => expect(document.querySelector('[role="alert"]')).toBeNull())
+})
+
+it('adds a message to the running turn of an agent that has no queue', async () => {
+  const calls: string[] = []
+  server.events.on('request:start', ({ request }) => {
+    if (request.method === 'POST') calls.push(new URL(request.url).pathname.split('/').at(-1) ?? '')
+  })
+  await open('/dashboard/agents/mock-box-running/codex_mockretry')
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Then add docs')
+  await click('Send')
+  await until(() => expect(button('Send now')).toBeTruthy())
+  expect(button('Queue')).toBeUndefined()
+  await type('Message', 'In English')
+  await click('Send now')
+  await until(() => expect(calls).toEqual(['turns', 'steer']))
+  server.events.removeAllListeners()
+})
+
+it('keeps a sent message on screen until the agent has saved it', async () => {
+  const items: object[] = []
+  const turn = { id: 'old', status: 'completed' }
+  const base = '/boxes/:box/agents/:agent'
+  server.use(
+    http.get(url(base + '/status'), () => HttpResponse.json(turn)),
+    http.get(url(base + '/turns'), () => HttpResponse.json({ items: [{ ...turn, items }] })),
+    http.post(url(base + '/turns'), () => {
+      Object.assign(turn, { id: 'new', status: 'running' })
+      return HttpResponse.json(turn)
+    }),
+  )
+  await open('/dashboard/agents/mock-box-running/codex_mockretry')
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Add docs')
+  await click('Send')
+  await sees('Working…')
+  const shown = () => page().split('Add docs').length - 1
+  for (let i = 0; i < 10; i++) {
+    await act(() => delay(50))
+    expect(shown()).toBe(1)
+  }
+  items.push({ type: 'user', text: 'Add docs' }, { type: 'assistant', text: 'Docs added' })
+  Object.assign(turn, { status: 'completed' })
+  await until(() => expect(page()).toContain('Docs added'), 6000)
+  expect(shown()).toBe(1)
+  await until(() => expect(page()).not.toContain('Working…'), 6000)
+}, 15000)
+
+it('shows a finished step that no event announced', async () => {
+  const items: object[] = [{ type: 'user', text: 'Add docs' }]
+  const base = '/boxes/:box/agents/:agent'
+  server.use(
+    http.get(url(base + '/status'), () => HttpResponse.json({ id: 't', status: 'running' })),
+    http.get(url(base + '/turns'), () => HttpResponse.json({ items: [{ id: 't', status: 'running', items }] })),
+  )
+  await open('/dashboard/agents/mock-box-running/codex_mockretry')
+  await sees('Add docs')
+  await sees('Working…')
+  await act(() => delay(500))
+  items.push({ type: 'commandExecution', command: "/bin/bash -lc 'make docs'", status: 'completed' })
+  await until(() => expect(page()).toContain('make docs'), 3000)
+})
+
+it('shows a file an agent links to as its name, not as a link', async () => {
+  const text = 'Added [stats.py](/workspace/stats.py), see [docs](https://example.com/docs).'
+  server.use(
+    http.get(url('/boxes/:box/agents/:agent/turns'), () =>
+      HttpResponse.json({ items: [{ id: 't', status: 'completed', items: [{ type: 'assistant', text }] }] }),
+    ),
+  )
+  await open('/dashboard/agents/mock-box-running/codex_mockretry')
+  await sees('Added stats.py, see docs.')
+  const links = [...document.querySelectorAll('[aria-label="Conversation"] a')].map((a) => a.getAttribute('href'))
+  expect(links).toEqual(['https://example.com/docs'])
+})
+
+it('shows what an agent wrote without running or loading any of it', async () => {
+  const text = [
+    'Before <script>window.hacked = 1</script><img src="https://evil.test/a.png" onerror="window.hacked = 1"> after',
+    '![chart](https://evil.test/b.png)',
+    '[run](javascript:window.hacked=1) [data](data:text/html,x)',
+    '<iframe src="https://evil.test"></iframe>',
+  ].join('\n\n')
+  server.use(
+    http.get(url('/boxes/:box/agents/:agent/turns'), () =>
+      HttpResponse.json({ items: [{ id: 't', status: 'completed', items: [{ type: 'assistant', text }] }] }),
+    ),
+  )
+  await open('/dashboard/agents/mock-box-running/codex_mockretry')
+  await sees('chart')
+  const conversation = document.querySelector('[aria-label="Conversation"]')
+  expect(conversation?.querySelectorAll('script, img, iframe, a[href]')).toHaveLength(0)
+  expect(conversation?.innerHTML).not.toContain('evil.test')
+  expect(window).not.toHaveProperty('hacked')
+})
+
+it.each([
+  ['the answer got lost', () => HttpResponse.error(), true],
+  ['a gateway gave up', () => new HttpResponse(null, { status: 504 }), true],
+  ['the server refused', () => HttpResponse.json({ message: 'No room' }, { status: 409 }), false],
+])('starts one agent for one request when %s and the person tries again', async (_, answer, same) => {
+  const keys: (string | null)[] = []
+  server.use(
+    http.post(url('/agent-starts'), ({ request }) => {
+      keys.push(request.headers.get('Idempotency-Key'))
+      return answer()
+    }),
+  )
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Account: ChatGPT')).toBeTruthy())
+  await type('Task', 'Add docs')
+  for (const count of [1, 2]) {
+    await click('Start')
+    await until(() => expect(keys).toHaveLength(count))
+    await until(() => expect(button('Start')).toHaveProperty('disabled', false))
+    await sees(same ? 'No answer from the server. Press Start again.' : 'status code 409')
+  }
+  // Another task is another start, whatever became of the last one.
+  await type('Task', 'Add tests')
+  await click('Start')
+  await until(() => expect(keys).toHaveLength(3))
+  expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/)
+  expect(keys[1] === keys[0]).toBe(same)
+  expect(keys[2]).not.toBe(keys[1])
+})
+
+it('keeps the task when the server cannot start agents yet', async () => {
+  server.use(http.post(url('/agent-starts'), () => HttpResponse.json({ message: 'Not Found' }, { status: 404 })))
+  await open(RoutePath.AGENTS)
+  await type('Task', 'Fix the tests')
+  await click('Start')
+  await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  expect(document.querySelector('textarea')?.value).toBe('Fix the tests')
+})
+
+it('carries on with a start after a reload', async () => {
+  let phase = 'repository'
+  server.use(
+    http.get(url('/agent-starts/:id'), () =>
+      HttpResponse.json({ id: 's', task: 'Fix the tests', agent: 'opencode', phase }),
+    ),
+  )
+  await open(RoutePath.AGENT_START.replace(':startId', 's'))
+  await sees('Getting the repository…')
+  await sees('Fix the tests')
+  phase = 'agent'
+  await until(() => expect(page()).not.toContain('Getting the repository…'))
+})
+
+/** Serves one agent as `state` describes it, and returns every change the page asks for. */
+function serveAgent({
+  box = 'started',
+  status = 'running',
+  requests = [] as object[],
+  queue = [] as object[],
+  account = undefined as string | undefined,
+  revoked = false,
+  provider = 'opencode',
+}) {
+  const asked: [string, unknown][] = []
+  server.use(
+    http.get(url('/agents'), () =>
+      HttpResponse.json({
+        items: [
+          {
+            box_id: 'b',
+            box_name: 'quiet-fox',
+            box_state: box,
+            agent_id: 'a',
+            provider,
+            title: 'Docs',
+            account,
+            key_revoked: revoked,
+          },
+        ],
+      }),
+    ),
+    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json({ id: 't', status, requests })),
+    http.get(url('/boxes/b/agents/a/turns'), () =>
+      HttpResponse.json({ items: [{ id: 't', status, items: [{ type: 'user', id: 'u', text: 'Go' }] }], queue }),
+    ),
+    http.get(url('/boxes/b/agents/a/events'), () => new HttpResponse(new ReadableStream())),
+    http.post(url('/boxes/b/*'), async ({ request }) => {
+      const body = await request.text()
+      asked.push([new URL(request.url).pathname.replace('/v1/org-1/boxes/b', ''), body ? JSON.parse(body) : undefined])
+      return HttpResponse.json({})
+    }),
+  )
+  return asked
+}
+const AGENT = '/dashboard/agents/b/a'
+
+it('stops the turn that is running', async () => {
+  const asked = serveAgent({})
+  await open(AGENT)
+  await click('Stop')
+  await until(() => expect(asked).toEqual([['/agents/a/turns/t/interrupt', undefined]]))
+  expect(button('Stopping…')).toHaveProperty('disabled', true)
+})
+
+const press = (key: string) =>
+  act(async () =>
+    document
+      .querySelector('textarea[aria-label="Message"]')
+      ?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })),
+  )
+
+it.each(['opencode', 'codex'])('sends %s nothing for the turn before the one a message starts', async (provider) => {
+  const asked = serveAgent({ status: 'completed', provider })
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Then add docs')
+  await click('Send')
+  await until(() => expect(button('Stop')).toHaveProperty('disabled', true))
+  await type('Message', 'In English')
+  expect(button('Send now')).toHaveProperty('disabled', true)
+  await press('Escape')
+  if (provider === 'codex') await press('Enter')
+  await act(() => delay(100))
+  expect(asked).toEqual([['/agents/a/turns', { text: 'Then add docs' }]])
+  expect(field('Message')).toBe('In English')
+})
+
+it('cannot stop or steer an agent before it has read the turn', async () => {
+  const asked = serveAgent({ provider: 'codex' })
+  let reads = 0
+  server.use(
+    http.get(url('/boxes/b/agents/a/status'), async () => {
+      // The list reads it first. The page of the agent then reads it again.
+      if (reads++) await delay('infinite')
+      return HttpResponse.json({ id: 't', status: 'running' })
+    }),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Stop')).toHaveProperty('disabled', true))
+  await type('Message', 'In English')
+  expect(button('Send now')).toHaveProperty('disabled', true)
+  await press('Escape')
+  await press('Enter')
+  await act(() => delay(100))
+  expect(asked).toEqual([])
+})
+
+it('moves a queued message into the running turn', async () => {
+  const asked = serveAgent({ queue: [{ id: 'm1', text: 'Then add docs', delivery: 'queue' }] })
+  await open(AGENT)
+  await sees('Then add docs')
+  await click('Send now')
+  await until(() => expect(asked).toEqual([['/agents/a/turns/m1/promote', undefined]]))
+})
+
+it.each([
+  ['Allow once', true],
+  ['Deny', false],
+])('answers an approval with %s', async (choice, approved) => {
+  const request = { id: 'per_1', kind: { type: 'permission', tool: 'shell', arguments: { resources: ['git push'] } } }
+  const asked = serveAgent({ requests: [request] })
+  await open(AGENT)
+  await click(choice)
+  const response = { type: 'permission', approved }
+  await until(() => expect(asked).toEqual([['/agents/a/requests/per_1/respond', { response }]]))
+})
+
+it('answers an approval while the saved history cannot be read, then shows the history', async () => {
+  const request = { id: 'per_1', kind: { type: 'permission', tool: 'shell', arguments: { resources: ['git push'] } } }
+  const asked = serveAgent({ requests: [request] })
+  let broken = true
+  server.use(
+    http.get(url('/boxes/b/agents/a/turns'), () =>
+      broken
+        ? HttpResponse.json({ message: 'Not ready' }, { status: 502 })
+        : HttpResponse.json({
+            items: [{ id: 't', status: 'running', items: [{ type: 'user', id: 'u', text: 'Go' }] }],
+          }),
+    ),
+  )
+  await open(AGENT)
+  await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  broken = false
+  await click('Allow once')
+  const response = { type: 'permission', approved: true }
+  await until(() => expect(asked).toEqual([['/agents/a/requests/per_1/respond', { response }]]))
+  await until(() => expect(document.querySelector('[role="alert"]')).toBeNull())
+  await sees('Go')
+})
+
+it('reads the saved history again when asked', async () => {
+  serveAgent({ status: 'completed' })
+  let reads = 0
+  let broken = true
+  server.use(
+    http.get(url('/boxes/b/agents/a/turns'), () => {
+      reads++
+      const items = [{ id: 't', status: 'completed', items: [{ type: 'user', id: 'u', text: 'Go' }] }]
+      return broken ? HttpResponse.json({ message: 'Not ready' }, { status: 500 }) : HttpResponse.json({ items })
+    }),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Try again')).toBeTruthy())
+  const before = reads
+  broken = false
+  await click('Try again')
+  await sees('Go')
+  expect(reads).toBe(before + 1)
+  expect(button('Try again')).toBeUndefined()
+})
+
+it('does not offer to read the history of a Box that stopped', async () => {
+  const failTurns = () =>
+    server.use(
+      http.get(url('/boxes/b/agents/a/turns'), () => HttpResponse.json({ message: 'Not ready' }, { status: 500 })),
+    )
+  serveAgent({ status: 'completed' })
+  failTurns()
+  await open(AGENT)
+  await until(() => expect(button('Try again')).toBeTruthy())
+  serveAgent({ status: 'completed', box: 'stopped' })
+  failTurns()
+  await act(async () => void client.invalidateQueries())
+  await until(() => expect(button('Wake')).toBeTruthy())
+  expect(button('Try again')).toBeUndefined()
+})
+
+it('answers a question with the choice under its own key', async () => {
+  const schema = [{ key: 'q0', type: 'string', description: 'Which format?', options: [{ value: 'CSV' }] }]
+  const asked = serveAgent({ requests: [{ id: 'frm_1', kind: { type: 'question', text: 'Which format?', schema } }] })
+  await open(AGENT)
+  await click('CSV')
+  const response = { type: 'answer', text: 'CSV', data: { q0: 'CSV' } }
+  await until(() => expect(asked).toEqual([['/agents/a/requests/frm_1/respond', { response }]]))
+})
+
+it('answers several questions together', async () => {
+  const schema = [
+    { key: 'q0', type: 'string', description: 'Which format?', options: [{ value: 'CSV' }, { value: 'JSON' }] },
+    { key: 'q1', type: 'multiselect', description: 'Which parts?', options: [{ value: 'API' }, { value: 'UI' }] },
+  ]
+  const asked = serveAgent({ requests: [{ id: 'frm_1', kind: { type: 'question', text: 'Setup', schema } }] })
+  await open(AGENT)
+  await until(() => expect(button('Answer')).toHaveProperty('disabled', true))
+  const choices = [...document.querySelectorAll<HTMLElement>('fieldset label')]
+  for (const name of ['JSON', 'API', 'UI'])
+    await act(async () => choices.find((label) => label.textContent === name)?.click())
+  await click('Answer')
+  const response = { type: 'answer', text: 'JSON, API, UI', data: { q0: 'JSON', q1: ['API', 'UI'] } }
+  await until(() => expect(asked).toEqual([['/agents/a/requests/frm_1/respond', { response }]]))
+})
+
+it('wakes a sleeping Box when asked', async () => {
+  const asked = serveAgent({ box: 'stopped' })
+  await open(AGENT)
+  await click('Wake')
+  await until(() => expect(asked).toEqual([['/start', undefined]]))
+})
+
+it('wakes a sleeping Box before it sends a message', async () => {
+  const asked = serveAgent({ box: 'stopped' })
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Then add docs')
+  await click('Send')
+  await until(() =>
+    expect(asked).toEqual([
+      ['/start', undefined],
+      ['/agents/a/turns', { text: 'Then add docs' }],
+    ]),
+  )
+})
+
+it('does not wake a sleeping Box to look at its agent', async () => {
+  const asked: string[] = []
+  server.events.on('request:start', ({ request }) => void asked.push(new URL(request.url).pathname))
+  server.use(
+    http.get(url('/agents'), () =>
+      HttpResponse.json({
+        items: [
+          { box_id: 'b', box_name: 'quiet-fox', box_state: 'stopped', agent_id: 'a', provider: 'codex', title: 'Docs' },
+        ],
+      }),
+    ),
+  )
+  await open('/dashboard/agents/b/a')
+  await sees('This Box is asleep.')
+  await act(() => delay(300))
+  server.events.removeAllListeners()
+  expect(asked.filter((path) => path.includes('/boxes/b/'))).toEqual([])
+})
+
+it('shows a reply while the agent writes it, and once after it is saved', async () => {
+  let write: (event: string, data: object) => void = () => {}
+  const items: object[] = [{ type: 'user', id: 'u', content: [{ type: 'text', text: 'Tell a story' }] }]
+  const saved = () => ({ items: [{ id: 't', status: 'completed', items }], queue: [] })
+  server.use(
+    http.get(url('/agents'), () =>
+      HttpResponse.json({
+        items: [
+          { box_id: 'b', box_name: 'quiet-fox', box_state: 'started', agent_id: 'a', provider: 'codex', title: 'Docs' },
+        ],
+      }),
+    ),
+    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json({ id: 't', status: 'running' })),
+    http.get(url('/boxes/b/agents/a/turns'), () => HttpResponse.json(saved())),
+    http.get(url('/boxes/b/agents/a/events'), () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(out) {
+          write = (kind, data) =>
+            out.enqueue(new TextEncoder().encode(`event: agent\ndata: ${JSON.stringify({ kind, data })}\n\n`))
+          write('turn/started', {})
+        },
+      })
+      return new HttpResponse(body, { headers: { 'Content-Type': 'text/event-stream' } })
+    }),
+  )
+  await open('/dashboard/agents/b/a')
+  await sees('Tell a story')
+  const delta = (text: string) => act(async () => write('item/agentMessage/delta', { itemId: 'm', delta: text }))
+  await delta('Once upon <img src=x> ')
+  await sees('Once upon')
+  await delta('a time.')
+  await sees('a time.')
+  expect(document.querySelector('[aria-label="Conversation"] img')).toBeNull()
+  items.push({ type: 'assistant', id: 'm', text: 'Once upon <img src=x> a time.' })
+  await act(async () => write('turn/completed', {}))
+  await act(() => delay(600))
+  expect(page().split('a time.').length).toBe(2)
+})
+
+it('listens to an agent only while it works, so an open page does not keep the Box running', async () => {
+  let turn = { id: 't1', status: 'completed' }
+  const streams = new Set<Request>()
+  server.use(
+    http.get(url('/agents'), () =>
+      HttpResponse.json({
+        items: [
+          { box_id: 'b', box_name: 'quiet-fox', box_state: 'started', agent_id: 'a', provider: 'codex', title: 'Docs' },
+        ],
+      }),
+    ),
+    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json(turn)),
+    http.get(url('/boxes/b/agents/a/turns'), () =>
+      HttpResponse.json({ items: [{ ...turn, items: [{ type: 'assistant', id: 'm', text: 'Ready' }] }], queue: [] }),
+    ),
+    http.get(url('/boxes/b/agents/a/events'), ({ request }) => {
+      streams.add(request)
+      request.signal.addEventListener('abort', () => streams.delete(request))
+      return new HttpResponse(new ReadableStream(), { headers: { 'Content-Type': 'text/event-stream' } })
+    }),
+    http.post(url('/boxes/b/agents/a/turns'), () => {
+      turn = { id: 't2', status: 'running' }
+      return HttpResponse.json(turn, { status: 201 })
+    }),
+  )
+  await open('/dashboard/agents/b/a')
+  await sees('Ready')
+  await act(() => delay(300))
+  expect(streams.size).toBe(0)
+  await type('Message', 'Go on')
+  await click('Send')
+  await until(() => expect(streams.size).toBe(1))
+  turn = { id: 't2', status: 'completed' }
+  await act(() => client.invalidateQueries())
+  await until(() => expect(streams.size).toBe(0))
+})
+
+it('starts the agent service once when a Box that just woke cannot read its history', async () => {
+  let running = false
+  const asked = vi.fn()
+  server.use(
+    http.get(url('/agents'), () =>
+      HttpResponse.json({
+        items: [
+          { box_id: 'b', box_name: 'quiet-fox', box_state: 'started', agent_id: 'a', provider: 'codex', title: 'Docs' },
+        ],
+      }),
+    ),
+    http.get(url('/boxes/b/agents/a'), () => {
+      asked()
+      running = true
+      return HttpResponse.json({ id: 'a' })
+    }),
+    http.get(url('/boxes/b/agents/a/status'), () =>
+      running ? HttpResponse.json({ id: 't', status: 'completed' }) : new HttpResponse(null, { status: 502 }),
+    ),
+    http.get(url('/boxes/b/agents/a/turns'), () =>
+      running
+        ? HttpResponse.json({
+            items: [{ id: 't', status: 'completed', items: [{ type: 'assistant', id: 'm', text: 'Saved answer' }] }],
+            queue: [],
+          })
+        : new HttpResponse(null, { status: 502 }),
+    ),
+  )
+  await open('/dashboard/agents/b/a')
+  await sees('Saved answer')
+  expect(asked).toHaveBeenCalledTimes(1)
+})
+
+it('loads earlier messages above the ones already shown', async () => {
+  const turnOf = (id: string, text: string) => ({ id, status: 'completed', items: [{ type: 'assistant', id, text }] })
+  server.use(
+    http.get(url('/agents'), () =>
+      HttpResponse.json({
+        items: [
+          { box_id: 'b', box_name: 'quiet-fox', box_state: 'started', agent_id: 'a', provider: 'codex', title: 'Docs' },
+        ],
+      }),
+    ),
+    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json({ id: 't2', status: 'completed' })),
+    http.get(url('/boxes/b/agents/a/turns'), ({ request }) =>
+      HttpResponse.json(
+        new URL(request.url).search.includes('older')
+          ? { items: [turnOf('t1', 'First answer')], queue: [] }
+          : { items: [turnOf('t2', 'Second answer')], queue: [], next_page_token: 'older' },
+      ),
+    ),
+  )
+  await open('/dashboard/agents/b/a')
+  await sees('Second answer')
+  expect(page()).not.toContain('First answer')
+  await click('Show earlier messages')
+  await sees('First answer')
+  expect(page().indexOf('First answer')).toBeLessThan(page().indexOf('Second answer'))
+  expect(button('Show earlier messages')).toBeUndefined()
+})
+
+it('keeps the reply on the page while it connects again after an approval', async () => {
+  serveAgent({ provider: 'codex' })
+  const request = { id: 'per_1', kind: { type: 'permission', tool: 'shell', arguments: { resources: ['git push'] } } }
+  let requests: object[] = []
+  let connections = 0
+  server.use(
+    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json({ id: 't', status: 'running', requests })),
+    http.get(url('/boxes/b/agents/a/events'), async () => {
+      if (connections++) await delay('infinite')
+      const data = JSON.stringify({ kind: 'item/agentMessage/delta', data: { itemId: 'm', delta: 'Half a reply' } })
+      return new HttpResponse(
+        new ReadableStream({ start: (out) => out.enqueue(new TextEncoder().encode(`data: ${data}\n\n`)) }),
+      )
+    }),
+  )
+  await open(AGENT)
+  await sees('Half a reply')
+  requests = [request]
+  await act(async () => void client.invalidateQueries())
+  await sees('git push')
+  requests = []
+  await act(async () => void client.invalidateQueries())
+  await until(() => expect(connections).toBe(2))
+  expect(page()).toContain('Half a reply')
+})
+
+it('does not show the text of a stopped turn as the reply to the next message', async () => {
+  serveAgent({ provider: 'codex' })
+  let status = 'running'
+  let connections = 0
+  server.use(
+    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json({ id: 't', status })),
+    http.get(url('/boxes/b/agents/a/events'), async () => {
+      if (connections++) await delay('infinite')
+      const data = JSON.stringify({ kind: 'item/agentMessage/delta', data: { itemId: 'm', delta: 'Half a reply' } })
+      return new HttpResponse(
+        new ReadableStream({ start: (out) => out.enqueue(new TextEncoder().encode(`data: ${data}\n\n`)) }),
+      )
+    }),
+  )
+  await open(AGENT)
+  await sees('Half a reply')
+  status = 'cancelled'
+  await act(async () => void client.invalidateQueries())
+  await until(() => expect(button('Send')).toBeTruthy())
+  expect(page()).toContain('Half a reply')
+  await type('Message', 'Then add docs')
+  await click('Send')
+  await until(() => expect(connections).toBe(2))
+  expect(page()).toContain('Then add docs')
+  expect(page()).not.toContain('Half a reply')
+})
+
+it.each([
+  ['shows the stopped turn again', 'Half a reply', 'New text'],
+  ['shows the new reply that began all the same', 'New text', 'Half a reply'],
+])('%s when the next message could not be sent', async (_, shown, hidden) => {
+  serveAgent({ provider: 'codex' })
+  let turn = { id: 't', status: 'running' }
+  let connections = 0
+  const answer = Promise.withResolvers<void>()
+  server.use(
+    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json(turn)),
+    http.get(url('/boxes/b/agents/a/events'), async () => {
+      const delta = connections++ ? 'New text' : 'Half a reply'
+      if (connections > 1 && delta === hidden) await delay('infinite')
+      const data = JSON.stringify({ kind: 'item/agentMessage/delta', data: { itemId: delta, delta } })
+      return new HttpResponse(
+        new ReadableStream({ start: (out) => out.enqueue(new TextEncoder().encode(`data: ${data}\n\n`)) }),
+      )
+    }),
+    http.post(url('/boxes/b/agents/a/turns'), async () => {
+      await answer.promise
+      return HttpResponse.json({}, { status: 503 })
+    }),
+  )
+  await open(AGENT)
+  await sees('Half a reply')
+  turn = { id: 't', status: 'cancelled' }
+  await act(async () => void client.invalidateQueries())
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Then add docs')
+  await click('Send')
+  await until(() => expect(connections).toBe(2))
+  expect(page()).not.toContain('Half a reply')
+  if (shown === 'New text') {
+    turn = { id: 't2', status: 'running' }
+    await sees(shown)
+  }
+  answer.resolve()
+  await until(() => expect(field('Message')).toBe('Then add docs'))
+  await sees(shown)
+  expect(page()).not.toContain(hidden)
+})
+
+it('gives a message back when it could not be sent', async () => {
+  server.use(http.post(url('/boxes/:box/agents/:agent/turns'), () => HttpResponse.json({}, { status: 503 })))
+  await open(OPENCODE)
+  await until(() => expect(button('Queue')).toBeTruthy())
+  await type('Message', 'Then add docs')
+  await click('Queue')
+  await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  await until(() => expect(field('Message')).toBe('Then add docs'))
+})
+
+it('gives a message back above what was typed since', async () => {
+  const answer = Promise.withResolvers<void>()
+  server.use(
+    http.post(url('/boxes/:box/agents/:agent/turns'), async () => {
+      await answer.promise
+      return HttpResponse.json({}, { status: 503 })
+    }),
+  )
+  await open(OPENCODE)
+  await until(() => expect(button('Queue')).toBeTruthy())
+  await type('Message', 'Then add docs')
+  await click('Queue')
+  await until(() => expect(field('Message')).toBe(''))
+  await type('Message', 'And tests')
+  answer.resolve()
+  await until(() => expect(field('Message')).toBe('Then add docs\n\nAnd tests'))
+})
+
+it('offers to sign in again when the account of an agent expired', async () => {
+  const items = [{ provider: 'chatgpt', status: 'expired', models: {} }]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(OPENCODE)
+  await sees('Your ChatGPT sign-in expired.')
+  await click('Sign in')
+  await sees('MOCK-CODE')
+})
+
+/** The person's own ChatGPT sign-in has expired until they connect it again. */
+function expireAccount() {
+  let status = 'expired'
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [{ provider: 'chatgpt', status, models: {} }] })),
+    http.post(url('/agent-accounts/chatgpt/connect'), () => {
+      status = 'connected'
+      return HttpResponse.json({ url: 'https://provider.test/approve' })
+    }),
+  )
+}
+
+it('carries on once the account of an agent works again, without touching its Box', async () => {
+  const asked = serveAgent({ account: 'chatgpt' })
+  expireAccount()
+  await open(AGENT)
+  await click('Sign in')
+  await sees('Connected.')
+  await act(() => delay(1200))
+  await until(() => expect(page()).not.toContain('sign-in expired'))
+  expect(asked).toEqual([])
+})
+
+// The API deletes the key of an agent for good, so a new sign-in cannot help it.
+it.each([
+  ['whose account was removed', { account: 'openai' }, 'none'],
+  ['whose account was removed and connected again', { account: 'openai', revoked: true }, 'connected'],
+  ['of a teammate, which lost its key', { revoked: true }, 'connected'],
+])('offers a new agent instead of an agent %s', async (_, agent, status) => {
+  serveAgent({ ...agent, status: 'completed' })
+  const items = [{ provider: 'openai', status, models: {} }]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(AGENT)
+  await sees('This agent can no longer use its account. Start a new agent to carry on.')
+  expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull()
+  expect(button('Connect')).toBeUndefined()
+  expect(
+    [...document.querySelectorAll('a')].find((link) => link.textContent === 'New agent')?.getAttribute('href'),
+  ).toBe(RoutePath.AGENTS)
+})
+
+it('can still stop an agent that lost its key while it works', async () => {
+  const asked = serveAgent({ revoked: true })
+  await open(AGENT)
+  await sees('This agent can no longer use its account.')
+  await click('Stop')
+  await until(() => expect(asked).toEqual([['/agents/a/turns/t/interrupt', undefined]]))
+})
+
+it('does not say that a message wakes a Box whose agent lost its key', async () => {
+  serveAgent({ revoked: true, box: 'stopped' })
+  await open(AGENT)
+  await sees('This Box is asleep. Wake it to see its files.')
+  expect(page()).not.toContain('A message wakes it')
+})
+
+const PLAN = 'A ChatGPT plan works only in an organization where you are the only member.'
+it('says why an account cannot be used here, and can still remove it', async () => {
+  serveAgent({ account: 'chatgpt', status: 'completed' })
+  const items = [
+    { provider: 'chatgpt', status: 'unavailable', message: PLAN, connected_at: '2026-12-01T09:00:00Z', models: {} },
+    { provider: 'claude', status: 'unavailable', models: {} },
+  ]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await sees(PLAN)
+  await sees('Not available yet')
+  expect(button('Test ChatGPT subscription')).toBeUndefined()
+  expect(button('Remove ChatGPT subscription')).toBeTruthy()
+  expect(button('Remove Claude subscription')).toBeUndefined()
+})
+
+it('says why the account of an agent stopped working', async () => {
+  serveAgent({ account: 'chatgpt', status: 'failed' })
+  const items = [{ provider: 'chatgpt', status: 'unavailable', message: PLAN, models: {} }]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(AGENT)
+  await sees(PLAN)
+})
+
+it('does not count agents that lost their key as using the account', async () => {
+  serveAgent({ account: 'chatgpt', revoked: true })
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await sees('No agents yet')
+})
+
+it('notices that the account was removed elsewhere once a turn fails', async () => {
+  let status = 'connected'
+  serveAgent({ account: 'openai' })
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [{ provider: 'openai', status, models: {} }] })),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Stop')).toBeTruthy())
+  await until(() => expect(client.isFetching({ queryKey: ['agent-accounts'] })).toBe(0))
+  status = 'none'
+  serveAgent({ account: 'openai', status: 'failed' })
+  await act(() => client.refetchQueries({ queryKey: ['agent'] }))
+  await sees('This agent can no longer use its account.')
+}, 10_000)
+
+it('does not say how many agents use an account before it knows', async () => {
+  const list = Promise.withResolvers<void>()
+  server.use(
+    http.get(url('/agents'), async () => {
+      await list.promise
+      return HttpResponse.json({ items: [] })
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await sees('Connected ')
+  expect(page()).not.toContain('No agents yet')
+  list.resolve()
+  await sees('No agents yet')
+})
+
+it('asks for no sign-in when the server does not name the account, as for an agent of a teammate', async () => {
+  serveAgent({})
+  expireAccount()
+  await open(AGENT)
+  await until(() => expect(button('Stop')).toBeTruthy())
+  await until(() => expect(client.isFetching({ queryKey: ['agent-accounts'] })).toBe(0))
+  expect(button('Sign in')).toBeUndefined()
+})
+
+it('asks to try again when the models of an account could not be loaded', async () => {
+  let models: Record<string, string[]> = { opencode: [] }
+  server.use(
+    http.get(url('/agent-accounts'), () =>
+      HttpResponse.json({ items: [{ provider: 'chatgpt', status: 'connected', models }] }),
+    ),
+  )
+  await open(RoutePath.AGENTS)
+  await sees('Could not load the models of this account.')
+  await type('Task', 'Add docs')
+  expect(button('Start')).toHaveProperty('disabled', true)
+  models = { opencode: ['openai/gpt-6.3-astra'] }
+  await click('Try again')
+  await until(() => expect(button('Model: gpt-6.3-astra')).toBeTruthy())
+  expect(button('Start')).toHaveProperty('disabled', false)
+})
+
+it('does not start an agent without a model after a sign-in', async () => {
+  let status = 'none'
+  const started = vi.fn()
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [{ provider: 'chatgpt', status, models: {} }] })),
+    http.post(url('/agent-accounts/chatgpt/connect'), () => {
+      status = 'connected'
+      return HttpResponse.json({ url: 'https://provider.test/approve' })
+    }),
+    http.post(url('/agent-starts'), () => {
+      started()
+      return HttpResponse.json({}, { status: 503 })
+    }),
+  )
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Account: Connect ChatGPT')).toBeTruthy())
+  await type('Task', 'Add docs')
+  await click('Start')
+  await sees('Could not load the models of this account.')
+  // The dialog says that it worked, then closes by itself.
+  await act(() => delay(1200))
+  await until(() => expect(document.querySelector('[role="dialog"]')).toBeNull())
+  expect(started).not.toHaveBeenCalled()
+}, 10_000)
+
+it('does not offer to connect an account that is not available', async () => {
+  const items = [
+    { provider: 'copilot', status: 'unavailable', models: {} },
+    { provider: 'chatgpt', status: 'none', models: {} },
+  ]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Account: Connect ChatGPT')).toBeTruthy())
+  items.pop()
+  await act(() => client.refetchQueries())
+  await until(() => expect(button('Account: GitHub Copilot (not available yet)')).toBeTruthy())
+  await type('Task', 'Add docs')
+  expect(button('Start')).toHaveProperty('disabled', true)
+})
+
+it('asks to try again when the accounts could not be loaded', async () => {
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({}, { status: 503 }), { once: true }))
+  await open(RoutePath.AGENTS)
+  await click('Try again')
+  await until(() => expect(button('Account: ChatGPT')).toBeTruthy())
+  expect(document.querySelector('[role="alert"]')).toBeNull()
+})
+
+it('tests and removes an account, and says which are not available', async () => {
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await sees('Used by 1 agent')
+  expect(button('Connect GitHub Copilot subscription')).toBeUndefined()
+  await click('Test ChatGPT subscription')
+  await sees('Works')
+  await click('Remove ChatGPT subscription')
+  await sees('Agents that use it stop for good.')
+  await click('Remove')
+  await until(() => expect(button('Connect ChatGPT subscription')).toBeTruthy())
+})
+
+it('says so when the provider did not confirm the end of a removed sign-in', async () => {
+  server.use(http.delete(url('/agent-accounts/chatgpt'), () => HttpResponse.json({ revoked: false })))
+  let status = 'connected'
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [{ provider: 'chatgpt', status, models: {} }] })),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Remove ChatGPT subscription')
+  status = 'none'
+  await click('Remove')
+  await sees('ChatGPT did not confirm it')
+})
+
+it('connects an API key, and keeps it out of everything but that one request', async () => {
+  const keys: unknown[] = []
+  let status = 'none'
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [{ provider: 'openai', status, models: {} }] })),
+    http.post(url('/agent-accounts/openai/connect'), async ({ request }) => {
+      keys.push(await request.json())
+      if (keys.length === 1) return HttpResponse.json({ message: 'OpenAI did not accept this key.' }, { status: 400 })
+      status = 'connected'
+      return HttpResponse.json({})
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Connect OpenAI API key')
+  await sees('messages to your agents spend on it')
+  const input = document.querySelector<HTMLInputElement>('input[type="password"]')
+  if (!input) throw Error('No field for the key')
+  const enter = (text: string) =>
+    act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, text)
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })
-    await act(() => {
-      input.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'Enter', [modifier]: true, bubbles: true, cancelable: true }),
-      )
-    })
-    return input.value
-  }
-  it('keeps the draft when the dashboard disables Send during an active turn', async () => {
-    await open('codex')
-    expect(button('Send')?.disabled).toBe(true)
-    const draft = await shortcut('ctrlKey')
-    expect(http.post).not.toHaveBeenCalled()
-    expect(draft).toBe('Check retries')
+  expect(button('Connect')).toHaveProperty('disabled', true)
+  await enter('sk-wrong')
+  await click('Connect')
+  await sees('status code 400')
+  await enter(' sk-secret ')
+  expect(document.querySelector('[role="alert"]')).toBeNull()
+  await click('Connect')
+  await sees('Connected.')
+  expect(keys).toEqual([{ key: 'sk-wrong' }, { key: 'sk-secret' }])
+  const kept = JSON.stringify([
+    { ...localStorage },
+    { ...sessionStorage },
+    client
+      .getQueryCache()
+      .getAll()
+      .map((q) => q.state),
+  ])
+  expect(kept).not.toContain('sk-secret')
+})
+
+it('finishes a ChatGPT sign-in once, in the organization it began in', async () => {
+  const finished: unknown[] = []
+  server.use(
+    http.post('http://agents.test/v1/:org/agent-accounts/chatgpt/complete', async ({ params, request }) => {
+      finished.push([params.org, await request.json()])
+      return HttpResponse.json({})
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS + '?code=c1&state=org-2.random&client_id=app', StrictMode)
+  await sees('ChatGPT is connected. You can close this tab.')
+  expect(finished).toEqual([['org-2', { code: 'c1', state: 'org-2.random', client_id: 'app' }]])
+  expect(where()).toBe(RoutePath.AGENT_ACCOUNTS)
+})
+
+it('says so when a ChatGPT sign-in was refused, and sends nothing', async () => {
+  await open(RoutePath.AGENT_ACCOUNTS + '?error=access_denied&state=org-1.random', StrictMode)
+  await sees('ChatGPT was not connected.')
+})
+
+it('does not say that a new sign-in works because the last one did', async () => {
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Test ChatGPT subscription')
+  await sees('Works')
+  await click('Remove ChatGPT subscription')
+  await click('Remove')
+  await click('Connect ChatGPT subscription')
+  await sees('Connected.')
+  await act(() => delay(1200))
+  await until(() => expect(button('Test ChatGPT subscription')).toBeTruthy())
+  expect(page()).not.toContain('Works')
+})
+
+it('asks only for approval when the provider needs no code', async () => {
+  server.use(
+    http.get(url('/agent-accounts'), () =>
+      HttpResponse.json({ items: [{ provider: 'chatgpt', status: 'none', models: {} }] }),
+    ),
+    http.post(url('/agent-accounts/chatgpt/connect'), () =>
+      HttpResponse.json({ url: 'https://provider.test/approve' }),
+    ),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Connect ChatGPT subscription')
+  await sees('Open ChatGPT and approve.')
+  expect(document.querySelector('a[href="https://provider.test/approve"]')).toBeTruthy()
+  expect(page()).not.toContain('Copy this code')
+})
+
+it('says so when the server has no agent accounts', async () => {
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({}, { status: 404 })))
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await until(() => expect(button('Try again')).toBeTruthy())
+})
+
+const inbound = (mode: string) => ({ data: { network: { inbound: { mode } } } })
+/** Something in the Box listens on port 8000. */
+const serveApp = () =>
+  server.use(
+    http.post(url('/boxes/:box/exec'), () => HttpResponse.json({ stdout: '   0: 00000000:1F40 00000000:0000 0A' })),
+  )
+
+it('says that turning on inbound access opens earlier links again', async () => {
+  serveApp()
+  mocks.getBox.mockResolvedValue(inbound('disabled'))
+  await open(OPENCODE)
+  await click('Preview')
+  await sees('Public links made earlier for its other ports open again.')
+  expect(page()).not.toContain('A link made in another browser')
+  expect(mocks.setBoxInboundMode).not.toHaveBeenCalled()
+})
+
+it('asks first when inbound access was turned off since the page read it', async () => {
+  serveApp()
+  mocks.getBox.mockResolvedValue(inbound('enabled'))
+  await open(OPENCODE)
+  await click('Preview')
+  await sees('A link made in another browser may still be open.')
+  mocks.getBox.mockResolvedValue(inbound('disabled'))
+  await click('Make a public link')
+  await sees('This also turns on inbound access for the Box.')
+  expect(mocks.setBoxInboundMode).not.toHaveBeenCalled()
+  expect(mocks.prepareBoxTunnel).not.toHaveBeenCalled()
+  await click('Make a public link')
+  await until(() => expect(mocks.setBoxInboundMode).toHaveBeenCalledOnce())
+  await until(() => expect(mocks.prepareBoxTunnel).toHaveBeenCalledOnce())
+})
+
+it('does not show a remembered link while inbound access is off, but can still revoke it', async () => {
+  serveApp()
+  await open(OPENCODE)
+  await click('Preview')
+  await click('Make a public link')
+  await until(() => expect(document.querySelector('iframe')).toBeTruthy())
+  act(() => root.unmount())
+  mocks.getBox.mockResolvedValue(inbound('disabled'))
+  await open(OPENCODE)
+  await click('Preview')
+  await sees('This also turns on inbound access for the Box.')
+  expect(document.querySelector('iframe')).toBeNull()
+  expect(page()).not.toContain('Open in a new tab')
+  await click('Stop sharing')
+  await until(() => expect(mocks.revokeBoxTunnel).toHaveBeenCalledOnce())
+})
+
+it('makes or closes one public link at a time, so it remembers every link that is open', async () => {
+  const stdout = ['1F40', '0BB8'].map((port, i) => `   ${i}: 00000000:${port} 00000000:0000 0A`).join('\n')
+  server.use(http.post(url('/boxes/:box/exec'), () => HttpResponse.json({ stdout })))
+  await open(OPENCODE)
+  await click('Preview')
+  await click('Port 8000')
+  const making = Promise.withResolvers<{ uri: string }>()
+  mocks.prepareBoxTunnel.mockReturnValueOnce(making.promise)
+  await click('Make a public link')
+  await until(() => expect(mocks.prepareBoxTunnel).toHaveBeenCalledOnce())
+  await click('Port 3000')
+  expect(button('Turn it off')?.matches(':disabled')).toBe(true)
+  making.resolve({ uri: 'https://8000-box.proxy.test/' })
+  await click('Port 8000')
+  await until(() => expect(button('Stop sharing')).toBeTruthy())
+
+  const closing = Promise.withResolvers<void>()
+  mocks.revokeBoxTunnel.mockReturnValueOnce(closing.promise)
+  await click('Stop sharing')
+  await click('Port 3000')
+  expect(button('Make a public link')?.matches(':disabled')).toBe(true)
+  closing.resolve()
+  await until(() => expect(button('Make a public link')?.matches(':disabled')).toBe(false))
+})
+
+it('can close a new public link while the settings of the Box are still being read', async () => {
+  serveApp()
+  mocks.getBox.mockResolvedValue(inbound('disabled'))
+  await open(OPENCODE)
+  await click('Preview')
+  await sees('This also turns on inbound access for the Box.')
+  const settings = Promise.withResolvers<unknown>()
+  mocks.prepareBoxTunnel.mockImplementationOnce(async () => {
+    mocks.getBox.mockReturnValue(settings.promise)
+    return { uri: 'https://8000-box.proxy.test/' }
   })
-  it('leaves the reader in place when the status changes', async () => {
-    await open('opencode')
-    await ready(() => host.querySelectorAll('summary').length >= 3)
-    const scroll = vi.mocked(HTMLElement.prototype.scrollIntoView)
-    scroll.mockClear()
-    await act(async () => {
-      client.setQueryData(['agent-turn', path], { id: 't', status: 'completed' })
-    })
-    await ready(() => !button('Stop'))
-    expect(scroll).not.toHaveBeenCalled()
-  })
-  it('keeps Latest at the bottom when an earlier page arrives after the click', async () => {
-    await open('opencode', [], true)
-    await ready(() => !!button('Load earlier turns'))
-    const log = host.querySelector<HTMLElement>('[aria-label="Conversation"]')
-    const first = log?.querySelector('section')
-    if (!log || !first) throw Error('Missing transcript')
-    let finish!: () => void
-    const page = new Promise<{ data: unknown }>((resolve) => {
-      finish = () => resolve({ data: { items: [{ id: 'older', items: [] }], queue: [] } })
-    })
-    http.get.mockImplementationOnce(() => page)
-    // jsdom has no layout. Each rendered turn adds 500 pixels to the scroll range.
-    Object.defineProperty(log, 'scrollHeight', { get: () => log.querySelectorAll('section').length * 500 })
-    vi.spyOn(first, 'getBoundingClientRect').mockImplementation(
-      () => new DOMRect(0, log.scrollHeight - 500 - log.scrollTop),
-    )
-    log.scrollTop = 0
-    await click('Load earlier turns')
-    await ready(() => !!button('Loading…'))
-    await click('Latest')
-    expect(log.scrollTop).toBe(500)
-    await act(async () => finish())
-    await ready(() => !!host.textContent?.includes('Turn older'))
-    expect(log.scrollTop).toBe(1000)
-  })
-  it('shows a single review destination and responds only to the selected request', async () => {
-    await open('opencode', [
-      { id: 'read/1', kind: { type: 'permission', tool: 'read', arguments: { resources: ['src/config.ts'] } } },
-    ])
-    await ready(() => !!button('Deny'))
-    expect(http.post).not.toHaveBeenCalled()
-    const sessions = Array.from(host.querySelectorAll('aside button'))
-    expect(sessions.filter((row) => row.textContent?.includes('Inspect retries'))).toHaveLength(1)
-    expect(host.querySelectorAll('aside button[aria-current="true"]')).toHaveLength(1)
-    await click('Needs you')
-    expect(button('Review read')?.textContent).toContain('Inspect retries')
-    expect(host.textContent).toContain('src/config.ts')
-    await click('Deny')
-    expect(http.post).toHaveBeenCalledExactlyOnceWith(path + '/requests/read%2F1/respond', {
-      response: { type: 'permission', approved: false },
-    })
-  })
-  it('keeps other permission fields visible alongside resources and submits one approval', async () => {
-    await open('opencode', [
-      {
-        id: 'permission',
-        kind: { type: 'permission', tool: 'bash', arguments: { resources: ['script.sh'], command: '<b>echo</b>' } },
-      },
-    ])
-    await ready(() => !!button('Allow once'))
-    const args = host.querySelector('[aria-label="Requested arguments"]')
-    expect(args?.textContent).toContain('script.sh')
-    expect(args?.textContent).toContain('<b>echo</b>')
-    expect(args?.querySelector('b')).toBeNull()
-    await click('Allow once')
-    expect(http.post).toHaveBeenCalledExactlyOnceWith(path + '/requests/permission/respond', {
-      response: { type: 'permission', approved: true },
-    })
-  })
-  it('distinguishes recorded commands, tool status and unknown records', async () => {
-    await open('opencode')
-    await ready(() => host.querySelectorAll('summary').length >= 3)
-    const labels = Array.from(host.querySelectorAll('summary')).map((s) => s.textContent)
-    expect(host.querySelector('a')?.getAttribute('href')).toBe('/dashboard/boxes/box/terminal')
-    expect(labels).toContain('pwd')
-    expect(labels).toContainEqual(expect.stringMatching(/read.*failed/i))
-    expect(
-      Array.from(host.querySelectorAll('details'))
-        .find((d) => d.textContent?.includes('unknown'))
-        ?.querySelector('pre')?.textContent,
-    ).toContain('42')
-  })
-  it('queues once for an active OpenCode session', async () => {
-    await open('opencode')
-    expect(await shortcut('metaKey')).toBe('')
-    expect(http.post).toHaveBeenCalledExactlyOnceWith(path + '/turns', { text: 'Check retries' })
-  })
+  await click('Make a public link')
+  await until(() => expect(button('Stop sharing')).toBeTruthy())
+  expect(button('Opening…')).toHaveProperty('disabled', true)
+  await click('Stop sharing')
+  await until(() => expect(mocks.revokeBoxTunnel).toHaveBeenCalledOnce())
+})
+
+it('does not say it is opening a link when inbound access is turned off later', async () => {
+  serveApp()
+  await open(OPENCODE)
+  await click('Preview')
+  await click('Make a public link')
+  await until(() => expect(button('Stop sharing')).toBeTruthy())
+  mocks.getBox.mockResolvedValue(inbound('disabled'))
+  await act(async () => void client.invalidateQueries())
+  await sees('This also turns on inbound access for the Box.')
+  mocks.getBox.mockReturnValue(new Promise(() => undefined))
+  await act(async () => void client.invalidateQueries())
+  expect(button('Opening…')).toBeFalsy()
+  expect(button('Make a public link')).toHaveProperty('disabled', false)
+})
+
+it('does not say that no link is open after a later one failed', async () => {
+  serveApp()
+  await open(OPENCODE)
+  await click('Preview')
+  await click('Turn it off')
+  await sees('No public link is open for this port.')
+  mocks.prepareBoxTunnel.mockRejectedValue(new Error('The port may be exposed'))
+  await click('Make a public link')
+  await sees('The port may be exposed')
+  expect(page()).not.toContain('No public link is open for this port.')
+  await click('Turn it off')
+  await sees('No public link is open for this port.')
+  expect(page()).not.toContain('The port may be exposed')
+})
+
+it('makes no public link before it knows whether that turns on inbound access', async () => {
+  serveApp()
+  const settings = Promise.withResolvers<unknown>()
+  mocks.getBox.mockReturnValue(settings.promise)
+  await open(OPENCODE)
+  await click('Preview')
+  await until(() => expect(button('Make a public link')).toHaveProperty('disabled', true))
+  await act(async () => button('Make a public link')?.click())
+  expect(mocks.setBoxInboundMode).not.toHaveBeenCalled()
+  settings.resolve(inbound('disabled'))
+  await sees('This also turns on inbound access for the Box.')
+  await click('Make a public link')
+  await until(() => expect(mocks.setBoxInboundMode).toHaveBeenCalledOnce())
+})
+
+it('says that inbound access is on when only the public link could not be made', async () => {
+  serveApp()
+  mocks.getBox.mockResolvedValue(inbound('disabled'))
+  mocks.setBoxInboundMode.mockImplementationOnce(async () => void mocks.getBox.mockResolvedValue(inbound('enabled')))
+  mocks.prepareBoxTunnel.mockRejectedValue(new Error('No tunnel for you'))
+  await open(OPENCODE)
+  await click('Preview')
+  await sees('This also turns on inbound access for the Box.')
+  await click('Make a public link')
+  await sees('No tunnel for you')
+  await until(() => expect(button('Turn it off')).toBeTruthy())
+  expect(page()).not.toContain('This also turns on inbound access')
+})
+
+it('opens a public link only when asked, and remembers it so it can be closed', async () => {
+  serveApp()
+  await open(OPENCODE)
+  await click('Preview')
+  await sees('A link made in another browser may still be open.')
+  expect(mocks.prepareBoxTunnel).not.toHaveBeenCalled()
+  await click('Make a public link')
+  await until(() => expect(document.querySelector('iframe')?.src).toBe('https://8000-box.proxy.test/'))
+  act(() => root.unmount())
+  await open(OPENCODE)
+  await click('Preview')
+  await click('Stop sharing')
+  expect(mocks.revokeBoxTunnel).toHaveBeenCalledWith('org-1', 'mock-box-agent-1', 8000)
+  await sees('No public link is open for this port.')
+  expect(document.querySelector('iframe')).toBeNull()
 })

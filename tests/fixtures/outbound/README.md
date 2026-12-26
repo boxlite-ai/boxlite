@@ -2,7 +2,8 @@
 
 `contract-v1.json` supplies shared inputs for the [outbound implementation contract](../../../docs/contributing/architecture/outbound-contract.md).
 
-- `policy_cases` describes the current strict mode/allowlist boundary; unsupported extensions remain rejected until their owning feature enables them.
+- `policy_cases` checks how gvproxy validates allow and deny rules, including port limits.
+- `address_cases` checks prefix and port matching, including IPv4-mapped IPv6 addresses.
 - `connection_cases` separates the pre-NAT policy address, approved literal connection address, hostname, port, and protocol.
 - `mode_transition_cases` requires ordinary forwarding and registered DNS endpoints to remain blocked during mode transitions and NIC failures; pending or uncertain transitions cannot acknowledge success.
 

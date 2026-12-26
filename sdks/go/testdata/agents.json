@@ -1,4 +1,14 @@
 {
+  "agents": {
+    "agents": [
+      {
+        "agent": "codex",
+        "id": "agent",
+        "title": null
+      }
+    ],
+    "next_page_token": null
+  },
   "answer": {
     "data": {
       "count": 0,
@@ -117,6 +127,58 @@
     "data": null,
     "kind": "progress",
     "turn_id": null
+  },
+  "items": {
+    "items": [
+      {
+        "error": {
+          "message": "failed"
+        },
+        "id": "call",
+        "parent_id": "parent",
+        "plan": [
+          {
+            "content": "step",
+            "status": "in_progress"
+          }
+        ],
+        "status": "failed",
+        "text": null,
+        "tool": {
+          "changes": [
+            {
+              "kind": "move",
+              "old_path": "a.rs",
+              "patch": "@@",
+              "path": "b.rs"
+            }
+          ],
+          "input": {
+            "path": "a.rs"
+          },
+          "kind": "edit",
+          "name": "edit",
+          "output": "done",
+          "title": "a.rs"
+        },
+        "truncated": true,
+        "turn_id": "turn",
+        "type": "tool_call"
+      },
+      {
+        "error": null,
+        "id": "message",
+        "parent_id": null,
+        "plan": null,
+        "status": "completed",
+        "text": "hi",
+        "tool": null,
+        "truncated": false,
+        "turn_id": null,
+        "type": "user_message"
+      }
+    ],
+    "next_page_token": "next"
   },
   "numeric_config": {
     "limits": [

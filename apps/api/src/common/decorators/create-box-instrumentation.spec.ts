@@ -144,7 +144,10 @@ describe('create box instrumentation contracts', () => {
 
   it('records create orchestration, event and runner dispatch stages', async () => {
     const createContext = {
-      organizationService: { isNestedVirtualizationEnabled: async () => false },
+      resolveOutboundAllowNet: BoxService.prototype['resolveOutboundAllowNet'],
+      organizationService: {
+        readBoxCreationPolicy: async () => ({ nestedVirtualizationEnabled: false, nativeVmmEnabled: false }),
+      },
       organizationBoxLimits: { resolve: async () => ({}) },
       getValidatedOrDefaultRegion: async () => {
         throw new Error('stop after admission starts')

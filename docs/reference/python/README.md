@@ -234,6 +234,7 @@ Configuration options for creating a box.
 | `secrets` | `list` | `[]` | Inline `Secret` objects and hosted organization references such as `{"secret": "openai"}` for outbound HTTPS headers |
 | `advanced` | `AdvancedBoxOptions \| None` | `None` | Expert-only options, including `vmm` (`"libkrun"` or `"native"`, local runtime only, raising `InvalidArgumentError` on invalid values), `privileged`, and `capabilities` |
 | `auto_delete` | `int \| None` | `None` | `0` keeps the box after stop; above `0`, a REST runtime deletes it that many seconds after stop and a local runtime at stop. `None` keeps the runtime's default (`auto_remove` locally) |
+| `auto_stop` | `int \| None` | `None` | Idle seconds. Omission uses the server default, off in Cloud. Set `900` for 15 minutes or `0` to disable. |
 | `auto_remove` | `bool` | `True` | Deprecated: use `auto_delete`. Auto cleanup when stopped |
 | `detach` | `bool` | `False` | Survive parent process exit |
 

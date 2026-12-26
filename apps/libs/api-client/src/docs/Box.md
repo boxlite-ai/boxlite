@@ -14,6 +14,8 @@ Name | Type | Description | Notes
 **network** | [**NetworkInfo**](NetworkInfo.md) | The network policy in both directions | [optional] [default to undefined]
 **target** | **string** | The target environment for the box | [default to undefined]
 **image** | **string** | The image used for the box | [optional] [default to undefined]
+**entrypoint** | **Array&lt;string&gt;** | Saved ENTRYPOINT override on organization Box detail reads. Empty means no override. | [optional] [readonly] [default to undefined]
+**cmd** | **Array&lt;string&gt;** | Saved CMD override on organization Box detail reads. Empty means no override. | [optional] [readonly] [default to undefined]
 **cpu** | **number** | The CPU quota for the box | [default to undefined]
 **gpu** | **number** | The GPU quota for the box | [default to undefined]
 **memory** | **number** | The memory quota for the box | [default to undefined]
@@ -51,6 +53,8 @@ const instance: Box = {
     network,
     target,
     image,
+    entrypoint,
+    cmd,
     cpu,
     gpu,
     memory,

@@ -99,7 +99,7 @@ fn nested_virtualization_rejects_incomplete_memory_export() {
         vcpu_count: 1,
         max_vcpus: 1,
         memory_mib: 256,
-        kernel: std::env::var_os("VMM_KERNEL").unwrap().into(),
+        kernel: std::path::PathBuf::from(std::env::var_os("VMM_KERNEL").unwrap()).into(),
         cmdline: String::new(),
         initramfs: None,
         disks: Vec::new(),

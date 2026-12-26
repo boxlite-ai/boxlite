@@ -6,7 +6,7 @@
 
 import { randomInt } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
-import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, LessThan, Not } from 'typeorm'
+import { DataSource, EntityManager, FindOneOptions, FindOptionsWhere, In, LessThan, Not, Raw } from 'typeorm'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { Runner } from '../entities/runner.entity'
@@ -36,6 +36,7 @@ import { RegistryCredential } from '../../registry/entities/registry-credential.
 import { registryProxyHost } from '../../registry/utils/registry-proxy.util'
 import { matchingCredential } from '../../registry/utils/matching-credential'
 import { parseImageRef, upstreamRefOf } from '../../image/utils/image-ref.util'
+import { storedDenies, EXTENDED_OUTBOUND } from '../utils/extended-outbound'
 import { OutboundPolicy } from '../runner-adapter/network-policy'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION, BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
 import { TypedConfigService } from '../../config/typed-config.service'
@@ -177,14 +178,21 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       if (box.state !== BoxState.STARTED || box.desiredState !== BoxDesiredState.STARTED || !box.runnerId) {
         throw new ConflictException('Outbound policy updates require a running box')
       }
+      if (box.outboundDenyNet?.length && policy.deny_net === undefined) {
+        throw new ConflictException('Specify deny_net explicitly to replace an existing deny list')
+      }
       const previous: OutboundPolicy = {
         mode: box.outboundEnabled ? 'enabled' : 'disabled',
         allow_net: box.outboundAllowNet ?? [],
+        ...(policy.deny_net !== undefined || box.outboundDenyNet != null
+          ? { deny_net: box.outboundDenyNet ?? [] }
+          : {}),
       }
       await apply(box, policy)
       const update = {
         outboundEnabled: policy.mode === 'enabled',
         outboundAllowNet: policy.allow_net.length ? policy.allow_net : null,
+        outboundDenyNet: storedDenies(policy.allow_net, policy.deny_net),
       }
       try {
         const stamped = await manager
@@ -198,6 +206,9 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
         if (rawUpdatedAt) box.updatedAt = rawUpdatedAt
       } catch (error) {
         try {
+          if (box.outboundDenyNet == null && previous.allow_net.some((rule) => rule.includes(':'))) {
+            throw new Error('Cannot safely replay historical allow rules')
+          }
           await apply(box, previous)
         } catch {
           throw new ConflictException(
@@ -683,7 +694,12 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
        * attempt: a row tombstoned by cleanup between the pick and the claim
        * would otherwise pin its own pending/destroyed values and be claimed
        * anyway. */
-      whereLifecycle?: { state: BoxState; desiredState: BoxDesiredState; pending: boolean }
+      whereLifecycle?: {
+        state: BoxState
+        desiredState: BoxDesiredState
+        pending: boolean
+        runnerId?: string
+      }
     },
     raw?: false,
   ): Promise<Box>
@@ -698,7 +714,12 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
        * guard pins the row to the unassigned organization instead of whatever
        * the (possibly re-read) row currently says. */
       whereOrganizationId?: string
-      whereLifecycle?: { state: BoxState; desiredState: BoxDesiredState; pending: boolean }
+      whereLifecycle?: {
+        state: BoxState
+        desiredState: BoxDesiredState
+        pending: boolean
+        runnerId?: string
+      }
     },
     raw = false,
   ): Promise<Box | void> {
@@ -754,6 +775,15 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
             desiredState: whereLifecycle?.desiredState ?? previousBox.desiredState,
             pending: whereLifecycle?.pending ?? previousBox.pending,
             organizationId: whereOrganizationId ?? previousBox.organizationId,
+            ...(whereLifecycle?.runnerId && {
+              runnerId: whereLifecycle.runnerId,
+              inboundEnabled: false,
+              id: Raw(
+                (alias) => `${alias} = :poolId AND NOT EXISTS
+                (SELECT 1 FROM tunnel WHERE box_id = :poolId AND revoked_at IS NULL)`,
+                { poolId: previousBox.id },
+              ),
+            }),
           })
         if (whereOrganizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
           update.andWhere(
@@ -1077,6 +1107,8 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       whereCondition: FindOptionsWhere<Box>
       lockTimeoutMs?: number
       ownsLock?: () => Promise<boolean>
+      warmAdmission?: { organizationId: string; limit: number }
+      onPersist?: (manager: EntityManager) => Promise<void>
       cause?: BoxStateCause
       onLocked?: (manager: EntityManager, current: Box) => Promise<void>
     },
@@ -1086,6 +1118,14 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
     const [updatedBox, previousBox, openedMigration] = await this.manager.transaction(async (entityManager) => {
       if (lockTimeoutMs !== undefined) {
         await entityManager.query("SELECT set_config('lock_timeout', $1, true)", [`${lockTimeoutMs}ms`])
+      }
+      if (params.warmAdmission) {
+        const { organizationId, limit } = params.warmAdmission
+        await this.acquireCreationAdmissionLock(entityManager, organizationId, {
+          remainingMs: CREATION_ADMISSION_LOCK_TIMEOUT_MS,
+        })
+        const count = await this.countForCreationAdmission(entityManager, organizationId)
+        if (count >= limit) throw new BoxCreationLimitExceededError(count, limit)
       }
       const whereClause = {
         ...whereCondition,
@@ -1111,6 +1151,7 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       )
         throw new DrainStartConflict()
       await params.onLocked?.(entityManager, box)
+      await params.onPersist?.(entityManager)
       const previousBox = { ...box }
 
       Object.assign(box, updateData)
@@ -1287,6 +1328,14 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       .from(BoxMigration, 'migration')
       .where('migration.boxId = box.id')
       .andWhere('migration.state <> :claimable')
+    const capableSource = entityManager
+      .createQueryBuilder()
+      .subQuery()
+      .select('1')
+      .from(Runner, 'source')
+      .where('source.id = box."runnerId"')
+      .andWhere('source.apiVersion = :apiVersion')
+      .andWhere('source.capabilities @> :capabilities')
 
     return entityManager
       .createQueryBuilder(Box, 'box')
@@ -1296,6 +1345,11 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
       .andWhere('box.state = :state', { state: BoxState.STOPPED })
       .andWhere('box.desiredState = :desiredState', { desiredState: BoxDesiredState.STOPPED })
       .andWhere('box.pending = false')
+      .andWhere(
+        `((box."outboundDenyNet" IS NULL AND COALESCE(cardinality(box."outboundAllowNet"),0) <= 10)
+          OR EXISTS ${capableSource.getQuery()})`,
+        { apiVersion: '2', capabilities: JSON.stringify([EXTENDED_OUTBOUND]) },
+      )
       .andWhere(`NOT EXISTS ${migrationInFlight.getQuery()}`)
       .setParameter('claimable', BoxMigrationState.COMPLETED)
       .setLock('pessimistic_write')

@@ -3,6 +3,13 @@
 use super::*;
 use std::sync::Mutex;
 
+pub(super) fn agent_page(agent: &str, options: &AgentPageOptions) -> AgentPage {
+    AgentPage {
+        agents: vec![AgentSummary::new("agent-1".into(), agent, Some("First"))],
+        next_page_token: options.page_token.clone(),
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct TestBackend {
     config: AgentConfig,
@@ -71,6 +78,42 @@ impl AgentBackend for TestBackend {
             queued_turn_ids: vec![],
             requests: vec![],
             steering: vec![],
+        })
+    }
+    async fn get_state(&self) -> BoxliteResult<AgentState> {
+        Ok(AgentState {
+            status: AgentStatus::Busy,
+            active_turn_id: Some("turn-1".into()),
+            ..self.state()?
+        })
+    }
+    async fn items(&self, options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
+        options.size()?;
+        let change = AgentFileChange {
+            kind: AgentFileChangeKind::Move,
+            path: "new.rs".into(),
+            old_path: Some("old.rs".into()),
+            patch: None,
+        };
+        let tool = AgentToolCall {
+            name: "patch".into(),
+            kind: AgentToolKind::Edit,
+            title: Some("new.rs".into()),
+            input: Some(serde_json::json!({ "n": 1 })),
+            output: None,
+            changes: vec![change],
+        };
+        let mut call = AgentItem::tool_call("item-2".into(), AgentItemStatus::InProgress, tool);
+        call.turn_id = Some("turn-1".into());
+        let message = AgentItem::message(
+            "item-1".into(),
+            AgentItemKind::UserMessage,
+            AgentItemStatus::Completed,
+            options.page_token.as_deref().unwrap_or("hello"),
+        );
+        Ok(AgentItemPage {
+            items: vec![call, message],
+            next_page_token: options.page_size.map(|size| format!("after-{size}")),
         })
     }
     async fn send(&self, text: &str, options: &AgentSendOptions) -> BoxliteResult<AgentTurnState> {

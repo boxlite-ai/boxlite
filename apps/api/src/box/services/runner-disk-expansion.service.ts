@@ -122,11 +122,15 @@ type ExpansionSettings = RunnerDiskSettings['expansion']
  */
 export function maxGrowthWithinWindow(samples: GrowthSample[], windowMs: number, now: Date): number {
   const sorted = [...samples].sort((a, b) => a.bucketAt.getTime() - b.bucketAt.getTime())
-  if (sorted.length < MIN_GROWTH_SAMPLES) {
-    return 0
-  }
-  if (now.getTime() - sorted[0].bucketAt.getTime() < MIN_GROWTH_SPAN_MS) {
-    return 0
+  return scanGrowth(sorted, windowMs, now).growthGiB
+}
+
+/** The service query already orders buckets. Keep the first winning pair without copying the rows. */
+function scanGrowth(sorted: GrowthSample[], windowMs: number, now: Date) {
+  let start: GrowthSample | undefined
+  let end: GrowthSample | undefined
+  if (sorted.length < MIN_GROWTH_SAMPLES || now.getTime() - sorted[0].bucketAt.getTime() < MIN_GROWTH_SPAN_MS) {
+    return { growthGiB: 0, start, end }
   }
   let max = 0
   for (let i = 0; i < sorted.length; i++) {
@@ -134,10 +138,15 @@ export function maxGrowthWithinWindow(samples: GrowthSample[], windowMs: number,
       if (sorted[j].bucketAt.getTime() - sorted[i].bucketAt.getTime() > windowMs) {
         break
       }
-      max = Math.max(max, sorted[j].usedGiB - sorted[i].usedGiB)
+      const increase = sorted[j].usedGiB - sorted[i].usedGiB
+      if (increase > max) {
+        start = sorted[i]
+        end = sorted[j]
+      }
+      max = Math.max(max, increase)
     }
   }
-  return max
+  return { growthGiB: max, start, end }
 }
 
 /** Headroom target H: worst-window growth times the safety factor, never below the floor. */
@@ -167,7 +176,17 @@ export function shouldTrigger(
   headroomGiB: number,
   triggerPercentage: number,
 ): boolean {
-  return freeGiB < Math.max((capacityGiB * triggerPercentage) / 100, headroomGiB)
+  return expansionTrigger(freeGiB, capacityGiB, headroomGiB, triggerPercentage) !== undefined
+}
+
+function expansionTrigger(freeGiB: number, capacityGiB: number, headroomGiB: number, triggerPercentage: number) {
+  const percentageLine = (capacityGiB * triggerPercentage) / 100
+  const threshold = Math.max(percentageLine, headroomGiB)
+  if (freeGiB < threshold) {
+    const reason = headroomGiB > percentageLine ? 'headroom' : headroomGiB < percentageLine ? 'percentage' : 'both'
+    return { threshold, reason }
+  }
+  return undefined
 }
 
 /** Hyperdisk Balanced's ceiling per GCP docs (64 TiB); the relative cap default clamps to it. */
@@ -202,8 +221,12 @@ export function resolveEffectiveCapGiB(
 
 /** New size: capacity plus the larger of headroom and the step share, clamped to the cap, rounded up to whole GiB. */
 export function nextSizeGiB(capacityGiB: number, headroomGiB: number, stepPercentage: number, capGiB: number): number {
+  return expansionSize(capacityGiB, headroomGiB, stepPercentage, capGiB).toGiB
+}
+
+function expansionSize(capacityGiB: number, headroomGiB: number, stepPercentage: number, capGiB: number) {
   const step = Math.max(headroomGiB, (capacityGiB * stepPercentage) / 100)
-  return Math.ceil(Math.min(capGiB, capacityGiB + step))
+  return { step, toGiB: Math.ceil(Math.min(capGiB, capacityGiB + step)) }
 }
 
 /**
@@ -658,16 +681,50 @@ export class RunnerDiskExpansionService {
       select: ['bucketAt', 'usedGiB'],
       order: { bucketAt: 'ASC' },
     })
-    const growth = maxGrowthWithinWindow(samples, windowMs, now)
-    const headroom = headroomGiB(growth, expansion.safetyFactor, expansion.headroomFloorGiB)
+    const { growthGiB, start, end } = scanGrowth(samples, windowMs, now)
+    const headroom = headroomGiB(growthGiB, expansion.safetyFactor, expansion.headroomFloorGiB)
     const freeGiB = runner.diskGiB - runner.currentAllocatedDiskGiB
-    if (!shouldTrigger(freeGiB, runner.diskGiB, headroom, expansion.triggerPercentage)) {
+    const trigger = expansionTrigger(freeGiB, runner.diskGiB, headroom, expansion.triggerPercentage)
+    if (!trigger) {
       return false
     }
 
     // 6) One PATCH per runner per round.
-    const toGiB = nextSizeGiB(runner.diskGiB, headroom, expansion.stepPercentage, cap)
-    await this.initiate(runner, ctx.dataDiskRef, toGiB, now)
+    const { step, toGiB } = expansionSize(runner.diskGiB, headroom, expansion.stepPercentage, cap)
+    // A heartbeat may arrive after the round started. Measure freshness before any resize work.
+    const evaluatedAt = new Date()
+    const heartbeat = runner.lastChecked
+    const heartbeatAt = heartbeat instanceof Date ? heartbeat.toJSON() : undefined
+    await this.initiate(runner, ctx.dataDiskRef, toGiB, now, {
+      'disk.used_gib': runner.currentAllocatedDiskGiB,
+      'disk.free_gib': freeGiB,
+      'disk.usage_percent': runner.currentDiskUsagePercentage,
+      'disk.evaluated_at': evaluatedAt.toISOString(),
+      ...(heartbeatAt && {
+        'disk.heartbeat_at': heartbeatAt,
+        'disk.heartbeat_age_ms': evaluatedAt.getTime() - heartbeat.getTime(),
+      }),
+      'disk.growth_gib': growthGiB,
+      ...(start &&
+        end && {
+          'disk.growth_start_at': start.bucketAt.toISOString(),
+          'disk.growth_start_gib': start.usedGiB,
+          'disk.growth_end_at': end.bucketAt.toISOString(),
+          'disk.growth_end_gib': end.usedGiB,
+        }),
+      'disk.headroom_gib': headroom,
+      'disk.trigger_threshold_gib': trigger.threshold,
+      'disk.trigger_reason': trigger.reason,
+      'disk.step_gib': step,
+      'disk.cap_gib': cap,
+      'disk.trigger_percent': expansion.triggerPercentage,
+      'disk.headroom_floor_gib': expansion.headroomFloorGiB,
+      'disk.safety_factor': expansion.safetyFactor,
+      'disk.step_percent': expansion.stepPercentage,
+      'disk.growth_window_hours': expansion.growthWindowHours,
+      'disk.sample_interval_min': expansion.sampleIntervalMinutes,
+      'disk.sample_retention_hours': expansion.sampleRetentionHours,
+    })
     return true
   }
 
@@ -689,7 +746,13 @@ export class RunnerDiskExpansionService {
     return min === null || min === undefined ? fallbackGiB : Number(min)
   }
 
-  private async initiate(runner: Runner, ref: RunnerDataDiskRef, toGiB: number, now: Date): Promise<void> {
+  private async initiate(
+    runner: Runner,
+    ref: RunnerDataDiskRef,
+    toGiB: number,
+    now: Date,
+    decision: Record<string, string | number>,
+  ): Promise<void> {
     // The intent row lands before the cloud call. It is what keeps a later
     // round from re-requesting this resize while one is in flight (the
     // pending gate reads it), and it separates persistence failures from
@@ -751,6 +814,7 @@ export class RunnerDiskExpansionService {
         'disk.from_gib': runner.diskGiB,
         'disk.to_gib': toGiB,
         'disk.expansion_result': errorKey,
+        ...decision,
         ...performance?.attributes,
       })
       return
@@ -766,6 +830,7 @@ export class RunnerDiskExpansionService {
       'disk.from_gib': runner.diskGiB,
       'disk.to_gib': toGiB,
       'disk.expansion_result': 'requested',
+      ...decision,
       ...performance?.attributes,
     })
   }

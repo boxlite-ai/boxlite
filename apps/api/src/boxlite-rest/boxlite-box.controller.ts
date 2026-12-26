@@ -242,6 +242,7 @@ export class BoxliteBoxController {
                   // Same INSERT this request made — the freshFromInsert skip
                   // applies here too (identical contract to the branch below).
                   freshFromInsert: true,
+                  speculative: true,
                   admitted: true as const,
                 },
                 abort.signal,
@@ -389,7 +390,7 @@ export class BoxliteBoxController {
       // fallback instead. Both losing branches resolve their own rejection,
       // so a failure landing after the deadline won cannot surface unhandled.
       const read = await Promise.race([
-        this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, false).then(
+        this.boxService.findCreatingBox(boxId, organizationId).then(
           (box) => ({ box, error: undefined as unknown }),
           (error) => ({ box: undefined, error }),
         ),

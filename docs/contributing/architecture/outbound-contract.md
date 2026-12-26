@@ -6,6 +6,55 @@ It does not advertise proxy, deny-rule or IPv6 support before the corresponding 
 The [design rationale](https://github.com/boxlite-ai/boxlite/issues/2715) explains the foundation.
 [Shared examples](../../../tests/fixtures/outbound/contract-v1.json) supply inputs for each implementation layer.
 
+## Cloud placement and recovery
+
+Ordinary Boxes keep their existing placement and warm pool paths. The
+[nullable deny list](platform/schema.md) lets the scheduler identify policies
+that require an extended v2 Runner. Native IPv6 also requires dual stack.
+
+An extended warm claim assigns the tenant with admission pending and inbound
+access disabled. The API sends the policy outside the database transaction,
+then checks ownership, the Runner, the claim timestamp and lifecycle before
+admission. A failed or unconfirmed update retires the Box.
+
+An extended startup must be acknowledged before execution. A lost dispatch
+response leaves unacknowledged work eligible for expiry. When expiring a job,
+the API checks whether the Box still belongs to that attempt.
+
+```mermaid
+flowchart TD
+    W[Assign warm Box to tenant] --> P[Pending admission with inbound off]
+    P --> U{Runner confirms policy?}
+    U -->|No or unknown| R[Retire claim]
+    U -->|Yes| C{Still owned by this claim?}
+    C -->|Yes| A[Save policy and admit]
+    C -->|No| S[Leave current owner untouched]
+    D[Dispatch startup] --> K{Execution acknowledged?}
+    K -->|Yes| E[Execute admitted attempt]
+    K -->|No or lost| T[Wait for expiry]
+    T --> O{Same assignment?}
+    O -->|Yes| F[Expire stale startup]
+    O -->|No| S
+```
+
+An ordinary speculative create can refresh startup state by ID and organization
+before admission completes. The request still waits for the admission decision.
+Other clients cannot read a pending Box through public lookup.
+
+Runner shutdown stops intake and uses the normal VM shutdown budget.
+An assigned recovery job still requires a capable worker. The Runner checks
+migration support before recovery, including rollback. Drain active migrations
+before downgrading to binaries without this check.
+
+When a terminal startup report is settling, competing reports for the same
+Box may receive HTTP 503. Retry the report within its original deadline
+without running the operation again. Ordinary reports share the initial SQL
+batch, but need not wait for the later startup transaction.
+
+A local outbound writer retains the Runtime and Box lock through SQLite
+persistence and any compensation, even when the caller stops waiting.
+The Runtime uses the existing SQLite migration from v10 to v11 for old Box states.
+
 ## Connection ownership
 
 Capture one immutable policy and route snapshot when a new guest flow enters the forwarding boundary, before resolution or dialing.
@@ -59,6 +108,20 @@ The guest-stack transport tests consume the shared NAT and hostname examples, re
 The MITM test uses an isolated test CA in a subprocess so production certificate verification remains active; a wrong upstream certificate must receive no HTTP request.
 The MITM reuse tests check the upstream server's protocol and connection identity. Sequential HTTP/1.1 requests reuse one connection, and concurrent HTTP/2 requests share one connection while both upstream handlers are active.
 For HTTP/2 fixture concurrency, `http2.Transport` owns connection pooling and stream sharing; each pool dial owns a fresh guest/proxy TLS pipe.
+
+### Bridge rule matching
+
+Denying `example.org:443` blocks UDP on port 443 even to other destinations, because UDP supplies no hostname.
+It also blocks TCP on that port when inspection cannot establish a name.
+
+On replacement, gvproxy accepts up to 64 rules per list and checks denials before grants, including the port when specified.
+TCP can use TLS SNI or an HTTP Host header as evidence for a hostname rule. UDP uses address and port rules.
+
+When an unmarked startup list contains `api_internal.example`, the bridge matches that spelling in HTTP Host on 80 and TLS SNI on 443.
+New rules reject underscores. IP literals in either header cannot satisfy a hostname rule.
+
+An unmarked startup list retains the historical interpretation of `example.com:443` as a bare name on HTTP port 80 and TLS port 443.
+An explicit `deny_net` list, even an empty one, marks strict startup rules. A replacement also parses the port strictly, so the same rule cannot grant port 80.
 
 ## Configuration boundary
 
@@ -185,6 +248,9 @@ While a change is pending or uncertain, GET returns 503. Only the exact
 `outbound policy application is uncertain` response after a NIC failure
 permits a fresh replacement without a known predecessor. The gate stays
 closed until a successful enable.
+
+An older Runtime can retry a failed NIC change without sending `deny_net` only when both the previous and attempted policies omitted it.
+If either supplied a list, even `[]`, the bridge requires an explicit list on retry.
 
 ## Backend migration
 

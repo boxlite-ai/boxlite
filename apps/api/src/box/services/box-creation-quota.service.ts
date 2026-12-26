@@ -47,8 +47,14 @@ if current > tonumber(ARGV[1]) then
   redis.call('DECR', KEYS[1])
   return {0, current - 1}
 end
-redis.call('HSET', KEYS[2], ARGV[2], 'reserved:' .. now .. ':' .. ARGV[3])
-return {1, current}`
+local reservation = 'reserved:' .. now .. ':' .. ARGV[3]
+redis.call('HSET', KEYS[2], ARGV[2], reservation)
+return {1, current, reservation}`
+
+const PIN_WARM = `
+if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
+redis.call('HSET', KEYS[1], ARGV[1], 'pinned:' .. ARGV[2])
+return 1`
 
 // A create-path failure report can race a rescue: the late ERROR event still
 // carries the create-path state it transitioned from, while the rescue's
@@ -201,7 +207,7 @@ const RECONCILE_CRON_DEADLINE_MS = 30_000
 const QUOTA_EVAL_TIMEOUT_MS = 1000
 const excludedStates = new Set<BoxState>(BOX_CREATION_LIMIT_EXCLUDED_STATES)
 
-type AdmissionResult = [status: number, count: number]
+type AdmissionResult = [status: -1 | 0 | 2, count: number] | [status: 1, count: number, reservation: string]
 type QuotaKeys = { count: string; boxes: string; ready: string }
 
 @Injectable()
@@ -222,6 +228,10 @@ export class BoxCreationQuotaService {
   }
 
   async reserveExisting(organizationId: string, boxId: string, limit: number): Promise<void> {
+    await this.reserveWarm(organizationId, boxId, limit)
+  }
+
+  async reserveWarm(organizationId: string, boxId: string, limit: number): Promise<string> {
     let admission = await this.acquire(organizationId, boxId, limit)
     if (admission[0] === -1) {
       let repairedHere: boolean
@@ -247,6 +257,17 @@ export class BoxCreationQuotaService {
     if (admission[0] === 0) {
       throw new BoxCreationLimitExceededError(admission[1], limit)
     }
+    return admission[2]
+  }
+
+  async pinWarm(organizationId: string, boxId: string, reservation: string): Promise<void> {
+    const pinned = await this.evalBounded<number>(PIN_WARM, 1, this.keys(organizationId).boxes, boxId, reservation)
+    if (pinned !== 1) throw new BoxConflictError()
+  }
+
+  async releaseWarm(organizationId: string, boxId: string, reservation: string): Promise<void> {
+    await this.releaseObserved(organizationId, boxId, reservation)
+    await this.releaseObserved(organizationId, boxId, 'pinned:' + reservation)
   }
 
   async releaseExisting(organizationId: string, boxId: string): Promise<void> {
@@ -415,6 +436,16 @@ export class BoxCreationQuotaService {
     for (const [boxId, value] of Object.entries(recorded)) {
       signal?.throwIfAborted()
       if (activeIds.has(boxId)) continue
+      if (value.startsWith('pinned:')) {
+        // Read after observing the pin. An earlier snapshot can predate admission.
+        const claim = await boxRepository.findOneBy({ id: boxId, organizationId })
+        if (claim?.creationAdmission === BoxCreationAdmission.REJECTED) {
+          await this.releaseObserved(organizationId, boxId, value, fencingToken)
+        } else if (claim?.creationAdmission === BoxCreationAdmission.ADMITTED) {
+          await this.trackCommitted(organizationId, boxId)
+        }
+        continue
+      }
       const activeAt = Number(value.startsWith('active:') ? value.slice('active:'.length) : 0)
       // The PG snapshot predates this observation; never release a Box that
       // finalized after reconciliation started.

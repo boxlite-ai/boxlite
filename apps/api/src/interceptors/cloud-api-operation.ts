@@ -2,7 +2,7 @@
 import { Logger } from '@nestjs/common'
 import type { Request, Response } from 'express'
 import type { AnalyticsService } from '../analytics/services/analytics.service'
-import { isDelegatedMcpRequest } from '../auth/mcp-delegation'
+import { delegatedSource } from '../auth/mcp-delegation'
 import { VOLUME_STORAGE_BACKENDS } from '../box/dto/create-volume.dto'
 import { CustomHeaders } from '../common/constants/header.constants'
 import { AuthContextType, isOrganizationAuthContext } from '../common/interfaces/auth-context.interface'
@@ -100,11 +100,7 @@ export function observeCloudApiOperation(
 
   if (operation === 'box.create' && request.body?.checkpoint_id !== undefined) operation = 'checkpoint.restore'
   const label = request.get(CustomHeaders.SOURCE.name)
-  const source = isDelegatedMcpRequest(request)
-    ? 'mcp'
-    : label === 'sdk' || label === 'dashboard'
-      ? label
-      : 'unattributed'
+  const source = delegatedSource(request) ?? (label === 'sdk' || label === 'dashboard' ? label : 'unattributed')
   const family = clientFamily(request.get('user-agent'))
   // Proxied handlers can return before the runner has supplied the HTTP result.
   const finish = () => {
