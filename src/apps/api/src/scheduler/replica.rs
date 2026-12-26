@@ -11,7 +11,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-type Hosts = HashMap<String, Arc<Candidate>>;
+pub(super) type Hosts = HashMap<String, Arc<Candidate>>;
 type Refresh = oneshot::Sender<ResultOf<()>>;
 const REFRESH_BATCH: usize = 128;
 const PROBE_BATCH: usize = 64;
