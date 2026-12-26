@@ -4,30 +4,46 @@
 package runtimelogs
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
+	"strings"
 	"sync"
 	"time"
-
-	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 )
 
-// Policy is delivered by the control plane on CREATE_BOX / START_BOX.
-type Policy struct {
-	MainEnabled bool
-	ExecEnabled bool
-	Epoch       uint32
+const (
+	DefaultMaxQueueBytes   = 64 * 1024 * 1024 // 64 MiB host memory cap
+	defaultFlushInterval   = 200 * time.Millisecond
+	defaultMaxBatchRecords = 256
+	defaultMaxBatchBytes   = 256 * 1024
+	defaultHTTPTimeout     = 15 * time.Second
+	maxSendAttempts        = 3
+)
+
+// RateLimitConfig tunes host-side per-box log rate limiting and line assembly.
+type RateLimitConfig struct {
+	BytesPerSec  float64
+	BytesBurst   float64
+	MaxLineBytes int
+	BatchFlushMS uint64
 }
 
-func (p Policy) Enabled() bool {
-	return (p.MainEnabled || p.ExecEnabled) && p.Epoch > 0
+// Entry is one assembled log line yielded by the per-box reader.
+type Entry struct {
+	TimestampMS int64
+	Source      string
+	Stream      string
+	ExecutionID string
+	Body        string
 }
 
-// BatchReader abstracts *boxlite.RunnerLogsReader for unit testing.
+// BatchReader abstracts the per-box log stream reader for unit testing.
 type BatchReader interface {
-	NextBatch(ctx context.Context) (*boxlite.RunnerLogBatch, error)
+	NextBatch(ctx context.Context) ([]Entry, error)
 	Close() error
 }
 
@@ -35,76 +51,97 @@ type BatchReader interface {
 type ManagerConfig struct {
 	CollectorEndpoint string
 	RunnerToken       string
-	Queue             QueueConfig
-	RateLimit         boxlite.RunnerRuntimeLogConfig
-	Workers           int
+	MaxQueueBytes     int
+	FlushInterval     time.Duration
+	RateLimit         RateLimitConfig
+	HTTPClient        *http.Client
 	Logger            *slog.Logger
 }
 
 type activeRun struct {
-	epoch  uint32
 	cancel context.CancelFunc
 	done   chan struct{}
 }
 
-// Manager owns all active per-box Rust log readers, the shared FairQueue, and the Uploader.
-// Log errors never fail or block Box creation, start, exec, attach, or shutdown.
+// Manager owns active per-box log readers, a single global bounded buffer
+// (drop-newest), and a background multi-box OTLP/HTTP uploader.
 type Manager struct {
 	cfg      ManagerConfig
-	queue    *FairQueue
-	uploader *Uploader
+	endpoint string
+	client   *http.Client
 	logger   *slog.Logger
 
 	rootCtx context.Context
 	mu      sync.Mutex
 	active  map[string]*activeRun
 	closed  bool
+
+	qMu         sync.Mutex
+	queue       []Record
+	queuedBytes int
+	inFlight    int
+	notify      chan struct{}
+
+	uploadCancel context.CancelFunc
+	uploadDone   chan struct{}
 }
 
 func NewManager(parent context.Context, cfg ManagerConfig) *Manager {
+	if cfg.MaxQueueBytes <= 0 {
+		cfg.MaxQueueBytes = DefaultMaxQueueBytes
+	}
+	if cfg.FlushInterval <= 0 {
+		cfg.FlushInterval = defaultFlushInterval
+	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
-	q := NewFairQueue(cfg.Queue)
-	u := NewUploader(q, UploaderConfig{
-		Endpoint:    cfg.CollectorEndpoint,
-		RunnerToken: cfg.RunnerToken,
-		Workers:     cfg.Workers,
-		Logger:      logger,
-	})
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{
+			Timeout: defaultHTTPTimeout,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	endpoint := strings.TrimRight(cfg.CollectorEndpoint, "/")
+	if endpoint != "" && !strings.HasSuffix(endpoint, "/v1/logs") {
+		endpoint += "/v1/logs"
+	}
+
 	m := &Manager{
 		cfg:      cfg,
-		queue:    q,
-		uploader: u,
+		endpoint: endpoint,
+		client:   client,
 		logger:   logger,
 		rootCtx:  parent,
 		active:   make(map[string]*activeRun),
+		notify:   make(chan struct{}, 1),
 	}
-	if cfg.CollectorEndpoint != "" {
-		u.Start(parent)
+	if endpoint != "" {
+		uploadCtx, cancel := context.WithCancel(parent)
+		m.uploadCancel = cancel
+		m.uploadDone = make(chan struct{})
+		go m.uploadLoop(uploadCtx)
 	}
 	return m
 }
 
-// Enabled reports whether a central runtime-logs collector endpoint is configured.
 func (m *Manager) Enabled() bool {
-	return m != nil && m.cfg.CollectorEndpoint != ""
+	return m != nil && m.endpoint != ""
 }
 
-// BuildRustConfig produces the Rust processor config for one Box run.
-func (m *Manager) BuildRustConfig(policy Policy) boxlite.RunnerRuntimeLogConfig {
-	cfg := m.cfg.RateLimit
-	cfg.MainEnabled = policy.MainEnabled
-	cfg.ExecEnabled = policy.ExecEnabled
-	return cfg
+func (m *Manager) RateLimitConfig() RateLimitConfig {
+	if m == nil {
+		return RateLimitConfig{}
+	}
+	return m.cfg.RateLimit
 }
 
-// AttachReader starts consuming batches from an already-configured BatchReader
-// for (boxID, orgID, policy.Epoch). Any earlier reader for the same boxID is
-// detached cleanly so duplicate subscriptions cannot accumulate.
-func (m *Manager) AttachReader(boxID, orgID string, epoch uint32, reader BatchReader) {
-	if m == nil || reader == nil || !m.Enabled() || epoch == 0 {
+func (m *Manager) AttachReader(boxID string, reader BatchReader) {
+	if m == nil || reader == nil || !m.Enabled() || boxID == "" {
 		if reader != nil {
 			_ = reader.Close()
 		}
@@ -122,11 +159,7 @@ func (m *Manager) AttachReader(boxID, orgID string, epoch uint32, reader BatchRe
 		delete(m.active, boxID)
 	}
 	runCtx, cancel := context.WithCancel(m.rootCtx)
-	run := &activeRun{
-		epoch:  epoch,
-		cancel: cancel,
-		done:   make(chan struct{}),
-	}
+	run := &activeRun{cancel: cancel, done: make(chan struct{})}
 	m.active[boxID] = run
 	m.mu.Unlock()
 
@@ -134,7 +167,6 @@ func (m *Manager) AttachReader(boxID, orgID string, epoch uint32, reader BatchRe
 		defer close(run.done)
 		defer func() {
 			_ = reader.Close()
-			m.queue.MarkClosed(boxID, epoch)
 			m.mu.Lock()
 			if m.active[boxID] == run {
 				delete(m.active, boxID)
@@ -143,40 +175,58 @@ func (m *Manager) AttachReader(boxID, orgID string, epoch uint32, reader BatchRe
 		}()
 
 		for {
-			batch, err := reader.NextBatch(runCtx)
+			entries, err := reader.NextBatch(runCtx)
 			if err != nil {
 				if !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
-					m.logger.Warn("runtime logs reader stopped with error",
-						"box_id", boxID, "epoch", epoch, "error", err)
+					m.logger.Warn("runtime logs reader stopped with error", "box_id", boxID, "error", err)
 				}
 				return
 			}
-			if batch == nil || len(batch.Entries) == 0 {
-				continue
+			if len(entries) > 0 {
+				m.Enqueue(boxID, entries)
 			}
-			entries := make([]Entry, len(batch.Entries))
-			for i, e := range batch.Entries {
-				entries[i] = Entry{
-					TimestampMS:    e.TimestampMS,
-					Source:         e.Source,
-					Stream:         e.Stream,
-					ExecutionID:    e.ExecutionID,
-					Body:           e.Body,
-					IsPartial:      e.IsPartial,
-					IsTruncated:    e.IsTruncated,
-					GapReason:      e.GapReason,
-					DroppedRecords: e.DroppedRecords,
-					DroppedBytes:   e.DroppedBytes,
-				}
-			}
-			m.queue.Enqueue(orgID, boxID, epoch, entries)
 		}
 	}()
 }
 
-// DetachBox cancels and detaches any active log reader for boxID (e.g. on boot failure or destroy).
-// Note: on graceful Stop, letting the guest drain EOF naturally preserves tail output;
-// DetachBox is used on boot failure or explicit cancel.
+// Enqueue appends entries under the global host byte cap, dropping newest on overflow.
+func (m *Manager) Enqueue(boxID string, entries []Entry) (dropped int) {
+	if m == nil || boxID == "" || len(entries) == 0 {
+		return 0
+	}
+	m.qMu.Lock()
+	for _, e := range entries {
+		rec := Record{
+			BoxID:       boxID,
+			TimestampMS: e.TimestampMS,
+			Source:      e.Source,
+			Stream:      e.Stream,
+			ExecutionID: e.ExecutionID,
+			Body:        e.Body,
+		}
+		cost := rec.approxBytes()
+		if m.queuedBytes+cost > m.cfg.MaxQueueBytes {
+			dropped++
+			continue
+		}
+		m.queue = append(m.queue, rec)
+		m.queuedBytes += cost
+	}
+	shouldWake := len(m.queue) >= defaultMaxBatchRecords || m.queuedBytes >= defaultMaxBatchBytes
+	m.qMu.Unlock()
+
+	if dropped > 0 {
+		m.logger.Warn("runtime logs host queue full; dropped newest entries", "box_id", boxID, "dropped", dropped)
+	}
+	if shouldWake {
+		select {
+		case m.notify <- struct{}{}:
+		default:
+		}
+	}
+	return dropped
+}
+
 func (m *Manager) DetachBox(boxID string) {
 	if m == nil {
 		return
@@ -192,8 +242,6 @@ func (m *Manager) DetachBox(boxID string) {
 	}
 }
 
-// Shutdown waits briefly for readers to finish draining (after VMs stopped),
-// cancels any lingering readers, and flushes queued batches within drainTimeout.
 func (m *Manager) Shutdown(drainTimeout time.Duration) {
 	if m == nil {
 		return
@@ -211,28 +259,155 @@ func (m *Manager) Shutdown(drainTimeout time.Duration) {
 	}
 	m.mu.Unlock()
 
-	// Give readers a short slice to receive final guest EOF batches after boxliteClient.Shutdown().
-	readerWait := time.NewTimer(min(2*time.Second, time.Until(deadline)))
+	wait := time.NewTimer(min(2*time.Second, time.Until(deadline)))
 	for _, r := range runs {
 		select {
 		case <-r.done:
-		case <-readerWait.C:
+		case <-wait.C:
 			r.cancel()
 		}
 	}
-	readerWait.Stop()
+	wait.Stop()
 	for _, r := range runs {
 		r.cancel()
 		<-r.done
 	}
 
-	remaining := time.Until(deadline)
-	if remaining < 0 {
-		remaining = 0
+	if m.uploadCancel == nil {
+		return
 	}
-	drainCtx, cancel := context.WithTimeout(context.Background(), remaining)
-	defer cancel()
-	if m.cfg.CollectorEndpoint != "" {
-		m.uploader.Shutdown(drainCtx)
+	// Trigger final flush, then wait until empty or deadline.
+	select {
+	case m.notify <- struct{}{}:
+	default:
 	}
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for m.hasPending() && time.Now().Before(deadline) {
+		<-ticker.C
+	}
+	m.uploadCancel()
+	<-m.uploadDone
+}
+
+func (m *Manager) QueuedBytes() int {
+	m.qMu.Lock()
+	defer m.qMu.Unlock()
+	return m.queuedBytes
+}
+
+func (m *Manager) hasPending() bool {
+	m.qMu.Lock()
+	defer m.qMu.Unlock()
+	return m.queuedBytes > 0 || m.inFlight > 0
+}
+
+func (m *Manager) takeBatch() []Record {
+	m.qMu.Lock()
+	defer m.qMu.Unlock()
+	if len(m.queue) == 0 {
+		return nil
+	}
+	n := 0
+	bytesTaken := 0
+	for n < len(m.queue) && n < defaultMaxBatchRecords {
+		cost := m.queue[n].approxBytes()
+		if n > 0 && bytesTaken+cost > defaultMaxBatchBytes {
+			break
+		}
+		bytesTaken += cost
+		n++
+	}
+	batch := make([]Record, n)
+	copy(batch, m.queue[:n])
+	m.queue = m.queue[n:]
+	if len(m.queue) == 0 {
+		m.queue = nil
+	}
+	m.queuedBytes = max(0, m.queuedBytes-bytesTaken)
+	m.inFlight++
+	return batch
+}
+
+func (m *Manager) doneInFlight() {
+	m.qMu.Lock()
+	m.inFlight = max(0, m.inFlight-1)
+	m.qMu.Unlock()
+}
+
+func (m *Manager) uploadLoop(ctx context.Context) {
+	defer close(m.uploadDone)
+	ticker := time.NewTicker(m.cfg.FlushInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.notify:
+			m.drainReady(ctx)
+		case <-ticker.C:
+			m.drainReady(ctx)
+		}
+	}
+}
+
+func (m *Manager) drainReady(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		batch := m.takeBatch()
+		if len(batch) == 0 {
+			return
+		}
+		m.sendWithRetry(ctx, batch)
+		m.doneInFlight()
+	}
+}
+
+func (m *Manager) sendWithRetry(ctx context.Context, batch []Record) {
+	payload, err := EncodeOTLPBatch(batch)
+	if err != nil {
+		m.logger.Warn("failed to encode runtime logs batch", "error", err)
+		return
+	}
+	backoff := 200 * time.Millisecond
+	for attempt := 1; attempt <= maxSendAttempts; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Encoding", "zstd")
+		req.Header.Set(HeaderMarker, HeaderMarkerValue)
+		if m.cfg.RunnerToken != "" {
+			req.Header.Set("Authorization", "Bearer "+m.cfg.RunnerToken)
+		}
+		resp, err := m.client.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				return
+			}
+			// Permanent 4xx (except 429): drop batch without retrying.
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+				m.logger.Warn("runtime logs batch rejected", "status", resp.StatusCode, "records", len(batch))
+				return
+			}
+		} else if ctx.Err() != nil {
+			return
+		}
+		if attempt < maxSendAttempts {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff *= 2
+		}
+	}
+	m.logger.Warn("dropped runtime logs batch after retries", "records", len(batch))
 }

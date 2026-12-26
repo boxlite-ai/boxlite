@@ -12,28 +12,31 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// OTLP resource and log attribute keys shared with apps/otel-collector.
 const (
+	HeaderMarker       = "X-BoxLite-Logs"
+	HeaderMarkerValue  = "v1"
 	AttrBoxID          = "box.id"
-	AttrLogEpoch       = "box.log.epoch"
-	AttrLogSeq         = "box.log.seq"
 	AttrLogSource      = "box.log.source"
 	AttrLogStream      = "box.log.stream"
 	AttrLogExecutionID = "box.log.execution_id"
-	AttrLogIsPartial   = "box.log.is_partial"
-	AttrLogIsTruncated = "box.log.is_truncated"
-	AttrLogGapReason   = "box.log.gap_reason"
-	AttrDroppedRecords = "box.log.dropped_records"
-	AttrDroppedBytes   = "box.log.dropped_bytes"
-
-	HeaderBoxID    = "X-BoxLite-Box-Id"
-	HeaderLogEpoch = "X-BoxLite-Log-Epoch"
 )
+
+// Record is one assembled runtime log line queued for upload.
+type Record struct {
+	BoxID       string
+	TimestampMS int64
+	Source      string
+	Stream      string
+	ExecutionID string
+	Body        string
+}
+
+func (r Record) approxBytes() int {
+	return len(r.BoxID) + len(r.ExecutionID) + len(r.Body) + 64
+}
 
 type otlpAnyValue struct {
 	StringValue *string `json:"stringValue,omitempty"`
-	IntValue    *string `json:"intValue,omitempty"`
-	BoolValue   *bool   `json:"boolValue,omitempty"`
 }
 
 type otlpKeyValue struct {
@@ -68,15 +71,6 @@ func kvStr(k, v string) otlpKeyValue {
 	return otlpKeyValue{Key: k, Value: otlpAnyValue{StringValue: &v}}
 }
 
-func kvUint(k string, v uint64) otlpKeyValue {
-	s := strconv.FormatUint(v, 10)
-	return otlpKeyValue{Key: k, Value: otlpAnyValue{IntValue: &s}}
-}
-
-func kvBool(k string, v bool) otlpKeyValue {
-	return otlpKeyValue{Key: k, Value: otlpAnyValue{BoolValue: &v}}
-}
-
 var zstdPool = sync.Pool{
 	New: func() any {
 		enc, _ := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
@@ -84,55 +78,36 @@ var zstdPool = sync.Pool{
 	},
 }
 
-// EncodeOTLPBatch encodes a sequenced per-box batch as zstd-compressed OTLP/HTTP JSON.
-func EncodeOTLPBatch(boxID string, epoch uint32, records []SequencedRecord) ([]byte, error) {
-	otlpRecs := make([]otlpLogRecord, 0, len(records))
+// EncodeOTLPBatch encodes a multi-box batch as zstd-compressed OTLP/HTTP JSON.
+func EncodeOTLPBatch(records []Record) ([]byte, error) {
+	byBox := make(map[string][]otlpLogRecord)
+	order := make([]string, 0, 8)
 	for i := range records {
 		r := &records[i]
-		attrs := make([]otlpKeyValue, 0, 10)
-		attrs = append(attrs,
-			kvUint(AttrLogSeq, r.Seq),
-			kvStr(AttrLogSource, r.Entry.Source),
-			kvStr(AttrLogStream, r.Entry.Stream),
-			kvStr(AttrLogExecutionID, r.Entry.ExecutionID),
-			kvBool(AttrLogIsPartial, r.Entry.IsPartial),
-			kvBool(AttrLogIsTruncated, r.Entry.IsTruncated),
-		)
-		if r.Entry.GapReason != "" {
-			attrs = append(attrs, kvStr(AttrLogGapReason, r.Entry.GapReason))
-			if r.Entry.DroppedRecords != nil {
-				attrs = append(attrs, kvUint(AttrDroppedRecords, *r.Entry.DroppedRecords))
-			}
-			if r.Entry.DroppedBytes != nil {
-				attrs = append(attrs, kvUint(AttrDroppedBytes, *r.Entry.DroppedBytes))
-			}
+		if _, ok := byBox[r.BoxID]; !ok {
+			order = append(order, r.BoxID)
 		}
-		body := r.Entry.Body
-		timeNano := strconv.FormatInt(r.Entry.TimestampMS*1_000_000, 10)
-		otlpRecs = append(otlpRecs, otlpLogRecord{
-			TimeUnixNano: timeNano,
+		body := r.Body
+		byBox[r.BoxID] = append(byBox[r.BoxID], otlpLogRecord{
+			TimeUnixNano: strconv.FormatInt(r.TimestampMS*1_000_000, 10),
 			Body:         otlpAnyValue{StringValue: &body},
-			Attributes:   attrs,
+			Attributes: []otlpKeyValue{
+				kvStr(AttrLogSource, r.Source),
+				kvStr(AttrLogStream, r.Stream),
+				kvStr(AttrLogExecutionID, r.ExecutionID),
+			},
 		})
 	}
 
-	req := otlpExportLogsRequest{
-		ResourceLogs: []otlpResourceLogs{
-			{
-				Resource: otlpResource{
-					Attributes: []otlpKeyValue{
-						kvStr(AttrBoxID, boxID),
-						kvUint(AttrLogEpoch, uint64(epoch)),
-					},
-				},
-				ScopeLogs: []otlpScopeLogs{
-					{LogRecords: otlpRecs},
-				},
-			},
-		},
+	rls := make([]otlpResourceLogs, 0, len(order))
+	for _, boxID := range order {
+		rls = append(rls, otlpResourceLogs{
+			Resource:  otlpResource{Attributes: []otlpKeyValue{kvStr(AttrBoxID, boxID)}},
+			ScopeLogs: []otlpScopeLogs{{LogRecords: byBox[boxID]}},
+		})
 	}
 
-	raw, err := json.Marshal(req)
+	raw, err := json.Marshal(otlpExportLogsRequest{ResourceLogs: rls})
 	if err != nil {
 		return nil, err
 	}

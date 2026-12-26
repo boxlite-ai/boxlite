@@ -25,44 +25,33 @@ const schemaSource = [
 ].find((candidate) => existsSync(candidate))
 if (!schemaSource) throw new Error('clickhouse/otel-schema-v0.144.0.sql was not found')
 const schemaTemplate = readFileSync(schemaSource, 'utf8')
+export const boxLogSchema = readFileSync(
+  typeof schemaSource === 'string'
+    ? resolve(dirname(schemaSource), 'box-log.sql')
+    : new URL('box-log.sql', schemaSource),
+  'utf8',
+)
 
 export const OPENAPI_READER_USERNAME = 'otel_openapi_reader'
-export const BOX_LOGS_WRITER_USERNAME = 'box_logs_writer'
-export const BOX_LOGS_READER_USERNAME = 'box_logs_reader'
-
-function resolveClickHouseSql(filename: string) {
-  return typeof schemaSource === 'string' ? resolve(dirname(schemaSource), filename) : new URL(filename, schemaSource)
-}
 
 /** Preserve an existing user's identity; the host substitutes only a SHA-256 hash. */
 export function renderClickHouseLogReaderSql() {
   const username = OPENAPI_READER_USERNAME
-  const source = resolveClickHouseSql('openapi-log-reader.sql')
+  const source =
+    typeof schemaSource === 'string'
+      ? resolve(dirname(schemaSource), 'openapi-log-reader.sql')
+      : new URL('openapi-log-reader.sql', schemaSource)
   return `CREATE USER IF NOT EXISTS "${username}" IDENTIFIED WITH sha256_hash BY '__PASSWORD_SHA256__';
 ALTER USER "${username}" IDENTIFIED WITH sha256_hash BY '__PASSWORD_SHA256__';
 ${readFileSync(source, 'utf8').replaceAll('__LOG_READER__', `"${username}"`).replaceAll('__LOG_READER_PROFILE__', `"${username}_limits"`)}`
 }
 
-export function renderBoxRuntimeSchema() {
-  return readFileSync(resolveClickHouseSql('box-runtime-schema.sql'), 'utf8')
-}
-
-export function renderBoxLogsAccountsSql() {
-  const writer = BOX_LOGS_WRITER_USERNAME
-  const reader = BOX_LOGS_READER_USERNAME
-  const source = resolveClickHouseSql('box-logs-accounts.sql')
-  return `CREATE USER IF NOT EXISTS "${writer}" IDENTIFIED WITH sha256_hash BY '__WRITER_PASSWORD_SHA256__';
-ALTER USER "${writer}" IDENTIFIED WITH sha256_hash BY '__WRITER_PASSWORD_SHA256__';
-CREATE USER IF NOT EXISTS "${reader}" IDENTIFIED WITH sha256_hash BY '__READER_PASSWORD_SHA256__';
-ALTER USER "${reader}" IDENTIFIED WITH sha256_hash BY '__READER_PASSWORD_SHA256__';
-${readFileSync(source, 'utf8')
-  .replaceAll('__BOX_LOGS_WRITER__', `"${writer}"`)
-  .replaceAll('__BOX_LOGS_READER__', `"${reader}"`)
-  .replaceAll('__BOX_LOGS_READER_PROFILE__', `"${reader}_limits"`)}`
+export function renderBaseClickHouseSchema(retentionHours = DEFAULT_CLICKHOUSE_RETENTION_HOURS) {
+  return schemaTemplate.replaceAll('__RETENTION_HOURS__', String(retentionHours))
 }
 
 export function renderClickHouseSchema(retentionHours = DEFAULT_CLICKHOUSE_RETENTION_HOURS) {
-  return schemaTemplate.replaceAll('__RETENTION_HOURS__', String(retentionHours))
+  return renderBaseClickHouseSchema(retentionHours) + '\n' + boxLogSchema
 }
 
 function shellLiteral(value: string) {

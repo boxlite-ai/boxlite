@@ -39,33 +39,20 @@ import (
 
 // RunnerRuntimeLogConfig configures host-side Rust processing for one Box run.
 type RunnerRuntimeLogConfig struct {
-	MainEnabled      bool    `json:"main_enabled"`
-	ExecEnabled      bool    `json:"exec_enabled"`
-	RecordsPerSec    float64 `json:"records_per_sec,omitempty"`
-	RecordsBurst     float64 `json:"records_burst,omitempty"`
-	BytesPerSec      float64 `json:"bytes_per_sec,omitempty"`
-	BytesBurst       float64 `json:"bytes_burst,omitempty"`
-	MaxLineBytes     int     `json:"max_line_bytes,omitempty"`
-	PartialFlushMS   uint64  `json:"partial_flush_ms,omitempty"`
-	BatchFlushMS     uint64  `json:"batch_flush_ms,omitempty"`
-	MaxBatchRecords  int     `json:"max_batch_records,omitempty"`
-	MaxBatchBytes    int     `json:"max_batch_bytes,omitempty"`
-	MainReserveRatio float64 `json:"main_reserve_ratio,omitempty"`
-	MaxStreamStates  int     `json:"max_stream_states,omitempty"`
+	Enabled      bool    `json:"enabled"`
+	BytesPerSec  float64 `json:"bytes_per_sec,omitempty"`
+	BytesBurst   float64 `json:"bytes_burst,omitempty"`
+	MaxLineBytes int     `json:"max_line_bytes,omitempty"`
+	BatchFlushMS uint64  `json:"batch_flush_ms,omitempty"`
 }
 
-// RunnerLogEntry is one assembled log line or structured gap event from Rust.
+// RunnerLogEntry is one assembled log line from Rust.
 type RunnerLogEntry struct {
-	TimestampMS    int64   `json:"timestamp_ms"`
-	Source         string  `json:"source"`
-	Stream         string  `json:"stream"`
-	ExecutionID    string  `json:"execution_id"`
-	Body           string  `json:"body"`
-	IsPartial      bool    `json:"is_partial"`
-	IsTruncated    bool    `json:"is_truncated"`
-	GapReason      string  `json:"gap_reason"`
-	DroppedRecords *uint64 `json:"dropped_records,omitempty"`
-	DroppedBytes   *uint64 `json:"dropped_bytes,omitempty"`
+	TimestampMS int64  `json:"timestamp_ms"`
+	Source      string `json:"source"`
+	Stream      string `json:"stream"`
+	ExecutionID string `json:"execution_id"`
+	Body        string `json:"body"`
 }
 
 // RunnerLogBatch is one processed batch returned by RunnerLogsReader.NextBatch.

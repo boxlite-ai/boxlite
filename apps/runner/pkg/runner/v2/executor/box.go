@@ -74,9 +74,9 @@ func (e *Executor) startBox(ctx context.Context, job *apiclient.Job) (any, error
 	}
 
 	var daemonVersion string
-	if payload.RuntimeLogs != nil {
+	if payload.RuntimeLogsEnabled {
 		if starter, ok := e.backend.(backend.RuntimeLogsStarter); ok {
-			daemonVersion, err = starter.StartWithRuntimeLogs(ctx, job.ResourceId, payload.AuthToken, payload.Metadata, payload.RuntimeLogs)
+			daemonVersion, err = starter.StartWithRuntimeLogs(ctx, job.ResourceId, payload.AuthToken, payload.Metadata, true)
 		} else {
 			daemonVersion, err = e.backend.Start(ctx, job.ResourceId, payload.AuthToken, payload.Metadata)
 		}

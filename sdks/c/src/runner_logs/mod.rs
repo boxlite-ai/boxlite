@@ -86,7 +86,6 @@ fn spawn_consumer(
                 }
                 _ = ticker.tick() => {
                     let now = Instant::now();
-                    processor.tick(now, now_unix_ms());
                     if processor.should_flush_batch(now)
                         && let Some(batch) = processor.take_batch()
                         && tx.send(batch).await.is_err()
@@ -162,13 +161,9 @@ pub unsafe extern "C" fn boxlite_internal_runner_logs_configure(
     let ud = user_data as usize;
 
     handle.tokio_rt.spawn(async move {
-        let sources = cfg.sources();
-        let result = lite
-            .configure_runtime_logs_sources(sources)
-            .await
-            .map(|opt| {
-                opt.map(|logs| OwnedFfiPtr::new(Box::new(spawn_consumer(&tokio_rt, logs, cfg))))
-            });
+        let result = lite.configure_runtime_logs(cfg.enabled).await.map(|opt| {
+            opt.map(|logs| OwnedFfiPtr::new(Box::new(spawn_consumer(&tokio_rt, logs, cfg))))
+        });
         push_event(
             &queue,
             RuntimeEvent::RunnerLogsConfigure {

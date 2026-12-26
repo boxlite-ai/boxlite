@@ -28,13 +28,10 @@ type Config struct {
 	OtelEndpoint                       string        `envconfig:"OTEL_EXPORTER_OTLP_ENDPOINT"`
 	OtelHeaders                        string        `envconfig:"OTEL_EXPORTER_OTLP_HEADERS"`
 	RuntimeLogsCollectorUrl            string        `envconfig:"BOXLITE_RUNTIME_LOGS_COLLECTOR_URL"`
-	RuntimeLogsRecordsPerSec           float64       `envconfig:"BOXLITE_RUNTIME_LOGS_RECORDS_PER_SEC" default:"100"`
-	RuntimeLogsRecordsBurst            float64       `envconfig:"BOXLITE_RUNTIME_LOGS_RECORDS_BURST" default:"500"`
 	RuntimeLogsBytesPerSec             float64       `envconfig:"BOXLITE_RUNTIME_LOGS_BYTES_PER_SEC" default:"131072"`
 	RuntimeLogsBytesBurst              float64       `envconfig:"BOXLITE_RUNTIME_LOGS_BYTES_BURST" default:"524288"`
 	RuntimeLogsMaxLineBytes            int           `envconfig:"BOXLITE_RUNTIME_LOGS_MAX_LINE_BYTES" default:"32768"`
 	RuntimeLogsQueueMaxBytes           int           `envconfig:"BOXLITE_RUNTIME_LOGS_QUEUE_MAX_BYTES" default:"67108864"`
-	RuntimeLogsQueueOrgMaxBytes        int           `envconfig:"BOXLITE_RUNTIME_LOGS_QUEUE_ORG_MAX_BYTES" default:"33554432"`
 	Environment                        string        `envconfig:"ENVIRONMENT"`
 	ContainerRuntime                   string        `envconfig:"CONTAINER_RUNTIME"`
 	ContainerNetwork                   string        `envconfig:"CONTAINER_NETWORK"`

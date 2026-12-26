@@ -48,7 +48,7 @@ type CheckpointRestorer interface {
 	RetireCheckpointTarget(context.Context, string) error
 }
 
-// RuntimeLogsStarter starts a box with a control-plane runtime logs policy and epoch.
+// RuntimeLogsStarter starts a box with control-plane runtime logs enabled.
 type RuntimeLogsStarter interface {
-	StartWithRuntimeLogs(ctx context.Context, boxId string, authToken *string, metadata map[string]string, policy *dto.RuntimeLogsPolicyDTO) (string, error)
+	StartWithRuntimeLogs(ctx context.Context, boxId string, authToken *string, metadata map[string]string, runtimeLogsEnabled bool) (string, error)
 }

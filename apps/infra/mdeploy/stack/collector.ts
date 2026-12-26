@@ -43,23 +43,7 @@ export type CollectorProvider = (request: CollectorRequest) => Collector
 
 /** The ports the collector listens on. The same on both clouds. */
 export const OTLP_HTTP_PORT = 4318
-export const RUNTIME_LOGS_HTTP_PORT = 4319
 export const COLLECTOR_HEALTH_PORT = 13133
-
-export type RuntimeLogsCollectorRequest = {
-  image: $util.Input<string>
-  /** Locked upper bound on writer replicas so total ClickHouse budget stays bounded without Redis. */
-  maxReplicas: number
-  environment: Record<string, $util.Input<string>>
-  secrets: Record<string, $util.Input<string>>
-}
-
-export type RuntimeLogsCollector = {
-  ingestUrl: $util.Output<string>
-  ready: any[]
-}
-
-export type RuntimeLogsCollectorProvider = (request: RuntimeLogsCollectorRequest) => RuntimeLogsCollector
 
 /**
  * The store's name for the key this collector authenticates to the API with.
@@ -88,3 +72,4 @@ export const COLLECTOR_API_KEY_STORE_KEY = 'OTEL_COLLECTOR_API_KEY'
  * perfectly healthy.
  */
 export const COLLECTOR_API_KEY_VARIABLE = 'BOXLITE_API_KEY'
+

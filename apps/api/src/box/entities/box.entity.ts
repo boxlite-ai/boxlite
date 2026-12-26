@@ -114,12 +114,6 @@ export class Box {
   })
   prevRunnerId?: string
 
-  @Column({ name: 'log_epoch', type: 'int', default: 0 })
-  logEpoch = 0
-
-  @Column({ name: 'last_log_runner_id', type: 'uuid', nullable: true })
-  lastLogRunnerId?: string | null
-
   @Column({
     type: 'enum',
     enum: BoxClass,

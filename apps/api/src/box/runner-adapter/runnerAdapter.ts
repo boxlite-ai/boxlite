@@ -12,7 +12,6 @@ import { RunnerAdapterV2 } from './runnerAdapter.v2'
 import { Box } from '../entities/box.entity'
 import { BoxState } from '../enums/box-state.enum'
 import { RunnerServiceInfo } from '../common/runner-service-info'
-import type { RuntimeLogsPolicy } from '../../organization/services/organization.service'
 
 export interface RunnerBoxInfo {
   state: BoxState
@@ -62,14 +61,14 @@ export interface RunnerAdapter {
     metadata?: { [key: string]: string },
     nestedVirtualization?: boolean,
     fenceCommittedSnapshot?: boolean,
-    runtimeLogs?: RuntimeLogsPolicy,
+    runtimeLogsEnabled?: boolean,
   ): Promise<StartBoxResponse | undefined>
   startBox(
     boxId: string,
     authToken: string,
     metadata: Record<string, string>,
     boxSnapshot: Box,
-    runtimeLogs?: RuntimeLogsPolicy,
+    runtimeLogsEnabled?: boolean,
   ): Promise<StartBoxResponse | undefined>
   stopBox(boxId: string, force?: boolean): Promise<void>
   destroyBox(boxId: string, boxSnapshot?: Box): Promise<void>

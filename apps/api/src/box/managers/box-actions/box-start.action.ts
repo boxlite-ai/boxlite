@@ -143,16 +143,15 @@ export class BoxStartAction extends BoxAction {
       runnerAdapter,
       this.configService.getOrThrow('runnerHealthTimeout') * 1000,
     )
-    const runtimeLogs = await this.resolveRuntimeLogsPolicy(box.organizationId)
-    const hasRuntimeLogs = runtimeLogs.mainLogsEnabled || runtimeLogs.execLogsEnabled
+    const runtimeLogsEnabled = await this.resolveRuntimeLogsEnabled(box.organizationId)
     if (fenceCommittedSnapshot) {
-      if (hasRuntimeLogs) {
-        await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, true, runtimeLogs)
+      if (runtimeLogsEnabled) {
+        await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, true, true)
       } else {
         await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, true)
       }
-    } else if (hasRuntimeLogs) {
-      await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, false, runtimeLogs)
+    } else if (runtimeLogsEnabled) {
+      await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization, false, true)
     } else {
       await runnerAdapter.createBox(dispatchBox, image, metadata, nestedVirtualization)
     }
@@ -211,9 +210,9 @@ export class BoxStartAction extends BoxAction {
       throw error
     }
     if (!(await ownsBoxLock(this.redisLockProvider, box.id, context))) return DONT_SYNC_AGAIN
-    const runtimeLogs = await this.resolveRuntimeLogsPolicy(box.organizationId)
-    if (runtimeLogs.mainLogsEnabled || runtimeLogs.execLogsEnabled) {
-      await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, box, runtimeLogs)
+    const runtimeLogsEnabled = await this.resolveRuntimeLogsEnabled(box.organizationId)
+    if (runtimeLogsEnabled) {
+      await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, box, true)
     } else {
       await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, box)
     }
@@ -222,15 +221,15 @@ export class BoxStartAction extends BoxAction {
     return SYNC_AGAIN
   }
 
-  private async resolveRuntimeLogsPolicy(organizationId: string) {
-    if (typeof this.organizationService.readRuntimeLogsPolicy !== 'function') {
-      return { mainLogsEnabled: false, execLogsEnabled: false }
+  private async resolveRuntimeLogsEnabled(organizationId: string): Promise<boolean> {
+    if (typeof this.organizationService.readRuntimeLogsEnabled !== 'function') {
+      return false
     }
     try {
-      return await this.organizationService.readRuntimeLogsPolicy(organizationId)
+      return await this.organizationService.readRuntimeLogsEnabled(organizationId)
     } catch (error) {
-      this.logger.warn(`Failed to read runtime logs policy for org ${organizationId}; defaulting to disabled: ${error}`)
-      return { mainLogsEnabled: false, execLogsEnabled: false }
+      this.logger.warn(`Failed to read runtime logs flag for org ${organizationId}; defaulting to false: ${error}`)
+      return false
     }
   }
 

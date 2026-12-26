@@ -56,7 +56,7 @@ type Client struct {
 	// simply gone, and the control plane re-resolves on the next create.
 	pendingImageReports map[string]PulledImage
 	runtimeLogs         *runtimelogs.Manager
-	pendingLogPolicies  map[string]pendingLogPolicy
+	pendingRuntimeLogs  map[string]bool
 	awsRegion           string
 	awsEndpointUrl      string
 	awsAccessKeyId      string
@@ -113,11 +113,6 @@ type ClientConfig struct {
 	VolumeCleanupDryRun          bool
 	VolumeCleanupExclusionPeriod time.Duration
 	RuntimeLogs                  *runtimelogs.Manager
-}
-
-type pendingLogPolicy struct {
-	orgID  string
-	policy runtimelogs.Policy
 }
 
 // errMissingOutboundPolicy rejects a create or recover request that carries no
@@ -403,7 +398,7 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		boxes:               make(map[string]*boxlite.Box),
 		pendingImageReports: make(map[string]PulledImage),
 		runtimeLogs:         config.RuntimeLogs,
-		pendingLogPolicies:  make(map[string]pendingLogPolicy),
+		pendingRuntimeLogs:  make(map[string]bool),
 		awsRegion:           config.AWSRegion,
 		awsEndpointUrl:      config.AWSEndpointUrl,
 		awsAccessKeyId:      config.AWSAccessKeyId,
@@ -804,21 +799,9 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 	// an error, and the two would disagree with no way to tell which is right.
 	// TestCreateHasNoFallibleStepAfterStart enforces this.
 	skipStart := boxDto.SkipStart != nil && *boxDto.SkipStart
-	orgID := ""
-	if boxDto.OrganizationId != nil {
-		orgID = *boxDto.OrganizationId
-	}
-	var logPolicy runtimelogs.Policy
-	if boxDto.RuntimeLogs != nil {
-		logPolicy = runtimelogs.Policy{
-			MainEnabled: boxDto.RuntimeLogs.MainEnabled,
-			ExecEnabled: boxDto.RuntimeLogs.ExecEnabled,
-			Epoch:       boxDto.RuntimeLogs.Epoch,
-		}
-	}
 	if !skipStart {
 		// Arm opt-in runtime logs before boot; failures degrade cleanly and never fail Create.
-		armedLogs := c.armRuntimeLogsBeforeBoot(ctx, boxDto.Id, orgID, logPolicy, bx)
+		armedLogs := c.armRuntimeLogsBeforeBoot(ctx, boxDto.Id, boxDto.RuntimeLogsEnabled, bx)
 		startSpanCtx, startSpan := otel.Tracer("runner").Start(ctx, "box.start")
 		startSpan.SetAttributes(attribute.String("box_id", boxDto.Id))
 		if err := bx.Start(startSpanCtx); err != nil {
@@ -832,9 +815,9 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		}
 		startSpan.End()
 		c.recordPulledImage(ctx, boxDto.Id, bx)
-	} else if logPolicy.Enabled() {
+	} else if boxDto.RuntimeLogsEnabled {
 		c.mu.Lock()
-		c.pendingLogPolicies[boxDto.Id] = pendingLogPolicy{orgID: orgID, policy: logPolicy}
+		c.pendingRuntimeLogs[boxDto.Id] = true
 		c.mu.Unlock()
 	}
 
@@ -887,11 +870,11 @@ func boxLookupError(err error) error {
 
 // Start starts a stopped box and returns the runtime version.
 func (c *Client) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
-	return c.StartWithRuntimeLogs(ctx, boxId, authToken, metadata, nil)
+	return c.StartWithRuntimeLogs(ctx, boxId, authToken, metadata, false)
 }
 
-// StartWithRuntimeLogs starts a stopped box after arming any authorized runtime logs policy.
-func (c *Client) StartWithRuntimeLogs(ctx context.Context, boxId string, authToken *string, metadata map[string]string, policyDTO *dto.RuntimeLogsPolicyDTO) (string, error) {
+// StartWithRuntimeLogs starts a stopped box after arming opt-in runtime logs when enabled.
+func (c *Client) StartWithRuntimeLogs(ctx context.Context, boxId string, authToken *string, metadata map[string]string, runtimeLogsEnabled bool) (string, error) {
 	// Same boundary check as Create: Start replays the volume mount record
 	// write from metadata and looks the box up by name, so a
 	// traversal-shaped id is rejected before any of that runs.
@@ -920,28 +903,16 @@ func (c *Client) StartWithRuntimeLogs(ctx context.Context, boxId string, authTok
 		return "", err
 	}
 
-	orgID := ""
-	if metadata != nil {
-		orgID = metadata["organizationId"]
-	}
-	var logPolicy runtimelogs.Policy
-	if policyDTO != nil {
-		logPolicy = runtimelogs.Policy{
-			MainEnabled: policyDTO.MainEnabled,
-			ExecEnabled: policyDTO.ExecEnabled,
-			Epoch:       policyDTO.Epoch,
-		}
-	} else {
+	if !runtimeLogsEnabled {
 		c.mu.Lock()
-		if pending, ok := c.pendingLogPolicies[boxId]; ok {
-			delete(c.pendingLogPolicies, boxId)
-			orgID = pending.orgID
-			logPolicy = pending.policy
+		if c.pendingRuntimeLogs[boxId] {
+			delete(c.pendingRuntimeLogs, boxId)
+			runtimeLogsEnabled = true
 		}
 		c.mu.Unlock()
 	}
 
-	armedLogs := c.armRuntimeLogsBeforeBoot(ctx, boxId, orgID, logPolicy, bx)
+	armedLogs := c.armRuntimeLogsBeforeBoot(ctx, boxId, runtimeLogsEnabled, bx)
 	if err := bx.Start(ctx); err != nil {
 		if armedLogs {
 			c.runtimeLogs.DetachBox(boxId)
@@ -954,27 +925,56 @@ func (c *Client) StartWithRuntimeLogs(ctx context.Context, boxId string, authTok
 	return "boxlite", nil
 }
 
-func (c *Client) armRuntimeLogsBeforeBoot(ctx context.Context, boxId, orgID string, policy runtimelogs.Policy, bx *boxlite.Box) bool {
-	if c.runtimeLogs == nil || !c.runtimeLogs.Enabled() || !policy.Enabled() {
+type runnerLogsReaderAdapter struct {
+	inner *boxlite.RunnerLogsReader
+}
+
+func (a *runnerLogsReaderAdapter) NextBatch(ctx context.Context) ([]runtimelogs.Entry, error) {
+	batch, err := a.inner.NextBatch(ctx)
+	if err != nil || batch == nil || len(batch.Entries) == 0 {
+		return nil, err
+	}
+	entries := make([]runtimelogs.Entry, len(batch.Entries))
+	for i, e := range batch.Entries {
+		entries[i] = runtimelogs.Entry{
+			TimestampMS: e.TimestampMS,
+			Source:      e.Source,
+			Stream:      e.Stream,
+			ExecutionID: e.ExecutionID,
+			Body:        e.Body,
+		}
+	}
+	return entries, nil
+}
+
+func (a *runnerLogsReaderAdapter) Close() error { return a.inner.Close() }
+
+func (c *Client) armRuntimeLogsBeforeBoot(ctx context.Context, boxId string, enabled bool, bx *boxlite.Box) bool {
+	if c.runtimeLogs == nil || !c.runtimeLogs.Enabled() || !enabled {
 		return false
 	}
-	if orgID == "" {
-		orgID = "unknown"
-	}
 	c.mu.Lock()
-	delete(c.pendingLogPolicies, boxId)
+	delete(c.pendingRuntimeLogs, boxId)
 	c.mu.Unlock()
 
-	reader, err := bx.RunnerConfigureRuntimeLogs(ctx, c.runtimeLogs.BuildRustConfig(policy))
+	rl := c.runtimeLogs.RateLimitConfig()
+	rustCfg := boxlite.RunnerRuntimeLogConfig{
+		Enabled:      true,
+		BytesPerSec:  rl.BytesPerSec,
+		BytesBurst:   rl.BytesBurst,
+		MaxLineBytes: rl.MaxLineBytes,
+		BatchFlushMS: rl.BatchFlushMS,
+	}
+	reader, err := bx.RunnerConfigureRuntimeLogs(ctx, rustCfg)
 	if err != nil {
 		c.logger.WarnContext(ctx, "failed to configure runtime logs before boot; continuing without logs",
-			"box", boxId, "epoch", policy.Epoch, "error", err)
+			"box", boxId, "error", err)
 		return false
 	}
 	if reader == nil {
 		return false
 	}
-	c.runtimeLogs.AttachReader(boxId, orgID, policy.Epoch, reader)
+	c.runtimeLogs.AttachReader(boxId, &runnerLogsReaderAdapter{inner: reader})
 	return true
 }
 
@@ -1263,15 +1263,15 @@ func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box,
 	if err != nil {
 		return nil, err
 	}
-	// Arm any pending runtime-logs policy before an implicit boot (e.g. Exec/Copy after SkipStart).
+	// Arm any pending runtime-logs flag before an implicit boot (e.g. Exec/Copy after SkipStart).
 	c.mu.Lock()
-	pending, ok := c.pendingLogPolicies[boxId]
-	if ok {
-		delete(c.pendingLogPolicies, boxId)
+	pending := c.pendingRuntimeLogs[boxId]
+	if pending {
+		delete(c.pendingRuntimeLogs, boxId)
 	}
 	c.mu.Unlock()
-	if ok {
-		c.armRuntimeLogsBeforeBoot(ctx, boxId, pending.orgID, pending.policy, bx)
+	if pending {
+		c.armRuntimeLogsBeforeBoot(ctx, boxId, true, bx)
 	}
 	return bx, nil
 }
@@ -1333,7 +1333,7 @@ func (c *Client) forgetBox(boxId string) {
 	bx := c.boxes[boxId]
 	delete(c.boxes, boxId)
 	delete(c.pendingImageReports, boxId)
-	delete(c.pendingLogPolicies, boxId)
+	delete(c.pendingRuntimeLogs, boxId)
 	c.mu.Unlock()
 
 	if c.runtimeLogs != nil {

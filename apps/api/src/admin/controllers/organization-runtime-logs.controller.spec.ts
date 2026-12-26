@@ -9,17 +9,13 @@ import { AdminOrganizationRuntimeLogsController } from './organization-runtime-l
 describe('Admin organization runtime logs HTTP boundary', () => {
   let app: INestApplication
   const id = '00000000-0000-4000-8000-000000000001'
-  const organization = { id, mainLogsEnabled: false, execLogsEnabled: false }
+  const organization = { id, runtimeLogsEnabled: false }
   const service = {
     findOne: jest.fn(async (value) => (value === id ? organization : null)),
-    setRuntimeLogsPolicy: jest.fn(async (_id, next) => {
-      const before = {
-        mainLogsEnabled: organization.mainLogsEnabled,
-        execLogsEnabled: organization.execLogsEnabled,
-      }
-      organization.mainLogsEnabled = next.mainLogsEnabled
-      organization.execLogsEnabled = next.execLogsEnabled
-      return { before, after: { ...next } }
+    setRuntimeLogsEnabled: jest.fn(async (_id, enabled: boolean) => {
+      const before = { runtimeLogsEnabled: organization.runtimeLogsEnabled }
+      organization.runtimeLogsEnabled = enabled
+      return { before, after: { runtimeLogsEnabled: enabled } }
     }),
   }
   let base: string
@@ -54,9 +50,8 @@ describe('Admin organization runtime logs HTTP boundary', () => {
   afterAll(async () => app?.close())
 
   beforeEach(() => {
-    organization.mainLogsEnabled = false
-    organization.execLogsEnabled = false
-    service.setRuntimeLogsPolicy.mockClear()
+    organization.runtimeLogsEnabled = false
+    service.setRuntimeLogsEnabled.mockClear()
   })
 
   const request = (method: string, body?: unknown, role: string | undefined = 'admin', selectedId = id) =>
@@ -66,54 +61,40 @@ describe('Admin organization runtime logs HTTP boundary', () => {
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     })
 
-  it('defaults both flags to false and supports all four combinations for admin', async () => {
-    expect(await (await request('GET')).json()).toEqual({ mainLogsEnabled: false, execLogsEnabled: false })
-    for (const combo of [
-      { mainLogsEnabled: true, execLogsEnabled: false },
-      { mainLogsEnabled: false, execLogsEnabled: true },
-      { mainLogsEnabled: true, execLogsEnabled: true },
-      { mainLogsEnabled: false, execLogsEnabled: false },
-    ]) {
-      const result = await request('PUT', combo)
+  it('defaults to false and toggles cleanly for admin', async () => {
+    expect(await (await request('GET')).json()).toEqual({ runtimeLogsEnabled: false })
+    for (const payload of [{ runtimeLogsEnabled: true }, { runtimeLogsEnabled: false }]) {
+      const result = await request('PUT', payload)
       expect(result.status).toBe(200)
-      expect(await result.json()).toEqual(combo)
-      expect(await (await request('GET')).json()).toEqual(combo)
+      expect(await result.json()).toEqual(payload)
+      expect(await (await request('GET')).json()).toEqual(payload)
     }
   })
 
   it.each(['user', 'proxy', 'runner', 'health-check'])(
-    'denies %s read and write without changing runtime logs policy',
+    'denies %s read and write without changing runtime logs flag',
     async (role) => {
       for (const method of ['GET', 'PUT']) {
         expect(
-          (
-            await request(
-              method,
-              method === 'PUT' ? { mainLogsEnabled: true, execLogsEnabled: false } : undefined,
-              role,
-            )
-          ).status,
+          (await request(method, method === 'PUT' ? { runtimeLogsEnabled: true } : undefined, role)).status,
         ).toBe(403)
       }
-      expect(service.setRuntimeLogsPolicy).not.toHaveBeenCalled()
+      expect(service.setRuntimeLogsEnabled).not.toHaveBeenCalled()
     },
   )
 
   it('denies unauthenticated requests', async () => {
-    expect((await request('PUT', { mainLogsEnabled: true, execLogsEnabled: false }, '')).status).toBe(401)
-    expect(service.setRuntimeLogsPolicy).not.toHaveBeenCalled()
+    expect((await request('PUT', { runtimeLogsEnabled: true }, '')).status).toBe(401)
+    expect(service.setRuntimeLogsEnabled).not.toHaveBeenCalled()
   })
 
-  it.each([
-    {},
-    { mainLogsEnabled: true },
-    { execLogsEnabled: true },
-    { mainLogsEnabled: 'true', execLogsEnabled: false },
-    { mainLogsEnabled: true, execLogsEnabled: false, extra: true },
-  ])('rejects malformed payload %j', async (body) => {
-    expect((await request('PUT', body)).status).toBe(400)
-    expect(service.setRuntimeLogsPolicy).not.toHaveBeenCalled()
-  })
+  it.each([{}, { runtimeLogsEnabled: 'true' }, { runtimeLogsEnabled: true, extra: true }])(
+    'rejects malformed payload %j',
+    async (body) => {
+      expect((await request('PUT', body)).status).toBe(400)
+      expect(service.setRuntimeLogsEnabled).not.toHaveBeenCalled()
+    },
+  )
 
   it('validates UUIDs and returns 404 for unknown organization', async () => {
     expect((await request('GET', undefined, 'admin', 'not-a-uuid')).status).toBe(400)

@@ -43,50 +43,11 @@ pub struct RuntimeLogs {
     inner: Arc<QueueInner>,
 }
 
-/// Response metadata header emitted by guests that enforce `LogRequest` source filters.
-pub const LOG_SOURCE_FILTER_HEADER: &str = "x-boxlite-log-source-filter";
-
-/// Which non-terminal log sources are authorized for one local VM run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RuntimeLogSources {
-    pub main: bool,
-    pub exec: bool,
-}
-
-impl RuntimeLogSources {
-    pub const ALL: Self = Self {
-        main: true,
-        exec: true,
-    };
-    pub const NONE: Self = Self {
-        main: false,
-        exec: false,
-    };
-
-    pub const fn any(self) -> bool {
-        self.main || self.exec
-    }
-
-    pub const fn is_partial(self) -> bool {
-        self.main != self.exec
-    }
-
-    pub const fn admits(self, main: bool) -> bool {
-        if main { self.main } else { self.exec }
-    }
-}
-
 pub(crate) struct LogSender {
     inner: Arc<QueueInner>,
-    sources: RuntimeLogSources,
 }
 
-#[cfg(test)]
 pub(crate) fn channel() -> (LogSender, RuntimeLogs) {
-    channel_with_sources(RuntimeLogSources::ALL)
-}
-
-pub(crate) fn channel_with_sources(sources: RuntimeLogSources) -> (LogSender, RuntimeLogs) {
     let inner = Arc::new(QueueInner {
         state: Mutex::new(QueueState {
             items: VecDeque::with_capacity(HOST_QUEUE_CAPACITY),
@@ -101,7 +62,6 @@ pub(crate) fn channel_with_sources(sources: RuntimeLogSources) -> (LogSender, Ru
     (
         LogSender {
             inner: Arc::clone(&inner),
-            sources,
         },
         RuntimeLogs { inner },
     )
@@ -230,20 +190,6 @@ impl LiteBox {
         &self,
         runtime_logs_enabled: bool,
     ) -> BoxliteResult<Option<RuntimeLogs>> {
-        let sources = if runtime_logs_enabled {
-            RuntimeLogSources::ALL
-        } else {
-            RuntimeLogSources::NONE
-        };
-        self.configure_runtime_logs_sources(sources).await
-    }
-
-    /// Arm one non-terminal output receiver restricted to the authorized sources.
-    #[doc(hidden)]
-    pub async fn configure_runtime_logs_sources(
-        &self,
-        sources: RuntimeLogSources,
-    ) -> BoxliteResult<Option<RuntimeLogs>> {
         let local = self
             .box_backend
             .clone()
@@ -258,7 +204,7 @@ impl LiteBox {
                     ));
                 }
                 let mut pending = local.pending_logs.lock();
-                if !sources.any() {
+                if !runtime_logs_enabled {
                     if let Some(sender) = pending.take() {
                         sender.mark_clean_close();
                     }
@@ -269,7 +215,7 @@ impl LiteBox {
                         "runtime logs already configured".into(),
                     ));
                 }
-                let (tx, rx) = channel_with_sources(sources);
+                let (tx, rx) = channel();
                 *pending = Some(tx);
                 Ok(Some(rx))
             })
@@ -280,42 +226,23 @@ impl LiteBox {
 /// Registration precedes Bootstrap, which can start init in the same RPC.
 /// Transport shutdown, independent of the ordinary stop token, owns the reader.
 pub(crate) async fn subscribe(session: &GuestSession, tx: LogSender) {
-    let sources = tx.sources;
-    if !sources.any() {
-        tx.mark_clean_close();
-        return;
-    }
     let (requests, rx) = mpsc::channel(LOG_REQUEST_CHANNEL_CAPACITY);
     let open = async {
         let mut client = ExecutionClient::new(session.log_channel().await?);
         requests
-            .try_send(LogRequest {
-                acknowledge: false,
-                exclude_main: !sources.main,
-                exclude_exec: !sources.exec,
-            })
+            .try_send(LogRequest { acknowledge: false })
             .expect("empty request stream");
-        let response = client
+        client
             .subscribe_logs(ReceiverStream::new(rx))
             .await
+            .map(|r| r.into_inner())
             .map_err(|status| {
                 if status.code() == tonic::Code::Unimplemented {
                     BoxliteError::Unsupported("guest lacks runtime logs".into())
                 } else {
                     status.into()
                 }
-            })?;
-        let supports_filter = response
-            .metadata()
-            .get(LOG_SOURCE_FILTER_HEADER)
-            .and_then(|v| v.to_str().ok())
-            == Some("1");
-        if sources.is_partial() && !supports_filter {
-            return Err(BoxliteError::Unsupported(
-                "guest lacks runtime log source filtering".into(),
-            ));
-        }
-        Ok(response.into_inner())
+            })
     };
     let result = tokio::time::timeout(SUBSCRIBE_OPEN_TIMEOUT, open)
         .await
@@ -339,25 +266,13 @@ pub(crate) async fn subscribe(session: &GuestSession, tx: LogSender) {
             };
             match message {
                 Ok(Some(frame)) if matches!(frame.event, Some(LogRecord::Drained(true))) => {
-                    let _ = requests
-                        .send(LogRequest {
-                            acknowledge: true,
-                            exclude_main: false,
-                            exclude_exec: false,
-                        })
-                        .await;
+                    let _ = requests.send(LogRequest { acknowledge: true }).await;
                     // Keep the request stream alive until the peer consumes the ACK.
                     let _ = tokio::time::timeout(DRAIN_ACK_WAIT_TIMEOUT, stream.message()).await;
                     tx.mark_clean_close();
                     return;
                 }
                 Ok(Some(frame)) => {
-                    // Defense in depth: never surface frames from unauthorized sources.
-                    if matches!(frame.event, Some(LogRecord::Output(_) | LogRecord::Exit(_)))
-                        && !sources.admits(frame.main)
-                    {
-                        continue;
-                    }
                     if !tx.push(Ok(frame)) {
                         return;
                     }

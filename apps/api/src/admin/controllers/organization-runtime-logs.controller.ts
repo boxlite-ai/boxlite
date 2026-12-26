@@ -42,26 +42,19 @@ export class AdminOrganizationRuntimeLogsController {
   async get(@Param('organizationId', ParseUUIDPipe) id: string): Promise<AdminOrganizationRuntimeLogsDto> {
     const organization = await this.organizations.findOne(id)
     if (!organization) throw new NotFoundException('Organization not found')
-    return {
-      mainLogsEnabled: organization.mainLogsEnabled === true,
-      execLogsEnabled: organization.execLogsEnabled === true,
-    }
+    return { runtimeLogsEnabled: organization.runtimeLogsEnabled === true }
   }
 
   @Put()
   @ApiBody({
     schema: {
       type: 'object',
-      required: ['mainLogsEnabled', 'execLogsEnabled'],
+      required: ['runtimeLogsEnabled'],
       additionalProperties: false,
       properties: {
-        mainLogsEnabled: {
+        runtimeLogsEnabled: {
           type: 'boolean',
-          description: 'Collect non-TTY main process runtime logs for new boots in this organization.',
-        },
-        execLogsEnabled: {
-          type: 'boolean',
-          description: 'Collect non-TTY exec and SSH command runtime logs for new boots in this organization.',
+          description: 'Collect non-TTY runtime logs for new boots in this organization.',
         },
       },
     },
@@ -83,10 +76,7 @@ export class AdminOrganizationRuntimeLogsController {
     @Body() body: AdminOrganizationRuntimeLogsDto,
     @Req() request: Request,
   ): Promise<AdminOrganizationRuntimeLogsDto> {
-    const change = await this.organizations.setRuntimeLogsPolicy(id, {
-      mainLogsEnabled: body.mainLogsEnabled,
-      execLogsEnabled: body.execLogsEnabled,
-    })
+    const change = await this.organizations.setRuntimeLogsEnabled(id, body.runtimeLogsEnabled)
     request[AUDIT_RESULT_METADATA] = change
     return change.after
   }

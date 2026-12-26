@@ -459,11 +459,9 @@ export class BoxService {
       : Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
     const nestedPromise = this.organizationService.isNestedVirtualizationEnabled(organization.id)
     const runtimeLogsPromise =
-      typeof this.organizationService.getRuntimeLogsPolicy === 'function'
-        ? this.organizationService
-            .getRuntimeLogsPolicy(organization.id)
-            .catch(() => ({ mainLogsEnabled: false, execLogsEnabled: false }))
-        : Promise.resolve({ mainLogsEnabled: false, execLogsEnabled: false })
+      typeof this.organizationService.isRuntimeLogsEnabled === 'function'
+        ? this.organizationService.isRuntimeLogsEnabled(organization.id).catch(() => false)
+        : Promise.resolve(false)
     const regionPromise = this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
     const limitsPromise = speculative
       ? Promise.resolve(null)
@@ -479,12 +477,10 @@ export class BoxService {
     if (admission.status === 'rejected') throw admission.reason
     const maxCreatedBoxes = admission.value
     if (nested.status === 'rejected') throw nested.reason
-    const runtimeLogsPolicy =
-      runtimeLogs.status === 'fulfilled' ? runtimeLogs.value : { mainLogsEnabled: false, execLogsEnabled: false }
+    const runtimeLogsEnabled = runtimeLogs.status === 'fulfilled' ? runtimeLogs.value : false
     organization = Object.assign(Object.create(Object.getPrototypeOf(organization)) as Organization, organization, {
       nestedVirtualizationEnabled: nested.value,
-      mainLogsEnabled: runtimeLogsPolicy.mainLogsEnabled,
-      execLogsEnabled: runtimeLogsPolicy.execLogsEnabled,
+      runtimeLogsEnabled,
     })
     const outboundEnabled = createBoxDto.outboundEnabled ?? !organization.boxLimitedNetworkEgress
     if (hasDisabledOutboundRules(outboundEnabled ? 'enabled' : 'disabled', createBoxDto.outboundAllowNet)) {

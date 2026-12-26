@@ -107,21 +107,20 @@ func run() int {
 		defer telemetry.ShutdownTracer(logger, tp)
 	}
 
+	runtimeLogsEndpoint := cfg.RuntimeLogsCollectorUrl
+	if runtimeLogsEndpoint == "" {
+		runtimeLogsEndpoint = cfg.OtelEndpoint
+	}
 	var runtimeLogsManager *runtimelogs.Manager
-	if cfg.RuntimeLogsCollectorUrl != "" {
+	if runtimeLogsEndpoint != "" {
 		runtimeLogsManager = runtimelogs.NewManager(ctx, runtimelogs.ManagerConfig{
-			CollectorEndpoint: cfg.RuntimeLogsCollectorUrl,
+			CollectorEndpoint: runtimeLogsEndpoint,
 			RunnerToken:       cfg.ApiToken,
-			Queue: runtimelogs.QueueConfig{
-				MaxTotalBytes: cfg.RuntimeLogsQueueMaxBytes,
-				MaxOrgBytes:   cfg.RuntimeLogsQueueOrgMaxBytes,
-			},
-			RateLimit: boxlite.RunnerRuntimeLogConfig{
-				RecordsPerSec: cfg.RuntimeLogsRecordsPerSec,
-				RecordsBurst:  cfg.RuntimeLogsRecordsBurst,
-				BytesPerSec:   cfg.RuntimeLogsBytesPerSec,
-				BytesBurst:    cfg.RuntimeLogsBytesBurst,
-				MaxLineBytes:  cfg.RuntimeLogsMaxLineBytes,
+			MaxQueueBytes:     cfg.RuntimeLogsQueueMaxBytes,
+			RateLimit: runtimelogs.RateLimitConfig{
+				BytesPerSec:  cfg.RuntimeLogsBytesPerSec,
+				BytesBurst:   cfg.RuntimeLogsBytesBurst,
+				MaxLineBytes: cfg.RuntimeLogsMaxLineBytes,
 			},
 			Logger: logger,
 		})

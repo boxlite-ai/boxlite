@@ -5,20 +5,18 @@ use tokio_stream::wrappers::ReceiverStream;
 #[tokio::test]
 async fn admission_is_opt_in_and_excludes_terminal_and_helper_sessions() {
     let logs = Logs::default();
-    assert!(logs.reader(false, None, true).is_none());
-    let stream = logs
-        .subscribe(stream::pending(), LogSourceFilter::default())
-        .unwrap();
+    assert!(logs.reader(false, None).is_none());
+    let stream = logs.subscribe(stream::pending()).unwrap();
     assert!(
-        matches!(logs.subscribe(stream::pending(), LogSourceFilter::default()), Err(e) if e.code()==tonic::Code::AlreadyExists)
+        matches!(logs.subscribe(stream::pending()), Err(e) if e.code()==tonic::Code::AlreadyExists)
     );
-    assert!(logs.reader(false, None, true).is_some());
+    assert!(logs.reader(false, None).is_some());
     let exec = SshWorkload::Exec {
         command: "true".into(),
     };
-    assert!(logs.reader(false, Some(&exec), false).is_some());
-    assert!(logs.reader(true, Some(&exec), false).is_none());
-    assert!(logs.reader(true, None, true).is_none());
+    assert!(logs.reader(false, Some(&exec)).is_some());
+    assert!(logs.reader(true, Some(&exec)).is_none());
+    assert!(logs.reader(true, None).is_none());
     for helper in [
         SshWorkload::Shell,
         SshWorkload::Sftp,
@@ -30,80 +28,22 @@ async fn admission_is_opt_in_and_excludes_terminal_and_helper_sessions() {
             ingress: "127.0.0.1:1".parse().unwrap(),
         },
     ] {
-        assert!(logs.reader(false, Some(&helper), false).is_none());
+        assert!(logs.reader(false, Some(&helper)).is_none());
     }
     drop(stream);
-    assert!(logs.reader(false, None, true).is_none());
-}
-
-#[tokio::test]
-async fn source_filter_gates_readers_before_capacity_budget() {
-    let exec = SshWorkload::Exec {
-        command: "echo hi".into(),
-    };
-
-    // Reject both disabled.
-    let logs = Logs::default();
-    assert!(matches!(
-        logs.subscribe(
-            stream::pending(),
-            LogSourceFilter {
-                main: false,
-                exec: false,
-            },
-        ),
-        Err(e) if e.code() == tonic::Code::InvalidArgument
-    ));
-
-    // main-only: admits main, rejects exec + SSH exec without incrementing skipped.
-    let logs = Logs::default();
-    let mut stream = logs
-        .subscribe(
-            stream::pending(),
-            LogSourceFilter {
-                main: true,
-                exec: false,
-            },
-        )
-        .unwrap();
-    assert!(logs.reader(false, None, true).is_some());
-    assert!(logs.reader(false, None, false).is_none());
-    assert!(logs.reader(false, Some(&exec), false).is_none());
-    let ((), drained) = tokio::join!(logs.finish(), async {
-        let ev = stream.next().await.unwrap().unwrap().event;
-        drop(stream);
-        ev
-    });
-    assert_eq!(drained, Some(Event::Drained(true)));
-
-    // exec-only: rejects main, admits non-TTY exec and SSH exec.
-    let logs = Logs::default();
-    let _stream = logs
-        .subscribe(
-            stream::pending(),
-            LogSourceFilter {
-                main: false,
-                exec: true,
-            },
-        )
-        .unwrap();
-    assert!(logs.reader(false, None, true).is_none());
-    assert!(logs.reader(false, None, false).is_some());
-    assert!(logs.reader(false, Some(&exec), false).is_some());
+    assert!(logs.reader(false, None).is_none());
 }
 
 #[tokio::test]
 async fn drain_waits_for_readers_then_for_acknowledgement() {
     let logs = Logs::default();
     let (tx, rx) = mpsc::channel(1);
-    let mut stream = logs
-        .subscribe(ReceiverStream::new(rx), LogSourceFilter::default())
-        .unwrap();
-    let reader = logs.reader(false, None, true).unwrap();
+    let mut stream = logs.subscribe(ReceiverStream::new(rx)).unwrap();
+    let reader = logs.reader(false, None).unwrap();
     let finish = logs.finish();
     tokio::pin!(finish);
     assert!(futures::poll!(&mut finish).is_pending());
-    assert!(logs.reader(false, None, true).is_none());
+    assert!(logs.reader(false, None).is_none());
     assert!(futures::poll!(stream.next()).is_pending());
     drop(reader);
     assert_eq!(
@@ -111,12 +51,7 @@ async fn drain_waits_for_readers_then_for_acknowledgement() {
         Some(Event::Drained(true))
     );
     assert!(futures::poll!(&mut finish).is_pending());
-    tx.send(Ok(LogRequest {
-        acknowledge: true,
-        ..Default::default()
-    }))
-    .await
-    .unwrap();
+    tx.send(Ok(LogRequest { acknowledge: true })).await.unwrap();
     assert!(stream.next().await.is_none());
     assert!(futures::poll!(&mut finish).is_ready());
 }
@@ -130,9 +65,7 @@ async fn concurrent_finish_callers_share_the_same_handoff_completion() {
 
     let logs = Logs::default();
     let (tx, rx) = mpsc::channel(1);
-    let mut stream = logs
-        .subscribe(ReceiverStream::new(rx), LogSourceFilter::default())
-        .unwrap();
+    let mut stream = logs.subscribe(ReceiverStream::new(rx)).unwrap();
 
     let first = logs.finish();
     let second = logs.finish();
@@ -147,12 +80,7 @@ async fn concurrent_finish_callers_share_the_same_handoff_completion() {
     );
     assert!(futures::poll!(&mut second).is_pending());
 
-    tx.send(Ok(LogRequest {
-        acknowledge: true,
-        ..Default::default()
-    }))
-    .await
-    .unwrap();
+    tx.send(Ok(LogRequest { acknowledge: true })).await.unwrap();
     assert!(stream.next().await.is_none());
     assert!(futures::poll!(&mut first).is_ready());
     assert!(futures::poll!(&mut second).is_ready());
@@ -161,15 +89,11 @@ async fn concurrent_finish_callers_share_the_same_handoff_completion() {
 #[tokio::test]
 async fn reader_limit_reports_skipped_executions_and_returns_capacity() {
     let logs = Logs::default();
-    let mut stream = logs
-        .subscribe(stream::pending(), LogSourceFilter::default())
-        .unwrap();
-    let readers: Vec<_> = (0..64)
-        .map(|_| logs.reader(false, None, false).unwrap())
-        .collect();
-    assert!(logs.reader(false, None, false).is_none());
+    let mut stream = logs.subscribe(stream::pending()).unwrap();
+    let readers: Vec<_> = (0..64).map(|_| logs.reader(false, None).unwrap()).collect();
+    assert!(logs.reader(false, None).is_none());
     drop(readers);
-    assert!(logs.reader(false, None, false).is_some());
+    assert!(logs.reader(false, None).is_some());
     let ((), events) = tokio::join!(logs.finish(), async {
         let skipped = stream.next().await.unwrap().unwrap().event;
         drop(stream);
@@ -181,9 +105,7 @@ async fn reader_limit_reports_skipped_executions_and_returns_capacity() {
 #[tokio::test]
 async fn unresponsive_log_observer_cannot_hold_shutdown_open() {
     let logs = Logs::default();
-    let mut observer = logs
-        .subscribe(stream::pending(), LogSourceFilter::default())
-        .unwrap();
+    let mut observer = logs.subscribe(stream::pending()).unwrap();
     tokio::time::timeout(Duration::from_secs(4), logs.finish())
         .await
         .expect("guest must give up on an unresponsive observer");
@@ -207,10 +129,8 @@ async fn shutdown_drains_wakes_log_reader_and_unblocks_finish() {
 
     let logs = Logs::default();
     let (ack_tx, ack_rx) = mpsc::channel(1);
-    let mut stream = logs
-        .subscribe(ReceiverStream::new(ack_rx), LogSourceFilter::default())
-        .unwrap();
-    let reader = logs.reader(false, None, false).unwrap();
+    let mut stream = logs.subscribe(ReceiverStream::new(ack_rx)).unwrap();
+    let reader = logs.reader(false, None).unwrap();
     reader.follow_with_grace(
         state.clone(),
         "stuck-pipe".into(),
@@ -240,10 +160,7 @@ async fn shutdown_drains_wakes_log_reader_and_unblocks_finish() {
         tokio::join!(logs.finish(), async {
             let ev = stream.next().await.unwrap().unwrap().event;
             ack_tx
-                .send(Ok(LogRequest {
-                    acknowledge: true,
-                    ..Default::default()
-                }))
+                .send(Ok(LogRequest { acknowledge: true }))
                 .await
                 .unwrap();
             assert!(stream.next().await.is_none());
@@ -269,10 +186,8 @@ async fn exited_process_with_inherited_open_pipe_emits_exit_after_grace() {
 
     let logs = Logs::default();
     let (ack_tx, ack_rx) = mpsc::channel(1);
-    let mut stream = logs
-        .subscribe(ReceiverStream::new(ack_rx), LogSourceFilter::default())
-        .unwrap();
-    let reader = logs.reader(false, None, false).unwrap();
+    let mut stream = logs.subscribe(ReceiverStream::new(ack_rx)).unwrap();
+    let reader = logs.reader(false, None).unwrap();
     reader.follow_with_grace(
         state,
         "orphan-pipe".into(),
@@ -299,10 +214,7 @@ async fn exited_process_with_inherited_open_pipe_emits_exit_after_grace() {
         tokio::join!(logs.finish(), async {
             let ev = stream.next().await.unwrap().unwrap().event;
             ack_tx
-                .send(Ok(LogRequest {
-                    acknowledge: true,
-                    ..Default::default()
-                }))
+                .send(Ok(LogRequest { acknowledge: true }))
                 .await
                 .unwrap();
             assert!(stream.next().await.is_none());
@@ -318,18 +230,13 @@ async fn exited_process_with_inherited_open_pipe_emits_exit_after_grace() {
 async fn subscribe_rejects_observer_while_finishing() {
     let logs = Logs::default();
     let (_tx, rx) = mpsc::channel(1);
-    let _stream = logs
-        .subscribe(ReceiverStream::new(rx), LogSourceFilter::default())
-        .unwrap();
+    let _stream = logs.subscribe(ReceiverStream::new(rx)).unwrap();
 
     let finish = logs.finish();
     tokio::pin!(finish);
     assert!(futures::poll!(&mut finish).is_pending());
 
-    let err = logs
-        .subscribe(stream::pending(), LogSourceFilter::default())
-        .err()
-        .unwrap();
+    let err = logs.subscribe(stream::pending()).err().unwrap();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition);
 }
 
@@ -352,10 +259,8 @@ async fn follow_streams_stdout_and_stderr_then_emits_clean_exit_on_eof() {
     let state = ExecutionState::new_for_test(handle, ExitSlot::settled(ExitStatus::Code(0)));
 
     let logs = Logs::default();
-    let mut stream = logs
-        .subscribe(stream::pending(), LogSourceFilter::default())
-        .unwrap();
-    let reader = logs.reader(false, None, false).unwrap();
+    let mut stream = logs.subscribe(stream::pending()).unwrap();
+    let reader = logs.reader(false, None).unwrap();
     reader.follow(state, "clean-exec".into(), false, Instant::now());
 
     let mut out_bytes = Vec::new();

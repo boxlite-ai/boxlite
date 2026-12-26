@@ -7,18 +7,18 @@ exporters:
   - gomod: github.com/boxlite-ai/otel-collector/exporter v0.0.1
     name: boxliteexporter
     path: otel-collector/exporter
-  - gomod: go.opentelemetry.io/collector/exporter/nopexporter v0.144.0
   - gomod: go.opentelemetry.io/collector/exporter/otlphttpexporter v0.144.0
   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/clickhouseexporter v0.144.0
     name: clickhouse
 
 receivers:
   - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.144.0
-  - gomod: github.com/boxlite-ai/otel-collector/runtimelogs v0.0.1
-    name: boxliteruntimelogs
-    path: otel-collector/runtimelogs
 
 processors:
+  - gomod: github.com/boxlite-ai/otel-collector/exporter v0.0.1
+    import: github.com/boxlite-ai/otel-collector/exporter/boxlogs
+    name: boxlogs
+    path: otel-collector/exporter
   - gomod: go.opentelemetry.io/collector/processor/batchprocessor v0.144.0
   - gomod: go.opentelemetry.io/collector/processor/memorylimiterprocessor v0.144.0
 

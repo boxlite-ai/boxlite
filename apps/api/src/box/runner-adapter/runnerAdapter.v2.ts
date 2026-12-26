@@ -11,7 +11,6 @@ import { SecretCredentialService } from '../services/secret-credential.service'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, IsNull, EntityManager } from 'typeorm'
 import { RunnerAdapter, RunnerInfo, RunnerBoxInfo, StartBoxResponse } from './runnerAdapter'
-import type { RuntimeLogsPolicy } from '../../organization/services/organization.service'
 import { Runner } from '../entities/runner.entity'
 import { Box } from '../entities/box.entity'
 import { memoryGiBOf } from '../utils/memory-allocation'
@@ -251,19 +250,16 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     payload: Record<string, any>,
     direct: boolean,
     fenceCommittedSnapshot: boolean,
-    allocateLogEpoch = false,
   ): Promise<Job> {
     if (fenceCommittedSnapshot) {
       return this.jobService.createJob(manager, JobType.CREATE_BOX, this.runner.id, ResourceType.BOX, box.id, payload, {
         ...(direct ? { direct: true } : {}),
-        ...(allocateLogEpoch ? { allocateLogEpoch: true } : {}),
         boxSnapshot: box,
       })
     }
-    if (direct || allocateLogEpoch) {
+    if (direct) {
       return this.jobService.createJob(manager, JobType.CREATE_BOX, this.runner.id, ResourceType.BOX, box.id, payload, {
-        ...(direct ? { direct: true } : {}),
-        ...(allocateLogEpoch ? { allocateLogEpoch: true } : {}),
+        direct: true,
       })
     }
     return this.jobService.createJob(manager, JobType.CREATE_BOX, this.runner.id, ResourceType.BOX, box.id, payload)
@@ -465,7 +461,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     metadata?: { [key: string]: string },
     nestedVirtualization = false,
     fenceCommittedSnapshot = false,
-    runtimeLogs?: RuntimeLogsPolicy,
+    runtimeLogsEnabled = false,
   ): Promise<StartBoxResponse | undefined> {
     if (!image) {
       throw new Error(`Box ${box.id} has no image; cannot create on runner`)
@@ -484,19 +480,10 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     }
 
     await this.assertFilestoreVolumeSupport(box)
-    const runtimeLogsEnabled = Boolean(runtimeLogs?.mainLogsEnabled || runtimeLogs?.execLogsEnabled)
     const payload = {
       id: box.id,
       ...(nestedVirtualization ? { nestedVirtualization: true } : {}),
-      ...(runtimeLogsEnabled
-        ? {
-            runtimeLogs: {
-              mainEnabled: runtimeLogs?.mainLogsEnabled === true,
-              execEnabled: runtimeLogs?.execLogsEnabled === true,
-              epoch: 0,
-            },
-          }
-        : {}),
+      ...(runtimeLogsEnabled ? { runtimeLogsEnabled: true } : {}),
       image,
       osUser: box.osUser,
       cpuQuota: box.cpu,
@@ -537,14 +524,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
           },
           manager,
         )
-        return this.createCreateBoxJob(
-          manager,
-          box,
-          { ...payload, secretCredential },
-          direct,
-          fenceCommittedSnapshot,
-          runtimeLogsEnabled,
-        )
+        return this.createCreateBoxJob(manager, box, { ...payload, secretCredential }, direct, fenceCommittedSnapshot)
       })
       if (direct) {
         await this.dispatchDirectCreate(job)
@@ -552,7 +532,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
         await this.jobService.notifyRunner(job.runnerId, job.id)
       }
     } else {
-      const job = await this.createCreateBoxJob(null, box, payload, direct, fenceCommittedSnapshot, runtimeLogsEnabled)
+      const job = await this.createCreateBoxJob(null, box, payload, direct, fenceCommittedSnapshot)
       if (direct) await this.dispatchDirectCreate(job)
     }
 
@@ -567,9 +547,8 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     authToken: string,
     metadata: Record<string, string>,
     boxSnapshot: Box,
-    runtimeLogs?: RuntimeLogsPolicy,
+    runtimeLogsEnabled = false,
   ): Promise<StartBoxResponse | undefined> {
-    const runtimeLogsEnabled = Boolean(runtimeLogs?.mainLogsEnabled || runtimeLogs?.execLogsEnabled)
     await this.jobService.createJob(
       null,
       JobType.START_BOX,
@@ -579,20 +558,9 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       {
         authToken,
         metadata,
-        ...(runtimeLogsEnabled
-          ? {
-              runtimeLogs: {
-                mainEnabled: runtimeLogs?.mainLogsEnabled === true,
-                execEnabled: runtimeLogs?.execLogsEnabled === true,
-                epoch: 0,
-              },
-            }
-          : {}),
+        ...(runtimeLogsEnabled ? { runtimeLogsEnabled: true } : {}),
       },
-      {
-        boxSnapshot,
-        ...(runtimeLogsEnabled ? { allocateLogEpoch: true } : {}),
-      },
+      { boxSnapshot },
     )
     return undefined
   }
