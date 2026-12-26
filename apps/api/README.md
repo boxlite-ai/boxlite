@@ -427,6 +427,7 @@ person through `McpDispatcher`, so quotas, billing, permissions and audit apply.
 Who can do what:
 
 - **Sharing:** members share the Box, like every other one. `GET /v1/{org}/agents` names the account only to the person who started the agent.
+- **Lost key:** `key_revoked` in that list is `true` once the Box's [key](#agent-model-relay) is deleted. The agent then has to be started again, even if the account is connected again.
 - **API keys:** they cannot start an agent, because that would spend the person's connected account.
 - **Repository settings:** OpenCode ignores a repository's own settings and plugins, which could send the Box's key elsewhere. It still reads its `AGENTS.md`.
 - **Analytics:** the job's calls have `client.source` `dashboard`, not `mcp`.

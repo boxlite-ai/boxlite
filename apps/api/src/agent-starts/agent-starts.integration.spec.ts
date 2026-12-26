@@ -116,6 +116,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     await db.query(`CREATE TABLE box (id varchar PRIMARY KEY, "organizationId" uuid, name text,
       state text DEFAULT 'started', "desiredState" text DEFAULT 'started')`)
     await db.query('INSERT INTO organization VALUES ($1)', [org])
+    await db.query('CREATE TABLE agent_model_key (box_id varchar PRIMARY KEY REFERENCES box(id) ON DELETE CASCADE)')
     const runner = db.createQueryRunner()
     await new AgentConsole1798000000000().up(runner)
     await new AddAgentStart1798210800000().up(runner)
@@ -242,6 +243,25 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     expect(await list('ben')).toEqual([
       expect.objectContaining({ box_id: 'box-1', repository: task.repository, account: null }),
     ])
+  })
+
+  it('tells every member when the key of an agent is gone', async () => {
+    await ended((await service.start(ana, task)).id)
+    await db.query(`INSERT INTO agent_model_key VALUES ('box-1')`)
+    await db.query(`INSERT INTO box (id, "organizationId", name) VALUES ('own', $1, 'own')`, [org])
+    await db.query(
+      `INSERT INTO console_agent (org_id, box_id, agent_id, provider, created_by) VALUES ($1, 'own', 'a', 'codex', 'ana')`,
+      [org],
+    )
+    const revoked = async (userId: string) =>
+      Object.fromEntries(
+        (await new AgentIndex(db).list(org, userId)).items.map((item) => [item.box_id, item.key_revoked]),
+      )
+    // An agent someone set up in a Box never had a key.
+    expect(await revoked('ana')).toEqual({ 'box-1': false, own: false })
+    await db.query('DELETE FROM agent_model_key')
+    expect(await revoked('ana')).toEqual({ 'box-1': true, own: false })
+    expect(await revoked('ben')).toEqual({ 'box-1': true, own: false })
   })
 
   it('makes nothing without the address of the relay, or with agents turned off', async () => {
