@@ -86,7 +86,10 @@ export class AccountFactsService {
       return { claimed: false }
     }
     try {
-      const facts = await beforeDeadline(this.consent.withFreeSqlSlot(() => this.read(userId)), deadlineAt)
+      const facts = await beforeDeadline(
+        this.consent.withFreeSqlSlot(() => this.read(userId)),
+        deadlineAt,
+      )
       if (facts !== deadlineElapsed && facts) return { claimed: true, facts }
     } catch {
       // Release after delivery, so a later event tries again.

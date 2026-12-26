@@ -2,7 +2,7 @@
 import type Redis from 'ioredis'
 import type { DataSource } from 'typeorm'
 import type { TypedConfigService } from '../../config/typed-config.service'
-import { AccountFacts, AccountFactsService, accountFactsKey } from './account-facts.service'
+import { AccountFactsService, accountFactsKey } from './account-facts.service'
 import { AnalyticsConsentService } from './analytics-consent.service'
 
 const accountRow = {
@@ -106,7 +106,7 @@ describe('AccountFactsService', () => {
     const facts = new AccountFactsService(db, redis as unknown as Redis, freeSlotConsent())
     let settle!: (accepted: boolean) => void
     const deliver = jest.fn(
-      (_facts?: AccountFacts) =>
+      () =>
         new Promise<boolean>((resolve) => {
           settle = resolve
         }),
@@ -149,7 +149,7 @@ describe('AccountFactsService', () => {
     jest.spyOn(redis, 'set').mockImplementation(() => new Promise<string | null>(() => {}))
     const { db, query } = makeDb()
     const facts = new AccountFactsService(db, redis as unknown as Redis, freeSlotConsent())
-    const deliver = jest.fn(async (_facts?: AccountFacts) => true)
+    const deliver = jest.fn(async () => true)
     const started = Date.now()
     await facts.attach('ana', deliver)
     const elapsed = Date.now() - started
@@ -164,7 +164,7 @@ describe('AccountFactsService', () => {
     const query = jest.fn(() => new Promise<never>(() => {}))
     const db = { query, options: { extra: { max: 10 } } } as unknown as DataSource
     const facts = new AccountFactsService(db, redis as unknown as Redis, freeSlotConsent())
-    const deliver = jest.fn(async (_facts?: AccountFacts) => true)
+    const deliver = jest.fn(async () => true)
     const started = Date.now()
     await facts.attach('ana', deliver)
     const elapsed = Date.now() - started
@@ -183,7 +183,7 @@ describe('AccountFactsService', () => {
     let releaseSlot!: () => void
     const occupied = consent.withSqlSlot(() => new Promise<void>((resolve) => (releaseSlot = resolve)))
     const facts = new AccountFactsService(db, redis as unknown as Redis, consent)
-    const deliver = jest.fn(async (_facts?: AccountFacts) => true)
+    const deliver = jest.fn(async () => true)
     await facts.attach('ana', deliver)
     expect(deliver).toHaveBeenCalledWith(undefined)
     const factsReads = () => query.mock.calls.filter(([sql]) => String(sql).includes('"emailVerified"')).length
@@ -194,7 +194,7 @@ describe('AccountFactsService', () => {
     await new Promise<void>((resolve) => setImmediate(resolve))
     expect(factsReads()).toBe(0)
 
-    const next = jest.fn(async (_facts?: AccountFacts) => true)
+    const next = jest.fn(async () => true)
     await facts.attach('ana', next)
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ email: 'ana@example.test' }))
     expect(factsReads()).toBe(1)
@@ -210,9 +210,7 @@ describe('cached consent Redis read', () => {
     const consent = new AnalyticsConsentService(db, redis as unknown as Redis, consentConfig)
     const send = jest.fn(async () => {})
     const started = Date.now()
-    await expect(
-      consent.dispatch({ users: ['member'], organizations: [] }, new Date(), send),
-    ).resolves.toBe(true)
+    await expect(consent.dispatch({ users: ['member'], organizations: [] }, new Date(), send)).resolves.toBe(true)
     const elapsed = Date.now() - started
     expect(send).toHaveBeenCalledTimes(1)
     expect(get).toHaveBeenCalledTimes(1)
