@@ -1,7 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { cn } from '@/lib/utils'
 import { AsciiButton } from './ascii'
-import { secretPresets, type SecretTemplate } from './secretPresets'
+import { commonPresets, secretPresets, type SecretTemplate } from './secretPresets'
 import { ChevronRight, LockKeyhole } from './ui/icon'
 
 export function SecretIcon({ template }: { template: SecretTemplate }) {
@@ -15,19 +15,28 @@ export function SecretIcon({ template }: { template: SecretTemplate }) {
 interface Props {
   search?: string
   onSelect: (choice: SecretTemplate) => void
+  onBrowse?: () => void
 }
 
-export function SecretTemplates({ search = '', onSelect }: Props) {
+export function SecretTemplates({ search = '', onSelect, onBrowse }: Props) {
   const query = search.trim().toLowerCase()
-  const matches = secretPresets.filter(({ name, host }) => name.includes(query) || host.includes(query))
-  const choices: SecretTemplate[] = [...matches, 'custom']
+  const matches = onBrowse
+    ? commonPresets
+    : secretPresets.filter(({ name, provider, host, service }) =>
+        [name, provider, host, service].some((term) => term?.toLowerCase().includes(query)),
+      )
+  const choices: SecretTemplate[] = ['custom', ...matches]
   return (
     <div className="grid w-full min-w-0 max-w-2xl gap-2.5 sm:grid-cols-2">
-      {!matches.length && <p role="status">No matching providers.</p>}
+      {!matches.length && (
+        <p role="status" className="col-span-full text-center text-muted-foreground">
+          No matching providers.
+        </p>
+      )}
       {choices.map((choice) => {
         const custom = choice === 'custom'
         const title = custom ? 'Custom secret' : choice.provider
-        const detail = custom ? 'Set your own hosts and headers' : choice.host
+        const detail = custom ? 'Set your own hosts and headers' : (choice.service ?? choice.host)
         return (
           <AsciiButton
             key={title}
@@ -46,6 +55,11 @@ export function SecretTemplates({ search = '', onSelect }: Props) {
           </AsciiButton>
         )
       })}
+      {onBrowse && (
+        <AsciiButton variant="quiet" className="col-span-full" onClick={onBrowse}>
+          Browse all {secretPresets.length} providers <ChevronRight aria-hidden />
+        </AsciiButton>
+      )}
     </div>
   )
 }

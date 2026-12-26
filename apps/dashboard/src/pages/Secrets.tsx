@@ -155,7 +155,7 @@ function OrganizationSecrets({ org, canRead, canWrite, canCreateBox }: Access) {
                 icon={<LockKeyhole />}
                 description={showTemplates ? 'Choose where your Boxes can use an API key or token.' : undefined}
               >
-                {showTemplates && <SecretTemplates onSelect={openCreate} />}
+                {showTemplates && <SecretTemplates onSelect={openCreate} onBrowse={() => openCreate()} />}
               </ResourceEmptyState>
             </div>
           )}
