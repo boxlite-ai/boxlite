@@ -50,7 +50,7 @@ impl Scheduler {
                 runner: host.id,
                 process: host.process,
                 stream: host.position.stream_epoch,
-                ledger: host.ledger,
+                ledger: host.position.ledger_epoch,
                 acked_before: host.position.acked_seq,
                 revision: 0,
                 heartbeat: 0,

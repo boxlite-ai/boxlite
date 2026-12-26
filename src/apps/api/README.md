@@ -87,8 +87,9 @@ compute while that state still says `running`.
    `cp_database::Database` and one shared `Arc<cp_valkey::Valkey>` per process.
 2. Implement [`Access`](src/app/boxes.rs) for authentication, permissions
    and inventory. In `verify_runner`, validate the VM proof, approved plan,
-   disk, address, hardware and capabilities. Return the verified project,
-   zone, instance ID, disk reference and control decision. Keep the local
+   image digest, disk, address, hardware and capabilities. Return the verified
+   project, zone, instance ID, disk reference, expected executable digest
+   (`binary_digest`) and control decision. Keep the local
    control listener and cache private.
 3. Construct `Boxes::new(settings, db, cache, access)`. All pods sharing a
    pool must agree on environment, region, required capabilities, commitment
@@ -105,13 +106,26 @@ compute while that state still says `running`.
 
 | Hash | Writer | What to check |
 | --- | --- | --- |
-| [Registration](src/store/runner/registration.rs) | API | `runner_id` derives from the environment, project, zone and VM instance ID. The record binds the disk, `runner_process_id`, route and control revision. The proof stays out of Redis. |
-| [Snapshot](../runner/src/next/heartbeat.rs) | Runner | `runner_process_id` identifies the sender. `acked_seq` is the last acknowledgement the Runner has seen. |
+| [Registration](src/store/runner/registration.rs) | API | `runner_id` derives from the environment, project, zone and VM instance ID. Each process binds its boot counter, disk, digests, wire formats, route and control revision. The proof stays out of Redis. |
+| [Snapshot](../runner/src/next/heartbeat.rs) | Runner | `sampled_through` identifies the load measurement. `event_seq` identifies the allocation reading. `acked_seq` is the last acknowledgement the Runner has seen. |
 | [Ledger](src/store/events.lua) | API | `applied_through` tracks contiguous events. `applied_snapshot_seq` and `sampled_through` identify the last accepted physical sample, when available. |
 
-Only a newer heartbeat from the registered process can [renew the route](src/store/route.lua).
-The deadline is 60 seconds after sampling. After expiry the host needs
-identity verification and a fresh heartbeat before it can receive work.
+The [Native records](../crates/contracts/src/redis/native.rs) require
+`dispatch-v1`, `prost-v1` and an approved binary digest. Retries keep
+the same boot counter.
+
+A new process on the same VM and disk must have a higher `boot_seq`.
+It inherits the contiguous journal position and control fence and
+supplies its own first sample.
+
+Only a newer heartbeat from the registered process and epochs can
+[renew the route](src/store/route.lua). The heartbeat and snapshot share
+one sequence, sampling time and deadline, at most 60 seconds after sampling.
+After expiry the host needs identity verification and a fresh heartbeat.
+
+The reservation script rechecks the selected host and can adopt a newer
+eligible sample in the same slot. A missing control acknowledgement, a
+sample ahead of the ledger or an expired route blocks Create and Start.
 
 The [regional catalog](src/store/catalog.rs) checks the published config
 version every ten seconds with staggered starts. A malformed or older
@@ -120,7 +134,7 @@ cannot place Create or Start. Stop and Delete can still release resources.
 Each binding records its policy version. The [host script](src/store/bind.lua)
 rejects stale policy and control versions.
 
-### Stop and resume placement
+### Stop, resume and retire
 
 1. Implement `Access::authorize_drain` to verify the plan and VM. Resume
    requires cancellation of the original plan and no unresolved deletion.
@@ -130,12 +144,29 @@ rejects stale policy and control versions.
    same change after an interrupted delivery.
 3. Treat the returned revision as publication. Only the Runner can confirm
    application through a matching `applied_control_rev`.
+4. Implement `Access::verify_retirement` using the plan's verified inventory,
+   session and usage records. Reject missing evidence.
+5. Pass the plan and confirmed stop revision to
+   [`Boxes::retire_runner`](src/app/boxes/retirement.rs). Retain that revision
+   on retries. The first successful call publishes a higher revision and
+   returns `None`.
+6. Retry until a fresh `retired` sample matches that decision. The receipt
+   identifies the process, plan and sample checked. The Autoscaler owns
+   the separate cloud deletion decision.
+
+The API checks the primary for owners and pending intents, queries the
+Runner for instances, cleanup and unconfirmed results, and checks the
+final capacity prefix. A stopped Box with a retained disk blocks retirement.
 
 ### Account for samples
 
-Create holds only compute, so `held_disk_bytes` stays zero. The first
-OCCUPY adds `allocated_disk_bytes`. Stop retains it, Start reuses it and
-the disk RELEASE subtracts it once.
+Only CPU and memory consume logical capacity. The ledger's disk counters
+stay zero. A per-Box balance proves disk retention across Stop and Start
+and validates the final release.
+
+For ranking, divide measured usage by
+physical capacity. A fresh sample can update the mounted disk size without
+changing VM identity or compute capacity.
 
 The [sample calculation](src/store/sample.lua) keeps open Create holds and
 live compute allocations accepted after the sample cut. For example, if
@@ -144,13 +175,14 @@ cores in `held_estimate`. The event acknowledgement stays at 2. A sample
 ahead of the ledger waits for contiguous events. A new process must supply
 its own sample before the API publishes estimates again.
 
-Keep this pool isolated from the [Autoscaler reader](../autoscaler/src/valkey_source.rs).
-The native Runner omits the boot counter, artifact digests, supported wire
-formats, sample cut and control acknowledgement. The API leaves unverified
-sample fields absent. The [ledger tests](../tests/tests/box_lifecycle/ledger.rs)
-supply controlled samples. Native scheduling still uses the current Runner
-heartbeat and logical ledger. Strict sample and control acknowledgement
-checks for new dispatch remain open.
+Registration, Submit, Poll and capacity replies bind each acknowledgement
+to `ledger_epoch` and `stream_epoch`. Heartbeats never advance this prefix.
+
+The [Native integration tests](../tests/tests/box_lifecycle/native.rs) send
+old acknowledgements over TCP, check SQLite journal retention and run the
+[Autoscaler reader](../autoscaler/src/valkey_source.rs) against the API and
+Runner hashes. The [ledger tests](../tests/tests/box_lifecycle/ledger.rs)
+inject controlled cutoffs, invalid samples and disk growth.
 
 ## Scheduling and recovery
 

@@ -24,9 +24,7 @@ async fn runner() -> Test<Rig> {
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn registration_retry_returns_the_stored_drain_decision() -> Test {
     let rig = runner().await?;
-    let mut registration = rig.inventory.runner.clone();
-    registration.runner_process_id = rig.runner.process_id().into();
-    registration.stream_epoch = rig.runner.progress().stream_epoch;
+    let registration = rig.registration();
     let key = Key::Registration(&registration.runner_id).name(&rig.cfg.environment)?;
     let mut db = rig.redis.clone();
     db.hset_multiple::<_, _, _, ()>(&key, &[("control_rev", 7), ("draining", 1)])
@@ -43,6 +41,7 @@ async fn registration_retry_returns_the_stored_drain_decision() -> Test {
     let Some(Reply::RegisterRunner(reply)) = reply.msg else {
         panic!("valid registration retry rejected");
     };
+    assert_eq!(reply.position.unwrap().ledger_epoch, rig.cfg.ledger_epoch);
     let control = reply.control.unwrap();
     assert_eq!(control.control_version, 7);
     assert!(control.draining);

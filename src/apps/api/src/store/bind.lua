@@ -1,6 +1,6 @@
 -- A newer row can still qualify. Recheck the current host before writing.
 -- Close also leaves a tombstone if recovery won the race before reservation.
-local reg, hb, ledger, attempt = unpack(KEYS)
+local reg, hb, ledger, attempt, uncovered = unpack(KEYS)
 local command, process, stream, epoch, rev, heartbeat, now, org, box, kind, hold, token, cpu, mem, disk, id, owner, run = unpack(ARGV)
 local cpu_bps, mem_bps = tonumber(ARGV[19]), tonumber(ARGV[20])
 local ack = ARGV[25]
@@ -34,7 +34,8 @@ if command == 'close' then
     return {1,0}
 end
 if state then return {1,ack} end
-if get(reg,'runner_process_id') ~= process or get(ledger,'runner_process_id') ~= process then return {0,0} end
+if get(reg,'runner_process_id') ~= process or get(ledger,'runner_process_id') ~= process
+    or get(reg,'retiring') ~= '0' then return {0,0} end
 if kind == 'Create' or kind == 'Start' then
     local minimum, required, runner, region = unpack(ARGV,21)
     local function uint(k,f)
@@ -46,30 +47,26 @@ if kind == 'Create' or kind == 'Start' then
     end
     local revision, current = uint(ledger,'revision'), uint(hb,'heartbeat_seq')
     local through, seen = uint(ledger,'applied_through'), uint(hb,'acked_seq')
+    local version = uint(ledger,'policy_version')
     if not revision or revision < tonumber(rev) or not current or current < tonumber(heartbeat)
         or not through or through < tonumber(ack) or not seen or seen > through
         or get(reg,'tag') ~= 'default'
-        or get(reg,'draining') ~= '0' or get(reg,'retiring') ~= '0'
+        or get(reg,'draining') ~= '0'
         or get(reg,'control_rev') ~= control or control == '0'
-        or policy == '0' or (get(ledger,'policy_version') and
-            (not uint(ledger,'policy_version') or uint(ledger,'policy_version') > tonumber(policy)))
-        or get(hb,'draining') ~= '0' or get(hb,'retiring') ~= '0'
+        or not version or version == 0 or version > tonumber(policy)
+        or get(hb,'draining') ~= '0' or get(hb,'retiring') ~= '0' or get(hb,'retired') ~= '0'
         or get(hb,'accepting_'..string.lower(kind)) ~= '1'
     then return {0,0} end
     if get(ledger,'runner_id') ~= runner or get(ledger,'region_id') ~= region
-        or route(reg,hb,process,stream,runner,region,tonumber(now)) == 0 then return {0,0} end
+        or route(reg,hb,process,stream,runner,region,epoch,tonumber(now)) == 0
+        or not adopt(reg,hb,ledger,uncovered,runner,process,epoch,stream,region,get(hb,'heartbeat_seq'),now,policy)
+    then return {0,0} end
 
     local function array(encoded)
         local ok, items = pcall(cjson.decode,encoded)
         if ok and type(items) == 'table' then return items end
         return {}
     end
-    local healthy = {}
-    for _,service in ipairs(array(get(hb,'service_health'))) do
-        if type(service) == 'table' and type(service.service_name) == 'string'
-            and service.healthy == true then healthy[service.service_name] = true end
-    end
-    if not healthy.runtime or not healthy.disk then return {0,0} end
     local caps = get(reg,'capabilities')
     if not caps or caps ~= get(hb,'capabilities') then return {0,0} end
     local supported = {}
@@ -94,8 +91,9 @@ if kind == 'Create' or kind == 'Start' then
     local mem_usage = usage('mem_mib',tonumber(mem),mem_bps)
     if not cpu_usage or not mem_usage then return {0,0} end
     if kind == 'Create' then
-        local score = host_score(uint(hb,'cpu_util_pct'), uint(hb,'mem_util_pct'),
-            uint(hb,'disk_used_bytes'), uint(hb,'disk_total_bytes'), uint(hb,'cpu_load_avg'),
+        local score = host_score(uint(hb,'usage_cpu_milli') / uint(hb,'physical_cpu_milli'),
+            uint(hb,'usage_mem_mib') / uint(hb,'physical_mem_mib'),
+            uint(hb,'usage_disk_bytes'), uint(hb,'physical_disk_bytes'), uint(hb,'cpu_load_avg'),
             cpu_usage, mem_usage, uint(ledger,'holds'))
         if not score or score < tonumber(minimum) then return {0,0} end
     end

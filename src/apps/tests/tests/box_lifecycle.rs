@@ -6,6 +6,8 @@ mod expiry;
 mod intent;
 #[path = "box_lifecycle/ledger.rs"]
 mod ledger;
+#[path = "box_lifecycle/native.rs"]
+mod native;
 #[path = "box_lifecycle/overcommit.rs"]
 mod overcommit;
 #[path = "box_lifecycle/queue.rs"]
@@ -58,8 +60,8 @@ async fn create_stop_start_delete_uses_one_journal_and_one_owner() -> Test {
     assert_eq!(ledger["held_cpu_milli"], "0");
     assert_eq!(ledger["allocated_cpu_milli"], "2000");
     assert_eq!(ledger["allocated_mem_mib"], "4096");
-    let disk = (20_u64 << 30).to_string();
-    assert_eq!(ledger.get("allocated_disk_bytes"), Some(&disk));
+    assert_eq!(rig.runner.progress().allocated.disk_bytes, 20 << 30);
+    assert_eq!(ledger["allocated_disk_bytes"], "0");
     assert_eq!(ledger["held_disk_bytes"], "0");
     assert_eq!(ledger["applied_through"], "1");
     let record = || {
@@ -87,7 +89,7 @@ async fn create_stop_start_delete_uses_one_journal_and_one_owner() -> Test {
     assert_eq!(stopped["status"], "stopped");
     let ledger = rig.ledger().await?;
     assert_eq!(ledger["allocated_cpu_milli"], "0");
-    assert_eq!(ledger["allocated_disk_bytes"], disk);
+    assert_eq!(ledger["allocated_disk_bytes"], "0");
     assert_eq!(rig.runner.progress().allocated.disk_bytes, 20 << 30);
     assert_eq!(
         record().await?,
@@ -95,7 +97,7 @@ async fn create_stop_start_delete_uses_one_journal_and_one_owner() -> Test {
     );
     let restarted = response(rig.post(&format!("/{id}/start")), 200).await?;
     assert_eq!(restarted["status"], "running");
-    assert_eq!(rig.ledger().await?["allocated_disk_bytes"], disk);
+    assert_eq!(rig.ledger().await?["allocated_disk_bytes"], "0");
     assert_eq!(
         record().await?,
         ("STARTED".to_owned(), 3, 2, instance.clone())
@@ -563,23 +565,13 @@ async fn registration_and_capacity_reports_are_fenced_and_ordered() -> Test {
         CapacityEvent, CapacityEventKind, ControlPlaneRequest, ReportCapacityEventsRequest,
         control_plane_request::Msg as Q, control_plane_response::Msg as R,
     };
-    let rig = Rig::start(
-        Resources {
-            cpu_milli: 4000,
-            mem_mib: 8192,
-            disk_bytes: 8 << 30,
-        },
-        Duration::from_secs(4),
-    )
-    .await?;
+    let rig = ledger::controlled().await?;
     let peer = cp_rpc::DispatchClient::<ControlPlaneRequest>::new(
         rig.control.addr(),
         rig.cfg.rpc.clone(),
     )?;
     let call = |q| peer.call(ControlPlaneRequest { msg: Some(q) });
-    let mut registration = rig.inventory.runner.clone();
-    registration.runner_process_id = rig.runner.process_id().into();
-    registration.stream_epoch = rig.runner.progress().stream_epoch;
+    let mut registration = rig.registration();
     let reg_key = || cp_contracts::redis::Key::Registration(&registration.runner_id);
     let reg = rig.fields(reg_key()).await?;
     assert_eq!(reg.get("runner_id"), Some(&registration.runner_id));
@@ -598,6 +590,10 @@ async fn registration_and_capacity_reports_are_fenced_and_ordered() -> Test {
     );
     assert_eq!(reg["runtime_version"], registration.runtime_version);
     assert_eq!(reg["rpc_version"], registration.protocol_version);
+    assert_eq!(reg["image_digest"], registration.image_digest);
+    assert_eq!(reg["binary_digest"], registration.binary_digest);
+    assert_eq!(reg["boot_seq"], "1");
+    assert_eq!(reg["supported_wire_formats"], r#"["prost-v1"]"#);
     let ledger = rig.ledger().await?;
     assert_eq!(ledger["runner_id"], registration.runner_id);
     assert_eq!(ledger["runner_process_id"], registration.runner_process_id);
@@ -616,7 +612,11 @@ async fn registration_and_capacity_reports_are_fenced_and_ordered() -> Test {
         Some(R::Error(_))
     ));
     let first = response(rig.post("").json(&json!({"image":"alpine"})), 201).await?;
-    let ledger = rig.ledger().await?;
+    let occupied = rig.runner.progress();
+    ledger::publish(&rig, 100, occupied).await?;
+    let mut ledger = ledger::adopted(&rig, 100).await?;
+    assert_eq!(ledger["sampled_through"], "1");
+    assert_eq!(ledger["allocated_cpu_milli"], "1000");
     let (operation_id, hold_id, attempt_no): (String, String, u32) = rig.sqlite()?.query_row(
         "SELECT operation_id,hold_id,accepted_attempt_no FROM operation WHERE kind='CREATE'",
         [],
@@ -645,20 +645,56 @@ async fn registration_and_capacity_reports_are_fenced_and_ordered() -> Test {
             events: vec![e],
         })
     };
+    // A key in the right slot is insufficient if its record describes another host.
+    let mut cache = rig.redis.clone();
+    let ledger_key =
+        cp_contracts::redis::Key::Ledger(&registration.runner_id).name(&rig.cfg.environment)?;
+    for field in ["runner_id", "region_id"] {
+        redis::cmd("HSET")
+            .arg(&ledger_key)
+            .arg(field)
+            .arg("wrong")
+            .query_async::<()>(&mut cache)
+            .await?;
+        assert!(
+            matches!(
+                call(report(event.clone(), &registration.runner_process_id))
+                    .await?
+                    .msg,
+                Some(R::Error(_))
+            ),
+            "acknowledged another host's {field}"
+        );
+        redis::cmd("HSET")
+            .arg(&ledger_key)
+            .arg(field)
+            .arg(&ledger[field])
+            .query_async::<()>(&mut cache)
+            .await?;
+    }
     let mut gap = event.clone();
     gap.event_seq = 3;
     gap.kind = CapacityEventKind::Release as i32;
     let mut spoof = gap.clone();
     spoof.event_seq = 2;
     spoof.operation_id = Uuid::new_v4().to_string();
-    for e in [event.clone(), gap, spoof] {
+    for (seq, e) in (101..).zip([event.clone(), gap, spoof]) {
+        ledger::publish(&rig, seq, occupied).await?;
         let Some(R::ReportCapacityEvents(reply)) =
             call(report(e, &registration.runner_process_id)).await?.msg
         else {
             panic!("missing ack")
         };
-        assert_eq!(reply.position.unwrap().acked_seq, 1);
-        assert_eq!(rig.ledger().await?, ledger);
+        let ack = reply.position.unwrap();
+        assert_eq!(ack.acked_seq, 1);
+        assert_eq!(ack.ledger_epoch, rig.cfg.ledger_epoch);
+        assert_eq!(ack.stream_epoch, registration.stream_epoch);
+        // Each heartbeat advances the sample and revision once. Replays,
+        // gaps and unrelated operations must leave every other field intact.
+        let revision = ledger["revision"].parse::<u64>()?;
+        ledger.insert("revision".into(), (revision + 1).to_string());
+        ledger.insert("applied_snapshot_seq".into(), seq.to_string());
+        assert_eq!(ledger::adopted(&rig, seq).await?, ledger);
     }
     assert!(matches!(
         call(report(event.clone(), "previous")).await?.msg,
@@ -684,6 +720,7 @@ async fn registration_and_capacity_reports_are_fenced_and_ordered() -> Test {
     assert_eq!(rig.ledger().await?["allocated_cpu_milli"], "1000");
     let mut next = registration.clone();
     next.runner_process_id = Uuid::new_v4().to_string();
+    next.boot_seq += 1;
     next.event_seq = 3;
     let Some(R::RegisterRunner(accepted)) = call(Q::RegisterRunner(next)).await?.msg else {
         panic!("restart rejected")

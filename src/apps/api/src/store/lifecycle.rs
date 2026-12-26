@@ -80,6 +80,20 @@ impl LifecycleStore {
         self.writer.close().await;
     }
 
+    /// Even a stopped Box can retain its disk and a pending owner transition.
+    pub async fn has_dependents(&self, runner: &str) -> ResultOf<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM box_lifecycle b WHERE b.runner_id=$1::text::uuid
+             AND (b.state NOT IN ('DESTROYED','FAILED') OR EXISTS (
+                SELECT FROM box_lifecycle_intent i WHERE i.org_id=b.org_id AND i.box_id=b.box_id
+                  AND i.target_version IS NOT NULL AND i.terminal IS NULL)))",
+        )
+        .bind(runner)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(|_| UNAVAILABLE)
+    }
+
     pub async fn read(&self, org: &str, id: &str) -> ResultOf<Option<Owner>> {
         let row = sqlx::query(
             "SELECT operation_id, runner_id::text, instance_id, box_version, owner_version, run_epoch, state,

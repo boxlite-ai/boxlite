@@ -67,7 +67,14 @@ mod tests {
             let mem_usage = n as f64 / 100.;
             let holds = n % 6;
             input.push(serde_json::json!([
-                cpu, mem, disk, 100, load, cpu_usage, mem_usage, holds
+                pressure.cpu,
+                pressure.memory,
+                disk,
+                100,
+                load,
+                cpu_usage,
+                mem_usage,
+                holds
             ]));
             expected.push(pressure.score(cpu_usage, mem_usage, holds));
         }
