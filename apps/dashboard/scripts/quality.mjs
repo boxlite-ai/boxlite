@@ -185,6 +185,19 @@ async function checkSidebar(browser) {
     const hide = page.getByRole('button', { name: 'Hide sidebar' })
     assert.ok(await navigation.isVisible(), 'Short desktop windows must keep the sidebar')
     await checkManagement()
+    const failures = []
+    const current = navigation.locator('a[aria-current="page"]')
+    const selection = await current.evaluate((el) => getComputedStyle(el).backgroundColor)
+    const last = navigation.getByRole('link').last()
+    await last.scrollIntoViewIfNeeded()
+    await hide.click()
+    await show.click()
+    const visible = await last.evaluate((link) => {
+      const bounds = link.closest('nav').getBoundingClientRect()
+      const row = link.getBoundingClientRect()
+      return row.top >= bounds.top && row.bottom <= bounds.bottom
+    })
+    if (!visible) failures.push('Reopening the sidebar lost the last link')
     await page.getByRole('button', { name: /Open profile menu/ }).scrollIntoViewIfNeeded()
     assert.ok(await hide.evaluate((button) => button.getBoundingClientRect().top >= 0), 'Sidebar button scrolled away')
     await hide.click()
@@ -196,12 +209,36 @@ async function checkSidebar(browser) {
       await page.setViewportSize({ width, height: 360 })
       await show.click()
       await checkManagement()
+      await page.keyboard.press('Tab')
+      const first = navigation.getByRole('link').first()
+      await first.focus()
+      const focusFits = await first.evaluate((link) => {
+        const style = getComputedStyle(link)
+        const edge = link.getBoundingClientRect().top - parseFloat(style.outlineWidth) - parseFloat(style.outlineOffset)
+        return (
+          link.matches(':focus-visible') &&
+          style.outlineStyle !== 'none' &&
+          edge >= link.closest('nav').getBoundingClientRect().top
+        )
+      })
+      if (!focusFits) failures.push(`Clipped drawer focus at ${width}px`)
+      const other = navigation.getByRole('link', { name: 'Checkpoints' })
+      await other.hover()
+      const hover = await other.evaluate((el) => {
+        for (const animation of el.getAnimations()) animation.finish()
+        return getComputedStyle(el).backgroundColor
+      })
+      const selected = await current.evaluate((el) => getComputedStyle(el).backgroundColor)
+      if (selected !== selection || selected === hover) failures.push(`Inconsistent drawer selection at ${width}px`)
+      const close = await drawer.getByRole('button', { name: 'Close', exact: true }).boundingBox()
+      if (close.width < 44 || close.height < 44) failures.push(`Small drawer close button at ${width}px`)
       await drawer.getByRole('link', { name: /^Billing,/ }).scrollIntoViewIfNeeded()
       await checkAccessibility(page, 'sidebar-' + width)
       await page.keyboard.press('Escape')
       await drawer.waitFor({ state: 'hidden' })
       await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === 'Show sidebar')
     }
+    assert.deepEqual(failures, [])
     await show.click()
     await drawer.waitFor()
     await page.setViewportSize({ width: 1024, height: 360 })
