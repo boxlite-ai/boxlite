@@ -563,7 +563,7 @@ async fn remote_agent_reads_state_items_and_list() {
         }
     });
     let rest_box = Arc::new(rest_box_for(port, "remote-box"));
-    let agents = crate::Agents::new(rest_box.clone(), rest_box);
+    let agents = crate::Agents::new(rest_box.clone(), rest_box, &Default::default());
     let agent = agents.get("ses_test").await.unwrap();
 
     let state = agent.get_state().await.unwrap();

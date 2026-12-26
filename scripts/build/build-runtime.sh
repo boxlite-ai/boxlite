@@ -428,12 +428,6 @@ assemble_runtime() {
     cp "$SHIM_BINARY" "$RUNTIME_LIBS_DIR/"
     echo "✓"
 
-    local uploader_profile=debug
-    if [ "$PROFILE" = "release" ]; then
-        uploader_profile=telemetry
-    fi
-    cp "$PROJECT_ROOT/target/$uploader_profile/boxlite-telemetry-upload" "$RUNTIME_LIBS_DIR/"
-
     print_step "Copying boxlite-guest... "
     cp "$GUEST_BINARY" "$RUNTIME_LIBS_DIR/"
     echo "✓"
