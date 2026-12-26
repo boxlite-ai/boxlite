@@ -2465,7 +2465,7 @@ When a status read fails, the agent stays in its last known group until a read w
 - A reply appears while the agent writes it. The saved copy replaces it once the reply is complete.
 - A message that cannot be sent returns to the message field.
 - **Terminal** and **Preview** stay open while you switch views.
-- Codex has no queue and never asks for approval, so its commands run without one in its workspace sandbox.
+- Codex has no queue and never asks for approval, so its commands run without one, with [every right of the Box user](../../docs/reference/agents.md#what-a-codex-agent-can-do-in-its-box).
 - Codex does not save a reply you stop. It stays on the page until the next turn or a reload.
 
 ### When a Box stops

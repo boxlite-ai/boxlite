@@ -5,7 +5,10 @@ mod common;
 
 use std::time::Duration;
 
-use boxlite::agents::{AgentTurnStatus, AgentWaitOptions};
+use boxlite::agents::{
+    Agent, AgentItem, AgentItemKind, AgentItemStatus, AgentPageOptions, AgentStatus, AgentToolKind,
+    AgentTurnStatus, AgentWaitOptions,
+};
 use boxlite::runtime::options::{BoxOptions, RootfsSpec, VolumeSpec};
 use boxlite::{BoxCommand, BoxliteOptions, BoxliteRuntime, LiteBox};
 use futures::StreamExt;
@@ -25,7 +28,7 @@ if [ "$1" = hosted ]; then
     test "$(readlink "/proc/$(cat "$CODEX_HOME/boxlite.pid")/exe" || :)" != /opt/boxlite/agents/codex/bin/codex
   fi
 else
-  test "$(/opt/test/codex --version)" = 'codex-cli 0.177.4'
+  test "$(/opt/test/bin/codex --version)" = 'codex-cli 0.177.4'
   if touch /opt/test/write-test 2>/dev/null; then exit 1; fi
 fi
 mkdir -p "$CODEX_HOME"
@@ -48,7 +51,7 @@ cat > /tmp/provider.py <<'PROVIDER'
 PROVIDER
 python3 /tmp/provider.py </dev/null >/tmp/provider.log 2>&1 &
 if [ "$1" = hosted ]; then exit 0; fi
-/opt/test/codex app-server --listen ws://0.0.0.0:47098 --ws-auth capability-token \
+/opt/test/bin/codex app-server --listen ws://0.0.0.0:47098 --ws-auth capability-token \
   --ws-token-file "$CODEX_HOME/boxlite.token" </dev/null >/tmp/server.log 2>&1 &
 python - <<'PY'
 import time, urllib.request
@@ -76,13 +79,10 @@ PY
 #[ignore = "requires a VM and BOXLITE_TEST_CODEX_BINARY, run make test:integration:codex"]
 async fn codex_over_tunnel_streams_and_recovers_the_same_turn() {
     let home = common::home::PerTestBoxHome::new();
-    let release = tempfile::tempdir().unwrap();
-    std::fs::copy(
-        std::env::var("BOXLITE_TEST_CODEX_BINARY").unwrap(),
-        release.path().join("codex"),
-    )
-    .unwrap();
-    let mut volume = VolumeSpec::bind_mount(release.path().to_str().unwrap(), "/opt/test");
+    let binary = std::path::PathBuf::from(std::env::var("BOXLITE_TEST_CODEX_BINARY").unwrap());
+    // Codex finds its helper programs through the package around `bin/codex`.
+    let package = binary.ancestors().nth(2).unwrap().to_str().unwrap();
+    let mut volume = VolumeSpec::bind_mount(package, "/opt/test");
     volume.read_only = true;
     let runtime = BoxliteRuntime::new(BoxliteOptions {
         home_dir: home.path.clone(),
@@ -152,6 +152,61 @@ async fn managed_codex_over_rest() {
     }
 }
 
+/// Every item of the conversation, newest first, read in pages of `size`.
+async fn all_items(agent: &Agent, size: u32) -> Vec<AgentItem> {
+    let mut items = Vec::new();
+    let mut page_token = None;
+    loop {
+        let options = AgentPageOptions {
+            page_size: Some(size),
+            page_token,
+        };
+        let page = agent.items(options).await.unwrap();
+        assert!(page.items.len() <= size as usize);
+        items.extend(page.items);
+        page_token = page.next_page_token;
+        if page_token.is_none() {
+            return items;
+        }
+    }
+}
+
+/// The kind and text of each item of one turn, newest first.
+fn texts<'a>(items: &'a [AgentItem], turn: &str) -> Vec<(AgentItemKind, Option<&'a str>)> {
+    items
+        .iter()
+        .filter(|item| item.turn_id.as_deref() == Some(turn))
+        .map(|item| (item.kind, item.text.as_deref()))
+        .collect()
+}
+
+/// The output of `denied-shell`: it reaches a service in the Box, then fails
+/// with the words that Codex reads as a block by its own sandbox.
+const DENIED: &str = "reached\nPermission denied";
+
+/// Has Codex run one command, then checks its single saved call.
+async fn run_command(agent: &Agent, prompt: &str, status: AgentItemStatus, output: &str) {
+    let turn = agent.send(prompt, Default::default()).await.unwrap();
+    let wait = AgentWaitOptions {
+        timeout: Some(Duration::from_secs(60)),
+    };
+    let outcome = turn.wait(wait).await.unwrap();
+    assert_eq!(outcome.status, AgentTurnStatus::Completed, "{outcome:?}");
+    let mut items = all_items(agent, 100).await;
+    items.retain(|item| item.turn_id.as_ref() == Some(&outcome.turn_id));
+    let calls: Vec<_> = items.iter().filter(|item| item.tool.is_some()).collect();
+    let [call] = calls[..] else {
+        panic!("expected one call for {prompt}: {items:?}")
+    };
+    assert_eq!(call.status, status, "{call:?}");
+    let tool = call.tool.as_ref().unwrap();
+    assert_eq!(
+        (tool.name.as_str(), tool.kind),
+        ("shell", AgentToolKind::Execute)
+    );
+    assert_eq!(tool.output.as_deref().map(str::trim), Some(output));
+}
+
 async fn exercise(runtime: &BoxliteRuntime, sandbox: &LiteBox, hosted: bool) {
     sandbox.start().await.unwrap();
     prepare(sandbox, hosted).await;
@@ -162,6 +217,10 @@ async fn exercise(runtime: &BoxliteRuntime, sandbox: &LiteBox, hosted: bool) {
         .unwrap();
     let id = created.id().to_owned();
     assert!(id.starts_with("codex_"));
+    let before = created.get_state().await.unwrap();
+    assert_eq!(before.status, AgentStatus::Ready);
+    assert_eq!(before.active_turn_id, None);
+    assert!(all_items(&created, 100).await.is_empty());
     drop(created);
     let mut stream = sandbox
         .agents()
@@ -202,6 +261,30 @@ async fn exercise(runtime: &BoxliteRuntime, sandbox: &LiteBox, hosted: bool) {
     .await
     .unwrap();
     assert_eq!(text, "WorkingBOX_OK");
+    use AgentItemStatus::{Completed, Failed};
+    run_command(&agent, "run-shell", Completed, "42").await;
+    run_command(&agent, "fail-shell", Failed, "42").await;
+    run_command(&agent, "denied-shell", Failed, DENIED).await;
+
+    assert_eq!(agent.get_state().await.unwrap().status, AgentStatus::Ready);
+    let items = all_items(&agent, 100).await;
+    assert_eq!(items, all_items(&agent, 1).await, "pages match one read");
+    use AgentItemKind::{AgentMessage, UserMessage};
+    assert_eq!(
+        texts(&items, &turn_id),
+        [
+            (AgentMessage, Some("BOX_OK")),
+            (AgentMessage, Some("Working")),
+            (UserMessage, Some("reply with BOX_OK")),
+        ]
+    );
+    let listed = sandbox
+        .agents()
+        .list("codex", Default::default())
+        .await
+        .unwrap();
+    let ids: Vec<_> = listed.agents.iter().map(|agent| &agent.id).collect();
+    assert_eq!(ids, [&id]);
     drop((stream, turn, agent));
     sandbox.stop().await.unwrap();
     let restarted = runtime.get(sandbox.id().as_ref()).await.unwrap().unwrap();
@@ -217,8 +300,14 @@ async fn exercise(runtime: &BoxliteRuntime, sandbox: &LiteBox, hosted: bool) {
         .unwrap();
     assert_eq!(history.turn_id, turn_id);
     assert_eq!(history.text, result.text);
+    assert_eq!(
+        items,
+        all_items(&recovered, 100).await,
+        "a restart keeps items"
+    );
     // A cold lookup must resume the original thread before accepting controls.
     let mut events = recovered.events(Default::default()).await.unwrap();
+    run_command(&recovered, "denied-shell", Failed, DENIED).await;
     for action in ["steer", "interrupt"] {
         let running = recovered
             .send(&format!("hold-for-{action}"), Default::default())
@@ -238,6 +327,16 @@ async fn exercise(runtime: &BoxliteRuntime, sandbox: &LiteBox, hosted: bool) {
         })
         .await
         .expect("provider never reached its control barrier");
+        let state = recovered.get_state().await.unwrap();
+        assert_eq!(state.status, AgentStatus::Busy);
+        assert_eq!(state.active_turn_id.as_deref(), Some(current.as_str()));
+        let held = all_items(&recovered, 100).await;
+        let open: Vec<_> = held
+            .iter()
+            .filter(|item| item.turn_id.as_deref() == Some(current.as_str()))
+            .collect();
+        assert!(!open.is_empty(), "{held:?}");
+        assert!(open.iter().all(|item| item.status != Failed), "{held:?}");
         if action == "steer" {
             let receipt = running
                 .steer("change-to-steered", Default::default())
@@ -266,5 +365,8 @@ async fn exercise(runtime: &BoxliteRuntime, sandbox: &LiteBox, hosted: bool) {
             assert_eq!(outcome.status, AgentTurnStatus::Cancelled);
         }
     }
+    let state = recovered.get_state().await.unwrap();
+    assert_eq!(state.status, AgentStatus::Ready);
+    assert_eq!(state.active_turn_id, None);
     restarted.stop().await.unwrap();
 }
