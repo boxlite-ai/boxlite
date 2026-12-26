@@ -1,7 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { cn } from '@/lib/utils'
 import { AsciiButton } from './ascii'
-import { commonPresets, secretPresets, type SecretTemplate } from './secretPresets'
+import { commonPresets, secretPresets, validHost, type SecretTemplate } from './secretPresets'
 import { ChevronRight, LockKeyhole } from './ui/icon'
 
 export function SecretIcon({ template }: { template: SecretTemplate }) {
@@ -10,6 +10,13 @@ export function SecretIcon({ template }: { template: SecretTemplate }) {
   ) : (
     <img src={`/providers/${template.name}.svg`} alt="" className="size-5 shrink-0 dark:invert" />
   )
+}
+
+export function SavedSecretIcon({ hosts }: { hosts: string[] }) {
+  // A user-defined collector accepts any hostname and cannot identify a provider.
+  const preset =
+    hosts.length === 1 ? secretPresets.find((item) => item.hostSuffix !== '' && validHost(item, hosts[0])) : undefined
+  return <SecretIcon template={preset ?? 'custom'} />
 }
 
 interface Props {

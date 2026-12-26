@@ -83,6 +83,36 @@ describe('organization secrets in New Box', () => {
     expect(await submit()).not.toHaveProperty('secrets')
     expect(state.list).not.toHaveBeenCalled()
   })
+  it.each([
+    { hosts: ['api.openai.com'], provider: 'openai' },
+    { hosts: ['aws.connect.psdb.cloud'], provider: 'mysql' },
+    { hosts: ['other.example.test'], provider: null },
+    { hosts: ['api.openai.com', 'other.example.test'], provider: null },
+  ])('shows the saved secret icon and all hosts for $hosts before and after selection', async ({ hosts, provider }) => {
+    state.list.mockResolvedValue({ secrets: [{ ...first, name: 'assistant', hosts }] })
+    render()
+    await add()
+    const checkbox = await screen.findByRole('checkbox', { name: 'assistant ' + hosts.join(', ') })
+    function checkIcon(row: HTMLElement | null) {
+      if (!row) throw new Error('Missing secret row')
+      const logo = row.querySelector('img')
+      if (provider) {
+        expect(logo?.getAttribute('src')).toBe('/providers/' + provider + '.svg')
+        expect(logo?.alt).toBe('')
+      } else {
+        expect(logo).toBeNull()
+        expect(row.querySelector('svg[aria-hidden="true"]')).toBeTruthy()
+      }
+    }
+    checkIcon(checkbox.closest('label'))
+    await click(checkbox)
+    await click(button('Done'))
+    expect(screen.getByText(hosts.join(', '))).toBeTruthy()
+    const remove = button('Remove assistant')
+    checkIcon(remove.parentElement)
+    await click(remove)
+    expect(screen.queryByText('assistant')).toBeNull()
+  })
   it('shows the preselected secret before sizing and sends its name alone without listing secrets', async () => {
     state.write = false
     render(true, first)
