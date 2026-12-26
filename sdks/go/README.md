@@ -20,6 +20,38 @@ Requires Go 1.24+ with CGO enabled. The setup step downloads the prebuilt native
 
 ## Usage
 
+### Organization secrets
+
+Use an authenticated hosted runtime from `NewRest`. Save a credential once,
+then bind its name to a Box with `WithSecretReference`. Choose only trusted
+hosts that keep injected headers private.
+
+```go
+secrets, err := rt.Secrets()
+if err != nil { return err }
+defer secrets.Close()
+
+saved, err := secrets.Create(ctx, boxlite.Secret{
+    Name: "service", Value: os.Getenv("SERVICE_TOKEN"),
+    Hosts: []string{"api.example.org"},
+    Headers: map[string]string{"Authorization": "Bearer {value}"},
+})
+if err != nil { return err }
+worker, err := rt.Create(ctx, "alpine", boxlite.WithSecretReference(saved.Name))
+if err != nil { return err }
+defer worker.Close()
+```
+
+- `Create` requires `write:secrets` and returns the immutable ID and name.
+  An empty `Placeholder` selects `<BOXLITE_SECRET:{name}>`.
+- `secrets.List(ctx)` requires `read:secrets`. It collects all pages as
+  `[]SecretMetadata`, including routing policy and placeholder. Values stay private.
+- `secrets.Remove(ctx, saved.ID)` requires `write:secrets`. Destroy every
+  referencing Box first. Stopped Boxes retain their references.
+
+Close the handle when finished. Operations check context cancellation before
+starting the native call. An in-flight request runs to completion or timeout.
+
 ### Managed checkpoints
 
 Only `WithName` may accompany `WithCheckpoint`, including when another option
