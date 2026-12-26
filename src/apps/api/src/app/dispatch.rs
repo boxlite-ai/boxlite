@@ -213,7 +213,13 @@ impl Core {
 
     pub(crate) async fn abandon(&self, op: &mut Operation) -> ResultOf<()> {
         if op.status == 0 {
-            op.status = NO_CAPACITY.status;
+            // An interrupted lifecycle request can leave only its initial
+            // Waiting record. No host or queue rejected that operation.
+            if op.action != Action::Create && op.attempt == 0 {
+                op.reject_unavailable();
+            } else {
+                op.status = NO_CAPACITY.status;
+            }
         }
         // Fence a late dequeue before releasing the durable target version.
         if op.phase != Phase::Cancelling {
