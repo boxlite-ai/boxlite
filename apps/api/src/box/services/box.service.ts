@@ -104,6 +104,7 @@ import { recordBoxRequested, recordWarmPoolClaim } from '../utils/box-business-e
 import { mutationFailureType, recordBusinessEvent } from '../../common/utils/business-event.util'
 import { Context } from '../../common/context/context'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
+import { isB2000Stage } from './b2000-stage'
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { nanoid } from 'nanoid'
 import { startTimedOperation, WithInstrumentation } from '../../common/decorators/otel.decorator'
@@ -1710,6 +1711,12 @@ export class BoxService {
     force?: boolean,
     lookup: 'id' | 'id-or-name' = 'id-or-name',
   ): Promise<Box> {
+    // B2000 benchmark branch: the Stage API must never lose resident Boxes to
+    // billing enforcement. Swallow platform billing stops; every other caller
+    // (users, admins, auto-stop, org suspension) is unaffected.
+    if (isB2000Stage() && ctx.reason === PlatformReason.BILLING_NEGATIVE) {
+      return undefined as unknown as Box
+    }
     const box = await this.lifecycleBox(boxIdOrName, organizationId, lookup, ctx.lockTimeoutMs)
 
     this.assertCommerciallyAdmitted(box)

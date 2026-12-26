@@ -15,6 +15,7 @@ import { RedisLockLease, RedisLockProvider, withRedisLockLease } from '../common
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { BoxRepository } from '../repositories/box.repository'
 import { billingAdmission } from './billing-admission'
+import { isB2000Stage } from './b2000-stage'
 import { BillingSnapshots, COLLECTION_LOCK, STOP_LOCK, StopBatch } from './billing-snapshots'
 import { BoxService } from './box.service'
 
@@ -74,7 +75,7 @@ export class BoxBillingStateService implements BeforeApplicationShutdown, OnAppl
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
-    if (this.config.get('skipConnections')) return
+    if (isB2000Stage() || this.config.get('skipConnections')) return
     await this.refresh()
     if (
       this.config.get('billingApiUrl') &&
@@ -101,6 +102,7 @@ export class BoxBillingStateService implements BeforeApplicationShutdown, OnAppl
 
   @Interval(5_000)
   async refresh(): Promise<void> {
+    if (isB2000Stage()) return
     if (this.config.get('skipConnections') || this.shutdown.signal.aborted || this.refreshing) return this.refreshing
     this.refreshing = this.snapshots
       .admission(this.version)
@@ -125,6 +127,7 @@ export class BoxBillingStateService implements BeforeApplicationShutdown, OnAppl
   }
 
   async reconcile(): Promise<void> {
+    if (isB2000Stage()) return
     if (!this.config.get('billingApiUrl') || this.shutdown.signal.aborted || this.collecting) return this.collecting
     this.nextPollAt = Date.now() + 1_000
     this.collecting = this.poll().catch((error) =>
@@ -221,6 +224,7 @@ export class BoxBillingStateService implements BeforeApplicationShutdown, OnAppl
 
   @Cron(CronExpression.EVERY_5_SECONDS, { name: STOP_LOCK, waitForCompletion: true })
   async sweep(): Promise<void> {
+    if (isB2000Stage()) return
     if (!this.config.get('billingApiUrl') || this.shutdown.signal.aborted || this.stopping) return this.stopping
     this.stopping = this.leased(STOP_LOCK, async (lease, signal) => {
       const batch = await this.snapshots.pendingBatch()

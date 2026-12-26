@@ -40,6 +40,7 @@ import {
 } from '../../runner-enrollment.ts'
 import type { Placement } from '../../network.ts'
 import type { RunnerProvider, RunnerRequest, Runners } from '../../runners.ts'
+import { B2000_MACHINE } from './runner-zones.ts'
 import { RUNNER_PORT, RUNNER_TOKEN_VARIABLE, runnerDataDiskNameFor, runnerPolicyBatches } from '../../runners.ts'
 import { RUNNER_HOME, renderRunnerBoot, type BootPlatform } from '../../runner-boot.ts'
 import {
@@ -99,6 +100,9 @@ export const DISK_TYPE = 'hyperdisk-balanced'
  * Overriding capacity does not change these performance presets.
  */
 const standardDataDisk = { sizeGb: 200, iops: 3_600, throughputMiBps: 290 } as const
+// Dedicated B2000 runner: provision the Hyperdisk Balanced single-volume maximum.
+// Omitting performance fields would select size-based defaults, not unlimited I/O.
+const benchmarkDataDisk = { sizeGb: 500, iops: 160_000, throughputMiBps: 2_400 } as const
 export const DATA_DISK = {
   small: { sizeGb: 200, iops: 3_600, throughputMiBps: 240 },
   medium: standardDataDisk,
@@ -471,6 +475,9 @@ udevadm trigger --name-match=kvm || true`,
       ...assignment, zone: runnerZones?.get(assignment.slot.resourceName) ?? stageZone,
     }))
 
+    const benchmark = $app.stage === 'stage'
+    const disk = benchmark ? benchmarkDataDisk : DATA_DISK[request.size]
+    const dataDiskGb = request.dataDiskGb ?? disk.sizeGb
     const instances = assignments.map(({ slot, token, zone }) => {
       const userData = () => $resolve([
         request.apiUrl,
@@ -490,6 +497,7 @@ udevadm trigger --name-match=kvm || true`,
           ...splitSecretRef((references as string[])[index] as string),
         }))
         return renderRunnerBoot({
+          stage: $app.stage,
           apiUrl: apiUrl as string,
           otlpUrl: otlpUrl as string,
           reservedEnvironment: request.deploySecretFetch ? ['SECRET_SERVER_URL', SECRET_FETCH_INSTANCE_ID] : [],
@@ -529,13 +537,8 @@ udevadm trigger --name-match=kvm || true`,
         })
       })
 
-      /*
-       * The disk this host keeps box state on. Size and performance are set at
-       * create and never again by a deploy: the disk is grown online, outside a
-       * deploy, and the provider replaces a disk whose size went down, which is
-       * how a grown disk reads against the size here. `protect` turns any such
-       * replacement into an error rather than an empty disk.
-       */
+      // Never shrink a disk grown outside the stack. Only B2000 reconciles
+      // provisioned performance on existing disks; replacement stays protected.
       const dataDisk = new gcp.compute.Disk(
         slot.resourceName.replace('Runner', 'RunnerData'),
         {
@@ -543,11 +546,14 @@ udevadm trigger --name-match=kvm || true`,
           project,
           zone,
           type: DISK_TYPE,
-          size: request.dataDiskGb ?? DATA_DISK[request.size].sizeGb,
-          provisionedIops: DATA_DISK[request.size].iops,
-          provisionedThroughput: DATA_DISK[request.size].throughputMiBps,
+          size: benchmark ? Math.max(disk.sizeGb, dataDiskGb) : dataDiskGb,
+          provisionedIops: disk.iops,
+          provisionedThroughput: disk.throughputMiBps,
         },
-        { ignoreChanges: ['size', 'provisionedIops', 'provisionedThroughput'], protect: true },
+        {
+          ignoreChanges: benchmark ? ['size'] : ['size', 'provisionedIops', 'provisionedThroughput'],
+          protect: true,
+        },
       )
 
       const vm = installedVMs.get(slot.resourceName)
@@ -557,7 +563,7 @@ udevadm trigger --name-match=kvm || true`,
         name: slot.nameTag,
         project,
         zone,
-        machineType: request.machineTypes?.[request.size] ?? MACHINE[request.size],
+        machineType: benchmark ? B2000_MACHINE : request.machineTypes?.[request.size] ?? MACHINE[request.size],
         // Explicitly, or the device is absent on a machine that can host it.
         advancedMachineFeatures: { enableNestedVirtualization: request.nestedVirtualization },
         bootDisk: {

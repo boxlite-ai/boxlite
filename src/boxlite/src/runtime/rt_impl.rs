@@ -1970,6 +1970,58 @@ impl RuntimeImpl {
         self.remove_box_locked_inner(id, force, || {})
     }
 
+    /// Benchmark branch: keep each Box's boot-timing evidence (shim.stderr,
+    /// logs/console.log) after DELETE by renaming the two files into
+    /// `<home>/boxlogs-graveyard/<box_id>/` just before the box home is
+    /// removed. Also writes `mapping.json` recording the Stage-side Box ID —
+    /// the runtime mints its own ID (the directory name), and the DB row is
+    /// gone after removal, so without this the two ID spaces cannot be
+    /// joined. Same-filesystem renames, so removal stays fast; a missing
+    /// file is normal (box never booted) and anything else logs a warning
+    /// without blocking removal.
+    fn preserve_box_timing_logs(
+        &self,
+        box_home: &std::path::Path,
+        box_id: &BoxID,
+        stage_box_id: Option<&str>,
+    ) {
+        let boxes_dir = self.layout.boxes_dir();
+        let Some(home) = boxes_dir.parent() else {
+            return;
+        };
+        let graveyard = home.join("boxlogs-graveyard").join(box_id.as_str());
+        if let Err(e) = std::fs::create_dir_all(&graveyard) {
+            tracing::warn!(box_id = %box_id, path = %graveyard.display(), error = %e,
+                "Failed to create boot-timing graveyard directory");
+            return;
+        }
+        let mapping = serde_json::json!({
+            "runtime_id": box_id.as_str(),
+            "stage_box_id": stage_box_id,
+            "ts_unix_ms": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+        });
+        if let Err(e) = std::fs::write(
+            graveyard.join("mapping.json"),
+            serde_json::to_vec_pretty(&mapping).unwrap_or_default(),
+        ) {
+            tracing::warn!(box_id = %box_id, error = %e, "Failed to write timing mapping.json");
+        }
+        for (from, name) in [
+            (box_home.join("shim.stderr"), "shim.stderr"),
+            (box_home.join("logs").join("console.log"), "console.log"),
+        ] {
+            if let Err(e) = std::fs::rename(&from, graveyard.join(name))
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(box_id = %box_id, from = %from.display(), error = %e,
+                    "Failed to preserve boot timing log");
+            }
+        }
+    }
+
     fn remove_box_locked_inner<F>(
         &self,
         id: &BoxID,
@@ -2116,6 +2168,7 @@ impl RuntimeImpl {
             // Delete box directory + its socket binding symlink
             box_impl.config.sockets().remove();
             let box_home = &box_impl.config.box_home;
+            self.preserve_box_timing_logs(box_home, id, box_impl.config.name.as_deref());
             if box_home.exists()
                 && let Err(e) = std::fs::remove_dir_all(box_home)
             {
@@ -2385,6 +2438,7 @@ impl RuntimeImpl {
         // Delete box directory + its socket binding symlink
         config.sockets().remove();
         let box_home = config.box_home;
+        self.preserve_box_timing_logs(&box_home, id, config.name.as_deref());
         if box_home.exists()
             && let Err(e) = std::fs::remove_dir_all(&box_home)
         {

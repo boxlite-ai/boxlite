@@ -660,6 +660,7 @@ fn build_guest_entrypoint(
     builder.with_arg(&ready_notify_uri);
 
     // Debug vars first (prioritized - guaranteed space)
+    builder.with_env("BOXLITE_GUEST_BOOT_TIMING", "1");
     if let Ok(v) = std::env::var("RUST_LOG") {
         builder.with_env("RUST_LOG", &v);
     }

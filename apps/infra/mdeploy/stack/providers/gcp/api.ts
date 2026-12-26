@@ -73,6 +73,20 @@ const CLOUD_SQL_VOLUME = 'cloudsql'
 const CLOUDRUN_MAX_CONCURRENCY = 80
 
 /**
+ * The control plane's sizing on the B2000 benchmark stage, and nothing else.
+ *
+ * `benchmark/b2000` only. The 2000-box benchmark drives bursts of box
+ * lifecycle calls at `api.<domain>`, and the hand-set Cloud Run configuration
+ * this encodes — five warm instances scaling to ten, 320 concurrent requests
+ * per instance, and `DB_POOL_MAX=25` (in `src/stack-env.ts`) — is what keeps
+ * that burst from queueing behind a cold start or the 80-request pin. The
+ * stage is the only stage that runs this, and this provider is only reached
+ * by GCP stages, so gating on the stage name here admits no other environment.
+ */
+export const benchmarkSizingFor = (stage: string): { minInstances: number; maxInstances: number; concurrency: number } | null =>
+  stage === 'stage' ? { minInstances: 5, maxInstances: 10, concurrency: 320 } : null
+
+/**
  * The two rules that let `api.<domain>` be called with and without `/api`.
  *
  * The container mounts its routes under `/api` — `apps/api` sets that prefix
@@ -392,8 +406,11 @@ export const gcpApiProvider =
      */
     const hosts = publicHostsFor({ domain, dashboardDomain })
     const apiHost = hosts.api
-    const maxInstanceCount = request.maxInstances
-    const minInstanceCount = request.minInstances ?? (request.environment.CI_GITHUB_APP_CLIENT_ID ? 1 : undefined)
+    const benchmarkSizing = benchmarkSizingFor($app.stage)
+    const maxInstanceCount = benchmarkSizing ? benchmarkSizing.maxInstances : request.maxInstances
+    const minInstanceCount = benchmarkSizing
+      ? benchmarkSizing.minInstances
+      : (request.minInstances ?? (request.environment.CI_GITHUB_APP_CLIENT_ID ? 1 : undefined))
     const certificateMap = instanceFor({ app: $app.name, stage: $app.stage, artifact: 'proxy' })
     const { number: projectNumber } = gcp.organizations.getProjectOutput({ projectId: project })
     const role = new gcp.projects.IAMCustomRole('CustomDomainRuntimeRole', {
@@ -516,7 +533,7 @@ export const gcpApiProvider =
         : {}),
       template: {
         executionEnvironment: CLOUDRUN_EXECUTION_ENVIRONMENT,
-        maxInstanceRequestConcurrency: CLOUDRUN_MAX_CONCURRENCY,
+        maxInstanceRequestConcurrency: benchmarkSizing ? benchmarkSizing.concurrency : CLOUDRUN_MAX_CONCURRENCY,
         ...(maxInstanceCount !== undefined ? { scaling: { maxInstanceCount } } : {}),
         serviceAccount: placement.serviceAccount,
         /*
@@ -679,6 +696,10 @@ export const gcpApiProvider =
         scaling: { minInstanceCount: 1, maxInstanceCount: 1 },
         template: {
           ...serviceArgs.template,
+          // The benchmark concurrency is the API's, not the worker's: the
+          // worker polls lazily behind no balancer, and inheriting the
+          // benchmark pin would size it for traffic it never takes.
+          maxInstanceRequestConcurrency: CLOUDRUN_MAX_CONCURRENCY,
           scaling: { minInstanceCount: 1, maxInstanceCount: 1 },
           containers: serviceArgs.template.containers.map((container) => ({
             ...container,

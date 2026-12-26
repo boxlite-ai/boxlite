@@ -9,6 +9,7 @@ import axios from 'axios'
 import { Redis } from 'ioredis'
 import { TypedConfigService } from '../config/typed-config.service'
 import { BoxCreationAdmissionUnavailableError } from '../box/errors/box-creation-limit.error'
+import { isB2000Stage } from '../box/services/b2000-stage'
 import { WithInstrumentation } from '../common/decorators/otel.decorator'
 import { recordApiModuleCacheAccess } from '../common/utils/cache-metrics.util'
 import { TtlLruCache } from '../common/utils/ttl-lru-cache.util'
@@ -66,6 +67,9 @@ export class CommerceBoxLimitService {
   ) {}
 
   async resolveMaxCreatedBoxes(organizationId: string): Promise<number | undefined> {
+    // Unlimited admission still tracks committed Boxes and releases them on destruction.
+    if (isB2000Stage()) return undefined
+
     const rawBaseUrl = this.configService.get('billingApiUrl')?.trim()
     if (!rawBaseUrl) {
       return undefined

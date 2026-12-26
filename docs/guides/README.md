@@ -37,3 +37,9 @@ guarantees.
 - [Nested virtualization](nested-virtualization.md): let a workload inside a box start its own
   hardware-accelerated VMs.
 - [Native VMM engine](native-vmm.md): select and run a box on BoxLite's own VMM (`--vmm native`).
+
+## Benchmarks
+
+- [B2000 benchmark setup](b2000-benchmark.md): the `benchmark/b2000` branch's experiment — the
+  runner's probe sink, the box probe contract, and the stage API sizing. Branch-only; ships
+  nothing.
