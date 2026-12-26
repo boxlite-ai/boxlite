@@ -684,7 +684,19 @@ async fn delayed_queue_write(delay: Delay) -> Test {
             let due = write["queue_deadline"].as_i64().unwrap();
             let remaining = due - chrono::Utc::now().timestamp_millis();
             assert!(remaining > 0);
-            tokio::time::sleep(Duration::from_millis(remaining as u64 + 40)).await;
+            // The script compares the deadline with TIME on the queue's own
+            // shard. Docker's clock can lag the test process by more than a tick.
+            let mut wait = remaining;
+            while wait > 0 {
+                tokio::time::sleep(Duration::from_millis(wait as u64)).await;
+                let (seconds, micros): (i64, i64) = redis::cmd("EVAL")
+                    .arg("return redis.call('time')")
+                    .arg(1)
+                    .arg(&watched)
+                    .query_async(&mut observer)
+                    .await?;
+                wait = due - (seconds * 1_000 + micros / 1_000);
+            }
             if matches!(delay, Delay::PeerExpired) {
                 while observer.pttl::<_, i64>(&watched).await? <= 0 {
                     tokio::time::sleep(Duration::from_millis(10)).await;

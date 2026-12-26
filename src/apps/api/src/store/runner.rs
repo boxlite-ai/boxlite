@@ -1,12 +1,15 @@
+mod registration;
+#[cfg(test)]
+mod tests;
+
 use super::Cache;
-use crate::{ApiError, INVALID, Overcommit, ResultOf, UNAVAILABLE};
+use crate::{Overcommit, ResultOf, UNAVAILABLE};
 use cp_contracts::{
-    dispatch::{CapacityPosition, ControlState, RegisterRunnerRequest, RegisterRunnerResponse},
+    dispatch::{CapacityPosition, ControlState},
     redis::{Fields, Key},
     types::MAX_LUA,
 };
 use std::net::SocketAddr;
-use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Host {
@@ -15,6 +18,7 @@ pub(crate) struct Host {
     pub process: String,
     pub position: CapacityPosition,
     pub ledger: u64,
+    pub control: ControlState,
 }
 
 pub(crate) struct Snapshot {
@@ -45,91 +49,12 @@ impl Snapshot {
 #[derive(Clone)]
 pub(crate) struct RunnerStore {
     pub cache: Cache,
+    pub catalog: super::catalog::Catalog,
     pub overcommit: Overcommit,
     pub minimum_score: u8,
 }
 
 impl RunnerStore {
-    /// Caller verifies the proof, assigned disk, address and physical resources
-    /// against trusted provisioning data before this write.
-    pub async fn register(&self, req: RegisterRunnerRequest) -> ResultOf<RegisterRunnerResponse> {
-        let r = &req.runner_id;
-        let p = &req.runner_process_id;
-        let addr: SocketAddr = req.rpc_addr.parse().map_err(|_| INVALID)?;
-        let physical = req.physical.ok_or(INVALID)?;
-        if Uuid::parse_str(r).is_err()
-            || Uuid::parse_str(p).is_err()
-            || req.protocol_version != "dispatch-v1"
-            || req.runtime_version.is_empty()
-            || req.disk_identity.is_empty()
-            || req.identity_proof.is_empty()
-            || !addr.ip().is_loopback()
-            || addr.port() == 0
-            || !(1..=MAX_LUA).contains(&req.stream_epoch)
-            || req.acked_seq > req.event_seq
-            || req.event_seq > MAX_LUA
-            || !(1..=MAX_LUA).contains(&physical.cpu_milli)
-            || !(1..=MAX_LUA).contains(&physical.mem_mib)
-            || physical.disk_bytes > MAX_LUA
-        {
-            return Err(INVALID);
-        }
-        let reg = self.cache.key(Key::Registration(r))?;
-        let (ledger_epoch, acked_seq): (u64, u64) = self
-            .cache
-            .eval(
-                include_str!("register.lua"),
-                &[
-                    reg.clone(),
-                    self.cache.key(Key::Ledger(r))?,
-                    format!("{reg}:processes"),
-                ],
-                &[
-                    p,
-                    &req.disk_identity,
-                    &addr.to_string(),
-                    &self.cache.region,
-                    &req.stream_epoch.to_string(),
-                    &req.event_seq.to_string(),
-                    &req.acked_seq.to_string(),
-                    &physical.cpu_milli.to_string(),
-                    &physical.mem_mib.to_string(),
-                    &serde_json::to_string(&req.capabilities).map_err(|_| INVALID)?,
-                    &self.cache.epoch.to_string(),
-                    r,
-                    &physical.disk_bytes.to_string(),
-                    &req.runtime_version,
-                    &req.protocol_version,
-                ],
-            )
-            .await?;
-        if ledger_epoch == 0 {
-            return Err(ApiError::new(409, "invalid_runner_incarnation"));
-        }
-        let _: i64 = self
-            .cache
-            .eval(
-                "return redis.call('sadd',KEYS[1],ARGV[1])",
-                &[self.cache.key(Key::Directory(&self.cache.region))?],
-                &[r],
-            )
-            .await?;
-        // Warm replicas discover new IDs through the stream. A retry by
-        // this process preserves its ledger and can publish the missing ID.
-        self.publish(r).await?;
-        Ok(RegisterRunnerResponse {
-            runner_id: req.runner_id,
-            runner_process_id: req.runner_process_id,
-            ledger_epoch,
-            region_id: self.cache.region.clone(),
-            position: Some(CapacityPosition {
-                stream_epoch: req.stream_epoch,
-                acked_seq,
-            }),
-            control: Some(ControlState::default()),
-        })
-    }
-
     pub async fn directory(&self) -> ResultOf<Vec<String>> {
         self.cache
             .read(redis::cmd("SMEMBERS").arg(self.cache.key(Key::Directory(&self.cache.region))?))
@@ -137,10 +62,19 @@ impl RunnerStore {
     }
 
     pub async fn host(&self, id: &str) -> ResultOf<Host> {
-        self.snapshots(&[id.to_owned()])
+        let snapshot = self
+            .snapshots(&[id.to_owned()])
             .await?
             .pop()
-            .map(|s| s.host)
+            .ok_or(UNAVAILABLE)?;
+        let deadline = snapshot
+            .registration
+            .get("route_until_ms")
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or(UNAVAILABLE)?;
+        let now = crate::now();
+        (deadline > now && deadline <= now + 60_000)
+            .then_some(snapshot.host)
             .ok_or(UNAVAILABLE)
     }
 
@@ -169,6 +103,53 @@ impl RunnerStore {
             .collect()
     }
 
+    /// Sample progress is independent of the journal acknowledgement. If the
+    /// sample leads the prefix, the next capacity update retries this cut.
+    pub async fn reconcile_sample(&self, snapshot: &mut Snapshot) -> ResultOf<()> {
+        let sample = &snapshot.sample;
+        let Some(seq) = sample.get("snapshot_seq") else {
+            return Ok(());
+        };
+        if Some(seq) == snapshot.ledger.get("applied_snapshot_seq") {
+            return Ok(());
+        }
+        let host = &snapshot.host;
+        let id = &host.id;
+        let updated: Option<Fields> = self
+            .cache
+            .eval(
+                concat!(
+                    include_str!("../backend/core.lua"),
+                    "\n",
+                    include_str!("sample.lua")
+                ),
+                &[
+                    self.cache.key(Key::Registration(id))?,
+                    self.cache.key(Key::Snapshot(id))?,
+                    self.cache.key(Key::Ledger(id))?,
+                    self.cache.key(Key::Uncovered(id))?,
+                ],
+                &[
+                    id,
+                    &host.process,
+                    &host.ledger.to_string(),
+                    &host.position.stream_epoch.to_string(),
+                    &self.cache.region,
+                    seq,
+                    &crate::now().to_string(),
+                ],
+            )
+            .await?;
+        if let Some(ledger) = updated {
+            snapshot.host.position.acked_seq = ledger
+                .get("applied_through")
+                .and_then(|s| s.parse().ok())
+                .ok_or(UNAVAILABLE)?;
+            snapshot.ledger = ledger;
+        }
+        Ok(())
+    }
+
     pub async fn snapshots(&self, ids: &[String]) -> ResultOf<Vec<Snapshot>> {
         let mut hosts = Vec::new();
         for batch in ids.chunks(64) {
@@ -180,10 +161,13 @@ impl RunnerStore {
             }
             let mut fields = self.cache.batch::<Fields>(cmds).await?.into_iter();
             for id in batch {
-                let registration = fields.next().ok_or(UNAVAILABLE)?;
+                let mut registration = fields.next().ok_or(UNAVAILABLE)?;
                 let sample = fields.next().ok_or(UNAVAILABLE)?;
                 let ledger = fields.next().ok_or(UNAVAILABLE)?;
                 if let Some(host) = self.parse_host(id, &registration, &ledger) {
+                    // Keep the version even before the first usable heartbeat.
+                    // The replica can then probe only for changes.
+                    self.renew_route(&host, &mut registration, &sample).await?;
                     hosts.push(Snapshot {
                         host,
                         registration,
@@ -196,12 +180,38 @@ impl RunnerStore {
         Ok(hosts)
     }
 
+    async fn renew_route(&self, host: &Host, reg: &mut Fields, sample: &Fields) -> ResultOf<()> {
+        let Some(seq) = sample.get("heartbeat_seq") else {
+            return Ok(());
+        };
+        if sample.get("runner_process_id") != Some(&host.process)
+            || reg.get("last_heartbeat") == Some(seq)
+        {
+            return Ok(());
+        }
+        let now = crate::now();
+        let id = &host.id;
+        let expiry: u64 = self.cache.eval(
+            concat!(include_str!("route.lua"), "\n",
+                    "if redis.call('hget',KEYS[2],'heartbeat_seq') ~= ARGV[6] then return 0 end\n",
+                    "return route(KEYS[1],KEYS[2],ARGV[1],ARGV[2],ARGV[3],ARGV[4],tonumber(ARGV[5]))"),
+            &[self.cache.key(Key::Registration(id))?,self.cache.key(Key::Snapshot(id))?],
+            &[&host.process,&host.position.stream_epoch.to_string(),id,&self.cache.region,&now.to_string(),seq],
+        ).await?;
+        if expiry > 0 {
+            reg.insert("route_until_ms".into(), expiry.to_string());
+            reg.insert("last_heartbeat".into(), seq.clone());
+        }
+        Ok(())
+    }
+
     fn parse_host(&self, id: &str, reg: &Fields, ledger: &Fields) -> Option<Host> {
         if reg.get("runner_id")? != id
             || ledger.get("runner_id")? != id
             || reg.get("region_id")? != &self.cache.region
             || ledger.get("region_id")? != &self.cache.region
             || reg.get("stream_epoch")? != ledger.get("stream_epoch")?
+            || reg.get("runner_process_id")? != ledger.get("runner_process_id")?
         {
             return None;
         }
@@ -215,8 +225,17 @@ impl RunnerStore {
         Some(Host {
             id: id.to_owned(),
             addr,
-            process: reg.get("process_id")?.clone(),
+            process: reg.get("runner_process_id")?.clone(),
             ledger: self.cache.epoch,
+            control: ControlState {
+                control_version: reg
+                    .get("control_rev")?
+                    .parse()
+                    .ok()
+                    .filter(|v| (1..=MAX_LUA).contains(v))?,
+                draining: parse_flag(reg.get("draining")?)?,
+                retiring: parse_flag(reg.get("retiring")?)?,
+            },
             position: CapacityPosition {
                 stream_epoch: ledger.get("stream_epoch")?.parse().ok()?,
                 acked_seq: ledger.get("applied_through")?.parse().ok()?,
@@ -281,98 +300,10 @@ impl RunnerStore {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-
-    #[tokio::test]
-    #[ignore = "requires isolated Envoy"]
-    async fn registration_requires_a_discoverable_runner() {
-        let store = isolated_store().await;
-        let request = RegisterRunnerRequest {
-            runner_id: Uuid::new_v4().to_string(),
-            runner_process_id: Uuid::new_v4().to_string(),
-            rpc_addr: "127.0.0.1:9000".into(),
-            identity_proof: vec![1],
-            disk_identity: "disk".into(),
-            protocol_version: "dispatch-v1".into(),
-            runtime_version: "test".into(),
-            physical: Some(cp_contracts::dispatch::Resources {
-                cpu_milli: 2000,
-                mem_mib: 2048,
-                disk_bytes: 4096,
-            }),
-            stream_epoch: 1,
-            ..Default::default()
-        };
-        let [seq, _] = store.stream_keys().unwrap();
-        store
-            .cache
-            .eval::<String>(
-                "return redis.call('set',KEYS[1],'invalid')",
-                std::slice::from_ref(&seq),
-                &[],
-            )
-            .await
-            .unwrap();
-        assert!(
-            store.register(request.clone()).await.is_err(),
-            "registration acknowledged despite a failed publication"
-        );
-        store
-            .cache
-            .eval::<i32>("return redis.call('del',KEYS[1])", &[seq], &[])
-            .await
-            .unwrap();
-        let reply = store.register(request).await.unwrap();
-        assert_eq!(store.changes(0, 1).await.unwrap(), [(1, reply.runner_id)]);
-        store.cache.db.close().await.unwrap();
-    }
-
-    async fn isolated_store() -> RunnerStore {
-        let url = std::env::var("CP_VALKEY_URL").unwrap();
-        assert_eq!(url::Url::parse(&url).unwrap().host_str(), Some("127.0.0.1"));
-        let db = cp_valkey::Valkey::connect(&url, &Default::default())
-            .await
-            .unwrap();
-        RunnerStore {
-            overcommit: Overcommit::default(),
-            minimum_score: 1,
-            cache: Cache::new(
-                Arc::new(db),
-                Uuid::new_v4().simple().to_string(),
-                "local".into(),
-                1,
-            )
-            .unwrap(),
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "requires isolated Envoy"]
-    async fn independent_regional_cursors_detect_a_trimmed_prefix() {
-        let store = isolated_store().await;
-        store.notify("r1").await;
-        let first = store.watermark().await.unwrap();
-        store.notify("r2").await;
-        store.notify("r3").await;
-        assert_eq!(
-            store.changes(first, 3).await.unwrap(),
-            [(2, "r2".into()), (3, "r3".into())]
-        );
-        assert_eq!(store.changes(0, 3).await.unwrap().len(), 3);
-        assert_eq!(store.changes(first, 2).await.unwrap(), [(2, "r2".into())]);
-        let keys = store.stream_keys().unwrap();
-        store
-            .cache
-            .eval::<i32>("return redis.call('xdel',KEYS[2],'2-0')", &keys, &[])
-            .await
-            .unwrap();
-        assert!(store.changes(first, 3).await.is_err());
-        let after = store.watermark().await.unwrap();
-        store.notify("r4").await;
-        assert_eq!(store.changes(after, 4).await.unwrap(), [(4, "r4".into())]);
-        store.cache.db.close().await.unwrap();
+fn parse_flag(value: &str) -> Option<bool> {
+    match value {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
     }
 }
