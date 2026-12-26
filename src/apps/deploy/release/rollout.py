@@ -24,6 +24,11 @@ def artifact(path, digest, env=None):
     raw = Path(path).read_bytes()
     manifest = parse(raw, json.loads(raw)["tag"], digest)
     check_channel(manifest, env, os.getenv("CP_RELEASE_BUCKET", ""))
+    return rollout_target(manifest, digest)
+
+
+def rollout_target(manifest, digest):
+    """Pair the verified raw manifest digest with the next-pool Runner only."""
     return dict(tag=manifest["tag"], sha256=digest, runner=manifest["runner_next"])
 
 

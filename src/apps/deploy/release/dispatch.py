@@ -51,7 +51,8 @@ def runner(request, work, path, client, manifest):
         from release import rollout
         path = work / "rollout.json"
         config = rollout.rollout_options(json.loads(MSTAGE.read_bytes()), "ultra") if not path.exists() else {}
-        job = rollout.Rollout(client, path, old, manifest, config)
+        job = rollout.Rollout(client, path, rollout.rollout_target(old, old_hash),
+                              rollout.rollout_target(manifest, request["sha256"]), config)
         job.run(action)
         return dict(record="rollout.json", after=client.scaler("status"))
     command = [sys.executable, "-B", str(candidate.APPS / "deploy/release/rollout.py"),

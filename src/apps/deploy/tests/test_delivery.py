@@ -193,6 +193,12 @@ class Delivery(TestCase):
             pod = docs[-1]["spec"]["template"]["spec"]
             self.assertEqual(pod["containers"][1]["image"], image)
             self.assertFalse(pod["automountServiceAccountToken"])
+            for process in (pod["containers"][0], pod["initContainers"][0]):
+                self.assertEqual(process["command"], ["envoy"])
+                self.assertEqual(process["securityContext"]["runAsUser"], 65532)
+                self.assertTrue(process["securityContext"]["runAsNonRoot"])
+                self.assertFalse(process["securityContext"]["allowPrivilegeEscalation"])
+                self.assertEqual(process["securityContext"]["capabilities"]["drop"], ["ALL"])
         self.enterContext(patch.dict(os.environ, CP_RELEASE_BUCKET=BUCKET))
         deploy = json.loads(EXAMPLE.read_bytes())["stages"]["ultra"]["deploy"]
         cfg = regions.compile_pool("ultra", deploy, stacks(), 7)

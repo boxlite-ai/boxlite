@@ -3,7 +3,9 @@ from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
+from release import dispatch
 from release.discovery import Blocked, discover, exact_selection, pages
 from release.osconfig import OSConfig
 from release.rollout import Rollout, batches, options, ready, rollout_options, verify_batch
@@ -191,6 +193,25 @@ class ReleaseTests(unittest.TestCase):
 
     def job(self):
         return Rollout(self.c, self.path, OLD, NEW, {}, self.c)
+
+    def test_personal_dispatch_uses_verified_manifest_digests_and_next_pool(self):
+        def manifest(target):
+            return dict(tag=target["tag"], runner={"binary_digest": "legacy"}, runner_next=target["runner"])
+
+        work = self.path.parent
+        settings = work / "settings.json"
+        settings.write_text("{}")
+        request = dict(action="deploy", sha256=NEW["sha256"],
+                       options=dict(previous_tag=OLD["tag"], previous_sha256=OLD["sha256"]))
+        with (patch("infra.isolation.personal", return_value=True),
+              patch.object(dispatch, "MSTAGE", settings),
+              patch.object(dispatch.candidate, "download", return_value=(None, manifest(OLD))),
+              patch("release.rollout.Rollout", side_effect=lambda *args: Rollout(*args, clock=self.c))):
+            result = dispatch.runner(request, work, None, self.c, manifest(NEW))
+        self.assertEqual(result["after"]["stable_manifest_sha256"], NEW["sha256"])
+        self.assertEqual(result["after"]["pause_state"], "active")
+        self.assertTrue(self.c.sent)
+        self.assertTrue(all(m["digest"] == NEW["runner"]["binary_digest"] for m in self.c.machines.values()))
 
     def test_canary_and_zone_order_unknown_switch_reply(self):
         self.c.fault = "lost-set-stable"

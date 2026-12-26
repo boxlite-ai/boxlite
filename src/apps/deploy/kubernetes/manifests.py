@@ -166,8 +166,15 @@ def resources(request, manifest, stacks):
         seed.update(address=host, port_value=upstream)
         mount = config("envoy.json", json.dumps(settings, sort_keys=True))
         args = ["-c", "/etc/boxlite/envoy.json"]
+        # The image entrypoint tries to chown the log devices as root. Run
+        # Envoy itself with the same dropped capabilities during validation
+        # and serving so a successful dry run exercises the real entrypoint.
+        container["command"] = ["envoy"]
+        container["securityContext"].update(runAsUser=65532, runAsNonRoot=True)
         container["args"] = [*args, "--drain-time-s", "30"]
-        pod["initContainers"] = [{"name": "validate", "image": image, "args": [*args, "--mode", "validate"]}]
+        pod["initContainers"] = [dict(name="validate", image=image, command=container["command"],
+                                      securityContext=container["securityContext"],
+                                      args=[*args, "--mode", "validate"])]
     else:
         ch = f"clickhouse.{ns}.svc.cluster.local"
         container["env"] = [secret("CLICKHOUSE_USERNAME", "cp-clickhouse", "username"),
