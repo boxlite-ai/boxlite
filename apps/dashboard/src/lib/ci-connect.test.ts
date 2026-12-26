@@ -142,7 +142,7 @@ describe('CI browser callback state', () => {
     const reloaded = await import('./ci-connect'),
       api = { completeCiInstallation: vi.fn(), completeCiConnect: vi.fn() }
     reloaded.captureCiCallback()
-    await expect(reloaded.completeCiRedirect(api)).rejects.toThrow('Restart connect')
+    await expect(reloaded.completeCiRedirect(api)).rejects.toThrow('Try again from GitHub connections.')
     expect(api.completeCiConnect).not.toHaveBeenCalled()
   })
   it.each(['missing', 'wrong-attempt', 'expired', 'duplicate-code', 'error'])(
@@ -166,7 +166,7 @@ describe('CI browser callback state', () => {
       window.history.replaceState({}, '', '/settings/ci/callback?' + query)
       module.captureCiCallback()
       const api = { completeCiInstallation: vi.fn(), completeCiConnect: vi.fn() }
-      await expect(module.completeCiRedirect(api)).rejects.toThrow('Restart connect')
+      await expect(module.completeCiRedirect(api)).rejects.toThrow('Try again from GitHub connections.')
       expect(window.location.search).toBe('')
       expect(api.completeCiConnect).not.toHaveBeenCalled()
     },

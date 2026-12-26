@@ -1437,7 +1437,7 @@
   },
   "dashboard/src/pages/CiConnectCallback.test.tsx": {
     "@typescript-eslint/no-non-null-assertion": {
-      "count": 5
+      "count": 4
     },
     "no-restricted-globals": {
       "count": 1

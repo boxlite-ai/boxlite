@@ -47,6 +47,7 @@ import {
   Monitor,
   MoonIcon,
   PanelLeft,
+  ShieldCheck,
   SunIcon,
 } from '@/components/ui/icon'
 import {
@@ -293,6 +294,13 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
                 </span>
               )}
             </DropdownMenuLabel>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem asChild className="cursor-pointer">
+              <Link to={RoutePath.PRIVACY}>
+                <ShieldCheck className="size-4" />
+                Privacy
+              </Link>
+            </DropdownMenuItem>
             <DropdownMenuSeparator />
             <ThemeMenuItems theme={theme} setTheme={setTheme} />
             <DropdownMenuSeparator />
