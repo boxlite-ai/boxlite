@@ -61,6 +61,7 @@ with an unsupported-operation error.
   - `CodeBox` - Python code sandbox
   - `BrowserBox` - Browser automation (Puppeteer/Playwright)
   - `ComputerBox` - Desktop automation (14 automation functions)
+  - `SkillBox` - Claude Code CLI with skills and a noVNC desktop
   - `InteractiveBox` - PTY terminal sessions
 - **Zero daemon** - No background processes required
 - **Cross-platform** - macOS ARM64, Linux x86_64/ARM64
@@ -589,6 +590,26 @@ try {
   await desktop.stop();
 }
 ```
+
+### SkillBox
+
+Claude Code CLI with skills and a noVNC desktop.
+
+```typescript
+import { SkillBox } from 'boxlite';
+
+const box = new SkillBox({ skills: ['anthropics/skills'] });
+
+try {
+  await box.start();
+  await box.waitUntilReady(60);
+  console.log(await box.call('Summarize the files in this project'));
+} finally {
+  await box.stop();
+}
+```
+
+`start()` requires `CLAUDE_CODE_OAUTH_TOKEN` in the environment or `oauthToken` in the options. `call()` waits up to 120 seconds for each reply chunk; when the timeout passes, it returns the response text received so far. A reply clears the timer, so a finished call does not keep the Node.js process alive.
 
 ### InteractiveBox
 
