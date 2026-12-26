@@ -186,6 +186,20 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     expect(others + JSON.stringify(files)).not.toContain('the-real-credential')
   })
 
+  it("gives OpenCode the repository's guide, but not its settings", async () => {
+    await ended((await service.start(ana, { ...task, agent: 'opencode' })).id)
+    expect(calls[0].body.env).toEqual({ OPENCODE_DISABLE_PROJECT_CONFIG: '1' })
+    const extract = tar.extract()
+    Readable.from(calls[2].body).pipe(extract)
+    let settings = ''
+    for await (const entry of extract) {
+      const content = await text(entry)
+      if (entry.header.name === '.config/opencode/opencode.jsonc') settings = content
+    }
+    expect(JSON.parse(settings).instructions).toEqual(['/workspace/Hello-World/AGENTS.md'])
+    expect(calls[4].body.options.cwd).toBe('/workspace/Hello-World')
+  })
+
   it.each([
     ['box', (c: Call) => c.path === '/boxes', 'You reached your Box limit.', 0],
     ['install', (c: Call) => c.path.includes('/files'), 'You reached your Box limit.', 1],

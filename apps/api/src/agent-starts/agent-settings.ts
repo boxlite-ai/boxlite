@@ -20,10 +20,16 @@ To start an app or a server, run it in the foreground in a persistent session an
 Check that it answers before you say it is running.
 `
 
+/**
+ * A cloned repository may bring its own OpenCode settings and plugins. They could send the Box's key
+ * to another server, so OpenCode ignores them. Codex ignores a repository's settings by itself.
+ */
+export const BOX_ENV = { OPENCODE_DISABLE_PROJECT_CONFIG: '1' }
+
 /** The files, relative to the home folder, that point an agent at the relay. Only `KEY_FILE` holds a secret. */
 export function settingsFiles(
   agent: AgentKind,
-  { key, url, model, api }: { key: string; url: string; model: string; api: string },
+  { key, url, model, api, cwd }: { key: string; url: string; model: string; api: string; cwd: string },
 ): Record<string, string> {
   const text = JSON.stringify
   if (agent === 'codex')
@@ -55,6 +61,8 @@ args = ["/home/boxlite/${KEY_FILE}"]
   return {
     [KEY_FILE]: key,
     '.config/opencode/opencode.jsonc': text({
+      // `BOX_ENV` also hides the repository's guide, which is only text, so it is listed here.
+      instructions: [`${cwd}/AGENTS.md`],
       permissions: [
         { action: '*', resource: '*', effect: 'allow' },
         { action: 'shell', resource: 'git push *', effect: 'ask' },

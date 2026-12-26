@@ -17,20 +17,23 @@ export const MCP_DELEGATION_STRATEGY = 'mcp-delegation'
 
 const NONCE_TTL_MS = 30_000
 
+/** Who runs routes in-process: the MCP endpoint, or a job that a Dashboard route started. */
+export type DelegatedSource = 'mcp' | 'dashboard'
+
 /** Nonce → caller. One map per process: a nonce never leaves this process and its own socket. */
-const callers = new Map<string, { caller: AuthContextType; expiresAt: number }>()
+const callers = new Map<string, { caller: AuthContextType; source: DelegatedSource; expiresAt: number }>()
 
-const delegatedRequests = new WeakSet<Request>()
+const delegatedRequests = new WeakMap<Request, DelegatedSource>()
 
-export function isDelegatedMcpRequest(request: Request): boolean {
-  return delegatedRequests.has(request)
+export function delegatedSource(request: Request): DelegatedSource | undefined {
+  return delegatedRequests.get(request)
 }
 
-function take(nonce: unknown): AuthContextType | undefined {
+function take(nonce: unknown): { caller: AuthContextType; source: DelegatedSource } | undefined {
   if (typeof nonce !== 'string') return undefined
   const entry = callers.get(nonce)
   callers.delete(nonce)
-  return entry && entry.expiresAt > Date.now() ? entry.caller : undefined
+  return entry && entry.expiresAt > Date.now() ? entry : undefined
 }
 
 // Registered when this module loads, so every app that uses `CombinedAuthGuard`
@@ -38,11 +41,11 @@ function take(nonce: unknown): AuthContextType | undefined {
 passport.use(MCP_DELEGATION_STRATEGY, {
   name: MCP_DELEGATION_STRATEGY,
   authenticate(this: passport.StrategyCreated<passport.Strategy>, req: Request) {
-    const caller = take(req.headers[MCP_DELEGATION_HEADER])
+    const taken = take(req.headers[MCP_DELEGATION_HEADER])
     // fail() without a challenge lets passport try the next strategy.
-    if (caller) {
-      delegatedRequests.add(req)
-      this.success(caller)
+    if (taken) {
+      delegatedRequests.set(req, taken.source)
+      this.success(taken.caller)
     } else {
       this.fail()
     }
@@ -62,18 +65,18 @@ passport.use(MCP_DELEGATION_STRATEGY, {
 @Injectable()
 export class McpDelegation {
   /** Binds `caller` to a fresh nonce for one injected request. */
-  issue(caller: AuthContextType): string {
+  issue(caller: AuthContextType, source: DelegatedSource = 'mcp'): string {
     const now = Date.now()
     for (const [nonce, entry] of callers) {
       if (entry.expiresAt <= now) callers.delete(nonce)
     }
     const nonce = randomBytes(32).toString('base64url')
-    callers.set(nonce, { caller, expiresAt: now + NONCE_TTL_MS })
+    callers.set(nonce, { caller, source, expiresAt: now + NONCE_TTL_MS })
     return nonce
   }
 
   /** Consumes a nonce; a missing, reused or expired one yields nothing. */
   take(nonce: string): AuthContextType | undefined {
-    return take(nonce)
+    return take(nonce)?.caller
   }
 }
