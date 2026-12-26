@@ -457,6 +457,9 @@ transaction. Key and membership caches are cleared and notification sockets
 leave those organization rooms only after commit. A shared default organization
 and its other members' keys remain; the existing fallback-owner rule still applies.
 
+A member can also [lose a permission](../../../../apps/api/README.md#permissions-a-member-loses), through another role or a
+change to theirs. The keys that hold it are deleted in the transaction that changes the role.
+
 Removal events capture membership identifiers before deleting the entity,
 because TypeORM clears its primary columns during removal.
 
