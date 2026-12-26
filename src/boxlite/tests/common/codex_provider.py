@@ -7,6 +7,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from uuid import uuid4
 
 
+# Prompts that make the model ask for one shell command.
+CONNECT = 'import socket; socket.create_connection(("127.0.0.1", 48199), 5); print("reached")'
+COMMANDS = {
+    "run-shell": "echo $((6 * 7))",
+    "fail-shell": "echo $((6 * 7)); exit 3",
+    "denied-shell": f"python3 -c '{CONNECT}'; echo 'Permission denied'; exit 1",
+}
+
+
 class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
@@ -18,6 +27,12 @@ class Provider(BaseHTTPRequestHandler):
         self.end_headers()
         response = {"id": "resp_" + uuid4().hex, "status": "in_progress", "output": []}
         self.emit("response.created", response=response)
+        request = json.loads(body)
+        latest = json.dumps(request["input"][-1])
+        for prompt, command in COMMANDS.items():
+            if prompt in latest:
+                self.call_shell(request, response, command)
+                return
         answer = ["STEERED"] if b"change-to-steered" in body else ["BOX_", "OK"]
         gate = None
         if b"hold-for-interrupt" in body:
@@ -46,6 +61,18 @@ class Provider(BaseHTTPRequestHandler):
             self.emit("response.output_item.done", output_index=index, item=item)
             response["output"].append(item)
         response["status"] = "completed"
+        self.emit("response.completed", response=response)
+
+    def call_shell(self, request, response, command):
+        """Ask for one command through whichever shell tool Codex offers."""
+        names = [tool.get("name") for tool in request["tools"]]
+        arguments = {"exec_command": {"cmd": command}, "shell_command": {"command": command}}
+        name = next(name for name in arguments if name in names)
+        item = dict(id="fc_" + uuid4().hex, type="function_call", name=name, call_id="call_" + uuid4().hex,
+                    arguments=json.dumps(arguments[name]), status="completed")
+        self.emit("response.output_item.added", output_index=0, item=item)
+        self.emit("response.output_item.done", output_index=0, item=item)
+        response.update(status="completed", output=[item])
         self.emit("response.completed", response=response)
 
     def emit(self, kind, **data):

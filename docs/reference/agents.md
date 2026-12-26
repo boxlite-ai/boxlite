@@ -144,6 +144,38 @@ Codex differs in these ways:
 - `agent.items` asks Codex for `page_size` records at a time, at most 50. Use a
   smaller page if large items reach the same 64 MiB limit.
 
+### What a Codex agent can do in its Box
+
+Codex runs commands without a sandbox of its own, because the Box is the boundary
+([design #3929](https://github.com/boxlite-ai/boxlite/issues/3929)). Its sandbox would block the
+network and leave some failed commands out of `agent.items`. An agent can do whatever the user that
+runs Codex can do:
+
+- **Become root:** the BoxLite agent images give their user `sudo` without a password.
+- **Change any writable file:** this includes the Codex settings, login and history in `CODEX_HOME`,
+  so the history is not an audit log.
+- **Use the network of the Box:** limit it with the outbound rules of the Box. Codex still needs its
+  model provider, so commands can reach that address too.
+
+After you upgrade BoxLite, an agent that already runs keeps the Codex sandbox until its Box restarts.
+
+**Do not share a project as writable with an agent you do not trust.** Files it changes can run on
+your computer, or in another Box that mounts the same volume:
+
+```
+agent changes .git/config -> you run "git status" outside the Box
+                          -> Git runs the command set in core.fsmonitor
+```
+
+A diff does not show changes inside `.git`. Use one of these setups instead:
+
+| Setup | Protects your files | Limit |
+|---|---|---|
+| Share the project read-only and clone it to a folder inside the Box | Yes, even from root | Copy a patch out and read it before you apply it |
+| Share a local folder writable and mount its `.git` read-only over it | Only that `.git`, and only in a Box without `CAP_SYS_ADMIN` | Other files can change, and the agent cannot commit |
+
+Privileged Boxes have `CAP_SYS_ADMIN`, so root can unmount `.git` there. Use the first setup.
+
 ### Failure contract
 
 Rust, Python, Node.js, C and Go support the operations listed in

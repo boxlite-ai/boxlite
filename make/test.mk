@@ -575,7 +575,7 @@ test\:unit\:codex-schema:
 	@uv run --no-project --with jsonschema python src/boxlite/tests/common/codex_schema.py "$(MAKE)"
 
 test\:integration\:codex: $(if $(SETUP_DONE),,runtime\:debug)
-	@test -x "$$BOXLITE_TEST_CODEX_BINARY" || { echo "Set BOXLITE_TEST_CODEX_BINARY to the Linux Codex 0.177.4 executable"; exit 1; }
+	@test -x "$$BOXLITE_TEST_CODEX_BINARY" || { echo "Set BOXLITE_TEST_CODEX_BINARY to bin/codex in an unpacked Linux Codex 0.177.4 package"; exit 1; }
 	@cargo test -p boxlite --features krun,gvproxy,test-support,native --test agents_codex -- --ignored --test-threads=1 --nocapture
 
 test\:integration\:agents: $(if $(SETUP_DONE),,runtime\:debug)
