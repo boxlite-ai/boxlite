@@ -2,13 +2,15 @@
 from copy import deepcopy
 import json
 import os
+import sys
 from unittest import TestCase
 from unittest.mock import patch
 from uuid import uuid4
 
 import test_lifecycle
+import test_workstation as local
 from jobs import components, k8s_ops, migrate, regions
-from release import candidate, engine, interruption
+from release import candidate, engine, interruption, region_transfer
 from test_cpctrl import Pool
 from test_ultra import artifact, stacks, EXAMPLE, BUCKET, PROJECT
 
@@ -149,6 +151,29 @@ class Interruption(TestCase):
         self.assertFalse(self.active.exists())
         self.assertEqual(self.writes, ["freeze", "directory", "cutover"])
 
+    def test_transfer_only_the_interrupted_plan(self):
+        self.start()
+        self.execute("apply", 5)
+        base = self.root.parent.parent
+        tool = dict(local.TOOL, commit="c" * 40, sha256="d" * 64)
+        with self.assertRaises(ValueError):
+            region_transfer.pin(base, "other@example.invalid", tool, self.args[0])
+        pin = region_transfer.pin(base, local.EMAIL, tool, self.args[0])
+        (base / "operator.json").write_text(json.dumps(local.mac.binding(local.EMAIL, tool, "iam")))
+        os.environ.update(CP_OPS_COMMIT=tool["commit"], CP_OPS_SHA256=tool["sha256"])
+        self.execute("resume", 3)
+        with patch.object(sys, "_cpctrl_region_transfer", dict(pin, digest="0" * 64), create=True):
+            self.execute("resume", 3)
+        with patch.object(sys, "_cpctrl_region_transfer", pin, create=True):
+            self.execute("apply", 3)
+            self.execute("resume", 3, drill=False)
+            self.assertEqual(self.invoke("operation", "get", self.args[-1])[0], 5)
+            result = self.execute("resume", 0)
+            self.assertEqual(result["transfer"], dict(source=local.TOOL, destination=tool))
+            self.execute("resume", 3)
+            self.assertEqual(self.invoke("operation", "get", self.args[-1])[0], 0)
+        self.assertEqual(self.writes, ["freeze", "directory", "cutover"])
+
     def test_reject_semantic_drift_and_missing_request_constraint(self):
         self.start()
         self.assertEqual(self.invoke("apply", *self.args[:-2], "--rehearse-interruption")[0], 3)
@@ -194,3 +219,77 @@ class Interruption(TestCase):
         self.execute("resume", 3)
         self.assertTrue(self.active.exists())
         self.assertEqual(self.writes, [])
+
+
+class LiveCutover(TestCase):
+    def setUp(self):
+        from datetime import datetime, timezone
+        from unittest.mock import Mock
+        self.version = "3"
+        self.cluster = Mock(env="ultra", ns="ultra")
+        self.cluster.get.side_effect = self.get
+        self.cluster.kube.side_effect = self.kube
+        self.enterContext(patch.dict(os.environ, CP_RELEASE_BUCKET=BUCKET))
+        self.holder = "s1:nonce"
+        self.renew = datetime.now(timezone.utc).isoformat()
+        self.born = "2020-01-01T00:00:00Z"
+        self.reader = "s2"
+
+    def get(self, kind, name):
+        component = "api" if name.startswith("api") else "autoscaler"
+        dep, n = ("api", 1) if component == "api" else ("autoscaler-next", 2)
+        if kind == "ReplicaSet":
+            return dict(metadata=dict(uid=name, ownerReferences=[
+                dict(apiVersion="apps/v1", controller=True, uid=dep, kind="Deployment", name=dep)]))
+        self.assertEqual(kind, "Deployment")
+        return dict(metadata=self.meta(component, dep),
+                    status=dict(observedGeneration=1, replicas=n, updatedReplicas=n,
+                                readyReplicas=int(component == "api")),
+                    spec=dict(replicas=n, template=dict(spec=dict(containers=[dict(name=component)]))))
+
+    def meta(self, component, name):
+        labels = {"app": component, "boxlite-stage": "ultra", "boxlite-pool": "next", "boxlite-channel": "mock"}
+        rs = component + "-rs"
+        return dict(namespace="ultra", uid=name, name=name, labels=labels, generation=1,
+                    resourceVersion="1", creationTimestamp=self.born, ownerReferences=[
+                        dict(apiVersion="apps/v1", controller=True, uid=rs, name=rs, kind="ReplicaSet")])
+
+    def kube(self, verb, kind, *args, **kw):
+        self.assertEqual(verb, "get")
+        if kind == "lease":
+            return json.dumps(dict(kind="Lease", apiVersion="coordination.k8s.io/v1",
+                                   metadata=dict(name="autoscaler-next", namespace="ultra", uid="lease"),
+                                   spec=dict(holderIdentity=self.holder, renewTime=self.renew, leaseDurationSeconds=60)))
+        if kind == "pods":
+            label = "api" if args[1].startswith("app=api,") else "autoscaler"
+            names = ["api-pod"] if label == "api" else ["s1", self.reader]
+            return json.dumps(dict(items=[dict(metadata=self.meta(label, n), status=dict(phase="Running"))
+                                          for n in names]))
+        self.assertEqual(kind, "--raw")
+        self.assertTrue(args[0].endswith("/config-version" if "/api-pod:" in args[0] else "/live"))
+        return self.version
+
+    def test_original_digest_and_explicit_resume_only(self):
+        from release import plan
+        res = {}
+        for c in ("api", "autoscaler"):
+            name = "api" if c == "api" else "autoscaler-next"
+            fixed = dict(template=dict(spec=dict(containers=[dict(name=c)])))
+            res[c] = (name, 1, k8s_ops.manifests.digest(json.dumps(fixed, sort_keys=True).encode()))
+        proof = plan.digest([res, dict.fromkeys(["api-pod", "s1", "s2"], "3")])
+        def inspect(_, name):
+            if name == "autoscaler":
+                raise ValueError("Autoscaler leader is not a ready Pod")
+            return (dict(ready=True, channel="mock", uid=name, generation=1, template_sha256=res[name][2]),)
+        with patch.object(k8s_ops, "_read", side_effect=inspect):
+            with self.assertRaises(ValueError):
+                interruption._consumers(self.cluster, 3)
+            self.assertEqual(interruption._consumers(self.cluster, 3, recovering=1700000000), proof)
+            self.reader = "other"
+            self.assertNotEqual(interruption._consumers(self.cluster, 3, recovering=1700000000), proof)
+
+    def test_reject_lost_holder_expired_lease_recreated_pod_or_wrong_loaded_version(self):
+        for field, value in (("holder", "unknown:nonce"), ("renew", self.born),
+                             ("born", self.renew), ("version", "4")):
+            with self.subTest(field=field), patch.object(self, field, value), self.assertRaises(ValueError):
+                interruption._live_consumers(self.cluster, 3, 1700000000)

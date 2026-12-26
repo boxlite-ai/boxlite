@@ -27,7 +27,7 @@ def pin_binary(source, directory):
     return str(path), digest
 
 
-def launcher(binding_hash, pin, loader, scaler, probe):
+def launcher(binding_hash, pin, loader, scaler, probe, transfer=None):
     # The verified loader lives inside this private launcher. Never import an
     # unverified Python file from a checkout that could have changed overnight.
     return f"""#!{sys.executable} -IB
@@ -45,6 +45,7 @@ try:
     if os.environ.get('CP_ULTRA_PROJECT', project) != project:
         sys.exit('cpctrl: unexpected project')
     os.environ.update(CP_ULTRA_PROJECT=project, CP_OPS_SHA256={pin!r})
+    sys._cpctrl_region_transfer = {transfer!r}
     os.environ["CP_LOCAL_SCALER"] = {scaler[0]!r}
     os.environ["CP_LOCAL_SCALER_HASH"] = {scaler[1]!r}
     os.environ["CP_LOCAL_PROBE"] = {probe[0]!r}
@@ -100,7 +101,13 @@ def install():
     adapters = mac.private(base / "adapters")
     scaler = pin_binary(APPS / "target/debug/cp-scaler", adapters)
     probe = pin_binary(APPS / "target/debug/examples/ultra_probe", adapters)
-    script = launcher(bundle.sha256(config), pin, files["src/apps/ci/ops_bundle.py"], scaler, probe)
+    transfer = None
+    if plan_id := os.getenv("CP_TRANSFER_REGION_PLAN"):
+        from release import region_transfer
+        if mode != "iam":
+            raise ValueError("region transfer requires local IAM")
+        transfer = region_transfer.pin(base, email, tool, plan_id)
+    script = launcher(bundle.sha256(config), pin, files["src/apps/ci/ops_bundle.py"], scaler, probe, transfer)
     write(path, config, 0o600)
     write(command, script.encode(), 0o700)
     print("Installed ultra command", mode, manifest["commit"])

@@ -9,7 +9,7 @@ import uuid
 
 from infra import rehearsal, run as infra
 from jobs import runner_ops
-from release import candidate, dispatch, plan, smoke, state, targets
+from release import candidate, dispatch, plan, region_transfer, smoke, state, targets
 from release.rollout import write_record
 from release.runner_clients import Clients
 
@@ -254,7 +254,10 @@ def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None, dri
     started = time.monotonic_ns()
     with state.locked(ctx.directory) as fence:
         acquired = time.monotonic_ns()
-        doc, checksum = ctx.load_plan(plan_id, expected)
+        if resume:
+            doc, checksum = region_transfer.load(ctx, plan_id, expected, finish=drill)
+        else:
+            doc, checksum = ctx.load_plan(plan_id, expected)
         req = doc["request"]
         targets.validate(req)
         if any(plan.canonical(req[k]) != plan.canonical(v) for k, v in (constraints or {}).items()):
@@ -297,6 +300,8 @@ def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None, dri
         event = dict(plan_id=plan_id, digest=checksum, request_id=req["request_id"],
                      release_id=req["release_id"], reason=reason, account=doc["scope"]["account"],
                      approver=claims["approver"], phase=phase, started=int(time.time()), **ctx.audit())
+        if doc["scope"].get("tool") != ctx.tool and ctx.audit()["entry"] == "mac-iam":
+            event["transfer"] = dict(source=doc["scope"]["tool"], destination=ctx.tool)
         if drill:
             event["drill"] = "finish-region-cutover" if resume else "rehearse-interruption"
         state.publish(work / f"audit-{uuid.uuid4()}.json", event)
@@ -349,7 +354,7 @@ def operation(ctx, request_id):
     if req["request_id"] != rid:
         raise ValueError("request mismatch")
     work, _, path = _paths(ctx, req)
-    doc, checksum = ctx.load_plan(intent["plan_id"], intent["digest"])
+    doc, checksum = region_transfer.load(ctx, intent["plan_id"], intent["digest"], observe=True)
     if doc["request"] != req:
         raise ValueError("plan does not match intent")
     if path.exists():

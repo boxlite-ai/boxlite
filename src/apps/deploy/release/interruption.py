@@ -1,5 +1,6 @@
 """Single-request failure drills for the personal, mock-only ultra generation."""
 from copy import deepcopy
+from datetime import datetime, timezone
 import json
 
 from infra import isolation, rehearsal
@@ -54,10 +55,91 @@ def _identity(obj, name, raw, frozen):
     return {k: meta[k] for k in ("uid", "resourceVersion")}
 
 
-def _consumers(cluster, version):
+def _holders(cluster, readers):
+    lease = json.loads(cluster.kube("get", "lease", "autoscaler-next", "-o", "json"))
+    spec, meta = lease["spec"], lease["metadata"]
+    uid, nonce = spec["holderIdentity"].split(":")
+    renewed = datetime.fromisoformat(spec["renewTime"].replace("Z", "+00:00"))
+    age = (datetime.now(timezone.utc) - renewed).total_seconds()
+    if (lease["kind"] != "Lease" or lease["apiVersion"] != "coordination.k8s.io/v1"
+            or meta["name"] != "autoscaler-next" or meta["namespace"] != "ultra"
+            or meta.get("deletionTimestamp") or not meta["uid"] or not nonce
+            or uid not in readers or not 0 <= age < spec["leaseDurationSeconds"]):
+        raise ValueError("invalid cutover Lease")
+
+
+def _owner(meta, kind):
+    [ref] = [r for r in meta["ownerReferences"] if r.get("controller") is True]
+    if ref["kind"] != kind or ref["apiVersion"] != "apps/v1" or not ref["uid"]:
+        raise ValueError("unexpected region reader owner")
+    return ref["name"], ref["uid"]
+
+
+def _readers(cluster, component, created):
+    raw = cluster.kube("get", "pods", "-l", f"app={component},boxlite-pool=next", "-o", "json")
+    readers = {}
+    for item in json.loads(raw)["items"]:
+        meta = item["metadata"]
+        labels = meta["labels"]
+        born = datetime.fromisoformat(meta["creationTimestamp"].replace("Z", "+00:00"))
+        if (meta["namespace"] != "ultra" or meta.get("deletionTimestamp") or not meta["uid"]
+                or labels["app"] != component or labels["boxlite-stage"] != "ultra"
+                or labels["boxlite-pool"] != "next" or labels["boxlite-channel"] != "mock"
+                or item["status"]["phase"] != "Running" or born.timestamp() >= created):
+            raise ValueError("replacement or inactive region reader")
+        readers[meta["name"]] = (meta["uid"], _owner(meta, "ReplicaSet"))
+    return readers
+
+
+def _live_consumers(cluster, version, created):
+    # Between the directory CAS and the active map update, both scalers
+    # intentionally fail readiness. /live still reports their loaded version.
+    # Recreate the original proof from real observations, never synthetic readiness.
+    result, pods = {}, {}
+    for component, name, count in (("api", "api", 1), ("autoscaler", "autoscaler-next", 2)):
+        dep = cluster.get("Deployment", name)
+        ident = k8s_ops._identity(dep, component, cluster, name)
+        spec, status = deepcopy(dep["spec"]), dep["status"]
+        if (spec.pop("replicas") != count or status["observedGeneration"] != ident["generation"]
+                or status["updatedReplicas"] != count or status["replicas"] != count
+                or component == "api" and status.get("readyReplicas") != count):
+            raise ValueError("region consumer rollout in progress")
+        [main] = [c for c in spec["template"]["spec"]["containers"] if c["name"] == component]
+        main.pop("resources", None)
+        result[component] = (ident["uid"], ident["generation"],
+                             k8s_ops.manifests.digest(json.dumps(spec, sort_keys=True).encode()))
+        readers = _readers(cluster, component, created)
+        [rs_ref] = {ref for _, ref in readers.values()}
+        rs = cluster.get("ReplicaSet", rs_ref[0])["metadata"]
+        if (len(readers) != count or len({uid for uid, _ in readers.values()}) != count
+                or rs["uid"] != rs_ref[1] or rs.get("deletionTimestamp")
+                or _owner(rs, "Deployment") != (name, ident["uid"])):
+            raise ValueError("region reader identity changed")
+        for pod in readers:
+            endpoint = "config-version" if component == "api" else "live"
+            path = f"/api/v1/namespaces/ultra/pods/{pod}:8080/proxy/{endpoint}"
+            pods[pod] = cluster.kube("get", "--raw", path, timeout=8)
+        if _readers(cluster, component, created) != readers:
+            raise ValueError("region readers changed during inspection")
+        if component == "autoscaler":
+            _holders(cluster, {uid for uid, _ in readers.values()})
+    if len(pods) != 3 or set(pods.values()) != {str(version)}:
+        raise ValueError("unexpected live region versions")
+    return plan.digest([result, pods])
+
+
+def _consumers(cluster, version, *, recovering=None):
     result = {}
     for name in ("api", "autoscaler"):
-        observed, *_ = k8s_ops._read(cluster, name)
+        try:
+            observed, *_ = k8s_ops._read(cluster, name)
+        except ValueError as error:
+            if (recovering is None or name != "autoscaler"
+                    or str(error) != "Autoscaler leader is not a ready Pod"):
+                raise
+            return _live_consumers(cluster, version, recovering)
+        if recovering is not None and name == "autoscaler" and not observed["ready"]:
+            return _live_consumers(cluster, version, recovering)
         if not observed["ready"] or observed["channel"] != "mock":
             raise ValueError("mock consumers not ready")
         result[name] = (observed["uid"], observed["generation"], observed["template_sha256"])
@@ -109,7 +191,8 @@ class Cutover:
         self.prior = _directory(original)
         self.after = _directory(desired)
         self.evidence = dict(request_id=self.rid, plan_sha256=plan.digest(doc),
-                             consumers=_consumers(cluster, self.old), **self._unchanged(cluster))
+                             consumers=_consumers(cluster, self.old, recovering=doc["created"] if resume else None),
+                             **self._unchanged(cluster))
         if resume:
             self.evidence["snapshot"] = self._target(cluster)
             if state.read(self.proof) != self.evidence or self.attempt.exists():
