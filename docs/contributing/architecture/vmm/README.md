@@ -797,9 +797,12 @@ MMIO permits 4096 bytes plus each device's payload bound, including 64 MiB for
 fs. The complete `MachineState` encoding is capped at 32 MiB on write and read.
 Oversized exports fail before creating either file.
 
-The memory file contains raw RAM from offset zero in `ram.ranges()` order,
-skipping `[3 GiB, 4 GiB)`. Plugged virtio-mem blocks follow the boot RAM
-in ascending slot and block order.
+The memory file contains raw boot RAM from offset zero in `ram.ranges()` order,
+skipping `[3 GiB, 4 GiB)`. Plugged virtio-mem blocks follow the boot RAM in
+ascending `(slot, block)` order. Snapshot export writes `memory` as a sparse
+file (4 KiB blocks, skipping all-zero blocks and setting the final file length
+with `set_len`) to reduce disk usage and subsequent reads while preserving the
+exact logical size.
 
 The driver creates both files exclusively with `create_new` and mode `0600`
 (subject to the process `umask`) and writes them synchronously without

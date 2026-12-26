@@ -284,6 +284,16 @@ fn interior_pages(start: usize, len: usize, page_size: usize) -> (usize, usize) 
     (offset.min(len), remaining / page_size * page_size)
 }
 
+/// Returns `true` if every byte in `bytes` is zero.
+#[cfg_attr(
+    not(any(test, all(target_os = "linux", target_arch = "x86_64"))),
+    expect(dead_code, reason = "Only Linux x86_64 exports snapshots yet.")
+)]
+pub(crate) fn is_all_zero(bytes: &[u8]) -> bool {
+    let (chunks, remainder) = bytes.as_chunks::<16>();
+    chunks.iter().all(|c| u128::from_ne_bytes(*c) == 0) && remainder.iter().all(|&b| b == 0)
+}
+
 /// Guest RAM owned by the VMM.
 #[derive(Debug)]
 pub(crate) struct GuestRam {

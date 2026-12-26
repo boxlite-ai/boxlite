@@ -1034,3 +1034,20 @@ fn from_file_shares_clean_pages_and_accounts_cow_writes_in_smaps() {
 
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
+
+#[test]
+fn is_all_zero_checks_full_chunks_and_unaligned_remainders() {
+    assert!(super::is_all_zero(&[]));
+    assert!(super::is_all_zero(&[0; 1]));
+    assert!(super::is_all_zero(&[0; 15]));
+    assert!(super::is_all_zero(&[0; 16]));
+    assert!(super::is_all_zero(&[0; 47]));
+    assert!(!super::is_all_zero(&[1]));
+    for len in [1, 15, 16, 17, 32, 47] {
+        for pos in [0, len / 2, len - 1] {
+            let mut buf = vec![0u8; len];
+            buf[pos] = 0x01;
+            assert!(!super::is_all_zero(&buf), "len={len} pos={pos}");
+        }
+    }
+}
