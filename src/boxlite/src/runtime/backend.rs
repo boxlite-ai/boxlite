@@ -116,7 +116,7 @@ pub(crate) trait BoxBackend: Send + Sync + Any {
     /// Return metadata for this box.
     async fn info(&self) -> BoxliteResult<BoxInfo>;
 
-    async fn start(&self) -> BoxliteResult<()>;
+    async fn start(&self, limits: Option<crate::litebox::state::BootLimits>) -> BoxliteResult<()>;
 
     async fn resize(&self, _options: crate::ResizeOptions) -> BoxliteResult<crate::BoxResources> {
         Err(BoxliteError::Unsupported(

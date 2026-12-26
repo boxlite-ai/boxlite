@@ -13,9 +13,7 @@ use super::state::{BoxResources, MemoryResizeState};
 use crate::portal::GuestSession;
 use crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB;
 use crate::runtime::layout::BoxFilesystemLayout;
-use crate::runtime::options::{
-    DEFAULT_MEMORY_CEILING_CAP_MIB, MEMORY_RESIZE_INCREMENT_MIB, default_hotplug_mib,
-};
+use crate::runtime::options::MEMORY_RESIZE_INCREMENT_MIB;
 use crate::util::{PidFileReader, PidRecord};
 use crate::vmm::{VmHandle, VmmError, VmmKind};
 
@@ -61,7 +59,7 @@ impl<'a> MemoryResize<'a> {
             return None;
         }
         let boot_mib = config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB);
-        let hotplug_mib = default_hotplug_mib(boot_mib);
+        let hotplug_mib = config.options.native_hotplug_mib(config.engine_kind);
         if hotplug_mib == 0 {
             return None;
         }
@@ -77,17 +75,20 @@ impl<'a> MemoryResize<'a> {
     }
 
     fn added_mib(&self, target: u32) -> BoxliteResult<u32> {
-        target
-            .checked_sub(self.boot_mib)
-            .filter(|added| {
-                target <= self.ceiling_mib && added.is_multiple_of(MEMORY_RESIZE_INCREMENT_MIB)
-            })
-            .ok_or_else(|| {
-                BoxliteError::InvalidArgument(format!(
-                    "memory target {target} MiB must be between {} and {} MiB in {MEMORY_RESIZE_INCREMENT_MIB} MiB increments from boot RAM (default online resize ceiling: {} MiB)",
-                    self.boot_mib, self.ceiling_mib, self.ceiling_mib
-                ))
-            })
+        if !(self.boot_mib..=self.ceiling_mib).contains(&target) {
+            return Err(BoxliteError::InvalidState(format!(
+                "memory target {target} MiB is outside the online range {}–{} MiB. Stop the box before resizing.",
+                self.boot_mib, self.ceiling_mib
+            )));
+        }
+        let added = target - self.boot_mib;
+        if !added.is_multiple_of(MEMORY_RESIZE_INCREMENT_MIB) {
+            return Err(BoxliteError::InvalidArgument(format!(
+                "memory target must use {MEMORY_RESIZE_INCREMENT_MIB} MiB increments from {} MiB",
+                self.boot_mib
+            )));
+        }
+        Ok(added)
     }
 
     async fn observe(&self) -> BoxliteResult<MemorySample> {
@@ -275,7 +276,7 @@ pub(super) async fn restore(
                 && state.completed_mib != boot_mib
             {
                 return Err(BoxliteError::InvalidState(format!(
-                    "cannot restore persisted memory target {} MiB: boot RAM ({boot_mib} MiB) has no default hotplug headroom below the {DEFAULT_MEMORY_CEILING_CAP_MIB} MiB resize ceiling",
+                    "cannot restore persisted memory target {} MiB: boot RAM ({boot_mib} MiB) has no hotplug headroom",
                     state.completed_mib
                 )));
             }
@@ -419,7 +420,7 @@ pub(super) async fn ensure_checkpoint_ready(
         return Ok(());
     }
     let boot_mib = config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB);
-    let hotplug_mib = default_hotplug_mib(boot_mib);
+    let hotplug_mib = config.options.native_hotplug_mib(config.engine_kind);
     if hotplug_mib == 0 {
         return Ok(());
     }
@@ -473,29 +474,23 @@ pub(super) async fn ensure_checkpoint_ready(
 impl BoxImpl {
     pub(super) async fn resize_memory(
         &self,
+        boot_config: &BoxConfig,
         vm: &VmHandle,
         guest: &GuestSession,
         target: Option<u32>,
         resources: &mut BoxResources,
     ) -> BoxliteResult<()> {
         let Some(resize) =
-            MemoryResize::new(&self.runtime.box_manager, &self.config, vm, guest, false)
+            MemoryResize::new(&self.runtime.box_manager, boot_config, vm, guest, false)
         else {
-            return if target.is_some() {
-                let boot_mib = self.config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB);
-                let message = if boot_mib >= DEFAULT_MEMORY_CEILING_CAP_MIB {
-                    format!(
-                        "online memory resize is unavailable: boot RAM ({boot_mib} MiB) is already at or above the {DEFAULT_MEMORY_CEILING_CAP_MIB} MiB default resize ceiling"
-                    )
-                } else {
-                    format!(
-                        "online memory resize is unavailable: boot RAM ({boot_mib} MiB) leaves less than {MEMORY_RESIZE_INCREMENT_MIB} MiB headroom below the {DEFAULT_MEMORY_CEILING_CAP_MIB} MiB default resize ceiling"
-                    )
-                };
-                Err(BoxliteError::InvalidArgument(message))
-            } else {
-                Ok(())
-            };
+            let boot_mib = boot_config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB);
+            if target.is_some_and(|mib| mib != boot_mib) {
+                return Err(BoxliteError::InvalidState(format!(
+                    "online memory is fixed at {boot_mib} MiB. Stop the box before resizing."
+                )));
+            }
+            resources.memory_mib = Some(boot_mib);
+            return Ok(());
         };
         if let Some(target) = target {
             resize.added_mib(target)?;
@@ -545,6 +540,9 @@ impl BoxImpl {
             }
         };
         observed.populate(state, resources);
+        self.state.write().memory_resize = Some(super::state::MemoryResizeSummary {
+            completed_mib: state.completed_mib,
+        });
         Ok(())
     }
 }

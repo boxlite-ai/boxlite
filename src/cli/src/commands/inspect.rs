@@ -297,6 +297,7 @@ mod tests {
             image: "alpine:latest".into(),
             cpus: 1.0,
             memory_mib: 512,
+            disk_size_gb: None,
             privileged: None,
             vmm: None,
             network: None,

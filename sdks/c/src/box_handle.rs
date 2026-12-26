@@ -130,7 +130,21 @@ pub unsafe extern "C" fn boxlite_start_box(
     user_data: *mut c_void,
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
-    start_box(handle, cb, user_data, out_error)
+    start_box(handle, None, cb, user_data, out_error)
+}
+
+/// # Safety
+/// Same handle and callback contract as boxlite_start_box.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_start(
+    handle: *mut CBoxHandle,
+    cpus: u8,
+    memory_mib: u32,
+    cb: CBoxStartBoxCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    start_box(handle, Some((cpus, memory_mib)), cb, user_data, out_error)
 }
 
 #[unsafe(no_mangle)]
@@ -441,6 +455,7 @@ unsafe fn remove_box(
 
 unsafe fn start_box(
     handle: *mut BoxHandle,
+    limits: Option<(u8, u32)>,
     cb: CBoxStartBoxCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
@@ -461,7 +476,12 @@ unsafe fn start_box(
             &handle_ref.tokio_rt,
             queue,
             "start",
-            async move { lite.start().await },
+            async move {
+                match limits {
+                    Some((cpus, memory_mib)) => lite.start_with_limits(cpus, memory_mib).await,
+                    None => lite.start().await,
+                }
+            },
             move |result| RuntimeEvent::StartBox {
                 cb,
                 user_data: user_data_addr,

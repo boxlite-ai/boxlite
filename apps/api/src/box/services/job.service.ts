@@ -36,6 +36,7 @@ import { Redis } from 'ioredis'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { JobStateHandlerService } from './job-state-handler.service'
 import { requiresVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
+import { isBoxOperationJobType, requiredBoxOperationCapability } from '../utils/runner-box-operations'
 import { propagation, context as otelContext, ROOT_CONTEXT } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { DEFAULT_STALE_TIMEOUT_MINUTES, STALE_JOB_ERROR_REASON } from '../constants/box.constants'
@@ -927,7 +928,9 @@ export class JobService implements OnModuleDestroy {
       if (status !== JobStatus.COMPLETED && status !== JobStatus.FAILED) continue
       const previousStatus = previousStatusById.get(jobId)
       const exemptFromSameStatusGate =
-        updatedJob.type === JobType.CREATE_BOX || updatedJob.type === JobType.EXPORT_CHECKPOINT
+        updatedJob.type === JobType.CREATE_BOX ||
+        updatedJob.type === JobType.EXPORT_CHECKPOINT ||
+        isBoxOperationJobType(updatedJob.type)
       if (previousStatus === status && !exemptFromSameStatusGate) {
         continue
       }
@@ -1339,12 +1342,19 @@ export class JobService implements OnModuleDestroy {
     // that can honor them.
     const gatedBoxIds = await this.boxIdsRequiringVolumeMountOptions(pending)
     const declaresMountOptions = declaredCapabilities.includes(VOLUME_MOUNT_OPTIONS_CAPABILITY)
-    const eligibleJobs = pending.filter(
-      (job) =>
-        (!migrationJobs.has(job.type) || declaredCapabilities.includes(MIGRATION_CAPABILITY)) &&
-        (job.resourceType !== ResourceType.BOX || !gatedBoxIds.has(job.resourceId) || declaresMountOptions) &&
-        claimableOutbound(job, declaredCapabilities),
-    )
+    const eligibleJobs = pending.filter((job) => {
+      if (migrationJobs.has(job.type) && !declaredCapabilities.includes(MIGRATION_CAPABILITY)) {
+        return false
+      }
+      const requiredOpCap = requiredBoxOperationCapability(job.type)
+      if (requiredOpCap && !declaredCapabilities.includes(requiredOpCap)) {
+        return false
+      }
+      if (job.resourceType === ResourceType.BOX && gatedBoxIds.has(job.resourceId) && !declaresMountOptions) {
+        return false
+      }
+      return claimableOutbound(job, declaredCapabilities)
+    })
     if (eligibleJobs.length < pending.length) {
       this.logger.warn(
         `Runner ${runnerId} polled without a required capability; ${

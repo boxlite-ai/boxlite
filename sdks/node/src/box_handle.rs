@@ -1,8 +1,40 @@
 use std::sync::Arc;
 
-use boxlite::{BoxCommand, BoxliteError, CloneOptions, ExportOptions, LiteBox};
+use boxlite::{
+    BoxCommand, BoxResources, BoxliteError, CloneOptions, ExportOptions, LiteBox, ResizeOptions,
+};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
+
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct JsResizeOptions {
+    pub cpus: Option<f64>,
+    #[napi(js_name = "memoryMib")]
+    pub memory_mib: Option<u32>,
+    #[napi(js_name = "diskSizeGb")]
+    pub disk_size_gb: Option<i64>,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct JsBoxResources {
+    #[napi(js_name = "diskSizeGb")]
+    pub disk_size_gb: i64,
+    #[napi(js_name = "memoryMib")]
+    pub memory_mib: Option<u32>,
+    pub cpus: Option<f64>,
+}
+
+impl From<BoxResources> for JsBoxResources {
+    fn from(res: BoxResources) -> Self {
+        Self {
+            disk_size_gb: i64::try_from(res.disk_size_gb).unwrap_or(i64::MAX),
+            memory_mib: res.memory_mib,
+            cpus: res.cpus.map(|c| c.cores()),
+        }
+    }
+}
 
 use crate::copy::{JsCopyOptions, into_copy_options};
 use crate::exec::{JsExecution, JsSyncExecResult};
@@ -100,6 +132,32 @@ impl JsBox {
     pub async fn info(&self) -> Result<JsBoxInfo> {
         let info = self.handle.info().await.map_err(map_err)?;
         Ok(JsBoxInfo::from(info))
+    }
+
+    /// Resize CPU, memory, and/or root disk (or query current resources).
+    #[napi]
+    pub async fn resize(&self, options: Option<JsResizeOptions>) -> Result<JsBoxResources> {
+        let opts = match options {
+            Some(opts) => {
+                let disk_size_gb = match opts.disk_size_gb {
+                    Some(v) if v < 0 => {
+                        return Err(map_err(BoxliteError::InvalidArgument(
+                            "diskSizeGb must be a non-negative integer".into(),
+                        )));
+                    }
+                    Some(v) => Some(v as u64),
+                    None => None,
+                };
+                ResizeOptions {
+                    cpus: opts.cpus,
+                    memory_mib: opts.memory_mib,
+                    disk_size_gb,
+                }
+            }
+            None => ResizeOptions::default(),
+        };
+        let res = self.handle.resize(opts).await.map_err(map_err)?;
+        Ok(JsBoxResources::from(res))
     }
 
     /// Get the live execution namespace without starting the box.

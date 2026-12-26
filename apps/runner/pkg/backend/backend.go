@@ -9,6 +9,7 @@ package backend
 import (
 	"context"
 
+	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
@@ -22,7 +23,7 @@ type BoxBackend interface {
 	// Box lifecycle — returns (containerId, daemonVersion, error)
 	Create(ctx context.Context, boxDto dto.CreateBoxDTO) (string, string, error)
 	// Start returns daemonVersion
-	Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error)
+	Start(ctx context.Context, boxId string, opts dto.StartBoxOptions) (string, error)
 	Stop(ctx context.Context, boxId string, force bool) error
 	Destroy(ctx context.Context, boxId string) error
 	RecoverBox(ctx context.Context, boxId string, recoverDto dto.RecoverBoxDTO) error
@@ -56,4 +57,13 @@ type CheckpointRestorer interface {
 type MigrationCleaner interface {
 	CancelMigration(context.Context, checkpoint.RestoreRequest) error
 	DiscardMigrationSource(context.Context, string, string) error
+}
+
+type BoxResizer interface {
+	Resize(ctx context.Context, boxId string, opts boxlite.ResizeOptions) (boxlite.BoxResources, error)
+}
+
+type BoxVolumeMounter interface {
+	MountVolume(ctx context.Context, boxId string, vol dto.VolumeDTO) (boxlite.MountInfo, error)
+	UnmountVolume(ctx context.Context, boxId string, mountPath string) error
 }

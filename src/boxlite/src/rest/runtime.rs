@@ -16,9 +16,9 @@ use super::client::ApiClient;
 use super::litebox::RestBox;
 use super::options::BoxliteRestOptions;
 use super::types::{
-    BoxResponse, CreateAliasRequest, CreateBoxRequest, CreateRegistryRequest, CreateVolumeRequest,
-    ImageDetailResponse, ImageInfoResponse, ImageUsageResponse, ListBoxesResponse,
-    ListImagesResponse, ListRegistriesResponse, ListVolumesResponse, RegistryCredentialResponse,
+    BoxResponse, CreateAliasRequest, CreateBoxRequest, CreateRegistryRequest, ImageDetailResponse,
+    ImageInfoResponse, ImageUsageResponse, ListBoxesResponse, ListImagesResponse,
+    ListRegistriesResponse, ListVolumesResponse, RegistryCredentialResponse,
     RuntimeMetricsResponse, VolumeResponse,
 };
 use crate::images::ImageObject;
@@ -27,7 +27,7 @@ use crate::runtime::domains::{Domain, DomainBackend, DomainList, DomainTarget};
 use crate::runtime::images::ImageBackend;
 use crate::runtime::registries::{NewRegistryCredential, RegistryBackend, RegistryCredential};
 use crate::runtime::types::{ImageDetail, ImageInfo, ImageUsage};
-use crate::runtime::volumes::VolumeBackend;
+use crate::runtime::volumes::{VolumeBackend, VolumeOptions};
 use crate::volumes::VolumeInfo;
 
 pub(crate) struct RestRuntime {
@@ -206,11 +206,8 @@ impl AuthBackend for RestRuntime {
 
 #[async_trait::async_trait]
 impl VolumeBackend for RestRuntime {
-    async fn create_volume(&self, name: Option<&str>) -> BoxliteResult<VolumeInfo> {
-        let request = CreateVolumeRequest {
-            name: name.map(str::to_string),
-        };
-        let resp: VolumeResponse = self.client.post("/volumes", &request).await?;
+    async fn create_volume(&self, options: VolumeOptions<'_>) -> BoxliteResult<VolumeInfo> {
+        let resp: VolumeResponse = self.client.post("/volumes", &options).await?;
         Ok(resp.to_volume_info())
     }
 

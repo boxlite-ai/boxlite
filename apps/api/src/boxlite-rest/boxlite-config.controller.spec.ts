@@ -86,6 +86,7 @@ describe('volume mount option capability discovery', () => {
 
     expect(controller.getConfig().capabilities.volume_read_only_enabled).toBe(true)
     expect(controller.getConfig().capabilities.typed_mounts_enabled).toBe(true)
+    expect(controller.getConfig().capabilities.runtime_mounts_enabled).toBe(true)
   })
 })
 

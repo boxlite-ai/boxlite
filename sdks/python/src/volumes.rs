@@ -59,11 +59,19 @@ impl PyVolumeHandle {
     /// server names the volume after its id when omitted. Returns an awaitable
     /// that resolves to the new `VolumeInfo`. Backend failures are raised when
     /// the awaitable is awaited.
-    #[pyo3(signature = (name=None))]
-    fn create<'py>(&self, py: Python<'py>, name: Option<String>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (name=None, backend=None))]
+    fn create<'py>(
+        &self,
+        py: Python<'py>,
+        name: Option<String>,
+        backend: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let handle = Arc::clone(&self.handle);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let info = handle.create(name.as_deref()).await.map_err(map_err)?;
+            let info = handle
+                .create_with_backend(name.as_deref(), backend.as_deref())
+                .await
+                .map_err(map_err)?;
             Ok(PyVolumeInfo::from(info))
         })
     }

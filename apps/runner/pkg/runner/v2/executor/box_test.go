@@ -219,8 +219,8 @@ func TestJobStatusRejectsUnserializableMetadataBeforeReporting(t *testing.T) {
 	}
 }
 
-func (b *startErrorBackend) Start(_ context.Context, _ string, _ *string, metadata map[string]string) (string, error) {
-	b.metadata = metadata
+func (b *startErrorBackend) Start(_ context.Context, _ string, opts dto.StartBoxOptions) (string, error) {
+	b.metadata = opts.Metadata
 	return "", b.err
 }
 
@@ -318,7 +318,7 @@ func TestStartBoxJobReportsFilestorePreparationFailure(t *testing.T) {
 	metadata := map[string]string{
 		"volumes": `[{"volumeId":"vol-a","mountPath":"/data","filestore":{"instance":"ml-scratch","server":"10.0.0.8","export":"/vol2"}}]`,
 	}
-	payload, err := json.Marshal(StartBoxPayload{Metadata: metadata})
+	payload, err := json.Marshal(dto.StartBoxOptions{Metadata: metadata})
 	if err != nil {
 		t.Fatal(err)
 	}

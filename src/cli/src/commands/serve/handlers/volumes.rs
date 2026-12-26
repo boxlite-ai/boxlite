@@ -24,8 +24,14 @@ pub(in crate::commands::serve) async fn create_volume(
         Ok(h) => h,
         Err(e) => return error_from_boxlite(&e),
     };
-    let name = body.and_then(|Json(request)| request.name);
-    match handle.create(name.as_deref()).await {
+    let (name, storage_backend) = match body {
+        Some(Json(request)) => (request.name, request.storage_backend),
+        None => (None, None),
+    };
+    match handle
+        .create_with_backend(name.as_deref(), storage_backend.as_deref())
+        .await
+    {
         Ok(info) => (StatusCode::CREATED, Json(volume_info_to_response(&info))).into_response(),
         Err(e) => error_from_boxlite(&e),
     }

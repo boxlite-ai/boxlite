@@ -91,7 +91,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
     expect(update).not.toHaveBeenCalled()
   })
 
-  it('uses the shared organization cache for start metadata', async () => {
+  it('reads fresh organization data once on restart', async () => {
     const startBox = jest.fn(async () => undefined)
     const { box, lockCode, action, organizationService } = stoppedFilestoreFixture({
       startBox,
@@ -100,7 +100,8 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
 
     await action.run(box, { lockCode })
 
-    expect(organizationService.findOne).toHaveBeenCalledWith(box.organizationId, true)
+    expect(organizationService.findOne).toHaveBeenCalledTimes(1)
+    expect(organizationService.findOne).toHaveBeenCalledWith(box.organizationId)
   })
 
   it('keeps a stopped box retryable until the runner regains Filestore capability', async () => {
@@ -228,7 +229,7 @@ describe('BoxStartAction.handleRunnerBoxStoppedStateOnDesiredStateStart', () => 
 
     // The action started the box on its OWN runner, not a different one.
     expect(runnerUsedForStart?.id).toBe(ownRunnerId)
-    expect(startBox).toHaveBeenCalledWith(box.id, box.authToken, expect.any(Object), box)
+    expect(startBox).toHaveBeenCalledWith(box.id, box.authToken, expect.any(Object), box, undefined)
     // findOneOrFail was only ever asked about the box's own runner.
     for (const call of runnerService.findOneOrFail.mock.calls) {
       expect(call[0]).toBe(ownRunnerId)

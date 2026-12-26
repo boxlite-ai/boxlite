@@ -358,3 +358,13 @@ describe('JobService.findJobsForRunner', () => {
     })
   })
 })
+
+describe('JobService.claimPendingJobs (box operation capabilities)', () => {
+  it('skips RESIZE_BOX for runners without box-resize capability without starving eligible jobs', async () => {
+    const gatedResize = Object.assign(makePendingJob('job-resize'), { type: JobType.RESIZE_BOX })
+    const eligibleCreate = makePendingJob('job-create')
+    const { service } = makeService([gatedResize, eligibleCreate], (id) => id === 'job-create')
+    const claimed = await claimPendingJobs(service, 'runner-1', 1, [])
+    expect(claimed.map((job) => job.id)).toEqual(['job-create'])
+  })
+})

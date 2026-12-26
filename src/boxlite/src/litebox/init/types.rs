@@ -179,19 +179,38 @@ pub fn resolve_user_volumes(
                 ))
             })?;
 
+            let export_root = match vol.sub_path.as_deref() {
+                Some(sub_path) => {
+                    let candidate = resolved_path.join(sub_path).canonicalize().map_err(|e| {
+                        BoxliteError::Config(format!(
+                            "Failed to resolve volume sub_path '{}' under '{}': {}",
+                            sub_path, vol.host_path, e
+                        ))
+                    })?;
+                    if !candidate.starts_with(&resolved_path) {
+                        return Err(BoxliteError::InvalidArgument(format!(
+                            "Volume sub_path '{}' escapes host path '{}'",
+                            sub_path, vol.host_path
+                        )));
+                    }
+                    candidate
+                }
+                None => resolved_path.clone(),
+            };
+
             // A directory is shared as-is; a single file keeps its own path here and
             // is staged into a dedicated share dir later (see vmm_spawn), so virtio-fs
             // never exposes the file's host siblings.
-            let (source_path, kind) = match classify_volume_share(&resolved_path) {
+            let (source_path, kind) = match classify_volume_share(&export_root) {
                 Some(VolumeShare::Dir(dir)) => (dir, ResolvedShareKind::Directory),
-                Some(VolumeShare::File(file_name)) => (
-                    resolved_path.clone(),
+                Some(VolumeShare::File(file_name)) if vol.sub_path.is_none() => (
+                    export_root.clone(),
                     ResolvedShareKind::SingleFile { file_name },
                 ),
-                None => {
+                _ => {
                     return Err(BoxliteError::Config(format!(
                         "Volume host path is not a file or directory: {}",
-                        vol.host_path
+                        export_root.display()
                     )));
                 }
             };
@@ -1100,6 +1119,8 @@ pub struct InitPipelineContext {
     pub reuse_rootfs: bool,
     /// Whether this box has never reached `Running` (`state.started_at.is_none()`).
     pub never_started: bool,
+    /// Whether `box_state.disk_size_gb` is set (triggers idempotent `resize2fs` on boot).
+    pub persisted_disk_resized: bool,
     /// Skip waiting for guest ready signal (for reattach to running box).
     pub skip_guest_wait: bool,
     pub verified_shim: Option<crate::util::PidRecord>,
@@ -1169,6 +1190,7 @@ impl InitPipelineContext {
             runtime,
             reuse_rootfs,
             never_started: false,
+            persisted_disk_resized: false,
             skip_guest_wait,
             verified_shim: None,
             checkpoint_restore: false,

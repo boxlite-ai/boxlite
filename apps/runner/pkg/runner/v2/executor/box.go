@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	boxlite "github.com/boxlite-ai/boxlite/sdks/go"
+	"time"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
@@ -51,6 +52,7 @@ func (e *Executor) createBox(ctx context.Context, job *apiclient.Job) (any, erro
 	}
 	prepareSpan.End()
 
+	createBoxDto.BootLimits = payload.BootLimits
 	_, daemonVersion, err := e.backend.Create(ctx, createBoxDto)
 	if err != nil {
 		common.ContainerOperationCount.WithLabelValues("create", string(common.PrometheusOperationStatusFailure)).Inc()
@@ -68,13 +70,13 @@ func (e *Executor) createBox(ctx context.Context, job *apiclient.Job) (any, erro
 }
 
 func (e *Executor) startBox(ctx context.Context, job *apiclient.Job) (any, error) {
-	var payload StartBoxPayload
+	var payload dto.StartBoxOptions
 	err := e.parsePayload(job.Payload, &payload)
 	if err != nil {
 		return nil, fmt.Errorf("failed to unmarshal payload: %w", err)
 	}
 
-	daemonVersion, err := e.backend.Start(ctx, job.ResourceId, payload.AuthToken, payload.Metadata)
+	daemonVersion, err := e.backend.Start(ctx, job.ResourceId, payload)
 	if err != nil {
 		return nil, common.FormatRecoverableError(err)
 	}
@@ -112,5 +114,83 @@ func (e *Executor) destroyBox(ctx context.Context, job *apiclient.Job) (any, err
 
 	common.ContainerOperationCount.WithLabelValues("destroy", string(common.PrometheusOperationStatusSuccess)).Inc()
 
+	return nil, nil
+}
+
+func (e *Executor) resizeBox(ctx context.Context, job *apiclient.Job) (any, error) {
+	resizer, ok := e.backend.(backend.BoxResizer)
+	if !ok {
+		return nil, fmt.Errorf("unsupported: backend does not implement box resize")
+	}
+
+	var payload ResizeBoxPayload
+	if job.Payload != nil && *job.Payload != "" {
+		if err := e.parsePayload(job.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("invalid argument: failed to unmarshal resize payload: %w", err)
+		}
+	}
+
+	res, err := resizer.Resize(ctx, job.ResourceId, boxlite.ResizeOptions{
+		CPUs:       payload.CPUs,
+		MemoryMiB:  payload.MemoryMiB,
+		DiskSizeGB: payload.DiskSizeGB,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	metadata := map[string]any{
+		"disk_size_gb": res.DiskSizeGB,
+		"effective_at": time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if res.CPUs != nil {
+		metadata["cpus"] = *res.CPUs
+	}
+	if res.MemoryMiB != nil {
+		metadata["memory_mib"] = *res.MemoryMiB
+	}
+	return metadata, nil
+}
+
+func (e *Executor) mountVolume(ctx context.Context, job *apiclient.Job) (any, error) {
+	mounter, ok := e.backend.(backend.BoxVolumeMounter)
+	if !ok {
+		return nil, fmt.Errorf("unsupported: backend does not implement runtime mounts")
+	}
+
+	var vol dto.VolumeDTO
+	if err := e.parsePayload(job.Payload, &vol); err != nil {
+		return nil, fmt.Errorf("invalid argument: failed to unmarshal mount payload: %w", err)
+	}
+
+	info, err := mounter.MountVolume(ctx, job.ResourceId, vol)
+	if err != nil {
+		return nil, err
+	}
+
+	return map[string]any{
+		"target":    info.Target,
+		"read_only": info.ReadOnly,
+		"state":     string(info.State),
+	}, nil
+}
+
+func (e *Executor) unmountVolume(ctx context.Context, job *apiclient.Job) (any, error) {
+	mounter, ok := e.backend.(backend.BoxVolumeMounter)
+	if !ok {
+		return nil, fmt.Errorf("unsupported: backend does not implement runtime mounts")
+	}
+
+	var payload UnmountVolumePayload
+	if err := e.parsePayload(job.Payload, &payload); err != nil {
+		return nil, fmt.Errorf("invalid argument: failed to unmarshal unmount payload: %w", err)
+	}
+	if payload.MountPath == "" {
+		return nil, fmt.Errorf("invalid argument: mountPath is required")
+	}
+
+	if err := mounter.UnmountVolume(ctx, job.ResourceId, payload.MountPath); err != nil {
+		return nil, err
+	}
 	return nil, nil
 }

@@ -1274,6 +1274,7 @@ fn box_info_to_response(info: &BoxInfo) -> BoxResponse {
         image: info.image.clone(),
         cpus: info.cpus,
         memory_mib: info.memory_mib,
+        disk_size_gb: info.disk_size_gb,
         privileged: info.privileged,
         labels: info.labels.clone(),
         auto_stop: info.auto_stop,
@@ -2107,6 +2108,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/boxes/{box_id}/start", post(boxes::start_box))
         .route("/v1/boxes/{box_id}/stop", post(boxes::stop_box))
+        .route("/v1/boxes/{box_id}/resize", post(boxes::resize_box))
         // Guest SSH control. Only configuration may start the box.
         .route("/v1/boxes/{box_id}/ssh/enable", post(ssh::enable_ssh))
         .route(

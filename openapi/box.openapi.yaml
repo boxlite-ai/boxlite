@@ -699,6 +699,137 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
 
+  /{prefix}/boxes/{box_id}/resize:
+    parameters:
+      - $ref: "#/components/parameters/prefix"
+      - $ref: "#/components/parameters/boxId"
+    post:
+      operationId: resizeBox
+      summary: Resize box CPU, memory, and/or root disk (or query current resources)
+      description: |
+        Applies absolute target resources to a running or stopped Linux Native box.
+        Multiple dimensions may be supplied in a single request and are applied
+        sequentially (`memory_mib` → `cpus` → `disk_size_gb`). An empty `{}` body
+        queries current resources without mutating the box.
+      tags: [Boxes]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResizeBoxRequest"
+      responses:
+        "200":
+          description: Current or updated box resources
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BoxResourcesResponse"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "403":
+          $ref: "#/components/responses/OperationForbidden"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "429":
+          $ref: "#/components/responses/ResourceExhaustedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "501":
+          $ref: "#/components/responses/NotImplementedError"
+
+  /{prefix}/boxes/{box_id}/mounts:
+    parameters:
+      - $ref: "#/components/parameters/prefix"
+      - $ref: "#/components/parameters/boxId"
+    get:
+      operationId: listBoxMounts
+      summary: List persistent directory and volume mounts of a box
+      tags: [Boxes]
+      responses:
+        "200":
+          description: Box mounts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListMountsResponse"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "501":
+          $ref: "#/components/responses/NotImplementedError"
+    post:
+      operationId: addBoxMount
+      summary: Add a persistent directory or volume mount to a box
+      tags: [Boxes]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MountRequest"
+      responses:
+        "201":
+          description: Mount added or configured
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MountInfo"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "501":
+          $ref: "#/components/responses/NotImplementedError"
+
+  /{prefix}/boxes/{box_id}/mounts/by-target:
+    parameters:
+      - $ref: "#/components/parameters/prefix"
+      - $ref: "#/components/parameters/boxId"
+      - name: target
+        in: query
+        required: true
+        description: Absolute container target path
+        schema:
+          type: string
+    get:
+      operationId: getBoxMountByTarget
+      summary: Get a box mount by container target path
+      tags: [Boxes]
+      responses:
+        "200":
+          description: Mount detail or null when absent
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/MountInfo"
+                  - type: "null"
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "501":
+          $ref: "#/components/responses/NotImplementedError"
+    delete:
+      operationId: removeBoxMountByTarget
+      summary: Remove a box mount by container target path
+      tags: [Boxes]
+      responses:
+        "204":
+          description: Mount removed
+        "400":
+          $ref: "#/components/responses/BadRequestError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "501":
+          $ref: "#/components/responses/NotImplementedError"
+
   /{prefix}/boxes/{box_id}/ssh/enable:
     parameters:
       - $ref: "#/components/parameters/prefix"
@@ -3684,6 +3815,9 @@ components:
             typed_mounts_enabled:
               type: boolean
               description: Whether create-box accepts the typed `mounts` field.
+            runtime_mounts_enabled:
+              type: boolean
+              description: Whether runtime mount endpoints (`/{prefix}/boxes/{box_id}/mounts`) are supported.
             object_storage_enabled:
               type: boolean
               description: Whether object-storage volume creation is configured
@@ -3979,6 +4113,11 @@ components:
           minimum: 128
           description: Allocated memory in MiB
           example: 512
+        disk_size_gb:
+          type: integer
+          minimum: 1
+          description: Configured or resized virtual root disk capacity in GiB
+          example: 20
         privileged:
           type: boolean
           description: |
@@ -4799,6 +4938,95 @@ components:
           minimum: 0
           description: Graceful shutdown timeout in seconds. After expiry, force-kill.
           default: 30
+
+    ResizeBoxRequest:
+      type: object
+      description: Absolute resource targets; an empty object queries current resources.
+      additionalProperties: false
+      properties:
+        cpus:
+          type: number
+          minimum: 0.125
+          maximum: 64
+          multipleOf: 0.001
+          description: Target CPU cores (including fractional values)
+        memory_mib:
+          type: integer
+          minimum: 128
+          description: Target total VM memory in MiB
+        disk_size_gb:
+          type: integer
+          minimum: 1
+          maximum: 1024
+          description: Target virtual root disk capacity in GiB (growth only)
+
+    BoxResourcesResponse:
+      type: object
+      description: Current or updated resource allocation of a box
+      required: [disk_size_gb]
+      properties:
+        disk_size_gb:
+          type: integer
+          minimum: 1
+          description: Current virtual root disk capacity in GiB
+        memory_mib:
+          type: integer
+          minimum: 128
+          description: Effective VM memory in MiB
+        cpus:
+          type: number
+          minimum: 0.125
+          description: Effective CPU allocation
+
+    MountRequest:
+      type: object
+      description: Directory or managed-volume mount declaration
+      additionalProperties: false
+      required: [target]
+      properties:
+        source:
+          type: string
+          description: Host directory path (empty when managed_volume is set)
+        target:
+          type: string
+          description: Absolute container path below `/`
+        read_only:
+          type: boolean
+          default: false
+        managed_volume:
+          type: string
+          description: Managed volume ID or name
+        sub_path:
+          type: string
+          description: Relative subdirectory inside the volume
+
+    MountInfo:
+      type: object
+      description: Persistent mount state of a box
+      required: [source, target, read_only, state]
+      properties:
+        source:
+          type: string
+        target:
+          type: string
+        read_only:
+          type: boolean
+        managed_volume:
+          type: string
+        sub_path:
+          type: string
+        state:
+          type: string
+          enum: [configured, preparing, mounted, detaching]
+
+    ListMountsResponse:
+      type: object
+      required: [mounts]
+      properties:
+        mounts:
+          type: array
+          items:
+            $ref: "#/components/schemas/MountInfo"
 
     BoxUsage:
       type: object

@@ -5,7 +5,7 @@
  */
 
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger'
-import { IsBoolean, IsEnum, IsInt, IsOptional, IsString, Min } from 'class-validator'
+import { IsBoolean, IsEnum, IsInt, IsNumber, IsOptional, IsString, Min } from 'class-validator'
 import { BoxState } from '../enums/box-state.enum'
 
 export class UpdateBoxStateDto {
@@ -65,4 +65,33 @@ export class UpdateBoxStateDto {
     example: 123456789,
   })
   imageSizeBytes?: number
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0.01)
+  @ApiPropertyOptional({
+    description: 'Actual CPU allocation reported by the runner runtime',
+    example: 2,
+  })
+  cpu?: number
+
+  @IsOptional()
+  @IsInt()
+  @Min(128)
+  @ApiPropertyOptional({
+    type: 'integer',
+    description: 'Actual memory allocation in MiB reported by the runner runtime',
+    example: 2048,
+  })
+  memoryMib?: number
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @ApiPropertyOptional({
+    type: 'integer',
+    description: 'Actual root disk allocation in GiB reported by the runner runtime',
+    example: 20,
+  })
+  disk?: number
 }

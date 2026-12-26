@@ -421,6 +421,11 @@ const COMMAND_SCOPES: &[CommandScope] = &[
         children: &[],
     },
     CommandScope {
+        name: "resize",
+        globals: BOX_GLOBALS,
+        children: &[],
+    },
+    CommandScope {
         name: "restart",
         globals: BOX_GLOBALS,
         children: &[],
@@ -892,6 +897,9 @@ pub enum Commands {
 
     /// Stop one or more running boxes
     Stop(crate::commands::stop::StopArgs),
+
+    /// Resize CPU, memory, and/or root disk of a box
+    Resize(crate::commands::resize::ResizeArgs),
 
     /// Restart one or more boxes
     Restart(crate::commands::restart::RestartArgs),

@@ -528,7 +528,8 @@ retry the command.
 
 On local Linux x86_64 with the Native VMM and a hotplug-capable
 kernel, set `BoxOptions.max_cpus` at creation to reserve capacity up to 64.
-The default is the initial CPU allocation rounded up. Larger reservations
+When omitted, Native Linux x86_64 reserves `max(initial_vcpus, min(host_cpus, 8))`
+so boxes can scale CPU online without extra creation flags. Larger reservations
 increase startup and snapshot costs.
 
 Omit `max_cpus` for remote boxes. The Rust REST runtime rejects an explicit
@@ -537,7 +538,13 @@ value with `Unsupported` before `create` or `get_or_create` sends a request.
 [Full checkpoints](#exportoptions) preserve the CPU grant and reserved capacity.
 
 For example, a box with `cpus: Some(1.5)` and `max_cpus: Some(4)` starts with
-two online vCPUs. Use one absolute target per call on a running container.
+two online vCPUs. A single `resize()` call can combine `cpus`, `memory_mib`,
+and `disk_size_gb` on a running or stopped/configured box; dimensions execute
+sequentially in the order `memory → CPU → root disk`, persisting each completed
+dimension immediately so partial progress stays truthful if a later step fails.
+On stopped or configured boxes, CPU and memory overrides persist for the next
+boot and root disk growth expands `disk.qcow2` offline (expanded inside the
+guest on next `start()`).
 
 `start()` can return while the container is still starting. Wait for a
 successful guest operation such as `exec()` before the first CPU resize.
@@ -573,7 +580,7 @@ Shrink → set guest quota and online CPUs → retire vCPUs → set host quota �
 
 The SDK sends one guest request and skips the VMM resize when the rounded
 target matches the live vCPU count. The host quota applies only with the jailer enabled.
-Send CPU, disk and memory changes separately.
+`BoxInfo.disk_size_gb` reflects the effective root disk capacity alongside `cpus` and `memory_mib`.
 
 Use `bx.resize(ResizeOptions::default())` to read the last saved CPU allocation.
 Restart and disk copies use that allocation and preserve the original ceiling.
@@ -679,13 +686,14 @@ for disk-only export.
 #### Online memory resize
 
 Local Linux x86_64 native Boxes enable online memory resize automatically with an internal default ceiling of `min(boot_mib * 8, 32768)` MiB, rounded down to 128 MiB increments from boot RAM (for example, 512 MiB → 4096 MiB, 1024 MiB → 8192 MiB).
-When `memory_mib` is already at or above 32768 MiB, or leaves less than 128 MiB of headroom below 32768 MiB, the internal hotplug window is 0 (virtio-mem is not attached automatically, and explicit memory resize requests return `InvalidArgument`).
+When less than 128 MiB remains below the local ceiling, the Box keeps its boot RAM until the next cold start.
+Cloud uses the organization's effective single-Box limits at creation and cold start. A plan upgrade can require a restart to expand an existing VM's reservation.
 Use the [qualified BoxLite ELF kernel](../../../src/vmm/boot/README.md) and a guest agent with memory observation and container cgroup limit update support.
 
 A custom kernel without automatic memory onlining can still boot normally when there is no prior completed resize target to restore; calling `resize` with a `memory_mib` target returns `Unsupported`.
 
-The largest target is the default ceiling, and boot RAM is the smallest target.
-Targets are absolute VM totals in 128 MiB increments from boot RAM; targets above the ceiling or not aligned to 128 MiB increments return `InvalidArgument`.
+Targets below 128 MiB and misaligned online increments return `InvalidArgument`.
+For a valid target outside the running VM's range, `InvalidState` indicates that you can stop the Box, resize it, then start it again.
 
 This example uses a Box that boots with 512 MiB (default ceiling 4096 MiB).
 
@@ -1313,7 +1321,7 @@ pub struct BoxOptions {
     /// CPU allocation (default: 1); fractions require a Linux execution host
     pub cpus: Option<f64>,
 
-    /// Native vCPU ceiling, defaulting to the initial rounded count
+    /// Optional local Native vCPU ceiling. The default reserves up to eight host CPUs or the initial count, whichever is larger.
     pub max_cpus: Option<u8>,
 
     /// Memory in MiB (default: 1024)

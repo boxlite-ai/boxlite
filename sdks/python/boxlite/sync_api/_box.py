@@ -10,7 +10,7 @@ from ._agents import SyncAgents
 from ._mounts import SyncMountHandle
 
 if TYPE_CHECKING:
-    from ..boxlite import Box, BoxMetrics, SyncExecResult, TunnelOptions
+    from ..boxlite import Box, BoxMetrics, BoxResources, SyncExecResult, TunnelOptions
     from ._boxlite import SyncBoxlite
     from ._execution import SyncExecution
     from ._executions import SyncExecutions
@@ -191,6 +191,22 @@ class SyncBox:
     def metrics(self) -> "BoxMetrics":
         """Get box metrics (CPU, memory usage, etc.)."""
         return self._sync(self._box.metrics())
+
+    def resize(
+        self,
+        *,
+        cpus: float | None = None,
+        memory_mib: int | None = None,
+        disk_size_gb: int | None = None,
+    ) -> "BoxResources":
+        """Resize CPU, memory, and/or root disk resources (or query current resources when all args are None)."""
+        return self._sync(
+            self._box.resize(
+                cpus=cpus,
+                memory_mib=memory_mib,
+                disk_size_gb=disk_size_gb,
+            )
+        )
 
     @property
     def network(self) -> "SyncNetworkHandle":

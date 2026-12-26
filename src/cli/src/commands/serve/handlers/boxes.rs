@@ -192,6 +192,36 @@ pub(in crate::commands::serve) async fn stop_box(
     Json(state.box_response(&info).await).into_response()
 }
 
+#[derive(serde::Serialize)]
+struct ResizeBoxResponse {
+    disk_size_gb: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpus: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_mib: Option<u32>,
+}
+
+pub(in crate::commands::serve) async fn resize_box(
+    State(state): State<Arc<AppState>>,
+    Path(box_id): Path<String>,
+    Json(options): Json<boxlite::ResizeOptions>,
+) -> Response {
+    let litebox = match get_or_fetch_box(&state, &box_id).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+
+    match litebox.resize(options).await {
+        Ok(resources) => Json(ResizeBoxResponse {
+            disk_size_gb: resources.disk_size_gb,
+            cpus: resources.cpus.map(|c| c.cores()),
+            memory_mib: resources.memory_mib,
+        })
+        .into_response(),
+        Err(e) => error_from_boxlite(&e),
+    }
+}
+
 pub(in crate::commands::serve) async fn remove_box(
     State(state): State<Arc<AppState>>,
     Path(box_id): Path<String>,

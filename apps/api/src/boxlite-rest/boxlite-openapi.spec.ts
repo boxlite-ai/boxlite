@@ -56,6 +56,7 @@ it('documents the hosted balance refusal for each billable Box operation', () =>
     'downloadFiles',
     'getExecution',
     'killExecution',
+    'resizeBox',
     'resizeExecution',
     'signalExecution',
     'startBox',

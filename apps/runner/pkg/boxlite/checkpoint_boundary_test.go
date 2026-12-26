@@ -69,7 +69,7 @@ func TestCheckpointClientLifecycleRefusesCorruptJournalAndCancelledAdmission(t *
 					_, _, err := client.Create(ctx, dto.CreateBoxDTO{Id: "target", OutboundEnabled: &enabled})
 					return err
 				},
-				"start":   func() error { _, err := client.Start(ctx, "target", nil, nil); return err },
+				"start":   func() error { _, err := client.Start(ctx, "target", dto.StartBoxOptions{}); return err },
 				"stop":    func() error { return client.Stop(ctx, "target", false) },
 				"destroy": func() error { return client.Destroy(ctx, "target") },
 				"export":  func() error { _, err := client.ExportBox(ctx, "target", t.TempDir()); return err },
@@ -264,7 +264,7 @@ func TestCheckpointClientLifecycleUsesNativeRESTUnderTargetLease(t *testing.T) {
 				var err error
 				switch action {
 				case "start":
-					_, err = client.Start(t.Context(), "target", nil, nil)
+					_, err = client.Start(t.Context(), "target", dto.StartBoxOptions{})
 				case "stop":
 					err = client.Stop(t.Context(), "target", false)
 					if client.boxes["target"] != nil {

@@ -194,9 +194,13 @@ func (e *Executor) Execute(ctx context.Context, job *apiclient.Job) {
 }
 
 func (e *Executor) execute(ctx context.Context, job *apiclient.Job, directEntry *jobCacheEntry) {
-	if job.Type == apiclient.JOBTYPE_EXPORT_CHECKPOINT || job.Type == apiclient.JOBTYPE_UPLOAD_CHECKPOINT || job.Type == apiclient.JOBTYPE_IMPORT_CHECKPOINT {
-		// Native export cancellation stops waiting, not capture. The accepted
-		// job owns its files and BOX slot until native work actually returns.
+	if job.Type == apiclient.JOBTYPE_EXPORT_CHECKPOINT ||
+		job.Type == apiclient.JOBTYPE_UPLOAD_CHECKPOINT ||
+		job.Type == apiclient.JOBTYPE_IMPORT_CHECKPOINT ||
+		job.Type == apiclient.JOBTYPE_RESIZE_BOX ||
+		job.Type == apiclient.JOBTYPE_MOUNT_VOLUME ||
+		job.Type == apiclient.JOBTYPE_UNMOUNT_VOLUME {
+		// Native operations own their box lock and state until native work returns.
 		ctx = context.WithoutCancel(ctx)
 	}
 	// Extract trace context from job to continue distributed trace
@@ -350,6 +354,12 @@ func (e *Executor) executeJob(ctx context.Context, job *apiclient.Job) (any, err
 		resultMetadata, err = e.uploadCheckpoint(ctx, job)
 	case apiclient.JOBTYPE_IMPORT_CHECKPOINT:
 		resultMetadata, err = e.importCheckpoint(ctx, job)
+	case apiclient.JOBTYPE_RESIZE_BOX:
+		resultMetadata, err = e.resizeBox(ctx, job)
+	case apiclient.JOBTYPE_MOUNT_VOLUME:
+		resultMetadata, err = e.mountVolume(ctx, job)
+	case apiclient.JOBTYPE_UNMOUNT_VOLUME:
+		resultMetadata, err = e.unmountVolume(ctx, job)
 	default:
 		err = fmt.Errorf("unknown job type: %s", job.GetType())
 	}

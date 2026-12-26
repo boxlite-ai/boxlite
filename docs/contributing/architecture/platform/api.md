@@ -1189,8 +1189,28 @@ for storage and lifecycle details.
 <details>
 <summary><b>Execution, files, metrics, networking, and SSH</b> · 16 routes</summary>
 
+Cloud reserves CPU and memory hotplug capacity at creation and each cold start
+using the organization's effective per-box limits, subject to platform limits.
+The reservation does not increase the allocation or its bill. Memory growth
+uses 128 MiB steps from boot RAM. Unset limits use the local Native defaults.
+After a plan upgrade, a target beyond the running VM's reservation returns
+`409 invalid_state`. Stop, resize, then start to pick up the new limits.
+A downgrade preserves existing allocations and permits reductions. Growth
+above the current plan returns `400 invalid_argument`.
+
+Shared warm-pool Boxes start on libkrun without tenant reservations. On cold
+start, a tenant Box uses fresh organization settings. A resize response reports
+only allocations confirmed by the Runner. Missing disk capacity makes the
+result incomplete (`500`), and the requested sizes are never used for billing.
+A stopped handle returns `409` and exhausted host resources return `429`.
+
 | Method   | Path                                                          | What it does                                            |
 | -------- | ------------------------------------------------------------- | ------------------------------------------------------- |
+| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/resize`                     | Resizes CPU, memory, and/or root disk (or queries current allocation when empty) via a `RESIZE_BOX` runner job. |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/mounts`                     | Lists runtime and creation-time volume mounts attached to the box. |
+| `POST`   | `/v1[/{prefix}]/boxes/{boxId}/mounts`                     | Attaches a managed volume (with optional `sub_path` and `read_only`) via a `MOUNT_VOLUME` runner job. |
+| `GET`    | `/v1[/{prefix}]/boxes/{boxId}/mounts/by-target?target={p}` | Gets a single box mount by container target path. |
+| `DELETE` | `/v1[/{prefix}]/boxes/{boxId}/mounts/by-target?target={p}` | Detaches a box mount by container target path via an `UNMOUNT_VOLUME` runner job. |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/exec`                       | Starts a command execution through the assigned runner; supports `sync: true` (`200` `SyncExecResponse`, `408` timeout) with a 360s proxy timeout. |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions`                 | Lists live guest executions, including the main session, without resuming the box or recording activity. |
 | `GET`    | `/v1[/{prefix}]/boxes/{boxId}/executions/{execId}`        | Gets execution status and exit information.             |

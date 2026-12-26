@@ -1660,6 +1660,9 @@ if (code != Ok) {
 | `boxlite_create_box()` | Create box |
 | `boxlite_start_box()` | Start/restart box |
 | `boxlite_stop_box()` | Stop box |
+| `boxlite_box_resize()` | Resize box CPU, memory, and/or root disk (JSON callback returning `BoxResources`) |
+| `boxlite_box_mount_add_with_subpath()` | Attach a host directory mount with an optional relative `sub_path` |
+| `boxlite_volume_create_with_backend()` | Create a managed volume with an explicit cloud `storage_backend` |
 | `boxlite_remove()` | Remove box |
 | `boxlite_get()` | Reattach to box |
 | `boxlite_box_id()` | Get box ID |
