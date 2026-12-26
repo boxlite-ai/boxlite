@@ -12,6 +12,8 @@ mod contract;
 mod delivery_limits;
 mod recovery;
 
+const REGISTERED_LEDGER: u64 = 8;
+
 #[derive(Default)]
 struct Peer {
     next_id: Mutex<Option<String>>,
@@ -20,7 +22,7 @@ struct Peer {
     reported: Notify,
     digests: Mutex<Vec<ReportImageDigestRequest>>,
     registrations: Mutex<Vec<RegisterRunnerRequest>>,
-    registration_epoch: Option<u64>,
+    report_epoch: Option<u64>,
     protected: Mutex<Vec<Vec<String>>>,
     beats: Mutex<Vec<String>>,
     fail_beat: AtomicBool,
@@ -288,7 +290,7 @@ impl ControlPlane for Peer {
                 runner_id: r.runner_id,
                 runner_process_id: r.runner_process_id,
                 region_id: "r1".into(),
-                ledger_epoch: self.registration_epoch.unwrap_or(8),
+                ledger_epoch: REGISTERED_LEDGER,
                 position: self
                     .stale_registration
                     .swap(false, Ordering::SeqCst)
@@ -309,6 +311,7 @@ impl ControlPlane for Peer {
             self.reports.lock().unwrap().push(r.clone());
             self.reported.notify_one();
             let last = r.events.last().unwrap().event_seq;
+            let ledger_epoch = self.report_epoch.unwrap_or(REGISTERED_LEDGER);
             let id = if self.wrong_echo.load(Ordering::SeqCst) {
                 "old".into()
             } else {
@@ -318,9 +321,9 @@ impl ControlPlane for Peer {
                 ok: true,
                 runner_id: r.runner_id,
                 runner_process_id: id,
-                ledger_epoch: 9,
+                ledger_epoch,
                 position: Some(CapacityPosition {
-                    ledger_epoch: 9,
+                    ledger_epoch,
                     stream_epoch: r.stream_epoch,
                     acked_seq: self.ack.load(Ordering::SeqCst).min(last),
                 }),
@@ -654,6 +657,7 @@ async fn replay_after_restart_and_independent_confirmations() {
     let dir = TempDir::new().unwrap();
     let peer = Arc::new(Peer::default());
     let r = open(cfg(&dir), &peer).await;
+    let ledger_epoch = r.progress().ledger_epoch;
     let c = create("closed");
     assert_eq!(status(&r, &c).await, OperationProgressState::NotFound);
     assert_eq!(close(&r, &c).await, CloseOutcome::Closed);
@@ -703,6 +707,9 @@ async fn replay_after_restart_and_independent_confirmations() {
         poll(&r, &s, 1000).await.receipts[0].reason(),
         Reject::Closed
     );
+    // A replay report can finish before the API's independent confirmation.
+    assert!(!r.0.report().await.unwrap());
+    assert_eq!((r.progress().event_seq, r.progress().acked_seq), (2, 0));
     for (stream_epoch, acked_seq, ok) in [
         (epoch + 1, 1, false),
         (epoch, 3, false),
@@ -713,14 +720,16 @@ async fn replay_after_restart_and_independent_confirmations() {
             r.0.update(
                 None,
                 Some(CapacityPosition {
-                    ledger_epoch: r.progress().ledger_epoch,
+                    ledger_epoch,
                     stream_epoch,
                     acked_seq
                 })
             )
             .await
             .unwrap(),
-            ok
+            ok,
+            "ack {acked_seq} for ledger {ledger_epoch}, active ledger {}",
+            r.progress().ledger_epoch
         );
     }
     assert_eq!(r.progress().acked_seq, 2);
@@ -791,12 +800,7 @@ async fn blocked_start_allows_stop_elsewhere_and_close_waiter() {
 #[tokio::test]
 async fn redis_retry_idle_gate_exit_and_digest() {
     let dir = TempDir::new().unwrap();
-    // Background capacity replies use ledger 9. Keep it stable while
-    // checking Redis retries and idle-index changes between samples.
-    let peer = Arc::new(Peer {
-        registration_epoch: Some(9),
-        ..Default::default()
-    });
+    let peer = Arc::new(Peer::default());
     peer.fail_beat.store(true, Ordering::SeqCst);
     let r = open(cfg(&dir), &peer).await;
     wait_for(|| peer.beats.lock().unwrap().len() >= 2).await;
@@ -980,7 +984,10 @@ async fn typed_tcp_both_directions_and_connection_local_poll() {
 #[tokio::test]
 async fn capacity_prefix_trigger_retry_and_paging() {
     let dir = TempDir::new().unwrap();
-    let peer = Arc::new(Peer::default());
+    let peer = Arc::new(Peer {
+        report_epoch: Some(9),
+        ..Default::default()
+    });
     let mut settings = cfg(&dir);
     settings.report_interval = Duration::from_secs(300);
     let r = open(settings.clone(), &peer).await;
@@ -1041,6 +1048,7 @@ async fn capacity_prefix_trigger_retry_and_paging() {
         let reports = peer.reports.lock().unwrap();
         let first = &reports[reports.len() - 2];
         assert_eq!((first.from_seq, first.events.len()), (1, 512));
+        assert_eq!(first.events[0].ledger_epoch, REGISTERED_LEDGER);
         assert!(
             first
                 .events

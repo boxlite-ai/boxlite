@@ -139,6 +139,9 @@ supervisor can restart it and reconcile unfinished operations.
 These tests use temporary SQLite files, two TCP dispatch clients, a reporting
 server and a Redis pipeline recorder. Child processes exercise journal
 replay and SIGTERM while a create is blocked and a stop is waiting.
+The mock API keeps the same ledger across registration, polling and background
+reports so a replay cannot invalidate an independent acknowledgment. Tests
+that exercise ledger changes set the new epoch explicitly.
 On macOS, the local Runtime test exercises inventory,
 deferred cleanup, exclusive locking and removal without booting a VM. The
 process evidence in this test comes from temporary files.
