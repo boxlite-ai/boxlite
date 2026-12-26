@@ -184,6 +184,7 @@ pub(crate) struct BoxImpl {
     /// independent of handle lifetime.
     pub(crate) exec_shutdown_token: CancellationToken,
     auto_removed: AtomicBool,
+    pub(super) pending_logs: parking_lot::Mutex<Option<super::logs::LogSender>>,
 
     /// Event listeners (from runtime options).
     pub(crate) event_listeners: Vec<Arc<dyn EventListener>>,
@@ -248,6 +249,7 @@ impl BoxImpl {
             shutdown_token,
             exec_shutdown_token,
             auto_removed: AtomicBool::new(false),
+            pending_logs: Default::default(),
             event_listeners: Vec::new(), // populated from runtime options
             live: OnceCell::new(),
             container_start: Arc::new(OnceCell::new()),
@@ -399,6 +401,13 @@ impl BoxImpl {
     // ========================================================================
     // OPERATIONS (require LiveState)
     // ========================================================================
+
+    /// Whether this local handle is fresh and eligible to arm runtime logs before boot.
+    pub(super) fn can_configure_runtime_logs(&self) -> bool {
+        self.state.read().status.can_start()
+            && !self.live.initialized()
+            && !self.shutdown_token.is_cancelled()
+    }
 
     /// Start the box (initialize VM).
     ///
@@ -1069,6 +1078,9 @@ impl BoxImpl {
         }
         self.shutdown_token.cancel();
         self.exec_shutdown_token.cancel();
+        // Drop any unsubscribed pending receiver so callers blocked on `recv()`
+        // observe an error instead of waiting forever on a stopped handle.
+        self.pending_logs.lock().take();
 
         // Only attempt graceful shutdown for boxes that should have a live
         // shim. Calling live_state() on Configured/Failed would route
@@ -1898,6 +1910,7 @@ impl BoxImpl {
             state,
             Some(Arc::clone(&self.state)),
         )?;
+        builder.logs = self.pending_logs.lock().take();
         if let Some(op_lock) = operation_lock {
             builder = builder.with_operation_lock(op_lock);
         }

@@ -103,8 +103,8 @@ impl PipelineTask<InitCtx> for GuestInitTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        let (guest_session, container_id, detach) = {
-            let ctx = ctx.lock().await;
+        let (guest_session, container_id, detach, logs) = {
+            let mut ctx = ctx.lock().await;
             let guest_session = ctx
                 .guest_session
                 .clone()
@@ -113,6 +113,7 @@ impl PipelineTask<InitCtx> for GuestInitTask {
                 guest_session,
                 ctx.config.container.id.as_str().to_owned(),
                 ctx.config.options.detach,
+                ctx.logs.take(),
             )
         };
 
@@ -138,6 +139,9 @@ impl PipelineTask<InitCtx> for GuestInitTask {
             }
         };
 
+        if let Some(tx) = logs.filter(|tx| !tx.is_closed()) {
+            crate::litebox::logs::subscribe(&guest_session, tx).await;
+        }
         let outcome = run_guest_init_with_interface(
             guest_session,
             guest_interface,

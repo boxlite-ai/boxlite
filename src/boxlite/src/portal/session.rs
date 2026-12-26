@@ -24,6 +24,10 @@ impl GuestSession {
         }
     }
 
+    pub(crate) async fn log_channel(&self) -> BoxliteResult<tonic::transport::Channel> {
+        self.connection.independent_channel().await
+    }
+
     /// Start establishing the underlying transport channel in the background.
     pub(crate) fn preconnect(&self) {
         self.connection.preconnect();

@@ -308,6 +308,15 @@ impl ExecutionState {
         self.exit.get().await
     }
 
+    pub(super) async fn log_stream(&self) -> super::output::AttachStream {
+        self.inner.lock().await.output.log_stream()
+    }
+
+    pub(super) async fn output_finished(&self) -> bool {
+        let output = self.inner.lock().await.output.clone();
+        output.terminal_summary().await.is_some()
+    }
+
     pub(crate) async fn wait_terminal_output_summary(&self) -> OutputTerminalSummary {
         let output = self.inner.lock().await.output.clone();
         let summary = output.wait_terminal_summary().await;
@@ -552,7 +561,7 @@ impl ExecutionState {
             let _ = task.await;
         }
         output.shutdown_drains().await;
-        if self.shutdown_managed {
+        if self.shutdown_managed && self.exit.has_exited() {
             if let Some(reaper) = crate::reaper::REAPER.get() {
                 reaper.release_slot(&self.exit);
             }

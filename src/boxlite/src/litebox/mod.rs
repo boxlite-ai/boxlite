@@ -14,6 +14,7 @@ mod exec;
 mod executions;
 mod init;
 pub(crate) mod local_snapshot;
+pub mod logs;
 mod manager;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod memory_resize;

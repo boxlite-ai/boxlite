@@ -382,6 +382,7 @@ fn box_metrics_from_pipeline(pipeline_metrics: &PipelineMetrics) -> BoxMetricsSt
 ///     .await?;
 /// ```
 pub(crate) struct BoxBuilder {
+    pub(super) logs: Option<super::logs::LogSender>,
     runtime: SharedRuntimeImpl,
     config: BoxConfig,
     state: BoxState,
@@ -457,6 +458,7 @@ impl BoxBuilder {
         validate_persisted_options(&runtime.experimental_features, options)?;
 
         Ok(Self {
+            logs: None,
             runtime,
             config,
             state,
@@ -494,6 +496,7 @@ impl BoxBuilder {
     /// Prepare the initialization pipeline context from persisted config and state.
     pub(super) fn prepare_context(self) -> BoxliteResult<(BoxStatus, InitPipelineContext)> {
         let BoxBuilder {
+            logs,
             runtime,
             mut config,
             state,
@@ -584,6 +587,7 @@ impl BoxBuilder {
             skip_guest_wait,
             state.resolved_image.clone(),
         );
+        ctx.logs = logs;
         if status == BoxStatus::Running
             && let Some(run) = crate::litebox::box_impl::BoxRun::from_state(&state)
         {

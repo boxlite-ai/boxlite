@@ -150,6 +150,19 @@ impl OutputManager {
         for task in tasks {
             let _ = task.await;
         }
+        let mut state = self.inner.lock().await;
+        if !state.stdout.finished || !state.stderr.finished {
+            state.stdout.finished = true;
+            state.stderr.finished = true;
+            if state.failure.is_none() {
+                state.failure = Some(ReaderFailure {
+                    sequence: state.next_sequence,
+                    message: "execution output drain aborted".to_string(),
+                });
+            }
+            drop(state);
+            self.updated.send_replace(());
+        }
     }
 
     // `tonic::Status` is the guest's gRPC error type and is wide enough to trip
@@ -163,13 +176,13 @@ impl OutputManager {
                 "execution output is finalizing",
             ));
         }
-        Ok(self.attach_stream(lease))
+        Ok(self.read_stream(Some(lease)))
     }
 
     #[allow(clippy::result_large_err)]
     pub(crate) async fn attach_retained(&self) -> Result<AttachStream, Status> {
         let lease = self.claim_consumer().await?;
-        Ok(self.attach_stream(lease))
+        Ok(self.read_stream(Some(lease)))
     }
 
     /// The lease flag itself, so a holder can test it without taking any lock.
@@ -194,7 +207,11 @@ impl OutputManager {
         Ok(lease)
     }
 
-    fn attach_stream(&self, lease: ConsumerLease) -> AttachStream {
+    pub(super) fn log_stream(&self) -> AttachStream {
+        self.read_stream(None)
+    }
+
+    fn read_stream(&self, lease: Option<ConsumerLease>) -> AttachStream {
         let manager = self.clone();
         let output = stream! {
             let _lease = lease;
