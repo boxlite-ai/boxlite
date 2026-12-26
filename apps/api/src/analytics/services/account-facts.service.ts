@@ -63,16 +63,18 @@ export class AccountFactsService {
     try {
       accepted = await deliver(claim?.facts)
     } finally {
-      if (claim && !(accepted && claim.facts)) await this.release(userId, claim.token)
+      if (claim) {
+        if (accepted && claim.facts) await this.promote(userId, claim.token)
+        else await this.release(userId, claim.token)
+      }
     }
   }
 
   /**
-   * The facts when this event owns the minute-long claim and can read them and
-   * record their daily delivery marker inside the gathering budget. A slow or
-   * failed read never blocks the event, and facts are attached only after the
-   * marker is recorded so an accepted delivery cannot be repeated after a
-   * crash or a failed Redis write.
+   * The facts when this event owns the minute-long claim and can read them
+   * inside the gathering budget. A slow or failed read never blocks the event.
+   * The claim stays at 60 seconds until PostHog accepts, so a refused delivery
+   * or failed release retries on a later event within a minute.
    */
   private async gather(userId: string): Promise<Claim | undefined> {
     const deadlineAt = Date.now() + factsDeadlineMs
@@ -105,18 +107,22 @@ export class AccountFactsService {
         this.consent.withFreeSqlSlot(() => this.read(userId)),
         deadlineAt,
       )
-      if (facts !== deadlineElapsed && facts) {
-        // Record the daily marker before PostHog can confirm the facts, and only attach them if it took effect.
-        const promoted = await beforeDeadline(
-          this.redis.eval(extendClaimScript, 1, key, token, windowSeconds),
-          deadlineAt,
-        )
-        if (promoted !== deadlineElapsed && Number(promoted) === 1) return { token, facts }
-      }
+      if (facts !== deadlineElapsed && facts) return { token, facts }
     } catch {
       // Release after delivery, so a later event tries again.
     }
     return { token }
+  }
+
+  private async promote(userId: string, token: string): Promise<void> {
+    try {
+      await beforeDeadline(
+        this.redis.eval(extendClaimScript, 1, accountFactsKey(userId), token, windowSeconds),
+        Date.now() + redisDeadlineMs,
+      )
+    } catch {
+      // The 60-second claim still expires on its own, so a later event may try the facts again.
+    }
   }
 
   private async release(userId: string, token: string): Promise<void> {

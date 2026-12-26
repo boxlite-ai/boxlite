@@ -117,7 +117,7 @@ async function until(condition: () => boolean) {
 }
 
 describe('AccountFactsService', () => {
-  it('claims for 60 seconds while gathering, then records the daily marker before PostHog accepts', async () => {
+  it('keeps the 60-second claim until PostHog accepts, then records the daily marker', async () => {
     const redis = new TestRedis()
     const { db } = makeDb()
     const facts = new AccountFactsService(db, redis as unknown as Redis, freeSlotConsent())
@@ -132,8 +132,8 @@ describe('AccountFactsService', () => {
     try {
       await until(() => deliver.mock.calls.length === 1)
       expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ email: 'ana@example.test' }))
-      expect(redis.expired).toEqual([[accountFactsKey('ana'), 86_400]])
-      expect(redis.ttlSeconds(accountFactsKey('ana'))).toBe(86_400)
+      expect(redis.expired).toEqual([])
+      expect(redis.ttlSeconds(accountFactsKey('ana'))).toBe(60)
       settle(true)
       await attaching
     } finally {
@@ -143,7 +143,7 @@ describe('AccountFactsService', () => {
     expect(redis.ttlSeconds(accountFactsKey('ana'))).toBe(86_400)
   })
 
-  it('keeps the daily marker when releasing a refused delivery fails', async () => {
+  it('keeps the 60-second claim when releasing a refused delivery fails, then retries after a minute', async () => {
     const redis = new TestRedis()
     const { db } = makeDb()
     const facts = new AccountFactsService(db, redis as unknown as Redis, freeSlotConsent())
@@ -155,8 +155,29 @@ describe('AccountFactsService', () => {
     const refused = jest.fn(async () => false)
     await facts.attach('ana', refused)
     expect(refused).toHaveBeenCalledWith(expect.objectContaining({ email: 'ana@example.test' }))
+    expect(redis.ttlSeconds(accountFactsKey('ana'))).toBe(60)
+
+    redis.advance(60_000)
+    const accepted = jest.fn(async () => true)
+    await facts.attach('ana', accepted)
+    expect(accepted).toHaveBeenCalledWith(expect.objectContaining({ email: 'ana@example.test' }))
     expect(redis.ttlSeconds(accountFactsKey('ana'))).toBe(86_400)
   })
+
+  it('bounds the daily promotion when Redis stalls after PostHog accepts', async () => {
+    const redis = new TestRedis()
+    const { db } = makeDb()
+    const facts = new AccountFactsService(db, redis as unknown as Redis, freeSlotConsent())
+    jest.spyOn(redis, 'eval').mockImplementation(() => new Promise<number>(() => {}))
+    const accepted = jest.fn(async () => true)
+    const started = Date.now()
+    await facts.attach('ana', accepted)
+    const elapsed = Date.now() - started
+    expect(accepted).toHaveBeenCalledWith(expect.objectContaining({ email: 'ana@example.test' }))
+    expect(elapsed).toBeGreaterThanOrEqual(800)
+    expect(elapsed).toBeLessThan(2500)
+    expect(redis.ttlSeconds(accountFactsKey('ana'))).toBe(60)
+  }, 5000)
 
   it('keeps the 60-second claim when releasing a failed read fails, then retries after a minute', async () => {
     const redis = new TestRedis()

@@ -7,7 +7,7 @@ import type { DataSource } from 'typeorm'
 import { readPostHogRequest } from '../../../test/posthog-request'
 import type { TypedConfigService } from '../../config/typed-config.service'
 import { AccountFactsService } from './account-facts.service'
-import { AnalyticsConsentService } from './analytics-consent.service'
+import { AnalyticsConsentService, analyticsConsentCacheKey } from './analytics-consent.service'
 import { AnalyticsService } from './analytics.service'
 
 it('delivers the event and finishes shutdown while Redis accepts connections but never replies', async () => {
@@ -157,3 +157,91 @@ it('finishes shutdown when the consent SQL fallback query stalls after Redis tim
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 }, 10000)
+
+it('bounds a stalled signup SQL read and keeps its slot until the query settles', async () => {
+  const never = () => new Promise<never>(() => {})
+  let resolveQuery!: (rows: { value: string | null }[]) => void
+  const query = jest.fn(
+    () =>
+      new Promise<{ value: string | null }[]>((resolve) => {
+        resolveQuery = resolve
+      }),
+  )
+  const redis = {
+    status: 'ready',
+    get: jest.fn(never),
+    set: jest.fn(never),
+  } as unknown as Redis
+  const db = { options: { extra: { max: 2 } }, query } as unknown as DataSource
+  const consent = new AnalyticsConsentService(db, redis, { getOrThrow: () => 1000 } as unknown as TypedConfigService)
+  const send = jest.fn(async () => {})
+  const started = Date.now()
+  await expect(
+    consent.dispatch({ users: ['member'], organizations: [] }, new Date(), send, undefined, 'signup'),
+  ).resolves.toBe(false)
+  const elapsed = Date.now() - started
+  expect(send).not.toHaveBeenCalled()
+  expect(query).toHaveBeenCalledTimes(1)
+  expect(elapsed).toBeGreaterThanOrEqual(800)
+  expect(elapsed).toBeLessThan(2500)
+  await expect(consent.withFreeSqlSlot(async () => 'busy')).resolves.toBeUndefined()
+  resolveQuery([{ value: 'default' }])
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  await expect(consent.withFreeSqlSlot(async () => 'free')).resolves.toBe('free')
+}, 8000)
+
+it('bounds a stalled ordinary cache-miss SQL read', async () => {
+  const redis = {
+    status: 'ready',
+    get: jest.fn(async () => null),
+    set: jest.fn(async () => 'OK'),
+  } as unknown as Redis
+  let resolveQuery!: (rows: { value: string | null }[]) => void
+  const query = jest.fn(
+    () =>
+      new Promise<{ value: string | null }[]>((resolve) => {
+        resolveQuery = resolve
+      }),
+  )
+  const db = { options: { extra: { max: 10 } }, query } as unknown as DataSource
+  const consent = new AnalyticsConsentService(db, redis, { getOrThrow: () => 1000 } as unknown as TypedConfigService)
+  const send = jest.fn(async () => {})
+  const started = Date.now()
+  await expect(consent.dispatch({ users: ['member'], organizations: [] }, new Date(), send)).resolves.toBe(false)
+  const elapsed = Date.now() - started
+  expect(send).not.toHaveBeenCalled()
+  expect(query).toHaveBeenCalledTimes(1)
+  expect(redis.set).not.toHaveBeenCalled()
+  expect(elapsed).toBeGreaterThanOrEqual(800)
+  expect(elapsed).toBeLessThan(2500)
+  resolveQuery([{ value: 'default' }])
+  await new Promise<void>((resolve) => setImmediate(resolve))
+}, 8000)
+
+it('bounds a Redis-timeout fallback that joins an existing SQL read', async () => {
+  const never = () => new Promise<never>(() => {})
+  const redis = {
+    status: 'ready',
+    get: jest.fn(never),
+    set: jest.fn(never),
+    del: jest.fn(never),
+    expire: jest.fn(never),
+    eval: jest.fn(never),
+  } as unknown as Redis
+  const query = jest.fn(async () => [])
+  const db = { options: { extra: { max: 10 } }, query } as unknown as DataSource
+  const consent = new AnalyticsConsentService(db, redis, { getOrThrow: () => 1000 } as unknown as TypedConfigService)
+  const existing = new Promise<string | null>(() => {})
+  ;(consent as unknown as { databaseReads: Map<string, Promise<string | null>> }).databaseReads.set(
+    analyticsConsentCacheKey('grant', 'member'),
+    existing,
+  )
+  const send = jest.fn(async () => {})
+  const started = Date.now()
+  await expect(consent.dispatch({ users: ['member'], organizations: [] }, new Date(), send)).resolves.toBe(false)
+  const elapsed = Date.now() - started
+  expect(send).not.toHaveBeenCalled()
+  expect(query).not.toHaveBeenCalled()
+  expect(elapsed).toBeGreaterThanOrEqual(1500)
+  expect(elapsed).toBeLessThan(3500)
+}, 8000)

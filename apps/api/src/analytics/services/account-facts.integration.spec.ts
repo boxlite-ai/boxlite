@@ -182,7 +182,7 @@ databaseSuite('Account facts on delivered analytics events', () => {
     expect(facts()).toHaveLength(1)
   })
 
-  it('keeps the daily marker when releasing a refused delivery fails', async () => {
+  it('keeps the 60-second claim when releasing a refused delivery fails, then retries after a minute', async () => {
     reply = () => ({ status: 503, body: {} })
     const evaluate = redis.eval.bind(redis) as (...args: unknown[]) => Promise<unknown>
     jest.spyOn(redis, 'eval').mockImplementation(((...args: unknown[]) => {
@@ -191,7 +191,17 @@ databaseSuite('Account facts on delivered analytics events', () => {
     }) as never)
     await send()
     expect(facts()).toHaveLength(1)
-    expect(await redis.ttl(accountFactsKey(ana))).toBeGreaterThan(86_000)
+    const ttl = await redis.ttl(accountFactsKey(ana))
+    expect(ttl).toBeGreaterThan(0)
+    expect(ttl).toBeLessThanOrEqual(60)
+
+    jest.restoreAllMocks()
+    await redis.pexpire(accountFactsKey(ana), 10)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(await redis.exists(accountFactsKey(ana))).toBe(0)
+    reply = accepted
+    await send()
+    expect(facts()).toHaveLength(2)
   })
 
   it('sends the event without facts when their read fails, then retries', async () => {
