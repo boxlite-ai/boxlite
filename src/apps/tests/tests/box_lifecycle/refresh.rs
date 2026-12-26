@@ -11,6 +11,10 @@ use tokio::{
 enum Change {
     Ledger,
     Heartbeat,
+    RegistrationDrain,
+    ExpiredRoute,
+    LedgerProcess,
+    PolicyVersion,
     Draining,
     Unhealthy,
     Overloaded,
@@ -30,6 +34,30 @@ async fn newer_eligible_ledger_does_not_discard_the_selected_runner() -> Test {
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn newer_eligible_heartbeat_does_not_discard_the_selected_runner() -> Test {
     change_before_reservation(Change::Heartbeat, 201).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn pre_dispatch_drain_fences_a_ranked_runner() -> Test {
+    change_before_reservation(Change::RegistrationDrain, 503).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn pre_dispatch_expiry_requires_reverification() -> Test {
+    change_before_reservation(Change::ExpiredRoute, 503).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn pre_dispatch_ledger_process_must_match() -> Test {
+    change_before_reservation(Change::LedgerProcess, 503).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn pre_dispatch_policy_advance_rejects_an_outdated_api() -> Test {
+    change_before_reservation(Change::PolicyVersion, 503).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -71,6 +99,16 @@ async fn change_before_reservation(change: Change, expected: u16) -> Test {
         if op["phase"] == "Binding" {
             if matches!(change, Change::Ledger) {
                 db.hincr::<_, _, _, ()>(&ledger, "revision", 1).await?;
+            } else if matches!(change, Change::RegistrationDrain) {
+                db.hset::<_, _, _, ()>(&registration, "draining", 1).await?;
+            } else if matches!(change, Change::ExpiredRoute) {
+                db.hset::<_, _, _, ()>(&registration, "route_until_ms", 1)
+                    .await?;
+            } else if matches!(change, Change::LedgerProcess) {
+                db.hset::<_, _, _, ()>(&ledger, "runner_process_id", Uuid::new_v4().to_string())
+                    .await?;
+            } else if matches!(change, Change::PolicyVersion) {
+                db.hset::<_, _, _, ()>(&ledger, "policy_version", 9).await?;
             } else {
                 db.hincr::<_, _, _, ()>(&snapshot, "heartbeat_seq", 1)
                     .await?;

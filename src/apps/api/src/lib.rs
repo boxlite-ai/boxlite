@@ -7,7 +7,7 @@ mod scheduler;
 mod store;
 mod worker;
 
-pub use app::boxes::{Access, Boxes, Overcommit, Settings};
+pub use app::boxes::{Access, Boxes, DrainChange, Overcommit, Settings, VerifiedRunner};
 pub use http::HttpServer;
 use serde_json::Value;
 use std::{future::Future, time::Duration};

@@ -31,6 +31,8 @@ pub(crate) struct Target {
     pub acked_before: u64,
     pub revision: u64,
     pub heartbeat: u64,
+    pub policy_version: u64,
+    pub control_rev: u64,
     pub hold: String,
     pub token: String,
 }

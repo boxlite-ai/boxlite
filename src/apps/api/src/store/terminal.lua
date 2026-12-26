@@ -7,7 +7,8 @@ local function get(field) return redis.call('hget',attempt,field) end
 -- A can admit the job, B finish it during recovery and C replay B's result.
 -- Only the current process can send evidence from the registered journal.
 if redis.call('hget',ledger,'ledger_epoch') ~= epoch or redis.call('hget',ledger,'stream_epoch') ~= stream
-    or redis.call('hget',reg,'process_id') ~= sender or redis.call('hget',reg,'stream_epoch') ~= stream
+    or redis.call('hget',reg,'runner_process_id') ~= sender or redis.call('hget',reg,'stream_epoch') ~= stream
+    or redis.call('hget',ledger,'runner_process_id') ~= sender
     or get('process') ~= admitted or redis.call('sismember',known,producer) ~= 1
     or get('state') ~= 'bound' or get('token') ~= token
     or (get('terminal') and get('terminal') ~= id)

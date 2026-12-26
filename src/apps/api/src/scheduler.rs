@@ -54,6 +54,8 @@ impl Scheduler {
                 acked_before: host.position.acked_seq,
                 revision: 0,
                 heartbeat: 0,
+                policy_version: 0,
+                control_rev: host.control.control_version,
                 hold: String::new(),
                 token: String::new(),
             };
@@ -71,6 +73,7 @@ impl Scheduler {
                     hosts.values().map(AsRef::as_ref),
                     op,
                     self.runners.minimum_score,
+                    self.runners.catalog.version(op.action),
                 );
                 if round == 0
                     && targets.is_empty()

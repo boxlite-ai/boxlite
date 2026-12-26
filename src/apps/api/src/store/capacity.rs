@@ -76,11 +76,23 @@ impl CapacityStore {
 
     async fn reservation(&self, op: &Operation, command: &str) -> ResultOf<Option<u64>> {
         let t = op.target()?;
+        if command == "bind"
+            && matches!(op.action, Action::Create | Action::Start)
+            && self.runners.catalog.version(op.action) != Some(t.policy_version)
+        {
+            return Ok(None);
+        }
         let r = &t.runner;
         let db = &self.runners.cache;
         let (code, through): (i32, u64) = db
             .eval(
-                concat!(include_str!("score.lua"), "\n", include_str!("bind.lua")),
+                concat!(
+                    include_str!("score.lua"),
+                    "\n",
+                    include_str!("route.lua"),
+                    "\n",
+                    include_str!("bind.lua")
+                ),
                 &[
                     db.key(Key::Registration(r))?,
                     db.key(Key::Snapshot(r))?,
@@ -114,6 +126,8 @@ impl CapacityStore {
                     r,
                     &db.region,
                     &t.acked_before.to_string(),
+                    &t.policy_version.to_string(),
+                    &t.control_rev.to_string(),
                 ],
             )
             .await?;
@@ -221,7 +235,12 @@ impl CapacityStore {
         let db = &self.runners.cache;
         let reg = db.key(Key::Registration(id))?;
         let ledger = db.key(Key::Ledger(id))?;
-        let mut keys = vec![reg.clone(), ledger.clone(), format!("{reg}:processes")];
+        let mut keys = vec![
+            reg.clone(),
+            ledger.clone(),
+            format!("{reg}:processes"),
+            db.key(Key::Uncovered(id))?,
+        ];
         let mut batch = Vec::with_capacity(events.len());
         for e in events {
             let r = e.resources.ok_or(INVALID)?;

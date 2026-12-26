@@ -35,7 +35,11 @@ impl Candidate {
         let hb = &s.sample;
         let reg = &s.registration;
         let host = s.host;
-        if reg.get("tag")? != "default"
+        if reg.get("last_heartbeat")? != hb.get("heartbeat_seq")?
+            || field(reg, "route_until_ms")? != field(hb, "heartbeat_ts")? + 60_000
+            || reg.get("tag")? != "default"
+            || host.control.draining
+            || host.control.retiring
             || hb.get("runner_id")? != &host.id
             || hb.get("runner_process_id")? != &host.process
             || hb.get("region_id")? != reg.get("region_id")?
@@ -99,6 +103,8 @@ impl Candidate {
                 acked_before: host.position.acked_seq,
                 revision: field(&s.ledger, "revision")?,
                 heartbeat: field(hb, "heartbeat_seq")?,
+                policy_version: 0,
+                control_rev: host.control.control_version,
                 hold: String::new(),
                 token: String::new(),
             },
@@ -121,7 +127,7 @@ impl Candidate {
 
     fn fits(&self, need: Resources, at: u64) -> bool {
         self.sampled <= at
-            && at - self.sampled <= 60_000
+            && at - self.sampled < 60_000
             && self.physical.cpu_milli > need.cpu_milli
             && self.physical.memory_mib > need.memory_mib
             && self.available.cpu_milli >= need.cpu_milli
@@ -133,7 +139,11 @@ pub(super) fn rank<'a>(
     candidates: impl Iterator<Item = &'a Candidate>,
     op: &Operation,
     min: u8,
+    policy_version: Option<u64>,
 ) -> Vec<Target> {
+    let Some(policy_version) = policy_version else {
+        return Vec::new();
+    };
     let at = now();
     let mut best = Vec::with_capacity(4);
     for c in candidates {
@@ -162,6 +172,7 @@ pub(super) fn rank<'a>(
     best.into_iter()
         .map(|(_, t)| {
             let mut target = t.clone();
+            target.policy_version = policy_version;
             if op.action == Action::Create {
                 target.hold = Uuid::new_v4().to_string();
                 target.token = Uuid::new_v4().to_string();
@@ -191,6 +202,8 @@ mod tests {
                 acked_before: 0,
                 revision: 1,
                 heartbeat: 1,
+                policy_version: 1,
+                control_rev: 1,
                 hold: String::new(),
                 token: String::new(),
             },
@@ -209,7 +222,8 @@ mod tests {
                 ..need
             },
         };
-        assert!(candidate.fits(need, 60_010));
+        assert!(candidate.fits(need, 60_009));
+        assert!(!candidate.fits(need, 60_010));
         assert!(!candidate.fits(need, 9));
         assert!(!candidate.fits(need, 60_011));
         candidate.available.memory_mib -= 1;

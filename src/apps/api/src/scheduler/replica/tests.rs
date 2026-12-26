@@ -17,29 +17,44 @@ async fn registered_host() -> Test<(RunnerStore, Arc<Valkey>, String, String)> {
     let db = Arc::new(Valkey::connect(&url, &Default::default()).await?);
     let env = Uuid::new_v4().simple().to_string();
     let store = RunnerStore {
+        catalog: crate::store::catalog::Catalog::new(),
         cache: Cache::new(db.clone(), env.clone(), "local".into(), 1)?,
         overcommit: crate::Overcommit::default(),
         minimum_score: 1,
     };
-    let id = Uuid::new_v4().to_string();
+    let verified = crate::VerifiedRunner {
+        project_id: "test".into(),
+        zone: "local-a".into(),
+        vm_instance_id: "123456".into(),
+        data_disk_ref: "disks/test".into(),
+        drain_plan_id: None,
+        control: cp_contracts::dispatch::ControlState {
+            control_version: 1,
+            ..Default::default()
+        },
+    };
+    let id = verified.runner_id(&env);
     let process = Uuid::new_v4().to_string();
     store
-        .register(RegisterRunnerRequest {
-            runner_id: id.clone(),
-            runner_process_id: process.clone(),
-            rpc_addr: "127.0.0.1:9000".into(),
-            identity_proof: vec![1],
-            disk_identity: "disk".into(),
-            protocol_version: "dispatch-v1".into(),
-            runtime_version: "test".into(),
-            physical: Some(Resources {
-                cpu_milli: 2000,
-                mem_mib: 2048,
-                disk_bytes: 4096,
-            }),
-            stream_epoch: 1,
-            ..Default::default()
-        })
+        .register(
+            RegisterRunnerRequest {
+                runner_id: id.clone(),
+                runner_process_id: process.clone(),
+                rpc_addr: "127.0.0.1:9000".into(),
+                identity_proof: vec![1],
+                disk_identity: "disk".into(),
+                protocol_version: "dispatch-v1".into(),
+                runtime_version: "test".into(),
+                physical: Some(Resources {
+                    cpu_milli: 2000,
+                    mem_mib: 2048,
+                    disk_bytes: 4096,
+                }),
+                stream_epoch: 1,
+                ..Default::default()
+            },
+            verified,
+        )
         .await?;
     let mut sample = redis::cmd("HSET");
     sample.arg(Key::Snapshot(&id).name(&env)?)
@@ -205,6 +220,34 @@ async fn first_direct_heartbeat_reaches_a_warm_replica_without_a_directory_scan(
     stop.cancel();
     tasks.close();
     tasks.wait().await;
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Envoy"]
+async fn waiting_for_the_first_heartbeat_does_not_reload_an_unchanged_host() -> Test {
+    let (store, db, env, id) = registered_host().await?;
+    let hb = Key::Snapshot(&id).name(&env)?;
+    db.eval("return redis.call('del',KEYS[1])", &[&hb], &[])
+        .await?
+        .extract_error()?;
+    let (tx, hosts) = watch::channel(Arc::new(Hosts::new()));
+    let mut progress = Progress::default();
+    progress.advance(&store, &tx, true).await?;
+    assert!(hosts.borrow().is_empty());
+    let mut changed = HashSet::new();
+    progress.check_versions(&store, &mut changed).await?;
+    assert!(changed.is_empty(), "reloaded an unchanged registration");
+    db.eval(
+        "return redis.call('hset',KEYS[1],'heartbeat_seq','1')",
+        &[&hb],
+        &[],
+    )
+    .await?
+    .extract_error()?;
+    progress.check_versions(&store, &mut changed).await?;
+    assert!(changed.contains(&id));
     db.close().await?;
     Ok(())
 }

@@ -35,6 +35,8 @@ async fn cancelling_before_or_after_intent_insert_releases_only_that_version()
             acked_before: 0,
             revision: 1,
             heartbeat: 1,
+            policy_version: 1,
+            control_rev: 1,
             hold: "hold".into(),
             token: "token".into(),
         }),

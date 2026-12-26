@@ -85,13 +85,16 @@ compute while that state still says `running`.
 
 1. Apply the [control-plane migrations](../migrations) in order. Create one
    `cp_database::Database` and one shared `Arc<cp_valkey::Valkey>` per process.
-2. Implement [`Access`](src/app/boxes.rs) for authentication, per-action
-   permissions and trusted Runner inventory. Verify the proof against the
-   provisioned ID, disk, address, hardware and capabilities. Keep the local
+2. Implement [`Access`](src/app/boxes.rs) for authentication, permissions
+   and inventory. In `verify_runner`, validate the VM proof, approved plan,
+   disk, address, hardware and capabilities. Return the verified project,
+   zone, instance ID, disk reference and control decision. Keep the local
    control listener and cache private.
 3. Construct `Boxes::new(settings, db, cache, access)`. All pods sharing a
    pool must agree on environment, region, required capabilities, commitment
-   multipliers and ledger epoch. Use a distinct environment for this typed pool.
+   multipliers and ledger epoch. Use a distinct environment for this typed
+   pool. Populate [`Key::Regions`](../crates/contracts/src/config/mod.rs)
+   with the region publisher's `PoolConfig::fields()`.
 4. Call `Boxes::listen` on loopback for Runner registration and reports.
    Bind `HttpServer::bind` with a backend clone and the OTLP endpoint.
    Give the HTTP timeout room for the operation budget and response delivery.
@@ -102,18 +105,52 @@ compute while that state still says `running`.
 
 | Hash | Writer | What to check |
 | --- | --- | --- |
-| [Registration](src/store/register.lua) | API | `process_id` matches the registered `runner_process_id`. The record includes the Runner ID, region, default tag, physical resources, runtime and RPC versions. |
+| [Registration](src/store/runner/registration.rs) | API | `runner_id` derives from the environment, project, zone and VM instance ID. The record binds the disk, `runner_process_id`, route and control revision. The proof stays out of Redis. |
 | [Snapshot](../runner/src/next/heartbeat.rs) | Runner | `runner_process_id` identifies the sender. `acked_seq` is the last acknowledgement the Runner has seen. |
-| [Ledger](src/store/events.lua) | API | `applied_through` is the contiguous event sequence already accounted for. It can lead the snapshot after a lost reply. |
+| [Ledger](src/store/events.lua) | API | `applied_through` tracks contiguous events. `applied_snapshot_seq` and `sampled_through` identify the last accepted physical sample, when available. |
+
+Only a newer heartbeat from the registered process can [renew the route](src/store/route.lua).
+The deadline is 60 seconds after sampling. After expiry the host needs
+identity verification and a fresh heartbeat before it can receive work.
+
+The [regional catalog](src/store/catalog.rs) checks the published config
+version every ten seconds with staggered starts. A malformed or older
+update leaves the last valid version in place. A cold API without a policy
+cannot place Create or Start. Stop and Delete can still release resources.
+Each binding records its policy version. The [host script](src/store/bind.lua)
+rejects stale policy and control versions.
+
+### Stop and resume placement
+
+1. Implement `Access::authorize_drain` to verify the plan and VM. Resume
+   requires cancellation of the original plan and no unresolved deletion.
+2. Pass the plan, current process and expected revision to
+   [`Boxes::set_draining`](src/app/boxes.rs). The [decision](src/store/control.lua)
+   blocks new bindings before the API delivers it to the Runner. Retry the
+   same change after an interrupted delivery.
+3. Treat the returned revision as publication. Only the Runner can confirm
+   application through a matching `applied_control_rev`.
+
+### Account for samples
 
 Create holds only compute, so `held_disk_bytes` stays zero. The first
 OCCUPY adds `allocated_disk_bytes`. Stop retains it, Start reuses it and
 the disk RELEASE subtracts it once.
 
-Keep the [Autoscaler reader](../autoscaler/src/valkey_source.rs) on a
-separate environment. It requires cloud identity, host generations, sample
-timestamps and resource estimates that these records do not yet supply.
-Reading this pool with the public contract fails with `missing hash field`.
+The [sample calculation](src/store/sample.lua) keeps open Create holds and
+live compute allocations accepted after the sample cut. For example, if
+events 1 and 2 allocate one and two cores, a sample through 1 leaves two
+cores in `held_estimate`. The event acknowledgement stays at 2. A sample
+ahead of the ledger waits for contiguous events. A new process must supply
+its own sample before the API publishes estimates again.
+
+Keep this pool isolated from the [Autoscaler reader](../autoscaler/src/valkey_source.rs).
+The native Runner omits the boot counter, artifact digests, supported wire
+formats, sample cut and control acknowledgement. The API leaves unverified
+sample fields absent. The [ledger tests](../tests/tests/box_lifecycle/ledger.rs)
+supply controlled samples. Native scheduling still uses the current Runner
+heartbeat and logical ledger. Strict sample and control acknowledgement
+checks for new dispatch remain open.
 
 ## Scheduling and recovery
 
@@ -197,7 +234,7 @@ Pending attempts do not expire. Completed responses remain for 24 hours.
 1. On startup or after losing its replica, the Pod reads the regional
    sequence before loading the Runner directory. A hole in the stream or
    a sequence rollback invalidates the local view until it can be rebuilt.
-2. [Registration](src/store/runner.rs) publishes the Runner ID before
+2. [Registration](src/store/runner/registration.rs) publishes the Runner ID before
    acknowledging success. Reservations, releases and capacity reports
    publish to the same stream. Each Pod reads bounded pages with `XRANGE`
    through Envoy and advances its cursor after applying the batch.

@@ -1,7 +1,11 @@
+#[path = "box_lifecycle/control.rs"]
+mod control;
 #[path = "box_lifecycle/expiry.rs"]
 mod expiry;
 #[path = "box_lifecycle/intent.rs"]
 mod intent;
+#[path = "box_lifecycle/ledger.rs"]
+mod ledger;
 #[path = "box_lifecycle/overcommit.rs"]
 mod overcommit;
 #[path = "box_lifecycle/queue.rs"]
@@ -579,7 +583,14 @@ async fn registration_and_capacity_reports_are_fenced_and_ordered() -> Test {
     let reg_key = || cp_contracts::redis::Key::Registration(&registration.runner_id);
     let reg = rig.fields(reg_key()).await?;
     assert_eq!(reg.get("runner_id"), Some(&registration.runner_id));
-    assert_eq!(reg["process_id"], rig.runner.process_id());
+    assert_eq!(reg["runner_process_id"], rig.runner.process_id());
+    assert_eq!(reg["project_id"], rig.inventory.verified.project_id);
+    assert_eq!(reg["zone"], rig.inventory.verified.zone);
+    assert_eq!(reg["vm_instance_id"], rig.inventory.verified.vm_instance_id);
+    assert_eq!(reg["data_disk_ref"], rig.inventory.verified.data_disk_ref);
+    assert!(!reg.contains_key("identity_proof"));
+    assert_eq!(reg["control_rev"], "1");
+    assert_eq!(rig.runner.progress().control.control_version, 1);
     assert_eq!(reg["tag"], "default");
     assert_eq!(
         reg["physical_disk_bytes"],
@@ -589,6 +600,7 @@ async fn registration_and_capacity_reports_are_fenced_and_ordered() -> Test {
     assert_eq!(reg["rpc_version"], registration.protocol_version);
     let ledger = rig.ledger().await?;
     assert_eq!(ledger["runner_id"], registration.runner_id);
+    assert_eq!(ledger["runner_process_id"], registration.runner_process_id);
     assert_eq!(ledger["region_id"], rig.cfg.region);
     assert_eq!(ledger["applied_through"], "0");
     let mut forged = registration.clone();
@@ -678,7 +690,11 @@ async fn registration_and_capacity_reports_are_fenced_and_ordered() -> Test {
     };
     assert_eq!(accepted.position.unwrap().acked_seq, 3);
     assert_eq!(
-        rig.fields(reg_key()).await?["process_id"],
+        rig.fields(reg_key()).await?["runner_process_id"],
+        accepted.runner_process_id
+    );
+    assert_eq!(
+        rig.ledger().await?["runner_process_id"],
         accepted.runner_process_id
     );
     assert_eq!(rig.ledger().await?["applied_through"], "3");

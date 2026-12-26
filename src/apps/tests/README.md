@@ -15,6 +15,23 @@ Run `make cp-test CRATE=cp-integration-tests` from the repository root for
 the self-contained tests. Run `make cp-local-check` to also exercise the cases
 that require [isolated services](../local/README.md).
 
+### Native scheduling checks
+
+The lifecycle harness runs the API and Runner over loopback TCP. It uses
+real SQLite journals and disposable PostgreSQL and cache services. The
+test provides an in-memory runtime, fixed host samples, credentials and
+provisioning inventory.
+
+- [Control](tests/box_lifecycle/control.rs) reads the Runner's SQLite
+  decision after a retry and checks the policy on the bound attempt.
+- [Refresh](tests/box_lifecycle/refresh.rs) changes the host between
+  ranking and binding so a stale API must recheck it.
+- [Ledger](tests/box_lifecycle/ledger.rs) pauses periodic heartbeats and
+  injects physical samples at known journal positions. It checks both
+  arrival orders, invalid samples, release and process restart.
+- [Queue](tests/box_lifecycle/queue.rs) waits for the owning shard's
+  clock to pass the deadline before delivering a delayed command.
+
 ## Telemetry
 
 The Collector's ClickHouse exporter writes the three signals. The [query helpers](src/telemetry.rs)
