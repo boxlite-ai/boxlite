@@ -984,7 +984,7 @@ apps/e2e/
 ├── fixture_setup.py         # Register snapshots / quota / profile (local stack only)
 ├── run.sh                   # bootstrap + fixture_setup + pytest
 ├── sweep.py                 # Reclaim boxes earlier runs stranded (cloud)
-├── computesdk/              # BoxLite provider, locked packages and report for perf-cloud.yml
+├── computesdk/tti.mjs       # ComputeSDK's startup case for perf-cloud.yml, without its packages
 ├── two_sided.sh             # Validates that test catches bug + PR fixes it
 ├── pytest.ini
 ├── lib/
@@ -1072,19 +1072,16 @@ The summary shows the ready count, median, p95, p99 and slowest box. The raw JSO
 kept as an artifact.
 **Logs and results are public**, because this repository is public.
 
-The case comes unmodified from a pinned
-[computesdk/benchmarks](https://github.com/computesdk/benchmarks) commit. `computesdk/`
-replaces only its provider list and packages, so BoxLite is the only provider installed.
+`computesdk/tti.mjs` reproduces the
+[ComputeSDK case](https://github.com/computesdk/benchmarks/blob/f011b92f914a71e3c7b048484b92b164d6fcc434/benchmarks/sandbox/tti.bench.ts)
+with Node alone, so no third-party package runs with the stage's key. It keeps:
 
-To update the pinned suite:
+- the box: `node:22-alpine`, 1 vCPU and 128 MiB
+- the timing: from the create request until `node -v` succeeds, without the delete
+- the limits: 120 seconds to create, 30 for the command and 15 to delete
+- the statistics: successful boxes only, with 5% dropped from each end
 
-1. Change the `ref` in the workflow.
-2. Match the versions in `computesdk/package.json` to that commit.
-3. Run `npm install --package-lock-only` in `computesdk/`.
-4. Commit the lockfile with `git add -f`, because the repository ignores that name.
-
-The suite exits 0 even when every box fails, so `computesdk/report.mjs` decides the
-result. Its percentiles cover successful boxes only and drop 5% from each end.
+If ComputeSDK changes its case, update the script and the commit linked here and in it by hand.
 
 Each run gets only the key and URL of its stage, under the names cloud E2E uses:
 
@@ -1099,10 +1096,8 @@ allow 100 more boxes. Runs queue with cloud E2E for the same stage.
 
 A `prod` run is a deliberate exception to the rule that prod gets one box at a time
 and no sweep. Its burst competes with customers for capacity.
-Prefer a prod key from an organization that holds only benchmark boxes:
-
-- The sweep deletes every box there whose name starts with `perf-cloud-`.
-- Pinned third-party packages run with that key.
+Prefer a prod key from an organization that holds only benchmark boxes, because the sweep
+deletes every box there whose name starts with `perf-cloud-`.
 
 Boxes are named `perf-cloud-<uuid>`. The workflow sweeps that prefix before each run,
 and afterwards until two passes in a row succeed, with four attempts at most.

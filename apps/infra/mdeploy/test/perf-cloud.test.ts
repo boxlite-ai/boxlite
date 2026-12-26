@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -18,69 +21,147 @@ const step = (name: string) => {
   return found
 }
 
-const report = (contents: string | null, env: Record<string, string> = {}) => {
+const caseUrl = new URL('apps/e2e/computesdk/tti.mjs', root)
+type Reply = [status: number, body?: unknown, delayMs?: number]
+type Call = { method: string; path: string; body: any; key?: string }
+const node22: Reply = [200, { exit_code: 0, stdout: 'v22', stderr: '' }]
+
+/** Run the case against a fake API. `exec` answers the command of the nth created box. */
+const runCase = async (
+  boxes: number,
+  { create = () => [201, {}], exec = () => node22 }: Partial<Record<'create' | 'exec', (n: number) => Reply>> = {},
+) => {
+  const calls: Call[] = []
+  const live = new Set<string>()
+  let created = 0
+  let peak = 0
+  const answer = ({ method, path }: Call): Reply => {
+    if (path === '/v1/me') return [200, { path_prefix: 'org' }]
+    const id = path.split(/[/?]/)[4]
+    if (method === 'POST' && path === '/v1/org/boxes') {
+      const box = `box${++created}`
+      const [status, body, delay] = create(created)
+      if (status === 201) live.add(box)
+      peak = Math.max(peak, live.size)
+      return [status, status === 201 ? { box_id: box } : body, delay]
+    }
+    if (method === 'DELETE') return live.delete(id) ? [204] : [404]
+    if (path.includes('/executions/')) return [200, { status: 'completed', exit_code: 0 }]
+    return exec(Number(id.slice(3)))
+  }
+  const server = createServer(async (request, response) => {
+    let text = ''
+    for await (const chunk of request) text += chunk
+    const call = {
+      method: request.method ?? '',
+      path: request.url ?? '',
+      body: text && JSON.parse(text),
+      key: request.headers.authorization,
+    }
+    calls.push(call)
+    const [status, body, delay = 0] = answer(call)
+    setTimeout(() => response.writeHead(status).end(body === undefined ? '' : JSON.stringify(body)), delay)
+  })
   const directory = mkdtempSync(join(tmpdir(), 'perf-cloud-'))
   try {
-    const file = join(directory, 'latest.json')
-    const summary = join(directory, 'summary.md')
-    if (contents !== null) writeFileSync(file, contents)
-    writeFileSync(summary, '')
-    const script = fileURLToPath(new URL('apps/e2e/computesdk/report.mjs', root))
-    const { status, stdout } = spawnSync(process.execPath, [script, file, '100'], {
-      encoding: 'utf8',
-      env: { PATH: process.env.PATH, GITHUB_STEP_SUMMARY: summary, ...env },
+    await once(server.listen(0, '127.0.0.1'), 'listening')
+    const file = join(directory, 'tti.json')
+    const page = join(directory, 'summary.md')
+    const child = spawn(process.execPath, [fileURLToPath(caseUrl), String(boxes), file], {
+      env: {
+        PATH: process.env.PATH,
+        BOXLITE_API_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}/`,
+        BOXLITE_API_KEY: 'stage-key',
+        STAGE: 'prod',
+        DEPLOYED_SHA: 'a'.repeat(40),
+        GITHUB_STEP_SUMMARY: page,
+      },
     })
-    assert.equal(readFileSync(summary, 'utf8').trim(), stdout.trim(), 'the summary must match the log')
-    return { status, stdout }
+    let output = ''
+    child.stdout.on('data', (chunk) => (output += chunk))
+    child.stderr.on('data', (chunk) => (output += chunk))
+    const [status] = await once(child, 'close')
+    const summary = readFileSync(page, 'utf8')
+    return { status, output, summary, result: JSON.parse(readFileSync(file, 'utf8')), calls, live, peak }
   } finally {
+    server.close()
     rmSync(directory, { recursive: true, force: true })
   }
 }
 
-/** The file shape the pinned suite writes: failed boxes carry an error and no time. */
-const suiteResult = (total: number, failed: number) => {
-  const passed = total - failed
-  const iterations = Array.from({ length: total }, (_, index) =>
-    index < passed ? { ttiMs: 500 + index } : { error: 'Error' },
-  )
-  const ttiMs = passed ? { median: 550, p95: 590, p99: 594 } : { median: 0, p95: 0, p99: 0 }
-  return JSON.stringify({ version: '1.1', results: [{ provider: 'boxlite', iterations, summary: { ttiMs } }] })
-}
-
-test('the report passes only when every box became ready', () => {
-  const sha = 'a'.repeat(40)
-  const healthy = report(suiteResult(100, 0), { DEPLOYED_SHA: sha, STAGE: 'prod' })
-  assert.equal(healthy.status, 0)
-  assert.match(healthy.stdout, /\| Boxes ready \| 100 \/ 100 \|/)
-  assert.match(healthy.stdout, /\| Slowest \(untrimmed\) \| 599 ms \|/)
-  assert.ok(healthy.stdout.includes(sha))
-  assert.match(healthy.stdout, /TTI on prod/)
-
-  const oneFailed = report(suiteResult(100, 1))
-  assert.equal(oneFailed.status, 1)
-  assert.match(oneFailed.stdout, /\| Boxes ready \| 99 \/ 100 \|/)
-  assert.match(oneFailed.stdout, /1 boxes failed/)
-  assert.equal(report(suiteResult(100, 20)).status, 1)
+test('the case creates every box at once, times it through node -v and deletes it', async () => {
+  const { status, summary, result, calls, live, peak } = await runCase(100, {
+    create: () => [201, {}, 150],
+    exec: () => [node22[0], node22[1], 100],
+  })
+  assert.equal(status, 0)
+  assert.match(summary, /TTI on prod/)
+  assert.match(summary, /\| Boxes ready \| 100 \/ 100 \|/)
+  assert.ok(summary.includes('a'.repeat(40)))
+  assert.equal(peak, 100)
+  assert.equal(live.size, 0)
+  assert.equal(result.boxes.length, 100)
+  // Both waits count toward the time.
+  assert.ok(result.boxes.every(({ ttiMs }: { ttiMs: number }) => ttiMs >= 245))
+  assert.ok(calls.every(({ key }) => key === 'Bearer stage-key'))
+  assert.equal(calls.filter(({ path }) => path === '/v1/me').length, 1)
+  const { name, ...box } = calls.find(({ path }) => path === '/v1/org/boxes')?.body ?? {}
+  assert.match(name, /^perf-cloud-[0-9a-f-]{36}$/)
+  assert.deepEqual(box, { image: 'node:22-alpine', cpus: 1, memory_mib: 128 })
+  const command = calls.find(({ path }) => path.endsWith('/exec'))?.body
+  assert.deepEqual(command, { command: 'sh', args: ['-c', 'node -v'], sync: true, timeout_seconds: 30 })
 })
 
-test('a run where every box failed shows no time', () => {
-  const { status, stdout } = report(suiteResult(100, 100))
-  assert.equal(status, 1)
-  assert.match(stdout, /\| Median \| n\/a \|/)
-  assert.doesNotMatch(stdout, /\b0 ms\b|Infinity/)
-})
-
-test('a missing, short or foreign result fails with its reason', () => {
-  for (const [contents, reason] of [
-    [null, /No readable result file/],
-    ['{', /No readable result file/],
-    [suiteResult(99, 0), /has 99 boxes, expected 100/],
-    [JSON.stringify({ results: [{ provider: 'other', iterations: [] }] }), /no BoxLite entry/],
+test('one failed create or command fails the run, and created boxes are still deleted', async () => {
+  for (const [fake, reason] of [
+    [{ create: (n: number): Reply => (n === 3 ? [429, { message: 'quota' }] : [201]) }, /1 failed: .*429.*quota/],
+    [{ exec: (n: number): Reply => (n === 3 ? [200, { exit_code: 127, stderr: 'no node' }] : node22) }, /127: no node/],
+    [{ exec: (n: number): Reply => (n === 3 ? [500, { message: 'broken' }] : node22) }, /HTTP 500.*broken/],
   ] as const) {
-    const { status, stdout } = report(contents)
+    const { status, output, summary, live } = await runCase(5, fake)
     assert.equal(status, 1)
-    assert.match(stdout, reason)
+    assert.match(summary, /\| Boxes ready \| 4 \/ 5 \|/)
+    assert.match(output, reason)
+    assert.equal(live.size, 0)
   }
+})
+
+test('a run where every box failed shows no time', async () => {
+  const { status, summary } = await runCase(5, { create: () => [503] })
+  assert.equal(status, 1)
+  assert.match(summary, /\| Boxes ready \| 0 \/ 5 \|/)
+  assert.match(summary, /\| Median \| n\/a \|/)
+  assert.doesNotMatch(summary, /\b0 ms\b|NaN|Infinity/)
+})
+
+test('an API that starts the command in the background is polled for its result', async () => {
+  const { status, calls } = await runCase(2, { exec: () => [201, { execution_id: 'run/1' }] })
+  assert.equal(status, 0)
+  assert.equal(calls.filter(({ path }) => path.endsWith('/executions/run%2F1')).length, 2)
+})
+
+test('a symlinked script still runs, and an unreachable API fails with its reason', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'perf-cloud-'))
+  try {
+    const link = join(directory, 'link.mjs')
+    symlinkSync(fileURLToPath(caseUrl), link)
+    const { status, stdout } = spawnSync(process.execPath, [link, '2', join(directory, 'tti.json')], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, BOXLITE_API_URL: 'http://127.0.0.1:1', BOXLITE_API_KEY: 'stage-key' },
+    })
+    assert.equal(status, 1)
+    assert.match(stdout, /2 failed: fetch failed/)
+    assert.match(stdout, /\| Boxes ready \| 0 \/ 2 \|/)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('percentiles drop 5% of the times from each end, as ComputeSDK does', async () => {
+  const { summarize } = await import(caseUrl.href)
+  const times = Array.from({ length: 100 }, (_, index) => 100 - index)
+  assert.deepEqual(summarize(times), { median: 50.5, p95: 91, p99: 95, slowest: 100 })
+  assert.deepEqual(summarize([5, 1, 3]), { median: 3, p95: 5, p99: 5, slowest: 5 })
 })
 
 const STAGES = ['dev', 'stage', 'prod']
@@ -148,19 +229,13 @@ test('only the benchmark and sweep steps receive a key', () => {
   assert.deepEqual(holders, ['Remove boxes an earlier run left', 'Run the TTI case', 'Remove boxes this run left'])
   assert.ok(!JSON.stringify([workflow.env, workflow.jobs.tti.env ?? {}]).includes('secrets.'))
   assert.deepEqual(workflow.permissions, { contents: 'read' })
-  assert.match(step('Install the suite with BoxLite only').run, /npm ci --ignore-scripts/)
+  // No package installs, so only this repository's code runs with a key.
+  assert.ok(!/npm|npx|repository:/.test(read('.github/workflows/perf-cloud.yml')))
 })
 
-test('the suite is pinned and its results stay out of the ComputeSDK rankings', () => {
-  const checkout = step('Check out the pinned ComputeSDK suite')
-  assert.equal(checkout.with.repository, 'computesdk/benchmarks')
-  assert.match(checkout.with.ref, /^[0-9a-f]{40}$/)
-  assert.match(step('Run the TTI case').run, /--no-ingest/)
-})
-
-test('both sweeps remove fresh boxes by the prefix the provider gives them', () => {
-  const prefix = /name: `([a-z-]+)\$\{randomUUID\(\)\}`/.exec(read('apps/e2e/computesdk/providers.ts'))?.[1]
-  assert.ok(prefix, 'the provider must name its boxes')
+test('both sweeps remove fresh boxes by the prefix the case gives them', () => {
+  const prefix = /name: `([a-z-]+)\$\{randomUUID\(\)\}`/.exec(read('apps/e2e/computesdk/tti.mjs'))?.[1]
+  assert.ok(prefix, 'the case must name its boxes')
   for (const name of ['Remove boxes an earlier run left', 'Remove boxes this run left']) {
     assert.ok(step(name).run.includes(`sweep.py --name-prefix ${prefix} --idle-minutes 1 --apply`), name)
   }

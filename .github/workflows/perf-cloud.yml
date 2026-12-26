@@ -79,49 +79,24 @@ jobs:
             { echo "::error::Repository secret BOXLITE_${STAGE^^}_API_KEY is not set"; exit 1; }
           python3 apps/e2e/sweep.py --name-prefix perf-cloud- --idle-minutes 1 --apply
 
-      - name: Check out the pinned ComputeSDK suite
-        uses: actions/checkout@v5
-        with:
-          repository: computesdk/benchmarks
-          ref: f011b92f914a71e3c7b048484b92b164d6fcc434
-          path: computesdk
-          persist-credentials: false
-
       - uses: actions/setup-node@v4
         with:
           node-version: 24
 
-      - name: Install the suite with BoxLite only
-        run: |
-          set -euo pipefail
-          cp apps/e2e/computesdk/providers.ts computesdk/benchmarks/sandbox/providers.ts
-          cp apps/e2e/computesdk/package.json apps/e2e/computesdk/package-lock.json computesdk/
-          cd computesdk
-          npm ci --ignore-scripts --no-audit --no-fund
-
-      # --no-ingest keeps these runs out of ComputeSDK's rankings.
       - name: Run the TTI case
         id: benchmark
-        working-directory: computesdk
         env:
           BOXLITE_API_URL: ${{ env.API_URL }}
           BOXLITE_API_KEY: *stage-key
-        run: |
-          node_modules/.bin/tsx node_modules/.bin/bench run benchmarks/sandbox/tti.bench.ts \
-            --provider boxlite --iterations "$BOXES" --concurrency "$BOXES" --no-ingest
-
-      - name: Report and judge the result
-        if: always() && steps.benchmark.outcome != 'skipped'
-        env:
           DEPLOYED_SHA: ${{ inputs.deployed_sha }}
-        run: node apps/e2e/computesdk/report.mjs computesdk/results/burst_tti/latest.json "$BOXES"
+        run: node apps/e2e/computesdk/tti.mjs "$BOXES" "$RUNNER_TEMP/tti.json"
 
       - name: Keep the raw result
         if: always() && steps.benchmark.outcome != 'skipped'
         uses: actions/upload-artifact@v4
         with:
           name: computesdk-tti-${{ inputs.stage }}-${{ github.run_attempt }}
-          path: computesdk/results/burst_tti/latest.json
+          path: ${{ runner.temp }}/tti.json
           if-no-files-found: warn
 
       # Boxes have no idle shutdown, so a leftover runs until something deletes it.
