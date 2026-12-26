@@ -419,6 +419,29 @@ impl Batch {
             .chain(self.fallback_zones.iter().map(String::as_str))
     }
 
+    // In flight, every eligible zone needs headroom. After placement, pin
+    // historical inventory and delayed quota accounting to the actual zone.
+    pub(crate) fn placed(mut self, c: &Config, zone: &str) -> Result<Candidate> {
+        self.validate_zones(c)?;
+        if !self.zones().any(|z| z == zone) {
+            return Err("VM outside the allocated zones".into());
+        }
+        if !self.fallback_zones.is_empty() {
+            if self.body["locationPolicy"]
+                != location_policy(&self.candidate.zone, &self.fallback_zones)
+            {
+                return Err("inconsistent stored location policy".into());
+            }
+            self.candidate.zone = zone.to_owned();
+            self.candidate.charges.retain(|key, _| {
+                key.strip_prefix("iops/")
+                    .or_else(|| key.strip_prefix("throughput/"))
+                    .is_none_or(|z| z == zone)
+            });
+        }
+        Ok(self.candidate)
+    }
+
     pub(super) fn validate_zones(&self, c: &Config) -> Result<()> {
         if self.fallback_zones.is_empty() {
             return Ok(());

@@ -233,6 +233,15 @@ async fn one_rehearsal_request_covers_each_approved_zone() {
         ("us-east5-c", true),
         ("us-east5-b", false),
     ] {
+        let placement = batch.clone().placed(&c.config, zone);
+        assert_eq!(placement.is_ok(), allowed);
+        if allowed {
+            let delivered = placement.unwrap();
+            assert_eq!(
+                delivered,
+                *budget.candidates.iter().find(|v| v.zone == zone).unwrap()
+            );
+        }
         let op = json!({"operationGroupId":"group","status":"DONE","operationType":"insert","targetId":"1",
         "targetLink":format!("projects/example-ultra/zones/{zone}/instances/ultra-next-p1-0001")});
         assert_eq!(
@@ -242,6 +251,7 @@ async fn one_rehearsal_request_covers_each_approved_zone() {
     }
     let mut bad = batch.clone();
     bad.candidate.charges.remove("throughput/us-east5-c");
+    assert!(bad.clone().placed(&c.config, "us-east5-c").is_err());
     assert!(
         c.submit(&bad)
             .await
@@ -251,6 +261,7 @@ async fn one_rehearsal_request_covers_each_approved_zone() {
     );
     let mut bad = batch.clone();
     bad.body["locationPolicy"]["zones"][1]["zone"] = json!("zones/us-east5-b");
+    assert!(bad.clone().placed(&c.config, "us-east5-a").is_err());
     assert!(
         c.submit(&bad)
             .await

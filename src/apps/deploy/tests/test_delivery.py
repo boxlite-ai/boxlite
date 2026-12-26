@@ -151,6 +151,31 @@ class Delivery(TestCase):
             self.dispatch()
         self.assertEqual(self.ops.count("submit"), 4)
 
+    def test_metadata_is_private_and_backend_health_is_required_only_for_rehearsal(self):
+        mock, _ = artifact()
+        req = dict(component="hyperdx", environment="ultra", options={})
+
+        def pod():
+            return manifests.resources(req, mock, stacks())[-1]["spec"]["template"]["spec"]
+
+        self.assertEqual(len(pod()["containers"]), 1)
+        token = rehearsal.enabled.set(True)
+        self.addCleanup(rehearsal.enabled.reset, token)
+        image = "us-east5-docker.pkg.dev/example-ultra/ultra-mock-images/hyperdx-meta@sha256:" + "e"*64
+        with patch.dict(os.environ, CP_HYPERDX_METADATA_IMAGE=image):
+            spec = pod()
+        app, meta = spec["containers"]
+        self.assertFalse(spec["automountServiceAccountToken"])
+        self.assertEqual(meta["image"], image)
+        self.assertEqual(meta["command"][1:3], ["--bind_ip", "127.0.0.1"])
+        self.assertNotIn("ports", meta)
+        self.assertIn("ping:1", meta["readinessProbe"]["exec"]["command"][-1])
+        self.assertIn("127.0.0.1:8000/health", app["readinessProbe"]["exec"]["command"][-1])
+        self.assertEqual({v["name"] for v in spec["volumes"]}, {"config", "metadata", "metadata-tmp"})
+        for bad in (image.replace("ultra-mock-", "other-"), image.split("@")[0] + ":latest"):
+            with patch.dict(os.environ, CP_HYPERDX_METADATA_IMAGE=bad), self.assertRaises(ValueError):
+                pod()
+
     def test_mac_only_enabled_for_rehearsal_and_active_pool(self):
         mock, _ = artifact()
         req = dict(component="autoscaler", environment="ultra", options={})

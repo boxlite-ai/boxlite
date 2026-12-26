@@ -29,6 +29,33 @@ def secret(name, key, field):
     return {"name": name, "valueFrom": {"secretKeyRef": {"name": key, "key": field}}}
 
 
+def mock_metadata(pod, container):
+    """One disposable MongoDB per mock HyperDX Pod. No service or shared volume."""
+    import os
+    from infra import isolation
+    from release import candidate
+
+    image = candidate.match("us-east5-docker[.]pkg[.]dev/" + isolation.PROJECT
+                            + "/ultra-mock-[a-z0-9-]+/hyperdx-meta@sha256:" + candidate.HASH,
+                            os.environ["CP_HYPERDX_METADATA_IMAGE"])
+    pod.update(automountServiceAccountToken=False, securityContext=dict(fsGroup=999))
+    pod.setdefault("volumes", []).append(dict(name="metadata", emptyDir={"sizeLimit": "1Gi"}))
+    pod["volumes"].append(dict(name="metadata-tmp", emptyDir={"sizeLimit": "32Mi"}))
+    pod["containers"].append(dict(
+        name="metadata", image=image, env=[dict(name="HOME", value="/tmp")],
+        command=["mongod", "--bind_ip", "127.0.0.1", "--nounixsocket", "--dbpath", "/data/db",
+                 "--wiredTigerCacheSizeGB", "0.25"],
+        securityContext=dict(runAsNonRoot=True, runAsUser=999, allowPrivilegeEscalation=False,
+                             readOnlyRootFilesystem=True, capabilities={"drop": ["ALL"]}),
+        resources={"requests": {"cpu": "100m", "memory": "512Mi"}},
+        volumeMounts=[dict(name="metadata", mountPath="/data/db"), dict(name="metadata-tmp", mountPath="/tmp")],
+        readinessProbe={"exec": {"command": ["mongosh", "--host", "127.0.0.1", "--norc", "--quiet",
+                                              "--eval",
+                                              "if(db.adminCommand({ping:1}).ok!==1)quit(1)"]},
+                        "periodSeconds": 15, "timeoutSeconds": 5}))
+    container["env"].append(dict(name="MONGO_URI", value="mongodb://127.0.0.1:27017/ultra"))
+
+
 def resources(request, manifest, stacks):
     component = request["component"]
     opts = request.get("options", {})
@@ -174,14 +201,22 @@ def resources(request, manifest, stacks):
             query = """
 const [db] = JSON.parse(process.env.DEFAULT_CONNECTIONS);
 const headers = {"X-ClickHouse-User": db.username, "X-ClickHouse-Key": db.password};
-Promise.all([fetch("http://127.0.0.1:8080/"),
-    fetch(db.host, {method: "POST", headers, body: "SELECT 1 FROM otel.otel_logs LIMIT 1"})])
+const checks = [fetch("http://127.0.0.1:8080/"),
+    fetch(db.host, {method: "POST", headers, body: "SELECT 1 FROM otel.otel_logs LIMIT 1"})];
+"""
+            if mock:
+                from infra import rehearsal
+                if rehearsal.enabled.get():
+                    mock_metadata(pod, container)
+                    query += 'checks.push(fetch("http://127.0.0.1:8000/health"));'
+            query += """
+Promise.all(checks)
   .then(results => process.exit(results.every(r => r.ok) ? 0 : 1))
   .catch(() => process.exit(1));
 """
             ready = {"exec": {"command": ["node", "-e", query]}, "timeoutSeconds": 4}
     if mount:
-        pod["volumes"] = [{"name": "config", "configMap": {"name": mount}}]
+        pod.setdefault("volumes", []).append({"name": "config", "configMap": {"name": mount}})
         container["volumeMounts"] = [{"name": "config", "mountPath": "/etc/boxlite", "readOnly": True}]
         for init in pod.get("initContainers", []):
             init["volumeMounts"] = container["volumeMounts"]

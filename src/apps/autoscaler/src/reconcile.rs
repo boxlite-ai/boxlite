@@ -95,10 +95,14 @@ async fn load_history(
     frozen: &mut HashMap<String, Frozen>,
     delivered_only: bool,
 ) -> Result<()> {
-    let present: HashSet<_> = obs.machines.iter().map(|vm| vm.plan_id.as_str()).collect();
-    frozen.retain(|id, _| present.contains(id.as_str()));
-    let missing: Vec<_> = present
+    let present: HashMap<_, _> = obs
+        .machines
         .iter()
+        .map(|vm| (vm.plan_id.as_str(), vm.zone.as_str()))
+        .collect();
+    frozen.retain(|id, _| present.contains_key(id.as_str()));
+    let missing: Vec<_> = present
+        .keys()
         .filter(|id| !frozen.contains_key(**id))
         .map(|id| id.to_string())
         .collect();
@@ -121,11 +125,16 @@ async fn load_history(
         } else {
             spec.count
         };
+        let zone = present
+            .get(spec.plan_id.as_str())
+            .ok_or("unexpected history")?;
+        let project = spec.project.clone();
+        let candidate = spec.placed(&rt.settings.gcp, zone)?;
         frozen.insert(
-            spec.plan_id,
+            p.spec.plan_id,
             Frozen {
-                candidate: spec.candidate,
-                project: spec.project,
+                candidate,
+                project,
                 count,
             },
         );

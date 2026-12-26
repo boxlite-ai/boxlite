@@ -61,7 +61,11 @@ only after checking the identity, cleanup rights, private connectivity and
 cost. Create GKE next, then observability, then the remaining modules. The
 private management tunnel uses `CP_ULTRA_KUBE_PROXY_PORT`. Provide
 `CP_API_CA_FILE` and the digest-pinned private Redis CLI image in
-`CP_CACHE_PROBE_IMAGE`. Secrets remain local or in the dedicated cluster.
+`CP_CACHE_PROBE_IMAGE`. For mock HyperDX set `CP_HYPERDX_METADATA_IMAGE` to
+the SHA-256 pinned `hyperdx-meta` image from the same rehearsal repository.
+The single HyperDX replica uses a loopback-only MongoDB on temporary Pod
+storage. Pod replacement discards UI session state. Check both its API and
+ClickHouse after recovery. Secrets remain local or in the dedicated cluster.
 The rehearsal uses a regional database with a reader. Bootstrap the services
 in observe mode from one mock candidate. The first verified online operation
 closes bootstrap. A stock Linux boot disk must already have the GCE guest
