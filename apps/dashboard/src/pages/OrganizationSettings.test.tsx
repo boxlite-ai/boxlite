@@ -138,15 +138,6 @@ describe('Organization settings', () => {
     })
   }
 
-  it('links directly to Privacy Preferences on the Settings tab', async () => {
-    await renderPage('/dashboard/settings?tab=settings')
-    expect(document.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('Settings')
-    expect(document.getElementById('privacy-preferences')?.textContent).toBe('Privacy Preferences')
-    expect(document.querySelector('label[for="product-analytics"]')?.textContent).toBe('Usage analytics')
-    expect(document.querySelector('[aria-labelledby="webhook"]')).toBeNull()
-    expect(mocks.api.webhooksApi.getWebhookCallback).not.toHaveBeenCalled()
-  })
-
   it('offers an in-place callback editor without a portal link', async () => {
     await renderPage('/dashboard/webhooks', <Webhooks />)
     expect(document.querySelector('h1')?.textContent).toBe('Webhooks')
@@ -564,7 +555,9 @@ describe('Organization settings', () => {
     expect([...document.querySelectorAll('input')].some((input) => input.value === 'org-1')).toBe(true)
     expect(mocks.api.organizationsApi.listOrganizationInvitations).not.toHaveBeenCalled()
     const tabs = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
-    expect(tabs.map((tab) => tab.textContent)).toEqual(['General', 'Members', 'Settings'])
+    expect(tabs.map((tab) => tab.textContent)).toEqual(['General', 'Members'])
+    expect(document.querySelector('[data-analytics-preferences], [aria-labelledby="webhook"]')).toBeNull()
+    expect(mocks.api.webhooksApi.getWebhookCallback).not.toHaveBeenCalled()
     expect(tabs[0].getAttribute('aria-selected')).toBe('true')
     await act(async () => tabs[1].dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })))
     expect(document.querySelector('output')?.textContent).toBe('/dashboard/settings?tab=member')
@@ -575,14 +568,14 @@ describe('Organization settings', () => {
     expect(document.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('General')
   })
 
-  it('redirects the former CI tab to the top-level Connects page', async () => {
+  it('redirects the former CI tab to GitHub connections', async () => {
     await renderPage('/dashboard/settings?tab=ci')
     expect(document.querySelector('output')?.textContent).toBe('/dashboard/ci/connects')
   })
 
   it('opens Members directly from a bookmarked tab URL', async () => {
     await renderPage('/dashboard/settings?tab=member')
-    expect(document.querySelector('h1 + p')?.textContent).toBe('Manage settings and members for Acme.')
+    expect(document.querySelector('header p')?.textContent).toBe('Acme')
     expect(document.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('Members')
     expect(document.querySelector('tbody')?.textContent).toContain('owner@example.com')
   })
@@ -605,6 +598,18 @@ describe('Organization settings', () => {
     expect(mocks.copyToClipboard).toHaveBeenCalledWith('org-1')
   })
 
+  it('separates Referrals from organization details for eligible owners', async () => {
+    mocks.config.billingApiUrl = '/api/billing'
+    mocks.api.billingApi.getOrganizationReferralCode.mockResolvedValueOnce('7KMNP4XZQ2')
+    mocks.api.getOrganizationReferralCount.mockResolvedValueOnce(1)
+    await renderPage()
+    await vi.waitFor(() => expect(referralLinkInput()).not.toBeNull())
+    const referrals = referralLinkInput()?.closest('section')
+    expect(referrals?.querySelector('h2')?.textContent).toBe('Referrals')
+    expect(referrals?.querySelector('#organization-name, [aria-label="Organization ID"]')).toBeNull()
+    await vi.waitFor(() => expect(referrals?.textContent).toContain('1 organization referred across all channels.'))
+  })
+
   it('shows and copies the complete referral link on the Console origin', async () => {
     mocks.config.billingApiUrl = 'https://billing.example.test/api/billing'
     mocks.api.getOrganizationReferralCount.mockResolvedValueOnce(12)
@@ -625,12 +630,11 @@ describe('Organization settings', () => {
     const value = `${window.location.origin}/?${query}`
     await vi.waitFor(() => expect(referralLinkInput()?.value).toBe(value))
     expect(referralLinkInput()?.readOnly).toBe(true)
-    expect(document.body.textContent).toContain("Share your organization's referral link to invite others to BoxLite.")
     expect(mocks.api.billingApi.getOrganizationTag).toHaveBeenCalledWith('org-1', 'ambassador', expect.any(AbortSignal))
     expect(mocks.api.billingApi.getOrganizationReferralCode).toHaveBeenCalledWith('org-1', expect.any(AbortSignal))
     expect(mocks.api.getOrganizationReferralCount).toHaveBeenCalledWith('org-1', expect.any(AbortSignal))
     await vi.waitFor(() =>
-      expect(document.body.textContent).toContain("You've successfully invited 12 users to Boxlite."),
+      expect(document.body.textContent).toContain('12 organizations referred across all channels.'),
     )
     const copy = document.querySelector<HTMLButtonElement>('button[aria-label="Copy Referral Link"]')
     await act(async () => copy!.click())
@@ -687,14 +691,15 @@ describe('Organization settings', () => {
     expect(referralLinkInput()!.value).toBe(defaultLink)
   })
 
-  it.each(['member', 'unconfigured Billing', 'loading', 'error'])('omits the referral row for %s', async (scope) => {
+  it.each(['member', 'unconfigured Billing', 'loading', 'error'])('omits Referrals for %s', async (scope) => {
     if (scope !== 'unconfigured Billing') mocks.config.billingApiUrl = '/api/billing'
     if (scope === 'member') mocks.selection.authenticatedUserOrganizationMember.role = 'member'
     if (scope === 'loading' || scope === 'error') mocks.selection.organizationMembersStatus = scope
 
     await renderPage()
 
-    expect(document.body.textContent).not.toContain('Referral Link')
+    expect(document.body.textContent).not.toContain('Referrals')
+    expect(referralLinkInput()).toBeNull()
     expect(mocks.api.billingApi.getOrganizationTag).not.toHaveBeenCalled()
     expect(mocks.api.getOrganizationReferralCount).not.toHaveBeenCalled()
     expect(mocks.api.billingApi.getOrganizationReferralCode).not.toHaveBeenCalled()
@@ -709,7 +714,8 @@ describe('Organization settings', () => {
     await renderPage()
     await vi.waitFor(() => expect(queryClient.isFetching()).toBe(0))
 
-    expect(document.body.textContent).not.toContain('Referral Link')
+    expect(document.body.textContent).not.toContain('Referrals')
+    expect(referralLinkInput()).toBeNull()
     expect(document.body.textContent).not.toContain('Retry')
     expect(getOrganizationTag).toHaveBeenCalledOnce()
     expect(mocks.api.getOrganizationReferralCount).not.toHaveBeenCalled()
@@ -733,7 +739,7 @@ describe('Organization settings', () => {
     mocks.api.billingApi.getOrganizationReferralCode.mockResolvedValueOnce('7KMNP4XZQ2')
     await renderPage()
     await vi.waitFor(() => expect(document.body.textContent).toContain('Retry'))
-    expect(document.body.textContent).not.toContain('Referral Link')
+    expect(referralLinkInput()).toBeNull()
     expect(mocks.api.billingApi.getOrganizationReferralCode).not.toHaveBeenCalled()
     await act(async () => document.querySelector<HTMLButtonElement>('[role="alert"] button')?.click())
     await vi.waitFor(() => expect(referralLinkInput()?.value).toContain('referral-code=7KMNP4XZQ2'))
@@ -752,7 +758,7 @@ describe('Organization settings', () => {
 
     mocks.selection.selectedOrganization = { id: 'org-2', name: 'Research' }
     await renderPage()
-    expect(document.body.textContent).not.toContain('Referral Link')
+    expect(referralLinkInput()).toBeNull()
     expect(getOrganizationTag).toHaveBeenLastCalledWith('org-2', 'ambassador', expect.any(AbortSignal))
     expect(getOrganizationReferralCode).toHaveBeenCalledOnce()
   })
@@ -762,13 +768,11 @@ describe('Organization settings', () => {
     mocks.api.billingApi.getOrganizationReferralCode.mockResolvedValueOnce('7KMNP4XZQ2')
     mocks.api.getOrganizationReferralCount.mockRejectedValueOnce(new Error('Unavailable'))
     await renderPage()
-    await vi.waitFor(() => expect(document.body.textContent).toContain('Could not load invite count.'))
-    expect(document.body.textContent).not.toContain("You've successfully invited")
+    await vi.waitFor(() => expect(document.body.textContent).toContain('Could not load referral count.'))
+    expect(document.body.textContent).not.toContain('referred across all channels.')
     expect(referralLinkInput()?.value).toContain('7KMNP4XZQ2')
-    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Retry invite count"]')?.click())
-    await vi.waitFor(() =>
-      expect(document.body.textContent).toContain("You've successfully invited 0 users to Boxlite."),
-    )
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Retry referral count"]')?.click())
+    await vi.waitFor(() => expect(document.body.textContent).toContain('0 organizations referred across all channels.'))
     expect(mocks.api.billingApi.getOrganizationReferralCode).toHaveBeenCalledOnce()
   })
 
@@ -782,14 +786,16 @@ describe('Organization settings', () => {
       .mockResolvedValueOnce(12)
       .mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)))
     await renderPage()
-    await vi.waitFor(() => expect(document.body.textContent).toContain("You've successfully invited 12 users"))
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain('12 organizations referred across all channels.'),
+    )
     mocks.selection.selectedOrganization = { id: 'org-2', name: 'Research' }
     await renderPage()
     await vi.waitFor(() => expect(referralLinkInput()?.value).toContain('ABCD2345EF'))
-    expect(document.body.textContent).not.toContain("You've successfully invited")
+    expect(document.body.textContent).not.toContain('referred across all channels.')
     expect(mocks.api.getOrganizationReferralCount).toHaveBeenLastCalledWith('org-2', expect.any(AbortSignal))
     await act(async () => finish(3))
-    await vi.waitFor(() => expect(document.body.textContent).toContain("You've successfully invited 3 users"))
+    await vi.waitFor(() => expect(document.body.textContent).toContain('3 organizations referred across all channels.'))
   })
 
   it('retries a failed referral request without affecting the organization ID', async () => {

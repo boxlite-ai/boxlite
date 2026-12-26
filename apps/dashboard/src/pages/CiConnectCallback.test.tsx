@@ -43,6 +43,7 @@ it('CI callback performs one authenticated completion under real React StrictMod
       ),
     )
     expect(document.body.textContent).toContain('GitHub connected. Listener setup: provisioning.')
+    expect(document.body.textContent).toContain('Continue to GitHub connections')
     expect(api.completeCiConnect).toHaveBeenCalledExactlyOnceWith(organization, id, { code: 'private-code', state })
     expect(JSON.parse(sessionStorage.getItem('boxlite-organization-session') || 'null')).toEqual({
       userId: 'callback-user',
@@ -92,7 +93,7 @@ it('keeps an exit available while GitHub completion is pending', async () => {
         </MemoryRouter>,
       ),
     )
-    expect(document.querySelector('a[href="/dashboard/ci/connects"]')).not.toBeNull()
+    expect(host.querySelector('a[href="/dashboard/ci/connects"]')?.textContent).toBe('Back to GitHub connections')
   } finally {
     await act(async () => finish({ status: 'cancelled' }))
     await act(async () => root.unmount())
@@ -141,7 +142,7 @@ it.each(['modifier', 'storage'])('handles callback recovery: %s', async (scenari
     )
     expect(host.querySelector('h1')).toBeNull()
     expect(host.querySelector('[role=status]')).not.toBeNull()
-    expect(host.textContent).toContain('Back to Connects')
+    expect(host.textContent).toContain('Back to GitHub connections')
     if (scenario === 'modifier') {
       await act(async () =>
         host
@@ -208,7 +209,7 @@ it.each(['retry', 'back', 'failed', 'install'])('keeps callback recovery actiona
         <MemoryRouter initialEntries={['/settings/ci/callback']}>
           <Routes>
             <Route path="/settings/ci/callback" element={<CiConnectCallback />} />
-            <Route path="/dashboard/ci/connects" element={<p>Connects destination</p>} />
+            <Route path="/dashboard/ci/connects" element={<p>GitHub connections</p>} />
           </Routes>
         </MemoryRouter>,
       ),
@@ -221,7 +222,7 @@ it.each(['retry', 'back', 'failed', 'install'])('keeps callback recovery actiona
       await act(async () => button.click())
       expect(api.getCiConnect).toHaveBeenCalledExactlyOnceWith(organization, id)
       expect(api.completeCiConnect).toHaveBeenCalledTimes(1)
-      expect(host.textContent).toBe('Connects destination')
+      expect(host.textContent).toBe('GitHub connections')
       expect(JSON.parse(sessionStorage.getItem('boxlite-organization-session') || 'null')).toEqual({
         userId: 'callback-user',
         organizationId: organization,
@@ -230,9 +231,10 @@ it.each(['retry', 'back', 'failed', 'install'])('keeps callback recovery actiona
       await act(async () => host.querySelector<HTMLAnchorElement>('a')!.click())
       expect(api.cancelCiConnect).toHaveBeenCalledExactlyOnceWith(organization, id)
       expect(sessionStorage.getItem('boxlite.ci.connect')).toBeNull()
-      expect(host.textContent).toBe('Connects destination')
+      expect(host.textContent).toBe('GitHub connections')
     } else {
-      expect(host.querySelector('[role=alert]')).not.toBeNull()
+      expect(host.querySelector('[role=alert]')?.textContent).toContain('GitHub connections')
+      expect(host.querySelectorAll('a[href="/dashboard/ci/connects"]')).toHaveLength(1)
       if (scenario === 'install')
         expect(
           [...host.querySelectorAll('a')]

@@ -61,6 +61,7 @@ export enum RoutePath {
   EXPERIMENTAL = '/dashboard/experimental',
 
   // User routes
+  PRIVACY = '/dashboard/user/privacy',
   USER_INVITATIONS = '/dashboard/user/invitations',
 
   // Webhooks

@@ -55,12 +55,12 @@ vi.mock('@/components/PageLayout', () => ({
 
 describe('OrganizationMembers', () => {
   let root: Root | null = null
+  let narrowScreen = false
 
   beforeAll(() => {
     globalThis.IS_REACT_ACT_ENVIRONMENT = true
-    // Pagination asks for the viewport size; jsdom has no matchMedia.
     window.matchMedia = () =>
-      ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }) as never
+      ({ matches: narrowScreen, addEventListener: () => undefined, removeEventListener: () => undefined }) as never
   })
 
   beforeEach(() => {
@@ -85,6 +85,7 @@ describe('OrganizationMembers', () => {
   afterEach(() => {
     act(() => root?.unmount())
     root = null
+    narrowScreen = false
     document.body.innerHTML = ''
   })
 
@@ -97,8 +98,8 @@ describe('OrganizationMembers', () => {
     })
   }
 
-  async function resendExpiredInvitation() {
-    const row = [...document.querySelectorAll('tbody tr')].find((item) =>
+  async function resendExpiredInvitation(selector = 'tbody tr') {
+    const row = [...document.querySelectorAll(selector)].find((item) =>
       item.textContent?.includes('expired@example.com'),
     )
     const trigger = row?.querySelector('button')
@@ -110,6 +111,26 @@ describe('OrganizationMembers', () => {
     expect(resend).toBeTruthy()
     await act(async () => resend?.click())
   }
+
+  it('keeps the invitation details and resend action together on narrow screens', async () => {
+    narrowScreen = true
+    await renderPage()
+    const entry = document.querySelector('li')
+    expect(entry).not.toBeNull()
+    expect(entry?.textContent).toContain('expired@example.com')
+    expect(entry?.textContent).toContain('Expired')
+    expect(entry?.textContent).toContain('Role')
+    expect(entry?.textContent).toContain('Invited by')
+    expect(entry?.textContent).toContain('owner@example.com')
+    expect(entry?.textContent).toContain('Expires')
+    expect(document.querySelector('table')).toBeNull()
+    await resendExpiredInvitation('li')
+    expect(mocks.createOrganizationInvitation).toHaveBeenCalledWith(
+      'org-1',
+      expect.objectContaining({ email: 'expired@example.com' }),
+    )
+    expect(mocks.cancelOrganizationInvitation).toHaveBeenCalledWith('org-1', 'expired-1')
+  })
 
   it('invites by email alone, as an owner with no role assignments', async () => {
     await renderPage()

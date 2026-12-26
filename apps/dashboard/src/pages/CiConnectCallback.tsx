@@ -9,6 +9,8 @@ import { LoadingStatus } from '@/components/LoadingStatus'
 import { AsciiButton } from '@/components/ascii'
 import { CiOrganizationRecovery } from '@/components/CiAccountPicker'
 import { CiFirstJobGuide } from '@/components/ci/CiFirstJobGuide'
+import { ArrowLeft } from '@/components/ui/icon'
+import { RoutePath } from '@/enums/RoutePath'
 import { toast } from 'sonner'
 
 export default function CiConnectCallback() {
@@ -74,18 +76,21 @@ export default function CiConnectCallback() {
     result?.id &&
     ['selection_required', 'installation_required', 'pending'].includes(result.status)
   ) {
-    return <Navigate replace to={'/dashboard/ci/connects?connect=' + encodeURIComponent(result.id)} />
+    return <Navigate replace to={RoutePath.CI_CONNECTS + '?connect=' + encodeURIComponent(result.id)} />
   }
   return (
     <main className="mx-auto flex min-h-svh w-full max-w-[560px] flex-col justify-center px-6 py-12 font-sans">
       <div className="space-y-5">
-        <Link
-          onClick={leave}
-          className="block font-sans text-meta underline underline-offset-4"
-          to="/dashboard/ci/connects"
-        >
-          Back to Connects
-        </Link>
+        {(result?.status !== 'connected' || storageFailed) && (
+          <Link
+            onClick={leave}
+            className="resource-guide-link inline-flex min-h-11 items-center gap-1.5 text-body"
+            to={RoutePath.CI_CONNECTS}
+          >
+            <ArrowLeft className="size-4" aria-hidden />
+            Back to GitHub connections
+          </Link>
+        )}
         {view || failed ? (
           <h1 className="font-display text-page font-semibold">Connect GitHub CI</h1>
         ) : (
@@ -107,10 +112,10 @@ export default function CiConnectCallback() {
             <AsciiButton
               variant="primary"
               onClick={() => {
-                if (selectOrganization(view!.organization)) window.location.assign('/dashboard/ci/connects')
+                if (selectOrganization(view!.organization)) window.location.assign(RoutePath.CI_CONNECTS)
               }}
             >
-              Continue to CI settings
+              Continue to GitHub connections
             </AsciiButton>
           </>
         ) : (
@@ -118,8 +123,8 @@ export default function CiConnectCallback() {
             <>
               <p role="alert">
                 {result?.status === 'installation_required'
-                  ? 'Install the GitHub App, then restart connect.'
-                  : 'Authorization did not complete. Restart connect from CI settings.'}
+                  ? 'Install the GitHub App, then try again from GitHub connections.'
+                  : 'Authorization did not complete. Try again from GitHub connections.'}
               </p>
               {failed && getCiConnectSession() && (
                 <AsciiButton onClick={() => setRetry((value) => value + 1)}>Retry authorization status</AsciiButton>
@@ -130,9 +135,6 @@ export default function CiConnectCallback() {
                   Install GitHub App
                 </a>
               )}
-              <Link className="block underline" to="/dashboard/ci/connects">
-                Back to CI settings
-              </Link>
             </>
           )
         )}

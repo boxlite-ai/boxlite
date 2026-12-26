@@ -388,7 +388,7 @@ describe('ConsoleNavigation primary navigation', () => {
     expect(localStorage.getItem('boxlite-box-search-shortcut')).toBe('false')
   })
 
-  it('omits the personal invitations entry from the profile menu', async () => {
+  it('offers Privacy and Quickstart without personal invitations in the profile menu', async () => {
     const host = document.createElement('div')
     document.body.appendChild(host)
     act(() => {
@@ -408,6 +408,7 @@ describe('ConsoleNavigation primary navigation', () => {
 
     const invitations = document.querySelector('a[role="menuitem"][href="/dashboard/user/invitations"]')
     expect(invitations).toBeNull()
+    expect(document.querySelector('a[role="menuitem"][href="/dashboard/user/privacy"]')?.textContent).toBe('Privacy')
     expect(document.querySelector('a[role="menuitem"][href="/dashboard/quickstart"]')?.textContent).toContain(
       'Quickstart',
     )
