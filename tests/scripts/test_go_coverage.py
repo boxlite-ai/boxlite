@@ -22,6 +22,9 @@ class GoCoverageTest(unittest.TestCase):
                     "apps/runner", "apps/image-service", "apps/secret-server",
                 ):
                     (root / module).mkdir(parents=True)
+                # Exercise the coverage recipe without downloading the bridge dependency.
+                bridge = root / "src/deps/libgvproxy-sys/gvproxy-bridge"
+                (bridge / "go-with-gvproxy-patch.sh").write_text('exec go "$@"\n')
                 tools = root / "bin"
                 tools.mkdir()
                 go = tools / "go"

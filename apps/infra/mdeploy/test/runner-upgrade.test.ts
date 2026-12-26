@@ -725,9 +725,10 @@ test('the GCP policy resolves the endpoint rather than casting it', () => {
   const policy = gcp.slice(gcp.indexOf('const unitEnvPolicy'), gcp.indexOf('const scripts'))
   assert.match(
     policy,
-    /\$resolve\(\[\s*request\.apiUrl,\s*request\.otlpUrl,\s*request\.registryProxyHost \?\? '',\s*request\.environment\.BOXLITE_RUNNER_ENV \?\? '',\s*fetchUrl \?\? null,\s*enrolledIds \?\? null,?\s*\]\)/,
+    /\$resolve\(\[\s*request\.apiUrl,\s*request\.otlpUrl,\s*request\.registryProxyHost \?\? '',\s*request\.environment\.BOXLITE_RUNNER_ENV \?\? '',\s*fetchUrl \?\? null,\s*enrolledIds \?\? null,\s*placement\.cloudScope,?\s*\]\)/,
     'every address and the Runner environment must be resolved together',
   )
+  assert.match(policy, /cloudScope: cloudScope as string/)
   assert.match(policy, /otlpUrl: otlpUrl as string/, 'and the resolved one is what reaches the renderer')
   assert.match(policy, /registryProxyHost: \(proxyHost as string\) \|\| null/, 'and so does the resolved proxy host')
   assert.match(policy, /runnerEnv: runnerEnv as string/, 'the map must reach existing GCP hosts')
@@ -797,6 +798,17 @@ const dataDiskIdentity = (hosts: string[]): RunnerDataDiskIdentity => ({
   project: 'boxlite-gcp-dev',
   zone: 'asia-southeast1-b',
   hosts,
+})
+
+test('the Runner network scope and metrics endpoint are independent', () => {
+  const otlpUrl = 'https://collector.example.com'
+  for (const cloudScope of [undefined, 'dGVzdA']) {
+    for (const boxMetricsEnabled of [false, true]) {
+      const block = unitEnvironmentBlock({ apiUrl: 'https://api.dev.boxlite.ai', otlpUrl, cloudScope, boxMetricsEnabled })
+      assert.deepEqual(block.match(/'BOXLITE_GCP_NETWORK=[^']*'/g) ?? [], cloudScope ? [`'BOXLITE_GCP_NETWORK=${cloudScope}'`] : [])
+      assert.deepEqual(block.match(/'BOX_METRICS_ENDPOINT=[^']*'/g) ?? [], boxMetricsEnabled ? [`'BOX_METRICS_ENDPOINT=${otlpUrl}'`] : [])
+    }
+  }
 })
 
 test('each host of the fleet resolves its own data disk, and no other host’s', () => {

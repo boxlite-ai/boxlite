@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -62,9 +64,11 @@ func (cfg *GvproxyConfig) UnmarshalJSON(data []byte) error {
 }
 
 type egressTransport struct {
-	resolve resolveFunc
-	dial    dialFunc
-	connect connectFunc
+	link          *guestLink
+	resolveFamily familyResolver
+	resolve       resolveFunc
+	dial          dialFunc
+	connect       connectFunc
 }
 
 type nicOperations interface {
@@ -102,7 +106,7 @@ func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *type
 	for id := range nics {
 		p.nic = id
 	}
-	snapshot, err := p.compile(initial, false)
+	snapshot, err := p.compile(context.Background(), initial, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -120,18 +124,7 @@ func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *type
 }
 
 func (p *outboundPolicyController) newDialer(filter *AllowNetFilter) (*egressDialer, error) {
-	dialer, err := newEgressDialer(filter, p.config.Subnet)
-	if err != nil {
-		return nil, err
-	}
-	if p.transport.resolve != nil {
-		dialer.resolve = p.transport.resolve
-	}
-	if p.transport.dial != nil {
-		dialer.dial = p.transport.dial
-	}
-	dialer.connect = p.transport.connect
-	return dialer, nil
+	return p.transport.newDialer(filter, p.config.Subnet)
 }
 
 func (p *outboundPolicyController) apply(candidate *outboundSnapshot) error {
@@ -194,9 +187,17 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 			http.Error(w, "specify deny_net to replace this policy", http.StatusBadRequest)
 			return
 		}
-		candidate, err := p.compile(policy, true)
+		candidate, err := p.compile(r.Context(), policy, current)
 		if err != nil {
+			if errors.Is(err, errNativeUnavailable) && r.Context().Err() == nil {
+				http.Error(w, err.Error(), http.StatusPreconditionFailed)
+				return
+			}
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if r.Context().Err() != nil {
+			http.Error(w, "outbound request canceled", http.StatusServiceUnavailable)
 			return
 		}
 		if err := p.apply(candidate); err != nil {

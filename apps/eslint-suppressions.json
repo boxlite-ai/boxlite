@@ -1741,11 +1741,6 @@
       "count": 1
     }
   },
-  "infra/mdeploy/test/gcp-account-names.test.ts": {
-    "@typescript-eslint/no-non-null-assertion": {
-      "count": 2
-    }
-  },
   "infra/mdeploy/test/gcp-backend-shapes.test.ts": {
     "@typescript-eslint/no-non-null-assertion": {
       "count": 5

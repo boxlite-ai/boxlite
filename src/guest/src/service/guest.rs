@@ -82,6 +82,7 @@ fn guest_info() -> PingResponse {
         version: env!("CARGO_PKG_VERSION").to_string(),
         safe_managed_volume_sub_path: true,
         records_boot_mounts: crate::storage::attach::identifies_namespaces(),
+        ipv6: None,
     }
 }
 
@@ -201,19 +202,33 @@ impl GuestService for GuestServer {
             }
         }
 
+        if let Some(plan) = &req.ipv6 {
+            crate::network::ipv6::configure(plan)
+                .await
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        }
+
         // Mark as initialized
         init_state.initialized = true;
         mounted.commit();
 
         info!("✅ Guest initialized successfully");
         Ok(Response::new(GuestInitResponse {
-            result: Some(guest_init_response::Result::Success(GuestInitSuccess {})),
+            result: Some(guest_init_response::Result::Success(GuestInitSuccess {
+                ipv6: req.ipv6,
+            })),
         }))
     }
 
-    async fn ping(&self, _request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
+    async fn ping(&self, request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
         debug!("Received ping request");
-        Ok(Response::new(guest_info()))
+        let mut info = guest_info();
+        if let Some(plan) = request.into_inner().ipv6 {
+            if crate::network::ipv6::verify(&plan).await.unwrap_or(false) {
+                info.ipv6 = Some(plan);
+            }
+        }
+        Ok(Response::new(info))
     }
 
     async fn shutdown(
@@ -1010,7 +1025,10 @@ mod tests {
                 .await
                 .unwrap();
             let mut guest = boxlite_shared::GuestClient::new(channel);
-            guest.ping(boxlite_shared::PingRequest {}).await.unwrap();
+            guest
+                .ping(boxlite_shared::PingRequest::default())
+                .await
+                .unwrap();
             guest
                 .memory_observation(boxlite_shared::MemoryObservationRequest { qualify: false })
                 .await

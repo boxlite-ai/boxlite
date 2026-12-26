@@ -101,7 +101,16 @@ The selected `connectFunc` receives this target after the applicable checks.
 Its error is returned without selecting the direct socket dialer; an unset connector selects the existing direct transport.
 Configure resolver and transport seams before installing the forwarder. Policy replacement recompiles the filter and retains the same resolver, socket dialer, and connector. An established flow continues with the dialer captured when it started.
 
-Initial unrestricted TCP also installs this boundary; unrestricted UDP delegates to the upstream forwarder.
+Initial unrestricted TCP also installs this boundary.
+
+Both families use UDPProxy after policy checks. IPv4 uses the upstream forwarder and IPv6 supplies a connected endpoint with source and peer checks. Idle flows expire after 90 seconds.
+
+There is no per-Box UDP flow quota or shared reply queue. Each active flow uses host memory and a socket. A failed dial drops that datagram and a later datagram can retry.
+
+The switch checks the current NIC state before each write and retry, including paced writes. A disable cannot recall a write already handed to the device. A delayed reply can reach the Guest after a quick disable and re-enable.
+
+IPv6 route probes run outside the shared writer lock. An unpaced device write that holds the lock can delay both address families until the device accepts the frame or disconnects.
+
 Address setup and controlled hostname resolution each use a bounded setup context, including candidate retries and MITM redials.
 
 The guest-stack transport tests consume the shared NAT and hostname examples, relay HTTP/TLS bytes to test-owned listeners, and verify refused targets never enter the connector.
@@ -115,7 +124,8 @@ Denying `example.org:443` blocks UDP on port 443 even to other destinations, bec
 It also blocks TCP on that port when inspection cannot establish a name.
 
 On replacement, gvproxy accepts up to 64 rules per list and checks denials before grants, including the port when specified.
-TCP can use TLS SNI or an HTTP Host header as evidence for a hostname rule. UDP uses address and port rules.
+TCP can use TLS SNI or an HTTP Host header as evidence for a hostname rule.
+UDP has no such evidence, so a hostname denial blocks UDP on every port it covers.
 
 When an unmarked startup list contains `api_internal.example`, the bridge matches that spelling in HTTP Host on 80 and TLS SNI on 443.
 New rules reject underscores. IP literals in either header cannot satisfy a hostname rule.
@@ -123,11 +133,65 @@ New rules reject underscores. IP literals in either header cannot satisfy a host
 An unmarked startup list retains the historical interpretation of `example.com:443` as a bare name on HTTP port 80 and TLS port 443.
 An explicit `deny_net` list, even an empty one, marks strict startup rules. A replacement also parses the port strictly, so the same rule cannot grant port 80.
 
+### Guest dual stack
+
+The host supplies the network scope to the shim. For a pending dual-stack
+link, the runtime waits for Guest network setup and link confirmation
+before initializing the container.
+
+```mermaid
+sequenceDiagram
+    participant Host
+    participant Shim
+    participant Runtime
+    participant Guest
+    Host->>Shim: Supply managed network scope
+    Runtime->>Shim: Inspect the pending link
+    Shim-->>Runtime: Return IPv6 configuration
+    Runtime->>Guest: Initialize with IPv6 address and route
+    Guest-->>Runtime: Report successful setup
+    Runtime->>Shim: Confirm the link
+    Shim-->>Runtime: Acknowledge confirmation
+    Runtime->>Guest: Initialize the container
+```
+
+Stop uses the recorded process identity without requiring network access.
+A recovered managed update verifies process identity, Box ID, scope version,
+stage and Runner prefixes under the Box lock. Disable checks ownership
+without requiring a working IPv6 route.
+
+If a host gains IPv6, an existing IPv4 shim without a pending or confirmed
+native link can still accept IPv4 updates and disable requests. It rejects
+enabled policies containing native IPv6 prefixes. A new dual-stack launch
+requires matching prefixes and Guest confirmation.
+
+A local memory restore checks the installed address and route with a fresh
+Guest ping challenge. Old or mismatched replies leave native IPv6 closed.
+Managed memory restores lack a verified source kernel digest and use IPv4.
+
+After a local restore without Guest confirmation, a recovered handle can
+still replace IPv4 rules, disable networking and re-enable IPv4. The bridge
+checks the active policy and its replacement under the same lock.
+
+When IPv6 routing is unavailable, disable networking before replacing an
+active native policy. To re-enable with IPv4 only, send the IPv4 rules and
+explicitly clear any retained denials with `deny_net: []`. The Runner still
+needs extended policy support for that request.
+
+If SQLite confirms a failed save, the Runtime attempts to restore the prior
+policy once. A private pre-apply IPv6 rejection during that replay allows
+one local disable while holding the lock. The update still fails and the
+saved policy remains unchanged.
+
+An unavailable IPv6 route can leave an IPv4-only Guest usable. The host
+probe alone cannot authorize policy placement. Check the Runner's advertised
+capabilities and the Guest link separately.
+
 ## Configuration boundary
 
 The current policy shape is `{ "mode": "enabled" | "disabled", "allow_net": [...] }`.
 An omitted `allow_net` has the existing empty-list meaning; disabled mode rejects a nonempty allowlist.
-This foundation preserves the current rule grammar and does not increase rule limits or enable IPv6 forwarding.
+Enabling a dual-stack link leaves this public rule grammar and its limits unchanged.
 
 Configuration contains user policy only.
 Application status, platform constraints, and proxy authentication material belong outside the public policy object.

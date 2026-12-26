@@ -383,9 +383,11 @@ $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_FS_SNAP
 	@mkdir -p "$(@D)"
 	$(CC) -O2 -nostdlib -static -fno-pie -no-pie -fno-stack-protector -fno-builtin -Wl,--build-id=none "$<" -o "$@"
 
-$(VMM_GVPROXY_E2E): $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge/cmd/gvproxy-e2e/main.go
+GVPROXY_BRIDGE_DIR := $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge
+$(VMM_GVPROXY_E2E): $(wildcard $(GVPROXY_BRIDGE_DIR)/cmd/gvproxy-e2e/*.go) \
+	$(addprefix $(GVPROXY_BRIDGE_DIR)/,go.mod go.sum go-with-gvproxy-patch.sh write-vendor-overlay.go gvisor-tap-vsock.patch)
 	@mkdir -p "$(@D)"
-	cd $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge && go build -o "$@" ./cmd/gvproxy-e2e
+	cd $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge && bash go-with-gvproxy-patch.sh build -o "$@" ./cmd/gvproxy-e2e
 
 _ensure-vmm-kernel:
 	@test -r "$(VMM_KERNEL)" || { echo "VMM_KERNEL=$(VMM_KERNEL) is not readable; run make vmm:boot or set VMM_KERNEL" >&2; exit 1; }
@@ -673,7 +675,14 @@ test\:unit\:ffi:
 # Go bridge unit tests for the embedded gvproxy library.
 test\:unit\:gvproxy:
 	@echo "🧪 Running gvproxy bridge unit tests..."
-	@cd src/deps/libgvproxy-sys/gvproxy-bridge && go test ./... $(GOTEST_FILTER)
+	@cd src/deps/libgvproxy-sys/gvproxy-bridge && bash go-with-gvproxy-patch.sh test ./... $(GOTEST_FILTER)
+
+# Opt-in Linux network namespace test. Run with permission to create
+# network namespaces and configure veth links in the test environment.
+.PHONY: test\:integration\:gvproxy
+test\:integration\:gvproxy:
+	@cd src/deps/libgvproxy-sys/gvproxy-bridge && bash go-with-gvproxy-patch.sh test \
+		-exec 'unshare --net env BOXLITE_TEST_MANAGED_NET=1' -run '^TestManagedLinuxSockets$$' -count=1 -v .
 
 # OpenAPI reference-server unit tests: the error class the server answers with
 # must be one openapi/box.openapi.yaml declares, and must match the triple

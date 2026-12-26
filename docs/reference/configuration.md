@@ -54,63 +54,55 @@ Structured network configuration for outbound connectivity.
 **Notes:**
 - `"enabled"` gives the guest outbound connectivity.
 - `"disabled"` removes the guest network interface entirely.
-- Empty or omitted `allow_net` means full outbound access.
+- An empty or omitted `allow_net` permits outbound traffic subject to the address checks below.
 - A non-empty `allow_net` restricts both TCP and UDP egress. IP and CIDR rules
   match the destination address and apply to both. Hostname rules are enforced
   by inspecting TLS SNI / HTTP Host, which only TCP carries, so an `allow_net`
   holding **only** hostnames denies all UDP egress — otherwise a guest could
   sidestep the rule by addressing an allowed name's IP directly. QUIC/HTTP3 to
   such a host falls back to TCP; add the IP or CIDR to keep UDP open.
-- A hostname rule authorizes the **name**, not an address. Once the SNI / Host
-  matches, the gateway resolves the name itself through the host resolver and
-  connects to its resolved address; the address the guest connected to is
-  ignored. Successful, non-empty lookups are cached per dialer for 20 seconds
-  (errors and empty answers are never cached), so a host that changes IP while
-  the box runs is reached at its new address within that 20-second window. Each
-  subdomain under a wildcard resolves to its own address, and a guest that
-  hard-codes another IP with an allowed SNI still reaches the allowed host.
-  Every connection — cached or fresh — still checks the resolved address: a
-  name that resolves to a private, loopback or CGNAT address is not connected
-  to unless an IP or CIDR rule also lists that range. Link-local (metadata,
-  `169.254.0.0/16`) is refused outright on both paths: no rule re-admits it,
-  by name or by address. The box's own subnet is refused only as a resolved
-  candidate, so that a name can never route back into the virtual network — a
-  guest that addresses `192.168.127.254` itself still reaches it under an IP
-  or CIDR rule covering it, as `host.boxlite.internal` below describes.
-- **DNS inside the box is not restricted.** `allow_net` is a connection-layer
-  control: `/etc/resolv.conf` points at the gateway `192.168.127.1`, which
-  forwards every query, listed name or not, to the host's resolver. A denied
-  destination therefore resolves to its real address and fails when the guest
-  **connects**, not when it looks the name up. A denied name previously
-  resolved to `0.0.0.0`, so code that detected the block by inspecting a
-  lookup result must check for a failed connection instead.
-- A host named by `secrets` below is reachable on port 443 without an
-  `allow_net` rule of its own. Injection runs in front of the allowlist, and
-  the connection is dialed by name like any hostname rule, so the guest cannot
-  steer it elsewhere by choosing an address. Under a non-empty `allow_net` that
-  dial also refuses an answer in a private, loopback or CGNAT range unless an
-  IP or CIDR rule covers it; the link-local and box-subnet refusals above apply
-  either way. Only 443 is covered: plain HTTP, any other port, and UDP to that
-  same host still need a rule. Under `"disabled"` a secret grants nothing,
-  since the guest has no network interface at all.
+
+**Dual stack**
+
+Set `BOXLITE_GUEST_DUAL_STACK=1` before starting a local Box on a host with a usable IPv6 route. Running IPv4 Boxes keep their network until restart.
+
+The Guest verifies its IPv6 address and route. Before confirming the link, the host checks source selection with a UDP socket without sending a packet. Disabling outbound access and stopping a Box remain available after route loss.
+
+Both address families use a 90-second UDP idle timeout. Disabling outbound access blocks forwarding while the NIC is disabled. If you turn it back on quickly, a delayed reply from before the change can still arrive.
+
+**Hostname resolution**
+
+A hostname rule authorizes the **name**. After matching SNI or Host, the gateway resolves the name independently of the IP supplied by the guest. Both local and managed links use the host resolver for these connections.
+
+Each dialer caches successful, nonempty lookups for 20 seconds. Dual-stack lookups cache A and AAAA separately under one entry limit. An empty answer or error leaves that family eligible for retry on the next connection.
+
+Each connection checks the resolved address even on a cache hit. For private, loopback and CGNAT IPv4 answers, the result depends on the destination filter.
+
+- A Box with a destination filter needs an explicit IP or CIDR grant covering the address and port.
+- Without a destination filter, a Box can reach these addresses by name, including when only `secrets` is configured.
+
+The gateway refuses resolved addresses in the Box subnet. Link-local addresses such as metadata at `169.254.0.0/16` remain blocked for names and direct connections.
+
+Guest DNS at `192.168.127.1` forwards external lookups even for denied destinations. Check whether the connection fails to detect a block. A successful lookup alone does not show that a connection is allowed.
+
+**Internal services and secrets**
+
+- With networking enabled, a `secrets` host can qualify for TLS on port 443 without its own allow rule.
+  Address checks still apply. The grant excludes plain HTTP, UDP and other ports.
 - The gateway's DNS resolver and DHCP are internal services and stay reachable
   regardless of `allow_net`.
-- `host.boxlite.internal` is a built-in hostname that resolves to
-  `192.168.127.254` and reaches host loopback services. The DNS record is
-  always served, but egress to that address is governed by `allow_net`: add
-  `"192.168.127.254"`, or a CIDR covering it, to reach it under a non-empty
-  allowlist.
-- Security: `allow_net` is not the only egress gate — declaring a secret for a
-  host opens port 443 to it, as above. With an empty or omitted `allow_net`,
-  any service bound to host loopback is reachable from inside the box via
-  `host.boxlite.internal` or `192.168.127.254`; allowing that address opens all
-  of them. And `allow_net` bounds where the guest can **connect**, not what it
-  can look up: every query it makes reaches the host's resolver, denied names
-  included, so a query name is a channel out of the box. Earlier versions
-  answered denied names `0.0.0.0` locally, which narrowed that channel for A
-  queries but never closed it, since other record types were forwarded
-  regardless. Treat `allow_net` as a routing control, not a containment
-  boundary.
+- `host.boxlite.internal` maps to `192.168.127.254` for access to host loopback services.
+  A nonempty allowlist must include the address or a covering CIDR.
+
+**Security considerations**
+
+Allowing the local host alias without port restrictions can expose all host loopback services.
+Restrict the alias to the services a Box needs.
+
+External DNS queries can carry data even when connections to the requested name are blocked.
+Account for DNS traffic separately from connection policy.
+
+Managed dual-stack Guests use the GCP resolver for external AAAA queries. IPv4 retains the host resolver.
 
 **Supported patterns:**
 - Exact hostname: `"api.openai.com"`
@@ -220,14 +212,10 @@ including an empty value, triggers injection on a matching host.
   to the box; the proxy does not scrub responses.
 - Any process in the box can make authenticated requests to a listed host. The
   value is isolated; the right to use it is not.
-- **A secret is an egress grant as well as a credential.** Every host this
-  matches becomes reachable on port 443 without a rule of its own — declaring
-  that a credential is used at a host already says the host must be reachable.
-  A wildcard entry grants its subdomains the same way it matches them, one
-  level deep. The grant is a by-name dial, so under a non-empty `allow_net` a
-  host answering with a private, loopback or CGNAT address is refused unless an
-  IP or CIDR rule covers that range. Nothing else opens: those hosts on port
-  80, on any other port, or over UDP are still governed by `allow_net` alone.
+- **A secret also grants TLS access on port 443.** A matching host needs no
+  separate hostname grant, and a wildcard matches one subdomain level.
+  The hostname resolution rules above still apply, including
+  private address checks on both local and managed links.
 - Injection is HTTPS-only. A plain-HTTP request carries no real value, which is
   the other reason port 80 is not opened here.
 - Under `mode` `"disabled"` a secret does nothing: no network backend is
@@ -470,8 +458,8 @@ ports=[
   connections. For portable local/remote SDK code, use
   `box.network.tunnel(target, options)`; each returned tunnel is one-shot.
 - OCI `EXPOSE` is metadata and does not publish a host port.
-- Port mappings are only for host → box traffic. Use
-  `host.boxlite.internal:<port>` for box → host loopback traffic.
+- Port mappings are only for host → box traffic.
+  Boxes can use `host.boxlite.internal:<port>` for permitted host loopback traffic.
 
 ### `auto_delete: int | None`
 

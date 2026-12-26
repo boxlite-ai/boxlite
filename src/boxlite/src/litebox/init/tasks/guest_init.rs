@@ -59,6 +59,7 @@ pub struct GuestInitTask {
 }
 
 struct GuestBootstrapConfig {
+    link: Option<crate::net::gvproxy::link::PendingLink>,
     guest: GuestInitConfig,
     container: ContainerInitConfig,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -192,7 +193,14 @@ async fn prepare_bootstrap(ctx: &InitCtx) -> BoxliteResult<GuestBootstrapConfig>
         crate::runtime::options::NetworkSpec::Disabled => None,
     };
     let advanced = ctx.config.options.advanced.resolve_container_security()?;
-    Ok(GuestBootstrapConfig {
+    let endpoint = ctx
+        .layout
+        .as_ref()
+        .filter(|_| ctx.network_backend.is_some())
+        .map(|layout| layout.net_backend_socket_path());
+    let box_id = ctx.config.id.clone();
+    let mut bootstrap = GuestBootstrapConfig {
+        link: None,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         memory: MemoryBootstrap::for_options(&ctx)?,
         guest: GuestInitConfig {
@@ -222,7 +230,12 @@ async fn prepare_bootstrap(ctx: &InitCtx) -> BoxliteResult<GuestBootstrapConfig>
             resources: container_resources(&ctx.config.options)?,
             advanced: advanced.into(),
         },
-    })
+    };
+    drop(ctx);
+    if let Some(socket) = endpoint {
+        bootstrap.link = crate::net::gvproxy::link::inspect(&socket, box_id.as_str()).await?;
+    }
+    Ok(bootstrap)
 }
 
 fn requires_safe_volume_sub_path(mounts: &[crate::volumes::ContainerMount]) -> bool {
@@ -369,7 +382,8 @@ async fn run_guest_init_rpc(
         bootstrap.container.resources.memory_limit_bytes = i64::from(active_mib) << 20;
     }
 
-    let guest_init = GuestInitRequest::from(bootstrap.guest);
+    let mut guest_init = GuestInitRequest::from(bootstrap.guest);
+    guest_init.ipv6 = bootstrap.link.as_ref().map(|link| link.request());
     let container_init = ContainerInitRequest::from(bootstrap.container);
     let container_id = container_init.container_id.clone();
     let bootstrap_req = GuestBootstrapRequest {
@@ -377,7 +391,11 @@ async fn run_guest_init_rpc(
         container_init: Some(container_init.clone()),
         auto_start,
     };
-    let started = guest_interface.bootstrap(bootstrap_req).await?;
+    let started = if bootstrap.link.is_some() {
+        None
+    } else {
+        guest_interface.bootstrap(bootstrap_req).await?
+    };
 
     // Bootstrap supplies version and capabilities inline. On legacy guests,
     // only the checks that apply to this request need Ping before either Init.
@@ -395,6 +413,9 @@ async fn run_guest_init_rpc(
     }
 
     guest_interface.init(guest_init).await?;
+    if let Some(link) = bootstrap.link {
+        link.confirm().await?;
+    }
     let mut container_interface = guest_session.container().await?;
     container_interface.init(container_init).await?;
     // Only detached boots start inline during legacy fallback; non-detached
@@ -446,6 +467,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    mod restored_link;
     mod watcher_health;
 
     fn limits_for(cpus: Option<f64>, memory_mib: Option<u32>, cap: Option<u64>) -> (i64, u64, i64) {
@@ -527,6 +549,8 @@ mod tests {
         pub(super) bootstrap_calls: Arc<std::sync::Mutex<usize>>,
         pub(super) bootstrap_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         pub(super) ping_calls: Arc<std::sync::atomic::AtomicUsize>,
+        pub(super) stall_link_ping: bool,
+        pub(super) confirmation: Option<boxlite_shared::GuestIpv6>,
         pub(super) guest_init_calls: Arc<std::sync::Mutex<usize>>,
         pub(super) container_init_calls: Arc<std::sync::Mutex<usize>>,
         pub(super) container_mounts: Arc<std::sync::Mutex<Vec<boxlite_shared::BindMount>>>,
@@ -577,7 +601,9 @@ mod tests {
             *self.guest_init_calls.lock().unwrap() += 1;
             Ok(tonic::Response::new(boxlite_shared::GuestInitResponse {
                 result: Some(boxlite_shared::guest_init_response::Result::Success(
-                    boxlite_shared::GuestInitSuccess {},
+                    boxlite_shared::GuestInitSuccess {
+                        ipv6: self.confirmation.clone(),
+                    },
                 )),
             }))
         }
@@ -586,12 +612,17 @@ mod tests {
             &self,
             _: tonic::Request<boxlite_shared::PingRequest>,
         ) -> Result<tonic::Response<boxlite_shared::PingResponse>, tonic::Status> {
-            self.ping_calls
+            let prior = self
+                .ping_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.stall_link_ping && prior > 0 {
+                return std::future::pending().await;
+            }
             Ok(tonic::Response::new(boxlite_shared::PingResponse {
                 version: self.version.to_string(),
                 safe_managed_volume_sub_path: self.safe_managed_volume_sub_path,
                 records_boot_mounts: self.records_boot_mounts,
+                ipv6: self.confirmation.clone(),
             }))
         }
 
@@ -728,6 +759,7 @@ mod tests {
         GuestBootstrapConfig {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             memory: None,
+            link: None,
             guest: GuestInitConfig {
                 volumes: vec![],
                 network: None,
@@ -774,6 +806,8 @@ mod tests {
             bootstrap_calls: Arc::default(),
             bootstrap_gate: None,
             ping_calls: Arc::default(),
+            stall_link_ping: false,
+            confirmation: None,
             guest_init_calls: Arc::default(),
             container_init_calls: Arc::default(),
             container_mounts: Arc::default(),
@@ -788,12 +822,9 @@ mod tests {
         run_with_served_guest_token(guest, bootstrap, auto_start, CancellationToken::new()).await
     }
 
-    async fn run_with_served_guest_token(
-        guest: VersionedGuest,
-        bootstrap: GuestBootstrapConfig,
-        auto_start: bool,
-        shutdown_token: CancellationToken,
-    ) -> (BoxliteResult<GuestInitOutcome>, VersionedGuest) {
+    async fn serve_guest(
+        guest: &VersionedGuest,
+    ) -> (crate::portal::GuestSession, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let peer = guest.clone();
@@ -808,6 +839,45 @@ mod tests {
 
         let guest_session =
             crate::portal::GuestSession::new(boxlite_shared::BoxTransport::tcp(addr.port()));
+
+        (guest_session, server)
+    }
+
+    #[tokio::test]
+    async fn dual_stack_restored_ping_requires_current_challenge_without_init() {
+        let link = crate::net::gvproxy::link::PendingLink::for_test("unused".into());
+        for kind in ["missing", "stale", "confirmed"] {
+            let mut guest = guest_that("0.15.0", true);
+            if kind != "missing" {
+                let mut proof = link.request();
+                if kind == "stale" {
+                    proof.challenge = "b".repeat(32);
+                }
+                guest.confirmation = Some(proof);
+            }
+            let (session, server) = serve_guest(&guest).await;
+            let mut interface = session.guest().await.unwrap();
+            interface.ping().await.unwrap();
+            assert_eq!(
+                interface
+                    .verify_restored_link(link.request())
+                    .await
+                    .unwrap(),
+                kind == "confirmed"
+            );
+            assert_eq!(*guest.guest_init_calls.lock().unwrap(), 0);
+            assert_eq!(*guest.container_init_calls.lock().unwrap(), 0);
+            server.abort();
+        }
+    }
+
+    async fn run_with_served_guest_token(
+        guest: VersionedGuest,
+        bootstrap: GuestBootstrapConfig,
+        auto_start: bool,
+        shutdown_token: CancellationToken,
+    ) -> (BoxliteResult<GuestInitOutcome>, VersionedGuest) {
+        let (guest_session, server) = serve_guest(&guest).await;
         let result = match guest_session.guest().await {
             Ok(guest_interface) => {
                 run_guest_init_with_interface(
@@ -848,6 +918,67 @@ mod tests {
             *guest.container_init_calls.lock().unwrap(),
         ];
         (result, calls)
+    }
+
+    #[tokio::test]
+    async fn dual_stack_requires_both_confirmations_before_container_init() {
+        use crate::net::gvproxy::link::PendingLink;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for auto_start in [false, true] {
+            for response in ["missing", "stale", "rejected", "confirmed"] {
+                let root = tempfile::tempdir().unwrap();
+                let socket = root.path().join("link.sock");
+                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+                let link = PendingLink::for_test(socket);
+                let mut guest = guest_that("0.15.0", true);
+                if response != "missing" {
+                    let mut proof = link.request();
+                    if response == "stale" {
+                        proof.challenge = "b".repeat(32)
+                    }
+                    guest.confirmation = Some(proof);
+                }
+                let mut bootstrap = bootstrap_for_version_gate();
+                bootstrap.link = Some(link);
+                let server = tokio::spawn(async move {
+                    let (mut conn, _) = listener.accept().await.unwrap();
+                    let mut data = [0; 2048];
+                    let n = conn.read(&mut data).await.unwrap();
+                    let req = std::str::from_utf8(&data[..n]).unwrap();
+                    assert!(req.starts_with("POST /network/guest-link "));
+                    let status = if response == "confirmed" {
+                        "204 No Content"
+                    } else {
+                        "409 Conflict"
+                    };
+                    conn.write_all(
+                        format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                });
+                let (result, served) = run_with_served_guest(guest, bootstrap, auto_start).await;
+                assert_eq!(*served.bootstrap_calls.lock().unwrap(), 0);
+                assert_eq!(*served.guest_init_calls.lock().unwrap(), 1);
+                assert_eq!(
+                    *served.container_init_calls.lock().unwrap(),
+                    usize::from(response == "confirmed")
+                );
+                if matches!(response, "missing" | "stale") {
+                    assert!(
+                        matches!(result,Err(BoxliteError::Network(ref reason)) if reason.contains("Guest did not confirm"))
+                    );
+                    server.abort();
+                } else {
+                    server.await.unwrap();
+                    if response == "confirmed" {
+                        assert_eq!(result.unwrap().started, auto_start)
+                    } else {
+                        assert!(matches!(result, Err(BoxliteError::Network(_))))
+                    }
+                }
+            }
+        }
     }
 
     fn bootstrap_for_create_missing_mount() -> GuestBootstrapConfig {
