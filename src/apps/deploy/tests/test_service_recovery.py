@@ -127,3 +127,40 @@ class Recovery(TestCase):
             run.return_value.stdout = ""
             with self.assertRaisesRegex(RuntimeError, "migration readback mismatch"):
                 self.recover(facts)
+
+    def test_regions_stale_plan_or_apply_cannot_freeze_another_version(self):
+        self.req.update(component="regions", options=dict(config_version=3, expected_version=1))
+        pool = self.settings["pool"].copy()
+        [area] = pool.pop("regions")
+        current = [regions.canonical(dict(pool, region_order=[self.client.region])), regions.canonical(area)]
+        with patch.object(regions, "MSTAGE", EXAMPLE):
+            self.cluster.redis.side_effect = [2, current]
+            facts = targets._service(self.req, self.client, self.temp)
+            self.assertEqual(facts["config_version"], 3)
+            self.cluster.redis.side_effect = [2, [current[0], "{}"]]
+            with self.assertRaisesRegex(ValueError, "directory"):
+                components.run(self.req, self.data, self.stacks)
+            self.req["options"]["expected_version"] = 2
+            with self.assertRaisesRegex(ValueError, "directory"):
+                targets._service(self.req, self.client, self.temp)
+            with self.assertRaisesRegex(ValueError, "directory"):
+                components.run(self.req, self.data, self.stacks)
+        self.cluster.config.assert_not_called()
+        self.assertEqual([c.args[0] for c in self.cluster.redis.call_args_list],
+                         ["HLEN", "HMGET", "HLEN", "HMGET"])
+
+    def test_regions_empty_bootstrap_and_offline_preview(self):
+        self.req.update(component="regions", options=dict(config_version=1, expected_version=0, bootstrap=True))
+        with patch.object(regions, "MSTAGE", EXAMPLE):
+            components.run(dict(self.req, action="preview"), self.data, self.stacks)
+            self.cluster.get.assert_not_called()
+            self.cluster.redis.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "directory"):
+                targets._service(self.req, self.client, self.temp)
+            self.objects.clear()
+            self.cluster.redis.return_value = 1
+            with self.assertRaisesRegex(ValueError, "directory"):
+                targets._service(self.req, self.client, self.temp)
+            self.cluster.redis.return_value = 0
+            self.assertEqual(targets._service(self.req, self.client, self.temp)["config_version"], 1)
+        self.cluster.config.assert_not_called()

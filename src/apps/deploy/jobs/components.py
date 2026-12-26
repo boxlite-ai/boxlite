@@ -205,6 +205,29 @@ def deploy(request, manifest, stacks, cluster):
     return result
 
 
+def _check_directory(cluster, expected, cloud):
+    # The final Lua CAS still arbitrates writers. Detect pre-existing drift
+    # before a failed CAS could leave an immutable snapshot behind.
+    env, region = cloud["environment"], cloud["region"]
+    key = f"bl:v1:{env}:regions"
+    active = cluster.get("ConfigMap", regions.config_name(env))
+    if expected == 0 and active is None and cluster.redis("HLEN", key) == 0:
+        return
+    if not active or expected == 0:
+        raise ValueError("unexpected region directory state")
+    current = json.loads(active["data"]["pool.json"], object_pairs_hook=candidate.distinct)
+    regions.validate_scope(current)
+    pool = current["pool"].copy()
+    [area] = pool.pop("regions")
+    meta = regions.canonical(dict(pool, region_order=[region]))
+    if (any(current["gcp"][k] != cloud[k] for k in ("environment", "region", "project", "bucket"))
+            or regions.integer(current["gcp"]["config_version"], 1) != expected
+            or regions.integer(pool["config_version"], 1) != expected
+            or area["region_id"] != region or cluster.redis("HLEN", key) != 2
+            or cluster.redis("HMGET", key, "meta", region) != [meta, regions.canonical(area)]):
+        raise ValueError("stale or inconsistent region directory")
+
+
 def configure(request, manifest, stacks, cluster):
     env = request["environment"]
     opts = request["options"]
@@ -242,6 +265,8 @@ def configure(request, manifest, stacks, cluster):
         candidate.check_channel(manifest, env, settings["gcp"]["bucket"])
         if settings["gcp"]["bucket"] != stacks["runner-infra"]["bucket"]:
             raise ValueError("ultra release bucket changed")
+        if request["action"] != "preview":
+            _check_directory(cluster, expected, settings["gcp"])
     if request["action"] == "preview" or request.get("preview_only"):
         return {"snapshot": settings}
     bootstrap = opts.get("bootstrap") is True
