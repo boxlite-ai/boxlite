@@ -340,6 +340,39 @@ class ReleaseTests(unittest.TestCase):
             j.freeze()
         self.assertFalse(self.c.sent)
 
+    def test_slow_policy_creation_and_removal_keep_runner_fenced(self):
+        request = self.c.request
+        removed = {}
+
+        def delayed(path, method="GET", **kwargs):
+            if method == "DELETE":
+                _, ids, policy = self.c.sent[-1]
+                wait = int(policy["rollout"]["minWaitDuration"].removesuffix("s"))
+                removed[path] = (self.c.time() + wait + 65, ids)
+            result = request(path, method, **kwargs)
+            if method == "GET" and path in removed and self.c.time() < removed[path][0]:
+                self.assertTrue(all(self.c.machines[i]["draining"] for i in removed[path][1]))
+                return dict(deleted=True)
+            if method == "GET" and result and "rolloutState" in result and self.c.time() < 1370:
+                return dict(result, rolloutState="IN_PROGRESS")
+            return result
+
+        self.c.os.request = delayed
+        self.assertEqual(self.job().run(), "SUCCESS")
+        self.assertGreaterEqual(self.c.sent[1][0] - self.c.sent[0][0], 370 + 300 + 365)
+        self.assertTrue(any(action == "renew" for action, _ in self.c.events))
+        self.assertEqual(self.c.pool["pause_state"], "active")
+        self.assertFalse(self.c.assignments)
+
+    def test_unconfirmed_removal_still_blocks_admission_and_stable_switch(self):
+        with patch.object(self.c.os, "retire", return_value="pending"):
+            with self.assertRaisesRegex(Blocked, "Policy retirement unconfirmed"):
+                self.job().run()
+        self.assertTrue(self.c.machines["11"]["draining"])
+        self.assertEqual(self.c.pool["pause_state"], "paused")
+        self.assertEqual(self.c.pool["stable_candidate_tag"], OLD["tag"])
+        self.assertEqual(len(self.c.sent), 1)
+
     def test_first_boot_plan_then_rollout_digest(self):
         del self.c.nodes[0]["labels"]["boxlite-host"]
         self.assertEqual(len(ready(self.c, 3, 0, clock=self.c)), 3)

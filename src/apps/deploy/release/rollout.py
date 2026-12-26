@@ -271,7 +271,9 @@ class Rollout:
             self.save()
             batch["delete_operation"] = self.c.os.retire(batch)
             self.save()
-        limit = self.clock.time() + 300
+        # OS Config also rolls out policy removal. Allow its configured
+        # minimum wait in addition to the polling and convergence budget.
+        limit = self.clock.time() + batch["wait"] + 300
         while self.c.os.inspect(batch) is not None:
             self.guard()
             require(self.clock.time() < limit, "Policy retirement unconfirmed")
@@ -298,7 +300,11 @@ class Rollout:
                     current = check_version(self.state["hosts"][i], reg[i], plans[i],
                                             int(self.clock.time()*1000), digest=record["binary_digest"])
                     require(current == record, f"Unplanned admission or process change on {i}")
-            batch.update(before=before, deadline=self.clock.time()+900, stop_id=str(uuid.uuid4()))
+            # Budget separately for OS Config deployment, continuous local
+            # observation and OS Config removal. Persist once, never extend
+            # on resume. The pool pause still requires independent renewal.
+            deadline = self.clock.time() + 900 + 3 * batch["wait"]
+            batch.update(before=before, deadline=deadline, stop_id=str(uuid.uuid4()))
             self.save()
         if "stopped" not in batch:
             reply = self.c.api("stop", hosts=batch["before"], request_id=batch["stop_id"])
