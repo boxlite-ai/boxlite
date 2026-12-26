@@ -1972,10 +1972,18 @@ impl RuntimeImpl {
     /// Benchmark branch: keep each Box's boot-timing evidence (shim.stderr,
     /// logs/console.log) after DELETE by renaming the two files into
     /// `<home>/boxlogs-graveyard/<box_id>/` just before the box home is
-    /// removed. Same-filesystem renames, so removal stays fast; a missing
+    /// removed. Also writes `mapping.json` recording the Stage-side Box ID —
+    /// the runtime mints its own ID (the directory name), and the DB row is
+    /// gone after removal, so without this the two ID spaces cannot be
+    /// joined. Same-filesystem renames, so removal stays fast; a missing
     /// file is normal (box never booted) and anything else logs a warning
     /// without blocking removal.
-    fn preserve_box_timing_logs(&self, box_home: &std::path::Path, box_id: &BoxID) {
+    fn preserve_box_timing_logs(
+        &self,
+        box_home: &std::path::Path,
+        box_id: &BoxID,
+        stage_box_id: Option<&str>,
+    ) {
         let boxes_dir = self.layout.boxes_dir();
         let Some(home) = boxes_dir.parent() else {
             return;
@@ -1985,6 +1993,20 @@ impl RuntimeImpl {
             tracing::warn!(box_id = %box_id, path = %graveyard.display(), error = %e,
                 "Failed to create boot-timing graveyard directory");
             return;
+        }
+        let mapping = serde_json::json!({
+            "runtime_id": box_id.as_str(),
+            "stage_box_id": stage_box_id,
+            "ts_unix_ms": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+        });
+        if let Err(e) = std::fs::write(
+            graveyard.join("mapping.json"),
+            serde_json::to_vec_pretty(&mapping).unwrap_or_default(),
+        ) {
+            tracing::warn!(box_id = %box_id, error = %e, "Failed to write timing mapping.json");
         }
         for (from, name) in [
             (box_home.join("shim.stderr"), "shim.stderr"),
@@ -2145,7 +2167,7 @@ impl RuntimeImpl {
             // Delete box directory + its socket binding symlink
             box_impl.config.sockets().remove();
             let box_home = &box_impl.config.box_home;
-            self.preserve_box_timing_logs(box_home, id);
+            self.preserve_box_timing_logs(box_home, id, box_impl.config.name.as_deref());
             if box_home.exists()
                 && let Err(e) = std::fs::remove_dir_all(box_home)
             {
@@ -2414,7 +2436,7 @@ impl RuntimeImpl {
         // Delete box directory + its socket binding symlink
         config.sockets().remove();
         let box_home = config.box_home;
-        self.preserve_box_timing_logs(&box_home, id);
+        self.preserve_box_timing_logs(&box_home, id, config.name.as_deref());
         if box_home.exists()
             && let Err(e) = std::fs::remove_dir_all(&box_home)
         {
