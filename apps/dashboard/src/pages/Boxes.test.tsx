@@ -820,7 +820,15 @@ describe('Boxes page, empty account', () => {
     render()
     const panel = required(document.querySelector('aside'), 'details')
     expect(panel.textContent).toContain('Allocated resources')
-    expect(panel.textContent).toContain('After 1 h idle if stopped')
+    expect(panel.textContent).not.toMatch(/Lifecycle|Auto-delete|Created|Last activity|Last event/)
+    expect([...panel.querySelectorAll('dt')].map((field) => field.textContent)).toEqual([
+      'CPU',
+      'Memory',
+      'Disk',
+      'Image',
+      'Region',
+      'Network',
+    ])
     expect([...panel.querySelectorAll('button')].map((button) => button.textContent).filter(Boolean)).toEqual([
       'Terminal',
       'Overview',

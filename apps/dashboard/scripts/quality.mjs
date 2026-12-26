@@ -350,12 +350,10 @@ async function checkView(browser, width, theme) {
     assert.equal(await panel.locator('.box-metric svg').count(), 2)
     await checkAccessibility(page, name + '-details')
     await page.screenshot({ path: join(output, name + '-details.png') })
-    if (width >= 665) {
-      await panel.getByRole('button', { name: 'Expand details' }).click()
-      await table.waitFor({ state: 'hidden' })
-      await panel.getByRole('button', { name: 'Restore panel' }).click()
-      await table.waitFor()
-    }
+    const fullPage = panel.getByRole('link', { name: 'Open full page' })
+    assert.ok(await fullPage.isVisible())
+    assert.equal(await fullPage.getAttribute('href'), '/dashboard/boxes/mock-box-running')
+    assert.equal(await table.isVisible(), width >= 665)
     await panel.getByRole('button', { name: 'Audit', exact: true }).click()
     await panel
       .getByText(/alice@acme.dev/)
@@ -368,6 +366,8 @@ async function checkView(browser, width, theme) {
     await terminal.getByRole('button', { name: 'Restore terminal' }).click()
     await panel.getByRole('button', { name: 'Overview' }).click()
     await panel.getByRole('button', { name: 'Next Box' }).click()
+    await panel.getByRole('heading', { name: 'batch-worker' }).waitFor()
+    assert.equal(await fullPage.getAttribute('href'), '/dashboard/boxes/mock-box-stopped')
     await panel.getByRole('button', { name: 'Previous Box' }).click()
     await panel.getByRole('heading', { name: 'web-api' }).waitFor()
     await panel.getByRole('button', { name: 'Close details' }).click()

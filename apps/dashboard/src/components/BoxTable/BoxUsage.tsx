@@ -11,7 +11,7 @@ import type { MetricSeries } from '@/types/telemetry'
 const cpu = 'boxlite.box.cpu.utilization'
 const memory = 'boxlite.box.memory.utilization'
 
-function Metric({ label, capacity, series }: { label: string; capacity: string; series: MetricSeries }) {
+function Metric({ label, series }: { label: string; series: MetricSeries }) {
   const gradient = useId()
   const points = [...series.dataPoints].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
   const last = points[points.length - 1]
@@ -24,13 +24,15 @@ function Metric({ label, capacity, series }: { label: string; capacity: string; 
     .join(' ')
   const left = (Date.parse(points[0].timestamp) - start) / 36000
   return (
-    <div className="box-metric" title={new Date(last.timestamp).toLocaleString()}>
-      <div className="text-meta font-semibold">{label}</div>
-      <div className="flex flex-wrap items-center gap-x-2">
-        <strong>{Math.round(last.value)}%</strong> of {capacity}
+    <div className="box-metric min-w-0 text-primary" title={new Date(last.timestamp).toLocaleString()}>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-1 text-meta text-muted-foreground">
+        {label}
+        <strong className="font-mono text-em font-medium tabular-nums text-foreground">
+          {Math.round(last.value)}%
+        </strong>
       </div>
       {points.length > 1 && (
-        <svg viewBox="0 0 100 38" preserveAspectRatio="none" aria-hidden="true">
+        <svg className="mt-1 h-10 w-full" viewBox="0 0 100 38" preserveAspectRatio="none" aria-hidden="true">
           <defs>
             <linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
               <stop stopColor="currentColor" stopOpacity=".20" />
@@ -62,28 +64,17 @@ export function BoxUsage({ box }: { box: Box }) {
   const series = metrics.data?.series
   const cores = series?.find((item) => item.metricName === cpu)
   const ram = series?.find((item) => item.metricName === memory)
-  if (!running || !cores?.dataPoints.length || !ram?.dataPoints.length || metrics.isError)
-    return (
-      <>
-        <h3>Allocated resources</h3>
-        <dl>
-          <dt>CPU</dt>
-          <dd>{box.cpu} vCPU</dd>
-          <dt>Memory</dt>
-          <dd>{box.memory} GiB</dd>
-        </dl>
-      </>
-    )
+  if (!running || !cores?.dataPoints.length || !ram?.dataPoints.length || metrics.isError) return null
   return (
-    <>
-      <div className="flex items-center justify-between">
-        <h3>Usage</h3>
+    <section aria-label="Resource usage" className="rounded-surface border border-border bg-card px-4 py-3">
+      <div className="mb-2 flex items-center justify-between">
+        <h3 className="text-body font-semibold">Usage</h3>
         <span className="text-meta text-muted-foreground">Last hour</span>
       </div>
-      <div className="box-metrics" data-chart="box-usage">
-        <Metric label="CPU" capacity={`${box.cpu} vCPU`} series={cores} />
-        <Metric label="Memory" capacity={`${box.memory} GiB`} series={ram} />
+      <div className="box-metrics grid grid-cols-2 gap-5" data-chart="box-usage">
+        <Metric label="CPU" series={cores} />
+        <Metric label="Memory" series={ram} />
       </div>
-    </>
+    </section>
   )
 }

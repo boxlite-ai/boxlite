@@ -33,6 +33,7 @@ import { PaymentUrl } from '@/billing-api/types/OrganizationWallet'
 import { Plan } from '@/billing-api/types/Plan'
 import { isLegacyStarter } from '@/components/billing/planBenefits'
 import {
+  type Box,
   BoxProgressPhase,
   BoxState,
   NetworkMode,
@@ -62,6 +63,11 @@ import {
 
 const BILLING_API_URL = `${window.location.origin}/api/billing`
 const API_URL = import.meta.env.VITE_API_URL
+// Keep startup arguments on detail reads, outside the shared list fixtures.
+const startupByBox = new Map<string, Pick<Box, 'entrypoint' | 'cmd' | 'exitCode'>>([
+  ['mock-box-running', { entrypoint: ['python'], cmd: ['server.py', '--port', '3000'] }],
+  ['mock-box-stopped', { entrypoint: [], cmd: [], exitCode: 0 }],
+])
 // Keep the selected billing fixture through client-side navigation and refreshes in this tab;
 // open a URL with another `?preview=` value to switch fixtures.
 const previewKey = 'boxlite:mock-billing-preview'
@@ -286,6 +292,8 @@ export const handlers = [
       image?: string
       cpus?: number
       memory_mib?: number
+      entrypoint?: string[]
+      cmd?: string[]
     }
     if (body.checkpoint_id !== undefined) {
       if (!body.checkpoint_id || Object.keys(body).some((key) => key !== 'checkpoint_id' && key !== 'name'))
@@ -303,6 +311,7 @@ export const handlers = [
       memory: body.memory_mib ? body.memory_mib / 1024 : 1,
       progress: { phase: BoxProgressPhase.PREPARING_IMAGE, retryAfterMs: 5000 },
     })
+    startupByBox.set(id, { entrypoint: body.entrypoint ?? [], cmd: body.cmd ?? [] })
     MOCK_BOXES.unshift(box)
     MOCK_PAGINATED_BOXES.items = MOCK_BOXES
     MOCK_PAGINATED_BOXES.total = MOCK_BOXES.length
@@ -335,7 +344,8 @@ export const handlers = [
       (demo && demo.id === params.boxIdOrName ? demo : undefined) ??
       MOCK_BOXES.find((b) => b.id === params.boxIdOrName) ??
       MOCK_BOXES[0]
-    return box ? HttpResponse.json(box) : new HttpResponse(null, { status: 404 })
+    if (!box) return new HttpResponse(null, { status: 404 })
+    return HttpResponse.json({ ...box, ...(startupByBox.get(box.id) ?? { entrypoint: [], cmd: [] }) })
   }),
 
   // Network / preview surface. `network.inbound` is mutated in place so the

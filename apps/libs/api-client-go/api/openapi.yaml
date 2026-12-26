@@ -4789,6 +4789,12 @@ components:
         network: ""
         target: local
         image: boxlite/base
+        entrypoint:
+        - entrypoint
+        - entrypoint
+        cmd:
+        - cmd
+        - cmd
         cpu: 2
         gpu: 0
         memory: 4
@@ -4863,6 +4869,20 @@ components:
           description: The image used for the box
           example: boxlite/base
           type: string
+        entrypoint:
+          description: Saved ENTRYPOINT override on organization Box detail reads.
+            Empty means no override.
+          items:
+            type: string
+          readOnly: true
+          type: array
+        cmd:
+          description: Saved CMD override on organization Box detail reads. Empty
+            means no override.
+          items:
+            type: string
+          readOnly: true
+          type: array
         cpu:
           description: The CPU quota for the box
           example: 2
@@ -4991,6 +5011,12 @@ components:
           network: ""
           target: local
           image: boxlite/base
+          entrypoint:
+          - entrypoint
+          - entrypoint
+          cmd:
+          - cmd
+          - cmd
           cpu: 2
           gpu: 0
           memory: 4
@@ -5033,6 +5059,12 @@ components:
           network: ""
           target: local
           image: boxlite/base
+          entrypoint:
+          - entrypoint
+          - entrypoint
+          cmd:
+          - cmd
+          - cmd
           cpu: 2
           gpu: 0
           memory: 4
