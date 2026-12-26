@@ -989,9 +989,10 @@ Run the focused handler tests with
 
 `GET /v1/boxes/:boxId/metrics` returns the JSON shape in
 [`pkg/api/controllers/boxlite_metrics.go`](pkg/api/controllers/boxlite_metrics.go):
-CPU %, memory bytes, exec counts (`commands_executed_total`,
+CPU %, memory and root disk usage and totals, exec counts (`commands_executed_total`,
 `exec_errors_total`), bytes shipped over `/attach`, VM create + boot
-durations, and network counters. All values come from
+durations, and network counters. Unavailable readings are reported as `0`.
+A Box that is not running returns `409`. All values come from
 `r.Boxlite.BoxMetrics(ctx, boxId)` and are not aggregated by the runner.
 
 ### 6. Runner info + Prometheus

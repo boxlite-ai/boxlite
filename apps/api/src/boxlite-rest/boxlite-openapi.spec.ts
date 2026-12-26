@@ -148,6 +148,9 @@ describe('Box API JSON Schema nullability', () => {
     BoxMetrics: [
       'cpu_percent',
       'memory_bytes',
+      'memory_total_bytes',
+      'disk_used_bytes',
+      'disk_total_bytes',
       'network_bytes_sent',
       'network_bytes_received',
       'network_tcp_connections',

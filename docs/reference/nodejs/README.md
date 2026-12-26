@@ -1104,10 +1104,13 @@ Per-box resource metrics.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `cpuPercent` | `number \| undefined` | CPU usage (0.0-100.0) |
-| `memoryBytes` | `number \| undefined` | Memory usage in bytes |
-| `networkBytesSent` | `number \| undefined` | Network bytes sent |
-| `networkBytesReceived` | `number \| undefined` | Network bytes received |
+| `cpuPercent` | `number \| undefined` | Box CPU usage on the host (0.0-100.0) |
+| `memoryBytes` | `number \| undefined` | Guest memory usage in bytes (`MemTotal - MemAvailable`) |
+| `memoryTotalBytes` | `number \| undefined` | Guest total memory in bytes (`MemTotal`) |
+| `diskUsedBytes` | `number \| undefined` | Container root disk usage in bytes (Disk strategy only) |
+| `diskTotalBytes` | `number \| undefined` | Container root disk total bytes (Disk strategy only) |
+| `networkBytesSent` | `number \| undefined` | Network bytes sent (host → guest; Box RX) |
+| `networkBytesReceived` | `number \| undefined` | Network bytes received (guest → host; Box TX) |
 | `networkTcpConnections` | `number \| undefined` | Current TCP connections |
 | `networkTcpErrors` | `number \| undefined` | Total TCP errors |
 

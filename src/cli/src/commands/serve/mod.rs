@@ -1823,25 +1823,15 @@ async fn get_or_resume_box(state: &AppState, box_id: &str) -> Result<Arc<LiteBox
     get_or_fetch_box(state, box_id).await
 }
 
-/// Resolve a box for a metrics scrape, refusing to wake one the sweep would put
-/// straight back to sleep.
+/// Resolve a box for a metrics scrape without waking a non-running box.
 ///
-/// `serve` must not wake a box for an operation it does not count as use, and
-/// metrics is the only such operation: `LiteBox::metrics()` boots a box that is
-/// not running, while `activity_box_id` deliberately does not stamp the idle
-/// clock for a scrape. Together, on a box with an AutoStop deadline, they are a
-/// loop — the scrape wakes the box, the next tick finds it idle and stops it,
-/// the scrape after that wakes it again, each wake re-running the image's init.
-/// That is also what the guide has always promised: monitoring must not be able
-/// to start a box, or to hold one open.
-///
-/// Only a box the sweep would stop is refused. One with no AutoStop deadline
-/// keeps the historical boot-on-scrape: nothing would put it back to sleep, so
-/// there is no loop to break and no reason to change what a scrape did before.
+/// Metrics scrapes are read-only and never stamp the idle clock. Any status
+/// other than `Running` is refused with `409 Conflict` rather than booting or
+/// resuming the VM.
 #[allow(clippy::result_large_err)]
 async fn get_box_for_metrics(state: &AppState, box_id: &str) -> Result<Arc<LiteBox>, Response> {
     // `get_info` reads persisted state and boots nothing, so asking it first
-    // cannot itself perform the wake we may be about to refuse.
+    // cannot itself perform a wake.
     let info = match state.runtime.get_info(box_id).await {
         Ok(Some(info)) => info,
         Ok(None) => {
@@ -1855,21 +1845,13 @@ async fn get_box_for_metrics(state: &AppState, box_id: &str) -> Result<Arc<LiteB
         Err(e) => return Err(error_from_boxlite(&e)),
     };
 
-    // The deadline is looked up by the box's own id, never by the spelling the
-    // request used. The path segment may be a user-defined name (the wire
-    // contract says "the identifier, or a user-defined name"), while `create_box`
-    // only ever files the policy under the canonical id — so keying off the
-    // segment would read no deadline for `/v1/boxes/{name}/metrics` and wake the
-    // very box this exists to leave asleep. The sweep resolves the same aliasing
-    // from the other side, in `box_named_by`.
-    let policy = state.lifecycle_of(info.id.as_ref()).await;
-    if metrics_would_thrash(info.status, policy.auto_stop) {
+    if metrics_requires_running(info.status) {
         let status = info.status;
         return Err(error_response(
             StatusCode::CONFLICT,
             format!(
-                "box {box_id} is {status:?} and AutoStop is enabled; a metrics scrape does not \
-                 start a box, start it explicitly first"
+                "box {box_id} is {status:?}; a metrics scrape does not start a box, \
+                 start it explicitly first"
             ),
             "ConflictError",
             "conflict",
@@ -1879,9 +1861,9 @@ async fn get_box_for_metrics(state: &AppState, box_id: &str) -> Result<Arc<LiteB
     get_or_fetch_box(state, box_id).await
 }
 
-/// Whether serving metrics would wake a box the sweep would then stop again.
-fn metrics_would_thrash(status: BoxStatus, auto_stop_secs: u32) -> bool {
-    status != BoxStatus::Running && auto_stop_secs > 0
+/// Metrics scrapes only target running boxes and must never start stopped or paused ones.
+fn metrics_requires_running(status: BoxStatus) -> bool {
+    status != BoxStatus::Running
 }
 
 #[allow(clippy::result_large_err)]
@@ -2993,15 +2975,9 @@ mod tests {
         assert_eq!((resp.auto_stop, resp.auto_delete), (0, 0));
     }
 
-    /// A metrics scrape must not wake a box the sweep would stop again.
-    ///
-    /// `LiteBox::metrics()` boots a box that is not running, and a scrape never
-    /// stamps the idle clock — so on a box with an AutoStop deadline the two
-    /// are a loop: scrape wakes, next tick stops, next scrape wakes. A box with
-    /// no AutoStop deadline has nothing to put it back to sleep, so it keeps
-    /// the historical boot-on-scrape.
+    /// A metrics scrape must never wake any non-running box, regardless of AutoStop.
     #[test]
-    fn metrics_refuses_to_wake_only_a_box_the_sweep_would_stop() {
+    fn metrics_refuses_every_non_running_status() {
         for status in [
             BoxStatus::Unknown,
             BoxStatus::Configured,
@@ -3011,20 +2987,15 @@ mod tests {
             BoxStatus::Failed,
         ] {
             assert!(
-                metrics_would_thrash(status, 900),
-                "{status:?} is not running, so serving metrics would boot it into the sweep"
-            );
-            assert!(
-                !metrics_would_thrash(status, 0),
-                "{status:?} has no AutoStop deadline, so nothing would stop it again"
+                metrics_requires_running(status),
+                "{status:?} is not running and must be rejected on metrics"
             );
         }
 
         assert!(
-            !metrics_would_thrash(BoxStatus::Running, 900),
-            "a running box is not booted by a scrape, so there is no wake to refuse"
+            !metrics_requires_running(BoxStatus::Running),
+            "a running box is allowed on metrics"
         );
-        assert!(!metrics_would_thrash(BoxStatus::Running, 0));
     }
 
     /// The engine used to reject an invalid pair for us; now that neither

@@ -1,9 +1,10 @@
 package controllers
 
 import (
-	"fmt"
+	"errors"
 	"net/http"
 
+	runnerboxlite "github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
 )
@@ -11,6 +12,9 @@ import (
 type BoxMetricsResponse struct {
 	CPUPercent       float64 `json:"cpu_percent"`
 	MemoryBytes      int64   `json:"memory_bytes"`
+	MemoryTotalBytes int64   `json:"memory_total_bytes"`
+	DiskUsedBytes    int64   `json:"disk_used_bytes"`
+	DiskTotalBytes   int64   `json:"disk_total_bytes"`
 	CommandsExecuted int     `json:"commands_executed_total"`
 	ExecErrors       int     `json:"exec_errors_total"`
 	BytesSent        int64   `json:"bytes_sent_total"`
@@ -34,13 +38,16 @@ func BoxliteMetrics(ctx *gin.Context) {
 
 	metrics, err := r.Boxlite.BoxMetrics(ctx.Request.Context(), boxId)
 	if err != nil {
-		ctx.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("metrics failed: %s", err)})
+		respondMetricsError(ctx, err)
 		return
 	}
 
 	ctx.JSON(http.StatusOK, BoxMetricsResponse{
 		CPUPercent:       metrics.CPUPercent,
 		MemoryBytes:      metrics.MemoryBytes,
+		MemoryTotalBytes: metrics.MemoryTotalBytes,
+		DiskUsedBytes:    metrics.DiskUsedBytes,
+		DiskTotalBytes:   metrics.DiskTotalBytes,
 		CommandsExecuted: metrics.CommandsExecuted,
 		ExecErrors:       metrics.ExecErrors,
 		BytesSent:        metrics.BytesSent,
@@ -52,4 +59,13 @@ func BoxliteMetrics(ctx *gin.Context) {
 		NetworkTCPConns:  metrics.NetworkTCPConns,
 		NetworkTCPErrors: metrics.NetworkTCPErrors,
 	})
+}
+
+func respondMetricsError(ctx *gin.Context, err error) {
+	if errors.Is(err, runnerboxlite.ErrBoxNotRunning) {
+		respondError(ctx, http.StatusConflict, err.Error(), "InvalidStateError", "invalid_state")
+		return
+	}
+	class, message := copyErrorDetails(err)
+	respondError(ctx, class.status, message, class.errorType, class.code)
 }

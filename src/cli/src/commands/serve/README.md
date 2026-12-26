@@ -309,10 +309,8 @@ the usual safeguards for untrusted archives.
 | GET    | `/v1/metrics`                       | `metrics::runtime_metrics`| Runtime-wide counters     |
 | GET    | `/v1/boxes/{box_id}/metrics`        | `metrics::box_metrics`   | Per-box metrics + boot timing |
 
-Serving per-box metrics boots a box that is not running, and a scrape is not
-counted as use — so on a box with an AutoStop deadline it would only be stopped
-again on the next tick. `box_metrics` answers 409 rather than start that cycle.
-A box with no deadline still boots on scrape, as it always has.
+Per-box metrics are read-only and never start a box or count as activity.
+`box_metrics` answers `409 Conflict` for any box whose status is not `Running`.
 
 ### Snapshots
 

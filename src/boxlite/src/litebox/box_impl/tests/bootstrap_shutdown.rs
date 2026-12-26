@@ -236,6 +236,13 @@ impl boxlite_shared::Guest for BootstrapRegressionGuest {
     ) -> Result<Response<boxlite_shared::ResizeFilesystemResponse>, Status> {
         Err(Status::unimplemented("not used"))
     }
+
+    async fn get_metrics(
+        &self,
+        _: Request<boxlite_shared::GetMetricsRequest>,
+    ) -> Result<Response<boxlite_shared::GetMetricsResponse>, Status> {
+        Err(Status::unimplemented("not used"))
+    }
 }
 
 #[tonic::async_trait]

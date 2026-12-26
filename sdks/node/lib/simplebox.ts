@@ -1090,13 +1090,19 @@ export class SimpleBox {
   }
 
   /**
-   * Get box metrics (CPU, memory, network stats, etc.).
+   * Get box metrics (CPU, memory, disk, network stats, etc.).
+   *
+   * Never implicitly starts a box that has not been started yet.
    *
    * @returns Promise resolving to box metrics
    */
   async metrics() {
-    const box = await this._ensureBox();
-    return box.metrics();
+    if (!this._box) {
+      throw new Error(
+        "Box not started. Call exec() or start the box before querying metrics.",
+      );
+    }
+    return this._box.metrics();
   }
 
   /** Prepare a one-shot tunnel to a TCP service inside this box. */

@@ -739,6 +739,9 @@ typedef struct CBoxMetrics {
   int64_t network_bytes_received;
   int network_tcp_connections;
   int network_tcp_errors;
+  int64_t memory_total_bytes;
+  int64_t disk_used_bytes;
+  int64_t disk_total_bytes;
 } CBoxMetrics;
 
 // Per-box metrics completion.

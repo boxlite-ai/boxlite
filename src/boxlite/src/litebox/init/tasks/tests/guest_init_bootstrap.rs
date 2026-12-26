@@ -94,6 +94,13 @@ impl boxlite_shared::Guest for LegacyStartGuest {
     ) -> Result<tonic::Response<boxlite_shared::ResizeFilesystemResponse>, tonic::Status> {
         self.inner.resize_filesystem(request).await
     }
+
+    async fn get_metrics(
+        &self,
+        request: tonic::Request<boxlite_shared::GetMetricsRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::GetMetricsResponse>, tonic::Status> {
+        self.inner.get_metrics(request).await
+    }
 }
 
 #[tonic::async_trait]
@@ -322,6 +329,13 @@ impl boxlite_shared::Guest for HangingPingGuest {
         request: tonic::Request<boxlite_shared::ResizeFilesystemRequest>,
     ) -> Result<tonic::Response<boxlite_shared::ResizeFilesystemResponse>, tonic::Status> {
         self.inner.resize_filesystem(request).await
+    }
+
+    async fn get_metrics(
+        &self,
+        request: tonic::Request<boxlite_shared::GetMetricsRequest>,
+    ) -> Result<tonic::Response<boxlite_shared::GetMetricsResponse>, tonic::Status> {
+        self.inner.get_metrics(request).await
     }
 }
 

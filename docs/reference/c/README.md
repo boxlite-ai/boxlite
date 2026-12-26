@@ -1461,12 +1461,15 @@ BoxliteErrorCode boxlite_runtime_metrics(
 
 #### boxlite_box_metrics
 
-Get per-box metrics.
+Get per-box metrics, including guest memory capacity
+(`memory_total_bytes`) and Disk rootfs usage (`disk_used_bytes`,
+`disk_total_bytes`). Unavailable readings are reported as `0`.
 
 ```c
 BoxliteErrorCode boxlite_box_metrics(
     CBoxHandle* handle,
-    CBoxMetrics* out_metrics,
+    CBoxMetricsCb cb,
+    void* user_data,
     CBoxliteError* out_error
 );
 ```
