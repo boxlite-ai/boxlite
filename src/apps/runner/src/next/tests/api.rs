@@ -39,11 +39,11 @@ impl ApiMock {
         page
     }
 
-    async fn execute(&self, op: OperationSubmission, expected: Resources) -> ExecutionResult {
+    async fn queue(&self, op: OperationSubmission) {
         let A::Submit(reply) = self
             .rpc(Q::Submit(SubmitRequest {
                 target_runner_process_id: self.process(),
-                items: vec![op.clone()],
+                items: vec![op],
                 ..Default::default()
             }))
             .await
@@ -51,6 +51,10 @@ impl ApiMock {
             panic!("expected submit response")
         };
         assert_eq!(reply.outcomes, [SubmitOutcome::Queued as i32]);
+    }
+
+    async fn execute(&self, op: OperationSubmission, expected: Resources) -> ExecutionResult {
+        self.queue(op.clone()).await;
         let seq = self.peer.ack.load(Ordering::SeqCst) + 1;
         let occupy = matches!(op.kind(), Kind::Create | Kind::Start);
         let mut accepted = false;
@@ -329,6 +333,127 @@ async fn exercise(dir: &TempDir, peer: Arc<Peer>, native: Option<(PathBuf, PathB
 }
 
 #[tokio::test]
+async fn destroy_epoch_after_restart() {
+    check_destroy_epoch(false).await;
+}
+
+#[tokio::test]
+async fn destroy_epoch_with_residual_disk() {
+    check_destroy_epoch(true).await;
+}
+
+async fn check_destroy_epoch(residual: bool) {
+    let dir = TempDir::new().unwrap();
+    let peer = Arc::new(Peer::default());
+    let runner = open(cfg(&dir), &peer).await;
+    let server = runner.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let api = ApiMock {
+        client: DispatchClient::new(server.addr(), Default::default()).unwrap(),
+        registration: peer.registrations.lock().unwrap()[0].clone(),
+        peer: peer.clone(),
+    };
+    let create = create("box");
+    let all = create.reserved.unwrap();
+    let compute = Resources {
+        disk_bytes: 0,
+        ..all
+    };
+    let first = api.execute(create, all).await;
+    api.execute(target("box", Kind::Stop, 2, 1), compute).await;
+    let second = api.execute(target("box", Kind::Start, 3, 1), compute).await;
+    assert_eq!(first.instance_id, second.instance_id);
+    assert_eq!((second.box_version, second.run_epoch), (3, 2));
+
+    let version = if residual {
+        peer.remaining_disk.store(true, Ordering::SeqCst);
+        let partial = run(&runner, target("box", Kind::Destroy, 4, 2)).await;
+        assert_eq!(partial.released, Some(compute));
+        assert_eq!(
+            partial.residual.unwrap().retained_disk_bytes,
+            all.disk_bytes
+        );
+        5
+    } else {
+        4
+    };
+    let before = inventory(&runner).await;
+    assert_eq!(before[0].cleanup_pending, residual);
+    let stats = runner.progress();
+    let db = rusqlite::Connection::open(&runner.0.cfg.journal).unwrap();
+    let journal = || {
+        db.query_row(
+            "SELECT (SELECT box_version FROM instance), count(*) FROM cleanup_intent",
+            [],
+            |row| Ok((row.get::<_, Option<u64>>(0)?, row.get::<_, u64>(1)?)),
+        )
+        .unwrap()
+    };
+    let expected = if residual { (None, 1) } else { (Some(3), 0) };
+    assert_eq!(journal(), expected);
+    for epoch in [1, 3, cp_contracts::types::MAX_LUA] {
+        let mut wrong = target("box", Kind::Destroy, version, epoch);
+        wrong.operation_id = format!("wrong-{epoch}");
+        api.queue(wrong.clone()).await;
+        let receipt = api.poll(None).await.receipts.pop().unwrap();
+        assert_eq!(receipt.outcome(), AdmissionOutcome::Rejected, "{receipt:?}");
+        assert_eq!(receipt.reason(), Reject::VersionMismatch);
+        assert_eq!(
+            status(&runner, &wrong).await,
+            OperationProgressState::NotFound
+        );
+    }
+    assert_eq!(inventory(&runner).await, before);
+    assert_eq!(journal(), expected);
+    assert_eq!(runner.progress().event_seq, stats.event_seq);
+    assert_eq!(runner.progress().allocated, stats.allocated);
+    assert_eq!(peer.removes.load(Ordering::SeqCst), usize::from(residual));
+    if !residual {
+        let vm = peer.instances.lock().unwrap()["box"].clone();
+        assert!(matches!(vm.info().await.unwrap(), Observation::Running(_)));
+    }
+
+    peer.remaining_disk.store(false, Ordering::SeqCst);
+    let current = target("box", Kind::Destroy, version, 2);
+    let result = run(&runner, current.clone()).await;
+    assert_eq!(result.outcome(), ExecutionOutcome::Succeeded);
+    assert_eq!(result.released, Some(stats.allocated));
+    api.queue(current).await;
+    assert_eq!(
+        api.poll(None).await.receipts[0].outcome(),
+        AdmissionOutcome::Duplicate
+    );
+    assert_eq!(runner.progress().event_seq, stats.event_seq + 1);
+    assert_eq!(runner.progress().allocated, Resources::default());
+    assert_eq!(peer.removes.load(Ordering::SeqCst), 1);
+    assert!(inventory(&runner).await.is_empty());
+    runner.shutdown().await;
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn destroy_epoch_must_be_in_range() {
+    let dir = TempDir::new().unwrap();
+    let runner = open(cfg(&dir), &Arc::new(Peer::default())).await;
+    let A::Submit(reply) = call(
+        &runner.session(),
+        Q::Submit(SubmitRequest {
+            target_runner_process_id: runner.process_id().into(),
+            items: vec![
+                target("zero", Kind::Destroy, 2, 0),
+                target("large", Kind::Destroy, 2, cp_contracts::types::MAX_LUA + 1),
+            ],
+            ..Default::default()
+        }),
+    )
+    .await
+    else {
+        panic!("expected submit response")
+    };
+    assert_eq!(reply.outcomes, [SubmitOutcome::Malformed as i32; 2]);
+    runner.shutdown().await;
+}
+
+#[tokio::test]
 async fn reconnect_finds_unconfirmed_work_without_resubmitting() {
     let dir = TempDir::new().unwrap();
     let peer = Arc::new(Peer::default());
@@ -354,17 +479,7 @@ async fn reconnect_finds_unconfirmed_work_without_resubmitting() {
         peer: peer.clone(),
     };
     let item = create("interrupted");
-    let A::Submit(sent) = api
-        .rpc(Q::Submit(SubmitRequest {
-            target_runner_process_id: api.process(),
-            items: vec![item.clone()],
-            ..Default::default()
-        }))
-        .await
-    else {
-        panic!()
-    };
-    assert_eq!(sent.outcomes, [SubmitOutcome::Queued as i32]);
+    api.queue(item.clone()).await;
     wait_for(|| peer.starts.load(Ordering::SeqCst) == 1).await;
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
