@@ -8,7 +8,9 @@ use cp_contracts::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub(crate) const BUCKETS: &[u8] = b"0123456789abcdef";
+pub(crate) const BUCKETS: [&str; 16] = [
+    "00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15",
+];
 pub(crate) const QUEUE_FULL: ApiError = ApiError::new(429, "queue_full");
 pub(crate) const NO_CAPACITY: ApiError = ApiError::new(503, "no_capacity");
 
@@ -179,10 +181,27 @@ impl Operation {
 #[derive(Clone)]
 pub(crate) struct OperationStore(pub Cache);
 
-fn bucket(id: &str) -> ResultOf<&str> {
-    id.get(..1)
-        .filter(|s| BUCKETS.contains(&s.as_bytes()[0]))
-        .ok_or(INVALID)
+// A Create and its Box lookup share the same hex prefix. Both use the
+// two-digit decimal slice that the Autoscaler scans.
+fn bucket(id: &str) -> ResultOf<&'static str> {
+    let &prefix = id.as_bytes().first().ok_or(INVALID)?;
+    let index = match prefix {
+        b'0'..=b'9' => prefix - b'0',
+        b'a'..=b'f' => prefix - b'a' + 10,
+        _ => return Err(INVALID),
+    };
+    Ok(BUCKETS[usize::from(index)])
+}
+
+#[test]
+fn operation_buckets_match_the_autoscaler_slice_names() {
+    for (index, prefix) in "0123456789abcdef".chars().enumerate() {
+        let id = format!("{prefix}123456789ab");
+        assert_eq!(bucket(&id).unwrap(), format!("{index:02}"));
+    }
+    for id in ["", "g0", "A0", "é0"] {
+        assert!(bucket(id).is_err());
+    }
 }
 
 impl OperationStore {

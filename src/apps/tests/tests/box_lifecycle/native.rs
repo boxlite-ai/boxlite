@@ -22,10 +22,6 @@ fn source(rig: &Rig) -> Source<'_> {
     }
 }
 
-fn queue_slices() -> Vec<String> {
-    (0..16).map(|i| format!("{i:x}")).collect()
-}
-
 // Read the three production hashes using the same Pod UID as the API.
 async fn observe(rig: &Rig, ready: impl Fn(&Sample) -> bool) -> Test<Sample> {
     let source = source(rig);
@@ -291,7 +287,7 @@ async fn autoscaler_counts_a_live_api_waiter_once_and_observes_its_departure() -
     let org = &rig.inventory.org;
     let key = Uuid::new_v4().to_string();
     let id = operation_id(org, "owner", Some(&key))?;
-    let slice = &id[..1];
+    let slice = &operation_slice(&id);
     let limit = queue::grant(&rig, slice, 0).await?;
     let request = || rig.post("").header("Idempotency-Key", &key).json(&spec);
     let waiting = tokio::spawn(response(request(), 201));
@@ -428,7 +424,7 @@ async fn autoscaler_counts_a_requeued_create_after_a_lost_reservation() -> Test 
     .await?;
     let key = Uuid::new_v4().to_string();
     let id = operation_id(&rig.inventory.org, "owner", Some(&key))?;
-    let slice = &id[..1];
+    let slice = &operation_slice(&id);
     let limit = queue::grant(&rig, slice, 0).await?;
     grant_one_remaining_box(&rig, slice).await?;
     let listener = TcpListener::bind(support::LOCAL).await?;
