@@ -106,7 +106,8 @@ async fn requeue(fault: Fault) -> Test {
     let listener = TcpListener::bind(support::LOCAL).await?;
     let proxy = format!("redis://{}", listener.local_addr()?);
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut hit = Some(tx);
+    let (release, ready) = tokio::sync::oneshot::channel();
+    let mut hit = Some((tx, ready));
     let mut db = rig.redis.clone();
     let (ranked, selected) = tokio::sync::oneshot::channel();
     let (resume, paused) = tokio::sync::oneshot::channel();
@@ -129,9 +130,12 @@ async fn requeue(fault: Fault) -> Test {
         }
         if op["phase"] == "Waiting"
             && op["attempt"].as_u64().unwrap_or(0) > 0
-            && let Some(signal) = hit.take()
+            && let Some((signal, ready)) = hit.take()
         {
             let _ = signal.send(());
+            if matches!(fault, Fault::PeerFinished) {
+                ready.await?;
+            }
             return Ok(!matches!(fault, Fault::Disconnect));
         }
         if matches!(fault, Fault::PeerFinished) && op["phase"] == "Done" {
@@ -178,8 +182,13 @@ async fn requeue(fault: Fault) -> Test {
     .await?;
     let id = winner["box_id"].as_str().unwrap();
     resume.send(()).unwrap();
-    let first = first.await??;
     tokio::time::timeout(Duration::from_secs(2), rx).await??;
+    if matches!(fault, Fault::PeerFinished) {
+        // Cancel the origin's reconciler before it can claim the rejection.
+        // Let the HTTP request and draining tasks keep using the same proxy.
+        tokio::join!(biased; api.shutdown(), async { release.send(()).unwrap() });
+    }
+    let first = first.await??;
     if matches!(fault, Fault::PeerFinished) {
         assert!(tokio::time::timeout(Duration::from_secs(1), observed).await??);
     }
