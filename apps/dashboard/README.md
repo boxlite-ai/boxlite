@@ -2409,25 +2409,25 @@ Each agent runs in its own Box.
 
 ### Server endpoints
 
-Besides the hosted agent routes above, the page uses the API's [agent start routes](../api/README.md#agent-starts) and
-[agent account routes](../api/README.md#agent-accounts). Keep the switch off outside development, because the page
-cannot connect an account yet:
-
-- It does not send the key that `POST /agent-accounts/openai/connect` requires.
-- It does not finish a ChatGPT sign-in through `POST /agent-accounts/chatgpt/complete`.
+The page reads the hosted agent routes above and these. [Agent accounts](../api/README.md#agent-accounts) and
+[Agent starts](../api/README.md#agent-starts) describe how the API answers them.
 
 | Route under `/v1/{organizationId}` | Use |
 | --- | --- |
+| `GET /agent-accounts` | The person's own accounts, their state and their models |
+| `POST /agent-accounts/{provider}/connect` | Saves the `key` it is given, or answers with a sign-in address |
+| `POST /agent-accounts/chatgpt/complete` | Finishes the sign-in when ChatGPT sends the person back to **Agent accounts** |
+| `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | **Test** and **Remove** |
 | `POST /agent-starts`, `GET /agent-starts/{id}` | Start an agent, then follow its phase until `done` or `error` |
-| `GET /agent-accounts` | List your own accounts and the models that each one offers |
-| `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | Test or remove an account |
 
-The Dashboard never receives an account's token. The person signs in on the provider's own page.
+The Dashboard never receives an account's token. The person signs in on the provider's own page, or enters a key
+that the page sends once and does not keep.
 
-After a reconnect the page also calls `POST /boxes/{boxId}/agent-account`, which the API does not have. The agent does not
-need it: the [relay](../api/README.md#agent-model-relay) uses the reconnected account at once.
+How the page reads `GET /agents`:
 
-`GET /agents` returns `account` only to the person who started the agent, so nobody else is asked to sign in for it.
+- **`account`:** only the person who started the agent gets it. Without it the page never asks for a sign-in.
+- **After a new sign-in:** a running agent works again without a change to its Box.
+- **`key_revoked`:** when it is `true`, the agent has lost its account for good, so the page offers a new agent.
 
 ### Radix versions
 

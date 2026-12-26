@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
-import { act } from 'react'
+import { act, Fragment, StrictMode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import axios from 'axios'
 import { delay, http, HttpResponse } from 'msw'
 import { setupServer } from 'msw/node'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { BoxliteError } from '@/api/errors'
 import { RoutePath } from '@/enums/RoutePath'
@@ -78,21 +78,30 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
-async function open(path: string) {
+let where = () => ''
+function Address() {
+  const { pathname, search } = useLocation()
+  where = () => pathname + search
+  return null
+}
+async function open(path: string, Mode: typeof StrictMode = Fragment) {
   client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
   root = createRoot(document.body.appendChild(document.createElement('div')))
   await act(async () =>
     root.render(
-      <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={[path]}>
-          <Routes>
-            <Route path={RoutePath.AGENTS} element={<Agents />} />
-            <Route path={RoutePath.AGENT_ACCOUNTS} element={<Accounts />} />
-            <Route path={RoutePath.AGENT_START} element={<Agent />} />
-            <Route path={RoutePath.AGENT_DETAILS} element={<Agent />} />
-          </Routes>
-        </MemoryRouter>
-      </QueryClientProvider>,
+      <Mode>
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={[path]}>
+            <Address />
+            <Routes>
+              <Route path={RoutePath.AGENTS} element={<Agents />} />
+              <Route path={RoutePath.AGENT_ACCOUNTS} element={<Accounts />} />
+              <Route path={RoutePath.AGENT_START} element={<Agent />} />
+              <Route path={RoutePath.AGENT_DETAILS} element={<Agent />} />
+            </Routes>
+          </MemoryRouter>
+        </QueryClientProvider>
+      </Mode>,
     ),
   )
 }
@@ -382,6 +391,36 @@ it('shows what an agent wrote without running or loading any of it', async () =>
   expect(window).not.toHaveProperty('hacked')
 })
 
+it.each([
+  ['the answer got lost', () => HttpResponse.error(), true],
+  ['a gateway gave up', () => new HttpResponse(null, { status: 504 }), true],
+  ['the server refused', () => HttpResponse.json({ message: 'No room' }, { status: 409 }), false],
+])('starts one agent for one request when %s and the person tries again', async (_, answer, same) => {
+  const keys: (string | null)[] = []
+  server.use(
+    http.post(url('/agent-starts'), ({ request }) => {
+      keys.push(request.headers.get('Idempotency-Key'))
+      return answer()
+    }),
+  )
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Account: ChatGPT')).toBeTruthy())
+  await type('Task', 'Add docs')
+  for (const count of [1, 2]) {
+    await click('Start')
+    await until(() => expect(keys).toHaveLength(count))
+    await until(() => expect(button('Start')).toHaveProperty('disabled', false))
+    await sees(same ? 'No answer from the server. Press Start again.' : 'status code 409')
+  }
+  // Another task is another start, whatever became of the last one.
+  await type('Task', 'Add tests')
+  await click('Start')
+  await until(() => expect(keys).toHaveLength(3))
+  expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/)
+  expect(keys[1] === keys[0]).toBe(same)
+  expect(keys[2]).not.toBe(keys[1])
+})
+
 it('keeps the task when the server cannot start agents yet', async () => {
   server.use(http.post(url('/agent-starts'), () => HttpResponse.json({ message: 'Not Found' }, { status: 404 })))
   await open(RoutePath.AGENTS)
@@ -412,6 +451,7 @@ function serveAgent({
   requests = [] as object[],
   queue = [] as object[],
   account = undefined as string | undefined,
+  revoked = false,
   provider = 'opencode',
 }) {
   const asked: [string, unknown][] = []
@@ -427,6 +467,7 @@ function serveAgent({
             provider,
             title: 'Docs',
             account,
+            key_revoked: revoked,
           },
         ],
       }),
@@ -779,6 +820,32 @@ it('loads earlier messages above the ones already shown', async () => {
   expect(button('Show earlier messages')).toBeUndefined()
 })
 
+it('keeps the reply on the page while it connects again after an approval', async () => {
+  serveAgent({ provider: 'codex' })
+  const request = { id: 'per_1', kind: { type: 'permission', tool: 'shell', arguments: { resources: ['git push'] } } }
+  let requests: object[] = []
+  let connections = 0
+  server.use(
+    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json({ id: 't', status: 'running', requests })),
+    http.get(url('/boxes/b/agents/a/events'), async () => {
+      if (connections++) await delay('infinite')
+      const data = JSON.stringify({ kind: 'item/agentMessage/delta', data: { itemId: 'm', delta: 'Half a reply' } })
+      return new HttpResponse(
+        new ReadableStream({ start: (out) => out.enqueue(new TextEncoder().encode(`data: ${data}\n\n`)) }),
+      )
+    }),
+  )
+  await open(AGENT)
+  await sees('Half a reply')
+  requests = [request]
+  await act(async () => void client.invalidateQueries())
+  await sees('git push')
+  requests = []
+  await act(async () => void client.invalidateQueries())
+  await until(() => expect(connections).toBe(2))
+  expect(page()).toContain('Half a reply')
+})
+
 it('does not show the text of a stopped turn as the reply to the next message', async () => {
   serveAgent({ provider: 'codex' })
   let status = 'running'
@@ -897,57 +964,109 @@ function expireAccount() {
   )
 }
 
-it('gives a running agent the renewed sign-in', async () => {
+it('carries on once the account of an agent works again, without touching its Box', async () => {
   const asked = serveAgent({ account: 'chatgpt' })
   expireAccount()
   await open(AGENT)
   await click('Sign in')
   await sees('Connected.')
-  expect(asked).toEqual([])
   await act(() => delay(1200))
-  await until(() => expect(asked).toEqual([['/agent-account', { provider: 'chatgpt' }]]))
+  await until(() => expect(page()).not.toContain('sign-in expired'))
+  expect(asked).toEqual([])
 })
 
-it('shows what went wrong last, and still offers to give the Box the renewed sign-in', async () => {
-  serveAgent({ account: 'chatgpt' })
-  expireAccount()
-  let answer = () => new HttpResponse(null, { status: 409 })
+// The API deletes the key of an agent for good, so a new sign-in cannot help it.
+it.each([
+  ['whose account was removed', { account: 'openai' }, 'none'],
+  ['whose account was removed and connected again', { account: 'openai', revoked: true }, 'connected'],
+  ['of a teammate, which lost its key', { revoked: true }, 'connected'],
+])('offers a new agent instead of an agent %s', async (_, agent, status) => {
+  serveAgent({ ...agent, status: 'completed' })
+  const items = [{ provider: 'openai', status, models: {} }]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(AGENT)
+  await sees('This agent can no longer use its account. Start a new agent to carry on.')
+  expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull()
+  expect(button('Connect')).toBeUndefined()
+  expect(
+    [...document.querySelectorAll('a')].find((link) => link.textContent === 'New agent')?.getAttribute('href'),
+  ).toBe(RoutePath.AGENTS)
+})
+
+it('can still stop an agent that lost its key while it works', async () => {
+  const asked = serveAgent({ revoked: true })
+  await open(AGENT)
+  await sees('This agent can no longer use its account.')
+  await click('Stop')
+  await until(() => expect(asked).toEqual([['/agents/a/turns/t/interrupt', undefined]]))
+})
+
+it('does not say that a message wakes a Box whose agent lost its key', async () => {
+  serveAgent({ revoked: true, box: 'stopped' })
+  await open(AGENT)
+  await sees('This Box is asleep. Wake it to see its files.')
+  expect(page()).not.toContain('A message wakes it')
+})
+
+const PLAN = 'A ChatGPT plan works only in an organization where you are the only member.'
+it('says why an account cannot be used here, and can still remove it', async () => {
+  serveAgent({ account: 'chatgpt', status: 'completed' })
+  const items = [
+    { provider: 'chatgpt', status: 'unavailable', message: PLAN, connected_at: '2026-12-01T09:00:00Z', models: {} },
+    { provider: 'claude', status: 'unavailable', models: {} },
+  ]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await sees(PLAN)
+  await sees('Not available yet')
+  expect(button('Test ChatGPT subscription')).toBeUndefined()
+  expect(button('Remove ChatGPT subscription')).toBeTruthy()
+  expect(button('Remove Claude subscription')).toBeUndefined()
+})
+
+it('says why the account of an agent stopped working', async () => {
+  serveAgent({ account: 'chatgpt', status: 'failed' })
+  const items = [{ provider: 'chatgpt', status: 'unavailable', message: PLAN, models: {} }]
+  server.use(http.get(url('/agent-accounts'), () => HttpResponse.json({ items })))
+  await open(AGENT)
+  await sees(PLAN)
+})
+
+it('does not count agents that lost their key as using the account', async () => {
+  serveAgent({ account: 'chatgpt', revoked: true })
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await sees('No agents yet')
+})
+
+it('notices that the account was removed elsewhere once a turn fails', async () => {
+  let status = 'connected'
+  serveAgent({ account: 'openai' })
   server.use(
-    http.post(url('/boxes/b/agent-account'), () => new HttpResponse(null, { status: 503 })),
-    http.post(url('/boxes/b/agents/a/turns/t/interrupt'), () => answer()),
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [{ provider: 'openai', status, models: {} }] })),
   )
   await open(AGENT)
-  await click('Sign in')
-  await sees('Connected.')
-  await act(() => delay(1200))
-  await sees('status code 503')
-  await click('Stop')
-  await sees('status code 409')
-  expect(button('Try again')).toBeUndefined()
-  answer = () => new HttpResponse(null, { status: 204 })
-  await click('Stop')
-  await sees('status code 503')
-  expect(button('Try again')).toBeTruthy()
+  await until(() => expect(button('Stop')).toBeTruthy())
+  await until(() => expect(client.isFetching({ queryKey: ['agent-accounts'] })).toBe(0))
+  status = 'none'
+  serveAgent({ account: 'openai', status: 'failed' })
+  await act(() => client.refetchQueries({ queryKey: ['agent'] }))
+  await sees('This agent can no longer use its account.')
 }, 10_000)
 
-it('offers to give the renewed sign-in to the Box again when that failed', async () => {
-  const asked = serveAgent({ account: 'chatgpt' })
-  expireAccount()
+it('does not say how many agents use an account before it knows', async () => {
+  const list = Promise.withResolvers<void>()
   server.use(
-    http.post(url('/boxes/b/agent-account'), () => HttpResponse.json({}, { status: 503 }), {
-      once: true,
+    http.get(url('/agents'), async () => {
+      await list.promise
+      return HttpResponse.json({ items: [] })
     }),
   )
-  await open(AGENT)
-  await click('Sign in')
-  await sees('Connected.')
-  await act(() => delay(1200))
-  await sees('Request failed')
-  expect(button('Sign in')).toBeUndefined()
-  await click('Try again')
-  await until(() => expect(asked).toEqual([['/agent-account', { provider: 'chatgpt' }]]))
-  await until(() => expect(page()).not.toContain('Request failed'))
-}, 10_000)
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await sees('Connected ')
+  expect(page()).not.toContain('No agents yet')
+  list.resolve()
+  await sees('No agents yet')
+})
 
 it('asks for no sign-in when the server does not name the account, as for an agent of a teammate', async () => {
   serveAgent({})
@@ -1030,9 +1149,83 @@ it('tests and removes an account, and says which are not available', async () =>
   await click('Test ChatGPT subscription')
   await sees('Works')
   await click('Remove ChatGPT subscription')
-  await sees('New agents cannot use it')
+  await sees('Agents that use it stop for good.')
   await click('Remove')
   await until(() => expect(button('Connect ChatGPT subscription')).toBeTruthy())
+})
+
+it('says so when the provider did not confirm the end of a removed sign-in', async () => {
+  server.use(http.delete(url('/agent-accounts/chatgpt'), () => HttpResponse.json({ revoked: false })))
+  let status = 'connected'
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [{ provider: 'chatgpt', status, models: {} }] })),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Remove ChatGPT subscription')
+  status = 'none'
+  await click('Remove')
+  await sees('ChatGPT did not confirm it')
+})
+
+it('connects an API key, and keeps it out of everything but that one request', async () => {
+  const keys: unknown[] = []
+  let status = 'none'
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items: [{ provider: 'openai', status, models: {} }] })),
+    http.post(url('/agent-accounts/openai/connect'), async ({ request }) => {
+      keys.push(await request.json())
+      if (keys.length === 1) return HttpResponse.json({ message: 'OpenAI did not accept this key.' }, { status: 400 })
+      status = 'connected'
+      return HttpResponse.json({})
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Connect OpenAI API key')
+  await sees('messages to your agents spend on it')
+  const input = document.querySelector<HTMLInputElement>('input[type="password"]')
+  if (!input) throw Error('No field for the key')
+  const enter = (text: string) =>
+    act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, text)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  expect(button('Connect')).toHaveProperty('disabled', true)
+  await enter('sk-wrong')
+  await click('Connect')
+  await sees('status code 400')
+  await enter(' sk-secret ')
+  expect(document.querySelector('[role="alert"]')).toBeNull()
+  await click('Connect')
+  await sees('Connected.')
+  expect(keys).toEqual([{ key: 'sk-wrong' }, { key: 'sk-secret' }])
+  const kept = JSON.stringify([
+    { ...localStorage },
+    { ...sessionStorage },
+    client
+      .getQueryCache()
+      .getAll()
+      .map((q) => q.state),
+  ])
+  expect(kept).not.toContain('sk-secret')
+})
+
+it('finishes a ChatGPT sign-in once, in the organization it began in', async () => {
+  const finished: unknown[] = []
+  server.use(
+    http.post('http://agents.test/v1/:org/agent-accounts/chatgpt/complete', async ({ params, request }) => {
+      finished.push([params.org, await request.json()])
+      return HttpResponse.json({})
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS + '?code=c1&state=org-2.random&client_id=app', StrictMode)
+  await sees('ChatGPT is connected. You can close this tab.')
+  expect(finished).toEqual([['org-2', { code: 'c1', state: 'org-2.random', client_id: 'app' }]])
+  expect(where()).toBe(RoutePath.AGENT_ACCOUNTS)
+})
+
+it('says so when a ChatGPT sign-in was refused, and sends nothing', async () => {
+  await open(RoutePath.AGENT_ACCOUNTS + '?error=access_denied&state=org-1.random', StrictMode)
+  await sees('ChatGPT was not connected.')
 })
 
 it('does not say that a new sign-in works because the last one did', async () => {

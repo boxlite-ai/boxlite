@@ -15,6 +15,8 @@ export type AgentEntry = {
   /** Set only for the person who started the agent, so nobody is asked to sign in to the agent of someone else. */
   account?: string | null
   repository?: string | null
+  /** The agent can never use an account again, even one that is connected again. */
+  key_revoked?: boolean
 }
 export type AgentRequest = {
   id: string
@@ -34,6 +36,8 @@ export type AgentAccount = {
   provider: string
   name?: string
   status: 'connected' | 'expired' | 'none' | 'unavailable'
+  /** Why a connected account cannot be used here. Without it, `unavailable` means not offered yet. */
+  message?: string
   connected_at?: string
   expires_at?: string
   /** What each agent can run with this account. Agents name the same model differently. */
@@ -43,11 +47,13 @@ export type AgentStart = {
   id: string
   task: string
   agent: string
-  phase: 'box' | 'install' | 'account' | 'repository' | 'agent' | 'done'
+  phase: 'box' | 'install' | 'repository' | 'agent' | 'done'
   error?: string
   box_id?: string
   agent_id?: string
 }
+/** What the provider's sign-in page sends back through the browser. */
+export type SignInAnswer = { code: string; state: string; client_id: string }
 export type StartInput = { task: string; agent: string; account: string; model: string; repository?: string }
 
 export type AgentStatus = 'needs_input' | 'working' | 'idle' | 'failed'
@@ -66,6 +72,13 @@ export function agentStatus(boxState: string, turn?: AgentTurn): { status: Agent
   return { status: turn?.status === 'failed' ? 'failed' : 'idle' }
 }
 
+/** Whether nobody can tell if the server did what it was asked: it is still at it, or its answer got lost. */
+export const isUnanswered = (error: unknown) =>
+  !(error instanceof BoxliteError) ||
+  !error.statusCode ||
+  [502, 504].includes(error.statusCode) ||
+  error.code === 'idempotency_in_progress'
+
 const segment = encodeURIComponent
 
 export function agentsApi(http: AxiosInstance, org: string) {
@@ -74,7 +87,8 @@ export function agentsApi(http: AxiosInstance, org: string) {
   const agent = (boxId: string, id: string) => `${box(boxId)}/agents/${segment(id)}`
   const get = async <T>(url: string, signal?: AbortSignal, params?: object) =>
     (await http.get<T>(url, { signal, params })).data
-  const post = async <T>(url: string, body?: object) => (await http.post<T>(url, body)).data
+  const post = async <T>(url: string, body?: object, headers?: Record<string, string>) =>
+    (await http.post<T>(url, body, { headers })).data
 
   return {
     list: async (signal?: AbortSignal) => (await get<{ items: AgentEntry[] }>(base + '/agents', signal)).items,
@@ -113,11 +127,18 @@ export function agentsApi(http: AxiosInstance, org: string) {
       (await get<{ items: AgentAccount[] }>(base + '/agent-accounts', signal)).items,
     connect: (provider: string) =>
       post<{ url: string; code?: string }>(`${base}/agent-accounts/${segment(provider)}/connect`),
+    connectKey: (provider: string, key: string) => post(`${base}/agent-accounts/${segment(provider)}/connect`, { key }),
+    /** The state starts with the organization the sign-in began in, which this tab may not have selected. */
+    finishSignIn: (provider: string, answer: SignInAnswer) =>
+      post(`/v1/${segment(answer.state.split('.')[0])}/agent-accounts/${segment(provider)}/complete`, answer),
     test: (provider: string) => post(`${base}/agent-accounts/${segment(provider)}/test`),
-    disconnect: (provider: string) => http.delete(`${base}/agent-accounts/${segment(provider)}`),
-    renew: (boxId: string, provider: string) => post(`${box(boxId)}/agent-account`, { provider }),
+    /** `revoked` is false when the provider did not confirm that the session ended. */
+    disconnect: async (provider: string) =>
+      (await http.delete<{ revoked?: boolean }>(`${base}/agent-accounts/${segment(provider)}`)).data,
 
-    start: (input: StartInput) => post<{ id: string }>(base + '/agent-starts', input),
+    /** The server answers a repeated `key` with the start it already made. */
+    start: (input: StartInput, key: string) =>
+      post<{ id: string }>(base + '/agent-starts', input, { 'Idempotency-Key': key }),
     starting: (id: string, signal?: AbortSignal) => get<AgentStart>(`${base}/agent-starts/${segment(id)}`, signal),
 
     wake: (boxId: string) => post(box(boxId) + '/start'),

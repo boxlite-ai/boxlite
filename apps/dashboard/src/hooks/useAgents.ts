@@ -108,6 +108,8 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
   const texts = live.texts.length || kept.turn !== current ? live.texts : kept.texts
   /** Call before a message is sent to an agent that is not working. */
   const expectReply = () => {
+    // Text of the turn before must not look like the reply to the new message.
+    setLive(NOTHING_LIVE)
     setKept({ turn: '', texts: [] })
     opensBeforeReply.current = true
     setTurnBefore(current)
@@ -137,8 +139,6 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
   }, [active, enabled, cache, key])
   useEffect(() => {
     if (!listening) return
-    // Text of the turn before must not look like the reply to a new message.
-    setLive(NOTHING_LIVE)
     const stop = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     let reading = false

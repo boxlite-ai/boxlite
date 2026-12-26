@@ -1,8 +1,8 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
-import { useState, type ComponentType, type ReactNode } from 'react'
+import { useRef, useState, type ComponentType, type ReactNode } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { generatePath, Link, useLocation, useNavigate } from 'react-router-dom'
-import type { AgentAccount, StartInput } from '@/api/agents'
+import { isUnanswered, type AgentAccount, type StartInput } from '@/api/agents'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -172,12 +172,21 @@ export function AgentPrompt() {
   const ready = account?.status === 'connected'
   const unlisted = ready && !models.length
 
+  /** The start whose answer got lost. Asking for the same again repeats its key, so there is still one agent. */
+  const unanswered = useRef<{ input: string; key: string }>(undefined)
   const start = useMutation({
-    mutationFn: (input: StartInput) => api.start(input),
+    mutationFn: (choices: StartInput) => {
+      const input = JSON.stringify(choices)
+      if (unanswered.current?.input !== input) unanswered.current = { input, key: crypto.randomUUID() }
+      return api.start(choices, unanswered.current.key)
+    },
     onSuccess: ({ id }, draft) =>
       navigate(generatePath(RoutePath.AGENT_START, { startId: id }), { state: { draft } satisfies StartDraft }),
-    // The model may have been withdrawn since the list was read.
-    onError: () => void refetch(),
+    onError: (error) => {
+      if (!isUnanswered(error)) unanswered.current = undefined
+      // The model may have been withdrawn since the list was read.
+      void refetch()
+    },
   })
   const blocked = !task.trim() || !account || account.status === 'unavailable' || unlisted || start.isPending
   const begin = () =>
@@ -233,7 +242,11 @@ export function AgentPrompt() {
               value={
                 { connected: '', expired: 'Sign in to ', none: 'Connect ', unavailable: '' }[account.status] +
                 shown.short +
-                (account.status === 'unavailable' ? ' (not available yet)' : '')
+                (account.status === 'unavailable'
+                  ? account.message
+                    ? ' (not available here)'
+                    : ' (not available yet)'
+                  : '')
               }
               Icon={shown.Mark}
             >
@@ -245,7 +258,7 @@ export function AgentPrompt() {
                     on={choice === account}
                     Icon={item.Mark}
                     disabled={choice.status === 'unavailable'}
-                    note={accountNote[choice.status]}
+                    note={choice.message ? 'Not available here' : accountNote[choice.status]}
                     onSelect={choose(() => setPicked(choice.provider))}
                   >
                     {item.name}
@@ -275,7 +288,7 @@ export function AgentPrompt() {
       </form>
       {start.isError && (
         <p role="alert" className="mt-2 text-body text-destructive-foreground">
-          {problem(start.error)}
+          {isUnanswered(start.error) ? 'No answer from the server. Press Start again.' : problem(start.error)}
         </p>
       )}
       {(isError || unlisted) && (
