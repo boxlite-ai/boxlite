@@ -94,6 +94,7 @@ impl Access for Inventory {
 }
 
 pub struct Rig {
+    pub pod_uid: Uuid,
     pub api: Boxes,
     pub http: HttpServer,
     pub control: Server,
@@ -210,7 +211,14 @@ impl Rig {
             required_capabilities: vec!["image".into()],
             ..Default::default()
         };
-        let api = Boxes::new(cfg.clone(), db.clone(), cache.clone(), inventory.clone())?;
+        let pod_uid = Uuid::new_v4();
+        let api = Boxes::new(
+            cfg.clone(),
+            pod_uid,
+            db.clone(),
+            cache.clone(),
+            inventory.clone(),
+        )?;
         let http =
             HttpServer::bind_with_audit(LOCAL, Default::default(), api.clone(), io::sink()).await?;
         let control = api.listen(LOCAL).await?;
@@ -243,6 +251,7 @@ impl Rig {
             .timeout(Duration::from_secs(12))
             .build()?;
         let rig = Self {
+            pod_uid,
             api,
             http,
             control,
@@ -296,6 +305,7 @@ impl Rig {
     pub async fn peer(&self, cfg: Settings) -> Test<(Boxes, HttpServer)> {
         let api = Boxes::new(
             cfg,
+            Uuid::new_v4(),
             self.db.clone(),
             self.cache.clone(),
             self.inventory.clone(),

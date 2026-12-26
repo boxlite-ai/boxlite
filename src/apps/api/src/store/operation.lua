@@ -1,6 +1,7 @@
 -- All keys share the operation bucket. The box ID carries its creation bucket.
 local op, checks, creating, queue, limit = unpack(KEYS)
 local rev, pod, id, data, due, state, now, deadline, mode, timing, check = unpack(ARGV)
+local create = ARGV[12] ~= '' and cjson.decode(ARGV[12])
 if rev == '0' then
     if redis.call('exists',op) == 1 then
         if mode == 'replay' then return redis.call('hget',op,'data') end
@@ -56,7 +57,16 @@ end
 if creating ~= op and rev == '0' then redis.call('set',creating,id) end
 local previous = redis.call('hget',op,'check')
 if previous then redis.call('zrem',checks,previous) end
-redis.call('hset',op,'data',data,'rev',tonumber(rev)+1,'pod',pod,'check',check,'state',state)
+-- A page read can straddle promotion or requeue. Publish the public
+-- operation at the same revision as the index, count and recovery data.
+local fields = create or {}
+if waiting and state ~= 'wait' then
+    redis.call('hdel',op,'pod_uid','enqueued_ms','deadline_ms')
+elseif state == 'wait' and rev ~= '0' then
+    redis.call('hdel',op,'target_region_id','runner_id','hold_id')
+end
+fields.data, fields.rev, fields.pod, fields.check, fields.state = data, tonumber(rev)+1, pod, check, state
+write(op,fields)
 if state == 'done' then
     redis.call('expire',op,86400)
     if creating ~= op then redis.call('del',creating) end
