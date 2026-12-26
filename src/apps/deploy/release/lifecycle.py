@@ -227,7 +227,7 @@ def manage(ctx, verb, modules=None):
             if not fresh:
                 raise ValueError("fresh network preview requires an absent environment")
             from cpctrl.workstation import ReadOnly
-            Cloud(ReadOnly.token()).ready({"network"}, True)
+            Cloud(ReadOnly.token()).ready({"network"}, True, preview=True)
             setup(ctx, record, fresh=True)
             try:
                 cli("network", "stack", "init", "--no-select")
@@ -246,7 +246,10 @@ def manage(ctx, verb, modules=None):
                 selected.update({key} | run.prerequisites(key))
             # No backend or ticket is created if IAM or a prerequisite is missing.
             from cpctrl.workstation import ReadOnly
-            Cloud(ReadOnly.token()).ready(selected - stacks.keys(), fresh)
+            pending = {key for key in selected if key not in stacks
+                       or stacks[key]["phase"] in ("initializing", "initialized")}
+            if pending:
+                Cloud(ReadOnly.token()).ready(pending, fresh)
         cloud = setup(ctx, record, fresh)
 
         def save():
@@ -287,7 +290,7 @@ def manage(ctx, verb, modules=None):
             raise ValueError("partial network identity changed")
         changed = []
         if verb == "destroy":
-            verify_permissions(cloud.token, stacks)
+            verify_permissions(cloud.token, stacks, cleanup=True)
             record["phase"] = "destroying"
             save()
             for module in reversed(order):

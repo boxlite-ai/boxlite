@@ -33,6 +33,7 @@ class Lifecycle(TestCase):
                           CP_DATA_IMAGE=f"projects/{fixture.PROJECT}/global/images/ultra-mock-data")
         self.data, self.history, self.commands = {}, {}, []
         self.foreign = self.ambiguous = self.bad_preview = self.deny = self.bad_delete = False
+        self.missing_permissions = set()
         self.timeout = None
         self.vpc = None
         self.writes = []
@@ -40,7 +41,8 @@ class Lifecycle(TestCase):
 
     def google(self, url, token, *, method="GET", **kwargs):
         if method == "POST":
-            return {"permissions": [] if self.deny else kwargs["body"]["permissions"]}
+            return {"permissions": [] if self.deny else [
+                p for p in kwargs["body"]["permissions"] if p not in self.missing_permissions]}
         if "serviceAccounts/" in url:
             return dict(email=url.split("/")[-1])
         if "/images/" in url or "/storage/" in url:
@@ -190,10 +192,20 @@ class Lifecycle(TestCase):
         self.run_env("destroy", code=3)
         self.assertEqual(self.writes, [("up", "network")])
 
+    def test_service_peering_denial_stops_before_the_first_write(self):
+        self.missing_permissions.add("servicenetworking.services.addPeering")
+        result = self.run_env("create", "--module", "network", code=3)
+        self.assertIn("servicenetworking.services.addPeering", result["reason"])
+        self.assertFalse(self.commands)
+        self.assertFalse((self.volume / "environment.json").exists())
+        self.assertFalse(self.run_env("preview")["executable"])
+        self.assertFalse(self.writes)
+
     def test_confirmed_partial_creation_can_only_be_cleaned_up(self):
         self.timeout = "up"
         self.run_env("create", "--module", "network", code=5)
         self.history["network"]["result"] = "failed"
+        self.missing_permissions.add("servicenetworking.services.addPeering")
         self.run_env("create", "--module", "network", code=3)
         self.assertEqual(self.run_env("destroy")["changed"], ["network"])
         self.assertEqual(self.writes, [("up", "network"), ("destroy", "network")])

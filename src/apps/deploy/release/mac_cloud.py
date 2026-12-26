@@ -18,16 +18,24 @@ PERMISSIONS = {
 }
 
 
-def verify_permissions(token, modules):
+PEERING = "servicenetworking.services.addPeering"
+
+
+def verify_permissions(token, modules, *, creating=False, cleanup=False):
     requested = {"resourcemanager.projects.get"}
+    verbs = ("get", "delete") if cleanup else ("get", "create", "delete")
     for module in modules:
         for resource in PERMISSIONS[module]:
-            requested.update(f"{resource}.{op}" for op in ("get", "create", "delete"))
+            requested.update(f"{resource}.{op}" for op in verbs)
     if "network" in modules:
+        # GCP checks this separately from compute.networks.addPeering.
+        # A denied create must never prevent cleanup of a partial network.
+        if creating:
+            requested.update((PEERING, "compute.networks.addPeering",
+                              "compute.globalAddresses.createInternal", "dns.networks.bindPrivateDNSZone"))
         requested.update(("compute.networks.updatePolicy", "compute.networks.use",
-                          "compute.networks.addPeering", "compute.networks.removePeering",
-                          "compute.globalAddresses.createInternal", "compute.globalAddresses.deleteInternal",
-                          "compute.routers.update", "compute.subnetworks.use", "dns.networks.bindPrivateDNSZone",
+                          "compute.networks.removePeering", "compute.globalAddresses.deleteInternal",
+                          "compute.routers.update", "compute.subnetworks.use",
                           "dns.managedZones.list", "servicenetworking.services.use",
                           "servicenetworking.services.get",
                           "servicenetworking.services.deleteConnection"))
@@ -120,8 +128,8 @@ class Cloud:
         with ThreadPoolExecutor(max_workers=4) as executor:
             return {k: v for k, v in executor.map(read, paths.items()) if v is not None}
 
-    def ready(self, modules, fresh):
-        verify_permissions(self.token, modules)
+    def ready(self, modules, fresh, *, preview=False):
+        verify_permissions(self.token, modules, creating=not preview)
         if fresh:
             if self.inventory():
                 raise ValueError("ultra network resources predate this run")

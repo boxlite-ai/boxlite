@@ -109,6 +109,10 @@ def preflight(ctx):
     # and Pulumi's impersonated providers still require their own checks.
     permissions = sorted(f"compute.{kind}.{verb}" for kind in (
         "networks", "subnetworks", "instances", "disks") for verb in ("get", "create", "delete"))
+    personal = ctx.audit()["entry"] == "mac-iam"
+    if personal and not checks["network"]:
+        from release.mac_cloud import PEERING
+        permissions.append(PEERING)
     access = read("permissions", f"https://cloudresourcemanager.googleapis.com/v1/{root}:testIamPermissions",
                   "permissions", method="POST", body={"permissions": permissions})
     absent = sorted(set(permissions) - set((access or {}).get("permissions", [])))
@@ -117,7 +121,6 @@ def preflight(ctx):
                        and type(instances.get("limit")) in (float, int)
                        and math.isfinite(instances["usage"]) and math.isfinite(instances["limit"])
                        and 0 <= instances["usage"] <= instances["limit"] - 4)
-    personal = ctx.audit()["entry"] == "mac-iam"
     for module in (["nodes", "runner"] if personal else sorted(infra.DEPENDENCIES)):
         identity = f"ultra-{module}@{client.project}.iam.gserviceaccount.com"
         row = read("provider-" + module, f"https://iam.googleapis.com/v1/{root}/serviceAccounts/{identity}",
