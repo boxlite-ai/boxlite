@@ -596,7 +596,7 @@ try {
 Claude Code CLI with skills and a noVNC desktop.
 
 ```typescript
-import { SkillBox } from 'boxlite';
+import { SkillBox } from '@boxlite-ai/boxlite';
 
 const box = new SkillBox({ skills: ['anthropics/skills'] });
 
