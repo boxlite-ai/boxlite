@@ -1621,6 +1621,8 @@ destination, so Back returns to the referring page.
 
 At 1024px wide and above, the sidebar opens by default at any window height.
 In short windows, the links scroll independently while the sidebar toggle and profile stay visible.
+Scroll to the last link, hide the sidebar and reopen it. The link stays in view because the
+profile keeps its space below the links while its button moves to the top bar.
 
 Choose **Hide sidebar** to make room for a table or editor. **Show sidebar** restores the same links.
 The browser remembers your desktop choice across reloads when local storage is available.
@@ -1643,7 +1645,12 @@ Opening the drawer preserves your desktop preference.
 | Management | API Keys, Webhooks for owners when enabled, Billing, Organization when selected, and Audit with read permission |
 
 Use Tab and Shift+Tab to move between links. Escape closes the drawer and returns focus to **Show sidebar**.
-The current destination keeps its route highlight, including on nested pages.
+The current destination has a leading mark and a tinted background, including on nested pages.
+Hovering another link leaves that mark in place. Keyboard focus appears inside the row so
+the scroll area cannot clip it.
+
+The sidebar and drawer share 18px icons, body labels and meta headings. Desktop links have a
+36px minimum height with a mouse. Drawer links, the drawer close button and touch rows use 44px targets.
 
 Use **Boxes** to return to the list. When the sidebar is closed, the BoxLite logo opens the list.
 

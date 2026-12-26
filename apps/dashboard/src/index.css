@@ -530,12 +530,15 @@ body {
   .workspace {
     --app-header-height: 64px;
     --app-content-height: calc(100svh - var(--app-header-height) - var(--app-banner-height, 0px));
-    --nav-line: color-mix(in srgb, hsl(var(--border)) 60%, hsl(var(--background)));
-    --nav-ink: color-mix(in srgb, hsl(var(--foreground)) 50%, hsl(var(--muted-foreground)));
-    --nav-surface: color-mix(in srgb, hsl(var(--secondary)) 54%, hsl(var(--background)));
     @apply flex min-h-0 min-w-0 flex-1 flex-col;
   }
-  .dark .workspace {
+  .workspace,
+  .workspace-sheet {
+    --nav-line: color-mix(in srgb, hsl(var(--border)) 60%, hsl(var(--background)));
+    --nav-surface: color-mix(in srgb, hsl(var(--secondary)) 54%, hsl(var(--background)));
+  }
+  .dark .workspace,
+  .dark .workspace-sheet {
     --nav-surface: color-mix(in srgb, hsl(var(--secondary)) 26%, hsl(var(--background)));
   }
   .workspace-navigation {
@@ -581,23 +584,35 @@ body {
     @apply hidden md:inline;
   }
   .console-nav {
-    @apply inline-flex h-10 shrink-0 items-center gap-2 rounded-control px-3 text-body font-medium hover:bg-muted hover:text-primary;
-    color: var(--nav-ink, hsl(var(--foreground)));
+    @apply relative flex min-h-11 items-center gap-2.5 rounded-control px-3 text-body font-medium text-foreground;
+    outline-offset: -2px;
+  }
+  .console-nav:not([aria-current]) .navigation-icon {
+    @apply text-muted-foreground;
+  }
+  .console-nav:not([aria-current]):hover {
+    @apply bg-control-hover;
   }
   .console-nav[aria-current='page'] {
-    @apply bg-muted font-bold text-primary;
+    @apply bg-selection font-bold text-primary;
+  }
+  .console-nav[aria-current='page']::before {
+    content: '';
+    @apply absolute left-0 h-5 w-[3px] rounded-r-full bg-primary;
+  }
+  .console-nav.billing-link {
+    @apply flex-wrap gap-y-0;
   }
   .workspace-menu {
     @apply -ml-2 mr-1;
   }
-  .workspace-drawer {
-    @apply min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-4;
+  .workspace-sheet[role='dialog'] {
+    background: var(--nav-surface);
   }
-  .workspace-drawer .console-nav {
-    @apply h-11 gap-3;
-  }
-  .console-nav.billing-link {
-    @apply h-auto min-h-11 flex-wrap gap-y-0;
+  .workspace-drawer,
+  .workspace-links {
+    @apply min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-2;
+    scrollbar-width: thin;
   }
   .workspace-preview-label {
     @apply pointer-events-none fixed right-[60px] top-6 z-50 text-label leading-4 text-muted-foreground md:right-[100px];
@@ -616,7 +631,9 @@ body {
     }
     /* Keep the controls full size. Only the space reserved beside the page changes. */
     .workspace-navigation {
-      @apply pointer-events-none flex-col items-stretch border-0 bg-transparent p-0;
+      @apply pointer-events-none grid grid-cols-1 items-stretch border-0 bg-transparent p-0;
+      /* Reserve the profile row while its button moves to the top bar, preserving the links' scroll position. */
+      grid-template-rows: 68px minmax(0, 1fr) 64px;
       width: var(--nav-width);
       height: calc(100svh - var(--app-banner-height, 0px));
       margin-right: calc(var(--nav-width) * (var(--sidebar-progress) - 1));
@@ -643,43 +660,31 @@ body {
       @apply size-9 text-muted-foreground;
     }
     .workspace-identity {
-      @apply pointer-events-auto h-[68px] shrink-0 pl-3.5 pr-[13px];
+      @apply pointer-events-auto pl-4 pr-3;
       width: var(--nav-width);
     }
+    .workspace[data-sidebar='open'] .workspace-identity::after {
+      content: '';
+      @apply absolute inset-x-0 top-full;
+      border-bottom: 1px solid var(--nav-line);
+    }
     .workspace-organization {
-      left: 56px;
+      left: 58px;
       right: 53px;
     }
     .workspace-links {
-      @apply pointer-events-auto block min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-3 pt-1.5;
+      @apply pointer-events-auto block;
       width: calc(var(--nav-width) - 1px);
-      scrollbar-width: thin;
       transform: translateX(calc(var(--nav-width) * (var(--sidebar-progress) - 1)));
       opacity: min(1, var(--sidebar-progress) * 1.25);
     }
     .workspace-links[inert] {
       @apply pointer-events-none invisible;
     }
-    .workspace-links .console-nav {
-      @apply h-[33px] justify-start gap-[11px] px-[11px] text-body font-semibold tracking-[-0.01em];
-      color: hsl(var(--foreground));
-    }
-    .workspace-links > [role='group'] {
-      margin-top: 14px;
-    }
-    .workspace-links > [role='group'] > div:first-child {
-      font-size: 11px;
-      margin-bottom: 4px;
-    }
-    .workspace-links .navigation-icon {
-      @apply size-[17px];
-    }
-    .workspace-navigation .console-nav[aria-current='page'] {
-      @apply font-bold text-primary;
-      background: hsl(var(--selection));
-    }
-    .workspace-links .billing-link {
-      @apply h-auto min-h-[33px] gap-y-0;
+    @media (pointer: fine) {
+      .workspace-links .console-nav {
+        @apply min-h-9;
+      }
     }
     .workspace-profile {
       @apply pointer-events-auto;
@@ -688,14 +693,14 @@ body {
       display: inline;
     }
     .workspace[data-sidebar='open'] .workspace-profile {
-      @apply relative mb-3.5 ml-3 mt-[5px] justify-start gap-2.5 px-2 font-semibold;
+      @apply relative ml-3 self-center justify-start gap-2.5 px-2 text-body font-semibold;
       width: calc(var(--nav-width) - 25px);
       outline-offset: -2px;
       opacity: calc(2 * var(--sidebar-progress) - 1);
     }
     .workspace[data-sidebar='open'] .workspace-profile::before {
       content: '';
-      @apply absolute inset-x-0 -top-[5px] border-t;
+      @apply absolute -inset-x-3 -top-2.5 border-t;
       border-color: var(--nav-line);
     }
     .workspace[data-sidebar='closed'] .workspace-profile {
