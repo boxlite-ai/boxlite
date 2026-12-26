@@ -10,6 +10,7 @@ use crate::images::PyImageHandle;
 use crate::info::PyBoxInfo;
 use crate::metrics::PyRuntimeMetrics;
 use crate::options::{PyBoxOptions, PyBoxliteRestOptions, PyOptions};
+use crate::secrets::PySecretHandle;
 use crate::util::map_err;
 use crate::volumes::PyVolumeHandle;
 
@@ -206,6 +207,12 @@ impl PyBoxlite {
         Ok(PyDomainHandle {
             handle: Arc::new(handle),
         })
+    }
+
+    /// Manage the organization's named secrets on a hosted runtime.
+    #[getter]
+    fn secrets(&self) -> PyResult<PySecretHandle> {
+        self.runtime.secrets().map(PySecretHandle).map_err(map_err)
     }
 
     /// Remove a box by ID or name.

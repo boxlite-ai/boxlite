@@ -360,6 +360,35 @@ The CLI captures `Principal.path_prefix` at login and caches it
 under the active profile, so subsequent `boxlite` commands route
 correctly without an extra flag.
 
+### Organization secrets
+
+Use `rt.secrets` on an authenticated hosted runtime over HTTPS.
+The credential selects the organization independently of `path_prefix`.
+Creating and removing secrets require `write:secrets`. Listing requires `read:secrets`.
+
+```python
+import os
+import boxlite
+
+saved = await rt.secrets.create(
+    boxlite.Secret(
+        name="bot",
+        value=os.environ["BOT_TOKEN"],
+        hosts=["api.example.com"],
+        headers={"Authorization": "Bearer {value}"},
+    )
+)
+policies = await rt.secrets.list()
+options = boxlite.BoxOptions(image="alpine:latest", secrets=[{"secret": saved.name}])
+```
+
+Pass `options` to `rt.create()` to bind by name. Choose trusted hosts because a server can echo injected headers back to the guest.
+Create returns a `SecretIdentity` with the name and ID. List collects every page of `SecretMetadata` with hosts, header templates and placeholders.
+Neither result contains the secret value.
+
+Call `await rt.secrets.remove(saved.id)` after destroying every Box that references the secret. Stopped Boxes retain their references.
+Inside `with boxlite.SyncBoxlite.rest(...) as rt`, use the same methods without `await`.
+
 ### Box Configuration
 
 #### `boxlite.BoxOptions`
