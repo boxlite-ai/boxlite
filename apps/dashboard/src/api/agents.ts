@@ -1,5 +1,6 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
 import type { AxiosInstance } from 'axios'
+import { readLatestTurn, type ReadPage } from './agent-history'
 import type { AgentEvent } from './agent-live'
 import { BoxliteError } from './errors'
 
@@ -20,16 +21,44 @@ export type AgentEntry = {
 }
 export type AgentRequest = {
   id: string
+  turn_id?: string
   kind: { type: string; text?: string; schema?: unknown; tool?: string; arguments?: unknown }
 }
-export type AgentTurn = {
-  id: string
+/** What an agent does at this moment. It does not say how the last turn ended. */
+export type AgentState = {
   status: string
-  result?: { text?: string | null; error?: string | null } | null
-  requests?: AgentRequest[]
+  active_turn_id: string | null
+  queued_turn_ids: string[]
+  requests: AgentRequest[]
 }
-export type HistoryTurn = { id: string; status?: string; input?: { text?: string }; items: unknown[] }
-export type HistoryPage = { items: HistoryTurn[]; queue?: { id: string }[]; next_page_token?: string }
+/** `text` is the message of a turn that waits. Any other turn has its message among the items. */
+export type AgentTurn = { id: string; status: string; text: string | null; error: string | null }
+export type FileChange = {
+  kind: 'add' | 'delete' | 'modify' | 'move' | 'copy'
+  path: string
+  old_path: string | null
+  patch: string | null
+}
+export type AgentTool = {
+  name: string
+  title: string | null
+  input: unknown
+  output: string | null
+  changes: FileChange[]
+}
+export type PlanEntry = { content: string; status: 'pending' | 'in_progress' | 'completed' }
+export type AgentItem = {
+  id: string
+  turn_id: string | null
+  type: 'user_message' | 'agent_message' | 'reasoning' | 'tool_call' | 'plan' | 'compaction'
+  status: 'pending' | 'in_progress' | 'completed' | 'failed'
+  text: string | null
+  tool: AgentTool | null
+  plan: PlanEntry[] | null
+  error: { message: string } | null
+  truncated: boolean
+}
+export type AgentItemPage = { items: AgentItem[]; turns: AgentTurn[]; next_page_token: string | null }
 
 /** A sign-in a person connects once and every agent they start can use. */
 export type AgentAccount = {
@@ -57,19 +86,25 @@ export type SignInAnswer = { code: string; state: string; client_id: string }
 export type StartInput = { task: string; agent: string; account: string; model: string; repository?: string }
 
 export type AgentStatus = 'needs_input' | 'working' | 'idle' | 'failed'
-const RUNNING = ['running', 'queued', 'interrupting']
+/** What an agent does now, and the newest turn when that is needed to tell. */
+export type AgentNow = { state: AgentState; latest?: AgentTurn }
+/** Whether `state` alone says what to show. An agent at rest also needs its newest turn. */
+export const isBusy = ({ status, queued_turn_ids, requests }: AgentState) =>
+  status === 'busy' || queued_turn_ids.length > 0 || requests.length > 0
 
-export function agentStatus(boxState: string, turn?: AgentTurn): { status: AgentStatus; need?: string } {
+export function agentStatus(boxState: string, now?: AgentNow): { status: AgentStatus; need?: string } {
   // A sleeping Box keeps its conversation, so the agent waits rather than fails.
-  if (boxState !== 'started') return { status: 'idle' }
-  const request = turn?.requests?.[0]
+  if (boxState !== 'started' || !now) return { status: 'idle' }
+  const { state, latest } = now
+  const [request] = state.requests
   if (request)
     return {
       status: 'needs_input',
       need: request.kind.type === 'permission' ? 'Approval needed' : 'Asked a question',
     }
-  if (turn && RUNNING.includes(turn.status)) return { status: 'working' }
-  return { status: turn?.status === 'failed' ? 'failed' : 'idle' }
+  if (isBusy(state) || latest?.status === 'running') return { status: 'working' }
+  // Codex does not go back to `ready` after a turn that failed, so the turn decides.
+  return { status: latest?.status === 'failed' ? 'failed' : 'idle' }
 }
 
 /** Whether nobody can tell if the server did what it was asked: it is still at it, or its answer got lost. */
@@ -90,20 +125,20 @@ export function agentsApi(http: AxiosInstance, org: string) {
   const post = async <T>(url: string, body?: object, headers?: Record<string, string>) =>
     (await http.post<T>(url, body, { headers })).data
 
+  const state = (boxId: string, id: string, signal?: AbortSignal) =>
+    get<AgentState>(agent(boxId, id) + '/state', signal)
+  const items =
+    (boxId: string, id: string, signal?: AbortSignal): ReadPage =>
+    (page) =>
+      get<AgentItemPage>(agent(boxId, id) + '/items', signal, page)
+
   return {
     list: async (signal?: AbortSignal) => (await get<{ items: AgentEntry[] }>(base + '/agents', signal)).items,
-    status: (e: { box_id: string; agent_id: string }, signal?: AbortSignal) =>
-      get<AgentTurn>(agent(e.box_id, e.agent_id) + '/status', signal),
-    history: async (boxId: string, id: string, pageToken?: string, signal?: AbortSignal) => {
-      const read = () => get<HistoryPage>(agent(boxId, id) + '/turns', signal, { pageSize: 30, pageToken })
-      try {
-        return await read()
-      } catch (error) {
-        // History only reads. After a Box starts, its agent service runs once something asks for the agent.
-        if (!(error instanceof BoxliteError && error.statusCode === 502)) throw error
-        await get(agent(boxId, id), signal)
-        return read()
-      }
+    state,
+    items,
+    now: async ({ box_id, agent_id }: Pick<AgentEntry, 'box_id' | 'agent_id'>, signal?: AbortSignal) => {
+      const now: AgentNow = { state: await state(box_id, agent_id, signal) }
+      return isBusy(now.state) ? now : { ...now, latest: await readLatestTurn(items(box_id, agent_id, signal)) }
     },
     events: async (boxId: string, id: string, signal: AbortSignal) =>
       (
@@ -114,9 +149,10 @@ export function agentsApi(http: AxiosInstance, org: string) {
           headers: { Accept: 'text/event-stream' },
         })
       ).data,
-    send: (boxId: string, id: string, text: string) => post<AgentTurn>(agent(boxId, id) + '/turns', { text }),
+    send: (boxId: string, id: string, text: string) => post<{ id: string }>(agent(boxId, id) + '/turns', { text }),
+    /** Returns the ID the message has while it waits for the next step. */
     steer: (boxId: string, id: string, turn: string, text: string) =>
-      post(`${agent(boxId, id)}/turns/${segment(turn)}/steer`, { text }),
+      post<{ id: string }>(`${agent(boxId, id)}/turns/${segment(turn)}/steer`, { text }),
     promote: (boxId: string, id: string, turn: string) => post(`${agent(boxId, id)}/turns/${segment(turn)}/promote`),
     interrupt: (boxId: string, id: string, turn: string) =>
       post(`${agent(boxId, id)}/turns/${segment(turn)}/interrupt`),

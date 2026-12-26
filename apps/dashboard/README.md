@@ -1993,7 +1993,6 @@ API Key and Webhook empty states no longer advertise generic home-page links as 
 
 The source scan catches inline URLs and appended paths; it does not prove a destination's meaning or availability. When updating a guide, open the destination and check its content against the UI task.
 
-
 ### Inspecting image versions
 
 Image details presents Tags, Versions, referencing Boxes, and pin history as single-line rows beneath a compact summary. The detail page offers View SDK example instead of duplicate Box creation controls. Curated images retain their short reference in SDK examples; organization images use their existing start reference.
@@ -2205,7 +2204,6 @@ The existing MSW worker supplies three synthetic memberships. Without the flag,
 mock mode has one organization. Mock resource fixtures are shared: these previews
 verify navigation and UI, not backend resource isolation. Review with real accounts
 having distinct memberships and resources before production rollout.
-
 
 ## Signing out and switching accounts
 
@@ -2545,7 +2543,7 @@ Change them together with the other `@radix-ui` packages.
 ### Preview sample agents
 
 `npm run start:mock` (from `apps/`) lists two sample agents, so you can review the page without a Box or an account.
-`src/mocks/agent-fixtures.ts` holds their records in the shapes the Runner forwards.
+`src/mocks/agent-fixtures.ts` holds the items that the API returns for them.
 
 | Agent | What it covers |
 | --- | --- |
@@ -2571,6 +2569,7 @@ When a status read fails, the agent stays in its last known group until a read w
 
 - A reply appears while the agent writes it. The saved copy replaces it once the reply is complete.
 - A message that cannot be sent returns to the message field.
+- **Send now** marks a message **At the next step**. After a reload it shows **Next** until the agent reads it.
 - **Terminal** and **Preview** stay open while you switch views.
 - Codex has no queue and never asks for approval, so its commands run without one, with [every right of the Box user](../../docs/reference/agents.md#what-a-codex-agent-can-do-in-its-box).
 - Codex does not save a reply you stop. It stays on the page until the next turn or a reload.
@@ -2583,22 +2582,33 @@ An idle or waiting agent's Box can therefore stop by itself, and the agent then 
 - History is saved in the Box, so a sleeping Box shows its conversation once it wakes.
 - If an approval was waiting, OpenCode asks for it again after the wake.
 
-### Read history
+### Read an agent
 
-`GET …/agents/{agentId}/turns` returns turns newest first, or oldest first with `order=asc`.
-Set `pageSize` to 1–100 (default 20) and pass `next_page_token` back as `pageToken`.
+The page uses two [public reads](../../docs/reference/agents.md) and never sees a record in the agent's own format:
 
-Each turn holds its items in order. `GET …/agents/{agentId}/turns/{turnId}/items` reads one turn.
+| Read                           | Tells                                                 | How often                                                 |
+| ------------------------------ | ----------------------------------------------------- | --------------------------------------------------------- |
+| `GET …/agents/{agentId}/state` | What the agent does now, what waits, and what it asks | Every 5 seconds, and after an event                       |
+| `GET …/agents/{agentId}/items` | What was said and done, newest first                  | Every 2 seconds while the agent works, and after an event |
 
-History reads never wake a Box or start the agent's service. They fail with 502 while that service is down.
-The page then requests `GET …/agents/{agentId}` once, which starts it, and reads again.
+`state` does not say how the last turn ended. For an agent at rest, the list also reads the newest item and its turn.
+A failed turn shows as **Failed**, although Codex then reports `unknown`.
 
-That request counts as using the Box, so for an idle or waiting agent the page repeats a failed read only a few times.
-It then waits for **Try again** or for the person to come back to the tab.
+**Joining pages.** A page holds up to 100 items, so one long turn can fill several. `src/api/agent-history.ts` keeps what it has read:
 
-An approval or question comes from the status, so the person can answer it even then.
+1. It reads back to the newest held item that can no longer change.
+2. It replaces everything above that item with what it just read.
+3. With nothing held, it reads back to a message from the person, up to 1,000 items.
 
-Codex threads over 64 MiB and OpenCode pages over 16 MiB are refused.
+**Show earlier messages** goes on from the oldest held item. If the agent refuses that place, the conversation is read afresh.
+
+**What a read does to the Box:**
+
+- It never wakes a sleeping Box and does not count as using a running one.
+- It starts the agent's service if that is down. OpenCode then goes on with a turn that was cut off, so a tool call can run twice.
+- An open list therefore resumes such a turn seconds after its Box starts. **Stop** ends a turn; stopping the Box only pauses it.
+
+An approval or question comes from `state`, so the person can answer it even while the items cannot be read.
 
 ### Preview an app
 
