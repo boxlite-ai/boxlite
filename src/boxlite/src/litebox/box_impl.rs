@@ -411,16 +411,17 @@ impl BoxImpl {
     // OPERATIONS (require LiveState)
     // ========================================================================
 
+    #[cfg(test)]
+    pub(crate) async fn start(&self) -> BoxliteResult<()> {
+        self.start_with_limits(None).await
+    }
+
     /// Start the box (initialize VM).
     ///
     /// For Configured boxes: full pipeline (filesystem, rootfs, spawn, connect, init)
     /// For Stopped boxes: restart pipeline (reuse rootfs, spawn, connect, init)
     ///
     /// A Running VM may still have an unstarted container; this starts its main command once.
-    pub(crate) async fn start(&self) -> BoxliteResult<()> {
-        self.start_with_limits(None).await
-    }
-
     pub(super) async fn start_with_limits(
         &self,
         limits: Option<super::state::BootLimits>,
