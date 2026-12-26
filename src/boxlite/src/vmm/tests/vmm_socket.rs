@@ -1510,6 +1510,27 @@ fn exchange_retry_obeys_deadline_and_fails_fast_on_non_retryable_error() {
     assert!(started.elapsed() < Duration::from_millis(200));
 }
 
+#[test]
+fn exchange_retry_returns_last_retryable_error_when_deadline_hits_during_backoff() {
+    let started = std::time::Instant::now();
+    let err = exchange_retry_with(Duration::from_millis(25), |deadline| {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "VMM control deadline",
+            ));
+        }
+        Err(io::Error::new(io::ErrorKind::NotFound, "missing.sock"))
+    })
+    .unwrap_err();
+    assert_eq!(
+        err.kind(),
+        io::ErrorKind::NotFound,
+        "retry loop must return last NotFound instead of re-entering connect past deadline"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(20));
+}
+
 #[tokio::test]
 async fn pause_save_resume_round_trip_and_reject_bad_timeout_or_reply() {
     let dir = tempfile::tempdir().unwrap();
