@@ -6,7 +6,6 @@
 import axios from 'axios'
 import { Logger } from '@nestjs/common'
 import { JobDto, JobStatus, JobType, ResourceType } from '../dto/job.dto'
-import { Box } from '../entities/box.entity'
 import { Job } from '../entities/job.entity'
 import { RunnerState } from '../enums/runner-state.enum'
 import { RunnerAdapterV2 } from './runnerAdapter.v2'
