@@ -1,11 +1,25 @@
 use std::collections::BTreeMap;
 
-use boxlite::SecretHandle;
+use boxlite::{BoxliteError, BoxliteResult, SecretHandle};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 use crate::options::inline_secret;
-use crate::util::map_err;
+
+pub(crate) fn secret_error(env: Env, err: BoxliteError) -> Error {
+    let error = JsError::from(Error::new(err.http().2, err.to_string()));
+    Error::from(error.into_unknown(env))
+}
+
+// Keep the original error until the JS thread can attach its code to the rejection.
+fn secret_promise<T: ToNapiValue + Send + 'static>(
+    env: Env,
+    work: impl Future<Output = BoxliteResult<T>> + Send + 'static,
+) -> Result<AsyncBlock<T>> {
+    AsyncBlockBuilder::build_with_map(&env, async move { Ok(work.await) }, |env, result| {
+        result.map_err(|err| secret_error(env, err))
+    })
+}
 
 #[napi(object)]
 pub struct JsSecretIdentity {
@@ -29,33 +43,43 @@ pub struct JsSecretHandle {
 
 #[napi]
 impl JsSecretHandle {
-    #[napi(ts_args_type = "secret: JsSecret")]
-    pub async fn create(&self, secret: serde_json::Value) -> Result<JsSecretIdentity> {
-        let secret = inline_secret(secret).map_err(map_err)?;
-        let saved = self.handle.create(&secret).await.map_err(map_err)?;
-        Ok(JsSecretIdentity {
-            id: saved.id,
-            name: saved.name,
+    #[napi(ts_args_type = "secret: JsSecret & { hosts: string[] }")]
+    pub fn create(
+        &self,
+        env: Env,
+        secret: serde_json::Value,
+    ) -> Result<AsyncBlock<JsSecretIdentity>> {
+        let handle = self.handle.clone();
+        secret_promise(env, async move {
+            let saved = handle.create(&inline_secret(secret)?).await?;
+            Ok(JsSecretIdentity {
+                id: saved.id,
+                name: saved.name,
+            })
         })
     }
 
     #[napi]
-    pub async fn list(&self) -> Result<Vec<JsSecretMetadata>> {
-        let secrets = self.handle.list().await.map_err(map_err)?;
-        Ok(secrets
-            .into_iter()
-            .map(|secret| JsSecretMetadata {
-                id: secret.id,
-                name: secret.name,
-                hosts: secret.hosts,
-                headers: secret.headers,
-                placeholder: secret.placeholder,
-            })
-            .collect())
+    pub fn list(&self, env: Env) -> Result<AsyncBlock<Vec<JsSecretMetadata>>> {
+        let handle = self.handle.clone();
+        secret_promise(env, async move {
+            let secrets = handle.list().await?;
+            Ok(secrets
+                .into_iter()
+                .map(|secret| JsSecretMetadata {
+                    id: secret.id,
+                    name: secret.name,
+                    hosts: secret.hosts,
+                    headers: secret.headers,
+                    placeholder: secret.placeholder,
+                })
+                .collect())
+        })
     }
 
-    #[napi]
-    pub async fn remove(&self, id: String) -> Result<()> {
-        self.handle.remove(&id).await.map_err(map_err)
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn remove(&self, env: Env, id: String) -> Result<AsyncBlock<()>> {
+        let handle = self.handle.clone();
+        secret_promise(env, async move { handle.remove(&id).await })
     }
 }

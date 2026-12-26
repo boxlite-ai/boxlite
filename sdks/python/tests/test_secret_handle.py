@@ -91,6 +91,11 @@ async def test_secret_management(store):
     try:
         secrets = runtime.secrets
         assert isinstance(secrets, boxlite.SecretHandle)
+        invalid = make_secret()
+        invalid.hosts = ["https://api.example.com"]
+        with pytest.raises(boxlite.InvalidArgumentError, match="hostname"):
+            await secrets.create(invalid)
+        assert not requests
         saved = await secrets.create(make_secret())
         assert isinstance(saved, boxlite.SecretIdentity)
         assert (saved.name, saved.id) == ("bot", IDENTITY["id"])
@@ -122,6 +127,9 @@ def test_sync_secret_management(store):
         policy = make_secret()
         policy.hosts = []
         with pytest.raises(boxlite.InvalidArgumentError):
+            secrets.create(policy)
+        policy.hosts = ["api.example.com:443"]
+        with pytest.raises(boxlite.InvalidArgumentError, match="hostname"):
             secrets.create(policy)
         assert requests == []
 

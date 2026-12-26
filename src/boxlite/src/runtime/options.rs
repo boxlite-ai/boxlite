@@ -1652,7 +1652,7 @@ fn validate_outbound_rule(rule: &str) -> BoxliteResult<()> {
     Ok(())
 }
 
-fn valid_outbound_hostname(host: &str) -> bool {
+pub(super) fn valid_outbound_hostname(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
         && !(host.split('.').count() == 4 && host.bytes().all(|c| c.is_ascii_digit() || c == b'.'))

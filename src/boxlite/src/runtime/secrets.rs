@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use super::options::valid_outbound_hostname;
 use crate::{BoxOptions, BoxliteError, BoxliteResult, Secret};
 
 /// Bind by name and remove by immutable ID.
@@ -54,7 +55,9 @@ impl SecretHandle {
     }
 
     /// Save a credential and its immutable header policy. Requires `write:secrets`.
-    /// Only trust hosts that keep injected headers private.
+    /// Supply bare hostnames or single-label wildcards such as `*.example.org`.
+    /// A binding grants HTTPS access to those hosts even outside an outbound
+    /// allowlist. Only trust hosts that keep injected headers private.
     pub async fn create(&self, secret: &Secret) -> BoxliteResult<SecretIdentity> {
         if !(1..=64).contains(&secret.name.chars().count()) || secret.name.contains('\0') {
             return Err(BoxliteError::InvalidArgument(
@@ -66,9 +69,17 @@ impl SecretHandle {
                 "secret value must contain 1–65536 UTF-8 bytes".into(),
             ));
         }
-        if secret.placeholder.contains('\0') || secret.hosts.iter().any(|h| h.contains('\0')) {
+        if secret.placeholder.contains('\0') {
             return Err(BoxliteError::InvalidArgument(
-                "secret hosts and placeholder must not contain NUL".into(),
+                "secret placeholder must not contain NUL".into(),
+            ));
+        }
+        // The proxy matches TLS hostnames. Never echo a URL that may contain credentials.
+        if secret.hosts.iter().any(|host| {
+            host.len() > 253 || !valid_outbound_hostname(host.strip_prefix("*.").unwrap_or(host))
+        }) {
+            return Err(BoxliteError::InvalidArgument(
+                "expected a bare hostname such as api.example.org or *.example.org".into(),
             ));
         }
         BoxOptions::validate_secret_entries(std::iter::once(secret))?;

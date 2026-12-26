@@ -602,6 +602,15 @@ pub fn parse() -> Cli {
                     std::process::exit(1);
                 }
                 // Clap quotes unexpected positional and option values.
+                (Some("secret"), ErrorKind::InvalidValue)
+                    if matches
+                        .subcommand_matches("secret")
+                        .and_then(ArgMatches::subcommand_name)
+                        == Some("ls") =>
+                {
+                    eprintln!("Use --format json or omit --format for UUIDs and names.");
+                    std::process::exit(2);
+                }
                 (
                     Some("secret"),
                     ErrorKind::UnknownArgument
@@ -1142,15 +1151,9 @@ pub struct GlobalFlags {
     #[arg(skip)]
     pub(crate) selected_context: Option<crate::contexts::SelectedContext>,
 
-    /// Routing-slot value for the URL path (`/v1/<prefix>/...`).
-    /// Opaque — the server decides what this means (org id, workspace,
-    /// catalog, …); the value typically comes from the `auth login`
-    /// flow capturing `Principal.path_prefix`. This flag overrides
-    /// the stored context's path_prefix for users whose credential
-    /// has scope over multiple routing values (e.g. multiple orgs on
-    /// the same account). Unset → uses the stored context's
-    /// path_prefix, then empty (URL skips the segment —
-    /// `/v1/boxes/...`). An explicit empty value clears the stored prefix.
+    /// Override the selected context's routing slot in /v1/<prefix>/... (e.g. a workspace).
+    /// An empty value clears the stored prefix. For hosted secrets, --path-prefix routes
+    /// Box requests only. The credential selects the organization.
     #[arg(long = "path-prefix", global = true, env = "BOXLITE_REST_PATH_PREFIX")]
     pub path_prefix: Option<String>,
 
@@ -1583,8 +1586,8 @@ pub struct NetworkFlags {
     #[arg(long = "network", value_name = "MODE")]
     pub network: Option<String>,
 
-    /// Restrict TCP and UDP egress to the listed hosts/IPs (repeatable);
-    /// everything else is refused at connect time. Implies network=enabled.
+    /// Restrict TCP and UDP egress to the listed hosts/IPs (repeatable).
+    /// Bound secrets also allow HTTPS to their hosts on port 443. Implies network=enabled.
     /// Patterns: exact host, "*.example.com", IPv4, or IPv4 CIDR. Hostname
     /// rules need TLS SNI / HTTP Host inspection, so a hostname-only list
     /// denies all UDP; add the IP or CIDR to keep UDP open. Incompatible with

@@ -29,9 +29,22 @@ struct Recorder {
 
 impl Recorder {
     async fn start() -> Self {
+        Self::with_pages(
+            json!({
+                "secrets": [{"id":ID,"name":"service\tdemo\n","hosts":["api.example.org"],
+                    "headers":{"Authorization":"Bearer {value}"},"placeholder":"guest"}],
+                "next_page_token":"a+b"
+            }),
+            json!({"secrets":[]}),
+        )
+        .await
+    }
+
+    async fn with_pages(first: Value, second: Value) -> Self {
         let (tx, requests) = mpsc::channel();
         let app = Router::new().fallback(move |request: Request| {
             let tx = tx.clone();
+            let (first, second) = (first.clone(), second.clone());
             async move {
                 let (head, body) = request.into_parts();
                 let bytes = to_bytes(body, 1024 * 1024).await.unwrap();
@@ -46,12 +59,8 @@ impl Recorder {
                     "POST /v1/secrets" => {
                         (StatusCode::CREATED, Json(json!({"id": ID, "name": body["name"]}))).into_response()
                     }
-                    "GET /v1/secrets" => Json(json!({
-                        "secrets": [{"id":ID,"name":"service\tdemo\n","hosts":["api.example.org"],
-                            "headers":{"Authorization":"Bearer {value}"},"placeholder":"guest"}],
-                        "next_page_token":"a+b"
-                    })).into_response(),
-                    "GET /v1/secrets?pageToken=a%2Bb" => Json(json!({"secrets":[]})).into_response(),
+                    "GET /v1/secrets" => Json(first).into_response(),
+                    "GET /v1/secrets?pageToken=a%2Bb" => Json(second).into_response(),
                     _ if route == format!("DELETE /v1/secrets/{ID}") => StatusCode::NO_CONTENT.into_response(),
                     "POST /v1/team/boxes" | "POST /v1/team/boxes/cloudBox1234/start" => {
                         Json(json!({"box_id":"cloudBox1234", "status":"running","image":"alpine",
@@ -87,6 +96,122 @@ impl Recorder {
         assert_eq!(route, expected);
         body
     }
+}
+
+fn help(args: &[&str]) -> String {
+    let result = super::cli().args(args).arg("--help").assert().success();
+    String::from_utf8_lossy(&result.get_output().stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[rstest::rstest]
+fn secrets_binding_help_explains_network_access(#[values("run", "create")] command: &str) {
+    let text = help(&[command]);
+    assert!(text.contains("outside --allow-net"), "{text}");
+    for term in ["HTTPS", "443", "private", "loopback", "CGNAT"] {
+        assert!(text.contains(term), "missing {term} in {text}");
+    }
+    assert!(!text.contains("everything else is refused"));
+}
+
+#[rstest::rstest]
+fn secrets_help_explains_organization_scope(#[values("", "create", "ls", "rm")] command: &str) {
+    let mut path = vec!["secret"];
+    if !command.is_empty() {
+        path.push(command);
+    }
+    let text = help(&path);
+    assert!(
+        text.contains("credential selects the organization"),
+        "{text}"
+    );
+    assert!(
+        text.contains("--path-prefix routes Box requests only"),
+        "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secrets_reject_url_hosts_before_sending() {
+    let api = Recorder::start().await;
+    let result = api
+        .cli(CREATE)
+        .args(["--host", "https://host-canary.example.org"])
+        .write_stdin("input-canary")
+        .assert();
+    assert!(
+        api.requests.try_recv().is_err(),
+        "a URL-shaped host reached the organization secret store"
+    );
+    result.failure().stdout("").stderr(
+        contains("host")
+            .and(contains("host-canary").not())
+            .and(contains("input-canary").not()),
+    );
+    api.cli(CREATE)
+        .args(["--host", "*.other.example.org"])
+        .write_stdin("synthetic")
+        .assert()
+        .success();
+    assert_eq!(
+        api.body("POST /v1/secrets")["hosts"],
+        json!(["api.example.org", "*.other.example.org"])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secrets_json_lists_only_public_metadata_across_pages() {
+    let api = Recorder::with_pages(
+        json!({
+            "secrets": [{"id": ID, "name": "Alice's_key\t", "hosts": ["api.example.org"],
+                "headers": {"Authorization": "Bearer {value}"}, "placeholder": "guest",
+                "value": "value-canary", "unexpected": "other-canary"}],
+            "next_page_token": "a+b"
+        }),
+        json!({"secrets": [{"id": "fc882195-b8f2-4282-8c49-139c9da35161", "name": "second",
+            "hosts": ["*.example.org", "other.test"], "headers": {"X-Key": "{value}"},
+            "placeholder": "dummy"}]}),
+    )
+    .await;
+    let result = api
+        .cli(&["secret", "ls", "--format", "json"])
+        .assert()
+        .success()
+        .stderr("");
+    let rows: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(
+        rows,
+        json!([
+            {"id": ID, "name": "Alice's_key\t", "hosts": ["api.example.org"],
+                "headers": {"Authorization": "Bearer {value}"}, "placeholder": "guest"},
+            {"id": "fc882195-b8f2-4282-8c49-139c9da35161", "name": "second",
+                "hosts": ["*.example.org", "other.test"], "headers": {"X-Key": "{value}"},
+                "placeholder": "dummy"}
+        ])
+    );
+    api.body("GET /v1/secrets");
+    api.body("GET /v1/secrets?pageToken=a%2Bb");
+    assert!(api.requests.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secrets_json_handles_empty_lists_and_invalid_formats() {
+    let api = Recorder::with_pages(json!({"secrets": []}), Value::Null).await;
+    api.cli(&["secret", "list", "--format", "format-canary"])
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(contains("json").and(contains("format-canary").not()));
+    assert!(api.requests.try_recv().is_err());
+    api.cli(&["secret", "list", "--format=json"])
+        .assert()
+        .success()
+        .stdout("[]\n")
+        .stderr("");
+    api.body("GET /v1/secrets");
+    assert!(api.requests.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

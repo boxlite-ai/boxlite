@@ -1,7 +1,7 @@
 //! Organization secrets use the runtime's hosted store. Box creation only sends names.
 
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 
 use anyhow::{Context, Result, bail, ensure};
 use boxlite::{BoxOptions, BoxliteRuntime, CreateBoxOptions, Secret};
@@ -22,7 +22,11 @@ enum SecretCommand {
     Create(CreateArgs),
     /// List UUIDs and names without values.
     #[command(visible_alias = "list")]
-    Ls,
+    Ls {
+        /// Include hosts, header templates and the guest placeholder in a JSON array.
+        #[arg(long, value_parser = ["json"])]
+        format: Option<String>,
+    },
     /// Remove an unused secret by UUID. Stopped Boxes retain their bindings.
     #[command(visible_alias = "delete")]
     Rm { id: String },
@@ -30,14 +34,16 @@ enum SecretCommand {
 
 #[derive(Args, Debug)]
 struct CreateArgs {
+    /// Secret name in this organization. Names like api-key and API_KEY share one key.
     name: String,
     /// Read the value from this environment variable instead of stdin.
     #[arg(long, value_name = "VAR")]
     from_env: Option<String>,
-    /// Trusted HTTPS destination. Repeat for multiple hosts.
+    /// Trusted HTTPS hostname, e.g. api.example.org or *.example.org. Repeat for more hosts.
     #[arg(long = "host", required = true, value_name = "HOST")]
     hosts: Vec<String>,
-    /// Header template with one literal {value}. Repeat for multiple headers.
+    /// Header template with one literal {value}. The guest must send this header.
+    /// Repeat for multiple headers.
     #[arg(long = "header", required = true, value_name = "NAME=TEMPLATE")]
     headers: Vec<String>,
     /// Dummy credential visible to the guest.
@@ -136,9 +142,16 @@ pub async fn execute(args: SecretArgs, global: &GlobalFlags) -> Result<()> {
         SecretCommand::Create(args) => {
             println!("{}", secrets.create(&args.into_secret()?).await?.id)
         }
-        SecretCommand::Ls => {
-            for secret in secrets.list().await? {
-                println!("{}\t{}", secret.id, secret.name.escape_debug());
+        SecretCommand::Ls { format } => {
+            let metadata = secrets.list().await?;
+            let mut out = io::stdout().lock();
+            if format.is_some() {
+                serde_json::to_writer(&mut out, &metadata)?;
+                writeln!(out)?;
+            } else {
+                for secret in metadata {
+                    writeln!(out, "{}\t{}", secret.id, secret.name.escape_debug())?;
+                }
             }
         }
         SecretCommand::Rm { id } => {
@@ -152,6 +165,9 @@ pub async fn execute(args: SecretArgs, global: &GlobalFlags) -> Result<()> {
 #[derive(Args, Debug)]
 pub struct Bindings {
     /// Bind a hosted organization secret by name. Repeat before the image to bind more.
+    /// With networking enabled, matching hosts can receive HTTPS traffic on port 443
+    /// outside --allow-net. With a nonempty allowlist, private, loopback and CGNAT
+    /// addresses still need an IP or CIDR rule.
     #[arg(long = "secret", value_name = "NAME")]
     names: Vec<String>,
 }

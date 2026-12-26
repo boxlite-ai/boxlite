@@ -211,6 +211,9 @@ describe("errorCode", () => {
 
   test("is undefined for anything the runtime did not report", () => {
     expect(errorCode(new Error("boom"))).toBeUndefined();
+    expect(
+      errorCode(Object.assign(new Error("missing"), { code: "ENOENT" })),
+    ).toBeUndefined();
     expect(errorCode("not found: a string, not an Error")).toBeUndefined();
     expect(errorCode(undefined)).toBeUndefined();
   });

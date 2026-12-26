@@ -382,11 +382,20 @@ policies = await rt.secrets.list()
 options = boxlite.BoxOptions(image="alpine:latest", secrets=[{"secret": saved.name}])
 ```
 
-Pass `options` to `rt.create()` to bind by name. Choose trusted hosts because a server can echo injected headers back to the guest.
+Pass `options` to `rt.create()` to bind by name. Use bare hostnames or a wildcard
+such as `*.example.com`. With networking enabled, the binding grants HTTPS
+access to matching hosts even outside `allow_net`. Choose trusted hosts because
+a server can echo injected headers back to the guest.
 Create returns a `SecretIdentity` with the name and ID. List collects every page of `SecretMetadata` with hosts, header templates and placeholders.
 Neither result contains the secret value.
 
-Call `await rt.secrets.remove(saved.id)` after destroying every Box that references the secret. Stopped Boxes retain their references.
+Names like `api-key` and `API_KEY` select the same secret. A duplicate raises
+`AlreadyExistsError`. If creation loses its reply, check the list before
+retrying. [The metadata cannot confirm the stored value](../../docs/reference/configuration.md#organization-secrets).
+
+Call `await rt.secrets.remove(saved.id)` after destroying every Box that references
+the secret. Stopped Boxes retain their references. On `InvalidStateError`, wait
+for destruction to finish before retrying with the same ID.
 Inside `with boxlite.SyncBoxlite.rest(...) as rt`, use the same methods without `await`.
 
 ### Box Configuration

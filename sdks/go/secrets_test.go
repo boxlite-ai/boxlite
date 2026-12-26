@@ -145,6 +145,27 @@ func TestOrganizationSecretsRejectInvalidInputAndClosedHandles(t *testing.T) {
 	}
 }
 
+func TestOrganizationSecretRejectsURLHostBeforeDispatch(t *testing.T) {
+	_, secrets := hostedSecrets(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("secret with a URL host reached the API")
+		w.WriteHeader(http.StatusCreated)
+		io.WriteString(w, `{"id":"`+organizationSecretID+`","name":"one"}`)
+	})
+	spec := Secret{
+		Name:    "one",
+		Value:   "secret-marker",
+		Hosts:   []string{"trusted.example", "https://api.example.org/v1?key=url-marker"},
+		Headers: map[string]string{"X-Key": "{value}"},
+	}
+	result, err := secrets.Create(context.Background(), spec)
+	if result != nil || !IsInvalidArgument(err) {
+		t.Fatal("expected InvalidArgument for a URL host")
+	}
+	if strings.Contains(err.Error(), "url-marker") || strings.Contains(err.Error(), spec.Value) {
+		t.Fatal("expected a redacted InvalidArgument error for a URL host")
+	}
+}
+
 func TestOrganizationSecretConflictHidesResponse(t *testing.T) {
 	_, secrets := hostedSecrets(t, func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "reflected-marker", http.StatusConflict)

@@ -471,14 +471,18 @@ The authenticated credential selects the organization for secret management.
 Use HTTPS or loopback HTTP. Neither the embedded runtime nor `boxlite serve`
 provides an organization secret store.
 
+Start with a hosted login and a token in `SERVICE_TOKEN`. Replace
+`api.example.org` and `/status` with a trusted HTTPS endpoint. The guest
+uses a dummy token and prints the HTTP status.
+
 ```sh
-# Start with a hosted login and a token supplied by your secret manager.
 id=$(boxlite secret create service --from-env SERVICE_TOKEN \
   --host api.example.org --header 'Authorization=Bearer {value}')
-boxlite secret ls
-boxlite run --rm --secret service alpine echo ready
-box=$(boxlite create --secret service alpine)
-boxlite rm "$box"
+boxlite secret ls --format json
+boxlite run --rm --secret service --entrypoint sh curlimages/curl -c \
+  'curl -fsS -o /dev/null -w "%{http_code}\n" \
+    -H "Authorization: Bearer $BOXLITE_SECRET_SERVICE" https://api.example.org/status'
+# Wait for Box destruction before deleting the secret.
 boxlite secret rm "$id"
 ```
 
@@ -486,6 +490,7 @@ boxlite secret rm "$id"
 | --- | --- | --- |
 | `secret create NAME --host HOST --header 'NAME=TEMPLATE'` | `write:secrets` | New UUID |
 | `secret ls` or `secret list` | `read:secrets` | All UUIDs and escaped names, one tab-separated pair per line |
+| `secret ls --format json` | `read:secrets` | Array of records with `id`, `name`, `hosts`, `headers` and `placeholder` |
 | `secret rm UUID` or `secret delete UUID` | `write:secrets` | UUID after confirmed removal |
 
 Pipe the value to `secret create` or supply `--from-env VAR` with the
@@ -495,17 +500,30 @@ A missing variable fails without falling back to stdin. Supply 1–65,536
 UTF-8 bytes without ASCII control characters except tab. The CLI refuses
 empty values, terminal input and `NAME=VALUE` assignments.
 
-Repeat `--host` and `--header` as needed. Each template must contain
-exactly one literal `{value}`. Use `--placeholder TEXT` to override the
-guest's dummy credential, which defaults to `<BOXLITE_SECRET:NAME>`.
-The HTTPS proxy overwrites matching headers only when the guest sends
-them. **Trust each destination** because a server that echoes a header
-can return the credential to the guest.
+Repeat `--host` and `--header` as needed. Supply bare hostnames or
+single-label wildcards such as `'*.example.org'`. URLs, ports and IP
+addresses are invalid. Each template must contain exactly one literal
+`{value}`. Use `--placeholder TEXT` to override the guest's dummy
+credential, which defaults to `<BOXLITE_SECRET:NAME>`.
+The proxy overwrites only headers the guest sends. **Trust each
+destination** because an echo server can return the credential to the guest.
+
+**Binding can expand network access.** With networking enabled, matching
+hosts can receive HTTPS traffic on port 443 outside `--allow-net`. Under a
+nonempty allowlist, private, loopback and CGNAT addresses still require an
+IP or CIDR rule. See [organization secrets](../configuration.md#organization-secrets).
 
 Repeat `--secret NAME` before the image on `run` or `create` to bind
 multiple secrets in order. Binding sends names directly without a list
-request. Stopped Boxes retain bindings. Destroy all referencing Boxes
-before deleting a secret, or removal fails with HTTP 409.
+request. Names such as `api-key` and `API_KEY` share one normalized key.
+Use JSON to read names exactly in scripts.
+
+If the create response is lost, the secret may already exist. With
+`read:secrets`, check the name and routing policy before retrying.
+Listing cannot confirm the stored value.
+
+Stopped Boxes retain bindings. On HTTP 409 during deletion, destroy every
+referencing Box, wait for completion and retry with the same UUID.
 
 ---
 
@@ -1561,7 +1579,7 @@ Used by `run` and `create` (defined in `src/cli/src/cli.rs`).
 | Flag | Description |
 |------|-------------|
 | `--network <enabled\|disabled>` | Outbound mode; default `enabled`. Disabled mode creates no network interface. |
-| `--allow-net HOST` | Restrict TCP/UDP egress to exact hosts, `*.example.com`, IPv4 addresses, or IPv4 CIDRs; repeatable, implies enabled networking, and is incompatible with `--network disabled`. Hostname-only rules deny UDP unless an IP/CIDR is also allowed. |
+| `--allow-net HOST` | Restrict TCP/UDP egress to exact hosts, `*.example.com`, IPv4 addresses, or IPv4 CIDRs. Repeatable, implies enabled networking, and conflicts with `--network disabled`. Hostname-only rules deny UDP. [Bound secrets](#boxlite-secret) also grant HTTPS access on port 443. |
 | `--inbound <enabled\|disabled>` | Inbound mode; default `disabled` (services exposed by the box are unreachable from outside). |
 | `--net-tx-kbps KBPS` | Cap what the box sends (guest to internet), in kilobits/sec. `0` or unset leaves it uncapped. |
 | `--net-rx-kbps KBPS` | Cap what reaches the box (internet to guest), in kilobits/sec. `0` or unset leaves it uncapped. |
