@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 
-BASE = "5b03523f4734f711161711b2ef59b7e14b02d9c6"
+BASE = "f957defb43b0f4ab33494679bb96d2dd4bcf6c9f"
 ROOT = Path(__file__).resolve().parents[4]
 CACHE = ROOT / "target/cp-peers"
 # Keep the whole dependency graph for Cargo.lock, including other members' targets.

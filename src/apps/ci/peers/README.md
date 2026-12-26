@@ -1,7 +1,7 @@
 # CI-3 rolling upgrades
 
 Run `make cp-peers` from the repository root with a local copy of commit
-`5b03523f4734f711161711b2ef59b7e14b02d9c6`. A missing baseline fails the
+`f957defb43b0f4ab33494679bb96d2dd4bcf6c9f`. A missing baseline fails the
 check. Git never switches branches or fetches a checkout. To also force
 Cargo offline after caching dependencies, use `CARGO_NET_OFFLINE=true make cp-peers`.
 
