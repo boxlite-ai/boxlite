@@ -153,14 +153,11 @@ describe('hosted Agent proxy', () => {
       if (old === undefined) delete process.env.AGENTS_CONSOLE_ENABLED
       else process.env.AGENTS_CONSOLE_ENABLED = old
     })
-    it.each(['/ses_1/status', '/ses_1/turns?pageToken=msg_1', '/ses_1/turns/msg_1/items'])(
-      'reads %s without waking the Box',
+    it.each(['/ses_1/status', '/ses_1/turns', '/ses_1/turns/msg_1/items'])(
+      'has no route that reads %s',
       async (suffix) => {
-        const result = await fetch(base + suffix)
-        expect(result.status).toBe(200)
-        expect(await result.json()).toMatchObject({ method: 'GET', url: '/v1/boxes/real-box/agents' + suffix })
-        expect(resume).not.toHaveBeenCalled()
-        expect(activity).not.toHaveBeenCalled()
+        expect((await fetch(base + suffix)).status).toBe(404)
+        expect(calls).toBe(0)
       },
     )
     it('sends a scoped rename to the authorized Runner', async () => {
@@ -200,8 +197,6 @@ describe('hosted Agent proxy', () => {
       expect(calls).toBe(0)
     })
     it.each([
-      ['GET', '/ses_1/status'],
-      ['GET', '/ses_1/turns/msg_a/items'],
       ['PATCH', '/ses_1'],
       ['POST', '/ses_1/turns/msg_a/promote'],
     ])('refuses read-only access to %s %s', async (method, suffix) => {
@@ -217,7 +212,9 @@ describe('hosted Agent proxy', () => {
     })
     it('keeps the preview routes private when disabled', async () => {
       delete process.env.AGENTS_CONSOLE_ENABLED
-      expect((await fetch(base + '/ses_1/turns')).status).toBe(404)
+      const rename = { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: '{"title":"demo"}' }
+      expect((await fetch(base + '/ses_1', rename)).status).toBe(404)
+      expect((await fetch(base + '/ses_1/turns/msg_a/promote', { method: 'POST' })).status).toBe(404)
       expect(calls).toBe(0)
     })
   })

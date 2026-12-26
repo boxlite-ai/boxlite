@@ -2,6 +2,7 @@
 import axios from 'axios'
 import { setupServer } from 'msw/node'
 import { afterAll, beforeAll, expect, it } from 'vitest'
+import { readNewest } from '@/api/agent-history'
 import { agentsApi, agentStatus } from '@/api/agents'
 import { agentHandlers } from './agent-handlers'
 import { MOCK_BOXES, MOCK_ORGANIZATION_ID as org } from './fixtures'
@@ -18,9 +19,9 @@ async function find(provider: string) {
   const ids = [entry.box_id, entry.agent_id] as const
   return {
     ids,
-    status: () => api.status(entry),
-    shown: async () => agentStatus(entry.box_state, await api.status(entry)),
-    turns: () => api.history(...ids),
+    state: () => api.state(...ids),
+    shown: async () => agentStatus(entry.box_state, await api.now(entry)),
+    history: () => readNewest(api.items(...ids)),
   }
 }
 
@@ -36,33 +37,43 @@ it('keeps a request pending until it is answered', async () => {
   expect(await agent.shown()).toEqual({ status: 'needs_input', need: 'Approval needed' })
   await expect(respond('unknown')).rejects.toMatchObject({ response: { status: 404 } })
   expect((await agent.shown()).status).toBe('needs_input')
-  await respond((await agent.status()).requests?.[0].id ?? '')
+  await respond((await agent.state()).requests[0].id)
   expect((await agent.shown()).status).toBe('working')
 })
 
 it('queues a follow-up during a turn, promotes it and stops that turn', async () => {
   const agent = await find('opencode')
-  const [active] = (await agent.turns()).items
+  const active = (await agent.state()).active_turn_id ?? ''
   const queued = await api.send(...agent.ids, 'Then add docs')
-  expect(await agent.turns()).toMatchObject({ items: [{ id: active.id }], queue: [{ id: queued.id }] })
+  expect((await agent.history()).turns).toMatchObject([
+    { id: queued.id, status: 'queued', text: 'Then add docs' },
+    { id: active, status: 'running' },
+  ])
   await api.promote(...agent.ids, queued.id)
-  const promoted = await agent.turns()
-  expect(promoted.queue).toEqual([])
-  expect(promoted.items).toHaveLength(1)
-  expect(JSON.stringify(promoted.items[0].items.at(-1))).toContain('Then add docs')
-  await api.interrupt(...agent.ids, active.id)
-  expect((await agent.turns()).items.map((t) => t.status)).toEqual(['cancelled'])
+  expect(await agent.state()).toMatchObject({ active_turn_id: active, queued_turn_ids: [] })
+  expect((await agent.history()).items[0]).toMatchObject({ turn_id: queued.id, text: 'Then add docs' })
+  await api.interrupt(...agent.ids, active)
+  expect(await agent.state()).toMatchObject({ status: 'ready', active_turn_id: null, requests: [] })
+  expect((await agent.shown()).status).toBe('idle')
 })
 
 it('records a sent message as the newest turn', async () => {
   const agent = await find('codex')
-  const before = (await agent.turns()).items.length
   const sent = await api.send(...agent.ids, 'Check the tests')
-  const { items } = await agent.turns()
-  expect(items).toHaveLength(before + 1)
-  expect(items[0].id).toBe(sent.id)
-  expect(JSON.stringify(items[0].items)).toContain('Check the tests')
+  const { items, turns } = await agent.history()
+  expect(turns[0]).toMatchObject({ id: sent.id, status: 'running' })
+  expect(items[0]).toMatchObject({ turn_id: sent.id, text: 'Check the tests' })
   expect((await agent.shown()).status).toBe('working')
+})
+
+it('pages through a conversation', async () => {
+  const agent = await find('codex')
+  const read = api.items(...agent.ids)
+  const whole = await read({ pageSize: 100 })
+  const first = await read({ pageSize: 2 })
+  const rest = await read({ pageSize: 100, pageToken: first.next_page_token ?? '' })
+  expect([...first.items, ...rest.items]).toEqual(whole.items)
+  expect([first.next_page_token, rest.next_page_token]).toEqual(['2', null])
 })
 
 it('starts an agent phase by phase, then lists it', async () => {

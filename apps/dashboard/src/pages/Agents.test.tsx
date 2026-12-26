@@ -10,7 +10,9 @@ import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { BoxliteError } from '@/api/errors'
 import { RoutePath } from '@/enums/RoutePath'
-import { createAgentHandlers } from '@/mocks/agent-handlers'
+import type { AgentItem, AgentRequest } from '@/api/agents'
+import { mockItem, type MockTurn } from '@/mocks/agent-fixtures'
+import { createAgentHandlers, itemsOf, stateOf } from '@/mocks/agent-handlers'
 import Agent from './Agent'
 import Accounts from './AgentAccounts'
 import Agents from './Agents'
@@ -129,6 +131,20 @@ async function type(label: string, text: string) {
 const field = (label: string) => document.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${label}"]`)?.value
 const OPENCODE = '/dashboard/agents/mock-box-agent-1/ses_mockretry'
 const url = (path: string) => 'http://agents.test/v1/org-1' + path
+
+type Saved = { turns: MockTurn[]; queue?: { id: string; text: string }[]; requests?: AgentRequest[] }
+/** Serves the state and the items of what `saved` returns at each read, with the oldest turn first. */
+const serveSaved = (saved: () => Saved, agent = '/boxes/:box/agents/:agent') => [
+  http.get(url(agent + '/state'), () => HttpResponse.json(stateOf({ queue: [], requests: [], ...saved() }))),
+  http.get(url(agent + '/items'), ({ request }) =>
+    HttpResponse.json(itemsOf({ queue: [], requests: [], ...saved() }, new URL(request.url).searchParams)),
+  ),
+]
+let made = 0
+const item = (turn: string, type: AgentItem['type'], fields: Partial<AgentItem>) =>
+  mockItem(turn, `i${made++}`, type, fields)
+const said = (turn: string, text: string) => item(turn, 'user_message', { text })
+const wrote = (turn: string, text: string) => item(turn, 'agent_message', { text })
 
 it('groups agents by what they need', async () => {
   await open(RoutePath.AGENTS)
@@ -315,15 +331,13 @@ it('adds a message to the running turn of an agent that has no queue', async () 
 })
 
 it('keeps a sent message on screen until the agent has saved it', async () => {
-  const items: object[] = []
-  const turn = { id: 'old', status: 'completed' }
-  const base = '/boxes/:box/agents/:agent'
+  const turns: MockTurn[] = [{ id: 'old', status: 'completed', items: [said('old', 'Hello')] }]
+  const turn: MockTurn = { id: 'new', status: 'running', items: [] }
   server.use(
-    http.get(url(base + '/status'), () => HttpResponse.json(turn)),
-    http.get(url(base + '/turns'), () => HttpResponse.json({ items: [{ ...turn, items }] })),
-    http.post(url(base + '/turns'), () => {
-      Object.assign(turn, { id: 'new', status: 'running' })
-      return HttpResponse.json(turn)
+    ...serveSaved(() => ({ turns })),
+    http.post(url('/boxes/:box/agents/:agent/turns'), () => {
+      turns.push(turn)
+      return HttpResponse.json({ id: 'new' })
     }),
   )
   await open('/dashboard/agents/mock-box-running/codex_mockretry')
@@ -336,35 +350,34 @@ it('keeps a sent message on screen until the agent has saved it', async () => {
     await act(() => delay(50))
     expect(shown()).toBe(1)
   }
-  items.push({ type: 'user', text: 'Add docs' }, { type: 'assistant', text: 'Docs added' })
-  Object.assign(turn, { status: 'completed' })
+  turn.items.push(said('new', 'Add docs'), wrote('new', 'Docs added'))
+  turn.status = 'completed'
   await until(() => expect(page()).toContain('Docs added'), 6000)
   expect(shown()).toBe(1)
   await until(() => expect(page()).not.toContain('Working…'), 6000)
 }, 15000)
 
 it('shows a finished step that no event announced', async () => {
-  const items: object[] = [{ type: 'user', text: 'Add docs' }]
-  const base = '/boxes/:box/agents/:agent'
-  server.use(
-    http.get(url(base + '/status'), () => HttpResponse.json({ id: 't', status: 'running' })),
-    http.get(url(base + '/turns'), () => HttpResponse.json({ items: [{ id: 't', status: 'running', items }] })),
-  )
+  const items = [said('t', 'Add docs')]
+  server.use(...serveSaved(() => ({ turns: [{ id: 't', status: 'running', items }] })))
   await open('/dashboard/agents/mock-box-running/codex_mockretry')
   await sees('Add docs')
   await sees('Working…')
   await act(() => delay(500))
-  items.push({ type: 'commandExecution', command: "/bin/bash -lc 'make docs'", status: 'completed' })
+  const tool = {
+    name: 'shell',
+    title: null,
+    input: { command: "/bin/bash -lc 'make docs'" },
+    output: null,
+    changes: [],
+  }
+  items.push(item('t', 'tool_call', { tool }))
   await until(() => expect(page()).toContain('make docs'), 3000)
 })
 
 it('shows a file an agent links to as its name, not as a link', async () => {
   const text = 'Added [stats.py](/workspace/stats.py), see [docs](https://example.com/docs).'
-  server.use(
-    http.get(url('/boxes/:box/agents/:agent/turns'), () =>
-      HttpResponse.json({ items: [{ id: 't', status: 'completed', items: [{ type: 'assistant', text }] }] }),
-    ),
-  )
+  server.use(...serveSaved(() => ({ turns: [{ id: 't', status: 'completed', items: [wrote('t', text)] }] })))
   await open('/dashboard/agents/mock-box-running/codex_mockretry')
   await sees('Added stats.py, see docs.')
   const links = [...document.querySelectorAll('[aria-label="Conversation"] a')].map((a) => a.getAttribute('href'))
@@ -378,11 +391,7 @@ it('shows what an agent wrote without running or loading any of it', async () =>
     '[run](javascript:window.hacked=1) [data](data:text/html,x)',
     '<iframe src="https://evil.test"></iframe>',
   ].join('\n\n')
-  server.use(
-    http.get(url('/boxes/:box/agents/:agent/turns'), () =>
-      HttpResponse.json({ items: [{ id: 't', status: 'completed', items: [{ type: 'assistant', text }] }] }),
-    ),
-  )
+  server.use(...serveSaved(() => ({ turns: [{ id: 't', status: 'completed', items: [wrote('t', text)] }] })))
   await open('/dashboard/agents/mock-box-running/codex_mockretry')
   await sees('chart')
   const conversation = document.querySelector('[aria-label="Conversation"]')
@@ -448,13 +457,14 @@ it('carries on with a start after a reload', async () => {
 function serveAgent({
   box = 'started',
   status = 'running',
-  requests = [] as object[],
-  queue = [] as object[],
+  requests = [] as AgentRequest[],
+  queue = [] as { id: string; text: string }[],
   account = undefined as string | undefined,
   revoked = false,
   provider = 'opencode',
 }) {
-  const asked: [string, unknown][] = []
+  const calls: [string, unknown][] = []
+  const items = [said('t', 'Go')]
   server.use(
     http.get(url('/agents'), () =>
       HttpResponse.json({
@@ -472,18 +482,15 @@ function serveAgent({
         ],
       }),
     ),
-    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json({ id: 't', status, requests })),
-    http.get(url('/boxes/b/agents/a/turns'), () =>
-      HttpResponse.json({ items: [{ id: 't', status, items: [{ type: 'user', id: 'u', text: 'Go' }] }], queue }),
-    ),
+    ...serveSaved(() => ({ turns: [{ id: 't', status, items }], queue, requests }), '/boxes/b/agents/a'),
     http.get(url('/boxes/b/agents/a/events'), () => new HttpResponse(new ReadableStream())),
     http.post(url('/boxes/b/*'), async ({ request }) => {
       const body = await request.text()
-      asked.push([new URL(request.url).pathname.replace('/v1/org-1/boxes/b', ''), body ? JSON.parse(body) : undefined])
+      calls.push([new URL(request.url).pathname.replace('/v1/org-1/boxes/b', ''), body ? JSON.parse(body) : undefined])
       return HttpResponse.json({})
     }),
   )
-  return asked
+  return calls
 }
 const AGENT = '/dashboard/agents/b/a'
 
@@ -522,10 +529,10 @@ it('cannot stop or steer an agent before it has read the turn', async () => {
   const asked = serveAgent({ provider: 'codex' })
   let reads = 0
   server.use(
-    http.get(url('/boxes/b/agents/a/status'), async () => {
+    http.get(url('/boxes/b/agents/a/state'), async () => {
       // The list reads it first. The page of the agent then reads it again.
       if (reads++) await delay('infinite')
-      return HttpResponse.json({ id: 't', status: 'running' })
+      return HttpResponse.json({ status: 'busy', active_turn_id: 't', queued_turn_ids: [], requests: [] })
     }),
   )
   await open(AGENT)
@@ -539,7 +546,7 @@ it('cannot stop or steer an agent before it has read the turn', async () => {
 })
 
 it('moves a queued message into the running turn', async () => {
-  const asked = serveAgent({ queue: [{ id: 'm1', text: 'Then add docs', delivery: 'queue' }] })
+  const asked = serveAgent({ queue: [{ id: 'm1', text: 'Then add docs' }] })
   await open(AGENT)
   await sees('Then add docs')
   await click('Send now')
@@ -563,12 +570,9 @@ it('answers an approval while the saved history cannot be read, then shows the h
   const asked = serveAgent({ requests: [request] })
   let broken = true
   server.use(
-    http.get(url('/boxes/b/agents/a/turns'), () =>
-      broken
-        ? HttpResponse.json({ message: 'Not ready' }, { status: 502 })
-        : HttpResponse.json({
-            items: [{ id: 't', status: 'running', items: [{ type: 'user', id: 'u', text: 'Go' }] }],
-          }),
+    http.get(url('/boxes/b/agents/a/items'), () =>
+      // Without an answer here the handler of serveAgent takes over.
+      broken ? HttpResponse.json({ message: 'Not ready' }, { status: 502 }) : undefined,
     ),
   )
   await open(AGENT)
@@ -586,10 +590,11 @@ it('reads the saved history again when asked', async () => {
   let reads = 0
   let broken = true
   server.use(
-    http.get(url('/boxes/b/agents/a/turns'), () => {
+    http.get(url('/boxes/b/agents/a/items'), ({ request }) => {
+      // The list reads one item.
+      if (new URL(request.url).searchParams.get('pageSize') === '1') return
       reads++
-      const items = [{ id: 't', status: 'completed', items: [{ type: 'user', id: 'u', text: 'Go' }] }]
-      return broken ? HttpResponse.json({ message: 'Not ready' }, { status: 500 }) : HttpResponse.json({ items })
+      return broken ? HttpResponse.json({ message: 'Not ready' }, { status: 500 }) : undefined
     }),
   )
   await open(AGENT)
@@ -603,16 +608,16 @@ it('reads the saved history again when asked', async () => {
 })
 
 it('does not offer to read the history of a Box that stopped', async () => {
-  const failTurns = () =>
+  const failItems = () =>
     server.use(
-      http.get(url('/boxes/b/agents/a/turns'), () => HttpResponse.json({ message: 'Not ready' }, { status: 500 })),
+      http.get(url('/boxes/b/agents/a/items'), () => HttpResponse.json({ message: 'Not ready' }, { status: 500 })),
     )
   serveAgent({ status: 'completed' })
-  failTurns()
+  failItems()
   await open(AGENT)
   await until(() => expect(button('Try again')).toBeTruthy())
   serveAgent({ status: 'completed', box: 'stopped' })
-  failTurns()
+  failItems()
   await act(async () => void client.invalidateQueries())
   await until(() => expect(button('Wake')).toBeTruthy())
   expect(button('Try again')).toBeUndefined()
@@ -685,8 +690,7 @@ it('does not wake a sleeping Box to look at its agent', async () => {
 
 it('shows a reply while the agent writes it, and once after it is saved', async () => {
   let write: (event: string, data: object) => void = () => {}
-  const items: object[] = [{ type: 'user', id: 'u', content: [{ type: 'text', text: 'Tell a story' }] }]
-  const saved = () => ({ items: [{ id: 't', status: 'completed', items }], queue: [] })
+  const items = [said('t', 'Tell a story')]
   server.use(
     http.get(url('/agents'), () =>
       HttpResponse.json({
@@ -695,8 +699,7 @@ it('shows a reply while the agent writes it, and once after it is saved', async 
         ],
       }),
     ),
-    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json({ id: 't', status: 'running' })),
-    http.get(url('/boxes/b/agents/a/turns'), () => HttpResponse.json(saved())),
+    ...serveSaved(() => ({ turns: [{ id: 't', status: 'running', items }] })),
     http.get(url('/boxes/b/agents/a/events'), () => {
       const body = new ReadableStream<Uint8Array>({
         start(out) {
@@ -716,14 +719,14 @@ it('shows a reply while the agent writes it, and once after it is saved', async 
   await delta('a time.')
   await sees('a time.')
   expect(document.querySelector('[aria-label="Conversation"] img')).toBeNull()
-  items.push({ type: 'assistant', id: 'm', text: 'Once upon <img src=x> a time.' })
+  items.push(wrote('t', 'Once upon <img src=x> a time.'))
   await act(async () => write('turn/completed', {}))
   await act(() => delay(600))
   expect(page().split('a time.').length).toBe(2)
 })
 
 it('listens to an agent only while it works, so an open page does not keep the Box running', async () => {
-  let turn = { id: 't1', status: 'completed' }
+  const turns: MockTurn[] = [{ id: 't1', status: 'completed', items: [wrote('t1', 'Ready')] }]
   const streams = new Set<Request>()
   server.use(
     http.get(url('/agents'), () =>
@@ -733,18 +736,15 @@ it('listens to an agent only while it works, so an open page does not keep the B
         ],
       }),
     ),
-    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json(turn)),
-    http.get(url('/boxes/b/agents/a/turns'), () =>
-      HttpResponse.json({ items: [{ ...turn, items: [{ type: 'assistant', id: 'm', text: 'Ready' }] }], queue: [] }),
-    ),
+    ...serveSaved(() => ({ turns })),
     http.get(url('/boxes/b/agents/a/events'), ({ request }) => {
       streams.add(request)
       request.signal.addEventListener('abort', () => streams.delete(request))
       return new HttpResponse(new ReadableStream(), { headers: { 'Content-Type': 'text/event-stream' } })
     }),
     http.post(url('/boxes/b/agents/a/turns'), () => {
-      turn = { id: 't2', status: 'running' }
-      return HttpResponse.json(turn, { status: 201 })
+      turns.push({ id: 't2', status: 'running', items: [said('t2', 'Go on')] })
+      return HttpResponse.json({ id: 't2' }, { status: 201 })
     }),
   )
   await open('/dashboard/agents/b/a')
@@ -754,46 +754,18 @@ it('listens to an agent only while it works, so an open page does not keep the B
   await type('Message', 'Go on')
   await click('Send')
   await until(() => expect(streams.size).toBe(1))
-  turn = { id: 't2', status: 'completed' }
+  turns[1].status = 'completed'
   await act(() => client.invalidateQueries())
   await until(() => expect(streams.size).toBe(0))
 })
 
-it('starts the agent service once when a Box that just woke cannot read its history', async () => {
-  let running = false
-  const asked = vi.fn()
-  server.use(
-    http.get(url('/agents'), () =>
-      HttpResponse.json({
-        items: [
-          { box_id: 'b', box_name: 'quiet-fox', box_state: 'started', agent_id: 'a', provider: 'codex', title: 'Docs' },
-        ],
-      }),
-    ),
-    http.get(url('/boxes/b/agents/a'), () => {
-      asked()
-      running = true
-      return HttpResponse.json({ id: 'a' })
-    }),
-    http.get(url('/boxes/b/agents/a/status'), () =>
-      running ? HttpResponse.json({ id: 't', status: 'completed' }) : new HttpResponse(null, { status: 502 }),
-    ),
-    http.get(url('/boxes/b/agents/a/turns'), () =>
-      running
-        ? HttpResponse.json({
-            items: [{ id: 't', status: 'completed', items: [{ type: 'assistant', id: 'm', text: 'Saved answer' }] }],
-            queue: [],
-          })
-        : new HttpResponse(null, { status: 502 }),
-    ),
-  )
-  await open('/dashboard/agents/b/a')
-  await sees('Saved answer')
-  expect(asked).toHaveBeenCalledTimes(1)
-})
-
 it('loads earlier messages above the ones already shown', async () => {
-  const turnOf = (id: string, text: string) => ({ id, status: 'completed', items: [{ type: 'assistant', id, text }] })
+  const turnOf = (id: string, text: string): MockTurn => ({
+    id,
+    status: 'completed',
+    items: [said(id, 'Go'), ...Array.from({ length: 99 }, () => wrote(id, text))],
+  })
+  const turns = [turnOf('t1', 'First answer'), turnOf('t2', 'Second answer')]
   server.use(
     http.get(url('/agents'), () =>
       HttpResponse.json({
@@ -802,14 +774,7 @@ it('loads earlier messages above the ones already shown', async () => {
         ],
       }),
     ),
-    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json({ id: 't2', status: 'completed' })),
-    http.get(url('/boxes/b/agents/a/turns'), ({ request }) =>
-      HttpResponse.json(
-        new URL(request.url).search.includes('older')
-          ? { items: [turnOf('t1', 'First answer')], queue: [] }
-          : { items: [turnOf('t2', 'Second answer')], queue: [], next_page_token: 'older' },
-      ),
-    ),
+    ...serveSaved(() => ({ turns })),
   )
   await open('/dashboard/agents/b/a')
   await sees('Second answer')
@@ -820,13 +785,94 @@ it('loads earlier messages above the ones already shown', async () => {
   expect(button('Show earlier messages')).toBeUndefined()
 })
 
+it('keeps the first message of a long turn while the agent adds to it', async () => {
+  serveAgent({})
+  const items = [said('t', 'Fix every test'), ...Array.from({ length: 299 }, (_, i) => wrote('t', `Step ${i}.`))]
+  server.use(...serveSaved(() => ({ turns: [{ id: 't', status: 'running', items }] }), '/boxes/b/agents/a'))
+  await open(AGENT)
+  await sees('Step 298.')
+  items.push(...Array.from({ length: 30 }, (_, i) => wrote('t', `More ${i}.`)))
+  await act(() => client.invalidateQueries())
+  await sees('More 29.')
+  expect(page()).toContain('Fix every test')
+  expect(page().split('Step 298.')).toHaveLength(2)
+})
+
+it('shows a Codex turn that failed as failed, and stops reading it every 2 seconds', async () => {
+  serveAgent({ status: 'failed', provider: 'codex' })
+  let reads = 0
+  server.use(
+    // What Codex reports from then on.
+    http.get(url('/boxes/b/agents/a/state'), () =>
+      HttpResponse.json({ status: 'unknown', active_turn_id: null, queued_turn_ids: [], requests: [] }),
+    ),
+    http.get(url('/boxes/b/agents/a/items'), () => void reads++),
+  )
+  await open(AGENT)
+  await sees('The agent could not finish.')
+  await until(() => expect(button('Send')).toBeTruthy())
+  expect(button('Stop')).toBeUndefined()
+  await act(() => delay(200))
+  const before = reads
+  await act(() => delay(2300))
+  expect(reads).toBe(before)
+})
+
+it.each([
+  ['the turn that runs, not a newer one that joined it', 't', 'running', 't'],
+  ['the newest turn when Codex cannot name it', null, 'running', 'joined'],
+  ['the newest turn when its end is unknown', null, 'unknown', 'joined'],
+  ['nothing when the newest turn has ended', null, 'completed', undefined],
+])('stops %s', async (_, active, status, stopped) => {
+  const calls = serveAgent({})
+  const turns = [
+    { id: 't', status: 'running', items: [said('t', 'Go')] },
+    { id: 'joined', status, items: [said('joined', 'In English')] },
+  ]
+  server.use(
+    ...serveSaved(() => ({ turns }), '/boxes/b/agents/a').slice(1),
+    http.get(url('/boxes/b/agents/a/state'), () =>
+      HttpResponse.json({ status: 'busy', active_turn_id: active, queued_turn_ids: [], requests: [] }),
+    ),
+  )
+  await open(AGENT)
+  await sees('In English')
+  if (!stopped) return until(() => expect(button('Stop')).toHaveProperty('disabled', true))
+  await until(() => expect(button('Stop')).toHaveProperty('disabled', false))
+  await click('Stop')
+  await until(() => expect(calls).toEqual([[`/agents/a/turns/${stopped}/interrupt`, undefined]]))
+})
+
+it('starts the conversation afresh when the agent refuses the place to go on from', async () => {
+  serveAgent({ status: 'completed' })
+  let gone = false
+  const items = [said('t', 'Go'), ...Array.from({ length: 150 }, (_, i) => wrote('t', `Step ${i}.`))]
+  items.splice(60, 0, said('t', 'Go on'))
+  server.use(
+    http.get(url('/boxes/b/agents/a/items'), ({ request }) =>
+      gone && new URL(request.url).searchParams.has('pageToken')
+        ? HttpResponse.json({ error: { message: 'Unknown page token' } }, { status: 400 })
+        : undefined,
+    ),
+    ...serveSaved(() => ({ turns: [{ id: 't', status: 'completed', items }] }), '/boxes/b/agents/a'),
+  )
+  await open(AGENT)
+  await sees('Step 149.')
+  gone = true
+  items.splice(0, items.length, said('t', 'Another conversation'))
+  await click('Show earlier messages')
+  await sees('Another conversation')
+  expect(page()).not.toContain('Step 149.')
+})
+
 it('keeps the reply on the page while it connects again after an approval', async () => {
   serveAgent({ provider: 'codex' })
   const request = { id: 'per_1', kind: { type: 'permission', tool: 'shell', arguments: { resources: ['git push'] } } }
-  let requests: object[] = []
+  let requests: AgentRequest[] = []
   let connections = 0
+  const items = [said('t', 'Go')]
   server.use(
-    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json({ id: 't', status: 'running', requests })),
+    ...serveSaved(() => ({ turns: [{ id: 't', status: 'running', items }], requests })),
     http.get(url('/boxes/b/agents/a/events'), async () => {
       if (connections++) await delay('infinite')
       const data = JSON.stringify({ kind: 'item/agentMessage/delta', data: { itemId: 'm', delta: 'Half a reply' } })
@@ -850,8 +896,9 @@ it('does not show the text of a stopped turn as the reply to the next message', 
   serveAgent({ provider: 'codex' })
   let status = 'running'
   let connections = 0
+  const items = [said('t', 'Go')]
   server.use(
-    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json({ id: 't', status })),
+    ...serveSaved(() => ({ turns: [{ id: 't', status, items }] })),
     http.get(url('/boxes/b/agents/a/events'), async () => {
       if (connections++) await delay('infinite')
       const data = JSON.stringify({ kind: 'item/agentMessage/delta', data: { itemId: 'm', delta: 'Half a reply' } })
@@ -878,11 +925,11 @@ it.each([
   ['shows the new reply that began all the same', 'New text', 'Half a reply'],
 ])('%s when the next message could not be sent', async (_, shown, hidden) => {
   serveAgent({ provider: 'codex' })
-  let turn = { id: 't', status: 'running' }
+  const turns: MockTurn[] = [{ id: 't', status: 'running', items: [said('t', 'Go')] }]
   let connections = 0
   const answer = Promise.withResolvers<void>()
   server.use(
-    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json(turn)),
+    ...serveSaved(() => ({ turns })),
     http.get(url('/boxes/b/agents/a/events'), async () => {
       const delta = connections++ ? 'New text' : 'Half a reply'
       if (connections > 1 && delta === hidden) await delay('infinite')
@@ -898,7 +945,7 @@ it.each([
   )
   await open(AGENT)
   await sees('Half a reply')
-  turn = { id: 't', status: 'cancelled' }
+  turns[0].status = 'cancelled'
   await act(async () => void client.invalidateQueries())
   await until(() => expect(button('Send')).toBeTruthy())
   await type('Message', 'Then add docs')
@@ -906,7 +953,7 @@ it.each([
   await until(() => expect(connections).toBe(2))
   expect(page()).not.toContain('Half a reply')
   if (shown === 'New text') {
-    turn = { id: 't2', status: 'running' }
+    turns.push({ id: 't2', status: 'running', items: [said('t2', 'Then add docs')] })
     await sees(shown)
   }
   answer.resolve()

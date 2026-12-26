@@ -1,17 +1,61 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
+import axios from 'axios'
 import { expect, it, vi } from 'vitest'
-import { agentStatus, listening, readAgentEvents } from './agents'
+import { agentsApi, agentStatus, listening, readAgentEvents, type AgentState, type AgentTurn } from './agents'
 
-it('ranks what an agent needs above what it does', () => {
-  const requests = [{ id: 'per_1', kind: { type: 'permission' } }]
-  expect(agentStatus('started', { id: 't', status: 'running', requests })).toEqual({
-    status: 'needs_input',
-    need: 'Approval needed',
+const at = (status: string, fields: Partial<AgentState> = {}): AgentState => ({
+  status,
+  active_turn_id: null,
+  queued_turn_ids: [],
+  requests: [],
+  ...fields,
+})
+const latest = (status: string): AgentTurn => ({ id: 't', status, text: null, error: null })
+const permission = [{ id: 'per_1', kind: { type: 'permission' } }]
+
+it.each([
+  ['a request', { state: at('busy', { requests: permission }) }, 'needs_input'],
+  ['a running turn', { state: at('busy') }, 'working'],
+  ['a message that waits', { state: at('ready', { queued_turn_ids: ['q'] }), latest: latest('completed') }, 'working'],
+  ['a turn that began just now', { state: at('ready'), latest: latest('running') }, 'working'],
+  ['a failed OpenCode turn', { state: at('ready'), latest: latest('failed') }, 'failed'],
+  ['a failed Codex turn', { state: at('unknown'), latest: latest('failed') }, 'failed'],
+  ['a stopped turn', { state: at('ready'), latest: latest('cancelled') }, 'idle'],
+  ['a turn nobody knows the end of', { state: at('unknown'), latest: latest('unknown') }, 'idle'],
+  ['no turn', { state: at('ready') }, 'idle'],
+])('shows the status for %s', (_, now, status) => {
+  expect(agentStatus('started', now).status).toBe(status)
+  expect(agentStatus('stopped', now).status).toBe('idle')
+})
+
+it('says what an agent needs', () => {
+  const need = (type: string) =>
+    agentStatus('started', { state: at('busy', { requests: [{ id: 'r', kind: { type } }] }) }).need
+  expect(need('permission')).toBe('Approval needed')
+  expect(need('question')).toBe('Asked a question')
+})
+
+it('reads the newest turn only for an agent at rest', async () => {
+  const asked: string[] = []
+  const answers: Record<string, object> = {
+    '/v1/org/boxes/b/agents/rest/state': at('unknown'),
+    '/v1/org/boxes/b/agents/busy/state': at('busy'),
+    '/v1/org/boxes/b/agents/rest/items': {
+      items: [{ id: 'i', turn_id: 't' }],
+      turns: [latest('failed')],
+      next_page_token: null,
+    },
+  }
+  const http = axios.create({
+    adapter: async (config) => {
+      asked.push(config.url ?? '')
+      return { data: answers[config.url ?? ''], status: 200, statusText: '', headers: {}, config }
+    },
   })
-  expect(agentStatus('started', { id: 't', status: 'running' }).status).toBe('working')
-  expect(agentStatus('started', { id: 't', status: 'failed' }).status).toBe('failed')
-  expect(agentStatus('started', { id: 't', status: 'cancelled' }).status).toBe('idle')
-  expect(agentStatus('stopped', { id: 't', status: 'running' }).status).toBe('idle')
+  const api = agentsApi(http, 'org')
+  expect(await api.now({ box_id: 'b', agent_id: 'rest' })).toEqual({ state: at('unknown'), latest: latest('failed') })
+  expect(await api.now({ box_id: 'b', agent_id: 'busy' })).toEqual({ state: at('busy') })
+  expect(asked).toEqual(['rest/state', 'rest/items', 'busy/state'].map((path) => '/v1/org/boxes/b/agents/' + path))
 })
 
 it('lists listening ports once, without the agent services', () => {
