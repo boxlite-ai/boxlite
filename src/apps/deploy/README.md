@@ -67,7 +67,12 @@ The single HyperDX replica uses a loopback-only MongoDB on temporary Pod
 storage. Pod replacement discards UI session state. Check both its API and
 ClickHouse after recovery. Secrets remain local or in the dedicated cluster.
 The rehearsal uses a regional database with a reader. Bootstrap the services
-in observe mode from one mock candidate. The first verified online operation
+in observe mode from one mock candidate. For mock API restart tests set
+`CP_MOCK_RECOVERY_ID` in its private environment to a fresh UUID for this
+generation and keep it fixed across Recreate deployments. Never clear a
+nonempty Runner directory to force startup. A conflicting checkpoint,
+different generation or unverified stop blocks recovery. Wait for new
+heartbeats and verify the original stop owner. The first verified online operation
 closes bootstrap. A stock Linux boot disk must already have the GCE guest
 agent, systemd, OS Config, Python and ext4 tooling. Only this profile installs
 a verified mock package at first boot.

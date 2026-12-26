@@ -26,6 +26,7 @@ pub struct Beat {
     pub accepting: bool,
 }
 
+#[derive(Clone, serde::Serialize, Deserialize)]
 pub struct Host {
     pub name: String,
     pub plan: String,

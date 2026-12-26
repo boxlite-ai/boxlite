@@ -45,16 +45,21 @@ return 1
 "#;
 
 pub struct Cache {
-    conn: Valkey,
-    label: String,
+    pub(super) conn: Valkey,
+    pub(super) label: String,
     pod: String,
     pub(super) slice: String,
     org: String,
 }
 impl Cache {
-    pub async fn connect(ultra: bool, pool: &PoolConfig, slice: String) -> Result<Option<Self>> {
+    pub async fn connect(
+        ultra: bool,
+        pool: &PoolConfig,
+        slice: String,
+        recovering: bool,
+    ) -> Result<Option<Self>> {
         let Some(url) = env::var_os("CP_VALKEY_URL") else {
-            ensure(!ultra)?;
+            ensure(!ultra && !recovering)?;
             return Ok(None);
         };
         let raw = url.to_str().ok_or("invalid valkey url")?;
@@ -81,11 +86,11 @@ impl Cache {
         let pod = env::var("POD_UID")?;
         ensure(!Uuid::parse_str(&pod)?.is_nil())?;
         let conn = Valkey::connect(raw, &Default::default()).await?;
-        let mut keys = vec![
-            Key::Directory(&pool.regions[0].region_id),
-            Key::Queue(&slice, &pod),
-        ];
-        if !ultra {
+        let mut keys = vec![Key::Queue(&slice, &pod)];
+        if !recovering {
+            keys.push(Key::Directory(&pool.regions[0].region_id));
+        }
+        if !ultra && !recovering {
             keys.push(Key::Regions);
         }
         for key in keys {
@@ -104,7 +109,7 @@ impl Cache {
             slice,
             org: Uuid::new_v4().to_string(),
         };
-        if !ultra {
+        if !ultra && !recovering {
             cache
                 .send(vec![
                     cmd("HSET")

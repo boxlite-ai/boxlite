@@ -2,6 +2,7 @@
 mod cache;
 mod controls;
 mod fleet;
+mod recovery;
 use bytes::Bytes;
 use cache::Cache;
 use cp_contracts::{config::PoolConfig, runner::valid_binary_digest, samples};
@@ -40,6 +41,8 @@ struct Api {
     digests: HashSet<String>,
     manifests: HashSet<String>,
     cache: Option<Cache>,
+    checkpoint: Option<recovery::Checkpoint>,
+    blocked: bool,
     fleet: Fleet,
     queued: u32,
     deadline: u64,
@@ -118,9 +121,10 @@ impl Api {
                 .iter()
                 .all(|h| valid_binary_digest(&format!("sha256:{h}"))),
         )?;
-        let cache = Cache::connect(env == "ultra", &pool, slice).await?;
+        let checkpoint = recovery::Checkpoint::configured()?;
+        let cache = Cache::connect(env == "ultra", &pool, slice, checkpoint.is_some()).await?;
         let minimum = pool.min_instances.max(pool.regions[0].min_instances);
-        Ok(Self {
+        let mut api = Self {
             env,
             project,
             region,
@@ -129,14 +133,19 @@ impl Api {
             digests,
             manifests,
             cache,
+            checkpoint,
+            blocked: false,
             fleet: Fleet::new(),
             queued: 0,
             deadline: 0,
             receipts: BTreeMap::new(),
-        })
+        };
+        api.restore().await?;
+        Ok(api)
     }
 
     fn refresh(&mut self) -> Result<()> {
+        ensure(!self.blocked)?;
         if self.env == "ultra" {
             let (pool, slice) = config(&self.region, &self.project)?;
             pool.accept_after(&self.pool)?;
@@ -286,7 +295,7 @@ async fn serve(req: Request<Incoming>, api: &Mutex<Api>, token: &str) -> Respons
     let Ok(value) = serde_json::from_slice(&body.to_bytes()) else {
         return response(StatusCode::BAD_REQUEST, json!(false));
     };
-    match api.lock().await.post(&path, value).await {
+    match api.lock().await.checked_post(&path, value).await {
         Ok(value) => response(StatusCode::OK, value),
         Err(_) => response(StatusCode::CONFLICT, json!(false)),
     }

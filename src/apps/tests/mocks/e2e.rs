@@ -49,9 +49,21 @@ fn now() -> u64 {
 
 impl Suite {
     fn new(cache: Option<&str>) -> Result<Self> {
-        let ns = format!("mock-{}", Uuid::new_v4());
+        Self::boot(
+            cache,
+            format!("mock-{}", Uuid::new_v4()),
+            Uuid::new_v4().to_string(),
+            None,
+        )
+    }
+
+    fn boot(
+        cache: Option<&str>,
+        ns: String,
+        token: String,
+        generation: Option<Uuid>,
+    ) -> Result<Self> {
         let pod = Uuid::new_v4().to_string();
-        let token = Uuid::new_v4().to_string();
         let digest = format!("sha256:{:x}", Sha256::digest(std::fs::read(RUNNER)?));
         let mut api = Command::new(API);
         api.env_clear()
@@ -65,9 +77,15 @@ impl Suite {
         if let Some(endpoint) = cache {
             api.env("CP_VALKEY_URL", endpoint);
         }
+        if let Some(id) = generation {
+            api.env("CP_MOCK_RECOVERY_ID", id.to_string());
+        }
         let mut guard = Guard(api.spawn()?);
         let mut url = String::new();
         BufReader::new(guard.0.stdout.take().unwrap()).read_line(&mut url)?;
+        if url.is_empty() {
+            return Err("mock API failed to start".into());
+        }
         assert!(url.starts_with("http://127.0.0.1:"));
         Ok(Self {
             _api: guard,
@@ -402,6 +420,75 @@ async fn workload_visible_to_real_scaler() -> Result<()> {
     assert_eq!(
         redis::from_redis_value::<Vec<String>>(&members[0])?,
         ["foreign"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs isolated local CP_VALKEY_URL through Envoy"]
+async fn api_recreation_retains_the_stop_owner_and_receipt() -> Result<()> {
+    let url = env::var("CP_VALKEY_URL")?;
+    let ns = format!("mock-{}", Uuid::new_v4());
+    let token = Uuid::new_v4().to_string();
+    let generation = Uuid::new_v4();
+    let boot = |id| Suite::boot(Some(&url), ns.clone(), token.clone(), Some(id));
+    let s = boot(generation)?;
+    let runner = s.runner()?;
+    let old = s.wait(|v| v["accepting"] == true).await;
+    let command = |owner: &str, v: &Value| {
+        json!({"env":"local","region":REGION,"project":"local","release_id":owner,
+               "request_id":Uuid::new_v4().to_string(),"hosts":{"17":v["identity"]}})
+    };
+    let stop = "/internal/runner/release/stop";
+    let resume = "/internal/runner/release/resume";
+    let request = command("original", &old);
+    let receipt = s
+        .post(stop, request.clone())
+        .await
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    let held = s
+        .wait(|v| v["accepting"] == false && v["owner"] == "release:original")
+        .await;
+    drop(runner);
+    drop(s);
+    assert!(boot(Uuid::new_v4()).is_err());
+    let next = boot(generation)?;
+    let initial = &next.workload(&["status"])["hosts"]["17"];
+    assert_eq!(initial["owner"], "release:original");
+    assert_eq!(initial["current"], false);
+    assert_eq!(initial["accepting"], false);
+    assert_eq!(
+        next.post(stop, request)
+            .await
+            .error_for_status()?
+            .json::<Value>()
+            .await?,
+        receipt
+    );
+    assert_eq!(
+        next.post(resume, command("original", &held)).await.status(),
+        409
+    );
+    let _runner = next.runner()?;
+    let stopped = next
+        .wait(|v| v["accepting"] == false && v["owner"] == "release:original")
+        .await;
+    assert_ne!(
+        stopped["identity"]["runner_process_id"],
+        held["identity"]["runner_process_id"]
+    );
+    assert_eq!(
+        next.post(resume, command("wrong", &stopped)).await.status(),
+        409
+    );
+    next.post(resume, command("original", &stopped))
+        .await
+        .error_for_status()?;
+    assert_eq!(
+        next.wait(|v| v["accepting"] == true).await["identity"]["control_rev"],
+        "3"
     );
     Ok(())
 }
