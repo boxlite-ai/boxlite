@@ -20,7 +20,8 @@ pub(super) fn isolated_peerings(network: &Value) -> bool {
     };
     let tenant = peer["network"]
         .as_str()
-        .and_then(|s| s.strip_prefix("https://www.googleapis.com/compute/v1/projects/x"))
+        .and_then(|s| s.strip_prefix("https://www.googleapis.com/compute/v1/projects/"))
+        .and_then(|s| s.strip_prefix('x').or_else(|| s.strip_prefix('t')))
         .and_then(|s| s.strip_suffix("p-tp/global/networks/servicenetworking"));
     peer["name"] == "servicenetworking-googleapis-com"
         && tenant.is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))

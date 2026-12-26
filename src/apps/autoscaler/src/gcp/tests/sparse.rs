@@ -13,6 +13,14 @@ fn only_the_private_service_peer_is_compatible_with_local_accounting() {
     let valid =
         |peers: Value| super::super::capacity::isolated_peerings(&json!({"peerings":peers}));
     assert!(valid(json!([peer])));
+    let mut other = peer.clone();
+    let url = peer["network"].as_str().unwrap();
+    other["network"] = json!(url.replace("/x0", "/t0"));
+    assert!(valid(json!([other])));
+    for prefix in ["/y0", "/t", "/t00", "/tg"] {
+        other["network"] = json!(url.replace("/x0", prefix));
+        assert!(!valid(json!([other])));
+    }
     assert!(!valid(json!([peer, peer])));
     assert!(!valid(Value::Null));
     for (key, value) in [
