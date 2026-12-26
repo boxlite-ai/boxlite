@@ -361,6 +361,7 @@ How an account is kept:
 - **Renewal:** `credential()` locks the row, because each refresh token works once. If OpenAI's answer is lost, the account becomes `expired`.
 - **Refusal:** after a `401` the token is renewed once. If the new one is refused too, the account becomes `expired`. A `403` is a policy or region limit, so the account stays.
 - **Leaving:** a person who leaves the organization loses the account in the same transaction. A sign-in that was still running is not saved.
+- **Linked sign-ins:** when one sign-in is linked into another, its accounts are deleted, because they are encrypted for the old user ID. The person connects again and starts new agents, while their BoxLite API keys keep working.
 - **Audit:** connecting and removing an account are recorded as `create` and `delete` of an `agent_account`.
 
 To replace the encryption key without asking anyone to connect again:
