@@ -517,6 +517,15 @@ for metadata precedence and membership-cache timing.
 | `POST` | `/preview/{boxId}/ensure-ready`                                     | Wakes a stopped box for the proxy, by auto-resume rules. |
 | `GET`  | `/preview/{boxId}/access`                                           | Checks whether the caller may preview a box.          |
 
+On `GET /box/{boxIdOrName}`, authorized readers with the owning organization selected can read the saved `entrypoint` and `cmd` string arrays.
+This includes system administrators with that organization selected.
+
+An empty array means no override. An omitted field means the value is unavailable.
+The API omits each malformed array independently.
+
+Only this detail read includes the arguments. Lists, notifications, mutation responses and runner reads omit them.
+See [Box startup settings](../../../../apps/dashboard/README.md#box-startup-settings) for examples.
+
 </details>
 
 <details>

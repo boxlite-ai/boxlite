@@ -19,9 +19,8 @@ On phones, select a Box to fill the workspace and close it to return to the same
 | Narrow the results | Choose one or more statuses in **Filter**. Starting includes image pulls and restores |
 | Recover from zero matches | Choose **Clear filter** to clear both search and statuses |
 | Inspect another Box | Select a row or card, or use the arrows in the panel to move through the current page |
-| Give the panel more room | Select **Expand details**. **Restore panel** brings the list back |
 | Return to the list | Close details, press Escape outside the terminal or select the same row again |
-| Open the full page | Follow the Box name in the panel for SSH, network settings and mounted volumes |
+| Open the full page | Choose **Open full page** in the panel header or follow the Box name for [startup settings](#box-startup-settings), lifecycle, activity, SSH, network settings and mounted volumes |
 | Work in a running Box | Choose **Terminal** in the panel or use the shortcut in the list |
 | Resume work | Choose **Start** or **Recover** when available |
 | Stop, checkpoint or delete a Box | Open its actions menu |
@@ -51,7 +50,7 @@ An offline retry keeps the selection until the request finishes.
 While results are pending or a request has failed, the list and panel actions stay disabled, including **Delete** in an open confirmation dialog.
 
 An open actions menu and the current terminal stay open during a refresh.
-You can still switch panel tabs, copy the Box ID, expand the panel or close it.
+You can still switch panel tabs, copy the Box ID, open the full page or close the panel.
 
 After a refresh, keyboard focus returns to the same list or panel control if it’s still available.
 For example, **Next Box** and **Stop** regain focus only if the panel still shows the same Box and the button is enabled.
@@ -64,11 +63,11 @@ A missing UUID still shows any Boxes whose names start with the search text.
 | --- | --- |
 | Name, status and last event | Sort across all matching pages |
 | Allocated CPU and memory | Sort when all matches fit on one page |
-| Usage | The last hour of CPU and memory utilization when both measurements are available |
-| Allocated resources | Shown in place of charts when measurements are missing |
+| Usage | Both views show the last hour of CPU and memory utilization for a running Box when both measurements are available |
+| Allocated resources | CPU, memory and disk remain visible even when measurements are missing |
 | Audit | Recent events and full history for members with audit access |
 
-Leaving the terminal closes its shell session. Expanding and restoring the panel preserve it.
+Leaving the terminal closes its shell session. Use **Maximize terminal** for more space in the same session.
 Use the terminal link’s browser menu to open a dedicated terminal in a separate tab.
 
 A fresh organization count of zero opens Quickstart.
@@ -2275,6 +2274,32 @@ For local authentication transition review, the mock target accepts
 `/logout?authPreview=slow` or `/logout?switch=1&authPreview=slow` to delay
 mock navigation by 2.5 seconds. Account switching still reports that the real
 sign-in service is required; these fixtures do not simulate an identity provider.
+
+### Box startup settings
+
+Select a Box, choose **Open full page** and look under **Overview → Configuration**.
+**Entrypoint** and **Command** show the overrides saved when the Box was created, even while it is stopped.
+Each quoted string is one argument.
+
+| Entrypoint | Command | Meaning |
+| --- | --- | --- |
+| `["node"]` | `["server.js", "--port", "3000"]` | Start Node with three arguments |
+| `["/init"]` | No override | Run the saved entrypoint without the image's command |
+| No override | No override | The Box supplies neither override |
+| Not available | Not available | The server did not report either setting |
+
+These settings describe startup configuration. They cannot confirm what is running or whether an application is ready.
+Starting a process in Terminal leaves them unchanged.
+
+Anyone who can read Box details in the organization can see the arguments.
+Keep credentials in [Secrets](#organization-secrets).
+
+Configuration also shows the main command's exit code (including zero), privilege mode,
+allocated GPUs, labels and environment variable names when available.
+Environment values stay hidden.
+
+**Last activity** shows the most recent recorded use of the Box.
+**Last event** shows when its record changed.
 
 ### Existing Box lifecycle policy
 

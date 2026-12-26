@@ -165,6 +165,10 @@ export const MOCK_BOXES: Box[] = [
   buildBox({
     id: 'mock-box-running',
     name: 'web-api',
+    lastActivityAt: hoursAgo(0.25),
+    privileged: false,
+    labels: { service: 'web' },
+    env: { PORT: '3000' },
     autoStop: 900,
     autoDelete: 4500,
     autoResume: true,
