@@ -104,3 +104,43 @@ async fn concurrent_rollover_and_outbox_throughput() -> Test {
     assert_eq!(verified, (total, total));
     f.finish().await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated CP_DATABASE_URL"]
+async fn an_idle_sender_does_not_scan_the_whole_backlog_for_one_claim() -> Test {
+    // Keep one session across the idle polls and the first real batch.
+    let f = Fixture::with_connections(1).await?;
+    for _ in 0..8 {
+        assert!(f.usage.claim().await?.ids.is_empty());
+    }
+
+    let rows = sqlx::query(
+        "INSERT INTO usage_outbox(org_id,box_id,region_id,instance_id,run_epoch,
+                start_ms,end_ms,cpu_milli,mem_mib,disk_bytes)
+         SELECT $1::text::uuid,lpad(to_hex(n),12,'0'),'east','instance'||n,1,
+                1,86400001,1125,1025,11811160064
+         FROM generate_series(1,131072) n",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .execute(f.db.pool())
+    .await?
+    .rows_affected();
+    let batch = f.usage.claim().await?;
+    // Measure rows visited instead of setting a machine-specific time limit.
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(f.db.pool())
+        .await?;
+    let (updated, scanned): (i64, i64) = sqlx::query_as(
+        "SELECT n_tup_upd,seq_tup_read FROM pg_stat_user_tables WHERE relid='usage_outbox'::regclass",
+    )
+    .fetch_one(f.db.pool())
+    .await?;
+    f.finish().await?;
+    assert_eq!(batch.ids.len(), CLAIM_BATCH);
+    assert_eq!(updated, CLAIM_BATCH as i64);
+    assert!(
+        scanned < rows as i64,
+        "claim scanned {scanned} of {rows} rows"
+    );
+    Ok(())
+}

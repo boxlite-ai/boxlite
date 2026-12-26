@@ -20,6 +20,10 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Test<Self> {
+        Self::with_connections(8).await
+    }
+
+    async fn with_connections(max_connections: u32) -> Test<Self> {
         let mut url = url::Url::parse(&std::env::var("CP_DATABASE_URL")?)?;
         assert_eq!(url.scheme(), "postgres");
         assert_eq!(url.host_str(), Some("127.0.0.1"));
@@ -35,7 +39,7 @@ impl Fixture {
         let db = Database::connect(
             url.as_str(),
             &cp_database::Config {
-                max_connections: 8,
+                max_connections,
                 statement_timeout: Duration::from_secs(30),
                 ..Default::default()
             },
