@@ -118,6 +118,43 @@ contain exactly one `{value}`; empty strings are rejected at box creation.
 The existing `boxlite_options_add_secret()` remains ABI-compatible, but its
 headerless secret is rejected at creation. Use the plural function above.
 
+### Organization secrets
+
+Use an authenticated hosted REST runtime. `boxlite_runtime_secrets` returns a
+handle for the credential's organization. Calls block until completion.
+Create and remove require `write:secrets`. Listing requires `read:secrets`.
+
+```c
+// Borrow a REST runtime and a UTF-8 JSON string prepared by your JSON encoder.
+BoxliteErrorCode save_secret(CBoxliteRuntime *runtime, const char *spec,
+                             char **identity, CBoxliteError *error) {
+  CBoxliteSecretHandle *store = NULL;
+  *identity = NULL;
+  BoxliteErrorCode code = boxlite_runtime_secrets(runtime, &store, error);
+  if (code == Ok) {
+    code = boxlite_secret_create(store, spec, identity, error);
+    boxlite_free_secret_handle(store);
+  }
+  return code;
+}
+```
+
+Encode `name`, `value`, a nonempty `hosts` array and a `headers` object such as
+`{"Authorization":"Bearer {value}"}`. Omitting `placeholder` selects
+`<BOXLITE_SECRET:{name}>`. Restrict hosts to trusted services that keep
+injected headers private.
+
+- Creation returns JSON with `id` and `name`. Pass the name to
+  `boxlite_options_add_secret_reference(opts, name)` when creating a Box.
+- `boxlite_secret_list(store, &json, &error)` collects all pages into an array
+  of IDs, names, hosts, header templates and placeholders. Values stay private.
+- On success, the library allocates the JSON result. The caller owns it
+  even after releasing the handle and must call `boxlite_free_string` once.
+  On failure, the result pointer is null. Release the library's error
+  message with `boxlite_error_free(&error)` before reusing the error struct.
+- `boxlite_secret_remove(store, id, &error)` accepts the UUID. Destroy all
+  Boxes that use the secret first. Stopped Boxes retain their references.
+
 ### Core Features
 
 - **C-compatible FFI bindings** (`cdylib`, `staticlib`)
