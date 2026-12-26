@@ -91,8 +91,15 @@ async fn run_guest_rootfs(
     }
 
     // The guest rootfs is now read-only (attached directly, no per-box COW
-    // overlay). Remove any overlay left over from an older release.
+    // overlay). Remove any overlay left over from an older release and drop
+    // its backing-index row.
     remove_legacy_guest_rootfs_overlay(layout)?;
+    runtime
+        .base_disk_mgr
+        .disk_backing()
+        .remove_for_owner_disk(&crate::db::canonical_path_string(
+            &layout.guest_rootfs_disk_path(),
+        ))?;
 
     // No per-box COW disk anymore.
     Ok(None)

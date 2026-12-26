@@ -7,7 +7,7 @@
 //! Each table has queryable columns for efficient filtering + JSON blob for full data.
 
 /// Current schema version.
-pub const SCHEMA_VERSION: i32 = 11;
+pub const SCHEMA_VERSION: i32 = 13;
 
 /// Schema version tracking table.
 pub const SCHEMA_VERSION_TABLE: &str = r#"
@@ -150,6 +150,48 @@ CREATE TABLE IF NOT EXISTS snapshot (
 CREATE INDEX IF NOT EXISTS idx_snapshot_box ON snapshot(box_id);
 "#;
 
+/// Disk backing dependency table (added in v12, state added in v13).
+///
+/// Records the **actual** qcow2 backing relation between a disk file and the
+/// file its header points at, so dependency questions ("who backs onto this
+/// snapshot / base / box disk?") can be answered from the database without
+/// scanning every qcow2 header.
+///
+/// The previous `base_disk_ref` table only captured *explicitly registered*
+/// dependencies (clone bases). Relations that the DB never recorded — a box
+/// restored from a snapshot, or a disk whose header was written to point at
+/// another box's snapshot — were invisible to it. This table is the source of
+/// truth for the raw header relation: every COW-child creation writes one row
+/// here, naming the owner's own disk and the canonical backing path it points
+/// at. Deletion/gc paths query by `backing_path` to find live dependents.
+///
+/// - `owner_kind`: `box` | `snapshot` | `base` — what the disk belongs to
+/// - `owner_id`:   box_id / snapshot_id / base_id
+/// - `owner_disk_path`: canonical path of the owner's disk file (the child)
+/// - `backing_path`:    canonical path the child's header points at (the backing)
+/// - `state`: `pending` while a disk mutation is in flight (or after a crash
+///   before commit); `committed` once the filesystem operation succeeded.
+///   Checks fall back to header scans while any pending row exists.
+/// - `op_id`: groups rows of one in-flight mutation
+///
+/// The (backing_path, owner_disk_path) pair is the primary key: one disk has
+/// at most one backing, and the same backing can be shared by many owners.
+pub const DISK_BACKING_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS disk_backing (
+    backing_path TEXT NOT NULL,
+    owner_kind TEXT NOT NULL CHECK(owner_kind IN ('box', 'snapshot', 'base')),
+    owner_id TEXT NOT NULL,
+    owner_disk_path TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending', 'committed')) DEFAULT 'committed',
+    op_id TEXT,
+    PRIMARY KEY (backing_path, owner_disk_path)
+);
+CREATE INDEX IF NOT EXISTS idx_disk_backing_backing ON disk_backing(backing_path);
+CREATE INDEX IF NOT EXISTS idx_disk_backing_owner ON disk_backing(owner_kind, owner_id);
+CREATE INDEX IF NOT EXISTS idx_disk_backing_owner_disk ON disk_backing(owner_disk_path);
+CREATE INDEX IF NOT EXISTS idx_disk_backing_state ON disk_backing(state);
+"#;
+
 /// Get all schema creation statements.
 pub fn all_schemas() -> Vec<&'static str> {
     vec![
@@ -161,5 +203,6 @@ pub fn all_schemas() -> Vec<&'static str> {
         BASE_DISK_TABLE,
         BASE_DISK_REF_TABLE,
         SNAPSHOT_TABLE,
+        DISK_BACKING_TABLE,
     ]
 }

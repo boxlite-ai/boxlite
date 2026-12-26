@@ -829,10 +829,13 @@ async fn test_snapshot_remove_while_running() {
         .unwrap();
 
     let error = litebox.snapshots().remove("v1").await.unwrap_err();
+    // Rejected by the disk_backing dependency check (Check 0) or the
+    // container-disk backing-chain check (Check 1), depending on which fires first.
+    let msg = error.to_string();
     assert!(
-        error
-            .to_string()
-            .contains("current disk depends on this snapshot")
+        msg.contains("current disk depends on this snapshot")
+            || msg.contains("depend on it via backing chain"),
+        "unexpected error message: {msg}"
     );
     let litebox = stop_and_refresh(&runtime, litebox, "rm-while-running").await;
     litebox.snapshots().restore("v2").await.unwrap();

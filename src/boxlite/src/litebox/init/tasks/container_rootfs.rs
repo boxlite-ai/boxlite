@@ -80,6 +80,12 @@ impl PipelineTask<InitCtx> for ContainerRootfsTask {
         .await
         .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
+        runtime.base_disk_mgr.disk_backing().sync_from_disk(
+            crate::db::BackingOwnerKind::Box,
+            box_id.as_ref(),
+            disk.path(),
+        )?;
+
         let disk_published = !reuse_rootfs;
         let persisted_resolved_image = resolved_image.clone();
         {
@@ -243,10 +249,46 @@ async fn run_container_rootfs(
     // immediately after publish.
     let ctx_guard = std::sync::Arc::clone(ctx);
     let resolved_for_guard = resolved_image.clone();
+    let box_id = {
+        let guard = ctx.lock().await;
+        guard.config.id.to_string()
+    };
+    let disk_backing = runtime.base_disk_mgr.disk_backing().clone();
     let disk = tokio::task::spawn_blocking(move || {
-        let staged =
-            span.in_scope(|| stage_cow_disk(&rootfs_result, &layout_clone, disk_size_gb))?;
+        let pending = match &rootfs_result {
+            ContainerRootfsPrepResult::DiskImage {
+                base_disk_path, ..
+            } => {
+                let owner_disk =
+                    crate::db::canonical_path_string(&layout_clone.disk_path());
+                let relation = crate::db::NewBackingRelation {
+                    backing_path: crate::db::canonical_path_string(base_disk_path),
+                    owner_kind: crate::db::BackingOwnerKind::Box,
+                    owner_id: box_id,
+                    owner_disk_path: owner_disk.clone(),
+                };
+                Some(
+                    disk_backing
+                        .begin_relation_op(std::slice::from_ref(&owner_disk), &[relation])?,
+                )
+            }
+            _ => None,
+        };
+        let staged = match span
+            .in_scope(|| stage_cow_disk(&rootfs_result, &layout_clone, disk_size_gb))
+        {
+            Ok(staged) => staged,
+            Err(error) => {
+                if let Some(op) = pending {
+                    let _ = op.abort_before_fs();
+                }
+                return Err(error);
+            }
+        };
         let disk = staged.publish()?;
+        if let Some(op) = pending {
+            op.commit()?;
+        }
         {
             let mut guard_ctx = ctx_guard.blocking_lock();
             guard_ctx.guard.mark_rootfs_initialized();

@@ -153,12 +153,72 @@ impl BoxImpl {
                     match status {
                         BoxStatus::Running => {
                             let (id, file) = base_manager.reserve_clone_base()?;
-                            let disk_info = self
+                            let base_path = crate::db::canonical_path_string(file.path());
+                            let old_backing = crate::disk::read_backing_file_path(&src_container)?
+                                .map(|path| {
+                                    crate::db::canonical_path_string(std::path::Path::new(&path))
+                                });
+                            let new_relations: Vec<crate::db::NewBackingRelation> = old_backing
+                                .into_iter()
+                                .map(|backing| crate::db::NewBackingRelation {
+                                    backing_path: backing,
+                                    owner_kind: crate::db::BackingOwnerKind::Base,
+                                    owner_id: id.as_str().to_string(),
+                                    owner_disk_path: base_path.clone(),
+                                })
+                                .collect();
+                            let pending = base_manager.disk_backing().begin_relation_op(
+                                std::slice::from_ref(&base_path),
+                                &new_relations,
+                            )?;
+                            let copy_result = self
                                 .copy_with_quiesce(|| {
                                     crate::disk::copy_qcow2(&src_container, file.path())
                                 })
-                                .await?;
-                            base_manager.publish_clone_base(id, file, disk_info, self.id().as_str())
+                                .await;
+                            let disk_info = match copy_result {
+                                Ok(disk_info) => disk_info,
+                                Err(error) => {
+                                    let _ = base_manager
+                                        .disk_backing()
+                                        .abort_relation_before_fs(pending);
+                                    return Err(error);
+                                }
+                            };
+                            match base_manager.publish_clone_base(
+                                id,
+                                file,
+                                disk_info,
+                                self.id().as_str(),
+                            ) {
+                                Ok(base) => {
+                                    if let Err(error) =
+                                        base_manager.disk_backing().commit_relation_op(pending)
+                                    {
+                                        tracing::warn!(
+                                            base_disk_id = %base.id,
+                                            %error,
+                                            "Failed to finalize published clone base relation; reclaiming base"
+                                        );
+                                        base_manager
+                                            .try_gc_base(&base.id, &rt.layout.boxes_dir());
+                                        Err(error)
+                                    } else {
+                                        Ok(base)
+                                    }
+                                }
+                                Err(error) => {
+                                    // publish_clone_base may have kept the copied file
+                                    // before reporting an error; leave the pending row so
+                                    // startup header recovery can resolve or clean it.
+                                    tracing::warn!(
+                                        base_path = %base_path,
+                                        %error,
+                                        "Clone base publication failed; leaving pending relation for recovery"
+                                    );
+                                    Err(error)
+                                }
+                            }
                         }
                         BoxStatus::Paused | BoxStatus::Stopping | BoxStatus::Unknown => {
                             Err(BoxliteError::InvalidState(format!(

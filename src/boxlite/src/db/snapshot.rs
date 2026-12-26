@@ -24,6 +24,12 @@ impl SnapshotStore {
         Self { db }
     }
 
+    /// Borrow the underlying database handle (to build sibling stores, e.g.
+    /// a `DiskBackingStore` sharing the same connection).
+    pub(crate) fn db(&self) -> &Database {
+        &self.db
+    }
+
     /// Insert a new snapshot record.
     pub(crate) fn save(&self, info: &SnapshotInfo) -> BoxliteResult<()> {
         let json = serde_json::to_string(info).map_err(|e| {
