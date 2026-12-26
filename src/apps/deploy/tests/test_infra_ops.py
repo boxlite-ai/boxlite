@@ -148,6 +148,30 @@ class Probes(TestCase):
         self.assertEqual(inspection.slots(data), [[0, 16383, "primary"]])
 
     @patch("release.runner_clients.request")
+    def test_zonal_writer_without_id_is_not_a_failover_target(self, api):
+        client = Mock(env="ultra", project=isolation.PROJECT, region="us-east5")
+        data = dict(cluster=DB.split("/instances/")[0], database_ip="10.0.0.1")
+        primary = dict(name=DB, uid="identity", state="READY", instanceType="PRIMARY",
+                       availabilityType="ZONAL", ipAddress=data["database_ip"], machineConfig=dict(cpuCount=2),
+                       writableNode={"zoneId": "us-east5-a"},
+                       nodes=[dict(id="other", zoneId="us-east5-b", state="HEALTHY")])
+        api.return_value = primary
+        info = inspection.alloydb(client, data)
+        self.assertEqual(api.call_args.kwargs["view"], "INSTANCE_VIEW_FULL")
+        self.assertTrue(info["healthy"])
+        self.assertIsNone(info["writer"])
+        self.assertFalse(info["ha"])
+        self.assertEqual(info["standby"], [])
+        for change in (dict(availabilityType="REGIONAL"), dict(reconciling=True), dict(state="CREATING"),
+                       dict(writableNode={}), dict(writableNode={"zoneId": "other-a"}),
+                       dict(writableNode={"zoneId": "us-east5-a", "state": "UNHEALTHY"})):
+            api.return_value = dict(primary, **change)
+            self.assertFalse(inspection.alloydb(client, data)["healthy"], change)
+        api.return_value = dict(primary, ipAddress="10.0.0.2")
+        with self.assertRaises(ValueError):
+            inspection.alloydb(client, data)
+
+    @patch("release.runner_clients.request")
     def test_standby_must_be_healthy_and_cross_zone(self, api):
         client = Mock(env="ultra", project=isolation.PROJECT, region="us-east5")
         data = dict(cluster=DB.split("/instances/")[0], database_ip="10.0.0.1")

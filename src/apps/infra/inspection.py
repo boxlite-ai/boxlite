@@ -17,7 +17,8 @@ def stack(client, module):
 
 
 def resource(client, service, name):
-    result = runner_clients.request(f"https://{service}.googleapis.com/v1/{name}", client.token())
+    params = {"view": "INSTANCE_VIEW_FULL"} if service == "alloydb" else {}
+    result = runner_clients.request(f"https://{service}.googleapis.com/v1/{name}", client.token(), **params)
     if result["name"] != name or not result.get("uid"):
         raise ValueError("unconfirmed resource identity")
     return result
@@ -44,9 +45,17 @@ def alloydb(client, stack, *, reader=False):
                           if node.get("id") and node["id"] != writer.get("id")
                           and node.get("zoneId") and node["zoneId"] != writer.get("zoneId")
                           and node.get("state") in {"HEALTHY", "RUNNING:HEALTHY"})
-        result.update(writer=writer.get("id"), standby=replicas,
-                      ha=obj.get("availabilityType") == "REGIONAL")
-        result["healthy"] &= bool(writer.get("id") and writer.get("zoneId"))
+        # A zonal primary can expose only the writable zone even in FULL view.
+        # Report instance readiness separately from eligibility for promotion.
+        zone = writer.get("zoneId") or ""
+        regional = obj.get("availabilityType") == "REGIONAL"
+        result.update(writer=writer.get("id"), writer_zone=zone, ha=regional,
+                      standby=replicas if regional and writer.get("id") else [])
+        in_region = bool(re.fullmatch(re.escape(client.region) + "-[a-z]", zone))
+        result["healthy"] &= (in_region and ip_address(obj["ipAddress"]).is_private
+                              and writer.get("state") in (None, "HEALTHY", "RUNNING:HEALTHY")
+                              and (obj.get("availabilityType") == "ZONAL" or
+                                   (regional and bool(writer.get("id")))))
     return result
 
 
