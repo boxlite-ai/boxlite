@@ -42,7 +42,7 @@ async fn retry_from_peer(
 // stream and primary intact, just as they are when a client returns a day later.
 pub(super) async fn expire(rig: &Rig, key: &str) -> Test<String> {
     let id = operation_id(&rig.inventory.org, "owner", Some(key))?;
-    let name = Key::Operation(&id[..1], &id).name(&rig.cfg.environment)?;
+    let name = Key::Operation(&operation_slice(&id), &id).name(&rig.cfg.environment)?;
     let mut redis = rig.redis.clone();
     tokio::time::timeout(TIMEOUT, async {
         while redis.pttl::<_, i64>(&name).await? <= 0 {
@@ -66,7 +66,7 @@ async fn no_spare_capacity_still_replays_the_original_create() -> Test {
     let a = Rig::start(ONE_SLOT, TIMEOUT).await?;
     let key = Uuid::new_v4().to_string();
     let op = operation_id(&a.inventory.org, "owner", Some(&key))?;
-    queue::grant(&a, &op[..1], 0).await?;
+    queue::grant(&a, &operation_slice(&op), 0).await?;
     let first = response(create(&a, &key, "alpine"), 201).await?;
     expire(&a, &key).await?;
     assert_eq!(response(create(&a, &key, "alpine"), 201).await?, first);
@@ -82,7 +82,7 @@ async fn an_expired_create_replays_before_rejecting_a_full_or_missing_grant() ->
     let key = Uuid::new_v4().to_string();
     let first = response(create(&rig, &key, "alpine"), 201).await?;
     let op = operation_id(&rig.inventory.org, "owner", Some(&key))?;
-    let limit = queue::grant(&rig, &op[..1], 1).await?;
+    let limit = queue::grant(&rig, &operation_slice(&op), 1).await?;
     let mut db = rig.redis.clone();
     for configured in [true, false] {
         expire(&rig, &key).await?;
