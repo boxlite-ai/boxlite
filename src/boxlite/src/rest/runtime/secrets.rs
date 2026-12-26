@@ -30,8 +30,12 @@ fn invalid_reply(expected: StatusCode) -> BoxliteError {
 
 // Both an error and a malformed success can echo the submitted credential.
 // Keep server text, response headers and request URLs out of diagnostics.
-async fn send(request: RequestBuilder, expected: StatusCode) -> BoxliteResult<Vec<u8>> {
-    let mut response = request.send().await.map_err(|_| {
+async fn send(builder: RequestBuilder, expected: StatusCode) -> BoxliteResult<Vec<u8>> {
+    // A request that failed to build cannot have reached the store.
+    let (client, request) = builder.build_split();
+    let request =
+        request.map_err(|_| BoxliteError::Config("failed to build secret store request".into()))?;
+    let mut response = client.execute(request).await.map_err(|_| {
         let message = match expected {
             StatusCode::CREATED => UNCONFIRMED_CREATE,
             StatusCode::NO_CONTENT => "could not confirm secret removal. Retry with the same UUID",

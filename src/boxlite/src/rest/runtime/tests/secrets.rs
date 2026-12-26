@@ -110,18 +110,74 @@ async fn hosted_hosts_are_checked_before_sending_the_value() {
 }
 
 #[tokio::test]
-async fn lost_create_reply_explains_the_unknown_outcome() {
+async fn invalid_bearer_fails_before_dispatch_without_exposing_credentials() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let options = BoxliteRestOptions::new(format!("http://{}", listener.local_addr().unwrap()))
+        .with_api_key("invalid\nprivate-key");
+    let handle = BoxliteRuntime::rest(options).unwrap().secrets().unwrap();
+    let operations = async {
+        for err in [
+            handle.create(&input()).await.unwrap_err(),
+            handle.list().await.unwrap_err(),
+            handle.remove(ID).await.unwrap_err(),
+        ] {
+            assert!(matches!(err, BoxliteError::Config(_)), "{err}");
+            let message = format!("{err:?}");
+            assert!(!message.contains("private-key"));
+            assert!(!message.contains("dummy-input"));
+            assert!(!message.contains("could not confirm"));
+        }
+    };
+    tokio::select! {
+        () = operations => {}
+        _ = listener.accept() => panic!("invalid credential reached the network"),
+    }
+}
+
+#[tokio::test]
+async fn lost_replies_give_operation_specific_recovery_guidance() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let handle = store(listener.local_addr().unwrap().port());
+    let server = tokio::spawn(async move {
+        for method in ["POST", "GET", "DELETE"] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_request(&mut socket).await;
+            assert!(headers.starts_with(method));
+            if method == "POST" {
+                assert!(body.contains("dummy-input"));
+            }
+            // Close after reading the request, before sending a response.
+        }
+    });
+    let create = handle.create(&input()).await.unwrap_err();
+    let list = handle.list().await.unwrap_err();
+    let remove = handle.remove(ID).await.unwrap_err();
+    server.await.unwrap();
+    assert!(create.to_string().contains("could not confirm"));
+    assert!(list.to_string().contains("secret store request failed"));
+    assert!(remove.to_string().contains("same UUID"));
+    for err in [create, list, remove] {
+        assert!(matches!(err, BoxliteError::Network(_)));
+        assert!(!err.to_string().contains("dummy-input"));
+        assert!(!err.to_string().contains("test-only"));
+    }
+}
+
+#[tokio::test]
+async fn truncated_create_reply_does_not_expose_partial_body() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let handle = store(listener.local_addr().unwrap().port());
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let (_, body) = read_request(&mut socket).await;
-        assert!(body.contains("dummy-input"));
-        // Close after accepting the write, before sending a response.
+        read_request(&mut socket).await;
+        socket
+            .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 100\r\n\r\ndummy-input")
+            .await
+            .unwrap();
     });
     let err = handle.create(&input()).await.unwrap_err();
     server.await.unwrap();
-    assert!(matches!(err, BoxliteError::Network(_)));
+    assert!(matches!(err, BoxliteError::Internal(_)));
     assert!(err.to_string().contains("could not confirm"));
     assert!(!err.to_string().contains("dummy-input"));
 }
@@ -179,6 +235,10 @@ async fn rejects_invalid_inputs_before_transport_and_accepts_the_byte_limit() {
         },
         Secret {
             placeholder: String::new(),
+            ..input()
+        },
+        Secret {
+            placeholder: "a\0b".into(),
             ..input()
         },
         Secret {

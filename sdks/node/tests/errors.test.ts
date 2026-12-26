@@ -206,6 +206,10 @@ describe("errorCode", () => {
     for (const { name, display, code } of variants) {
       expect(code, `${name} has no arm in http()`).toBeDefined();
       expect(errorCode(new Error(`${display}detail`)), name).toBe(code);
+      const renamed = Object.assign(new Error("Application-specific message"), {
+        code,
+      });
+      expect(errorCode(renamed), name).toBe(code);
     }
   });
 

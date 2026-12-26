@@ -338,6 +338,7 @@ with (root / "calls.jsonl").open("a") as output:
                 for suite in (
                     "image catalog",
                     "registry logins",
+                    "secret headers native boundary",
                     "native box privilege metadata",
                     "box.ssh over a REST transport",
                     "SimpleBox.ssh over a REST transport",
