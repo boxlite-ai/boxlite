@@ -47,10 +47,21 @@ even after Stop or Delete. Distinct unkeyed calls create separate Boxes.
 | 409 `idempotency_request_mismatch` | Same operation key, different parameters |
 | 409 `idempotency_in_progress` | The first request is still in progress |
 | 409 `stale_box_version` | Another request claimed the target version. The same key replays this terminal conflict |
-| 422 `idempotency_outcome_unknown` | Recovery will query the original journal. Keep the key |
+| 422 `idempotency_outcome_unknown` | A write or a dispatched result is unconfirmed. Keep the key while recovery checks the original operation |
 | 429 `queue_full` | No candidate accepted the request and the organisation's queue grant for this slice is full |
+| 503 `scheduler_unavailable` | The API could not reach a scheduling dependency or finish an unbound lifecycle change |
 | 503 `no_capacity` | Waiting is unavailable, its budget ran out, or the Runner durably closed the attempt |
 | 503 `startup_failed` | Launch failed. Actual RELEASE events determine the refund |
+
+Start, Stop and Delete register the operation before writing its target
+version to PostgreSQL. If connection acquisition fails, the API records
+`scheduler_unavailable` immediately. [Other APIs replay the rejection](../tests/tests/box_lifecycle/intent.rs)
+after the pool recovers, so use a new key to retry a confirmed rejection.
+
+If the terminal save is unconfirmed, the caller gets 422. If only the
+initial record remains, a peer fences any late intent at the deadline
+before recording `scheduler_unavailable`. Once SQL has been sent, a
+missing reply alone cannot prove that the write failed.
 
 When Stop claims the next version before creation commits, the launch result
 determines both replies.
