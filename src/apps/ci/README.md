@@ -17,6 +17,15 @@ to `src/apps/crates/contracts` and rejects any missing or changed samples.
 On the first run without a prior release, `make cp-compat` tests the current fixture suite.
 The existing API client drift workflow continues to check external schemas.
 
+## Commit privacy
+
+For `milion-boxes` pull requests, GitHub creates a temporary merge commit
+on `refs/pull/<number>/merge`. Only its author email is exempt from the
+GitHub noreply rule. The checkout must match the event SHA and have exactly
+two parents, with the PR base first. The committer, message, merged changes
+and all contributor commits still undergo the usual checks. Pushes and
+manual checks require noreply addresses even on merge commits.
+
 ## Next-pool tests
 
 Run the following targets from the repository root. Each target exits zero
