@@ -68,6 +68,7 @@ impl Namespaces {
 pub(super) struct Spawned {
     pub pid: Pid,
     pub pty: Option<OwnedFd>,
+    pub group_pidfd: Option<OwnedFd>,
 }
 
 pub(super) enum RunError {

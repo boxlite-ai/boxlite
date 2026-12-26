@@ -121,6 +121,10 @@ impl RunnerRegistry {
                 }),
             },
         );
-        Ok(Spawned { pid, pty })
+        Ok(Spawned {
+            pid,
+            pty,
+            group_pidfd: None,
+        })
     }
 }

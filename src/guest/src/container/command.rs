@@ -7,6 +7,7 @@ use super::capabilities::CapabilitySet;
 use super::zygote::{self, BuildSpec};
 use super::SpawnFailure;
 use crate::service::exec::exec_handle::{ExecHandle, PtyConfig};
+use crate::service::exec::process_instance::ProcessGroup;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use nix::unistd::Pid;
 use std::collections::HashMap;
@@ -35,6 +36,7 @@ use std::path::PathBuf;
 /// # }
 /// ```
 pub struct ContainerCommand {
+    capture_timeout_group: bool,
     // Container context (provided by Container::cmd())
     id: String,
 
@@ -84,6 +86,7 @@ impl ContainerCommand {
         capabilities: CapabilitySet,
     ) -> Self {
         Self {
+            capture_timeout_group: false,
             program: None,
             args: Vec::new(),
             env,
@@ -270,6 +273,11 @@ impl ContainerCommand {
         }
     }
 
+    pub(crate) fn with_timeout_group(mut self) -> Self {
+        self.capture_timeout_group = true;
+        self
+    }
+
     /// Spawn process with pipes (standard mode).
     async fn spawn_with_pipes(self) -> Result<ExecHandle, SpawnFailure> {
         use nix::unistd::pipe;
@@ -285,12 +293,15 @@ impl ContainerCommand {
         tracing::debug!(container_id = %self.id, "spawning with pipes");
 
         let pipes = Some((stdin_read, stdout_write, stderr_write));
-        let pid = self.build_and_spawn(pipes).await?.pid;
+        let spawned = self.build_and_spawn(pipes).await?;
+        let pid = spawned.pid;
 
         tracing::debug!(pid = pid.as_raw(), "spawned with pipes");
         // Non-PTY mode: stdout and stderr are separate pipes
         match ExecHandle::new(pid, stdin_write, stdout_read, Some(stderr_read)) {
-            Ok(handle) => Ok(handle),
+            Ok(handle) => {
+                Ok(handle.with_timeout_group(spawned.group_pidfd.map(ProcessGroup::from)))
+            }
             Err(error) => {
                 terminate_process(pid);
                 Err(error.into())
@@ -305,6 +316,7 @@ impl ContainerCommand {
         Ok(SpawnResult::PtyPending(SpawnedPty {
             pid: spawned.pid,
             master: spawned.pty.expect("validated PTY reply"),
+            timeout_group: spawned.group_pidfd.map(ProcessGroup::from),
             config,
         }))
     }
@@ -376,6 +388,7 @@ impl ContainerCommand {
         );
 
         let spec = BuildSpec {
+            capture_timeout_group: self.capture_timeout_group,
             container_id: self.id.clone(),
             ssh_workload,
             pty_config: self.pty_config.clone(),
@@ -444,12 +457,14 @@ pub(crate) enum SpawnResult {
 pub(crate) struct SpawnedPty {
     pid: Pid,
     master: OwnedFd,
+    timeout_group: Option<ProcessGroup>,
     config: PtyConfig,
 }
 
 impl SpawnedPty {
     pub(crate) fn finish(self) -> BoxliteResult<ExecHandle> {
         create_pty_child(self.pid, self.master, self.config)
+            .map(|handle| handle.with_timeout_group(self.timeout_group))
     }
 }
 
