@@ -418,7 +418,8 @@ jobs:
     name: Workflow and infrastructure checks
     needs: changes
     if: ${{ needs.changes.outputs.infra == 'true' || needs.changes.outputs.rust == 'true' }}
-    runs-on: *default-runner
+    # The firmware cache tests pass non-UTF-8 paths to GNU mktemp.
+    runs-on: ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-24.04' || 'boxlite' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -1465,7 +1466,11 @@ jobs:
         id: quality
         working-directory: .
         timeout-minutes: 15
-        run: make test:apps:dashboard:quality
+        run: |
+          if [[ "$RUNNER_ENVIRONMENT" == "github-hosted" ]]; then
+            export CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox
+          fi
+          make test:apps:dashboard:quality
       - name: Save dashboard quality reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4

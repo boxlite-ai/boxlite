@@ -20,7 +20,12 @@ const picomatch = createRequire(import.meta.url)('picomatch') as (pattern: strin
 const workflow = (name: string): any => loadYaml(readFileSync(join(REPO_ROOT, '.github/workflows', name), 'utf8'))
 const matches = (pattern: string, path: string) => picomatch(pattern, { dot: true })(path)
 
-function assertRunner(selection: string, normal: string, context: Record<string, unknown> = {}) {
+function assertRunner(
+  selection: string,
+  normal: string,
+  context: Record<string, unknown> = {},
+  hosted = /^boxlite(?:-|$)/.test(normal) ? 'ubuntu-latest' : normal,
+) {
   const expression = selection.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
   const ast = new Parser(new Lexer(expression).lex().tokens, ['vars', ...Object.keys(context)], []).parse()
   for (const [flag, disabled] of [
@@ -29,8 +34,7 @@ function assertRunner(selection: string, normal: string, context: Record<string,
     const vars = { BOXLITE_CI_DISABLE: flag }
     const inputs = JSON.parse(JSON.stringify({ ...context, vars }), data.reviver)
     const actual = new Evaluator(ast, inputs).evaluate().coerceString()
-    const expected = disabled && /^boxlite(?:-|$)/.test(normal) ? 'ubuntu-latest' : normal
-    assert.equal(actual, expected, JSON.stringify({ ...context, vars }))
+    assert.equal(actual, disabled ? hosted : normal, JSON.stringify({ ...context, vars }))
   }
 }
 
@@ -66,7 +70,7 @@ for (const [name, job, runner] of [
   ['lint.yml', 'apps', 'boxlite-2vcpu-8gbmem-30gbdisk'],
   ...['changes', 'rustfmt', 'python', 'node', 'c', 'go', 'install_script', 'lint-conclusion']
     .map(job => ['lint.yml', job, 'boxlite']),
-  ...['changes', 'infra', 'setup', 'plugins', 'coverage-empty', 'test-conclusion']
+  ...['changes', 'setup', 'plugins', 'coverage-empty', 'test-conclusion']
     .map(job => ['test.yml', job, 'boxlite']),
   ['start-product-release.yml', 'classify', 'boxlite'],
   ['start-product-release.yml', 'start', 'boxlite'],
@@ -84,6 +88,10 @@ for (const [name, job, runner] of [
     assertRunner(workflow(name).jobs[job]['runs-on'], runner)
   })
 }
+
+test('hosted infrastructure checks use Ubuntu 24.04 for non-UTF-8 firmware cache paths', () => {
+  assertRunner(workflow('test.yml').jobs.infra['runs-on'], 'boxlite', {}, 'ubuntu-24.04')
+})
 
 for (const job of ['resolve', 'request-e2e-override', 'e2e-override', 'report']) {
   test(`release metadata job ${job} selects the runner and prepares Node 22 before executing scripts`, () => {
@@ -121,10 +129,25 @@ for (const [name, job, downloads] of [
   })
 }
 
+test('only the GitHub-hosted dashboard quality check supplies the system Chrome sandbox', () => {
+  const step = workflow('test.yml').jobs.dashboard.steps.find((step: any) => step.id === 'quality')
+  const record = `make() { printf '%s\\n' "$@"; printenv CHROME_DEVEL_SANDBOX || echo unset; }`
+  for (const [runner, helper] of [
+    ['github-hosted', '/opt/google/chrome/chrome-sandbox'],
+    ['self-hosted', 'unset'],
+  ]) {
+    const result = spawnSync('bash', ['-e', '-c', record + '\n' + step.run], {
+      env: { RUNNER_ENVIRONMENT: runner }, encoding: 'utf8', timeout: 5000,
+    })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout.trim(), 'test:apps:dashboard:quality\n' + helper, runner)
+  }
+})
+
 test('dashboard production checks run after a passing or failing preview, but skip cancellation and failed setup', () => {
   const jobs = workflow('test.yml').jobs
   const steps = jobs.dashboard.steps
-  const preview = steps.find((step: any) => step.run === 'make test:apps:dashboard:quality')
+  const preview = steps.find((step: any) => step.id === 'quality')
   const production = steps.find((step: any) => step.run === 'make test:apps:dashboard:production')
   assert.ok(preview?.id && production && steps.indexOf(preview) < steps.indexOf(production))
   assert.equal(production['working-directory'], '.')

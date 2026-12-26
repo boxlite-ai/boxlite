@@ -13,7 +13,7 @@ support subdirectories under `.github/workflows/`, so composite actions are wher
 ## Runner placement
 
 When BoxLite CI is paused, a repository maintainer can switch every
-`boxlite` and `boxlite-*` job to GitHub-hosted `ubuntu-latest`.
+`boxlite` and `boxlite-*` job to GitHub-hosted Ubuntu.
 Set the repository Actions variable before starting a new run.
 
 ```sh
@@ -23,6 +23,14 @@ gh variable set BOXLITE_CI_DISABLE --repo boxlite-ai/boxlite --body true
 Check that the new Linux x64 Clippy job requests `ubuntu-latest` and starts on a GitHub-hosted runner.
 ARM64, macOS, the GCP E2E pool and recovery jobs keep their usual runners.
 Hosted Ubuntu can have less disk space than the larger BoxLite workers.
+
+Hosted jobs use `ubuntu-latest` except for the infrastructure checks.
+Those use `ubuntu-24.04` because its GNU `mktemp` accepts the non-UTF-8 paths in the firmware cache tests.
+Before upgrading that image, run `make test:unit:scripts` on the candidate image.
+
+The hosted dashboard quality step sets `CHROME_DEVEL_SANDBOX` to `/opt/google/chrome/chrome-sandbox`.
+This lets Lighthouse use the [system sandbox helper](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md) with Playwright's browser.
+The setting lasts only for that step.
 
 Only the string `true` (case-insensitive) enables the switch for new runs of workflows that read this variable.
 Set it to `false` or delete it to restore the defaults below.
