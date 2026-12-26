@@ -120,7 +120,48 @@ class UnconfirmedApply(RuntimeError):
     """A Pulumi update may have reached the provider."""
 
 
-def _check_refresh(steps, summary, checkpoint):
+def _check_reference(module, urn, states):
+    # Pulumi reads StackReferences as external resources. Only a declared
+    # prerequisite in the same organization and environment may be external.
+    kind = "pulumi:pulumi:StackReference"
+    allowed = {scope(isolation.ENV, dep) for dep in DEPENDENCIES[module]}
+    name = states[0].get("id")
+    if (name not in allowed or urn != f"urn:pulumi:{isolation.ENV}::cp-{module}::{kind}::{name}"
+            or any(s.get("external") is not True or s.get("type") != kind
+                   or s.get("inputs") != {"name": name} for s in states)):
+        raise ValueError("unexpected external refresh resource")
+
+
+# Stack export uses Pulumi's signed-value envelope for encrypted inputs.
+# JSON preview replaces just those values with a literal redaction.
+_SECRET_FIELDS = {
+    "kubernetes:core/v1:Secret": ("data",),
+    "gcp:secretmanager/secretVersion:SecretVersion": ("secretData",),
+    "gcp:alloydb/cluster:Cluster": ("initialUser", "password"),
+}
+
+
+def _preview_inputs(resource):
+    inputs = resource.get("inputs")
+    path = _SECRET_FIELDS.get(resource["type"])
+    if not path or not isinstance(inputs, dict):
+        return inputs
+    result = parent = inputs.copy()
+    for key in path[:-1]:
+        if not isinstance(parent.get(key), dict):
+            return inputs
+        parent[key] = parent[key].copy()
+        parent = parent[key]
+    value = parent.get(path[-1])
+    signature = "4dabf18193072939515e22adb298388d"
+    if (isinstance(value, dict) and set(value) == {signature, "ciphertext"}
+            and value[signature] == "1b47061264138c4ac30d75fd1eb44270"
+            and isinstance(value["ciphertext"], str) and value["ciphertext"]):
+        parent[path[-1]] = "[secret]"
+    return result
+
+
+def _check_refresh(module, steps, summary, checkpoint):
     # Pulumi can emit per-resource refresh steps even when the summary
     # contains only "same". Bind these reads to the completed update.
     if not summary or set(summary) - {"same", "read"}:
@@ -138,11 +179,15 @@ def _check_refresh(steps, summary, checkpoint):
             raise ValueError("unconfirmed refresh resource")
         seen.add(urn)
         expected = resources[urn]
+        states = (expected, old, new)
+        if any(s.get("external") for s in states):
+            _check_reference(module, urn, states)
         if (not expected.get("id") and expected["type"] != "pulumi:pulumi:Stack"
                 or old.get("id") != expected.get("id") or new.get("id") != expected.get("id")
-                or expected.get("delete") or expected.get("external")
+                or expected.get("delete")
                 or expected["type"].startswith(("gcp:", "kubernetes:")) and (
-                    not expected.get("inputs") or old.get("inputs") != expected["inputs"])
+                    not expected.get("inputs") or old.get("inputs") != _preview_inputs(expected)
+                    or step.get("detailedDiff"))
                 or old.get("inputs") != new.get("inputs") or old.get("delete") or new.get("delete")):
             raise ValueError("refresh identity or inputs changed")
     if any(item["type"].startswith(("gcp:", "kubernetes:")) and urn not in seen
@@ -166,7 +211,7 @@ def execute(env, module, action, *, approved=None, check=None, request_id=None, 
             safe.add("refresh")
         summary = preview.get("changeSummary", {})
         if env == isolation.ENV and checkpoint is not None and any(s["op"] == "refresh" for s in steps):
-            _check_refresh(steps, summary, checkpoint)
+            _check_refresh(module, steps, summary, checkpoint)
             safe.add("refresh")
         if (not steps and (not summary or set(summary) - {"same"})) or set(summary) - safe:
             raise ValueError("incomplete or destructive Pulumi preview")

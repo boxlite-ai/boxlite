@@ -151,6 +151,62 @@ class Approval(TestCase):
         self.assertIsNone(confirm([refresh, resource]))
         self.assertFalse(any(c.args[2][0] == "up" for c in cli.call_args_list))
 
+    def test_refresh_limits_external_references_to_the_declared_stack(self):
+        name = run.scope("ultra", "network")
+        kind = "pulumi:pulumi:StackReference"
+        urn = f"urn:pulumi:ultra::cp-gke::{kind}::{name}"
+        ref = dict(urn=urn, id=name, type=kind, inputs={"name": name}, external=True)
+
+        def check(before, after, checkpoint=ref):
+            refresh = dict(op="refresh", urn=urn, oldState=before, newState=after)
+            run._check_refresh("gke", [refresh], {"same": 1}, [checkpoint])
+
+        check(ref, ref)
+        for change in (dict(type="gcp:compute/network:Network"), dict(external=False),
+                       dict(inputs={"name": "other"}), dict(id="other"), dict(delete=True)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(ref, dict(ref, **change))
+        for other in (name.replace("/ultra", "/other"), "foreign/cp-network/ultra",
+                      run.scope("ultra", "alloydb")):
+            bad = dict(ref, id=other, inputs={"name": other})
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                check(bad, bad, bad)
+        cloud = dict(ref, type="gcp:compute/network:Network")
+        with self.assertRaises(ValueError):
+            check(cloud, cloud, cloud)
+
+    def test_refresh_only_normalizes_encrypted_inputs_at_known_paths(self):
+        signature = "4dabf18193072939515e22adb298388d"
+        secret = {signature: "1b47061264138c4ac30d75fd1eb44270", "ciphertext": "example"}
+        for kind, field in run._SECRET_FIELDS.items():
+            module = "observability" if kind.startswith("kubernetes:") else "alloydb"
+            urn = f"urn:pulumi:ultra::cp-{module}::{kind}::example"
+
+            def item(value):
+                for key in reversed(field):
+                    value = {key: value}
+                return dict(urn=urn, type=kind, id="example", inputs=dict(value, other="same"))
+
+            def check(expected, live, **extra):
+                step = dict(op="refresh", urn=urn, oldState=live, newState=live, **extra)
+                run._check_refresh(module, [step], {"same": 1}, [expected])
+
+            with self.subTest(kind=kind):
+                saved, masked = item(secret), item("[secret]")
+                check(saved, masked)
+                self.assertEqual(saved, item(secret))
+                for invalid in ("plain", {signature: "invalid", "ciphertext": "example"},
+                                dict(secret, ciphertext=""), dict(secret, extra=True)):
+                    with self.assertRaises(ValueError):
+                        check(item(invalid), masked)
+                with self.assertRaises(ValueError):
+                    check(saved, masked, detailedDiff={field[0]: {"kind": "update"}})
+                with self.assertRaises(ValueError):
+                    check(saved, item("other"))
+                masked["inputs"]["other"] = "changed"
+                with self.assertRaises(ValueError):
+                    check(saved, masked)
+
     @patch("infra.run.cli")
     def test_refresh_confirmation_never_authorizes_apply(self, cli):
         with self.assertRaisesRegex(ValueError, "read-only preview"):
