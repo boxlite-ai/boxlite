@@ -126,6 +126,39 @@ async fn a_lost_version_race_replays_the_same_terminal_conflict() -> Test {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn a_fresh_start_checks_replay_and_owner_in_one_primary_read() -> Test {
+    let rig = Rig::start(HOST, WAIT).await?;
+    let created = response(rig.post("").json(&json!({"image":"alpine"})), 201).await?;
+    let id = created["box_id"].as_str().unwrap();
+
+    // Leave one session for the API so PostgreSQL can count every execution,
+    // including reuses of a prepared statement. Start is already satisfied.
+    let pool = rig.db.pool();
+    let mut held = Vec::new();
+    for _ in 1..pool.options().get_max_connections() {
+        held.push(pool.acquire().await?);
+    }
+    let reads = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT coalesce(sum(generic_plans + custom_plans), 0)::bigint
+             FROM pg_prepared_statements WHERE statement LIKE '%box_lifecycle%'
+               AND statement NOT LIKE '%pg_prepared_statements%'",
+        )
+        .fetch_one(pool)
+    };
+    let before = reads().await?;
+    let start = rig
+        .post(&format!("/{id}/start"))
+        .header("Idempotency-Key", Uuid::new_v4().to_string());
+    assert_eq!(response(start, 200).await?["status"], "running");
+    assert_eq!(reads().await? - before, 1);
+    drop(held);
+    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 1);
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn intent_pool_timeout_replays_unavailable_without_dispatch() -> Test {
     let rig = Rig::start(HOST, WAIT).await?;
     let created = response(rig.post("").json(&json!({"image":"alpine"})), 201).await?;
@@ -134,7 +167,7 @@ async fn intent_pool_timeout_replays_unavailable_without_dispatch() -> Test {
     let stop = || rig.post(&format!("/{id}/stop"));
     let before = rig.runner.progress().event_seq;
 
-    // Exhaust this pool only after both primary reads, before the intent INSERT.
+    // Exhaust this pool after the primary read, before the intent INSERT.
     let pool = rig.db.pool();
     let mut held = Vec::new();
     let first = stop_before_write(&rig, id, &key, "Waiting", async {

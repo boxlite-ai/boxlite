@@ -53,8 +53,13 @@ even after Stop or Delete. Distinct unkeyed calls create separate Boxes.
 | 503 `no_capacity` | Waiting is unavailable, its budget ran out, or the Runner durably closed the attempt |
 | 503 `startup_failed` | Launch failed. Actual RELEASE events determine the refund |
 
-Start, Stop and Delete register the operation before writing its target
-version to PostgreSQL. If connection acquisition fails, the API records
+On a cache miss, Start, Stop and Delete [read the committed reply and
+current owner](src/store/lifecycle.rs) in one PostgreSQL statement. A
+matching reply wins even after deletion. Reusing the key for another
+Box still returns 409.
+
+For a new change, the API registers the operation before writing its target
+version to PostgreSQL. If acquiring a connection for that write fails, the API records
 `scheduler_unavailable` immediately. [Other APIs replay the rejection](../tests/tests/box_lifecycle/intent.rs)
 after the pool recovers, so use a new key to retry a confirmed rejection.
 
@@ -441,6 +446,47 @@ a bearer token. Authorise each operation and check the current Box owner before
 opening a session. The attach hook must return the upstream socket after a successful
 WebSocket upgrade. The default hook denies access. The HTTP layer enforces
 bounded request bodies and concurrency, adds a request ID and limits shutdown time.
+
+Each [HTTP listener](src/http/server.rs) accepts sockets on a dedicated
+thread. The caller's Tokio workers run HTTP handlers and WebSocket tunnels.
+Shutdown uses one `Limits::drain` budget for all three waits below.
+
+```mermaid
+sequenceDiagram
+    participant S as HttpServer
+    participant A as Accept thread
+    participant W as Tokio workers
+    participant L as Audit writer
+    A->>A: Accept a socket in a free slot
+    A->>W: Spawn the HTTP connection task
+    Note over A,W: Keep accepting while workers run
+    S->>S: Cancel the shared stop token
+    par Listener sees cancellation
+        A->>A: Drop the listener and close the tunnel tracker
+    and Connections see cancellation
+        W->>W: Begin graceful HTTP shutdown
+    end
+    Note over A,L: Start one drain deadline after closing the tracker
+    alt All three waits finish in time
+        A->>A: Join the HTTP tasks
+        A->>A: Wait for tunnels, then drop the service state
+        L-->>A: Signal that audit output has drained
+        A-->>S: Shutdown complete
+    else A wait fails or times out
+        A-->>S: Return the error
+    end
+```
+
+The listener asks the kernel to queue up to `Limits::connections` pending
+connections (1,024 by default). The kernel can impose a smaller limit.
+At the active connection limit the listener pauses until a slot opens.
+
+The Linux queue test requires `net.core.somaxconn` of at least 400
+and a file descriptor limit of at least 1,280.
+
+```sh
+make cp-test CRATE=cp-api CP_TEST_ARGS="--test http -- --include-ignored"
+```
 
 The prototype accepts single-scope paths and an optional organisation ID prefix.
 The backend receives the generated create operation ID and the request fingerprint

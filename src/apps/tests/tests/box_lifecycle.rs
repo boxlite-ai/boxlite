@@ -123,6 +123,22 @@ async fn create_stop_start_delete_uses_one_journal_and_one_owner() -> Test {
     response(delete(), 204).await?;
     response(delete(), 204).await?;
     response(read(), 404).await?;
+    // With no live owner and no cached reply, the primary still decides
+    // both exact replay and key reuse against a different Box.
+    let stop_id: String = rig.sqlite()?.query_row(
+        "SELECT operation_id FROM operation WHERE box_id=? AND kind='STOP'",
+        [id],
+        |row| row.get(0),
+    )?;
+    expiry::expire_operation(&rig, &stop_id).await?;
+    assert_eq!(response(stop(), 200).await?, stopped);
+    let mismatch = rig
+        .post("/K7mQ2xP9aB1c/stop")
+        .header("Idempotency-Key", &stop_key);
+    assert_eq!(
+        response(mismatch, 409).await?["code"],
+        "idempotency_request_mismatch"
+    );
     assert_eq!(record().await?, ("DESTROYED".to_owned(), 4, 2, instance));
     assert_eq!(response(create(), 201).await?, first);
     assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 2);

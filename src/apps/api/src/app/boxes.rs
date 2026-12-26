@@ -7,7 +7,7 @@ use crate::{
     store::{
         Cache,
         capacity::CapacityStore,
-        lifecycle::{LifecycleStore, Owner},
+        lifecycle::{LifecycleStore, Lookup, Owner},
         operation::{Operation, OperationStore, Phase},
         runner::RunnerStore,
     },
@@ -349,16 +349,6 @@ impl Core {
         })
     }
 
-    async fn lookup(&self, op: &Operation) -> ResultOf<Option<Value>> {
-        if let Some(existing) = self.ops.find(&op.id).await? {
-            return existing.replay(&op.org, &op.hash).map(Some);
-        }
-        if let Some(saved) = self.lifecycle.committed(op).await? {
-            return saved.replay().map(Some);
-        }
-        Ok(None)
-    }
-
     pub(crate) fn pin(op: &mut Operation, owner: Owner) {
         op.runner = owner.runner;
         op.creation = owner.creation;
@@ -371,14 +361,11 @@ impl Core {
     }
 
     async fn change(&self, mut op: Operation, req: Lifecycle) -> ResultOf<Value> {
-        if op.action != Action::Get
-            && let Some(value) = self.lookup(&op).await?
-        {
-            return Ok(value);
-        }
-        let owner = self.lifecycle.read(&op.org, &op.box_id).await?;
         if op.action == Action::Get {
-            return owner
+            return self
+                .lifecycle
+                .read(&op.org, &op.box_id)
+                .await?
                 .filter(|b| b.pending.is_none())
                 .map(|b| b.body)
                 .ok_or(NOT_FOUND);
@@ -386,6 +373,13 @@ impl Core {
         if op.action == Action::Create {
             return Err(INVALID);
         }
+        if let Some(existing) = self.ops.find(&op.id).await? {
+            return existing.replay(&op.org, &op.hash);
+        }
+        let owner = match self.lifecycle.lookup(&op).await? {
+            Lookup::Replay(value) => return Ok(value),
+            Lookup::Current(owner) => owner,
+        };
         if let Some(owner) = owner {
             if owner.pending.is_some() {
                 return Err(CONFLICT);
