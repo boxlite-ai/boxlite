@@ -1104,9 +1104,14 @@ Prefer a prod key from an organization that holds only benchmark boxes:
 - The sweep deletes every box there whose name starts with `perf-cloud-`.
 - Pinned third-party packages run with that key.
 
-Boxes are named `perf-cloud-<uuid>`, and the workflow sweeps that prefix before and
-after each run. If a job was killed and no run will follow, check that no benchmark
-is active, then remove them by hand:
+Boxes are named `perf-cloud-<uuid>`. The workflow sweeps that prefix before each run,
+and afterwards until two passes in a row succeed, with four attempts at most.
+
+**A leftover box keeps running and may cost money**, because these boxes have no idle
+shutdown. The next run on that stage removes it.
+
+If the last step failed or the job was killed, do not wait for a next run. Check that no
+benchmark is active, then remove them by hand:
 
 ```bash
 BOXLITE_E2E_API_URL=<selected-api-url> BOXLITE_E2E_API_KEY=<selected-api-key> \

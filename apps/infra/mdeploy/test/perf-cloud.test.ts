@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -169,4 +169,37 @@ test('both sweeps remove fresh boxes by the prefix the provider gives them', () 
   // `always()` is what runs the sweep after a failed or cancelled benchmark.
   assert.match(last.if, /^always\(\)/)
   assert.ok(Number(/sleep (\d+)/.exec(last.run)?.[1]) > 60, 'the newest box must pass the one-minute threshold')
+})
+
+test('the last sweep retries a failed delete, looks again for late boxes and reports what it could not remove', () => {
+  const last = steps.at(-1)
+  // Each character is one pass: `0` succeeds and `1` leaves a box behind.
+  for (const [passes, status, expected] of [
+    ['0000', 0, 2],
+    ['1000', 0, 3],
+    ['0100', 0, 4],
+    ['0101', 1, 4],
+    ['1111', 1, 4],
+  ] as const) {
+    const directory = mkdtempSync(join(tmpdir(), 'perf-sweep-'))
+    try {
+      const log = join(directory, 'log')
+      writeFileSync(join(directory, 'sleep'), '#!/bin/sh\n', { mode: 0o755 })
+      writeFileSync(
+        join(directory, 'python3'),
+        `#!/bin/bash\necho run >> "$LOG"\nn=$(wc -l < "$LOG")\nexit "\${PASSES:n-1:1}"\n`,
+        { mode: 0o755 },
+      )
+      const run = spawnSync('bash', ['-eo', 'pipefail', '-c', last.run], {
+        encoding: 'utf8',
+        env: { PATH: `${directory}:${process.env.PATH}`, STAGE: 'prod', LOG: log, PASSES: passes },
+      })
+      assert.equal(run.status, status, passes)
+      assert.ok(existsSync(log), 'the sweep never ran')
+      assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, expected, passes)
+      assert.equal(run.stdout.includes('::error::'), status === 1, passes)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  }
 })

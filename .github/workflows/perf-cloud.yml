@@ -124,10 +124,22 @@ jobs:
           path: computesdk/results/burst_tti/latest.json
           if-no-files-found: warn
 
-      # The wait lets the newest leftover pass the sweep's one-minute threshold.
+      # Boxes have no idle shutdown, so a leftover runs until something deletes it.
+      # Each wait lets the newest one pass the sweep's one-minute threshold. The
+      # second clean pass removes a box that was missing or too new in the first.
       - name: Remove boxes this run left
         if: always() && steps.benchmark.outcome != 'skipped'
         env: *sweep-env
         run: |
-          sleep 65
-          python3 apps/e2e/sweep.py --name-prefix perf-cloud- --idle-minutes 1 --apply
+          clean=0
+          for _ in 1 2 3 4; do
+            sleep 65
+            if python3 apps/e2e/sweep.py --name-prefix perf-cloud- --idle-minutes 1 --apply; then
+              clean=$((clean + 1))
+            else
+              clean=0
+            fi
+            [[ $clean -lt 2 ]] || exit 0
+          done
+          echo "::error::perf-cloud- boxes may still be running on $STAGE. Remove them by hand: see apps/e2e/README.md"
+          exit 1
