@@ -108,17 +108,24 @@ async fn requeue(fault: Fault) -> Test {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut hit = Some(tx);
     let mut db = rig.redis.clone();
-    let ledger = Key::Ledger(&rig.inventory.runner.runner_id).name(&rig.cfg.environment)?;
-    let restore = ledger.clone();
+    let (ranked, selected) = tokio::sync::oneshot::channel();
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    let mut pause = Some((ranked, paused));
     let environment = rig.cfg.environment.clone();
     let (finished, observed) = tokio::sync::oneshot::channel();
     let mut finished = Some(finished);
+    let key = Uuid::new_v4().to_string();
+    let op = operation_id(&rig.inventory.org, "owner", Some(&key))?;
+    let intercepted = op.clone();
     let task = tokio::spawn(intercept_writes(listener, async move |op: Value| {
-        if op["phase"] == "Binding" {
-            // Another reservation consumes the remaining CPU after ranking.
-            db.hset::<_, _, _, ()>(&ledger, "allocated_cpu_milli", 1500)
-                .await?;
-            db.hincr::<_, _, _, ()>(&ledger, "revision", 1).await?;
+        if op["id"] != intercepted {
+            return Ok(true);
+        }
+        if op["phase"] == "Binding"
+            && let Some((ranked, paused)) = pause.take()
+        {
+            ranked.send(()).unwrap();
+            paused.await?;
         }
         if op["phase"] == "Waiting"
             && op["attempt"].as_u64().unwrap_or(0) > 0
@@ -129,8 +136,7 @@ async fn requeue(fault: Fault) -> Test {
         }
         if matches!(fault, Fault::PeerFinished) && op["phase"] == "Done" {
             // Let the other API's reconciler commit the cancellation first.
-            let id = op["id"].as_str().unwrap();
-            let record = Key::Operation(&id[..1], id).name(&environment)?;
+            let record = Key::Operation(&intercepted[..1], &intercepted).name(&environment)?;
             tokio::time::timeout(Duration::from_secs(1), async {
                 loop {
                     let data: String = db.hget(&record, "data").await?;
@@ -147,8 +153,6 @@ async fn requeue(fault: Fault) -> Test {
         Ok(true)
     }));
     let (cache, api, http) = api_via(&rig, &proxy).await?;
-    let key = Uuid::new_v4().to_string();
-    let op = operation_id(&rig.inventory.org, "owner", Some(&key))?;
     let occupied = u64::from(matches!(fault, Fault::Full | Fault::PeerFinished));
     let limit = Key::QueueLimit(&op[..1], &rig.inventory.org).name(&rig.cfg.environment)?;
     if !matches!(fault, Fault::MissingGrant) {
@@ -161,9 +165,18 @@ async fn requeue(fault: Fault) -> Test {
             .header("Idempotency-Key", &key)
             .json(&json!({"image":"alpine"}))
     };
-    let first = request(format!("http://{}/v1/boxes", http.addr()))
-        .send()
-        .await?;
+    let first = tokio::spawn(request(format!("http://{}/v1/boxes", http.addr())).send());
+    tokio::time::timeout(Duration::from_secs(2), selected).await??;
+    // A competing Create wins after ranking. Its Stop publishes the release
+    // through the same regional stream the replacement request reads.
+    let winner = response(
+        rig.post("").json(&json!({"image":"alpine","cpus":1.5})),
+        201,
+    )
+    .await?;
+    let id = winner["box_id"].as_str().unwrap();
+    resume.send(()).unwrap();
+    let first = first.await??;
     tokio::time::timeout(Duration::from_secs(2), rx).await??;
     if matches!(fault, Fault::PeerFinished) {
         assert!(tokio::time::timeout(Duration::from_secs(1), observed).await??);
@@ -192,20 +205,28 @@ async fn requeue(fault: Fault) -> Test {
     assert_eq!(response(request(rig.url()), replay).await?["code"], code);
     if !matches!(fault, Fault::Disconnect) {
         assert_eq!(first.json::<Value>().await?["code"], code);
-        let count: i64 = rig
-            .sqlite()?
-            .query_row("SELECT count(*) FROM operation", [], |r| r.get(0))?;
-        assert_eq!(count, 0);
     }
+    // Only the winner was admitted. A lost queue write also requires
+    // CloseAttempt, which records the unaccepted operation without a Box.
+    let (rows, accepted, closed): (u32, u32, u32) = rig.sqlite()?.query_row(
+        "SELECT count(*),
+                count(*) FILTER (WHERE box_id = ?1 AND accepted_attempt_no IS NOT NULL),
+                count(*) FILTER (WHERE operation_id = ?2 AND closed_through_attempt > 0
+                                 AND accepted_attempt_no IS NULL AND box_id IS NULL)
+         FROM operation",
+        [id, &op],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    assert_eq!(accepted, 1);
+    assert_eq!(closed, u32::from(matches!(fault, Fault::Disconnect)));
+    assert_eq!(rows, accepted + closed);
     assert_eq!(rig.ledger().await?["holds"], "0");
-    assert_eq!(rig.runner.progress().event_seq, 0);
+    assert_eq!(rig.runner.progress().event_seq, 1);
     let count: Option<u64> = rig.redis.clone().hget(&limit, "queued_count").await?;
     if matches!(fault, Fault::MissingGrant) {
         assert_eq!(count, None);
-        let mut db = rig.redis.clone();
-        db.hset::<_, _, _, ()>(&restore, "allocated_cpu_milli", 0)
-            .await?;
-        db.hincr::<_, _, _, ()>(&restore, "revision", 1).await?;
+        response(rig.post(&format!("/{id}/stop")), 200).await?;
+        assert_eq!(response(request(rig.url()), replay).await?["code"], code);
         let replacement = Uuid::new_v4().to_string();
         response(
             rig.post("")
