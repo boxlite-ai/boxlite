@@ -474,21 +474,24 @@ function boundedNumber(
  * placement and heartbeat paths read.
  *
  * The `expansion` block drives the runner-disk-expansion cron: it grows a
- * GCP runner's data disk through `disks.update` when free space falls below a
- * water level, rate-limited to GCP's own budget (2 expansions per 4 hours)
+ * GCP runner's data disk through `disks.update` on sustained or urgent pressure,
+ * rate-limited to GCP's own budget (2 expansions per 4 hours)
  * and a configured cap. `enabled` defaults to true; only an explicit
  * `RUNNER_DISK_EXPANSION_ENABLED=false` keeps the cron dormant. The cap is its
  * own key rather than reusing `expandLimitGiB` because that key feeds the
  * placement admission formula: sharing it would widen the admission ceiling
  * the moment expansion is enabled. Resolution order:
  * `expansion.capGiB ?? expandLimitGiB ?? twice the disk's baseline size` —
- * both unset means no cap, which the controller treats as a configuration
- * gap (skip + gauge) rather than an unbounded ceiling.
+ * the last option requires a positive baseline.
  *
  * Exported so its rules can be tested directly rather than through an import
  * whose side effect is reading the process environment.
  */
 export function runnerDiskConfig(env: NodeJS.ProcessEnv = process.env) {
+  const dryRun = env.RUNNER_DISK_EXPANSION_DRY_RUN?.trim().toLowerCase()
+  if (dryRun && dryRun !== 'true' && dryRun !== 'false') {
+    throw new Error('RUNNER_DISK_EXPANSION_DRY_RUN must be true or false')
+  }
   return {
     // Hard disk admission for runner selection; see RunnerService.findAvailableRunners.
     overcommitRatio: boundedNumber(
@@ -513,6 +516,7 @@ export function runnerDiskConfig(env: NodeJS.ProcessEnv = process.env) {
       // Master switch. Off stops the controller and sampling.
       // Existing disk_expand_exhausted marks are not lifted while off.
       enabled: env.RUNNER_DISK_EXPANSION_ENABLED?.trim().toLowerCase() !== 'false',
+      dryRun: dryRun === 'true',
       // Expansion ceiling. Unset resolves at evaluation time to the admission
       // expand limit, then to a per-runner default of twice the disk's
       // baseline size — the size at its first expansion attempt, fixed across
@@ -522,8 +526,7 @@ export function runnerDiskConfig(env: NodeJS.ProcessEnv = process.env) {
       capGiB: env.RUNNER_DISK_EXPANSION_CAP_GIB?.trim()
         ? requiredCount(env.RUNNER_DISK_EXPANSION_CAP_GIB, 0, 'RUNNER_DISK_EXPANSION_CAP_GIB')
         : undefined,
-      // Trigger when free space drops below this share of capacity, or the
-      // growth-derived headroom H, whichever is larger.
+      // Ordinary low-space confirmation starts below this free share or the floor.
       triggerPercentage: boundedNumber(
         env.RUNNER_DISK_EXPANSION_TRIGGER_PERCENT,
         20,
@@ -531,7 +534,7 @@ export function runnerDiskConfig(env: NodeJS.ProcessEnv = process.env) {
         (n) => n > 0 && n <= 100,
         'a percentage above 0 up to 100',
       ),
-      // Lower bound for H when history cannot derive one (new runner, cold disk).
+      // Minimum ordinary free-space threshold and minimum purchase step.
       headroomFloorGiB: requiredCount(
         env.RUNNER_DISK_EXPANSION_HEADROOM_FLOOR_GIB,
         20,
@@ -545,8 +548,7 @@ export function runnerDiskConfig(env: NodeJS.ProcessEnv = process.env) {
         (n) => n > 0 && n <= 100,
         'a percentage above 0 up to 100',
       ),
-      // H = worst-window growth × this factor; 2.0 buys two growth windows
-      // per expansion, matching the 4h/2-expansion budget.
+      // Accepted for configuration compatibility. The fixed step ignores historical growth.
       safetyFactor: boundedNumber(
         env.RUNNER_DISK_EXPANSION_SAFETY_FACTOR,
         2.0,
@@ -554,8 +556,7 @@ export function runnerDiskConfig(env: NodeJS.ProcessEnv = process.env) {
         (n) => n > 0,
         'a number above 0',
       ),
-      // Any window this long inside the retained samples counts for growth;
-      // aligned with GCP's per-disk resize budget window.
+      // Trailing window for GCP's per-disk resize budget.
       growthWindowHours: requiredCount(
         env.RUNNER_DISK_EXPANSION_GROWTH_WINDOW_HOURS,
         4,
@@ -569,7 +570,7 @@ export function runnerDiskConfig(env: NodeJS.ProcessEnv = process.env) {
         2,
         'RUNNER_DISK_EXPANSION_MAX_PER_WINDOW',
       ),
-      // Usage-sample bucket size for the growth calculation.
+      // Storage bucket width. Confirmation always uses minute rounds.
       sampleIntervalMinutes: requiredCount(
         env.RUNNER_DISK_EXPANSION_SAMPLE_INTERVAL_MIN,
         10,
