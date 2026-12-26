@@ -58,31 +58,33 @@ function DeploymentRow({
   const source = `/apps/${encodeURIComponent(app.id)}/deployments/${release.number}/source?env=${encodeURIComponent(app.environment)}`
   return (
     <div
-      role="link"
-      tabIndex={0}
-      aria-label={`Deployment ${release.id}`}
       data-testid={`deployment-row-${release.number}`}
-      onClick={onSelect}
-      onKeyDown={(e) => e.key === 'Enter' && e.target === e.currentTarget && onSelect()}
       className={cn(
-        `group grid ${ROW_GRID} min-h-[52px] cursor-pointer items-center border-b border-border/60 px-4 py-2 font-sans text-body outline-none transition-colors hover:bg-card/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand/35`,
+        `relative grid ${ROW_GRID} min-h-[52px] items-center border-b border-border/60 px-4 py-2 font-sans text-body transition-colors hover:bg-card/50 focus-within:bg-card/50`,
         inProgress && 'bg-warning/[0.04]',
       )}
     >
       {inProgress ? (
-        <span className="inline-flex items-center gap-1.5 font-sans text-meta uppercase tracking-[0.5px] text-warning">
+        <span className="inline-flex items-center gap-1.5 font-sans text-meta uppercase tracking-[0.5px] text-warning-foreground">
           <Spinner className="size-[11px]" /> {status.label}
         </span>
       ) : (
         <StatusBadge label={status.label} color={status.color} caps />
       )}
-      <span className="font-semibold text-foreground">{release.id}</span>
+      <button
+        type="button"
+        onClick={onSelect}
+        aria-label={`Deployment ${release.id}`}
+        className="min-h-6 text-left font-semibold text-foreground after:absolute after:inset-0"
+      >
+        {release.id}
+      </button>
       <span className="flex min-w-0 flex-col">
         <span className="flex min-w-0 items-center gap-3">
           <span className="truncate text-foreground">{release.summary}</span>
           {release.current && <Tag tone="brand">Current</Tag>}
           {rollingBack && (
-            <span className="inline-flex items-center gap-1.5 text-meta text-warning">
+            <span className="inline-flex items-center gap-1.5 text-meta text-warning-foreground">
               <Spinner className="size-3" /> Starting rollback…
             </span>
           )}
@@ -100,7 +102,7 @@ function DeploymentRow({
       <span className="text-muted-foreground" title={new Date(release.createdAt).toLocaleString('en-US')}>
         {relTime(release.createdAt)}
       </span>
-      <span onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()} className="flex justify-end">
+      <span className="relative flex justify-end">
         <HoverActions>
           {release.rollback.possible && !rollingBack && (
             <ToolButton requiresWrite onClick={() => onRollback(release)}>
@@ -222,7 +224,7 @@ function History({
     return !search || haystack.includes(search.toLowerCase())
   })
   return (
-    <Screen title="Deployments" padded={false}>
+    <Screen title="Deployments" wide={rows.length > 0}>
       <div className="flex flex-wrap items-center gap-3 pb-3">
         <SearchField value={search} onChange={setSearch} placeholder="Filter deployments…" />
         <FilterGroup>

@@ -2,6 +2,7 @@
 import type { CaptureResult, PostHog } from 'posthog-js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  allowIdentity,
   beforeSend,
   recordingOptions,
   refreshRecordingToken,
@@ -20,7 +21,10 @@ const fakePostHog = () => ({ set_config: vi.fn(), opt_in_capturing: vi.fn(), opt
 
 describe('Console recording', () => {
   const relay = 'https://console.test/api/analytics/organizations/o1/posthog'
-  afterEach(() => stopConsoleRecording(fakePostHog() as unknown as PostHog, 'https://us.posthog.com'))
+  afterEach(() => {
+    stopConsoleRecording(fakePostHog() as unknown as PostHog, 'https://us.posthog.com')
+    allowIdentity(false)
+  })
 
   it('reduces page URLs to the route template', () => {
     expect(templateUrl('https://console.test/dashboard/apps/a1?token=secret#x')).toBe(
@@ -42,13 +46,19 @@ describe('Console recording', () => {
     expect(recordingOptions.session_recording?.blockSelector).toContain('.xterm')
   })
 
-  it('drops every event until a grant starts recording', () => {
+  it('drops every event until recording starts', () => {
     expect(beforeSend(event('$snapshot'))).toBeNull()
     expect(beforeSend(event('$exception'))).toBeNull()
   })
 
-  it('passes only recordings and scrubbed exceptions while granted', () => {
-    startConsoleRecording(fakePostHog() as unknown as PostHog, relay, 'token')
+  it('passes snapshots when reports are declined', () => {
+    startConsoleRecording(fakePostHog() as unknown as PostHog, relay, 'token', { recording: true, reports: false })
+    expect(beforeSend(event('$snapshot', { $snapshot_data: [1] }))?.properties).toEqual({ $snapshot_data: [1] })
+    expect(beforeSend(event('$exception'))).toBeNull()
+  })
+
+  it('reports error categories without leaking exception text or chained causes', () => {
+    startConsoleRecording(fakePostHog() as unknown as PostHog, relay, 'token', { recording: true, reports: true })
     for (const name of ['$pageview', '$identify', '$groupidentify', '$feature_flag_called', '$opt_in'])
       expect(beforeSend(event(name))).toBeNull()
     expect(beforeSend(event('$snapshot', { $snapshot_data: [1] }))?.properties).toEqual({ $snapshot_data: [1] })
@@ -58,7 +68,13 @@ describe('Console recording', () => {
         $pathname: '/dashboard/apps/a1',
         $referrer: 'https://mail.example/inbox',
         $exception_steps: [{ message: 'clicked' }],
-        $exception_list: [{ type: 'Error', value: 'GET https://console.test/api/x?key=abc failed' }],
+        token: 'project',
+        distinct_id: 'user',
+        $exception_message: 'secret',
+        $exception_list: [
+          { type: 'TypeError', value: 'private message', stacktrace: { frames: [{ filename: 'private' }] } },
+          { type: 'customer name', value: 'GET https://console.test/api/x?key=abc failed' },
+        ],
       }),
     )
     expect(sent).toEqual({
@@ -68,13 +84,18 @@ describe('Console recording', () => {
       properties: {
         $current_url: 'https://console.test/dashboard/apps/:appId',
         $pathname: '/dashboard/apps/:appId',
-        $exception_list: [{ type: 'Error', value: 'GET https://console.test/api/x failed' }],
+        token: 'project',
+        distinct_id: 'user',
+        $exception_list: [
+          { type: 'TypeError', value: '[redacted]' },
+          { type: 'Error', value: '[redacted]' },
+        ],
       },
     })
   })
 
   it('drops the recorded SDK config and person properties from recordings', () => {
-    startConsoleRecording(fakePostHog() as unknown as PostHog, relay, 'token')
+    startConsoleRecording(fakePostHog() as unknown as PostHog, relay, 'token', { recording: true, reports: false })
     const meta = { type: 4, data: { href: 'https://console.test/dashboard/apps/:appId' } }
     const config = {
       type: 5,
@@ -91,7 +112,7 @@ describe('Console recording', () => {
   })
 
   it('drops session entry URLs and referrers from exceptions', () => {
-    startConsoleRecording(fakePostHog() as unknown as PostHog, relay, 'token')
+    startConsoleRecording(fakePostHog() as unknown as PostHog, relay, 'token', { recording: true, reports: true })
     const sent = beforeSend(
       event('$exception', {
         $session_entry_url: 'https://console.test/dashboard/apps/a1?token=secret',
@@ -104,12 +125,12 @@ describe('Console recording', () => {
 
   it('moves every posthog-js host to the relay together with the token, and back', () => {
     const posthog = fakePostHog()
-    startConsoleRecording(posthog as unknown as PostHog, relay, 'token')
+    startConsoleRecording(posthog as unknown as PostHog, relay, 'token', { recording: true, reports: false })
     expect(posthog.set_config).toHaveBeenCalledWith(
       expect.objectContaining({
         api_host: relay,
         flags_api_host: relay,
-        request_headers: { Authorization: 'Bearer token' },
+        request_headers: { Authorization: 'Bearer token', 'X-BoxLite-Error-Format': 'redacted-v1' },
         disable_session_recording: false,
       }),
     )
@@ -119,10 +140,43 @@ describe('Console recording', () => {
       api_host: 'https://us.posthog.com',
       flags_api_host: 'https://us.posthog.com',
       request_headers: {},
+      request_batching: false,
       disable_session_recording: true,
       capture_exceptions: false,
     })
-    expect(posthog.opt_out_capturing).toHaveBeenCalled()
+    expect(posthog.opt_out_capturing).not.toHaveBeenCalled()
+    expect(beforeSend(event('$snapshot'))).toBeNull()
+  })
+
+  it('passes identity events only while usage is on, keeping email and campaign fields', () => {
+    const identify = {
+      ...event('$identify', {
+        $anon_distinct_id: 'a1',
+        $current_url: 'https://console.test/dashboard/apps/a1?token=secret',
+        $referrer: 'https://mail.example/inbox',
+      }),
+      $set: { email: 'ana@example.com' },
+      $set_once: {
+        $initial_utm_source: 'launch',
+        $initial_current_url: 'https://boxlite.ai/pricing?token=secret',
+      },
+    }
+    expect(beforeSend(identify)).toBeNull()
+    allowIdentity(true)
+    expect(beforeSend(identify)).toEqual({
+      uuid: 'u',
+      event: '$identify',
+      timestamp: undefined,
+      properties: {
+        $anon_distinct_id: 'a1',
+        $current_url: 'https://console.test/dashboard/apps/:appId',
+        $pathname: '',
+      },
+      $set: { email: 'ana@example.com' },
+      $set_once: { $initial_utm_source: 'launch' },
+    })
+    expect(beforeSend(event('$groupidentify'))?.event).toBe('$groupidentify')
+    expect(beforeSend(event('$pageview'))).toBeNull()
     expect(beforeSend(event('$snapshot'))).toBeNull()
   })
 

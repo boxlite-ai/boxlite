@@ -381,6 +381,11 @@ await usersApi.getAuthenticatedUser({
 - Existing accounts ignore the header. Attribution requires both `BILLING_API_URL`
   and `USAGE_EXPORT_TOKEN`.
 
+Organization owners can check the referral total in the Dashboard. The API
+counts the organizations attributed to the selected organization and returns
+only the total. Creating additional organizations or inviting team members
+does not increase it.
+
 </details>
 
 <details>
@@ -522,11 +527,11 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`    | `/runners/me/images/registry-credentials` | Internal registry-proxy lookup; excluded from customer OpenAPI and SDKs. |
 | `GET`    | `/runners/by-box/{boxId}`          | Resolves the runner assigned to a box.                         |
 | `GET`    | `/runners/{id}/full`               | Gets a runner with its full related data.                      |
-| `POST`   | `/runners/healthcheck`             | Records or checks runner health; the optional `dataDiskRef` field refreshes the runner's data-disk identity (never cleared when omitted). |
+| `POST`   | `/runners/healthcheck`             | Records or checks runner health; the optional `dataDiskRef` field refreshes the runner's data-disk identity (never cleared when omitted). The answer carries `curatedImageRefs` — the deployment's effective curated set — for the runner's startup image prewarm. |
 | `GET`    | `/jobs`                            | Lists jobs assigned to the authenticated runner.               |
 | `GET`    | `/jobs/poll`                       | Long-polls for work assigned to the runner.                    |
 | `GET`    | `/jobs/{jobId}`                    | Gets a job by ID.                                              |
-| `POST`   | `/jobs/{jobId}/status`             | Reports job progress, success, or failure.                     |
+| `POST`   | `/jobs/{jobId}/status`             | Reports job progress, success, or failure. A completed CREATE_BOX may carry `reportedImage.digest` — the build the runner resolved — which pins that image for the reporting runner so later creations skip the registry manifest check. |
 
 </details>
 
@@ -547,11 +552,17 @@ Platform operators register and manage runners through the administrator API. Ru
 </details>
 
 <details>
-<summary><b>Webhooks and audit</b> · 8 routes</summary>
+<summary><b>Webhooks and audit</b> · 14 routes</summary>
 
 | Method | Path                                                                         | What it does                                               |
 | ------ | ---------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `POST` | `/webhooks/organizations/{organizationId}/app-portal-access`             | Returns a Svix portal token and URL to an authorized caller. |
+| `GET` | `/webhooks/organizations/{organizationId}/callback` | Reads the callback and its synchronization status. |
+| `PUT` | `/webhooks/organizations/{organizationId}/callback` | Saves the organization's single callback URL. |
+| `DELETE` | `/webhooks/organizations/{organizationId}/callback` | Removes the managed subscription. |
+| `POST` | `/webhooks/organizations/{organizationId}/callback/test` | Requests a signed test through Svix. |
+| `GET` | `/webhooks/organizations/{organizationId}/callback/tests/{testId}` | Reports the delivery result for that revision. |
+| `GET` | `/webhooks/organizations/{organizationId}/callback/signing-secret` | Reveals the endpoint signing secret. |
+| `POST` | `/webhooks/organizations/{organizationId}/app-portal-access` | Returns a Svix portal token and URL only to a system administrator API key. |
 | `POST` | `/webhooks/organizations/{organizationId}/send`                          | Sends a webhook event to the organization.                 |
 | `GET`  | `/webhooks/organizations/{organizationId}/messages/{messageId}/attempts` | Lists delivery attempts for a webhook message.             |
 | `GET`  | `/webhooks/status`                                                       | Reports webhook service status.                            |
@@ -561,10 +572,10 @@ Platform operators register and manage runners through the administrator API. Ru
 | `GET`  | `/audit/organizations/{organizationId}`                                  | Lists one organization's audit records; `userVisible=true` keeps the console's events; `targetType`, `targetId` and `action` narrow them to one resource type, resource or action. |
 
 With Svix configured, every organization has webhook access by default.
-Portal access and initialization status require an owner session, a key from
+Callback management and initialization status require an owner session, a key from
 the organization with `write:webhooks`, or a system administrator key.
 The scope allows subscriptions to Box and Volume events without separate read scopes.
-The first portal request or event creates the application if needed, using
+The first callback save or event creates the application if needed, using
 the organization ID as its UID. Existing subscriptions keep the same UID.
 See [webhook access and compatibility](../../../../apps/api/src/webhook/README.md).
 
@@ -642,8 +653,8 @@ release fetched over HTTPS.
 
 Socket.IO and webhook events share four names but not their delivery: Socket.IO
 broadcasts to the organization's room over the authenticated WebSocket, while
-webhook events are delivered as signed HTTP requests through Svix to endpoints
-the organization manages in its consumer portal. Payload schemas are published
+Svix delivers signed HTTP requests to the callback configured in
+Organization Settings. Payload schemas are published
 in a `webhooks` block that
 [`openapi-webhooks.ts`](../../../../apps/api/src/openapi-webhooks.ts) adds to the generated
 `openapi.3.1.0.json` only — not to the checked-in `openapi.yaml` named above.
@@ -973,9 +984,10 @@ scopes are `box:delete` and `volume:delete`, corresponding to `delete:boxes` and
 
 </details>
 
-The nine [hosted Agent operations](../../../reference/agents.md#hosted-api)
+The twelve [hosted Agent operations](../../../reference/agents.md#hosted-api)
 use the same Box lookup and runner credentials. Each requires `write:boxes`.
-MCP clients can call eight operations with an API key.
+
+MCP clients can call eleven operations with an API key.
 To subscribe to events, use the REST SSE route `GET /api/v1/{prefix}/boxes/{box_id}/agents/{agent_id}/events`.
 
 The events route streams directly from the runner. Agent POST routes accept one
@@ -1044,6 +1056,19 @@ writes; returning to a version that ignores valid keys can duplicate effects.
 | `DELETE` | `/v1[/{prefix}]/boxes/{boxId}`       | Destroys a box.                             |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/start` | Starts a box and waits until it is running. |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/stop`  | Stops a box.                                |
+
+`HEAD` looks up a box by ID or name in the caller's organization. It returns
+`204` with no body if the box exists and `404` if the lookup finds no match.
+Unexpected lookup failures return `500`.
+
+#### Box identity during startup
+
+Start accepts a Box ID or name. Once the API accepts the request, it checks
+readiness against the resolved ID.
+
+For example, Box A disappears during startup and Box B is named after A's ID.
+The API reports that A disappeared. B's readiness or deletion errors cannot
+change that result.
 
 </details>
 
@@ -1119,17 +1144,33 @@ separate managed and custom names without inferring ownership from hostname suff
 The collection includes both kinds; only platform entries consume its allowance.
 Claim and bind responses keep their hostname, URL and target fields.
 
+Managed domain claims and listings use the organization plan cached in Redis
+for up to 60 seconds, bounded by cycle end. Missing subscriptions and failed
+lookups retry after 30 seconds. Only active entitlements grant new names.
+
+Rank below 1000 or missing grants zero, 1000–1999 grants one and 2000 or above
+grants five. Existing names survive a downgrade. Remaining slots never go negative.
+
+Dashboard uses `DELETE /organizations/{organizationId}/managed-domains/{hostname}`
+to release a platform name. The service checks the locked binding against the
+caller's App or Box write permission and protects default App addresses.
+
+Success returns 204 and releases ownership. Unbinding alone retains the name.
+
 Custom-domain bind checks persisted readiness and refreshes subscription eligibility through Redis and, when needed, Commerce;
 it performs no DNS challenge. Its fields are unchanged, with new failures `403 subscription_required`,
-`409 subscription_not_ready` and `409 domain_not_ready`. Unbind keeps ownership
-and remains available after subscription expiry; only platform names occupy quota.
+`409 subscription_not_ready` and `409 domain_not_ready`.
 
-Dashboard setup is separate from the portable API and requires organization membership plus Box write permission.
+Unbind keeps ownership
+and remains available after subscription expiry. Custom and managed names use separate quotas.
+
+Dashboard setup is separate from the portable API and requires App or Box write permission in the organization.
+Deletion checks write permission for the locked target when a binding exists.
 
 | Method | Path | Result |
 | --- | --- | --- |
-| GET | `/organizations/{organizationId}/custom-domains` | Read-only saved configurations and cached subscription status |
-| POST | same collection | Creates/reuses one live draft, checks subscription, and prepares all three records |
+| GET | `/organizations/{organizationId}/custom-domains` | Saved configurations, effective `subscription`, `used`, `limit` and `remaining` |
+| POST | same collection | Checks eligibility, creates or resumes a draft by hostname and prepares all three records |
 | GET | `…/custom-domains/{id}` | Read-only progress, DNS records and observations |
 | POST | `…/custom-domains/{id}/prepare` | One bounded authorization preparation round; no DNS check or certificate request |
 | POST | `…/custom-domains/{id}/verify` | Checks all records, claims ownership and attempts certificate submission; returns progress with 202 |
@@ -1137,7 +1178,18 @@ Dashboard setup is separate from the portable API and requires organization memb
 | DELETE | `…/custom-domains/{id}` | Revokes routing immediately, then attempts a bounded cleanup round |
 | POST | `/admin/custom-domains/maintain` | Admin-only awaited maintenance round for one due tombstone or ready observation; also expires abandoned drafts |
 
-Each organization can retain one live configuration; a different hostname returns `400 custom_domain_count_limit_reached` until it is deleted.
+An active grant with Commerce `plan.rank >= 2000` allows ten live custom configurations per organization.
+An absent or lower rank gives zero and follows the same `subscription_required` path as subscription expiry.
+The [subscription transitions](../../../concepts/networking.md#bring-your-own-domain) preserve configurations and targets while verification, new bindings and traffic pause.
+
+Both domain lists report `remaining` as `max(0, limit - used)`. Custom-domain `used` includes live drafts and excludes superseded and deleted configurations.
+
+The creation response contains the configuration. Read the list after creation or deletion for updated counters, as in the [Dashboard sequence](../../../../apps/dashboard/README.md#domains).
+
+With the organization locked, a new hostname at capacity returns
+`400 custom_domain_count_limit_reached`. Resuming an existing live hostname uses no extra slot.
+The separate creation throttle returns `429 domain_creation_limited` after ten creations in an hour or with five pending cleanups.
+
 Responses expose setup `phase`, `progress`, `ready`, `errorCode`, `confirmed`, `submissionStatus`, `retryAfter`, DNS records/checks and certificate/TLS observation times.
 `challengeExpiresAt` is null; the ownership challenge remains stable, and `dnsRecords` is empty until all three records are available.
 A 202 response does not establish certificate submission: `accepted` confirms it, while `unknown` requires recovery of the existing operation.
@@ -1145,7 +1197,9 @@ A 202 response does not establish certificate submission: `accepted` confirms it
 External work has a 25-second budget, SQL statements have two-second timeouts, and execution leases last 45 seconds.
 The API task runs at startup and every minute, advancing up to three due confirmed setups alongside one maintenance round.
 Hostname leases coordinate requests and replicas; incomplete unconfirmed drafts require explicit verification.
-Dashboard status reads do not advance setup or refresh Commerce; explicit HTTPS Retry invokes advance.
+
+The collection reads the same Redis grant as managed domains and refreshes it on a miss.
+Status reads do not advance setup. Explicit HTTPS Retry invokes advance.
 
 Successful verification transfers ownership, clears the old target and supersedes other live applications; the winner's repeated verification preserves its target.
 Superseded configurations remain viewable until explicitly deleted and cannot be verified or advanced again.
@@ -1324,6 +1378,13 @@ then stops until 11:00:00. The read returns two periods:
 
 The first period bills 0.125 × 1200 = 150 vCPU-seconds and 0.125 × 1200 = 150 GiB-seconds of
 memory.
+
+The same service answers `GET /organizations/{organizationId}/usage/boxes` for the console's
+Billing → Usage card. It aggregates the organization's archived periods that overlap `[from, to)`
+in PostgreSQL using the same validity and memory-rounding rules as the Box read, returning total
+resource-hours (`boxCount`, `cpuHours`, `memoryGibHours`, `diskGibHours`) and a paginated per-Box
+list ordered by CPU usage descending without depending on Commerce pricing. Limits, defaults and
+failure codes are in the [API README](../../../../apps/api/README.md#organization-usage-per-box).
 
 - A running period is not listed. The roll-over closes a running period after a day, so a box
   that runs without stopping can show no usage for up to a day.
@@ -1618,6 +1679,205 @@ a TLS name or port.
 
 The runner replays earlier output from its 256 KiB per-stream backlog.
 A wait that expires returns `complete: false` with the output so far.
+
+### Drain a runner
+
+Before draining, confirm the intended API and Worker versions are ready.
+Wait for all older instances to exit and their migration jobs to finish.
+Zero HTTP traffic does not stop background timers on a live instance.
+Keep the deployment stable until cleanup finishes.
+
+A system administrator can call `PATCH /api/admin/runners/{id}/draining` with
+`{"draining": true}`. New scheduling queries exclude the draining Runner. Ordinary placement on
+another API replica can use its cached candidates for up to two seconds.
+An assignment selected before drain may still finish. Wait for those
+writes to settle before deleting the Runner.
+
+`GET /api/admin/runners/{id}/draining` returns its drain flag and the state or
+blocking reason for each assigned Box and outstanding migration. This read
+bypasses the Runner lookup cache so another API replica sees a committed
+drain cancellation. Rejected receipts retain a reason during rollback.
+
+Warm pool claims, top-ups and cleanup check the committed Runner state
+visible to their SQL statement. Once drain is visible, the pool skips that
+Runner for claims and top-ups. These writes take no additional Runner lock.
+
+A write overlapping a drain change can still see the previous state.
+For example, a creation can land during drain, a claim can finish, or
+a deletion can proceed during cancellation. A completed claim protects
+the tenant Box because cleanup also checks ownership in the delete request.
+
+The two writes below are independent examples on the same timeline.
+
+```text
+Time ─────────────────────────────────────────────────────────────────▶
+
+Runner A    Drain begins ────────▶ Drain commits
+                                       │
+Top-up      Reads eligible ────────────┼─▶ Finishes creation
+                                       │   └─ Unassigned → delete on next sweep
+Claim       Reads eligible ────────────┼─▶ Transfers ownership
+                                       │   └─ Tenant owns Box → keep
+New claim                              └─▶ Reads draining → skip A
+```
+
+Drain requests deletion of unassigned stock even when the Redis counter
+reset fails. The caller still receives the reset error. The minute sweep
+picks up stock that finishes creating after the initial pass while the
+Runner remains draining. A successful tenant claim prevents deletion.
+A Box claimed during the transition follows the tenant's ordinary 72-hour
+rule, measured from the tenant's continuous compute usage.
+
+The pool checks each region and specification every ten seconds. It counts
+matching stock on other eligible Runners, including pending creations, and
+replaces only the deficit. Canceling drain restores eligibility without
+reversing a deletion request.
+
+A tenant Box that stops on a draining Runner enters migration immediately, regardless
+of uptime. Stop receipts and runtime exits update the Box and its last activity
+in one SQL statement. If the source is draining, that statement also registers
+the migration using the exact timestamp returned by the Box write. The API
+requests export after commit. If drain begins after the statement takes its
+snapshot, the start guard protects the Box until the minute sweep registers it.
+
+A manual start on the draining source returns HTTP 409
+and a proxy wake leaves the Box stopped. Retry on the new owner or cancel
+drain to allow starts on the source.
+
+Every minute the API also checks for Boxes already stopped when drain began
+and Boxes with at least 72 hours of continuous compute usage. It joins adjacent
+current and archived usage periods for the same Box and organization.
+
+The scan ignores inverted intervals and never counts them toward uptime.
+Any gap in the last 72 hours prevents a forced stop. Activity, label edits and
+the time drain began do not reset this clock.
+
+Before queuing a forced stop, the API checks archive configuration, source
+capability, active checkpoint and migration work, and an eligible destination.
+Volumes or secrets block transfer.
+
+The source checks the original image digest and the mounts that disk export
+would include. The result belongs to that Runner and Box version. Missing
+mount information cannot authorize a forced stop.
+
+```text
+72 hours → A checks image and mounts
+           ├─ Missing digest or unsupported mount → keep running
+           ├─ No mounts ────────────────────────────────┐
+           └─ Supported Agent mounts → B prepares tools │
+                                      ├─ unavailable → try another target or wait
+                                      └─ ready ─────────┤
+                                                        ▼
+                                    recheck eligibility → stop → register migration
+```
+
+The API matches the target's check to this Box and source job. A positive
+check lasts at most three minutes. A failed check delays that target for
+five minutes and gives untested candidates priority. A failed source check
+also waits five minutes before retrying the same Box version. A new version
+needs a fresh check. Migration can probe
+eligible Runners beyond the top ten. A pending check occupies only its
+Runner's slot, so another target can respond if that Runner goes offline.
+
+A retry removes older finished checks that it supersedes. An Agent retry
+keeps checks for other destinations. Capture, restore and cleanup dispatches
+retire obsolete checks for the Box. Pending and running probes and actual
+backup jobs are excluded from this pruning.
+
+A blocked running Box stays up.
+Checking capacity does not reserve the target. If capacity disappears after
+stop, the Box waits on its source.
+
+The Box keeps its public ID and organization. The source captures
+a disk archive under `CHECKPOINT_ARCHIVE_PREFIX`. A compatible v2 Runner in
+the same region verifies the archive and restores it under that ID.
+
+For a stopped Box with Agent mounts, the API checks the destination against
+the actual export job before assigning a restore sequence. While tools are
+unavailable, the source keeps the archive and the API retries preparation.
+Before the first assignment, the API checks that the probe is still valid
+after reading the locked Runner. Retries stay on the same Runner.
+The import checks the tools again before writing the candidate.
+
+A stopped source with an unsupported mount or missing digest reports a
+persistent block after cleanup. Changing the source Box or canceling drain
+releases it. Check the reason with the drain status endpoint.
+
+For Box X on Runner A, the API checks the import receipt and the source Box
+stamp before switching ownership to Runner B.
+
+```text
+A owns X when the API starts the migration
+  │
+  ├─ EXPORT_BOX ──▶ A uploads the stopped disk to shared storage
+  │                 API saves the receipt, then A releases its local archive
+  └─ IMPORT_BOX ──▶ B downloads, verifies and restores the disk
+                    │
+                    ▼
+            API checks B's result, eligibility and X's source state
+              ├─ Verified success, unchanged source ─▶ Switch X to B
+              │  A discards the old disk and archive, even if drain was canceled
+              ├─ Missing receipt or transient error ─▶ Retry on B during drain
+              ├─ Three consecutive failed restores ──▶ Clean B, then the archive on A
+              └─ Invalid receipt, changed source or failure after cancellation
+                 └─▶ Preserve the user's source state
+                     B removes the candidate, then A removes the archive
+```
+
+The API counts consecutive failure receipts for the same operation and
+target sequence. A timeout or lost receipt breaks the streak and keeps
+the import on B. After three failures, A keeps ownership while B removes
+the candidate and A removes the archive.
+
+Only after both cleanups succeed can the next drain cycle start a fresh
+operation. It prefers compatible Runners that have not recently rolled back
+this Box version. If B is the only candidate, it can be selected again.
+
+The migration worker checks pending exports and imports every ten seconds.
+It skips retries for one minute when a source cannot start capture, no
+compatible target is available, or all target Agent checks are in backoff.
+The filter runs before choosing the next 100 rows and looking up candidates.
+Concurrent API replicas may still select the same rows. If another replica
+has updated the check time, the later writer skips the stale snapshot.
+If the source loses capture capability before claiming its job, drain status
+reports the reason. The same pending job can resume when capability returns.
+A busy Box is skipped for this pass so other transfers can advance.
+The next scan retries it. The same rule applies when a scan replays a
+completion receipt. Direct completion callbacks wait for the current writer.
+Before deleting a Runner, the API checks scheduling, assignments and pending
+migration work while holding the existing Runner lock.
+If drain is canceled before A claims the export, the worker fails the
+pending job and releases the migration. No archive needs cleanup. If a
+poll wins, the worker waits for the result and cleans up as usual.
+
+If B loses eligibility before claiming the first import, the worker fails
+that pending job and releases B for source cleanup. If a poll wins the
+race or a previous attempt could have run, B stays assigned for reconciliation.
+
+The decommission scan expires unclaimed source image and destination Agent
+checks on retired or missing Runners and on Runners that have lost the
+required capability. This includes checks queued after retirement. Real
+captures, restores and claimed checks are excluded from probe expiry.
+
+The transfer works with the tenant checkpoint endpoint disabled and consumes
+no checkpoint quota.
+
+Set `draining` to `false` to cancel. If the API already dispatched the import,
+it still accepts a verified success. A failed import after cancellation
+triggers rollback.
+
+Deleting X or starting it on A after canceling drain invalidates a pending
+switch. A stop already queued can still finish after cancellation.
+
+After a successful switch, A stays available until it reclaims the old disk
+and archive.
+A missing runtime record cannot complete discard while the old disk directory
+still exists. The next cleanup pass checks the captured native ID again.
+
+Before switching protocol versions, cancel active drains, let all migration
+jobs and cleanup finish, and stop old migration workers. The schema migration
+checks for outstanding work in either direction. Configure a shared
+`gs://bucket/prefix/` and grant both Runners access to its migration objects.
 
 ## Runner API
 

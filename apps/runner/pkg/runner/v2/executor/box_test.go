@@ -27,6 +27,198 @@ type startErrorBackend struct {
 	metadata map[string]string
 }
 
+type migrationCheckBackend struct {
+	*fakeBackend
+	sourceErr   error
+	pinnable    bool
+	agentsReady bool
+}
+
+func (b *migrationCheckBackend) MigrationSource(_ context.Context, id string) (string, string, error) {
+	b.calls.record("check:%s", id)
+	if b.sourceErr != nil {
+		return "", "", b.sourceErr
+	}
+	if b.pinnable {
+		return "app@sha256:" + strings.Repeat("a", 64), "required", nil
+	}
+	return "", "", nil
+}
+
+func (b *migrationCheckBackend) CheckMigrationAgents() error {
+	b.calls.record("prepare-agents")
+	if !b.agentsReady {
+		return errors.New("unavailable")
+	}
+	return nil
+}
+
+func TestMigrationProbesRejectInvalidJobsBeforeCallingBackend(t *testing.T) {
+	h := newHarness(t, nil)
+	h.executor.backend = &migrationCheckBackend{fakeBackend: h.backend, agentsReady: true, pinnable: true}
+	source := migrateJob(apiclient.JOBTYPE_EXPORT_BOX, `{"checkImageAt":"2026-01-01T00:00:00.000Z"}`)
+	source.ResourceType = "BOX"
+	if _, err := h.executor.exportBox(t.Context(), source); err == nil {
+		t.Error("source check accepted the lifecycle slot")
+	}
+	target := migrateJob(apiclient.JOBTYPE_IMPORT_BOX, `{"checkAgentsFor":"source-check"}`)
+	target.ResourceType, target.ResourceId = "BACKUP", ""
+	if _, err := h.executor.importBox(t.Context(), target); err == nil {
+		t.Error("target check accepted a missing Box ID")
+	}
+	if calls := h.backend.calls.snapshot(); len(calls) != 0 {
+		t.Fatalf("invalid probes reached the backend: %v", calls)
+	}
+}
+
+func TestMigrationFailedImageCheckDoesNotAuthorizeStop(t *testing.T) {
+	h := newHarness(t, nil)
+	failure := errors.New("native lookup unavailable")
+	h.executor.backend = &migrationCheckBackend{fakeBackend: h.backend, sourceErr: failure}
+	job := migrateJob(apiclient.JOBTYPE_EXPORT_BOX, `{"checkImageAt":"2026-01-01T00:00:00.000Z"}`)
+	job.ResourceType = "BACKUP"
+	if result, err := h.executor.exportBox(t.Context(), job); result != nil || !errors.Is(err, failure) {
+		t.Fatalf("source check returned %v, %v", result, err)
+	}
+	if calls := h.backend.calls.snapshot(); !equalCalls(calls, []string{"check:box-1"}) {
+		t.Fatalf("unexpected work after lookup failure: %v", calls)
+	}
+}
+
+func TestMigrationTargetProbeDoesNotRestore(t *testing.T) {
+	for _, ready := range []bool{false, true} {
+		h := newHarness(t, nil)
+		h.executor.backend = &migrationCheckBackend{fakeBackend: h.backend, agentsReady: ready}
+		job := migrateJob(apiclient.JOBTYPE_IMPORT_BOX, `{"checkAgentsFor":"source-check"}`)
+		job.ResourceType = "BACKUP"
+		h.executor.Execute(t.Context(), job)
+		report := h.lastReport(t).body
+		if report.Status != apiclient.JOBSTATUS_COMPLETED || report.ResultMetadata == nil {
+			t.Fatalf("target probe failed: %+v", report)
+		}
+		var result struct{ AgentsReady *bool }
+		if err := json.Unmarshal([]byte(*report.ResultMetadata), &result); err != nil || result.AgentsReady == nil || *result.AgentsReady != ready {
+			t.Fatalf("target readiness %s", *report.ResultMetadata)
+		}
+		if calls := h.backend.calls.snapshot(); !equalCalls(calls, []string{"prepare-agents"}) {
+			t.Fatalf("unexpected probe work: %v", calls)
+		}
+	}
+}
+
+func TestMigrationImageCheckDoesNotStopOrExport(t *testing.T) {
+	for _, pinnable := range []bool{false, true} {
+		h := newHarness(t, nil)
+		h.executor.backend = &migrationCheckBackend{fakeBackend: h.backend, pinnable: pinnable}
+		job := migrateJob(apiclient.JOBTYPE_EXPORT_BOX, `{"checkImageAt":"2026-01-01T00:00:00.000Z"}`)
+		job.ResourceType = "BACKUP"
+		h.executor.Execute(t.Context(), job)
+		report := h.lastReport(t).body
+		if report.Status != apiclient.JOBSTATUS_COMPLETED || report.ResultMetadata == nil {
+			t.Fatalf("read-only check failed: %+v", report)
+		}
+		var result struct {
+			PinnedImage *string
+			AgentMounts string
+		}
+		if err := json.Unmarshal([]byte(*report.ResultMetadata), &result); err != nil || result.PinnedImage == nil || (*result.PinnedImage != "") != pinnable || (result.AgentMounts == "required") != pinnable {
+			t.Fatalf("invalid preflight result %s", *report.ResultMetadata)
+		}
+		if calls := h.backend.calls.snapshot(); !equalCalls(calls, []string{"check:box-1"}) {
+			t.Fatalf("unexpected preflight work: %v", calls)
+		}
+	}
+}
+
+type stopBackend struct {
+	*fakeBackend
+	err error
+}
+
+func (b *stopBackend) Stop(_ context.Context, id string, force bool) error {
+	b.calls.record("stop:%s:%t", id, force)
+	return b.err
+}
+
+func TestStopBoxDefaultsToGracefulUnlessForceRequested(t *testing.T) {
+	for _, tc := range []struct{ payload, want string }{
+		{"", "stop:box-1:false"},
+		{`{"force":true}`, "stop:box-1:true"},
+		{`{`, "stop:box-1:false"},
+	} {
+		calls := &callLog{}
+		e := Executor{backend: &stopBackend{fakeBackend: &fakeBackend{calls: calls}}}
+		job := migrateJob(apiclient.JOBTYPE_STOP_BOX, tc.payload)
+		job.ResourceType = "BOX"
+		result, err := e.executeJob(t.Context(), job)
+		if got := calls.snapshot(); err != nil || result != nil || !equalCalls(got, []string{tc.want}) {
+			t.Fatalf("stop payload %q: calls=%v result=%v err=%v", tc.payload, got, result, err)
+		}
+	}
+}
+
+func TestStopAndDestroyReportRecoverableStorageErrors(t *testing.T) {
+	for _, typ := range []apiclient.JobType{apiclient.JOBTYPE_STOP_BOX, apiclient.JOBTYPE_DESTROY_BOX} {
+		t.Run(string(typ), func(t *testing.T) {
+			h := newHarness(t, nil)
+			quota := errors.New("disk quota exceeded")
+			h.backend.destroyErr = quota
+			h.executor.backend = &stopBackend{fakeBackend: h.backend, err: quota}
+			h.executor.Execute(t.Context(), migrateJob(typ, ""))
+			report := h.lastReport(t)
+			assertFailedWith(t, report, quota.Error())
+			var reason struct {
+				ErrorReason string
+				Recoverable bool
+			}
+			if err := json.Unmarshal([]byte(*report.body.ErrorMessage), &reason); err != nil || !reason.Recoverable || reason.ErrorReason != quota.Error() {
+				t.Fatalf("expected recoverable storage failure, got %s", *report.body.ErrorMessage)
+			}
+		})
+	}
+}
+
+func TestJobDispatchRejectsMissingStartPayloadAndUnknownType(t *testing.T) {
+	e := Executor{}
+	for _, tc := range []struct {
+		typ  apiclient.JobType
+		want string
+	}{
+		{apiclient.JOBTYPE_START_BOX, "payload is required"},
+		{"UNKNOWN", "unknown job type: UNKNOWN"},
+	} {
+		result, err := e.executeJob(t.Context(), migrateJob(tc.typ, ""))
+		if result != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: got %v, %v; want %q", tc.typ, result, err, tc.want)
+		}
+	}
+}
+
+func TestJobTraceContextAcceptsOnlyValidRemoteParents(t *testing.T) {
+	h := newHarness(t, nil)
+	job := directCreateJob()
+	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	const spanID = "00f067aa0ba902b7"
+	job.TraceContext = map[string]any{"traceparent": "00-" + traceID + "-" + spanID + "-01", "ignored": 123}
+	parent := trace.SpanContextFromContext(h.executor.extractTraceContext(t.Context(), job))
+	if !parent.IsRemote() || !parent.IsSampled() || parent.TraceID().String() != traceID || parent.SpanID().String() != spanID {
+		t.Fatalf("unexpected parent: %v", parent)
+	}
+	job.TraceContext["traceparent"] = "invalid"
+	if trace.SpanContextFromContext(h.executor.extractTraceContext(t.Context(), job)).IsValid() {
+		t.Fatal("invalid traceparent produced a valid span")
+	}
+}
+
+func TestJobStatusRejectsUnserializableMetadataBeforeReporting(t *testing.T) {
+	e := Executor{}
+	err := e.updateJobStatus(t.Context(), &apiclient.Job{Id: testJobId}, apiclient.JOBSTATUS_COMPLETED, make(chan int), nil)
+	var unsupported *json.UnsupportedTypeError
+	if !errors.As(err, &unsupported) {
+		t.Fatalf("expected wrapped metadata encoding error, got %v", err)
+	}
+}
+
 func (b *startErrorBackend) Start(_ context.Context, _ string, _ *string, metadata map[string]string) (string, error) {
 	b.metadata = metadata
 	return "", b.err

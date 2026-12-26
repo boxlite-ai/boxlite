@@ -6,7 +6,6 @@ import { toast } from 'sonner'
 import { handleApiError } from '@/lib/error-handling'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { AsciiButton } from '@/components/ascii'
-import { WelcomeAnalyticsConsent } from '@/components/ProductAnalyticsPreferences'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog'
 import { Bot, Check, Code2, Container, CreditCardIcon, Globe, SparklesIcon, Terminal } from '@/components/ui/icon'
 import { RoutePath } from '@/enums/RoutePath'
@@ -291,8 +290,6 @@ export function WelcomeDialog() {
                 </a>
                 .
               </p>
-              {/* Product analytics stays opt-in: unchecked until the owner grants it. */}
-              <WelcomeAnalyticsConsent />
             </div>
           ) : (
             <span aria-hidden="true" />
@@ -313,7 +310,6 @@ export function WelcomeDialog() {
   )
 }
 
-/** Billing's display name for a catalog plan, so "Go" reads as "Starter" as it does on the Plans page. */
 function planLabel(name: string) {
   return PLAN_PRESENTATION[planTierIndex(name)]?.name ?? name
 }

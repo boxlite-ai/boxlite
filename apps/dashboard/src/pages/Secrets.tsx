@@ -5,23 +5,17 @@ import { OrganizationRolePermissionsEnum as Permission } from '@boxlite-ai/api-c
 import type { SecretMetadata, SecretSpec } from '@/api/secret-types'
 import { BoxliteError } from '@/api/errors'
 import { AsciiButton } from '@/components/ascii'
-import { CreateSecretDialog } from '@/components/CreateSecretDialog'
+import { CreateSecretDialog, creationError } from '@/components/CreateSecretDialog'
 import { ResourceEmptyState, ResourceErrorState, ResourceLoadingState } from '@/components/ResourceLayout'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog'
-import { KeyRound, Plus } from '@/components/ui/icon'
+import { LockKeyhole, Plus } from '@/components/ui/icon'
+import { SecretTable } from '@/components/SecretTable'
 import { useApi } from '@/hooks/useApi'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 
 const statusOf = (error: unknown) => (error instanceof BoxliteError ? error.statusCode : undefined)
 const denied = 'You do not have permission to perform this action.'
-
-const creationErrors: Record<number, string> = {
-  400: 'Check the secret fields, allowed hosts and header templates.',
-  403: denied,
-  409: 'A secret with this name already exists in this organization.',
-  503: 'The secret service is temporarily unavailable.',
-}
 
 function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead: boolean; canWrite: boolean }) {
   const api = useApi()
@@ -38,6 +32,7 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
     staleTime: 0,
     retry: false,
   })
+  const [search, setSearch] = useState('')
   const [creating, setCreating] = useState(false)
   const [target, setTarget] = useState<Pick<SecretMetadata, 'id' | 'name'> | null>(null)
   const [busy, setBusy] = useState(false)
@@ -55,12 +50,13 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
     setNotice('')
     try {
       await api.createOrganizationSecret(org, spec)
+      setSearch('')
       setCreating(false)
       setNotice('Secret created.')
       refresh()
     } catch (error) {
       const status = statusOf(error)
-      setNotice(creationErrors[status ?? 0] ?? 'Secret creation could not be confirmed.')
+      setNotice(creationError(error))
       if (status !== 400 && status !== 403 && status !== 409) refresh()
     } finally {
       setBusy(false)
@@ -99,12 +95,16 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
 
   const next = list.data?.next_page_token
   return (
-    <main className="page-container space-y-5 pt-5 lg:pt-[26px]">
-      <header className="resource-page-header flex flex-wrap items-center justify-between gap-3">
-        <h1 className="font-display text-page font-semibold">Secrets</h1>
+    <main className="page-container space-y-4 pt-4 md:pt-[23px]">
+      <header className="resource-page-header justify-between md:items-start">
+        <div>
+          <h1 className="resource-title">Secrets</h1>
+          <p className="mt-1 text-body text-muted-foreground">Manage credentials for your Boxes.</p>
+        </div>
         {canWrite && (
           <AsciiButton
             variant="primary"
+            className="h-11 md:h-[38px]"
             disabled={busy}
             onClick={() => {
               setNotice('')
@@ -118,7 +118,7 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
       </header>
       {!target && !creating && notice && <p role="status">{notice}</p>}
       {!canRead ? (
-        <ResourceEmptyState title="Permission required to view secrets" icon={<KeyRound />} />
+        <ResourceEmptyState title="Permission required to view secrets" icon={<LockKeyhole />} />
       ) : list.isError ? (
         <ResourceErrorState
           title={
@@ -130,47 +130,28 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
         <ResourceLoadingState title="Loading secrets…" />
       ) : (
         <>
-          {list.data.secrets.length === 0 && <ResourceEmptyState title="No secrets on this page" icon={<KeyRound />} />}
-          <ul className="divide-y divide-border">
-            {list.data.secrets.map((secret) => (
-              <li className="flex items-start justify-between gap-4 py-3" key={secret.id}>
-                <details className="min-w-0 flex-1">
-                  <summary className="cursor-pointer break-words">
-                    <strong>{secret.name}</strong>
-                    <span className="ml-3 font-mono text-muted-foreground">{secret.hosts.join(', ')}</span>
-                  </summary>
-                  <dl className="mt-3 grid gap-1 break-all pl-4">
-                    <dt>ID</dt>
-                    <dd className="font-mono">{secret.id}</dd>
-                    <dt>Headers</dt>
-                    <dd>
-                      {Object.entries(secret.headers).map(([name, template]) => (
-                        <div key={name} className="whitespace-pre-wrap font-mono">
-                          {name}: {template}
-                        </div>
-                      ))}
-                    </dd>
-                    <dt>Guest placeholder</dt>
-                    <dd className="font-mono">{secret.placeholder}</dd>
-                  </dl>
-                </details>
-                {canWrite && (
-                  <AsciiButton
-                    size="sm"
-                    variant="quiet-danger"
-                    disabled={busy}
-                    aria-label={`Delete ${secret.name}`}
-                    onClick={() => {
+          {list.data.secrets.length === 0 && (
+            <ResourceEmptyState
+              title={token || next ? 'No secrets on this page' : 'No secrets yet.'}
+              icon={<LockKeyhole />}
+            />
+          )}
+          {list.data.secrets.length > 0 && (
+            <SecretTable
+              secrets={list.data.secrets}
+              search={search}
+              onSearch={setSearch}
+              busy={busy}
+              onDelete={
+                canWrite
+                  ? ({ id, name }) => {
                       setNotice('')
-                      setTarget({ id: secret.id, name: secret.name })
-                    }}
-                  >
-                    Delete
-                  </AsciiButton>
-                )}
-              </li>
-            ))}
-          </ul>
+                      setTarget({ id, name })
+                    }
+                  : undefined
+              }
+            />
+          )}
         </>
       )}
       {canRead && (tokens.length > 0 || next) && (

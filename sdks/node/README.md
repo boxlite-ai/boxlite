@@ -136,15 +136,15 @@ main();
 
 ## API Reference
 
-### Runtime directory mounts (release candidate)
+### Runtime directory mounts
 
-Directory mounts require a Linux x86_64 native Box and the `native-vmm` experimental feature.
+Directory mounts require a Linux x86_64 native Box.
 Reopen an existing Box after its creator releases the runtime home, or connect through REST when `boxlite serve` owns that home; see [creating a native Box](../../docs/guides/native-vmm.md).
 
 ```typescript
 import { JsBoxlite, type MountOptions } from "@boxlite-ai/boxlite";
 
-const runtime = new JsBoxlite({}, "native-vmm,custom-kernel");
+const runtime = new JsBoxlite({}, "custom-kernel");
 const box = await runtime.get("dev");
 if (!box) throw new Error("Native Box 'dev' was not found");
 
@@ -178,7 +178,7 @@ mount, preserving open descriptors, and fails with code `not_found` for an absen
 The four states are described in the [CLI reference](../../docs/reference/cli/README.md#boxlite-mount).
 
 `SimpleBox.mount` forwards to its existing Box and throws before that Box exists.
-For REST, enable the feature on the server; source paths and managed volumes refer to that server's filesystem and local volume store.
+For REST on a Linux x86_64 server, source paths and managed volumes refer to that server's filesystem and local volume store.
 Mount methods take no `AbortSignal`; abandoning a Promise only stops waiting, so inspect with
 `get` or `list` before retrying.
 
@@ -281,6 +281,7 @@ const box = new SimpleBox({
   // configures the outbound direction. Passing it together with `outbound`
   // is rejected.
   advanced: {
+    vmm: 'libkrun', // BoxVmm: 'libkrun' (default) | 'native'
     capabilities: {
       add: ['NET_ADMIN'],
       drop: ['NET_RAW'],
@@ -351,9 +352,10 @@ console.log(refreshed?.network?.publishedPorts);
 await box.stop();
 ```
 
-`info()`, `getInfo()`, and `listInfo()` expose `privileged`, the guest mode saved
-at creation. Local metadata reports `true` or `false`; a REST server that omits
-the field produces `undefined`.
+`info()`, `getInfo()`, and `listInfo()` expose `privileged` and `vmm`, the
+guest mode and local VMM (`"libkrun"` or `"native"`) saved at creation. Local
+metadata reports both values; REST runtimes reject `advanced.vmm` and report
+`vmm` as `undefined` (and `privileged` as `undefined` when omitted by the server).
 
 ### Guest SSH Control
 

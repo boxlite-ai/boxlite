@@ -328,7 +328,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <div className="flex flex-wrap gap-2 items-center">
           <DateRangePicker
-            className="w-[300px] shrink-0"
+            className="h-auto min-h-10 w-[300px] max-w-full shrink-0 whitespace-normal"
             value={dateRange}
             onChange={handleDateRangeChange}
             quickRangesEnabled
@@ -416,7 +416,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
 const AuditLogs: React.FC = () => {
   usePageTitle('Audit')
   return (
-    <PageLayout className="h-[var(--app-content-height,calc(100svh_-_60px))]">
+    <PageLayout className="h-[var(--app-content-height,calc(100svh_-_64px))]">
       <PageHeader>
         <PageTitle>Audit</PageTitle>
       </PageHeader>

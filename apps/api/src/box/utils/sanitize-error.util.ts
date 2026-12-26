@@ -9,12 +9,13 @@ import { STALE_JOB_ERROR_REASON } from '../constants/box.constants'
 import { withoutRegistryProxy } from '../../image/utils/image-ref.util'
 
 const FILESTORE_PREPARE_PREFIX =
-  /FILESTORE_VOLUME_PREPARE_FAILED: failed to prepare filestore volume (\S+) on instance (\S+) for box (\S+):/
+  /FILESTORE_VOLUME_PREPARE_FAILED: failed to prepare filestore volume (\S+) on instance (\S+) for box (\S+):(?: (VOLUME_SUBPATH_NOT_FOUND|VOLUME_SUBPATH_INVALID):)?/
 
 function withoutFilestoreMountTarget(errorReason: string): string {
   const match = errorReason.match(FILESTORE_PREPARE_PREFIX)
   if (match) {
-    return `FILESTORE_VOLUME_PREPARE_FAILED: failed to prepare filestore volume ${match[1]} on instance ${match[2]} for box ${match[3]}`
+    const reason = `FILESTORE_VOLUME_PREPARE_FAILED: failed to prepare filestore volume ${match[1]} on instance ${match[2]} for box ${match[3]}`
+    return match[4] ? `${reason}: ${match[4]}` : reason
   }
   if (errorReason.includes('FILESTORE_VOLUME_PREPARE_FAILED')) {
     return 'FILESTORE_VOLUME_PREPARE_FAILED: Filestore volume preparation failed'

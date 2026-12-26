@@ -21,7 +21,7 @@
  * that protection existed to guarantee.
  */
 
-import type { Database, DatabaseProvider, DatabaseRequest } from '../../database.ts'
+import { isDatabaseAlias, type Database, type DatabaseProvider, type DatabaseRequest } from '../../database.ts'
 import type { NetworkBinding } from '../../network.ts'
 import { instanceFor } from 'naming'
 
@@ -38,6 +38,7 @@ const STORAGE = { small: '20 GB', standard: '20 GB', medium: '100 GB' } as const
 export const awsDatabaseProvider =
   ({ network }: { network: Extract<NetworkBinding, { cloud: 'aws' }> }): DatabaseProvider =>
   (request: DatabaseRequest): Database => {
+    if (!isDatabaseAlias(request.size)) throw new Error('AWS database sizing requires a size alias')
     const snapshotSuffix = request.protected
       ? new random.RandomId('DbFinalSnapshotSuffix', { byteLength: 4 })
       : undefined

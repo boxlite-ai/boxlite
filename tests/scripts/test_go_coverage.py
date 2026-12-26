@@ -31,6 +31,10 @@ class GoCoverageTest(unittest.TestCase):
                     "from pathlib import Path\n"
                     "with open(os.environ['GO_COVERAGE_LOG'], 'a') as log:\n"
                     "    log.write(json.dumps([str(Path.cwd()), sys.argv[1:], os.getenv('GOWORK')]) + '\\n')\n"
+                    "if Path.cwd().name == 'runner' and '-run' in sys.argv:\n"
+                    "    tags = os.environ['GOFLAGS'].removeprefix('-tags=').split(',')\n"
+                    "    if 'boxlite_integration' not in tags or 'boxlite_runner' not in tags:\n"
+                    "        sys.exit('missing native Runner coverage tags')\n"
                     "profile = next(arg.split('=', 1)[1] for arg in sys.argv if arg.startswith('-coverprofile='))\n"
                     "block = 'hardware' if '-run' in sys.argv else 'ordinary'\n"
                     "Path(profile).write_text(f'mode: atomic\\n{block}.go:1.1,1.2 1 1\\n')\n"
@@ -70,13 +74,30 @@ class GoCoverageTest(unittest.TestCase):
                     for module, tests in {
                         'go': ['TestSSHUsageConfiguredLocalBoxReturnsOwnedEmptyBatchWithoutBoot',
                                'TestNestedVirtualizationCreateAuthorization'],
-                        'runner': ['TestRunnerDrainsPollOnSIGTERM', 'TestNestedVirtualizationRunnerCreateAndReplay'],
+                        'runner': ['TestRunnerDrainsPollOnSIGTERM', 'TestNestedVirtualizationRunnerCreateAndReplay',
+                                   'TestIntegrationBoxLifecycleHTTP', 'TestIntegrationUploadOverwriteHTTP',
+                                   'TestRunnerClientAdapterLifecycle', 'TestRunnerStartupWithEmptyRuntime',
+                                   'TestCheckpointNativeCandidateOwnership', 'TestLegacyAgentNativeDiskTransfer',
+                                   'TestMigrationNativeDiskAcrossIndependentRunners', 'TestMigrationAgentBinding',
+                                   'TestMigrationNativeReclaimRequiresConfirmedAbsence', 'TestMigrationReplayWithoutAgents',
+                                   'TestMigrationDirectAgentSource', 'TestMigrationDiscardWithKeylessRecovery',
+                                   'TestEmptyInventoryClearsPreviousAllocation',
+                                   'TestCollectorKeepsLastAllocationWhenRuntimeCloses',
+                                   'TestInspectRunnerServicesTracksRuntimeHealth',
+                                   'TestHeartbeatIncludesMetricsForHealthyRuntime',
+                                   'TestHeartbeatReportsRuntimeFailureWithoutMetricsAndRetries',
+                                   'TestGetBoxInfoDistinguishesMissingBoxFromUnavailableRuntime'],
                     }.items():
                         args = focused[module]
                         selector = args[args.index('-run') + 1]
                         self.assertEqual(ordinary[module][ordinary[module].index('-skip') + 1], selector)
                         for case in tests:
                             self.assertRegex(case, selector)
+                        if module == 'runner':
+                            self.assertNotRegex('TestRunnerStartupFailures', selector)
+                            for package in ('./cmd/runner', './pkg/boxlite', './pkg/api/controllers', './pkg/backend',
+                                            './internal/metrics', './pkg/runner', './pkg/runner/v2/healthcheck', './pkg/services'):
+                                self.assertIn(package, args)
                         self.assertIsNone(re.search(selector, 'TestIntegrationExecutionInventoryRecoveryHTTP'))
                         self.assertNotIn('./...', args)
                         profile = root / 'target/coverage' / ('go-sdk.out' if module == 'go' else 'runner.out')

@@ -20,9 +20,10 @@ vi.mock('react-oidc-context', () => ({
   useAuth: () => ({ error: undefined, isAuthenticated: false, user: undefined, removeUser: vi.fn() }),
 }))
 vi.mock('posthog-js/react', () => ({ usePostHog: () => undefined }))
-vi.mock('./hooks/useConfig', () => ({ useConfig: () => ({}) }))
+vi.mock('./hooks/useConfig', () => ({ useConfig: () => ({ agentsConsoleEnabled: agents.enabled }) }))
 
-const { passThrough, registration, organizationMount, notificationMount } = vi.hoisted(() => ({
+const { agents, passThrough, registration, organizationMount, notificationMount } = vi.hoisted(() => ({
+  agents: { enabled: undefined as boolean | undefined },
   passThrough: ({ children }: { children?: React.ReactNode }) => children,
   registration: { required: false },
   organizationMount: vi.fn(),
@@ -64,6 +65,9 @@ vi.mock('./pages/ImagesPage', () => ({
     return <p>images page, {tab} tab</p>
   },
 }))
+vi.mock('./pages/Agents', () => ({ default: () => <p>agents page</p> }))
+vi.mock('./pages/Agent', () => ({ default: () => <p>agent page</p> }))
+vi.mock('./pages/AgentAccounts', () => ({ default: () => <p>agent accounts page</p> }))
 vi.mock('./pages/Domains', () => ({ default: () => <p>domains page</p> }))
 vi.mock('./pages/ImageDetails', () => ({
   default: function ImageDetailsMarker() {
@@ -89,8 +93,10 @@ describe('App routes', () => {
     root = null
     document.body.innerHTML = ''
     registration.required = false
+    agents.enabled = undefined
     organizationMount.mockClear()
     notificationMount.mockClear()
+    vi.unstubAllGlobals()
   })
 
   async function renderAt(path: string) {
@@ -99,9 +105,11 @@ describe('App routes', () => {
     root = createRoot(host)
     act(() => {
       root?.render(
-        <MemoryRouter initialEntries={[path]}>
-          <App />
-        </MemoryRouter>,
+        <React.StrictMode>
+          <MemoryRouter initialEntries={[path]}>
+            <App />
+          </MemoryRouter>
+        </React.StrictMode>,
       )
     })
     // The pages are lazy chunks: let the dynamic imports settle.
@@ -113,11 +121,38 @@ describe('App routes', () => {
     return document.body.textContent
   }
 
+  it.each([
+    ['/docs', 'https://docs.boxlite.ai'],
+    ['/slack', 'https://go.boxlite.ai/discord'],
+  ])('opens %s in the current tab without loading the dashboard', async (path, url) => {
+    const replace = vi.fn()
+    const open = vi.fn()
+    vi.stubGlobal('location', { replace, href: path })
+    vi.stubGlobal('open', open)
+    await renderAt(path + '?next=https://example.org')
+    expect(replace).toHaveBeenCalledExactlyOnceWith(url)
+    expect(open).not.toHaveBeenCalled()
+    expect(organizationMount).not.toHaveBeenCalled()
+  })
+
   // A dashboard path without its own route ends on the box list (hidden) or on
   // not-found (unknown); the catalog is reachable only if both of its paths
   // mount their pages.
   it('opens the image catalog', async () => {
     expect(await renderAt('/dashboard/images')).toBe('images page, images tab')
+  })
+
+  it.each([
+    ['/dashboard/agents', 'agents page'],
+    ['/dashboard/agents/starting/start-1', 'agent page'],
+    ['/dashboard/agents/box-1/agent-1', 'agent page'],
+    ['/dashboard/agent-accounts', 'agent accounts page'],
+  ])('opens %s only when Agents is on', async (path, text) => {
+    expect(await renderAt(path)).not.toContain(text)
+    act(() => root?.unmount())
+    document.body.innerHTML = ''
+    agents.enabled = true
+    expect(await renderAt(path)).toBe(text)
   })
 
   it('keeps organization and notification providers behind registration', async () => {

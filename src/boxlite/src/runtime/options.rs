@@ -376,6 +376,18 @@ mod registry_options_tests {
     }
 }
 
+pub(crate) const DEFAULT_MEMORY_CEILING_MULTIPLIER: u32 = 8;
+pub(crate) const DEFAULT_MEMORY_CEILING_CAP_MIB: u32 = 32 * 1024;
+pub(crate) const MEMORY_RESIZE_INCREMENT_MIB: u32 = 128;
+
+pub(crate) fn default_hotplug_mib(boot_mib: u32) -> u32 {
+    let target_ceiling = boot_mib
+        .saturating_mul(DEFAULT_MEMORY_CEILING_MULTIPLIER)
+        .min(DEFAULT_MEMORY_CEILING_CAP_MIB);
+    let raw_hotplug = target_ceiling.saturating_sub(boot_mib);
+    (raw_hotplug / MEMORY_RESIZE_INCREMENT_MIB) * MEMORY_RESIZE_INCREMENT_MIB
+}
+
 /// Box options with inline secret values. Use [`BoxOptions::with_secret_reference`] to
 /// include hosted organization secrets when creating a box.
 pub type BoxOptions = CreateBoxOptions<Vec<Secret>>;
@@ -392,6 +404,9 @@ pub struct CreateBoxOptions<S = SecretBindings> {
     /// For REST runtimes, this requirement applies to the server.
     #[serde(serialize_with = "super::cpu_count::serialize_optional")]
     pub cpus: Option<f64>,
+    /// Native vCPU ceiling. Defaults to the initial allocation rounded up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_cpus: Option<u8>,
     pub memory_mib: Option<u32>,
     /// Requested virtual capacity of the container rootfs at creation, in GiB.
     ///
@@ -746,6 +761,7 @@ impl<S> CreateBoxOptions<S> {
     {
         Self {
             cpus: None,
+            max_cpus: None,
             memory_mib: None,
             disk_size_gb: None,
             working_dir: None,
@@ -770,11 +786,36 @@ impl<S> CreateBoxOptions<S> {
         }
     }
 
+    pub(crate) fn native_hotplug_mib(&self, engine: crate::vmm::VmmKind) -> u32 {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            || engine != crate::vmm::VmmKind::Native
+        {
+            return 0;
+        }
+        let boot_mib = self
+            .memory_mib
+            .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB);
+        default_hotplug_mib(boot_mib)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn default_memory_ceiling_mib(&self, engine: crate::vmm::VmmKind) -> Option<u32> {
+        let hotplug_mib = self.native_hotplug_mib(engine);
+        if hotplug_mib == 0 {
+            return None;
+        }
+        let boot_mib = self
+            .memory_mib
+            .unwrap_or(crate::runtime::constants::vm_defaults::DEFAULT_MEMORY_MIB);
+        Some(boot_mib + hotplug_mib)
+    }
+
     #[allow(deprecated)]
     fn split_secrets<T: Default>(self) -> (CreateBoxOptions<T>, S) {
         (
             CreateBoxOptions {
                 cpus: self.cpus,
+                max_cpus: self.max_cpus,
                 memory_mib: self.memory_mib,
                 disk_size_gb: self.disk_size_gb,
                 working_dir: self.working_dir,
@@ -897,6 +938,9 @@ impl<S> CreateBoxOptions<S> {
         self.advanced.validate_privileged_capability_conflict()?;
         if let Some(capabilities) = self.advanced.capabilities() {
             capabilities.validate()?;
+        }
+        if let Some(vmm) = self.advanced.vmm {
+            vmm.validate_selectable()?;
         }
 
         if matches!(self.network, NetworkSpec::Disabled) && !self.ports.is_empty() {
@@ -1131,6 +1175,17 @@ impl<S> CreateBoxOptions<S> {
         self.cpus.map(super::cpu_count::CpuCount::new).transpose()
     }
 
+    pub(crate) fn allocation(&self) -> BoxliteResult<super::cpu_count::CpuCount> {
+        super::cpu_count::CpuCount::new(
+            self.cpus
+                .unwrap_or(f64::from(super::constants::vm_defaults::DEFAULT_CPUS)),
+        )
+    }
+
+    pub(crate) fn cpu_ceiling(&self) -> BoxliteResult<u8> {
+        Ok(self.max_cpus.unwrap_or(self.allocation()?.vcpus()))
+    }
+
     /// The requested vCPU count when the bundled guest kernel cannot bring
     /// all of them online. A custom kernel sets its own ceiling, so it never
     /// exceeds this one.
@@ -1149,7 +1204,23 @@ impl<S> CreateBoxOptions<S> {
     /// reuse, and a box created before this limit must keep starting (boot
     /// warns via `cpus_beyond_guest_kernel`).
     pub(crate) fn validate_cpus(&self) -> BoxliteResult<()> {
-        self.cpu_count()?;
+        let count = self.allocation()?.vcpus();
+        let engine = self.advanced.vmm.unwrap_or_default();
+        if self.max_cpus.is_some()
+            && !crate::vmm::VmHandle::engine_capabilities(engine).dynamic_vcpus
+        {
+            return Err(BoxliteError::Unsupported(
+                "max_cpus requires Native Linux x86_64".into(),
+            ));
+        }
+        if engine == crate::vmm::VmmKind::Native {
+            if !(count..=64).contains(&self.cpu_ceiling()?) {
+                return Err(BoxliteError::InvalidArgument(format!(
+                    "Native requires {count} <= max_cpus <= 64"
+                )));
+            }
+            return Ok(());
+        }
         match self.cpus {
             Some(cpus) if self.cpus_beyond_guest_kernel().is_some() => Err(
                 boxlite_shared::errors::BoxliteError::InvalidArgument(format!(
@@ -1560,20 +1631,6 @@ impl OutboundNetworkConfig {
         }
         Ok(())
     }
-
-    /// A write-valid policy with the same filter as an installed gvproxy
-    /// snapshot. Keep the literal snapshot when comparing revisions.
-    pub(crate) fn equivalent_gvproxy_policy(&self) -> BoxliteResult<Self> {
-        let mut equivalent = self.clone();
-        for rule in &mut equivalent.allow_net {
-            let raw = rule.trim();
-            if let Err(error) = validate_outbound_rule(raw) {
-                *rule = installed_gvproxy_hostname(raw).ok_or(error)?;
-            }
-        }
-        equivalent.validate()?;
-        Ok(equivalent)
-    }
 }
 
 fn validate_outbound_rule(rule: &str) -> BoxliteResult<()> {
@@ -1608,28 +1665,6 @@ fn valid_outbound_hostname(host: &str) -> bool {
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || c == b'-')
         })
-}
-
-fn installed_gvproxy_hostname(rule: &str) -> Option<String> {
-    let host = if let Some((host, service)) = rule.rsplit_once(':') {
-        let host = host
-            .strip_prefix('[')
-            .and_then(|value| value.strip_suffix(']'))
-            .unwrap_or(host);
-        if host.contains([':', '[', ']']) || service.contains(['[', ']']) {
-            return None;
-        }
-        host
-    } else {
-        rule
-    };
-    // gvproxy identifies wildcard rules before trimming the extracted name.
-    let (prefix, name) = host
-        .strip_prefix("*.")
-        .map_or(("", host), |name| ("*.", name));
-    let name = name.trim();
-    let name = name.strip_suffix('.').unwrap_or(name);
-    valid_outbound_hostname(name).then(|| format!("{prefix}{}", name.to_ascii_lowercase()))
 }
 
 /// Wire shape for the inbound direction, aligned field-for-field with
@@ -1890,6 +1925,7 @@ pub(crate) enum ArchiveImportPolicy {
 pub struct BoxArchive {
     path: PathBuf,
     import_policy: ArchiveImportPolicy,
+    pub(crate) restore_key: Option<String>,
 }
 
 impl BoxArchive {
@@ -1902,6 +1938,7 @@ impl BoxArchive {
         Self {
             path: path.into(),
             import_policy: ArchiveImportPolicy::Trusted,
+            restore_key: None,
         }
     }
 
@@ -1916,12 +1953,23 @@ impl BoxArchive {
         Self {
             path: path.into(),
             import_policy: ArchiveImportPolicy::UntrustedRemote,
+            restore_key: None,
         }
     }
 
     /// Path to the archive file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Bind a trusted local Runner import to its restore operation.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub fn for_runner_restore(path: impl Into<PathBuf>, key: String) -> Self {
+        Self {
+            restore_key: Some(key),
+            ..Self::new(path)
+        }
     }
 
     pub(crate) fn import_policy(&self) -> ArchiveImportPolicy {
@@ -1936,7 +1984,10 @@ pub struct SnapshotOptions {}
 /// Options for exporting a box archive. The default exports disks only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExportOptions {
-    /// Request a full checkpoint including VM memory. Currently unsupported.
+    /// Include live VM memory and device state (full checkpoint archive, `format: "full"`).
+    ///
+    /// Targets the `native` engine on Linux x86_64 (KVM) without nested virtualization.
+    /// Jailed restore requires Linux cgroup v2 and an available bwrap sandbox.
     pub include_memory: bool,
 }
 
@@ -2680,9 +2731,33 @@ mod tests {
         }
     }
 
-    /// The vCPU ceiling is a create-time check. A box persisted (or exported)
-    /// with more vCPUs than the guest kernel supports must still restart and
-    /// import, so neither shared validation path may enforce it.
+    #[test]
+    fn cpu_capacity_defaults_to_rounded_allocation_and_requires_native() {
+        let mut options = BoxOptions {
+            cpus: Some(1.5),
+            ..Default::default()
+        };
+        assert_eq!(options.cpu_ceiling().unwrap(), 2);
+        assert!(
+            serde_json::to_value(&options)
+                .unwrap()
+                .get("max_cpus")
+                .is_none()
+        );
+        options.max_cpus = Some(4);
+        options.advanced.vmm = Some(crate::vmm::VmmKind::Libkrun);
+        assert!(options.validate_cpus().is_err());
+        options.advanced.vmm = Some(crate::vmm::VmmKind::Native);
+        for max in [1, 2, 64, 65] {
+            options.max_cpus = Some(max);
+            assert_eq!(
+                options.validate_cpus().is_ok(),
+                cfg!(all(target_os = "linux", target_arch = "x86_64")) && (2..=64).contains(&max)
+            );
+        }
+    }
+
+    /// Existing boxes can still restart or import above the libkrun kernel limit.
     #[test]
     fn persisted_and_imported_boxes_keep_cpus_beyond_guest_kernel() {
         let mut opts = BoxOptions {
@@ -2791,22 +2866,74 @@ mod tests {
     }
 
     #[test]
-    fn engine_option_roundtrips_and_is_omitted_when_unset() {
-        let stored: BoxOptions =
-            serde_json::from_str(r#"{"advanced":{"engine":"Native"}}"#).unwrap();
-        assert_eq!(stored.advanced.engine, Some(crate::vmm::VmmKind::Native));
-        assert_eq!(
-            serde_json::to_value(stored).unwrap()["advanced"]["engine"],
-            serde_json::json!("Native")
-        );
+    fn vmm_option_roundtrips_accepts_legacy_engine_alias_and_is_omitted_when_unset() {
+        for (raw, expected, canonical) in [
+            (
+                r#"{"advanced":{"vmm":"native"}}"#,
+                crate::vmm::VmmKind::Native,
+                "native",
+            ),
+            (
+                r#"{"advanced":{"vmm":"libkrun"}}"#,
+                crate::vmm::VmmKind::Libkrun,
+                "libkrun",
+            ),
+            (
+                r#"{"advanced":{"vmm":"Native"}}"#,
+                crate::vmm::VmmKind::Native,
+                "native",
+            ),
+            (
+                r#"{"advanced":{"vmm":"Libkrun"}}"#,
+                crate::vmm::VmmKind::Libkrun,
+                "libkrun",
+            ),
+            (
+                r#"{"advanced":{"engine":"native"}}"#,
+                crate::vmm::VmmKind::Native,
+                "native",
+            ),
+            (
+                r#"{"advanced":{"engine":"Native"}}"#,
+                crate::vmm::VmmKind::Native,
+                "native",
+            ),
+            (
+                r#"{"advanced":{"engine":"Libkrun"}}"#,
+                crate::vmm::VmmKind::Libkrun,
+                "libkrun",
+            ),
+        ] {
+            let stored: BoxOptions = serde_json::from_str(raw).unwrap();
+            assert_eq!(stored.advanced.vmm, Some(expected));
+            let serialized = serde_json::to_value(stored).unwrap();
+            assert_eq!(serialized["advanced"]["vmm"], serde_json::json!(canonical));
+            assert!(serialized["advanced"].get("engine").is_none());
+        }
 
         let legacy: BoxOptions = serde_json::from_str("{}").unwrap();
-        assert_eq!(legacy.advanced.engine, None);
+        assert_eq!(legacy.advanced.vmm, None);
         assert!(
             serde_json::to_value(legacy).unwrap()["advanced"]
-                .get("engine")
+                .get("vmm")
                 .is_none()
         );
+    }
+
+    #[cfg(feature = "rest")]
+    #[test]
+    fn checkpoint_source_rejects_explicit_vmm() {
+        for vmm in [crate::vmm::VmmKind::Libkrun, crate::vmm::VmmKind::Native] {
+            let mut options = BoxOptions {
+                rootfs: RootfsSpec::Checkpoint("base".into()),
+                ..Default::default()
+            };
+            options.advanced.vmm = Some(vmm);
+            let err = options
+                .checkpoint_source()
+                .expect_err("checkpoint source must reject explicit vmm");
+            assert!(matches!(err, BoxliteError::InvalidArgument(_)), "{err:?}");
+        }
     }
 
     #[test]
@@ -4022,5 +4149,94 @@ mod tests {
             ..Default::default()
         };
         assert!(opts.validate_secrets().is_ok());
+    }
+
+    #[test]
+    fn default_hotplug_mib_computes_8x_ceiling_capped_at_32gib_and_aligned_to_128mib() {
+        let cases = [
+            (128, 896),
+            (256, 1792),
+            (500, 3456),
+            (512, 3584),
+            (1024, 7168),
+            (2048, 14336),
+            (4096, 28672),
+            (16384, 16384),
+            (32768, 0),
+            (65536, 0),
+        ];
+        for (boot_mib, expected_hotplug) in cases {
+            assert_eq!(
+                default_hotplug_mib(boot_mib),
+                expected_hotplug,
+                "unexpected default_hotplug_mib for boot_mib={boot_mib}"
+            );
+            assert_eq!(expected_hotplug % MEMORY_RESIZE_INCREMENT_MIB, 0);
+        }
+    }
+
+    #[test]
+    fn native_hotplug_mib_gates_on_platform_and_engine_without_mutating_default_engine() {
+        let default_opts = BoxOptions::default();
+        assert_eq!(default_opts.advanced.vmm, None);
+        assert_eq!(crate::vmm::VmmKind::default(), crate::vmm::VmmKind::Libkrun);
+
+        for non_native in [
+            crate::vmm::VmmKind::Libkrun,
+            crate::vmm::VmmKind::Firecracker,
+        ] {
+            assert_eq!(default_opts.native_hotplug_mib(non_native), 0);
+            assert_eq!(default_opts.default_memory_ceiling_mib(non_native), None);
+        }
+
+        let opts_512 = BoxOptions {
+            memory_mib: Some(512),
+            ..Default::default()
+        };
+        let opts_at_cap = BoxOptions {
+            memory_mib: Some(DEFAULT_MEMORY_CEILING_CAP_MIB),
+            ..Default::default()
+        };
+
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert_eq!(
+                default_opts.native_hotplug_mib(crate::vmm::VmmKind::Native),
+                7168
+            );
+            assert_eq!(
+                default_opts.default_memory_ceiling_mib(crate::vmm::VmmKind::Native),
+                Some(8192)
+            );
+            assert_eq!(
+                opts_512.native_hotplug_mib(crate::vmm::VmmKind::Native),
+                3584
+            );
+            assert_eq!(
+                opts_512.default_memory_ceiling_mib(crate::vmm::VmmKind::Native),
+                Some(4096)
+            );
+            assert_eq!(
+                opts_at_cap.native_hotplug_mib(crate::vmm::VmmKind::Native),
+                0
+            );
+            assert_eq!(
+                opts_at_cap.default_memory_ceiling_mib(crate::vmm::VmmKind::Native),
+                None
+            );
+        } else {
+            assert_eq!(
+                default_opts.native_hotplug_mib(crate::vmm::VmmKind::Native),
+                0
+            );
+            assert_eq!(
+                default_opts.default_memory_ceiling_mib(crate::vmm::VmmKind::Native),
+                None
+            );
+            assert_eq!(opts_512.native_hotplug_mib(crate::vmm::VmmKind::Native), 0);
+            assert_eq!(
+                opts_512.default_memory_ceiling_mib(crate::vmm::VmmKind::Native),
+                None
+            );
+        }
     }
 }

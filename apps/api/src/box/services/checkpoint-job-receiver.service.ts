@@ -9,9 +9,11 @@ import { v5 } from 'uuid'
 import { recordBusinessEvent } from '../../common/utils/business-event.util'
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { Redis } from 'ioredis'
-import { Checkpoint, CheckpointArchive } from '../entities/checkpoint.entity'
+import { validateArchive } from '../utils/checkpoint-archive'
+import { Checkpoint } from '../entities/checkpoint.entity'
 import { Job } from '../entities/job.entity'
 import { Box } from '../entities/box.entity'
+import { outboundJobFields } from '../utils/extended-outbound'
 import { memoryMibOf } from '../utils/memory-allocation'
 import { BoxCheckpointState } from '../entities/box-checkpoint-state.entity'
 import { CheckpointOperation } from '../entities/checkpoint-operation.entity'
@@ -30,6 +32,29 @@ import { failureCodeOf, sanitizeBoxError } from '../utils/sanitize-error.util'
 
 /** Both arms are capped per tick so a flood of stuck rows cannot grow without bound. */
 const RECONCILE_BATCH = 100
+const MAX_CHECKPOINT_ERROR_SUMMARY_LENGTH = 240
+
+function redactCheckpointErrorSummary(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  const reason = sanitizeBoxError(raw).errorReason
+  if (typeof reason !== 'string') return null
+  const redacted = reason
+    .replace(/\b(authorization)\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1=[redacted]')
+    .replace(
+      /\b(arc_?path|archive|bucket|key|object|path|token|secret|password)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      '$1=[redacted]',
+    )
+    .replace(/\b(upload|download)\s+[^\s"']+\s+to\s+[^\s"']+/gi, '$1 [redacted] to [redacted]')
+    .replace(/\b(?:s3|gs|https?|file):\/\/[^\s"'<>]+/gi, '[redacted-uri]')
+    .replace(/(?<![\w.-])\/(?:[\w.@+-]+\/)+[\w.@+-]*/g, '[redacted-path]')
+    .replace(/(?<![\w.-])\/[\w.-]+\.[\w.-]+/g, '[redacted-path]')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!redacted) return null
+  return redacted.length > MAX_CHECKPOINT_ERROR_SUMMARY_LENGTH
+    ? redacted.slice(0, MAX_CHECKPOINT_ERROR_SUMMARY_LENGTH)
+    : redacted
+}
 
 export function isCheckpointJobType(type: JobType): boolean {
   return type === JobType.EXPORT_CHECKPOINT || type === JobType.UPLOAD_CHECKPOINT || type === JobType.IMPORT_CHECKPOINT
@@ -120,6 +145,20 @@ export class CheckpointJobReceiver {
             ? `Checkpoint ${exporting ? 'export' : 'upload'} failed`
             : 'Checkpoint job returned invalid archive metadata'
         await manager.save(Checkpoint, checkpoint)
+        const sanitized = job.errorMessage ? sanitizeBoxError(job.errorMessage) : null
+        const failureCode = sanitized ? (failureCodeOf(sanitized) ?? null) : null
+        const errorMessage = redactCheckpointErrorSummary(job.errorMessage)
+        this.logger.warn({
+          event: 'checkpoint_job_failed',
+          checkpointId: checkpoint.id,
+          jobId: job.id,
+          jobType: job.type,
+          runnerId: job.runnerId ?? 'unknown',
+          status: job.status,
+          errorReason: checkpoint.errorReason,
+          failureCode,
+          errorMessage,
+        })
         return
       }
       if (exporting) {
@@ -130,7 +169,7 @@ export class CheckpointJobReceiver {
           runnerId: checkpoint.sourceRunnerId,
           resourceType: ResourceType.CHECKPOINT,
           resourceId: checkpoint.id,
-          payload: JSON.stringify(archive),
+          payload: JSON.stringify({ ...archive, ...outboundJobFields(checkpoint.environment) }),
         })
         await manager.insert(Job, upload)
         checkpoint.activeJobId = upload.id
@@ -401,41 +440,5 @@ export class CheckpointJobReceiver {
           (b.completedAt?.getTime() ?? Number.POSITIVE_INFINITY),
       )
       .slice(0, limit)
-  }
-}
-
-function validateArchive(value: Record<string, unknown> | null, checkpoint: Checkpoint): CheckpointArchive | null {
-  const kind = checkpoint.kind ?? 'disk'
-  const reportedKind = value?.kind === undefined ? 'disk' : value.kind
-  const memorySizeBytes = value?.memorySizeBytes
-  if (
-    !checkpoint.exportJobId ||
-    !value ||
-    value.checkpointId !== checkpoint.id ||
-    value.exportJobId !== checkpoint.exportJobId ||
-    value.sourceBoxId !== checkpoint.sourceBoxId ||
-    value.arcPath !== checkpoint.arcPath ||
-    reportedKind !== kind ||
-    (kind === 'full'
-      ? typeof memorySizeBytes !== 'number' || !Number.isSafeInteger(memorySizeBytes) || memorySizeBytes < 0
-      : memorySizeBytes !== undefined) ||
-    !Number.isSafeInteger(value.sizeBytes) ||
-    (value.sizeBytes as number) <= 0 ||
-    typeof value.sha256 !== 'string' ||
-    !/^[0-9a-f]{64}$/.test(value.sha256) ||
-    typeof value.pinnedImage !== 'string' ||
-    !/^.+@sha256:[0-9a-f]{64}$/.test(value.pinnedImage)
-  )
-    return null
-  return {
-    checkpointId: checkpoint.id,
-    exportJobId: checkpoint.exportJobId,
-    sourceBoxId: checkpoint.sourceBoxId,
-    arcPath: checkpoint.arcPath,
-    sizeBytes: value.sizeBytes as number,
-    sha256: value.sha256,
-    pinnedImage: value.pinnedImage,
-    kind,
-    ...(typeof memorySizeBytes === 'number' ? { memorySizeBytes } : {}),
   }
 }

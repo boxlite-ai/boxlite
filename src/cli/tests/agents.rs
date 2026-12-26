@@ -295,17 +295,17 @@ fn agents_reach_the_local_runtime_and_report_a_box_without_opencode() {
 
 #[test]
 #[ignore = "needs a VM and network; run make test:integration:agents"]
-fn agents_on_a_rest_profile_report_unsupported() {
+fn agents_on_a_rest_profile_forward_to_rest_endpoint() {
+    // REST profiles dispatch `boxlite agent create` to `POST /v1/boxes/{id}/agents`.
+    // `boxlite serve` does not serve the agent routes and answers 404 (`not found`).
     let serve = common::serve::ServeChild::start();
     let created = serve.client(&["create", "--name", "cli-agent-rest", "alpine:latest"]);
     assert!(created.status.success(), "{created:?}");
     let output = serve.client(&["agent", "create", "cli-agent-rest", "--agent", "opencode"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("agents require a local runtime"),
-        "{output:?}"
-    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not found:"), "{output:?}");
     let removed = serve.client(&["rm", "--force", "cli-agent-rest"]);
     assert!(removed.status.success(), "{removed:?}");
     serve.wait_until_no_boxes();

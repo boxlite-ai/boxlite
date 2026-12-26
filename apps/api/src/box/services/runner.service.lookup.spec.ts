@@ -6,9 +6,11 @@
 import { NotFoundException } from '@nestjs/common'
 import { boxApiFailure } from '../../../test/http-failure'
 import { RunnerController } from '../controllers/runner.controller'
+import { Box } from '../entities/box.entity'
 import type { BoxRepository } from '../repositories/box.repository'
 import { RunnerService } from './runner.service'
 import { RunnerState } from '../enums/runner-state.enum'
+import { MIGRATION_CAPABILITY } from '../utils/runner-migration'
 
 describe('RunnerService lookup caching', () => {
   function makeService(capabilityCache?: { invalidate: jest.Mock }) {
@@ -231,6 +233,25 @@ describe('RunnerService lookup caching', () => {
     expect(cached[0]).not.toBe(left[0])
   })
 
+  it('keeps ordinary placement at ten and lets migration probe every compatible target', async () => {
+    const { service, runner, runnerRepository } = makeService()
+    const eligible = { ...runner, capabilities: [MIGRATION_CAPABILITY] }
+    const small = Array.from({ length: 10 }, (_, i) => ({ ...eligible, id: `small-${i}`, cpu: 2 }))
+    const large = { ...eligible, id: 'large', cpu: 8, availabilityScore: 20 }
+    runnerRepository.find.mockResolvedValue([...small, large])
+
+    const [all, migrating, roomy] = await Promise.all([
+      service.findAvailableRunners({ accepts: (candidate) => candidate.cpu >= 2 }),
+      service.findAvailableRunners({ requiredCapability: MIGRATION_CAPABILITY, accepts: (r) => r.cpu >= 2 }),
+      service.findAvailableRunners({ accepts: (candidate) => candidate.cpu >= 8 }),
+    ])
+
+    expect(all).toEqual(small)
+    expect(migrating).toEqual([...small, large])
+    expect(roomy).toEqual([large])
+    expect(await service.findAvailableRunners({ accepts: (candidate) => candidate.cpu >= 16 })).toEqual([])
+  })
+
   it('expires available-runner results after two seconds', async () => {
     const { service, runner, runnerRepository } = makeService()
     runnerRepository.find.mockResolvedValue([runner])
@@ -316,6 +337,7 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
     }
     const queryCache = { remove: jest.fn().mockResolvedValue(undefined) }
     const entityManager = {
+      count: jest.fn(async (entity: unknown) => (entity === Box ? boxCount : 0)),
       delete: jest.fn().mockResolvedValue(undefined),
       findOne: jest.fn(async () => makeRunner()),
       save: jest.fn(async (_entity: unknown, runner: unknown) => runner),
@@ -399,6 +421,19 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
     await expect(service.remove('runner-1')).resolves.toBeUndefined()
   })
 
+  it.each(['enabled', 'assigned'])('rejects deletion if the locked Runner is newly %s', async (change) => {
+    const { service, dbState, entityManager } = makeCachingService()
+    dbState.unschedulable = true
+    if (change === 'enabled') {
+      const snapshot = await entityManager.findOne()
+      entityManager.findOne.mockResolvedValueOnce({ ...snapshot, unschedulable: false })
+    } else {
+      entityManager.count.mockImplementation(async (entity) => (entity === Box ? 1 : 0))
+    }
+    await expect(service.remove('runner-1')).rejects.toMatchObject({ status: 428 })
+    expect(entityManager.delete).not.toHaveBeenCalled()
+  })
+
   it('reports attached Boxes as a Runner state conflict', async () => {
     const { service, dbState } = makeCachingService(1)
     dbState.unschedulable = true
@@ -412,7 +447,7 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
   // another replica's unschedulable write within that window is invisible to
   // the cache, and deleting on the stale answer would break the safety rule.
   it('reads the delete precondition uncached so a stale entry cannot bypass the 428 guard', async () => {
-    const { service, dbState, runnerRepository } = makeCachingService()
+    const { service, dbState, entityManager } = makeCachingService()
     ;(service as any).runnerLookupCache.set('runner-1', {
       id: 'runner-1',
       apiVersion: '2',
@@ -426,7 +461,10 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
       status: 428,
       response: { code: 'invalid_state' },
     })
-    expect(runnerRepository.findOne).toHaveBeenCalledTimes(1)
+    expect(entityManager.findOne).toHaveBeenCalledWith(expect.anything(), {
+      where: { id: 'runner-1' },
+      lock: { mode: 'pessimistic_write' },
+    })
   })
 })
 
@@ -435,13 +473,14 @@ describe('RunnerService scheduling status and the local lookup cache', () => {
 // bump its generation) once per heartbeat per instance, which is the cache the
 // selection exists to use.
 describe('RunnerService heartbeat candidate-cache invalidation', () => {
-  function makeHeartbeatService() {
+  function makeHeartbeatService(overrides: Record<string, unknown> = {}) {
     const runner = {
       id: 'runner-1',
       state: RunnerState.READY,
       supportsPrivileged: false,
       nestedVirtualizationEnabled: false,
       capabilities: null,
+      ...overrides,
     }
     const runnerRepository = {
       findOne: jest.fn().mockResolvedValue(runner),
@@ -488,6 +527,35 @@ describe('RunnerService heartbeat candidate-cache invalidation', () => {
       { serviceName: 'redis', healthy: false },
     ])
     await service.findAvailableRunners({})
+
+    expect(runnerRepository.find).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears the candidates when a heartbeat changes cpuFingerprint', async () => {
+    const { service, runnerRepository } = makeHeartbeatService()
+
+    await service.findAvailableRunners({ requiredCpuFingerprint: 'fp-1' })
+    await service.updateRunnerHealth('runner-1', undefined, undefined, undefined, undefined, undefined, 'dev', false, {
+      cpuModel: 'Intel Xeon',
+      cpuFingerprint: 'fp-1',
+    })
+    await service.findAvailableRunners({ requiredCpuFingerprint: 'fp-1' })
+
+    expect(runnerRepository.find).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears the candidates when a heartbeat changes only cpuFingerprint', async () => {
+    const { service, runnerRepository } = makeHeartbeatService({
+      cpuModel: 'Intel Xeon',
+      cpuFingerprint: 'fp-1',
+    })
+
+    await service.findAvailableRunners({ requiredCpuFingerprint: 'fp-1' })
+    await service.updateRunnerHealth('runner-1', undefined, undefined, undefined, undefined, undefined, 'dev', false, {
+      cpuModel: 'Intel Xeon',
+      cpuFingerprint: 'fp-2',
+    })
+    await service.findAvailableRunners({ requiredCpuFingerprint: 'fp-1' })
 
     expect(runnerRepository.find).toHaveBeenCalledTimes(2)
   })

@@ -444,6 +444,27 @@ fn c_calls_and_getters_reach_core_through_drain() {
         drain(runtime_ptr, &mut seen);
         assert_eq!(seen.json.take().unwrap()[0]["id"], "request-1");
         seen.done = false;
+        assert_eq!(
+            boxlite_agent_get_state(agent, Some(json_cb), data, ptr::null_mut()),
+            BoxliteErrorCode::Ok
+        );
+        drain(runtime_ptr, &mut seen);
+        assert_eq!(seen.json.take().unwrap()["active_turn_id"], "turn-1");
+        seen.done = false;
+        let page_token = CString::new("token").unwrap();
+        let paging = CAgentPageOptions {
+            page_size: 7,
+            page_token: page_token.as_ptr(),
+        };
+        assert_eq!(
+            boxlite_agent_items(agent, &paging, Some(json_cb), data, ptr::null_mut()),
+            BoxliteErrorCode::Ok
+        );
+        drain(runtime_ptr, &mut seen);
+        let page = seen.json.take().unwrap();
+        assert_eq!(page["items"][1]["text"], "token");
+        assert_eq!(page["next_page_token"], "after-7");
+        seen.done = false;
         let request_id = CString::new("request-1").unwrap();
         let response = CString::new(r#"{"type":"answer","text":"yes"}"#).unwrap();
         assert_eq!(

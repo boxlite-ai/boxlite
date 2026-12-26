@@ -14,10 +14,7 @@ function PageLayout({ className, ...props }: ComponentProps<'div'>) {
 
 function PageHeader({ className, children, ...props }: ComponentProps<'header'>) {
   return (
-    <header
-      className={cn('page-container flex min-h-10 flex-wrap items-center gap-3 gap-y-3 pt-7 pb-2', className)}
-      {...props}
-    >
+    <header className={cn('page-container resource-page-header mt-4 md:mt-[23px]', className)} {...props}>
       {children}
     </header>
   )
@@ -25,10 +22,7 @@ function PageHeader({ className, children, ...props }: ComponentProps<'header'>)
 
 function PageTitle({ className, children, ...props }: ComponentProps<'h1'>) {
   return (
-    <h1
-      className={cn('text-meta font-medium uppercase tracking-[0.18em] leading-none text-muted-foreground', className)}
-      {...props}
-    >
+    <h1 className={cn('resource-title', className)} {...props}>
       {children}
     </h1>
   )

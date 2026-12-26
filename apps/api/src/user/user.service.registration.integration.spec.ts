@@ -144,6 +144,13 @@ integration.each(['user_id_pk', 'PK_cace4a159ff9f2512dd42373760'])(
       })
       expect(await organizations.findOneByOrFail({ id: other.id })).toMatchObject({ referredByOrganizationId: null })
       expect(invitingOrganization).toMatchObject({ referredByOrganizationId: null })
+
+      const organizationService = module.get(OrganizationService)
+      await expect(organizationService.countReferredOrganizations(invitingOrganization.id)).resolves.toBe(1)
+      await expect(organizationService.countReferredOrganizations(other.id)).resolves.toBe(0)
+      resolveReferralCode.mockResolvedValueOnce(invitingOrganization.id)
+      await service.create({ id: 'second', name: 'Second' }, Context.user(), 'ABCD2345EF')
+      await expect(organizationService.countReferredOrganizations(invitingOrganization.id)).resolves.toBe(2)
     })
 
     it.each([

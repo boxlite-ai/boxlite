@@ -4,6 +4,7 @@
  */
 
 import { boxApiFailure } from '../../../test/http-failure'
+import * as networkPolicy from '../runner-adapter/network-policy'
 import { ForbiddenException, NotFoundException } from '@nestjs/common'
 import { plainToInstance } from 'class-transformer'
 import { BoxService } from './box.service'
@@ -255,6 +256,20 @@ function makeNetworkTunnelService() {
 }
 
 describe('BoxService uncached runner ownership lookup', () => {
+  it.each([false, true])('denies tenant detail during pending ownership (name=%s)', async (byName) => {
+    const service = Object.create(BoxService.prototype) as BoxService
+    const findOne = jest.fn()
+    if (byName) findOne.mockResolvedValueOnce(null)
+    findOne.mockResolvedValue({
+      id: 'box-1',
+      organizationId: 'tenant',
+      state: BoxState.STARTED,
+      creationAdmission: BoxCreationAdmission.PENDING,
+    })
+    Object.assign(service, { boxRepository: { findOne } })
+    await expect(service.findOneByIdOrName(byName ? 'named' : 'box-1', 'tenant')).rejects.toThrow()
+  })
+
   it('bypasses the lookup cache while preserving id-first resolution', async () => {
     const service = Object.create(BoxService.prototype) as BoxService
     const box = { id: 'box-1', runnerId: 'runner-new', state: BoxState.STARTED }
@@ -337,9 +352,7 @@ describe('BoxService image reporting', () => {
     }
     const service = Object.create(BoxService.prototype) as BoxService
     Object.assign(service as any, {
-      // The ERROR case runs on past the image report into the real state
-      // update, so the write it ends with has to exist.
-      boxRepository: { findOne: jest.fn().mockResolvedValue(box), updateWhere: jest.fn() },
+      boxRepository: { findOne: jest.fn().mockResolvedValue(box), updateWhere: jest.fn(), update: jest.fn() },
       logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       imageRegistrarService: { onBoxStarted: jest.fn().mockResolvedValue(undefined) },
       imagePullFailureService: passThroughPullFailures(),
@@ -469,13 +482,14 @@ describe('BoxService stale runner state reports', () => {
     const box = { ...stoppedBox, state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, ...previousFailure }
     const service = Object.create(BoxService.prototype) as BoxService
     const updateWhere = jest.fn()
+    const update = jest.fn()
     Object.assign(service as any, {
-      boxRepository: { findOne: jest.fn().mockResolvedValue(box), updateWhere },
+      boxRepository: { findOne: jest.fn().mockResolvedValue(box), updateWhere, update },
       logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
       imageRegistrarService: { onBoxStarted: jest.fn().mockResolvedValue(undefined) },
       imagePullFailureService: passThroughPullFailures(),
     })
-    return { service, updateWhere, box }
+    return { service, updateWhere, update, box }
   }
 
   /**
@@ -502,11 +516,11 @@ describe('BoxService stale runner state reports', () => {
    * runner is news the control plane must record.
    */
   it('still records a stopped report for a started box', async () => {
-    const { service, updateWhere } = makeLifecycleService()
+    const { service, update } = makeLifecycleService()
 
     await service.updateState('box-1', BoxState.STOPPED)
 
-    expect(updateWhere).toHaveBeenCalledWith(
+    expect(update).toHaveBeenCalledWith(
       'box-1',
       expect.objectContaining({
         updateData: expect.objectContaining({ state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED }),
@@ -514,7 +528,7 @@ describe('BoxService stale runner state reports', () => {
     )
     // The marker answers whose words the errorReason carries; a stop report
     // carries none, so the write leaves it alone rather than clearing it.
-    expect(updateWhere.mock.calls[0][1].updateData).not.toHaveProperty('runnerReported')
+    expect(update.mock.calls[0][1].updateData).not.toHaveProperty('runnerReported')
   })
 
   /**
@@ -725,6 +739,74 @@ describe('BoxService inbound defaults', () => {
     // updateWhere — quota refusal must not reach that write either.
     expect(boxRepository.updateWhere).not.toHaveBeenCalled()
     expect(boxRepository.update).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('claims pending ownership before applying the warm policy (ack=%s)', async (ack) => {
+    const runner = { id: 'runner-1', apiVersion: '2', capabilities: ['extended-outbound'] }
+    const { service, warmPoolService, boxRepository } = makeCreateService({
+      runnerService: { findOne: jest.fn().mockResolvedValue(runner) },
+      imageResolverService: {
+        resolve: jest.fn().mockResolvedValue({ ref: 'quay.io/acme/app@sha256:resolved', isOrgOwned: false }),
+      },
+      redis: { exists: jest.fn().mockResolvedValue(0) },
+      boxLookupCacheInvalidationService: { invalidate: jest.fn(), invalidateOrgId: jest.fn() },
+    })
+    warmPoolService.fetchWarmPoolBox.mockResolvedValue({
+      id: 'pool-1',
+      runnerId: runner.id,
+      cpu: 2,
+      mem: 4,
+      disk: 10,
+      state: BoxState.STARTED,
+    })
+    let release!: () => void
+    const delay = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let entered!: () => void
+    const sent = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const put = jest.spyOn(networkPolicy, 'setRunnerOutbound').mockImplementation(async () => {
+      entered()
+      await delay
+      if (!ack) throw new Error('missing acknowledgment')
+    })
+    try {
+      const create = service.create(
+        { name: 'claimed', image: 'quay.io/acme/app:v1', outboundDenyNet: ['example.org:443'] } as any,
+        { id: 'org-1' } as any,
+        Context.user(),
+      )
+      await Promise.race([sent, create])
+      expect(put).toHaveBeenCalledWith(runner, 'pool-1', {
+        mode: 'enabled',
+        allow_net: [],
+        deny_net: ['example.org:443'],
+      })
+      expect(boxRepository.update.mock.calls[0][1]).toMatchObject({
+        updateData: { organizationId: 'org-1', inboundEnabled: false, creationAdmission: BoxCreationAdmission.PENDING },
+        whereLifecycle: { runnerId: runner.id },
+      })
+      expect(boxRepository.updateWhere).not.toHaveBeenCalled()
+      release()
+      if (ack) {
+        await create
+        expect(boxRepository.updateWhere.mock.calls[0][1].updateData).toMatchObject({
+          outboundDenyNet: ['example.org:443'],
+          creationAdmission: BoxCreationAdmission.ADMITTED,
+        })
+      } else {
+        await expect(create).rejects.toThrow('missing acknowledgment')
+        expect(boxRepository.updateWhere.mock.calls[0][1].updateData.creationAdmission).toBe(
+          BoxCreationAdmission.REJECTED,
+        )
+      }
+      expect(put).toHaveBeenCalledTimes(1)
+    } finally {
+      release()
+      put.mockRestore()
+    }
   })
 
   it('persists a speculative warm-pool claim as admitted without a deferred finalize', async () => {
@@ -1533,11 +1615,11 @@ describe('BoxService inbound defaults', () => {
       mem: 4,
       disk: 10,
       gpu: 0,
-      osUser: 'boxlite',
+      osUser: 'pool-user',
       env: {},
     } as any)
 
-    expect(boxRepository.insert).toHaveBeenCalled()
+    expect(boxRepository.insert).toHaveBeenCalledWith(expect.objectContaining({ osUser: 'pool-user' }))
   })
 
   it('asks admission before the resolver, and spends the budget on its answer', async () => {

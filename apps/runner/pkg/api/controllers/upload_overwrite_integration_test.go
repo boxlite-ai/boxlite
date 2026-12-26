@@ -6,16 +6,14 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
-	sdk "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/cmd/runner/config"
+	"github.com/boxlite-ai/runner/internal/testutil"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
-	client "github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
 )
@@ -24,18 +22,11 @@ func TestIntegrationUploadOverwriteHTTP(t *testing.T) {
 	ctx := context.Background()
 	// Initialize the environment used by volume cleanup, without external services.
 	_, _ = config.GetConfig()
-	runtime, err := client.NewClient(ctx, client.ClientConfig{HomeDir: t.TempDir()})
-	if err != nil {
-		var runtimeErr *sdk.Error
-		if errors.As(err, &runtimeErr) && runtimeErr.Code == sdk.ErrUnsupported {
-			t.Skipf("virtualization prerequisite unavailable: %v", err)
-		}
-		t.Fatal(err)
-	}
+	runtime := testutil.NewLocalClient(t)
 	defer runtime.Close()
 	enabled := false
 	cpuQuota := 1.0
-	_, _, err = runtime.Create(ctx, dto.CreateBoxDTO{Id: "upload-protection", Image: "alpine:latest", CpuQuota: &cpuQuota, MemoryQuota: 1, StorageQuota: 2, OutboundEnabled: &enabled})
+	_, _, err := runtime.Create(ctx, dto.CreateBoxDTO{Id: "upload-protection", Image: "alpine:latest", CpuQuota: &cpuQuota, MemoryQuota: 1, StorageQuota: 2, OutboundEnabled: &enabled})
 	if err != nil {
 		t.Fatal(err)
 	}

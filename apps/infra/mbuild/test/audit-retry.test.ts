@@ -81,6 +81,7 @@ exec "$AUDIT_TEST_NODE" --import "$AUDIT_TEST_LOADER" --conditions=development "
     SHA: sha,
     TARGET_STAGE: 'dev',
     ARTIFACT: 'api',
+    MODE: 'release',
     GHCR_REPOSITORY: 'boxlite-ai/boxlite',
     GHCR_USERNAME: 'test-actor',
     GHCR_TOKEN: 'test-token',

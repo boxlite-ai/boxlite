@@ -1,7 +1,9 @@
 // Copyright 2026 BoxLite Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Version 2 pairs a framed machine state file with a raw packed RAM file.
+//! V2 pairs framed machine state with packed boot RAM. V3 appends plugged
+//! virtio-mem blocks in ascending `(slot, block)` order. V4 records a partial
+//! vCPU grant and uses the corresponding RAM layout with or without virtio-mem.
 
 use std::{
     fs::{File, OpenOptions},
@@ -10,13 +12,20 @@ use std::{
     path::Path,
 };
 
-use vm_memory::{Bytes, GuestAddress};
+use vm_memory::{Bytes, GuestAddress, GuestAddressSpace};
 
 use super::state::MachineState;
-use crate::{Error, Result, config::MAX_VCPUS, memory::GuestRam};
+use crate::{
+    Error, Result,
+    config::MAX_VCPUS,
+    hotplug::{BLOCK_SIZE, HotplugSnapshot, SLOT_SIZE},
+    memory::GuestRam,
+};
 
 pub(super) const MAGIC: &[u8; 8] = b"BXLVMST1";
-pub(super) const VERSION: u32 = 2;
+pub(crate) const VERSION_V2: u32 = 2;
+pub(crate) const VERSION_V3: u32 = 3;
+pub(crate) const VERSION_V4: u32 = 4;
 pub(super) const HEADER_LEN: usize = 32;
 pub(super) const CHUNK: usize = 1 << 20;
 // Bound allocation before decoding, with room for 64 vCPUs at the decoder's
@@ -24,6 +33,7 @@ pub(super) const CHUNK: usize = 1 << 20;
 pub(super) const MAX_MACHINE_STATE_LEN: u64 = 32 << 20;
 
 pub(super) struct Header {
+    pub(super) version: u32,
     pub(super) vcpus: u32,
     pub(super) ram_len: u64,
     machine_len: u64,
@@ -33,10 +43,12 @@ impl Header {
     pub(super) fn read(reader: &mut impl Read) -> Result<Self> {
         let mut bytes = [0; HEADER_LEN];
         reader.read_exact(&mut bytes).map_err(Error::Snapshot)?;
-        if &bytes[..8] != MAGIC || u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != VERSION {
+        let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if &bytes[..8] != MAGIC || !matches!(version, VERSION_V2 | VERSION_V3 | VERSION_V4) {
             return Err(invalid_data("unknown snapshot magic or version"));
         }
         let header = Self {
+            version,
             vcpus: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
             ram_len: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
             machine_len: u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
@@ -57,7 +69,7 @@ impl Header {
         let mut bytes = vec![0; self.machine_len as usize];
         reader.read_exact(&mut bytes).map_err(Error::Snapshot)?;
         expect_eof(reader, "trailing bytes in snapshot state file")?;
-        MachineState::decode(&bytes, self.vcpus)
+        MachineState::decode(&bytes, self.vcpus, self.version)
     }
 }
 
@@ -77,17 +89,20 @@ pub(crate) fn write_to(
     state_writer: &mut dyn Write,
     memory_writer: &mut dyn Write,
     count: u32,
+    version: u32,
     machine: &[u8],
     ram: &GuestRam,
+    hotplug: Option<&HotplugSnapshot>,
 ) -> Result<()> {
     let header = Header {
+        version,
         vcpus: count,
         ram_len: ram.ranges().map(|(_, size)| size as u64).sum(),
         machine_len: machine.len() as u64,
     };
     let mut bytes = [0; HEADER_LEN];
     bytes[..8].copy_from_slice(MAGIC);
-    bytes[8..12].copy_from_slice(&VERSION.to_le_bytes());
+    bytes[8..12].copy_from_slice(&header.version.to_le_bytes());
     bytes[12..16].copy_from_slice(&header.vcpus.to_le_bytes());
     bytes[16..24].copy_from_slice(&header.ram_len.to_le_bytes());
     bytes[24..32].copy_from_slice(&header.machine_len.to_le_bytes());
@@ -101,6 +116,22 @@ pub(crate) fn write_to(
                 .read_slice(chunk, GuestAddress(start.0 + offset as u64))
                 .map_err(|source| Error::Snapshot(io::Error::other(source)))?;
             memory_writer.write_all(chunk).map_err(Error::Snapshot)?;
+        }
+    }
+    if let Some(hp) = hotplug {
+        let view = ram.memory().memory();
+        for (slot_idx, &bitmap) in hp.slot_bitmaps.iter().enumerate() {
+            let mut bits = bitmap;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let gpa = hp.base + slot_idx as u64 * SLOT_SIZE + bit as u64 * BLOCK_SIZE;
+                for offset in (0..BLOCK_SIZE).step_by(CHUNK) {
+                    view.read_slice(&mut buffer, GuestAddress(gpa + offset))
+                        .map_err(|source| Error::Snapshot(io::Error::other(source)))?;
+                    memory_writer.write_all(&buffer).map_err(Error::Snapshot)?;
+                }
+            }
         }
     }
     state_writer.flush().map_err(Error::Snapshot)?;

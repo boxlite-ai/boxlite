@@ -245,6 +245,10 @@ fn build_sandbox_policy(
     policy.push_str(&build_dynamic_read_paths(binary_path, paths));
     policy.push('\n');
 
+    // 3b. Literal ancestor directory metadata for path canonicalization (stat/lstat only)
+    policy.push_str(&build_ancestor_metadata_grants(paths));
+    policy.push('\n');
+
     // 4. Static file WRITE (tmp paths from .sbpl)
     policy.push_str(SEATBELT_FILE_WRITE_POLICY);
     policy.push('\n');
@@ -410,6 +414,45 @@ fn build_dynamic_read_paths(binary_path: &Path, paths: &[PathAccess]) -> String 
     }
 }
 
+/// Grant `file-read-metadata` on literal ancestor directories of dynamic paths
+/// so `stat`/`lstat` and path canonicalization succeed without granting `readdir`
+/// or descendant access.
+fn build_ancestor_metadata_grants(paths: &[PathAccess]) -> String {
+    let mut literals = std::collections::BTreeSet::new();
+
+    for pa in paths {
+        for base in [
+            pa.path.as_path(),
+            canonicalize_or_original(&pa.path).as_path(),
+        ] {
+            for ancestor in base.ancestors().skip(1) {
+                if ancestor.as_os_str().is_empty()
+                    || matches!(ancestor.to_str(), Some("/" | "/var" | "/tmp"))
+                {
+                    continue;
+                }
+                let Some(literal) = sbpl_path_literal(ancestor) else {
+                    tracing::warn!(path = ?ancestor, "Skipping non-UTF-8 Seatbelt ancestor path");
+                    continue;
+                };
+                literals.insert(literal);
+            }
+        }
+    }
+
+    if literals.is_empty() {
+        return String::from("; Ancestor metadata grants skipped: no ancestor paths\n");
+    }
+
+    let mut rules = String::new();
+    for literal in literals {
+        rules.push_str(&format!("    (literal {literal})\n"));
+    }
+    format!(
+        "; Ancestor directory metadata for path canonicalization (stat/lstat only)\n(allow file-read-metadata\n{rules})\n"
+    )
+}
+
 /// Generate dynamic file-write policy for writable paths only.
 fn build_dynamic_write_paths(paths: &[PathAccess]) -> String {
     let mut rules = String::new();
@@ -465,7 +508,7 @@ fn build_unix_socket_grants(access: &UnixSocketAccess) -> String {
         }
         let mut rules = String::new();
         for path in paths {
-            let path = canonicalize_or_original(path);
+            let path = canonicalize_socket_path(path);
             let Some(literal) = sbpl_path_literal(&path) else {
                 tracing::warn!(path = ?path, "Skipping non-UTF-8 Seatbelt socket path");
                 continue;
@@ -502,6 +545,16 @@ fn sbpl_path_literal(path: &Path) -> Option<String> {
     }
     literal.push('"');
     Some(literal)
+}
+
+/// Canonicalize a Unix socket path without resolving through a symlinked parent alias.
+fn canonicalize_socket_path(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(file_name)) if !parent.as_os_str().is_empty() => {
+            canonicalize_or_original(parent).join(file_name)
+        }
+        _ => canonicalize_or_original(path),
+    }
 }
 
 /// Canonicalize a path, falling back to the original if canonicalization fails.
@@ -2311,5 +2364,256 @@ mod tests {
             String::from_utf8_lossy(&deny_out.stderr)
         );
         assert!(deny_out.stdout.is_empty());
+    }
+
+    fn socket_symlink_pair(dir: &Path) -> (PathBuf, PathBuf) {
+        let (sockets_dir, binding_dir) = (dir.join("sockets"), dir.join("binding"));
+        std::fs::create_dir_all(&sockets_dir).unwrap();
+        std::os::unix::fs::symlink(&sockets_dir, &binding_dir).unwrap();
+        (sockets_dir, binding_dir)
+    }
+
+    #[test]
+    fn test_canonicalize_socket_path_preserves_symlink_when_socket_exists() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let (sockets_dir, binding_dir) = socket_symlink_pair(dir.path());
+        let sock = binding_dir.join("ready.sock");
+        let real_sock = sockets_dir.join("ready.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+
+        let c_sock = canonicalize_socket_path(&sock);
+        let c_real = canonicalize_socket_path(&real_sock);
+        assert_eq!(
+            c_sock,
+            canonicalize_or_original(&binding_dir).join("ready.sock")
+        );
+        assert_eq!(
+            c_real,
+            canonicalize_or_original(&sockets_dir).join("ready.sock")
+        );
+        assert_ne!(c_sock, c_real);
+
+        let ua = UnixSocketAccess {
+            bind: vec![],
+            connect: vec![sock, real_sock],
+        };
+        let policy = build_sandbox_policy(&[], &ua, Path::new("/usr/bin/true"), None, false);
+        assert!(policy.contains(&sbpl_path_literal(&c_sock).unwrap()));
+        assert!(policy.contains(&sbpl_path_literal(&c_real).unwrap()));
+    }
+
+    #[test]
+    fn test_ancestor_metadata_grants_are_literal_metadata_only_and_deduplicated() {
+        let root = tempfile::tempdir_in("/tmp").expect("tempdir in /tmp");
+        let box_dir = root.path().join("boxes/box-1");
+        let shared_dir = box_dir.join("shared");
+        let tmp_dir = box_dir.join("tmp");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let paths = vec![
+            PathAccess {
+                path: shared_dir.clone(),
+                writable: true,
+            },
+            PathAccess {
+                path: tmp_dir.clone(),
+                writable: true,
+            },
+        ];
+
+        let policy = build_sandbox_policy(
+            &paths,
+            &UnixSocketAccess::default(),
+            Path::new("/bin/sh"),
+            None,
+            false,
+        );
+        let section_start = policy
+            .find("; Ancestor directory metadata for path canonicalization")
+            .expect("policy must contain ancestor metadata grants section");
+        let section_end = policy[section_start..]
+            .find("\n\n")
+            .map(|offset| section_start + offset)
+            .unwrap_or(policy.len());
+        let grants = &policy[section_start..section_end];
+        let direct_grants = build_ancestor_metadata_grants(&paths);
+        assert_eq!(grants, direct_grants.trim_end_matches('\n'));
+
+        assert!(grants.contains("(allow file-read-metadata"));
+        assert!(!grants.contains("file-read*"));
+        assert!(!grants.contains("file-read-data"));
+        assert!(!grants.contains("file-write*"));
+        assert!(!grants.contains("(subpath "));
+
+        for static_root in ["/", "/var", "/tmp"] {
+            assert!(
+                !grants.contains(&format!("(literal \"{static_root}\")")),
+                "static root {static_root} must not be duplicated in dynamic ancestor grants: {grants}"
+            );
+        }
+
+        let dyn_read = build_dynamic_read_paths(Path::new("/bin/sh"), &paths);
+        for base in [&shared_dir, &canonicalize_or_original(&shared_dir)] {
+            for ancestor in base.ancestors().skip(1) {
+                let s = ancestor.to_str().unwrap();
+                if s.is_empty() || matches!(s, "/" | "/var" | "/tmp") {
+                    continue;
+                }
+                let lit = format!("(literal \"{s}\")");
+                assert_eq!(
+                    grants.matches(&lit).count(),
+                    1,
+                    "ancestor {s} must appear once in metadata grants: {grants}"
+                );
+                assert!(
+                    !dyn_read.contains(&lit) && !dyn_read.contains(&format!("(subpath \"{s}\")")),
+                    "ancestor {s} must not receive file-read* or subpath: {dyn_read}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_seatbelt_runtime_allows_prebound_unix_socket_connect_without_network() {
+        use std::os::unix::net::UnixListener;
+        if !is_sandbox_available() || !Path::new(PROBE_BIN).exists() {
+            return;
+        }
+
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let (sockets_dir, binding_dir) = socket_symlink_pair(dir.path());
+        let (sock, real_sock) = (
+            binding_dir.join("ready.sock"),
+            sockets_dir.join("ready.sock"),
+        );
+        let unexpected = binding_dir.join("unexpected.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let unexpected_listener = UnixListener::bind(&unexpected).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        unexpected_listener.set_nonblocking(true).unwrap();
+
+        let paths = [
+            (sockets_dir, true),
+            (binding_dir, true),
+            (dir.path().to_path_buf(), false),
+        ]
+        .map(|(path, writable)| PathAccess { path, writable });
+        let unix_sockets = UnixSocketAccess {
+            bind: vec![],
+            connect: vec![sock.clone(), real_sock],
+        };
+        let (cmd, args) = build_sandbox_exec_args(
+            &paths,
+            &unix_sockets,
+            Path::new(PROBE_BIN),
+            None,
+            false,
+            None,
+        );
+
+        let mut child = Command::new(&cmd)
+            .args(&args)
+            .args([PROBE_BIN, "-U", sock.to_str().unwrap()])
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let accepted = (0..100).any(|_| {
+            if let Ok((s, _)) = listener.accept() {
+                drop(s);
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            false
+        });
+        let _ = (child.kill(), child.wait());
+        assert!(accepted, "host listener must accept sandboxed nc -U");
+
+        let deny_out = Command::new(&cmd)
+            .args(&args)
+            .args([PROBE_BIN, "-U", unexpected.to_str().unwrap()])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!deny_out.status.success());
+        assert_eq!(
+            unexpected_listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let unexpected_bind = unexpected.with_extension("bind.sock");
+        match probe_listener(
+            &paths,
+            &unix_sockets,
+            false,
+            &["-lU", unexpected_bind.to_str().unwrap()],
+            Some(&unexpected_bind),
+        ) {
+            ProbeOutcome::Denied(stderr) => {
+                assert!(stderr.contains("Operation not permitted"), "{stderr}")
+            }
+            ProbeOutcome::Listening => panic!("must deny sibling socket"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_ancestor_metadata_real_sandbox_allows_canonicalize_and_denies_ancestor_reads() {
+        if !is_sandbox_available() {
+            eprintln!("Skipping: sandbox-exec not available");
+            return;
+        }
+
+        let root = tempfile::tempdir_in("/tmp").expect("tempdir in /tmp");
+        let box_root = root.path().join("boxes/box-1");
+        let tmp_dir = box_root.join("tmp");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let secret_file = box_root.join("secret.txt");
+        std::fs::write(&secret_file, b"ancestor-secret\n").unwrap();
+
+        let paths = vec![PathAccess {
+            path: tmp_dir.clone(),
+            writable: true,
+        }];
+
+        // Allowed: realpath on uncanonicalized tmp_dir across /tmp symlink and non-static ancestors.
+        let expected_canonical = tmp_dir.canonicalize().unwrap();
+        let realpath_out = run_sandboxed_sh(&paths, "/bin/realpath \"$1\"", &tmp_dir);
+        assert!(
+            realpath_out.status.success(),
+            "realpath on tmp_dir must succeed: stderr={}",
+            String::from_utf8_lossy(&realpath_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&realpath_out.stdout).trim(),
+            expected_canonical.to_string_lossy()
+        );
+
+        // Denied: listing ancestor directory contents.
+        let ls_out = run_sandboxed_sh(&paths, "/bin/ls \"$1\"", &box_root);
+        assert!(
+            !ls_out.status.success(),
+            "ls on ancestor box_root must be denied by Seatbelt"
+        );
+        assert!(
+            String::from_utf8_lossy(&ls_out.stderr).contains("Operation not permitted"),
+            "expected Operation not permitted for ls, got: {}",
+            String::from_utf8_lossy(&ls_out.stderr)
+        );
+        assert!(ls_out.stdout.is_empty());
+
+        // Denied: reading unauthorized sibling file in ancestor directory.
+        let cat_out = run_sandboxed_sh(&paths, "/bin/cat \"$1\"", &secret_file);
+        assert!(
+            !cat_out.status.success(),
+            "cat on ancestor secret.txt must be denied by Seatbelt"
+        );
+        assert!(
+            String::from_utf8_lossy(&cat_out.stderr).contains("Operation not permitted"),
+            "expected Operation not permitted for cat, got: {}",
+            String::from_utf8_lossy(&cat_out.stderr)
+        );
+        assert!(cat_out.stdout.is_empty());
     }
 }

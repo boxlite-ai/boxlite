@@ -18,7 +18,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -342,15 +342,34 @@ pub(super) fn close_inherited(keep: &[RawFd]) -> io::Result<()> {
 
 pub(super) fn credentials(spec: &ProcessSpec) -> io::Result<()> {
     setrlimit(Resource::RLIMIT_NOFILE, 1_048_576, 1_048_576)?;
-    spec.capabilities.apply(spec.uid, spec.gid)?;
-    let cwd = if spec.cwd.as_os_str().is_empty() {
+    spec.capabilities.apply(spec.uid, spec.gid)
+}
+
+pub(super) enum Workdir {
+    Create,
+    Existing,
+}
+
+pub(super) fn enter_workdir(cwd: &Path, policy: Workdir) -> io::Result<()> {
+    let cwd = if cwd.as_os_str().is_empty() {
         Path::new("/")
     } else {
-        &spec.cwd
+        cwd
     };
-    unistd::chdir(cwd)
-        .map_err(|error| io::Error::other(format!("chdir {}: {error}", cwd.display())))?;
-    Ok(())
+    let result = match unistd::chdir(cwd) {
+        Err(Errno::ENOENT) if matches!(policy, Workdir::Create) => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(cwd)
+                .map_err(|error| {
+                    io::Error::new(error.kind(), format!("mkdir {}: {error}", cwd.display()))
+                })?;
+            unistd::chdir(cwd)
+        }
+        result => result,
+    };
+    result.map_err(|error| io::Error::other(format!("chdir {}: {error}", cwd.display())))
 }
 
 pub(super) struct Command {
@@ -373,25 +392,39 @@ fn rejected(program: &str, exit_code: i32) -> RunError {
 
 impl Command {
     pub(super) fn prepare(spec: &ProcessSpec) -> Result<Self, RunError> {
+        Self::prepare_with_passwd(spec, Path::new("/etc/passwd"))
+    }
+
+    fn prepare_with_passwd(spec: &ProcessSpec, passwd_path: &Path) -> Result<Self, RunError> {
         let args = spec
             .args
             .iter()
             .map(|s| CString::new(s.as_bytes()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(io::Error::from)?;
-        let env = spec
-            .env
-            .iter()
-            .map(|(k, v)| {
-                if k.is_empty() || k.contains('=') {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "invalid environment variable name",
-                    ));
+        let mut has_home = false;
+        let mut env = Vec::with_capacity(spec.env.len() + 1);
+        for (k, v) in &spec.env {
+            if k.is_empty() || k.contains('=') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid environment variable name",
+                )
+                .into());
+            }
+            let entry = CString::new(format!("{k}={v}")).map_err(io::Error::from)?;
+            if k == "HOME" {
+                if v.is_empty() {
+                    continue;
                 }
-                Ok(CString::new(format!("{k}={v}"))?)
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+                has_home = true;
+            }
+            env.push(entry);
+        }
+        if !has_home {
+            let home = crate::container::user_profile::home_dir_from_passwd(passwd_path, spec.uid);
+            env.push(CString::new(format!("HOME={home}")).map_err(io::Error::from)?);
+        }
         let program = spec.args.first().map(String::as_str).unwrap_or("");
         if program.is_empty() {
             return Err(rejected(program, 127));
@@ -536,6 +569,55 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     #[test]
+    fn init_creates_missing_workdir_but_exec_requires_it() {
+        // Keep cwd and umask local to this test thread.
+        nix::sched::unshare(nix::sched::CloneFlags::CLONE_FS).unwrap();
+        nix::sys::stat::umask(Mode::empty());
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("workspace");
+        let cwd = parent.join("project");
+        let error = enter_workdir(&cwd, Workdir::Existing).unwrap_err();
+        assert!(error.to_string().contains("ENOENT"));
+        assert!(!parent.exists());
+
+        enter_workdir(&cwd, Workdir::Create).unwrap();
+        assert_eq!(std::env::current_dir().unwrap(), cwd);
+        for dir in [&parent, &cwd] {
+            assert_eq!(
+                fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+        fs::write("output", "ok").unwrap();
+        fs::set_permissions(&cwd, fs::Permissions::from_mode(0o710)).unwrap();
+        enter_workdir(&cwd, Workdir::Create).unwrap();
+        assert_eq!(
+            fs::metadata(&cwd).unwrap().permissions().mode() & 0o777,
+            0o710
+        );
+        assert_eq!(fs::read_to_string(cwd.join("output")).unwrap(), "ok");
+    }
+
+    #[test]
+    fn init_reports_unusable_workdir() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        fs::write(&file, "content").unwrap();
+        let error = enter_workdir(&file, Workdir::Create).unwrap_err();
+        assert!(error.to_string().contains("ENOTDIR"));
+
+        if !Uid::effective().is_root() {
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o555)).unwrap();
+            let cwd = root.path().join("denied");
+            let error = enter_workdir(&cwd, Workdir::Create).unwrap_err();
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains(&cwd.display().to_string()));
+            assert!(!cwd.exists());
+        }
+    }
+
+    #[test]
     fn reserved_uid_and_gid_are_rejected() {
         let root = tempfile::tempdir().unwrap();
         let etc = root.path().join("etc");
@@ -673,5 +755,126 @@ mod tests {
         drop(write);
         let err = read_report_detailed(read, "tenant exec").expect_err("expected pre-exec error");
         assert!(!err.is_timeout());
+    }
+
+    fn executable_fixture() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("workload");
+        fs::write(&exe, "").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        (root, exe)
+    }
+
+    fn home_entries(command: &Command) -> Vec<String> {
+        command
+            .env
+            .iter()
+            .filter_map(|entry| {
+                let s = entry.to_str().unwrap();
+                s.starts_with("HOME=").then(|| s.to_string())
+            })
+            .collect()
+    }
+
+    fn process_spec(root: &Path, uid: u32, home: Option<&str>) -> ProcessSpec {
+        let mut env = std::collections::HashMap::from([
+            ("PATH".into(), root.display().to_string()),
+            ("FOO".into(), "bar".into()),
+        ]);
+        if let Some(home) = home {
+            env.insert("HOME".into(), home.into());
+        }
+        ProcessSpec {
+            args: vec!["workload".into()],
+            env,
+            cwd: root.into(),
+            uid,
+            gid: uid,
+            capabilities: Default::default(),
+        }
+    }
+
+    fn prepare_ok(spec: &ProcessSpec, passwd_path: &Path) -> Command {
+        match Command::prepare_with_passwd(spec, passwd_path) {
+            Ok(command) => command,
+            Err(RunError::Failed(msg)) => panic!("expected ok, got Failed({msg})"),
+            Err(RunError::Rejected(r)) => {
+                panic!("expected ok, got Rejected({}, {})", r.exit_code, r.message)
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_populates_missing_and_empty_home_without_overwriting_custom() {
+        let (root, _) = executable_fixture();
+        let passwd = root.path().join("passwd");
+        fs::write(
+            &passwd,
+            "root:x:0:0:root:/root:/bin/sh\napp:x:1000:1000::/home/app:/bin/sh\n",
+        )
+        .unwrap();
+
+        let root_cmd = prepare_ok(&process_spec(root.path(), 0, None), &passwd);
+        assert_eq!(home_entries(&root_cmd), vec!["HOME=/root"]);
+
+        let app_cmd = prepare_ok(&process_spec(root.path(), 1000, None), &passwd);
+        assert_eq!(home_entries(&app_cmd), vec!["HOME=/home/app"]);
+
+        let custom_cmd = prepare_ok(
+            &process_spec(root.path(), 1000, Some("/custom/home")),
+            &passwd,
+        );
+        assert_eq!(home_entries(&custom_cmd), vec!["HOME=/custom/home"]);
+
+        let empty_cmd = prepare_ok(&process_spec(root.path(), 1000, Some("")), &passwd);
+        assert_eq!(home_entries(&empty_cmd), vec!["HOME=/home/app"]);
+    }
+
+    #[test]
+    fn prepare_falls_back_to_root_dir_when_uid_or_passwd_missing() {
+        let (root, _) = executable_fixture();
+        let passwd = root.path().join("passwd");
+        fs::write(&passwd, "root:x:0:0:root:/root:/bin/sh\n").unwrap();
+
+        let unknown_cmd = prepare_ok(&process_spec(root.path(), 2000, None), &passwd);
+        assert_eq!(home_entries(&unknown_cmd), vec!["HOME=/"]);
+
+        let missing = root.path().join("does-not-exist");
+        let missing_cmd = prepare_ok(&process_spec(root.path(), 0, None), &missing);
+        assert_eq!(home_entries(&missing_cmd), vec!["HOME=/"]);
+    }
+
+    #[test]
+    fn prepare_sets_home_for_init_and_exec_specs() {
+        use crate::container::spec::{init_spec, ContainerCgroup, ContainerDevices, MountOverride};
+
+        let (root, _) = executable_fixture();
+        let passwd = root.path().join("passwd");
+        fs::write(
+            &passwd,
+            "root:x:0:0:root:/root:/bin/sh\nworker:x:1001:1001::/home/worker:/bin/sh\n",
+        )
+        .unwrap();
+
+        let sys = MountOverride {
+            source: "sysfs".into(),
+            options: Vec::new(),
+        };
+        let init = init_spec(
+            root.path(),
+            process_spec(root.path(), 0, None),
+            &[],
+            &sys,
+            root.path(),
+            &[],
+            &ContainerDevices::default(),
+            ContainerCgroup::default(),
+        );
+        let init_cmd = prepare_ok(&init.process, &passwd);
+        assert_eq!(home_entries(&init_cmd), vec!["HOME=/root"]);
+
+        let exec_spec = process_spec(root.path(), 1001, Some(""));
+        let exec_cmd = prepare_ok(&exec_spec, &passwd);
+        assert_eq!(home_entries(&exec_cmd), vec!["HOME=/home/worker"]);
     }
 }

@@ -158,9 +158,23 @@ if (existsSync(adminPath)) {
       '@param {AdminListOrganizationsOverviewIncludeEnum | RawAxiosRequestConfig} [include] Legacy Axios options, or:',
     )
     .replace(/\/\*\*[\s\S]*?\*\//g, (block) =>
-      block.includes('boxCountScope') ? block.replace(/[ \t]+$/gm, '') : block,
+      block.includes('boxCountScope') || /@summary (?:Get drain progress|Start or cancel a runner drain)/.test(block)
+        ? block.replace(/[ \t]+$/gm, '')
+        : block,
     )
   writeFileSync(adminPath, admin)
+}
+
+// Give each navigation link in the drain model reference its own list item.
+for (const model of ['DrainBoxDto', 'DrainStatusDto', 'UpdateDrainDto']) {
+  const path = `${srcDir}/docs/${model}.md`
+  if (existsSync(path)) {
+    const doc = readFileSync(path, 'utf8').replace(
+      /^\[\[Back to Model list\]\].+$/m,
+      (footer) => '- ' + footer.split(' [[').join('\n- [['),
+    )
+    writeFileSync(path, doc)
+  }
 }
 
 // listJobs previously took Axios options in position five. Accept either those

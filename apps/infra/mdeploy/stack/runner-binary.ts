@@ -46,6 +46,10 @@ const BUCKET_NAME = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/
 
 export type RunnerBinarySource = 'release' | 'build'
 
+// Agents always come from the stage bucket, including alongside a GHCR release.
+export const managedAgentsEnabled = (transport: RunnerArtifact['transport']) =>
+  transport === 'gcs' || transport === 'https'
+
 /** What a deploy selected, before it is turned into addresses. */
 export type RunnerBinarySelector =
   | { kind: 'release'; version: string }
@@ -258,6 +262,14 @@ export const gcpRunnerArtifactsBucket = ({
   project: string
 }): string => `${app}-${stage}-artifacts-${project}`
 
+export const releaseArtifactFor = (release: ReleaseRunner): RunnerArtifact => ({
+  release,
+  tarballName: `boxlite-runner-${release.tag}-linux-amd64.tar.gz`,
+  tarballUrl: `${runnerRegistry}/blobs/${release.pins?.archive ?? '$RUNNER_ARCHIVE'}`,
+  checksumUrl: `${runnerRegistry}/manifests/${release.pins?.manifest ?? '$RUNNER_MANIFEST'}`,
+  transport: 'https',
+})
+
 /**
  * The two addresses one selector resolves to.
  *
@@ -275,17 +287,7 @@ export const runnerArtifactFor = ({
   /** Where a build-mode object is staged. The root knows it; a release needs none. */
   staging?: ArtifactStaging | null
 }): RunnerArtifact => {
-  if (selector.kind === 'release') {
-    const tarballName = `boxlite-runner-v${selector.version}-linux-amd64.tar.gz`
-    const release = releaseRunner(selector.version, metadata)
-    return {
-      release,
-      tarballName,
-      tarballUrl: `${runnerRegistry}/blobs/${release.pins?.archive ?? '$RUNNER_ARCHIVE'}`,
-      checksumUrl: `${runnerRegistry}/manifests/${release.pins?.manifest ?? '$RUNNER_MANIFEST'}`,
-      transport: 'https',
-    }
-  }
+  if (selector.kind === 'release') return releaseArtifactFor(releaseRunner(selector.version, metadata))
   const bucket = staging?.bucket.trim()
   if (!staging || !bucket) {
     throw new RunnerBinaryError(

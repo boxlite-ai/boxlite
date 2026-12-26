@@ -210,6 +210,22 @@ describeIfServices('Redis Box creation quota (real PostgreSQL and Redis)', () =>
     return row.count
   }
 
+  it('cannot pin or release a quota slot after a later warm claim has reserved it', async () => {
+    const id = newBox('warm-slot').id
+    const first = await quota.reserveWarm(organizationId, id, 1)
+    await quota.releaseWarm(organizationId, id, first)
+    const second = await quota.reserveWarm(organizationId, id, 1)
+    await expect(quota.pinWarm(organizationId, id, first)).rejects.toThrow(BoxConflictError)
+    await quota.pinWarm(organizationId, id, second)
+    await quota.releaseWarm(organizationId, id, first)
+    await expectRedisCount(organizationId, 1)
+    await expect(quota.reserveWarm(organizationId, newBox('other').id, 1)).rejects.toThrow(
+      BoxCreationLimitExceededError,
+    )
+    await quota.releaseWarm(organizationId, id, second)
+    await expectRedisCount(organizationId, 0)
+  })
+
   it('backfills existing Boxes and never calls PostgreSQL COUNT on the Redis path', async () => {
     await boxes.insert(newBox('existing'))
     const count = jest.spyOn(EntityManager.prototype, 'count')

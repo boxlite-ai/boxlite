@@ -35,6 +35,28 @@ func lookupAgentBox(ctx context.Context, boxID string) (*boxlite.Box, error) {
 	return r.Boxlite.GetBox(ctx, boxID)
 }
 
+// whileRunning refuses a Box that is not running, because agent work starts a
+// stopped one. The Runner's cached handle cannot boot its Box again, so a stop
+// after this check fails the read. Only a Box the Runner has not used since it
+// started has a fresh handle, which leaves a short window. A Box paused for a
+// snapshot is up.
+func (lookup agentBoxLookup) whileRunning() agentBoxLookup {
+	return func(ctx context.Context, boxID string) (*boxlite.Box, error) {
+		box, err := lookup(ctx, boxID)
+		if err != nil {
+			return nil, err
+		}
+		info, err := box.Info(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if info.State != boxlite.StateRunning && info.State != boxlite.StatePaused {
+			return nil, &boxlite.Error{Code: boxlite.ErrInvalidState, Message: "Box is not running; start it first"}
+		}
+		return box, nil
+	}
+}
+
 func (lookup agentBoxLookup) resolve(ctx context.Context, boxID, agentID string) (*boxlite.Box, *boxlite.Agent, error) {
 	box, err := lookup(ctx, boxID)
 	if err != nil {
@@ -67,6 +89,13 @@ func registerAgentRoutes(group *gin.RouterGroup, shutdown context.Context, looku
 	agentResources().register(group, lookup)
 	const agent = "/:boxId/agents/:agentId"
 	const turn = agent + "/turns/:turnId"
+	group.GET(agent+"/state", lookup.whileRunning().getState)
+	group.GET(agent+"/items", lookup.whileRunning().items)
+	group.GET(agent+"/status", agentPreview)
+	group.GET(agent+"/turns", agentPreview)
+	group.GET(turn+"/items", agentPreview)
+	group.PATCH(agent, agentPreview)
+	group.POST(turn+"/promote", agentPreview)
 	group.POST(agent+"/close", lookup.control(closeAgent))
 	group.POST(agent+"/turns", lookup.send)
 	group.GET(turn, lookup.getTurn)

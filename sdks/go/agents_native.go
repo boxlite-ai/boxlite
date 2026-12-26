@@ -331,6 +331,9 @@ func (a *agentArguments) string(value, name string, optional bool) *C.char {
 func (a *agentArguments) control(options AgentControlOptions) C.struct_CAgentControlOptions {
 	return C.struct_CAgentControlOptions{idempotency_key: a.string(options.IdempotencyKey, "idempotency_key", true)}
 }
+func (a *agentArguments) page(options AgentPageOptions) C.struct_CAgentPageOptions {
+	return C.struct_CAgentPageOptions{page_size: C.uint32_t(options.PageSize), page_token: a.string(options.PageToken, "page_token", true)}
+}
 func (a *agentArguments) free() {
 	for _, ptr := range a.strings {
 		C.free(unsafe.Pointer(ptr))

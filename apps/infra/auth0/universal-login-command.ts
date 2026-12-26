@@ -91,7 +91,9 @@ function renderChange(change: BrandingChange) {
 
 export function renderPreview(prepared: PreparedBranding) {
   const lines = [
-    'Auth0 Universal Login preview',
+    prepared.enrolled
+      ? 'Tenant image preview. The Auth0 branding workflow manages the theme and prompts.'
+      : 'Auth0 Universal Login preview',
     '',
     `Stage:  ${prepared.target.stage}`,
     `Stack:  ${prepared.target.stackOrigin}`,
@@ -107,7 +109,9 @@ export function renderPreview(prepared: PreparedBranding) {
   else for (const change of prepared.changes) lines.push(...renderChange(change), '')
   lines.push(
     prepared.changes.length === 0
-      ? 'Auth0 Universal Login is already up to date.'
+      ? prepared.enrolled
+        ? 'The tenant image is already up to date.'
+        : 'Auth0 Universal Login is already up to date.'
       : `${prepared.changes.length} resource(s) would change.`,
   )
   return `${lines.join('\n')}\n`

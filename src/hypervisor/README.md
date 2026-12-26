@@ -89,18 +89,31 @@ assembly, and persistence.
 
 ### Save
 
-Keep all vCPUs out of the guest and stop IRQ producers. On each vCPU's owning
-thread, call `Vcpu::complete_pending_io` until it returns `Ok(IoCompletion::Done)`.
+Keep all vCPUs out of the guest and stop IRQ producers. On each worker,
+call `Vcpu::complete_pending_io` until it returns `Ok(IoCompletion::Done)`.
 Dispatch each `Ok(IoCompletion::Exit(exit))` and release its borrow before the
 next call. Split MMIO can produce multiple exits for one instruction. A
 terminal exit or completion error aborts capture. Both `VcpuExit` and
 `IoCompletion` are `#[must_use]`: discarding either after unwrapping its
 `Result` triggers a lint.
 
-Begin the round with `X86Vm::save_state`, then call `X86Vcpu::save_state` once
-per vCPU on its owning thread. A failed vCPU save can be retried in the same
-round. Finish all vCPU saves before starting another round. KVM timers can
-advance during capture, and PIT restore can lose sub-tick timing.
+Begin the round with `X86Vm::save_state`. Call `X86Vcpu::save_state` on each
+worker and `X86DetachedVcpu::save_state` on each parked vCPU.
+
+Detach requires completed I/O. Parked capture keeps the descriptor detached and reads MP state
+before registers so the image reflects any INIT/SIPI that KVM applies.
+
+Both paths share the VM clock anchor and allow one successful save per vCPU
+in the round. A failed save can be retried in that round. Finish or abandon
+the round before saving the VM again.
+
+KVM timers can advance during capture,
+and PIT restore can lose sub-tick timing.
+
+MSR capture reads up to 255 indices per `KVM_GET_MSRS` call. A batch stops at
+the first index the vCPU's CPUID or MCE configuration does not implement.
+Capture keeps the entries before it, skips that index, and resumes at the next
+one, so a short read never drops later registers.
 
 ### Restore
 
@@ -108,7 +121,18 @@ Restore into an identically configured VM with fresh, never-entered vCPUs.
 
 1. Register restored guest RAM with `Vm::map_memory`.
 2. Call `X86Vm::restore_before_vcpus` to set the guest clock in nanoseconds.
-   KVM receives `flags: 0` for kernel compatibility and to exclude snapshot downtime.
+   By default, KVM receives `flags: 0` to maintain kernel compatibility
+   and exclude the time the VM was stopped.
+   To include the time the VM was stopped, call
+   `X86Vm::restore_before_vcpus_with_options` with
+   `X86RestoreOptions { clock_realtime: true }` instead. KVM then advances
+   the restored clock by the wall-clock time elapsed since capture, using the
+   host `CLOCK_REALTIME` timestamp saved in `state.clock.realtime`.
+   This option requires both the snapshot and the host to support
+   `KVM_CLOCK_REALTIME`. BoxLite checks both before restoring the clock
+   and returns a clear error if either check fails.
+   The saved clock is still used as the TSC restore reference, ensuring
+   that the guest TSC and kvmclock advance together during the downtime.
 3. Create the vCPUs and call `X86Vcpu::restore_state` on each owning thread.
    The restored clock anchors the pvclock epoch that KVM writes into guest RAM.
 4. Call `X86Vm::restore_after_vcpus` after all vCPUs are restored. It validates

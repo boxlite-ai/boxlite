@@ -320,20 +320,29 @@ jobs:
           tag: ${{ inputs.tag }}
           sha: ${{ inputs.release_sha }}
 
-      - name: Locate this run's Linux client artifacts
+      - name: Select published Runner clients or this run's Linux artifacts
         if: inputs.candidate_id
         id: clients
         env:
+          DEPLOYMENT_ATTEMPT: ${{ inputs.deployment_attempt }}
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ inputs.release_sha }}
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          manifest="$RELEASE_ASSET_DIR/release-candidate.json"
+          if jq -e '.runner.tag' "$manifest" >/dev/null; then
+            [[ "$DEPLOYMENT_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] ||
+              { echo '::error::Rerun the dev deployment with cloud E2E for publish-api'; exit 1; }
+            jq -er '.runner | select((.tag | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) and (.sha | test("^[a-f0-9]{40}$"))) |
+              "tag=\(.tag)", "sha=\(.sha)"' "$manifest" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           ids=$(node apps/infra/scripts/release-candidate.mjs client-ids)
           echo "ids=$ids" >> "$GITHUB_OUTPUT"
 
       - name: Download only the Linux client artifacts
-        if: inputs.candidate_id
+        if: steps.clients.outputs.ids
         uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ steps.clients.outputs.ids }}
@@ -342,6 +351,7 @@ jobs:
       - name: Verify and stage Linux acceptance clients
         if: inputs.candidate_id
         env:
+          GH_TOKEN: ${{ github.token }}
           CANDIDATE_DIGEST: ${{ inputs.candidate_digest }}
           TAG: ${{ inputs.tag }}
           SHA: ${{ inputs.release_sha }}
@@ -359,7 +369,8 @@ jobs:
         if: inputs.deployment_attempt || (inputs.tag && (inputs.stage || 'dev') == 'dev')
         env:
           DEPLOYMENT_ATTEMPT: ${{ inputs.deployment_attempt }}
-          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_TAG: ${{ steps.clients.outputs.tag || inputs.tag }}
+          RELEASE_SHA: ${{ steps.clients.outputs.sha || inputs.release_sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -452,7 +463,7 @@ jobs:
         if: ${{ inputs.tag == '' || (inputs.stage || 'dev') == 'dev' }}
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libnss-wrapper
 
       # ── Rust toolchain ───────────────────────────────────────────
       - name: Setup Rust toolchain
@@ -619,6 +630,9 @@ jobs:
           BOXLITE_E2E_SKIP_PATH_VERIFY: '1'
           BOXLITE_E2E_PROFILE: p1
           BOXLITE_E2E_QUICKSTART: ${{ (inputs.stage || 'dev') == 'dev' && '1' || '0' }}
+          BOXLITE_E2E_GO_BOX: ${{ (inputs.stage || 'dev') == 'dev' && '1' || '0' }}
+          BOXLITE_E2E_RUST_EXISTS: ${{ (inputs.stage || 'dev') == 'dev' && '1' || '0' }}
+          BOXLITE_E2E_SSH_INSTALL: ${{ (inputs.stage || 'dev') == 'dev' && '1' || '0' }}
           BOXLITE_E2E_DOMAIN: ${{ (inputs.stage || 'dev') == 'dev' && vars.BOXLITE_E2E_DOMAIN || '' }}
           PYTEST_ADDOPTS: >-
             cloud/test_swagger.py

@@ -1,7 +1,9 @@
+use crate::lock::{LockManager, TmpFileLockManager, lock_manager_for};
 use crate::net::socket_path::BoxSockets;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use boxlite_shared::layout::{SharedGuestLayout, dirs as shared_dirs};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Directory structure constants
 pub mod dirs {
@@ -52,6 +54,9 @@ pub mod dirs {
     /// Subdirectory for per-entity locks
     pub const LOCKS_DIR: &str = "locks";
 
+    /// Subdirectory of `LOCKS_DIR` for disk-operation locks
+    pub const DISK_LOCKS_DIR: &str = "disk";
+
     /// Subdirectory for staged memory checkpoint restore files.
     #[allow(
         dead_code,
@@ -100,7 +105,8 @@ impl FsLayoutConfig {
 /// Filesystem layout for the BoxLite home directory.
 ///
 /// All runtime data lives under a single home directory (`~/.boxlite/` by default,
-/// overridable via `BOXLITE_HOME`). This layout manages the top-level structure
+/// overridable via `BOXLITE_HOME`), except the lock files, which live in memory
+/// where `/dev/shm` is a usable tmpfs. This layout manages the top-level structure
 /// and delegates per-box and per-image layouts to their respective types.
 ///
 /// # Directory Structure
@@ -124,7 +130,7 @@ impl FsLayoutConfig {
 /// │   └── {nanoid}.ext4                        # Guest rootfs cache
 /// ├── volumes/                             # Managed local volumes and legacy anonymous binds
 /// │   └── {volume_id}/                         # .metadata.json + _data/
-/// ├── locks/                               # Per-entity lock files
+/// ├── locks/                               # Per-entity lock files (in memory on Linux; see locks_dir)
 /// ├── logs/                                # Home-level logs
 /// └── tmp/                                 # Transient temp files (same-fs for rename)
 /// ```
@@ -206,17 +212,43 @@ impl FilesystemLayout {
         self.home_dir.join("bases")
     }
 
-    /// Per-entity locks directory: ~/.boxlite/locks
+    /// The in-memory locks directory for this home, where the host has a
+    /// usable tmpfs (see `TmpFileLockManager::tmpfs_locks_dir`); `None` keeps
+    /// the lock files on disk under the home.
+    pub fn tmpfs_locks_dir(&self) -> Option<PathBuf> {
+        TmpFileLockManager::tmpfs_locks_dir(&self.home_dir)
+    }
+
+    /// Per-entity locks directory: in memory where `/dev/shm` is a usable
+    /// tmpfs (Linux: `/dev/shm/boxlite-<uid>/<home digest>/locks`), else
+    /// `~/.boxlite/locks`. See [`Self::lock_manager`].
     ///
-    /// Contains lock files managed by FileLockManager for multiprocess-safe
-    /// locking of individual entities (boxes, volumes, etc.).
+    /// Contains lock files for multiprocess-safe locking of individual
+    /// entities (boxes, volumes, etc.). The files are only flock carriers,
+    /// rebuilt from the database at startup, so they need no disk.
     pub fn locks_dir(&self) -> PathBuf {
-        self.home_dir.join(dirs::LOCKS_DIR)
+        self.tmpfs_locks_dir()
+            .unwrap_or_else(|| self.home_dir.join(dirs::LOCKS_DIR))
     }
 
     /// Disk-operation locks, separate from lifecycle admission.
     pub fn disk_locks_dir(&self) -> PathBuf {
-        self.locks_dir().join("disk")
+        self.locks_dir().join(dirs::DISK_LOCKS_DIR)
+    }
+
+    /// The lock manager for [`Self::locks_dir`]: a `TmpFileLockManager` where
+    /// that directory is in memory, else a `FileLockManager` on disk.
+    pub fn lock_manager(&self) -> BoxliteResult<Arc<dyn LockManager>> {
+        lock_manager_for(self.tmpfs_locks_dir(), self.home_dir.join(dirs::LOCKS_DIR))
+    }
+
+    /// The lock manager for [`Self::disk_locks_dir`].
+    pub fn disk_lock_manager(&self) -> BoxliteResult<Arc<dyn LockManager>> {
+        let namespace = Path::new(dirs::DISK_LOCKS_DIR);
+        lock_manager_for(
+            self.tmpfs_locks_dir().map(|dir| dir.join(namespace)),
+            self.home_dir.join(dirs::LOCKS_DIR).join(namespace),
+        )
     }
 
     /// Temporary directory for transient files: ~/.boxlite/tmp
@@ -496,6 +528,17 @@ impl BoxFilesystemLayout {
         self.box_dir.join(shared_dirs::SHARED)
     }
 
+    /// Aggregate exports must be disjoint from the system share.
+    pub(crate) fn single_file_dir(&self, tag: &str, aggregate: bool) -> PathBuf {
+        let mut dir = if aggregate {
+            self.root().join("user-volumes")
+        } else {
+            self.shared_dir().join("user-volumes")
+        };
+        dir.push(tag);
+        dir
+    }
+
     /// The container's exit file: shared/containers/{cid}/exit.json.
     ///
     /// Written by the guest when the box's main command exits. Distinct from
@@ -658,8 +701,32 @@ impl BoxFilesystemLayout {
         // it must exist BEFORE anything binds, or boot fails on ENOENT.
         self.sockets().ensure()?;
 
-        std::fs::create_dir_all(self.tmp_dir())
+        let tmp_dir = self.tmp_dir();
+        std::fs::create_dir_all(&tmp_dir)
             .map_err(|e| BoxliteError::Storage(format!("failed to create tmp dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+            let dir = std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&tmp_dir)
+                .map_err(|e| BoxliteError::Storage(format!("failed to open tmp dir: {e}")))?;
+            let meta = dir
+                .metadata()
+                .map_err(|e| BoxliteError::Storage(format!("failed to stat tmp dir: {e}")))?;
+            // SAFETY: geteuid has no preconditions.
+            if meta.uid() != unsafe { libc::geteuid() } {
+                return Err(BoxliteError::Storage(format!(
+                    "tmp dir {} is not owned by current user",
+                    tmp_dir.display()
+                )));
+            }
+            dir.set_permissions(std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| {
+                    BoxliteError::Storage(format!("failed to set tmp dir permissions: {e}"))
+                })?;
+        }
 
         std::fs::create_dir_all(self.disks_dir())
             .map_err(|e| BoxliteError::Storage(format!("failed to create disks dir: {e}")))?;
@@ -1165,5 +1232,105 @@ mod tests {
         layout.prepare().unwrap();
 
         assert!(layout.tmp_dir().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_box_layout_prepare_enforces_tmp_dir_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+        struct SocketCleanupGuard(BoxFilesystemLayout);
+        impl Drop for SocketCleanupGuard {
+            fn drop(&mut self) {
+                self.0.sockets().remove();
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let box_id = format!(
+            "box-tmp-perm-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let box_dir = dir.path().join(box_id);
+        let guard = SocketCleanupGuard(BoxFilesystemLayout::new(
+            box_dir,
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        ));
+        let layout = &guard.0;
+
+        let tmp_dir = layout.tmp_dir();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+
+        layout.prepare().unwrap();
+
+        let mode = std::fs::metadata(&tmp_dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(mode & 0o022, 0);
+
+        let binding_dir = layout.sockets().binding_dir();
+        drop(guard);
+        assert!(std::fs::symlink_metadata(&binding_dir).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_box_layout_prepare_rejects_tmp_dir_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+        struct SocketCleanupGuard(BoxFilesystemLayout);
+        impl Drop for SocketCleanupGuard {
+            fn drop(&mut self) {
+                self.0.sockets().remove();
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let external_dir = dir.path().join("external-target");
+        std::fs::create_dir_all(&external_dir).unwrap();
+        std::fs::set_permissions(&external_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let box_id = format!(
+            "box-tmp-symlink-{}-{}",
+            std::process::id(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let box_dir = dir.path().join(box_id);
+        std::fs::create_dir_all(&box_dir).unwrap();
+
+        let guard = SocketCleanupGuard(BoxFilesystemLayout::new(
+            box_dir,
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        ));
+        let layout = &guard.0;
+
+        symlink(&external_dir, layout.tmp_dir()).unwrap();
+
+        let err = layout
+            .prepare()
+            .expect_err("prepare() must reject a symlinked tmp dir");
+        assert!(
+            err.to_string().contains("tmp dir"),
+            "expected tmp dir error, got: {err}"
+        );
+
+        let mode = std::fs::metadata(&external_dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+
+        let binding_dir = layout.sockets().binding_dir();
+        drop(guard);
+        assert!(std::fs::symlink_metadata(&binding_dir).is_err());
     }
 }

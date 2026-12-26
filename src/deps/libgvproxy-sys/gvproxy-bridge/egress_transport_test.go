@@ -25,18 +25,17 @@ import (
 )
 
 type connectionExample struct {
-	ID             string `json:"id"`
-	Hostname       string `json:"hostname"`
-	PolicyIP       string `json:"policy_ip"`
-	ConnectionIP   string `json:"connection_ip"`
-	Port           uint16 `json:"port"`
-	Protocol       string `json:"protocol"`
-	PolicyRevision string `json:"policy_revision"`
+	ID           string `json:"id"`
+	Hostname     string `json:"hostname"`
+	PolicyIP     string `json:"policy_ip"`
+	ConnectionIP string `json:"connection_ip"`
+	Port         uint16 `json:"port"`
+	Protocol     string `json:"protocol"`
 }
 
 func (e connectionExample) target() egressTarget {
 	return egressTarget{Hostname: e.Hostname, PolicyIP: netip.MustParseAddr(e.PolicyIP),
-		ConnectionIP: netip.MustParseAddr(e.ConnectionIP), Port: e.Port, Protocol: e.Protocol, PolicyRevision: e.PolicyRevision}
+		ConnectionIP: netip.MustParseAddr(e.ConnectionIP), Port: e.Port, Protocol: e.Protocol}
 }
 
 func connectionExamples(t *testing.T) []connectionExample {
@@ -294,16 +293,18 @@ func TestEgressTransport_GuestMITM(t *testing.T) {
 			want := connectionExamples(t)[1].target()
 			targets := make(chan egressTarget, 4)
 			cfg := testGvproxyConfig()
-			cfg.AllowNet = []string{want.Hostname}
+			cfg.AllowNet = []string{want.Hostname + ":8443", "10.0.0.0/8:8443"}
+			cfg.DenyNet = []string{"unrelated.example:443"}
 			tap := startNetworkWithSeams(t, cfg, networkSeams{
 				ca: ca, secretMatcher: NewSecretHostMatcher(testSecrets()),
-				resolve: staticResolve(want.ConnectionIP.String()), dial: refuseDial,
+				resolve: staticResolve("10.0.0.8", want.ConnectionIP.String()), dial: refuseDial,
 				connect: func(ctx context.Context, target egressTarget) (net.Conn, error) {
 					targets <- target
 					return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
 				},
 			})
-			status, body := guestTransportRequest(t, startGuestStack(t, tap, cfg), want,
+			dial := startGuestStack(t, tap, cfg)
+			status, body := guestTransportRequest(t, dial, want,
 				&tls.Config{RootCAs: pool, ServerName: want.Hostname}, "Bearer <BOXLITE_SECRET:k>")
 			if serverName == want.Hostname {
 				if status != http.StatusOK || body != "Bearer real-value" || requests.Load() != 1 {
@@ -320,6 +321,62 @@ func TestEgressTransport_GuestMITM(t *testing.T) {
 			default:
 				t.Fatal("MITM bypassed selected transport")
 			}
+			replacePolicy(t, tap, `{"mode":"enabled","allow_net":["0.0.0.0/0"],"deny_net":["*.example.com:443"]}`, http.StatusOK)
+			if _, err := tlsHandshakeTo(t, dial, want.PolicyIP.String(), want.Hostname); err == nil {
+				t.Fatal("denied name reached the secret handler")
+			}
+			if len(targets) != 0 {
+				t.Fatal("denied secret reached the selected connector")
+			}
+		})
+	}
+}
+
+func TestOutboundGuestNamePorts(t *testing.T) {
+	const legacy = "api_internal.example"
+	for _, tc := range []struct {
+		port   uint16
+		secure bool
+	}{
+		{80, false}, {443, true}, {8443, false}, {8443, true},
+	} {
+		t.Run(fmt.Sprintf("port=%d/tls=%v", tc.port, tc.secure), func(t *testing.T) {
+			target := connectionExamples(t)[1].target()
+			target.Port = tc.port
+			cfg := testGvproxyConfig()
+			if tc.port == 8443 {
+				cfg.AllowNet = []string{"*.example.com:8443"}
+				cfg.DenyNet = []string{"*.blocked.example.com"}
+			} else {
+				target.Hostname = legacy
+				cfg.AllowNet = []string{legacy}
+			}
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, r.Host) })
+			var server *httptest.Server
+			var tlsConfig *tls.Config
+			if tc.secure {
+				ca := newTestCA(t)
+				server = transportTLSServer(t, ca, target.Hostname, handler)
+				pool, _ := ca.CACertPool()
+				tlsConfig = &tls.Config{RootCAs: pool, ServerName: target.Hostname}
+			} else {
+				server = httptest.NewServer(handler)
+				defer server.Close()
+			}
+			tap := startNetworkWithSeams(t, cfg, networkSeams{
+				resolve: staticResolve(target.ConnectionIP.String()), dial: refuseDial,
+				connect: func(ctx context.Context, got egressTarget) (net.Conn, error) {
+					if got != target {
+						return nil, fmt.Errorf("wrong route: %+v", got)
+					}
+					return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
+				},
+			})
+			status, body := guestTransportRequest(t, startGuestStack(t, tap, cfg), target, tlsConfig, "")
+			if status != 200 || body != target.Hostname {
+				t.Fatalf("status %d, host %q", status, body)
+			}
+			replacePolicy(t, tap, `{"mode":"enabled","allow_net":["api_internal.example"],"deny_net":[]}`, http.StatusBadRequest)
 		})
 	}
 }

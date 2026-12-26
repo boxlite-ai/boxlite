@@ -16,7 +16,7 @@ const state = vi.hoisted(() => ({
     data: [
       { id: 'payg', name: 'NoSubscription', priceMonthlyCents: 0, selfServe: true },
       { id: 'team', name: 'Team', priceMonthlyCents: 10000, selfServe: true },
-      { id: 'starter', name: 'Go', priceMonthlyCents: 500, selfServe: true },
+      { id: 'starter', name: 'Starter', priceMonthlyCents: 1000, selfServe: true },
     ],
   },
   subscription: { isLoading: false, isError: false, refetch: vi.fn(), data: null },
@@ -27,7 +27,7 @@ const state = vi.hoisted(() => ({
     error: null as Error | null,
     refetch: vi.fn(),
     data: [
-      { name: 'Go', eligible: true, durationSeconds: 259200 },
+      { name: 'Starter', eligible: true, durationSeconds: 259200 },
       { name: 'Team', eligible: false, durationSeconds: 0 },
       { name: 'Enterprise', eligible: false, durationSeconds: 0 },
     ],
@@ -115,10 +115,12 @@ describe('Plans section states', () => {
       else expect(state.eligibility.refetch).toHaveBeenCalledOnce()
     }
   })
-  it('shows a loading surface instead of an empty comparison during catalogue loading', () => {
+  it('announces catalogue loading once without drawing placeholder plans', () => {
     state.catalog.isLoading = true
     const host = render()
+    expect(host.querySelectorAll('[role="status"]')).toHaveLength(1)
     expect(host.querySelector('[role="status"]')?.textContent).toContain('Loading plans')
+    expect(host.querySelector('[class*="skeleton-shimmer"]')).toBeNull()
     expect(host.querySelector('table')).toBeNull()
   })
   it('retries both owner queries after an error', () => {

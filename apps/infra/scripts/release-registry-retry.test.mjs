@@ -130,7 +130,7 @@ test('a cached Runner must be anonymously downloadable before pins are uploaded'
   const { dir, env } = fixture(t)
   const job = jobs['publish-runner']
   const upload = job.steps.findIndex(step => step.with?.name === 'ghcr-runner')
-  const step = job.steps.slice(0, upload).find(step => step.run?.includes('anonymous-registry.json'))
+  const step = job.steps.slice(0, upload).find(step => step.run?.includes('verify-runner.sh'))
   const hit = { steps: { cache: { outputs: { hit: 'true' } } } }
   assert.ok(step && (!step.if || evaluate(step.if, hit) === 'true'), 'a cache hit skips anonymous verification')
   writeFileSync(join(dir, 'runner.json'), JSON.stringify({ manifest, archive: blob }))
@@ -275,7 +275,7 @@ test('Runner GHCR reuse and anonymous verification enforce the host manifest con
   writeFileSync(join(dir, archive), 'runner bytes')
   writeFileSync(join(dir, 'runner.json'), JSON.stringify({ manifest, archive: blob }))
   const probe = cache.runs.steps.find(step => step.id === 'registry')
-  const anonymous = jobs['publish-runner'].steps.find(step => step.run?.includes('anonymous-registry.json'))
+  const anonymous = jobs['publish-runner'].steps.find(step => step.run?.includes('verify-runner.sh'))
   const hostCheck = registryDownload.split("<<'VERIFY_RUNNER'\n")[1].split('\nVERIFY_RUNNER')[0]
   for (const overrides of [{}, { MANIFEST_SHA: '0'.repeat(40) }, { MANIFEST_TAG: 'v0.0.1' },
     { ARTIFACT_TYPE: 'application/octet-stream' }, { LAYER_TYPE: 'application/zip' }]) {

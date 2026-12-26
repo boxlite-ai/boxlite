@@ -133,7 +133,7 @@ async def verdict_upstream(rt, image, private, *, shared=None, name=None):
             control.status == 403 and not control.body,
             "verdict upstream must reject a request with no credential",
         )
-        yield server.id, uri
+        yield uri
 
 
 @pytest.mark.e2e
@@ -157,7 +157,7 @@ async def test_named_secret_lifecycle(rt, image, e2e_auth):
     )
     shared_name = "shared_" + secrets.token_hex(6)
     shared, private = secrets.token_hex(32), secrets.token_hex(32)
-    async with verdict_upstream(rt, image, private, shared=shared) as (_, uri):
+    async with verdict_upstream(rt, image, private, shared=shared) as uri:
         host = urlsplit(uri).hostname
         status, identity = request_json(
             "POST",
@@ -325,15 +325,19 @@ async def destroy_cloud_box(request, boxes_path, reference):
         if status == 404:
             return
         expect_status(status, 200, "find Box for teardown")
-        path = f"{boxes_path}/{response_box_id(body)}"
+        box_id = response_box_id(body)
+        path = f"{boxes_path}/{box_id}"
         while True:
             status, error = await asyncio.to_thread(request, "DELETE", path)
             if status == 404:
                 return
+            message = str((error or {}).get("message", ""))
+            invalid_state = status == 409 and (error or {}).get("code") == "invalid_state"
+            if invalid_state and message == f"Box {box_id} is being deleted":
+                break
             if (
-                status == 400
-                and "state change in progress"
-                in str((error or {}).get("message", "")).lower()
+                (invalid_state or status == 400)
+                and "state change in progress" in message.lower()
             ):
                 await asyncio.sleep(0.5)
                 continue
@@ -436,14 +440,8 @@ async def test_named_secret_cloud(rt, image, e2e_auth):
     credential_env = f"BOXLITE_SECRET_{shared_name.upper()}"
 
     async with AsyncExitStack() as cleanup:
-        upstream_ref = e2e_box_name()
-
-        async def cleanup_upstream():
-            await destroy_cloud_box(owner_request, boxes_path, upstream_ref)
-
-        cleanup.push_async_callback(cleanup_upstream)
-        upstream_ref, uri = await cleanup.enter_async_context(
-            verdict_upstream(rt, image, private_value, name=upstream_ref)
+        uri = await cleanup.enter_async_context(
+            verdict_upstream(rt, image, private_value, name=e2e_box_name())
         )
         cleanup.push_async_callback(cleanup_cloud_secret, owner_request, shared_name)
         status, identity = owner_request(
@@ -475,6 +473,7 @@ async def test_named_secret_cloud(rt, image, e2e_auth):
             "POST", foreign_path, with_bounded_lifetime(foreign_spec)
         )
         expect_status(status, 404, "foreign organization referencing the secret")
+        require(shared_value not in json.dumps(error), "foreign create exposed secret material")
         require(
             (error or {}).get("message") == "Secret not found",
             "foreign create did not reject the secret name",
@@ -499,6 +498,9 @@ async def test_named_secret_cloud(rt, image, e2e_auth):
         }
         spec_a = {"image": image, "auto_resume": False, "secrets": [inline, ref]}
         a = await create_cloud_box(rt, cleanup, owner_request, boxes_path, spec_a)
+        for suffix in ("", "/usage"):
+            status, _ = await asyncio.to_thread(foreign_request, "GET", f"{foreign_path}/{a.id}{suffix}")
+            expect_status(status, 404, "foreign organization reading owner Box" + suffix)
         await verify_environment(a, mixed_placeholders, originals)
         await inline_probe(a, expected=204, operation="inline secret")
         await guest_request(

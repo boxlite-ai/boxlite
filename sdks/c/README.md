@@ -292,6 +292,14 @@ int main() {
         boxlite_runtime_free(runtime);
         return 1;
     }
+    if (boxlite_advanced_options_set_vmm(advanced, "libkrun", &error) != Ok) {
+        fprintf(stderr, "Error %d: %s\n", error.code, error.message);
+        boxlite_error_free(&error);
+        boxlite_advanced_options_free(advanced);
+        boxlite_options_free(opts);
+        boxlite_runtime_free(runtime);
+        return 1;
+    }
     const char* cap_add[] = {"NET_ADMIN"};
     const char* cap_drop[] = {"NET_RAW"};
     if (boxlite_advanced_options_set_capabilities_add(advanced, cap_add, 1) != Ok ||
@@ -552,13 +560,19 @@ Input strings are required and copied before returning. Mount JSON contains
 and `managed_volume` containing the volume id; a mount of one directory of a
 volume also carries `sub_path`.
 
-For a local Box with a custom kernel, pass `"native-vmm,custom-kernel"` to
+For a local Box with a custom kernel, pass `"custom-kernel"` to
 `boxlite_runtime_new_experimental`. Mount states, lazy removal and REST sources follow the
 [CLI contract](../../docs/reference/cli/README.md#boxlite-mount); none of these calls
 starts a Box. Ending a caller's wait does not cancel an admitted operation, and callback
 user data must stay valid until completion is delivered or the runtime is freed.
 
 #### Box Lifecycle
+
+VMM selection lives on `CAdvancedBoxOptions` (local runtime only; REST rejects it):
+`boxlite_advanced_options_set_vmm(advanced, "native", &error)` selects
+`"libkrun"` (default) or `"native"` (`NULL` or `""` resets to default; invalid
+values return `InvalidArgument`). `CBoxInfo.vmm` reports the persisted VMM
+as an owned C string (`NULL` over REST), freed by `boxlite_free_box_info`.
 
 Nested virtualization is a creation option:
 `boxlite_advanced_options_set_nested_virtualization(advanced, 1)` requires runtime
@@ -919,6 +933,11 @@ operations complete asynchronously through `boxlite_runtime_drain()`.
 ### Error Handling
 
 The C SDK introduces structured error handling with error codes and detailed messages.
+
+Async box lifecycle operations (`boxlite_create_box`, `boxlite_get_or_create_box`,
+`boxlite_start_box`, `boxlite_stop_box`, `boxlite_get`, and `boxlite_remove`) catch
+unexpected task panics and enqueue a `BoxliteErrorCode::Internal` error event through
+`boxlite_runtime_drain()` so waiting callbacks always complete instead of hanging.
 
 #### Error Codes
 

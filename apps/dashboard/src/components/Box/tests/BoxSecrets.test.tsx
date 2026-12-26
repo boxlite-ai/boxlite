@@ -1,0 +1,154 @@
+// @vitest-environment jsdom
+/* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { fireEvent, screen } from '@testing-library/dom'
+import { QueryClient, QueryClientProvider, keepPreviousData } from '@tanstack/react-query'
+import { beforeEach, afterEach, it, expect, vi, describe } from 'vitest'
+import { CreateBoxDialog } from '../CreateBoxDialog'
+import { toBoxApiCreateRequest } from '@/lib/cloudBox'
+
+const state = vi.hoisted(() => ({
+  org: 'a',
+  read: true,
+  write: true,
+  admin: false,
+  list: vi.fn(),
+  save: vi.fn(),
+  create: vi.fn(),
+}))
+vi.mock('@/hooks/useApi', () => ({
+  useApi: () => ({ listOrganizationSecrets: state.list, createOrganizationSecret: state.save }),
+}))
+vi.mock('@/hooks/useSelectedOrganization', () => ({
+  useSelectedOrganization: () => ({
+    selectedOrganization: { id: state.org },
+    organizationMembersStatus: 'ready',
+    authenticatedUserOrganizationMember: { isSystemAdmin: state.admin },
+    authenticatedUserHasPermission: (p: string) =>
+      p === 'read:secrets' ? state.read : p === 'write:secrets' && state.write,
+  }),
+}))
+vi.mock('@/hooks/queries/useOrganizationBoxLimitsQuery', () => ({
+  useOrganizationBoxLimitsQuery: () => ({ refetch: vi.fn() }),
+}))
+vi.mock('@/hooks/queries/useVolumesQuery', () => ({ useVolumesQuery: () => ({}) }))
+vi.mock('@/hooks/queries/useImagesQuery', () => ({ useImagesQuery: () => ({}) }))
+vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({}) }))
+vi.mock('@/hooks/queries/useUsagePricesQuery', () => ({ useUsagePricesQuery: () => ({}) }))
+vi.mock('@/hooks/mutations/useCreateBoxMutation', () => ({
+  useCreateBoxMutation: () => ({ mutateAsync: state.create }),
+}))
+vi.mock('react-router-dom', async (original) => ({
+  ...(await original<typeof import('react-router-dom')>()),
+  useNavigate: () => vi.fn(),
+}))
+vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
+let root: Root, client: QueryClient
+function render(open = true) {
+  act(() =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <CreateBoxDialog open={open} onOpenChange={() => {}} />
+      </QueryClientProvider>,
+    ),
+  )
+}
+const click = async (el: HTMLElement) => act(async () => el.click())
+const button = (name: string) => screen.getByRole('button', { name })
+const add = () => click(button('+ Add secret'))
+async function submit() {
+  await click(button('Create Box'))
+  expect(state.create).toHaveBeenCalledOnce()
+  return JSON.parse(JSON.stringify(toBoxApiCreateRequest(state.create.mock.calls[0][0])))
+}
+const first = { id: '1', name: 'alpha', hosts: ['one.test'] }
+beforeEach(() => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  root = createRoot(document.body.appendChild(document.createElement('div')))
+  client = new QueryClient({ defaultOptions: { queries: { placeholderData: keepPreviousData } } })
+  Object.assign(state, { org: 'a', read: true, write: true, admin: false })
+  state.list.mockReset().mockResolvedValue({ secrets: [first] })
+  state.save.mockReset().mockResolvedValue(undefined)
+  state.create.mockReset().mockResolvedValue({ id: 'box' })
+})
+afterEach(() => {
+  act(() => root.unmount())
+  client.clear()
+  document.body.replaceChildren()
+})
+describe('organization secrets in New Box', () => {
+  it('omits the field by default without reading metadata', async () => {
+    render()
+    expect(await submit()).not.toHaveProperty('secrets')
+    expect(state.list).not.toHaveBeenCalled()
+  })
+  it('selects across pages, searches hosts and sends names alone', async () => {
+    state.list.mockResolvedValueOnce({ secrets: [first], next_page_token: 'cursor' }).mockResolvedValueOnce({
+      secrets: [
+        { id: '2', name: 'beta', hosts: ['two.test'] },
+        { id: '3', name: 'unused', hosts: ['three.test'] },
+      ],
+    })
+    render()
+    await add()
+    await click(await screen.findByRole('checkbox', { name: /alpha/ }))
+    await click(button('Load more secrets'))
+    await screen.findByRole('checkbox', { name: /beta/ })
+    expect(state.list).toHaveBeenLastCalledWith('a', 'cursor', expect.any(AbortSignal))
+    act(() => {
+      fireEvent.change(screen.getByLabelText('Search secrets'), { target: { value: 'TWO.TEST' } })
+    })
+    expect(screen.getAllByRole('checkbox')).toHaveLength(1)
+    await click(screen.getByRole('checkbox', { name: /beta/ }))
+    await click(button('Done'))
+    expect((await submit()).secrets).toEqual([{ secret: 'alpha' }, { secret: 'beta' }])
+  })
+  it('allows readers to retry and remove without writing', async () => {
+    state.write = false
+    state.list.mockRejectedValueOnce(new Error('failed'))
+    render()
+    await add()
+    await click(await screen.findByRole('button', { name: 'Retry' }))
+    await click(await screen.findByRole('checkbox', { name: /alpha/ }))
+    expect(screen.queryByText('Create new secret')).toBeNull()
+    await click(button('Done'))
+    await click(button('Remove alpha'))
+    expect(await submit()).not.toHaveProperty('secrets')
+  })
+  it.each(['organization', 'permission', 'close'])('resets selection on %s change', async (reset) => {
+    render()
+    await add()
+    await click(await screen.findByRole('checkbox', { name: /alpha/ }))
+    if (reset === 'organization') state.org = 'b'
+    if (reset === 'permission') state.read = false
+    if (reset === 'close') render(false)
+    render()
+    expect(screen.queryByText('alpha')).toBeNull()
+    expect(await submit()).not.toHaveProperty('secrets')
+  })
+  it('adds a confirmed secret to the current draft after retrying a failed save', async () => {
+    state.admin = true
+    state.read = false
+    state.write = false
+    state.list.mockResolvedValue({ secrets: [] })
+    state.save.mockRejectedValueOnce(new Error('unconfirmed'))
+    render()
+    const name = document.querySelector<HTMLInputElement>('[aria-describedby="create-box-name-hint"]')
+    if (!name) throw new Error('Missing Box name input')
+    act(() => {
+      fireEvent.change(name, { target: { value: 'my-agent' } })
+    })
+    await add()
+    await screen.findByText('No secrets yet.')
+    await click(button('Create new secret'))
+    await click(button('OpenAI'))
+    fireEvent.input(screen.getByLabelText('Secret value'), { target: { value: crypto.randomUUID() } })
+    await click(button('Create secret'))
+    await screen.findByText('Secret creation could not be confirmed.')
+    await click(button('Create secret'))
+    expect(state.save).toHaveBeenCalledTimes(2)
+    expect(button('Remove openai')).toBeTruthy()
+    expect(await submit()).toMatchObject({ name: 'my-agent', secrets: [{ secret: 'openai' }] })
+  })
+})

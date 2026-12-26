@@ -7,12 +7,25 @@ use tokio::sync::oneshot;
 
 const BOX_RESPONSE: &str = r#"{"box_id":"fractional-box","status":"configured","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","image":"alpine","cpus":0.125,"memory_mib":512}"#;
 
-// Keep listening until the production operation finishes, so retries and config
-// probes remain observable instead of failing against an already closed socket.
 async fn create_response(
     status: u16,
     body: &str,
     cpus: Option<f64>,
+    lookup_response: Option<&str>,
+) -> (BoxliteResult<LiteBox>, Vec<(String, Value)>) {
+    let options = BoxOptions {
+        cpus,
+        ..Default::default()
+    };
+    create_with_options(status, body, options, lookup_response).await
+}
+
+// Keep listening until the production operation finishes, so retries and config
+// probes remain observable instead of failing against an already closed socket.
+async fn create_with_options(
+    status: u16,
+    body: &str,
+    options: BoxOptions,
     lookup_response: Option<&str>,
 ) -> (BoxliteResult<LiteBox>, Vec<(String, Value)>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -77,10 +90,6 @@ async fn create_response(
     });
     let runtime =
         BoxliteRuntime::rest(BoxliteRestOptions::new(format!("http://127.0.0.1:{port}"))).unwrap();
-    let options = BoxOptions {
-        cpus,
-        ..Default::default()
-    };
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         if lookup {
             let (b, created) = runtime.get_or_create(options, Some("named".into())).await?;
@@ -103,6 +112,20 @@ async fn create_response(
 }
 
 #[tokio::test]
+async fn max_cpus_is_rejected_before_create_or_lookup() {
+    for lookup in [None, Some("")] {
+        let options = BoxOptions {
+            cpus: Some(0.125),
+            max_cpus: Some(4),
+            ..Default::default()
+        };
+        let (result, requests) = create_with_options(201, BOX_RESPONSE, options, lookup).await;
+        assert!(requests.is_empty(), "unexpected requests: {requests:?}");
+        assert!(matches!(result, Err(BoxliteError::Unsupported(msg)) if msg.contains("max_cpus")));
+    }
+}
+
+#[tokio::test]
 async fn fractional_cpus_posts_once_and_preserves_wire_numbers() {
     for cpus in [None, Some(2.0), Some(0.125), Some(0.126), Some(1.5)] {
         let body = BOX_RESPONSE.replace("0.125", &cpus.unwrap_or(1.0).to_string());
@@ -111,6 +134,7 @@ async fn fractional_cpus_posts_once_and_preserves_wire_numbers() {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].0, "POST /v1/boxes HTTP/1.1");
         let request = &requests[0].1;
+        assert!(request.get("max_cpus").is_none());
         assert!(request.get("cpu_limit").is_none());
         match cpus {
             None => assert!(request.get("cpus").is_none()),
@@ -170,7 +194,10 @@ async fn fractional_cpus_named_reuse_preserves_saved_allocation() {
     for saved_cpus in [2.0, 0.5] {
         let existing = BOX_RESPONSE
             .replace("0.125", &saved_cpus.to_string())
-            .replace("\"status\":", "\"privileged\":false,\"status\":");
+            .replace(
+                "\"status\":",
+                "\"name\":\"named\",\"privileged\":false,\"status\":",
+            );
         for cpus in [Some(1.0), Some(2.0), Some(0.5), Some(1.5), None] {
             let (result, requests) =
                 create_response(201, BOX_RESPONSE, cpus, Some(&existing)).await;

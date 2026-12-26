@@ -27,7 +27,6 @@ import { Popover, PopoverContent, PopoverTrigger } from './ui/popover'
 interface DataTableProps {
   appHostingPermissions?: readonly string[]
   data: ApiKeyList[]
-  loading: boolean
   isLoadingKey: (key: ApiKeyList) => boolean
   onRevoke: (key: ApiKeyList) => void
   onClearFilter?: () => void
@@ -39,22 +38,13 @@ const GRID = 'grid-cols-[minmax(0,1.4fr)_minmax(0,1.6fr)_minmax(150px,1fr)_repea
  * Lists API keys with a confirmation step before calling the owner's revoke handler.
  * Per-key loading state disables revocation while its request is in flight.
  */
-export function ApiKeyTable({
-  data,
-  loading,
-  isLoadingKey,
-  onRevoke,
-  onClearFilter,
-  appHostingPermissions,
-}: DataTableProps) {
+export function ApiKeyTable({ data, isLoadingKey, onRevoke, onClearFilter, appHostingPermissions }: DataTableProps) {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="resource-content scroll-edge">
-        <div className={loading || data.length > 0 ? 'min-w-[720px]' : 'flex flex-1 flex-col'}>
+        <div className={data.length > 0 ? 'min-w-[720px]' : 'flex flex-1 flex-col'}>
           {/* header */}
-          <div
-            className={`${!loading && data.length === 0 ? 'hidden' : 'grid'} ${GRID} resource-list-head flex-none items-center`}
-          >
+          <div className={`${data.length === 0 ? 'hidden' : 'grid'} ${GRID} resource-list-head flex-none items-center`}>
             <span>Name</span>
             <span>Key</span>
             <span>Permissions</span>
@@ -66,13 +56,7 @@ export function ApiKeyTable({
 
           {/* rows */}
           <div className="flex flex-1 flex-col">
-            {loading ? (
-              Array.from({ length: 4 }).map((_, i) => (
-                <div key={i} className={`grid ${GRID} items-center border-b border-border px-[18px] py-3`}>
-                  <div className="h-4 w-3/4 animate-pulse bg-card" />
-                </div>
-              ))
-            ) : data.length === 0 && onClearFilter ? (
+            {data.length === 0 && onClearFilter ? (
               <ResourceFilterEmptyState title="No API keys match your search" onClear={onClearFilter} />
             ) : data.length === 0 ? (
               <ResourceEmptyState
@@ -168,7 +152,7 @@ export function ApiKeyTable({
       </div>
 
       {/* footer */}
-      {(loading || data.length > 0 || onClearFilter) && (
+      {(data.length > 0 || onClearFilter) && (
         <div className="resource-footer shrink-0">
           <span>
             Showing {data.length} key{data.length === 1 ? '' : 's'}

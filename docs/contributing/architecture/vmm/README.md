@@ -4,7 +4,8 @@ BoxLite is replacing libkrun and libkrunfw with a virtualization stack it owns:
 
 - a Rust VMM in two crates, `boxlite-hypervisor` and `boxlite-vmm`, linked into
   `boxlite-shim`;
-- a pinned Linux LTS guest kernel, shipped as a file;
+- a pinned Linux LTS guest kernel, embedded into `boxlite-shim` on Linux x86_64
+  (and overridable via a file path);
 - `boxlite-guest` as the guest's PID 1.
 
 This document is the design the VMM milestones build on
@@ -40,6 +41,140 @@ omitted. `KRUN_USE_THP=1` only takes effect on **Linux x86_64 (non-TEE)** hosts,
 and THP backing depends on the host kernel (on managed hosts, pairing it with
 `transparent_hugepage/defrag=defer` or `never` is recommended).
 
+## Host and engine contracts
+
+The SDK uses a [host handle](../../../../src/boxlite/src/vmm/handle.rs) for each
+libkrun or Native launch. The startup guard and live state share a `VmHandle`.
+Recovery, forced removal and synchronous cleanup use the saved PID and start
+time when available. Legacy PID-only records keep the original process handler.
+A conflicting fingerprint rejects attachment.
+
+Query `VmHandle::engine_capabilities(kind)` before preparing boot resources.
+`VmHandle::start(&controller, spec)` returns after spawn.
+Clone the handle to wait for exit in one task while another calls `stop()`.
+Both handles refer to the same run and share its shutdown state.
+`GuestConnectTask` still checks guest readiness. To reconnect, supply the box
+ID, layout, engine and saved PID record from the same run. The handle checks
+that the box directory, live PID and start time match. A PID alone is
+insufficient. The runtime remains responsible for serializing box lifecycle
+changes. Keep the original handle alive to retain its launcher watchdog.
+Reconnecting by PID record does not transfer that watchdog.
+
+The public `VmmHandler` interface remains available to SDK callers. Synchronous
+cleanup and async `stop()` share the same launcher lock and reap the child
+once. The launcher timeout bounds the wait after SIGTERM before escalation
+to SIGKILL. It does not limit how long another caller can hold the lock.
+
+Cancelling `wait_exit()` leaves the process and its wait status alone. The
+shim's crash file supplies diagnostics but cannot identify a guest shutdown
+or reset, so process exit alone yields `Unknown`. Call `stop()` to terminate
+and reap the shim. A concurrent waiter does not hold the handler lock.
+Reconnected handlers check the original start time before each signal.
+A natural exit still allows cleanup. If the saved PID record cannot be
+verified before the cgroup sweep, `stop()` returns an error and can be retried.
+
+### Running an opt-in engine
+
+The [engine contracts](../../../../src/boxlite/src/vmm/contracts.rs) let an
+adapter register a factory separately from the production shim registry.
+The internal [VmRun](../../../../src/boxlite/src/vmm/lifecycle.rs) is built
+for tests, `krun`, and Linux x86-64 builds with `native`.
+`VmRun::create(spec)` requires exactly one matching registration. Register
+an engine constructor with `inventory` and declare its platform capabilities
+in `EngineCapabilities::for_engine`. The host checks the same boot requirements
+before spawning the shim that `VmRun` checks before calling the factory. Omitted
+CPU and memory values keep their defaults. Explicit zeros are invalid.
+Unsupported root filesystems, nested virtualization requests (including
+checkpoint restore with nested virtualization), checkpoint restore on engines
+or platforms without `EngineCapabilities::checkpoint_restore`, and nonzero
+hotplug reserves fail before creation.
+
+On Linux x86-64, Native accepts a nested cold boot request and checks the
+actual CPU features in the engine. Native reads persisted mount declarations
+at boot and groups shares under one export. Libkrun prepares individual
+exports. Check `hot_mounts` separately for changes to a running VM.
+
+`VmRun` owns the listener for one run and releases it on exit, even when idle.
+
+The shim takes `stop_callback()` before calling `enter()` on the owning thread.
+An engine can give `RunContext` an `Arc<dyn VmControl>` once or skip registration
+for process takeover. Before registration the signal thread falls back to
+SIGTERM. Stop submission is independent of the socket,
+so a failed bind or a blocked request still permits shutdown. Only `run()`
+reports the exit reason or engine error. After exit, new requests cannot
+reach the old engine. Requests already in progress can finish.
+
+`VmHandle` verifies the shim identity again on the connected socket before
+sending a command or directory descriptor. If the path now belongs to a
+replacement shim, the connection closes without sending the request.
+
+`StopRequested` acknowledges the engine's stop request. The host still
+waits for launcher exit and reaps it even if the socket request fails.
+The in-process stop handle remains available while socket dispatch is busy.
+
+The shared listener forwards stop, pause, resume, root disk growth and mount
+operations over the existing `vmm.sock` protocol. Both ends restrict disk
+growth to Linux x86-64 Native and require `native` for live mount changes.
+The caller sets the pause
+deadline. Resume waits up to 15 seconds. Pause and disk growth each give
+the engine 10 seconds, independent of the client deadline. A timeout leaves
+the outcome uncertain.
+
+The shim still calls `create_engine` and `VmmInstance::enter`. The
+[libkrun adapter](../../../../src/boxlite/src/vmm/krun/engine.rs) routes
+creation through `VmRun` after the shim prepares the network endpoint.
+It configures the context once, then calls `krun_start_enter` on the same
+thread. A startup failure retains the hypervisor diagnostic. Libkrun takes
+over the process without registering a `VmControl`. Native registers its
+control object once before entering the VM. `VmRun` owns the listener and
+routes disk and mount requests through the same control object as Stop.
+
+### How the engines stop
+
+`BoxImpl` uses the live SDK session to request `Guest.Shutdown` directly.
+The guest stops commands and containers, records exit codes and syncs its
+filesystems. The SDK allows ten seconds for this step and proceeds with
+process cleanup even if the RPC fails or times out. A guest reply alone
+does not establish that the VM has exited.
+
+After guest shutdown succeeds, engines that declare
+`EngineCapabilities::control_stop` (Native) accept Stop on `vmm.sock`. The host reserves part of the remaining shutdown budget for signals
+and reaping. Without a guest acknowledgment, including synchronous cleanup, the
+host uses SIGTERM so the shim can request a guest flush before stopping the VM.
+The shim can stop its registered control directly even when a device request
+occupies the listener. A detached shim enforces its own exit deadline.
+
+`VmHandle` stops the recorded libkrun launcher without contacting `vmm.sock`.
+Both async stop and synchronous cleanup retain the run identity checks.
+Runtime recovery accepts PID-only records through `VmHandle::attach`.
+Public `reconnect` requires a start time. The SDK owns PID file
+cleanup, persisted Box state, watcher coordination and auto-removal.
+Force removal checks the recorded process identity before cancelling execution
+handles. If that check fails, the caller can still use the existing handle.
+
+The SDK allows two seconds after SIGTERM before escalating to SIGKILL.
+With bubblewrap the recorded PID can be the outer launcher. If the shim
+receives SIGTERM, its signal handler independently allows up to three seconds
+for guest shutdown. If the engine accepts Stop, the shim allows up to five
+more seconds for exit before re-raising SIGTERM. The host and parent watchdog
+keep their own deadlines.
+
+### Boot options and device controls
+
+`InstanceSpec::network()` distinguishes a configured backend, explicit disable
+and default selection. `hotplug_mib` requests extra boot capacity in MiB and
+defaults to zero. `VmHandle::start` rejects nonzero requests until the
+engines support them. Runtime memory targets are absolute MiB totals.
+Missing observations remain unknown. Static capabilities guide preparation.
+The host supports Native root disk growth on Linux x86-64 and directory
+registration with the `native` feature. Confirm growth against the returned
+byte count. Reconcile a lost registration reply by its original 16-byte ID.
+Only `Ok(None)` confirms absence. A missing or refused control socket returns
+`Unavailable`. The shim's mount errors preserve their original errno. Dynamic
+resource changes return `Unsupported` until adapters implement them; full
+memory checkpoints are enabled only for `VmmKind::Native` on Linux x86_64
+builds with the `native` feature (excluding nested virtualization).
+
 ## Scope
 
 - **In scope:**
@@ -58,7 +193,7 @@ and THP backing depends on the host kernel (on managed hosts, pairing it with
 | --- | --- | --- | --- |
 | Minimum macOS | 15, using HVF's in-kernel GICv3 | `hv_gic_create` and `hv_gic_set_spi` exist from macOS 15.0 (`hv_gic.h`), so no HVF or KVM host needs an emulated interrupt controller, and libkrun already prefers the in-kernel GIC wherever the host has it | macOS 12 with a userspace GICv3, which libkrun falls back to below macOS 15 (`libkrun/src/vmm/src/builder.rs:892-894`), at about 3–4 engineer-weeks in M1 |
 | SHARED share | virtio-fs in two stages: a FUSE server core for the SHARED share in M2, full passthrough for user volumes in M3 | Every box mounts the SHARED share, and guest file copy stages through it, so the first box already needs virtio-fs | Moving container layout and file copy off the SHARED share first, which changes the guest agent before the first box boots |
-| Threads | One thread per vCPU, one virtio worker thread for every device, and a poller on the thread that calls `run()` | HVF binds a vCPU to the thread that created it. One worker thread runs every device, as Firecracker and libkrun do, and keeps the threads a per-thread seccomp profile must cover to a fixed few. A slow device, such as a blocking virtio-fs request, stalls the others; the `WorkerRuntime` seam lets per-device threads replace the shared one without changing the transport, the devices or `Vm` if M2 measurements show such stalls | Worker threads per device (Cloud Hypervisor, crosvm), kept behind that seam; an async runtime inside the jailed shim, which complicates per-thread seccomp |
+| Threads | One thread per granted vCPU after boot, one virtio worker thread for every device, and a poller on the thread that calls `run()` | HVF binds a vCPU to the thread that created it. One worker thread runs every device, as Firecracker and libkrun do, and keeps the threads a per-thread seccomp profile must cover to a fixed few. A slow device, such as a blocking virtio-fs request, stalls the others; the `WorkerRuntime` seam lets per-device threads replace the shared one without changing the transport, the devices or `Vm` if M2 measurements show such stalls | Worker threads per device (Cloud Hypervisor, crosvm), kept behind that seam; an async runtime inside the jailed shim, which complicates per-thread seccomp |
 | Guest firmware | None: the VMM writes the kernel and its boot data into guest RAM and starts the boot vCPU at the kernel's entry point, as libkrun, Firecracker and crosvm do | The kernel ships with BoxLite as a file, so firmware and a boot loader would only add a step before it and a second guest program to ship, pin and trust | Firmware boot with edk2 UEFI or Rust Hypervisor Firmware, which cloud-hypervisor offers for disk images that carry their own boot loader (`README.md:114-118`, `:134-137`) and which only user-supplied OS images or Secure Boot would need |
 
 macOS 12–14 keep running boxes on libkrun until M5. When M5 removes libkrun,
@@ -68,7 +203,7 @@ the support matrix in the root `README.md:241` changes from "macOS 12+" to macOS
 
 ```text
 boxlite-shim                    one jailed process per box
-└─ engine adapter (M2)          implements Vmm and VmmInstanceImpl (src/boxlite/src/vmm/engine.rs:51-104)
+└─ Native engine adapter        Native implements Vmm, NativeVmmInstance implements VmInstance
    └─ boxlite_vmm::Vm           new(config), then run() → VmExit or Error
       ├─ vcpuN threads          Vcpu::run → VcpuExit → chipset dispatch → run again
       ├─ virtio-worker thread   every device's virtqueues and host backends: disk, fs, vsock, net, console
@@ -449,11 +584,14 @@ worker slot synchronously.
 ### Threads
 
 - **vCPU threads.**
-  - `run()` spawns one per vCPU, named `vcpuN`. Each creates and configures its
-    vCPU and waits at a start gate until the driver allows guest entry.
-    A spawn or setup failure aborts the gate.
-  - Before each guest entry, a vCPU checks the pause and stop state. It waits
-    on a condition variable while parked.
+  - `run()` starts one worker per possible x86 vCPU. After all vCPUs are
+    configured, surplus workers detach and join before the boot workers can
+    enter the guest.
+  - VM pause keeps the threads alive and waits for attached CPU IDs at their
+    guest-entry checkpoints, where every worker also checks for stop.
+    CPU shrink completes I/O, detaches the
+    affected vCPU, and reclaims its thread. Expansion binds that vCPU to a
+    new thread.
   - When the VM is running, idle vCPUs wait inside the host. KVM's in-kernel
     irqchip waits out `HLT`; with the in-kernel GIC, HVF waits out `WFI` inside
     `hv_vcpu_run` and wakes the vCPU for its vtimer and for SPIs set from any
@@ -486,22 +624,20 @@ worker slot synchronously.
 - **The `run()` thread.**
   - It waits on one `EventLoop` poller for control wakeups, stop requests,
     vCPU outcomes and device failures. During vCPU setup, the same loop
-    processes control requests and retries kicks. The last ready vCPU wakes
-    the poller; the loop checks terminal events and processes pending pause
-    requests before opening the start gate. The `RECHECK` interval is one
-    second, so the mailbox and terminal queue are revisited even if a wakeup
-    is lost.
+    processes control requests and retries kicks. The driver rechecks startup
+    every 10 ms. Once all kick handles are ready and setup finishes,
+    `Lifecycle` processes any pending pause and releases workers to their
+    first checkpoint under one lock. The idle `RECHECK` interval is one
+    second to cover lost wakeups.
   - The poller is `mio`, which uses epoll on Linux and kqueue on macOS and is
     already in `Cargo.lock` through tokio. rust-vmm's event-manager and crosvm's
     `WaitContext` are epoll-only.
-- **Stopping.** The first terminal event decides the outcome. Sending any
-  event sets the stop flag before it queues, so the vCPU that sent it, such as
-  the one that reset the i8042, never enters the guest again; every vCPU
-  checks the flag before each entry. The `run()` thread then:
-  1. kicks and unparks every vCPU;
-  2. joins the vCPU threads;
-  3. shuts down the virtio workers and joins the thread;
-  4. finishes the console and returns.
+- **Stopping** starts when the first terminal event decides the outcome. Sending it
+  sets the stop latch before enqueueing, and every worker checks the latch
+  before guest entry. The `run()` thread handles shutdown in this order.
+  1. Release waiting vCPU workers and kick attached workers.
+  2. Join the vCPU threads, then shut down and join the virtio workers.
+  3. Finish the console and return.
 
 ## VM lifecycle and errors
 
@@ -527,28 +663,34 @@ provides backend-independent runtime controls. External threads use
 `resize_disk()` without holding the VM itself. `StopHandle::stop` uses the
 same stop latch.
 
-`VmStatus` normally moves from `Created` to `Running`. A device-less VM
-can reserve its first pause in `Created`. It keeps that status until
-`run` claims the reservation and enters `Pausing` before releasing the
-vCPU start gate. Every vCPU parks before its first guest entry.
+A snapshot-capable VM can reserve its first pause in `Created`. The driver
+enters `Pausing` before any vCPU enters the guest. Surplus workers detach
+and join before the boot workers reach their first checkpoint.
 
-During execution, `request_pause()` posts a command in a single-slot mailbox.
-The driver accepts it in `Running`, enters `Pausing`, and kicks the vCPUs.
-At `checkpoint`, each vCPU owner dispatches exits from `complete_pending_io`
-until it returns `Ok(IoCompletion::Done)`, then calls `notify_guest_stopped`. A
-terminal exit or error returns immediately without acknowledging the pause. The
-checkpoint also skips acknowledgement if a stop arrived during completion.
-The driver publishes `Paused` after one acknowledgement from each vCPU.
-`resume()` uses the same slot and epoch to reopen guest entry and return to
-`Running`. The mailbox lock serializes admission against concurrent clones. A
-pure poller wake prompts the driver to check the mailbox. Terminal events use
-the same poller and keep their queue priority.
+On x86, `set_online_vcpus()` holds the lifecycle command slot through
+worker handoff and rollback. Another resize returns `VcpuResizeBusy`.
+On a snapshot-capable VM, `request_pause()` returns `InvalidState` while
+the slot is occupied. Request pause after resize to park the attached workers.
+
+At each checkpoint, the worker dispatches pending I/O and calls
+`notify_guest_stopped` before acknowledging. A terminal exit, error or stop
+during completion skips the acknowledgement. After all participating CPU IDs acknowledge that epoch, the driver pauses
+the virtio workers and chipset devices before reporting `Paused`.
+
+`resume()` resumes the chipset and virtio workers before reopening guest entry. A poller wake prompts
+the driver to check the mailbox, and terminal events keep their queue priority.
 
 `request_pause()` posts the request and wakes the driver without waiting.
 `wait_paused(timeout)` observes the reserved, queued, or active epoch and its
-timeout leaves the pause in place.
+timeout leaves the pause in place. `pause(timeout)` combines queueing and
+waiting for one caller: only if `Park` is still unconsumed when timeout handling
+reacquires the lifecycle lock does it cancel that request and advance the
+lifecycle epoch so later requests never reuse the cancelled epoch. Concurrent
+`wait_paused` waiters observing that cancelled epoch return `InvalidState` even
+if a later epoch completes before they reacquire the lock. If the driver has
+already consumed `Park` into `Pausing`, it is left intact.
 
-A stop or terminal event moves the VM to `Stopping`, releases parked vCPUs,
+A stop or terminal event moves the VM to `Stopping`, releases paused workers,
 and wakes pending control calls with `TerminalOutcome`. A stop in `Created`
 lets the first `run` skip vCPU creation and take the usual cleanup path.
 The first terminal event determines the outcome of an active run.
@@ -600,8 +742,8 @@ setup. Its empty disk registry makes `resize_disk()` return `InvalidInput`.
   - `create_engine` reports an engine missing from the build as
     `BoxliteError::Unsupported`, so a shim built without the `native` feature
     fails a native box the same typed way.
-- **SIGTERM.** The shim asks the guest to shut down over gRPC and re-raises
-  the signal to end the process.
+- **SIGTERM.** After the guest flush window the shim calls its registered
+  control directly. See [How the engines stop](#how-the-engines-stop).
 
 ### Snapshot export
 
@@ -609,16 +751,32 @@ setup. Its empty disk registry makes `resize_disk()` return `InvalidInput`.
 paused, snapshot-capable VM on Linux x86_64. While export is pending or active,
 `request_pause`, `resume`, and another `export` are rejected.
 
+For a grant of G out of N vCPUs, the paused and attached workers must both
+cover IDs 0 through G−1. The driver must own a detached descriptor for each
+remaining ID. A mismatch or a failed retirement that closed resizing returns
+`InvalidState` before device capture or file creation.
+
 Legacy devices, reporting balloon, virtio-blk, virtio-console, virtio-net,
-vsock and active virtio-fs support snapshots. Virtio-mem remains unsupported.
+vsock, active virtio-fs and virtio-mem support snapshots.
 
 Pause parks vCPUs after pending I/O, pauses workers and quiesces devices.
 The driver captures device states, then VM platform state. If capture fails,
 the driver releases the slot and returns the error without dispatching vCPU capture.
 
-On success, each vCPU saves its state on its owning thread.
-The driver collects all replies, including failures. It writes platform state,
-device snapshots and ID-ordered vCPU records only if every capture succeeds.
+On success, each paused worker saves its own vCPU. The driver collects all
+replies, including failures. If they all succeed it reads parked descriptors
+in ID order outside the lifecycle lock.
+
+Each CPU uses the same VM clock
+anchor. The driver verifies all N records before writing either file.
+
+```text
+After shrinking from four CPUs to two
+Driver       save devices and clock → request worker state
+Workers 0–1                           save in parallel → reply
+Driver                                                  read CPUs 2–3 → write files
+Restore      configure CPUs 0–3 → park 2–3 → restore IRQ chips and PIT → release 0–1
+```
 
 Following `boxlite-hypervisor`'s capture exclusions, x86 machine state excludes
 nested virtualization, Hyper-V SynIC, and guest-debug state. Pausing stops vCPUs
@@ -627,26 +785,33 @@ capture is non-atomic. PIT restore loses sub-tick phase and can re-arm one-shot
 modes (0, 1, and 4).
 
 The state file has a 32-byte little-endian header with eight-byte magic
-`BXLVMST1` and `u32` version `2`. Remaining fields are `u32` vCPU count, `u64`
-RAM length, and `u64` machine-state length. Postcard encodes the vCPU, platform
-and named device states.
+`BXLVMST1` and a `u32` version. Remaining fields are `u32` capacity N, `u64`
+boot RAM length and `u64` machine-state length. Postcard encodes the vCPU,
+platform and named device states.
+
+Full grants (G = N) use V2 or, with virtio-mem, V3 with a required hotplug
+record. V4 appends an optional hotplug record and a `u8` grant.
+It requires 1 ≤ G < N ≤ 64.
 
 MMIO permits 4096 bytes plus each device's payload bound, including 64 MiB for
 fs. The complete `MachineState` encoding is capped at 32 MiB on write and read.
 Oversized exports fail before creating either file.
 
 The memory file contains raw RAM from offset zero in `ram.ranges()` order,
-skipping `[3 GiB, 4 GiB)`. Its length equals the header's RAM length.
+skipping `[3 GiB, 4 GiB)`. Plugged virtio-mem blocks follow the boot RAM
+in ascending slot and block order.
 
 The driver creates both files exclusively with `create_new` and mode `0600`
 (subject to the process `umask`) and writes them synchronously without
 interruption by stop requests. Relative paths are resolved against the current
 working directory when the export is admitted. The driver handles a stop after
-an in-flight platform `save_state` or file writeout finishes. If stop is requested
-during a vCPU's `save_state`, the driver abandons the capture request so
-`export()` returns `TerminalOutcome` without waiting, but `run()` still waits
-for the vCPU thread to exit. `finish_export` releases the control slot and
-returns `TerminalOutcome` if the VM is terminal. The driver skips `fsync`, and
+an in-flight platform read, parked vCPU read or file writeout finishes.
+
+During worker capture, a stop lets the driver abandon outstanding replies.
+`finish_export` releases the control slot and returns `TerminalOutcome` if the
+VM is terminal. `run()` still waits for the workers to exit.
+
+The driver skips `fsync`, and
 dropping the files ignores delayed `close(2)` errors. `Ok(())` provides no
 guarantee of power-loss durability.
 
@@ -660,13 +825,28 @@ by exporting into a temporary directory and atomically renaming it on success.
 
 On Linux x86_64,
 `Vm::from_state(state_path, memory_path, config: RestoreConfig, console)` opens
-the two files produced by `VmControl::export`. It validates the v2 header,
+the two files produced by `VmControl::export`. It validates the header, grant,
 vCPU and IRQ chip order, device configuration, RAM layout, and KVM GPA limit.
 Each file must end at its declared payload boundary.
 
-The constructor loads RAM into anonymous mappings, creates the host VM,
-registers RAM, and restores devices with worker dispatch paused.
-A successful import returns a VM in `Created`.
+The constructor checks that `memory_path` is a regular file matching the
+header's `ram_len` plus the plugged blocks. It reads those blocks into
+anonymous memory and maps boot RAM from the read-only file with `MAP_PRIVATE`
+(`PROT_READ | PROT_WRITE`). Restored VMs share clean pages on demand and
+isolate writes through copy-on-write.
+
+The constructor creates the host VM, registers RAM, and restores
+devices with worker dispatch paused. A successful import returns a VM in
+`Created`.
+
+Because the mapping is demand-paged rather than pre-read, underlying I/O errors
+on later page faults occur at access time instead of being returned by
+`Vm::from_state`. The backing snapshot memory inode must not be modified in
+place or truncated while any restored VM or any retained guest memory mapping
+remains live in the process address space—for example, when `unmap` fails or
+virtio worker shutdown times out and `Vm::drop` returns early—(remove with
+`unlink`, replace with `rename`), otherwise unfaulted reads may observe
+corrupted data or raise `SIGBUS`.
 
 `RestoreConfig.filesystem` supplies the boot `FsConfig` tag, share names and
 read-only policy. Roots open with the boot flags into `Fs::restoring`, which
@@ -682,7 +862,8 @@ configuration lists them as shares too.
    starts the vCPU threads.
 2. Each vCPU owner creates its vCPU, calls `restore_state` with the saved CPU
    state, and calls `notify_guest_stopped` to notify the guest clock. It then
-   waits at the start gate.
+   waits for release if granted. The driver joins other owners after they
+   detach their CPUs and exit.
 3. The driver handles queued terminal events first. Once every vCPU is ready,
    if the stop latch is clear, the driver calls `restore_after_vcpus` to restore
    the IRQ chips and PIT. The driver resumes devices and workers before opening
@@ -700,30 +881,47 @@ exercise the same restore paths under coverage.
 
 ### Where the engine plugs in (M2)
 
-- **Engine choice.** The `native-vmm` experimental token gates
-  `AdvancedBoxOptions.engine` (`src/boxlite/src/runtime/advanced_options.rs`),
-  which `init_box_variables` and `provision_box` persist as
-  `BoxConfig.engine_kind` (`src/boxlite/src/litebox/config.rs:44`);
-  `vmm_spawn.rs` reads it into the `InstanceSpec` and the `ShimController`.
-  `get_or_create` refuses a box on another engine, and the REST runtime and
-  untrusted imports reject the option like `nested_virtualization`.
+- **VMM choice.** `AdvancedBoxOptions.vmm` (`Option<VmmKind>` in
+  `src/boxlite/src/runtime/advanced_options.rs`, with serde alias `"engine"` for
+  legacy persisted records) selects `libkrun` (default) or `native` on the local
+  runtime across Rust, CLI (`--vmm`), and local SDKs. `init_box_variables` and
+  `provision_box` persist it as `BoxConfig.engine_kind`
+  (`src/boxlite/src/litebox/config.rs:44`), and `vmm_spawn.rs` reads it into
+  the `InstanceSpec` and `ShimController`. `get_or_create` refuses cross-VMM
+  reuse, `BoxInfo.vmm` reports the persisted VMM locally (`None` over REST), and
+  both `RestRuntime` and untrusted REST archive imports reject `advanced.vmm`.
 - **The native adapter** (`src/boxlite/src/vmm/native/`, Linux x86_64, feature
   `native`, registered through `inventory` like `krun/`) is strict like libkrun:
-  a request it cannot serve fails `create` with `Unsupported` (no kernel, a
-  non-ELF kernel, a virtio-fs root). It converts filesystem
+  a request it cannot serve fails `create` with `Unsupported` (on cold boot,
+  a non-ELF kernel; a disk guest rootfs; a virtio-fs root; datagram network
+  backends; or nested virtualization on restore). It converts filesystem
   shares, the Linux gvproxy endpoint and host Unix RPC/ready sockets into device
-  configuration. It takes its kernel from `InstanceSpec.kernel`, preserves disk
-  attach order (`vda` container, `vdb` guest root), and defaults to `console=hvc0`.
+  configuration. On Linux x86_64, `boxlite-shim` embeds both the pinned ELF64
+  guest kernel (sourced from `VMM_KERNEL` or `target/vmm/boot/x86_64/vmlinux`)
+  and the uncompressed `newc` cpio initramfs directly into its `.rodata` section
+  at compile time via `include_bytes!`; neither asset is emitted as a sidecar
+  file in `runtime/` or `shim_cache`, and neither is duplicated into
+  `libboxlite`. `EngineCapabilities` advertises `builtin_kernel` and
+  `builtin_initramfs` as `true` for Native on Linux x86_64 while keeping Libkrun
+  unchanged (`builtin_initramfs: false`). On cold boot, when
+  `InstanceSpec.kernel` (`advanced.kernel`) is unset, the adapter uses the
+  embedded kernel, and an explicit `advanced.kernel` always overrides it. It
+  attaches only the `vda` container disk, rejects disk-backed
+  `InstanceSpec.guest_rootfs`, and defaults to `console=hvc0`. It always boots
+  from the embedded initramfs (overridable by `kernel.initramfs`) via `rdinit=`
+  (omitted when a custom `kernel.initramfs` is supplied without an explicit
+  `rdinit=`), and the runtime init pipeline skips guest rootfs preparation for
+  native boxes.
   The single filesystem device exports logical shares below its aggregate root;
   matching mount instructions are sent only for the native engine.
 - **Runtime control.** The host-only `vmm.sock` serves HTTP/1.1 over a serial
   control thread (`src/boxlite/src/vmm/vmm_socket.rs`, exported across Unix hosts
   from `src/boxlite/src/vmm/mod.rs`). Server-side listener binding (`0o600`
   owner-only permissions via `fchmodat`), accept-loop backoff, per-connection
-  read/server timeouts, and HTTP dispatch (`serve`, `serve_connections`,
+  read/server timeouts, and HTTP dispatch (`serve_until`, `serve_connections`,
   `answer_with_shutdown`, `check_request`, `handle_http`) validate each request
-  before invoking the shim handler; the macOS production shim does not yet wire
-  `serve` (deferred to a follow-up PR). `src/boxlite/src/vmm/vmm_socket/transport.rs`
+  before invoking the shim handler. Libkrun runs without a control listener
+  on both Linux and macOS. `src/boxlite/src/vmm/vmm_socket/transport.rs`
   provides the cross-platform Unix-domain transport: both Linux and macOS share
   the `O_NONBLOCK` + `MSG_DONTWAIT` + Tokio readiness/deadline non-blocking path
   after connect/accept, while Linux uses `SO_SNDTIMEO` connect, `SOCK_CLOEXEC`,
@@ -739,18 +937,23 @@ exercise the same restore paths under coverage.
   `POST /v1/mount-control` accepts [directory delivery](../../../../src/vmm/README.md#host-directory-delivery)
   operations, with a directory descriptor attached when registering a mount.
   `POST /v1/vm-control` uses the route as its only version. Each request is a
-  unit `VmCommand` (`Pause`, `Save`, or `Resume`) tagged by `op`, and each
-  reply is a unit `VmReply` (`Paused`, `Saved`, or `Resumed`) tagged by
+  unit `VmCommand` (`Pause`, `Save`, `Resume`, or `Stop`) tagged by `op`, and each
+  reply is a unit `VmReply` (`Paused`, `Saved`, `Resumed`, or `StopRequested`) tagged by
   `status`, with no host paths, file descriptors, or unknown fields.
   `answer_with_shutdown` starts a fresh `CHECKPOINT_WRITE_TIMEOUT` write window
   once execution finishes and, on `ControlError::ShimShutdown`, flushes an HTTP
   500 `ControlError::Failed` reply before terminating the shim process. On the
   client side,
-  `vmm_socket::exchange` uses `exchange_blocking_http` to send `ControlOp`
+  `vmm_socket::exchange` and `exchange_for_run` use `exchange_blocking_http` to send `ControlOp`
   requests with a whole-exchange deadline across Unix platforms. The
   `vmm_socket::request` wrapper is compiled only for tests.
-  `vmm/native/engine.rs` returns `ControlError::Unsupported` for
-  VM commands and `mount_control/registry.rs` returns `EOPNOTSUPP`.
+  The dispatcher routes Stop, Pause and Resume to the registered Native control
+  (`NativeControl::status` also reports the live `VmStatus`). `VmCommand::Save`
+  is wired through `capture_checkpoint()` to `VmControl::save_checkpoint()`,
+  while `EngineCapabilities::{checkpoint_export, checkpoint_restore}` and
+  `memory_checkpoint_platform()` are enabled only for `VmmKind::Native` on
+  Linux x86_64 builds with the `native` feature (`"linux-x86_64-kvm"`). Mount
+  and resize requests are admitted independently at both ends of the socket.
 
   The `box.sock` listener forwards guest RPCs, including Mount and Detach.
 - **Runtime resize.** `LiteBox::resize` confirms the requested device size,
@@ -773,15 +976,18 @@ exercise the same restore paths under coverage.
 
 ```text
 Installed shim + libkrunfw → content digest → <home>/shims/<digest>/
-                                                  ├─ read-only → Box A shim
-                                                  └─ read-only → Box B shim
+                                               ├─ read-only → Box A shim
+                                               └─ read-only → Box B shim
 ```
 
 The cache hashes filenames, lengths, and contents in filename order. The
 runtime can reuse a digest in-process when source file metadata matches and the
 timestamps were stable before hashing. A cold start copies into a staging
 directory and renames it into place after writing the completion stamp. Boxes
-using the same shim and firmware share one published directory.
+using the same shim and firmware share one published directory; on Linux x86_64,
+the embedded Native VMM kernel and initramfs live in `boxlite-shim`'s `.rodata`
+and are therefore covered by the shim binary's digest without separate sidecar
+files.
 
 - **Inline hot path.** `ShimController::start` calls `stage_shim_async`,
   which first runs `try_stage_shim_cached` inline on the caller thread without
@@ -814,11 +1020,11 @@ from the new VMM.
 
 | Item | libkrun today | New VMM | Milestone |
 | --- | --- | --- | --- |
-| Kernel | libkrunfw: Linux 6.12 with 32 patches, loaded as a shared library | a pinned LTS kernel file with BoxLite's config: `Image` on arm64; `bzImage` or ELF `vmlinux` on x86_64; the native engine takes it from `advanced.kernel` until the runtime bundles it | M1 |
+| Kernel | libkrunfw: Linux 6.12 with 32 patches, loaded as a shared library | a pinned LTS kernel file with BoxLite's config: `Image` on arm64; `bzImage` or ELF `vmlinux` on x86_64. On Linux x86_64, `boxlite-shim` embeds the pinned ELF64 kernel directly into `.rodata` via `include_bytes!` (no sidecar file in `runtime/` or `shim_cache`, not duplicated into `libboxlite`; `EngineCapabilities.builtin_kernel` is `true`), and `advanced.kernel` explicitly overrides it | M1 |
 | PID 1 | `init.krun`, which starts the agent as its child | `boxlite-guest` | M2 |
-| Root filesystem | a throwaway virtio-fs root; `init.krun` then mounts `/dev/vdb` | the kernel mounts `/dev/vdb` (ext4) read-only, and the disk reports itself read-only | M2 |
-| Command line | libkrun's defaults (`libkrun/src/vmm/src/vmm_config/kernel_cmdline.rs:7-11`), `init=/init.krun` and `KRUN_*` variables | `console=hvc0 root=/dev/vdb ro panic=-1 reboot=k init=/boxlite/bin/boxlite-guest`, then the agent's environment as quoted `"KEY=value"` parameters (an entry holding `"` is skipped), then `-- --listen vsock://2695 --notify vsock://2696`; on x86_64, one `virtio_mmio.device=` per device at the front | M2 |
-| Disks | `vda` is the container disk (qcow2, read-write) and `vdb` the guest root (raw, read-only); names follow attach order | unchanged | M2 |
+| Root filesystem | a throwaway virtio-fs root; `init.krun` then mounts `/dev/vdb` | uncompressed `newc` cpio initramfs embedded directly into `boxlite-shim`'s `.rodata` via `include_bytes!` on Linux x86_64 (`InstanceSpec.guest_rootfs` is `None`, `EngineCapabilities.builtin_initramfs` is `true`, `disk_rootfs` is `false`, no sidecar file in `runtime/` or `shim_cache`, not duplicated into `libboxlite`, overridable via `kernel.initramfs`; promoted from initial rootfs and remounted read-only by `boxlite-guest`) | M2 |
+| Command line | libkrun's defaults (`libkrun/src/vmm/src/vmm_config/kernel_cmdline.rs:7-11`), `init=/init.krun` and `KRUN_*` variables | `console=hvc0 panic=-1 reboot=k quiet no_timer_check 8250.nr_uarts=0 clocksource=kvm-clock page_reporting.page_reporting_order=6` (256 KiB balloon free-page reporting order so fragmented blocks freed by `free_initrd_mem()` are reclaimed; per Linux `mm/page_reporting.c`, `PAGE_REPORTING_CAPACITY (32) << order` puts the expected zone watermark at 8 MiB vs. 128 MiB at order 10) with `rdinit=/boxlite/bin/boxlite-guest` (omitted when a custom `kernel.initramfs` is supplied or custom cmdline sets `rdinit=`), then the agent's environment as quoted `"KEY=value"` parameters (entries with an empty key, `=` in the key, or `"` are skipped, and `rdinit` is filtered), then `-- --listen vsock://2695 --notify vsock://2696`; on x86_64, one `virtio_mmio.device=` per device at the front | M2 |
+| Disks | `vda` is the container disk (qcow2, read-write) and `vdb` the guest root (raw, read-only); names follow attach order | `vda` container disk (qcow2, read-write); no guest root disk | M2 |
 | virtio-fs | one device per share: `BoxLiteShared` (read-write) and one per volume | one device, with each share as an export under it | M2 (SHARED), M3 (volumes) |
 | vsock | guest CID 3; host `box.sock` to guest port 2695 for gRPC, guest to host port 2696 as the ready signal (`src/shared/src/constants.rs:20-26`) | unchanged | M2 |
 | Network | virtio-net to gvproxy in the shim (a stream socket with 4-byte length prefixes on Linux, datagrams with the `VFKT` handshake on macOS), with 192.168.127.2/24 set by the agent | unchanged; no TSI | M2 |
@@ -854,6 +1060,10 @@ As PID 1, `boxlite-guest` takes on these duties in M2:
     (`src/boxlite/src/litebox/init/tasks/guest_entrypoint.rs:36-41`).
   - It also caps the number of boot environment entries: 32 under libkrunfw's
     `CONFIG_INIT_ENV_ARG_LIMIT`.
+  - Non-ASCII or oversized boot environment entries are skipped from the kernel
+    command line with character-boundary-safe redaction in warning logs
+    (`src/boxlite/src/litebox/init/tasks/guest_entrypoint.rs`), while the full
+    container environment still arrives over gRPC.
   - Everything else keeps arriving over gRPC.
 
 These three boot/runtime integration patch groups come from BoxLite's pinned
@@ -928,9 +1138,10 @@ The kernel then boots itself (Linux v6.12):
    `:1580`). The virtio-mmio probe reads each device's magic value and ID
    (`drivers/virtio/virtio_mmio.c:640`, `:656`), and each read is an MMIO exit
    to the VMM's device.
-4. **Root and init.** `prepare_namespace` mounts `/dev/vdb` read-only as `/`
-   (`init/main.c:1593`, `init/do_mounts.c:60-69`), and `kernel_init` executes
-   the `init=` program as PID 1 (`init/main.c:594-605`, `:1509`).
+4. **Root and init.** The native VMM boots from an initramfs root: the kernel
+   unpacks the initramfs into rootfs and `kernel_init` executes the `rdinit=`
+   program as PID 1 (`init/main.c:594-605`, `:1509`), which promotes `/` and
+   remounts both the initial and promoted rootfs mounts read-only.
 5. **Agent.** `boxlite-guest` applies its sysctl hardening and forks its zygote
    before any thread (`src/guest/src/main.rs:106-120`). It then serves gRPC on
    vsock port 2695, connects to port 2696 to report ready, and waits for
@@ -945,8 +1156,10 @@ The kernel then boots itself (Linux v6.12):
   - The jailed shim still needs access to the new host directory, for example
     as a descriptor passed from the runtime.
 - **M7, dynamic resources.**
-  - `vcpu_count` at boot is the maximum. The guest brings CPUs online and
-    offline: PSCI `CPU_ON` and `CPU_OFF` on arm64, INIT and SIPI on x86_64.
+  - `max_vcpus` defines possible CPUs at boot. Once startup settles, the host
+    keeps a thread for each granted vCPU ([#2885](https://github.com/boxlite-ai/boxlite/issues/2885)).
+    The guest brings CPUs online and offline: PSCI `CPU_ON` and `CPU_OFF` on
+    arm64, INIT and SIPI on x86_64.
   - A hotplug region directly above RAM is reserved at boot. virtio-mem adds
     and removes blocks in it with `map_memory` and `unmap_memory`.
 - **M8, memory snapshots.**
@@ -996,31 +1209,128 @@ and the shim controller:
 
 - **Stable engine IDs and fail-closed capability gate:** `VmmKind::as_checkpoint_engine_id()`
   maps each engine to a stable lowercase metadata identifier (`"libkrun"`,
-  `"firecracker"`, `"native"`). `VmmKind::memory_checkpoint_platform()` and
-  `VmmKind::validate_memory_checkpoint()` separate *metadata compatibility* from
-  *runtime enablement*: until an engine's checkpoint capture/restore wiring is
-  landed and enabled, `memory_checkpoint_platform()` returns `None` (fail-closed)
-  for all engines so export/restore requests fail with `BoxliteError::Unsupported`
-  rather than silently proceeding.
+  `"firecracker"`, `"native"`). `EngineCapabilities::{checkpoint_export, checkpoint_restore}`
+  are `true` and `VmmKind::memory_checkpoint_platform()` returns
+  `Some("linux-x86_64-kvm")` only for `VmmKind::Native` on Linux x86_64 builds
+  with the `native` feature; all other engines and platforms stay `false`/`None`
+  so requests fail closed with `BoxliteError::Unsupported`.
+  `VmmKind::validate_memory_checkpoint()` and
+  `InstanceSpec::validate_capabilities()` also reject
+  `nested_virtualization = true` for both export and restore.
 - **Per-box checkpoint staging layout and path derivation:** `BoxFilesystemLayout::checkpoint_dir()`
   and `checkpoint_dir_for()` (`src/boxlite/src/runtime/layout.rs`) define the
-  per-box `checkpoint/` staging directory. `vmm::checkpoint::resolve_vmm_paths()`
-  derives `VmmRuntimePaths` (`vmm_socket_path`, `box_tmp_dir`,
-  `container_disk_path` from `vda`, and `guest_rootfs_path` from `vdb` with
-  fallback to `Strategy::Disk`) from an `InstanceSpec`.
+  per-box `checkpoint/` staging directory, while `BoxFilesystemLayout::prepare()`
+  enforces `0o700` permissions on `box/tmp` via an `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`
+  descriptor. `vmm::checkpoint::resolve_vmm_paths()` derives the control socket
+  and per-box tmp directory, `vmm::checkpoint::checkpoint_capture_dir()`
+  resolves the fixed single-slot capture directory `{box_tmp_dir}/checkpoint`,
+  and `vmm::checkpoint::checkpoint_capture_files()` resolves the dual-file pair
+  (`{box_tmp_dir}/checkpoint/state` and `{box_tmp_dir}/checkpoint/memory`).
+  The Runtime owns box-level lifecycle orchestration, the launch disk set, and
+  the [archive transaction](../../../concepts/storage.md).
+- **Dual-file contract and seccomp-safe atomic capture:** `CheckpointTarget`
+  and `CheckpointFiles` both carry `{ state_path, memory_path }` pairs. Each
+  Native backend owns its pause/save/resume state machine, concurrency
+  exclusion, and terminal shutdown signaling.
+  `vmm::checkpoint::capture_checkpoint()` provides a stateless atomic
+  directory-slot capture helper that validates `box/tmp` via
+  `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` (owned by the current effective UID, no
+  `0o022` write bits), rejects symlinked slot, temporary, or backup paths, sets
+  `SIGXFSZ` to `SIG_IGN` so file-size limits surface as write errors, creates a
+  private `0o700` `{box_tmp_dir}/.checkpoint.tmp/` directory, verifies both
+  `state` and `memory` outputs are regular non-symlink files, and publishes
+  `{box_tmp_dir}/checkpoint/` atomically (swapping through `.checkpoint.old` on
+  directory replacement and preserving the existing slot on failure). On Linux
+  it uses `SYS_renameat2`, `mkdirat`, and `unlinkat(..., AT_REMOVEDIR)` so it
+  stays within the shim's seccomp allowlist.
+- **Native save wiring and disconnect guards:**
+  `NativeControl::save_checkpoint()` delegates to `boxlite_vmm::VmControl::export()`.
+  `VmRun` threads `resolve_vmm_paths()?.box_tmp_dir` through `Controls::register()`
+  and `serve_control()`, and `dispatch.rs` routes `VmCommand::Save` through
+  `capture_checkpoint(&box_tmp_dir, ..., peer_closed)`.
+  Before dispatching `ControlOp::Vm`, `vmm_socket.rs` checks `peer_closed()` and
+  drops stale commands if the client has disconnected (including an expired
+  compensating `Resume` queued past the client deadline, avoiding late state
+  mutation behind the Runtime `Paused` fence); `capture_checkpoint()` checks
+  `peer_closed()` again right before `publish_capture_dir()` so a disconnected
+  client aborts publication and cleans up `.checkpoint.tmp/`. On Linux x86_64
+  and macOS, `peer_closed()` uses non-blocking `poll(2)` checking
+  `POLLHUP | POLLERR | POLLNVAL` (`events = POLLOUT` on macOS so XNU reports
+  `POLLHUP` on full disconnects; `events = 0` on Linux; `ppoll(2)` is outside
+  the VMM seccomp allowlist) so half-closed writers (`SHUT_WR`) still waiting
+  for a reply are preserved; Linux aarch64 falls back to a zero-length
+  `sendmsg(2)`.
+- **Control error mapping and pause-timeout cancellation:**
+  `boxlite_vmm::VmControl::pause(timeout)` cancels only an unconsumed
+  `Command::Park(epoch)` on timeout, advancing `state.epoch` and marking
+  concurrent `wait_paused` waiters for that epoch as cancelled (`InvalidState`)
+  without disturbing an active `Pausing`/`Paused` transition; passive
+  `wait_paused(timeout)` leaves the request queued. `ControlError` preserves
+  `InvalidState` (HTTP `409 Conflict` -> `BoxliteError::InvalidState`) and
+  `TimedOut` (HTTP `504 Gateway Timeout`). `VmHandle` maps `TimedOut` back to
+  `io::ErrorKind::TimedOut`, while `litebox::checkpoint` maps `InvalidState` to
+  `BoxliteError::InvalidState` and `TimedOut` to `BoxliteError::Engine`.
+  `map_control_error()` maps `ControlReason::NestedVirtualization` to
+  `VmmError::Unsupported`.
+- **Runtime export guards and `Paused` fence:** Before sending `Pause`,
+  `capture_full_checkpoint_with_platform()` checks `vm.list_mounts()`: non-empty
+  active hot mounts are rejected with `BoxliteError::Unsupported`,
+  `VmmError::Unsupported` and empty results proceed, and any other error fails
+  closed. In `litebox::checkpoint::pause()`, only `Unsupported` and
+  `InvalidInput` disarm `ResumeGuard`; `Failed`, `TimedOut`, and `InvalidState`
+  keep it armed so ambiguous pauses attempt `Resume`. `ResumeGuard` tracks a
+  three-state machine (`Pending` / `Failed` / `Done`) and verifies
+  `VmReply::Resumed`: an explicit `Resume` transitions to `Failed` before
+  sending so a failure or panic never triggers a duplicate `Resume` in `Drop`,
+  while still cleaning `tmp/checkpoint` best-effort. When `Resume` fails
+  (including after a `Save` timeout), `capture_full_checkpoint_with_platform()`
+  leaves the VM alive without sending `Stop` and, while holding disk and
+  lifecycle admission, fences both in-memory and DB state to `BoxStatus::Paused`
+  (retaining the in-memory fence if DB persistence fails) until explicit
+  `stop()` cleans up the box.
 - **`InstanceSpec.checkpoint_restore` and shim RO forwarding:**
-  `InstanceSpec.checkpoint_restore: Option<PathBuf>` (`#[serde(default)]`)
-  carries an optional saved vmstate file path from the host launcher into
-  `boxlite-shim` via `build_serializable_config()`. `ShimController::start()`
+  `InstanceSpec.checkpoint_restore: Option<CheckpointFiles>` (`#[serde(default)]`)
+  carries optional saved `state` and `memory` file paths from the host launcher
+  into `boxlite-shim` via `build_serializable_config()`.
+- **Restore delivery:** `VmHandle::start_restore()` accepts a synchronous
+  `BeforeWrite` callback executed after child spawn and `shim.pid` creation but
+  before the first config byte is written to stdin. `ShimController` always
+  requires a supplied permit (`permit.is_none()` fails closed with
+  `BoxliteError::Unsupported`). When `jailer_enabled` is true, restore calls
+  `jailer::verify_jailed_restore_ready()` to require Linux cgroup v2 and an
+  absent or empty per-box `cgroup.procs` (non-Linux / cgroup v1 return
+  `Unsupported`, live PIDs return `InvalidState`, unreadable or non-directory
+  cgroup paths return `Engine`), and `ShimSpawner::spawn_with_permit()` passes
+  `require_cgroup = true` to `jail.prepare_async()` so an unavailable Linux
+  sandbox, non-`bwrap_only` composite sandbox, or cgroup v2 setup failure fails
+  closed instead of degrading without a cgroup. On `stop()` of a
+  `Paused` jailed Linux box, `BoxImpl::stop_inner()` calls
+  `jailer::reap_box_and_verify_empty()` and refuses to commit `Stopped` until
+  `cgroup.procs` drains empty within the stop deadline. If the permit returns an
+  error, `ChildGuard` kills and reaps the child before any config is delivered.
+  `ShimController::start()`
   enforces `VmmKind::validate_memory_checkpoint("restore", config.nested_virtualization)`
   before spawning the shim so unsupported/unenabled engines fail closed with
-  `BoxliteError::Unsupported`, and engines that do not support checkpoint
-  restore (such as `Native`) also reject `checkpoint_restore.is_some()` in
-  `unsupported_requests()`. When `checkpoint_restore` is enabled and set,
-  `ShimController` collects the vmstate path and any read-only `BlockDevice`
-  paths via `collect_extra_ro_paths()` and passes them to
+  `BoxliteError::Unsupported`. Other engines without checkpoint restore continue
+  to reject `checkpoint_restore.is_some()` in `unsupported_requests()`. When
+  `checkpoint_restore` is enabled and set, `ShimController` collects both
+  `state_path` and `memory_path` plus any read-only `BlockDevice` paths via
+  `collect_extra_ro_paths()` and passes them to
   `ShimSpawner::with_extra_ro_paths()`, which grants deduplicated read-only
   `PathAccess` entries in the shim sandbox without widening cold-boot boxes.
+- **Native restore wiring:** `NativeVmmInstance` (`src/boxlite/src/vmm/native/engine.rs`)
+  distinguishes cold boot (`Boot(VmConfig)` -> `Vm::new`) from snapshot restore
+  (`Restore { files, config }` -> `Vm::from_state`), sharing device mapping
+  helpers (`build_disks`, `build_filesystem`, `build_vsock`, `build_network`),
+  console sink setup, `mounts` registry creation, `NativeControl`
+  registration, and `VmExit` translation. In restore mode,
+  `unsupported_requests()` drops the `advanced.kernel` requirement while keeping
+  the disk rootfs and non-datagram network checks and rejecting
+  `nested_virtualization`. `build_restore_config()` sets
+  `RestoreConfig::rebind_fs_roots = true` only when `fs_shares` is non-empty and
+  every share tag equals `boxlite_shared::constants::mount_tags::SHARED`
+  (`"BoxLiteShared"`); empty share lists or any user volume share keep
+  `rebind_fs_roots = false` so strict `(dev, ino)` verification remains active.
 
 ## References
 

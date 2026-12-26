@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import shutil
@@ -43,7 +44,10 @@ if _raw_python and "/" not in _raw_python:
         raise SystemExit(str(error)) from error
 
 PORTS = dict(API=3300, RUNNER=38080, PROXY=34000, REGISTRY_PROXY=34100,
-             POSTGRES=35432, REDIS=36379, REGISTRY=35000, RAUTHY=35556, RUSTFS=39000)
+             POSTGRES=35432, REDIS=36379, REGISTRY=35000, RAUTHY=35556, RUSTFS=39000,
+             GCS=34444)
+# Checkpoint archives are written to this bucket of the local fake Cloud Storage.
+CHECKPOINT_BUCKET = "boxlite-e2e-checkpoints"
 # Rauthy builds its issuer from PUB_URL, so the API and browser use this host.
 ISSUER = f"http://localhost:{PORTS['RAUTHY']}/auth/v1"
 CREDENTIALS = ("ADMIN_KEY", "RUNNER_KEY", "PROXY_KEY", "POSTGRES_PASSWORD",
@@ -150,6 +154,11 @@ def base_env():
         "AWS_REGION": "us-east-1", "AWS_ACCESS_KEY_ID": "e2eadmin",
         "AWS_SECRET_ACCESS_KEY": credentials["RUSTFS_PASSWORD"], "AWS_DEFAULT_BUCKET": "boxlite",
         "VOLUME_STORAGE_BACKEND": "s3",
+        # Managed checkpoints, as a deployed stage configures them: the API allows
+        # capture and the runner uploads to the fake Cloud Storage's bucket.
+        "CHECKPOINTS_ENABLED": "true",
+        "CHECKPOINT_ARCHIVE_PREFIX": f"gs://{CHECKPOINT_BUCKET}/checkpoints/",
+        "STORAGE_EMULATOR_HOST": endpoint("GCS"),
         "BOXLITE_E2E_API_URL": api, "BOXLITE_E2E_ADMIN_KEY": credentials["ADMIN_KEY"],
         "BOXLITE_E2E_API_KEY": credentials["ADMIN_KEY"],
         "BOXLITE_REST_URL": api, "BOXLITE_HOME": str(STATE / "client-home"),
@@ -243,6 +252,7 @@ def write_files():
         "REGISTRY_IMAGE": DEPENDENCIES["images"]["registry"],
         "RAUTHY_IMAGE": DEPENDENCIES["images"]["rauthy"],
         "RUSTFS_IMAGE": DEPENDENCIES["images"]["rustfs"],
+        "GCS_IMAGE": DEPENDENCIES["images"]["gcs"],
         "RAUTHY_CONFIG_DIR": str(ROOT / "apps/rauthy"),
         **{f"{name}_PORT": str(port) for name, port in PORTS.items()},
     }
@@ -297,9 +307,12 @@ def input_digest(env, *, dependencies=False):
             digest.update(b"\0")
 
     scan(ROOT)
+    # systemd gives each service invocation its own INVOCATION_ID, JOURNAL_STREAM
+    # and SYSTEMD_EXEC_PID; they identify the caller, not the stack's inputs.
     ignored = {"FILTER", "E2E_ARGS", "MAKEFLAGS", "MFLAGS", "MAKELEVEL",
                "TMPDIR", "TMP", "TEMP", "TEMPDIR", "NIX_BUILD_TOP", "SHLVL", "_",
-               "PWD", "OLDPWD", "TERM", "COLUMNS", "LINES"}
+               "PWD", "OLDPWD", "TERM", "COLUMNS", "LINES",
+               "INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID"}
     digest.update(json.dumps({key: value for key, value in env.items()
                               if key not in ignored and not key.startswith("DELTA_")},
                              sort_keys=True).encode())
@@ -534,6 +547,62 @@ def prune_box_dirs(dirs=None):
     return removed
 
 
+VOLUME_MOUNT = re.compile(r"^/tmp/boxlite-volume-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+
+
+def process_environ(pid):
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return {}
+    return dict(part.split(b"=", 1) for part in raw.split(b"\0") if b"=" in part)
+
+
+def owned_volume_mounts(mounts, environ=process_environ, argv=_argv, home=None, pids=None):
+    """This instance's mount tools: {mount point: pid} for the points in `mounts`.
+
+    A mount tool inherits the runner's BOXLITE_HOME_DIR, which is what keeps
+    another checkout's live stack on the same account out of the result.
+    """
+    home = str(RUNTIME_HOME).encode() if home is None else home
+    owned = {}
+    for pid in (os.listdir("/proc") if pids is None else pids):
+        if not pid.isascii() or not pid.isdecimal() or environ(pid).get(b"BOXLITE_HOME_DIR") != home:
+            continue
+        args = argv(pid)
+        if args and args[-1] in mounts:
+            owned[args[-1]] = int(pid)
+    return owned
+
+
+def unmount_volumes(mountinfo=None, home=None, mounts=None, sigterm=None, rmdir=os.rmdir,
+                    ismount=os.path.ismount, timeout=5.0):
+    """Stop the mount tools a stopped runner left behind; returns how many.
+
+    A tool that does not exit keeps its mount and its directory.
+    """
+    text = Path("/proc/self/mountinfo").read_text() if mountinfo is None else mountinfo
+    mounted = {line.split()[4] for line in text.splitlines()}
+    if mounts is None:
+        mounts = owned_volume_mounts({p for p in mounted if VOLUME_MOUNT.match(p)}, home=home)
+    for pid in sorted(set(mounts.values())):
+        try:
+            os.kill(pid, signal.SIGTERM) if sigterm is None else sigterm(pid)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and any(ismount(point) for point in mounts):
+        time.sleep(0.1)
+    unmounted = 0
+    for point in sorted(mounts):
+        try:
+            rmdir(point)
+        except OSError:
+            continue
+        unmounted += 1
+    return unmounted
+
+
 def adoptable_box(box):
     """Mirror runtime recovery's live/fingerprinted or legacy shim PID rule."""
     try:
@@ -659,7 +728,7 @@ def wait_dependencies(env):
     wait_command(["redis-cli", "-h", "127.0.0.1", "-p", str(PORTS["REDIS"]), "ping"], env)
     for address in (endpoint("REGISTRY") + "/v2/",
                     ISSUER + "/.well-known/openid-configuration",
-                    endpoint("RUSTFS") + "/health"):
+                    endpoint("RUSTFS") + "/health", endpoint("GCS") + "/storage/v1/b"):
         wait_http(address, 60)
 
 
@@ -670,9 +739,22 @@ def create_bucket(env):
         "forcePathStyle:true,credentials:{accessKeyId:process.env.S3_ACCESS_KEY,"
         "secretAccessKey:process.env.S3_SECRET_KEY}});"
         "c.send(new CreateBucketCommand({Bucket:'boxlite'})).catch(e=>{"
-        "if(!['BucketAlreadyOwnedByYou','BucketAlreadyExists'].includes(e.name)){"
-        "console.error(e.name,e.message);process.exitCode=1}})")
+"if(!['BucketAlreadyOwnedByYou','BucketAlreadyExists'].includes(e.name)){"
+"console.error(e.name,e.message);process.exitCode=1}})")
     run(["node", "-e", script], cwd=ROOT / "apps", env=env, timeout=30)
+    # Neither the API nor the runner creates the checkpoint bucket, and the volume
+    # survives a stack restart, so an existing bucket is as good as a created one.
+    creation = urllib.request.Request(
+        endpoint("GCS") + "/storage/v1/b?project=" + PROJECT, method="POST",
+        headers={"Content-Type": "application/json"},
+        data=json.dumps({"name": CHECKPOINT_BUCKET}).encode())
+    try:
+        with urllib.request.urlopen(creation, timeout=30) as response:
+            response.read()
+    except urllib.error.HTTPError as error:
+        error.close()
+        if error.code != 409:
+            raise
 
 
 def fixture(env):
@@ -781,7 +863,7 @@ def up(env):
             if not existing:
                 compose(["down", "--remove-orphans"], env)
             else:
-                created = [name for name in ("postgres", "redis", "registry", "rauthy", "rustfs")
+                created = [name for name in ("postgres", "redis", "registry", "rauthy", "rustfs", "gcs")
                            if name not in existing]
                 if created:
                     compose(["rm", "-s", "-f", *created], env)
@@ -805,6 +887,9 @@ def down(env):
     if leftover:
         raise Failure("leftover box processes after teardown: "
                       + ", ".join(str(pid) for pid in leftover))
+    unmounted = unmount_volumes()
+    if unmounted:
+        print(f"[e2e] unmounted {unmounted} leftover volume mount(s)", flush=True)
     removed = prune_box_dirs()
     if removed:
         print(f"[e2e] removed {removed} leftover box director"

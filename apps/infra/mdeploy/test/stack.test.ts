@@ -603,6 +603,21 @@ test('a stage with no telemetry runs the BoxLite exporter alone', () => {
   assert.equal(read(on.seen.collector.request.environment.CLICKHOUSE_USERNAME), 'otel_writer')
 })
 
+test('Runner diagnostics require stage opt-in and a writer, without changing other telemetry', () => {
+  for (const clickhouse of [true, false]) {
+    for (const flag of [undefined, 'true', 'false']) {
+      const { providers, seen } = bundle({ clickhouse })
+      const runnerEnvironment: Record<string, string> = { OTEL_LOGGING_ENABLED: 'true' }
+      if (flag !== undefined) runnerEnvironment.RUNNER_INTERNAL_LOGS_ENABLED = flag
+      deployStack({ providers, config, inputs: inputs({ stage: 'sandbox', runnerEnvironment }) })
+      assert.equal(seen.runners.request.internalLogs, clickhouse && flag === 'true')
+      assert.equal(seen.runners.request.environment.OTEL_LOGGING_ENABLED, 'true')
+      assert.equal(seen.runners.request.environment.RUNNER_INTERNAL_LOGS_ENABLED, undefined)
+      assert.equal(seen.collector.request.exporters, clickhouse ? '[boxlite_exporter,clickhouse]' : '[boxlite_exporter]')
+    }
+  }
+})
+
 test('the proxy is told to export, and a stage that wants it quiet says so', () => {
   /*
    * `cmd/proxy/config/config.go` gives neither switch a default, so an unset Go

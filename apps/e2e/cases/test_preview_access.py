@@ -78,11 +78,13 @@ async def test_preview_inbound_overrides_private_credentials(rt, image, e2e_auth
         await ready(tunnel.uri(), marker, headers)
         before = (await box.info()).network.outbound
         await box.network.update_inbound(boxlite.InboundNetworkSpec(mode="disabled"))
+        assert (await box.info()).network.inbound.mode == "disabled"
         for credentials in ({}, headers, {"X-BoxLite-Authorization": f"Bearer {e2e_auth.token}"}):
             await eventually_status(tunnel.uri(), transport, (403, 404), credentials)
         after = (await box.info()).network.outbound
         assert (after.mode, after.allow_net) == (before.mode, before.allow_net)
         await box.network.update_inbound(boxlite.InboundNetworkSpec(mode="enabled"))
+        assert (await box.info()).network.inbound.mode == "enabled"
         await eventually_status(tunnel.uri(), transport, 101 if transport == "ws" else 200, headers)
 
 
@@ -126,7 +128,7 @@ async def test_preview_private_identity_permissions(rt, image, e2e_auth, identit
         assert before.status == 200
         for transport in TRANSPORTS:
             reply = await access(tunnel.uri(), transport, {"X-BoxLite-Authorization": f"Bearer {token}"})
-            assert reply.status == (401 if identity == "foreign" else (101 if transport == "ws" else 200))
+            assert reply.status == (404 if identity == "foreign" else (101 if transport == "ws" else 200))
             if identity == "readonly":
                 assert reply.body == (marker + b":preview-e2e" if transport == "ws" else marker)
         for method, suffix, body in [

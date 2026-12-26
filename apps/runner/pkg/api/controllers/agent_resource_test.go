@@ -27,6 +27,9 @@ func TestCodexPreparationPrecedesSDKDispatch(t *testing.T) {
 		{"GET", member, ""},
 		{"POST", member + "/turns", `{"text":"hello"}`},
 		{"GET", member + "/events", ""},
+		{"GET", member + "/state", ""},
+		{"GET", member + "/items", ""},
+		{"GET", agents + "?agent=codex", ""},
 	} {
 		t.Run(tc.method+tc.path, func(t *testing.T) {
 			router, group, lookup, _ := agentSDKTestGroup(t, func(w http.ResponseWriter, r *http.Request) {
@@ -34,7 +37,7 @@ func TestCodexPreparationPrecedesSDKDispatch(t *testing.T) {
 					t.Errorf("request reached SDK before provisioning: %s", r.URL.Path)
 				}
 				w.Header().Set("Content-Type", "application/json")
-				io.WriteString(w, sdkBoxRecord)
+				io.WriteString(w, strings.Replace(sdkBoxRecord, `"configured"`, `"running"`, 1))
 			})
 			registerAgentRoutes(group, t.Context(), lookup)
 			out := httptest.NewRecorder()

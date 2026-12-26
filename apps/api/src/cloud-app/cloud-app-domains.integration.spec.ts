@@ -109,7 +109,7 @@ describeWithDatabase('Cloud App platform domains (real PostgreSQL)', () => {
 
   beforeEach(async () => {
     customEnabled = false
-    subscriptions.read.mockReset().mockResolvedValue({ status: 'unavailable', expiresAt: 0 })
+    subscriptions.read.mockReset().mockResolvedValue({ status: 'active', rank: 2000, expiresAt: Date.now() + 60_000 })
     subscriptions.refresh.mockReset().mockImplementation(() => subscriptions.read())
     await source.query(
       `TRUNCATE "${schema}".custom_domain_config, "${schema}".domain, "${schema}".organization, "${appSchema}".activity, "${appSchema}".deployments, "${appSchema}".envs, "${appSchema}".apps`,
@@ -239,6 +239,7 @@ describeWithDatabase('Cloud App platform domains (real PostgreSQL)', () => {
 
   it('requires an active subscription and ready custom-domain setup for App binding and resolution', async () => {
     customEnabled = true
+    subscriptions.read.mockResolvedValue({ status: 'unavailable', expiresAt: 0 })
     const hostname = 'shop.customer.example'
     await source.getRepository(Domain).insert({ hostname, kind: 'custom', organizationId: ORG })
     await expect(domains.bindApp(ORG, app.id, env.id, hostname)).rejects.toMatchObject({
@@ -250,7 +251,7 @@ describeWithDatabase('Cloud App platform domains (real PostgreSQL)', () => {
       status: 403,
       response: { code: 'subscription_required' },
     })
-    subscriptions.read.mockResolvedValue({ status: 'active', expiresAt: Date.now() + 60_000 })
+    subscriptions.read.mockResolvedValue({ status: 'active', rank: 2000, expiresAt: Date.now() + 60_000 })
     await expect(domains.bindApp(ORG, app.id, env.id, hostname)).rejects.toMatchObject({
       status: 409,
       response: { code: 'domain_not_ready' },
@@ -263,11 +264,19 @@ describeWithDatabase('Cloud App platform domains (real PostgreSQL)', () => {
        FROM "${schema}".domain WHERE hostname = $1`,
       [hostname],
     )
-    await source.query(`UPDATE "${schema}".organization SET domain_count_limit = 0 WHERE id = $1`, [ORG])
     const target = { type: 'app', app: app.id, environment: env.id }
     await expect(domains.bindApp(ORG, app.id, env.id, hostname)).resolves.toMatchObject({ target })
     await expect(domains.resolve(hostname)).resolves.toEqual(target)
     expect((await domains.listHeld(ORG)).used).toBe(0)
+
+    subscriptions.read.mockResolvedValue({ status: 'active', rank: 1999, expiresAt: Date.now() + 60000 })
+    await expect(domains.resolve(hostname)).resolves.toBeNull()
+    await expect(domains.bindApp(ORG, app.id, 'env_a_stage', hostname)).rejects.toMatchObject({
+      status: 403,
+      response: { code: 'subscription_required' },
+    })
+    subscriptions.read.mockResolvedValue({ status: 'active', rank: 2000, expiresAt: Date.now() + 60000 })
+    await expect(domains.resolve(hostname)).resolves.toEqual(target)
 
     subscriptions.read.mockResolvedValue({ status: 'required', expiresAt: Date.now() + 60_000 })
     await expect(domains.resolve(hostname)).resolves.toBeNull()
@@ -277,7 +286,7 @@ describeWithDatabase('Cloud App platform domains (real PostgreSQL)', () => {
     })
     await expect(domains.owned(ORG, hostname)).resolves.toMatchObject({ target })
 
-    subscriptions.read.mockResolvedValue({ status: 'active', expiresAt: Date.now() + 60_000 })
+    subscriptions.read.mockResolvedValue({ status: 'active', rank: 2000, expiresAt: Date.now() + 60_000 })
     customEnabled = false
     await expect(domains.resolve(hostname)).resolves.toBeNull()
     await expect(domains.bindApp(ORG, app.id, 'env_a_stage', hostname)).rejects.toMatchObject({
@@ -307,7 +316,7 @@ describeWithDatabase('Cloud App platform domains (real PostgreSQL)', () => {
   })
 
   it('routes a published preview without consuming a domain slot', async () => {
-    await source.query(`UPDATE "${schema}".organization SET domain_count_limit = 1 WHERE id = $1`, [ORG])
+    subscriptions.read.mockResolvedValue({ status: 'active', rank: 1000, expiresAt: Date.now() + 60_000 })
     const held = await domains.claim(ORG, 'friendly')
     const [draft] = await database.query(
       "INSERT INTO cloud_app.envs (id, app_id, name) VALUES ($1, $2, 'preview') RETURNING *",
@@ -351,6 +360,10 @@ describeWithDatabase('Cloud App platform domains (real PostgreSQL)', () => {
     const url = await bindLegacyOrigin(env)
     await expect(adapter.add(app, env, 'customer.example.net', 'user')).rejects.toMatchObject({ status: 400 })
     await expect(adapter.remove(app, env, new URL(url).hostname, 'user')).rejects.toMatchObject({ status: 400 })
+    await expect(domains.deleteManaged(ORG, new URL(url).hostname, { app: true, box: true })).rejects.toMatchObject({
+      status: 400,
+      response: { code: 'app_domain_managed' },
+    })
     await expect(domains.unbind(ORG, new URL(url).hostname)).rejects.toMatchObject({
       status: 400,
       response: { code: 'app_domain_managed' },

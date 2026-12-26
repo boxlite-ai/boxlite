@@ -32,6 +32,14 @@ func (a *BoxliteAdapter) Create(ctx context.Context, boxDto dto.CreateBoxDTO) (s
 	return a.client.Create(ctx, boxDto)
 }
 
+// PendingImageReport exposes what the box's create resolved its image to,
+// while the report is still owed. The CREATE_BOX completion callback reads it
+// so the control plane can pin the build even when the box dies before the
+// BoxSync tick delivers it; the tick remains the delivery path it always was.
+func (a *BoxliteAdapter) PendingImageReport(boxId string) (blclient.PulledImage, bool) {
+	return a.client.PendingImageReport(boxId)
+}
+
 func (a *BoxliteAdapter) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
 	return a.client.Start(ctx, boxId, authToken, metadata)
 }
@@ -64,14 +72,6 @@ func (a *BoxliteAdapter) Ping(ctx context.Context) error {
 	return a.client.Ping(ctx)
 }
 
-func (a *BoxliteAdapter) ExportBox(ctx context.Context, boxId, destDir string) (string, error) {
-	return a.client.ExportBox(ctx, boxId, destDir)
-}
-
-func (a *BoxliteAdapter) ImportBox(ctx context.Context, boxId, archivePath string) error {
-	return a.client.ImportBox(ctx, boxId, archivePath)
-}
-
 func (a *BoxliteAdapter) ExportCheckpoint(ctx context.Context, boxId, destDir, kind string) (checkpoint.CaptureResult, error) {
 	return a.client.ExportCheckpoint(ctx, boxId, destDir, kind)
 }
@@ -82,4 +82,23 @@ func (a *BoxliteAdapter) RestoreCheckpoint(ctx context.Context, request checkpoi
 
 func (a *BoxliteAdapter) RetireCheckpointTarget(ctx context.Context, target string) error {
 	return a.client.RetireCheckpointTarget(ctx, target)
+}
+
+func (a *BoxliteAdapter) MigrationSource(ctx context.Context, id string) (string, string, error) {
+	return a.client.MigrationSource(ctx, id)
+}
+
+func (a *BoxliteAdapter) ExportMigration(ctx context.Context, id, dir string) (checkpoint.CaptureResult, error) {
+	return a.client.ExportMigration(ctx, id, dir)
+}
+
+func (a *BoxliteAdapter) CheckMigrationAgents() error {
+	return a.client.CheckMigrationAgents()
+}
+
+func (a *BoxliteAdapter) CancelMigration(ctx context.Context, req checkpoint.RestoreRequest) error {
+	return a.client.CancelMigration(ctx, req)
+}
+func (a *BoxliteAdapter) DiscardMigrationSource(ctx context.Context, target, nativeID string) error {
+	return a.client.DiscardMigrationSource(ctx, target, nativeID)
 }

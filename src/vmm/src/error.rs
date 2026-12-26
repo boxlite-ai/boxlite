@@ -5,6 +5,8 @@
 
 use std::{error, fmt, io, path::PathBuf};
 
+use crate::config::BootBlob;
+
 /// Result of a VMM operation.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -22,6 +24,8 @@ pub enum ControlReason {
     NestedVirtualization,
     /// The operation did not complete before its deadline.
     DeadlineTimeout,
+    /// A pause request timed out before taking effect and was cancelled.
+    PauseCancelled,
     /// A terminal event interrupted the operation.
     TerminalOutcome,
 }
@@ -34,6 +38,7 @@ impl fmt::Display for ControlReason {
             Self::NestedVirtualization => "cannot export nested CPU state",
             Self::UnsupportedDevice => "the VM includes a device that does not support snapshots",
             Self::DeadlineTimeout => "vCPU acknowledgements are still incomplete",
+            Self::PauseCancelled => "timed out before taking effect and was cancelled",
             Self::TerminalOutcome => "the VM is stopping",
         })
     }
@@ -55,6 +60,19 @@ pub enum Error {
     Snapshot(io::Error),
     /// The vCPU count is outside `1..=config::MAX_VCPUS`.
     InvalidVcpuCount(u8),
+    /// The maximum vCPU count is below the online count or above
+    /// `config::MAX_VCPUS`.
+    InvalidMaxVcpus { max: u8, online: u8 },
+    /// A grant found vCPU `vcpu` not parked.
+    VcpuNotParked { vcpu: u32 },
+    /// A revoke found vCPU `vcpu` not running.
+    VcpuNotRunning { vcpu: u32 },
+    /// A vCPU control request requires a running VM.
+    VmNotRunning,
+    /// CPU resize admission is temporarily busy.
+    VcpuResizeBusy,
+    /// The last transition may have changed grants and CPU resize is closed.
+    VcpuResizeUnsettled(Box<Error>),
     /// Opening or configuring filesystem exports failed.
     Filesystem(io::Error),
     /// Binding or configuring the host bridges failed.
@@ -114,9 +132,15 @@ pub enum Error {
     /// they did not stop in time (`TimedOut`).
     VirtioWorker(io::Error),
     /// Opening or loading the kernel image failed.
-    LoadKernel { path: PathBuf, source: io::Error },
+    LoadKernel {
+        artifact: BootBlob,
+        source: io::Error,
+    },
     /// Opening or loading the initramfs failed.
-    LoadInitramfs { path: PathBuf, source: io::Error },
+    LoadInitramfs {
+        artifact: BootBlob,
+        source: io::Error,
+    },
     /// Writing boot data into guest RAM failed.
     WriteBootData {
         what: &'static str,
@@ -149,6 +173,17 @@ impl fmt::Display for Error {
             Self::Vsock(_) => f.write_str("failed to configure vsock bridges"),
             Self::Filesystem(_) => f.write_str("failed to configure virtio-fs exports"),
             Self::InvalidVcpuCount(count) => write!(f, "invalid vCPU count: {count}"),
+            Self::InvalidMaxVcpus { max, online } => {
+                write!(f, "invalid maximum vCPU count {max} for {online} online")
+            }
+            Self::VcpuNotParked { vcpu } => write!(f, "vCPU {vcpu} is not parked"),
+            Self::VcpuNotRunning { vcpu } => write!(f, "vCPU {vcpu} is not running"),
+            Self::VmNotRunning => f.write_str("the VM is not running"),
+            Self::VcpuResizeBusy => f.write_str("the VM cannot accept a vCPU resize yet"),
+            Self::VcpuResizeUnsettled(error) => write!(
+                f,
+                "vCPU resize closed after an unsettled transition: {error}"
+            ),
             Self::InvalidMemorySize(mib) => write!(f, "invalid memory size: {mib} MiB"),
             Self::GuestMemoryAddressLimit {
                 memory_mib,
@@ -205,11 +240,11 @@ impl fmt::Display for Error {
                 write!(f, "virtio device {device}: {reason}")
             }
             Self::VirtioWorker(_) => f.write_str("the virtio workers failed"),
-            Self::LoadKernel { path, .. } => {
-                write!(f, "failed to load the kernel {}", path.display())
+            Self::LoadKernel { artifact, .. } => {
+                write!(f, "failed to load the kernel {artifact}")
             }
-            Self::LoadInitramfs { path, .. } => {
-                write!(f, "failed to load the initramfs {}", path.display())
+            Self::LoadInitramfs { artifact, .. } => {
+                write!(f, "failed to load the initramfs {artifact}")
             }
             Self::WriteBootData { what, .. } => {
                 write!(f, "failed to write the {what} into guest RAM")
@@ -231,8 +266,14 @@ impl fmt::Display for Error {
 impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
+            Self::VcpuResizeUnsettled(error) => Some(error.as_ref()),
             Self::Control { .. }
             | Self::InvalidVcpuCount(_)
+            | Self::InvalidMaxVcpus { .. }
+            | Self::VcpuNotParked { .. }
+            | Self::VcpuNotRunning { .. }
+            | Self::VmNotRunning
+            | Self::VcpuResizeBusy
             | Self::InvalidMemorySize(_)
             | Self::GuestMemoryAddressLimit { .. }
             | Self::InvalidHotplugSize(_)
@@ -297,9 +338,10 @@ impl From<crate::virtio::worker::PauseError> for Error {
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error as _, io};
+    use std::{error::Error as _, io, path::PathBuf};
 
     use super::Error;
+    use crate::config::BootBlob;
 
     #[test]
     fn keeps_the_host_cause_through_the_hypervisor_error() {
@@ -326,5 +368,42 @@ mod tests {
         };
         assert_eq!(error.to_string(), "virtio device rng: queue failed");
         assert!(error.source().is_none());
+    }
+
+    #[test]
+    fn load_errors_format_paths_and_builtin_artifacts_and_keep_source() {
+        for (error, expected) in [
+            (
+                Error::LoadKernel {
+                    artifact: PathBuf::from("/boot/vmlinux").into(),
+                    source: io::Error::from(io::ErrorKind::NotFound),
+                },
+                "failed to load the kernel /boot/vmlinux",
+            ),
+            (
+                Error::LoadKernel {
+                    artifact: BootBlob::Bytes(b"bad"),
+                    source: io::Error::from(io::ErrorKind::InvalidInput),
+                },
+                "failed to load the kernel <builtin>",
+            ),
+            (
+                Error::LoadInitramfs {
+                    artifact: PathBuf::from("/boot/init.cpio").into(),
+                    source: io::Error::from(io::ErrorKind::NotFound),
+                },
+                "failed to load the initramfs /boot/init.cpio",
+            ),
+            (
+                Error::LoadInitramfs {
+                    artifact: BootBlob::Bytes(b""),
+                    source: io::Error::from(io::ErrorKind::InvalidInput),
+                },
+                "failed to load the initramfs <builtin>",
+            ),
+        ] {
+            assert_eq!(error.to_string(), expected);
+            assert!(error.source().is_some());
+        }
     }
 }

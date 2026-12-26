@@ -118,3 +118,16 @@ func TestCBoxInfoToGoCarriesTheResolvedImage(t *testing.T) {
 		t.Errorf("a null native digest must read as nil, got %+v", unknown.ResolvedImage)
 	}
 }
+
+func TestCBoxInfoToGoCarriesTheVmm(t *testing.T) {
+	libkrun, native, unknown := cBoxInfoVmmTestFixtures()
+	if libkrun.Vmm != VmmLibkrun {
+		t.Errorf("libkrun Vmm = %q, want %q", libkrun.Vmm, VmmLibkrun)
+	}
+	if native.Vmm != VmmNative {
+		t.Errorf("native Vmm = %q, want %q", native.Vmm, VmmNative)
+	}
+	if unknown.Vmm != "" {
+		t.Errorf("null native vmm must read as empty, got %q", unknown.Vmm)
+	}
+}

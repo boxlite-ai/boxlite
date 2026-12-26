@@ -7,8 +7,11 @@ import {
   Activity as LucideActivity,
   CircleDollarSign as LucideCircleDollarSign,
   FlaskConical as LucideFlaskConical,
+  ListFilter as LucideListFilter,
+  LayoutGrid as LucideLayoutGrid,
   List as LucideList,
   Wallet as LucideWallet,
+  Webhook as LucideWebhook,
   AlertCircle as LucideAlertCircle,
   AlertCircleIcon as LucideAlertCircleIcon,
   AlertTriangle as LucideAlertTriangle,
@@ -86,6 +89,7 @@ import {
   Info as LucideInfo,
   InfoIcon as LucideInfoIcon,
   KeyRound as LucideKeyRound,
+  LockKeyhole as LucideLockKeyhole,
   LayoutDashboard as LucideLayoutDashboard,
   LifeBuoyIcon as LucideLifeBuoyIcon,
   Link2 as LucideLink2,
@@ -243,6 +247,7 @@ export const HomeIcon = thinIcon(LucideHomeIcon)
 export const Info = thinIcon(LucideInfo)
 export const InfoIcon = thinIcon(LucideInfoIcon)
 export const KeyRound = thinIcon(LucideKeyRound)
+export const LockKeyhole = thinIcon(LucideLockKeyhole)
 export const LifeBuoyIcon = thinIcon(LucideLifeBuoyIcon)
 export const Link2 = thinIcon(LucideLink2)
 export const ListChecks = thinIcon(LucideListChecks)
@@ -315,8 +320,11 @@ export const LayoutDashboard = thinIcon(LucideLayoutDashboard)
 
 export const CircleDollarSign = thinIcon(LucideCircleDollarSign)
 export const FlaskConical = thinIcon(LucideFlaskConical)
+export const ListFilter = thinIcon(LucideListFilter)
+export const LayoutGrid = thinIcon(LucideLayoutGrid)
 export const List = thinIcon(LucideList)
 export const Wallet = thinIcon(LucideWallet)
+export const Webhook = thinIcon(LucideWebhook)
 export const CloudUpload = thinIcon(LucideCloudUpload)
 export const Folder = thinIcon(LucideFolder)
 export const GitBranch = thinIcon(LucideGitBranch)

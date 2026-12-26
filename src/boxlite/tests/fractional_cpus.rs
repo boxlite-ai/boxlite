@@ -180,3 +180,71 @@ async fn linux_cpu_quota_matches_default_integer_and_fractional_topology() {
         runtime.remove(bx.id().as_str(), true).await.unwrap();
     }
 }
+
+#[cfg(all(feature = "native", target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "requires KVM, VMM_KERNEL and a delegated cgroup v2 CPU controller"]
+async fn online_cpu_resize_updates_both_quotas() {
+    use boxlite::experimental::custom_kernel::{self, KernelFormat, KernelOptions};
+    use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder};
+    use boxlite::{ResizeOptions, VmmKind};
+    use boxlite_test_utils::home::PerTestBoxHome;
+
+    async fn check_allocation(bx: &boxlite::LiteBox, cores: f64, ids: &str, quota: u64) {
+        assert_quota(bx, cores, quota).await;
+        let probe = r#"cat /sys/devices/system/cpu/online
+group=$(sed -n 's/^0:://p' /proc/self/cgroup)
+cat "/sys/fs/cgroup$group/cpu.max""#;
+        let mut exec = bx
+            .exec(BoxCommand::new("sh").args(["-c", probe]))
+            .await
+            .unwrap();
+        let mut stdout = exec.stdout().unwrap();
+        let mut output = String::new();
+        while let Some(chunk) = stdout.next().await {
+            output.push_str(&chunk);
+        }
+        assert_eq!(exec.wait().await.unwrap().exit_code, 0);
+        assert_eq!(output.trim(), format!("{ids}\n{quota} 100000"));
+    }
+
+    let home = PerTestBoxHome::new_in("/tmp");
+    let runtime = RuntimeBuilder::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .enable(ExperimentalFeature::CustomKernel)
+    .build()
+    .unwrap();
+    let mut options = common::alpine_opts();
+    options.cpus = Some(1.5);
+    options.max_cpus = Some(4);
+    options.advanced.security.jailer_enabled = true;
+    options.advanced.vmm = Some(VmmKind::Native);
+    custom_kernel::configure(
+        &mut options,
+        KernelOptions::new(std::env::var_os("VMM_KERNEL").unwrap()).with_format(KernelFormat::Elf),
+    );
+    let bx = runtime.create(options, None).await.unwrap();
+    bx.start().await.unwrap();
+    // The first guest probe also waits for the background container start.
+    check_allocation(&bx, 1.5, "0-1", 150_000).await;
+
+    for (cores, ids, quota) in [
+        (1.8, "0-1", 180_000),
+        (3.5, "0-3", 350_000),
+        (0.5, "0", 50_000),
+    ] {
+        let result = bx
+            .resize(ResizeOptions {
+                cpus: Some(cores),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.cpus.unwrap().cores(), cores);
+        check_allocation(&bx, cores, ids, quota).await;
+    }
+    bx.stop().await.unwrap();
+}

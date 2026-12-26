@@ -14,9 +14,20 @@
 package diskresize
 
 import (
+	"errors"
 	"runtime"
 	"testing"
 )
+
+func TestNonLinuxDefaultsReportMissingDevice(t *testing.T) {
+	ticker := New(Config{DevicePath: "unused"})
+	if size, err := ticker.readDeviceSize(t.Context(), ticker.devicePath); size != 0 || !errors.Is(err, ErrDeviceMissing) {
+		t.Fatalf("read size = %d, error = %v", size, err)
+	}
+	if err := ticker.runResize(t.Context(), ticker.devicePath); !errors.Is(err, ErrDeviceMissing) {
+		t.Fatalf("resize error = %v", err)
+	}
+}
 
 func TestLoopDeviceSizeTracksGrowth(t *testing.T) {
 	t.Skipf("WARNING: disk-expansion integration test only runs on Linux, host is %s; skipping", runtime.GOOS)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	apiclient "github.com/boxlite-ai/boxlite/libs/api-client-go"
@@ -29,16 +30,14 @@ func TestHealthcheckCapabilitiesWireContract(t *testing.T) {
 	service := &Service{client: client, domain: "runner.test", apiPort: 8080, proxyPort: 8081}
 	healthcheck := service.newHealthcheck(false)
 
-	if _, err := client.RunnersAPI.RunnerHealthcheck(context.Background()).RunnerHealthcheck(*healthcheck).Execute(); err != nil {
+	if _, _, err := client.RunnersAPI.RunnerHealthcheck(context.Background()).RunnerHealthcheck(*healthcheck).Execute(); err != nil {
 		t.Fatal(err)
 	}
 	payload := <-payloads
 	got, present := payload["capabilities"].([]any)
-	if !present || len(got) != 4 || got[0] != "filestore" || got[1] != "direct-create-v1" || got[2] != "volume-mount-options" || got[3] != "sync-exec" {
-		t.Fatalf(
-			"capabilities = %v (present=%t), want [filestore direct-create-v1 volume-mount-options sync-exec]; body = %v",
-			got, present, payload,
-		)
+	want := []any{"filestore", "direct-create-v1", "volume-mount-options", "sync-exec", "checkpoint-migration"}
+	if !present || !slices.Equal(got, want) {
+		t.Fatalf("capabilities = %v (present=%t), want %v; body = %v", got, present, want, payload)
 	}
 }
 
@@ -84,7 +83,7 @@ func TestHealthcheckCapabilityWireContract(t *testing.T) {
 						healthcheck.SetNestedVirtualizationEnabled(*tc.privileged)
 					}
 				}
-				if _, err := client.RunnersAPI.RunnerHealthcheck(context.Background()).RunnerHealthcheck(*healthcheck).Execute(); err != nil {
+				if _, _, err := client.RunnersAPI.RunnerHealthcheck(context.Background()).RunnerHealthcheck(*healthcheck).Execute(); err != nil {
 					t.Fatal(err)
 				}
 				payload := <-payloads

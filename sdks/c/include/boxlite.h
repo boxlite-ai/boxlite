@@ -204,9 +204,9 @@ typedef struct FFIError {
   char *message;
 } FFIError;
 
-typedef struct BoxHandle CBoxHandle;
-
 typedef struct FFIError CBoxliteError;
+
+typedef struct BoxHandle CBoxHandle;
 
 // Initial agent settings. Null strings mean omitted; config_json uses the
 // AgentConfig keys documented in docs/reference/agents.md.
@@ -219,6 +219,18 @@ typedef struct CAgentCreateOptions {
 // On success, receives an owned agent; release it with boxlite_agent_free.
 // The error pointer is borrowed for callback dispatch only.
 typedef void (*CAgentCb)(struct CAgent*, const CBoxliteError*, void*);
+
+// Paging for boxlite_agents_list and boxlite_agent_items. A zero page_size
+// selects the default of 50; a null page_token reads the newest page.
+typedef struct CAgentPageOptions {
+  uint32_t page_size;
+  const char *page_token;
+} CAgentPageOptions;
+
+// JSON and error pointers are borrowed for callback dispatch only.
+// For event subscriptions, a null JSON pointer ends the stream exactly once.
+// Copy their contents to retain them after the callback returns.
+typedef void (*CAgentJsonCb)(const char*, const CBoxliteError*, void*);
 
 // Shared retry identity for close, reply, steering and interruption.
 typedef struct CAgentControlOptions {
@@ -238,11 +250,6 @@ typedef struct CAgentSendOptions {
 // On success, receives an owned turn; release it with boxlite_agent_turn_free.
 // The error pointer is borrowed for callback dispatch only.
 typedef void (*CAgentTurnCb)(struct CAgentTurn*, const CBoxliteError*, void*);
-
-// JSON and error pointers are borrowed for callback dispatch only.
-// For event subscriptions, a null JSON pointer ends the stream exactly once.
-// Copy their contents to retain them after the callback returns.
-typedef void (*CAgentJsonCb)(const char*, const CBoxliteError*, void*);
 
 // Timeout in seconds; negative or a null options pointer means no deadline.
 typedef struct CAgentWaitOptions {
@@ -700,6 +707,10 @@ typedef struct CBoxInfo {
   // Declared on-registry size, in bytes, of that image; `0` when
   // [`Self::resolved_image_digest`] is null.
   int64_t resolved_image_size;
+  // Persisted VMM name for this box (`"libkrun"` or `"native"`).
+  // Null when unknown (for example from an older REST server that does not
+  // report it). Owned and freed with the rest of this struct.
+  char *vmm;
 } CBoxInfo;
 
 // Box info completion. On success the callback owns the non-null metadata and
@@ -915,6 +926,15 @@ typedef void (*CBoxVolumeRemoveCb)(CBoxliteError*, void*);
 extern "C" {
 #endif // __cplusplus
 
+// Select the VMM backend for a new box (`"libkrun"` or `"native"`).
+//
+// Passing `NULL` or an empty string resets the VMM to the runtime default
+// (`None`). Invalid or non-UTF-8 values return `InvalidArgument`, write an
+// error to `out_error`, and leave the previous VMM selection unchanged.
+enum BoxliteErrorCode boxlite_advanced_options_set_vmm(CAdvancedBoxOptions *opts,
+                                                       const char *vmm,
+                                                       CBoxliteError *out_error);
+
 // Set nested virtualization for a new box. Runtime experimental authorization
 // is checked by create; the value is saved with the existing BoxConfig.
 enum BoxliteErrorCode boxlite_advanced_options_set_nested_virtualization(CAdvancedBoxOptions *opts,
@@ -991,6 +1011,33 @@ enum BoxliteErrorCode boxlite_agents_get(struct CAgents *handle_arg,
                                          CAgentCb callback_arg,
                                          void *user_data_arg,
                                          CBoxliteError *out_error);
+
+// List the Box's conversations of one implementation, newest first.
+// The callback receives {"agents": [...], "next_page_token": ...}.
+// out_error may be null or writable.
+enum BoxliteErrorCode boxlite_agents_list(struct CAgents *handle_arg,
+                                          const char *agent_arg,
+                                          const struct CAgentPageOptions *options_arg,
+                                          CAgentJsonCb callback_arg,
+                                          void *user_data_arg,
+                                          CBoxliteError *out_error);
+
+// Read the agent's state from its native service now.
+// The callback receives the record boxlite_agent_state returns.
+// out_error may be null or writable.
+enum BoxliteErrorCode boxlite_agent_get_state(struct CAgent *agent_arg,
+                                              CAgentJsonCb callback_arg,
+                                              void *user_data_arg,
+                                              CBoxliteError *out_error);
+
+// Read one page of the conversation, newest item first.
+// The callback receives {"items": [...], "next_page_token": ...}.
+// out_error may be null or writable.
+enum BoxliteErrorCode boxlite_agent_items(struct CAgent *agent_arg,
+                                          const struct CAgentPageOptions *options_arg,
+                                          CAgentJsonCb callback_arg,
+                                          void *user_data_arg,
+                                          CBoxliteError *out_error);
 
 // Stop admissions and close the agent loop.
 // out_error may be null or writable.

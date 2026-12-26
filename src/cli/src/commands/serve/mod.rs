@@ -64,10 +64,9 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = LOCAL_SERVE_HOST.to_string())]
     pub host: String,
 
-    /// Optional expected API key. When set, every route except
-    /// `GET /v1/config` requires `Authorization: Bearer <this>` (constant-time
-    /// match) and returns 401 otherwise. Unset = permissive (accepts any/no
-    /// bearer) — the zero-config local-dev default.
+    /// Require a matching bearer token or console session for API requests.
+    /// `GET /v1/config`, the console page, its assets and sign-in stay public.
+    /// Without a key, local requests need no credentials.
     #[arg(
         long,
         env = "BOXLITE_SERVE_API_KEY",
@@ -2069,6 +2068,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route_layer(middleware::from_fn(mounts::require_enabled))
         // Web console: the page, its files, and browser sign-in
         .route("/", get(web_console::index))
+        .route("/favicon.ico", get(web_console::favicon))
         .route(
             "/ui/session",
             get(web_console::session_status)
@@ -2097,17 +2097,17 @@ fn build_router(state: Arc<AppState>) -> Router {
             "/v1/images/{name}",
             get(images::get_image).delete(images::remove_image),
         )
-        .route("/v1/images/{name}/aliases", post(images::create_image_alias))
+        .route(
+            "/v1/images/{name}/aliases",
+            post(images::create_image_alias),
+        )
         .route(
             "/v1/images/{name}/aliases/{alias}",
             axum::routing::delete(images::delete_image_alias),
         )
         // Box CRUD (import first — static path before param path)
         .route("/v1/boxes/import", post(advanced::import_box))
-        .route(
-            "/v1/boxes",
-            post(boxes::create_box).get(boxes::list_boxes),
-        )
+        .route("/v1/boxes", post(boxes::create_box).get(boxes::list_boxes))
         .route(
             "/v1/boxes/{box_id}",
             get(boxes::get_box)
@@ -2115,21 +2115,18 @@ fn build_router(state: Arc<AppState>) -> Router {
                 .head(boxes::head_box),
         )
         // Box lifecycle
-        .route("/v1/boxes/{box_id}/network/inbound", put(network::set_inbound))
-        .route("/v1/boxes/{box_id}/network/outbound", put(network::set_outbound))
         .route(
-            "/v1/boxes/{box_id}/start",
-            post(boxes::start_box),
+            "/v1/boxes/{box_id}/network/inbound",
+            put(network::set_inbound),
         )
         .route(
-            "/v1/boxes/{box_id}/stop",
-            post(boxes::stop_box),
+            "/v1/boxes/{box_id}/network/outbound",
+            put(network::set_outbound),
         )
+        .route("/v1/boxes/{box_id}/start", post(boxes::start_box))
+        .route("/v1/boxes/{box_id}/stop", post(boxes::stop_box))
         // Guest SSH control. Only configuration may start the box.
-        .route(
-            "/v1/boxes/{box_id}/ssh/enable",
-            post(ssh::enable_ssh),
-        )
+        .route("/v1/boxes/{box_id}/ssh/enable", post(ssh::enable_ssh))
         .route(
             "/v1/boxes/{box_id}/ssh",
             post(ssh::configure_ssh)
@@ -2137,21 +2134,12 @@ fn build_router(state: Arc<AppState>) -> Router {
                 .delete(ssh::disable_ssh),
         )
         // Box metrics
-        .route(
-            "/v1/boxes/{box_id}/metrics",
-            get(metrics::box_metrics),
-        )
+        .route("/v1/boxes/{box_id}/metrics", get(metrics::box_metrics))
         // Main command session (container init) — docker's
         // `POST /containers/{id}/attach`, distinct from exec-attach below.
-        .route(
-            "/v1/boxes/{box_id}/attach",
-            get(executions::attach_box),
-        )
+        .route("/v1/boxes/{box_id}/attach", get(executions::attach_box))
         // Execution
-        .route(
-            "/v1/boxes/{box_id}/exec",
-            post(executions::start_execution),
-        )
+        .route("/v1/boxes/{box_id}/exec", post(executions::start_execution))
         .route(
             "/v1/boxes/{box_id}/executions",
             get(executions::list_executions),
@@ -2191,14 +2179,8 @@ fn build_router(state: Arc<AppState>) -> Router {
             post(snapshots::restore_snapshot),
         )
         // Clone & export
-        .route(
-            "/v1/boxes/{box_id}/clone",
-            post(advanced::clone_box),
-        )
-        .route(
-            "/v1/boxes/{box_id}/export",
-            post(advanced::export_box),
-        )
+        .route("/v1/boxes/{box_id}/clone", post(advanced::clone_box))
+        .route("/v1/boxes/{box_id}/export", post(advanced::export_box))
         // Applied before `require_api_key`, which therefore wraps it: an
         // unauthenticated request must not be able to hold someone else's box
         // open by resetting its idle clock.
@@ -2268,8 +2250,7 @@ pub async fn execute(args: ServeArgs, global: &GlobalFlags) -> anyhow::Result<()
     tokio::spawn(reaper_loop(Arc::clone(&state)));
 
     let guard = browser_guard::BrowserGuard::new(&args.host, &args.allowed_hosts);
-    let app = serve_app(state.clone(), guard)
-        .layer(axum::Extension(global.experimental_features().clone()));
+    let app = serve_app(state.clone(), guard);
     let listener = tokio::net::TcpListener::bind((args.host.as_str(), args.port)).await?;
     let addr = listener.local_addr()?;
     check_bound_addr(addr, args.api_key.as_deref())?;
@@ -4315,6 +4296,42 @@ mod tests {
         let script = reqwest::get(format!("{url}/ui/app.js")).await.unwrap();
         assert_eq!(script.status(), 200);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn console_favicons_load_before_sign_in() {
+        let (url, server) = serve_with_key().await;
+        let ico = reqwest::get(format!("{url}/favicon.ico")).await.unwrap();
+        assert_eq!(ico.status(), StatusCode::OK);
+        assert_eq!(ico.headers()["content-type"], "image/x-icon");
+        assert!(ico.bytes().await.unwrap().starts_with(&[0, 0, 1, 0]));
+
+        let svg = reqwest::get(format!("{url}/ui/favicon.svg")).await.unwrap();
+        assert_eq!(svg.status(), StatusCode::OK);
+        assert_eq!(svg.headers()["content-type"], "image/svg+xml");
+
+        let html = reqwest::get(&url).await.unwrap().text().await.unwrap();
+        let fallback = html.find(r#"href="/favicon.ico" sizes="32x32""#).unwrap();
+        assert!(fallback < html.find(r#"href="/ui/favicon.svg""#).unwrap());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn outbound_rejects_conditions_before_box_lookup() {
+        let (url, task) = serve_router(Arc::new(lifecycle_state())).await;
+        for name in ["If-Match", "X-Boxlite-Outbound-Revision"] {
+            for value in ["", "*", "old", "old, new"] {
+                let response = reqwest::Client::new()
+                    .put(format!("{url}/v1/boxes/missing/network/outbound"))
+                    .header(name, value)
+                    .json(&serde_json::json!({"mode":"enabled"}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name} {value}");
+            }
+        }
+        task.abort();
     }
 
     /// Serve `state` on an ephemeral port and return its base URL.

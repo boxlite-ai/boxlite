@@ -81,6 +81,9 @@ func copyInTestBoxAndRuntime(t *testing.T, upload http.HandlerFunc) (*Box, *Runt
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/config":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"capabilities":{"file_upload_chunks_enabled":false}}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/boxes/box1":
 			_, _ = io.WriteString(w, `{"box_id":"box1","status":"running","created_at":"2026-07-14T00:00:00Z","updated_at":"2026-07-14T00:00:00Z","image":"alpine","cpus":1,"memory_mib":256}`)
 		case r.Method == http.MethodPut && r.URL.Path == "/v1/boxes/box1/files":

@@ -119,19 +119,20 @@ export function OAuthClientDialog({
         {method.managedAvailable && (
           <div className="flex items-center justify-between gap-4 border-y border-border/60 py-3">
             <div>
-              <div className="text-foreground">Use BoxLite-managed keys</div>
+              <label htmlFor="use-managed-keys" className="text-foreground">
+                Use BoxLite-managed keys
+              </label>
               <div className="text-meta text-muted-foreground">No OAuth app to create.</div>
             </div>
-            <Switch checked={shared} onCheckedChange={setShared} />
+            <Switch id="use-managed-keys" checked={shared} onCheckedChange={setShared} />
           </div>
         )}
 
         {shared ? (
-          <div className="flex gap-2 text-meta text-warning">
+          <div className="flex gap-2 text-meta text-warning-foreground">
             <AlertTriangle className="mt-[1px] size-[14px] shrink-0" />
             <span>
-              People see BoxLite, not your app, on the {meta.label} consent screen. Use your own OAuth app before real
-              users sign in.
+              The {meta.label} consent screen shows BoxLite. Use your own OAuth app before real users sign in.
             </span>
           </div>
         ) : (

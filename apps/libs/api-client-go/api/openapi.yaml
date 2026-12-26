@@ -557,7 +557,12 @@ paths:
         required: true
       responses:
         "200":
-          description: Healthcheck received
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunnerHealthcheckResponse"
+          description: "Healthcheck received, with the deployment context a startup\
+            \ may consume"
       security:
       - bearer: []
       - oauth2:
@@ -2313,6 +2318,75 @@ paths:
       summary: Get organization concurrency timeline
       tags:
       - usage
+  /organizations/{organizationId}/usage/boxes:
+    get:
+      operationId: getOrganizationBoxUsage
+      parameters:
+      - description: Organization ID
+        explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          type: string
+        style: simple
+      - description: Inclusive start of the range. Defaults to 30 days before `to`.
+        explode: true
+        in: query
+        name: from
+        required: false
+        schema:
+          format: date-time
+          type: string
+        style: form
+      - description: "Exclusive end of the range. Defaults to, and is clamped to,\
+          \ the current time."
+        explode: true
+        in: query
+        name: to
+        required: false
+        schema:
+          format: date-time
+          type: string
+        style: form
+      - description: 1-based page number.
+        explode: true
+        in: query
+        name: page
+        required: false
+        schema:
+          default: 1
+          minimum: 1
+          type: integer
+        style: form
+      - description: Maximum number of Boxes to return per page.
+        explode: true
+        in: query
+        name: pageSize
+        required: false
+        schema:
+          default: 20
+          maximum: 100
+          minimum: 1
+          type: integer
+        style: form
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrganizationUsageDto"
+          description: Archived resource usage totals and a paginated per-Box breakdown
+            over the range.
+      security:
+      - bearer: []
+      - oauth2:
+        - openid
+        - profile
+        - email
+      summary: Get organization archived resource usage per Box
+      tags:
+      - usage
   /shared-regions:
     get:
       operationId: listSharedRegions
@@ -3263,6 +3337,61 @@ paths:
       summary: Get runner by ID
       tags:
       - admin
+  /admin/runners/{id}/draining:
+    get:
+      operationId: adminGetRunnerDrain
+      parameters:
+      - explode: false
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+        style: simple
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DrainStatusDto"
+          description: ""
+      security:
+      - bearer: []
+      - oauth2:
+        - openid
+        - profile
+        - email
+      summary: Get drain progress and blocked boxes
+      tags:
+      - admin
+    patch:
+      operationId: adminUpdateRunnerDrain
+      parameters:
+      - explode: false
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+        style: simple
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateDrainDto"
+        required: true
+      responses:
+        "204":
+          description: ""
+      security:
+      - bearer: []
+      - oauth2:
+        - openid
+        - profile
+        - email
+      summary: Start or cancel a runner drain
+      tags:
+      - admin
   /admin/runners/{id}/scheduling:
     patch:
       operationId: adminUpdateRunnerScheduling
@@ -3996,13 +4125,12 @@ paths:
                 $ref: "#/components/schemas/WebhookAppPortalAccess"
           description: App Portal access generated successfully
         "403":
-          description: "Requires an organization owner session, a key with write:webhooks,\
-            \ or a system administrator key"
+          description: Requires a system administrator API key
         "503":
           description: Webhooks are disabled on this deployment (webhooks_disabled)
       security:
       - bearer: []
-      summary: Get Svix Consumer App Portal access for an organization
+      summary: Get portal access with a system administrator API key
       tags:
       - webhooks
   /webhooks/organizations/{organizationId}/send:
@@ -4173,6 +4301,254 @@ paths:
       security:
       - bearer: []
       summary: Ensure a Svix application exists for older clients
+      tags:
+      - webhooks
+  /webhooks/organizations/{organizationId}/callback:
+    delete:
+      operationId: deleteWebhookCallback
+      parameters:
+      - description: Use with JWT to specify the organization ID
+        explode: false
+        in: header
+        name: X-BoxLite-Organization-ID
+        required: false
+        schema:
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          type: string
+        style: simple
+      responses:
+        "204":
+          description: Callback removed
+        "403":
+          description: "Requires an organization owner, a key with write:webhooks,\
+            \ or a system administrator key"
+        "409":
+          description: Callback configuration conflict
+        "503":
+          description: Webhooks are disabled or temporarily unavailable
+      security:
+      - bearer: []
+      summary: Remove the organization callback
+      tags:
+      - webhooks
+    get:
+      operationId: getWebhookCallback
+      parameters:
+      - description: Use with JWT to specify the organization ID
+        explode: false
+        in: header
+        name: X-BoxLite-Organization-ID
+        required: false
+        schema:
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          type: string
+        style: simple
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookCallback"
+          description: ""
+        "403":
+          description: "Requires an organization owner, a key with write:webhooks,\
+            \ or a system administrator key"
+        "409":
+          description: Callback configuration conflict
+        "503":
+          description: Webhooks are disabled or temporarily unavailable
+      security:
+      - bearer: []
+      summary: Get the organization webhook callback
+      tags:
+      - webhooks
+    put:
+      operationId: saveWebhookCallback
+      parameters:
+      - description: Use with JWT to specify the organization ID
+        explode: false
+        in: header
+        name: X-BoxLite-Organization-ID
+        required: false
+        schema:
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          type: string
+        style: simple
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveWebhookCallback"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookCallback"
+          description: ""
+        "202":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookCallback"
+          description: Synchronization pending
+        "400":
+          description: Expected a public HTTPS callback URL
+        "403":
+          description: "Requires an organization owner, a key with write:webhooks,\
+            \ or a system administrator key"
+        "409":
+          description: Callback configuration conflict
+        "503":
+          description: Webhooks are disabled or temporarily unavailable
+      security:
+      - bearer: []
+      summary: Create or update the single organization callback
+      tags:
+      - webhooks
+  /webhooks/organizations/{organizationId}/callback/test:
+    post:
+      operationId: testWebhookCallback
+      parameters:
+      - description: Use with JWT to specify the organization ID
+        explode: false
+        in: header
+        name: X-BoxLite-Organization-ID
+        required: false
+        schema:
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          type: string
+        style: simple
+      responses:
+        "202":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookCallbackTest"
+          description: ""
+        "403":
+          description: "Requires an organization owner, a key with write:webhooks,\
+            \ or a system administrator key"
+        "409":
+          description: Callback configuration conflict
+        "429":
+          description: Wait before sending another test
+        "503":
+          description: Webhooks are disabled or temporarily unavailable
+      security:
+      - bearer: []
+      summary: Send a signed test to the saved callback
+      tags:
+      - webhooks
+  /webhooks/organizations/{organizationId}/callback/tests/{testId}:
+    get:
+      operationId: getWebhookCallbackTest
+      parameters:
+      - description: Use with JWT to specify the organization ID
+        explode: false
+        in: header
+        name: X-BoxLite-Organization-ID
+        required: false
+        schema:
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: testId
+        required: true
+        schema:
+          format: uuid
+          type: string
+        style: simple
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookCallbackTest"
+          description: ""
+        "403":
+          description: "Requires an organization owner, a key with write:webhooks,\
+            \ or a system administrator key"
+        "404":
+          description: "Unknown, expired or superseded test"
+        "409":
+          description: Callback configuration conflict
+        "503":
+          description: Webhooks are disabled or temporarily unavailable
+      security:
+      - bearer: []
+      summary: Get a callback test delivery result
+      tags:
+      - webhooks
+  /webhooks/organizations/{organizationId}/callback/signing-secret:
+    get:
+      operationId: getWebhookSigningSecret
+      parameters:
+      - description: Use with JWT to specify the organization ID
+        explode: false
+        in: header
+        name: X-BoxLite-Organization-ID
+        required: false
+        schema:
+          type: string
+        style: simple
+      - explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          type: string
+        style: simple
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookSigningSecret"
+          description: ""
+        "403":
+          description: "Requires an organization owner, a key with write:webhooks,\
+            \ or a system administrator key"
+        "409":
+          description: Callback configuration conflict
+        "503":
+          description: Webhooks are disabled or temporarily unavailable
+      security:
+      - bearer: []
+      summary: Reveal the callback signing secret
       tags:
       - webhooks
   /health:
@@ -5066,6 +5442,8 @@ components:
         supportsPrivileged: true
         capabilities:
         - filestore
+        cpuModel: Intel(R) Xeon(R) Platinum 8481C
+        cpuFingerprint: x86_64:intel:6-143-8:avx512f
         metrics: ""
         serviceHealth:
         - serviceName: runner
@@ -5095,6 +5473,17 @@ components:
           items:
             type: string
           type: array
+        cpuModel:
+          description: Host CPU model reported by the runner for full-checkpoint compatibility
+            visibility
+          example: Intel(R) Xeon(R) Platinum 8481C
+          type: string
+        cpuFingerprint:
+          description: Normalized CPU feature fingerprint reported by the runner.
+            Full checkpoints record this value and only restore onto runners reporting
+            the same fingerprint.
+          example: x86_64:intel:6-143-8:avx512f
+          type: string
         metrics:
           allOf:
           - $ref: "#/components/schemas/RunnerHealthMetrics"
@@ -5127,6 +5516,24 @@ components:
           type: string
       required:
       - appVersion
+      type: object
+    RunnerHealthcheckResponse:
+      example:
+        curatedImageRefs:
+        - ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0
+      properties:
+        curatedImageRefs:
+          description: The OCI refs of the curated images this deployment currently
+            serves (env-overridable). A runner consumes this once for its startup
+            image prewarm — pulling the refs into its local cache before the first
+            boxes arrive; a curated rotation reaches an already-running runner only
+            after its next restart. Omitted (control planes predating the field) or
+            empty means nothing to prewarm.
+          example:
+          - ghcr.io/boxlite-ai/boxlite-agent-base:v0.1.0
+          items:
+            type: string
+          type: array
       type: object
     VolumeState:
       description: Volume state
@@ -5408,6 +5815,8 @@ components:
         status: IN_PROGRESS
         errorMessage: Failed to create box
         resultMetadata: resultMetadata
+        reportedImage:
+          digest: sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
       properties:
         status:
           allOf:
@@ -5421,6 +5830,15 @@ components:
         resultMetadata:
           description: Result metadata for the job
           type: string
+        reportedImage:
+          additionalProperties: true
+          description: "Image the runner resolved while creating this box. The control\
+            \ plane pins that build for the reporting runner, so later creations of\
+            \ the same reference skip the registry manifest check. Omitted by runners\
+            \ that do not report it and by failed creates."
+          example:
+            digest: sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+          type: object
       required:
       - status
       type: object
@@ -6643,6 +7061,105 @@ components:
       - points
       - to
       type: object
+    OrganizationUsageTotalDto:
+      example:
+        cpuHours: 1.4658129805029452
+        memoryGibHours: 5.962133916683182
+        diskGibHours: 5.637376656633329
+        boxCount: 0
+      properties:
+        cpuHours:
+          description: vCPU-hours
+          type: number
+        memoryGibHours:
+          description: GiB-hours
+          type: number
+        diskGibHours:
+          description: GiB-hours
+          type: number
+        boxCount:
+          description: Number of Boxes with archived usage in the range.
+          minimum: 0
+          type: integer
+      required:
+      - boxCount
+      - cpuHours
+      - diskGibHours
+      - memoryGibHours
+      type: object
+    OrganizationBoxUsageDto:
+      example:
+        cpuHours: 7.061401241503109
+        memoryGibHours: 9.301444243932576
+        diskGibHours: 3.616076749251911
+        boxId: boxId
+      properties:
+        cpuHours:
+          description: vCPU-hours
+          type: number
+        memoryGibHours:
+          description: GiB-hours
+          type: number
+        diskGibHours:
+          description: GiB-hours
+          type: number
+        boxId:
+          type: string
+      required:
+      - boxId
+      - cpuHours
+      - diskGibHours
+      - memoryGibHours
+      type: object
+    OrganizationUsageDto:
+      example:
+        from: 2000-01-23T04:56:07.000+00:00
+        to: 2000-01-23T04:56:07.000+00:00
+        page: 1
+        pageSize: 60
+        total:
+          cpuHours: 1.4658129805029452
+          memoryGibHours: 5.962133916683182
+          diskGibHours: 5.637376656633329
+          boxCount: 0
+        items:
+        - cpuHours: 7.061401241503109
+          memoryGibHours: 9.301444243932576
+          diskGibHours: 3.616076749251911
+          boxId: boxId
+        - cpuHours: 7.061401241503109
+          memoryGibHours: 9.301444243932576
+          diskGibHours: 3.616076749251911
+          boxId: boxId
+      properties:
+        from:
+          format: date-time
+          type: string
+        to:
+          format: date-time
+          type: string
+        page:
+          minimum: 1
+          type: integer
+        pageSize:
+          maximum: 100
+          minimum: 1
+          type: integer
+        total:
+          $ref: "#/components/schemas/OrganizationUsageTotalDto"
+        items:
+          description: Page of Boxes ordered by CPU usage descending.
+          items:
+            $ref: "#/components/schemas/OrganizationBoxUsageDto"
+          type: array
+      required:
+      - from
+      - items
+      - page
+      - pageSize
+      - to
+      - total
+      type: object
     Region:
       example:
         id: "123456789012"
@@ -7283,11 +7800,13 @@ components:
         oidc: ""
         linkedAccountsEnabled: true
         webhooksEnabled: true
+        agentsConsoleEnabled: true
         announcements:
           feature-update:
             text: New feature available!
             learnMoreUrl: https://example.com
         pylonAppId: pylon-app-123
+        googleTagManagerId: GTM-XXXXXXX
         proxyTemplateUrl: "https://{{PORT}}-{{boxId}}.proxy.example.com"
         dashboardUrl: https://dashboard.example.com
         maintananceMode: false
@@ -7320,6 +7839,10 @@ components:
           description: Whether webhooks are enabled on this deployment
           example: true
           type: boolean
+        agentsConsoleEnabled:
+          description: Whether the Agents console is enabled on this deployment
+          example: true
+          type: boolean
         announcements:
           additionalProperties:
             $ref: "#/components/schemas/Announcement"
@@ -7332,6 +7855,11 @@ components:
         pylonAppId:
           description: Pylon application ID
           example: pylon-app-123
+          type: string
+        googleTagManagerId:
+          description: Google Tag Manager container ID the Console loads for usage
+            analytics
+          example: GTM-XXXXXXX
           type: string
         proxyTemplateUrl:
           description: Proxy template URL
@@ -7922,6 +8450,54 @@ components:
       - unschedulable
       - updatedAt
       - version
+      type: object
+    DrainBoxDto:
+      example:
+        boxId: boxId
+        state: state
+        reason: reason
+      properties:
+        boxId:
+          type: string
+        state:
+          type: string
+        reason:
+          nullable: true
+          type: string
+      required:
+      - boxId
+      - reason
+      - state
+      type: object
+    DrainStatusDto:
+      example:
+        draining: true
+        boxes:
+        - boxId: boxId
+          state: state
+          reason: reason
+        - boxId: boxId
+          state: state
+          reason: reason
+      properties:
+        draining:
+          type: boolean
+        boxes:
+          items:
+            $ref: "#/components/schemas/DrainBoxDto"
+          type: array
+      required:
+      - boxes
+      - draining
+      type: object
+    UpdateDrainDto:
+      example:
+        draining: true
+      properties:
+        draining:
+          type: boolean
+      required:
+      - draining
       type: object
     AdminRegionOverview:
       example:
@@ -9262,6 +9838,84 @@ components:
       - retryCount
       - svixApplicationId
       - updatedAt
+      type: object
+    WebhookCallback:
+      example:
+        status: unconfigured
+        url: url
+        appliedUrl: appliedUrl
+        lastErrorCode: lastErrorCode
+        revision: 0.8008281904610115
+        updatedAt: 2000-01-23T04:56:07.000+00:00
+      properties:
+        status:
+          enum:
+          - unconfigured
+          - pending
+          - active
+          - failed
+          - conflict
+          type: string
+        url:
+          description: "Requested callback URL, or null when unavailable."
+          nullable: true
+          type: string
+        appliedUrl:
+          description: Last confirmed URL while an update is pending or failed.
+          type: string
+        lastErrorCode:
+          type: string
+        revision:
+          type: number
+        updatedAt:
+          format: date-time
+          type: string
+      required:
+      - status
+      - url
+      type: object
+    SaveWebhookCallback:
+      example:
+        url: https://events.example.com/boxlite
+      properties:
+        url:
+          example: https://events.example.com/boxlite
+          maxLength: 2048
+          type: string
+      required:
+      - url
+      type: object
+    WebhookCallbackTest:
+      example:
+        testId: testId
+        status: pending
+        httpStatus: 0.8008281904610115
+        durationMs: 6.027456183070403
+      properties:
+        testId:
+          type: string
+        status:
+          enum:
+          - pending
+          - success
+          - failed
+          type: string
+        httpStatus:
+          type: number
+        durationMs:
+          type: number
+      required:
+      - status
+      - testId
+      type: object
+    WebhookSigningSecret:
+      example:
+        key: key
+      properties:
+        key:
+          type: string
+      required:
+      - key
       type: object
     adminSetOrganizationNestedVirtualization_request:
       additionalProperties: false

@@ -30,6 +30,10 @@ export interface UpdateJobStatus {
      * Result metadata for the job
      */
     'resultMetadata'?: string;
+    /**
+     * Image the runner resolved while creating this box. The control plane pins that build for the reporting runner, so later creations of the same reference skip the registry manifest check. Omitted by runners that do not report it and by failed creates.
+     */
+    'reportedImage'?: { [key: string]: any; };
 }
 
 

@@ -9,6 +9,7 @@ import { BillingAdmissionGuard } from '../box/guards/billing-admission.guard'
 import { BoxVolumeAttachmentGuard } from '../box/guards/box-volume-attachment.guard'
 import {
   Controller,
+  ExecutionContext,
   Get,
   Post,
   Put,
@@ -21,7 +22,6 @@ import {
   UseGuards,
   UsePipes,
   Logger,
-  Res,
   Req,
   BadRequestException,
   Optional,
@@ -31,7 +31,7 @@ import { BoxConflictError } from '../box/errors/box-conflict.error'
 import { BoxReadinessError } from '../box/errors/box-readiness.error'
 import { SkipThrottle } from '@nestjs/throttler'
 import { ApiTags, ApiBearerAuth, ApiResponse, ApiExcludeController } from '@nestjs/swagger'
-import { Request, Response } from 'express'
+import { Request } from 'express'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
@@ -242,6 +242,7 @@ export class BoxliteBoxController {
                   // Same INSERT this request made — the freshFromInsert skip
                   // applies here too (identical contract to the branch below).
                   freshFromInsert: true,
+                  speculative: true,
                   admitted: true as const,
                 },
                 abort.signal,
@@ -389,7 +390,7 @@ export class BoxliteBoxController {
       // fallback instead. Both losing branches resolve their own rejection,
       // so a failure landing after the deadline won cannot surface unhandled.
       const read = await Promise.race([
-        this.boxService.findOneByIdOrName(boxId, organizationId, undefined, undefined, false).then(
+        this.boxService.findCreatingBox(boxId, organizationId).then(
           (box) => ({ box, error: undefined as unknown }),
           (error) => ({ box: undefined, error }),
         ),
@@ -535,6 +536,13 @@ export class BoxliteBoxController {
     }
   }
 
+  // Express also matches HEAD against GET, so register the explicit HEAD route first.
+  @Head(':boxId')
+  @HttpCode(204)
+  async headBox(@AuthContext() authContext: OrganizationAuthContext, @Param('boxId') boxId: string): Promise<void> {
+    await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
+  }
+
   @Get(':boxId')
   @ApiResponse({
     status: 200,
@@ -560,20 +568,6 @@ export class BoxliteBoxController {
     @Param('boxId') boxId: string,
   ): Promise<BoxUsageDto> {
     return this.boxUsageService.getUsage(boxId, authContext.organizationId)
-  }
-
-  @Head(':boxId')
-  async headBox(
-    @AuthContext() authContext: OrganizationAuthContext,
-    @Param('boxId') boxId: string,
-    @Res() res: Response,
-  ) {
-    try {
-      await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
-      res.status(204).end()
-    } catch {
-      res.status(404).end()
-    }
   }
 
   @Delete(':boxId')
@@ -714,6 +708,16 @@ export class BoxliteBoxController {
   }
 
   @Put(':boxId/network/outbound')
+  // Replay fingerprints omit headers. Check preconditions before interceptors run.
+  @UseGuards({
+    canActivate(context: ExecutionContext) {
+      const { headers } = context.switchToHttp().getRequest<Request>()
+      if ('if-match' in headers || 'x-boxlite-outbound-revision' in headers) {
+        throw new BadRequestException('Conditional outbound updates are unsupported')
+      }
+      return true
+    },
+  })
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
   @ApiResponse({ status: 200, type: OutboundNetworkSpecDto })
   @Audit({

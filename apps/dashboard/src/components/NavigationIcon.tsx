@@ -2,6 +2,7 @@
 import { CheckpointGlyph } from './CheckpointGlyph'
 import {
   AgentApp,
+  Bot,
   Building2,
   Container,
   CreditCardIcon,
@@ -10,10 +11,12 @@ import {
   Globe,
   HardDrive,
   KeyRound,
+  LockKeyhole,
   Layers,
   Play,
   Server,
   Settings,
+  Webhook,
 } from './ui/icon'
 import { cn } from '@/lib/utils'
 import './NavigationIcon.css'
@@ -21,17 +24,20 @@ import './NavigationIcon.css'
 const GLYPHS = {
   box: Container,
   app: AgentApp,
+  agent: Bot,
   images: Layers,
   volume: HardDrive,
   domain: Globe,
-  secret: KeyRound,
+  secret: LockKeyhole,
   ci: Play,
   registry: Server,
   github: Github,
   management: Settings,
+  key: KeyRound,
   billing: CreditCardIcon,
   organization: Building2,
   audit: FileText,
+  webhook: Webhook,
 }
 
 export type NavigationIconName = keyof typeof GLYPHS | 'checkpoint'
@@ -60,7 +66,7 @@ function SelectedFace({ name }: { name: NavigationIconName }) {
   }
 }
 
-/** Sidebar-only selected variants; resource glyphs and their state colors are independent. */
+/** Navigation menu variants; resource glyphs and their state colors are independent. */
 export function NavigationIcon({
   name,
   selected,

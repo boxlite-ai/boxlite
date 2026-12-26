@@ -181,7 +181,7 @@ Commands without shared options omit the global section.
 | `OIDC_CLIENT_ID` | `auth login` | OIDC client-id fallback after an explicit flag and server discovery |
 | `OIDC_AUDIENCE` | `auth login` | OIDC audience fallback after an explicit flag and server discovery |
 | `BOXLITE_LOG_FILE` | logging | Explicit JSON log-file path for any command; a bare filename is relative to the current directory. `serve` otherwise logs to `<BOXLITE_HOME>/logs/serve.log`. |
-| `BOXLITE_EXPERIMENTAL` | `run`, `create`, `mount`, `serve` | Comma-separated RC features: `custom-kernel`, `nested-virtualization`, `native-vmm`; mounts require `native-vmm` |
+| `BOXLITE_EXPERIMENTAL` | `run`, `create`, `mount`, `serve` | Comma-separated RC features: `custom-kernel`, `nested-virtualization` |
 | `BOXLITE_RECONNECT_GRACE` | `serve` | Reconnect grace before SIGHUP; default `5m` |
 | `BOXLITE_SHUTDOWN_GRACE` | `serve` | Grace between shutdown escalation stages; default `30s` |
 | `BOXLITE_MAX_SESSION_LIFETIME` | `serve` | Session hard cap; default `24h` |
@@ -487,6 +487,7 @@ takes the command's exit code; `boxlite ps` shows it stopped and
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
+| `--vmm <libkrun\|native>` | — | Select the VMM (`libkrun` default, or `native` for BoxLite's own VMM); local runtime only |
 | `--entrypoint EXEC` | — | Override the image entrypoint |
 | `--detach` | `-d` | Run in the background and print the box ID |
 | `--rm` | — | Remove the box when it stops; conflicts with lifecycle deadlines and is ignored with `--detach` |
@@ -507,6 +508,7 @@ boxlite run -d --name web -p 8080:80 nginx:alpine
 boxlite run -v $(pwd):/work -w /work alpine:latest ls -la
 boxlite run --cpus 4 --memory 4096 python:slim python -c "print(2+2)"
 boxlite run --cap-add SYS_ADMIN --cap-drop NET_RAW alpine:latest sh
+boxlite run --vmm libkrun alpine:latest echo "Hello"
 boxlite run --rootfs /path/to/rootfs /bin/sh
 ```
 
@@ -642,6 +644,7 @@ start it implicitly, because starting it runs that command. Start it deliberatel
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--rootfs PATH` | — | Use a prepared rootfs path instead of pulling/resolving an image |
+| `--vmm <libkrun\|native>` | — | Select the VMM (`libkrun` default, or `native` for BoxLite's own VMM); local runtime only, cannot be combined with `--checkpoint` |
 | `--env KEY[=VALUE]` | `-e` | Set environment variables; a bare key inherits its host value (repeatable) |
 | `--workdir PATH` | `-w` | Working directory inside the box |
 | `--entrypoint EXEC` | — | Replace the image entrypoint with one executable |
@@ -656,6 +659,7 @@ Also uses [`CapabilityFlags`](#capabilityflags) + [`ResourceFlags`](#resourcefla
 boxlite create --name mybox alpine:latest
 boxlite create -p 8080:80 -v /data:/app/data --name web nginx:alpine
 boxlite create --cap-drop ALL --cap-add NET_BIND_SERVICE --name web nginx:alpine
+boxlite create --vmm libkrun --name dev alpine:latest
 boxlite create --rootfs /path/to/rootfs --name local-rootfs
 ```
 
@@ -732,7 +736,11 @@ Stop one or more running boxes. Same shape as `start`.
 
 **Synopsis:** `boxlite restart BOX [BOX...]`
 
-Stop then start one or more boxes. If `stop` fails for a box, that box is skipped (resources may still be locked) and the error is reported. After `stop`, the CLI re-fetches the box handle with `runtime.get()` because the post-stop handle is invalidated.
+Stop then start one or more boxes. If a stop fails, the CLI reports the error and continues with the remaining boxes.
+
+A REST server can accept a stop request before shutdown finishes. The CLI checks the original box ID immediately and polls every 200 ms for up to 60 seconds per box. It starts the box with a fresh handle only after observing `stopped`.
+
+If the box disappears, reports `failed` or `unknown`, or the wait times out, the CLI reports an error and skips the start. The embedded runtime stops synchronously and needs no polling.
 
 ---
 
@@ -793,12 +801,15 @@ format — the clock AutoStop measures idleness against — or `null` for a loca
 box, which records no activity. `Network.Outbound` and `Network.Inbound` each
 carry `Mode` (`enabled` or `disabled`) and `AllowNet`; `Network` is `null` when
 the runtime does not know the policy, such as a REST server that predates it.
+`Vmm` reports the box's VMM (`libkrun` or `native`) for local boxes, or `null`
+for REST boxes.
 
 **Examples:**
 
 ```bash
 boxlite inspect mybox
 boxlite inspect --format '{{.State.Status}}' mybox
+boxlite inspect --format '{{.Vmm}}' mybox
 boxlite inspect --format '{{.Network.Inbound.Mode}}' mybox
 boxlite inspect --format '{{.State.StartedAt}}' mybox
 boxlite inspect --format '{{.State.LastActivityAt}}' mybox
@@ -823,7 +834,7 @@ existing file `DST` fails.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--follow-symlinks` | `false` | Resolve symlink targets (embedded local runtime only) |
-| `--no-overwrite` | `false` | Refuse to overwrite destination files (embedded local runtime only) |
+| `--no-overwrite` | `false` | Refuse to overwrite destination files (host-to-box over REST requires server chunked-upload support; box-to-host is embedded local runtime only) |
 
 If a stopped box is safe to resume, it is started temporarily and restored to
 stopped state after the copy succeeds or fails. A job box whose start would run
@@ -851,7 +862,7 @@ owned by the box's exec user.
 ```bash
 boxlite cp ./script.py mybox:/work/script.py        # host -> box
 boxlite cp mybox:/var/log/app.log ./app.log         # box -> host
-boxlite cp --no-overwrite ./data/ mybox:/data/      # local runtime only
+boxlite cp --no-overwrite ./data/ mybox:/data/      # requires local runtime or chunked-upload REST server
 boxlite cp ./dist/. mybox:/srv/www                  # the contents of ./dist
 ```
 
@@ -1165,19 +1176,26 @@ run, so while `events` streams, other commands on that home fail until it ends.
 |---|---|---|
 | Lifecycle | `create BOX --agent IMPLEMENTATION` | Create an instance with the selected implementation and initial configuration. |
 | Lifecycle | `close BOX --agent AGENT` | End the agent. |
+| Lifecycle | `ls BOX --agent IMPLEMENTATION` | List the Box's conversations of one implementation, newest first. |
 | Work | `send BOX --agent AGENT TEXT` | Submit a new turn. |
 | Work | `wait BOX --agent AGENT --turn TURN` | Wait for an existing turn's result. |
 | Observe | `inspect BOX --agent AGENT [--turn TURN]` | Read agent or turn state. |
+| Observe | `items BOX --agent AGENT` | Read one page of the conversation, newest item first. |
 | Observe | `events BOX --agent AGENT [--turn TURN]` | Follow agent or turn events. |
 | Interact | `steer BOX --agent AGENT --turn TURN TEXT` | Redirect that turn without submitting another. |
 | Interact | `interrupt BOX --agent AGENT --turn TURN` | Interrupt that turn's agent loop. |
 | Interact | `respond BOX --agent AGENT --request REQUEST JSON` | Answer a question or approve/deny a permission request. |
 
-`BOX` is positional, as in `boxlite exec`. Creation requires `--agent IMPLEMENTATION`.
+`BOX` is positional, as in `boxlite exec`. `create` and `ls` require `--agent IMPLEMENTATION`.
+
 For example, `boxlite agent create dev --agent opencode` selects implementation
 `opencode` inside Box `dev`. Other commands use `--agent ID` for a created instance.
-Mutations never infer an active turn. `inspect --view config|capabilities|requests` selects an agent-only
-read and cannot be combined with `--turn`; omission reads state. The SDK's
+
+Mutations never infer an active turn. `inspect --view state|config|capabilities|requests` selects an agent-only
+read and cannot be combined with `--turn`.
+
+`state` asks the agent now; omission reads the
+snapshot the handle holds, which OpenCode and Codex do not keep. The SDK's
 `get`/`get_turn` handle lookups are implicit in CLI targeting.
 
 The optional flags are grouped by operation:
@@ -1189,7 +1207,8 @@ The optional flags are grouped by operation:
 | `AgentControlOptions` | close, respond, steer, interrupt | `--idempotency-key KEY` |
 | `AgentWaitOptions` | `wait` | `--timeout-seconds SECONDS` (nonnegative whole seconds; omitted means no deadline) |
 | `AgentEventsOptions` | `events` | `--after CURSOR` |
-| `AgentInspectOptions` | `inspect` | `--view config\|capabilities\|requests` |
+| `AgentInspectOptions` | `inspect` | `--view state\|config\|capabilities\|requests` |
+| `AgentPageOptions` | `ls`, `items` | `--page-size COUNT` (1 to 100, default 50), `--page-token TOKEN` |
 
 `--agent-config` is distinct from the global runtime `--config FILE`. Config,
 data and response arguments must be valid JSON. Response JSON uses either
@@ -1205,7 +1224,8 @@ Output is JSON on stdout, in the
 | `create` | `{"id":"ses_…"}`, the ID later commands pass as `--agent` | 0 |
 | `send`, `respond`, `inspect --turn` | Turn snapshot | 0 |
 | `inspect` | Agent snapshot | 0 |
-| `inspect --view config\|capabilities\|requests` | Config, capabilities, request array | 0 |
+| `inspect --view state\|config\|capabilities\|requests` | Agent snapshot, config, capabilities, request array | 0 |
+| `ls`, `items` | One agent page or item page; pass `next_page_token` as `--page-token` for the next | 0 |
 | `wait` | Result, including for `failed` and `cancelled` turns; branch on its `status` | 0; 1 when `--timeout-seconds` expires or the turn is `unknown`, which never interrupts it |
 | `steer` | Steering receipt | 0 |
 | `events` | One event record per line, flushed as it arrives, until the stream ends | 1 when the stream ends with an error, after every earlier record |
@@ -1249,7 +1269,7 @@ A browser guard runs before auth and answers `403` when the `Origin` header diff
 | `--port N` | `8100` | TCP port to listen on |
 | `--home PATH` | `~/.boxlite` | Absolute runtime data directory; env `BOXLITE_HOME` |
 | `--host ADDR` | `127.0.0.1` | Bind address. Any non-loopback address (e.g. `0.0.0.0`) requires `--api-key`; `serve` refuses to start otherwise. |
-| `--api-key KEY` | unset | Require this exact `Authorization: Bearer` value (constant-time match) on every route except `GET /v1/config`; env `BOXLITE_SERVE_API_KEY`. Unset is permissive. |
+| `--api-key KEY` | unset | Without a key, local requests need no credentials and the server binds only to loopback. With a key, API requests need a matching bearer token or console session. `GET /v1/config`, the console page, assets and sign-in stay public. Env `BOXLITE_SERVE_API_KEY`. |
 | `--allowed-host HOST` | none | Extra `Host` name accepted while bound to loopback; repeatable. A loopback-bound server answers `403` to any other name, so a DNS-rebinding web page cannot reach it. Use this for a reverse proxy that forwards its own name. |
 | `--registry REGISTRY` | none | Image registry; repeatable and prepended to config |
 | `--config PATH` | none | JSON runtime configuration file |
@@ -1268,12 +1288,11 @@ BOXLITE_SERVE_API_KEY="$KEY" boxlite serve --host 0.0.0.0
 
 **Synopsis:** `boxlite mount <add|rm|ls|inspect> BOX [OPTIONS]`
 
-Manage directory mounts on a Linux x86_64 native Box with
-`BOXLITE_EXPERIMENTAL=native-vmm`. The command is hidden from help and
-completion until opted in.
+Manage directory mounts on a Linux x86_64 native Box.
+Enable `BOXLITE_EXPERIMENTAL=custom-kernel` when working with a Box booted from a custom kernel:
 
 ```bash
-export BOXLITE_EXPERIMENTAL=native-vmm,custom-kernel
+export BOXLITE_EXPERIMENTAL=custom-kernel
 boxlite mount add mybox --type bind --source /srv/project --box-path /work --read-only
 boxlite mount add mybox --type volume --source data --box-path /data
 boxlite mount ls mybox --format json
@@ -1314,8 +1333,8 @@ open references usable.
 
 Local and `--url` connections use the same commands. For REST, `--source`
 names a directory on the server host and `--volume` selects a volume in the
-server's local volume store. The server runtime must enable `native-vmm`.
-See the [CLI example](../../../src/cli/README.md#runtime-directory-mounts-release-candidate).
+server's local volume store.
+See the [CLI example](../../../src/cli/README.md#runtime-directory-mounts).
 
 ---
 

@@ -76,15 +76,30 @@ function CheckpointPage() {
   const deleteConfirmed = !!pendingDelete && confirmName === pendingDelete.name
 
   return (
-    <div className="page-container flex h-[var(--app-content-height,calc(100svh_-_60px))] min-h-0 flex-col pt-5 lg:pt-[26px]">
-      <div className="resource-page-header flex items-end justify-between">
-        <div>
-          <h1 className="font-display text-page font-semibold text-foreground">Checkpoints</h1>
-          <p className="mt-2 text-body leading-relaxed text-muted-foreground">
-            Save stopped Boxes as reusable disk archives.
-          </p>
-        </div>
-      </div>
+    <div className="page-container resource-inventory">
+      <header className="resource-page-header">
+        <h1 className="resource-title">Checkpoints</h1>
+        {!disabled && (
+          <>
+            <ResourceFilter
+              label="Filter checkpoints"
+              value={filter}
+              onChange={setFilter}
+              count={hasInventory ? rows.length : '—'}
+              disabled={!hasInventory}
+            />
+            <Button
+              variant="primary"
+              className="h-11 md:h-[38px]"
+              disabled={!canWrite || !capabilities.data?.checkpoints_enabled}
+              data-console-action="new_checkpoint"
+              onClick={() => setCreateOpen(true)}
+            >
+              <Plus className="size-3.5" strokeWidth={1.3} /> New Checkpoint
+            </Button>
+          </>
+        )}
+      </header>
       {disabled ? (
         <div className="resource-content">
           {capabilities.isError && (
@@ -103,26 +118,7 @@ function CheckpointPage() {
         </div>
       ) : (
         <>
-          <div className="resource-toolbar">
-            <ResourceFilter
-              label="Filter checkpoints"
-              value={filter}
-              onChange={setFilter}
-              count={hasInventory ? rows.length : '—'}
-              disabled={!hasInventory}
-            />
-            <div className="flex-1" />
-            <Button
-              variant="primary"
-              className="h-11 sm:h-9"
-              disabled={!canWrite || !capabilities.data?.checkpoints_enabled}
-              data-console-action="new_checkpoint"
-              onClick={() => setCreateOpen(true)}
-            >
-              <Plus className="size-3.5" strokeWidth={1.3} /> New Checkpoint
-            </Button>
-          </div>
-          <div className="resource-content scroll-edge mt-[14px]">
+          <div className="resource-content scroll-edge">
             {blockingError ? (
               <ResourceErrorState
                 title="Could not load checkpoints"
@@ -158,7 +154,6 @@ function CheckpointPage() {
                 <CheckpointTable
                   data={rows}
                   boxes={boxes.isError ? undefined : boxes.data}
-                  loading={false}
                   filtered={!!filter.trim()}
                   onClearFilter={() => setFilter('')}
                   createBoxEnabled={capabilities.data?.checkpoints_enabled === true}

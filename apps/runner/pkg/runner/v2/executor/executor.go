@@ -28,15 +28,12 @@ import (
 )
 
 type ExecutorConfig struct {
-	Backend   backend.BoxBackend
-	Collector *metrics.Collector
-	Logger    *slog.Logger
-	// ArchiveStore and MigrateWorkDir are only needed for box migration. A
-	// runner deployed without object-store credentials leaves ArchiveStore nil
-	// and fails migration jobs explicitly instead of failing to start.
-	ArchiveStore      storage.ArchiveStore
-	MigrateWorkDir    string
-	CheckpointWorkDir string
+	DirectCreateJobCacheCapacity int
+	Backend                      backend.BoxBackend
+	Collector                    *metrics.Collector
+	Logger                       *slog.Logger
+	ArchiveStore                 storage.ArchiveStore
+	CheckpointWorkDir            string
 }
 
 // Executor handles job execution
@@ -47,7 +44,6 @@ type Executor struct {
 	backend           backend.BoxBackend
 	collector         *metrics.Collector
 	archiveStore      storage.ArchiveStore
-	migrateWorkDir    string
 	checkpointWorkDir string
 	operationMu       sync.Mutex
 	boxOperations     map[string]*boxOperation
@@ -91,6 +87,10 @@ func NewExecutor(reportCtx context.Context, cfg *ExecutorConfig) (*Executor, err
 		return nil, fmt.Errorf("failed to create API client: %w", err)
 	}
 
+	capacity := cfg.DirectCreateJobCacheCapacity
+	if capacity == 0 {
+		capacity = defaultJobCacheCapacity
+	}
 	return &Executor{
 		log:               cfg.Logger.With(slog.String("component", "executor")),
 		client:            apiClient,
@@ -98,10 +98,9 @@ func NewExecutor(reportCtx context.Context, cfg *ExecutorConfig) (*Executor, err
 		backend:           cfg.Backend,
 		collector:         cfg.Collector,
 		archiveStore:      cfg.ArchiveStore,
-		migrateWorkDir:    cfg.MigrateWorkDir,
 		checkpointWorkDir: cfg.CheckpointWorkDir,
 		secretFetcher:     newSecretFetcher(os.Getenv("SECRET_SERVER_URL"), os.Getenv("BOXLITE_RUNNER_ATTESTOR")),
-		jobcache:          newJobCache(defaultJobCacheTTL, defaultJobCacheCapacity, time.Now),
+		jobcache:          newJobCache(defaultJobCacheTTL, capacity, time.Now),
 	}, nil
 }
 
@@ -382,6 +381,21 @@ func (e *Executor) updateJobStatus(ctx context.Context, job *apiclient.Job, stat
 		updateStatus.SetErrorMessage(*errorMessage)
 	}
 
+	// A completed CREATE_BOX reports the digest its image resolved to, so the
+	// control plane can pin the build for this runner even when the box dies
+	// before the BoxSync tick could carry the report. Read at report time, not
+	// execution time: the pending report is the single source of truth. A tick
+	// that delivered first clears it — the pin is already written and the
+	// callback adds nothing — and a report retry after a failed callback
+	// re-reads it while it is still owed.
+	if status == apiclient.JOBSTATUS_COMPLETED && job.GetType() == apiclient.JOBTYPE_CREATE_BOX {
+		if reporter, ok := e.backend.(backend.ImageDigestReporter); ok {
+			if pulled, pending := reporter.PendingImageReport(job.GetResourceId()); pending && pulled.Digest != "" {
+				updateStatus.SetReportedImage(map[string]interface{}{"digest": pulled.Digest})
+			}
+		}
+	}
+
 	if resultMetadata != nil {
 		resultMetadataJSON, err := json.Marshal(resultMetadata)
 		if err != nil {
@@ -396,6 +410,8 @@ func (e *Executor) updateJobStatus(ctx context.Context, job *apiclient.Job, stat
 		span.RecordError(err)
 		span.SetAttributes(attribute.Bool("error", true))
 		span.SetStatus(codes.Error, "update job status failed")
+	} else if job.Type == apiclient.JOBTYPE_EXPORT_BOX && status == apiclient.JOBSTATUS_COMPLETED {
+		e.acknowledgeMigrationExport(ctx, job, resultMetadata)
 	}
 
 	return err

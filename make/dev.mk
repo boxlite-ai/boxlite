@@ -73,7 +73,8 @@ build\:e2e\:drivers: dev\:go
 	@mkdir -p target/e2e
 	$(CC) -std=c11 -Wall -Wextra -Werror -Isdks/c/include apps/e2e/sdks/c/e2e_domains.c -Ltarget/debug -lboxlite -Wl,-rpath,$(PROJECT_ROOT)/target/debug -o target/e2e/domain-c
 	@cd sdks/go && $(GO_DEV_ENV) go build -tags $(GO_DEV_TAGS) -o ../../target/e2e/domain-go ../../apps/e2e/sdks/go/e2e_domains.go
-	@cargo build --locked -p boxlite-e2e-rust --bin domain-rust
+	@cd sdks/go && $(GO_DEV_ENV) go build -tags $(GO_DEV_TAGS) -o ../../target/e2e/box-go ../../apps/e2e/sdks/go/e2e_box.go
+	@cargo build --locked -p boxlite-e2e-rust --bin domain-rust --bin exists-rust
 
 # Release drivers and Quickstart use the SDKs staged by the Cloud workflow.
 E2E_RELEASE_ROOT := $(PROJECT_ROOT)/target/e2e-release
@@ -119,6 +120,8 @@ build\:e2e\:release-drivers:
 	@cp "$(E2E_RELEASE_C_SDK)/include/boxlite.h" "$(E2E_RELEASE_ROOT)/sdks/go/include/"
 	$(CC) -std=c11 -Wall -Wextra -Werror -I"$(E2E_RELEASE_C_SDK)/include" apps/e2e/sdks/c/e2e_domains.c -L"$(E2E_RELEASE_C_SDK)/lib" -lboxlite -Wl,-rpath,"$(E2E_RELEASE_C_SDK)/lib" -o target/e2e/domain-c
 	@cd "$(E2E_RELEASE_ROOT)/sdks/go" && go build -o "$(PROJECT_ROOT)/target/e2e/domain-go" "$(PROJECT_ROOT)/apps/e2e/sdks/go/e2e_domains.go"
-	@cp apps/e2e/sdks/rust/Cargo.toml apps/e2e/sdks/rust/e2e_domains.rs "$(E2E_RELEASE_ROOT)/apps/e2e/sdks/rust/"
-	@cd "$(E2E_RELEASE_ROOT)" && CARGO_TARGET_DIR="$(E2E_RELEASE_RUST_TARGET)" cargo build --locked -p boxlite-e2e-rust --bin domain-rust
+	@cd "$(E2E_RELEASE_ROOT)/sdks/go" && go build -o "$(PROJECT_ROOT)/target/e2e/box-go" "$(PROJECT_ROOT)/apps/e2e/sdks/go/e2e_box.go"
+	@cp apps/e2e/sdks/rust/Cargo.toml apps/e2e/sdks/rust/e2e_domains.rs apps/e2e/sdks/rust/e2e_exists.rs "$(E2E_RELEASE_ROOT)/apps/e2e/sdks/rust/"
+	@cd "$(E2E_RELEASE_ROOT)" && CARGO_TARGET_DIR="$(E2E_RELEASE_RUST_TARGET)" cargo build --locked -p boxlite-e2e-rust --bin domain-rust --bin exists-rust
 	@cp "$(E2E_RELEASE_RUST_TARGET)/debug/domain-rust" target/debug/domain-rust
+	@cp "$(E2E_RELEASE_RUST_TARGET)/debug/exists-rust" target/debug/exists-rust

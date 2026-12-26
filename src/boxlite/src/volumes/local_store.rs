@@ -285,18 +285,9 @@ impl LocalVolumeStore {
         config: &mut BoxConfig,
         state: &BoxState,
         mode: VolumeReferenceMode,
+        origin: Option<crate::db::BoxOrigin<'_>>,
     ) -> BoxliteResult<()> {
-        self.add_box_impl(config, state, mode, None, || {})
-    }
-
-    pub(crate) fn add_clone_box_with_resolved_volumes(
-        &self,
-        config: &mut BoxConfig,
-        state: &BoxState,
-        mode: VolumeReferenceMode,
-        base_disk_id: &crate::BaseDiskID,
-    ) -> BoxliteResult<()> {
-        self.add_box_impl(config, state, mode, Some(base_disk_id), || {})
+        self.add_box_impl(config, state, mode, origin, || {})
     }
 
     fn add_box_impl(
@@ -304,7 +295,7 @@ impl LocalVolumeStore {
         config: &mut BoxConfig,
         state: &BoxState,
         mode: VolumeReferenceMode,
-        base_disk_id: Option<&crate::BaseDiskID>,
+        origin: Option<crate::db::BoxOrigin<'_>>,
         before_commit: impl FnOnce(),
     ) -> BoxliteResult<()> {
         let has_managed = config
@@ -318,7 +309,7 @@ impl LocalVolumeStore {
                 .iter()
                 .any(|mount| mount.mount_type == MountType::Volume);
         if !has_managed {
-            return self.persist_box(config, state, base_disk_id);
+            return self.box_manager.add_box_with_origin(config, state, origin);
         }
         // Persist canonical ids, never user selectors: the stored config must
         // stay resolvable regardless of later resolution rules. Selector
@@ -367,20 +358,8 @@ impl LocalVolumeStore {
                 mount.source = Some(volume.id);
             }
             before_commit();
-            self.persist_box(config, state, base_disk_id)
+            self.box_manager.add_box_with_origin(config, state, origin)
         })
-    }
-
-    fn persist_box(
-        &self,
-        config: &BoxConfig,
-        state: &BoxState,
-        base_disk_id: Option<&crate::BaseDiskID>,
-    ) -> BoxliteResult<()> {
-        match base_disk_id {
-            Some(id) => self.box_manager.add_clone_box(config, state, id),
-            None => self.box_manager.add_box(config, state),
-        }
     }
 
     /// Resolve every managed-volume reference (legacy and typed formats) to
@@ -1807,6 +1786,7 @@ mod tests {
                 &mut config,
                 &BoxState::new(),
                 VolumeReferenceMode::Selector,
+                None,
             )
             .expect("a cloud compat marker must not resolve against the local volume registry");
         let (saved, _) = runtime
@@ -1907,6 +1887,7 @@ mod tests {
                 &mut removed_config,
                 &BoxState::new(),
                 VolumeReferenceMode::Selector,
+                None,
             )
             .expect_err("a removed volume cannot acquire a new holder");
         assert!(matches!(error, BoxliteError::NotFound(_)), "{error:?}");

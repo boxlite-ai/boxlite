@@ -390,6 +390,8 @@ pub(crate) struct PyBoxInfo {
     #[pyo3(get)]
     pub(crate) privileged: Option<bool>,
     #[pyo3(get)]
+    pub(crate) vmm: Option<String>,
+    #[pyo3(get)]
     pub(crate) network: Option<PyNetworkInfo>,
     #[pyo3(get)]
     pub(crate) auto_stop: u32,
@@ -419,6 +421,7 @@ impl PyBoxInfo {
                 .unwrap_or(serde_json::Value::Null),
             "memory_mib": self.memory_mib,
             "privileged": self.privileged,
+            "vmm": self.vmm,
             "network": network,
             "auto_stop": self.auto_stop,
             "auto_delete": self.auto_delete,
@@ -456,6 +459,7 @@ impl From<BoxInfo> for PyBoxInfo {
             cpus: info.cpus,
             memory_mib: info.memory_mib,
             privileged: info.privileged,
+            vmm: info.vmm.map(|v| v.as_str().to_string()),
             network: info.network.map(PyNetworkInfo::from),
             auto_stop: info.auto_stop,
             auto_delete: info.auto_delete,
@@ -490,6 +494,7 @@ mod tests {
             cpus: 2.0,
             memory_mib: 512,
             privileged: None,
+            vmm: None,
             network,
             labels: HashMap::new(),
             auto_stop: 0,
@@ -635,5 +640,40 @@ mod tests {
             Some("1970-01-01T00:00:02+00:00")
         );
         assert!(PyBoxInfo::from(core_info(None)).last_activity_at.is_none());
+    }
+
+    #[test]
+    fn box_info_conversion_exposes_vmm() {
+        use boxlite::VmmKind;
+        use pyo3::prelude::*;
+
+        Python::initialize();
+        Python::attach(|py| {
+            for (vmm, expected) in [
+                (Some(VmmKind::Libkrun), Some("libkrun")),
+                (Some(VmmKind::Native), Some("native")),
+                (None, None),
+            ] {
+                let mut info = core_info(None);
+                info.vmm = vmm;
+                let py_info = PyBoxInfo::from(info);
+                assert_eq!(py_info.vmm.as_deref(), expected);
+
+                let repr_json: serde_json::Value =
+                    serde_json::from_str(&py_info.__repr__()).unwrap();
+                assert_eq!(
+                    repr_json["vmm"],
+                    expected.map_or(serde_json::Value::Null, Into::into)
+                );
+
+                let bound = Py::new(py, py_info).unwrap();
+                let reported = bound
+                    .getattr(py, "vmm")
+                    .unwrap()
+                    .extract::<Option<String>>(py)
+                    .unwrap();
+                assert_eq!(reported.as_deref(), expected);
+            }
+        });
     }
 }

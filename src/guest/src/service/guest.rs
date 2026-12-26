@@ -1,7 +1,7 @@
 //! Guest service implementation.
 //!
 //! Handles guest initialization and management (Bootstrap, Init, Ping,
-//! Shutdown, Quiesce, Thaw, SyncClock and ResizeFilesystem RPCs).
+//! Shutdown, Quiesce, Thaw, SyncClock, SetOnlineCpus and ResizeFilesystem RPCs).
 
 use crate::service::server::GuestServer;
 use boxlite_shared::{
@@ -9,11 +9,72 @@ use boxlite_shared::{
     Guest as GuestService, GuestBootstrapRequest, GuestBootstrapResponse, GuestInitError,
     GuestInitRequest, GuestInitResponse, GuestInitSuccess, PingRequest, PingResponse,
     QuiesceRequest, QuiesceResponse, ResizeFilesystemRequest, ResizeFilesystemResponse,
-    ShutdownRequest, ShutdownResponse, SyncClockRequest, SyncClockResponse, ThawRequest,
-    ThawResponse,
+    SetContainerMemoryLimitRequest, SetContainerMemoryLimitResponse, SetOnlineCpusRequest,
+    SetOnlineCpusResponse, ShutdownRequest, ShutdownResponse, SyncClockRequest, SyncClockResponse,
+    ThawRequest, ThawResponse,
 };
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 use tracing::{debug, error, info, warn};
+
+/// The longest one SetOnlineCpus call takes. Onlining a CPU the host has not
+/// granted blocks in the kernel for about 10 seconds before it fails.
+const SET_ONLINE_CPUS_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Why a SetOnlineCpus call failed.
+#[derive(Debug)]
+enum SetOnlineCpusError {
+    /// Another CPU write is still in flight.
+    Busy,
+    /// The CPUs did not change within this time.
+    TimedOut(Duration),
+    /// The count is outside one to the number of present CPUs.
+    InvalidCount(String),
+    /// Reading or writing sysfs failed.
+    Failed(String),
+}
+
+impl From<SetOnlineCpusError> for Status {
+    fn from(error: SetOnlineCpusError) -> Self {
+        match error {
+            SetOnlineCpusError::Busy => Status::unavailable("a CPU resize is still in progress"),
+            SetOnlineCpusError::TimedOut(timeout) => Status::deadline_exceeded(format!(
+                "CPUs did not change within {timeout:?}; has the host granted them?"
+            )),
+            SetOnlineCpusError::InvalidCount(reason) => Status::invalid_argument(reason),
+            SetOnlineCpusError::Failed(reason) => Status::internal(reason),
+        }
+    }
+}
+
+/// Sets the online CPU count under the sysfs CPU directory `root`, giving up
+/// after `timeout`. A write still blocked in the kernel finishes on its own.
+async fn set_online_cpus_at(
+    resize: Arc<Semaphore>,
+    root: PathBuf,
+    count: u32,
+    timeout: Duration,
+) -> Result<Vec<u32>, SetOnlineCpusError> {
+    let count = usize::try_from(count)
+        .map_err(|_| SetOnlineCpusError::InvalidCount(format!("{count} CPUs")))?;
+    let permit = resize
+        .try_acquire_owned()
+        .map_err(|_| SetOnlineCpusError::Busy)?;
+    let work = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::cpus::Cpus::new(root).set_online_count(count)
+    });
+    match tokio::time::timeout(timeout, work).await {
+        Err(_) => Err(SetOnlineCpusError::TimedOut(timeout)),
+        Ok(Err(join)) => Err(SetOnlineCpusError::Failed(join.to_string())),
+        Ok(Ok(Err(error))) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            Err(SetOnlineCpusError::InvalidCount(error.to_string()))
+        }
+        Ok(Ok(Err(error))) => Err(SetOnlineCpusError::Failed(error.to_string())),
+        Ok(Ok(Ok(online))) => Ok(online),
+    }
+}
 
 fn guest_info() -> PingResponse {
     PingResponse {
@@ -314,6 +375,56 @@ impl GuestService for GuestServer {
         Ok(Response::new(ThawResponse { thawed_count }))
     }
 
+    async fn cpu_resources(
+        &self,
+        request: Request<boxlite_shared::CpuResourcesRequest>,
+    ) -> Result<Response<boxlite_shared::CpuResourcesResponse>, Status> {
+        let request = request.into_inner();
+        let permit = self
+            .cpu_resize
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::unavailable("CPU operation in progress"))?;
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let runner = crate::container::zygote::ZYGOTE
+                .get()
+                .ok_or("container runner unavailable")?;
+            runner
+                .set_cpu_quota(request.container_id, request.quota_us)
+                .map_err(|e| e.to_string())?;
+            let online = crate::cpus::Cpus::new(crate::cpus::SYSFS_CPUS)
+                .set_online_count(request.online_count as usize)
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(Response::new(boxlite_shared::CpuResourcesResponse {
+                online,
+            }))
+        });
+        tokio::time::timeout(SET_ONLINE_CPUS_TIMEOUT, task)
+            .await
+            .map_err(|_| Status::deadline_exceeded("CPU resources timed out"))?
+            .map_err(|e| Status::internal(e.to_string()))?
+            .map_err(Status::failed_precondition)
+    }
+
+    /// Brings CPUs online or offline so the lowest `count` are online.
+    async fn set_online_cpus(
+        &self,
+        request: Request<SetOnlineCpusRequest>,
+    ) -> Result<Response<SetOnlineCpusResponse>, Status> {
+        let count = request.into_inner().count;
+        info!(count, "Setting online CPUs");
+        let online = set_online_cpus_at(
+            self.cpu_resize.clone(),
+            crate::cpus::SYSFS_CPUS.into(),
+            count,
+            SET_ONLINE_CPUS_TIMEOUT,
+        )
+        .await
+        .map_err(Status::from)?;
+        Ok(Response::new(SetOnlineCpusResponse { online }))
+    }
+
     /// Correct CLOCK_REALTIME from host-sampled UTC when drift exceeds 100ms.
     ///
     /// Success means no adjustment was needed or the kernel accepted the
@@ -323,7 +434,7 @@ impl GuestService for GuestServer {
         &self,
         request: Request<SyncClockRequest>,
     ) -> Result<Response<SyncClockResponse>, Status> {
-        if !self.allow_clock_sync {
+        if !self.host_vsock {
             return Err(Status::permission_denied("clock sync requires host vsock"));
         }
         let ts = match sync_clock_timespec(request.into_inner()) {
@@ -355,6 +466,67 @@ impl GuestService for GuestServer {
             "Guest system clock set to host UTC"
         );
         Ok(Response::new(SyncClockResponse {}))
+    }
+
+    async fn memory_observation(
+        &self,
+        request: Request<boxlite_shared::MemoryObservationRequest>,
+    ) -> Result<Response<boxlite_shared::MemoryObservationResponse>, Status> {
+        if !self.host_vsock {
+            return Err(Status::permission_denied(
+                "memory observation requires host vsock",
+            ));
+        }
+        if request.into_inner().qualify && !supports_memory_observation() {
+            return Err(Status::failed_precondition(
+                "online memory resize requires the qualified BoxLite kernel, a bound virtio-mem driver, 128 MiB blocks and automatic onlining",
+            ));
+        }
+        let managed_bytes = nix::sys::sysinfo::sysinfo()
+            .map_err(|error| Status::internal(error.to_string()))?
+            .ram_total();
+        Ok(Response::new(boxlite_shared::MemoryObservationResponse {
+            version: 2,
+            managed_bytes,
+        }))
+    }
+
+    async fn set_container_memory_limit(
+        &self,
+        request: Request<SetContainerMemoryLimitRequest>,
+    ) -> Result<Response<SetContainerMemoryLimitResponse>, Status> {
+        if !self.host_vsock {
+            return Err(Status::permission_denied(
+                "container memory limit update requires host vsock",
+            ));
+        }
+        let req = request.into_inner();
+        if req.container_id.is_empty() || req.memory_limit_bytes == 0 {
+            return Err(Status::invalid_argument(
+                "container_id must be non-empty and memory_limit_bytes must be positive",
+            ));
+        }
+        let container_arc = {
+            let containers = self.containers.lock().await;
+            containers.get(&req.container_id).cloned()
+        }
+        .ok_or_else(|| Status::not_found(format!("container {} not found", req.container_id)))?;
+        let limit_bytes = req.memory_limit_bytes;
+        let container = container_arc.lock_owned().await;
+        tokio::task::spawn_blocking(move || container.set_memory_max(limit_bytes))
+            .await
+            .map_err(|error| {
+                Status::internal(format!("container memory limit task failed: {error}"))
+            })?
+            .map_err(|error| match error {
+                boxlite_shared::BoxliteError::InvalidArgument(msg) => Status::invalid_argument(msg),
+                boxlite_shared::BoxliteError::NotFound(msg) => Status::not_found(msg),
+                boxlite_shared::BoxliteError::Unsupported(msg) => Status::failed_precondition(msg),
+                other => {
+                    Status::internal(format!("failed to update container memory limit: {other}"))
+                }
+            })?;
+        Ok(Response::new(SetContainerMemoryLimitResponse {}))
     }
 
     async fn resize_filesystem(
@@ -446,6 +618,38 @@ impl SyncClockReject {
             Self::BeforeEpoch => "unix_sec must be after the Unix epoch".into(),
         }
     }
+}
+
+fn supports_memory_observation() -> bool {
+    supports_memory_observation_in(std::path::Path::new("/proc"), std::path::Path::new("/sys"))
+}
+
+fn supports_memory_observation_in(proc_root: &std::path::Path, sys_root: &std::path::Path) -> bool {
+    let release =
+        std::fs::read_to_string(proc_root.join("sys/kernel/osrelease")).unwrap_or_default();
+    let block_size =
+        std::fs::read_to_string(sys_root.join("devices/system/memory/block_size_bytes"))
+            .ok()
+            .and_then(|value| u64::from_str_radix(value.trim(), 16).ok());
+    let auto_online =
+        std::fs::read_to_string(sys_root.join("devices/system/memory/auto_online_blocks"))
+            .unwrap_or_default();
+    let driver_bound =
+        std::fs::read_dir(sys_root.join("bus/virtio/drivers/virtio_mem")).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry.file_name().to_str().is_some_and(|name| {
+                    name.strip_prefix("virtio")
+                        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+                })
+            })
+        });
+    release.trim().split('-').next() == Some("6.12.110")
+        && block_size == Some(128 << 20)
+        && matches!(
+            auto_online.trim(),
+            "online" | "online_movable" | "online_kernel"
+        )
+        && driver_bound
 }
 
 /// Validate a host-supplied UTC instant into a `timespec`.
@@ -760,11 +964,230 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_observation_rejects_a_live_unix_transport() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("guest.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = std::sync::Arc::new(GuestServer::new(GuestLayout::with_base(root.path())));
+        assert!(!server.host_vsock);
+        let task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(boxlite_shared::GuestServer::from_arc(server))
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
+                .await
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+            let channel = tonic::transport::Endpoint::from_static("http://[::1]:50051")
+                .connect_with_connector(tower::service_fn(move |_| {
+                    let socket = socket.clone();
+                    async move {
+                        tokio::net::UnixStream::connect(socket)
+                            .await
+                            .map(hyper_util::rt::TokioIo::new)
+                    }
+                }))
+                .await
+                .unwrap();
+            let mut guest = boxlite_shared::GuestClient::new(channel);
+            guest.ping(boxlite_shared::PingRequest {}).await.unwrap();
+            guest
+                .memory_observation(boxlite_shared::MemoryObservationRequest { qualify: false })
+                .await
+        })
+        .await;
+        task.abort();
+        assert_eq!(
+            result.unwrap().unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
+    fn write_memory_observation_sysfs(
+        proc_root: &std::path::Path,
+        sys_root: &std::path::Path,
+        osrelease: Option<&str>,
+        block_size_hex: Option<&str>,
+        auto_online: Option<&str>,
+        driver_entries: &[&str],
+    ) {
+        if let Some(release) = osrelease {
+            let path = proc_root.join("sys/kernel/osrelease");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, release).unwrap();
+        }
+        let memory_dir = sys_root.join("devices/system/memory");
+        std::fs::create_dir_all(&memory_dir).unwrap();
+        if let Some(block_size) = block_size_hex {
+            std::fs::write(memory_dir.join("block_size_bytes"), block_size).unwrap();
+        }
+        if let Some(policy) = auto_online {
+            std::fs::write(memory_dir.join("auto_online_blocks"), policy).unwrap();
+        }
+        if !driver_entries.is_empty() {
+            let driver_dir = sys_root.join("bus/virtio/drivers/virtio_mem");
+            std::fs::create_dir_all(&driver_dir).unwrap();
+            for entry in driver_entries {
+                std::fs::write(driver_dir.join(entry), "").unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn supports_memory_observation_in_checks_all_qualification_gates() {
+        for (release, policy) in [
+            ("6.12.110\n", "online\n"),
+            ("6.12.110-boxlite\n", "online_movable\n"),
+            ("6.12.110-1\n", "online_kernel\n"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let proc_root = root.path().join("proc");
+            let sys_root = root.path().join("sys");
+            write_memory_observation_sysfs(
+                &proc_root,
+                &sys_root,
+                Some(release),
+                Some("8000000\n"),
+                Some(policy),
+                &["virtio0"],
+            );
+            assert!(
+                supports_memory_observation_in(&proc_root, &sys_root),
+                "expected {release:?} with {policy:?} to qualify"
+            );
+        }
+
+        struct QualificationFailureCase<'a> {
+            name: &'a str,
+            release: Option<&'a str>,
+            block_size: Option<&'a str>,
+            policy: Option<&'a str>,
+            drivers: &'a [&'a str],
+        }
+        let failure_cases = [
+            QualificationFailureCase {
+                name: "old kernel",
+                release: Some("6.12.109\n"),
+                block_size: Some("8000000\n"),
+                policy: Some("online\n"),
+                drivers: &["virtio0"],
+            },
+            QualificationFailureCase {
+                name: "unparseable kernel",
+                release: Some("invalid\n"),
+                block_size: Some("8000000\n"),
+                policy: Some("online\n"),
+                drivers: &["virtio0"],
+            },
+            QualificationFailureCase {
+                name: "missing osrelease",
+                release: None,
+                block_size: Some("8000000\n"),
+                policy: Some("online\n"),
+                drivers: &["virtio0"],
+            },
+            QualificationFailureCase {
+                name: "missing virtio_mem",
+                release: Some("6.12.110\n"),
+                block_size: Some("8000000\n"),
+                policy: Some("online\n"),
+                drivers: &[],
+            },
+            QualificationFailureCase {
+                name: "non-device driver entries",
+                release: Some("6.12.110\n"),
+                block_size: Some("8000000\n"),
+                policy: Some("online\n"),
+                drivers: &["virtio", "virtioabc", "module"],
+            },
+            QualificationFailureCase {
+                name: "wrong block size",
+                release: Some("6.12.110\n"),
+                block_size: Some("4000000\n"),
+                policy: Some("online\n"),
+                drivers: &["virtio0"],
+            },
+            QualificationFailureCase {
+                name: "invalid block size hex",
+                release: Some("6.12.110\n"),
+                block_size: Some("not-hex\n"),
+                policy: Some("online\n"),
+                drivers: &["virtio0"],
+            },
+            QualificationFailureCase {
+                name: "missing block size",
+                release: Some("6.12.110\n"),
+                block_size: None,
+                policy: Some("online\n"),
+                drivers: &["virtio0"],
+            },
+            QualificationFailureCase {
+                name: "offline auto_online_blocks",
+                release: Some("6.12.110\n"),
+                block_size: Some("8000000\n"),
+                policy: Some("offline\n"),
+                drivers: &["virtio0"],
+            },
+            QualificationFailureCase {
+                name: "missing auto_online_blocks",
+                release: Some("6.12.110\n"),
+                block_size: Some("8000000\n"),
+                policy: None,
+                drivers: &["virtio0"],
+            },
+        ];
+        for case in failure_cases {
+            let root = tempfile::tempdir().unwrap();
+            let proc_root = root.path().join("proc");
+            let sys_root = root.path().join("sys");
+            write_memory_observation_sysfs(
+                &proc_root,
+                &sys_root,
+                case.release,
+                case.block_size,
+                case.policy,
+                case.drivers,
+            );
+            assert!(
+                !supports_memory_observation_in(&proc_root, &sys_root),
+                "expected failure case {} to return false",
+                case.name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_observation_returns_total_ram_and_enforces_qualification() {
+        let root = tempfile::tempdir().unwrap();
+        let mut server = GuestServer::new(GuestLayout::with_base(root.path()));
+        server.host_vsock = true;
+
+        let response = server
+            .memory_observation(Request::new(boxlite_shared::MemoryObservationRequest {
+                qualify: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.version, 2);
+        assert!(response.managed_bytes > 0);
+
+        if !supports_memory_observation() {
+            let status = server
+                .memory_observation(Request::new(boxlite_shared::MemoryObservationRequest {
+                    qualify: true,
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        }
+    }
+
+    #[tokio::test]
     async fn sync_clock_within_tolerance_succeeds_without_clock_permission() {
         crate::test_syscalls::deny(nix::libc::SYS_clock_settime);
         let root = tempfile::tempdir().expect("tempdir");
         let mut server = GuestServer::new(GuestLayout::with_base(root.path()));
-        server.allow_clock_sync = true;
+        server.host_vsock = true;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch");
@@ -782,7 +1205,7 @@ mod tests {
         crate::test_syscalls::deny(nix::libc::SYS_clock_settime);
         let root = tempfile::tempdir().expect("tempdir");
         let mut server = GuestServer::new(GuestLayout::with_base(root.path()));
-        server.allow_clock_sync = true;
+        server.host_vsock = true;
         for (unix_sec, nanos) in [(1, -1), (1, 1_000_000_000), (0, 0), (-1, 0)] {
             let status = server
                 .sync_clock(Request::new(SyncClockRequest { unix_sec, nanos }))
@@ -805,7 +1228,7 @@ mod tests {
 
         let root = tempfile::tempdir().expect("tempdir");
         let mut server = GuestServer::new(GuestLayout::with_base(root.path()));
-        server.allow_clock_sync = true;
+        server.host_vsock = true;
         let status = server
             .sync_clock(Request::new(SyncClockRequest {
                 unix_sec: now + 90_000,
@@ -816,4 +1239,47 @@ mod tests {
 
         assert_eq!(status.code(), tonic::Code::PermissionDenied);
     }
+
+    #[tokio::test]
+    async fn set_container_memory_limit_rejects_non_host_vsock_invalid_args_and_unknown_container()
+    {
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut server = GuestServer::new(GuestLayout::with_base(root.path()));
+        assert!(!server.host_vsock);
+
+        let denied = server
+            .set_container_memory_limit(Request::new(SetContainerMemoryLimitRequest {
+                container_id: "c1".into(),
+                memory_limit_bytes: 256 << 20,
+            }))
+            .await
+            .expect_err("non-host-vsock peer must be rejected");
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+
+        server.host_vsock = true;
+
+        for (container_id, memory_limit_bytes) in [("", 256 << 20), ("c1", 0), ("", 0)] {
+            let invalid = server
+                .set_container_memory_limit(Request::new(SetContainerMemoryLimitRequest {
+                    container_id: container_id.into(),
+                    memory_limit_bytes,
+                }))
+                .await
+                .expect_err("empty container_id or zero limit must be rejected");
+            assert_eq!(invalid.code(), tonic::Code::InvalidArgument);
+        }
+
+        let missing = server
+            .set_container_memory_limit(Request::new(SetContainerMemoryLimitRequest {
+                container_id: "missing".into(),
+                memory_limit_bytes: 256 << 20,
+            }))
+            .await
+            .expect_err("unknown container_id must be rejected");
+        assert_eq!(missing.code(), tonic::Code::NotFound);
+    }
 }
+
+#[cfg(test)]
+#[path = "../tests/set_online_cpus.rs"]
+mod set_online_cpus_tests;

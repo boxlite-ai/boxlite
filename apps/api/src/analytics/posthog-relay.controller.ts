@@ -4,31 +4,20 @@ import { Controller, Get, NotFoundException, Param, ParseUUIDPipe, Post, Req, Re
 import { ApiExcludeController } from '@nestjs/swagger'
 import { AuthGuard } from '@nestjs/passport'
 import type { Request, Response } from 'express'
+import { errorFormatHeader, redactedErrorFormat } from '../../../shared/console-analytics'
 import { AuthContext } from '../common/decorators/auth-context.decorator'
 import type { AuthContext as Principal } from '../common/interfaces/auth-context.interface'
 import { TypedConfigService } from '../config/typed-config.service'
 import { AnalyticsConsentService } from './services/analytics-consent.service'
+import { posthogUpstream } from './posthog-upstream'
 
 /** posthog-js splits recording batches near 7 MB, so one request stays under this. */
 export const relayBodyLimitBytes = 8 * 1024 * 1024
-const relayTimeoutMs = 10_000
+export const relayTimeoutMs = 10_000
 
 /**
- * Where posthog-js would send a request for `host`: PostHog Cloud app hosts map to their
- * regional ingestion (`api`) or asset (`assets`) hosts; any other host is used as-is.
- */
-export function posthogUpstream(host: string, target: 'api' | 'assets'): string {
-  const base = host.trim().replace(/\/$/, '')
-  const region = base.match(/^https:\/\/(us|eu)(?:-assets)?(?:\.i)?\.posthog\.com$/i)?.[1]?.toLowerCase()
-  const cloud = region ?? (/^https:\/\/app\.posthog\.com$/i.test(base) ? 'us' : undefined)
-  if (!cloud) return base
-  return `https://${cloud}${target === 'assets' ? '-assets' : ''}.i.posthog.com`
-}
-
-/**
- * Forwards the Console's session recordings and exceptions to PostHog for members whose
- * consent `AnalyticsConsentService.dispatch` confirms. Only the body and its content type
- * leave the API: no cookies, credentials or client address.
+ * Checks membership and both parties' preferences for every batch.
+ * Only the body and its content type leave the API.
  */
 @ApiExcludeController()
 @UseGuards(AuthGuard('jwt'))
@@ -66,7 +55,7 @@ export class PostHogRelayController {
   }
 
   /**
-   * While recording, posthog-js sends every request to the relay, because its request headers
+   * While recording or reporting, posthog-js sends every request to the relay, because its request headers
    * would otherwise carry the bearer token to PostHog. Flags stay available to every member.
    */
   @Post('flags')
@@ -79,6 +68,7 @@ export class PostHogRelayController {
     const host = this.requireHost()
     await this.consent.requireMember(actor.userId, org)
     const upstream = await forward(req, `${posthogUpstream(host, 'api')}/flags/${query(req)}`)
+    passRetryAfter(res, upstream)
     res.status(upstream.status).type(upstream.type).send(upstream.body)
   }
 
@@ -107,12 +97,14 @@ export class PostHogRelayController {
 
   private async capture(actor: Principal, org: string, endpoint: 'e' | 's', req: Request, res: Response) {
     const host = this.requireHost()
-    await this.consent.requireMember(actor.userId, org)
+    const { recordingEnabled, reportsEnabled } = await this.consent.consolePreference(actor.userId, org)
+    if (!(endpoint === 's' ? recordingEnabled : reportsEnabled)) return discard(req, res, 204)
+    // Older Consoles can send exception messages and stacks through the same authenticated route.
+    if (endpoint === 'e' && req.get(errorFormatHeader) !== redactedErrorFormat) return discard(req, res, 204)
     if (Number(req.headers['content-length']) > relayBodyLimitBytes) return discard(req, res, 413)
-    const sent = await this.consent.dispatch({ users: [actor.userId], organizations: [org] }, new Date(), async () => {
-      res.status((await forward(req, `${posthogUpstream(host, 'api')}/${endpoint}/${query(req)}`)).status).end()
-    })
-    if (!sent) discard(req, res, 204)
+    const upstream = await forward(req, `${posthogUpstream(host, 'api')}/${endpoint}/${query(req)}`)
+    passRetryAfter(res, upstream)
+    res.status(upstream.status).end()
   }
 
   private requireHost(): string {
@@ -124,12 +116,12 @@ export class PostHogRelayController {
 /** posthog-js query parameters PostHog acts on, with the only values it sends. */
 const forwardedParams: Record<string, string[]> = {
   compression: ['gzip-js', 'base64'],
-  v: ['2'],
+  v: ['2', '4'],
   only_evaluate_survey_feature_flags: ['true'],
 }
 
 /** Rebuilds the upstream query from known values; geolocation stays off, as the client address is never sent. */
-function query(req: Request): string {
+export function query(req: Request): string {
   const params = new URLSearchParams({ ip: '0' })
   for (const [name, values] of Object.entries(forwardedParams)) {
     const value = values.find((known) => known === req.query[name])
@@ -143,8 +135,16 @@ function discard(req: Request, res: Response, status: number) {
   res.status(status).end()
 }
 
+/** Returns PostHog's `Retry-After` to the browser; posthog-js backs off on a 429 by it. */
+export function passRetryAfter(res: Response, upstream: { retryAfter?: string }) {
+  if (upstream.retryAfter) res.setHeader('Retry-After', upstream.retryAfter)
+}
+
 /** Streams the request body upstream, stopping at {@link relayBodyLimitBytes}. */
-async function forward(req: Request, url: string): Promise<{ status: number; type: string; body: Buffer }> {
+export async function forward(
+  req: Request,
+  url: string,
+): Promise<{ status: number; type: string; body: Buffer; retryAfter?: string }> {
   let size = 0
   const limited = new Transform({
     transform(chunk: Buffer, _encoding, done) {
@@ -162,7 +162,8 @@ async function forward(req: Request, url: string): Promise<{ status: number; typ
       signal: AbortSignal.timeout(relayTimeoutMs),
     } as RequestInit)
     const type = upstream.headers.get('content-type') ?? 'application/json'
-    return { status: upstream.status, type, body: Buffer.from(await upstream.arrayBuffer()) }
+    const retryAfter = upstream.headers.get('retry-after') ?? undefined
+    return { status: upstream.status, type, body: Buffer.from(await upstream.arrayBuffer()), retryAfter }
   } catch {
     req.unpipe(limited)
     req.resume()

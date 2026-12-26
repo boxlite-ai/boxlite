@@ -1,4 +1,5 @@
 mod connection;
+mod history;
 mod limits;
 use super::*;
 use futures::{SinkExt, StreamExt};
@@ -115,6 +116,9 @@ fn capture_params(method: &str, params: &Value) {
         "thread/start" => "ThreadStartParams",
         "thread/read" => "ThreadReadParams",
         "thread/resume" => "ThreadResumeParams",
+        "thread/list" => "ThreadListParams",
+        "thread/turns/list" => "ThreadTurnsListParams",
+        "thread/items/list" => "ThreadItemsListParams",
         "turn/start" => "TurnStartParams",
         "turn/steer" => "TurnSteerParams",
         "turn/interrupt" => "TurnInterruptParams",

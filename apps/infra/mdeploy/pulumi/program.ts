@@ -157,6 +157,7 @@ export const installGlobals = ({
 export type ProgramInput = {
   phase?: StartupContext['phase']
   preview?: boolean
+  preserveStartup?: StartupContext['preserveStartup']
   manualBoot?: StartupContext['manualBoot']
   manualBinary?: ResolvedRunnerBinary
   manualPolicy?: StartupContext['manualPolicy']
@@ -216,6 +217,7 @@ export const gcpProgram =
     loadModules: load = loadModules,
     deployStackWith,
     manualBinary,
+    preserveStartup,
     manualBoot,
     manualPolicy,
     installedRunner,
@@ -303,7 +305,7 @@ export const gcpProgram =
         // 30 characters and `mstage.env.json` is where that abbreviation lives.
         appShort: stageConfig.appShort,
         runnerZones,
-        startup: { phase, resources, preview, manualPolicy, manualBoot },
+        startup: { phase, resources, preview, preserveStartup, manualPolicy, manualBoot },
         legacyFleetZone: legacyFleetZoneFromState(app, stage, resources),
         zone,
         domain: stackEnvironment.domain,

@@ -110,9 +110,59 @@ for (const [name, job, downloads] of [
   })
 }
 
+test('dashboard production checks run after a passing or failing preview, but skip cancellation and failed setup', () => {
+  const jobs = workflow('test.yml').jobs
+  const steps = jobs.dashboard.steps
+  const preview = steps.find((step: any) => step.run === 'make test:apps:dashboard:quality')
+  const production = steps.find((step: any) => step.run === 'make test:apps:dashboard:production')
+  assert.ok(preview?.id && production && steps.indexOf(preview) < steps.indexOf(production))
+  assert.equal(production['working-directory'], '.')
+  assert.ok(!production['continue-on-error'])
+  assert.ok(jobs['test-conclusion'].needs.includes('dashboard'))
+
+  const expression = production.if.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+  const cancelled = { name: 'cancelled', minArgs: 0, maxArgs: 0 }
+  const guard = new Parser(new Lexer(expression).lex().tokens, ['steps'], [cancelled]).parse()
+  for (const outcome of ['success', 'failure', 'skipped']) {
+    const context = JSON.parse(JSON.stringify({ steps: { [preview.id]: { outcome } } }), data.reviver)
+    for (const stopped of [false, true]) {
+      const functions = new Map([['cancelled', { ...cancelled, call: () => new data.BooleanData(stopped) }]])
+      const result = new Evaluator(guard, context, functions).evaluate()
+      assert.equal(result.coerceString(), String(!stopped && outcome !== 'skipped'), outcome)
+    }
+  }
+})
+
+test('client generation takes Java from the Ubuntu archive its runner already uses', () => {
+  const steps = workflow('api-client-drift.yml').jobs['check-generated-clients'].steps
+  const at = (find: (step: any) => boolean) => steps.findIndex(find)
+  const java = at((step) => /apt-get install .*\bopenjdk-21-jre-headless\b/.test(step.run ?? ''))
+  assert.ok(java >= 0, 'openapi-generator needs Java 21')
+  assert.ok(java < at((step) => (step.run ?? '').includes('openapi-generator-cli')))
+  assert.equal(at((step) => (step.uses ?? '').startsWith('actions/setup-java@')), -1, 'no second Java download service')
+})
+
+test('CI Listener tests run beside the API tests with the same selection and database', () => {
+  const { api, 'ci-listener': listener, 'test-conclusion': conclusion } = workflow('test.yml').jobs
+  assert.ok(listener, 'the CI Listener suites need their own job')
+  assert.equal(listener.needs, 'changes', 'waiting for API Tests would make the suites serial again')
+  assert.equal(listener.if, api.if)
+  assert.deepEqual(listener.services.postgres, api.services.postgres)
+  for (const name of ['DB_HOST', 'DB_PORT', 'DB_USERNAME', 'DB_PASSWORD', 'DB_DATABASE']) {
+    assert.equal(listener.env[name], api.env[name], name)
+  }
+  const commands = (job: any) => job.steps.map((step: any) => step.run ?? '').join('\n')
+  for (const target of ['coverage:ci-listener', 'coverage:github-ci-runner']) {
+    assert.ok(commands(listener).includes(target), target)
+    assert.ok(!commands(api).includes(target), `${target} must not run twice`)
+  }
+  assert.ok(conclusion.needs.includes('ci-listener'))
+})
+
 for (const [name, job, matrix] of [
   ['release-box-images.yml', 'release', false],
   ['test.yml', 'api', false],
+  ['test.yml', 'ci-listener', false],
   ['test.yml', 'rust', true],
   ['test.yml', 'go', true],
 ] as const) {
@@ -208,6 +258,32 @@ function acceptsFiles(name: string, event: string, files: string[]) {
     const exclude = pattern.startsWith('!')
     return matches(exclude ? pattern.slice(1) : pattern, file) ? !exclude : included
   }, false))
+}
+
+for (const [path, suites] of [
+  ['assets/logo/boxlite-favicon.svg', ['dashboard']],
+  ['assets/logo/one-ink/boxlite-icon-black.svg', ['dashboard']],
+  ['assets/logo/boxlite-lockup.png', ['dashboard']],
+  ['src/cli/web/favicon.ico', ['rust', 'dashboard']],
+  ['src/cli/web/favicon.svg', ['rust', 'dashboard']],
+  ['src/cli/web/logo.svg', ['rust', 'dashboard']],
+  ['apps/infra/auth0/branding/tenant.json', ['api', 'infra']],
+  ['apps/infra/auth0/branding/forms.css', ['dashboard', 'infra']],
+  ['apps/infra/auth0/branding/page.html', ['dashboard', 'infra']],
+  ['apps/infra/auth0/branding/prompts/en/login.json', ['dashboard', 'infra']],
+  ['apps/infra/auth0/tests/interrupt-login.mjs', ['dashboard', 'infra']],
+  ['apps/infra/bootstrap/auth0/account-link-form/link-form.css', ['dashboard', 'infra']],
+  ['apps/dashboard/src/index.css', ['dashboard', 'infra']],
+  ['apps/dashboard/console-theme.json', ['dashboard', 'infra']],
+  ['apps/dashboard/public/auth0/boxlite-black-c4762aa9.png', ['api', 'dashboard', 'infra']],
+  ['apps/dashboard/public/auth0/boxlite-light-160fe74b.png', ['dashboard', 'infra']],
+  ['.github/assets/boxlite-banner-dark.png', ['infra']],
+  ['.github/workflows/auth0-branding.yml', ['infra']],
+] as const) {
+  test(`Branding changes run the suites that read ${path}`, () => {
+    assert.deepEqual(testSuites([path]), suites)
+    assert.ok(acceptsFiles('test.yml', 'push', [path]))
+  })
 }
 
 for (const path of ['sdks/go/README.md', 'sdks/python/README.md', 'sdks/node/README.md', 'src/cli/README.md', 'apps/api/README.md', 'make/help.mk', 'make/clean.mk']) {
@@ -309,6 +385,240 @@ test('the nix job reports without blocking the required conclusion', () => {
     assert.equal(selected, expected, event)
   }
 })
+
+test('the nix job restores the shared VMM kernel before building the CLI with SKIP_VMM_KERNEL_BUILD', () => {
+  const jobs = workflow('test.yml').jobs
+  const steps = jobs.nix.steps
+  const restoreAt = steps.findIndex((step: any) => step.id === 'vmm-kernel')
+  const buildKernelAt = steps.findIndex((step: any) => step.run?.includes('make vmm:boot:host'))
+  const buildCliAt = steps.findIndex((step: any) => step.name === 'Build the CLI in the dev shell')
+  assert.ok(restoreAt >= 0 && buildKernelAt > restoreAt && buildCliAt > buildKernelAt,
+    'restore or build the host VMM kernel before entering the dev shell')
+  assert.equal(steps[restoreAt].uses, 'actions/cache/restore@v4')
+  assert.equal(steps[restoreAt].with.path, 'target/vmm/boot/x86_64')
+  assert.equal(
+    steps[restoreAt].with.key,
+    jobs['build-test-runtime'].steps.find((step: any) => step.id === 'vmm-kernel').with.key,
+  )
+  assert.equal(steps[buildKernelAt].if, "steps.vmm-kernel.outputs.cache-hit != 'true'")
+  assert.match(steps[buildCliAt].run, /export SKIP_VMM_KERNEL_BUILD=1/)
+  assert.match(steps[buildCliAt].run, /--keep SKIP_VMM_KERNEL_BUILD/)
+})
+
+function workflowExpression(value: string, context: Record<string, unknown>) {
+  const expression = value.replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+  const ast = new Parser(new Lexer(expression).lex().tokens, Object.keys(context), []).parse()
+  return new Evaluator(ast, JSON.parse(JSON.stringify(context), data.reviver)).evaluate().coerceString()
+}
+
+test('dashboard CI selects build inputs and keeps live checks separate from PRs', () => {
+  const steps = workflow('test.yml').jobs.dashboard.steps
+  assert.ok(!steps.some((step: any) => step.run?.includes('make test:apps:dashboard:live')))
+  for (const path of ['.github/workflows/dashboard-production.yml', 'make/test.mk', 'apps/libs/analytics-api-client/src/index.ts']) {
+    assert.ok(testSuites([path]).includes('dashboard'))
+    assert.ok(acceptsFiles('test.yml', 'push', [path]))
+  }
+  const live = workflow('dashboard-production.yml')
+  assert.deepEqual(Object.keys(live.on).sort(), ['schedule', 'workflow_call', 'workflow_dispatch'])
+  assert.deepEqual(live.permissions, { contents: 'read' })
+  const job = live.jobs.lighthouse
+  assert.equal(job['continue-on-error'], true)
+  assert.equal(job.strategy['fail-fast'], false)
+  assert.deepEqual(job.strategy.matrix.device, ['mobile', 'desktop'])
+  assert.ok(job.steps.some((step: any) => step.run === 'make test:apps:dashboard:live' && step.env.DEVICE === '${{ matrix.device }}'))
+})
+
+test('live dashboard runs only follow a successful tagged production API apply', () => {
+  const jobs = workflow('mdeploy-all.yml').jobs
+  const caller = jobs['dashboard-production']
+  assert.deepEqual(caller.needs, ['resolve', 'plan'])
+  assert.deepEqual(caller.permissions, { contents: 'read' })
+  assert.equal(caller.secrets, undefined)
+  assert.equal(caller.uses, './.github/workflows/dashboard-production.yml')
+  const main = { repository: 'boxlite-ai/boxlite', ref: 'refs/heads/main' }
+  const eligible = (inputs = {}, result = 'success', version = '1.0.0') =>
+    workflowExpression(caller.if, {
+      inputs: { stage: 'prod', apply: true, components: 'api+runner', ...inputs },
+      needs: { resolve: { outputs: { version } }, plan: { result } },
+    })
+  assert.equal(eligible(), 'true')
+  assert.equal(eligible({ components: 'api' }), 'true')
+  for (const inputs of [{ stage: 'dev' }, { stage: 'stage' }, { apply: false }, { components: 'runner' }]) {
+    assert.equal(eligible(inputs), 'false')
+  }
+  for (const result of ['failure', 'skipped', 'cancelled']) assert.equal(eligible({}, result), 'false')
+  assert.equal(eligible({}, 'success', ''), 'false')
+  const live = workflow('dashboard-production.yml').jobs.lighthouse
+  const branch = { ...main, ref: 'refs/heads/other' }
+  const inputs = { stage: 'prod' }
+  assert.equal(workflowExpression(jobs.resolve.if, { inputs, github: main }), 'true')
+  assert.equal(workflowExpression(jobs.resolve.if, { inputs, github: branch }), 'false')
+  assert.equal(workflowExpression(live.if, { github: main }), 'true')
+  for (const github of [{ ...main, repository: 'fork/boxlite' }, branch]) {
+    assert.equal(workflowExpression(live.if, { github }), 'false')
+  }
+})
+
+test('E2E local queues multiple runs without cancelling the active run', () => {
+  const { concurrency } = workflow('e2e-local.yml')
+  assert.equal(concurrency.queue, 'max')
+  assert.equal(concurrency['cancel-in-progress'], false)
+})
+
+test('E2E local reserves the VM queue for eligible events', () => {
+  const group = workflow('e2e-local.yml').concurrency.group
+  const repository = 'owner/boxlite'
+  const queue = (event_name: string, event = {}) => workflowExpression(group, { github: { event_name, repository, event } })
+  const pr = (repo: string, labeled: boolean, added?: string) => queue('pull_request_target', {
+    action: added ? 'labeled' : 'synchronize', label: { name: added },
+    pull_request: { head: { repo: { full_name: repo } }, labels: labeled ? [{ name: 'e2e-local' }] : [] },
+  })
+  assert.notEqual(pr(repository, false), 'e2e-runner')
+  assert.notEqual(pr('fork/boxlite', true), 'e2e-runner')
+  assert.notEqual(pr('fork/boxlite', true, 'other'), 'e2e-runner')
+  assert.equal(pr('fork/boxlite', true, 'e2e-local'), 'e2e-runner')
+  assert.equal(pr(repository, true), 'e2e-runner')
+  assert.equal(queue('push'), 'e2e-runner')
+  assert.equal(queue('workflow_dispatch'), 'e2e-runner')
+})
+
+test('E2E local requires a selected suite and a current PR revision before VM startup', () => {
+  const jobs = workflow('e2e-local.yml').jobs
+  const start = (event_name: string, outputs: object) => workflowExpression(jobs['start-runner'].if, {
+    github: { event_name }, needs: { 'should-run': { outputs: { run: 'true', ...outputs } } },
+  })
+  const revision = 'a'.repeat(40)
+  assert.equal(start('pull_request_target', { revision, integration: 'false', filestore: 'false' }), 'false')
+  assert.equal(start('pull_request_target', { filestore: 'true', revision: '' }), 'false')
+  assert.equal(start('pull_request_target', { filestore: 'true', revision }), 'true')
+  assert.equal(start('pull_request_target', { integration: 'true', revision }), 'true')
+  assert.equal(start('push', { integration: 'true' }), 'true')
+  assert.equal(start('workflow_dispatch', { filestore: 'true' }), 'true')
+})
+
+test('E2E local only starts for the still-approved PR revision', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'e2e-approval-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const output = join(dir, 'output')
+  const jobs = workflow('e2e-local.yml').jobs
+  const gate = jobs['should-run']
+  const initial = gate.steps.find((step: any) => step.id === 'check')
+  const repo = 'owner/boxlite'
+  const sha = 'a'.repeat(40)
+  const pr = {
+    number: 42, state: 'open', labels: [{ name: 'e2e-local' }],
+    base: { ref: 'main', repo: { full_name: repo } },
+    head: { sha, repo: { full_name: repo } },
+  }
+  const check = (env = {}, response = {}, script = initial.run) => {
+    writeFileSync(output, '')
+    const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', `
+      gh() {
+        [[ "$*" == "api repos/owner/boxlite/pulls/42" ]] || return 2
+        [[ "$API_ERROR" != 1 ]] || return 1
+        printf '%s\\n' "$RESPONSE"
+      }
+      ${script}`], {
+      encoding: 'utf8', env: {
+        PATH: process.env.PATH, GITHUB_OUTPUT: output, GITHUB_REPOSITORY: repo,
+        EVENT_NAME: 'pull_request_target', EVENT_ACTION: 'synchronize', HEAD_REPO: repo,
+        LABELS: '["e2e-local"]', PR_NUMBER: '42', EVENT_SHA: sha,
+        RESPONSE: JSON.stringify({ ...pr, ...response }), ...env,
+      },
+    })
+    return { status: result.status, outputs: readFileSync(output, 'utf8').trim().split('\n') }
+  }
+  const skipped = { status: 0, outputs: ['run=false'] }
+  const approved = { status: 0, outputs: [`revision=${sha}`, 'run=true'] }
+  assert.deepEqual(check({}, { head: { ...pr.head, sha: 'b'.repeat(40) } }), skipped)
+  assert.deepEqual(check(), approved)
+  for (const change of [{ labels: [] }, { state: 'closed' }, { number: 43 },
+    { base: { ...pr.base, ref: 'other' } }, { base: { ...pr.base, repo: { full_name: 'other/repo' } } }]) {
+    assert.deepEqual(check({}, change), skipped)
+  }
+  const fork = { HEAD_REPO: 'fork/boxlite' }
+  const label = { ...fork, EVENT_ACTION: 'labeled', ADDED_LABEL: 'e2e-local' }
+  assert.deepEqual(check(label, { head: { sha, repo: { full_name: fork.HEAD_REPO } } }), approved)
+  assert.deepEqual(check(label), skipped)
+  assert.deepEqual(check({ ...fork, API_ERROR: '1' }), skipped)
+  assert.deepEqual(check({ LABELS: '[]', API_ERROR: '1' }), skipped)
+  assert.notEqual(check({ API_ERROR: '1' }).status, 0)
+  for (const EVENT_NAME of ['push', 'workflow_dispatch']) {
+    assert.deepEqual(check({ EVENT_NAME, API_ERROR: '1' }), { status: 0, outputs: ['run=true'] })
+  }
+  const tests = jobs['e2e-tests']
+  assert.equal(tests['cache-mode'], 'read')
+  const recheck = gate.steps.find((step: any) => step.id === 'recheck')
+  assert.ok(gate.steps.indexOf(recheck) > gate.steps.findIndex((step: any) => step.id === 'paths'))
+  const shouldRecheck = (event_name: string, outcome: string) => workflowExpression(recheck.if, {
+    github: { event_name }, steps: { paths: { outcome } },
+  })
+  assert.equal(shouldRecheck('pull_request_target', 'success'), 'true')
+  assert.equal(shouldRecheck('pull_request_target', 'skipped'), 'false')
+  assert.equal(shouldRecheck('push', 'success'), 'false')
+  assert.equal(shouldRecheck('workflow_dispatch', 'skipped'), 'false')
+  assert.deepEqual(recheck.env, initial.env)
+  assert.deepEqual(check({}, { head: { ...pr.head, sha: 'b'.repeat(40) } }, recheck.run), skipped)
+  assert.deepEqual(check({}, { labels: [] }, recheck.run), skipped)
+  assert.deepEqual(check({}, {}, recheck.run), approved)
+  assert.equal(gate.outputs.revision, '${{ steps.recheck.outputs.revision }}')
+  assert.equal(tests.steps.find((s: any) => s.id === 'checkout_pr').with.ref, '${{ needs.should-run.outputs.revision }}')
+  assert.equal(tests.steps.find((s: any) => s.id === 'checkout').with.ref, '${{ github.sha }}')
+})
+
+test('E2E local retains the export unless shutdown and mount release succeed', () => {
+  const steps = workflow('e2e-local.yml').jobs['e2e-tests'].steps
+  const teardown = steps.find((step: any) => step.run?.includes('make test:e2e:down')).run
+  const script = `
+    make() { return "$STOP"; }
+    findmnt() { echo '/ ext4 /dev/root'; echo "$MOUNT"; return "$QUERY"; }
+    umount() { echo unmount; MOUNT="$AFTER"; return "$UNMOUNT"; }
+    docker() { echo remove; }
+    ${teardown}`
+  const mount = '/tmp/boxlite-filestore-local-ganesha nfs4 127.0.0.1:/boxlite'
+  const defaults = { STOP: '0', QUERY: '0', UNMOUNT: '0', MOUNT: mount, AFTER: '' }
+  for (const overrides of [{ STOP: '1' }, { QUERY: '1' }, { UNMOUNT: '1' }, { AFTER: mount },
+    { MOUNT: mount.replace('127.0.0.1', 'other') }, { MOUNT: mount.replace('/tmp/', '/other/') }]) {
+    const run = spawnSync('bash', ['-c', script], { encoding: 'utf8', env: { ...defaults, ...overrides } })
+    assert.notEqual(run.status, 0)
+    assert.doesNotMatch(run.stdout, /remove/)
+    if (overrides.STOP) assert.doesNotMatch(run.stdout, /unmount/)
+  }
+  for (const MOUNT of ['', mount]) {
+    const run = spawnSync('bash', ['-c', script], { encoding: 'utf8', env: { ...defaults, MOUNT } })
+    assert.equal(run.status, 0, run.stderr)
+    assert.equal(run.stdout, MOUNT ? 'unmount\nremove\n' : 'remove\n')
+  }
+})
+
+for (const event of ['push', 'pull_request_target']) {
+  test(`E2E local includes Filestore dependencies on ${event}`, () => {
+    const gate = workflow('e2e-local.yml').jobs['should-run']
+    const paths = gate.steps.find((step: any) => step.id === 'paths')
+    const filters = loadYaml(paths.with.filters) as Record<string, string[]>
+    const selectsNfs = (path: string) => filters.filestore.some(pattern => matches(pattern, path))
+    for (const file of [
+      'apps/infra-local/nfs/ganesha.conf',
+      'apps/api/src/config/filestore-instances.ts',
+      'apps/api/src/box/utils/sanitize-error.util.ts',
+      'apps/runner/pkg/boxlite/client.go',
+      'apps/runner/pkg/boxlite/volumes.go',
+      'apps/e2e/cases/test_volumes.py',
+      'apps/e2e/cases/test_filestore.py',
+      'src/guest/src/storage/volume.rs',
+    ]) {
+      assert.equal(acceptsFiles('e2e-local.yml', event, [file]), true, file)
+      assert.equal(selectsNfs(file), true, file)
+    }
+    assert.equal(acceptsFiles('e2e-local.yml', event, ['apps/e2e/cases/test_images.py']), false)
+    assert.equal(selectsNfs('sdks/go/options.go'), false)
+    const workflowPath = '.github/workflows/e2e-local.yml'
+    assert.ok(acceptsFiles('e2e-local.yml', event, [workflowPath]))
+    assert.ok(selectsNfs(workflowPath))
+    assert.ok(filters.integration.some(pattern => matches(pattern, workflowPath)))
+    assert.equal(filters.integration.some(pattern => matches(pattern, 'sdks/go/options.go')), true)
+  })
+}
 
 for (const [name, events] of [
   ['codeql.yml', ['pull_request', 'push']],
@@ -603,8 +913,10 @@ test('every test source is ignored, so a test-only change still qualifies for th
     'apps/dashboard/src/components/apps/spec.tsx',    // renders the App spec editor
     'apps/libs/api-client-go/model_inbound_network_spec.go',   // generated client model
     'apps/libs/api-client-go/model_outbound_network_spec.go',  // generated client model
+    'apps/libs/api-client-go/model_webhook_callback_test_.go', // generated webhook delivery result
     'apps/libs/api-client/src/models/inbound-network-spec.ts', // generated client model
     'apps/libs/api-client/src/models/outbound-network-spec.ts', // generated client model
+    'apps/libs/api-client/src/models/webhook-callback-test.ts', // generated webhook delivery result
     'make/test.mk',                                  // the recipes it calls
     'scripts/setup/setup-test.sh',                   // installs test tooling
     'sdks/go/images_cgo_test_support_dev.go',        // dev-tag cgo bridge, shipped
@@ -629,10 +941,19 @@ function cliUnitTests(runner: 'cargo' | 'nextest', exitCode = 0) {
     const log = join(directory, 'cargo.log')
     const binary = join(directory, 'boxlite')
     writeFileSync(binary, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
-    for (const tool of ['bash', 'jq', 'mktemp', 'rm']) {
+    let make: string
+    // GNU Make 4.4 resolves its recipe shell by name through this same PATH.
+    for (const tool of ['bash', 'sh', 'jq', 'mktemp', 'rm']) {
       const found = spawnSync('/bin/sh', ['-c', 'command -v "$1"', 'sh', tool], { encoding: 'utf8' })
       assert.equal(found.status, 0, `${tool} is required for the real CLI build wrapper`)
       symlinkSync(found.stdout.trim(), join(directory, tool))
+    }
+    {
+      // PATH stays limited to this directory, so the build runs under the make the
+      // developer's environment provides, not a distribution-specific path.
+      const found = spawnSync('/bin/sh', ['-c', 'command -v make'], { encoding: 'utf8' })
+      assert.equal(found.status, 0, 'make is required for the real CLI build wrapper')
+      make = found.stdout.trim()
     }
     writeFileSync(join(directory, 'cargo'), `#!/bin/sh
 if [ "$1" = build ]; then
@@ -654,7 +975,7 @@ exit "$CARGO_STATUS"
       writeFileSync(join(directory, 'cargo-nextest'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
     }
     // Isolate tool discovery so an installed nextest cannot hide the fallback.
-    const result = spawnSync('/usr/bin/make', [
+    const result = spawnSync(make, [
       '-f', join(REPO_ROOT, 'make/test.mk'), 'test:unit:cli',
       'NEXTEST_PROFILE=ci', `SCRIPT_DIR=${join(REPO_ROOT, 'scripts')}`,
     ], {
@@ -914,8 +1235,10 @@ fi
           BOXLITE_HOST_SCCACHE_DIR: sharedCache ? '/runner cache/sccache' : '',
           BOXLITE_HOST_SCCACHE_BIN: source === 'host' ? '/runner tools/sccache' : '',
         }
+        // No stdin pipe: it makes the shell read the login profile, which
+        // replaces the restricted PATH under test.
         const result = spawnSync('bash', ['-e', '-c', relocate(config['before-all'].join('\n'))], {
-          cwd: directory, env, encoding: 'utf8', timeout: 10_000,
+          cwd: directory, env, encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'],
         })
         assert.equal(result.status, 0, result.stderr)
         const calls = readFileSync(trace, 'utf8')
@@ -939,7 +1262,7 @@ fi
         }
         if (!installSucceeds) assert.match(result.stdout, /WARNING: sccache not available/)
         const stop = spawnSync('bash', ['-e', '-c', relocate(config.linux['before-test'] ?? '')], {
-          cwd: directory, env, encoding: 'utf8', timeout: 10_000,
+          cwd: directory, env, encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'],
         })
         assert.equal(stop.status, 0, 'the pass-through fallback must tolerate server shutdown')
         if (installSucceeds) assert.match(readFileSync(trace, 'utf8'), source === 'host' ? /host-wrapper --stop-server\n$/ : /installed-wrapper --stop-server\n$/)

@@ -5,29 +5,23 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { type JsonObject, parseTarget, prepareTheme } from '../auth0/universal-login.js'
+import { ACCOUNT_LINK_LOGO, type JsonObject, parseTarget } from '../auth0/universal-login.js'
 
 const bootstrapRoot = dirname(fileURLToPath(import.meta.url))
 const auth0Root = join(bootstrapRoot, '..', 'auth0')
 
 /**
- * The login page's font and logo for `tenant`, as Universal Login resolves them
- * for the stage that names it (auth0/targets.json, auth0/branding/theme.json):
- * absolute URLs on that stage's origin, the font only when the theme sets one.
- * A tenant no stage names gets neither, and the Form keeps Auth0's defaults.
+ * The login policy compares embedded field code byte for byte. Keep its
+ * fallback font stable so changing Form style.css never requires graph replacement.
  */
 function loginPageAssets(tenant: string) {
   const targets = JSON.parse(readFileSync(join(auth0Root, 'targets.json'), 'utf8')) as JsonObject
   const stage = Object.keys(targets).find((name) => (targets[name] as JsonObject)?.auth0TenantDomain === tenant)
   if (!stage) return { fontUrl: null, logoUrl: null }
-  const theme = prepareTheme(
-    JSON.parse(readFileSync(join(auth0Root, 'branding', 'theme.json'), 'utf8')) as JsonObject,
-    parseTarget(targets, stage),
-  )
-  const fontUrl = (theme.fonts as JsonObject).font_url
+  const target = parseTarget(targets, stage)
   return {
-    fontUrl: typeof fontUrl === 'string' ? fontUrl : null,
-    logoUrl: (theme.widget as JsonObject).logo_url as string,
+    fontUrl: new URL('/auth0/ibm-plex-mono-400-ba204497.woff2', target.stackOrigin).href,
+    logoUrl: new URL(ACCOUNT_LINK_LOGO, target.stackOrigin).href,
   }
 }
 

@@ -10,7 +10,7 @@ import { RoutePath } from '@/enums/RoutePath'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { formatBytes, timeAgo } from '@/lib/format'
 import { CheckpointGlyph, CheckpointStatusIndicator } from './CheckpointGlyph'
-import { ResourceFilterEmptyState, ResourceEmptyState, ResourceIdentity, ResourceLoadingState } from './ResourceLayout'
+import { ResourceFilterEmptyState, ResourceEmptyState, ResourceIdentity } from './ResourceLayout'
 import { Trash } from './ui/icon'
 import { AsciiButton as Button } from './ascii'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from './ui/table'
@@ -18,7 +18,6 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '.
 interface CheckpointTableProps {
   data: Checkpoint[]
   boxes?: Box[]
-  loading: boolean
   filtered: boolean
   onClearFilter: () => void
   onCreateBox: (checkpoint: Checkpoint) => void
@@ -29,7 +28,6 @@ interface CheckpointTableProps {
 export function CheckpointTable({
   data,
   boxes,
-  loading,
   filtered,
   onClearFilter,
   onCreateBox,
@@ -40,7 +38,6 @@ export function CheckpointTable({
   const canWrite = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.WRITE_BOXES)
   const canDelete = authenticatedUserHasPermission(OrganizationRolePermissionsEnum.WRITE_BOXES)
   const byId = new Map(boxes?.map((box) => [box.id, box]))
-  if (loading) return <ResourceLoadingState title="Loading checkpoints…" />
   if (data.length === 0) {
     return filtered ? (
       <ResourceFilterEmptyState title="No checkpoints match your filter" onClear={onClearFilter} />
@@ -131,7 +128,7 @@ export function CheckpointTable({
                   <Button
                     size="sm"
                     variant="quiet"
-                    aria-label={`Create Box from ${checkpoint.name}`}
+                    aria-label={`New Box from ${checkpoint.name}`}
                     disabled={!canWrite || !ready || !createBoxEnabled}
                     onClick={() => onCreateBox(checkpoint)}
                   >

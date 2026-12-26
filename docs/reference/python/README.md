@@ -226,13 +226,13 @@ Configuration options for creating a box.
 | `cpus` | `float` | `1` | CPU allocation (0.125–16, step 0.001); fractional values require a Linux execution host with the jailer enabled; see [resource limits](../../guides/resource-limits.md#cpu-configuration) |
 | `memory_mib` | `int` | `512` | Memory limit in MiB (128-65536) |
 | `disk_size_gb` | `int \| None` | `None` | Container disk size in GB, never smaller than the image (None = image size) |
-| `working_dir` | `str` | `"/root"` | Working directory inside container |
+| `working_dir` | `str \| None` | `None` | Uses the image's `WORKDIR` or `/` if the image specifies none. |
 | `env` | `List[Tuple[str, str]]` | `[]` | Environment variables as (key, value) pairs |
 | `volumes` | `List[Tuple \| Dict]` | `[]` | Volume mounts; tuple = host bind, dict = `managed_volume` or `host_path`; managed dicts may add `sub_path` |
 | `network` | `NetworkSpec \| None` | `None` | Structured network configuration. Omit for default enabled networking. |
 | `ports` | `List[Tuple \| Dict]` | `[]` | Local TCP forwarding; omit `host_port` in a dict for automatic allocation |
 | `secrets` | `list` | `[]` | Inline `Secret` objects and hosted organization references such as `{"secret": "openai"}` for outbound HTTPS headers |
-| `advanced` | `AdvancedBoxOptions \| None` | `None` | Expert-only options, including `capabilities.add` and `capabilities.drop` |
+| `advanced` | `AdvancedBoxOptions \| None` | `None` | Expert-only options, including `vmm` (`"libkrun"` or `"native"`, local runtime only, raising `InvalidArgumentError` on invalid values), `privileged`, and `capabilities` |
 | `auto_delete` | `int \| None` | `None` | `0` keeps the box after stop; above `0`, a REST runtime deletes it that many seconds after stop and a local runtime at stop. `None` keeps the runtime's default (`auto_remove` locally) |
 | `auto_remove` | `bool` | `True` | Deprecated: use `auto_delete`. Auto cleanup when stopped |
 | `detach` | `bool` | `False` | Survive parent process exit |
@@ -245,10 +245,11 @@ from boxlite import AdvancedBoxOptions, BoxOptions, ContainerCapabilities
 options = BoxOptions(
     image="alpine:latest",
     advanced=AdvancedBoxOptions(
+        vmm="libkrun",  # "libkrun" (default) or "native"
         capabilities=ContainerCapabilities(
             add=["NET_BIND_SERVICE"],
             drop=["NET_RAW"],
-        )
+        ),
     ),
 )
 ```
@@ -430,6 +431,7 @@ Metadata about a box.
 | `image` | `str` | OCI image used |
 | `cpus` | `float` | Configured CPU allocation; guest vCPUs are rounded up for fractions |
 | `memory_mib` | `int` | Allocated memory in MiB |
+| `vmm` | `str \| None` | VMM running this box (`"libkrun"` or `"native"`) locally, or `None` over REST |
 | `network` | `NetworkInfo \| None` | Current network configuration and resolved local publications |
 
 `NetworkInfo` has `outbound: OutboundNetworkInfo`, `inbound:

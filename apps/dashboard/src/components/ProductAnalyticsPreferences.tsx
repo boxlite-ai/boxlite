@@ -7,33 +7,54 @@ import { useConfig } from '@/hooks/useConfig'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { useConsoleAnalytics } from '@/hooks/useConsoleAnalytics'
 import { useConsoleRecording } from '@/hooks/useConsoleRecording'
+import { useConsoleIdentity } from '@/hooks/useConsoleIdentity'
+import { useTagManager } from '@/hooks/useTagManager'
 import { clearSignupSource, takeSignupSource } from '@/lib/signup-attribution'
+import { clearWebsiteHubspotVisitor, takeWebsiteHubspotVisitor } from '@/lib/website-visitor'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
-import { analyticsNoticeVersion, type AnalyticsPreference } from '../../../shared/console-analytics'
+import {
+  analyticsNoticeVersion,
+  type AnalyticsPreference,
+  type AnalyticsSetting,
+} from '../../../shared/console-analytics'
 
-type ConsolePreference = AnalyticsPreference & { enabledFrom: string | null }
+/** `usage` is false when the member or the organization creator turned analytics off. */
+type ConsolePreference = AnalyticsPreference & {
+  usage: boolean
+  recordingEnabled: boolean
+  reportsEnabled: boolean
+  signupEnabled?: boolean
+}
 type Choice = {
+  /** A false choice blocks all analytics at any notice version. */
   allowed: boolean | null | undefined
-  saving: boolean
+  recording: boolean
+  reports: boolean
+  signup: boolean
+  saving: AnalyticsSetting | null
   loadError: string | null
   saveError: string | null
-  save: (allowed: boolean) => void
+  save: (setting: AnalyticsSetting, enabled: boolean) => void
   refresh: () => void
 }
 const Preferences = createContext<Choice | null>(null)
+// Usage analytics is on by default, so every view counts while usage holds.
+const usageFromStart = new Date(0).toISOString()
 
 export function ProductAnalyticsProvider({ children }: { children: ReactNode }) {
   const { user, isAuthenticated } = useAuth()
   const { selectedOrganization } = useSelectedOrganization()
-  const { posthog } = useConfig()
+  const { posthog, googleTagManagerId } = useConfig()
   const sub = isAuthenticated && user?.profile.sub
-  if (!sub || !selectedOrganization?.id || !posthog?.host || !posthog.apiKey) return children
+  const posthogEnabled = !!(posthog?.host && posthog.apiKey)
+  if (!sub || !selectedOrganization?.id || (!posthogEnabled && !googleTagManagerId)) return children
   return (
     <AccountPreference
       key={JSON.stringify([sub, selectedOrganization.id])}
       sub={sub}
       organizationId={selectedOrganization.id}
+      posthogEnabled={posthogEnabled}
     >
       {children}
     </AccountPreference>
@@ -43,94 +64,107 @@ export function ProductAnalyticsProvider({ children }: { children: ReactNode }) 
 function AccountPreference({
   sub,
   organizationId,
+  posthogEnabled,
   children,
 }: {
   sub: string
   organizationId: string
+  posthogEnabled: boolean
   children: ReactNode
 }) {
   const api = useApi()
   const queryClient = useQueryClient()
-  const [optedInAt, setOptedInAt] = useState<string>()
-  const [saving, setSaving] = useState(false)
+  const [saving, setSaving] = useState<AnalyticsSetting | null>(null)
   const [saveError, setSaveError] = useState<string | null>(null)
-  const pendingChoice = useRef<boolean | undefined>(undefined)
+  const savingRef = useRef(false)
   const accountQueryKey = ['product-analytics', sub] as const
   const queryKey = [...accountQueryKey, organizationId] as const
   const query = useQuery({
     queryKey,
-    queryFn: async ({ signal }): Promise<ConsolePreference> => {
-      const optInPendingAtStart = pendingChoice.current === true
-      const http = api.axiosInstance
-      const { data } = await http.get<ConsolePreference>(
-        '/analytics/organizations/' + encodeURIComponent(organizationId) + '/consent',
-        { signal },
-      )
-      // A read overlapping an opt-in may still reflect the preference before the grant.
-      if (!optInPendingAtStart && pendingChoice.current !== true && !signal.aborted) setOptedInAt(undefined)
-      return data
-    },
+    queryFn: async ({ signal }): Promise<ConsolePreference> =>
+      (
+        await api.axiosInstance.get<ConsolePreference>(
+          '/analytics/organizations/' + encodeURIComponent(organizationId) + '/consent',
+          { signal },
+        )
+      ).data,
     retry: false,
     refetchOnMount: 'always',
   })
   const allowed = query.data?.allowed
-  // Keep the local Console opt-in separate from the saved preference for signup attribution.
-  useConsoleAnalytics(organizationId, query.isError ? null : (optedInAt ?? query.data?.enabledFrom))
-  // Recording waits for the saved, scoped grant rather than the pending local selection.
-  useConsoleRecording(organizationId, query.isError ? null : query.data?.enabledFrom)
+  // Only the API knows the creator's choice, so usage always follows its latest answer.
+  const usage = query.isError ? false : query.data?.usage
+  const usageFrom = usage === undefined ? undefined : usage ? usageFromStart : null
+  useConsoleAnalytics(organizationId, posthogEnabled ? usageFrom : null)
+  // Only fresh organization decisions can authorize replay, error reports or signup attribution.
+  const ready = posthogEnabled && usage === true && query.isFetchedAfterMount
+  const reports = ready && query.data?.reportsEnabled === true
+  useConsoleRecording(organizationId, ready && query.data?.recordingEnabled === true, reports)
+  useTagManager(usage)
+  useConsoleIdentity(posthogEnabled ? usage : undefined)
 
+  const signup = query.data?.signupEnabled
   useEffect(() => {
-    const source = takeSignupSource(sub, query.isError ? undefined : allowed)
+    const pending = query.isError || !query.isFetchedAfterMount || signup === undefined
+    const allowed = pending ? undefined : ready && signup === true
+    const source = takeSignupSource(sub, allowed)
     if (source) void api.axiosInstance.post('/analytics/signup-source', source, { timeout: 2000 }).catch(() => {})
-  }, [api, sub, allowed, query.isError])
-
-  const save = async (next: boolean) => {
-    if (pendingChoice.current !== undefined) return
-    pendingChoice.current = next
-    setSaving(true)
-    setSaveError(null)
-    if (next) {
-      const selectedAt = new Date().toISOString()
-      setOptedInAt((current) => current ?? selectedAt)
+    const hutk = takeWebsiteHubspotVisitor(sub, allowed)
+    if (hutk) {
+      const path = '/analytics/organizations/' + encodeURIComponent(organizationId) + '/hubspot-signup'
+      void api.axiosInstance.post(path, { hutk }, { timeout: 5000 }).catch(() => {})
     }
+  }, [api, sub, organizationId, ready, signup, query.isError, query.isFetchedAfterMount])
+
+  const save = async (setting: AnalyticsSetting, enabled: boolean) => {
+    if (savingRef.current) return
+    savingRef.current = true
+    setSaving(setting)
+    setSaveError(null)
     try {
-      const { data: decision } = await api.axiosInstance.put<AnalyticsPreference>('/analytics/consent', {
-        allowed: next,
+      const { data: decision } = await api.axiosInstance.put<AnalyticsPreference>('/analytics/preferences', {
+        setting,
+        enabled,
         version: analyticsNoticeVersion,
       })
-      // Discard consent reads that started before the decision was saved.
-      if (!decision.allowed) setOptedInAt(undefined)
-      if (decision.allowed === false) {
-        const accountQueries = { queryKey: accountQueryKey }
-        await queryClient.cancelQueries(accountQueries)
+      const accountQueries = { queryKey: accountQueryKey }
+      await queryClient.cancelQueries(accountQueries)
+      if (decision.allowed === false || decision.signup === false) {
         clearSignupSource()
-        queryClient.setQueriesData<ConsolePreference>(accountQueries, { ...decision, enabledFrom: null })
-      } else {
-        await queryClient.cancelQueries({ queryKey, exact: true })
-        queryClient.setQueryData<ConsolePreference>(queryKey, (cached) => ({
-          ...decision,
-          enabledFrom: cached?.enabledFrom ?? null,
-        }))
+        clearWebsiteHubspotVisitor()
       }
+      // A cache write counts as a fetch after mount, even in a newly selected organization.
+      // Hold pending signup sources until a scoped read confirms the creator's choice.
+      queryClient.setQueriesData<ConsolePreference>(accountQueries, (cached) => {
+        if (!cached) return
+        return {
+          ...decision,
+          usage: decision.allowed !== false && cached.usage,
+          recordingEnabled: false,
+          reportsEnabled: false,
+          signupEnabled: undefined,
+        }
+      })
+      void queryClient.invalidateQueries(accountQueries)
     } catch {
       setSaveError('Could not confirm your preference. Check your connection and try again.')
     } finally {
-      setSaving(false)
-      pendingChoice.current = undefined
+      setSaving(null)
+      savingRef.current = false
     }
   }
   return (
     <Preferences.Provider
       value={{
-        allowed: optedInAt ? true : allowed,
+        allowed,
+        recording: query.data?.recording === true,
+        reports: query.data?.reports === true,
+        signup: query.data?.signup === true,
         saving,
         save,
         loadError: query.isError ? 'Could not load your preference.' : null,
         saveError,
-        refresh: () => {
-          setOptedInAt(undefined)
-          void query.refetch()
-        },
+        refresh: () => void query.refetch(),
       }}
     >
       {children}
@@ -138,29 +172,55 @@ function AccountPreference({
   )
 }
 
-export function WelcomeAnalyticsConsent() {
-  const choice = useContext(Preferences)
-  if (!choice || choice.allowed === undefined) return null
-  const optedIn = choice.allowed === true
+function PreferenceSwitch({
+  id,
+  label,
+  description,
+  checked,
+  choice,
+  setting,
+  disabled,
+}: {
+  id: string
+  label: string
+  description: string
+  checked: boolean
+  choice: Choice | null
+  setting: AnalyticsSetting
+  disabled?: boolean
+}) {
+  const unavailable = !choice || choice.allowed === undefined
   return (
-    <div data-analytics-preferences className="mt-3 flex items-start gap-2.5 text-muted-foreground">
-      <input
-        id="welcome-product-analytics"
-        type="checkbox"
-        checked={optedIn}
-        disabled={choice.saving}
-        onChange={(event) => choice.save(event.target.checked)}
-        className="mt-1 size-4 shrink-0 cursor-pointer accent-foreground"
-      />
+    <div className="mt-4 flex items-start justify-between gap-4">
       <div>
-        <label htmlFor="welcome-product-analytics" className="cursor-pointer text-body leading-6">
-          Share Console/Feature usage, masked session recordings and error reports with PostHog to help improve BoxLite.
+        <label htmlFor={id} data-replay-label={label} className="text-body font-semibold">
+          {label}
         </label>
-        {choice.loadError && (
-          <p role="alert" className="mt-2 text-meta text-destructive">
-            {choice.loadError}
-          </p>
-        )}
+        <p id={`${id}-scope`} className="mt-1 max-w-lg text-meta text-muted-foreground">
+          {description}
+        </p>
+      </div>
+      <div className="flex items-center gap-2">
+        <span aria-live="polite" className="text-meta">
+          {!choice
+            ? 'Unavailable'
+            : choice.saving === setting
+              ? 'Saving…'
+              : unavailable
+                ? choice.loadError || choice.saveError
+                  ? 'Unavailable'
+                  : 'Loading…'
+                : checked
+                  ? 'On'
+                  : 'Off'}
+        </span>
+        <Switch
+          id={id}
+          aria-describedby={`${id}-scope`}
+          checked={!unavailable && checked}
+          disabled={unavailable || !!choice.saving || disabled}
+          onCheckedChange={(enabled) => choice?.save(setting, enabled)}
+        />
       </div>
     </div>
   )
@@ -169,44 +229,47 @@ export function WelcomeAnalyticsConsent() {
 export function ProductAnalyticsSettings() {
   const choice = useContext(Preferences)
   const error = choice?.saveError ?? choice?.loadError
+  const usage = choice?.allowed !== false
   return (
     <section data-analytics-preferences aria-labelledby="privacy-preferences" className="border border-border p-5">
-      <h2 id="privacy-preferences" className="text-em font-semibold">
+      <h2 id="privacy-preferences" data-replay-label="Privacy Preferences" className="text-em font-semibold">
         Privacy Preferences
       </h2>
-      <div className="mt-4 flex items-start justify-between gap-4">
-        <div>
-          <label htmlFor="product-analytics" className="text-body font-semibold">
-            Product analytics
-          </label>
-          <p id="analytics-scope" className="mt-1 max-w-lg text-meta text-muted-foreground">
-            Share usage, masked session recordings and error reports with PostHog for your account and the organizations
-            you created. Other members must also agree before their activity is shared.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <span aria-live="polite" className="text-meta">
-            {!choice
-              ? 'Unavailable'
-              : choice.saving
-                ? 'Saving…'
-                : choice.allowed === undefined
-                  ? error
-                    ? 'Unavailable'
-                    : 'Loading…'
-                  : choice.allowed
-                    ? 'On'
-                    : 'Off'}
-          </span>
-          <Switch
-            id="product-analytics"
-            aria-describedby="analytics-scope"
-            checked={choice?.allowed === true}
-            disabled={!choice || choice.saving || choice.allowed === undefined}
-            onCheckedChange={(value) => choice?.save(value)}
-          />
-        </div>
-      </div>
+      <PreferenceSwitch
+        id="product-analytics"
+        label="Usage analytics"
+        description="On by default. Shares your name, email, sign-in method, signup date, organization count and ownership with PostHog, and Console, API and feature usage with PostHog and Google Analytics. Turning it off stops all analytics for your account and the organizations you created."
+        checked={usage}
+        choice={choice}
+        setting="usage"
+      />
+      <PreferenceSwitch
+        id="session-recordings"
+        label="Session recordings"
+        description="On by default with usage analytics. PostHog can replay clicks, navigation and selected Box settings. Free text, secrets and terminal content stay hidden."
+        checked={usage && !!choice?.recording}
+        disabled={!usage}
+        choice={choice}
+        setting="recording"
+      />
+      <PreferenceSwitch
+        id="error-reports"
+        label="Error reports"
+        description="On by default with usage analytics. Shares the error type and Console page with PostHog. Error messages and stack traces stay hidden."
+        checked={usage && !!choice?.reports}
+        disabled={!usage}
+        choice={choice}
+        setting="reports"
+      />
+      <PreferenceSwitch
+        id="signup-attribution"
+        label="Signup attribution"
+        description="On by default with usage analytics. Shares the referring site or campaign that led you to BoxLite with PostHog. If you came from boxlite.ai, also sends your account email to HubSpot to link your earlier visits."
+        checked={usage && !!choice?.signup}
+        disabled={!usage}
+        choice={choice}
+        setting="signup"
+      />
       {choice && error && (
         <div className="mt-2 flex items-center gap-2">
           <p role="alert" className="text-meta text-destructive">

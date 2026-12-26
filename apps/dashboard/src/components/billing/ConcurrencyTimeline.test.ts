@@ -90,7 +90,8 @@ describe('ConcurrencyTimeline', () => {
 
     renderTimeline()
 
-    expect(document.querySelector('[role="status"][aria-label="Loading"]')).not.toBeNull()
+    expect(document.querySelector('[role="status"]')?.textContent).toBe('Loading concurrency timeline…')
+    expect(document.querySelector('[role="status"] svg')).toBeNull()
     expect(document.querySelector('[data-testid="line-chart"]')).toBeNull()
   })
 

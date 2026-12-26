@@ -30,21 +30,26 @@ func TestRunnerDrainsPollOnSIGTERM(t *testing.T) {
 		main()
 		return
 	}
-	// Runner startup requires a native runtime even when the box inventory is empty.
+	requireEmptyRuntime(t)
+	t.Run("final response", func(t *testing.T) { testRunnerShutdown(t, 2, false) })
+	t.Run("unresponsive API", func(t *testing.T) { testRunnerShutdown(t, 2, true) })
+	t.Run("v1 without a poller", func(t *testing.T) { testRunnerShutdown(t, 1, false) })
+}
+
+// Runner startup requires a native runtime even when the box inventory is empty.
+func requireEmptyRuntime(t *testing.T) {
+	t.Helper()
 	probe, err := sdk.NewRuntime(sdk.WithHomeDir(t.TempDir()))
 	if err != nil {
 		var nativeErr *sdk.Error
 		if errors.As(err, &nativeErr) && nativeErr.Code == sdk.ErrUnsupported && os.Getenv("BOXLITE_REQUIRE_RUNNER_SHUTDOWN_TEST") != "1" {
 			t.Skipf("host virtualization unavailable: %v", err)
 		}
-		t.Fatalf("initialize runtime for the shutdown test: %v", err)
+		t.Fatalf("initialize empty runtime: %v", err)
 	}
 	if err := probe.Close(); err != nil {
 		t.Fatal(err)
 	}
-	t.Run("final response", func(t *testing.T) { testRunnerShutdown(t, 2, false) })
-	t.Run("unresponsive API", func(t *testing.T) { testRunnerShutdown(t, 2, true) })
-	t.Run("v1 without a poller", func(t *testing.T) { testRunnerShutdown(t, 1, false) })
 }
 
 func testRunnerShutdown(t *testing.T, apiVersion int, stallPoll bool) {

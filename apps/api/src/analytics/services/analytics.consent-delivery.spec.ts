@@ -2,11 +2,12 @@
 import { createServer } from 'node:http'
 import { AddressInfo } from 'node:net'
 import { AnalyticsConsentService } from './analytics-consent.service'
+import { noAccountFacts } from '../../../test/no-account-facts'
 import { AnalyticsService } from './analytics.service'
 import { TypedConfigService } from '../../config/typed-config.service'
 import { recordBusinessEvent } from '../../common/utils/business-event.util'
 
-it('sends no analytics request for an organization without a creator grant', async () => {
+it('sends no analytics request when the member or creator turned analytics off', async () => {
   let requests = 0
   const server = createServer((req, res) => {
     requests++
@@ -21,7 +22,11 @@ it('sends no analytics request for an organization without a creator grant', asy
     }
     const denied = Object.create(AnalyticsConsentService.prototype) as AnalyticsConsentService
     jest.spyOn(denied, 'dispatch').mockResolvedValue(false)
-    const analytics = new AnalyticsService({ get: (key: string) => config[key] } as TypedConfigService, denied)
+    const analytics = new AnalyticsService(
+      { get: (key: string) => config[key] } as TypedConfigService,
+      denied,
+      noAccountFacts,
+    )
     recordBusinessEvent({ name: 'box.open', outcome: 'success', correlationId: 'box', organizationId: 'org' })
     await analytics.onApplicationShutdown()
     expect(requests).toBe(0)

@@ -1,4 +1,12 @@
+use std::time::Duration;
+
+use anyhow::Context;
+use boxlite::{BoxStatus, BoxliteRuntime};
 use clap::Args;
+use tokio::time::{sleep, timeout};
+
+const STOP_TIMEOUT: Duration = Duration::from_secs(60);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Args, Debug)]
 pub struct RestartArgs {
@@ -9,39 +17,13 @@ pub struct RestartArgs {
 
 pub async fn execute(args: RestartArgs, global: &crate::cli::GlobalFlags) -> anyhow::Result<()> {
     let runtime = global.create_runtime()?;
+    let remote = global.targets_rest()?;
 
     let mut errors = Vec::new();
     let mut success_count = 0;
 
     for target in args.targets {
-        let litebox = match runtime.get(&target).await? {
-            Some(b) => b,
-            None => {
-                eprintln!("Error: No such box: {}", target);
-                errors.push(format!("{}: not found", target));
-                continue;
-            }
-        };
-
-        if let Err(e) = litebox.stop().await {
-            // If stop fails, we should NOT proceed to start, because resources might still be locked.
-            eprintln!("Error restarting box '{}': {}", target, e);
-            errors.push(format!("{}: {}", target, e));
-            continue;
-        }
-
-        // After stop, handle is invalidated. Get a new handle.
-        // Came across:Handle invalidated after stop(). Use runtime.get() to get a new handle.
-        let litebox = match runtime.get(&target).await? {
-            Some(b) => b,
-            None => {
-                eprintln!("Error: Box disappeared after stop: {}", target);
-                errors.push(format!("{}: disappeared after stop", target));
-                continue;
-            }
-        };
-
-        if let Err(e) = litebox.start().await {
+        if let Err(e) = restart_one(&runtime, &target, remote).await {
             eprintln!("Error restarting box '{}': {}", target, e);
             errors.push(format!("{}: {}", target, e));
         } else {
@@ -64,4 +46,44 @@ pub async fn execute(args: RestartArgs, global: &crate::cli::GlobalFlags) -> any
         anyhow::bail!("{}\nErrors:\n  {}", error_summary, errors.join("\n  "));
     }
     Ok(())
+}
+
+async fn restart_one(runtime: &BoxliteRuntime, target: &str, remote: bool) -> anyhow::Result<()> {
+    let litebox = runtime.get(target).await?.context("not found")?;
+    let id = litebox.id().as_str();
+    litebox.stop().await?;
+
+    // REST can acknowledge stop while the runner is still shutting down.
+    if remote {
+        timeout(STOP_TIMEOUT, wait_for_stop(runtime, id))
+            .await
+            .with_context(|| {
+                format!(
+                    "timed out after {}s waiting for stop",
+                    STOP_TIMEOUT.as_secs()
+                )
+            })??;
+    }
+
+    // Stop invalidates the handle. Keep the original ID even if the name is reused.
+    let stopped = runtime.get(id).await?.context("disappeared after stop")?;
+    anyhow::ensure!(stopped.id() == litebox.id(), "box changed after stop");
+    stopped.start().await?;
+    Ok(())
+}
+
+async fn wait_for_stop(runtime: &BoxliteRuntime, id: &str) -> anyhow::Result<()> {
+    loop {
+        let info = runtime
+            .get_info(id)
+            .await?
+            .context("disappeared after stop")?;
+        match info.status {
+            BoxStatus::Stopped => return Ok(()),
+            BoxStatus::Failed | BoxStatus::Unknown => {
+                anyhow::bail!("box became {} while waiting for stop", info.status);
+            }
+            _ => sleep(STOP_POLL_INTERVAL).await,
+        }
+    }
 }

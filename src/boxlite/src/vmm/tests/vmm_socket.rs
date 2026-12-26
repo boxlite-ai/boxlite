@@ -20,9 +20,13 @@ fn answer(
     owner: libc::uid_t,
     handler: &mut impl FnMut(ControlOp, Option<File>) -> ControlResponse,
 ) -> io::Result<()> {
-    answer_with_shutdown(runtime, stream, owner, handler, || {
-        panic!("unexpected shim shutdown")
-    })
+    answer_with_shutdown(
+        runtime,
+        stream,
+        owner,
+        &mut |op, file, _| handler(op, file),
+        || panic!("unexpected shim shutdown"),
+    )
 }
 
 fn echo_resize(op: ControlOp, directory: Option<File>) -> ControlResponse {
@@ -206,9 +210,13 @@ fn accept_recovers_from_temporary_errors_with_bounded_backoff() {
         panic!("the listener must stop accepting after EBADF")
     }));
     let mut waits = Vec::new();
-    serve_connections(&runtime(), incoming, owner_uid(), echo_resize, |delay| {
-        waits.push(delay)
-    });
+    serve_connections(
+        &runtime(),
+        incoming,
+        owner_uid(),
+        |op, file, _| echo_resize(op, file),
+        |delay| waits.push(delay),
+    );
 
     let reply = read_http(&client);
     assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
@@ -296,7 +304,7 @@ fn only_complete_first_requests_dispatch_when_clients_disconnect_before_accept()
         &runtime(),
         listener.incoming().take(3),
         owner_uid(),
-        |op, directory| {
+        |op, directory, _| {
             let reply = echo_resize(op, directory);
             match &reply {
                 Ok(ControlReply::DiskSize(bytes)) => submitted.push(*bytes),
@@ -507,6 +515,12 @@ fn vm_control_wire_roundtrips_all_three_commands_and_rejects_unknown_fields() {
         (VmCommand::Pause, VmReply::Paused, "pause", "paused"),
         (VmCommand::Save, VmReply::Saved, "save", "saved"),
         (VmCommand::Resume, VmReply::Resumed, "resume", "resumed"),
+        (
+            VmCommand::Stop,
+            VmReply::StopRequested,
+            "stop",
+            "stop_requested",
+        ),
     ];
 
     let dir = tempfile::tempdir().unwrap();
@@ -664,7 +678,7 @@ fn terminal_checkpoint_failure_replies_before_shim_shutdown() {
         &runtime(),
         server,
         owner_uid(),
-        &mut |_, _| Err(ControlError::ShimShutdown("guest terminated".into())),
+        &mut |_, _, _| Err(ControlError::ShimShutdown("guest terminated".into())),
         || {
             let http = read_http(&client);
             assert!(http.starts_with("HTTP/1.1 500 "), "{http}");
@@ -702,7 +716,7 @@ fn checkpoint_roundtrips_and_enforces_peer_uid() {
             &runtime(),
             listener.incoming().take(1),
             foreign_owner,
-            |_, _| panic!("foreign peer must be rejected before handler"),
+            |_, _, _| panic!("foreign peer must be rejected before handler"),
             std::thread::sleep,
         );
     });
@@ -805,6 +819,88 @@ fn large_ancillary_write_times_out_when_peer_does_not_read() {
 }
 
 #[test]
+fn peer_closed_distinguishes_open_half_closed_and_disconnected_peers() {
+    let (client, server) = UnixStream::pair().unwrap();
+    assert!(!peer_closed(&server));
+
+    // Half-closing the writer while awaiting a reply is not a disconnect.
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(!peer_closed(&server));
+
+    // Closing the peer socket is a disconnect.
+    drop(client);
+    assert!(peer_closed(&server));
+
+    // A disconnected peer with unread trailing bytes is still detected as closed.
+    let (client, server) = UnixStream::pair().unwrap();
+    write_http(&client, "POST", CHECKPOINT_PATH, CHECKPOINT_BODY);
+    drop(client);
+    assert!(peer_closed(&server));
+}
+
+#[test]
+fn stale_vm_command_is_dropped_when_peer_closed_before_dispatch() {
+    let (client, server) = UnixStream::pair().unwrap();
+    write_http(&client, "POST", CHECKPOINT_PATH, CHECKPOINT_BODY);
+    drop(client);
+
+    let mut dispatched = false;
+    let _ = answer(&runtime(), server, owner_uid(), &mut |_, _| {
+        dispatched = true;
+        Ok(PAUSED)
+    });
+    assert!(!dispatched, "stale VM command must not reach handler");
+}
+
+#[test]
+fn typed_control_errors_map_http_status_and_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vmm.sock");
+    serve(&path, |op, _| match op {
+        ControlOp::Vm {
+            command: VmCommand::Pause,
+        } => Err(ControlError::InvalidState("already paused".into())),
+        ControlOp::Vm {
+            command: VmCommand::Save,
+        } => Err(ControlError::TimedOut("save deadline".into())),
+        _ => Err(ControlError::Failed("generic failure".into())),
+    })
+    .unwrap();
+
+    let conflict = raw_http(&path, "POST", CHECKPOINT_PATH, br#"{"op":"pause"}"#);
+    assert!(conflict.starts_with("HTTP/1.1 409 "), "{conflict}");
+    assert!(matches!(
+        request(
+            &path,
+            ControlOp::Vm {
+                command: VmCommand::Pause,
+            },
+            TEST_TIMEOUT,
+        ),
+        Err(BoxliteError::InvalidState(msg)) if msg == "already paused"
+    ));
+
+    let timeout_reply = raw_http(&path, "POST", CHECKPOINT_PATH, br#"{"op":"save"}"#);
+    assert!(
+        timeout_reply.starts_with("HTTP/1.1 504 "),
+        "{timeout_reply}"
+    );
+    assert!(matches!(
+        request(
+            &path,
+            ControlOp::Vm {
+                command: VmCommand::Save,
+            },
+            TEST_TIMEOUT,
+        ),
+        Err(BoxliteError::Engine(msg)) if msg.contains("save deadline")
+    ));
+
+    let failed = raw_http(&path, "POST", CHECKPOINT_PATH, br#"{"op":"resume"}"#);
+    assert!(failed.starts_with("HTTP/1.1 500 "), "{failed}");
+}
+
+#[test]
 fn truncated_ancillary_fds_are_rejected_without_out_of_bounds_read() {
     use std::mem::zeroed;
     use std::os::fd::{FromRawFd, RawFd};
@@ -874,6 +970,7 @@ fn truncated_ancillary_fds_are_rejected_without_out_of_bounds_read() {
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 mod mounts {
     use super::*;
+    use crate::vmm::MountRegistration;
     use crate::vmm::controller::mount_control::{MountControlClient, MountRequestId, Registry};
     use boxlite_vmm::AggregateFs;
     use std::os::fd::AsRawFd;
@@ -883,6 +980,49 @@ mod mounts {
     const TIMEOUT: Duration = Duration::from_secs(5);
     const REQUEST_ID: MountRequestId = [7; 16];
 
+    /// Delivers one mount operation to the registry, as the native engine does.
+    fn deliver(
+        registry: &mut Registry,
+        tag: &str,
+        op: ControlOp,
+        directory: Option<File>,
+    ) -> ControlResponse {
+        let reply = match op {
+            ControlOp::RegisterMount {
+                source,
+                target,
+                read_only,
+                request_id,
+            } => match directory {
+                Some(directory) => registry
+                    .register(
+                        tag,
+                        MountRegistration {
+                            source,
+                            target,
+                            read_only,
+                            request_id,
+                        },
+                        directory,
+                    )
+                    .map(ControlReply::MountRegistered),
+                None => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            },
+            ControlOp::FindRegisteredMount { request_id } => Ok(ControlReply::RegisteredMount(
+                registry.find_registered(request_id),
+            )),
+            ControlOp::ListMounts => Ok(ControlReply::Mounts(registry.list())),
+            ControlOp::RemoveMount { export } => registry
+                .remove(tag, &export)
+                .map(|_| ControlReply::MountUpdated),
+            ControlOp::ResizeDisk { .. }
+            | ControlOp::Memory { .. }
+            | ControlOp::Vm { .. }
+            | ControlOp::Vcpus { .. } => Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+        };
+        reply.map_err(|error| ControlError::Mount(error.raw_os_error().unwrap()))
+    }
+
     fn fixture() -> (tempfile::TempDir, Arc<AggregateFs>, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vmm.sock");
@@ -891,9 +1031,7 @@ mod mounts {
         boxlite_vmm::insert_aggregate(&tag, fs.clone());
         let mut registry = Registry::default();
         serve(&path, move |op, directory| {
-            registry
-                .request(&tag, op, directory)
-                .map_err(|error| ControlError::Mount(error.raw_os_error().unwrap()))
+            deliver(&mut registry, &tag, op, directory)
         })
         .unwrap();
         (dir, fs, path)
@@ -1040,13 +1178,10 @@ mod mounts {
         let mut dispatches = 0;
         let _ = answer(&runtime(), stream, owner_uid(), &mut |op, directory| {
             dispatches += 1;
-            registry
-                .request(tag, op, directory)
-                .map_err(|error| ControlError::Mount(error.raw_os_error().unwrap()))
+            deliver(&mut registry, tag, op, directory)
         });
-        assert_eq!(
-            registry.request(tag, ControlOp::ListMounts, None).unwrap(),
-            ControlReply::Mounts(vec![]),
+        assert!(
+            registry.list().is_empty(),
             "a descriptor beyond the request body must not publish a mount"
         );
         assert_eq!(dispatches, 0);
@@ -1107,7 +1242,7 @@ mod mounts {
     }
 
     #[test]
-    fn another_uid_is_refused_mount_control() {
+    fn another_uid_is_refused_mount_and_memory_control() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1123,18 +1258,23 @@ mod mounts {
         std::thread::spawn(move || {
             serve_connections(
                 &runtime(),
-                listener.incoming().take(2),
+                listener.incoming().take(4),
                 owner,
-                move |op, directory| {
+                move |op, directory, _| {
                     seen.fetch_add(1, Ordering::SeqCst);
-                    registry
-                        .request(&tag, op, directory)
-                        .map_err(|error| ControlError::Mount(error.raw_os_error().unwrap()))
+                    deliver(&mut registry, &tag, op, directory)
                 },
                 std::thread::sleep,
             )
         });
         for (op, directory) in [
+            (ControlOp::Memory { target_mib: None }, None),
+            (
+                ControlOp::Memory {
+                    target_mib: Some(128),
+                },
+                None,
+            ),
             (ControlOp::ListMounts, None),
             (
                 registration("/data", REQUEST_ID),
@@ -1167,61 +1307,58 @@ mod mounts {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 }
-
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[tokio::test]
-async fn resize_client_validates_replies_and_reports_unsupported_shims() {
-    use boxlite_shared::BoxliteError;
-
+#[test]
+fn http_memory_reaches_the_handler_and_rejects_invalid_bodies() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vmm.sock");
-    assert!(matches!(
-        grow_disk(&path, "vda", 4096).await,
-        Err(BoxliteError::Unsupported(_))
-    ));
     serve(&path, |op, _| match op {
-        ControlOp::ResizeDisk {
-            block_id,
-            bytes: 4096 | 8192,
-        } if block_id == "vda" => Ok(ControlReply::DiskSize(4096)),
-        _ => Err(ControlError::Unsupported("old engine".into())),
+        ControlOp::Memory {
+            target_mib: Some(512),
+        } => Ok(ControlReply::MemoryTargetPublished),
+        ControlOp::Memory { target_mib: None } => Ok(ControlReply::Memory(MemoryObservation {
+            requested_mib: 512,
+            plugged_mib: 256,
+            mapped_mib: 256,
+            retained_empty_mib: 128,
+        })),
+        _ => Err(ControlError::InvalidInput("unexpected op".into())),
     })
     .unwrap();
-    grow_disk(&path, "vda", 4096).await.unwrap();
-    assert!(matches!(
-        grow_disk(&path, "vda", 8192).await,
-        Err(BoxliteError::Engine(_))
-    ));
-    assert!(matches!(
-        grow_disk(&path, "vda", 16384).await,
-        Err(BoxliteError::Unsupported(_))
-    ));
-}
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[tokio::test]
-async fn an_http_client_reports_uncertainty_with_a_framed_shim() {
-    use boxlite_shared::BoxliteError;
+    let set_reply = raw_http(&path, "POST", MEMORY_PATH, br#"{"target_mib":512}"#);
+    assert!(set_reply.starts_with("HTTP/1.1 200 "), "{set_reply}");
+    assert!(
+        set_reply.ends_with(r#"{"Ok":"memory_target_published"}"#),
+        "{set_reply}"
+    );
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("vmm.sock");
-    let listener = tokio::net::UnixListener::bind(&path).unwrap();
-    let old_peer = async {
-        use tokio::io::AsyncReadExt;
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let length = stream.read_u32_le().await.unwrap();
-        assert_eq!(length, u32::from_le_bytes(*b"POST"));
-        assert!(length > 4096);
-    };
-    let (reply, ()) = timeout(CLIENT_TIMEOUT, async {
-        tokio::join!(grow_disk(&path, "vda", 4096), old_peer)
-    })
-    .await
-    .unwrap();
-    assert!(matches!(
-        reply,
-        Err(BoxliteError::Engine(message)) if message.contains("completion is unknown")
-            && message.contains("retry the target")
-            && message.contains("matching versions")
-    ));
+    let status_reply = raw_http(&path, "POST", MEMORY_PATH, br#"{"target_mib":null}"#);
+    assert!(status_reply.starts_with("HTTP/1.1 200 "), "{status_reply}");
+    assert!(
+        status_reply.contains(r#""requested_mib":512"#)
+            && status_reply.contains(r#""retained_empty_mib":128"#),
+        "{status_reply}"
+    );
+
+    let bad_field = raw_http(
+        &path,
+        "POST",
+        MEMORY_PATH,
+        br#"{"target_mib":512,"extra":1}"#,
+    );
+    assert!(bad_field.contains("invalid_input"), "{bad_field}");
+
+    #[cfg(feature = "native")]
+    {
+        let wrong_route_body = serde_json::to_vec(&ControlOp::Memory {
+            target_mib: Some(128),
+        })
+        .unwrap();
+        let wrong_route = raw_http(&path, "POST", MOUNT_PATH, &wrong_route_body);
+        assert!(
+            wrong_route.contains("expected a mount operation"),
+            "{wrong_route}"
+        );
+    }
 }

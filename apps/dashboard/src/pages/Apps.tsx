@@ -10,7 +10,8 @@ import { CreateAppDialog } from '@/components/apps/CreateAppDialog'
 import { RecentlyDeleted } from '@/components/apps/RecentlyDeleted'
 import { OrganizationScope } from '@/components/apps/OrganizationScope'
 import { deleteAppBody, toastDeleted } from '@/components/apps/deleteCopy'
-import { AppletAgentGuideLink, SearchField } from '@/components/apps/spec'
+import { AppletAgentGuideLink } from '@/components/apps/spec'
+import { ResourceFilter } from '@/components/ResourceLayout'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -25,6 +26,7 @@ import { Plus } from '@/components/ui/icon'
 import { RoutePath } from '@/enums/RoutePath'
 import { useAppMutation, useRestoreApp } from '@/hooks/mutations/useAppMutations'
 import { useAppsQuery } from '@/hooks/queries/useAppsQuery'
+import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import type { AppSummary } from '@/lib/apps/types'
 import { errorText, useAppsScope } from '@/lib/apps/client'
@@ -37,10 +39,12 @@ import { toast } from 'sonner'
 const FLEET_THRESHOLD = 10
 
 const Apps: React.FC = () => {
+  usePageTitle('Applet')
   const { canWrite, canDelete } = useAppsScope()
   const { selectedOrganization } = useSelectedOrganization()
   const navigate = useNavigate()
-  const { data: apps = [], isLoading, error, refetch } = useAppsQuery()
+  const appsQuery = useAppsQuery()
+  const { data: apps = [], isLoading, error, refetch } = appsQuery
   const mutation = useAppMutation()
   const restore = useRestoreApp()
   const [filter, setFilter] = useState('')
@@ -66,13 +70,30 @@ const Apps: React.FC = () => {
 
   return (
     <div className="resource-page flex-1">
-      <header className="space-y-2">
+      <header className="resource-page-header mb-0">
         <h1 className="resource-title">Applet</h1>
-        <p className="text-body text-muted-foreground">
-          Applet is BoxLite’s app hosting platform. Share the <AppletAgentGuideLink /> with your coding agent to build
-          and deploy an app.
-        </p>
+        <AppletAgentGuideLink />
+        {!isEmpty && (
+          <>
+            <ResourceFilter
+              label="Filter apps"
+              value={filter}
+              onChange={setFilter}
+              count={appsQuery.data ? visible.length : '—'}
+            />
+            <Button
+              type="button"
+              className="h-11 md:h-[38px]"
+              onClick={() => setCreateOpen(true)}
+              disabled={!!cannotCreate}
+              title={cannotCreate ?? undefined}
+            >
+              <Plus className="size-3.5" aria-hidden="true" /> New app
+            </Button>
+          </>
+        )}
       </header>
+      {!isEmpty && cannotCreate && <p className="text-right text-body text-muted-foreground">{cannotCreate}</p>}
 
       {apps.length >= FLEET_THRESHOLD && (
         <div className="grid grid-cols-3 gap-3">
@@ -84,23 +105,6 @@ const Apps: React.FC = () => {
             sub={attention > 0 ? 'failed' : 'wake on request'}
           />
         </div>
-      )}
-
-      {!isEmpty && (
-        <>
-          <div className="resource-toolbar">
-            <SearchField value={filter} onChange={setFilter} placeholder="Filter apps…" count={visible.length} />
-            <Button
-              type="button"
-              onClick={() => setCreateOpen(true)}
-              disabled={!!cannotCreate}
-              title={cannotCreate ?? undefined}
-            >
-              <Plus className="size-3.5" aria-hidden="true" /> New app
-            </Button>
-          </div>
-          {cannotCreate && <p className="-mt-3 text-right font-sans text-body text-muted-foreground">{cannotCreate}</p>}
-        </>
       )}
 
       <AppCards

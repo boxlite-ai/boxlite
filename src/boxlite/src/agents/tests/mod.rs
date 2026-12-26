@@ -389,3 +389,11 @@ fn agent_config_preserves_false_zero_empty_collections_and_nested_nulls() {
     let parsed = records::parse_config(input.clone()).unwrap();
     assert_eq!(records::config(&parsed), input);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_read_that_never_ends_fails_at_its_deadline() {
+    let error = within_deadline::<()>("agent.items", std::future::pending())
+        .await
+        .unwrap_err();
+    assert!(matches!(&error, BoxliteError::Network(message) if message.contains("agent.items")));
+}

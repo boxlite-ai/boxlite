@@ -478,6 +478,32 @@ fn stop_wins_over_a_later_platform_restore_failure() {
 }
 
 #[test]
+fn failed_restore_of_a_parked_cpu_prevents_granted_cpu_entry() {
+    let (backend, observed) = backend(Failure::RestoreRegs);
+    let entries = backend.inner.entries();
+    let mut state = machine(2);
+    state.granted = 1;
+    let mut vm = Vm::with_restored_ram(ram(), state, || Ok(backend)).unwrap();
+    assert!(matches!(
+        vm.run(),
+        Err(Error::Hypervisor(
+            boxlite_hypervisor::Error::ConfigureVcpu {
+                id: 1,
+                operation: "restore CPU state",
+                ..
+            }
+        ))
+    ));
+    assert!(entries.lock().unwrap().is_empty());
+    assert!(
+        !observed
+            .try_iter()
+            .any(|event| { matches!(event, Install::Entry | Install::AfterVcpus(_)) })
+    );
+    assert!(matches!(vm.run(), Err(Error::AlreadyRan)));
+}
+
+#[test]
 fn run_reports_install_failures_wakes_pause_waiters_and_joins_every_started_vcpu() {
     use boxlite_hypervisor::Error as HostError;
 
@@ -617,8 +643,9 @@ fn run_reports_install_failures_wakes_pause_waiters_and_joins_every_started_vcpu
 fn flat_config(vcpu_count: u8, memory_mib: u32) -> VmConfig {
     VmConfig {
         vcpu_count,
+        max_vcpus: vcpu_count,
         memory_mib,
-        kernel: "unused".into(),
+        kernel: std::path::PathBuf::from("unused").into(),
         cmdline: String::new(),
         initramfs: None,
         disks: vec![],
@@ -924,6 +951,204 @@ fn counter(path: &Path) -> u32 {
 
 #[expect(
     clippy::duplicate_mod,
+    reason = "Share smaps parser without exposing private production test modules."
+)]
+#[allow(dead_code)]
+#[path = "../memory/smaps.rs"]
+mod smaps;
+
+#[test]
+#[ignore = "requires /dev/kvm"]
+fn kvm_restored_vms_share_read_only_memory_file_with_cow() {
+    use std::{
+        io::{Read, Seek, SeekFrom},
+        os::unix::fs::PermissionsExt as _,
+    };
+
+    const MEMORY_MIB: u32 = 4;
+    const DONE_FLAG: u64 = 0x8000;
+    const COMMAND: u64 = 0x9000;
+    const SHARED_READ_ADDR: u64 = 0x10_0000;
+    const SHARED_PAGES: u64 = 16;
+    const SHARED_WORD: u32 = 0x0102_0304;
+    const DIRTY_PAGE_A: u64 = 0x20_0000;
+    const DIRTY_PAGE_B: u64 = 0x20_1000;
+    const ORIG_A: u32 = 0xaaaa_aaaa;
+    const ORIG_B: u32 = 0xbbbb_bbbb;
+    const EXPECTED_SUM: u32 = SHARED_WORD.wrapping_mul(SHARED_PAGES as u32);
+    const EXPECTED_A: u32 = EXPECTED_SUM ^ 0x1111_0001;
+    const EXPECTED_B: u32 = EXPECTED_SUM ^ 0x2222_0002;
+
+    // 32-bit flat-mode guest:
+    //   wait until dword [COMMAND] != 0;
+    //   sum dword [SHARED_READ_ADDR + i*4096] for i in 0..16 into edx;
+    //   if eax == 1: [DIRTY_PAGE_A] = edx ^ 0x1111_0001
+    //   else:        [DIRTY_PAGE_B] = edx ^ 0x2222_0002
+    //   [DONE_FLAG] = 1; jmp $
+    #[rustfmt::skip]
+    const PROGRAM: &[u8] = &[
+        0xa1, 0x00, 0x90, 0x00, 0x00,                   // mov eax, [0x9000]
+        0x85, 0xc0,                                     // test eax, eax
+        0x74, 0xf7,                                     // jz -9
+        0x31, 0xd2,                                     // xor edx, edx
+        0xbe, 0x00, 0x00, 0x10, 0x00,                   // mov esi, 0x0010_0000
+        0xb9, 0x10, 0x00, 0x00, 0x00,                   // mov ecx, 16
+        0x03, 0x16,                                     // add edx, [esi]
+        0x81, 0xc6, 0x00, 0x10, 0x00, 0x00,             // add esi, 0x1000
+        0x49,                                           // dec ecx
+        0x75, 0xf5,                                     // jnz -11
+        0x83, 0xf8, 0x01,                               // cmp eax, 1
+        0x75, 0x0e,                                     // jne +14
+        0x81, 0xf2, 0x01, 0x00, 0x11, 0x11,             // xor edx, 0x1111_0001
+        0x89, 0x15, 0x00, 0x00, 0x20, 0x00,             // mov [0x0020_0000], edx
+        0xeb, 0x0c,                                     // jmp +12
+        0x81, 0xf2, 0x02, 0x00, 0x22, 0x22,             // xor edx, 0x2222_0002
+        0x89, 0x15, 0x00, 0x10, 0x20, 0x00,             // mov [0x0020_1000], edx
+        0xc7, 0x05, 0x00, 0x80, 0x00, 0x00, 1, 0, 0, 0, // mov dword [0x8000], 1
+        0xeb, 0xfe,                                     // jmp $
+    ];
+
+    let mut source_vm = Vm::with_backend(
+        flat_config(1, MEMORY_MIB),
+        KvmVm::new,
+        |ram, _| {
+            let mem = ram.boot_memory();
+            for page in 0..SHARED_PAGES {
+                mem.write_obj(SHARED_WORD, GuestAddress(SHARED_READ_ADDR + page * 4096))
+                    .unwrap();
+            }
+            mem.write_obj(ORIG_A, GuestAddress(DIRTY_PAGE_A)).unwrap();
+            mem.write_obj(ORIG_B, GuestAddress(DIRTY_PAGE_B)).unwrap();
+            Ok(crate::flat_guest::load(mem, PROGRAM))
+        },
+        |_, _| Ok(()),
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let files = SnapshotFiles::new(dir.path(), "shared-ro");
+    let reexported = SnapshotFiles::new(dir.path(), "reexported");
+    drive(&mut source_vm, true, |control, _| {
+        control.wait_paused(WAIT).unwrap();
+        control.export(&files.state, &files.memory).unwrap();
+    });
+    drop(source_vm);
+
+    fs::set_permissions(&files.memory, fs::Permissions::from_mode(0o444)).unwrap();
+    let original_bytes = fs::read(&files.memory).unwrap();
+    let canonical_memory = fs::canonicalize(&files.memory).unwrap();
+    let expected_path = canonical_memory.to_string_lossy();
+
+    let mut vm1 = Vm::from_state_device_less(&files.state, &files.memory).unwrap();
+    let mut vm2 = Vm::from_state_device_less(&files.state, &files.memory).unwrap();
+
+    let region1 = vm1.ram().regions().next().unwrap();
+    let region2 = vm2.ram().regions().next().unwrap();
+    let host1 = region1.host_addr.as_ptr() as usize;
+    let host2 = region2.host_addr.as_ptr() as usize;
+
+    // Before run(), both mappings must be demand-paged rw-p file mappings with
+    // no eagerly faulted or dirtied pages.
+    for (host, size) in [(host1, region1.size), (host2, region2.size)] {
+        let entry = smaps::read_smaps_entry(host, size);
+        assert_eq!(entry.perms, "rw-p");
+        assert_eq!(entry.path, expected_path.as_ref());
+        assert_eq!(entry.rss_kb, 0);
+        assert_eq!(entry.private_dirty_kb, 0);
+    }
+
+    let mem1 = Arc::clone(vm1.ram().boot_memory());
+    let mem2 = Arc::clone(vm2.ram().boot_memory());
+    mem1.write_obj(1u32, GuestAddress(COMMAND)).unwrap();
+    mem2.write_obj(2u32, GuestAddress(COMMAND)).unwrap();
+
+    let control1 = vm1.control();
+    let control2 = vm2.control();
+    thread::scope(|scope| {
+        let run1 = scope.spawn(|| vm1.run());
+        let run2 = scope.spawn(|| vm2.run());
+        let _stop1 = StopOnDrop(&control1);
+        let _stop2 = StopOnDrop(&control2);
+
+        let deadline = Instant::now() + WAIT;
+        while mem1.read_obj::<u32>(GuestAddress(DONE_FLAG)).unwrap() == 0
+            || mem2.read_obj::<u32>(GuestAddress(DONE_FLAG)).unwrap() == 0
+        {
+            assert!(Instant::now() < deadline, "restored VMs did not complete");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        control1.request_pause().unwrap();
+        control2.request_pause().unwrap();
+        control1.wait_paused(WAIT).unwrap();
+        control2.wait_paused(WAIT).unwrap();
+
+        // COW isolation between the two restored VMs.
+        assert_eq!(
+            mem1.read_obj::<u32>(GuestAddress(DIRTY_PAGE_A)).unwrap(),
+            EXPECTED_A
+        );
+        assert_eq!(
+            mem1.read_obj::<u32>(GuestAddress(DIRTY_PAGE_B)).unwrap(),
+            ORIG_B
+        );
+        assert_eq!(
+            mem2.read_obj::<u32>(GuestAddress(DIRTY_PAGE_B)).unwrap(),
+            EXPECTED_B
+        );
+        assert_eq!(
+            mem2.read_obj::<u32>(GuestAddress(DIRTY_PAGE_A)).unwrap(),
+            ORIG_A
+        );
+
+        // Read-only backing snapshot file is untouched.
+        assert_eq!(fs::read(&files.memory).unwrap(), original_bytes);
+
+        // Read-only pages were faulted into Rss without copying the full RAM
+        // into Private_Dirty.
+        let half_ram_kb = (MEMORY_MIB as usize * 1024) / 2;
+        for (host, size) in [(host1, region1.size), (host2, region2.size)] {
+            let entry = smaps::read_smaps_entry(host, size);
+            assert!(
+                entry.private_dirty_kb > 0 && entry.private_dirty_kb < half_ram_kb,
+                "expected 0 < Private_Dirty < {half_ram_kb}, got {}",
+                entry.private_dirty_kb
+            );
+            assert!(
+                entry.rss_kb > entry.private_dirty_kb,
+                "expected Rss ({}) > Private_Dirty ({})",
+                entry.rss_kb,
+                entry.private_dirty_kb
+            );
+        }
+
+        control1
+            .export(&reexported.state, &reexported.memory)
+            .unwrap();
+
+        control1.stop();
+        control2.stop();
+        assert_eq!(run1.join().unwrap().unwrap(), VmExit::StopRequested);
+        assert_eq!(run2.join().unwrap().unwrap(), VmExit::StopRequested);
+    });
+
+    // Re-exported memory reflects VM1's COW write and preserves unmodified pages.
+    let read_u32 = |path: &Path, offset: u64| {
+        let mut file = File::open(path).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        let mut buf = [0u8; 4];
+        file.read_exact(&mut buf).unwrap();
+        u32::from_le_bytes(buf)
+    };
+    assert_eq!(read_u32(&reexported.memory, DIRTY_PAGE_A), EXPECTED_A);
+    assert_eq!(read_u32(&reexported.memory, DIRTY_PAGE_B), ORIG_B);
+    assert_eq!(read_u32(&reexported.memory, SHARED_READ_ADDR), SHARED_WORD);
+
+    fs::set_permissions(&files.memory, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[expect(
+    clippy::duplicate_mod,
     reason = "Share boot fixtures without exposing private production test modules."
 )]
 #[path = "../boot/initramfs.rs"]
@@ -1094,12 +1319,15 @@ fn kvm_linux_device_less_export_destroy_restore_resume_makes_progress() {
     fs::write(&initramfs, linux_initramfs::newc_archive("init", &init)).unwrap();
     let mut source_vm = Vm::new_device_less(crate::VmConfig {
         vcpu_count: 1,
+        max_vcpus: 1,
         memory_mib: 256,
-        kernel: std::env::var_os("VMM_KERNEL")
-            .expect("run make vmm:boot:host and set VMM_KERNEL to its vmlinux")
-            .into(),
+        kernel: std::path::PathBuf::from(
+            std::env::var_os("VMM_KERNEL")
+                .expect("run make vmm:boot:host and set VMM_KERNEL to its vmlinux"),
+        )
+        .into(),
         cmdline: "console=null panic=0".into(),
-        initramfs: Some(initramfs),
+        initramfs: Some(initramfs.into()),
         disks: vec![],
         filesystem: None,
         vsock: None,
@@ -1275,13 +1503,15 @@ fn console_e2e_vm(dir: &Path, sink: SerialSink) -> Vm<KvmVm> {
     Vm::new(
         VmConfig {
             vcpu_count: 1,
+            max_vcpus: 1,
             memory_mib: 256,
-            kernel: std::env::var_os("VMM_KERNEL")
-                .expect("set VMM_KERNEL to vmlinux")
-                .into(),
+            kernel: std::path::PathBuf::from(
+                std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL to vmlinux"),
+            )
+            .into(),
             // Every line the guest prints crosses the virtio-console TX queue.
             cmdline: "console=hvc0 quiet panic=0".into(),
-            initramfs: Some(initramfs),
+            initramfs: Some(initramfs.into()),
             disks: vec![],
             filesystem: None,
             vsock: None,
@@ -1359,12 +1589,14 @@ fn net_e2e_vm(dir: &Path, network: crate::NetConfig, port: u16, sink: SerialSink
     Vm::new(
         VmConfig {
             vcpu_count: 1,
+            max_vcpus: 1,
             memory_mib: 256,
-            kernel: std::env::var_os("VMM_KERNEL")
-                .expect("set VMM_KERNEL to vmlinux")
-                .into(),
+            kernel: std::path::PathBuf::from(
+                std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL to vmlinux"),
+            )
+            .into(),
             cmdline: format!("console=ttyS0,115200n8 quiet panic=0 boxlite.port={port}"),
-            initramfs: Some(initramfs),
+            initramfs: Some(initramfs.into()),
             disks: vec![],
             filesystem: None,
             vsock: None,
@@ -1475,12 +1707,14 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
     let mut source_vm = Vm::new(
         VmConfig {
             vcpu_count: 1,
+            max_vcpus: 1,
             memory_mib: 256,
-            kernel: std::env::var_os("VMM_KERNEL")
-                .expect("set VMM_KERNEL to vmlinux")
-                .into(),
+            kernel: std::path::PathBuf::from(
+                std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL to vmlinux"),
+            )
+            .into(),
             cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
-            initramfs: Some(initramfs_path),
+            initramfs: Some(initramfs_path.into()),
             disks: vec![crate::DiskConfig {
                 block_id: "root".into(),
                 path: disk_src.clone(),
@@ -1559,6 +1793,7 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
                 read_only: false,
             }],
             filesystem: None,
+            rebind_fs_roots: false,
         },
         Box::new(restored_log.clone()),
     )
@@ -1646,6 +1881,7 @@ fn kvm_linux_virtio_console_pause_export_resume_and_import() {
         crate::RestoreConfig {
             disks: vec![],
             filesystem: None,
+            rebind_fs_roots: false,
             network: None,
             vsock: None,
         },
@@ -1747,6 +1983,7 @@ fn kvm_linux_virtio_net_pause_export_resume_and_import() {
         crate::RestoreConfig {
             disks: vec![],
             filesystem: None,
+            rebind_fs_roots: false,
             vsock: None,
             network: Some(crate::NetConfig {
                 path: restored_path,
@@ -1825,6 +2062,7 @@ fn kvm_linux_virtio_net_restore_refuses_the_source_gvproxy_path() {
             crate::RestoreConfig {
                 disks: vec![],
                 filesystem: None,
+                rebind_fs_roots: false,
                 vsock: None,
                 network: Some(network),
             },
@@ -1880,11 +2118,12 @@ fn vsock_e2e_vm(dir: &Path, vsock: crate::VsockConfig, sink: SerialSink) -> Vm<K
     fs::write(&initramfs, linux_initramfs::newc_archive("init", &init_bin)).unwrap();
     Vm::new(
         VmConfig {
-            kernel: std::env::var_os("VMM_KERNEL")
-                .expect("set VMM_KERNEL to vmlinux")
-                .into(),
+            kernel: std::path::PathBuf::from(
+                std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL to vmlinux"),
+            )
+            .into(),
             cmdline: "console=ttyS0,115200n8 quiet panic=0".into(),
-            initramfs: Some(initramfs),
+            initramfs: Some(initramfs.into()),
             vsock: Some(vsock),
             ..flat_config(1, 256)
         },
@@ -1948,6 +2187,7 @@ fn kvm_linux_vsock_pause_export_resume_and_import() {
             crate::RestoreConfig {
                 disks: vec![],
                 filesystem: None,
+                rebind_fs_roots: false,
                 network: None,
                 vsock: Some(vsock.clone()),
             },
@@ -1995,6 +2235,7 @@ fn kvm_linux_vsock_pause_export_resume_and_import() {
         crate::RestoreConfig {
             disks: vec![],
             filesystem: None,
+            rebind_fs_roots: false,
             network: None,
             vsock: Some(vsock),
         },
@@ -2093,8 +2334,42 @@ fn wait_for_guest(log: &SerialSink, mut ready: impl FnMut(&str) -> bool, what: &
     }
 }
 
-fn run_fs_snapshot_e2e() {
+fn copy_dir_all(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let file_type = entry.file_type().unwrap();
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_all(&entry.path(), &target);
+        } else {
+            assert!(
+                file_type.is_file(),
+                "unexpected entry type when copying {}",
+                entry.path().display()
+            );
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn file_id(path: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let meta = fs::metadata(path).unwrap();
+    (meta.dev(), meta.ino())
+}
+
+fn run_fs_snapshot_e2e(rebind_fs_roots: bool) {
     const E2E_WAIT: Duration = Duration::from_secs(30);
+
+    struct ReboundFs {
+        _export_dir: tempfile::TempDir,
+        _hot_dir: tempfile::TempDir,
+        export: PathBuf,
+        hot: PathBuf,
+        journal: PathBuf,
+    }
 
     let init_bin = fs::read(
         std::env::var_os("VMM_FS_SNAPSHOT_INIT")
@@ -2137,12 +2412,14 @@ fn run_fs_snapshot_e2e() {
     let mut source_vm = Vm::new(
         VmConfig {
             vcpu_count: 1,
+            max_vcpus: 1,
             memory_mib: 256,
-            kernel: std::env::var_os("VMM_KERNEL")
-                .expect("set VMM_KERNEL to vmlinux")
-                .into(),
+            kernel: std::path::PathBuf::from(
+                std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL to vmlinux"),
+            )
+            .into(),
             cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
-            initramfs: Some(initramfs_path.clone()),
+            initramfs: Some(initramfs_path.clone().into()),
             disks: vec![],
             filesystem: Some(filesystem),
             vsock: None,
@@ -2157,7 +2434,7 @@ fn run_fs_snapshot_e2e() {
 
     let snap_files = SnapshotFiles::new(dir.path(), "fs-snap");
     let source_control = source_vm.control();
-    let tick_at_snap = thread::scope(|scope| {
+    let (tick_at_snap, rebound) = thread::scope(|scope| {
         let driver = scope.spawn(|| source_vm.run());
         let stop = StopOnDrop(&source_control);
 
@@ -2209,6 +2486,39 @@ fn run_fs_snapshot_e2e() {
             .unwrap();
         let tick_at_snap = highest_snap_tick(&source_log.text()).unwrap();
 
+        // Copy while paused so the rebound roots hold the exact checkpoint state
+        // before the resumed source VM advances the original journal to tick 30.
+        let rebound = rebind_fs_roots.then(|| {
+            let export_dir = tempfile::tempdir().unwrap();
+            let hot_dir = tempfile::tempdir().unwrap();
+            let rebound_export = export_dir.path().to_path_buf();
+            let rebound_hot = hot_dir.path().to_path_buf();
+            copy_dir_all(&export, &rebound_export);
+            copy_dir_all(&hot, &rebound_hot);
+            assert_ne!(file_id(&rebound_export), file_id(&export));
+            assert_ne!(file_id(&rebound_export.join("journal")), file_id(&journal));
+            assert_ne!(
+                file_id(&rebound_export.join("held")),
+                file_id(&export.join("held"))
+            );
+            assert_ne!(file_id(&rebound_hot), file_id(&hot));
+            assert_ne!(
+                file_id(&rebound_hot.join("note")),
+                file_id(&hot.join("note"))
+            );
+            let rebound_journal = rebound_export.join("journal");
+            let rebound_tick_at_snap = journal_offset_4096(&rebound_journal);
+            assert_eq!(rebound_tick_at_snap, journal_offset_4096(&journal));
+            assert!(rebound_tick_at_snap >= tick_at_snap && rebound_tick_at_snap < 30);
+            ReboundFs {
+                _export_dir: export_dir,
+                _hot_dir: hot_dir,
+                export: rebound_export,
+                hot: rebound_hot,
+                journal: rebound_journal,
+            }
+        });
+
         source_control.resume().unwrap();
         wait_for_guest(&source_log, |log| log.contains("SNAP_DONE"), "SNAP_DONE");
         let deadline = Instant::now() + E2E_WAIT;
@@ -2223,7 +2533,7 @@ fn run_fs_snapshot_e2e() {
 
         drop(stop);
         assert_eq!(driver.join().unwrap().unwrap(), VmExit::GuestReset);
-        tick_at_snap
+        (tick_at_snap, rebound)
     });
     drop(source_vm);
     let source_text = source_log.text();
@@ -2231,6 +2541,14 @@ fn run_fs_snapshot_e2e() {
     assert!(!source_text.contains("SNAP_FAIL"), "{source_text}");
     assert!(hot_flags(&source_text).contains(&1), "{source_text}");
     assert_eq!(journal_offset_4096(&journal), 30);
+    let orig_snapshot = rebind_fs_roots.then(|| {
+        (
+            fs::read(&journal).unwrap(),
+            fs::metadata(&journal).unwrap().modified().unwrap(),
+            fs::read(export.join("held")).unwrap(),
+            fs::read(hot.join("note")).unwrap(),
+        )
+    });
 
     // The saved session is too large for the transport's 4096-byte envelope.
     let (machine, _) = linux_snapshot(&snap_files);
@@ -2245,6 +2563,26 @@ fn run_fs_snapshot_e2e() {
     assert!(payload > 4096, "virtio-fs payload is {payload} bytes");
     drop(machine);
 
+    let restored_filesystem = if let Some(rebound) = &rebound {
+        crate::FsConfig {
+            tag: "snapfs".into(),
+            shares: vec![
+                crate::FsShareConfig {
+                    name: "shared".into(),
+                    path: rebound.export.clone(),
+                    read_only: false,
+                },
+                crate::FsShareConfig {
+                    name: "mount-1".into(),
+                    path: rebound.hot.clone(),
+                    read_only: false,
+                },
+            ],
+        }
+    } else {
+        restored_filesystem
+    };
+
     let restored_log = SerialSink::default();
     let mut restored_vm = Vm::from_state(
         &snap_files.state,
@@ -2252,6 +2590,7 @@ fn run_fs_snapshot_e2e() {
         crate::RestoreConfig {
             disks: vec![],
             filesystem: Some(restored_filesystem),
+            rebind_fs_roots,
             network: None,
             vsock: None,
         },
@@ -2293,14 +2632,187 @@ fn run_fs_snapshot_e2e() {
         Some(30),
         "{restored_text}"
     );
-    assert_eq!(journal_offset_4096(&journal), 30);
-    assert_eq!(fs::read(export.join("held")).unwrap(), held);
+    if let (Some(rebound), Some((orig_journal, orig_mtime, orig_held, orig_note))) =
+        (&rebound, &orig_snapshot)
+    {
+        assert_eq!(journal_offset_4096(&rebound.journal), 30);
+        assert_eq!(fs::read(rebound.export.join("held")).unwrap(), held);
+        assert_eq!(fs::read(rebound.hot.join("note")).unwrap(), b"note\n");
+        assert_eq!(fs::read(&journal).unwrap(), *orig_journal);
+        assert_eq!(
+            fs::metadata(&journal).unwrap().modified().unwrap(),
+            *orig_mtime
+        );
+        assert_eq!(fs::read(export.join("held")).unwrap(), *orig_held);
+        assert_eq!(fs::read(hot.join("note")).unwrap(), *orig_note);
+    } else {
+        assert_eq!(journal_offset_4096(&journal), 30);
+        assert_eq!(fs::read(export.join("held")).unwrap(), held);
+    }
 }
 
 #[test]
 #[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_FS_SNAPSHOT_INIT"]
 fn kvm_linux_virtio_fs_pause_export_resume_and_import() {
-    run_fs_snapshot_e2e();
+    run_fs_snapshot_e2e(false);
+}
+
+#[test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_FS_SNAPSHOT_INIT"]
+fn kvm_linux_virtio_fs_rebind_roots_pause_export_resume_and_import() {
+    run_fs_snapshot_e2e(true);
+}
+
+#[test]
+#[ignore = "requires Linux x86_64 KVM, VMM_KERNEL and VMM_BALLOON_INIT"]
+fn kvm_linux_virtio_balloon_pause_export_resume_and_import() {
+    const E2E_WAIT: Duration = Duration::from_secs(30);
+
+    let init_bin = fs::read(
+        std::env::var_os("VMM_BALLOON_INIT")
+            .expect("use make test:integration:vmm:linux for VMM_BALLOON_INIT"),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let initramfs_path = dir.path().join("balloon-snap-init.cpio");
+    fs::write(
+        &initramfs_path,
+        linux_initramfs::newc_archive("init", &init_bin),
+    )
+    .unwrap();
+
+    let source_log = SerialSink::default();
+    let mut source_vm = Vm::new(
+        VmConfig {
+            vcpu_count: 1,
+            max_vcpus: 1,
+            memory_mib: 256,
+            kernel: std::path::PathBuf::from(
+                std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL to vmlinux"),
+            )
+            .into(),
+            cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
+            initramfs: Some(initramfs_path.into()),
+            disks: vec![],
+            filesystem: None,
+            vsock: None,
+            network: None,
+            virtio_console: false,
+            nested_virtualization: false,
+            hotplug_mib: 0,
+        },
+        Box::new(source_log.clone()),
+    )
+    .unwrap();
+
+    let snap_files = SnapshotFiles::new(dir.path(), "balloon-snap");
+    let source_control = source_vm.control();
+    thread::scope(|scope| {
+        let driver = scope.spawn(|| source_vm.run());
+        let stop = StopOnDrop(&source_control);
+
+        wait_for_guest(
+            &source_log,
+            |log| log.contains("BALLOON_FREED") || log.contains("BALLOON_FAIL"),
+            "BALLOON_FREED",
+        );
+        assert!(
+            !source_log.text().contains("BALLOON_FAIL"),
+            "{}",
+            source_log.text()
+        );
+
+        source_control.request_pause().unwrap();
+        source_control.wait_paused(E2E_WAIT).unwrap();
+        assert_eq!(source_control.status(), VmStatus::Paused);
+
+        source_control
+            .export(&snap_files.state, &snap_files.memory)
+            .unwrap();
+
+        source_control.resume().unwrap();
+        wait_for_guest(
+            &source_log,
+            |log| log.contains("BALLOON_GUEST_OK") || log.contains("BALLOON_FAIL"),
+            "BALLOON_GUEST_OK",
+        );
+        let deadline = Instant::now() + E2E_WAIT;
+        while source_control.status() != VmStatus::Exited {
+            assert!(
+                Instant::now() < deadline,
+                "source guest did not exit; log:\n{}",
+                source_log.text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(stop);
+        assert_eq!(driver.join().unwrap().unwrap(), VmExit::GuestReset);
+    });
+    drop(source_vm);
+    let source_text = source_log.text();
+    assert!(!source_text.contains("BALLOON_FAIL"), "{source_text}");
+    assert!(source_text.contains("BALLOON_GUEST_OK"), "{source_text}");
+
+    let (machine, _) = linux_snapshot(&snap_files);
+    let balloon = machine
+        .devices
+        .iter()
+        .find(|device| device.name == "balloon")
+        .expect("the snapshot carries balloon");
+    assert_eq!(balloon.state.format, u32::from_le_bytes(*b"VMMI"));
+    let transport: crate::virtio::mmio::MmioTransportState =
+        postcard::from_bytes(&balloon.state.payload).unwrap();
+    assert_eq!(transport.device_id, 5);
+    assert!(transport.active, "balloon transport must be active");
+    let balloon_state = transport
+        .device
+        .expect("active balloon transport must carry device state");
+    assert_eq!(balloon_state.format, u32::from_le_bytes(*b"VBLN"));
+    drop(machine);
+
+    let restored_log = SerialSink::default();
+    let mut restored_vm = Vm::from_state(
+        &snap_files.state,
+        &snap_files.memory,
+        crate::RestoreConfig::default(),
+        Box::new(restored_log.clone()),
+    )
+    .unwrap();
+    let restored_control = restored_vm.control();
+    restored_control.request_pause().unwrap();
+
+    let exit = thread::scope(|scope| {
+        let driver = scope.spawn(|| restored_vm.run());
+        let stop = StopOnDrop(&restored_control);
+        restored_control.wait_paused(E2E_WAIT).unwrap();
+        assert_eq!(restored_log.len(), 0, "guest ran before resume");
+        restored_control.resume().unwrap();
+        wait_for_guest(
+            &restored_log,
+            |log| log.contains("BALLOON_GUEST_OK") || log.contains("BALLOON_FAIL"),
+            "BALLOON_GUEST_OK",
+        );
+        let deadline = Instant::now() + E2E_WAIT;
+        while restored_control.status() != VmStatus::Exited {
+            assert!(
+                Instant::now() < deadline,
+                "restored guest did not exit; log:\n{}",
+                restored_log.text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(stop);
+        driver.join().unwrap().unwrap()
+    });
+    assert_eq!(exit, VmExit::GuestReset);
+    let restored_text = restored_log.text();
+    assert!(!restored_text.contains("BALLOON_FAIL"), "{restored_text}");
+    assert!(
+        restored_text.contains("BALLOON_GUEST_OK"),
+        "{restored_text}"
+    );
+    drop(restored_vm);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2416,12 +2928,14 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
     let mut source_vm = Vm::new(
         VmConfig {
             vcpu_count: 2,
+            max_vcpus: 2,
             memory_mib: 256,
-            kernel: std::env::var_os("VMM_KERNEL")
-                .expect("set VMM_KERNEL to vmlinux")
-                .into(),
+            kernel: std::path::PathBuf::from(
+                std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL to vmlinux"),
+            )
+            .into(),
             cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 quiet panic=0".into(),
-            initramfs: Some(initramfs_path),
+            initramfs: Some(initramfs_path.into()),
             disks: vec![crate::DiskConfig {
                 block_id: "root".into(),
                 path: disk_src.clone(),
@@ -2516,6 +3030,7 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
                 read_only: false,
             }],
             filesystem: None,
+            rebind_fs_roots: false,
         },
         Box::new(restored_log.clone()),
     )
@@ -2558,9 +3073,13 @@ fn empty_device_snapshot_fails_against_non_empty_chipset() {
     let result = Vm::with_restored_ram_with_devices(
         ram(),
         machine(1),
+        None,
         || Ok(backend),
         None,
-        |chipset, _, _| chipset.add("dummy", |_| Ok(DummyStopped)),
+        |chipset, _, _, _| {
+            chipset.add("dummy", |_| Ok(DummyStopped))?;
+            Ok(None)
+        },
     );
     assert!(matches!(
         result,
@@ -2647,8 +3166,9 @@ fn device_resume_failure_terminates_vm_and_fails_resume_caller() {
     let mut vm = Vm::with_backend(
         VmConfig {
             vcpu_count: 1,
+            max_vcpus: 1,
             memory_mib: 1,
-            kernel: "unused".into(),
+            kernel: std::path::PathBuf::from("unused").into(),
             cmdline: String::new(),
             initramfs: None,
             disks: vec![],
@@ -2682,4 +3202,891 @@ fn device_resume_failure_terminates_vm_and_fails_resume_caller() {
             reason: ControlReason::TerminalOutcome
         })
     ));
+}
+
+const HOTPLUG_SENTINEL_OFFSET: u64 = 0x3000;
+const HOTPLUG_SENTINEL: u64 = 0x51a7_c0de_f00d_beef;
+
+fn build_virtio_mem_v3_snapshot(
+    hotplug_base: u64,
+    queue_in_hotplug: bool,
+    active: bool,
+    include_legacy: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    build_virtio_mem_v3_snapshot_with_hotplug(
+        hotplug_base,
+        queue_in_hotplug,
+        active,
+        include_legacy,
+        false,
+    )
+}
+
+fn build_virtio_mem_v3_snapshot_with_hotplug(
+    hotplug_base: u64,
+    queue_in_hotplug: bool,
+    active: bool,
+    include_legacy: bool,
+    empty_hotplug: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    use crate::{
+        bus::{DeviceSnapshot, NamedDeviceSnapshot},
+        chipset::ChipsetBuilder,
+        control::ControlRegistry,
+        devices::{
+            add_hotplug_device, add_restorable_devices,
+            console::{ConsoleWorker, DEFAULT_QUEUE_BYTES},
+        },
+        events::EventLoop,
+        hotplug::{HotplugMemory, HotplugWindow},
+        memory::GuestRam,
+        snapshot::image::write_to,
+        virtio::{
+            DeviceContext,
+            interrupt::MmioInterruptState,
+            mmio::{MmioTransportState, QueueConfig, TransportQueues},
+            queue::QueueSnapshot,
+            worker::VirtioWorkers,
+        },
+    };
+    use vm_memory::GuestAddressSpace;
+
+    let boot_len = 2 * (1 << 20);
+    let ram = GuestRam::new(&[(GuestAddress(0), boot_len)]).unwrap();
+    let window = HotplugWindow::plan(&[(GuestAddress(0), boot_len)], 128, 1 << 36, 16).unwrap();
+
+    // Capture authentic snapshots for all restorable devices (legacy + balloon + virtio-mem).
+    let mut devices = if include_legacy {
+        let events = EventLoop::new().unwrap();
+        let workers = VirtioWorkers::new(events.sender()).unwrap();
+        let host = Arc::new(MockVm::new());
+        let mut chipset_builder = ChipsetBuilder::new(host.clone(), events.sender());
+        let mut controls = ControlRegistry::default();
+        let (writer, _console_worker) =
+            ConsoleWorker::spawn(Box::new(io::sink()), DEFAULT_QUEUE_BYTES).unwrap();
+        let mut ctx = DeviceContext {
+            memory: ram.memory(),
+            workers: &workers,
+            controls: &mut controls,
+        };
+        let (mut slots, mut used) = add_restorable_devices(
+            &mut chipset_builder,
+            &mut ctx,
+            &[],
+            None,
+            writer,
+            None,
+            None,
+        )
+        .unwrap();
+        add_hotplug_device(
+            &mut chipset_builder,
+            &mut ctx,
+            &mut slots,
+            &mut used,
+            &host,
+            window,
+        )
+        .unwrap();
+        chipset_builder.build().unwrap().save_state().unwrap()
+    } else {
+        vec![NamedDeviceSnapshot {
+            name: "virtio-mem".into(),
+            state: DeviceSnapshot {
+                format: 0,
+                version: 0,
+                payload: vec![],
+            },
+        }]
+    };
+
+    let mut hp = HotplugMemory::new(Arc::new(MockVm::new()), ram.memory().clone(), window);
+    let hp_snap = if empty_hotplug {
+        hp.snapshot(0)
+    } else {
+        hp.plug(hp.blocks(hotplug_base, 1).unwrap()).unwrap();
+        hp.snapshot(128 << 20)
+    };
+
+    // Place a split virtqueue either in hotplug RAM (hotplug_base) or boot RAM (0x10000).
+    let q_base = if queue_in_hotplug {
+        hotplug_base
+    } else {
+        0x10_000
+    };
+    let desc = q_base;
+    let avail = q_base + 0x1000;
+    let used = q_base + 0x2000;
+    let view = ram.memory().memory();
+    view.write_obj(0u16, GuestAddress(avail)).unwrap();
+    view.write_obj(0u16, GuestAddress(avail + 2)).unwrap();
+    view.write_obj(0u16, GuestAddress(used)).unwrap();
+    view.write_obj(0u16, GuestAddress(used + 2)).unwrap();
+    if !empty_hotplug {
+        view.write_obj(
+            HOTPLUG_SENTINEL,
+            GuestAddress(hotplug_base + HOTPLUG_SENTINEL_OFFSET),
+        )
+        .unwrap();
+    }
+
+    let mem_payload = if active {
+        #[derive(serde::Serialize)]
+        struct MemSnap {
+            negotiated_features: u64,
+        }
+        Some(DeviceSnapshot {
+            format: u32::from_le_bytes(*b"VMEM"),
+            version: 1,
+            payload: postcard::to_allocvec(&MemSnap {
+                negotiated_features: 1 << 1,
+            })
+            .unwrap(),
+        })
+    } else {
+        None
+    };
+
+    let queues = if active {
+        TransportQueues::Active(vec![QueueSnapshot {
+            max_size: 128,
+            size: 16,
+            ready: true,
+            desc_table: desc,
+            avail_ring: avail,
+            used_ring: used,
+            next_avail: 0,
+            next_used: 0,
+            event_idx_enabled: false,
+        }])
+    } else {
+        TransportQueues::Config(vec![QueueConfig {
+            size: 16,
+            ready: 0,
+            desc,
+            avail,
+            used,
+        }])
+    };
+
+    let mmio_state = MmioTransportState {
+        device_id: 24,
+        device_features_sel: 0,
+        driver_features_sel: 0,
+        driver_features: if active { (1 << 32) | (1 << 1) } else { 0 },
+        features_ok: active,
+        active,
+        queue_sel: 0,
+        queues,
+        interrupt: MmioInterruptState {
+            status: 0,
+            device_status: if active { 0x0f } else { 0 },
+            config_generation: 0,
+        },
+        pending_kicks: 0,
+        device: mem_payload,
+    };
+    let mmio_snap = DeviceSnapshot {
+        format: u32::from_le_bytes(*b"VMMI"),
+        version: 1,
+        payload: postcard::to_allocvec(&mmio_state).unwrap(),
+    };
+    devices
+        .iter_mut()
+        .find(|d| d.name == "virtio-mem")
+        .unwrap()
+        .state = mmio_snap;
+
+    let mut m = machine(1);
+    m.devices = devices;
+    m.hotplug = Some(hp_snap.clone());
+    let mut state = Vec::new();
+    let mut memory = Vec::new();
+    write_to(
+        &mut state,
+        &mut memory,
+        1,
+        m.version(),
+        &m.encode().unwrap(),
+        &ram,
+        Some(&hp_snap),
+    )
+    .unwrap();
+    (state, memory)
+}
+
+#[test]
+fn virtio_mem_restore_validates_memory_len_and_unmaps_on_chipset_failure() {
+    use crate::{
+        RestoreConfig,
+        snapshot::restore::{from_readers, from_readers_with_devices},
+    };
+
+    let (state, memory) = build_virtio_mem_v3_snapshot(1 << 32, true, true, false);
+    let cfg = RestoreConfig::default();
+
+    // Device-less restore rejects hotplug v3 snapshots before prepare/allocation.
+    let err = from_readers::<MockVm, fn() -> boxlite_hypervisor::Result<MockVm>>(
+        &mut state.as_slice(),
+        &mut memory.as_slice(),
+        |_| panic!("device-less hotplug snapshot reached prepare"),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidData));
+
+    // Wrong memory_len is rejected before prepare is called.
+    let err = from_readers_with_devices::<MockVm, _>(
+        &mut state.as_slice(),
+        &mut memory.as_slice(),
+        Some(memory.len() as u64 - 1),
+        &cfg,
+        Box::new(io::sink()),
+        |_, _| -> crate::Result<fn() -> boxlite_hypervisor::Result<MockVm>> {
+            panic!("memory_len mismatch reached prepare")
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidData));
+
+    // Missing legacy device snapshots causes chipset.restore_state to fail,
+    // and Vm::drop must unmap both boot RAM and the hotplug slot.
+    let host = MockVm::new();
+    let calls = host.log();
+    let err = from_readers_with_devices(
+        &mut state.as_slice(),
+        &mut memory.as_slice(),
+        Some(memory.len() as u64),
+        &cfg,
+        Box::new(io::sink()),
+        |_, _| Ok(move || Ok(host)),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Snapshot(_)));
+    let log = calls.lock().unwrap();
+    let maps = log.iter().filter(|c| matches!(c, Call::Map { .. })).count();
+    let unmaps = log
+        .iter()
+        .filter(|c| matches!(c, Call::Unmap { .. }))
+        .count();
+    assert_eq!(maps, 2); // 1 boot RAM + 1 hotplug slot
+    assert_eq!(unmaps, 2);
+
+    // Non-file stream (memory_len: None) rejects v3 truncation and trailing bytes.
+    let (trunc_backend, _) = backend(Failure::None);
+    let err = from_readers_with_devices(
+        &mut state.as_slice(),
+        &mut &memory[..memory.len() - 1],
+        None,
+        &cfg,
+        Box::new(io::sink()),
+        |_, _| Ok(move || Ok(trunc_backend)),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+
+    let mut trailing_mem = memory.clone();
+    trailing_mem.push(0);
+    let err = from_readers_with_devices::<MockVm, _>(
+        &mut state.as_slice(),
+        &mut trailing_mem.as_slice(),
+        None,
+        &cfg,
+        Box::new(io::sink()),
+        |_, _| Ok(|| panic!("trailing RAM reached host creation")),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Snapshot(e)
+            if e.kind() == io::ErrorKind::InvalidData
+                && e.to_string()
+                    .contains("trailing bytes in snapshot memory file")
+    ));
+}
+
+#[test]
+fn virtio_mem_restore_supports_queues_in_hotplug_memory_and_gates_controls() {
+    use crate::snapshot::restore::from_readers_with_devices;
+
+    struct StopOnDrop(VmControl);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.stop();
+        }
+    }
+
+    // 1. Inactive virtio-mem snapshot round-trips cleanly and keeps controls inactive.
+    let (inactive_state, inactive_mem) = build_virtio_mem_v3_snapshot(1 << 32, false, false, true);
+    let (inactive_backend, _inactive_obs) = backend(Failure::None);
+    let mut restored_inactive = from_readers_with_devices(
+        &mut inactive_state.as_slice(),
+        &mut inactive_mem.as_slice(),
+        Some(inactive_mem.len() as u64),
+        &crate::RestoreConfig::default(),
+        Box::new(io::sink()),
+        |_, _| Ok(move || Ok(inactive_backend)),
+    )
+    .unwrap();
+    let r_ctl = restored_inactive.control();
+    assert_eq!(
+        r_ctl.memory_status(WAIT).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    r_ctl.request_pause().unwrap();
+    let runner = thread::spawn(move || restored_inactive.run());
+    {
+        let _guard = StopOnDrop(r_ctl.clone());
+        r_ctl.wait_paused(WAIT).unwrap();
+        assert_eq!(
+            r_ctl.memory_status(WAIT).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        r_ctl.resume().unwrap();
+        // Inactive virtio-mem has no active driver yet, so controls remain WouldBlock.
+        assert_eq!(
+            r_ctl.memory_status(WAIT).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // Snapshot has non-zero hotplug state, so memory_status_if_active also stays WouldBlock.
+        let inactive_non_empty = r_ctl.memory_status_if_active(WAIT).unwrap_err();
+        assert_eq!(inactive_non_empty.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(inactive_non_empty.to_string(), "virtio-mem is inactive");
+    }
+    assert_eq!(runner.join().unwrap().unwrap(), VmExit::StopRequested);
+
+    // 1b. Inactive AND empty virtio-mem snapshot blocks while Created/paused, returns Ok(None) after resume.
+    let (empty_state, empty_mem) =
+        build_virtio_mem_v3_snapshot_with_hotplug(1 << 32, false, false, true, true);
+    let (empty_backend, _empty_obs) = backend(Failure::None);
+    let mut restored_empty = from_readers_with_devices(
+        &mut empty_state.as_slice(),
+        &mut empty_mem.as_slice(),
+        Some(empty_mem.len() as u64),
+        &crate::RestoreConfig::default(),
+        Box::new(io::sink()),
+        |_, _| Ok(move || Ok(empty_backend)),
+    )
+    .unwrap();
+    let e_ctl = restored_empty.control();
+    let created_err = e_ctl.memory_status_if_active(WAIT).unwrap_err();
+    assert_eq!(created_err.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(created_err.to_string(), "virtio-mem is paused");
+    e_ctl.request_pause().unwrap();
+    let empty_runner = thread::spawn(move || restored_empty.run());
+    {
+        let _guard = StopOnDrop(e_ctl.clone());
+        e_ctl.wait_paused(WAIT).unwrap();
+        let paused_err = e_ctl.memory_status_if_active(WAIT).unwrap_err();
+        assert_eq!(paused_err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(paused_err.to_string(), "virtio-mem is paused");
+        e_ctl.resume().unwrap();
+        assert_eq!(e_ctl.memory_status_if_active(WAIT).unwrap(), None);
+        assert_eq!(
+            e_ctl.memory_status(WAIT).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+    assert_eq!(empty_runner.join().unwrap().unwrap(), VmExit::StopRequested);
+
+    // 2. Active virtio-mem whose virtqueue resides inside hotplug RAM (1 << 32).
+    let (active_state, active_mem) = build_virtio_mem_v3_snapshot(1 << 32, true, true, true);
+    let (active_backend, _active_obs) = backend(Failure::None);
+    let mut restored_active = from_readers_with_devices(
+        &mut active_state.as_slice(),
+        &mut active_mem.as_slice(),
+        Some(active_mem.len() as u64),
+        &crate::RestoreConfig::default(),
+        Box::new(io::sink()),
+        |_, _| Ok(move || Ok(active_backend)),
+    )
+    .unwrap();
+    {
+        use vm_memory::GuestAddressSpace;
+        assert_eq!(
+            restored_active
+                .ram()
+                .memory()
+                .memory()
+                .read_obj::<u64>(GuestAddress((1 << 32) + HOTPLUG_SENTINEL_OFFSET))
+                .unwrap(),
+            HOTPLUG_SENTINEL
+        );
+    }
+    let a_ctl = restored_active.control();
+    // Created state blocks controls immediately.
+    assert_eq!(
+        a_ctl.memory_status(WAIT).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    // Reserved pause keeps controls blocked until resume().
+    a_ctl.request_pause().unwrap();
+    let a_runner = thread::spawn(move || restored_active.run());
+    {
+        let _guard = StopOnDrop(a_ctl.clone());
+        a_ctl.wait_paused(WAIT).unwrap();
+        assert_eq!(
+            a_ctl.memory_status(WAIT).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            a_ctl.set_memory_target_mib(128, WAIT).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        a_ctl.resume().unwrap();
+        let deadline = Instant::now() + WAIT;
+        let status = loop {
+            match a_ctl.memory_status(WAIT) {
+                Ok(s) => break s,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("unexpected memory_status error after resume: {e}"),
+            }
+        };
+        assert_eq!(status.capacity_mib, 128);
+        assert_eq!(status.requested_mib, 128);
+        assert_eq!(status.plugged_mib, 2);
+        assert_eq!(status.mapped_mib, 128);
+    }
+    assert_eq!(a_runner.join().unwrap().unwrap(), VmExit::StopRequested);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires Linux x86_64 KVM, a virtio-mem VMM_KERNEL and VMM_HOTPLUG_INIT"]
+fn kvm_linux_virtio_mem_snapshot_restore_and_grow_shrink() {
+    for max_vcpus in [1, 4] {
+        restore_and_resize_memory(max_vcpus);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn restore_and_resize_memory(max_vcpus: u8) {
+    struct StopOnDrop(VmControl);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.stop();
+        }
+    }
+
+    fn wait_for_marker(log: &SerialSink, marker: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let text = log.text();
+            assert!(!text.contains("HOTPLUG_FAIL"), "{text}");
+            if text.contains(marker) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {marker}; log:\n{text}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn wait_for_status(
+        ctl: &VmControl,
+        timeout: Duration,
+        check: impl Fn(crate::MemoryStatus) -> bool,
+    ) -> crate::MemoryStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match ctl.memory_status(Duration::from_secs(2)) {
+                Ok(status) if check(status) => return status,
+                Ok(status) if Instant::now() >= deadline => {
+                    panic!("timed out waiting for memory status, last={status:?}");
+                }
+                Ok(_) => thread::sleep(Duration::from_millis(50)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("memory_status failed: {e}"),
+            }
+        }
+    }
+
+    let init = fs::read(
+        std::env::var_os("VMM_HOTPLUG_INIT")
+            .expect("use make test:integration:vmm:linux for the guest init"),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let initramfs = dir.path().join("hotplug-snapshot.cpio");
+    fs::write(&initramfs, linux_initramfs::newc_archive("init", &init)).unwrap();
+    let log = SerialSink::default();
+    let config = VmConfig {
+        vcpu_count: 1,
+        max_vcpus,
+        memory_mib: 256,
+        kernel: std::path::PathBuf::from(
+            std::env::var_os("VMM_KERNEL")
+                .expect("run make vmm:boot:host and set VMM_KERNEL to its vmlinux"),
+        )
+        .into(),
+        cmdline: "console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 panic=-1 -- --hotplug-snapshot-test".into(),
+        initramfs: Some(initramfs.into()),
+        disks: vec![],
+        filesystem: None,
+        vsock: None,
+        network: None,
+        virtio_console: false,
+        nested_virtualization: false,
+        hotplug_mib: 1024,
+    };
+
+    let mut vm = Vm::new(config, Box::new(log.clone())).unwrap();
+    let ctl = vm.control();
+    let state_path = dir.path().join("state");
+    let memory_path = dir.path().join("memory");
+
+    let sp = state_path.clone();
+    let mp = memory_path.clone();
+    let log_src = log.clone();
+    let src_driver = thread::spawn(move || {
+        let _guard = StopOnDrop(ctl.clone());
+        let timeout = Duration::from_secs(2);
+        let phase_wait = Duration::from_secs(60);
+        wait_for_marker(&log_src, "HOTPLUG_BASE", phase_wait);
+        let target_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match ctl.set_memory_target_mib(512, timeout) {
+                Ok(()) => break,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && Instant::now() < target_deadline =>
+                {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("set_memory_target_mib(512): {e}"),
+            }
+        }
+        wait_for_marker(&log_src, "HOTPLUG_READY", phase_wait);
+        // Wait for the guest to finish plugging all 512 MiB before pausing.
+        wait_for_status(&ctl, phase_wait, |s| s.plugged_mib == 512);
+
+        ctl.request_pause().unwrap();
+        ctl.wait_paused(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            ctl.memory_status(timeout).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            ctl.set_memory_target_mib(768, timeout).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        ctl.export(&sp, &mp).unwrap();
+        assert_eq!(fs::metadata(&mp).unwrap().len(), (256u64 + 512) << 20);
+
+        ctl.resume().unwrap();
+        ctl.set_memory_target_mib(768, timeout).unwrap();
+        wait_for_marker(&log_src, "HOTPLUG_USED", phase_wait);
+        wait_for_status(&ctl, phase_wait, |s| {
+            s.requested_mib == 768 && s.plugged_mib == 768 && s.mapped_mib == 768
+        });
+        ctl.set_memory_target_mib(256, timeout).unwrap();
+        wait_for_marker(&log_src, "HOTPLUG_GUEST_OK", phase_wait);
+        wait_for_status(&ctl, phase_wait, |s| {
+            s.requested_mib == 256 && s.plugged_mib == 256 && s.mapped_mib == 256
+        });
+    });
+    assert_eq!(vm.run().unwrap(), VmExit::StopRequested, "{}", log.text());
+    src_driver.join().unwrap();
+    drop(vm);
+
+    // Cold restore into a fresh VM.
+    let restored_log = SerialSink::default();
+    let mut restored = Vm::from_state(
+        &state_path,
+        &memory_path,
+        crate::RestoreConfig::default(),
+        Box::new(restored_log.clone()),
+    )
+    .unwrap();
+    let r_ctl = restored.control();
+    assert_eq!(
+        r_ctl
+            .memory_status(Duration::from_secs(2))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let log_dst = restored_log.clone();
+    let dst_driver = thread::spawn(move || {
+        let _guard = StopOnDrop(r_ctl.clone());
+        let timeout = Duration::from_secs(2);
+        let phase_wait = Duration::from_secs(60);
+        let status = wait_for_status(&r_ctl, Duration::from_secs(10), |_| true);
+        assert_eq!(status.capacity_mib, 1024);
+        assert_eq!(status.requested_mib, 512);
+        assert_eq!(status.plugged_mib, 512);
+        assert_eq!(status.mapped_mib, 512);
+        assert_eq!(r_ctl.granted_vcpus().unwrap(), 1);
+        if max_vcpus > 1 {
+            assert_eq!(r_ctl.set_online_vcpus(max_vcpus).unwrap(), max_vcpus);
+            assert_eq!(r_ctl.set_online_vcpus(1).unwrap(), 1);
+        }
+        r_ctl.set_memory_target_mib(768, timeout).unwrap();
+        wait_for_marker(&log_dst, "HOTPLUG_USED", phase_wait);
+        wait_for_status(&r_ctl, phase_wait, |s| {
+            s.requested_mib == 768 && s.plugged_mib == 768 && s.mapped_mib == 768
+        });
+        r_ctl.set_memory_target_mib(256, timeout).unwrap();
+        wait_for_marker(&log_dst, "HOTPLUG_GUEST_OK", phase_wait);
+        wait_for_status(&r_ctl, phase_wait, |s| {
+            s.requested_mib == 256 && s.plugged_mib == 256 && s.mapped_mib == 256
+        });
+    });
+    assert_eq!(
+        restored.run().unwrap(),
+        VmExit::StopRequested,
+        "{}",
+        restored_log.text()
+    );
+    dst_driver.join().unwrap();
+}
+
+#[test]
+fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
+    use boxlite_hypervisor::kvm_cpuid_entry2;
+
+    use crate::snapshot::restore::{from_header_with_devices, validate_kvm_restore_caps};
+
+    const KVM_CPUID_FLAG_SIGNIFCANT_INDEX: u32 = 1 << 0;
+
+    fn kvm_entry(
+        function: u32,
+        index: u32,
+        flags: u32,
+        [eax, ebx, ecx, edx]: [u32; 4],
+    ) -> kvm_cpuid_entry2 {
+        kvm_cpuid_entry2 {
+            function,
+            index,
+            flags,
+            eax,
+            ebx,
+            ecx,
+            edx,
+            ..Default::default()
+        }
+    }
+
+    fn host_entry(
+        leaf: u32,
+        subleaf: u32,
+        subleaf_required: bool,
+        [eax, ebx, ecx, edx]: [u32; 4],
+    ) -> X86CpuidEntry {
+        X86CpuidEntry {
+            leaf,
+            subleaf,
+            subleaf_required,
+            eax,
+            ebx,
+            ecx,
+            edx,
+        }
+    }
+
+    let intel_name = b"GenuineIntel";
+    let word =
+        |name: &[u8; 12], at: usize| u32::from_le_bytes(name[at..at + 4].try_into().unwrap());
+    let amd_name = b"AuthenticAMD";
+
+    let host_supported = vec![
+        host_entry(
+            0,
+            0,
+            false,
+            [
+                0x20,
+                word(intel_name, 0),
+                word(intel_name, 8),
+                word(intel_name, 4),
+            ],
+        ),
+        host_entry(1, 0, false, [0x000a_06a4, 0, 0x76da_3203, 0x078b_fbff]),
+        host_entry(7, 0, true, [0, 0x1234, 0x20, 0x08]),
+        host_entry(0xd, 0, true, [0xe7, 0xa88, 0x1000, 0]),
+        host_entry(0x8000_0008, 0, false, [0x3030, 0, 0, 0]),
+    ];
+
+    let matching_kvm_cpuid = |vendor: &[u8; 12]| {
+        vec![
+            kvm_entry(
+                0,
+                0,
+                0,
+                [0x20, word(vendor, 0), word(vendor, 8), word(vendor, 4)],
+            ),
+            kvm_entry(
+                1,
+                0,
+                0,
+                [
+                    0x000a_06a4,
+                    0,
+                    0x76da_3203 | (1 << 31) | (1 << 24),
+                    0x078b_fbff | (1 << 28),
+                ],
+            ),
+            kvm_entry(
+                7,
+                0,
+                KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+                [0, 0x1234, 0x20, 0x08],
+            ),
+            // All-zero leaf 7:1 and dynamic-EBX-only 0xD:1 pass on a host without subleaf 1.
+            kvm_entry(7, 1, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, [0, 0, 0, 0]),
+            kvm_entry(
+                0xd,
+                0,
+                KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+                [0xe7, 0xa88, 0x1000, 0],
+            ),
+            kvm_entry(0xd, 1, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, [0, 1 << 31, 0, 0]),
+        ]
+    };
+
+    let encode_snapshot = |m: &MachineState| {
+        let mut bytes = Vec::new();
+        super::image::write_to(
+            &mut bytes,
+            &mut Vec::new(),
+            2,
+            m.version(),
+            &m.encode().unwrap(),
+            &ram(),
+            None,
+        )
+        .unwrap();
+        bytes
+    };
+
+    let make_valid = || {
+        let mut m = machine(2);
+        for cpu in &mut m.vcpus {
+            cpu.state.cpuid = matching_kvm_cpuid(intel_name);
+            cpu.state.xsave = vec![0; 1024];
+        }
+        m
+    };
+
+    // Valid multi-vCPU snapshot passes prepare and reaches load_ram.
+    let valid_bytes = encode_snapshot(&make_valid());
+    let mut reader = valid_bytes.as_slice();
+    let header = Header::read(&mut reader).unwrap();
+    let ram_loaded = AtomicBool::new(false);
+    let _vm = from_header_with_devices(
+        header,
+        &mut reader,
+        None,
+        |ranges, _, _, _| {
+            ram_loaded.store(true, Ordering::SeqCst);
+            Ok((GuestRam::new(ranges)?, None))
+        },
+        |ranges, hotplug, vcpus| {
+            validate_kvm_restore_caps(ranges, hotplug, vcpus, &host_supported, 16)?;
+            Ok(|| Ok(MockVm::new()))
+        },
+        None,
+    )
+    .unwrap();
+    assert!(ram_loaded.load(Ordering::SeqCst));
+
+    // vCPU 0 matches, vCPU 1 fails for vendor, leaf 7:0 feature, unflagged leaf 7, and XSAVE size.
+    let mut bad_vendor = make_valid();
+    bad_vendor.vcpus[1].state.cpuid[0] = kvm_entry(
+        0,
+        0,
+        0,
+        [
+            0x20,
+            word(amd_name, 0),
+            word(amd_name, 8),
+            word(amd_name, 4),
+        ],
+    );
+
+    let mut bad_leaf7_sub0 = make_valid();
+    bad_leaf7_sub0.vcpus[1].state.cpuid[2].ebx |= 1 << 16;
+
+    let mut bad_leaf7_sub1 = make_valid();
+    bad_leaf7_sub1.vcpus[1].state.cpuid[3].eax |= 1 << 4; // AVX_VNNI
+
+    let mut bad_leaf7_unflagged = make_valid();
+    bad_leaf7_unflagged.vcpus[1]
+        .state
+        .cpuid
+        .push(kvm_entry(7, 1, 0, [0, 1 << 17, 0, 0]));
+
+    let mut bad_amd_ext2 = make_valid();
+    bad_amd_ext2.vcpus[1]
+        .state
+        .cpuid
+        .push(kvm_entry(0x8000_0021, 0, 0, [1 << 6, 0, 0, 0])); // NULL_SEL_CLR_BASE
+
+    let mut bad_amd_ext2_subleaf = make_valid();
+    bad_amd_ext2_subleaf.vcpus[1].state.cpuid.push(kvm_entry(
+        0x8000_0021,
+        1,
+        KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
+        [1 << 6, 0, 0, 0], // NULL_SEL_CLR_BASE
+    ));
+
+    let mut empty_xsave = make_valid();
+    empty_xsave.vcpus[1].state.xsave.clear();
+
+    let mut bad_xsave = make_valid();
+    bad_xsave.vcpus[1].state.xsave = vec![0; 1025];
+
+    for (snapshot_machine, kind, expected) in [
+        (bad_vendor, io::ErrorKind::Unsupported, "AuthenticAMD"),
+        (bad_leaf7_sub0, io::ErrorKind::Unsupported, "0x10000"),
+        (
+            bad_leaf7_sub1,
+            io::ErrorKind::Unsupported,
+            "leaf 0x7 subleaf 1",
+        ),
+        (bad_leaf7_unflagged, io::ErrorKind::Unsupported, "0x20000"),
+        (
+            bad_amd_ext2,
+            io::ErrorKind::Unsupported,
+            "leaf 0x80000021 subleaf 0 EAX",
+        ),
+        (
+            bad_amd_ext2_subleaf,
+            io::ErrorKind::InvalidData,
+            "unexpected non-zero subleaf 1 for CPUID leaf 0x80000021",
+        ),
+        (empty_xsave, io::ErrorKind::InvalidData, "0 bytes"),
+        (bad_xsave, io::ErrorKind::Unsupported, "4100"),
+    ] {
+        let bytes = encode_snapshot(&snapshot_machine);
+        let mut reader = bytes.as_slice();
+        let header = Header::read(&mut reader).unwrap();
+        let err = from_header_with_devices::<MockVm, _>(
+            header,
+            &mut reader,
+            None,
+            |_, _, _, _| panic!("load_ram ran after CPU compatibility failure"),
+            |ranges, hotplug, vcpus| {
+                validate_kvm_restore_caps(ranges, hotplug, vcpus, &host_supported, 16)?;
+                Ok(|| Ok(MockVm::new()))
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::Snapshot(e)
+                    if e.kind() == kind
+                        && e.to_string().contains("vCPU 1")
+                        && e.to_string().contains(expected)
+            ),
+            "expected vCPU 1 {expected} ({kind:?}), got {err:?}"
+        );
+    }
 }

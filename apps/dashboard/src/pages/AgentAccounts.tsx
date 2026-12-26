@@ -1,0 +1,146 @@
+// Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
+import { useState } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import type { AgentAccount } from '@/api/agents'
+import { day, problem, provider } from '@/components/agents/catalog'
+import { ConnectAccountDialog } from '@/components/agents/ConnectAccountDialog'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
+import { Button } from '@/components/ui/button'
+import { Skeleton } from '@/components/ui/skeleton'
+import { agentKeys, useAgentAccounts, useAgentList, useAgentsApi } from '@/hooks/useAgents'
+import { usePageTitle } from '@/hooks/usePageTitle'
+
+function describe(account: AgentAccount, use: string, used: number) {
+  if (account.status === 'unavailable') return 'Not available yet'
+  if (account.status === 'none') return 'For ' + use
+  const agents = used ? `Used by ${used} agent${used > 1 ? 's' : ''}` : 'No agents yet'
+  const since = account.status === 'connected' && account.connected_at && 'Connected ' + day(account.connected_at)
+  const until = account.status === 'connected' && account.expires_at && 'Sign in again by ' + day(account.expires_at)
+  return [since, until, agents].filter(Boolean).join(' · ')
+}
+
+function AccountRow({ account, used, connect }: { account: AgentAccount; used: number; connect: () => void }) {
+  const { api, org } = useAgentsApi()
+  const cache = useQueryClient()
+  const { Mark, name, short, use } = provider(account.provider, account.name)
+  const [removing, setRemoving] = useState(false)
+  const test = useMutation({ mutationFn: () => api.test(account.provider) })
+  const remove = useMutation({
+    mutationFn: () => api.disconnect(account.provider),
+    onSuccess: () => cache.invalidateQueries({ queryKey: agentKeys.accounts(org) }),
+  })
+  const saved = account.status === 'connected' || account.status === 'expired'
+  const failure = test.error ?? remove.error
+  return (
+    <li className="flex flex-wrap items-center gap-x-4 gap-y-3 p-4">
+      <Mark className="size-6 shrink-0" />
+      <div className="min-w-52 flex-1">
+        <h2 className="text-body font-semibold">{name}</h2>
+        <p className="text-meta text-muted-foreground">
+          {account.status === 'expired' && <span className="text-warning-foreground">Sign-in expired · </span>}
+          {describe(account, use, used)}
+        </p>
+        {failure && (
+          <p role="alert" className="mt-1 text-meta text-destructive-foreground">
+            {problem(failure)}
+          </p>
+        )}
+      </div>
+      {saved ? (
+        <div className="flex items-center gap-2">
+          {test.isSuccess && (
+            <span role="status" className="text-meta text-success-foreground">
+              Works
+            </span>
+          )}
+          {account.status === 'expired' ? (
+            <Button size="sm" aria-label={'Sign in to ' + short} onClick={connect}>
+              Sign in
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              aria-label={'Test ' + name}
+              disabled={test.isPending}
+              onClick={() => test.mutate()}
+            >
+              {test.isPending ? 'Testing…' : 'Test'}
+            </Button>
+          )}
+          <Button size="sm" variant="danger" aria-label={'Remove ' + name} onClick={() => setRemoving(true)}>
+            Remove
+          </Button>
+        </div>
+      ) : (
+        account.status === 'none' && (
+          <Button size="sm" aria-label={'Connect ' + name} onClick={connect}>
+            Connect
+          </Button>
+        )
+      )}
+      <AlertDialog open={removing} onOpenChange={setRemoving}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Remove your {name}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              New agents cannot use it until you connect again. Agents already running keep their current sign-in.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Keep it</AlertDialogCancel>
+            <AlertDialogAction onClick={() => remove.mutate()}>Remove</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </li>
+  )
+}
+
+export default function AgentAccounts() {
+  usePageTitle('Agent accounts')
+  const accounts = useAgentAccounts()
+  const { agents = [] } = useAgentList()
+  const [connecting, setConnecting] = useState<string | null>(null)
+  // An account the server supplies needs no sign-in, so there is nothing to manage.
+  const managed = accounts.data?.filter((account) => !account.name)
+  return (
+    <main className="mx-auto w-full max-w-3xl px-4 py-10">
+      <h1 className="font-display text-page font-semibold">Agent accounts</h1>
+      <p className="mb-6 mt-1 text-body text-muted-foreground">
+        Connect a subscription once and every agent you start can use it. Only you can see and use these.
+      </p>
+      {accounts.isError && !managed ? (
+        <div role="alert" className="flex flex-wrap items-center gap-3 text-body">
+          <p className="text-destructive-foreground">{problem(accounts.error)}</p>
+          <Button size="sm" variant="outline" onClick={() => accounts.refetch()}>
+            Try again
+          </Button>
+        </div>
+      ) : !managed ? (
+        <Skeleton role="status" aria-label="Loading accounts" className="h-48" />
+      ) : (
+        <ul className="divide-y divide-border rounded-surface border border-border">
+          {managed.map((account) => (
+            <AccountRow
+              key={account.provider}
+              account={account}
+              used={agents.filter((agent) => agent.account === account.provider).length}
+              connect={() => setConnecting(account.provider)}
+            />
+          ))}
+        </ul>
+      )}
+      <ConnectAccountDialog account={connecting} close={() => setConnecting(null)} />
+    </main>
+  )
+}

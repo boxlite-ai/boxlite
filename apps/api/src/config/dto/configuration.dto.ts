@@ -195,6 +195,13 @@ export class ConfigurationDto {
   @IsOptional()
   webhooksEnabled?: boolean
 
+  @ApiPropertyOptional({
+    type: Boolean,
+    description: 'Whether the Agents console is enabled on this deployment',
+    example: true,
+  })
+  agentsConsoleEnabled = process.env.AGENTS_CONSOLE_ENABLED === 'true'
+
   @ApiProperty({
     description: 'System announcements',
     type: 'object',
@@ -210,6 +217,14 @@ export class ConfigurationDto {
   @IsString()
   @IsOptional()
   pylonAppId?: string
+
+  @ApiPropertyOptional({
+    description: 'Google Tag Manager container ID the Console loads for usage analytics',
+    example: 'GTM-XXXXXXX',
+  })
+  @IsString()
+  @IsOptional()
+  googleTagManagerId?: string
 
   @ApiProperty({
     description: 'Proxy template URL',
@@ -311,6 +326,9 @@ export class ConfigurationDto {
     }
     if (configService.get('pylonAppId')) {
       this.pylonAppId = configService.get('pylonAppId')
+    }
+    if (configService.get('googleTagManagerId')) {
+      this.googleTagManagerId = configService.get('googleTagManagerId')
     }
     // TODO: announcements
     this.announcements = {}

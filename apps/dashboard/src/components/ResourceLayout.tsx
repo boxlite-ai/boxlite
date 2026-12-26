@@ -1,7 +1,7 @@
 import { type ComponentProps, type ReactNode } from 'react'
 import { cn } from '@/lib/utils'
 import { AlertCircle, Container, Search } from '@/components/ui/icon'
-import { BoxCube } from '@/components/BoxCube'
+import { LoadingStatus } from './LoadingStatus'
 import { Button } from '@/components/ui/button'
 
 /** Shared identity geometry; callers own links, copy controls and the displayed values. */
@@ -30,15 +30,15 @@ export function ResourceSectionHeading({
 }) {
   return (
     <div className={cn('mb-4 flex min-w-0 flex-wrap items-center gap-3', className)}>
-      <h2 className="text-meta font-medium uppercase tracking-[0.08em] text-muted-foreground">{title}</h2>
+      <h2 className="text-body font-semibold text-foreground">{title}</h2>
       {count && <span className="font-mono text-meta tabular-nums text-muted-foreground">{count}</span>}
-      <span aria-hidden="true" className="min-w-3 flex-1 border-t border-border/60" />
+      <span aria-hidden="true" className="min-w-3 flex-1" />
       {right}
     </div>
   )
 }
 
-/** Centers feedback within the containing resource region, including embedded lists. */
+/** Centers empty and error feedback within the containing resource region, including embedded lists. */
 export function ResourceEmptyState({
   title,
   description,
@@ -64,9 +64,8 @@ export function ResourceEmptyState({
   )
 }
 
-/** Initial requests use the same placement as empty and failed inventories. */
 export function ResourceLoadingState({ title }: { title: string }) {
-  return <ResourceEmptyState role="status" title={title} icon={<BoxCube state="building" size={36} />} />
+  return <LoadingStatus title={title} />
 }
 
 type ResourceErrorProps = { title: string; onRetry: () => void; retrying?: boolean; retryLabel?: string }
@@ -134,32 +133,36 @@ export function StatusIndicator({
 /** Shared filter presentation; each resource retains its own filtering and pagination behavior. */
 export function ResourceFilter({
   label,
+  placeholder,
   value,
   onChange,
   count,
   disabled,
   maxLength,
+  className,
 }: {
   label: string
+  placeholder?: string
   value: string
   onChange: (value: string) => void
-  count: ReactNode
+  count?: ReactNode
+  className?: string
   disabled?: boolean
   maxLength?: number
 }) {
   return (
-    <div className="resource-filter console-input-surface">
+    <div className={cn('resource-filter console-input-surface', className)}>
       <Search aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
       <input
         aria-label={label}
-        placeholder={`${label}…`}
+        placeholder={placeholder ?? `${label}…`}
         value={value}
         onChange={(event) => onChange(event.target.value)}
         disabled={disabled}
         maxLength={maxLength}
         className="min-w-0 flex-1 border-0 bg-transparent p-0 font-sans text-body text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-50"
       />
-      <span className="font-mono text-meta tabular-nums text-muted-foreground">{count}</span>
+      {count !== undefined && <span className="font-mono text-meta tabular-nums text-muted-foreground">{count}</span>}
     </div>
   )
 }

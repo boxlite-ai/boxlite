@@ -13,6 +13,7 @@ import { swapMessageAndObject } from '../common/utils/pino.util'
 import { ConsoleAnalyticsController } from './console-analytics.controller'
 import { AnalyticsConsentService } from './services/analytics-consent.service'
 import { AnalyticsService } from './services/analytics.service'
+import { HubSpotSignupService } from './services/hubspot-signup.service'
 import { analyticsNoticeVersion } from '../../../shared/console-analytics'
 
 // Exercise the same Pino instrumentation used by the API bootstrap.
@@ -26,13 +27,15 @@ describe('Console analytics HTTP boundary', () => {
   const org = 'a98b01ab-0a84-4b06-955a-2cfacf733f09'
   const capture = jest.fn()
   const analytics = { capture, enabled: true }
+  const hubspot = { link: jest.fn(async () => {}) }
   const logs: string[] = []
   const exporter = new InMemoryLogRecordExporter()
   const provider = new LoggerProvider({ processors: [new SimpleLogRecordProcessor(exporter)] })
-  const decide = jest.fn(async (_id: string, allowed: boolean) => ({ allowed }))
+  const decide = jest.fn(async (_id: string, allowed: boolean | null) => ({ allowed }))
   const consent = {
     claimSignupOrganization: jest.fn(async (): Promise<string | undefined> => undefined),
     decide,
+    setPreference: jest.fn(async () => ({ allowed: null, recording: false })),
     preference: jest.fn(async () => ({ allowed: true })),
     consolePreference: jest.fn(async () => ({ allowed: true, enabledFrom: null })),
     requireMember: jest.fn(async (id, organization) => {
@@ -95,6 +98,7 @@ describe('Console analytics HTTP boundary', () => {
         { provide: JwtStrategy, useValue: strategy },
         { provide: AnalyticsConsentService, useValue: consent },
         { provide: AnalyticsService, useValue: analytics },
+        { provide: HubSpotSignupService, useValue: hubspot },
       ],
     }).compile()
     app = module.createNestApplication()
@@ -144,17 +148,28 @@ describe('Console analytics HTTP boundary', () => {
     expect(capture).not.toHaveBeenCalled()
     expect((await request(path, 'POST', bearer, input)).status).toBe(204)
     expect(capture).not.toHaveBeenCalled()
+    consent.claimSignupOrganization.mockResolvedValueOnce(org)
+    const midnight = new Date().setUTCHours(0, 0, 0, 0)
+    const source = { ...utm, enteredAt: new Date(midnight - 60_000).toISOString() }
+    const clock = jest.spyOn(Date, 'now')
+    try {
+      for (const receivedAt of [midnight - 1, midnight + 1]) {
+        clock.mockReturnValue(receivedAt)
+        expect((await request(path, 'POST', bearer, source)).status).toBe(204)
+      }
+    } finally {
+      clock.mockRestore()
+    }
     const signupLogs = logs
       .flatMap((line) => line.trim().split('\n'))
       .map((line) => JSON.parse(line))
       .filter((entry) => entry['event.name'] === 'signup.attribution')
-    const hostReceipt = { outcome: 'received', 'signup.source_type': 'referrer', 'signup.source': 'www.linkedin.com' }
     expect(signupLogs).toMatchObject([
       { outcome: 'skipped', reason: 'invalid_source' },
-      hostReceipt,
       { outcome: 'skipped', reason: 'invalid_entry_time' },
-      hostReceipt,
       { outcome: 'skipped', reason: 'expired_entry_time' },
+      { outcome: 'skipped', reason: 'analytics_disabled' },
+      { outcome: 'skipped', reason: 'claim_not_accepted' },
       {
         outcome: 'received',
         'signup.source': 'linkedin',
@@ -162,8 +177,6 @@ describe('Console analytics HTTP boundary', () => {
         'signup.medium': 'social',
         'signup.campaign': 'winter_26',
       },
-      { outcome: 'skipped', reason: 'analytics_disabled' },
-      hostReceipt,
       { outcome: 'skipped', reason: 'claim_not_accepted' },
     ])
     const otlp = exporter
@@ -175,22 +188,10 @@ describe('Console analytics HTTP boundary', () => {
         .filter((row) => row.outcome === 'received')
         .map((row) => Object.fromEntries(Object.entries(row).filter(([key]) => key.startsWith('signup.'))))
     expect(receiptFields(otlp)).toEqual(receiptFields(signupLogs))
-    expect(JSON.stringify([...signupLogs, ...otlp])).not.toMatch(/private-content|private-path/)
-    consent.claimSignupOrganization.mockResolvedValueOnce(org)
-    const midnight = new Date().setUTCHours(0, 0, 0, 0)
-    const source = { ...input, enteredAt: new Date(midnight - 60_000).toISOString() }
-    const clock = jest.spyOn(Date, 'now')
-    try {
-      for (const receivedAt of [midnight - 1, midnight + 1]) {
-        clock.mockReturnValue(receivedAt)
-        expect((await request(path, 'POST', bearer, source)).status).toBe(204)
-      }
-    } finally {
-      clock.mockRestore()
-    }
+    expect(JSON.stringify([...signupLogs, ...otlp])).not.toMatch(/private-content|private-path|www\.linkedin\.com/)
     expect(
       exporter.getFinishedLogRecords().filter((entry) => entry.body === 'signup.attribution received'),
-    ).toHaveLength(6)
+    ).toHaveLength(1)
     expect(consent.claimSignupOrganization).toHaveBeenCalledTimes(3)
     const entries = capture.mock.calls.splice(0)
     expect(entries).toHaveLength(1)
@@ -200,9 +201,24 @@ describe('Console analytics HTTP boundary', () => {
       distinctId: 'member',
       groups: { organization: org },
       uuid: expect.any(String),
-      properties: { 'signup.source': 'www.linkedin.com', 'signup.source_type': 'referrer' },
+      properties: { 'signup.source': 'linkedin', 'signup.source_type': 'utm', 'signup.content': 'private-content' },
     })
     expect(entries[0][1]).toEqual({ users: ['member'], organizations: [org] })
+  })
+
+  it.each([
+    ['source', 'blt_example'],
+    ['medium', 'blk_live_example'],
+    ['campaign', 'custom_test_example'],
+    ['content', 'BLK_SVC_example'],
+  ])('rejects credential-shaped %s before a signup claim or capture', async (field, value) => {
+    consent.claimSignupOrganization.mockClear()
+    capture.mockClear()
+    const input = { source: 'docs', kind: 'utm', enteredAt: new Date().toISOString(), [field]: value }
+    const response = await request('/analytics/signup-source', 'POST', bearer, input)
+    expect(response.status).toBe(400)
+    expect(consent.claimSignupOrganization).not.toHaveBeenCalled()
+    expect(capture).not.toHaveBeenCalled()
   })
 
   it('uses the authenticated person and rejects unsupported notice versions and service tokens', async () => {
@@ -224,7 +240,32 @@ describe('Console analytics HTTP boundary', () => {
       ).status,
     ).toBe(200)
     expect(decide).toHaveBeenCalledWith('member', false)
+    expect(
+      (await request('/analytics/consent', 'PUT', bearer, { allowed: null, version: analyticsNoticeVersion })).status,
+    ).toBe(200)
+    expect(decide).toHaveBeenLastCalledWith('member', null)
+    for (const allowed of [undefined, 'yes']) {
+      expect(
+        (await request('/analytics/consent', 'PUT', bearer, { allowed, version: analyticsNoticeVersion })).status,
+      ).toBe(400)
+    }
+    expect(decide).toHaveBeenCalledTimes(2)
   })
+  it('changes one known setting for the authenticated account at the current notice version', async () => {
+    const path = '/analytics/preferences'
+    const choice = { setting: 'recording', enabled: false, version: analyticsNoticeVersion }
+    expect((await request(path, 'PUT', undefined, choice)).status).toBe(401)
+    for (const invalid of [{ version: 1 }, { setting: 'legacy' }, { enabled: null }, { enabled: 'true' }]) {
+      expect((await request(path, 'PUT', bearer, { ...choice, ...invalid })).status).toBe(400)
+    }
+    expect(consent.setPreference).not.toHaveBeenCalled()
+    for (const setting of ['usage', 'recording', 'reports', 'signup']) {
+      const response = await request(path, 'PUT', bearer, { ...choice, setting, userId: 'outsider' })
+      expect(response.status).toBe(200)
+      expect(consent.setPreference).toHaveBeenLastCalledWith('member', setting, false)
+    }
+  })
+
   it('accepts only known templates and controls for the member’s organization', async () => {
     const events = '/analytics/organizations/' + org + '/console-events'
     const page = { event: '$pageview', page: '/dashboard/boxes', occurredAt: new Date().toISOString() }
@@ -318,5 +359,17 @@ describe('Console analytics HTTP boundary', () => {
       expect((await request(path, 'POST', bearer, input)).status).toBe(400)
     }
     expect(capture).not.toHaveBeenCalled()
+  })
+
+  it('hands a HubSpot visitor to the signup link only for a signed-in member and a valid token', async () => {
+    const path = `/analytics/organizations/${org}/hubspot-signup`
+    const hutk = '0123456789abcdef0123456789abcdef'
+    expect((await request(path, 'POST', undefined, { hutk })).status).toBe(401)
+    for (const bad of [{}, { hutk: 'ABC' }, { hutk: hutk + '0' }]) {
+      expect((await request(path, 'POST', bearer, bad)).status).toBe(400)
+    }
+    expect(hubspot.link).not.toHaveBeenCalled()
+    expect((await request(path, 'POST', bearer, { hutk })).status).toBe(204)
+    expect(hubspot.link).toHaveBeenCalledWith('member', org, hutk)
   })
 })

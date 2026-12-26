@@ -15,6 +15,10 @@ use crate::{
     mock_vm::{Call, MockVm},
 };
 
+#[cfg(target_os = "linux")]
+#[path = "smaps.rs"]
+mod smaps;
+
 const MIB: usize = 1 << 20;
 
 /// Two regions far apart, so ascending and descending orders differ and the
@@ -632,4 +636,401 @@ fn registrations_cover_only_the_boot_regions_a_view_update_leaves_alone() {
         [Call::map(&boot), Call::unmap(&boot)],
         "the published hotplug region is never registered by GuestRam"
     );
+}
+
+fn write_readonly_file(path: &std::path::Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
+}
+
+#[test]
+fn from_file_maps_single_and_split_ranges_with_cow_isolation_and_mock_vm() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let page = super::host_page_size().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+
+    // Single-region mapping with read-only file.
+    let single_path = dir.path().join("single.mem");
+    let single_bytes: Vec<u8> = (0..page * 2).map(|i| (i % 251) as u8).collect();
+    write_readonly_file(&single_path, &single_bytes);
+    let ram = GuestRam::from_file(
+        &[(GuestAddress(0), page * 2)],
+        std::fs::File::open(&single_path).unwrap(),
+    )
+    .unwrap();
+    let mut actual = vec![0; single_bytes.len()];
+    ram.boot_memory()
+        .read_slice(&mut actual, GuestAddress(0))
+        .unwrap();
+    assert_eq!(actual, single_bytes);
+    ram.memory()
+        .memory()
+        .write_obj(0x99u8, GuestAddress(page as u64 + 7))
+        .unwrap();
+    assert_eq!(
+        ram.memory()
+            .memory()
+            .read_obj::<u8>(GuestAddress(page as u64 + 7))
+            .unwrap(),
+        0x99
+    );
+    assert_eq!(std::fs::read(&single_path).unwrap(), single_bytes);
+
+    // Split-region mapping simulating low and high RAM across an MMIO hole,
+    // shared concurrently by two GuestRam instances with isolated COW writes.
+    let split_path = dir.path().join("split.mem");
+    let low_len = page * 2;
+    let high_len = page;
+    let mut split_bytes: Vec<u8> = (0..low_len).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    split_bytes.extend((0..high_len).map(|i| ((i * 13 + 5) % 251) as u8));
+    write_readonly_file(&split_path, &split_bytes);
+
+    let ranges = [
+        (GuestAddress(0), low_len),
+        (GuestAddress(1 << 32), high_len),
+    ];
+    let mut ram_a =
+        GuestRam::from_file(&ranges, std::fs::File::open(&split_path).unwrap()).unwrap();
+    let ram_b = GuestRam::from_file(&ranges, std::fs::File::open(&split_path).unwrap()).unwrap();
+
+    for ram in [&ram_a, &ram_b] {
+        let mut low = vec![0; low_len];
+        let mut high = vec![0; high_len];
+        ram.boot_memory()
+            .read_slice(&mut low, GuestAddress(0))
+            .unwrap();
+        ram.boot_memory()
+            .read_slice(&mut high, GuestAddress(1 << 32))
+            .unwrap();
+        assert_eq!(low, &split_bytes[..low_len]);
+        assert_eq!(high, &split_bytes[low_len..]);
+    }
+
+    // Write distinct values to each instance and confirm COW isolation.
+    let low_addr = GuestAddress(page as u64 + 16);
+    let high_addr = GuestAddress((1 << 32) + 32);
+    let orig_low = split_bytes[page + 16];
+    let orig_high = split_bytes[low_len + 32];
+    ram_a
+        .memory()
+        .memory()
+        .write_obj(orig_low.wrapping_add(1), low_addr)
+        .unwrap();
+    ram_b
+        .memory()
+        .memory()
+        .write_obj(orig_high.wrapping_add(2), high_addr)
+        .unwrap();
+
+    assert_eq!(
+        ram_a.memory().memory().read_obj::<u8>(low_addr).unwrap(),
+        orig_low.wrapping_add(1)
+    );
+    assert_eq!(
+        ram_a.memory().memory().read_obj::<u8>(high_addr).unwrap(),
+        orig_high
+    );
+    assert_eq!(
+        ram_b.memory().memory().read_obj::<u8>(low_addr).unwrap(),
+        orig_low
+    );
+    assert_eq!(
+        ram_b.memory().memory().read_obj::<u8>(high_addr).unwrap(),
+        orig_high.wrapping_add(2)
+    );
+    assert_eq!(std::fs::read(&split_path).unwrap(), split_bytes);
+
+    // Hypervisor map/unmap behaves identically to anonymous GuestRam.
+    let vm = MockVm::new();
+    let [(map0, unmap0), (map1, unmap1)] = expected_calls(&ram_a)[..] else {
+        panic!("two regions")
+    };
+    ram_a.map(&vm).unwrap();
+    ram_a.unmap(&vm).unwrap();
+    assert_eq!(vm.calls(), [map0, map1, unmap1, unmap0]);
+
+    for path in [&single_path, &split_path] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+}
+
+#[test]
+fn from_file_rejects_invalid_ranges_and_backing_files() {
+    let page = super::host_page_size().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let exact_path = dir.path().join("exact.mem");
+    let short_path = dir.path().join("short.mem");
+    let long_path = dir.path().join("long.mem");
+    std::fs::write(&exact_path, vec![0xaa; page * 2]).unwrap();
+    std::fs::write(&short_path, vec![0xaa; page * 2 - 1]).unwrap();
+    std::fs::write(&long_path, vec![0xaa; page * 2 + 1]).unwrap();
+
+    let open = |path: &std::path::Path| std::fs::File::open(path).unwrap();
+
+    // Truncated and oversized files.
+    for path in [&short_path, &long_path] {
+        let err = GuestRam::from_file(&[(GuestAddress(0), page * 2)], open(path)).unwrap_err();
+        assert!(
+            matches!(err, Error::AllocateMemory { ref source, .. } if source.kind() == io::ErrorKind::InvalidData),
+            "{err:?}"
+        );
+    }
+
+    // Empty ranges, zero-sized range, unaligned length, overlapping and out-of-order ranges.
+    for ranges in [
+        &[][..],
+        &[(GuestAddress(0), 0)][..],
+        &[(GuestAddress(0), page), (GuestAddress(page as u64), 0)][..],
+        &[(GuestAddress(0), page + 1)][..],
+        &[
+            (GuestAddress(0), page * 2),
+            (GuestAddress(page as u64), page),
+        ][..],
+        &[
+            (GuestAddress(page as u64 * 2), page),
+            (GuestAddress(0), page),
+        ][..],
+    ] {
+        let err = GuestRam::from_file(ranges, open(&exact_path)).unwrap_err();
+        assert!(
+            matches!(err, Error::AllocateMemory { ref source, .. } if source.kind() == io::ErrorKind::InvalidInput),
+            "ranges={ranges:?} err={err:?}"
+        );
+    }
+
+    // Non-regular files (directory and /dev/null).
+    for non_regular in [dir.path(), std::path::Path::new("/dev/null")] {
+        let err = GuestRam::from_file(&[(GuestAddress(0), page)], open(non_regular)).unwrap_err();
+        assert!(
+            matches!(err, Error::AllocateMemory { ref source, .. } if source.kind() == io::ErrorKind::InvalidInput),
+            "path={} err={err:?}",
+            non_regular.display()
+        );
+    }
+}
+
+#[test]
+fn reporting_accepts_private_file_backing_and_rejects_shared_file_backing() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use vm_memory::{FileOffset, GuestRegionMmap, mmap::MmapRegionBuilder};
+
+    let page = super::host_page_size().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ro_path = dir.path().join("ro.mem");
+    let initial = vec![0x3cu8; page * 2];
+    write_readonly_file(&ro_path, &initial);
+
+    let ram = GuestRam::from_file(
+        &[(GuestAddress(0), page * 2)],
+        std::fs::File::open(&ro_path).unwrap(),
+    )
+    .unwrap();
+
+    for (policy, page_index) in [
+        (super::ReclaimPolicy::Immediate, 0usize),
+        (super::ReclaimPolicy::Lazy, 1usize),
+    ] {
+        let addr = GuestAddress((page_index * page) as u64);
+        ram.boot_memory().write_obj(0x7fu8, addr).unwrap();
+        assert_eq!(ram.boot_memory().read_obj::<u8>(addr).unwrap(), 0x7f);
+
+        super::ReclaimRange::new(ram.boot_memory(), addr, page, page)
+            .unwrap()
+            .reclaim(policy)
+            .unwrap();
+
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            ram.boot_memory().read_obj::<u8>(addr).unwrap(),
+            0x3c,
+            "MADV_DONTNEED discards private COW page back to read-only file"
+        );
+    }
+    assert_eq!(std::fs::read(&ro_path).unwrap(), initial);
+
+    // MAP_SHARED file-backed mapping must still be rejected.
+    let rw_path = dir.path().join("rw.mem");
+    std::fs::write(&rw_path, vec![0u8; page]).unwrap();
+    let rw_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&rw_path)
+        .unwrap();
+    let shared_file = MmapRegionBuilder::<()>::new(page)
+        .with_file_offset(FileOffset::new(rw_file, 0))
+        .with_mmap_prot(libc::PROT_READ | libc::PROT_WRITE)
+        .with_mmap_flags(libc::MAP_SHARED)
+        .build()
+        .unwrap();
+    let shared_file = super::GuestMemoryMmap::from_regions(vec![
+        GuestRegionMmap::new(shared_file, GuestAddress(0)).unwrap(),
+    ])
+    .unwrap();
+    assert!(super::ReclaimRange::new(&shared_file, GuestAddress(0), page, page).is_err());
+
+    std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn from_file_shares_clean_pages_and_accounts_cow_writes_in_smaps() {
+    use std::{hint::black_box, io::Write as _, os::unix::fs::PermissionsExt as _};
+
+    const TOTAL_PAGES: usize = 16;
+    const DIRTY_PAGES: usize = 4;
+
+    let page = super::host_page_size().unwrap();
+    assert!(page >= 1024 && page.is_multiple_of(1024));
+    let page_kb = page / 1024;
+    let total_bytes = TOTAL_PAGES * page;
+    let total_kb = TOTAL_PAGES * page_kb;
+    let dirty_kb = DIRTY_PAGES * page_kb;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared.mem");
+    // Fill every page with distinct non-zero data to avoid zero-page and KSM merging.
+    let mut data = vec![0u8; total_bytes];
+    for p in 0..TOTAL_PAGES {
+        for b in 0..page {
+            data[p * page + b] = ((p
+                .wrapping_mul(37)
+                .wrapping_add(b.wrapping_mul(17))
+                .wrapping_add(11))
+                % 251
+                + 1) as u8;
+        }
+    }
+    {
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&data).unwrap();
+        // Flush page-cache dirty state on disk-backed filesystems before mapping read-only.
+        file.sync_all().unwrap();
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let expected_path = std::fs::canonicalize(&path)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let file_a = std::fs::File::open(&path).unwrap();
+    let tmpfs = smaps::is_tmpfs(&file_a);
+    let ram_a = GuestRam::from_file(&[(GuestAddress(0), total_bytes)], file_a).unwrap();
+    let ram_b = GuestRam::from_file(
+        &[(GuestAddress(0), total_bytes)],
+        std::fs::File::open(&path).unwrap(),
+    )
+    .unwrap();
+
+    let region_a = ram_a.regions().next().unwrap();
+    let region_b = ram_b.regions().next().unwrap();
+    let host_a = region_a.host_addr.as_ptr() as usize;
+    let host_b = region_b.host_addr.as_ptr() as usize;
+    assert_ne!(host_a, host_b);
+
+    // Fault every page read-only in both mappings without triggering COW.
+    let mut checksum_a = 0u64;
+    let mut checksum_b = 0u64;
+    for p in 0..TOTAL_PAGES {
+        let addr = GuestAddress((p * page) as u64);
+        checksum_a = checksum_a.wrapping_add(u64::from(black_box(
+            ram_a.boot_memory().read_obj::<u8>(addr).unwrap(),
+        )));
+        checksum_b = checksum_b.wrapping_add(u64::from(black_box(
+            ram_b.boot_memory().read_obj::<u8>(addr).unwrap(),
+        )));
+    }
+    black_box((checksum_a, checksum_b));
+    assert_eq!(checksum_a, checksum_b);
+
+    let before_a = smaps::read_smaps_entry(host_a, region_a.size);
+    let before_b = smaps::read_smaps_entry(host_b, region_b.size);
+    let expected_shared_pss_kb = total_kb / 2;
+
+    for (label, entry) in [("ram_a", &before_a), ("ram_b", &before_b)] {
+        assert_eq!(entry.perms, "rw-p", "{label} perms");
+        assert_eq!(entry.path, expected_path, "{label} path");
+        assert_eq!(entry.rss_kb, total_kb, "{label} rss before COW: {entry:?}");
+        if tmpfs {
+            // tmpfs keeps folio dirty bits set after fsync, so shared file
+            // pages may appear in Shared_Dirty instead of Shared_Clean.
+            assert!(
+                entry.shared_clean_kb + entry.shared_dirty_kb > 0,
+                "{label} expected Shared_Clean + Shared_Dirty > 0 on tmpfs before COW: {entry:?}"
+            );
+        } else {
+            assert!(
+                entry.shared_clean_kb > 0,
+                "{label} expected Shared_Clean > 0 before COW: {entry:?}"
+            );
+            assert_eq!(
+                entry.shared_dirty_kb, 0,
+                "{label} expected Shared_Dirty == 0 before COW: {entry:?}"
+            );
+        }
+        assert_eq!(
+            entry.private_dirty_kb, 0,
+            "{label} expected Private_Dirty == 0 before COW: {entry:?}"
+        );
+        assert_eq!(
+            entry.anonymous_kb, 0,
+            "{label} expected Anonymous == 0 before COW: {entry:?}"
+        );
+        assert!(
+            entry.pss_kb < entry.rss_kb,
+            "{label} expected Pss < Rss before COW: {entry:?}"
+        );
+        // Allow up to one host page of rounding tolerance on PSS accounting.
+        assert!(
+            entry.pss_kb.abs_diff(expected_shared_pss_kb) <= page_kb,
+            "{label} expected Pss (~{expected_shared_pss_kb} kB) near Rss/2 before COW: {entry:?}"
+        );
+    }
+
+    // Write DIRTY_PAGES only in ram_b to trigger COW.
+    for p in 0..DIRTY_PAGES {
+        let addr = GuestAddress((p * page) as u64);
+        let original = ram_b.boot_memory().read_obj::<u8>(addr).unwrap();
+        ram_b
+            .boot_memory()
+            .write_obj(original.wrapping_add(1), addr)
+            .unwrap();
+    }
+
+    let after_a = smaps::read_smaps_entry(host_a, region_a.size);
+    let after_b = smaps::read_smaps_entry(host_b, region_b.size);
+
+    assert_eq!(
+        after_b.private_dirty_kb,
+        before_b.private_dirty_kb + dirty_kb,
+        "ram_b expected Private_Dirty to increase by {dirty_kb} kB: before={before_b:?} after={after_b:?}"
+    );
+    assert_eq!(
+        after_b.anonymous_kb, dirty_kb,
+        "ram_b expected Anonymous == {dirty_kb} kB after COW: before={before_b:?} after={after_b:?}"
+    );
+    assert!(
+        after_b.pss_kb > before_b.pss_kb,
+        "ram_b expected Pss to rise after COW: before={before_b:?} after={after_b:?}"
+    );
+    assert_eq!(
+        after_a.anonymous_kb, 0,
+        "ram_a expected Anonymous to remain 0 after ram_b COW: {after_a:?}"
+    );
+    if !tmpfs {
+        assert_eq!(
+            after_a.private_dirty_kb, 0,
+            "ram_a expected Private_Dirty to remain 0 after ram_b COW: {after_a:?}"
+        );
+    }
+    assert_eq!(
+        after_a.rss_kb, total_kb,
+        "ram_a expected Rss to remain full after ram_b COW: {after_a:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 }

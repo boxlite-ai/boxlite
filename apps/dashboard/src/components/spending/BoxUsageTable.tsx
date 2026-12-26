@@ -8,14 +8,12 @@ import { CopyButton } from '@/components/CopyButton'
 import { SortOrderIcon } from '@/components/SortIcon'
 import { Button } from '@/components/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { Skeleton } from '@/components/ui/skeleton'
+import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { PAGE_SIZE_OPTIONS } from '@/constants/Pagination'
 import { ModelsBoxUsage } from '@boxlite-ai/analytics-api-client'
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from '@/components/ui/icon'
 import React, { useMemo, useState } from 'react'
-
-const SKELETON_ROWS = 10
 
 interface BoxUsageTableProps {
   data: ModelsBoxUsage[] | undefined
@@ -103,40 +101,28 @@ export const BoxUsageTable: React.FC<BoxUsageTableProps> = ({ data, isLoading })
           </TableRow>
         </TableHeader>
         <TableBody>
-          {isLoading
-            ? Array.from({ length: SKELETON_ROWS }).map((_, i) => (
-                <TableRow key={i}>
-                  <TableCell>
-                    <Skeleton className="h-4 w-[200px]" />
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <Skeleton className="h-4 w-12 ml-auto" />
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <Skeleton className="h-4 w-16 ml-auto" />
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <Skeleton className="h-4 w-16 ml-auto" />
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <Skeleton className="h-4 w-16 ml-auto" />
-                  </TableCell>
-                </TableRow>
-              ))
-            : paginatedData.map((box, index) => (
-                <TableRow key={box.boxId ?? `row-${index}`}>
-                  <TableCell className="font-mono text-body">
-                    <div className="flex items-center gap-2 group/copy-button">
-                      <span className="truncate max-w-[200px]">{box.boxId}</span>
-                      {box.boxId && <CopyButton value={box.boxId} tooltipText="Copy box ID" size="icon-xs" autoHide />}
-                    </div>
-                  </TableCell>
-                  <TableCell className="text-right tabular-nums">${(box.totalPrice ?? 0).toFixed(2)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{(box.totalCPUSeconds ?? 0).toFixed(1)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{(box.totalRAMGBSeconds ?? 0).toFixed(1)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{(box.totalDiskGBSeconds ?? 0).toFixed(1)}</TableCell>
-                </TableRow>
-              ))}
+          {isLoading ? (
+            <TableRow>
+              <TableCell colSpan={5}>
+                <ResourceLoadingState title="Loading usage by box…" />
+              </TableCell>
+            </TableRow>
+          ) : (
+            paginatedData.map((box, index) => (
+              <TableRow key={box.boxId ?? `row-${index}`}>
+                <TableCell className="font-mono text-body">
+                  <div className="flex items-center gap-2 group/copy-button">
+                    <span className="truncate max-w-[200px]">{box.boxId}</span>
+                    {box.boxId && <CopyButton value={box.boxId} tooltipText="Copy box ID" size="icon-xs" autoHide />}
+                  </div>
+                </TableCell>
+                <TableCell className="text-right tabular-nums">${(box.totalPrice ?? 0).toFixed(2)}</TableCell>
+                <TableCell className="text-right tabular-nums">{(box.totalCPUSeconds ?? 0).toFixed(1)}</TableCell>
+                <TableCell className="text-right tabular-nums">{(box.totalRAMGBSeconds ?? 0).toFixed(1)}</TableCell>
+                <TableCell className="text-right tabular-nums">{(box.totalDiskGBSeconds ?? 0).toFixed(1)}</TableCell>
+              </TableRow>
+            ))
+          )}
         </TableBody>
       </Table>
 
@@ -154,11 +140,11 @@ export const BoxUsageTable: React.FC<BoxUsageTableProps> = ({ data, isLoading })
               ))}
             </SelectContent>
           </Select>
-          <div className="text-body text-muted-foreground">{sortedData.length} total item(s)</div>
+          <div className="text-body text-muted-foreground">{isLoading ? '—' : sortedData.length} total item(s)</div>
         </div>
         <div className="flex items-center gap-4">
           <div className="text-body font-medium text-muted-foreground">
-            Page {pageIndex + 1} of {pageCount}
+            Page {pageIndex + 1} of {isLoading ? '—' : pageCount}
           </div>
           <div className="flex items-center space-x-2">
             <Button

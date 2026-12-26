@@ -5,11 +5,15 @@
 //! and pushes a typed `RuntimeEvent` to the runtime's queue. Callbacks fire
 //! later from `boxlite_runtime_drain` on the user's thread.
 
+use std::any::Any;
 use std::ffi::CString;
+use std::future::Future;
 use std::os::raw::{c_char, c_int, c_void};
+use std::panic::AssertUnwindSafe;
 use std::ptr;
 use std::sync::Arc;
 
+use futures::FutureExt;
 use tokio::runtime::Runtime as TokioRuntime;
 
 use boxlite::BoxID;
@@ -47,7 +51,25 @@ pub unsafe extern "C" fn boxlite_create_box(
     user_data: *mut c_void,
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
-    create_box(runtime, opts, cb, user_data, out_error)
+    create_box(runtime, opts, None, cb, user_data, out_error)
+}
+
+/// # Safety
+/// Same contract as boxlite_create_box, with a valid NUL-terminated Runner key.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_create(
+    runtime: *mut CBoxliteRuntime,
+    opts: *mut CBoxliteOptions,
+    key: *const c_char,
+    cb: CBoxCreateBoxCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    let key = match unsafe { crate::archive::runner_key(key, out_error) } {
+        Ok(key) => key,
+        Err(code) => return code,
+    };
+    unsafe { create_box(runtime, opts, Some(key), cb, user_data, out_error) }
 }
 
 /// Get an existing box by name, or create a new one if it does not exist.
@@ -139,6 +161,7 @@ pub unsafe extern "C" fn boxlite_box_free(handle: *mut CBoxHandle) {
 unsafe fn create_box(
     runtime: *mut RuntimeHandle,
     opts: *mut OptionsHandle,
+    key: Option<String>,
     cb: CBoxCreateBoxCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
@@ -171,31 +194,41 @@ unsafe fn create_box(
         let task_tokio_rt = tokio_rt.clone();
         let task_queue = queue.clone();
 
-        tokio_rt.spawn(async move {
-            let result = runtime_clone
-                .create(opts_handle.options, opts_handle.name)
-                .await
+        spawn_box_op(
+            &tokio_rt,
+            queue,
+            "create",
+            async move {
+                match key {
+                    Some(key) => {
+                        runtime_clone
+                            .create_for_runner(opts_handle.options, opts_handle.name, key)
+                            .await
+                    }
+                    None => {
+                        runtime_clone
+                            .create(opts_handle.options, opts_handle.name)
+                            .await
+                    }
+                }
                 .map(|handle| {
                     let box_id = handle.id().clone();
                     let boxed = Box::new(BoxHandle {
                         handle: Arc::new(handle),
                         box_id,
                         tokio_rt: task_tokio_rt,
-                        queue: task_queue.clone(),
+                        queue: task_queue,
                         liveness,
                     });
                     crate::event_queue::OwnedFfiPtr::new(boxed)
-                });
-            push_event(
-                &queue,
-                RuntimeEvent::CreateBox {
-                    cb,
-                    user_data: user_data_addr,
-                    result,
-                },
-            )
-            .await;
-        });
+                })
+            },
+            move |result| RuntimeEvent::CreateBox {
+                cb,
+                user_data: user_data_addr,
+                result,
+            },
+        );
 
         BoxliteErrorCode::Ok
     }
@@ -234,31 +267,32 @@ unsafe fn get_or_create_box(
         let task_tokio_rt = tokio_rt.clone();
         let task_queue = queue.clone();
 
-        tokio_rt.spawn(async move {
-            let result = runtime_clone
-                .get_or_create(opts_handle.options, opts_handle.name)
-                .await
-                .map(|(handle, created)| {
-                    let box_id = handle.id().clone();
-                    let boxed = Box::new(BoxHandle {
-                        handle: Arc::new(handle),
-                        box_id,
-                        tokio_rt: task_tokio_rt,
-                        queue: task_queue.clone(),
-                        liveness,
-                    });
-                    (crate::event_queue::OwnedFfiPtr::new(boxed), created)
-                });
-            push_event(
-                &queue,
-                RuntimeEvent::GetOrCreateBox {
-                    cb,
-                    user_data: user_data_addr,
-                    result,
-                },
-            )
-            .await;
-        });
+        spawn_box_op(
+            &tokio_rt,
+            queue,
+            "get_or_create",
+            async move {
+                runtime_clone
+                    .get_or_create(opts_handle.options, opts_handle.name)
+                    .await
+                    .map(|(handle, created)| {
+                        let box_id = handle.id().clone();
+                        let boxed = Box::new(BoxHandle {
+                            handle: Arc::new(handle),
+                            box_id,
+                            tokio_rt: task_tokio_rt,
+                            queue: task_queue,
+                            liveness,
+                        });
+                        (crate::event_queue::OwnedFfiPtr::new(boxed), created)
+                    })
+            },
+            move |result| RuntimeEvent::GetOrCreateBox {
+                cb,
+                user_data: user_data_addr,
+                result,
+            },
+        );
 
         BoxliteErrorCode::Ok
     }
@@ -282,18 +316,17 @@ unsafe fn stop_box(
         let queue = handle_ref.queue.clone();
         let user_data_addr = user_data as usize;
 
-        handle_ref.tokio_rt.spawn(async move {
-            let result = lite.stop().await;
-            push_event(
-                &queue,
-                RuntimeEvent::StopBox {
-                    cb,
-                    user_data: user_data_addr,
-                    result,
-                },
-            )
-            .await;
-        });
+        spawn_box_op(
+            &handle_ref.tokio_rt,
+            queue,
+            "stop",
+            async move { lite.stop().await },
+            move |result| RuntimeEvent::StopBox {
+                cb,
+                user_data: user_data_addr,
+                result,
+            },
+        );
 
         BoxliteErrorCode::Ok
     }
@@ -330,32 +363,33 @@ unsafe fn attach_box(
         let task_tokio_rt = tokio_rt.clone();
         let task_queue = queue.clone();
 
-        tokio_rt.spawn(async move {
-            let result = match runtime_clone.get(&id_str).await {
-                Ok(Some(handle)) => {
-                    let box_id = handle.id().clone();
-                    let boxed = Box::new(BoxHandle {
-                        handle: Arc::new(handle),
-                        box_id,
-                        tokio_rt: task_tokio_rt,
-                        queue: task_queue.clone(),
-                        liveness,
-                    });
-                    Ok(crate::event_queue::OwnedFfiPtr::new(boxed))
+        spawn_box_op(
+            &tokio_rt,
+            queue,
+            "get",
+            async move {
+                match runtime_clone.get(&id_str).await {
+                    Ok(Some(handle)) => {
+                        let box_id = handle.id().clone();
+                        let boxed = Box::new(BoxHandle {
+                            handle: Arc::new(handle),
+                            box_id,
+                            tokio_rt: task_tokio_rt,
+                            queue: task_queue,
+                            liveness,
+                        });
+                        Ok(crate::event_queue::OwnedFfiPtr::new(boxed))
+                    }
+                    Ok(None) => Err(BoxliteError::NotFound(format!("Box not found: {id_str}"))),
+                    Err(e) => Err(e),
                 }
-                Ok(None) => Err(BoxliteError::NotFound(format!("Box not found: {id_str}"))),
-                Err(e) => Err(e),
-            };
-            push_event(
-                &queue,
-                RuntimeEvent::GetBox {
-                    cb,
-                    user_data: user_data_addr,
-                    result,
-                },
-            )
-            .await;
-        });
+            },
+            move |result| RuntimeEvent::GetBox {
+                cb,
+                user_data: user_data_addr,
+                result,
+            },
+        );
 
         BoxliteErrorCode::Ok
     }
@@ -389,18 +423,17 @@ unsafe fn remove_box(
         let queue = runtime_ref.queue.clone();
         let user_data_addr = user_data as usize;
 
-        runtime_ref.tokio_rt.spawn(async move {
-            let result = runtime_clone.remove(&id_str, force).await.map(|_| ());
-            push_event(
-                &queue,
-                RuntimeEvent::RemoveBox {
-                    cb,
-                    user_data: user_data_addr,
-                    result,
-                },
-            )
-            .await;
-        });
+        spawn_box_op(
+            &runtime_ref.tokio_rt,
+            queue,
+            "remove",
+            async move { runtime_clone.remove(&id_str, force).await.map(|_| ()) },
+            move |result| RuntimeEvent::RemoveBox {
+                cb,
+                user_data: user_data_addr,
+                result,
+            },
+        );
 
         BoxliteErrorCode::Ok
     }
@@ -424,18 +457,17 @@ unsafe fn start_box(
         let queue = handle_ref.queue.clone();
         let user_data_addr = user_data as usize;
 
-        handle_ref.tokio_rt.spawn(async move {
-            let result = lite.start().await;
-            push_event(
-                &queue,
-                RuntimeEvent::StartBox {
-                    cb,
-                    user_data: user_data_addr,
-                    result,
-                },
-            )
-            .await;
-        });
+        spawn_box_op(
+            &handle_ref.tokio_rt,
+            queue,
+            "start",
+            async move { lite.start().await },
+            move |result| RuntimeEvent::StartBox {
+                cb,
+                user_data: user_data_addr,
+                result,
+            },
+        );
 
         BoxliteErrorCode::Ok
     }
@@ -461,6 +493,189 @@ unsafe fn box_free(handle: *mut BoxHandle) {
     if !handle.is_null() {
         unsafe {
             drop(Box::from_raw(handle));
+        }
+    }
+}
+
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_string()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// Spawn a box lifecycle operation on `tokio_rt`, converting any panic into an
+/// internal error event so the caller's callback is never silently lost.
+fn spawn_box_op<T, Fut, MakeEvent>(
+    tokio_rt: &TokioRuntime,
+    queue: Arc<EventQueue>,
+    op: &'static str,
+    fut: Fut,
+    make_event: MakeEvent,
+) where
+    T: Send + 'static,
+    Fut: Future<Output = Result<T, BoxliteError>> + Send + 'static,
+    MakeEvent: FnOnce(Result<T, BoxliteError>) -> RuntimeEvent + Send + 'static,
+{
+    tokio_rt.spawn(async move {
+        let result = match AssertUnwindSafe(fut).catch_unwind().await {
+            Ok(result) => result,
+            Err(payload) => {
+                let msg = panic_message(payload);
+                tracing::error!(op, panic = %msg, "C SDK box task panicked");
+                Err(BoxliteError::Internal(format!("box {op} panicked: {msg}")))
+            }
+        };
+        push_event(&queue, make_event(result)).await;
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    extern "C" fn noop_start_cb(_error: *mut CBoxliteError, _user_data: *mut c_void) {}
+
+    fn wait_for_event(queue: &EventQueue, timeout: Duration) -> Option<RuntimeEvent> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = queue.inner.lock().unwrap();
+        while guard.is_empty() {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            let (next_guard, wait_res) = queue.cv.wait_timeout(guard, remaining).unwrap();
+            guard = next_guard;
+            if wait_res.timed_out() && guard.is_empty() {
+                return None;
+            }
+        }
+        guard.pop_front()
+    }
+
+    #[test]
+    fn spawn_box_op_converts_panic_into_error_event() {
+        let rt = TokioRuntime::new().expect("create tokio runtime");
+        let queue = Arc::new(EventQueue::new());
+
+        // String panic payload (same type as UTF-8 char-boundary slice panics)
+        spawn_box_op::<(), _, _>(
+            &rt,
+            Arc::clone(&queue),
+            "start",
+            async move {
+                let detail = "char boundary";
+                panic!("simulated start panic: {detail}");
+            },
+            |result| RuntimeEvent::StartBox {
+                cb: noop_start_cb,
+                user_data: 0x1234,
+                result,
+            },
+        );
+
+        let event = wait_for_event(&queue, Duration::from_secs(1))
+            .expect("panicking box op must enqueue an error event instead of hanging");
+        match event {
+            RuntimeEvent::StartBox {
+                user_data,
+                result: Err(BoxliteError::Internal(msg)),
+                ..
+            } => {
+                assert_eq!(user_data, 0x1234);
+                assert!(msg.contains("start"), "expected op name in message: {msg}");
+                assert!(
+                    msg.contains("simulated start panic: char boundary"),
+                    "expected panic detail in message: {msg}"
+                );
+            }
+            other => panic!(
+                "expected StartBox Internal error, got different event: {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+
+        // &'static str panic payload
+        spawn_box_op::<(), _, _>(
+            &rt,
+            Arc::clone(&queue),
+            "stop",
+            async move {
+                panic!("static panic message");
+            },
+            |result| RuntimeEvent::StopBox {
+                cb: noop_start_cb,
+                user_data: 0x5678,
+                result,
+            },
+        );
+
+        let event = wait_for_event(&queue, Duration::from_secs(1))
+            .expect("panicking box op must enqueue an error event instead of hanging");
+        match event {
+            RuntimeEvent::StopBox {
+                user_data,
+                result: Err(BoxliteError::Internal(msg)),
+                ..
+            } => {
+                assert_eq!(user_data, 0x5678);
+                assert!(msg.contains("stop"), "expected op name in message: {msg}");
+                assert!(
+                    msg.contains("static panic message"),
+                    "expected panic detail in message: {msg}"
+                );
+            }
+            other => panic!(
+                "expected StopBox Internal error, got different event: {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+    }
+
+    #[test]
+    fn spawn_box_op_forwards_ok_and_err_results() {
+        let rt = TokioRuntime::new().expect("create tokio runtime");
+        let queue = Arc::new(EventQueue::new());
+
+        spawn_box_op::<(), _, _>(
+            &rt,
+            Arc::clone(&queue),
+            "start",
+            async { Ok(()) },
+            |result| RuntimeEvent::StartBox {
+                cb: noop_start_cb,
+                user_data: 1,
+                result,
+            },
+        );
+        match wait_for_event(&queue, Duration::from_secs(1)).expect("expected Ok event") {
+            RuntimeEvent::StartBox {
+                user_data: 1,
+                result: Ok(()),
+                ..
+            } => {}
+            _ => panic!("expected StartBox Ok(())"),
+        }
+
+        spawn_box_op::<(), _, _>(
+            &rt,
+            Arc::clone(&queue),
+            "remove",
+            async { Err(BoxliteError::NotFound("missing".into())) },
+            |result| RuntimeEvent::RemoveBox {
+                cb: noop_start_cb,
+                user_data: 2,
+                result,
+            },
+        );
+        match wait_for_event(&queue, Duration::from_secs(1)).expect("expected Err event") {
+            RuntimeEvent::RemoveBox {
+                user_data: 2,
+                result: Err(BoxliteError::NotFound(msg)),
+                ..
+            } => assert_eq!(msg, "missing"),
+            _ => panic!("expected RemoveBox NotFound error"),
         }
     }
 }

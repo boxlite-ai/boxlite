@@ -9,7 +9,6 @@ import { NotificationSocketProvider } from '@/providers/NotificationSocketProvid
 import { OrganizationsProvider } from '@/providers/OrganizationsProvider'
 import { SelectedOrganizationProvider } from '@/providers/SelectedOrganizationProvider'
 import { initPylon } from '@/vendor/pylon'
-import { usePostHog } from 'posthog-js/react'
 import React, { Suspense, useEffect } from 'react'
 import { useAuth } from 'react-oidc-context'
 import { Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom'
@@ -41,6 +40,7 @@ const BillingPlanChange = React.lazy(() => import('./pages/BillingPlanChange'))
 const Volumes = React.lazy(() => import('./pages/Volumes'))
 const Secrets = React.lazy(() => import('./pages/Secrets'))
 const AuditLogs = React.lazy(() => import('./pages/AuditLogs'))
+const Webhooks = React.lazy(() => import('./pages/Webhooks'))
 const Domains = React.lazy(() => import('./pages/Domains'))
 const Apps = React.lazy(() => import('./pages/Apps'))
 const AppDetails = React.lazy(() => import('./components/apps/AppDetails'))
@@ -55,6 +55,9 @@ const ImageDetails = React.lazy(() => import('./pages/ImageDetails'))
 const EmailVerify = React.lazy(() => import('./pages/EmailVerify'))
 const OrganizationSettings = React.lazy(() => import('@/pages/OrganizationSettings'))
 const UserOrganizationInvitations = React.lazy(() => import('@/pages/UserOrganizationInvitations'))
+const Agents = React.lazy(() => import('./pages/Agents'))
+const Agent = React.lazy(() => import('./pages/Agent'))
+const AgentAccounts = React.lazy(() => import('./pages/AgentAccounts'))
 const BoxDetails = React.lazy(() => import('./components/boxes').then((m) => ({ default: m.BoxDetails })))
 
 const HIDDEN_DASHBOARD_ROUTES = [
@@ -62,24 +65,16 @@ const HIDDEN_DASHBOARD_ROUTES = [
   RoutePath.REGIONS,
   RoutePath.RUNNERS,
   RoutePath.EXPERIMENTAL,
-  RoutePath.WEBHOOKS,
   RoutePath.WEBHOOK_ENDPOINT_DETAILS,
 ]
 
-// Simple redirection components for external URLs
-const DocsRedirect = () => {
-  React.useEffect(() => {
-    window.open(BOXLITE_DOCS_URL, '_blank')
-    window.location.href = RoutePath.DASHBOARD
-  }, [])
-  return null
-}
-
-const SlackRedirect = () => {
-  React.useEffect(() => {
-    window.open(BOXLITE_SLACK_URL, '_blank')
-    window.location.href = RoutePath.DASHBOARD
-  }, [])
+function ExternalRedirect({ href }: { href: typeof BOXLITE_DOCS_URL | typeof BOXLITE_SLACK_URL }) {
+  const started = React.useRef(false)
+  useEffect(() => {
+    if (started.current) return
+    started.current = true
+    window.location.replace(href)
+  }, [href])
   return null
 }
 
@@ -90,14 +85,10 @@ const SlackRedirect = () => {
 function App() {
   const config = useConfig()
   const location = useLocation()
-  const posthog = usePostHog()
   const { error: authError, isAuthenticated, user } = useAuth()
   const boxesRedirect = `${RoutePath.BOXES}${location.search}`
 
   useEffect(() => {
-    if (isAuthenticated && user && posthog?.get_distinct_id() !== user.profile.sub) {
-      posthog?.identify(user.profile.sub)
-    }
     if (import.meta.env.PROD && config.pylonAppId && isAuthenticated && user) {
       initPylon(config.pylonAppId, {
         chat_settings: {
@@ -109,7 +100,7 @@ function App() {
         },
       })
     }
-  }, [isAuthenticated, user, posthog, config.pylonAppId])
+  }, [isAuthenticated, user, config.pylonAppId])
 
   if (authError && location.pathname !== RoutePath.LOGOUT) return <LandingPage />
 
@@ -129,8 +120,8 @@ function App() {
       />
       <Route path={RoutePath.LOGOUT} element={<Logout />} />
       <Route path={RoutePath.REDEEM} element={<Redeem />} />
-      <Route path={RoutePath.DOCS} element={<DocsRedirect />} />
-      <Route path={RoutePath.SLACK} element={<SlackRedirect />} />
+      <Route path={RoutePath.DOCS} element={<ExternalRedirect href={BOXLITE_DOCS_URL} />} />
+      <Route path={RoutePath.SLACK} element={<ExternalRedirect href={BOXLITE_SLACK_URL} />} />
       <Route
         path={RoutePath.DASHBOARD}
         element={
@@ -157,6 +148,14 @@ function App() {
       >
         <Route index element={<Navigate to={boxesRedirect} replace />} />
         <Route path={getRouteSubPath(RoutePath.KEYS)} element={<Keys />} />
+        {config.agentsConsoleEnabled === true && (
+          <>
+            <Route path={getRouteSubPath(RoutePath.AGENTS)} element={<Agents />} />
+            <Route path={getRouteSubPath(RoutePath.AGENT_START)} element={<Agent />} />
+            <Route path={getRouteSubPath(RoutePath.AGENT_DETAILS)} element={<Agent />} />
+            <Route path={getRouteSubPath(RoutePath.AGENT_ACCOUNTS)} element={<AgentAccounts />} />
+          </>
+        )}
         <Route path={getRouteSubPath(RoutePath.BOXES)} element={<Boxes />} />
         <Route path={getRouteSubPath(RoutePath.APPS)} element={<Apps />} />
         <Route path={getRouteSubPath(RoutePath.APP_DETAILS)} element={<AppDetails />} />
@@ -165,6 +164,7 @@ function App() {
         <Route path={getRouteSubPath(RoutePath.VOLUMES)} element={<Volumes />} />
         <Route path={getRouteSubPath(RoutePath.SECRETS)} element={<Secrets />} />
         <Route path={getRouteSubPath(RoutePath.AUDIT)} element={<AuditLogs />} />
+        <Route path={getRouteSubPath(RoutePath.WEBHOOKS)} element={<Webhooks />} />
         <Route path={getRouteSubPath(RoutePath.DOMAINS)} element={<Domains />} />
         <Route path={getRouteSubPath(RoutePath.IMAGES)} element={<Images tab="images" />} />
         <Route path={getRouteSubPath(RoutePath.CI)} element={<CiPage tab="runners" />} />

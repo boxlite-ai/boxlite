@@ -8,7 +8,7 @@ import { Button } from '@/components/ui/button'
 import { ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from '@/components/ui/chart'
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { AlertCircle, RefreshCw } from '@/components/ui/icon'
-import { Spinner } from '@/components/ui/spinner'
+import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { useOwnerConcurrencyQuery, useOwnerPlanQuery } from '@/hooks/queries/billingQueries'
 import { usePlansQuery } from '@/hooks/queries/usePlansQuery'
 import { planConcurrencyLimit } from '@/lib/plan-concurrency'
@@ -78,7 +78,7 @@ export function ConcurrencyTimeline() {
           </Empty>
         ) : query.isLoading ? (
           <div className="flex h-[180px] items-center justify-center">
-            <Spinner className="size-6" />
+            <ResourceLoadingState title="Loading concurrency timeline…" />
           </div>
         ) : (
           <div className="px-[22px] py-5">

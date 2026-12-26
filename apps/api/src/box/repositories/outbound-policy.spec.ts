@@ -5,6 +5,7 @@ import { BoxDesiredState } from '../enums/box-desired-state.enum'
 function fixture() {
   const box = {
     id: 'box1',
+    name: 'box1',
     organizationId: 'org1',
     runnerId: 'runner1',
     state: BoxState.STARTED,
@@ -47,10 +48,55 @@ function fixture() {
     {} as any,
     cache as any,
   )
-  return { repository, manager, box, setValues, execute, builder }
+  return { repository, manager, box, setValues, execute, builder, cache, transaction }
 }
 
 describe('outbound policy persistence', () => {
+  it('invalidates by identity alone when commit confirmation is lost', async () => {
+    const { repository, manager, transaction, cache } = fixture()
+    transaction.mockImplementationOnce(async (fn) => {
+      await fn(manager)
+      throw new Error('connection lost after callback')
+    })
+    const apply = jest.fn().mockResolvedValue(undefined)
+    await expect(
+      repository.replaceOutbound('box1', 'org1', { mode: 'disabled', allow_net: [] }, apply),
+    ).rejects.toThrow('uncertain')
+    expect(apply).toHaveBeenCalledTimes(1)
+    expect(cache.invalidateAndWait).toHaveBeenCalledTimes(1)
+    expect(cache.invalidateAndWait.mock.calls[0][0]).toEqual({ id: 'box1', organizationId: 'org1', name: 'box1' })
+  })
+
+  it('rejects omission before dispatch and persists an explicit clear', async () => {
+    const { repository, box } = fixture()
+    Object.assign(box, { outboundDenyNet: ['example.org:443'] })
+    const apply = jest.fn()
+    await expect(repository.replaceOutbound('box1', 'org1', { mode: 'enabled', allow_net: [] }, apply)).rejects.toThrow(
+      'deny_net',
+    )
+    expect(apply).not.toHaveBeenCalled()
+    await expect(
+      repository.replaceOutbound('box1', 'org1', { mode: 'enabled', allow_net: [], deny_net: [] }, apply),
+    ).resolves.toMatchObject({ outboundDenyNet: null })
+    expect(apply).toHaveBeenCalledTimes(1)
+  })
+
+  it('clears the first denial on the runner when persistence fails', async () => {
+    const { repository, execute } = fixture()
+    execute.mockRejectedValueOnce(new Error('write failed'))
+    const apply = jest.fn()
+    await expect(
+      repository.replaceOutbound(
+        'box1',
+        'org1',
+        { mode: 'enabled', allow_net: [], deny_net: ['example.org:443'] },
+        apply,
+      ),
+    ).rejects.toThrow('write failed')
+    expect(apply).toHaveBeenCalledTimes(2)
+    expect(apply.mock.calls[1][1]).toEqual({ mode: 'enabled', allow_net: ['old.example'], deny_net: [] })
+  })
+
   it('applies before persistence and clears an old list', async () => {
     const { repository, manager, setValues, builder } = fixture()
     const apply = jest.fn().mockResolvedValue(undefined)
@@ -66,6 +112,7 @@ describe('outbound policy persistence', () => {
     expect(setValues[0]).toEqual({
       outboundEnabled: true,
       outboundAllowNet: null,
+      outboundDenyNet: null,
       updatedAt: expect.any(Function),
     })
     expect(result.outboundAllowNet).toBeNull()
@@ -102,6 +149,7 @@ describe('outbound policy persistence', () => {
     expect(setValues[0]).toEqual({
       outboundEnabled: true,
       outboundAllowNet: ['*.example.com'],
+      outboundDenyNet: null,
       updatedAt: expect.any(Function),
     })
     expect(apply).toHaveBeenLastCalledWith(expect.anything(), { mode: 'disabled', allow_net: [] })

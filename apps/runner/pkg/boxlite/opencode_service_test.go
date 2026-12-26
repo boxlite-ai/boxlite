@@ -27,21 +27,9 @@ func (b serviceBox) Exec(ctx context.Context, cmd string, args ...string) (*boxl
 }
 
 func TestOpenCodeEnv(t *testing.T) {
-	for _, image := range []string{"base:v0.1.0", "node@sha256:abc", "python:latest"} {
-		box := dto.CreateBoxDTO{Image: "ghcr.io/boxlite-ai/boxlite-agent-" + image}
-		env := openCodeEnv(box)
-		if env["HOME"] != "/home/boxlite" || !strings.HasPrefix(env["PATH"], openCodeTarget+":") {
-			t.Fatalf("missing service environment for %s", image)
-		}
-		for _, user := range []string{"root", "0"} {
-			box.RunAsUser = user
-			if got := openCodeEnv(box)["HOME"]; got != "/root" {
-				t.Fatalf("HOME for %s on %s = %q", user, image, got)
-			}
-		}
-		box.RunAsUser = "other"
-		if _, ok := openCodeEnv(box)["HOME"]; ok {
-			t.Fatal("overrode a custom user's home")
+	for _, image := range []string{"ghcr.io/boxlite-ai/boxlite-agent-node:v0.1.0", "alpine:latest"} {
+		if _, set := openCodeEnv(dto.CreateBoxDTO{Image: image})["HOME"]; set {
+			t.Fatalf("Runner guessed the guest home from %s before resolving its UID", image)
 		}
 	}
 	box := dto.CreateBoxDTO{Image: "custom/app"}

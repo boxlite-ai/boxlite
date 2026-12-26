@@ -1,0 +1,31 @@
+# GCP overlay loaded only when the stage has a ClickHouse writer.
+connectors:
+  routing:
+    default_pipelines: [logs/ordinary]
+    table:
+      - context: request
+        condition: 'request["X-BoxLite-Log-Source"] == "internal"'
+        pipelines: [logs/internal]
+
+exporters:
+  clickhouse/internal:
+    endpoint: ${env:CLICKHOUSE_ENDPOINT}
+    database: ${env:CLICKHOUSE_DATABASE:-otel}
+    username: ${env:CLICKHOUSE_USERNAME}
+    password: ${env:CLICKHOUSE_PASSWORD}
+    logs_table_name: otel_internal_logs
+    create_schema: false
+    compress: ${env:CLICKHOUSE_COMPRESS:-none}
+    sending_queue:
+      queue_size: ${env:CLICKHOUSE_EXPORTER_SENDING_QUEUE_SIZE:-1000}
+
+service:
+  pipelines:
+    logs:
+      exporters: [routing]
+    logs/ordinary:
+      receivers: [routing]
+      exporters: [boxlite_exporter, clickhouse]
+    logs/internal:
+      receivers: [routing]
+      exporters: [clickhouse/internal]

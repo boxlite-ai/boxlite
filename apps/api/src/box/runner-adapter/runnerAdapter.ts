@@ -14,6 +14,7 @@ import { BoxState } from '../enums/box-state.enum'
 import { RunnerServiceInfo } from '../common/runner-service-info'
 
 export interface RunnerBoxInfo {
+  awaitingOutboundJob?: true
   state: BoxState
   daemonVersion?: string
   /** The latest job for this Box was a failed destroy and no incomplete job was observed. */

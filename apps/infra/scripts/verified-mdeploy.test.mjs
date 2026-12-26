@@ -57,6 +57,8 @@ function snapshot(version, corrupt) {
   const values = Object.fromEntries(Object.values(config.envSelectGroup).flat().map(k => [k, version]))
   values.RUNNERS = '1'
   values.STACK_DOMAIN = '' // DNS preflight has no domain to look up in this simulation.
+  // This snapshot has no live API. V2/V3 are version markers, not console settings.
+  delete values.AGENTS_CONSOLE_ENABLED
   const { group, key: digestKey } = config.envDigest
   values[digestKey] = corrupt ? 'bad' : digestOfGroup({
     values: valuesOfGroup({ group, groups: config.envSelectGroup, values, where: 'fixture' }), digestKey,
@@ -100,6 +102,7 @@ for (const intent of ['preview', 'up']) {
         run: args => run({ ...args, cwd: infra, environment, log: line => logs.push(line), checkLogin: async () => 0,
           targetWith: async ({ config, scope }) => gcpTarget({ config, scope, backend,
             identity: { assertUsableFor: async () => {}, childEnvironment: async () => ({ env: {} }) },
+            stageAgents: () => true,
             stateBucket: async () => 'fixture', createStackWith: async input => ({
               exportStack: async () => ({ deployment: { resources: [] } }),
               setAllConfig: async () => {},

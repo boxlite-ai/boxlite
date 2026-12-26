@@ -19,6 +19,8 @@ mod core;
 #[cfg(feature = "embedded-runtime")]
 pub(crate) mod embedded;
 mod import;
+#[cfg(test)]
+pub(crate) use import::import_box_with_platform;
 pub(crate) mod rt_impl;
 
 pub use auth::{AuthHandle, Principal};

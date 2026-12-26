@@ -24,7 +24,85 @@ import (
 type WebhooksAPI interface {
 
 	/*
-	WebhookControllerGetAppPortalAccess Get Svix Consumer App Portal access for an organization
+	DeleteWebhookCallback Remove the organization callback
+
+	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+	@param organizationId
+	@return WebhooksAPIDeleteWebhookCallbackRequest
+	*/
+	DeleteWebhookCallback(ctx context.Context, organizationId string) WebhooksAPIDeleteWebhookCallbackRequest
+
+	// DeleteWebhookCallbackExecute executes the request
+	DeleteWebhookCallbackExecute(r WebhooksAPIDeleteWebhookCallbackRequest) (*http.Response, error)
+
+	/*
+	GetWebhookCallback Get the organization webhook callback
+
+	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+	@param organizationId
+	@return WebhooksAPIGetWebhookCallbackRequest
+	*/
+	GetWebhookCallback(ctx context.Context, organizationId string) WebhooksAPIGetWebhookCallbackRequest
+
+	// GetWebhookCallbackExecute executes the request
+	//  @return WebhookCallback
+	GetWebhookCallbackExecute(r WebhooksAPIGetWebhookCallbackRequest) (*WebhookCallback, *http.Response, error)
+
+	/*
+	GetWebhookCallbackTest Get a callback test delivery result
+
+	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+	@param organizationId
+	@param testId
+	@return WebhooksAPIGetWebhookCallbackTestRequest
+	*/
+	GetWebhookCallbackTest(ctx context.Context, organizationId string, testId string) WebhooksAPIGetWebhookCallbackTestRequest
+
+	// GetWebhookCallbackTestExecute executes the request
+	//  @return WebhookCallbackTest
+	GetWebhookCallbackTestExecute(r WebhooksAPIGetWebhookCallbackTestRequest) (*WebhookCallbackTest, *http.Response, error)
+
+	/*
+	GetWebhookSigningSecret Reveal the callback signing secret
+
+	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+	@param organizationId
+	@return WebhooksAPIGetWebhookSigningSecretRequest
+	*/
+	GetWebhookSigningSecret(ctx context.Context, organizationId string) WebhooksAPIGetWebhookSigningSecretRequest
+
+	// GetWebhookSigningSecretExecute executes the request
+	//  @return WebhookSigningSecret
+	GetWebhookSigningSecretExecute(r WebhooksAPIGetWebhookSigningSecretRequest) (*WebhookSigningSecret, *http.Response, error)
+
+	/*
+	SaveWebhookCallback Create or update the single organization callback
+
+	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+	@param organizationId
+	@return WebhooksAPISaveWebhookCallbackRequest
+	*/
+	SaveWebhookCallback(ctx context.Context, organizationId string) WebhooksAPISaveWebhookCallbackRequest
+
+	// SaveWebhookCallbackExecute executes the request
+	//  @return WebhookCallback
+	SaveWebhookCallbackExecute(r WebhooksAPISaveWebhookCallbackRequest) (*WebhookCallback, *http.Response, error)
+
+	/*
+	TestWebhookCallback Send a signed test to the saved callback
+
+	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+	@param organizationId
+	@return WebhooksAPITestWebhookCallbackRequest
+	*/
+	TestWebhookCallback(ctx context.Context, organizationId string) WebhooksAPITestWebhookCallbackRequest
+
+	// TestWebhookCallbackExecute executes the request
+	//  @return WebhookCallbackTest
+	TestWebhookCallbackExecute(r WebhooksAPITestWebhookCallbackRequest) (*WebhookCallbackTest, *http.Response, error)
+
+	/*
+	WebhookControllerGetAppPortalAccess Get portal access with a system administrator API key
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param organizationId
@@ -109,6 +187,676 @@ type WebhooksAPI interface {
 // WebhooksAPIService WebhooksAPI service
 type WebhooksAPIService service
 
+type WebhooksAPIDeleteWebhookCallbackRequest struct {
+	ctx context.Context
+	ApiService WebhooksAPI
+	organizationId string
+	xBoxLiteOrganizationID *string
+}
+
+// Use with JWT to specify the organization ID
+func (r WebhooksAPIDeleteWebhookCallbackRequest) XBoxLiteOrganizationID(xBoxLiteOrganizationID string) WebhooksAPIDeleteWebhookCallbackRequest {
+	r.xBoxLiteOrganizationID = &xBoxLiteOrganizationID
+	return r
+}
+
+func (r WebhooksAPIDeleteWebhookCallbackRequest) Execute() (*http.Response, error) {
+	return r.ApiService.DeleteWebhookCallbackExecute(r)
+}
+
+/*
+DeleteWebhookCallback Remove the organization callback
+
+ @param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+ @param organizationId
+ @return WebhooksAPIDeleteWebhookCallbackRequest
+*/
+func (a *WebhooksAPIService) DeleteWebhookCallback(ctx context.Context, organizationId string) WebhooksAPIDeleteWebhookCallbackRequest {
+	return WebhooksAPIDeleteWebhookCallbackRequest{
+		ApiService: a,
+		ctx: ctx,
+		organizationId: organizationId,
+	}
+}
+
+// Execute executes the request
+func (a *WebhooksAPIService) DeleteWebhookCallbackExecute(r WebhooksAPIDeleteWebhookCallbackRequest) (*http.Response, error) {
+	var (
+		localVarHTTPMethod   = http.MethodDelete
+		localVarPostBody     interface{}
+		formFiles            []formFile
+	)
+
+	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "WebhooksAPIService.DeleteWebhookCallback")
+	if err != nil {
+		return nil, &GenericOpenAPIError{error: err.Error()}
+	}
+
+	localVarPath := localBasePath + "/webhooks/organizations/{organizationId}/callback"
+	localVarPath = strings.Replace(localVarPath, "{"+"organizationId"+"}", url.PathEscape(parameterValueToString(r.organizationId, "organizationId")), -1)
+
+	localVarHeaderParams := make(map[string]string)
+	localVarQueryParams := url.Values{}
+	localVarFormParams := url.Values{}
+
+	// to determine the Content-Type header
+	localVarHTTPContentTypes := []string{}
+
+	// set Content-Type header
+	localVarHTTPContentType := selectHeaderContentType(localVarHTTPContentTypes)
+	if localVarHTTPContentType != "" {
+		localVarHeaderParams["Content-Type"] = localVarHTTPContentType
+	}
+
+	// to determine the Accept header
+	localVarHTTPHeaderAccepts := []string{}
+
+	// set Accept header
+	localVarHTTPHeaderAccept := selectHeaderAccept(localVarHTTPHeaderAccepts)
+	if localVarHTTPHeaderAccept != "" {
+		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
+	}
+	if r.xBoxLiteOrganizationID != nil {
+		parameterAddToHeaderOrQuery(localVarHeaderParams, "X-BoxLite-Organization-ID", r.xBoxLiteOrganizationID, "simple", "")
+	}
+	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
+	if err != nil {
+		return nil, err
+	}
+
+	localVarHTTPResponse, err := a.client.callAPI(req)
+	if err != nil || localVarHTTPResponse == nil {
+		return localVarHTTPResponse, err
+	}
+
+	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
+	localVarHTTPResponse.Body.Close()
+	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
+	if err != nil {
+		return localVarHTTPResponse, err
+	}
+
+	if localVarHTTPResponse.StatusCode >= 300 {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: localVarHTTPResponse.Status,
+		}
+		return localVarHTTPResponse, newErr
+	}
+
+	return localVarHTTPResponse, nil
+}
+
+type WebhooksAPIGetWebhookCallbackRequest struct {
+	ctx context.Context
+	ApiService WebhooksAPI
+	organizationId string
+	xBoxLiteOrganizationID *string
+}
+
+// Use with JWT to specify the organization ID
+func (r WebhooksAPIGetWebhookCallbackRequest) XBoxLiteOrganizationID(xBoxLiteOrganizationID string) WebhooksAPIGetWebhookCallbackRequest {
+	r.xBoxLiteOrganizationID = &xBoxLiteOrganizationID
+	return r
+}
+
+func (r WebhooksAPIGetWebhookCallbackRequest) Execute() (*WebhookCallback, *http.Response, error) {
+	return r.ApiService.GetWebhookCallbackExecute(r)
+}
+
+/*
+GetWebhookCallback Get the organization webhook callback
+
+ @param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+ @param organizationId
+ @return WebhooksAPIGetWebhookCallbackRequest
+*/
+func (a *WebhooksAPIService) GetWebhookCallback(ctx context.Context, organizationId string) WebhooksAPIGetWebhookCallbackRequest {
+	return WebhooksAPIGetWebhookCallbackRequest{
+		ApiService: a,
+		ctx: ctx,
+		organizationId: organizationId,
+	}
+}
+
+// Execute executes the request
+//  @return WebhookCallback
+func (a *WebhooksAPIService) GetWebhookCallbackExecute(r WebhooksAPIGetWebhookCallbackRequest) (*WebhookCallback, *http.Response, error) {
+	var (
+		localVarHTTPMethod   = http.MethodGet
+		localVarPostBody     interface{}
+		formFiles            []formFile
+		localVarReturnValue  *WebhookCallback
+	)
+
+	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "WebhooksAPIService.GetWebhookCallback")
+	if err != nil {
+		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
+	}
+
+	localVarPath := localBasePath + "/webhooks/organizations/{organizationId}/callback"
+	localVarPath = strings.Replace(localVarPath, "{"+"organizationId"+"}", url.PathEscape(parameterValueToString(r.organizationId, "organizationId")), -1)
+
+	localVarHeaderParams := make(map[string]string)
+	localVarQueryParams := url.Values{}
+	localVarFormParams := url.Values{}
+
+	// to determine the Content-Type header
+	localVarHTTPContentTypes := []string{}
+
+	// set Content-Type header
+	localVarHTTPContentType := selectHeaderContentType(localVarHTTPContentTypes)
+	if localVarHTTPContentType != "" {
+		localVarHeaderParams["Content-Type"] = localVarHTTPContentType
+	}
+
+	// to determine the Accept header
+	localVarHTTPHeaderAccepts := []string{"application/json"}
+
+	// set Accept header
+	localVarHTTPHeaderAccept := selectHeaderAccept(localVarHTTPHeaderAccepts)
+	if localVarHTTPHeaderAccept != "" {
+		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
+	}
+	if r.xBoxLiteOrganizationID != nil {
+		parameterAddToHeaderOrQuery(localVarHeaderParams, "X-BoxLite-Organization-ID", r.xBoxLiteOrganizationID, "simple", "")
+	}
+	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
+
+	localVarHTTPResponse, err := a.client.callAPI(req)
+	if err != nil || localVarHTTPResponse == nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
+	localVarHTTPResponse.Body.Close()
+	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
+	if err != nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	if localVarHTTPResponse.StatusCode >= 300 {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: localVarHTTPResponse.Status,
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	err = a.client.decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+	if err != nil {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: err.Error(),
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	return localVarReturnValue, localVarHTTPResponse, nil
+}
+
+type WebhooksAPIGetWebhookCallbackTestRequest struct {
+	ctx context.Context
+	ApiService WebhooksAPI
+	organizationId string
+	testId string
+	xBoxLiteOrganizationID *string
+}
+
+// Use with JWT to specify the organization ID
+func (r WebhooksAPIGetWebhookCallbackTestRequest) XBoxLiteOrganizationID(xBoxLiteOrganizationID string) WebhooksAPIGetWebhookCallbackTestRequest {
+	r.xBoxLiteOrganizationID = &xBoxLiteOrganizationID
+	return r
+}
+
+func (r WebhooksAPIGetWebhookCallbackTestRequest) Execute() (*WebhookCallbackTest, *http.Response, error) {
+	return r.ApiService.GetWebhookCallbackTestExecute(r)
+}
+
+/*
+GetWebhookCallbackTest Get a callback test delivery result
+
+ @param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+ @param organizationId
+ @param testId
+ @return WebhooksAPIGetWebhookCallbackTestRequest
+*/
+func (a *WebhooksAPIService) GetWebhookCallbackTest(ctx context.Context, organizationId string, testId string) WebhooksAPIGetWebhookCallbackTestRequest {
+	return WebhooksAPIGetWebhookCallbackTestRequest{
+		ApiService: a,
+		ctx: ctx,
+		organizationId: organizationId,
+		testId: testId,
+	}
+}
+
+// Execute executes the request
+//  @return WebhookCallbackTest
+func (a *WebhooksAPIService) GetWebhookCallbackTestExecute(r WebhooksAPIGetWebhookCallbackTestRequest) (*WebhookCallbackTest, *http.Response, error) {
+	var (
+		localVarHTTPMethod   = http.MethodGet
+		localVarPostBody     interface{}
+		formFiles            []formFile
+		localVarReturnValue  *WebhookCallbackTest
+	)
+
+	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "WebhooksAPIService.GetWebhookCallbackTest")
+	if err != nil {
+		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
+	}
+
+	localVarPath := localBasePath + "/webhooks/organizations/{organizationId}/callback/tests/{testId}"
+	localVarPath = strings.Replace(localVarPath, "{"+"organizationId"+"}", url.PathEscape(parameterValueToString(r.organizationId, "organizationId")), -1)
+	localVarPath = strings.Replace(localVarPath, "{"+"testId"+"}", url.PathEscape(parameterValueToString(r.testId, "testId")), -1)
+
+	localVarHeaderParams := make(map[string]string)
+	localVarQueryParams := url.Values{}
+	localVarFormParams := url.Values{}
+
+	// to determine the Content-Type header
+	localVarHTTPContentTypes := []string{}
+
+	// set Content-Type header
+	localVarHTTPContentType := selectHeaderContentType(localVarHTTPContentTypes)
+	if localVarHTTPContentType != "" {
+		localVarHeaderParams["Content-Type"] = localVarHTTPContentType
+	}
+
+	// to determine the Accept header
+	localVarHTTPHeaderAccepts := []string{"application/json"}
+
+	// set Accept header
+	localVarHTTPHeaderAccept := selectHeaderAccept(localVarHTTPHeaderAccepts)
+	if localVarHTTPHeaderAccept != "" {
+		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
+	}
+	if r.xBoxLiteOrganizationID != nil {
+		parameterAddToHeaderOrQuery(localVarHeaderParams, "X-BoxLite-Organization-ID", r.xBoxLiteOrganizationID, "simple", "")
+	}
+	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
+
+	localVarHTTPResponse, err := a.client.callAPI(req)
+	if err != nil || localVarHTTPResponse == nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
+	localVarHTTPResponse.Body.Close()
+	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
+	if err != nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	if localVarHTTPResponse.StatusCode >= 300 {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: localVarHTTPResponse.Status,
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	err = a.client.decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+	if err != nil {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: err.Error(),
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	return localVarReturnValue, localVarHTTPResponse, nil
+}
+
+type WebhooksAPIGetWebhookSigningSecretRequest struct {
+	ctx context.Context
+	ApiService WebhooksAPI
+	organizationId string
+	xBoxLiteOrganizationID *string
+}
+
+// Use with JWT to specify the organization ID
+func (r WebhooksAPIGetWebhookSigningSecretRequest) XBoxLiteOrganizationID(xBoxLiteOrganizationID string) WebhooksAPIGetWebhookSigningSecretRequest {
+	r.xBoxLiteOrganizationID = &xBoxLiteOrganizationID
+	return r
+}
+
+func (r WebhooksAPIGetWebhookSigningSecretRequest) Execute() (*WebhookSigningSecret, *http.Response, error) {
+	return r.ApiService.GetWebhookSigningSecretExecute(r)
+}
+
+/*
+GetWebhookSigningSecret Reveal the callback signing secret
+
+ @param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+ @param organizationId
+ @return WebhooksAPIGetWebhookSigningSecretRequest
+*/
+func (a *WebhooksAPIService) GetWebhookSigningSecret(ctx context.Context, organizationId string) WebhooksAPIGetWebhookSigningSecretRequest {
+	return WebhooksAPIGetWebhookSigningSecretRequest{
+		ApiService: a,
+		ctx: ctx,
+		organizationId: organizationId,
+	}
+}
+
+// Execute executes the request
+//  @return WebhookSigningSecret
+func (a *WebhooksAPIService) GetWebhookSigningSecretExecute(r WebhooksAPIGetWebhookSigningSecretRequest) (*WebhookSigningSecret, *http.Response, error) {
+	var (
+		localVarHTTPMethod   = http.MethodGet
+		localVarPostBody     interface{}
+		formFiles            []formFile
+		localVarReturnValue  *WebhookSigningSecret
+	)
+
+	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "WebhooksAPIService.GetWebhookSigningSecret")
+	if err != nil {
+		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
+	}
+
+	localVarPath := localBasePath + "/webhooks/organizations/{organizationId}/callback/signing-secret"
+	localVarPath = strings.Replace(localVarPath, "{"+"organizationId"+"}", url.PathEscape(parameterValueToString(r.organizationId, "organizationId")), -1)
+
+	localVarHeaderParams := make(map[string]string)
+	localVarQueryParams := url.Values{}
+	localVarFormParams := url.Values{}
+
+	// to determine the Content-Type header
+	localVarHTTPContentTypes := []string{}
+
+	// set Content-Type header
+	localVarHTTPContentType := selectHeaderContentType(localVarHTTPContentTypes)
+	if localVarHTTPContentType != "" {
+		localVarHeaderParams["Content-Type"] = localVarHTTPContentType
+	}
+
+	// to determine the Accept header
+	localVarHTTPHeaderAccepts := []string{"application/json"}
+
+	// set Accept header
+	localVarHTTPHeaderAccept := selectHeaderAccept(localVarHTTPHeaderAccepts)
+	if localVarHTTPHeaderAccept != "" {
+		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
+	}
+	if r.xBoxLiteOrganizationID != nil {
+		parameterAddToHeaderOrQuery(localVarHeaderParams, "X-BoxLite-Organization-ID", r.xBoxLiteOrganizationID, "simple", "")
+	}
+	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
+
+	localVarHTTPResponse, err := a.client.callAPI(req)
+	if err != nil || localVarHTTPResponse == nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
+	localVarHTTPResponse.Body.Close()
+	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
+	if err != nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	if localVarHTTPResponse.StatusCode >= 300 {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: localVarHTTPResponse.Status,
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	err = a.client.decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+	if err != nil {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: err.Error(),
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	return localVarReturnValue, localVarHTTPResponse, nil
+}
+
+type WebhooksAPISaveWebhookCallbackRequest struct {
+	ctx context.Context
+	ApiService WebhooksAPI
+	organizationId string
+	saveWebhookCallback *SaveWebhookCallback
+	xBoxLiteOrganizationID *string
+}
+
+func (r WebhooksAPISaveWebhookCallbackRequest) SaveWebhookCallback(saveWebhookCallback SaveWebhookCallback) WebhooksAPISaveWebhookCallbackRequest {
+	r.saveWebhookCallback = &saveWebhookCallback
+	return r
+}
+
+// Use with JWT to specify the organization ID
+func (r WebhooksAPISaveWebhookCallbackRequest) XBoxLiteOrganizationID(xBoxLiteOrganizationID string) WebhooksAPISaveWebhookCallbackRequest {
+	r.xBoxLiteOrganizationID = &xBoxLiteOrganizationID
+	return r
+}
+
+func (r WebhooksAPISaveWebhookCallbackRequest) Execute() (*WebhookCallback, *http.Response, error) {
+	return r.ApiService.SaveWebhookCallbackExecute(r)
+}
+
+/*
+SaveWebhookCallback Create or update the single organization callback
+
+ @param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+ @param organizationId
+ @return WebhooksAPISaveWebhookCallbackRequest
+*/
+func (a *WebhooksAPIService) SaveWebhookCallback(ctx context.Context, organizationId string) WebhooksAPISaveWebhookCallbackRequest {
+	return WebhooksAPISaveWebhookCallbackRequest{
+		ApiService: a,
+		ctx: ctx,
+		organizationId: organizationId,
+	}
+}
+
+// Execute executes the request
+//  @return WebhookCallback
+func (a *WebhooksAPIService) SaveWebhookCallbackExecute(r WebhooksAPISaveWebhookCallbackRequest) (*WebhookCallback, *http.Response, error) {
+	var (
+		localVarHTTPMethod   = http.MethodPut
+		localVarPostBody     interface{}
+		formFiles            []formFile
+		localVarReturnValue  *WebhookCallback
+	)
+
+	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "WebhooksAPIService.SaveWebhookCallback")
+	if err != nil {
+		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
+	}
+
+	localVarPath := localBasePath + "/webhooks/organizations/{organizationId}/callback"
+	localVarPath = strings.Replace(localVarPath, "{"+"organizationId"+"}", url.PathEscape(parameterValueToString(r.organizationId, "organizationId")), -1)
+
+	localVarHeaderParams := make(map[string]string)
+	localVarQueryParams := url.Values{}
+	localVarFormParams := url.Values{}
+	if r.saveWebhookCallback == nil {
+		return localVarReturnValue, nil, reportError("saveWebhookCallback is required and must be specified")
+	}
+
+	// to determine the Content-Type header
+	localVarHTTPContentTypes := []string{"application/json"}
+
+	// set Content-Type header
+	localVarHTTPContentType := selectHeaderContentType(localVarHTTPContentTypes)
+	if localVarHTTPContentType != "" {
+		localVarHeaderParams["Content-Type"] = localVarHTTPContentType
+	}
+
+	// to determine the Accept header
+	localVarHTTPHeaderAccepts := []string{"application/json"}
+
+	// set Accept header
+	localVarHTTPHeaderAccept := selectHeaderAccept(localVarHTTPHeaderAccepts)
+	if localVarHTTPHeaderAccept != "" {
+		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
+	}
+	if r.xBoxLiteOrganizationID != nil {
+		parameterAddToHeaderOrQuery(localVarHeaderParams, "X-BoxLite-Organization-ID", r.xBoxLiteOrganizationID, "simple", "")
+	}
+	// body params
+	localVarPostBody = r.saveWebhookCallback
+	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
+
+	localVarHTTPResponse, err := a.client.callAPI(req)
+	if err != nil || localVarHTTPResponse == nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
+	localVarHTTPResponse.Body.Close()
+	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
+	if err != nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	if localVarHTTPResponse.StatusCode >= 300 {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: localVarHTTPResponse.Status,
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	err = a.client.decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+	if err != nil {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: err.Error(),
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	return localVarReturnValue, localVarHTTPResponse, nil
+}
+
+type WebhooksAPITestWebhookCallbackRequest struct {
+	ctx context.Context
+	ApiService WebhooksAPI
+	organizationId string
+	xBoxLiteOrganizationID *string
+}
+
+// Use with JWT to specify the organization ID
+func (r WebhooksAPITestWebhookCallbackRequest) XBoxLiteOrganizationID(xBoxLiteOrganizationID string) WebhooksAPITestWebhookCallbackRequest {
+	r.xBoxLiteOrganizationID = &xBoxLiteOrganizationID
+	return r
+}
+
+func (r WebhooksAPITestWebhookCallbackRequest) Execute() (*WebhookCallbackTest, *http.Response, error) {
+	return r.ApiService.TestWebhookCallbackExecute(r)
+}
+
+/*
+TestWebhookCallback Send a signed test to the saved callback
+
+ @param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+ @param organizationId
+ @return WebhooksAPITestWebhookCallbackRequest
+*/
+func (a *WebhooksAPIService) TestWebhookCallback(ctx context.Context, organizationId string) WebhooksAPITestWebhookCallbackRequest {
+	return WebhooksAPITestWebhookCallbackRequest{
+		ApiService: a,
+		ctx: ctx,
+		organizationId: organizationId,
+	}
+}
+
+// Execute executes the request
+//  @return WebhookCallbackTest
+func (a *WebhooksAPIService) TestWebhookCallbackExecute(r WebhooksAPITestWebhookCallbackRequest) (*WebhookCallbackTest, *http.Response, error) {
+	var (
+		localVarHTTPMethod   = http.MethodPost
+		localVarPostBody     interface{}
+		formFiles            []formFile
+		localVarReturnValue  *WebhookCallbackTest
+	)
+
+	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "WebhooksAPIService.TestWebhookCallback")
+	if err != nil {
+		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
+	}
+
+	localVarPath := localBasePath + "/webhooks/organizations/{organizationId}/callback/test"
+	localVarPath = strings.Replace(localVarPath, "{"+"organizationId"+"}", url.PathEscape(parameterValueToString(r.organizationId, "organizationId")), -1)
+
+	localVarHeaderParams := make(map[string]string)
+	localVarQueryParams := url.Values{}
+	localVarFormParams := url.Values{}
+
+	// to determine the Content-Type header
+	localVarHTTPContentTypes := []string{}
+
+	// set Content-Type header
+	localVarHTTPContentType := selectHeaderContentType(localVarHTTPContentTypes)
+	if localVarHTTPContentType != "" {
+		localVarHeaderParams["Content-Type"] = localVarHTTPContentType
+	}
+
+	// to determine the Accept header
+	localVarHTTPHeaderAccepts := []string{"application/json"}
+
+	// set Accept header
+	localVarHTTPHeaderAccept := selectHeaderAccept(localVarHTTPHeaderAccepts)
+	if localVarHTTPHeaderAccept != "" {
+		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
+	}
+	if r.xBoxLiteOrganizationID != nil {
+		parameterAddToHeaderOrQuery(localVarHeaderParams, "X-BoxLite-Organization-ID", r.xBoxLiteOrganizationID, "simple", "")
+	}
+	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
+
+	localVarHTTPResponse, err := a.client.callAPI(req)
+	if err != nil || localVarHTTPResponse == nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
+	localVarHTTPResponse.Body.Close()
+	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
+	if err != nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	if localVarHTTPResponse.StatusCode >= 300 {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: localVarHTTPResponse.Status,
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	err = a.client.decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+	if err != nil {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: err.Error(),
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	return localVarReturnValue, localVarHTTPResponse, nil
+}
+
 type WebhooksAPIWebhookControllerGetAppPortalAccessRequest struct {
 	ctx context.Context
 	ApiService WebhooksAPI
@@ -127,7 +875,7 @@ func (r WebhooksAPIWebhookControllerGetAppPortalAccessRequest) Execute() (*Webho
 }
 
 /*
-WebhookControllerGetAppPortalAccess Get Svix Consumer App Portal access for an organization
+WebhookControllerGetAppPortalAccess Get portal access with a system administrator API key
 
  @param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
  @param organizationId

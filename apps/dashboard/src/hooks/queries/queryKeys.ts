@@ -35,14 +35,19 @@ export const queryKeys = {
   },
   webhooks: {
     all: ['webhooks'] as const,
-    appPortalAccess: (organizationId: string) =>
-      [...queryKeys.webhooks.all, organizationId, 'app-portal-access'] as const,
+    callback: (organizationId: string) => [...queryKeys.webhooks.all, organizationId, 'callback'] as const,
+    messages: (organizationId: string, revision?: number) =>
+      [...queryKeys.webhooks.all, organizationId, 'messages', revision] as const,
+    test: (organizationId: string, testId: string) =>
+      [...queryKeys.webhooks.all, organizationId, 'test', testId] as const,
   },
   organization: {
     all: ['organization'] as const,
 
     list: () => [...queryKeys.organization.all, 'list'] as const,
     detail: (organizationId: string) => [...queryKeys.organization.all, organizationId, 'detail'] as const,
+    referralCount: (organizationId: string, subject?: string) =>
+      [...queryKeys.organization.all, organizationId, 'referral-count', subject] as const,
 
     usage: {
       overview: (organizationId: string) =>
@@ -51,6 +56,8 @@ export const queryKeys = {
         [...queryKeys.organization.all, organizationId, 'usage', 'series', params] as const,
       concurrency: (organizationId: string, params: object) =>
         [...queryKeys.organization.all, organizationId, 'usage', 'concurrency', params] as const,
+      boxes: (organizationId: string, params: object) =>
+        [...queryKeys.organization.all, organizationId, 'usage', 'boxes', params] as const,
     },
 
     plan: (organizationId: string) => [...queryKeys.organization.all, organizationId, 'plan'] as const,
@@ -67,6 +74,8 @@ export const queryKeys = {
     plans: () => [...queryKeys.billing.all, 'plans'] as const,
     usagePrices: () => [...queryKeys.billing.all, 'usage-prices'] as const,
     emails: (organizationId: string) => [...queryKeys.billing.all, organizationId, 'emails'] as const,
+    organizationTag: (organizationId: string, tag: string, subject?: string) =>
+      [...queryKeys.billing.all, organizationId, 'tags', tag, subject] as const,
     referralCode: (organizationId: string, subject?: string) =>
       [...queryKeys.billing.all, organizationId, 'referral-code', subject] as const,
     portalUrl: (organizationId: string) => [...queryKeys.billing.all, organizationId, 'portal-url'] as const,

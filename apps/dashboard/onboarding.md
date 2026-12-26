@@ -4,9 +4,8 @@ An owner whose organization has no Boxes, running or stopped, enters Quickstart 
 sign-in. Everyone else enters Boxes. `/dashboard/welcome` redirects to Quickstart for
 older links.
 
-The Boxes page also forwards to Quickstart whenever the organization has no Boxes. The
-sidebar keeps Boxes current there, and Quickstart has no sidebar entry of its own. The
-organization keeps its default name, which owners can change in Settings.
+The Boxes page also forwards to Quickstart when a fresh count confirms the organization has no Boxes.
+The navigation marks Boxes as current there. Owners can change the default organization name in Settings.
 
 ## Welcome dialog
 

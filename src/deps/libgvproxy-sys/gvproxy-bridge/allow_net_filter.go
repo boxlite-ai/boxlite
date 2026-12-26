@@ -20,6 +20,7 @@ import (
 // AllowNetFilter checks outbound traffic against an allowlist.
 // nil filter means no filtering (all traffic allowed).
 type AllowNetFilter struct {
+	policy           *compiledRules // nil for legacy startup and ordinary allow-only rules
 	exactIPs         map[[4]byte]bool
 	cidrs            []*net.IPNet
 	alwaysAllow      map[[4]byte]bool // internal IPs that should never be filtered

@@ -30,6 +30,16 @@ pub struct CrashReport {
 }
 
 impl CrashReport {
+    pub(crate) fn into_start_error(self) -> boxlite_shared::BoxliteError {
+        tracing::error!("Box crash details:\n{}", self.operator_report);
+        match self.error_kind {
+            ExitErrorKind::Unsupported => {
+                boxlite_shared::BoxliteError::Unsupported(self.client_message)
+            }
+            ExitErrorKind::Engine => boxlite_shared::BoxliteError::Engine(self.client_message),
+        }
+    }
+
     /// Create a crash report from exit file and context.
     ///
     /// Parses the JSON exit file and formats both audiences' messages with

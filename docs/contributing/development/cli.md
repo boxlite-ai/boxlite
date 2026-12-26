@@ -193,11 +193,13 @@ fn test_run_exit_code_success() {
 3. In `src/main.rs`, add a branch in `run_cli` that calls the new command’s `execute`.
 4. Add tests in `boxlite-cli/tests/<command>.rs` and run `make test:integration:cli`.
 
-The nine agent commands use two subcommand levels (`agent wait`).
+The eleven agent commands use two subcommand levels (`agent wait`).
 `clap_complete` 4.6.3 emits their Fish options, but its second-level conditions
 match command names anywhere in the input. `generate_fish_completion` replaces
 those agent conditions with exact command-path checks so IDs, messages and option
-values cannot hide verbs or enable unrelated flags. The interpreter tests cover these cases;
+values cannot hide verbs or enable unrelated flags.
+
+The interpreter tests cover these cases;
 revisit the condition replacement when upgrading `clap_complete`. The generated
 global option specification also needs the legacy `--profile` alias added because
 the generator only enumerates canonical names there. Tests exercise both selector

@@ -1,5 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { useQuery } from '@tanstack/react-query'
+import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { CopyButton } from '@/components/CopyButton'
 import { Button } from '@/components/ui/button'
 import { ArrowRightIcon, ExternalLink } from '@/components/ui/icon'
@@ -42,9 +43,7 @@ export function BoxDomainBindings({ boxId, canManage }: { boxId: string; canMana
       ) : !organizationId ? (
         <p className="text-meta text-muted-foreground">Select an organization to view domains.</p>
       ) : query.isPending ? (
-        <p role="status" className="text-meta text-muted-foreground">
-          Loading domains…
-        </p>
+        <ResourceLoadingState title="Loading domains…" />
       ) : (
         <>
           {query.isError && (

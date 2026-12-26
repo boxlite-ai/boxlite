@@ -37,6 +37,7 @@ mod guest_rootfs;
 mod port_publish;
 mod vmm_attach;
 mod vmm_spawn;
+pub(in crate::litebox) use vmm_spawn::build_network_backend;
 
 use super::types::InitPipelineContext;
 use crate::runtime::id::BoxID;
@@ -65,3 +66,5 @@ pub use guest_rootfs::GuestRootfsTask;
 pub use port_publish::PortPublishTask;
 pub use vmm_attach::VmmAttachTask;
 pub use vmm_spawn::VmmSpawnTask;
+#[cfg(test)]
+pub(in crate::litebox) use vmm_spawn::deliver_restore_permit;

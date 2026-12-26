@@ -24,8 +24,10 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
 pub(crate) use base_disk::BaseDiskStore;
+pub(crate) use boxes::BoxOrigin;
 pub use boxes::BoxStore;
 pub(crate) use boxes::mounts::Mounts;
+pub(crate) use boxes::outbound::SaveError;
 pub use images::{CachedImage, ImageIndexStore};
 pub(crate) use snapshot::SnapshotStore;
 
@@ -99,6 +101,23 @@ impl Database {
         let conn = Connection::open_with_flags(self.path.as_path(), flags)?;
         conn.busy_timeout(busy_timeout)?;
         Ok(conn)
+    }
+
+    /// Avoid running SQLite's normal busy wait inside a deadline-bound operation.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn try_operation<T>(
+        &self,
+        operation: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> BoxliteResult<T> {
+        let conn = self.conn.try_lock().ok_or_else(|| {
+            BoxliteError::Database("SQLite connection is busy; retry the same target".into())
+        })?;
+        let timeout: u32 =
+            db_err!(conn.pragma_query_value(None, "busy_timeout", |row| row.get(0)))?;
+        db_err!(conn.busy_timeout(Duration::ZERO))?;
+        let result = db_err!(operation(&conn));
+        db_err!(conn.busy_timeout(Duration::from_millis(u64::from(timeout))))?;
+        result
     }
 
     /// Initialize database schema.

@@ -13,6 +13,7 @@ import {
   LegacyInvoice,
   OrganizationEmail,
   OrganizationPlan,
+  OrganizationTag,
   OrganizationWallet,
   PaginatedInvoices,
   PaginatedPaymentMethods,
@@ -75,6 +76,19 @@ export class BillingApiClient {
 
   public async setAutomaticTopUp(organizationId: string, automaticTopUp?: AutomaticTopUp): Promise<void> {
     await this.axiosInstance.put(`/organization/${organizationId}/wallet/automatic-top-up`, automaticTopUp)
+  }
+
+  public async getOrganizationTag(
+    organizationId: string,
+    tag: string,
+    signal?: AbortSignal,
+  ): Promise<OrganizationTag | null> {
+    const query = new URLSearchParams({ tag })
+    const response = await this.axiosInstance.get<OrganizationTag>(
+      `/organization/${encodeURIComponent(organizationId)}/tags?${query}`,
+      { signal, validateStatus: (status) => status === 200 || status === 404 },
+    )
+    return response.status === 404 ? null : response.data
   }
 
   public async getOrganizationReferralCode(organizationId: string, signal?: AbortSignal): Promise<string> {

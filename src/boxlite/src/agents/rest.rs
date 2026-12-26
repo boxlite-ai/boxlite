@@ -7,8 +7,9 @@ use serde_json::Value;
 
 use super::{
     Agent, AgentBackend, AgentCapabilities, AgentConfig, AgentControlOptions, AgentCreateOptions,
-    AgentEventStream, AgentEventsOptions, AgentResponse, AgentSendMode, AgentSendOptions,
-    AgentState, AgentSteeringReceipt, AgentTurnState,
+    AgentEventStream, AgentEventsOptions, AgentItemPage, AgentPage, AgentPageOptions,
+    AgentResponse, AgentSendMode, AgentSendOptions, AgentState, AgentSteeringReceipt,
+    AgentTurnState,
 };
 use crate::rest::client::ApiClient;
 use crate::rest::litebox::RestBox;
@@ -17,7 +18,7 @@ use crate::{BoxliteError, BoxliteResult};
 
 mod events;
 
-use super::records::{Receipt, Resource, Turn, invalid};
+use super::records::{Receipt, Resource, State, Turn, invalid};
 
 fn segment(value: &str) -> BoxliteResult<String> {
     if value.is_empty() || value == "." || value == ".." {
@@ -94,6 +95,44 @@ pub(super) async fn get(remote: &RestBox, agent_id: &str) -> BoxliteResult<Agent
     from_resource(remote, path, resource)
 }
 
+/// Append the paging query shared by the item and agent lists.
+fn paged(path: String, options: &AgentPageOptions) -> BoxliteResult<String> {
+    // Refuse a page size the server would refuse, without a request.
+    options.size()?;
+    let mut query = Vec::new();
+    if let Some(size) = options.page_size {
+        query.push(format!("pageSize={size}"));
+    }
+    if let Some(token) = &options.page_token {
+        query.push(format!("pageToken={}", urlencoding::encode(token)));
+    }
+    if query.is_empty() {
+        return Ok(path);
+    }
+    let separator = if path.contains('?') { '&' } else { '?' };
+    Ok(format!("{path}{separator}{}", query.join("&")))
+}
+
+pub(super) async fn list(
+    remote: &RestBox,
+    agent: &str,
+    options: &AgentPageOptions,
+) -> BoxliteResult<AgentPage> {
+    let path = format!(
+        "/boxes/{}/agents?agent={}",
+        urlencoding::encode(remote.id().as_ref()),
+        urlencoding::encode(agent)
+    );
+    let page: AgentPage = remote
+        .agent_client()
+        .get_agent(&paged(path, options)?)
+        .await?;
+    if let Some(other) = page.agents.iter().find(|entry| entry.agent != agent) {
+        return Err(invalid("implementation", &other.agent));
+    }
+    Ok(page)
+}
+
 pub(super) async fn create(
     remote: &RestBox,
     agent: &str,
@@ -155,6 +194,18 @@ impl AgentBackend for RestAgent {
         self.state
             .clone()
             .ok_or_else(|| BoxliteError::Unsupported("agent.state is not supported".into()))
+    }
+    async fn get_state(&self) -> BoxliteResult<AgentState> {
+        let path = format!("{}/state", self.path);
+        let state: State = self.client.get_agent(&path).await?;
+        if state.id != self.id {
+            return Err(invalid("state id", &state.id));
+        }
+        state.try_into()
+    }
+    async fn items(&self, options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
+        let path = paged(format!("{}/items", self.path), options)?;
+        self.client.get_agent(&path).await
     }
     async fn send(&self, text: &str, options: &AgentSendOptions) -> BoxliteResult<AgentTurnState> {
         #[derive(serde::Serialize)]

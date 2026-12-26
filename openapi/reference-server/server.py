@@ -8,6 +8,7 @@
 #     "PyJWT>=2.8",
 #     "python-multipart>=0.0.9",
 #     "python-dotenv>=1.0",
+#     "websockets>=12.0",
 # ]
 # ///
 """
@@ -55,6 +56,8 @@ from fastapi import (
     Query,
     Request,
     Response,
+    WebSocket,
+    WebSocketDisconnect,
 )
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -81,6 +84,7 @@ from errors import classify_error, error_envelope
 # ============================================================================
 
 JWT_ALGORITHM = "HS256"
+ALLOWED_SIGNALS = frozenset({1, 2, 3, 6, 10, 12, 15, 28})
 
 logger = logging.getLogger("boxlite-server")
 
@@ -247,6 +251,10 @@ class ActiveExecution:
     exit_code: Optional[int] = None
     error_message: Optional[str] = None
     started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    attached: bool = False
+    output_queue: Optional[asyncio.Queue[Optional[tuple[int, bytes]]]] = None
+    done_event: asyncio.Event = field(default_factory=asyncio.Event)
+    watcher_task: Optional[asyncio.Task[None]] = None
 
 
 class AppState:
@@ -310,27 +318,38 @@ LOCAL_PRINCIPAL = {
 }
 
 
+def _check_bearer_token(token: Optional[str]) -> Optional[tuple[int, str, str, str]]:
+    if not token:
+        return (401, "missing authorization header", "AuthError", "unauthenticated")
+    cfg = state.server_config
+    expected = cfg.api_key if cfg is not None else None
+    if expected is not None and not hmac.compare_digest(token, expected):
+        return (401, "invalid api key", "AuthError", "unauthenticated")
+    return None
+
+
+def _extract_bearer_token(auth_header: Optional[str]) -> Optional[str]:
+    if not auth_header:
+        return None
+    scheme, _, token = auth_header.partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+    return token.strip() or None
+
+
 async def require_auth(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
 ) -> dict:
     # Always-on: a missing/empty bearer is a 401 regardless of config
     # (enforces the declared BearerAuth scheme's presence — Prism-style).
-    if credentials is None or not credentials.credentials:
+    auth_err = _check_bearer_token(
+        credentials.credentials if credentials is not None else None
+    )
+    if auth_err is not None:
+        status, message, error_type, code = auth_err
         raise HTTPException(
-            status_code=401,
-            detail=error_envelope(
-                "missing authorization header", "AuthError", "unauthenticated"
-            ),
-        )
-    cfg = state.server_config
-    expected = cfg.api_key if cfg is not None else None
-    if expected is not None and not hmac.compare_digest(
-        credentials.credentials, expected
-    ):
-        # Configured expected key + mismatch ⇒ reject (constant-time).
-        raise HTTPException(
-            status_code=401,
-            detail=error_envelope("invalid api key", "AuthError", "unauthenticated"),
+            status_code=status,
+            detail=error_envelope(message, error_type, code),
         )
     # No expected key configured ⇒ accept any non-empty bearer (the
     # zero-config reference default). Configured ⇒ matched above.
@@ -444,7 +463,7 @@ def snapshot_info_to_dict(info) -> dict:
         "box_id": info.box_id,
         "name": info.name,
         "created_at": info.created_at,
-        "guest_disk_bytes": info.guest_disk_bytes,
+        "guest_disk_bytes": getattr(info, "guest_disk_bytes", 0),
         "container_disk_bytes": info.container_disk_bytes,
         "size_bytes": info.size_bytes,
     }
@@ -515,16 +534,62 @@ def execution_not_found(exec_id: str) -> HTTPException:
     )
 
 
-async def watch_execution(active: ActiveExecution) -> None:
-    """Record a session's terminal status without blocking the request path."""
+async def _pump_stream(
+    stream: Any,
+    channel: int,
+    queue: asyncio.Queue[Optional[tuple[int, bytes]]],
+) -> None:
     try:
-        result = await active.the_execution.wait()
+        async for chunk in stream:
+            data = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+            if data:
+                await queue.put((channel, data))
+    except Exception as err:
+        logger.debug("Execution stream pump error (channel=%d): %s", channel, err)
+
+
+def _take_optional_stream(getter: Any) -> Any:
+    try:
+        return getter()
+    except RuntimeError:
+        return None
+
+
+async def watch_execution(active: ActiveExecution) -> None:
+    """Drain execution output and record terminal status without blocking requests."""
+    execution = active.the_execution
+    queue = active.output_queue
+    done_event = active.done_event
+    stream_tasks: list[asyncio.Task[None]] = []
+    if queue is not None:
+        if active.stdout is not None:
+            stream_tasks.append(asyncio.create_task(_pump_stream(active.stdout, 0x01, queue)))
+        if active.stderr is not None:
+            stream_tasks.append(asyncio.create_task(_pump_stream(active.stderr, 0x02, queue)))
+
+    cancelled = False
+    try:
+        result = await execution.wait()
         active.exit_code = result.exit_code
         active.error_message = result.error_message
         active.status = "completed" if result.exit_code is not None else "killed"
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
     except Exception as err:
         active.status = "killed"
         active.error_message = str(err)
+    finally:
+        if stream_tasks:
+            pending = set(stream_tasks) if cancelled else (await asyncio.wait(stream_tasks, timeout=2.0))[1]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        if not cancelled:
+            if queue is not None:
+                await queue.put(None)
+            done_event.set()
 
 
 async def get_active_execution_or_recover(
@@ -569,7 +634,7 @@ async def get_active_execution_or_recover(
     existing = state.active_executions.setdefault(exec_id, active)
     if existing is not active:
         return existing
-    asyncio.create_task(watch_execution(active))
+    active.watcher_task = asyncio.create_task(watch_execution(active))
     return active
 
 
@@ -586,7 +651,10 @@ async def lifespan(app: FastAPI):
 
     options = boxlite.Options(
         home_dir=runtime_config.home_dir,
-        image_registries=runtime_config.image_registries,
+        image_registries=[
+            boxlite.ImageRegistry(host, search=True)
+            for host in runtime_config.image_registries
+        ],
     )
     state.runtime = boxlite.Boxlite(options)
     logger.info(
@@ -779,8 +847,12 @@ async def set_inbound_network(
 
 @app.put("/v1/{prefix}/boxes/{box_id}/network/outbound")
 async def set_outbound_network(
-    prefix: str, box_id: str, req: NetworkSpec, _auth: dict = Depends(require_auth)
+    prefix: str, box_id: str, req: NetworkSpec, request: Request, _auth: dict = Depends(require_auth)
 ):
+    if "if-match" in request.headers or "x-boxlite-outbound-revision" in request.headers:
+        return error_response(
+            400, "conditional outbound updates are unsupported", "InvalidArgumentError", "invalid_argument"
+        )
     box_handle = await get_box_or_404(box_id)
     await box_handle.network.update_outbound(
         boxlite.OutboundNetworkSpec(mode=req.mode, allow_net=req.allow_net)
@@ -797,7 +869,7 @@ async def create_snapshot(
 ):
     box_handle = await get_box_or_404(box_id)
     opts = boxlite.SnapshotOptions()
-    info = await box_handle.snapshot.create(req.name, opts)
+    info = await box_handle.snapshot.create(name=req.name, options=opts)
     return JSONResponse(status_code=201, content=snapshot_info_to_dict(info))
 
 
@@ -864,7 +936,7 @@ async def clone_box(
 ):
     box_handle = await get_box_or_404(box_id)
     opts = boxlite.CloneOptions()
-    cloned = await box_handle.clone(req.name, opts)
+    cloned = await box_handle.clone_box(name=req.name, options=opts)
     await cache_box_handle(cloned)
     info = await cloned.info()
     return JSONResponse(
@@ -885,7 +957,7 @@ async def export_box(
     opts = boxlite.ExportOptions()
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        archive_path = await box_handle.export(tmpdir, opts)
+        archive_path = await box_handle.export(dest=tmpdir, options=opts)
         with open(archive_path, "rb") as f:
             payload = f.read()
 
@@ -962,6 +1034,10 @@ async def start_execution(
         kwargs["env"] = list(req.env.items())
     if req.tty:
         kwargs["tty"] = True
+    if req.working_dir is not None:
+        kwargs["cwd"] = req.working_dir
+    if req.user is not None:
+        kwargs["user"] = req.user
 
     execution = await exec_with_transport_retry(box_handle, req.command, **kwargs)
 
@@ -972,12 +1048,13 @@ async def start_execution(
         the_execution=execution,
         # Canonical id, so a later request by name and by id agree on ownership.
         box_id=box_handle.id,
-        stdout=execution.stdout(),
-        stderr=execution.stderr(),
-        stdin=execution.stdin(),
+        stdout=_take_optional_stream(execution.stdout),
+        stderr=_take_optional_stream(execution.stderr),
+        stdin=_take_optional_stream(execution.stdin),
+        output_queue=asyncio.Queue(),
     )
     state.active_executions[exec_id] = active
-    asyncio.create_task(watch_execution(active))
+    active.watcher_task = asyncio.create_task(watch_execution(active))
 
     return JSONResponse(
         status_code=201,
@@ -1158,6 +1235,283 @@ async def get_execution(
         "duration_ms": int(elapsed * 1000) if active.status != "running" else None,
         "error_message": active.error_message,
     }
+
+
+def _parse_attach_stdin_query(stdin: Optional[str]) -> Optional[bool]:
+    if stdin is None or stdin in ("1", "true"):
+        return True
+    if stdin in ("0", "false"):
+        return False
+    return None
+
+
+_SAFE_ERROR_MESSAGES: dict[str, str] = {
+    "not_found": "resource not found",
+    "already_exists": "resource already exists",
+    "invalid_state": "invalid resource state",
+    "stopped": "box is stopped",
+    "invalid_argument": "invalid request argument",
+    "unsupported": "operation not supported",
+    "session_reaped": "execution session no longer exists",
+    "execution_failed": "execution failed",
+    "resource_exhausted": "resource exhausted",
+    "upstream_unavailable": "upstream service unavailable",
+    "network_unavailable": "network unavailable",
+    "engine_unavailable": "engine unavailable",
+}
+
+
+def _safe_error_message(code: str, fallback: str = "internal server error") -> str:
+    return _SAFE_ERROR_MESSAGES.get(code, fallback)
+
+
+async def _reject_websocket(
+    websocket: WebSocket, status: int, message: str, error_type: str, code: str
+) -> None:
+    response = error_response(status, message, error_type, code)
+    if hasattr(websocket, "send_denial_response") and (
+        "websocket.http.response" in websocket.scope.get("extensions", {})
+    ):
+        await websocket.send_denial_response(response)
+    else:
+        await websocket.close(code=1008)
+
+
+async def _reject_ws_http_exc(websocket: WebSocket, exc: HTTPException) -> None:
+    detail = exc.detail if isinstance(exc.detail, dict) else {}
+    err = detail.get("error", {}) if isinstance(detail.get("error"), dict) else {}
+    code = err.get("code", "not_found")
+    msg = err.get("message")
+    safe_msg = msg if isinstance(msg, str) else _safe_error_message(code, "request failed")
+    await _reject_websocket(websocket, exc.status_code, safe_msg, err.get("type", "NotFoundError"), code)
+
+
+async def _reject_ws_runtime_err(websocket: WebSocket, context: str, err: RuntimeError) -> None:
+    logger.warning("WebSocket %s failed: %s", context, err)
+    status, error_type, code = classify_error(str(err))
+    await _reject_websocket(websocket, status, _safe_error_message(code), error_type, code)
+
+
+def _is_pos_int(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value > 0
+
+
+async def _run_attach_session(
+    websocket: WebSocket, active: ActiveExecution, allow_stdin: bool
+) -> None:
+    send_lock = asyncio.Lock()
+
+    async def send_json(payload: dict[str, Any]) -> bool:
+        try:
+            async with send_lock:
+                await websocket.send_text(json.dumps(payload))
+            return True
+        except Exception:
+            return False
+
+    async def send_error(message: str, code: Optional[str] = None) -> bool:
+        frame: dict[str, Any] = {"type": "error", "message": message}
+        if code is not None:
+            frame["code"] = code
+        return await send_json(frame)
+
+    async def send_bytes(payload: bytes) -> bool:
+        try:
+            async with send_lock:
+                await websocket.send_bytes(payload)
+            return True
+        except Exception:
+            return False
+
+    async def writer() -> None:
+        if active.output_queue is not None:
+            while not (active.done_event.is_set() and active.output_queue.empty()):
+                item = await active.output_queue.get()
+                if item is None:
+                    break
+                channel, data = item
+                if not await send_bytes(bytes([channel]) + data):
+                    return
+        else:
+            await active.done_event.wait()
+
+        if active.done_event.is_set():
+            exit_code = active.exit_code if active.exit_code is not None else -1
+            await send_json({"type": "exit", "exit_code": exit_code})
+            with suppress(Exception):
+                async with send_lock:
+                    await websocket.close(code=1000)
+
+    async def reader() -> None:
+        refused: set[str] = set()
+
+        async def refuse_read_only(op: str) -> None:
+            if op not in refused:
+                refused.add(op)
+                await send_error(
+                    f"{op} is disabled on this read-only attach",
+                    code="read_only_attach",
+                )
+
+        while True:
+            try:
+                message = await websocket.receive()
+            except (WebSocketDisconnect, Exception):
+                break
+            if message["type"] == "websocket.disconnect":
+                break
+
+            raw_bytes = message.get("bytes")
+            if raw_bytes is not None:
+                if not allow_stdin:
+                    await refuse_read_only("stdin")
+                    with suppress(Exception):
+                        async with send_lock:
+                            await websocket.close(code=1008, reason="read-only attach")
+                    break
+                if not raw_bytes:
+                    continue
+                if active.stdin is None:
+                    await send_error("stdin is not available on this execution", code="stdin_unavailable")
+                else:
+                    try:
+                        await active.stdin.send_input(raw_bytes)
+                    except Exception as err:
+                        logger.warning("WebSocket stdin write failed: %s", err)
+                        await send_error("stdin write failed")
+                continue
+
+            text = message.get("text")
+            if text is None:
+                continue
+            try:
+                frame = json.loads(text)
+            except json.JSONDecodeError as err:
+                logger.warning("Invalid WebSocket control frame: %s", err)
+                await send_error("invalid control frame")
+                continue
+            if not isinstance(frame, dict) or not isinstance(frame.get("type"), str):
+                await send_error("control frame missing 'type' field")
+                continue
+
+            frame_type = frame["type"]
+            if frame_type == "resize":
+                if not allow_stdin:
+                    await refuse_read_only("resize")
+                elif not (_is_pos_int(frame.get("rows")) and _is_pos_int(frame.get("cols"))):
+                    await send_error("resize: 'rows' and 'cols' must be positive integers")
+                else:
+                    try:
+                        await active.the_execution.resize_tty(frame["rows"], frame["cols"])
+                    except Exception as err:
+                        logger.warning("WebSocket resize failed: %s", err)
+                        await send_error("resize failed")
+            elif frame_type == "signal":
+                sig = frame.get("sig")
+                if not allow_stdin:
+                    await refuse_read_only("signal")
+                elif not _is_pos_int(sig):
+                    await send_error("signal: 'sig' must be a positive integer")
+                elif sig not in ALLOWED_SIGNALS:
+                    await send_error(
+                        f"signal {sig} not allowed; whitelist: {sorted(ALLOWED_SIGNALS)}"
+                    )
+                else:
+                    try:
+                        await active.the_execution.signal(sig)
+                    except Exception as err:
+                        logger.warning("WebSocket signal %d failed: %s", sig, err)
+                        await send_error(f"signal {sig} failed")
+            elif frame_type == "stdin_eof":
+                if not allow_stdin:
+                    await refuse_read_only("stdin_eof")
+                elif active.stdin is not None:
+                    with suppress(Exception):
+                        await active.stdin.close()
+                    active.stdin = None
+            else:
+                await send_error(f"unknown control type: {frame_type}")
+
+    writer_task = asyncio.create_task(writer())
+    reader_task = asyncio.create_task(reader())
+    try:
+        await asyncio.wait({writer_task, reader_task}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in (writer_task, reader_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(writer_task, reader_task, return_exceptions=True)
+
+
+@app.websocket("/v1/{prefix}/boxes/{box_id}/executions/{exec_id}/attach")
+async def attach_execution(
+    websocket: WebSocket, prefix: str, box_id: str, exec_id: str, stdin: Optional[str] = Query(None)
+):
+    auth_err = _check_bearer_token(_extract_bearer_token(websocket.headers.get("authorization")))
+    if auth_err is not None:
+        await _reject_websocket(websocket, *auth_err)
+        return
+
+    allow_stdin = _parse_attach_stdin_query(stdin)
+    if allow_stdin is None:
+        msg = f"invalid stdin query parameter: {stdin!r} (expected 0, 1, false, or true)"
+        await _reject_websocket(websocket, 400, msg, "InvalidArgumentError", "invalid_argument")
+        return
+
+    try:
+        active = await get_active_execution_or_recover(box_id, exec_id)
+    except HTTPException as exc:
+        await _reject_ws_http_exc(websocket, exc)
+        return
+    except RuntimeError as err:
+        await _reject_ws_runtime_err(websocket, "execution lookup", err)
+        return
+
+    if active.attached:
+        msg = f"execution {exec_id} already has an attached client"
+        await _reject_websocket(websocket, 409, msg, "InvalidStateError", "invalid_state")
+        return
+
+    active.attached = True
+    try:
+        # The guest grants one output reader per execution. The watcher holds it for
+        # the rest of the execution once `output_queue` exists, so output is claimed
+        # exactly once and never while that watcher is alive: a second SDK attach
+        # is rejected with AlreadyExists. Stdin is claimed with it, also for a
+        # read-only session, because the SDK cannot hand out stdin on its own later.
+        # Read-only is enforced per WebSocket session, not on the handle. Stdin closed
+        # by `stdin_eof` stays closed for the execution.
+        needs_streams = active.output_queue is None
+        if needs_streams:
+            try:
+                box_handle = await get_box_or_404(box_id)
+                attached_exec = await box_handle.executions().attach(exec_id, stdin=True)
+            except HTTPException as exc:
+                await _reject_ws_http_exc(websocket, exc)
+                return
+            except RuntimeError as err:
+                await _reject_ws_runtime_err(websocket, "execution attach", err)
+                return
+
+            # Only a control-only watcher (no output queue) can precede this claim;
+            # it holds no reader, so it is replaced once the claim has succeeded.
+            old_watcher = active.watcher_task
+            if old_watcher is not None and not old_watcher.done():
+                old_watcher.cancel()
+                await asyncio.gather(old_watcher, return_exceptions=True)
+
+            active.the_execution = attached_exec
+            active.stdout = _take_optional_stream(attached_exec.stdout)
+            active.stderr = _take_optional_stream(attached_exec.stderr)
+            active.stdin = _take_optional_stream(attached_exec.stdin)
+            active.output_queue = asyncio.Queue()
+            active.done_event = asyncio.Event()
+            active.watcher_task = asyncio.create_task(watch_execution(active))
+
+        await websocket.accept()
+        await _run_attach_session(websocket, active, allow_stdin)
+    finally:
+        active.attached = False
 
 
 @app.post(
@@ -1374,6 +1728,7 @@ def main():
         host=server_config.host,
         port=server_config.port,
         log_level=server_config.log_level,
+        ws_ping_interval=15,
     )
 
 

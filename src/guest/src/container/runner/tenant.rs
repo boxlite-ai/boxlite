@@ -60,7 +60,9 @@ impl RunnerRegistry {
                         chdir("/").map_err(io::Error::from)?;
                         stdio.setup((spec.uid, spec.gid), false)?;
                         process::close_inherited(&[notify.as_raw_fd()])?;
-                        process::credentials(&spec).map_err(RunError::from)
+                        process::credentials(&spec)?;
+                        process::enter_workdir(&spec.cwd, process::Workdir::Existing)
+                            .map_err(RunError::from)
                     };
                     if let Err(error) = setup() {
                         process::child_exit(error, notify);

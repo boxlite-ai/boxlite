@@ -93,8 +93,20 @@ curl -s -X DELETE http://localhost:8080/v1/demo/boxes/$BOX_ID \
 | `/{prefix}/boxes/{id}` | DELETE | Remove box |
 | `/{prefix}/boxes/{id}/start` | POST | Start box |
 | `/{prefix}/boxes/{id}/stop` | POST | Stop box |
+| `/{prefix}/boxes/{id}/network/inbound` | PUT | Update inbound network policy |
+| `/{prefix}/boxes/{id}/network/outbound` | PUT | Update outbound network policy |
+| `/{prefix}/boxes/{id}/snapshots` | POST | Create snapshot |
+| `/{prefix}/boxes/{id}/snapshots` | GET | List snapshots |
+| `/{prefix}/boxes/{id}/snapshots/{name}` | GET | Get snapshot |
+| `/{prefix}/boxes/{id}/snapshots/{name}` | DELETE | Remove snapshot |
+| `/{prefix}/boxes/{id}/snapshots/{name}/restore` | POST | Restore snapshot |
+| `/{prefix}/boxes/{id}/clone` | POST | Clone box |
+| `/{prefix}/boxes/{id}/export` | POST | Export box archive |
+| `/{prefix}/boxes/import` | POST | Import box archive |
 | `/{prefix}/boxes/{id}/exec` | POST | Start an asynchronous command (`sync: false`, default) or run synchronously and return exit code + bounded stdout/stderr (`sync: true`) |
+| `/{prefix}/boxes/{id}/executions` | GET | List live executions |
 | `/{prefix}/boxes/{id}/executions/{eid}` | GET | Execution status |
+| `/{prefix}/boxes/{id}/executions/{eid}/attach` | GET (WS) | Bidirectional WebSocket attach (`0x01` stdout, `0x02` stderr, raw stdin, JSON control frames `resize`/`signal`/`stdin_eof`/`exit`/`error`, optional `?stdin=0` read-only mode, single-attach enforcement) |
 | `/{prefix}/boxes/{id}/executions/{eid}/signal` | POST | Send signal |
 | `/{prefix}/boxes/{id}/executions/{eid}/resize` | POST | Resize TTY |
 | `/{prefix}/boxes/{id}/files` | PUT | Upload files |
@@ -102,12 +114,12 @@ curl -s -X DELETE http://localhost:8080/v1/demo/boxes/$BOX_ID \
 | `/{prefix}/boxes/{id}/metrics` | GET | Box metrics |
 | `/{prefix}/metrics` | GET | Runtime metrics |
 
-Execution status, signal, and resize resolve a live session from the guest
-registry when this server holds no local handle — for example the main command,
-or a session started before a server restart. A 404 means the guest does not
-list it either, not merely that the local handle is missing.
+Execution status, attach, signal, and resize resolve a live session from the
+guest registry when this server holds no local handle — for example the main
+command, or a session started before a server restart. A 404 means the guest
+does not list it either, not merely that the local handle is missing.
 
-**Not implemented:** the `/{prefix}/images…` and `/{prefix}/images/registries…` routes, WebSocket TTY.
+**Not implemented:** the `/{prefix}/images…`, `/{prefix}/images/registries…`, and container-main `/{prefix}/boxes/{id}/attach` routes.
 
 ## CLI Options
 

@@ -26,6 +26,9 @@ def assert_error(reply, status, code):
     "fields,headers,detail",
     [
         ({"unknown_option": True}, {}, "unknown_option"),
+        ({"tty": True}, {}, "tty"),
+        ({"rootfs_path": "/tmp/e2e-rootfs"}, {}, "rootfs_path"),
+        ({"advanced": {"capabilities": {"add": []}}}, {}, "capability policies"),
         ({}, {"Idempotency-Key": "not-a-uuid"}, "Idempotency-Key"),
     ],
 )
@@ -106,6 +109,21 @@ async def test_missing_execution(box, e2e_auth):
     )
     assert_error(reply, 404, "not_found")
     assert reply.headers["x-boxlite-error-code"] == "not_found"
+
+
+@pytest.mark.parametrize(
+    "suffix,body",
+    [
+        ("requests/missing/respond", {"response": {"type": "permission", "approved": False}}),
+        ("turns/missing/steer", {"text": "Stop after the current step."}),
+        ("turns/missing/interrupt", None),
+    ],
+)
+async def test_agent_control_rejects_missing_agent(box, e2e_auth, suffix, body):
+    path = f"boxes/{box.id}/agents/{BOGUS_ID}/{suffix}"
+    reply = await api(e2e_auth, "POST", path, body)
+    assert reply.status == 404
+    assert json.loads(reply.body)["error"]["code"] == "not_found"
 
 
 async def test_box_lifecycle_conflicts(rt, image, e2e_auth):
