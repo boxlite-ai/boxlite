@@ -10,7 +10,11 @@ export class AddAgentModelKey1798207200000 implements MigrationInterface {
     await queryRunner.query(`CREATE TABLE agent_model_key (
       box_id varchar PRIMARY KEY REFERENCES box(id) ON DELETE CASCADE,
       key_hash text NOT NULL UNIQUE,
-      provider text NOT NULL)`)
+      org_id uuid NOT NULL,
+      user_id varchar NOT NULL,
+      provider text NOT NULL,
+      FOREIGN KEY (org_id, user_id, provider) REFERENCES agent_account ON DELETE CASCADE)`)
+    await queryRunner.query('CREATE INDEX agent_model_key_account_idx ON agent_model_key (org_id, user_id, provider)')
   }
 
   public async down(queryRunner: QueryRunner): Promise<void> {
