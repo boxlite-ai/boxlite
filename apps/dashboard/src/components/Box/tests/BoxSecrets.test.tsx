@@ -101,7 +101,7 @@ describe('organization secrets in New Box', () => {
         expect(logo?.alt).toBe('')
       } else {
         expect(logo).toBeNull()
-        expect(row.querySelector('svg[aria-hidden="true"]')).toBeTruthy()
+        expect(row.querySelector('.resource-object-icon svg[aria-hidden="true"]')).toBeTruthy()
       }
     }
     checkIcon(checkbox.closest('label'))
