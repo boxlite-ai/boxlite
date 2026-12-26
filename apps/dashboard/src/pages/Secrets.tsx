@@ -1,15 +1,18 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { OrganizationRolePermissionsEnum as Permission } from '@boxlite-ai/api-client'
 import type { SecretMetadata, SecretSpec } from '@/api/secret-types'
 import { BoxliteError } from '@/api/errors'
 import { AsciiButton } from '@/components/ascii'
 import { CreateSecretDialog, creationError } from '@/components/CreateSecretDialog'
+import { CreateBoxDialog } from '@/components/Box/CreateBoxDialog'
+import { SecretTemplates } from '@/components/SecretTemplates'
+import type { SecretTemplate } from '@/components/secretPresets'
 import { ResourceEmptyState, ResourceErrorState, ResourceLoadingState } from '@/components/ResourceLayout'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog'
 import { LockKeyhole, Plus } from '@/components/ui/icon'
-import { SecretTable } from '@/components/SecretTable'
+import { SecretTable, useSecretSearch } from '@/components/SecretTable'
 import { useApi } from '@/hooks/useApi'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
@@ -17,27 +20,40 @@ import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 const statusOf = (error: unknown) => (error instanceof BoxliteError ? error.statusCode : undefined)
 const denied = 'You do not have permission to perform this action.'
 
-function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead: boolean; canWrite: boolean }) {
+interface Access {
+  org: string
+  canRead: boolean
+  canWrite: boolean
+  canCreateBox: boolean
+}
+
+function OrganizationSecrets({ org, canRead, canWrite, canCreateBox }: Access) {
   const api = useApi()
   const [tokens, setTokens] = useState<string[]>([])
+  const [box, setBox] = useState<{ id: string; trigger: HTMLButtonElement }>()
   const queryClient = useQueryClient()
   const listKey = ['organization-secrets', org]
   const token = tokens.at(-1)
   const list = useQuery({
     queryKey: [...listKey, token],
     queryFn: ({ signal }) => api.listOrganizationSecrets(org, token, signal),
-    enabled: canRead,
+    // Adding a secret inside New Box can shift a paginated row onto another page.
+    enabled: ({ state }) => canRead && !(box && (token || state.data?.next_page_token)),
     placeholderData: undefined,
     gcTime: 0,
     staleTime: 0,
     retry: false,
   })
-  const [search, setSearch] = useState('')
-  const [creating, setCreating] = useState(false)
+  const createButton = useRef<HTMLButtonElement>(null)
+  const [creating, setCreating] = useState<{ template?: SecretTemplate } | null>(null)
   const [target, setTarget] = useState<Pick<SecretMetadata, 'id' | 'name'> | null>(null)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
 
+  function openCreate(template?: SecretTemplate) {
+    setNotice('')
+    setCreating({ template })
+  }
   function refresh() {
     setTokens([])
     // A pending first load can otherwise be reused after the write.
@@ -50,8 +66,8 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
     setNotice('')
     try {
       await api.createOrganizationSecret(org, spec)
-      setSearch('')
-      setCreating(false)
+      reset()
+      setCreating(null)
       setNotice('Secret created.')
       refresh()
     } catch (error) {
@@ -94,24 +110,26 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
   }
 
   const next = list.data?.next_page_token
+  const secrets = list.data?.secrets ?? []
+  const source = box && secrets.find(({ id }) => id === box.id)
+  if (box && (!source || !canCreateBox || statusOf(list.error) === 403)) setBox(undefined)
+  const paginated = tokens.length > 0 || !!next
+  const showTemplates = !paginated && canWrite
+  const { matches, clear, filter, tools, reset } = useSecretSearch(secrets, paginated)
   return (
-    <main className="page-container space-y-4 pt-4 md:pt-[23px]">
-      <header className="resource-page-header justify-between md:items-start">
-        <div>
-          <h1 className="resource-title">Secrets</h1>
-          <p className="mt-1 text-body text-muted-foreground">Manage credentials for your Boxes.</p>
-        </div>
+    <main className="page-container resource-inventory">
+      <header ref={tools} className="resource-page-header">
+        <h1 className="resource-title">Secrets</h1>
+        {canRead && list.isSuccess && filter}
         {canWrite && (
           <AsciiButton
+            ref={createButton}
             variant="primary"
             className="h-11 md:h-[38px]"
             disabled={busy}
-            onClick={() => {
-              setNotice('')
-              setCreating(true)
-            }}
+            onClick={() => openCreate()}
           >
-            <Plus />
+            <Plus className="size-3.5" />
             Create secret
           </AsciiButton>
         )}
@@ -130,17 +148,22 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
         <ResourceLoadingState title="Loading secrets…" />
       ) : (
         <>
-          {list.data.secrets.length === 0 && (
-            <ResourceEmptyState
-              title={token || next ? 'No secrets on this page' : 'No secrets yet.'}
-              icon={<LockKeyhole />}
-            />
+          {!secrets.length && (
+            <div className="resource-content scroll-edge [&_.resource-empty]:flex-none [&_.resource-empty]:my-auto [&_.resource-empty]:px-1 [&_.resource-empty]:py-6">
+              <ResourceEmptyState
+                title={paginated ? 'No secrets on this page' : 'No secrets yet.'}
+                icon={<LockKeyhole />}
+                description={showTemplates ? 'Choose where your Boxes can use an API key or token.' : undefined}
+              >
+                {showTemplates && <SecretTemplates onSelect={openCreate} />}
+              </ResourceEmptyState>
+            </div>
           )}
-          {list.data.secrets.length > 0 && (
+          {secrets.length > 0 && (
             <SecretTable
-              secrets={list.data.secrets}
-              search={search}
-              onSearch={setSearch}
+              matches={matches}
+              clear={clear}
+              onNewBox={canCreateBox ? (id, trigger) => setBox({ id, trigger }) : undefined}
               busy={busy}
               onDelete={
                 canWrite
@@ -154,8 +177,8 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
           )}
         </>
       )}
-      {canRead && (tokens.length > 0 || next) && (
-        <nav className="flex gap-2" aria-label="Secret pages">
+      {canRead && paginated && (
+        <nav className="resource-footer justify-end" aria-label="Secret pages">
           <AsciiButton disabled={!tokens.length} onClick={() => setTokens(tokens.slice(0, -1))}>
             Previous page
           </AsciiButton>
@@ -164,13 +187,29 @@ function OrganizationSecrets({ org, canRead, canWrite }: { org: string; canRead:
           </AsciiButton>
         </nav>
       )}
+
+      {box && source && (
+        <CreateBoxDialog
+          open
+          prefillSecret={{ name: source.name, hosts: source.hosts }}
+          onOpenChange={() => setBox(undefined)}
+          onCloseAutoFocus={() => box.trigger.focus()}
+        />
+      )}
       {creating && (
-        <CreateSecretDialog busy={busy} error={notice} onClose={() => setCreating(false)} onCreate={create} />
+        <CreateSecretDialog
+          initialTemplate={creating.template}
+          busy={busy}
+          error={notice}
+          onClose={() => setCreating(null)}
+          onCreate={create}
+          restoreFocus={() => createButton.current?.focus()}
+        />
       )}
       {target && (
         <Dialog open onOpenChange={(open) => !open && setTarget(null)}>
           <DialogContent>
-            <DialogTitle>Delete {target.name}?</DialogTitle>
+            <DialogTitle className="break-all pr-6">Delete {target.name}?</DialogTitle>
             <DialogDescription>This permanently removes this secret from the organization.</DialogDescription>
             {notice && <p role="alert">{notice}</p>}
             <DialogFooter>
@@ -213,6 +252,7 @@ export default function Secrets() {
       org={selectedOrganization.id}
       canRead={canRead}
       canWrite={canWrite}
+      canCreateBox={systemAdmin || authenticatedUserHasPermission(Permission.WRITE_BOXES)}
     />
   )
 }

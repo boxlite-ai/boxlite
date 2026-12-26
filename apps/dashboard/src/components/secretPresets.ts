@@ -1,4 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+export const bearerHeader = { header: 'Authorization', template: 'Bearer {value}' }
+
 export const secretPresets = [
   ['OpenAI', 'api.openai.com', 'https://platform.openai.com/api-keys'],
   ['Anthropic', 'api.anthropic.com', 'https://platform.claude.com/settings/keys', 'x-api-key'],
@@ -11,6 +13,7 @@ export const secretPresets = [
   name: provider.toLowerCase(),
   host,
   url,
-  header: header || 'Authorization',
-  template: header ? '{value}' : 'Bearer {value}',
+  ...(header ? { header, template: '{value}' } : bearerHeader),
 }))
+
+export type SecretTemplate = (typeof secretPresets)[number] | 'custom'

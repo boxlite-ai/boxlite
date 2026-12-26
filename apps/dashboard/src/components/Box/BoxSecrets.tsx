@@ -9,9 +9,9 @@ import { Input } from '@/components/ui/input'
 import { useApi } from '@/hooks/useApi'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 
-type Choice = Pick<SecretSpec, 'name' | 'hosts'>
+export type Choice = Pick<SecretSpec, 'name' | 'hosts'>
 
-export function useBoxSecrets(open: boolean) {
+export function useBoxSecrets(open: boolean, prefillSecret?: Choice) {
   const {
     selectedOrganization,
     organizationMembersStatus,
@@ -24,7 +24,11 @@ export function useBoxSecrets(open: boolean) {
       ? selectedOrganization?.id
       : undefined
   const write = Boolean(org && (admin || authenticatedUserHasPermission(Permission.WRITE_SECRETS)))
-  const [draft, setDraft] = useState({ org, write, items: [] as Choice[] })
+  const [draft, setDraft] = useState(() => ({
+    org,
+    write,
+    items: org && prefillSecret ? [{ name: prefillSecret.name, hosts: prefillSecret.hosts }] : [],
+  }))
   if (draft.org !== org || draft.write !== write) setDraft({ org, write, items: [] })
   function update(items: Choice[]) {
     setDraft((current) => (current === draft ? { ...draft, items } : current))
@@ -47,9 +51,6 @@ export function BoxSecrets({ selection }: { selection: ReturnType<typeof useBoxS
           {expanded ? 'Done' : '+ Add secret'}
         </AsciiButton>
       </div>
-      {(expanded || items.length > 0) && (
-        <PanelNote>Any process in this Box can use selected secrets on the listed hosts.</PanelNote>
-      )}
       {items.map(({ name, hosts }) => (
         <div className="flex items-center justify-between gap-2" key={name}>
           <SecretLabel name={name} hosts={hosts} />
@@ -58,6 +59,12 @@ export function BoxSecrets({ selection }: { selection: ReturnType<typeof useBoxS
           </AsciiButton>
         </div>
       ))}
+      {(expanded || items.length > 0) && (
+        <PanelNote>
+          Any process in this Box can use selected secrets on the listed hosts.
+          {items.length > 0 && ' A reused name may resolve to a different secret or hosts at creation.'}
+        </PanelNote>
+      )}
       {expanded && (
         <Picker
           org={org}
