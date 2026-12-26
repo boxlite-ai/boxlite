@@ -97,7 +97,7 @@ def connect(ctx):
         config.write_text(json.dumps({
             "apiVersion": "v1", "kind": "Config", "current-context": name,
             "clusters": [{"name": name, "cluster": {"server": f"https://{endpoint}",
-                          "certificate-authority-data": gke["certificate"]}}],
+                          "certificate-authority-data": gke["certificate"], **isolation.private_proxy()}}],
             "contexts": [{"name": name, "context": {"cluster": name, "user": name}}],
             "users": [{"name": name, "user": {"exec": {
                 "apiVersion": "client.authentication.k8s.io/v1beta1",
@@ -195,7 +195,9 @@ def reconcile(module, entry):
         entry["phase"] = "ready"
 
 
-def manage(ctx, verb, modules=None):
+def manage(ctx, verb, modules=None, *, keep_network=False):
+    if keep_network and verb != "destroy":
+        raise ValueError("network retention only applies to destruction")
     with state.locked(ctx.directory) as fence:
         if not isolation.personal() or (ctx.directory / "active.json").exists():
             raise ValueError("release in progress or missing identity")
@@ -248,6 +250,8 @@ def manage(ctx, verb, modules=None):
             from cpctrl.workstation import ReadOnly
             pending = {key for key in selected if key not in stacks
                        or stacks[key]["phase"] in ("initializing", "initialized")}
+            if pending.intersection({"gke", "observability"}):
+                isolation.private_proxy()
             if pending:
                 Cloud(ReadOnly.token()).ready(pending, fresh)
         cloud = setup(ctx, record, fresh)
@@ -290,10 +294,16 @@ def manage(ctx, verb, modules=None):
             raise ValueError("partial network identity changed")
         changed = []
         if verb == "destroy":
+            if keep_network and stacks.get("network", {}).get("phase") != "ready":
+                raise ValueError("cannot retain an incomplete network")
             verify_permissions(cloud.token, stacks, cleanup=True)
             record["phase"] = "destroying"
             save()
             for module in reversed(order):
+                if keep_network and module == "network":
+                    # Keep the generation closed to new releases until final destruction.
+                    cloud.check_network(record["id"], record["network"])
+                    return dict(status="VERIFIED", phase="destroying", retained=["network"], changed=changed)
                 entry = stacks.get(module)
                 if not entry or entry["phase"] == "empty":
                     continue

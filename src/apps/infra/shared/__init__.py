@@ -61,7 +61,8 @@ def cluster_provider(cluster):
         return json.dumps({
             "apiVersion": "v1", "kind": "Config", "current-context": namespace,
             "clusters": [{"name": namespace, "cluster": {
-                "server": f"https://{endpoint}", "certificate-authority-data": cert}}],
+                "server": f"https://{endpoint}", "certificate-authority-data": cert,
+                **(isolation.private_proxy() if generation else {})}}],
             "contexts": [{"name": namespace, "context": {
                 "cluster": namespace, "user": namespace}}],
             "users": [{"name": namespace, "user": {"exec": {

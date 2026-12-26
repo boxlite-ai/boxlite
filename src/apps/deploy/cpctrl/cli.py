@@ -34,6 +34,9 @@ def parser():
     for verb in ("create", "destroy", "status", "preview"):
         env = lifecycle.add_parser(verb, allow_abbrev=False)
         env.add_argument("environment", choices=["ultra"])
+        if verb == "destroy":
+            env.add_argument("--keep-network", action="store_true",
+                             help="remove dependent stacks before detaching a private management host")
         if verb == "create":
             env.add_argument("--module", action="append", choices=sorted(state.INFRA - {"all"}))
     commands.add_parser("status")
@@ -160,7 +163,8 @@ def invoke(args):
                 from release import lifecycle
                 stack.callback(isolation.writer.reset, isolation.writer.set(ctx.actor))
                 if args.command == "env":
-                    return lifecycle.manage(ctx, args.verb, getattr(args, "module", None))
+                    return lifecycle.manage(ctx, args.verb, getattr(args, "module", None),
+                                            keep_network=getattr(args, "keep_network", False))
                 if args.command not in ("preflight", "capabilities"):
                     if args.command in ("apply", "resume") and not args.digest:
                         raise ValueError("pinned plan digest required")

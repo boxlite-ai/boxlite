@@ -120,6 +120,31 @@ class Lifecycle(TestCase):
         self.assertEqual(self.run_env("destroy")["changed"], [])
         self.assertEqual(len(self.writes), 2 * len(order))
 
+    def test_private_cluster_cleanup_retains_network_until_host_detaches(self):
+        order = self.run_env("create", "--module", "observability")["changed"]
+        self.assertEqual(order, ["network", "gke", "observability"])
+        result = self.run_env("destroy", "--keep-network")
+        self.assertEqual(result["changed"], ["observability", "gke"])
+        self.assertEqual(result["phase"], "destroying")
+        self.assertEqual(result["retained"], ["network"])
+        self.assertTrue(self.vpc)
+        self.run_env("create", "--module", "gke", code=3)
+        self.assertEqual(self.run_env("destroy", "--keep-network")["changed"], [])
+        self.assertEqual(self.run_env("destroy")["changed"], ["network"])
+        self.assertEqual(self.run_env("status")["phase"], "absent")
+        self.assertEqual(len(self.writes), 6)
+
+    def test_kubernetes_tunnel_accepts_only_loopback_high_ports(self):
+        with patch.dict(os.environ, CP_ULTRA_KUBE_PROXY_PORT="12456"):
+            self.assertEqual(isolation.private_proxy(), {"proxy-url": "socks5://127.0.0.1:12456"})
+        for port in ("", "1023", "65536", "remote:443", "4444/path"):
+            with patch.dict(os.environ, CP_ULTRA_KUBE_PROXY_PORT=port), self.assertRaises(ValueError):
+                isolation.private_proxy()
+
+        with patch.dict(os.environ, CP_ULTRA_KUBE_PROXY_PORT="80"):
+            self.run_env("create", "--module", "gke", code=3)
+        self.assertFalse(self.writes)
+
     def test_missing_scaler_access_blocks_preview_without_dispatch(self):
         self.run_env("create", "--module", "network")
         for url, message in (("", "endpoint is not configured"),

@@ -27,6 +27,16 @@ def personal():
     return True
 
 
+def private_proxy():
+    """Optional loopback SSH tunnel for the private Kubernetes API only."""
+    port = os.getenv("CP_ULTRA_KUBE_PROXY_PORT")
+    if port is None:
+        return {}
+    if not re.fullmatch(r"[1-9][0-9]{3,4}", port) or not 1024 <= int(port) <= 65535:
+        raise ValueError("invalid private Kubernetes tunnel port")
+    return {"proxy-url": f"socks5://127.0.0.1:{port}"}
+
+
 def namespace(env):
     return ENV if env == ENV else f"cp-{env}"
 
