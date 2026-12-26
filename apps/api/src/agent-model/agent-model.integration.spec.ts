@@ -8,15 +8,17 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { createServer, type IncomingHttpHeaders, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { DataSource } from 'typeorm'
-import { AccountNotConnected, AgentAccountsService } from '../agent-accounts/agent-accounts.service'
+import { AccountNotConnected, AgentAccountsService, type Person } from '../agent-accounts/agent-accounts.service'
 import { OpenAiClient } from '../agent-accounts/openai.client'
 import type { BoxService } from '../box/services/box.service'
+import { SealingKeys } from '../common/utils/sealed'
 import type { TypedConfigService } from '../config/typed-config.service'
 import { useApiBodyParsers } from '../mcp/mcp-body'
 import { AddAgentAccounts1798203600000 } from '../migrations/pre-deploy/1798203600000-add-agent-accounts-migration'
 import { AddAgentModelKey1798207200000 } from '../migrations/pre-deploy/1798207200000-add-agent-model-key-migration'
+import { OrganizationUserRemovedEvent } from '../organization/events/organization-user-removed.event'
 import { AgentModelController } from './agent-model.controller'
-import { AgentModelService } from './agent-model.service'
+import { AgentModelService, BodyMemory } from './agent-model.service'
 
 const describeWithServices = process.env.DB_HOST && process.env.REDIS_HOST ? describe : describe.skip
 const schema = `agent_model_${process.pid}_${randomUUID().replaceAll('-', '')}`
@@ -36,6 +38,8 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
   const credential = jest.fn()
   const check = jest.fn()
   const active = jest.fn()
+  const services: AgentModelService[] = []
+  const ana: Person = { organizationId: org, userId: 'ana' }
   let service: AgentModelService
   let key: string
   let box: string
@@ -62,7 +66,7 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     await db.query(`CREATE SCHEMA "${schema}"`)
     await db.query('CREATE TABLE organization (id uuid PRIMARY KEY, suspended boolean, "suspendedUntil" timestamptz)')
     await db.query('CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar)')
-    await db.query('CREATE TABLE box (id varchar PRIMARY KEY, "organizationId" uuid, owner_id varchar, state text)')
+    await db.query('CREATE TABLE box (id varchar PRIMARY KEY, "organizationId" uuid, state text)')
     const runner = db.createQueryRunner()
     await new AddAgentAccounts1798203600000().up(runner)
     await new AddAgentModelKey1798207200000().up(runner)
@@ -73,6 +77,7 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     // Two API instances that share the database and Redis.
     for (let i = 0; i < 2; i++) {
       service = new AgentModelService(db, redis, accounts, { updateLastActivityAt: active } as unknown as BoxService)
+      services.push(service)
       const module = await Test.createTestingModule({
         controllers: [AgentModelController],
         providers: [{ provide: AgentModelService, useValue: service }],
@@ -106,8 +111,9 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     box = `box-${randomUUID()}`
     await db.query('INSERT INTO organization VALUES ($1, false, NULL)', [org])
     await db.query(`INSERT INTO organization_user VALUES ($1, 'ana')`, [org])
-    await db.query(`INSERT INTO box VALUES ($1, $2, 'ana', 'started')`, [box, org])
-    key = await service.issueKey(box, 'openai')
+    await db.query(`INSERT INTO box VALUES ($1, $2, 'started')`, [box, org])
+    await db.query(`INSERT INTO agent_account VALUES ($1, 'ana', 'openai', 'sealed', 'connected')`, [org])
+    key = await service.issueKey(ana, box, 'openai')
   })
   afterEach(() => redis.del(`agent-model:slots:${box}`))
 
@@ -171,7 +177,7 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
   it('keeps no readable key, and an earlier key stops working', async () => {
     expect(JSON.stringify(await db.query('SELECT * FROM agent_model_key'))).not.toContain(key)
     const old = key
-    key = await service.issueKey(box, 'openai')
+    key = await service.issueKey(ana, box, 'openai')
     expect((await ask({ headers: { authorization: `Bearer ${old}` } })).status).toBe(401)
     expect((await ask()).status).toBe(200)
   })
@@ -181,16 +187,41 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     ['is missing', () => (key = '')],
     ['belongs to a stopped Box', () => db.query(`UPDATE box SET state = 'stopped'`)],
     ['belongs to a deleted Box', () => db.query(`UPDATE box SET state = 'destroyed'`)],
-    ['belongs to a Box without an owner', () => db.query('UPDATE box SET owner_id = NULL')],
-    ['has an owner who left', () => db.query('DELETE FROM organization_user')],
+    [
+      'belongs to a Box of another organization',
+      () => db.query('UPDATE box SET "organizationId" = $1', [randomUUID()]),
+    ],
+    ['uses the account of a person who left', () => db.query('DELETE FROM organization_user')],
     ['belongs to a suspended organization', () => db.query('UPDATE organization SET suspended = true')],
-    ['has an account that was removed', () => credential.mockRejectedValue(new AccountNotConnected())],
+    ['has an account that is not connected', () => credential.mockRejectedValue(new AccountNotConnected())],
   ])('refuses a key that %s, before the provider hears of it', async (_, change) => {
     await change()
     const response = await ask()
     expect(response.status).toBe(401)
     expect(await response.json()).toEqual({ error: expect.objectContaining({ code: '401' }) })
     expect(received).toEqual([])
+  })
+
+  it('makes no key without an account', async () => {
+    await db.query('DELETE FROM agent_account')
+    await expect(service.issueKey(ana, box, 'openai')).rejects.toBeInstanceOf(AccountNotConnected)
+  })
+
+  it('deletes every key of an organization when anyone leaves it, and no other', async () => {
+    const other = { organizationId: randomUUID(), userId: 'ana' }
+    const theirs = `box-${randomUUID()}`
+    await db.query('INSERT INTO organization VALUES ($1, false, NULL)', [other.organizationId])
+    await db.query(`INSERT INTO organization_user VALUES ($1, 'ana'), ($2, 'ben')`, [other.organizationId, org])
+    await db.query(`INSERT INTO box VALUES ($1, $2, 'started')`, [theirs, other.organizationId])
+    await db.query(`INSERT INTO agent_account VALUES ($1, 'ana', 'openai', 'sealed', 'connected')`, [
+      other.organizationId,
+    ])
+    const theirKey = await service.issueKey(other, theirs, 'openai')
+    // Ben could open Ana's Box, and may have copied its key.
+    await db.transaction((tx) => service.handleUserRemoved(new OrganizationUserRemovedEvent(tx, org, 'ben')))
+    expect((await ask()).status).toBe(401)
+    expect(received).toEqual([])
+    expect((await ask({ headers: { authorization: `Bearer ${theirKey}` } })).status).toBe(200)
   })
 
   it('accepts the key again once a suspension has run out', async () => {
@@ -264,6 +295,74 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     for (const outcome of outcomes) expect([413, 'cut off']).toContain(outcome)
     expect(received).toEqual([])
     expect((await ask({ body: large.subarray(1) })).status).toBe(200)
+  })
+
+  describe('with little memory for requests', () => {
+    const neighbour: Person = { organizationId: randomUUID(), userId: 'eve' }
+    let neighbourKey: string
+
+    beforeEach(async () => {
+      Object.assign(services[0], { memory: new BodyMemory(400, 100) })
+      const theirs = `box-${randomUUID()}`
+      await db.query('INSERT INTO organization VALUES ($1, false, NULL)', [neighbour.organizationId])
+      await db.query(`INSERT INTO organization_user VALUES ($1, 'eve')`, [neighbour.organizationId])
+      await db.query(`INSERT INTO box VALUES ($1, $2, 'started')`, [theirs, neighbour.organizationId])
+      await db.query(`INSERT INTO agent_account VALUES ($1, 'eve', 'openai', 'sealed', 'connected')`, [
+        neighbour.organizationId,
+      ])
+      neighbourKey = await service.issueKey(neighbour, theirs, 'openai')
+    })
+    afterEach(() => Object.assign(services[0], { memory: new BodyMemory(), arrivesWithin: 60_000 }))
+
+    it('refuses an organization that holds its share, still answers another, and frees what OpenAI took', async () => {
+      const waiting: ServerResponse[] = []
+      let arrived = () => undefined as void
+      const first = new Promise<void>((done) => (arrived = done))
+      reply = (res) => {
+        waiting.push(res)
+        arrived()
+      }
+      const held = ask({ body: 'x'.repeat(80) })
+      await first
+      reply = (res) => res.writeHead(200).end('fine')
+      const refused = await ask({ body: 'x'.repeat(30) })
+      expect([refused.status, refused.headers.get('retry-after')]).toEqual([503, '1'])
+      expect(received).toHaveLength(1)
+      const theirs = await ask({ body: 'x'.repeat(30), headers: { authorization: `Bearer ${neighbourKey}` } })
+      expect(theirs.status).toBe(200)
+
+      // The provider starts to answer, and is still streaming when the next request comes.
+      waiting[0].writeHead(200).write('first')
+      expect((await held).status).toBe(200)
+      expect((await ask({ body: 'x'.repeat(100) })).status).toBe(200)
+      waiting[0].end()
+    })
+
+    it('counts a body without a stated length, and one that never arrives only for a while', async () => {
+      Object.assign(services[0], { arrivesWithin: 300 })
+      const endless = new ReadableStream({ start: (controller) => controller.enqueue(Buffer.alloc(80)) })
+      const stalled = ask({ body: endless, duplex: 'half' } as RequestInit).then(
+        ({ status }) => status,
+        () => 'cut off',
+      )
+      let status = 200
+      for (let i = 0; status !== 503 && i < 50; i++) status = (await ask({ body: 'x'.repeat(30) })).status
+      expect(status).toBe(503)
+      expect(await stalled).toBe('cut off')
+      expect((await ask({ body: 'x'.repeat(100) })).status).toBe(200)
+    })
+  })
+
+  it('holds 256 MiB of requests, and 64 MiB for one organization', () => {
+    const MiB = 1024 * 1024
+    const memory = new BodyMemory()
+    for (const organization of ['a', 'b', 'c', 'd']) {
+      expect(memory.take(organization, 64 * MiB)).toBe(true)
+      expect(memory.take(organization, 1)).toBe(false)
+    }
+    expect(memory.take('e', 1)).toBe(false)
+    memory.free('a', 1)
+    expect(memory.take('e', 1)).toBe(true)
   })
 
   it('streams, answers eight requests of a Box at once on any instance, and frees the place of one that ends', async () => {
@@ -363,15 +462,17 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
   })
 
   describe('with the real accounts service', () => {
-    const ana = { organizationId: org, userId: 'ana' }
     let accounts: AgentAccountsService
     let real: string
-    const status = async () => (await accounts.list(ana)).find((account) => account.provider === 'openai')?.status
+    const keys = randomBytes(32).toString('base64')
+    const status = async (provider = 'openai') =>
+      (await accounts.list(ana)).find((account) => account.provider === provider)?.status
 
     beforeEach(async () => {
       real = `sk-${randomUUID()}`
       const settings: Record<string, string> = {
-        'agentAccounts.encryptionKeys': randomBytes(32).toString('base64'),
+        'agentAccounts.encryptionKeys': keys,
+        'agentAccounts.openaiRedirectUri': 'http://127.0.0.1:3001/callback',
         'agentAccounts.openaiApiUrl': providerUrl,
       }
       const read = (name: string) => settings[name]
@@ -389,8 +490,8 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
 
     it('never lets the request of one Box cost its owner the account', async () => {
       const other = `box-${randomUUID()}`
-      await db.query(`INSERT INTO box VALUES ($1, $2, 'ana', 'started')`, [other, org])
-      const otherKey = await service.issueKey(other, 'openai')
+      await db.query(`INSERT INTO box VALUES ($1, $2, 'started')`, [other, org])
+      const otherKey = await service.issueKey(ana, other, 'openai')
       // The provider refuses what this Box wrote, although the credential is fine.
       const list = reply
       reply = (res, count) =>
@@ -408,6 +509,63 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
       expect(response.status).toBe(401)
       expect(await response.text()).toContain('Connect it again')
       expect(await status()).toBe('expired')
+
+      // A new sign-in is enough: the same agent carries on.
+      reply = (res) => res.writeHead(200).end('{"data":[]}')
+      await accounts.connectKey(ana, real)
+      expect((await ask()).status).toBe(200)
+    })
+
+    it('never accepts a key from before the account was removed', async () => {
+      await accounts.remove(ana, 'openai')
+      await accounts.connectKey(ana, real)
+      received = []
+      expect((await ask()).status).toBe(401)
+      expect(received).toEqual([])
+      key = await service.issueKey(ana, box, 'openai')
+      expect((await ask()).status).toBe(200)
+    })
+
+    describe('and a ChatGPT plan', () => {
+      let refresh: jest.SpyInstance
+
+      beforeEach(async () => {
+        const plan = { clientId: 'c', subject: 's', idToken: 'i', access: 'old', refresh: 'r1' }
+        const binding = JSON.stringify([org, 'ana', 'chatgpt'])
+        const sealed = new SealingKeys(keys, 'KEYS').seal(JSON.stringify(plan), binding)
+        await db.query(`INSERT INTO agent_account VALUES ($1, 'ana', 'chatgpt', $2, 'connected')`, [org, sealed])
+        // Its tokens only go to OpenAI's real address, which this test must not call.
+        jest.spyOn(accounts as unknown as { api: () => string }, 'api').mockReturnValue(providerUrl)
+        refresh = jest
+          .spyOn(OpenAiClient.prototype, 'refresh')
+          .mockResolvedValue({ access: 'new', refresh: 'r2', expiresIn: 3600 } as never)
+        jest.spyOn(OpenAiClient.prototype, 'revoke').mockResolvedValue(true)
+        key = await service.issueKey(ana, box, 'chatgpt')
+      })
+      afterEach(() => jest.restoreAllMocks())
+
+      it.each([
+        ['renews a token that ran out, and sends the request again', 'Bearer old', 200, 'connected'],
+        ['expires the plan when the new token is refused too', 'Bearer', 401, 'expired'],
+      ])('%s', async (_, bad, expected, state) => {
+        reply = (res, count) =>
+          received[count - 1].headers.authorization?.startsWith(bad)
+            ? res.writeHead(401).end('no')
+            : res.writeHead(200).end('{"models":[]}')
+        expect((await ask()).status).toBe(expected)
+        expect(refresh).toHaveBeenCalledTimes(1)
+        expect(await status('chatgpt')).toBe(state)
+      })
+
+      it('stops when a second member joins, before the provider hears of it', async () => {
+        expect((await ask()).status).toBe(200)
+        received = []
+        await db.query(`INSERT INTO organization_user VALUES ($1, 'ben')`, [org])
+        const response = await ask()
+        expect(response.status).toBe(403)
+        expect(await response.text()).toContain('only member')
+        expect(received).toEqual([])
+      })
     })
   })
 

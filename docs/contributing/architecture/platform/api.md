@@ -1046,7 +1046,7 @@ person manages only their own accounts, and the routes require `write:boxes`.
 They are left out of the OpenAPI document and answer 404 unless `AGENTS_CONSOLE_ENABLED=true`.
 
 The [agent model relay](../../../../apps/api/README.md#agent-model-relay) serves `POST /agent-model/v1/responses` and
-`GET /agent-model/v1/models` to agents inside private Boxes. It accepts only the key of a running
+`GET /agent-model/v1/models` to agents inside Boxes. It accepts only the key of a running
 Box, never a user's token or API key.
 
 The twelve [hosted Agent operations](../../../reference/agents.md#hosted-api)

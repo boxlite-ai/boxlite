@@ -374,28 +374,40 @@ To try it with a local model, set `OPENAI_API_URL=http://127.0.0.1:11434/v1` for
 
 ## Agent model relay
 
-An agent in a private Box calls its model through `/api/agent-model/v1`. The Box holds a random key, and only the
-relay ever sees the owner's real credential.
+An agent in a Box calls its model through `/api/agent-model/v1`. The Box holds a random key, and only the
+relay ever sees the real credential of the person who started the agent.
 
 ```
-agent in the Box --Box key--> relay --owner's credential--> OpenAI
+agent in Ana's Box --Box key--> relay --Ana's credential--> OpenAI
 ```
 
-For example, Codex posts to `/api/agent-model/v1/responses` with `Authorization: Bearer blm_…`. The relay finds the Box
-and its owner, swaps the header and streams the reply back unchanged.
+For example, Codex posts to `/api/agent-model/v1/responses` with `Authorization: Bearer blm_…`. The relay finds the
+account behind the key, swaps the header and streams the reply back unchanged.
 
-| Condition                                                                                      | Answer                       |
-| ---------------------------------------------------------------------------------------------- | ---------------------------- |
-| Unknown key, stopped or deleted Box, owner left the organization, or the organization is suspended | `401`                        |
-| The account is not connected or needs a new sign-in                                            | `401`, asking to connect it  |
-| More than eight requests at once from one Box, counted across API instances                    | `429`                        |
-| A body over 32 MiB                                                                             | `413`                        |
-| Any route other than `responses` and `models`                                                  | `404`                        |
+| Condition | Answer |
+| --- | --- |
+| Unknown key, stopped or deleted Box, the person left, or the organization is suspended | `401` |
+| The account needs a new sign-in | `401`, asking to connect it |
+| A ChatGPT plan in an organization with other members | `403` |
+| More than eight requests at once from one Box, counted across API instances | `429` |
+| A body over 32 MiB, or one that takes over 60 seconds to arrive | `413`, or a closed connection |
+| One API instance holds 256 MiB of requests, or 64 MiB for this organization | `503` with `Retry-After` |
+
+Any route other than `responses` and `models` answers `404`.
+
+Teammates can open the Box, so they can use the account through its agent, and could copy the key. These rules limit that:
+
+- `AgentModelService.issueKey` ties a key to one person's account and replaces the Box's earlier key. Only its hash is stored.
+- Removing the account deletes its keys, so connecting again does not bring a copied key back. An account that only expired keeps them.
+- When anyone leaves the organization, all its keys are deleted. Its agents get no more replies and have to be started again.
+- An API version from before the relay does not delete keys. After rolling back to one, empty `agent_model_key` before updating again.
+
+How a request is passed on:
 
 - When OpenAI answers `401`, the relay asks OpenAI itself whether the credential still works. Only that answer renews or expires
-  the account, so nothing an agent sends can disconnect its owner's other agents.
+  the account, so nothing an agent sends can disconnect the person's other agents.
 - Headers that choose an organization or project are not passed on.
-- `AgentModelService.issueKey` replaces the key of a Box. The database stores its hash only.
+- A request is held in memory until OpenAI starts to answer, because it may have to be sent twice.
 - A streaming reply counts as Box activity every 50 seconds, so a working Box is not auto-stopped.
 - Logs name the Box, route, status, size and time, never the content or a credential.
 

@@ -656,7 +656,9 @@ The key with which an agent in a Box reaches the [model relay](../../../../apps/
 | ------ | ---- | ----- |
 | `box_id` | `character varying` | primary key; references `box`, cascades |
 | `key_hash` | `text` | unique; SHA-256 of the key, which is stored nowhere else |
-| `provider` | `text` | which of the owner's accounts the relay uses |
+| `org_id`, `user_id`, `provider` | `uuid`, `character varying`, `text` | the account it uses; references `agent_account`, cascades |
+
+**Index:** `agent_model_key_account_idx (org_id, user_id, provider)`.
 
 ### `runner`
 
