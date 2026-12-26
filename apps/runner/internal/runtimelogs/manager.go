@@ -121,7 +121,7 @@ func NewManager(parent context.Context, cfg ManagerConfig) *Manager {
 		notify:   make(chan struct{}, 1),
 	}
 	if endpoint != "" {
-		uploadCtx, cancel := context.WithCancel(parent)
+		uploadCtx, cancel := context.WithCancel(context.WithoutCancel(parent))
 		m.uploadCancel = cancel
 		m.uploadDone = make(chan struct{})
 		go m.uploadLoop(uploadCtx)
@@ -259,15 +259,15 @@ func (m *Manager) Shutdown(drainTimeout time.Duration) {
 	}
 	m.mu.Unlock()
 
-	wait := time.NewTimer(min(2*time.Second, time.Until(deadline)))
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), min(2*time.Second, time.Until(deadline)))
 	for _, r := range runs {
 		select {
 		case <-r.done:
-		case <-wait.C:
+		case <-waitCtx.Done():
 			r.cancel()
 		}
 	}
-	wait.Stop()
+	cancelWait()
 	for _, r := range runs {
 		r.cancel()
 		<-r.done

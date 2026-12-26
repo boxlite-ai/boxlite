@@ -202,7 +202,7 @@ func TestRuntimeLogsEndToEndRealBoxToClickHouse(t *testing.T) {
 	if image == "" {
 		image = "alpine:latest"
 	}
-	if _, err := blClient.Create(ctx, dto.CreateBoxDTO{
+	if _, _, err := blClient.Create(ctx, dto.CreateBoxDTO{
 		Id:                 boxID,
 		Image:              image,
 		OrganizationId:     &orgID,

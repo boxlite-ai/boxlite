@@ -194,7 +194,13 @@ impl LogProcessor {
 
     /// Process one item yielded by `RuntimeLogs::recv()`.
     pub fn handle_item(&mut self, item: BoxliteResult<LogEvent>, now: Instant, now_ms: i64) {
-        let Ok(event) = item else { return };
+        let event = match item {
+            Ok(event) => event,
+            Err(err) => {
+                tracing::warn!(error = %err, "runtime logs recv returned error; dropping item");
+                return;
+            }
+        };
         match event.event {
             Some(LogRecord::Output(output)) => match output.event {
                 Some(LogOutput::Stdout(chunk)) => self.handle_chunk(

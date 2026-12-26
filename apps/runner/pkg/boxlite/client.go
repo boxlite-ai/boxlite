@@ -909,6 +909,11 @@ func (c *Client) StartWithRuntimeLogs(ctx context.Context, boxId string, authTok
 		c.mu.Lock()
 		c.pendingRuntimeLogs[boxId] = true
 		c.mu.Unlock()
+		defer func() {
+			c.mu.Lock()
+			delete(c.pendingRuntimeLogs, boxId)
+			c.mu.Unlock()
+		}()
 	}
 	return c.Start(ctx, boxId, authToken, metadata)
 }

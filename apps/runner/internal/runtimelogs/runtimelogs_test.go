@@ -92,3 +92,78 @@ func TestManagerGlobalCapMultiBoxBatchAndRetry(t *testing.T) {
 		t.Fatalf("expected drained queue, got %d bytes", mgr.QueuedBytes())
 	}
 }
+
+type blockingBatchReader struct{}
+
+func (blockingBatchReader) NextBatch(ctx context.Context) ([]Entry, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (blockingBatchReader) Close() error { return nil }
+
+func TestManagerShutdownMultipleReadersDoesNotDeadlock(t *testing.T) {
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+		}),
+	}
+
+	mgr := NewManager(context.Background(), ManagerConfig{
+		CollectorEndpoint: "http://collector.test:4318",
+		FlushInterval:     20 * time.Millisecond,
+		HTTPClient:        httpClient,
+	})
+	mgr.AttachReader("box-a", blockingBatchReader{})
+	mgr.AttachReader("box-b", blockingBatchReader{})
+	mgr.AttachReader("box-c", blockingBatchReader{})
+
+	done := make(chan struct{})
+	go func() {
+		mgr.Shutdown(150 * time.Millisecond)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown deadlocked waiting for multiple active readers")
+	}
+}
+
+func TestManagerShutdownDrainsAfterParentContextCanceled(t *testing.T) {
+	var delivered atomic.Int32
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Context().Err() != nil {
+				return nil, r.Context().Err()
+			}
+			delivered.Add(1)
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+		}),
+	}
+
+	parentCtx, parentCancel := context.WithCancel(context.Background())
+	mgr := NewManager(parentCtx, ManagerConfig{
+		CollectorEndpoint: "http://collector.test:4318",
+		FlushInterval:     time.Hour, // only explicit Shutdown wake should flush
+		HTTPClient:        httpClient,
+	})
+
+	mgr.Enqueue("box-tail", []Entry{{TimestampMS: 2000, Source: "main", Stream: "stdout", Body: "final line"}})
+	parentCancel()
+	// Give cancellation a moment to propagate if uploadLoop were mistakenly bound to parentCtx.
+	time.Sleep(25 * time.Millisecond)
+
+	start := time.Now()
+	mgr.Shutdown(2 * time.Second)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Shutdown stalled %v instead of draining promptly", elapsed)
+	}
+	if delivered.Load() != 1 {
+		t.Fatalf("expected final batch to be uploaded after parent cancel, got %d deliveries", delivered.Load())
+	}
+	if mgr.QueuedBytes() != 0 {
+		t.Fatalf("expected queue drained, got %d bytes", mgr.QueuedBytes())
+	}
+}
