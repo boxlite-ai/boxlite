@@ -108,7 +108,7 @@ jobs:
   # All test and coverage jobs depend on this plan and wait until the PR is ready.
   changes:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: boxlite
+    runs-on: &default-runner ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || 'boxlite' }}
     permissions:
       contents: read
       pull-requests: read
@@ -418,7 +418,8 @@ jobs:
     name: Workflow and infrastructure checks
     needs: changes
     if: ${{ needs.changes.outputs.infra == 'true' || needs.changes.outputs.rust == 'true' }}
-    runs-on: boxlite
+    # The firmware cache tests pass non-UTF-8 paths to GNU mktemp.
+    runs-on: ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-24.04' || 'boxlite' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -456,7 +457,7 @@ jobs:
     name: Build Linux guest (linux-x64-gnu)
     needs: changes
     if: &native-x64-selected ${{ needs.changes.outputs.rust == 'true' || needs.changes.outputs.go == 'true' }}
-    runs-on: &native-runner ${{ matrix.platform.os == 'ubuntu-latest' && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.platform.os }}
+    runs-on: &native-runner ${{ vars.BOXLITE_CI_DISABLE != 'true' && matrix.platform.os == 'ubuntu-latest' && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.platform.os }}
     strategy: &linux-x64-platform
       matrix:
         platform: ${{ fromJSON(needs.changes.outputs.linux-x64) }}
@@ -823,7 +824,7 @@ jobs:
     name: REST Server E2E (Linux)
     needs: [changes, build-test-runtime]
     if: ${{ needs.changes.outputs.rust == 'true' }}
-    runs-on: boxlite-4vcpu-16gbmem-64gbdisk
+    runs-on: &large-runner ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || 'boxlite-4vcpu-16gbmem-64gbdisk' }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -839,6 +840,11 @@ jobs:
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
+
+      - &hosted-user-namespaces
+        name: Enable unprivileged user namespaces on GitHub-hosted Ubuntu
+        if: runner.environment == 'github-hosted'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Verify unprivileged user and mount namespaces
         run: |
@@ -869,7 +875,7 @@ jobs:
     name: Python Tests (${{ matrix.platform.target }} / Python ${{ matrix.python-version }})
     needs: changes
     if: ${{ needs.changes.outputs.python == 'true' }}
-    runs-on: ${{ matrix.platform.os == 'ubuntu-latest' && 'boxlite' || matrix.platform.os }}
+    runs-on: &sdk-runner ${{ vars.BOXLITE_CI_DISABLE != 'true' && matrix.platform.os == 'ubuntu-latest' && 'boxlite' || matrix.platform.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -906,7 +912,7 @@ jobs:
     name: Node.js Tests (${{ matrix.platform.target }} / Node ${{ matrix.node-version }})
     needs: changes
     if: ${{ needs.changes.outputs.node == 'true' }}
-    runs-on: ${{ matrix.platform.os == 'ubuntu-latest' && 'boxlite' || matrix.platform.os }}
+    runs-on: *sdk-runner
     strategy:
       fail-fast: false
       matrix:
@@ -966,7 +972,7 @@ jobs:
     name: Secret Server PostgreSQL integration
     needs: changes
     if: ${{ needs.changes.outputs.go == 'true' }}
-    runs-on: boxlite-2vcpu-4gbmem-30gbdisk
+    runs-on: ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || 'boxlite-2vcpu-4gbmem-30gbdisk' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -1129,7 +1135,7 @@ jobs:
     needs: changes
     # Qualify all five builds periodically without repeating them on routine CI runs.
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.os }}
+    runs-on: ${{ vars.BOXLITE_CI_DISABLE != 'true' && matrix.os == 'ubuntu-latest' && 'boxlite-4vcpu-16gbmem-64gbdisk' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -1175,7 +1181,7 @@ jobs:
     name: Submodule setup tests
     needs: changes
     if: ${{ needs.changes.outputs.setup == 'true' }}
-    runs-on: boxlite
+    runs-on: *default-runner
     permissions:
       contents: "read"
     steps:
@@ -1197,7 +1203,7 @@ jobs:
     name: Nix flake build
     needs: changes
     if: needs.changes.outputs.nix == 'true'
-    runs-on: boxlite-4vcpu-16gbmem-64gbdisk
+    runs-on: *large-runner
     # A cold build took 27 minutes on 12 local cores; the runner has 4.
     timeout-minutes: 90
     permissions:
@@ -1259,6 +1265,8 @@ jobs:
             --keep CARGO_INCREMENTAL --keep SCCACHE_IGNORE_SERVER_IO_ERROR \
             --keep SKIP_VMM_KERNEL_BUILD \
             -c make cli
+
+      - *hosted-user-namespaces
 
       - name: Enable KVM and verify unprivileged user namespaces
         run: |
@@ -1412,7 +1420,7 @@ jobs:
     name: Dashboard Tests
     needs: changes
     if: ${{ needs.changes.outputs.dashboard == 'true' }}
-    runs-on: boxlite-2vcpu-8gbmem-30gbdisk
+    runs-on: ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || 'boxlite-2vcpu-8gbmem-30gbdisk' }}
     permissions: # Read source; OIDC authenticates the coverage upload.
       contents: "read"
       id-token: write
@@ -1458,7 +1466,18 @@ jobs:
         id: quality
         working-directory: .
         timeout-minutes: 15
-        run: make test:apps:dashboard:quality
+        run: |
+          if [[ "$RUNNER_ENVIRONMENT" == "github-hosted" ]]; then
+            export CHROME_DEVEL_SANDBOX=/opt/google/chrome/chrome-sandbox
+            # chrome-launcher adds --disable-setuid-sandbox on Linux after its shared defaults.
+            flags=$(cd apps && node --input-type=module -e '
+              import { Launcher } from "chrome-launcher"
+              console.log(Launcher.defaultFlags().join(" "))
+            ')
+            export LHCI_SETTINGS__CHROME_IGNORE_DEFAULT_FLAGS=true
+            export LHCI_SETTINGS__CHROME_FLAGS="$flags --disable-dev-shm-usage"
+          fi
+          make test:apps:dashboard:quality
       - name: Save dashboard quality reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -1477,7 +1496,7 @@ jobs:
     name: Plugin package coverage
     needs: changes
     if: ${{ needs.changes.outputs.plugins == 'true' }}
-    runs-on: boxlite
+    runs-on: *default-runner
     timeout-minutes: 5
     permissions:
       contents: read
@@ -1522,7 +1541,7 @@ jobs:
           needs.changes.outputs.dashboard == 'false' &&
           needs.changes.outputs.plugins == 'false' &&
           needs.changes.outputs.infra == 'false' }}
-    runs-on: boxlite
+    runs-on: *default-runner
     timeout-minutes: 5
     permissions:
       contents: read
@@ -1571,7 +1590,7 @@ jobs:
     if: >-
       ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
           (!cancelled() || github.event_name == 'merge_group') }}
-    runs-on: boxlite
+    runs-on: *default-runner
     permissions: {}
     steps:
       - name: All test jobs passed or were skipped

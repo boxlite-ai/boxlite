@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   config:
-    runs-on: boxlite
+    runs-on: ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || 'boxlite' }}
     outputs:
       platforms: ${{ steps.config.outputs.platforms }}
       go-version: ${{ steps.config.outputs.go-version }}
@@ -37,7 +37,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'boxlite-4vcpu-16gbmem-30gbdisk' || matrix.os }}
+    runs-on: ${{ vars.BOXLITE_CI_DISABLE != 'true' && matrix.os == 'ubuntu-latest' && 'boxlite-4vcpu-16gbmem-30gbdisk' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
