@@ -330,7 +330,7 @@ credential-policy enforcement or deployed infrastructure behavior.
 
 ## Agent accounts
 
-A person connects their own ChatGPT subscription or OpenAI API key once, and only their agents use it.
+A person connects their own ChatGPT subscription or OpenAI API key once, for the agents they start.
 The routes exist while `AGENTS_CONSOLE_ENABLED=true`.
 
 | Route under `/v1/{organizationId}` | Result |
@@ -350,6 +350,11 @@ No response or log contains a credential. For example, Ana's list shows `"status
 | `OPENAI_SIGN_IN_REDIRECT_URI` | This API's `/api/agent-accounts/chatgpt/callback`. Without it only API keys are available |
 | `OPENAI_SIGN_IN_CLIENT_ID` | The client ID OpenAI approved. Needed unless the redirect address is `http://127.0.0.1` with a port, such as `:3000` |
 | `OPENAI_API_URL` | Where API keys are used, by default `https://api.openai.com/v1`. A ChatGPT token always goes to OpenAI |
+
+- **ChatGPT plan:** it works only while the person is the organization's only member. Members share Boxes, and [OpenAI's terms](https://openai.com/policies/sign-in-with-chatgpt-terms/), section 3.1, forbid answering one person's requests with another's plan.
+- **When someone joins:** the next use of the plan gets `409`, and the list shows `unavailable` with a `message`. The account stays, can be removed, and works again once the others have left. API keys are not affected.
+
+How an account is kept:
 
 - **Sign-in:** a sign-in works once, for 15 minutes, and only for the person who started it.
 - **Storage:** each credential is encrypted for one person, organization and provider, so a copied row does not open.

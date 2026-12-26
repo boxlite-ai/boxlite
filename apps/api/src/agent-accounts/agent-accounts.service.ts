@@ -22,6 +22,8 @@ export const isProvider = (value: string): value is Provider => PROVIDERS.includ
 export type AgentAccount = {
   provider: string
   status: 'connected' | 'expired' | 'none' | 'unavailable'
+  /** Why an account that BoxLite offers cannot be used here. */
+  message?: string
   connected_at?: string
   expires_at?: string
   models: Record<string, string[]>
@@ -31,6 +33,13 @@ export type AgentAccount = {
 export class AccountNotConnected extends ConflictException {
   constructor() {
     super('This account is not connected. Connect it again in Agent accounts.')
+  }
+}
+
+/** Members share their Boxes, and OpenAI does not allow one person's plan to answer another person's requests. */
+export class PlanNotShared extends ConflictException {
+  constructor() {
+    super('A ChatGPT plan works only in an organization where you are the only member. Use an API key here.')
   }
 }
 
@@ -66,6 +75,14 @@ export class AgentAccountsService {
       PROVIDERS.map(async (provider): Promise<AgentAccount> => {
         if (!this.available(provider)) return { provider, status: 'unavailable', models: {} }
         const row = await this.find(this.db, who, provider)
+        if (!(await this.allowed(who, provider)))
+          return {
+            provider,
+            status: 'unavailable',
+            message: new PlanNotShared().message,
+            ...(row && { connected_at: row.connected_at.toISOString() }),
+            models: {},
+          }
         if (!row) return { provider, status: 'none', models: {} }
         let status = row.status
         let models: string[] = []
@@ -100,6 +117,7 @@ export class AgentAccountsService {
   /** Where the person signs in. The answer comes back to {@link completeSignIn}. */
   async startSignIn(who: Person): Promise<string> {
     this.requireAvailable('chatgpt')
+    await this.requireAllowed(who, 'chatgpt')
     // An expired account keeps its client ID, so OpenAI treats this as the same installation.
     const row = await this.find(this.db, who, 'chatgpt')
     const known = row && this.open<ChatGpt>(who, 'chatgpt', row)
@@ -129,6 +147,7 @@ export class AgentAccountsService {
   /** Works once, within 15 minutes, and only for the person who started it. */
   async completeSignIn(who: Person, answer: { code: string; state: string; clientId?: string }): Promise<void> {
     this.requireAvailable('chatgpt')
+    await this.requireAllowed(who, 'chatgpt')
     const refused = () => new ConflictException('This sign-in did not work. Connect ChatGPT again.')
     const [rows] = await this.db.query(
       `DELETE FROM agent_account_attempt
@@ -222,11 +241,12 @@ export class AgentAccountsService {
   }
 
   /**
-   * What a request to the provider needs. After the provider answers 401, pass the token it `refused`
+   * What a request to the provider needs. Every use of an account comes through here. After the provider answers 401, pass the token it `refused`
    * to get a newer one.
    */
   async credential(who: Person, provider: Provider, refused?: string): Promise<{ api: string; token: string }> {
     this.requireAvailable(provider)
+    await this.requireAllowed(who, provider)
     const row = await this.find(this.db, who, provider)
     if (row?.status !== 'connected') throw new AccountNotConnected()
     const api = this.api(provider)
@@ -411,6 +431,20 @@ export class AgentAccountsService {
 
   private requireAvailable(provider: Provider) {
     if (!this.available(provider)) throw new ConflictException('This account is not available yet.')
+  }
+
+  /** Asked each time, because someone may join after the plan was connected. */
+  private async allowed(who: Person, provider: Provider): Promise<boolean> {
+    if (provider !== 'chatgpt') return true
+    const others = await this.db.query(
+      'SELECT 1 FROM organization_user WHERE "organizationId" = $1 AND "userId" <> $2 LIMIT 1',
+      [who.organizationId, who.userId],
+    )
+    return !others.length
+  }
+
+  private async requireAllowed(who: Person, provider: Provider): Promise<void> {
+    if (!(await this.allowed(who, provider))) throw new PlanNotShared()
   }
 
   private keys(): SealingKeys {
