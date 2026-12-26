@@ -18,7 +18,7 @@ import { Job } from '../entities/job.entity'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { failureCodeOf, sanitizeBoxError } from '../utils/sanitize-error.util'
 import { recordBoxJobOutcome } from '../utils/box-business-event.util'
-import { BoxRepository, mapBoxReturningColumns } from '../repositories/box.repository'
+import { BoxRepository } from '../repositories/box.repository'
 import { Box } from '../entities/box.entity'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { ResourceType } from '../enums/resource-type.enum'
@@ -36,8 +36,6 @@ import { CheckpointJobReceiver, isCheckpointJobType } from './checkpoint-job-rec
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 import { BoxEvents } from '../constants/box-events.constants'
 import { BoxResourcesUpdatedEvent } from '../events/box-resources-updated.event'
-import { BoxLookupCacheInvalidationService } from './box-lookup-cache-invalidation.service'
-import { BOX_MONOTONIC_UPDATED_AT_SQL } from '../utils/box-monotonic-updated-at'
 import { BoxVolume } from '../dto/box.dto'
 import { memoryMibOf } from '../utils/memory-allocation'
 
@@ -59,7 +57,6 @@ export class JobStateHandlerService {
     @Optional() private readonly creationCompensation?: BoxCreationCompensationService,
     @Optional() private readonly curatedImagePins?: CuratedImagePinService,
     @Optional() private readonly eventEmitter?: EventEmitter2,
-    @Optional() private readonly lookupCache?: BoxLookupCacheInvalidationService,
   ) {}
 
   private async startupFailure(
@@ -587,181 +584,86 @@ export class JobStateHandlerService {
     }
   }
 
-  private async clearBoxOperationPending(box: Box, job: Job, setFields: Partial<Box> = {}): Promise<Box | null> {
+  private async clearBoxOperationPending(box: Box, job: Job, setFields: Partial<Box> = {}): Promise<boolean> {
     const result = await this.boxRepository.manager
       .createQueryBuilder()
       .update(Box)
-      .set({
-        ...setFields,
-        pending: false,
-        updatedAt: () => BOX_MONOTONIC_UPDATED_AT_SQL,
-      } as never)
-      .where(
-        `id = :id AND "runnerId" = :runnerId AND pending = true AND NOT EXISTS (
-          SELECT 1 FROM job j
-          WHERE j."resourceId" = :id
-            AND j."resourceType" = :resourceType
-            AND j.id <> :jobId
-            AND j.status IN (:...activeStatuses)
-        )`,
-        {
-          id: box.id,
-          runnerId: job.runnerId,
-          resourceType: ResourceType.BOX,
-          jobId: job.id,
-          activeStatuses: [JobStatus.PENDING, JobStatus.IN_PROGRESS],
-        },
-      )
-      .returning('*')
+      .set({ ...setFields, pending: false } as never)
+      .where('id = :id AND "runnerId" = :runnerId AND pending = true', { id: box.id, runnerId: job.runnerId })
       .execute()
-    const updatedRow = (result.raw as Record<string, unknown>[])?.[0]
-    if (!updatedRow) return null
-    const updated = Object.assign(Object.create(Box.prototype) as Box, mapBoxReturningColumns(updatedRow))
-    await this.lookupCache?.invalidateAndWait({
-      id: updated.id,
-      organizationId: updated.organizationId,
-      name: updated.name,
-      runnerId: updated.runnerId,
-      state: updated.state,
-      desiredState: updated.desiredState,
-      pending: updated.pending,
-      autoResume: updated.autoResume,
-      autoStop: updated.autoStop,
-      creationAdmission: updated.creationAdmission,
-      updatedAt: updated.updatedAt,
-    })
-    return updated
+    return (result.affected ?? 0) > 0
   }
 
   private async handleResizeBoxJobCompletion(job: Job): Promise<void> {
-    const boxId = job.resourceId
-    if (!boxId) return
+    const box = job.resourceId
+      ? await this.boxRepository.findOne({ where: { id: job.resourceId }, cache: false })
+      : null
+    if (!box || box.runnerId !== job.runnerId) return
+    if (job.status === JobStatus.FAILED) {
+      await this.clearBoxOperationPending(box, job)
+      return
+    }
 
-    try {
-      const box = await this.boxRepository.findOne({ where: { id: boxId }, cache: false })
-      if (!box || box.runnerId !== job.runnerId) {
-        this.logger.warn(`Box ${boxId} not found or runner mismatch for RESIZE_BOX job ${job.id}`)
-        return
-      }
+    const metadata = job.getResultMetadata() ?? {}
+    const payload = job.getPayload<{ cpus?: number; memoryMib?: number; diskSizeGb?: number }>() ?? {}
+    const nextCpu = typeof metadata.cpus === 'number' ? metadata.cpus : payload.cpus
+    const nextMemoryMib = typeof metadata.memory_mib === 'number' ? metadata.memory_mib : payload.memoryMib
+    const nextDisk = typeof metadata.disk_size_gb === 'number' ? metadata.disk_size_gb : payload.diskSizeGb
 
-      const metadata = job.getResultMetadata() ?? {}
-      const payload =
-        job.status === JobStatus.FAILED
-          ? {}
-          : (job.getPayload<{ cpus?: number; memoryMib?: number; diskSizeGb?: number }>() ?? {})
-      const nextCpu = typeof metadata.cpus === 'number' ? metadata.cpus : payload.cpus
-      const nextMemoryMib = typeof metadata.memory_mib === 'number' ? metadata.memory_mib : payload.memoryMib
-      const nextDisk = typeof metadata.disk_size_gb === 'number' ? metadata.disk_size_gb : payload.diskSizeGb
+    const specUpdate: Partial<Box> = {}
+    if (nextCpu !== undefined && Math.abs(nextCpu - box.cpu) >= 1e-6) specUpdate.cpu = nextCpu
+    if (nextMemoryMib !== undefined && nextMemoryMib !== memoryMibOf(box)) {
+      specUpdate.memoryMib = nextMemoryMib
+      specUpdate.mem = Math.max(1, Math.round(nextMemoryMib / 1024))
+    }
+    if (nextDisk !== undefined && nextDisk !== box.disk) specUpdate.disk = nextDisk
 
-      const specUpdate: Partial<Box> = {}
-      let changed = false
-      if (nextCpu !== undefined && Math.abs(nextCpu - box.cpu) >= 1e-6) {
-        specUpdate.cpu = nextCpu
-        changed = true
-      }
-      if (nextMemoryMib !== undefined && nextMemoryMib !== memoryMibOf(box)) {
-        specUpdate.memoryMib = nextMemoryMib
-        specUpdate.mem = Math.max(1, Math.round(nextMemoryMib / 1024))
-        changed = true
-      }
-      if (nextDisk !== undefined && nextDisk !== box.disk) {
-        specUpdate.disk = nextDisk
-        changed = true
-      }
-
-      const updated = await this.clearBoxOperationPending(box, job, specUpdate)
-      if (updated && changed) {
-        const effectiveAt = typeof metadata.effective_at === 'string' ? new Date(metadata.effective_at) : undefined
-        this.eventEmitter?.emit(BoxEvents.RESOURCES_UPDATED, new BoxResourcesUpdatedEvent(updated, effectiveAt))
-      }
-    } catch (error) {
-      this.logger.error(`Error handling RESIZE_BOX job completion for box ${boxId}:`, error)
+    const cleared = await this.clearBoxOperationPending(box, job, specUpdate)
+    if (cleared && Object.keys(specUpdate).length > 0) {
+      Object.assign(box, specUpdate, { pending: false })
+      const effectiveAt = typeof metadata.effective_at === 'string' ? new Date(metadata.effective_at) : undefined
+      this.eventEmitter?.emit(BoxEvents.RESOURCES_UPDATED, new BoxResourcesUpdatedEvent(box, effectiveAt))
     }
   }
 
   private async handleMountVolumeJobCompletion(job: Job): Promise<void> {
-    const boxId = job.resourceId
-    if (!boxId) return
+    const box = job.resourceId
+      ? await this.boxRepository.findOne({ where: { id: job.resourceId }, cache: false })
+      : null
+    if (!box || box.runnerId !== job.runnerId) return
 
-    try {
-      const box = await this.boxRepository.findOne({ where: { id: boxId }, cache: false })
-      if (!box || box.runnerId !== job.runnerId) {
-        this.logger.warn(`Box ${boxId} not found or runner mismatch for MOUNT_VOLUME job ${job.id}`)
-        return
-      }
-
-      const payload = job.getPayload<BoxVolume>()
-      if (job.status === JobStatus.FAILED) {
-        const metadata = job.getResultMetadata() ?? {}
-        if (metadata.retained === true && payload?.volumeId && payload?.mountPath) {
-          const retainedEntry: BoxVolume = {
-            volumeId: payload.volumeId,
-            mountPath: payload.mountPath,
-            ...(payload.subpath ? { subpath: payload.subpath } : {}),
-            ...(payload.readOnly !== undefined ? { readOnly: payload.readOnly } : {}),
-            ...(payload.filestore?.instance
-              ? { filestore: { instance: payload.filestore.instance } as BoxVolume['filestore'] }
-              : {}),
-            mountState: 'preparing',
-          }
-          const nextVolumes = [
-            ...(box.volumes ?? []).filter((v) => v.mountPath !== retainedEntry.mountPath),
-            retainedEntry,
-          ]
-          await this.clearBoxOperationPending(box, job, { volumes: nextVolumes })
-          return
-        }
-        await this.clearBoxOperationPending(box, job)
-        return
-      }
-
-      if (!payload?.volumeId || !payload?.mountPath) {
-        await this.clearBoxOperationPending(box, job)
-        return
-      }
-
-      const entry: BoxVolume = {
-        volumeId: payload.volumeId,
-        mountPath: payload.mountPath,
-        ...(payload.subpath ? { subpath: payload.subpath } : {}),
-        ...(payload.readOnly !== undefined ? { readOnly: payload.readOnly } : {}),
-        ...(payload.filestore?.instance
-          ? { filestore: { instance: payload.filestore.instance } as BoxVolume['filestore'] }
-          : {}),
-      }
-      const nextVolumes = [...(box.volumes ?? []).filter((v) => v.mountPath !== entry.mountPath), entry]
-      await this.clearBoxOperationPending(box, job, { volumes: nextVolumes })
-    } catch (error) {
-      this.logger.error(`Error handling MOUNT_VOLUME job completion for box ${boxId}:`, error)
+    const payload = job.status === JobStatus.COMPLETED ? job.getPayload<BoxVolume>() : null
+    if (!payload?.volumeId || !payload?.mountPath) {
+      await this.clearBoxOperationPending(box, job)
+      return
     }
+
+    const entry: BoxVolume = {
+      volumeId: payload.volumeId,
+      mountPath: payload.mountPath,
+      ...(payload.subpath ? { subpath: payload.subpath } : {}),
+      ...(payload.readOnly !== undefined ? { readOnly: payload.readOnly } : {}),
+      ...(payload.filestore?.instance
+        ? { filestore: { instance: payload.filestore.instance } as BoxVolume['filestore'] }
+        : {}),
+    }
+    const nextVolumes = [...(box.volumes ?? []).filter((v) => v.mountPath !== entry.mountPath), entry]
+    await this.clearBoxOperationPending(box, job, { volumes: nextVolumes })
   }
 
   private async handleUnmountVolumeJobCompletion(job: Job): Promise<void> {
-    const boxId = job.resourceId
-    if (!boxId) return
+    const box = job.resourceId
+      ? await this.boxRepository.findOne({ where: { id: job.resourceId }, cache: false })
+      : null
+    if (!box || box.runnerId !== job.runnerId) return
 
-    try {
-      const box = await this.boxRepository.findOne({ where: { id: boxId }, cache: false })
-      if (!box || box.runnerId !== job.runnerId) {
-        this.logger.warn(`Box ${boxId} not found or runner mismatch for UNMOUNT_VOLUME job ${job.id}`)
-        return
-      }
-
-      if (job.status === JobStatus.FAILED) {
-        await this.clearBoxOperationPending(box, job)
-        return
-      }
-
-      const payload = job.getPayload<{ mountPath?: string }>()
-      if (!payload?.mountPath) {
-        await this.clearBoxOperationPending(box, job)
-        return
-      }
-
-      const nextVolumes = (box.volumes ?? []).filter((v) => v.mountPath !== payload.mountPath)
-      await this.clearBoxOperationPending(box, job, { volumes: nextVolumes })
-    } catch (error) {
-      this.logger.error(`Error handling UNMOUNT_VOLUME job completion for box ${boxId}:`, error)
+    const payload = job.status === JobStatus.COMPLETED ? job.getPayload<{ mountPath?: string }>() : null
+    if (!payload?.mountPath) {
+      await this.clearBoxOperationPending(box, job)
+      return
     }
+
+    const nextVolumes = (box.volumes ?? []).filter((v) => v.mountPath !== payload.mountPath)
+    await this.clearBoxOperationPending(box, job, { volumes: nextVolumes })
   }
 }

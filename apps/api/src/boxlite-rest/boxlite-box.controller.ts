@@ -833,7 +833,7 @@ export class BoxliteBoxController {
     @AuthContext() authContext: OrganizationAuthContext,
     @Param('boxId') boxId: string,
     @Query() query: MountTargetQueryDto,
-  ): Promise<MountInfoDto> {
+  ): Promise<MountInfoDto | null> {
     return this.requireRuntimeOperations().getMount(boxId, authContext.organizationId, query.target)
   }
 

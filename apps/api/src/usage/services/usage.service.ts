@@ -240,18 +240,6 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
     )
   }
 
-  private readonly lastAppliedResourceEventVersion = new Map<string, number>()
-
-  private recordAppliedResourceEventVersion(boxId: string, version: number): void {
-    if (this.lastAppliedResourceEventVersion.size >= 10_000 && !this.lastAppliedResourceEventVersion.has(boxId)) {
-      const oldest = this.lastAppliedResourceEventVersion.keys().next().value
-      if (oldest !== undefined) {
-        this.lastAppliedResourceEventVersion.delete(oldest)
-      }
-    }
-    this.lastAppliedResourceEventVersion.set(boxId, version)
-  }
-
   @OnEvent(BoxEvents.RESOURCES_UPDATED)
   @TrackJobExecution()
   async handleBoxResourcesUpdate(event: BoxResourcesUpdatedEvent) {
@@ -262,54 +250,24 @@ export class UsageService implements TrackableJobExecutions, OnApplicationShutdo
       async (signal) => {
         signal.throwIfAborted()
         const expected = expectedOpenPeriod(event.box)
-        if (expected === null) {
-          return
-        }
+        if (expected === null) return
 
-        const currentBox = await this.boxRepository.findOne({ where: { id: event.box.id } })
+        const open = await this.boxUsagePeriodRepository.findOne({ where: { boxId: event.box.id, endAt: IsNull() } })
         signal.throwIfAborted()
-        if (!currentBox || expectedOpenPeriod(currentBox) === null) {
-          return
-        }
-
-        const validEffectiveAt =
-          event.effectiveAt && !Number.isNaN(event.effectiveAt.getTime()) ? event.effectiveAt : undefined
-        const boxUpdatedAtMs = event.box.updatedAt ? new Date(event.box.updatedAt).getTime() : Number.NaN
-        const eventVersion = !Number.isNaN(boxUpdatedAtMs) ? boxUpdatedAtMs : validEffectiveAt?.getTime()
-        const lastVersion = this.lastAppliedResourceEventVersion.get(event.box.id)
-        if (eventVersion !== undefined && lastVersion !== undefined && eventVersion < lastVersion) {
-          return
-        }
-
-        const open = await this.boxUsagePeriodRepository.findOne({
-          where: { boxId: event.box.id, endAt: IsNull() },
-        })
-        signal.throwIfAborted()
-        if (open && sameShape(open, expected)) {
-          if (eventVersion !== undefined) {
-            this.recordAppliedResourceEventVersion(event.box.id, eventVersion)
-          }
-          return
-        }
+        if (open && sameShape(open, expected)) return
 
         const now = new Date()
-        const transitionAt =
-          validEffectiveAt && validEffectiveAt <= now && (!open || validEffectiveAt >= open.startAt)
-            ? validEffectiveAt
+        const effectiveAt =
+          event.effectiveAt && !Number.isNaN(event.effectiveAt.getTime()) && event.effectiveAt <= now
+            ? event.effectiveAt
             : now
+        const transitionAt = open && effectiveAt < open.startAt ? now : effectiveAt
 
-        await this.boxUsagePeriodRepository.manager.transaction(async (transactionalEntityManager) => {
+        await this.boxUsagePeriodRepository.manager.transaction(async (em) => {
           signal.throwIfAborted()
-          if (open) {
-            await this.closeUsagePeriod(event.box.id, transactionalEntityManager, transitionAt)
-            signal.throwIfAborted()
-          }
-          await this.createUsagePeriod(event.box, expected, transactionalEntityManager, transitionAt)
-          signal.throwIfAborted()
+          if (open) await this.closeUsagePeriod(event.box.id, em, transitionAt)
+          await this.createUsagePeriod(event.box, expected, em, transitionAt)
         })
-        if (eventVersion !== undefined) {
-          this.recordAppliedResourceEventVersion(event.box.id, eventVersion)
-        }
       },
       `box ${event.box.id}`,
     )

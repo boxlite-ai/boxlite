@@ -770,7 +770,7 @@ paths:
             schema:
               $ref: "#/components/schemas/MountRequest"
       responses:
-        "200":
+        "201":
           description: Mount added or configured
           content:
             application/json:
@@ -4952,7 +4952,7 @@ components:
           description: Target CPU cores (including fractional values)
         memory_mib:
           type: integer
-          minimum: 1
+          minimum: 128
           description: Target total VM memory in MiB
         disk_size_gb:
           type: integer
@@ -4971,7 +4971,7 @@ components:
           description: Current virtual root disk capacity in GiB
         memory_mib:
           type: integer
-          minimum: 1
+          minimum: 128
           description: Effective VM memory in MiB
         cpus:
           type: number

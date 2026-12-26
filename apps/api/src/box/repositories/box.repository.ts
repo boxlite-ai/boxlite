@@ -119,19 +119,6 @@ const RETURNING_COLUMN_RENAMES: Record<string, string> = {
   environment_id: 'environmentId',
 }
 
-/** Copy a RETURNING row with the box table's renamed columns mapped back to
- * their entity property names, so hydration cannot silently drop them. */
-export function mapBoxReturningColumns(row: Record<string, unknown>): Record<string, unknown> {
-  const mapped = { ...row }
-  for (const [column, property] of Object.entries(RETURNING_COLUMN_RENAMES)) {
-    if (column in mapped) {
-      mapped[property] = mapped[column]
-      delete mapped[column]
-    }
-  }
-  return mapped
-}
-
 // The fields of a Box before a write that decide its organization's activity.
 type OrganizationActivitySource = Pick<Box, 'organizationId' | 'state' | 'desiredState' | 'createdAt'>
 type OrganizationActivity = { createdAt: Date | null; modifiedAt: Date | null }
@@ -1611,7 +1598,14 @@ export class BoxRepository extends BaseRepository<Box> implements OnModuleDestro
    * RETURNING_COLUMN_RENAMES) mapped back to their property names, so entity
    * hydration cannot silently drop them. */
   private mapRenamedReturningColumns(row: Record<string, unknown>): Record<string, unknown> {
-    return mapBoxReturningColumns(row)
+    const mapped = { ...row }
+    for (const [column, property] of Object.entries(RETURNING_COLUMN_RENAMES)) {
+      if (column in mapped) {
+        mapped[property] = mapped[column]
+        delete mapped[column]
+      }
+    }
+    return mapped
   }
 
   private async updateWithLastActivity(

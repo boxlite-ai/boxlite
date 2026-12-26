@@ -36,11 +36,7 @@ import { Redis } from 'ioredis'
 import { Cron, CronExpression } from '@nestjs/schedule'
 import { JobStateHandlerService } from './job-state-handler.service'
 import { requiresVolumeMountOptions, VOLUME_MOUNT_OPTIONS_CAPABILITY } from '../utils/runner-volume-mount-options'
-import {
-  BOX_OPERATION_JOB_TYPES,
-  isBoxOperationJobType,
-  requiredBoxOperationCapability,
-} from '../utils/runner-box-operations'
+import { isBoxOperationJobType, requiredBoxOperationCapability } from '../utils/runner-box-operations'
 import { propagation, context as otelContext, ROOT_CONTEXT } from '@opentelemetry/api'
 import { PaginatedList } from '../../common/interfaces/paginated-list.interface'
 import { DEFAULT_STALE_TIMEOUT_MINUTES, STALE_JOB_ERROR_REASON } from '../constants/box.constants'
@@ -53,10 +49,7 @@ const REDIS_BLOCKING_COMMAND_TIMEOUT_BUFFER_MS = 3_000
 
 function canExpire(job: Job, threshold: Date): boolean {
   if (job.updatedAt >= threshold) return false
-  return (
-    job.status === JobStatus.IN_PROGRESS ||
-    (job.status === JobStatus.PENDING && (hasExtendedOutbound(job) || isBoxOperationJobType(job.type)))
-  )
+  return job.status === JobStatus.IN_PROGRESS || (job.status === JobStatus.PENDING && hasExtendedOutbound(job))
 }
 
 function extendedStart(job: Job): boolean {
@@ -935,7 +928,9 @@ export class JobService implements OnModuleDestroy {
       if (status !== JobStatus.COMPLETED && status !== JobStatus.FAILED) continue
       const previousStatus = previousStatusById.get(jobId)
       const exemptFromSameStatusGate =
-        updatedJob.type === JobType.CREATE_BOX || updatedJob.type === JobType.EXPORT_CHECKPOINT
+        updatedJob.type === JobType.CREATE_BOX ||
+        updatedJob.type === JobType.EXPORT_CHECKPOINT ||
+        isBoxOperationJobType(updatedJob.type)
       if (previousStatus === status && !exemptFromSameStatusGate) {
         continue
       }
@@ -1276,95 +1271,38 @@ export class JobService implements OnModuleDestroy {
         take: 500,
       })
       const pending = await this.jobRepository.find({
-        where: [
-          {
-            status: JobStatus.PENDING,
-            payload: Raw(() => extendedOutboundSql('"payload"')),
-            updatedAt: LessThan(threshold),
-          },
-          {
-            status: JobStatus.PENDING,
-            type: In([...BOX_OPERATION_JOB_TYPES]),
-            updatedAt: LessThan(threshold),
-          },
-        ],
+        where: {
+          status: JobStatus.PENDING,
+          payload: Raw(() => extendedOutboundSql('"payload"')),
+          updatedAt: LessThan(threshold),
+        },
         order: { updatedAt: 'ASC', id: 'ASC' },
         take: 500,
       })
       staleJobs.push(...pending)
 
-      if (staleJobs.length > 0) {
-        this.logger.warn(
-          `Found ${staleJobs.length} stale jobs for timeout ${DEFAULT_STALE_TIMEOUT_MINUTES}m, marking as failed`,
-        )
+      if (staleJobs.length === 0) {
+        return
+      }
 
-        for (const job of staleJobs) {
-          try {
-            if (extendedStart(job)) await this.expireStartup(job, threshold)
-            else await this.updateJobStatus(job.id, JobStatus.FAILED, STALE_JOB_ERROR_REASON, undefined, threshold)
+      this.logger.warn(
+        `Found ${staleJobs.length} stale jobs for timeout ${DEFAULT_STALE_TIMEOUT_MINUTES}m, marking as failed`,
+      )
 
-            this.logger.warn(
-              `Marked job ${job.id} (type: ${job.type}, resource: ${job.resourceType} ${job.resourceId}) as failed due to timeout`,
-            )
-          } catch (error) {
-            this.logger.error(`Error marking job ${job.id} as failed: ${error.message}`, error.stack)
-          }
+      for (const job of staleJobs) {
+        try {
+          if (extendedStart(job)) await this.expireStartup(job, threshold)
+          else await this.updateJobStatus(job.id, JobStatus.FAILED, STALE_JOB_ERROR_REASON, undefined, threshold)
+
+          this.logger.warn(
+            `Marked job ${job.id} (type: ${job.type}, resource: ${job.resourceType} ${job.resourceId}) as failed due to timeout`,
+          )
+        } catch (error) {
+          this.logger.error(`Error marking job ${job.id} as failed: ${error.message}`, error.stack)
         }
       }
-
-      await this.retryUnsettledBoxOperationJobs()
     } catch (error) {
       this.logger.error(`Error handling stale jobs: ${error.message}`, error.stack)
-    }
-  }
-
-  /**
-   * Replays completion settlement for terminal box-operation jobs whose initial
-   * fire-and-forget handler failed transiently and left `box.pending = true`.
-   */
-  private async retryUnsettledBoxOperationJobs(): Promise<void> {
-    if (typeof this.jobRepository.query !== 'function') {
-      return
-    }
-    const settledBefore = new Date(Date.now() - 15_000)
-    const rows = (await this.jobRepository.query(
-      `SELECT * FROM (
-         SELECT DISTINCT ON (j."resourceId") j.*
-         FROM job j
-         INNER JOIN box b ON b.id::text = j."resourceId"
-         WHERE j."resourceType" = $1
-           AND j.type = ANY($2)
-           AND j.status = ANY($3)
-           AND j."runnerId" = b."runnerId"::text
-           AND j."completedAt" IS NOT NULL
-           AND b.pending = true
-           AND b.state::text = b."desiredState"::text
-           AND NOT EXISTS (
-             SELECT 1 FROM job a
-             WHERE a."resourceId" = b.id::text
-               AND a."resourceType" = $1
-               AND a.status = ANY($5)
-           )
-         ORDER BY j."resourceId", j."completedAt" DESC, j."createdAt" DESC
-       ) latest
-       WHERE latest."completedAt" < $4
-       LIMIT 500`,
-      [
-        ResourceType.BOX,
-        [...BOX_OPERATION_JOB_TYPES],
-        [JobStatus.COMPLETED, JobStatus.FAILED],
-        settledBefore,
-        [JobStatus.PENDING, JobStatus.IN_PROGRESS],
-      ],
-    )) as Job[]
-
-    for (const row of rows ?? []) {
-      const job = Object.assign(Object.create(Job.prototype) as Job, row)
-      try {
-        await this.jobStateHandlerService.handleJobCompletion(job)
-      } catch (error) {
-        this.logger.error(`Error retrying settlement for job ${job.id}: ${error.message}`, error.stack)
-      }
     }
   }
 

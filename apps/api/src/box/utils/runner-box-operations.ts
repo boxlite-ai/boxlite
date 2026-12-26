@@ -8,7 +8,6 @@ import type { Runner } from '../entities/runner.entity'
 
 export const BOX_RESIZE_CAPABILITY = 'box-resize'
 export const RUNTIME_MOUNTS_CAPABILITY = 'runtime-mounts'
-export const BOX_OPERATION_JOB_TYPES = [JobType.RESIZE_BOX, JobType.MOUNT_VOLUME, JobType.UNMOUNT_VOLUME] as const
 
 export function runnerSupportsBoxResize(runner: Pick<Runner, 'capabilities'> | null | undefined): boolean {
   return runner?.capabilities?.includes(BOX_RESIZE_CAPABILITY) === true
