@@ -65,6 +65,17 @@ func TestDataDiskRefHomeGate(t *testing.T) {
 		}
 	})
 
+	t.Run("the same service follows mount and unmount between heartbeats", func(t *testing.T) {
+		missing := fmt.Errorf("device not mounted")
+		state := missing
+		s := newService(func(string, string) error { return state })
+		for _, state = range []error{missing, nil, missing} {
+			if advertised(s) != (state == nil) {
+				t.Fatalf("unexpected disk identity for mount check result %v", state)
+			}
+		}
+	})
+
 	t.Run("complete environment without a carrying device omits the ref (legacy host)", func(t *testing.T) {
 		s := newService(func(string, string) error {
 			return fmt.Errorf("data disk device not found: /dev/disk/by-id/google-boxlite-data")

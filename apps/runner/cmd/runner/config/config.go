@@ -70,8 +70,8 @@ type Config struct {
 	RegistryProxyUsername              string        `envconfig:"REGISTRY_PROXY_USERNAME"`
 	RegistryProxyPassword              string        `envconfig:"REGISTRY_PROXY_PASSWORD"`
 	// Data disk identity injected by infra on GCP hosts (hyperdisk LLD §4.2).
-	// When all three are set, the healthcheck reports them as a dataDiskRef;
-	// if any is missing, the ref is omitted entirely.
+	// The healthcheck reports dataDiskRef only when all three values are set
+	// and the data device backs the BoxLite home directory.
 	GCPProjectID string `envconfig:"GCP_PROJECT_ID"`
 	GCPZone      string `envconfig:"GCP_ZONE"`
 	// RunnerDataDiskName is the GCP disk resource name (the name part of

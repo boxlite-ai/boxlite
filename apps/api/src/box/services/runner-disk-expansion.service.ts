@@ -744,10 +744,13 @@ export class RunnerDiskExpansionService {
     try {
       snapshot = await raceDeadline(this.gcpDiskClient.getDisk(ref))
     } catch (e) {
-      this.logger.warn(`Runner ${runner.id} device size read failed, skipping expansion this round: ${errorMessage(e)}`, {
-        ...expansionLogBase(runner, ref),
-        'disk.expansion_result': 'device_read_failed',
-      })
+      this.logger.warn(
+        `Runner ${runner.id} device size read failed, skipping expansion this round: ${errorMessage(e)}`,
+        {
+          ...expansionLogBase(runner, ref),
+          'disk.expansion_result': 'device_read_failed',
+        },
+      )
       return null
     }
     const sizeGb = Number(snapshot.sizeGb)

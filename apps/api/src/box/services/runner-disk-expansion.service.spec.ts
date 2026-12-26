@@ -142,10 +142,6 @@ function makeService(opts: {
       ? jest.fn(() => new Promise<never>(() => {}))
       : opts.getDiskError
         ? jest.fn(() => Promise.reject(opts.getDiskError))
-        // A real disks.get always carries the device size, and the size
-        // check reads it every round: the default snapshot matches the
-        // default runner's 200 GiB disk. Tests that exercise the missing
-        // size pass diskSnapshot: {} explicitly.
         : jest.fn(async () => opts.diskSnapshot ?? { sizeGb: '200' }),
     getZoneOperation: jest.fn(async () => opts.zoneOperation ?? { status: 'PENDING' as const }),
   }
