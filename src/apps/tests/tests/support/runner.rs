@@ -2,7 +2,7 @@
 //! Registration, TCP, admission, SQLite and capacity reporting use cp-runner.
 use boxlite_rest::BoxOptions;
 use cp_runner::next::{
-    Evidence, HostSample, Instance, InstanceRuntime, Launch, Observation, RuntimeError,
+    Evidence, HostSample, Instance, InstanceRuntime, Launch, Load, Observation, RuntimeError,
     SampleSource,
 };
 use futures::future::BoxFuture;
@@ -207,18 +207,28 @@ impl InstanceRuntime for MockRuntime {
     }
 }
 
-pub struct Sample;
+pub struct Sample(pub cp_contracts::dispatch::Resources);
 impl SampleSource for Sample {
-    fn read(&self) -> BoxFuture<'_, io::Result<HostSample>> {
-        Box::pin(async {
+    fn load(&self) -> BoxFuture<'_, io::Result<Option<Load>>> {
+        Box::pin(async move {
+            Ok(Some(Load {
+                cpu_milli: self.0.cpu_milli,
+                memory_mib: self.0.mem_mib,
+                usage_cpu_milli: self.0.cpu_milli / 10,
+                usage_mem_mib: self.0.mem_mib * 15 / 100,
+                cpu_util_pct: 10,
+                mem_util_pct: 15,
+            }))
+        })
+    }
+    fn read(&self, _: Load) -> BoxFuture<'_, io::Result<HostSample>> {
+        Box::pin(async move {
             Ok(HostSample {
                 host_overhead_cpu_milli: 500,
                 host_overhead_mem_mib: 512,
-                cpu_util_pct: 10,
-                mem_util_pct: 15,
                 cpu_load_avg: 250,
                 disk_used_bytes: 2 << 30,
-                disk_total_bytes: 8 << 30,
+                disk_total_bytes: self.0.disk_bytes,
                 ..Default::default()
             })
         })

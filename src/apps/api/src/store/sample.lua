@@ -1,10 +1,6 @@
 -- Work only on this host's live, unsampled accepts. A sample covering
 -- the whole journal can drop that index in O(1), even after a long outage.
-local reg, heartbeat, ledger, index = unpack(KEYS)
-local id, process, epoch, stream, region, heartbeat_seq, now = unpack(ARGV)
-now = tonumber(now)
-local i, s, l = read(reg), read(heartbeat), read(ledger)
-local function valid()
+local function valid(i,s,l,index,id,process,epoch,stream,region,heartbeat_seq,now)
     if i.runner_id ~= id or i.runner_process_id ~= process or i.region_id ~= region
         or i.stream_epoch ~= stream or l.ledger_epoch ~= epoch
         or s.heartbeat_seq ~= heartbeat_seq or s.health ~= 'ready'
@@ -12,29 +8,57 @@ local function valid()
         or not matches(s,l,{'runner_id','runner_process_id','region_id','stream_epoch','ledger_epoch'})
         or i.control_rev ~= s.applied_control_rev or uint(i.control_rev) == 0
         or i.last_heartbeat ~= s.heartbeat_seq or uint(i.route_until_ms) <= now then return false end
+    if uint(i.boot_seq) == 0 or i.rpc_version ~= 'dispatch-v1'
+        or not i.binary_digest or not i.image_digest then return false end
+    local supported = false
+    for _,name in ipairs(cjson.decode(i.supported_wire_formats)) do
+        if name == 'prost-v1' then supported = true end
+    end
+    if not supported then return false end
     local at, expiry = uint(s.heartbeat_at_ms), uint(s.heartbeat_valid_until_ms)
-    if at > now or expiry <= now or expiry > at + 60000 or uint(i.route_until_ms) > expiry
+    if at > now or expiry <= now or expiry > at + 60000 or uint(i.route_until_ms) ~= expiry
         or s.snapshot_seq ~= s.heartbeat_seq or s.snapshot_at_ms ~= s.heartbeat_at_ms
         or s.snapshot_valid_until_ms ~= s.heartbeat_valid_until_ms
-        or uint(s.snapshot_seq) <= uint(l.applied_snapshot_seq or '0')
+        or uint(s.snapshot_seq) < uint(l.applied_snapshot_seq or '0')
+        or (s.accepting_create ~= '0' and s.accepting_create ~= '1')
+        or (s.accepting_start ~= '0' and s.accepting_start ~= '1')
+        or (s.retiring ~= '0' and s.retiring ~= '1') or (s.retired ~= '0' and s.retired ~= '1')
         or uint(s.pending_start_disk_bytes) ~= 0 or uint(s.pending_write_bytes) ~= 0 then return false end
     local cut, through = uint(s.sampled_through), uint(l.applied_through)
+    local event = uint(s.event_seq)
     if cut > through or cut < uint(l.sampled_through or l.previous_cut or '0')
-        or cut > uint(s.event_seq) or uint(s.acked_seq) > uint(s.event_seq)
+        or cut > event or uint(s.acked_seq) > event or uint(s.pending_exec_events) > 4294967295
         or uint(s.acked_seq) > through or redis.call('hlen',index) ~= uint(l.uncovered_count)
     then return false end
     for _,d in ipairs(dims) do
         uint(s['usage_'..d])
         uint(s['pending_start_'..d])
+        if d ~= 'disk_bytes' then
+            uint(s['host_overhead_'..d])
+            uint(s['reserved_'..d])
+        end
         local allocated = uint(s['allocated_'..d])
-        if uint(i['physical_'..d]) ~= uint(s['physical_'..d])
-            or (cut == through and allocated ~= uint(l['allocated_'..d])) then return false end
+        -- The Runner reads allocation at event_seq, possibly after the load
+        -- measurement. Only matching journal positions can be compared.
+        local physical = uint(s['physical_'..d])
+        if physical == 0 or (d ~= 'disk_bytes' and (uint(i['physical_'..d]) ~= physical
+            or (event == through and allocated ~= uint(l['allocated_'..d])))) then return false end
     end
     return true
 end
 
-local function plan()
-    if not valid() then return nil end
+local function plan(i,s,l,index,id,process,epoch,stream,region,seq,now,policy)
+    if not valid(i,s,l,index,id,process,epoch,stream,region,seq,now) then return nil end
+    if s.snapshot_seq == l.applied_snapshot_seq then
+        -- A bind can see a sample already adopted by a peer.
+        if s.sampled_through ~= l.sampled_through or s.physical_disk_bytes ~= i.physical_disk_bytes
+            or uint(l.held_estimate_cpu_milli) ~= uint(l.held_cpu_milli) + uint(l.uncovered_cpu_milli)
+            or uint(l.held_estimate_mem_mib) ~= uint(l.held_mem_mib) + uint(l.uncovered_mem_mib)
+            or uint(l.held_estimate_disk_bytes) ~= 0 then
+            return nil
+        end
+        return true
+    end
     local cut, through = uint(s.sampled_through), uint(l.applied_through)
     local old = uint(l.sampled_through or l.previous_cut or '0')
     local remove, cpu, mem = {}, uint(l.uncovered_cpu_milli), uint(l.uncovered_mem_mib)
@@ -56,22 +80,31 @@ local function plan()
         end
         if sum_cpu ~= uint(l.uncovered_cpu_milli) or sum_mem ~= uint(l.uncovered_mem_mib) then return nil end
     end
-    return {
+    local updates = {
         applied_snapshot_seq=s.snapshot_seq, sampled_through=s.sampled_through,
         uncovered_count=decimal(exact and 0 or uint(l.uncovered_count)-#remove),
         uncovered_cpu_milli=decimal(cpu), uncovered_mem_mib=decimal(mem),
         held_estimate_cpu_milli=decimal(uint(l.held_cpu_milli)+cpu),
         held_estimate_mem_mib=decimal(uint(l.held_mem_mib)+mem),
         held_estimate_disk_bytes='0', revision=decimal(uint(l.revision)+1)
-    }, remove, exact
+    }
+    if not l.policy_version and policy ~= '' then updates.policy_version = policy end
+    return updates, remove, exact
 end
 
--- Validate all numbers before mutating either hash. A malformed sample
--- cannot invalidate unrelated candidates or acknowledge a journal event.
-local ok, updates, remove, exact = pcall(plan)
-if not ok or not updates then return false end
-if exact then redis.call('unlink',index)
-else for _,origin in ipairs(remove) do redis.call('hdel',index,origin) end end
-redis.call('hdel',ledger,'previous_cut')
-write(ledger,updates)
-return redis.call('hgetall',ledger)
+-- The replica and the final reservation use the same host-slot checks.
+-- A malformed sample cannot mutate the ledger or acknowledge a journal event.
+local function adopt(reg,hb,ledger,index,id,process,epoch,stream,region,seq,now,policy)
+    local i, s, l = read(reg), read(hb), read(ledger)
+    local clock = redis.call('time')
+    local at = math.max(tonumber(now), clock[1]*1000 + math.floor(clock[2]/1000))
+    local ok, updates, remove, exact = pcall(plan,i,s,l,index,id,process,epoch,stream,region,seq,at,policy)
+    if not ok or not updates then return false end
+    if updates == true then return true end
+    if exact then redis.call('unlink',index)
+    else for _,origin in ipairs(remove) do redis.call('hdel',index,origin) end end
+    redis.call('hdel',ledger,'previous_cut')
+    redis.call('hset',reg,'physical_disk_bytes',s.physical_disk_bytes)
+    write(ledger,updates)
+    return true
+end

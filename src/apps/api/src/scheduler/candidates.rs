@@ -7,10 +7,12 @@ use crate::{
     },
 };
 use cp_contracts::{
-    redis::Fields,
+    redis::{
+        Fields, HashRecord,
+        native::{RunnerInfo, RunnerLedger, RunnerSnapshot},
+    },
     types::{MAX_LUA, Resources},
 };
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -18,6 +20,7 @@ use uuid::Uuid;
 pub(super) struct Candidate {
     target: Target,
     sampled: u64,
+    expires: u64,
     create: bool,
     start: bool,
     physical: Resources,
@@ -35,87 +38,84 @@ impl Candidate {
         let hb = &s.sample;
         let reg = &s.registration;
         let host = s.host;
-        if reg.get("last_heartbeat")? != hb.get("heartbeat_seq")?
-            || field(reg, "route_until_ms")? != field(hb, "heartbeat_ts")? + 60_000
-            || reg.get("tag")? != "default"
-            || host.control.draining
+        let info = RunnerInfo::read(reg).ok()?;
+        info.check_identity(&info.project_id, &info.region_id)
+            .ok()?;
+        let sample = RunnerSnapshot::read(hb).ok()?;
+        let ledger = RunnerLedger::read(&s.ledger).ok()?;
+        let at = now();
+        if !info.sample_matches(&sample, &ledger, at)
+            || field(reg, "last_heartbeat")? != sample.heartbeat_seq
+            || info.route_until_ms != sample.heartbeat_valid_until_ms
+            || info.route_until_ms <= at
+            || info.tag != "default"
+            || info.draining
             || host.control.retiring
-            || hb.get("runner_id")? != &host.id
-            || hb.get("runner_process_id")? != &host.process
-            || hb.get("region_id")? != reg.get("region_id")?
+            || sample.retiring
+            || sample.retired
             || hb.get("capabilities")? != reg.get("capabilities")?
-            || field(hb, "stream_epoch")? != host.position.stream_epoch
             || field(hb, "draining")? != 0
-            || field(hb, "retiring")? != 0
-            || field(hb, "acked_seq")? > host.position.acked_seq
+            || sample.pending_write_bytes != 0
         {
             return None;
         }
-        let health: Vec<Value> = serde_json::from_str(hb.get("service_health")?).ok()?;
-        if !["runtime", "disk"].iter().all(|name| {
-            health
-                .iter()
-                .any(|v| v["service_name"] == *name && v["healthy"] == true)
-        }) {
-            return None;
-        }
-        let budget = |dimension: &str, bps: u32| {
-            let physical = format!("physical_{dimension}");
-            let total = field(reg, &physical)?;
-            if field(hb, &physical)? != total {
-                return None;
-            }
-            let net = total
-                .saturating_sub(field(hb, &format!("reserved_{dimension}"))?)
-                .saturating_sub(field(hb, &format!("host_overhead_{dimension}"))?);
+        // Startup estimates belong to the physical sample. The logical
+        // budget includes the same work exactly once, as held or allocated.
+        let budget = |total: u64, reserved, overhead, allocated: u64, held, bps: u32| {
+            let net = total.saturating_sub(reserved).saturating_sub(overhead);
             let limit = u128::from(net) * u128::from(bps) / 10_000;
             if limit > u128::from(MAX_LUA) {
                 return None;
             }
             let limit = limit as u64;
-            let used = field(&s.ledger, &format!("allocated_{dimension}"))?
-                + field(&s.ledger, &format!("held_{dimension}"))?;
+            let used = allocated.checked_add(held)?;
             Some((
-                total,
                 limit.saturating_sub(used),
                 used as f64 / limit.max(1) as f64,
             ))
         };
-        let (cpu, free_cpu, cpu_usage) = budget("cpu_milli", overcommit.cpu_bps)?;
-        let (mem, free_mem, mem_usage) = budget("mem_mib", overcommit.memory_bps)?;
-        let disk = field(hb, "disk_total_bytes")?;
-        if disk == 0 {
-            return None;
-        }
+        let (free_cpu, cpu_usage) = budget(
+            info.physical.cpu_milli,
+            sample.reserved.cpu_milli,
+            sample.host_overhead.cpu_milli,
+            ledger.allocated.cpu_milli,
+            ledger.held.cpu_milli,
+            overcommit.cpu_bps,
+        )?;
+        let (free_mem, mem_usage) = budget(
+            info.physical.memory_mib,
+            sample.reserved.memory_mib,
+            sample.host_overhead.memory_mib,
+            ledger.allocated.memory_mib,
+            ledger.held.memory_mib,
+            overcommit.memory_bps,
+        )?;
         let pressure = Pressure {
-            cpu: field(hb, "cpu_util_pct")? as f64 / 100.,
-            memory: field(hb, "mem_util_pct")? as f64 / 100.,
-            disk: field(hb, "disk_used_bytes")? as f64 / disk as f64,
+            cpu: sample.usage.cpu_milli as f64 / info.physical.cpu_milli as f64,
+            memory: sample.usage.memory_mib as f64 / info.physical.memory_mib as f64,
+            disk: sample.usage.disk_bytes as f64 / info.physical.disk_bytes as f64,
             load_per_core: field(hb, "cpu_load_avg")? as f64 / 1000.,
         };
         Some(Self {
-            capabilities: serde_json::from_str(reg.get("capabilities")?).ok()?,
+            capabilities: info.capabilities,
             target: Target {
                 runner: host.id,
                 process: host.process,
                 stream: host.position.stream_epoch,
-                ledger: host.ledger,
+                ledger: host.position.ledger_epoch,
                 acked_before: host.position.acked_seq,
-                revision: field(&s.ledger, "revision")?,
-                heartbeat: field(hb, "heartbeat_seq")?,
-                policy_version: 0,
+                revision: ledger.revision,
+                heartbeat: sample.heartbeat_seq,
+                policy_version: ledger.policy_version,
                 control_rev: host.control.control_version,
                 hold: String::new(),
                 token: String::new(),
             },
-            sampled: field(hb, "heartbeat_ts")?,
-            create: field(hb, "accepting_create")? == 1,
-            start: field(hb, "accepting_start")? == 1,
-            physical: Resources {
-                cpu_milli: cpu,
-                memory_mib: mem,
-                disk_bytes: 0,
-            },
+            sampled: sample.heartbeat_at_ms,
+            expires: info.route_until_ms,
+            create: sample.accepting_create,
+            start: sample.accepting_start,
+            physical: info.physical,
             available: Resources {
                 cpu_milli: free_cpu,
                 memory_mib: free_mem,
@@ -127,7 +127,7 @@ impl Candidate {
 
     fn fits(&self, need: Resources, at: u64) -> bool {
         self.sampled <= at
-            && at - self.sampled < 60_000
+            && at < self.expires
             && self.physical.cpu_milli > need.cpu_milli
             && self.physical.memory_mib > need.memory_mib
             && self.available.cpu_milli >= need.cpu_milli
@@ -153,6 +153,7 @@ pub(super) fn rank<'a>(
             _ => false,
         };
         if !eligible
+            || policy_version < c.target.policy_version
             || !c.fits(op.amount, at)
             || !op
                 .required_caps
@@ -208,6 +209,7 @@ mod tests {
                 token: String::new(),
             },
             sampled: 10,
+            expires: 60_010,
             create: true,
             start: true,
             score: 80,

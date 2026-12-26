@@ -87,6 +87,10 @@ impl CapacityStore {
         let (code, through): (i32, u64) = db
             .eval(
                 concat!(
+                    include_str!("../backend/core.lua"),
+                    "\n",
+                    include_str!("sample.lua"),
+                    "\n",
                     include_str!("score.lua"),
                     "\n",
                     include_str!("route.lua"),
@@ -98,6 +102,7 @@ impl CapacityStore {
                     db.key(Key::Snapshot(r))?,
                     db.key(Key::Ledger(r))?,
                     self.binding(op)?,
+                    db.key(Key::Uncovered(r))?,
                 ],
                 &[
                     command,
@@ -283,6 +288,8 @@ impl CapacityStore {
                     &stream.to_string(),
                     &epoch.to_string(),
                     &serde_json::to_string(&batch).map_err(|_| INVALID)?,
+                    id,
+                    &db.region,
                 ],
             )
             .await?;
@@ -290,6 +297,7 @@ impl CapacityStore {
             self.runners.notify(id).await;
         }
         Ok(CapacityPosition {
+            ledger_epoch: epoch,
             stream_epoch: stream,
             acked_seq: seq.try_into().map_err(|_| UNKNOWN)?,
         })

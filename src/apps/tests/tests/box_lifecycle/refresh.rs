@@ -15,8 +15,15 @@ enum Change {
     ExpiredRoute,
     LedgerProcess,
     PolicyVersion,
+    MissingPolicy,
+    MissingEncoding,
+    MissingEstimate,
     Draining,
     Unhealthy,
+    ControlLag,
+    LedgerEpoch,
+    SnapshotExpired,
+    CutAhead,
     Overloaded,
     Replaced,
     Expired,
@@ -62,10 +69,32 @@ async fn pre_dispatch_policy_advance_rejects_an_outdated_api() -> Test {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn pre_dispatch_requires_the_registered_wire_format() -> Test {
+    change_before_reservation(Change::MissingEncoding, 503).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn pre_dispatch_requires_the_ledger_policy() -> Test {
+    change_before_reservation(Change::MissingPolicy, 503).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn pre_dispatch_requires_the_complete_sample_estimate() -> Test {
+    change_before_reservation(Change::MissingEstimate, 503).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn an_ineligible_new_heartbeat_prevents_submission() -> Test {
     for change in [
         Change::Draining,
         Change::Unhealthy,
+        Change::ControlLag,
+        Change::LedgerEpoch,
+        Change::SnapshotExpired,
+        Change::CutAhead,
         Change::Overloaded,
         Change::Replaced,
         Change::Expired,
@@ -109,16 +138,49 @@ async fn change_before_reservation(change: Change, expected: u16) -> Test {
                     .await?;
             } else if matches!(change, Change::PolicyVersion) {
                 db.hset::<_, _, _, ()>(&ledger, "policy_version", 9).await?;
-            } else {
-                db.hincr::<_, _, _, ()>(&snapshot, "heartbeat_seq", 1)
+            } else if matches!(change, Change::MissingPolicy) {
+                db.hdel::<_, _, ()>(&ledger, "policy_version").await?;
+            } else if matches!(change, Change::MissingEncoding) {
+                db.hdel::<_, _, ()>(&registration, "supported_wire_formats")
                     .await?;
+            } else if matches!(change, Change::MissingEstimate) {
+                db.hdel::<_, _, ()>(&ledger, "held_estimate_cpu_milli")
+                    .await?;
+            } else {
+                let seq = db.hget::<_, _, u64>(&snapshot, "heartbeat_seq").await? + 1;
+                db.hset_multiple::<_, _, _, ()>(
+                    &snapshot,
+                    &[("heartbeat_seq", seq), ("snapshot_seq", seq)],
+                )
+                .await?;
                 match change {
                     Change::Draining => db.hset::<_, _, _, ()>(&snapshot, "draining", 1).await?,
                     Change::Unhealthy => {
-                        db.hset::<_, _, _, ()>(&snapshot, "service_health", "[]")
+                        db.hset::<_, _, _, ()>(&snapshot, "health", "degraded")
                             .await?
                     }
-                    Change::Expired => db.hset::<_, _, _, ()>(&snapshot, "heartbeat_ts", 0).await?,
+                    Change::ControlLag => {
+                        db.hset::<_, _, _, ()>(&snapshot, "applied_control_rev", 0)
+                            .await?
+                    }
+                    Change::LedgerEpoch => {
+                        db.hset::<_, _, _, ()>(&snapshot, "ledger_epoch", 0).await?
+                    }
+                    Change::SnapshotExpired => {
+                        db.hset::<_, _, _, ()>(&snapshot, "snapshot_valid_until_ms", 1)
+                            .await?
+                    }
+                    Change::CutAhead => {
+                        db.hset_multiple::<_, _, _, ()>(
+                            &snapshot,
+                            &[("sampled_through", 1), ("event_seq", 1)],
+                        )
+                        .await?
+                    }
+                    Change::Expired => {
+                        db.hset::<_, _, _, ()>(&snapshot, "heartbeat_at_ms", 0)
+                            .await?
+                    }
                     Change::Replaced => {
                         db.hset::<_, _, _, ()>(
                             &snapshot,
@@ -140,7 +202,7 @@ async fn change_before_reservation(change: Change, expected: u16) -> Test {
                     Change::Overloaded => {
                         db.hset_multiple::<_, _, _, ()>(
                             &snapshot,
-                            &[("cpu_util_pct", 100), ("mem_util_pct", 100)],
+                            &[("usage_cpu_milli", 2000), ("usage_mem_mib", 4096)],
                         )
                         .await?
                     }

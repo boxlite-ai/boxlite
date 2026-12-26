@@ -4,7 +4,6 @@ local function host_score(cpu, mem, used, total, load, cpu_usage, mem_usage, hol
     if not cpu or not mem or not used or not total or total == 0 or not load or not holds then
         return nil
     end
-    cpu, mem = cpu / 100, mem / 100
     local disk = used / total
     local best, worst = 0, 0
     local function metric(value, weight, ideal, critical)

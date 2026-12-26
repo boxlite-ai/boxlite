@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 fn registration(store: &RunnerStore) -> (RegisterRunnerRequest, VerifiedRunner) {
     let verified = VerifiedRunner {
+        binary_digest: format!("sha256:{}", "c".repeat(64)),
         project_id: "test".into(),
         zone: "local-a".into(),
         vm_instance_id: "778899".into(),
@@ -30,6 +31,10 @@ fn registration(store: &RunnerStore) -> (RegisterRunnerRequest, VerifiedRunner) 
             disk_bytes: 4096,
         }),
         stream_epoch: 1,
+        boot_seq: 4,
+        image_digest: format!("sha256:{}", "a".repeat(64)),
+        binary_digest: verified.binary_digest.clone(),
+        supported_wire_formats: vec!["prost-v1".into()],
         ..Default::default()
     };
     (request, verified)
@@ -168,8 +173,60 @@ async fn registration_must_match_verified_cloud_identity_and_disk() {
     assert_eq!(fields["data_disk_ref"], verified.data_disk_ref);
     assert_eq!(fields["rpc_version"], req.protocol_version);
     assert!(!fields.contains_key("identity_proof"));
-    assert!(!fields.contains_key("boot_seq"));
-    assert!(!fields.contains_key("binary_digest"));
+    assert_eq!(fields["boot_seq"], "4");
+    assert_eq!(fields["binary_digest"], verified.binary_digest);
+    assert_eq!(fields["image_digest"], req.image_digest);
+    assert_eq!(fields["supported_wire_formats"], r#"["prost-v1"]"#);
+    store.cache.db.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Envoy"]
+async fn registration_binds_boot_order_digest_and_wire_format_before_publication() {
+    let store = isolated_store().await;
+    let (request, verified) = registration(&store);
+    let publish = async |req| store.register(req, verified.clone()).await;
+    for invalid in [
+        RegisterRunnerRequest {
+            boot_seq: 0,
+            ..request.clone()
+        },
+        RegisterRunnerRequest {
+            image_digest: String::new(),
+            ..request.clone()
+        },
+        RegisterRunnerRequest {
+            binary_digest: format!("sha256:{}", "b".repeat(64)),
+            ..request.clone()
+        },
+        RegisterRunnerRequest {
+            supported_wire_formats: Vec::new(),
+            ..request.clone()
+        },
+        RegisterRunnerRequest {
+            supported_wire_formats: vec!["unsupported".into()],
+            ..request.clone()
+        },
+    ] {
+        assert!(publish(invalid).await.is_err());
+    }
+    assert!(store.directory().await.unwrap().is_empty());
+    let first = publish(request.clone()).await.unwrap();
+    assert_eq!(publish(request.clone()).await.unwrap(), first);
+    let mut unseen = request.clone();
+    unseen.runner_process_id = Uuid::new_v4().to_string();
+    for seq in [3, 4] {
+        unseen.boot_seq = seq;
+        assert_eq!(publish(unseen.clone()).await.unwrap_err().status, 409);
+    }
+    let mut changed = request.clone();
+    changed.boot_seq += 1;
+    assert_eq!(publish(changed).await.unwrap_err().status, 409);
+    unseen.boot_seq = 6;
+    let next = publish(unseen.clone()).await.unwrap();
+    assert_eq!(next.runner_process_id, unseen.runner_process_id);
+    assert_eq!(next.position, first.position);
+    assert_eq!(publish(request).await.unwrap_err().status, 409);
     store.cache.db.close().await.unwrap();
 }
 
@@ -182,10 +239,24 @@ async fn a_heartbeat_renews_once_and_expiry_requires_reverification() {
     let reg = store.cache.key(Key::Registration(id)).unwrap();
     let heartbeat = store.cache.key(Key::Snapshot(id)).unwrap();
     let beat = async |seq: u64, at: u64, process: &str| {
-        store.cache.eval::<i32>(
-            "return redis.call('hset',KEYS[1],'runner_id',ARGV[1],'runner_process_id',ARGV[2],
-             'region_id','local','stream_epoch','1','heartbeat_seq',ARGV[3],'heartbeat_ts',ARGV[4])",
-            std::slice::from_ref(&heartbeat), &[id,process,&seq.to_string(),&at.to_string()]).await.unwrap();
+        store
+            .cache
+            .eval::<i32>(
+                "return redis.call('hset',KEYS[1],'runner_id',ARGV[1],'runner_process_id',ARGV[2],
+             'region_id','local','stream_epoch','1','ledger_epoch','1',
+             'heartbeat_seq',ARGV[3],'heartbeat_at_ms',ARGV[4],'heartbeat_valid_until_ms',ARGV[5],
+             'snapshot_seq',ARGV[3],'snapshot_at_ms',ARGV[4],'snapshot_valid_until_ms',ARGV[5])",
+                std::slice::from_ref(&heartbeat),
+                &[
+                    id,
+                    process,
+                    &seq.to_string(),
+                    &at.to_string(),
+                    &(at + 60_000).to_string(),
+                ],
+            )
+            .await
+            .unwrap();
     };
     let expiry = async || {
         store
@@ -199,6 +270,24 @@ async fn a_heartbeat_renews_once_and_expiry_requires_reverification() {
     assert!(store.host(id).await.is_err());
     let now = crate::now();
     let process = &req.runner_process_id;
+    // The RPC can wait in a proxy after the API captured its timestamp.
+    // The deadline has passed on the host slot by the time Lua runs.
+    beat(1, now - 65_000, process).await;
+    let delayed: u64 = store
+        .cache
+        .eval(
+            concat!(
+                include_str!("../route.lua"),
+                "\n",
+                "return route(KEYS[1],KEYS[2],ARGV[1],'1',ARGV[2],'local','1',tonumber(ARGV[3]))"
+            ),
+            &[reg.clone(), heartbeat.clone()],
+            &[process, id, &(now - 10_000).to_string()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(delayed, 0, "expired in transit");
+    assert_eq!(expiry().await, 0);
     beat(1, now - 2000, process).await;
     store.snapshots(std::slice::from_ref(id)).await.unwrap();
     assert_eq!(expiry().await, now + 58_000);
@@ -360,5 +449,22 @@ async fn invalid_ledger_revision_cannot_partially_publish_a_control_change() {
         assert_eq!(unchanged["draining"], "0");
         assert!(!unchanged.contains_key("drain_plan_id"));
     }
+    store.cache.db.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Envoy"]
+async fn registration_rejects_an_ambiguous_process_or_missing_physical_disk() {
+    let store = isolated_store().await;
+    let (request, verified) = registration(&store);
+    for process in [Uuid::nil().to_string(), Uuid::new_v4().simple().to_string()] {
+        let mut invalid = request.clone();
+        invalid.runner_process_id = process;
+        assert!(store.register(invalid, verified.clone()).await.is_err());
+    }
+    let mut no_disk = request;
+    no_disk.physical.as_mut().unwrap().disk_bytes = 0;
+    assert!(store.register(no_disk, verified).await.is_err());
+    assert!(store.directory().await.unwrap().is_empty());
     store.cache.db.close().await.unwrap();
 }

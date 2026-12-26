@@ -29,7 +29,7 @@ impl Core {
             || t.hold.is_empty()
             || (winner_here && !saved.disjoint_hold(op)?)
             || host.id != t.runner
-            || host.ledger != t.ledger
+            || host.position.ledger_epoch != t.ledger
             || host.position.stream_epoch != t.stream
             || t.acked_before > host.position.acked_seq
         {

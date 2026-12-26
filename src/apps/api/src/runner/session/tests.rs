@@ -51,8 +51,10 @@ async fn submit_batch(ids: &[&str], frame_bytes: usize) -> Vec<bool> {
         id: "r".into(),
         process: "p".into(),
         addr: listener.addr(),
-        position: Default::default(),
-        ledger: 1,
+        position: CapacityPosition {
+            ledger_epoch: 1,
+            ..Default::default()
+        },
         control: Default::default(),
     };
     let client = DispatchClient::new(host.addr, cfg.clone()).unwrap();

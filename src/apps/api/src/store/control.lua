@@ -5,13 +5,38 @@ for _,key in ipairs(KEYS) do
     if redis.call('hget',key,'runner_id') ~= runner or redis.call('hget',key,'region_id') ~= region
         or redis.call('hget',key,'runner_process_id') ~= process then return 0 end
 end
-if redis.call('hget',ledger,'ledger_epoch') ~= epoch or get('retiring') ~= '0'
+if redis.call('hget',ledger,'ledger_epoch') ~= epoch
     or redis.call('hget',ledger,'stream_epoch') ~= get('stream_epoch') then return 0 end
 local owner, rev = get('drain_plan_id'), get('control_rev')
 -- Redis does not roll back an earlier write when a later increment fails.
 local revision = redis.call('hget',ledger,'revision')
 if not revision or not string.match(revision,'^[1-9]%d*$')
     or tonumber(revision) >= 9007199254740991 then return 0 end
+if KEYS[3] then
+    -- Retirement is rare. Verify the exact three records checked against
+    -- the primary, plan owner and local inventories before either decision.
+    for n,key in ipairs(KEYS) do
+        local fields = cjson.decode(ARGV[7+n])
+        local actual = redis.call('hgetall',key)
+        for k=1,#actual,2 do
+            if fields[actual[k]] ~= actual[k+1] then return 0 end
+            fields[actual[k]] = nil
+        end
+        if next(fields) then return 0 end
+    end
+    local clock = redis.call('time')
+    local now = clock[1]*1000 + math.floor(clock[2]/1000)
+    if owner ~= plan or drain ~= '1' or get('draining') ~= '1'
+        or tonumber(get('route_until_ms')) <= now
+        or tonumber(redis.call('hget',KEYS[3],'snapshot_valid_until_ms')) <= now then return 0 end
+    if get('retiring') == '1' and tonumber(rev) == tonumber(expected)+1 then return rev end
+    if rev ~= expected or get('retiring') ~= '0' then return 0 end
+    local version = redis.call('hincrby',reg,'control_rev',1)
+    redis.call('hset',reg,'retiring',1)
+    redis.call('hincrby',ledger,'revision',1)
+    return version
+end
+if get('retiring') ~= '0' then return 0 end
 -- A retry delivers the original decision, including after an RPC timeout.
 if owner == plan and get('draining') == drain and tonumber(rev) == tonumber(expected)+1 then
     return rev

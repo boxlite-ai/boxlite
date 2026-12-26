@@ -121,7 +121,9 @@ impl Reconciler {
         }
         let target = op.target()?;
         let host = core.runners.host(&target.runner).await?;
-        if host.ledger != target.ledger || host.position.stream_epoch != target.stream {
+        if host.position.ledger_epoch != target.ledger
+            || host.position.stream_epoch != target.stream
+        {
             return Err(UNKNOWN);
         }
         if op.phase == Phase::Confirming {

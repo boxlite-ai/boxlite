@@ -4,14 +4,21 @@ local h, old, l = cjson.decode(encoded), read(reg), read(ledger)
 local process, prior = h.runner_process_id, old.runner_process_id
 if prior then
     if not matches(h,old,{'runner_id','project_id','zone','vm_instance_id','data_disk_ref',
-                           'region_id','disk_identity','stream_epoch','tag'})
+                           'region_id','disk_identity','stream_epoch','tag','physical_cpu_milli','physical_mem_mib'})
         or not matches(h,l,{'runner_id','region_id','stream_epoch'})
         or l.runner_process_id ~= prior or l.ledger_epoch ~= epoch
         or redis.call('hlen',uncovered) ~= tonumber(l.uncovered_count)
-        or (prior ~= process and redis.call('sismember',seen,process) == 1)
+        or (prior ~= process and (uint(h.boot_seq) <= uint(old.boot_seq)
+            or redis.call('sismember',seen,process) == 1))
         or (prior == process and not matches(h,old,{'rpc_addr','capabilities','runtime_version',
-            'rpc_version','physical_cpu_milli','physical_mem_mib','physical_disk_bytes'}))
+            'rpc_version','boot_seq','image_digest','binary_digest','supported_wire_formats'}))
     then return false end
+    -- A retry carries the startup configuration. The mounted filesystem can
+    -- have grown since the first registration.
+    if prior == process then
+        if not l.applied_snapshot_seq and h.physical_disk_bytes ~= old.physical_disk_bytes then return false end
+        h.physical_disk_bytes = old.physical_disk_bytes
+    end
     local through = uint(l.applied_through)
     if through < uint(ack) or through > uint(seq) then return false end
     ack = l.applied_through

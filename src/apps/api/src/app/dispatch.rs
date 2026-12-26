@@ -90,7 +90,7 @@ impl Operation {
             || r.box_version != self.version
             || r.runner_id != target.runner
             || host.id != target.runner
-            || host.ledger != target.ledger
+            || host.position.ledger_epoch != target.ledger
             || host.position.stream_epoch != target.stream
             || r.wire_version != 1
             || r.result_version == 0
@@ -271,7 +271,7 @@ impl Core {
                 .apply(
                     &host.id,
                     &host.process,
-                    host.ledger,
+                    host.position.ledger_epoch,
                     host.position.stream_epoch,
                     events,
                 )

@@ -21,7 +21,7 @@ impl HeartbeatSink for Heartbeats {
     }
 }
 
-async fn controlled() -> Test<Rig> {
+pub(super) async fn controlled() -> Test<Rig> {
     let paused = Arc::new(AtomicBool::new(false));
     let rig = Rig::with_sink(
         Resources {
@@ -39,7 +39,7 @@ async fn controlled() -> Test<Rig> {
     Ok(rig)
 }
 
-async fn publish(rig: &Rig, seq: u64, cut: Stats) -> Test {
+pub(super) async fn publish(rig: &Rig, seq: u64, cut: Stats) -> Test {
     sample_with(rig, seq, cut, &[]).await
 }
 
@@ -49,7 +49,6 @@ async fn sample_with(rig: &Rig, seq: u64, cut: Stats, changes: &[(&str, &str)]) 
     let mut sample = Fields::new();
     for (k, v) in [
         ("heartbeat_seq", seq),
-        ("heartbeat_ts", now),
         ("heartbeat_at_ms", now),
         ("heartbeat_valid_until_ms", now + 60_000),
         ("snapshot_seq", seq),
@@ -60,6 +59,10 @@ async fn sample_with(rig: &Rig, seq: u64, cut: Stats, changes: &[(&str, &str)]) 
         ("sampled_through", cut.event_seq),
         ("event_seq", cut.event_seq),
         ("acked_seq", cut.acked_seq),
+        (
+            "physical_disk_bytes",
+            rig.inventory.runner.physical.unwrap().disk_bytes,
+        ),
         ("allocated_cpu_milli", cut.allocated.cpu_milli),
         ("allocated_mem_mib", cut.allocated.mem_mib),
         ("allocated_disk_bytes", cut.allocated.disk_bytes),
@@ -90,7 +93,7 @@ async fn sample_with(rig: &Rig, seq: u64, cut: Stats, changes: &[(&str, &str)]) 
     Ok(())
 }
 
-async fn adopted(rig: &Rig, seq: u64) -> Test<Fields> {
+pub(super) async fn adopted(rig: &Rig, seq: u64) -> Test<Fields> {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let fields = rig.ledger().await?;
@@ -108,7 +111,7 @@ async fn adopted(rig: &Rig, seq: u64) -> Test<Fields> {
 async fn lagging_sample_retires_only_covered_occupancy_and_never_moves_ack() -> Test {
     let rig = controlled().await?;
     let empty = rig.runner.progress();
-    assert!(!rig.ledger().await?.contains_key("sampled_through"));
+    assert_eq!(rig.ledger().await?["sampled_through"], "0");
     publish(&rig, 100, empty).await?;
     let baseline = adopted(&rig, 100).await?;
     assert_eq!(baseline["held_estimate_cpu_milli"], "0");
@@ -211,6 +214,8 @@ async fn invalid_evidence_cannot_change_the_accepted_sample_or_its_estimates() -
         ("sampled_through", "2"),
         ("acked_seq", "2"),
         ("pending_start_disk_bytes", "1"),
+        ("pending_exec_events", "invalid"),
+        ("physical_disk_bytes", "0"),
     ]
     .into_iter()
     .enumerate()
@@ -293,5 +298,87 @@ async fn restart_keeps_event_coverage_but_requires_a_sample_from_the_new_process
     assert_eq!(rig.ledger().await?["allocated_cpu_milli"], "2000");
     publish(&rig, 2, rig.runner.progress()).await?;
     assert_eq!(adopted(&rig, 2).await?["held_estimate_cpu_milli"], "0");
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn a_live_disk_resize_updates_registration_without_changing_compute() -> Test {
+    let rig = controlled().await?;
+    let id = &rig.inventory.runner.runner_id;
+    let reg = || rig.fields(Key::Registration(id));
+    let before = reg().await?;
+    let larger = (160_u64 << 30).to_string();
+    sample_with(
+        &rig,
+        100,
+        rig.runner.progress(),
+        &[("physical_disk_bytes", &larger)],
+    )
+    .await?;
+    adopted(&rig, 100).await?;
+    let after = reg().await?;
+    assert_eq!(after["physical_disk_bytes"], larger);
+    let client = cp_rpc::DispatchClient::<cp_contracts::dispatch::ControlPlaneRequest>::new(
+        rig.control.addr(),
+        rig.cfg.rpc.clone(),
+    )?;
+    let retry = client
+        .call(cp_contracts::dispatch::ControlPlaneRequest {
+            msg: Some(
+                cp_contracts::dispatch::control_plane_request::Msg::RegisterRunner(
+                    rig.registration(),
+                ),
+            ),
+        })
+        .await?;
+    assert!(matches!(
+        retry.msg,
+        Some(cp_contracts::dispatch::control_plane_response::Msg::RegisterRunner(_))
+    ));
+    assert_eq!(reg().await?["physical_disk_bytes"], larger);
+    for key in [
+        "runner_process_id",
+        "physical_cpu_milli",
+        "physical_mem_mib",
+    ] {
+        assert_eq!(after[key], before[key]);
+    }
+    assert_eq!(rig.ledger().await?["applied_through"], "0");
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn late_load_reading_uses_the_journal_position_for_allocated_compute() -> Test {
+    let rig = controlled().await?;
+    publish(&rig, 100, rig.runner.progress()).await?;
+    adopted(&rig, 100).await?;
+    response(rig.post("").json(&json!({"image":"alpine"})), 201).await?;
+    let occupied = rig.runner.progress();
+    // The load reading predates admission. The heartbeat already includes it.
+    sample_with(
+        &rig,
+        101,
+        occupied,
+        &[("sampled_through", "0"), ("allocated_cpu_milli", "0")],
+    )
+    .await?;
+    let (api, http) = rig.peer(rig.cfg.clone()).await?;
+    response(
+        rig.client
+            .post(format!("http://{}/v1/boxes", http.addr()))
+            .bearer_auth("owner")
+            .json(&json!({"image":"alpine","cpus":10})),
+        503,
+    )
+    .await?;
+    assert_eq!(rig.ledger().await?["applied_snapshot_seq"], "100");
+    sample_with(&rig, 102, occupied, &[("sampled_through", "0")]).await?;
+    let ledger = adopted(&rig, 102).await?;
+    assert_eq!(ledger["held_estimate_cpu_milli"], "1000");
+    assert_eq!(ledger["allocated_cpu_milli"], "1000");
+    http.shutdown().await?;
+    api.shutdown().await;
     rig.shutdown().await
 }

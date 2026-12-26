@@ -2,7 +2,7 @@ use super::*;
 use crate::store::Cache;
 use cp_contracts::{
     dispatch::{RegisterRunnerRequest, Resources},
-    redis::Key,
+    redis::{HashRecord, Key, native::RunnerSnapshot},
 };
 use cp_valkey::{Effect, Valkey};
 use uuid::Uuid;
@@ -23,6 +23,7 @@ async fn registered_host() -> Test<(RunnerStore, Arc<Valkey>, String, String)> {
         minimum_score: 1,
     };
     let verified = crate::VerifiedRunner {
+        binary_digest: format!("sha256:{}", "a".repeat(64)),
         project_id: "test".into(),
         zone: "local-a".into(),
         vm_instance_id: "123456".into(),
@@ -51,28 +52,49 @@ async fn registered_host() -> Test<(RunnerStore, Arc<Valkey>, String, String)> {
                     disk_bytes: 4096,
                 }),
                 stream_epoch: 1,
+                boot_seq: 1,
+                image_digest: format!("sha256:{}", "b".repeat(64)),
+                binary_digest: verified.binary_digest.clone(),
+                supported_wire_formats: vec!["prost-v1".into()],
                 ..Default::default()
             },
             verified,
         )
         .await?;
+    let at = crate::now();
+    let snapshot = RunnerSnapshot {
+        runner_id: id.clone(),
+        runner_process_id: process,
+        region_id: "local".into(),
+        stream_epoch: 1,
+        ledger_epoch: 1,
+        applied_control_rev: Some(1),
+        heartbeat_seq: 1,
+        heartbeat_at_ms: at,
+        heartbeat_valid_until_ms: at + 60_000,
+        snapshot_seq: 1,
+        snapshot_at_ms: at,
+        snapshot_valid_until_ms: at + 60_000,
+        health: "ready".into(),
+        accepting_start: true,
+        accepting_create: true,
+        physical: cp_contracts::types::Resources {
+            cpu_milli: 2000,
+            memory_mib: 2048,
+            disk_bytes: 4096,
+        },
+        ..Default::default()
+    };
     let mut sample = redis::cmd("HSET");
-    sample.arg(Key::Snapshot(&id).name(&env)?)
-        .arg("runner_id").arg(&id)
-        .arg("runner_process_id").arg(&process)
-        .arg("heartbeat_ts").arg(crate::now())
-        .arg(&[
-            "region_id", "local", "capabilities", "[]", "stream_epoch", "1", "acked_seq", "0",
-            "draining", "0", "retiring", "0", "heartbeat_seq", "1", "accepting_create", "1",
-            "accepting_start", "1", "physical_cpu_milli", "2000", "physical_mem_mib", "2048",
-            "reserved_cpu_milli", "0", "reserved_mem_mib", "0", "host_overhead_cpu_milli", "0",
-            "host_overhead_mem_mib", "0", "disk_total_bytes", "4096", "disk_used_bytes", "0",
-            "cpu_util_pct", "0", "mem_util_pct", "0", "cpu_load_avg", "0",
-            "service_health", r#"[{"service_name":"runtime","healthy":true},{"service_name":"disk","healthy":true}]"#,
-        ][..]);
+    sample
+        .arg(Key::Snapshot(&id).name(&env)?)
+        .arg(snapshot.fields()?)
+        .arg(&["capabilities", "[]", "draining", "0", "cpu_load_avg", "0"][..]);
     let ledger = Key::Ledger(&id).name(&env)?;
     let mut occupy = redis::cmd("HSET");
-    occupy.arg(&ledger).arg("allocated_cpu_milli").arg(2000);
+    occupy
+        .arg(&ledger)
+        .arg(&["held_cpu_milli", "2000", "policy_version", "1"][..]);
     for value in db.pipeline(vec![sample, occupy], Effect::Write).await? {
         value.extract_error()?;
     }
@@ -136,7 +158,7 @@ async fn staggered_refreshes_only_wake_waiters_on_a_changed_snapshot() -> Test {
     );
 
     db.eval(
-        "return redis.call('hset',KEYS[1],'allocated_cpu_milli',0,'revision',2)",
+        "return redis.call('hset',KEYS[1],'held_cpu_milli',0,'held_estimate_cpu_milli',0,'revision',3)",
         &[&ledger],
         &[],
     )
@@ -208,7 +230,7 @@ async fn first_direct_heartbeat_reaches_a_warm_replica_without_a_directory_scan(
     .await?
     .extract_error()?;
     db.eval(
-        "return redis.call('hset',KEYS[1],'heartbeat_seq',2)",
+        "return redis.call('hset',KEYS[1],'heartbeat_seq',2,'snapshot_seq',2)",
         &[&snapshot],
         &[],
     )
