@@ -356,6 +356,11 @@ pub struct BoxState {
     /// before this field existed, which default to expecting `guest-rootfs.ext4`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_memory_restore_guest_rootfs: Option<bool>,
+    /// Persisted before launching an app-snapshot restore shim so crash recovery
+    /// stops and fences an uncommitted shim instead of adopting it as `Running`
+    /// if the process crashes before `commit_built_box` saves `Running + started_at`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_app_restore: bool,
     /// Whether the container disk has been initialized in this box or supplied
     /// by clone or import. `None` indicates legacy rows created before this
     /// flag existed.
@@ -479,6 +484,7 @@ impl BoxState {
             resolved_image: None,
             pending_memory_restore: false,
             pending_memory_restore_guest_rootfs: None,
+            pending_app_restore: false,
             rootfs_initialized: Some(false),
         }
     }
@@ -517,6 +523,7 @@ impl BoxState {
         }
         self.pending_memory_restore = false;
         self.pending_memory_restore_guest_rootfs = None;
+        self.pending_app_restore = false;
         self.set_pid(Some(pid));
         self.set_status(BoxStatus::Running);
     }

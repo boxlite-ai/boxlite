@@ -137,7 +137,7 @@ Run `make test:integration:vmm:nested` with a static C toolchain and Python 3.
 The test checks isolation alongside an ordinary box and runs a child vCPU to `KVM_EXIT_HLT`.
 A statically linked Native VMM boots the pinned Linux kernel with two child vCPUs and repeats after restart.
 
-## Application-Level Snapshot Fast Create
+## Application-level snapshot fast create
 
 On Linux x86_64 with the Native VMM, BoxLite supports an explicit-prepare,
 read-only-hit fast-create model. Callers explicitly pre-warm templates via

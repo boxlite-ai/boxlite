@@ -392,10 +392,15 @@ fn pin_image_ref(image_ref: &str, manifest_digest: &str) -> Result<String, Strin
             return Err(format!("image reference {trimmed:?} is missing repository"));
         }
         let existing_lower = existing.to_ascii_lowercase();
-        if existing_lower != digest {
+        if !is_valid_sha256_digest(&existing_lower) {
             return Err(format!(
-                "image digest mismatch for {trimmed:?}: resolved {digest}"
+                "invalid image digest {existing:?} in {trimmed:?}; expected sha256:<64 hex chars>"
             ));
+        }
+        if existing_lower != digest {
+            eprintln!(
+                "[pre-pull] note: requested digest {existing_lower} differs from resolved platform manifest digest {digest} for {repo}; pinning to resolved manifest digest"
+            );
         }
         return Ok(format!("{repo}@{digest}"));
     }
@@ -825,12 +830,19 @@ struct BoxRunOutcome {
     bx: Option<LiteBox>,
 }
 
+async fn sample_box_smaps(bx: &LiteBox) -> Option<SmapsRollup> {
+    let pid = bx.info().await.ok()?.pid?;
+    tokio::task::spawn_blocking(move || read_smaps_rollup(pid))
+        .await
+        .ok()
+        .flatten()
+}
+
 async fn run_single_box(
     runtime: Arc<BoxliteRuntime>,
     options: BoxOptions,
     cmd_vec: Vec<String>,
     name: String,
-    sample_smaps: bool,
     start_barrier: Option<Arc<Barrier>>,
 ) -> BoxRunOutcome {
     if let Some(barrier) = start_barrier {
@@ -905,20 +917,13 @@ async fn run_single_box(
         };
     }
 
-    // Metrics and smaps are sampled strictly after tti_ms is recorded.
+    // Metrics are sampled strictly after tti_ms is recorded; smaps_rollup is
+    // sampled after the burst wall timer stops so /proc reads never perturb timing.
     let metrics = bx
         .metrics()
         .await
         .map(BoxMetricsSnapshot::from)
         .unwrap_or_default();
-    let smaps = if sample_smaps {
-        match bx.info().await {
-            Ok(info) => info.pid.and_then(read_smaps_rollup),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
 
     BoxRunOutcome {
         result: Ok(Sample {
@@ -927,7 +932,7 @@ async fn run_single_box(
             exec_ms,
             tti_ms,
             metrics,
-            smaps,
+            smaps: None,
         }),
         bx: Some(bx),
     }
@@ -1314,12 +1319,16 @@ async fn run_phase(
             box_opts.clone(),
             args.cmd_vec.clone(),
             name,
-            args.sample_smaps,
             None,
         )
         .await;
         match outcome.result {
-            Ok(sample) => {
+            Ok(mut sample) => {
+                if args.sample_smaps
+                    && let Some(bx) = outcome.bx.as_ref()
+                {
+                    sample.smaps = sample_box_smaps(bx).await;
+                }
                 println!(
                     "[{label} 1c serial] create={:.1} start={:.1} exec={:.1} tti={:.1} ms (img_prep={:?} fs={:?} spawn={:?} guest_boot={:?} ctr_init={:?} total_create={:?})",
                     sample.create_ms,
@@ -1357,25 +1366,29 @@ async fn run_phase(
             "tti-{}-r{round}-{idx:02}",
             group.label().to_ascii_lowercase()
         );
-        let sample_smaps = args.sample_smaps;
         let b = Arc::clone(&barrier);
-        set.spawn(
-            async move { run_single_box(rt, opts, cmd_vec, name, sample_smaps, Some(b)).await },
-        );
+        set.spawn(async move { run_single_box(rt, opts, cmd_vec, name, Some(b)).await });
     }
 
     let mut samples = Vec::with_capacity(args.concurrency);
     let mut failures = Vec::new();
-    let mut boxes_to_cleanup = Vec::with_capacity(args.concurrency);
+    let mut box_entries: Vec<(Option<usize>, LiteBox)> = Vec::with_capacity(args.concurrency);
     while let Some(joined) = set.join_next().await {
         match joined {
             Ok(outcome) => {
+                let sample_idx = match outcome.result {
+                    Ok(sample) => {
+                        let idx = samples.len();
+                        samples.push(sample);
+                        Some(idx)
+                    }
+                    Err(err) => {
+                        failures.push(err);
+                        None
+                    }
+                };
                 if let Some(bx) = outcome.bx {
-                    boxes_to_cleanup.push(bx);
-                }
-                match outcome.result {
-                    Ok(sample) => samples.push(sample),
-                    Err(err) => failures.push(err),
+                    box_entries.push((sample_idx, bx));
                 }
             }
             Err(join_err) => {
@@ -1385,7 +1398,16 @@ async fn run_phase(
     }
     let wall_ms = wall_begin.elapsed().as_secs_f64() * 1000.0;
 
-    // Cleanup happens strictly after all burst tasks finish (excluded from TTI and wall time).
+    if args.sample_smaps {
+        for (sample_idx, bx) in &box_entries {
+            if let Some(idx) = sample_idx {
+                samples[*idx].smaps = sample_box_smaps(bx).await;
+            }
+        }
+    }
+
+    let boxes_to_cleanup: Vec<LiteBox> = box_entries.into_iter().map(|(_, bx)| bx).collect();
+    // Cleanup happens strictly after all burst tasks and smaps sampling finish (excluded from TTI and wall time).
     cleanup_boxes(&runtime, boxes_to_cleanup).await;
 
     let ok_count = samples.len();
@@ -1732,9 +1754,17 @@ mod tests {
             .unwrap(),
             format!("ghcr.io/boxlite-ai/boxlite-agent-node@{digest}")
         );
-        assert!(
+        assert_eq!(
             pin_image_ref(
                 &format!("ghcr.io/boxlite-ai/boxlite-agent-node@{other_digest}"),
+                digest
+            )
+            .unwrap(),
+            format!("ghcr.io/boxlite-ai/boxlite-agent-node@{digest}")
+        );
+        assert!(
+            pin_image_ref(
+                "ghcr.io/boxlite-ai/boxlite-agent-node@sha256:nothex",
                 digest
             )
             .is_err()

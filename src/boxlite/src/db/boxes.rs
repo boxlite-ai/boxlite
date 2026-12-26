@@ -471,12 +471,12 @@ impl BoxStore {
                     BoxliteError::Database(format!("Failed to serialize resolved_image: {e}"))
                 })?;
                 db_err!(self.db.conn().execute(
-                    "UPDATE box_state SET json = json_set(json, '$.container_id', ?1, '$.rootfs_initialized', json('true'), '$.resolved_image', json(?2)) WHERE id = ?3",
+                    "UPDATE box_state SET json = json_set(json, '$.container_id', ?1, '$.rootfs_initialized', json('true'), '$.resolved_image', json(?2), '$.pending_app_restore', json('true')) WHERE id = ?3",
                     params![container_id.as_str(), image_json, box_id],
                 ))?
             }
             None => db_err!(self.db.conn().execute(
-                "UPDATE box_state SET json = json_set(json, '$.container_id', ?1, '$.rootfs_initialized', json('true')) WHERE id = ?2",
+                "UPDATE box_state SET json = json_set(json, '$.container_id', ?1, '$.rootfs_initialized', json('true'), '$.pending_app_restore', json('true')) WHERE id = ?2",
                 params![container_id.as_str(), box_id],
             ))?,
         };
@@ -491,7 +491,7 @@ impl BoxStore {
     /// disk removal ahead of cold-boot fallback.
     pub fn clear_app_restore_launch(&self, box_id: &str) -> BoxliteResult<()> {
         let changed = db_err!(self.db.conn().execute(
-            "UPDATE box_state SET json = json_set(json, '$.container_id', json('null'), '$.rootfs_initialized', json('false'), '$.resolved_image', json('null')) WHERE id = ?1",
+            "UPDATE box_state SET json = json_set(json, '$.container_id', json('null'), '$.rootfs_initialized', json('false'), '$.resolved_image', json('null'), '$.pending_app_restore', json('false')) WHERE id = ?1",
             params![box_id],
         ))?;
         if changed == 0 {

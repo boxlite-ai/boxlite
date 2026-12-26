@@ -1033,7 +1033,7 @@ impl BoxImpl {
         let live = self.existing_live_state().await?;
 
         let guest_session = live.guest_session.clone();
-        let container_id = self.config.container.id.as_str().to_string();
+        let container_id = self.container_id().to_string();
         let cpu_window = live.cpu.lock().window;
         let cpu_fut = host_cpu::sample(&live.vm, self.id(), self.cpu_budget_cores());
         let guest_fut = async move {
@@ -1158,18 +1158,27 @@ impl BoxImpl {
 
         let t0 = Instant::now();
 
-        let (status, state_pid, run) = {
+        let (status, state_pid, pending_app_restore, pending_memory_restore, run) = {
             let state = self.state.read();
-            (state.status, state.pid, BoxRun::from_state(&state))
+            (
+                state.status,
+                state.pid,
+                state.pending_app_restore,
+                state.pending_memory_restore,
+                BoxRun::from_state(&state),
+            )
         };
         let has_checkpoint = status != BoxStatus::Running
             && self.layout.checkpoint_dir().try_exists().unwrap_or(true);
-        // Pre-verify non-Running boxes that may still own a live shim or
-        // checkpoint before early exit or cancelling handle tokens so an
-        // identity refusal leaves the handle, shim.pid, checkpoint/, and DB
-        // state intact.
+        // Pre-verify non-Running boxes that may still own a live shim,
+        // checkpoint, or uncommitted app restore before early exit or
+        // cancelling handle tokens so an identity refusal leaves the handle,
+        // shim.pid, checkpoint/, disk.qcow2, and DB state intact.
         let non_running_shim = if status != BoxStatus::Running
-            && (status == BoxStatus::Paused || state_pid.is_some() || has_checkpoint)
+            && (status == BoxStatus::Paused
+                || state_pid.is_some()
+                || has_checkpoint
+                || pending_app_restore)
         {
             match crate::util::PidFileReader::at(self.layout.pid_file_path())
                 .inspect_for_pid(state_pid)
@@ -1201,10 +1210,16 @@ impl BoxImpl {
             }
         };
 
-        // Early exit if already stopped (idempotent, prevents double-counting)
+        // Early exit if already stopped with no live shim or pending restore
+        // (idempotent, prevents double-counting).
         // Note: We check status, not shutdown_token, because the token may be cancelled
         // by runtime.shutdown() before stop() is called on each box.
-        if status == BoxStatus::Stopped && non_running_shim.is_none() && state_pid.is_none() {
+        if status == BoxStatus::Stopped
+            && !pending_app_restore
+            && !pending_memory_restore
+            && non_running_shim.is_none()
+            && state_pid.is_none()
+        {
             if has_checkpoint {
                 crate::runtime::rt_impl::clear_aborted_checkpoint(
                     self.id(),
@@ -1315,17 +1330,18 @@ impl BoxImpl {
                 }
             }
             stopped_by_handler = true;
-        } else if status == BoxStatus::Paused
+        } else if (status == BoxStatus::Paused
+            || (status != BoxStatus::Running && pending_app_restore))
             && !(cfg!(target_os = "linux") && self.config.options.advanced.security.jailer_enabled)
         {
             // Reap any surviving detached sandbox process tree by box ID
             // without signalling a potentially reused bare PID.
             crate::jailer::reap_box(self.id());
         }
-        // Always drain and verify the cgroup process tree before committing
-        // `Stopped` for a paused jailed Linux box, including after stopping a
-        // verified `non_running_shim` PID.
-        if status == BoxStatus::Paused
+        // Always drain and verify the cgroup process tree before settling
+        // a paused or uncommitted app-restore jailed Linux box, including
+        // after stopping a verified `non_running_shim` PID.
+        if (status == BoxStatus::Paused || (status != BoxStatus::Running && pending_app_restore))
             && cfg!(target_os = "linux")
             && self.config.options.advanced.security.jailer_enabled
         {
@@ -1367,9 +1383,12 @@ impl BoxImpl {
 
         // Publish the terminal state only after persistence succeeds, so a failed
         // write cannot make this run look like a stale handle on the next retry.
-        let (remove_checkpoint, row_exists) = {
+        let (remove_checkpoint, remove_uncommitted_app_disk, row_exists) = {
             let mut current = self.state.write();
             let mut state = current.clone();
+            let was_uncommitted_app_restore = state.pending_app_restore
+                && state.started_at.is_none()
+                && !state.pending_memory_restore;
 
             let exit_file = self
                 .layout
@@ -1385,15 +1404,54 @@ impl BoxImpl {
                         if state.pid.is_some() {
                             state.set_pid(None);
                         }
+                        if was_uncommitted_app_restore {
+                            state.pending_app_restore = false;
+                            state.container_id = None;
+                            state.rootfs_initialized = Some(false);
+                            state.resolved_image = None;
+                            state.mark_failed(
+                                "uncommitted app snapshot restore stopped before commit",
+                            );
+                        }
+                    } else if state.status == BoxStatus::Failed && state.started_at.is_none() {
+                        if state.pid.is_some() {
+                            state.set_pid(None);
+                        }
+                        state.pending_memory_restore = false;
+                        state.pending_memory_restore_guest_rootfs = None;
+                        state.pending_app_restore = false;
+                        if was_uncommitted_app_restore {
+                            state.container_id = None;
+                            state.rootfs_initialized = Some(false);
+                            state.resolved_image = None;
+                        }
                     } else {
                         crate::runtime::rt_impl::record_main_command_exit(&mut state, &exit_file);
                         state.pending_memory_restore = false;
                         state.pending_memory_restore_guest_rootfs = None;
+                        state.pending_app_restore = false;
+                        if was_uncommitted_app_restore {
+                            state.container_id = None;
+                            state.rootfs_initialized = Some(false);
+                            state.resolved_image = None;
+                            state.mark_failed(
+                                "uncommitted app snapshot restore stopped before commit",
+                            );
+                        }
                     }
                 }
                 StopReason::Exited { health_checked } => {
                     if state.status.is_active() {
                         crate::runtime::rt_impl::record_main_command_exit(&mut state, &exit_file);
+                        state.pending_app_restore = false;
+                        if was_uncommitted_app_restore {
+                            state.container_id = None;
+                            state.rootfs_initialized = Some(false);
+                            state.resolved_image = None;
+                            state.mark_failed(
+                                "uncommitted app snapshot restore exited before commit",
+                            );
+                        }
                     } else if state.exit_code.is_none()
                         && let Some(record) = boxlite_shared::layout::ExitRecord::read(&exit_file)
                     {
@@ -1411,6 +1469,7 @@ impl BoxImpl {
             if remove_checkpoint {
                 state.pending_memory_restore = false;
                 state.pending_memory_restore_guest_rootfs = None;
+                state.pending_app_restore = false;
             }
 
             let row_exists = if was_persisted {
@@ -1442,9 +1501,10 @@ impl BoxImpl {
                 true
             };
             *current = state;
-            (remove_checkpoint, row_exists)
+            (remove_checkpoint, was_uncommitted_app_restore, row_exists)
         };
 
+        let had_checkpoint = self.layout.checkpoint_dir().exists();
         // Reclaim the checkpoint directory (including guest-rootfs.ext4) only
         // after DB persistence records the non-Configured stop.
         if remove_checkpoint {
@@ -1457,6 +1517,19 @@ impl BoxImpl {
                     path = %path.display(),
                     %error,
                     "Failed to remove checkpoint directory on stop"
+                );
+            }
+        }
+        if remove_uncommitted_app_disk && !had_checkpoint {
+            let disk_path = self.layout.disk_path();
+            if let Err(error) = std::fs::remove_file(&disk_path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    box_id = %self.id(),
+                    path = %disk_path.display(),
+                    %error,
+                    "Failed to remove uncommitted app snapshot disk on stop"
                 );
             }
         }
@@ -2160,6 +2233,7 @@ impl BoxImpl {
                 next_state.pending_memory_restore = false;
                 next_state.pending_memory_restore_guest_rootfs = None;
             }
+            next_state.pending_app_restore = false;
             // A box entering Running publishes its PID, status, and `started_at`
             // timestamp atomically. An adopted Running box is the same lifecycle,
             // so its existing Some/None value must be preserved.
@@ -2563,7 +2637,7 @@ impl BoxImpl {
         )
         .await?;
         let options = self.options_for_copy().await?;
-        let container_id = self.config.container.id.as_str().to_owned();
+        let container_id = self.container_id().to_owned();
         let engine = self.config.engine_kind.as_checkpoint_engine_id();
         let guest = live.guest_session.clone();
         let vm = live.vm.clone();
@@ -3882,11 +3956,13 @@ mod tests {
         // 1. Fresh app-snapshot restore: BuiltBox -> commit_built_box -> LiveState -> container_id()
         //    Does not mark formal checkpoint restore, so template dir is never touched.
         assert!(!built.is_restoring_checkpoint());
+        box_impl.state.write().pending_app_restore = true;
         built.container_id_override = Some(override_cid.clone());
         let (live, _, _) = box_impl
             .commit_built_box(built, false, true)
             .await
             .expect("commit fresh app snapshot restore");
+        assert!(!box_impl.state.read().pending_app_restore);
         assert_eq!(
             box_impl.state.read().container_id,
             Some(override_cid.clone())
@@ -3897,6 +3973,7 @@ mod tests {
             .box_by_id(box_impl.id())
             .expect("query box")
             .expect("box row exists");
+        assert!(!persisted.pending_app_restore);
         assert_eq!(persisted.container_id, Some(override_cid.clone()));
         assert!(box_impl.set_live_for_test(live));
         assert_eq!(box_impl.container_id(), override_cid.as_str());
@@ -4167,6 +4244,229 @@ mod tests {
 
         drop(shim);
         drop(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn finish_stop_clears_uncommitted_app_restore_and_prevents_disk_reuse() {
+        let (box_impl, _built, shim, _temp_dir) = commit_test_box(
+            BoxStatus::Paused,
+            false,
+            false,
+            GuestSession::new(boxlite_shared::BoxTransport::tcp(0)),
+        );
+        let restored_cid = ContainerID::new();
+        let resolved_image = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+                    .to_string(),
+            total_layer_size: 4096,
+        };
+        {
+            let mut state = box_impl.state.write();
+            state.status = BoxStatus::Paused;
+            state.started_at = None;
+            state.pending_app_restore = true;
+            state.container_id = Some(restored_cid);
+            state.rootfs_initialized = Some(true);
+            state.resolved_image = Some(resolved_image);
+            box_impl
+                .runtime
+                .box_manager
+                .save_box(box_impl.id(), &state)
+                .unwrap();
+        }
+        let disk_path = box_impl.layout.disk_path();
+        std::fs::create_dir_all(disk_path.parent().unwrap()).unwrap();
+        std::fs::write(&disk_path, b"uncommitted-template-cow").unwrap();
+
+        let _ = box_impl
+            .finish_stop(StopReason::Requested)
+            .expect("finish_stop succeeds");
+
+        let loaded = box_impl
+            .runtime
+            .box_manager
+            .update_box(box_impl.id())
+            .unwrap();
+        assert_eq!(loaded.status, BoxStatus::Failed);
+        assert!(!loaded.pending_app_restore);
+        assert_eq!(loaded.container_id, None);
+        assert_eq!(loaded.rootfs_initialized, Some(false));
+        assert_eq!(loaded.resolved_image, None);
+        assert!(!disk_path.exists());
+
+        drop(shim);
+        let _ = std::fs::remove_file(box_impl.layout.pid_file_path());
+        let (_status, next_ctx) = crate::litebox::init::BoxBuilder::new(
+            Arc::clone(&box_impl.runtime),
+            box_impl.config.clone(),
+            loaded,
+            None,
+        )
+        .expect("builder")
+        .prepare_context()
+        .expect("prepare_context");
+        assert!(!next_ctx.reuse_rootfs);
+    }
+
+    #[tokio::test]
+    async fn stop_uncommitted_app_restore_configured_without_pid_refuses_unverified_shim() {
+        let (box_impl, _built, shim, _temp_dir) = commit_test_box(
+            BoxStatus::Configured,
+            false,
+            false,
+            GuestSession::new(boxlite_shared::BoxTransport::tcp(0)),
+        );
+        let restored_cid = ContainerID::new();
+        {
+            let mut state = box_impl.state.write();
+            state.status = BoxStatus::Configured;
+            state.pid = None;
+            state.started_at = None;
+            state.pending_app_restore = true;
+            state.container_id = Some(restored_cid);
+            state.rootfs_initialized = Some(true);
+            box_impl
+                .runtime
+                .box_manager
+                .save_box(box_impl.id(), &state)
+                .unwrap();
+        }
+        let disk_path = box_impl.layout.disk_path();
+        std::fs::create_dir_all(disk_path.parent().unwrap()).unwrap();
+        std::fs::write(&disk_path, b"uncommitted-template-cow").unwrap();
+        // Legacy single-line PID file for a live process yields UnverifiedLive.
+        let pid_path = box_impl.layout.pid_file_path();
+        std::fs::write(&pid_path, format!("{}\n", shim.0.id())).unwrap();
+
+        let err = box_impl
+            .stop()
+            .await
+            .expect_err("stop must fail closed on UnverifiedLive pending app restore");
+        assert!(
+            matches!(&err, BoxliteError::InvalidState(msg) if msg.contains("without verified shim.pid identity")),
+            "unexpected error: {err:?}"
+        );
+        assert!(disk_path.exists());
+        assert!(pid_path.exists());
+        let still_pending = box_impl
+            .runtime
+            .box_manager
+            .update_box(box_impl.id())
+            .unwrap();
+        assert_eq!(still_pending.status, BoxStatus::Configured);
+        assert_eq!(still_pending.pid, None);
+        assert!(still_pending.pending_app_restore);
+        assert_eq!(still_pending.rootfs_initialized, Some(true));
+
+        // prepare_context must fail closed while pending_app_restore is set,
+        // both with an unverified shim.pid and after shim.pid is removed.
+        let start_err = crate::litebox::init::BoxBuilder::new(
+            Arc::clone(&box_impl.runtime),
+            box_impl.config.clone(),
+            still_pending.clone(),
+            None,
+        )
+        .expect("builder")
+        .prepare_context()
+        .err()
+        .expect("prepare_context must reject unresolved pending app restore");
+        assert!(
+            matches!(&start_err, BoxliteError::InvalidState(msg) if msg.contains("unresolved app snapshot restore")),
+            "unexpected error: {start_err:?}"
+        );
+
+        drop(shim);
+        let _ = std::fs::remove_file(&pid_path);
+        let start_err_no_pid = crate::litebox::init::BoxBuilder::new(
+            Arc::clone(&box_impl.runtime),
+            box_impl.config.clone(),
+            still_pending,
+            None,
+        )
+        .expect("builder")
+        .prepare_context()
+        .err()
+        .expect("prepare_context must still reject pending app restore without shim.pid");
+        assert!(
+            matches!(&start_err_no_pid, BoxliteError::InvalidState(msg) if msg.contains("unresolved app snapshot restore")),
+            "unexpected error: {start_err_no_pid:?}"
+        );
+
+        // Once the shim is confirmed gone, stop() settles to Failed and cleans up.
+        box_impl.stop().await.expect("stop after shim exit");
+        let settled = box_impl
+            .runtime
+            .box_manager
+            .update_box(box_impl.id())
+            .unwrap();
+        assert_eq!(settled.status, BoxStatus::Failed);
+        assert!(!settled.pending_app_restore);
+        assert_eq!(settled.rootfs_initialized, Some(false));
+        assert!(!disk_path.exists());
+    }
+
+    #[tokio::test]
+    async fn stop_twice_on_uncommitted_app_restore_stays_failed_and_prevents_disk_reuse() {
+        let (box_impl, _built, shim, _temp_dir) = commit_test_box(
+            BoxStatus::Paused,
+            false,
+            false,
+            GuestSession::new(boxlite_shared::BoxTransport::tcp(0)),
+        );
+        let restored_cid = ContainerID::new();
+        let resolved_image = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:6666666666666666666666666666666666666666666666666666666666666666"
+                    .to_string(),
+            total_layer_size: 4096,
+        };
+        {
+            let mut state = box_impl.state.write();
+            state.status = BoxStatus::Paused;
+            state.pid = None;
+            state.started_at = None;
+            state.pending_app_restore = true;
+            state.container_id = Some(restored_cid);
+            state.rootfs_initialized = Some(true);
+            state.resolved_image = Some(resolved_image);
+            box_impl
+                .runtime
+                .box_manager
+                .save_box(box_impl.id(), &state)
+                .unwrap();
+        }
+        let disk_path = box_impl.layout.disk_path();
+        std::fs::create_dir_all(disk_path.parent().unwrap()).unwrap();
+        std::fs::write(&disk_path, b"uncommitted-template-cow").unwrap();
+        drop(shim);
+        let _ = std::fs::remove_file(box_impl.layout.pid_file_path());
+
+        box_impl.stop().await.expect("first stop succeeds");
+        box_impl.stop().await.expect("second stop stays idempotent");
+
+        let loaded = box_impl
+            .runtime
+            .box_manager
+            .update_box(box_impl.id())
+            .unwrap();
+        assert_eq!(loaded.status, BoxStatus::Failed);
+        assert!(!loaded.pending_app_restore);
+        assert_eq!(loaded.container_id, None);
+        assert_eq!(loaded.rootfs_initialized, Some(false));
+        assert_eq!(loaded.resolved_image, None);
+        assert!(!disk_path.exists());
+
+        let (_status, next_ctx) = crate::litebox::init::BoxBuilder::new(
+            Arc::clone(&box_impl.runtime),
+            box_impl.config.clone(),
+            loaded,
+            None,
+        )
+        .expect("builder")
+        .prepare_context_for_test()
+        .expect("prepare_context");
+        assert!(!next_ctx.reuse_rootfs);
     }
 
     // Regression test for the silent-orphan bug in stop().

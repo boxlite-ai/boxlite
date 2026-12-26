@@ -925,6 +925,21 @@ impl Drop for FileCleanup {
     }
 }
 
+fn copy_file_create_new(src: &Path, dst: &Path) -> io::Result<u64> {
+    let mut src_file = File::open(src)?;
+    let mut dst_file = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    let result = (|| -> io::Result<u64> {
+        let bytes = io::copy(&mut src_file, &mut dst_file)?;
+        dst_file.sync_all()?;
+        Ok(bytes)
+    })();
+    if result.is_err() {
+        drop(dst_file);
+        let _ = fs::remove_file(dst);
+    }
+    result
+}
+
 fn move_or_copy_file(src: &Path, dst: &Path) -> io::Result<u64> {
     if !is_regular_non_symlink(src) {
         return Err(io::Error::new(
@@ -938,8 +953,7 @@ fn move_or_copy_file(src: &Path, dst: &Path) -> io::Result<u64> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(fs::symlink_metadata(dst)?.len()),
         Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
-            let bytes = fs::copy(src, dst)?;
-            File::open(dst)?.sync_all()?;
+            let bytes = copy_file_create_new(src, dst)?;
             let _ = fs::remove_file(src);
             Ok(bytes)
         }

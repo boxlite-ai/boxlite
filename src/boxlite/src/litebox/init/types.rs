@@ -378,6 +378,43 @@ pub struct PreparedBootAssets {
 type CgroupEmptyVerifier =
     std::sync::Arc<dyn Fn(&BoxID, std::time::Duration) -> BoxliteResult<()> + Send + Sync>;
 
+#[derive(Clone)]
+pub(crate) struct DiskPublishWaiter {
+    done: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl DiskPublishWaiter {
+    pub(crate) fn new() -> (Self, DiskPublishDone) {
+        let done = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        (
+            Self {
+                done: std::sync::Arc::clone(&done),
+            },
+            DiskPublishDone { done },
+        )
+    }
+
+    pub(crate) fn wait(&self) {
+        let (lock, cvar) = &*self.done;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*finished {
+            finished = cvar.wait(finished).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+pub(crate) struct DiskPublishDone {
+    done: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl Drop for DiskPublishDone {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.done;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
+}
+
 pub struct CleanupGuard {
     runtime: SharedRuntimeImpl,
     box_id: BoxID,
@@ -394,6 +431,9 @@ pub struct CleanupGuard {
     bind_mount: Option<BindMountHandle>,
     #[cfg(test)]
     post_stop_drop: Option<Box<dyn Send>>,
+    /// In-flight blocking COW disk publish task that must exit before rollback
+    /// releases `op_lock`.
+    pending_disk_publish: Option<DiskPublishWaiter>,
     /// Exclusive per-box lifecycle lock transferred from the start caller and
     /// retained across rollback until stop, cgroup reap, and `Failed`
     /// persistence complete. Released last.
@@ -514,6 +554,7 @@ struct CleanupPayload {
     #[cfg(target_os = "linux")]
     bind_mount: Option<BindMountHandle>,
     post_stop_drop: Option<Box<dyn Send>>,
+    pending_disk_publish: Option<DiskPublishWaiter>,
     op_lock: Option<crate::lock::OwnedLockGuard>,
     // Drop runtime before pending_rollback so shutdown() waiters only wake
     // after every CleanupPayload reference to RuntimeImpl (and its RuntimeLock)
@@ -594,6 +635,9 @@ impl CleanupPayload {
                             state.rootfs_initialized = Some(true);
                         }
                     }
+                    if stopped {
+                        state.pending_app_restore = false;
+                    }
                     state.mark_failed(reason);
                 }
                 match runtime.box_manager.save_box(&self.box_id, &state) {
@@ -656,6 +700,7 @@ impl CleanupPayload {
             #[cfg(target_os = "linux")]
             bind_mount: self.bind_mount.take(),
             post_stop_drop: self.post_stop_drop.take(),
+            pending_disk_publish: self.pending_disk_publish.take(),
             op_lock: self.op_lock.take(),
             runtime: self.runtime.take(),
             pending_rollback: self.pending_rollback.take(),
@@ -708,6 +753,13 @@ impl CleanupPayload {
         return_op_lock: bool,
     ) -> Option<crate::lock::OwnedLockGuard> {
         self.completed = true;
+
+        // Wait for any in-flight blocking COW disk publish task before stopping
+        // the VM, persisting failure state, removing artifacts, or releasing
+        // `op_lock`, so a cancelled start can never overwrite a later start's disk.
+        if let Some(waiter) = self.pending_disk_publish.take() {
+            waiter.wait();
+        }
 
         let isolate_unstopped_vm =
             self.checkpoint_restore_spawned || self.preserve_unstopped_vm_on_stop_failure;
@@ -932,6 +984,7 @@ impl Drop for CleanupPayload {
             #[cfg(target_os = "linux")]
             bind_mount: self.bind_mount.take(),
             post_stop_drop: self.post_stop_drop.take(),
+            pending_disk_publish: self.pending_disk_publish.take(),
             op_lock: self.op_lock.take(),
             runtime: self.runtime.take(),
             pending_rollback: self.pending_rollback.take(),
@@ -978,6 +1031,7 @@ impl CleanupGuard {
             bind_mount: None,
             #[cfg(test)]
             post_stop_drop: None,
+            pending_disk_publish: None,
             rootfs_initialized: false,
             armed: true,
             checkpoint_restore_spawned: false,
@@ -1115,6 +1169,17 @@ impl CleanupGuard {
         self.post_stop_drop = Some(Box::new(resource));
     }
 
+    /// Record an in-flight blocking disk publish task so rollback waits for it
+    /// to exit before releasing `op_lock`.
+    pub(crate) fn set_pending_disk_publish(&mut self, waiter: DiskPublishWaiter) {
+        self.pending_disk_publish = Some(waiter);
+    }
+
+    /// Clear the in-flight disk publish waiter after the blocking task finishes.
+    pub(crate) fn clear_pending_disk_publish(&mut self) {
+        self.pending_disk_publish = None;
+    }
+
     /// Register a test-only `VmmHandler` mock for barrier/cancellation unit tests.
     #[cfg(test)]
     pub fn set_handler(&mut self, handler: Box<dyn crate::vmm::controller::VmmHandler>) {
@@ -1180,6 +1245,7 @@ impl CleanupGuard {
             post_stop_drop: self.post_stop_drop.take(),
             #[cfg(not(test))]
             post_stop_drop: None,
+            pending_disk_publish: self.pending_disk_publish.take(),
             op_lock: self.op_lock.take(),
             runtime: Some(self.runtime.clone()),
             pending_rollback: Some(self.runtime.begin_rollback()),
@@ -2155,6 +2221,7 @@ mod tests {
             "generic rollback of jailed app restore must keep Paused when cgroup is not empty"
         );
         assert_eq!(state_busy.pid, Some(pid_busy));
+        assert!(state_busy.pending_app_restore);
         assert_eq!(state_busy.container_id.as_ref(), Some(&restored_cid));
         assert_eq!(state_busy.rootfs_initialized, Some(true));
         assert_eq!(state_busy.resolved_image.as_ref(), Some(&img));
@@ -2173,6 +2240,7 @@ mod tests {
 
         let state_empty = runtime.box_manager.update_box(&box_id_empty).unwrap();
         assert_eq!(state_empty.status, BoxStatus::Failed);
+        assert!(!state_empty.pending_app_restore);
         assert_eq!(state_empty.container_id, None);
         assert_eq!(state_empty.rootfs_initialized, Some(false));
         assert_eq!(state_empty.resolved_image, None);

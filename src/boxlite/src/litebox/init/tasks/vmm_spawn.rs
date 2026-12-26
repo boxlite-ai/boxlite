@@ -1159,6 +1159,12 @@ struct StagedCowDisk {
     committed: bool,
 }
 
+impl StagedCowDisk {
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
 impl Drop for StagedCowDisk {
     fn drop(&mut self) {
         if !self.committed {
@@ -1170,16 +1176,40 @@ impl Drop for StagedCowDisk {
 /// Atomically stage and publish a COW child disk over `child_path`, ensuring any
 /// stale disk at `child_path` is replaced only after QCOW2 validation and fsync.
 ///
-/// The blocking worker only writes to a unique temporary path; `rename` and
-/// directory fsync execute on the calling task after the worker returns so
-/// cancelling the future cannot publish into `child_path` after a caller drops
-/// its lock.
+/// Both staging and publication (`rename` + parent directory fsync) run inside
+/// `spawn_blocking` so Tokio worker threads never perform blocking filesystem
+/// calls. When `ctx` is provided, a [`crate::litebox::init::types::DiskPublishWaiter`]
+/// is attached to `ctx.guard` before spawning the publish task so cancelling the
+/// caller waits for publish exit before rollback releases `op_lock`.
 async fn create_cow_child_disk_atomic(
+    ctx: Option<&InitCtx>,
     backing_path: PathBuf,
     backing_format: crate::disk::BackingFormat,
     child_path: PathBuf,
     virtual_size: u64,
 ) -> BoxliteResult<crate::disk::Disk> {
+    create_cow_child_disk_atomic_with_hook(
+        ctx,
+        backing_path,
+        backing_format,
+        child_path,
+        virtual_size,
+        || {},
+    )
+    .await
+}
+
+async fn create_cow_child_disk_atomic_with_hook<F>(
+    ctx: Option<&InitCtx>,
+    backing_path: PathBuf,
+    backing_format: crate::disk::BackingFormat,
+    child_path: PathBuf,
+    virtual_size: u64,
+    before_publish: F,
+) -> BoxliteResult<crate::disk::Disk>
+where
+    F: FnOnce() + Send + 'static,
+{
     let child_for_stage = child_path.clone();
     let (parent, mut staged) = tokio::task::spawn_blocking(move || -> BoxliteResult<_> {
         let parent = child_for_stage
@@ -1252,22 +1282,44 @@ async fn create_cow_child_disk_atomic(
     .await
     .map_err(|e| BoxliteError::Internal(format!("COW disk creation task failed: {e}")))??;
 
-    std::fs::rename(&staged.temp_path, &child_path).map_err(|e| {
-        BoxliteError::Storage(format!(
-            "Failed to publish COW disk {} from {}: {e}",
-            child_path.display(),
-            staged.temp_path.display()
-        ))
-    })?;
-    staged.committed = true;
-    std::fs::File::open(&parent)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|e| {
+    let publish_done = if let Some(ctx) = ctx {
+        let (waiter, done) = crate::litebox::init::types::DiskPublishWaiter::new();
+        ctx.lock().await.guard.set_pending_disk_publish(waiter);
+        Some(done)
+    } else {
+        None
+    };
+
+    let child_for_publish = child_path.clone();
+    let publish_result = tokio::task::spawn_blocking(move || -> BoxliteResult<()> {
+        let _publish_done = publish_done;
+        before_publish();
+        std::fs::rename(&staged.temp_path, &child_for_publish).map_err(|e| {
             BoxliteError::Storage(format!(
-                "Failed to sync COW disk directory {}: {e}",
-                parent.display()
+                "Failed to publish COW disk {} from {}: {e}",
+                child_for_publish.display(),
+                staged.temp_path.display()
             ))
         })?;
+        staged.commit();
+        std::fs::File::open(&parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| {
+                BoxliteError::Storage(format!(
+                    "Failed to sync COW disk directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| BoxliteError::Internal(format!("COW disk publish task failed: {e}")));
+
+    if let Some(ctx) = ctx {
+        ctx.lock().await.guard.clear_pending_disk_publish();
+    }
+    publish_result??;
+
     Ok(crate::disk::Disk::new(
         child_path,
         crate::disk::DiskFormat::Qcow2,
@@ -1311,6 +1363,7 @@ async fn spawn_cold_from_base_disk(
     ensure_boot_assets_staged(ctx, box_id, task_name, inputs, instance_spec).await?;
 
     let disk = create_cow_child_disk_atomic(
+        Some(ctx),
         base_disk.base_disk_path.clone(),
         crate::disk::BackingFormat::Raw,
         inputs.container_disk_path.clone(),
@@ -1624,6 +1677,7 @@ async fn try_restore_from_app_template(
     let template_root_qcow2 = meta.root_qcow2_path(template_root);
     let cow_disk_start = std::time::Instant::now();
     let disk = create_cow_child_disk_atomic(
+        Some(spawn.ctx),
         template_root_qcow2,
         crate::disk::BackingFormat::Qcow2,
         spawn.inputs.container_disk_path.clone(),
@@ -2394,6 +2448,7 @@ mod tests {
         let _ = stale.leak();
 
         let replaced = create_cow_child_disk_atomic(
+            None,
             base_new.clone(),
             crate::disk::BackingFormat::Raw,
             child_path.clone(),
@@ -2431,6 +2486,7 @@ mod tests {
         let backing_arg = base_real.clone();
 
         let created = create_cow_child_disk_atomic(
+            None,
             backing_arg,
             crate::disk::BackingFormat::Raw,
             child_path.clone(),
@@ -2445,6 +2501,7 @@ mod tests {
         // Missing backing path must fail without replacing the existing child disk
         // or leaving temporary files behind.
         let err = create_cow_child_disk_atomic(
+            None,
             dir.path().join("does-not-exist.ext4"),
             crate::disk::BackingFormat::Raw,
             child_path.clone(),
@@ -2463,6 +2520,108 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
         drop(created);
+    }
+
+    #[tokio::test]
+    async fn create_cow_child_disk_atomic_cancel_holds_op_lock_until_publish_exits() {
+        use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::options::BoxliteOptions;
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use chrono::Utc;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir.path().join("home"),
+            ..Default::default()
+        })
+        .unwrap();
+        let box_id = BoxIDMint::mint();
+        let layout = runtime
+            .layout
+            .box_layout(box_id.as_str(), false)
+            .expect("box layout");
+        layout.prepare().unwrap();
+        let lock_id = runtime.lock_manager.allocate().unwrap();
+        runtime
+            .disk_lock_manager
+            .allocate_and_retrieve(lock_id)
+            .unwrap();
+        let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+        let op_guard = crate::lock::OwnedLockGuard::new_async(Arc::clone(&locker)).await;
+
+        let config = BoxConfig {
+            id: box_id.clone(),
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions::default(),
+            engine_kind: VmmKind::Native,
+            box_home: layout.root().to_path_buf(),
+        };
+        let mut init_ctx = InitPipelineContext::new(config, runtime.clone(), false, false, None);
+        init_ctx.guard.set_layout(layout);
+        init_ctx.guard.set_operation_lock(op_guard);
+        let ctx = Arc::new(tokio::sync::Mutex::new(init_ctx));
+
+        let backing = dir.path().join("base.ext4");
+        std::fs::write(&backing, vec![3u8; 4096]).unwrap();
+        let child_path = dir.path().join("disk.qcow2");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let publish_done = Arc::new(AtomicBool::new(false));
+        let publish_done_for_hook = Arc::clone(&publish_done);
+
+        let mut fut = Box::pin(create_cow_child_disk_atomic_with_hook(
+            Some(&ctx),
+            backing,
+            crate::disk::BackingFormat::Raw,
+            child_path.clone(),
+            4096,
+            move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                publish_done_for_hook.store(true, Ordering::Release);
+            },
+        ));
+
+        // Poll until the blocking publish closure enters the gate.
+        tokio::select! {
+            _ = tokio::task::spawn_blocking(move || entered_rx.recv().unwrap()) => {}
+            res = &mut fut => panic!("publish unexpectedly completed before gate (ok={})", res.is_ok()),
+        }
+
+        // Cancel the caller future and drop ctx (triggering CleanupGuard::drop).
+        drop(fut);
+        drop(ctx);
+
+        // op_lock must remain held while the publish closure is still blocked.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!publish_done.load(Ordering::Acquire));
+        assert!(
+            crate::lock::LockGuard::try_new(locker.as_ref()).is_none(),
+            "op_lock must remain held until blocking COW disk publish exits"
+        );
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if crate::lock::LockGuard::try_new(locker.as_ref()).is_some() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("op_lock must be released after blocking COW disk publish exits");
+        assert!(publish_done.load(Ordering::Acquire));
+        assert!(child_path.exists());
     }
 
     #[tokio::test]
@@ -3176,27 +3335,30 @@ mod tests {
         // (a) Before Ready crash adoption preserves container_id + rootfs_initialized + resolved_image.
         let (box_a, _layout_a) = make_box();
         let mut recovered = runtime.box_manager.update_box(&box_a).unwrap();
+        assert!(recovered.pending_app_restore);
         assert_eq!(recovered.container_id.as_ref(), Some(&restored_cid));
         assert_eq!(recovered.rootfs_initialized, Some(true));
         assert_eq!(recovered.resolved_image.as_ref(), Some(&resolved_image_b));
         recovered.adopt_recovered_shim(88888);
         assert_eq!(recovered.status, BoxStatus::Running);
+        assert!(!recovered.pending_app_restore);
         assert_eq!(recovered.container_id.as_ref(), Some(&restored_cid));
         assert_eq!(recovered.rootfs_initialized, Some(true));
         assert_eq!(recovered.resolved_image.as_ref(), Some(&resolved_image_b));
 
-        // (b) clear_app_restore_launch atomically resets all three fields.
+        // (b) clear_app_restore_launch atomically resets all launch metadata fields.
         runtime
             .box_manager
             .clear_app_restore_launch(&box_a)
             .unwrap();
         let cleared = runtime.box_manager.update_box(&box_a).unwrap();
+        assert!(!cleared.pending_app_restore);
         assert_eq!(cleared.container_id, None);
         assert_eq!(cleared.rootfs_initialized, Some(false));
         assert_eq!(cleared.resolved_image, None);
 
         // (c) CleanupGuard with stopped == true and preserve_unstopped_vm_on_stop_failure
-        //     clears all three fields even when guard recorded rootfs_initialized / resolved_image.
+        //     clears all launch metadata fields even when guard recorded rootfs_initialized / resolved_image.
         let (box_b, layout_b) = make_box();
         let (mut child_b, vm_b) =
             crate::vmm::controller::stand_in_shim(&layout_b, &box_b, VmmKind::Native);
@@ -3211,6 +3373,7 @@ mod tests {
         let _ = guard_b.cleanup().await;
         let failed = runtime.box_manager.update_box(&box_b).unwrap();
         assert_eq!(failed.status, BoxStatus::Failed);
+        assert!(!failed.pending_app_restore);
         assert_eq!(failed.container_id, None);
         assert_eq!(failed.rootfs_initialized, Some(false));
         assert_eq!(failed.resolved_image, None);

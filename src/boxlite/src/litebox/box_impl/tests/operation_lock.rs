@@ -1933,7 +1933,7 @@ async fn stop_commit_tolerates_record_removed_after_lifecycle_admission() {
     })
     .await
     .unwrap();
-    assert_eq!(bx.state.read().status, BoxStatus::Stopped);
+    assert_eq!(bx.state.read().status, BoxStatus::Failed);
     assert!(bx.shutdown_token.is_cancelled());
     assert!(!bx.auto_removed.load(Ordering::Acquire));
     assert!(runtime.box_manager.box_by_id(bx.id()).unwrap().is_none());
