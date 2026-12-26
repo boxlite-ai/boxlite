@@ -309,6 +309,27 @@ const VOLUME_SCOPES: &[CommandScope] = &[
 ];
 const COMMAND_SCOPES: &[CommandScope] = &[
     CommandScope {
+        name: "secret",
+        globals: VOLUME_GLOBALS,
+        children: &[
+            CommandScope {
+                name: "create",
+                globals: VOLUME_GLOBALS,
+                children: &[],
+            },
+            CommandScope {
+                name: "ls",
+                globals: VOLUME_GLOBALS,
+                children: &[],
+            },
+            CommandScope {
+                name: "rm",
+                globals: VOLUME_GLOBALS,
+                children: &[],
+            },
+        ],
+    },
+    CommandScope {
         name: "api",
         globals: VOLUME_GLOBALS,
         children: &[],
@@ -570,16 +591,31 @@ pub fn parse() -> Cli {
     let args: Vec<_> = std::env::args_os().collect();
     try_parse_from(&args).unwrap_or_else(|error| {
         if error.use_stderr()
-            && command()
-                .ignore_errors(true)
-                .try_get_matches_from(&args)
-                .is_ok_and(|m| m.subcommand_name() == Some("app"))
+            && let Ok(matches) = command().ignore_errors(true).try_get_matches_from(&args)
         {
-            crate::commands::app::report_usage(
-                &error.to_string(),
-                args.iter().any(|arg| arg == "--json"),
-            );
-            std::process::exit(1);
+            match (matches.subcommand_name(), error.kind()) {
+                (Some("app"), _) => {
+                    crate::commands::app::report_usage(
+                        &error.to_string(),
+                        args.iter().any(|arg| arg == "--json"),
+                    );
+                    std::process::exit(1);
+                }
+                // Clap quotes unexpected positional and option values.
+                (
+                    Some("secret"),
+                    ErrorKind::UnknownArgument
+                    | ErrorKind::InvalidSubcommand
+                    | ErrorKind::TooManyValues,
+                ) => {
+                    eprintln!(
+                        "Unexpected secret argument. Pipe values on stdin or use --from-env VAR. \
+                         See boxlite secret --help."
+                    );
+                    std::process::exit(2);
+                }
+                _ => {}
+            }
         }
         error.exit()
     })
@@ -904,6 +940,8 @@ pub enum Commands {
 
     /// Bind, list or unbind the organization's domains on a REST server
     Domain(crate::commands::domain::DomainArgs),
+    /// Manage named secrets in the authenticated organization.
+    Secret(crate::commands::secret::SecretArgs),
 
     /// Generate shell completion script (hidden from help)
     #[command(hide = true)]
@@ -2115,6 +2153,8 @@ mod tests {
         ),
         (&["boxlite", "domain", "ls"], 2, VOLUME),
         (&["boxlite", "domain", "unbind", "demo"], 2, VOLUME),
+        (&["boxlite", "secret", "ls"], 2, VOLUME),
+        (&["boxlite", "secret", "rm", "id"], 2, VOLUME),
         (&["boxlite", "completion", "bash"], 1, ALL_GLOBALS),
     ];
 
