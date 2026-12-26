@@ -1,0 +1,226 @@
+//! The rig uses an in-memory runtime, fixed host samples and test identities.
+//! Registration, TCP, admission, SQLite and capacity reporting use cp-runner.
+use boxlite_rest::BoxOptions;
+use cp_runner::next::{
+    Evidence, HostSample, Instance, InstanceRuntime, Launch, Observation, RuntimeError,
+    SampleSource,
+};
+use futures::future::BoxFuture;
+use std::{
+    collections::HashMap,
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+    },
+};
+use tokio::sync::{mpsc, oneshot, watch};
+
+type Reply<'a, T> = BoxFuture<'a, Result<T, RuntimeError>>;
+
+#[derive(Clone)]
+struct MockInstance {
+    id: String,
+    state: Arc<AtomicU8>,
+    epoch: Arc<AtomicU64>,
+    starts: Arc<AtomicUsize>,
+    blocked: watch::Receiver<bool>,
+}
+
+impl Instance for MockInstance {
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+
+    fn info(&self) -> Reply<'_, Observation> {
+        Box::pin(async {
+            Ok(match self.state.load(Ordering::Acquire) {
+                0 => Observation::Configured,
+                1 => Observation::Running(format!("sha256:{}", "a".repeat(64))),
+                _ => Observation::Stopped,
+            })
+        })
+    }
+
+    fn launch_info(&self, epoch: u64) -> Reply<'_, Launch> {
+        Box::pin(async move {
+            let seen = self.epoch.load(Ordering::Acquire);
+            Ok(match self.state.load(Ordering::Acquire) {
+                0 | 2 if seen < epoch => Launch::Unattempted,
+                1 if seen == epoch => Launch::Started(format!("sha256:{}", "a".repeat(64))),
+                2 if seen == epoch => Launch::Exited(format!("sha256:{}", "a".repeat(64))),
+                _ => Launch::Unknown,
+            })
+        })
+    }
+
+    fn start(&self, epoch: u64) -> Reply<'_, ()> {
+        Box::pin(async move {
+            self.starts.fetch_add(1, Ordering::Relaxed);
+            let mut blocked = self.blocked.clone();
+            blocked
+                .wait_for(|b| !*b)
+                .await
+                .map_err(|_| RuntimeError::Unknown)?;
+            self.epoch.store(epoch, Ordering::Release);
+            self.state.store(1, Ordering::Release);
+            Ok(())
+        })
+    }
+
+    fn stop(&self) -> Reply<'_, ()> {
+        Box::pin(async {
+            self.state.store(2, Ordering::Release);
+            Ok(())
+        })
+    }
+}
+
+enum Request {
+    Create,
+    Get,
+    Remove,
+}
+type Command = (
+    Request,
+    String,
+    oneshot::Sender<(Option<MockInstance>, bool)>,
+);
+
+pub struct MockRuntime {
+    tx: mpsc::Sender<Command>,
+    pub blocked: watch::Sender<bool>,
+    pub reject: AtomicBool,
+    pub starts: Arc<AtomicUsize>,
+}
+
+impl MockRuntime {
+    pub fn new() -> Arc<Self> {
+        let (tx, mut rx) = mpsc::channel::<Command>(32);
+        let (blocked, gate) = watch::channel(false);
+        let starts = Arc::new(AtomicUsize::new(0));
+        let count = starts.clone();
+        tokio::spawn(async move {
+            let mut guests = HashMap::new();
+            while let Some((request, id, reply)) = rx.recv().await {
+                let new = !guests.contains_key(&id);
+                let guest = match request {
+                    Request::Create => Some(
+                        guests
+                            .entry(id.clone())
+                            .or_insert_with(|| MockInstance {
+                                id,
+                                state: Arc::new(AtomicU8::new(0)),
+                                epoch: Arc::new(AtomicU64::new(0)),
+                                starts: count.clone(),
+                                blocked: gate.clone(),
+                            })
+                            .clone(),
+                    ),
+                    Request::Get => guests.get(&id).cloned(),
+                    Request::Remove => guests.remove(&id),
+                };
+                let _ = reply.send((guest, new));
+            }
+        });
+        Arc::new(Self {
+            tx,
+            blocked,
+            starts,
+            reject: AtomicBool::new(false),
+        })
+    }
+
+    async fn send(
+        &self,
+        request: Request,
+        id: String,
+    ) -> Result<(Option<MockInstance>, bool), RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send((request, id, tx))
+            .await
+            .map_err(|_| RuntimeError::Unknown)?;
+        rx.await.map_err(|_| RuntimeError::Unknown)
+    }
+}
+
+impl InstanceRuntime for MockRuntime {
+    fn mint_id(&self, name: &str) -> String {
+        format!("vm-{name}")
+    }
+    fn create(
+        &self,
+        id: String,
+        name: String,
+        options: BoxOptions,
+    ) -> Reply<'_, (Box<dyn Instance>, bool)> {
+        Box::pin(async move {
+            if self.reject.load(Ordering::Relaxed) {
+                let mut gate = self.blocked.subscribe();
+                gate.wait_for(|blocked| !*blocked)
+                    .await
+                    .map_err(|_| RuntimeError::Unknown)?;
+                return Err(RuntimeError::InvalidInput);
+            }
+            if !options.detach || options.cpus.is_none() || options.memory_mib.is_none() {
+                return Err(RuntimeError::InvalidInput);
+            }
+            assert_eq!(id, self.mint_id(&name));
+            let (guest, new) = self.send(Request::Create, id).await?;
+            Ok((Box::new(guest.unwrap()) as Box<dyn Instance>, new))
+        })
+    }
+    fn remove_orphan(&self, id: String) -> Reply<'_, ()> {
+        self.remove(id)
+    }
+    fn get(&self, id: String, by_name: bool) -> Reply<'_, Box<dyn Instance>> {
+        Box::pin(async move {
+            let key = if by_name { self.mint_id(&id) } else { id };
+            let guest = self
+                .send(Request::Get, key)
+                .await?
+                .0
+                .ok_or(RuntimeError::Missing)?;
+            Ok(Box::new(guest) as Box<dyn Instance>)
+        })
+    }
+    fn remove(&self, id: String) -> Reply<'_, ()> {
+        Box::pin(async move {
+            self.send(Request::Remove, id).await?;
+            Ok(())
+        })
+    }
+    fn evidence(&self, id: String) -> Reply<'_, Evidence> {
+        Box::pin(async move {
+            let instance = self.send(Request::Get, id).await?.0;
+            Ok(Evidence {
+                empty: instance
+                    .as_ref()
+                    .is_none_or(|g| g.state.load(Ordering::Acquire) != 1),
+                directory_gone: instance.is_none(),
+            })
+        })
+    }
+    fn sweep(&self, _: Vec<String>) -> Reply<'_, usize> {
+        Box::pin(async { Ok(0) })
+    }
+}
+
+pub struct Sample;
+impl SampleSource for Sample {
+    fn read(&self) -> BoxFuture<'_, io::Result<HostSample>> {
+        Box::pin(async {
+            Ok(HostSample {
+                host_overhead_cpu_milli: 500,
+                host_overhead_mem_mib: 512,
+                cpu_util_pct: 10,
+                mem_util_pct: 15,
+                cpu_load_avg: 250,
+                disk_used_bytes: 2 << 30,
+                disk_total_bytes: 8 << 30,
+                ..Default::default()
+            })
+        })
+    }
+}
