@@ -404,7 +404,8 @@ Teammates can open the Box, so they can use the account through its agent, and c
 
 - `AgentModelService.issueKey` ties a key to one person's account and replaces the Box's earlier key. Only its hash is stored.
 - Removing the account deletes its keys, so connecting again does not bring a copied key back. An account that only expired keeps them.
-- When anyone leaves the organization, all its keys are deleted. Its agents get no more replies and have to be started again.
+- When anyone leaves the organization, or is given a role without `write:boxes`, all its keys are deleted. Its agents get no more replies and have to be started again.
+- Editing or deleting a role deletes no keys. To end them after that, remove the account and connect it again.
 - An API version from before the relay does not delete keys. After rolling back to one, empty `agent_model_key` before updating again.
 
 How a request is passed on:

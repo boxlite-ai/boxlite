@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import type { INestApplication } from '@nestjs/common'
+import { EventEmitter2, EventEmitterModule } from '@nestjs/event-emitter'
 import { Test } from '@nestjs/testing'
 import Redis from 'ioredis'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { createServer, type IncomingHttpHeaders, type Server, type ServerResponse } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { type AddressInfo, connect } from 'node:net'
 import { DataSource } from 'typeorm'
 import { AccountNotConnected, AgentAccountsService, type Person } from '../agent-accounts/agent-accounts.service'
 import { OpenAiClient } from '../agent-accounts/openai.client'
@@ -16,6 +17,9 @@ import type { TypedConfigService } from '../config/typed-config.service'
 import { useApiBodyParsers } from '../mcp/mcp-body'
 import { AddAgentAccounts1798203600000 } from '../migrations/pre-deploy/1798203600000-add-agent-accounts-migration'
 import { AddAgentModelKey1798207200000 } from '../migrations/pre-deploy/1798207200000-add-agent-model-key-migration'
+import { OrganizationEvents } from '../organization/constants/organization-events.constant'
+import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
+import { OrganizationResourcePermissionsUnassignedEvent } from '../organization/events/organization-resource-permissions-unassigned.event'
 import { OrganizationUserRemovedEvent } from '../organization/events/organization-user-removed.event'
 import { AgentModelController } from './agent-model.controller'
 import { AgentModelService, BodyMemory } from './agent-model.service'
@@ -79,6 +83,7 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
       service = new AgentModelService(db, redis, accounts, { updateLastActivityAt: active } as unknown as BoxService)
       services.push(service)
       const module = await Test.createTestingModule({
+        imports: [EventEmitterModule.forRoot()],
         controllers: [AgentModelController],
         providers: [{ provide: AgentModelService, useValue: service }],
       }).compile()
@@ -117,6 +122,7 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
   })
   afterEach(() => redis.del(`agent-model:slots:${box}`))
 
+  const emit = (event: string, payload: object) => apps[0].get(EventEmitter2).emitAsync(event, payload)
   const ask = (init: RequestInit = {}, base = bases[0], path = '/responses') =>
     fetch(base + path, {
       method: 'POST',
@@ -218,10 +224,25 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     ])
     const theirKey = await service.issueKey(other, theirs, 'openai')
     // Ben could open Ana's Box, and may have copied its key.
-    await db.transaction((tx) => service.handleUserRemoved(new OrganizationUserRemovedEvent(tx, org, 'ben')))
+    await db.transaction((tx) =>
+      emit(OrganizationEvents.USER_REMOVED, new OrganizationUserRemovedEvent(tx, org, 'ben')),
+    )
     expect((await ask()).status).toBe(401)
     expect(received).toEqual([])
     expect((await ask({ headers: { authorization: `Bearer ${theirKey}` } })).status).toBe(200)
+  })
+
+  it.each([
+    [OrganizationResourcePermission.WRITE_BOXES, 401],
+    [OrganizationResourcePermission.DELETE_VOLUMES, 200],
+  ])('after a member loses %s, answers a key with %i', async (permission, expected) => {
+    await db.transaction((tx) =>
+      emit(
+        OrganizationEvents.PERMISSIONS_UNASSIGNED,
+        new OrganizationResourcePermissionsUnassignedEvent(tx, org, 'ben', [permission]),
+      ),
+    )
+    expect((await ask()).status).toBe(expected)
   })
 
   it('accepts the key again once a suspension has run out', async () => {
@@ -297,12 +318,32 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     expect((await ask({ body: large.subarray(1) })).status).toBe(200)
   })
 
+  it('keeps a body that arrives in tiny pieces in few blocks', async () => {
+    const asked = jest.spyOn(services[0] as unknown as { ask: (...args: unknown[]) => unknown }, 'ask')
+    const body = randomBytes(100_000)
+    const { hostname, port, pathname } = new URL(bases[0])
+    const socket = connect(Number(port), hostname)
+    socket.write(
+      `POST ${pathname}/responses HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer ${key}\r\n` +
+        'Transfer-Encoding: chunked\r\n\r\n',
+    )
+    socket.write(
+      Buffer.concat([...body].flatMap((byte) => [Buffer.from('1\r\n'), Buffer.of(byte), Buffer.from('\r\n')])),
+    )
+    socket.write('0\r\n\r\n')
+    await new Promise((done) => socket.resume().once('close', done))
+    expect(received[0].body.equals(body)).toBe(true)
+    expect(asked.mock.calls[0][3]).toHaveLength(2)
+    asked.mockRestore()
+  })
+
   describe('with little memory for requests', () => {
+    const block = 64 * 1024
     const neighbour: Person = { organizationId: randomUUID(), userId: 'eve' }
     let neighbourKey: string
 
     beforeEach(async () => {
-      Object.assign(services[0], { memory: new BodyMemory(400, 100) })
+      Object.assign(services[0], { memory: new BodyMemory(16 * block, 4 * block) })
       const theirs = `box-${randomUUID()}`
       await db.query('INSERT INTO organization VALUES ($1, false, NULL)', [neighbour.organizationId])
       await db.query(`INSERT INTO organization_user VALUES ($1, 'eve')`, [neighbour.organizationId])
@@ -322,34 +363,34 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
         waiting.push(res)
         arrived()
       }
-      const held = ask({ body: 'x'.repeat(80) })
+      const held = ask({ body: 'x'.repeat(3 * block) })
       await first
       reply = (res) => res.writeHead(200).end('fine')
-      const refused = await ask({ body: 'x'.repeat(30) })
+      const refused = await ask({ body: 'x'.repeat(2 * block) })
       expect([refused.status, refused.headers.get('retry-after')]).toEqual([503, '1'])
       expect(received).toHaveLength(1)
-      const theirs = await ask({ body: 'x'.repeat(30), headers: { authorization: `Bearer ${neighbourKey}` } })
+      const theirs = await ask({ body: 'x'.repeat(2 * block), headers: { authorization: `Bearer ${neighbourKey}` } })
       expect(theirs.status).toBe(200)
 
       // The provider starts to answer, and is still streaming when the next request comes.
       waiting[0].writeHead(200).write('first')
       expect((await held).status).toBe(200)
-      expect((await ask({ body: 'x'.repeat(100) })).status).toBe(200)
+      expect((await ask({ body: 'x'.repeat(4 * block) })).status).toBe(200)
       waiting[0].end()
     })
 
     it('counts a body without a stated length, and one that never arrives only for a while', async () => {
       Object.assign(services[0], { arrivesWithin: 300 })
-      const endless = new ReadableStream({ start: (controller) => controller.enqueue(Buffer.alloc(80)) })
+      const endless = new ReadableStream({ start: (controller) => controller.enqueue(Buffer.alloc(3 * block)) })
       const stalled = ask({ body: endless, duplex: 'half' } as RequestInit).then(
         ({ status }) => status,
         () => 'cut off',
       )
       let status = 200
-      for (let i = 0; status !== 503 && i < 50; i++) status = (await ask({ body: 'x'.repeat(30) })).status
+      for (let i = 0; status !== 503 && i < 50; i++) status = (await ask({ body: 'x'.repeat(2 * block) })).status
       expect(status).toBe(503)
       expect(await stalled).toBe('cut off')
-      expect((await ask({ body: 'x'.repeat(100) })).status).toBe(200)
+      expect((await ask({ body: 'x'.repeat(4 * block) })).status).toBe(200)
     })
   })
 

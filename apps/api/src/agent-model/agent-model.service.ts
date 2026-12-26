@@ -20,12 +20,15 @@ import {
 import { BoxService } from '../box/services/box.service'
 import { OnAsyncEvent } from '../common/decorators/on-async-event.decorator'
 import { OrganizationEvents } from '../organization/constants/organization-events.constant'
+import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
+import type { OrganizationResourcePermissionsUnassignedEvent } from '../organization/events/organization-resource-permissions-unassigned.event'
 import type { OrganizationUserRemovedEvent } from '../organization/events/organization-user-removed.event'
 
 type Caller = Person & { boxId: string; provider: Provider }
 
 const MiB = 1024 * 1024
 const MAX_BODY = 32 * MiB
+const BLOCK = 64 * 1024
 const MAX_REQUESTS_PER_BOX = 8
 /** More often than a Box may be told to stop when idle, which is 60 seconds at the least. */
 const HEARTBEAT_MS = 50_000
@@ -115,7 +118,13 @@ export class AgentModelService {
   /** Members share Boxes, so whoever leaves may have copied any key of the organization. */
   @OnAsyncEvent({ event: OrganizationEvents.USER_REMOVED })
   async handleUserRemoved(event: OrganizationUserRemovedEvent): Promise<void> {
-    await event.entityManager.query('DELETE FROM agent_model_key WHERE org_id = $1', [event.organizationId])
+    await this.deleteKeys(event)
+  }
+
+  /** The same holds for a member who is given a role that cannot open Boxes. Editing the role itself sends no event. */
+  @OnAsyncEvent({ event: OrganizationEvents.PERMISSIONS_UNASSIGNED })
+  async handlePermissionsUnassigned(event: OrganizationResourcePermissionsUnassignedEvent): Promise<void> {
+    if (event.unassignedPermissions.includes(OrganizationResourcePermission.WRITE_BOXES)) await this.deleteKeys(event)
   }
 
   /** Answers one request of the agent in a Box with the provider's own answer, byte for byte. */
@@ -156,6 +165,13 @@ export class AgentModelService {
         `Box ${caller.boxId} ${path} ${res.headersSent ? res.statusCode : 'failed'} ${size}B ${Date.now() - started}ms`,
       )
     }
+  }
+
+  private async deleteKeys({
+    entityManager,
+    organizationId,
+  }: OrganizationUserRemovedEvent | OrganizationResourcePermissionsUnassignedEvent) {
+    await entityManager.query('DELETE FROM agent_model_key WHERE org_id = $1', [organizationId])
   }
 
   private async caller(authorization = ''): Promise<Caller | undefined> {
@@ -241,20 +257,28 @@ export class AgentModelService {
 
 const slots = (boxId: string) => `agent-model:slots:${boxId}`
 
+/** Copied into blocks, because a body in tiny pieces would take many times its size. `hold` counts whole blocks. */
 async function readBody(req: Request, hold: (bytes: number) => void): Promise<Buffer[]> {
   const tooLarge = () => new HttpException('The model request is larger than 32 MiB.', 413)
   const stated = Number(req.headers['content-length'] ?? 0)
   if (stated > MAX_BODY) throw tooLarge()
-  hold(stated)
-  const chunks: Buffer[] = []
+  hold(Math.ceil(stated / BLOCK) * BLOCK)
+  const blocks: Buffer[] = []
   let size = 0
   for await (const chunk of req) {
-    size += chunk.length
-    if (size > MAX_BODY) throw tooLarge()
-    if (!stated) hold(chunk.length)
-    chunks.push(chunk)
+    if (size + chunk.length > MAX_BODY) throw tooLarge()
+    for (let copied = 0; copied < chunk.length; ) {
+      if (size % BLOCK === 0) {
+        if (!stated) hold(BLOCK)
+        blocks.push(Buffer.allocUnsafeSlow(BLOCK))
+      }
+      const taken = chunk.copy(blocks[blocks.length - 1], size % BLOCK, copied)
+      copied += taken
+      size += taken
+    }
   }
-  return chunks
+  // The last block is rarely full.
+  return blocks.map((block, i) => block.subarray(0, size - i * BLOCK))
 }
 
 /** Node's own client: it follows no redirect, and neither times out a long thought nor unpacks the answer. */
