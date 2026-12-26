@@ -60,7 +60,13 @@ impl UsageStore {
                   available_at=statement_timestamp()+interval '60 seconds'
              FROM due d WHERE u.id=d.id
              RETURNING u.id,org_id::text,box_id,region_id,start_ms,end_ms,cpu_milli,mem_mib,disk_bytes"
-        ).bind(CLAIM_BATCH as i64).bind(&claim).fetch_all(self.0.pool()).await?;
+        )
+        // An idle poll can cache a plan that scans the entire next backlog.
+        .persistent(false)
+        .bind(CLAIM_BATCH as i64)
+        .bind(&claim)
+        .fetch_all(self.0.pool())
+        .await?;
         let mut batch = Batch {
             claim,
             ids: Vec::with_capacity(rows.len()),

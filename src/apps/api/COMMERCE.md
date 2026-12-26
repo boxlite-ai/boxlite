@@ -154,6 +154,10 @@ sequenceDiagram
     B->>P: Acknowledge only its own unexpired claim
 ```
 
+PostgreSQL plans each [claim](src/store/usage.rs) against the current
+backlog. A plan cached while the outbox is empty can scan all pending and
+delivered rows to lease one batch of 512.
+
 The [sender](src/worker/commerce/delivery.rs) limits payload size and splits
 explicitly rejected batches to isolate bad events. An unconfirmed send
 backs off up to 15 minutes. HTTP runs outside database statements.
