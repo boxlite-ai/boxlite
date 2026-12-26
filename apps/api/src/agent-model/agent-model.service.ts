@@ -125,7 +125,7 @@ export class AgentModelService {
     await this.deleteKeys(event)
   }
 
-  /** The same holds for a member who is given a role that cannot open Boxes. Editing the role itself sends no event. */
+  /** The same holds for a member who can no longer open Boxes, because of another role or a change to theirs. */
   @OnAsyncEvent({ event: OrganizationEvents.PERMISSIONS_UNASSIGNED })
   async handlePermissionsUnassigned(event: OrganizationResourcePermissionsUnassignedEvent): Promise<void> {
     if (event.unassignedPermissions.includes(OrganizationResourcePermission.WRITE_BOXES)) await this.deleteKeys(event)

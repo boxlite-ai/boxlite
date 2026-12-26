@@ -137,6 +137,26 @@ and drops a unique schema, requires a loopback database host, and skips without
 `DB_HOST`. It exercises the production authorization guard and repository queries;
 JWT identity setup, rate limiting, and Redis transport use test doubles.
 
+### Permissions a member loses
+
+A key keeps its own permissions, so it is deleted when its owner loses one of them. This happens when an owner of the
+organization gives a member another role, edits a role, or deletes one.
+
+For example, Ben and Cara both have the role Dev, and an owner removes `write:boxes` from it:
+
+| Member | Other roles | Result |
+| --- | --- | --- |
+| Ben | None | Every API key of Ben's that holds `write:boxes` is deleted, even if it holds other permissions too |
+| Cara | Ops, which has `write:boxes` | Cara's API keys stay |
+
+When anyone loses `write:boxes`, the organization's [Box keys](#agent-model-relay) are deleted too.
+
+- `PERMISSIONS_UNASSIGNED` carries the lost permissions of one member. Listeners delete keys in the transaction that changes
+  the role, so a failure changes nothing. Caches clear after the commit, within the [limits below](#request-metadata-caches).
+- Role edits and deletions in one organization wait for each other. Otherwise two at once could each count on the other role.
+- **Limit:** giving a member a role while that role is being edited can still miss a key.
+- **Older keys:** keys that outlived a role edit made by an earlier API version stay. Delete them on the API Keys page.
+
 ## Organization suspension
 
 Organization access caches organization records as JSON for 30 minutes in Redis,
@@ -400,8 +420,7 @@ Teammates can open the Box, so they can use the account through its agent, and c
 - `AgentModelService.issueKey` ties a key to one person's account and replaces the Box's earlier key. Only its hash is stored.
 - Removing the account deletes its keys, so connecting again does not bring a copied key back. An account that only expired keeps them.
 - Asking to delete a Box ends its key at once.
-- When anyone leaves the organization, or is given a role without `write:boxes`, all its keys are deleted. Its agents get no more replies and have to be started again.
-- Editing or deleting a role deletes no keys. To end them after that, remove the account and connect it again.
+- When anyone leaves the organization or [loses `write:boxes`](#permissions-a-member-loses), all its keys are deleted. Its agents get no more replies and have to be started again.
 - An API version from before the relay does not delete keys. After rolling back to one, empty `agent_model_key` before updating again.
 
 How a request is passed on:

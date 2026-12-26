@@ -486,6 +486,9 @@ to the authorized organization; foreign or unknown roles return 404. Global role
 are listed but reject mutations with 403. See [role authorization and tests](../../../../apps/api/README.md#organization-role-authorization)
 for metadata precedence and membership-cache timing.
 
+An update or deletion also deletes the API keys of members who
+[lose a permission](../../../../apps/api/README.md#permissions-a-member-loses).
+
 | Method   | Path                                                 | What it does                                 |
 | -------- | ---------------------------------------------------- | -------------------------------------------- |
 | `GET`    | `/organizations/{organizationId}/roles`          | Lists organization roles.                    |
