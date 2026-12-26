@@ -561,7 +561,15 @@ impl CleanupPayload {
                         state.rootfs_initialized = Some(true);
                     }
                 } else {
-                    if stopped && self.preserve_unstopped_vm_on_stop_failure {
+                    // Only clear pre-launch restore provenance before a run has
+                    // committed `Running + started_at`. Post-save rollbacks keep
+                    // `started_at` and the persistent `disk.qcow2`, so wiping
+                    // `resolved_image` / `rootfs_initialized` would make the
+                    // next start reuse the disk without its image digest.
+                    if stopped
+                        && self.preserve_unstopped_vm_on_stop_failure
+                        && state.started_at.is_none()
+                    {
                         state.container_id = None;
                         state.rootfs_initialized = Some(false);
                         state.resolved_image = None;

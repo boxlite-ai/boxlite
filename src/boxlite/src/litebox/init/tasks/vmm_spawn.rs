@@ -1439,6 +1439,17 @@ where
 {
     match stop_result {
         Ok(()) => {
+            // Reclaim the stopped launcher handle and keep unstopped-VM
+            // isolation armed BEFORE awaiting cgroup drain verification.
+            // Otherwise cancelling while waiting drops CleanupGuard with the
+            // exited handle, where finish_stop() returns Ok(()) with
+            // `live == None` and misclassifies the restore as `stopped = true`.
+            {
+                let mut ctx_guard = ctx.lock().await;
+                let _ = ctx_guard.guard.take_vm();
+                ctx_guard.guard.mark_preserve_unstopped_vm_on_stop_failure();
+                ctx_guard.guard.record_unstopped_restore_pid(pid);
+            }
             if let Err(reap_err) = confirm_app_restore_stopped_for_fallback(
                 box_id,
                 jailer_enabled,
@@ -1453,19 +1464,12 @@ where
                     reap_error = %reap_err,
                     "Failed to verify jailed app snapshot restore cgroup is empty after stop; aborting without cold-boot fallback"
                 );
-                {
-                    let mut ctx_guard = ctx.lock().await;
-                    let _ = ctx_guard.guard.take_vm();
-                    ctx_guard.guard.mark_preserve_unstopped_vm_on_stop_failure();
-                    ctx_guard.guard.record_unstopped_restore_pid(pid);
-                }
                 return RestoreFailure::StopFailed(BoxliteError::Engine(format!(
                     "app snapshot restore failed ({ready_err}) and jailed cgroup reap verification failed ({reap_err})"
                 )));
             }
             {
                 let mut ctx_guard = ctx.lock().await;
-                let _ = ctx_guard.guard.take_vm();
                 ctx_guard
                     .guard
                     .clear_preserve_unstopped_vm_on_stop_failure();
@@ -1650,7 +1654,20 @@ async fn try_restore_from_app_template(
     )
     .await
     {
+        if jailer_enabled {
+            // Reclaim the launcher handle before awaiting vm.stop() so
+            // cancelling while the blocking stop completes cannot leave
+            // CleanupGuard holding an exited launcher handle prior to jailed
+            // cgroup drain verification.
+            let mut ctx_guard = spawn.ctx.lock().await;
+            let _ = ctx_guard.guard.take_vm();
+            ctx_guard.guard.mark_preserve_unstopped_vm_on_stop_failure();
+            ctx_guard.guard.record_unstopped_restore_pid(vm.pid());
+        }
         let stop_result = vm.stop().await.map_err(BoxliteError::from);
+        if jailer_enabled && stop_result.is_err() {
+            spawn.ctx.lock().await.guard.set_vm(vm.clone());
+        }
         let failure = finish_app_restore_ready_failure_with_reap(
             &spawn.inputs.runtime.box_manager,
             spawn.box_id,
@@ -3159,5 +3176,118 @@ mod tests {
         assert_eq!(failed.container_id, None);
         assert_eq!(failed.rootfs_initialized, Some(false));
         assert_eq!(failed.resolved_image, None);
+    }
+
+    #[tokio::test]
+    async fn finish_app_restore_ready_failure_cancel_during_cgroup_wait_preserves_isolation() {
+        use crate::litebox::config::{BoxConfig, ContainerRuntimeConfig};
+        use crate::litebox::state::BoxState;
+        use crate::runtime::id::BoxIDMint;
+        use crate::runtime::layout::FsLayoutConfig;
+        use crate::runtime::options::BoxliteOptions;
+        use crate::runtime::rt_impl::RuntimeImpl;
+        use crate::runtime::types::BoxStatus;
+        use chrono::Utc;
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir.path().join("home"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let box_id = BoxIDMint::mint();
+        let layout = BoxFilesystemLayout::new(
+            dir.path().join(box_id.as_str()),
+            FsLayoutConfig::without_bind_mount(),
+            false,
+        );
+        layout.prepare().unwrap();
+        let box_config = BoxConfig {
+            id: box_id.clone(),
+            name: None,
+            created_at: Utc::now(),
+            container: ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions::default(),
+            engine_kind: VmmKind::Native,
+            box_home: layout.root().to_path_buf(),
+        };
+        runtime
+            .box_manager
+            .add_box(&box_config, &BoxState::new())
+            .unwrap();
+
+        let restored_cid = ContainerID::new();
+        let resolved_image = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                    .to_string(),
+            total_layer_size: 4096,
+        };
+        runtime
+            .box_manager
+            .record_app_restore_launch(&box_id, &restored_cid, Some(&resolved_image))
+            .unwrap();
+        let disk_path = layout.disk_path();
+        std::fs::write(&disk_path, b"keep-disk-during-drain").unwrap();
+
+        // Simulate vm.stop().await returning Ok(()) after the outer launcher
+        // exited while jailed descendants have not yet been verified empty.
+        let (mut child, vm) =
+            crate::vmm::controller::stand_in_shim(&layout, &box_id, VmmKind::Native);
+        let child_pid = child.id();
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let mut init_ctx =
+            InitPipelineContext::new(box_config, runtime.clone(), false, false, None);
+        init_ctx.guard.set_layout(layout);
+        init_ctx.guard.set_vm(vm);
+        init_ctx.guard.mark_preserve_unstopped_vm_on_stop_failure();
+        init_ctx.guard.record_unstopped_restore_pid(child_pid);
+        let ctx = Arc::new(tokio::sync::Mutex::new(init_ctx));
+
+        let waiting = Arc::new(Notify::new());
+        let waiting_for_verify = Arc::clone(&waiting);
+        let ready_failure = finish_app_restore_ready_failure_with_reap(
+            &runtime.box_manager,
+            &box_id,
+            &disk_path,
+            &ctx,
+            BoxliteError::Engine("ready timeout".into()),
+            Ok(()),
+            child_pid,
+            true,
+            move |_id, _timeout| {
+                let waiting_for_verify = Arc::clone(&waiting_for_verify);
+                async move {
+                    waiting_for_verify.notify_one();
+                    std::future::pending::<BoxliteResult<()>>().await
+                }
+            },
+        );
+
+        // Cancel the future while suspended inside confirm_app_restore_stopped_for_fallback().
+        tokio::select! {
+            _ = ready_failure => panic!("pending cgroup drain verification must not finish"),
+            _ = waiting.notified() => {}
+        }
+
+        let _ = ctx.lock().await.guard.cleanup().await;
+        let persisted = runtime.box_manager.update_box(&box_id).unwrap();
+        assert_eq!(
+            persisted.status,
+            BoxStatus::Paused,
+            "cancelling while waiting for jailed cgroup drain must keep Paused isolation"
+        );
+        assert_eq!(persisted.pid, Some(child_pid));
+        assert_eq!(persisted.container_id.as_ref(), Some(&restored_cid));
+        assert_eq!(persisted.rootfs_initialized, Some(true));
+        assert_eq!(persisted.resolved_image.as_ref(), Some(&resolved_image));
+        assert!(disk_path.exists());
     }
 }

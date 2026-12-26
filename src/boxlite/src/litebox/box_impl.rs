@@ -3991,6 +3991,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn commit_built_box_post_save_rollback_preserves_image_digest_for_disk_reuse() {
+        let temp_dir = tempfile::tempdir_in("/tmp").expect("create temp dir");
+        let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: temp_dir.path().join("home"),
+            image_registries: vec![],
+            ..Default::default()
+        })
+        .expect("create test runtime");
+
+        let id = crate::runtime::id::BoxIDMint::mint();
+        let config = BoxConfig {
+            id: id.clone(),
+            name: None,
+            created_at: chrono::Utc::now(),
+            container: crate::litebox::config::ContainerRuntimeConfig {
+                id: ContainerID::new(),
+            },
+            options: BoxOptions {
+                rootfs: crate::runtime::options::RootfsSpec::Image("alpine:latest".into()),
+                detach: false,
+                ..Default::default()
+            },
+            engine_kind: VmmKind::Native,
+            box_home: runtime.layout.boxes_dir().join(id.as_str()),
+        };
+        let layout = runtime
+            .layout
+            .box_layout(id.as_str(), false)
+            .expect("box layout");
+        layout.prepare().expect("prepare layout");
+
+        let mut state = BoxState::new();
+        let lock_id = runtime.lock_manager.allocate().expect("allocate lock");
+        runtime
+            .disk_lock_manager
+            .allocate_and_retrieve(lock_id)
+            .expect("allocate disk lock");
+        state.set_lock_id(lock_id);
+        runtime
+            .box_manager
+            .add_box(&config, &state)
+            .expect("seed box");
+
+        let shutdown = CancellationToken::new();
+        let mut box_impl = BoxImpl::new(config.clone(), state, runtime.clone(), shutdown.clone());
+        box_impl.commit_before_disarm_hook = Some(Arc::new(move || shutdown.cancel()));
+        let box_impl = Arc::new(box_impl);
+
+        let disk_path = layout.disk_path();
+        std::fs::create_dir_all(disk_path.parent().unwrap()).expect("create disk parent");
+        std::fs::write(&disk_path, b"persistent-cow-disk").expect("write disk");
+
+        let pinned_image = crate::images::ResolvedImage {
+            manifest_digest:
+                "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                    .to_string(),
+            total_layer_size: 4096,
+        };
+        let override_cid = ContainerID::new();
+        let (shim, vm) =
+            crate::vmm::controller::stand_in_shim(&box_impl.layout, &id, VmmKind::Native);
+        let mut shim = ChildGuard(shim);
+        let mut init_ctx = crate::litebox::init::InitPipelineContext::new(
+            config.clone(),
+            Arc::clone(&runtime),
+            false,
+            false,
+            Some(pinned_image.clone()),
+        );
+        init_ctx.guard.set_layout(layout.clone());
+        init_ctx.guard.set_box_state(Arc::clone(&box_impl.state));
+        init_ctx.guard.set_vm(vm);
+        init_ctx.guard.mark_preserve_unstopped_vm_on_stop_failure();
+        init_ctx.guard.mark_rootfs_initialized();
+        init_ctx
+            .guard
+            .set_resolved_image(Some(pinned_image.clone()));
+        init_ctx.guest_session = Some(GuestSession::new(boxlite_shared::BoxTransport::tcp(0)));
+        init_ctx.container_disk = Some(Disk::new(disk_path.clone(), DiskFormat::Qcow2, true));
+        init_ctx.app_snapshot_container_id = Some(override_cid.clone());
+
+        let built = crate::litebox::init::BuiltBox::from_context(
+            &mut init_ctx,
+            BoxStatus::Configured,
+            BoxMetricsStorage::new(),
+            true,
+        )
+        .expect("build BuiltBox");
+
+        let err = box_impl
+            .commit_built_box(built, false, true)
+            .await
+            .err()
+            .expect("shutdown hook after save must roll back commit");
+        assert!(matches!(err, BoxliteError::Stopped(_)), "{err:?}");
+        assert_shim_rolled_back(&mut shim);
+
+        let after = runtime
+            .box_manager
+            .update_box(&id)
+            .expect("load rolled-back box");
+        assert_eq!(after.status, BoxStatus::Failed);
+        assert_eq!(after.pid, None);
+        assert!(after.started_at.is_some());
+        assert!(disk_path.exists());
+        assert_eq!(
+            after.rootfs_initialized,
+            Some(true),
+            "post-save rollback must keep rootfs_initialized consistent with preserved disk"
+        );
+        assert_eq!(
+            after.resolved_image.as_ref(),
+            Some(&pinned_image),
+            "post-save rollback must preserve resolved_image when disk.qcow2 and started_at are kept"
+        );
+        assert_eq!(after.container_id.as_ref(), Some(&override_cid));
+
+        let (_, retry_ctx) = crate::litebox::init::BoxBuilder::new(runtime, config, after, None)
+            .expect("retry builder")
+            .prepare_context()
+            .expect("prepare retry context");
+        assert!(retry_ctx.reuse_rootfs);
+        assert_eq!(retry_ctx.built_from.as_ref(), Some(&pinned_image));
+        assert!(retry_ctx.resolved_image.is_none());
+    }
+
+    #[tokio::test]
     async fn persisted_container_id_is_used_without_live_state_and_for_exit_record() {
         let (box_impl, _, shim, temp_dir) = commit_test_box(
             BoxStatus::Running,
