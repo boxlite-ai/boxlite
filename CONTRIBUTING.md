@@ -168,8 +168,17 @@ Threshold behavior follows [Codecov's status configuration](https://docs.codecov
 4. Run quality and tests (`make lint && make fmt:check && make test`)
 5. Commit with clear messages — see [Commit & PR messages](#commit--pr-messages)
 6. Open a Pull Request
-7. CI converts unacknowledged PRs to draft. Read the current diff, check that **How it works** explains its mechanism or rationale and that the design doc's research matches its sources, then post the exact `/reviewed <full-head-SHA>` command from the bot comment. Only a new, unedited comment from the PR author counts. Once `Author reviewed the PR` passes, click **Ready for review**. A new commit, or editing/deleting the only acknowledgment, returns the PR to draft and requires a fresh comment. Forks use the same flow. This acknowledgment is not an approval — see [Approval and merging](#approval-and-merging)
-8. Sign the [BoxLite Contributor License Agreement](./docs/legal/CLA.md) when CLA Assistant asks you to do so
+7. Sign the [BoxLite Contributor License Agreement](./docs/legal/CLA.md) when CLA Assistant asks you to do so
+
+#### Acknowledge the current head
+
+CI converts unacknowledged PRs to draft. The human PR author or a [verified boxlite-ai member](.github/workflows/README.md#author-review-gate-rollout) can acknowledge the current head, including on fork PRs. A human member can also acknowledge a Dependabot PR.
+
+1. Read the diff. Check that **How it works** explains the change and that the design research matches its sources.
+2. Post the bot's exact `/reviewed <full-head-SHA>` command in a new, unedited comment.
+3. Once `Author reviewed the PR` passes, click **Ready for review**. [Approval and merging](#approval-and-merging) remain separate.
+
+Pushing a commit, editing the sole acknowledgment or deleting it returns the PR to draft and requires a fresh comment.
 
 ### Approval and merging
 

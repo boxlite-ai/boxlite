@@ -560,22 +560,48 @@ branch after this workflow is deployed. The handler job `Update author review st
 only reports whether event processing succeeded; it is not the acknowledgment.
 
 Post `/recheck-author-review` as a PR comment to initialize existing PRs or retry a failed
-handler. Any new non-bot PR comment rechecks live state without acknowledging the diff.
+handler. Any new human comment triggers reconciliation.
+
 Comment events run the default-branch workflow; rechecks cannot select a modified branch
 workflow. Bot instruction edits and deletions are reconciled too.
-The bot comment includes the exact command the author must post. No fork branch writes,
-extra GitHub App, or personal token are needed. The workflow runs only the immutable
-upstream revision in `AGENT_TOOLING_REV`; update that pin through a reviewed PR.
+
+The bot gives the exact `/reviewed <full-head-SHA>` command. The human PR author or
+a verified human member of `boxlite-ai` can post it in a new, unedited comment.
+
+For example, a member can acknowledge a Dependabot PR. Bots cannot acknowledge any PR.
+
+The trusted workflow sets `PR_REVIEW_ALLOWED_ORG` only for `boxlite-ai/boxlite`.
+
+The pinned script verifies the live base owner, scans comments and refetches the selected
+comment. The same human must qualify on both reads. Only update `AGENT_TOOLING_REV`
+through a reviewed PR.
+
+| Configuration | Evidence for a nonauthor |
+| --- | --- |
+| No review App configured | GitHub must report `MEMBER` on both reads. Private membership may be hidden. Repository ownership or collaborator access alone grants nothing. |
+| Review App configured | The commenter's numeric ID must appear in both fresh organization member lists, including for private members and organization owners. |
+
+For private membership, install a dedicated GitHub App on BoxLite with only
+[organization Members read](https://docs.github.com/en/rest/orgs/members#list-organization-members).
+Set the repository secret `PR_REVIEW_APP_PRIVATE_KEY` and variable `PR_REVIEW_APP_CLIENT_ID`.
+
+The short-lived App token reads membership only. If issuance or the lookup fails,
+only the author can qualify. Required repository API failures still fail the job.
 
 Draft conversion requires `contents: write` as well as `pull-requests: write`;
 `statuses: write` publishes the acknowledgment. The contents permission authorizes
 the GraphQL mutation; the workflow does not push commits or write to fork branches.
 
-Merge queues must require the same PR status before admission. Queue commits carry
-that result forward; authors acknowledge their own PR head, not the temporary merge.
-Unacknowledged PRs are converted to draft. After the author acknowledgment passes,
-click **Ready for review** when reviews are wanted; acknowledgment preserves the draft
-state. A new commit or editing/deleting the only acknowledgment returns the PR to draft.
+Merge queues must require this PR status before admission. Queue commits carry that result forward.
+
+Membership and policy changes take effect on reconciliation. To disable delegation,
+remove the organization setting and post `/recheck-author-review` on affected open PRs
+before queue admission.
+
+CI converts unacknowledged PRs to draft. A new commit or a change to the sole
+acknowledgment, including deletion, returns the PR to draft.
+
+Click **Ready for review** manually after the check passes. Required approvals and other checks still apply.
 
 ## Composite actions
 
