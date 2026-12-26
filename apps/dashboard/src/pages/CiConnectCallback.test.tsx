@@ -139,6 +139,9 @@ it.each(['modifier', 'storage'])('handles callback recovery: %s', async (scenari
         </MemoryRouter>,
       ),
     )
+    expect(host.querySelector('h1')).toBeNull()
+    expect(host.querySelector('[role=status]')).not.toBeNull()
+    expect(host.textContent).toContain('Back to Connects')
     if (scenario === 'modifier') {
       await act(async () =>
         host

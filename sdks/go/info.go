@@ -108,6 +108,10 @@ type BoxInfo struct {
 	// archive, for one whose disk predates the record, and from a backend that
 	// does not know it.
 	ResolvedImage *ResolvedImage
+	// Vmm is the persisted VMM backend for this box (VmmLibkrun or
+	// VmmNative), or empty when unknown (for example from an older REST
+	// server that does not report it).
+	Vmm Vmm
 }
 
 // ResolvedImage names an image build the way its registry does.
@@ -249,6 +253,7 @@ func cBoxInfoToGo(info *C.CBoxInfo) BoxInfo {
 		LastActivityAt: boxLastActivityAt,
 		ExitCode:       boxExitCode,
 		ResolvedImage:  cResolvedImageToGo(info),
+		Vmm:            Vmm(cString(info.vmm)),
 	}
 }
 

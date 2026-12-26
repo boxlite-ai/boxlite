@@ -70,6 +70,25 @@ fn agent_bindings_forward_to_core_test_backend() {
                 .unwrap()["id"],
             "turn-1"
         );
+        assert_eq!(agent.get_state().await.unwrap()["active_turn_id"], "turn-1");
+        let items = agent
+            .items(Some(json!({"pageSize": 7, "pageToken": "token"})))
+            .await
+            .unwrap();
+        assert_eq!(items["next_page_token"], "after-7");
+        assert_eq!(items["items"][1]["text"], "token");
+        for bad in [
+            json!({"pageSize": 0}),
+            json!({"pageSize": 1.5}),
+            json!({"page_size": 1}),
+            json!({"pageToken": 1}),
+        ] {
+            assert!(agent.items(Some(bad.clone())).await.is_err(), "{bad}");
+            assert!(agents.list("test".into(), Some(bad)).await.is_err());
+        }
+        assert!(empty.list("test".into(), None).await.is_err());
+        let list = agents.list("test".into(), None).await.unwrap();
+        assert_eq!(list["agents"][0]["title"], "First");
         assert_eq!(agent.requests().await.unwrap()[0]["id"], "request-1");
         let reply = agent
             .respond(

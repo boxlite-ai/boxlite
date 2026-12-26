@@ -1,5 +1,5 @@
 import { TabIcon } from '@/components/ui/TabIcon'
-import { ResourceErrorState, ResourceErrorNotice } from '@/components/ResourceLayout'
+import { ResourceErrorState, ResourceErrorNotice, ResourceLoadingState } from '@/components/ResourceLayout'
 /*
  * Copyright 2025 Daytona Platforms Inc.
  * Modified by BoxLite AI, 2025-2026
@@ -14,7 +14,6 @@ import { InvoicesTable } from '@/components/Invoices'
 import { WalletTransactionsTable } from '@/components/WalletTransactions'
 import { Input } from '@/components/ui/input'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
 import { useRedeemCouponMutation } from '@/hooks/mutations/useRedeemCouponMutation'
 import { useRemovePaymentMethodMutation } from '@/hooks/mutations/useRemovePaymentMethodMutation'
@@ -178,7 +177,11 @@ function MoneyHistorySection() {
   return (
     <section>
       <Tabs value={tab} onValueChange={setTab} className="w-full gap-0">
-        <TabsList variant="underline" aria-label="Payment history">
+        <TabsList
+          variant="underline"
+          aria-label="Payment history"
+          className="overflow-x-auto overflow-y-hidden max-sm:gap-3 max-sm:[&_svg]:hidden"
+        >
           <TabsTrigger value="invoices">
             <TabIcon name="document" />
             Billing history
@@ -433,7 +436,6 @@ export function WalletSection({
     }
   }, [selectedOrganization, selectedPreset, oneTimeTopUpAmount, topUpWalletMutation])
 
-  const isBillingLoading = walletQuery.isLoading && billingPortalUrlQuery.isLoading
   const cardConnected = Boolean(wallet?.creditCardConnected)
   const topUp = topUpGate(selectedPreset ?? oneTimeTopUpAmount)
   const topUpDiscount = wallet ? topUpDiscountPercent(wallet) : null
@@ -475,27 +477,7 @@ export function WalletSection({
         ) : (
           linkCouponCode && <Panel className="px-[22px] py-4">Only an organization owner can claim this reward.</Panel>
         ))}
-      {isBillingLoading && (
-        <div className="flex flex-col gap-8">
-          <div className="flex flex-col gap-4 border border-border bg-card p-[22px]">
-            <Skeleton className="h-5 w-full max-w-sm" />
-            <div className="flex items-center gap-2">
-              <Skeleton className="h-10 flex-1" />
-              <Skeleton className="h-10 flex-1" />
-            </div>
-            <Skeleton className="h-10" />
-            <Skeleton className="h-10" />
-          </div>
-          <div className="flex flex-col gap-4 border border-border bg-card p-[22px]">
-            <Skeleton className="h-5 w-full max-w-sm" />
-            <div className="flex items-center gap-2">
-              <Skeleton className="h-10 flex-1" />
-              <Skeleton className="h-10 flex-1" />
-            </div>
-            <Skeleton className="h-10" />
-          </div>
-        </div>
-      )}
+      {walletQuery.isLoading && <ResourceLoadingState title="Loading wallet…" />}
 
       {wallet && (
         <div className="flex flex-col gap-8">
@@ -541,7 +523,7 @@ export function WalletSection({
                   </>
                 )}
                 {billingPortalUrlQuery.isLoading ? (
-                  <Skeleton className="mt-2 h-4 w-[180px]" />
+                  <ResourceLoadingState title="Loading billing portal…" />
                 ) : billingPortalUrl ? (
                   <a
                     href={`${billingPortalUrl}/customer-edit-information`}

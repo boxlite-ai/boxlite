@@ -12,35 +12,47 @@ use crate::runtime::options::BoxOptions;
 
 pub(crate) const MAX_SUPPORTED_FULL_VERSION: u32 = FullCheckpointManifest::FORMAT_VERSION;
 
-/// VM state filename inside full checkpoint archives and `box_home/checkpoint/`.
-#[allow(dead_code, reason = "used by checkpoint import/export PRs")]
-pub(crate) const VMSTATE_FILENAME: &str = "vmstate.krun";
+/// VM state metadata filename inside full checkpoint archives and `box_home/checkpoint/`.
+pub(crate) const STATE_FILENAME: &str = "state";
+
+/// Raw guest RAM filename inside full checkpoint archives and `box_home/checkpoint/`.
+pub(crate) const MEMORY_FILENAME: &str = "memory";
 
 /// Guest rootfs disk filename inside full checkpoint archives and `box_home/checkpoint/`.
-#[allow(dead_code, reason = "used by checkpoint import/export PRs")]
 pub(crate) const GUEST_ROOTFS_FILENAME: &str = "guest-rootfs.ext4";
 
 /// Full VM memory and device checkpoint metadata stored in `format: "full"` manifests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryCheckpointMetadata {
-    /// Size of the captured VM memory/state in bytes (Runner #3106 contract).
+    /// Logical size of `memory` (raw guest RAM) in bytes (Runner #3106 contract).
     pub memory_size_bytes: u64,
-    /// Lowercase VMM engine identifier that captured the checkpoint (e.g. `"libkrun"`).
+    /// Lowercase VMM engine identifier that captured the checkpoint (`"native"`).
     pub engine: String,
-    /// Host checkpoint platform identifier (e.g. `"macos-aarch64-hvf"`, `"linux-x86_64-kvm"`).
+    /// Host checkpoint platform identifier (e.g. `"linux-x86_64-kvm"`).
     pub platform: String,
     /// Container ID associated with the saved guest state.
     pub container_id: String,
-    /// Canonical sparse SHA-256 checksum of `vmstate.krun` (`sparse-sha256:<hex>`).
-    pub vmstate_checksum: String,
-    /// Size of `vmstate.krun` in bytes.
-    pub vmstate_size_bytes: u64,
-    /// SHA-256 checksum of `guest-rootfs.ext4`.
-    pub guest_rootfs_checksum: String,
+    /// SHA-256 checksum of `state` (`sha256:<hex>`).
+    pub state_checksum: String,
+    /// Logical size of `state` in bytes.
+    pub state_size_bytes: u64,
+    /// Canonical sparse SHA-256 checksum of `memory` (`sparse-sha256:<hex>`).
+    pub memory_checksum: String,
+    /// SHA-256 checksum of `guest-rootfs.ext4` (`sha256:<hex>`), when the
+    /// checkpoint carries a disk-backed guest rootfs. Omitted for initramfs
+    /// native checkpoints whose rootfs resides in guest memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_rootfs_checksum: Option<String>,
     /// Preserve a runtime egress block without removing the saved NIC. An empty
     /// `box_options.network` allowlist alone would allow all outbound traffic.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outbound_disabled: bool,
+    /// Normalized host CPU model string captured when the checkpoint was exported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_model: Option<String>,
+    /// Canonical `v1` host CPU fingerprint for pre-extraction compatibility checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_fingerprint: Option<String>,
 }
 
 /// Manifest for a full memory checkpoint archive (`format: "full"`).
@@ -161,24 +173,23 @@ impl FullCheckpointManifest {
 }
 
 /// Build a zstd-compressed `.boxlite` archive carrying a full memory/device checkpoint (`format: "full"`).
-#[allow(dead_code, reason = "used by checkpoint import/export PRs")]
 pub(crate) fn build_full_archive(
     output_path: &Path,
     manifest: &FullCheckpointManifest,
     container_disk: &Path,
-    vmstate_path: &Path,
-    guest_rootfs_path: &Path,
+    state_path: &Path,
+    memory_path: &Path,
+    guest_rootfs_path: Option<&Path>,
     compression_level: i32,
 ) -> BoxliteResult<()> {
     let manifest_bytes = manifest.to_json_bytes()?;
-    build_zstd_tar_archive(
-        output_path,
-        &manifest_bytes,
-        &[
-            (container_disk, disk_filenames::CONTAINER_DISK),
-            (vmstate_path, VMSTATE_FILENAME),
-            (guest_rootfs_path, GUEST_ROOTFS_FILENAME),
-        ],
-        compression_level,
-    )
+    let mut members = vec![
+        (container_disk, disk_filenames::CONTAINER_DISK),
+        (state_path, STATE_FILENAME),
+        (memory_path, MEMORY_FILENAME),
+    ];
+    if let Some(guest_rootfs_path) = guest_rootfs_path {
+        members.push((guest_rootfs_path, GUEST_ROOTFS_FILENAME));
+    }
+    build_zstd_tar_archive(output_path, &manifest_bytes, &members, compression_level)
 }

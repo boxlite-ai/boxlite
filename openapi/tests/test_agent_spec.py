@@ -39,6 +39,7 @@ class AgentSpecTest(unittest.TestCase):
         self.assertEqual(operations, {
             "createAgent", "getAgent", "getAgentTurn", "closeAgent", "sendAgentTurn",
             "getAgentEvents", "respondAgentRequest", "steerAgentTurn", "interruptAgentTurn",
+            "listAgents", "getAgentState", "listAgentItems",
         })
 
     def test_agent_examples(self):
@@ -152,11 +153,17 @@ class AgentSpecTest(unittest.TestCase):
             "AgentState": "state", "AgentTurnState": "turn", "AgentResult": "result",
             "AgentSteeringReceipt": "receipt", "AgentCapabilities": "capabilities",
             "AgentEvent": "event", "AgentConfig": "config",
+            "AgentItemPage": "items", "AgentPage": "agents",
         }.items():
             with self.subTest(schema=schema):
                 record = records[sample]
                 self.assertEqual(set(SCHEMAS[schema]["properties"]), set(record))
                 validate(schema, record)
+
+        for item in records["items"]["items"]:
+            self.assertEqual(set(SCHEMAS["AgentItem"]["properties"]), set(item))
+            if item["tool"]:
+                self.assertEqual(set(SCHEMAS["AgentToolCall"]["properties"]), set(item["tool"]))
 
         request_schema = SCHEMAS["AgentRequest"]
         variants = {

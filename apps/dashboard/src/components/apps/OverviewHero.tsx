@@ -75,12 +75,7 @@ export function LiveCard({
           {app.url && <CopyIconButton text={app.url} title="Copy URL" />}
           {app.url && app.activeRelease && <RetakeButton app={app} />}
           {app.url && app.activeRelease && (
-            <button
-              type="button"
-              onClick={open}
-              aria-label={`Open ${app.name}`}
-              className="text-muted-foreground transition-colors hover:text-foreground"
-            >
+            <button type="button" onClick={open} aria-label={`Open ${app.name}`} className="app-icon-action">
               <ArrowUpRight className="size-3.5" />
             </button>
           )}
@@ -304,7 +299,7 @@ function RetakeButton({ app }: { app: AppDetail }) {
       disabled={busy || !canWrite}
       title={busy ? 'Taking a new picture (up to a minute when the app is asleep)…' : 'Take a new picture'}
       aria-label="Take a new picture"
-      className="text-muted-foreground transition-colors hover:text-foreground disabled:cursor-wait"
+      className="app-icon-action disabled:cursor-wait"
     >
       <RefreshCw className={cn('size-3.5', busy && 'animate-spin')} />
     </button>

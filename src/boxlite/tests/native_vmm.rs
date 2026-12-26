@@ -1,36 +1,33 @@
-//! Native KVM first-box acceptance: ext4 PID 1 boot, ready notification and exec.
+//! Native KVM first-box acceptance: initramfs PID 1 boot, ready notification and exec.
 //! Run with `make test:integration:vmm:native` on Linux x86_64 with /dev/kvm.
 
 mod common;
 
 use anyhow::{Context, ensure};
 use boxlite::experimental::custom_kernel::{self, KernelFormat, KernelOptions};
-use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder, native_vmm};
+use boxlite::experimental::{ExperimentalFeature, RuntimeBuilder};
 use boxlite::runtime::layout::{BoxFilesystemLayout, FilesystemLayout};
 use boxlite::runtime::options::BoxliteOptions;
-use boxlite::{BoxliteError, BoxliteRuntime, LiteBox, ResizeOptions};
+use boxlite::{BoxliteError, BoxliteRuntime, LiteBox, ResizeOptions, VmmKind};
 use boxlite_test_utils::home::PerTestBoxHome;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
-/// Console lines the boot must reach, in order.
+/// Console lines the diskless initramfs boot must reach, in order.
 const PROGRESS: &[&str] = &[
     "virtio_blk virtio0: [vda]",
-    "virtio_blk virtio1: [vdb]",
-    "Mounted root (ext4 filesystem) readonly",
-    "devtmpfs: mounted",
     "Run /boxlite/bin/boxlite-guest as init process",
     "[guest] T+0ms: agent starting",
     "tracing initialized",
     "init bootstrap completed",
     "zygote started",
     "tmpfs mounted",
-    "server bound (vsock:2695)",
     "kernel hardening applied",
     "loopback ready",
+    "server bound (vsock:2695)",
 ];
 
 fn native_runtime(home: &PerTestBoxHome) -> BoxliteRuntime {
@@ -40,7 +37,6 @@ fn native_runtime(home: &PerTestBoxHome) -> BoxliteRuntime {
         ..Default::default()
     })
     .enable(ExperimentalFeature::CustomKernel)
-    .enable(ExperimentalFeature::NativeVmm)
     .build()
     .expect("create the native runtime")
 }
@@ -58,7 +54,7 @@ fn assert_in_order(log: &str, steps: &[&str]) {
 
 #[tokio::test]
 #[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL and a boxlite-shim built with native"]
-async fn first_box_runs_boxlite_guest_as_pid_1_on_the_ext4_root() {
+async fn first_box_runs_boxlite_guest_as_pid_1_on_initramfs() {
     let kernel = std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL or run make vmm:boot");
     let home = PerTestBoxHome::new();
     let runtime = native_runtime(&home);
@@ -75,7 +71,7 @@ async fn first_box_runs_boxlite_guest_as_pid_1_on_the_ext4_root() {
                  RUST_LOG=warn,boxlite_guest::storage::block_device=debug",
             ),
     );
-    native_vmm::configure(&mut options);
+    options.advanced.vmm = Some(VmmKind::Native);
     let bx = runtime.create(options, None).await.expect("create the box");
 
     bx.start().await.expect("native box must become ready");
@@ -105,6 +101,14 @@ async fn first_box_runs_boxlite_guest_as_pid_1_on_the_ext4_root() {
 
     assert_in_order(&console, PROGRESS);
     assert!(
+        !console.contains("virtio_blk virtio1: [vdb]"),
+        "native initramfs boot must not attach a vdb guest rootfs disk; console:\n{console}"
+    );
+    assert!(
+        !console.contains("Mounted root (ext4 filesystem)"),
+        "native initramfs boot must not mount an ext4 guest root; console:\n{console}"
+    );
+    assert!(
         !console.contains("Unable to mount root fs"),
         "the kernel did not mount the guest root"
     );
@@ -118,6 +122,73 @@ async fn first_box_runs_boxlite_guest_as_pid_1_on_the_ext4_root() {
         !console.contains("Resizing ext4 filesystem on"),
         "default disk sizing must not resize the mounted root filesystem"
     );
+
+    bx.stop().await.expect("stop the native box");
+    runtime
+        .remove(bx.id().as_str(), true)
+        .await
+        .expect("remove the native box");
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with /dev/kvm and a boxlite-shim with embedded boot assets"]
+async fn first_box_boots_from_builtin_kernel_and_initramfs() {
+    let home = PerTestBoxHome::new();
+    let runtime = RuntimeBuilder::new(BoxliteOptions {
+        home_dir: home.path.clone(),
+        image_registries: common::test_registries(),
+        ..Default::default()
+    })
+    .build()
+    .expect("create the native runtime without custom kernel feature");
+
+    let mut options = common::alpine_opts();
+    options.advanced.vmm = Some(VmmKind::Native);
+    let bx = runtime.create(options, None).await.expect("create the box");
+
+    bx.start()
+        .await
+        .expect("native box must boot from built-in kernel and initramfs");
+    let output = shell_output(&bx, "printf builtin-ok").await;
+    assert_eq!(output, "builtin-ok");
+
+    let cmdline = shell_output(&bx, "cat /proc/cmdline").await;
+    assert!(
+        cmdline.contains("rdinit=/boxlite/bin/boxlite-guest"),
+        "builtin boot must pass rdinit=/boxlite/bin/boxlite-guest; cmdline: {cmdline}"
+    );
+    assert!(
+        !cmdline.contains("root=/dev/vdb"),
+        "builtin boot must not pass root=/dev/vdb; cmdline: {cmdline}"
+    );
+
+    let console_log = home
+        .path
+        .join("boxes")
+        .join(bx.id().as_str())
+        .join("logs")
+        .join("console.log");
+    let console = std::fs::read_to_string(&console_log)
+        .unwrap_or_else(|e| panic!("read {}: {e}", console_log.display()));
+    println!("--- console.log ---\n{console}");
+
+    // DEFAULT_CMDLINE includes `quiet`, suppressing kernel pr_info boot lines on
+    // the serial console. Ordered console boot assertions live in
+    // `first_box_runs_boxlite_guest_as_pid_1_on_initramfs`, which omits `quiet`.
+    assert!(
+        !console.contains("virtio_blk virtio1: [vdb]"),
+        "native builtin boot must not attach a vdb guest rootfs disk; console:\n{console}"
+    );
+    assert!(
+        !console.contains("Mounted root (ext4 filesystem)"),
+        "native builtin boot must not mount an ext4 guest root; console:\n{console}"
+    );
+    assert!(
+        !console.contains("Unable to mount root fs"),
+        "the kernel did not mount the guest root"
+    );
+    assert!(!console.contains("Failed to connect to notify vsock"));
+    assert!(!console.contains("Kernel panic"), "console:\n{console}");
 
     bx.stop().await.expect("stop the native box");
     runtime
@@ -145,12 +216,102 @@ async fn shell_output(bx: &LiteBox, script: &str) -> String {
     output
 }
 
+#[tokio::test]
+#[ignore = "requires Linux x86_64 with KVM, VMM_KERNEL and a native runtime"]
+async fn online_cpu_resize_survives_restart() {
+    let home = PerTestBoxHome::new_in("/tmp");
+    let runtime = native_runtime(&home);
+    let mut options = common::alpine_opts();
+    options.cpus = Some(1.0);
+    options.max_cpus = Some(4);
+    options.detach = true;
+    options.advanced.security.jailer_enabled = false;
+    custom_kernel::configure(
+        &mut options,
+        KernelOptions::new(std::env::var_os("VMM_KERNEL").unwrap()).with_format(KernelFormat::Elf),
+    );
+    options.advanced.vmm = Some(VmmKind::Native);
+    let bx = runtime.create(options, None).await.unwrap();
+    bx.start().await.unwrap();
+    let online = "cat /sys/devices/system/cpu/online";
+    assert_eq!(shell_output(&bx, online).await.trim(), "0");
+    // Make resize the first operation on a fresh handle to the running VM.
+    let id = bx.id().to_string();
+    drop(bx);
+    drop(runtime);
+    let runtime = native_runtime(&home);
+    let bx = runtime.get(&id).await.unwrap().unwrap();
+    for (cores, ids) in [(4.0, "0-3"), (2.0, "0-1")] {
+        let result = bx
+            .resize(ResizeOptions {
+                cpus: Some(cores),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.cpus.unwrap().cores(), cores);
+        assert_eq!(shell_output(&bx, online).await.trim(), ids);
+    }
+    bx.stop().await.unwrap();
+    drop(bx);
+    let restarted = runtime.get(&id).await.unwrap().unwrap();
+    restarted.start().await.unwrap();
+    assert_eq!(shell_output(&restarted, online).await.trim(), "0-1");
+    let result = restarted
+        .resize(ResizeOptions {
+            cpus: Some(4.0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.max_cpus, 4);
+    assert_eq!(shell_output(&restarted, online).await.trim(), "0-3");
+    restarted.stop().await.unwrap();
+}
+
 async fn root_capacity_kib(bx: &LiteBox) -> u64 {
     shell_output(bx, "df -Pk / | awk 'NR==2 {print $2}'")
         .await
         .trim()
         .parse()
         .unwrap()
+}
+
+async fn guest_managed_bytes(bx: &LiteBox) -> u64 {
+    let kib = shell_output(bx, "awk '/^MemTotal:/ {print $2}' /proc/meminfo").await;
+    kib.trim().parse::<u64>().unwrap() << 10
+}
+
+async fn mapped_hotplug_mib(home: &PerTestBoxHome, bx: &LiteBox) -> u64 {
+    let layout = BoxFilesystemLayout::new(
+        home.path.join("boxes").join(bx.id().as_str()),
+        Default::default(),
+        false,
+    );
+    let exchange = async {
+        let mut socket = UnixStream::connect(layout.sockets().vmm_sock())
+            .await
+            .unwrap();
+        let body = r#"{"target_mib":null}"#;
+        let request = format!(
+            "POST /v1/memory HTTP/1.1\r\nHost: vmm\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).await.unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(
+            head.starts_with("HTTP/1.1 200 "),
+            "unexpected shim reply: {response}"
+        );
+        let reply: serde_json::Value = serde_json::from_str(body).unwrap();
+        reply["Ok"]["memory"]["mapped_mib"].as_u64().unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(5), exchange)
+        .await
+        .expect("read mapped hotplug slots from the live shim")
 }
 
 fn open_box_db(home: &PerTestBoxHome, flags: rusqlite::OpenFlags) -> rusqlite::Connection {
@@ -247,37 +408,197 @@ async fn resize_with_lost_shim_reply(
     Ok(())
 }
 
+fn write_newc_entry(
+    out: &mut impl std::io::Write,
+    ino: u32,
+    mode: u32,
+    nlink: u32,
+    name: &str,
+    data: &[u8],
+) -> std::io::Result<()> {
+    let namesize = u32::try_from(name.len() + 1)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "name too long"))?;
+    let filesize = u32::try_from(data.len())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "data too large"))?;
+    let header = format!(
+        "070701{ino:08X}{mode:08X}{uid:08X}{gid:08X}{nlink:08X}{mtime:08X}{filesize:08X}\
+         {devmajor:08X}{devminor:08X}{rdevmajor:08X}{rdevminor:08X}{namesize:08X}{check:08X}",
+        uid = 0u32,
+        gid = 0u32,
+        mtime = 0u32,
+        devmajor = 0u32,
+        devminor = 0u32,
+        rdevmajor = 0u32,
+        rdevminor = 0u32,
+        check = 0u32,
+    );
+    out.write_all(header.as_bytes())?;
+    out.write_all(name.as_bytes())?;
+    out.write_all(&[0])?;
+    let pad = [0u8; 3];
+    let name_pad = (4 - ((header.len() + name.len() + 1) % 4)) % 4;
+    if name_pad > 0 {
+        out.write_all(&pad[..name_pad])?;
+    }
+    out.write_all(data)?;
+    let data_pad = (4 - (data.len() % 4)) % 4;
+    if data_pad > 0 {
+        out.write_all(&pad[..data_pad])?;
+    }
+    Ok(())
+}
+
+/// Build an uncompressed `newc` cpio initramfs matching `src/shim/build_initramfs.rs`,
+/// substituting `resize2fs_path` at `/boxlite/bin/resize2fs`.
+fn build_probe_initramfs(
+    guest_path: &Path,
+    mke2fs_path: &Path,
+    resize2fs_path: &Path,
+    output_path: &Path,
+) -> anyhow::Result<()> {
+    const MODE_DIR_755: u32 = 0o040_755;
+    const MODE_DIR_1777: u32 = 0o041_777;
+    const MODE_REG_755: u32 = 0o100_755;
+    const MODE_SYMLINK: u32 = 0o120_777;
+
+    let mut out = std::io::BufWriter::new(std::fs::File::create(output_path)?);
+    let mut ino = 1u32;
+    for (dir, mode) in [
+        ("boxlite", MODE_DIR_755),
+        ("boxlite/bin", MODE_DIR_755),
+        ("dev", MODE_DIR_755),
+        ("proc", MODE_DIR_755),
+        ("sys", MODE_DIR_755),
+        ("tmp", MODE_DIR_1777),
+        ("var", MODE_DIR_755),
+        ("var/tmp", MODE_DIR_1777),
+        ("run", MODE_DIR_755),
+    ] {
+        write_newc_entry(&mut out, ino, mode, 2, dir, &[])?;
+        ino += 1;
+    }
+    for (entry, source) in [
+        ("boxlite/bin/boxlite-guest", guest_path),
+        ("boxlite/bin/mke2fs", mke2fs_path),
+        ("boxlite/bin/resize2fs", resize2fs_path),
+    ] {
+        let data = std::fs::read(source)
+            .with_context(|| format!("read {} for probe initramfs", source.display()))?;
+        write_newc_entry(&mut out, ino, MODE_REG_755, 1, entry, &data)?;
+        ino += 1;
+    }
+    for (link, target) in [
+        ("boxlite/bin/mkfs.ext4", "mke2fs"),
+        ("init", "boxlite/bin/boxlite-guest"),
+    ] {
+        write_newc_entry(&mut out, ino, MODE_SYMLINK, 1, link, target.as_bytes())?;
+        ino += 1;
+    }
+    write_newc_entry(&mut out, 0, 0, 1, "TRAILER!!!", &[])?;
+    std::io::Write::flush(&mut out)?;
+    Ok(())
+}
+
+#[test]
+fn probe_initramfs_contains_expected_layout_and_probe_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let guest = dir.path().join("boxlite-guest");
+    let mke2fs = dir.path().join("guest-mke2fs");
+    let probe = dir.path().join("guest-boot-probe");
+    let initramfs = dir.path().join("probe-initramfs.cpio");
+    std::fs::write(&guest, b"guest-bin-1").unwrap();
+    std::fs::write(&mke2fs, b"mke2fs-12").unwrap();
+    std::fs::write(&probe, b"resize-probe-123").unwrap();
+
+    build_probe_initramfs(&guest, &mke2fs, &probe, &initramfs).unwrap();
+
+    let bytes = std::fs::read(&initramfs).unwrap();
+    assert_eq!(bytes.len() % 4, 0, "newc archive must be 4-byte aligned");
+    let mut pos = 0usize;
+    let mut entries = Vec::new();
+    while pos < bytes.len() {
+        assert_eq!(&bytes[pos..pos + 6], b"070701");
+        let h = &bytes[pos + 6..pos + 110];
+        let hex = |range: std::ops::Range<usize>| {
+            u32::from_str_radix(std::str::from_utf8(&h[range]).unwrap(), 16).unwrap()
+        };
+        let mode = hex(8..16);
+        let nlink = hex(32..40);
+        let filesize = hex(48..56) as usize;
+        let namesize = hex(88..96) as usize;
+        pos += 110;
+        let name = std::str::from_utf8(&bytes[pos..pos + namesize - 1])
+            .unwrap()
+            .to_string();
+        assert_eq!(bytes[pos + namesize - 1], 0);
+        pos += namesize;
+        pos += (4 - (pos % 4)) % 4;
+        let data = bytes[pos..pos + filesize].to_vec();
+        pos += filesize;
+        pos += (4 - (pos % 4)) % 4;
+        entries.push((name, mode, nlink, data));
+    }
+
+    let names: Vec<&str> = entries.iter().map(|(n, _, _, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "boxlite",
+            "boxlite/bin",
+            "dev",
+            "proc",
+            "sys",
+            "tmp",
+            "var",
+            "var/tmp",
+            "run",
+            "boxlite/bin/boxlite-guest",
+            "boxlite/bin/mke2fs",
+            "boxlite/bin/resize2fs",
+            "boxlite/bin/mkfs.ext4",
+            "init",
+            "TRAILER!!!",
+        ]
+    );
+    assert_eq!(entries[5].1, 0o041_777); // tmp
+    assert_eq!(entries[7].1, 0o041_777); // var/tmp
+    assert_eq!(entries[9].1, 0o100_755);
+    assert_eq!(entries[9].3, b"guest-bin-1");
+    assert_eq!(entries[10].1, 0o100_755);
+    assert_eq!(entries[10].3, b"mke2fs-12");
+    assert_eq!(entries[11].1, 0o100_755);
+    assert_eq!(entries[11].3, b"resize-probe-123");
+    assert_eq!(entries[12].1, 0o120_777);
+    assert_eq!(entries[12].3, b"mke2fs");
+    assert_eq!(entries[13].1, 0o120_777);
+    assert_eq!(entries[13].3, b"boxlite/bin/boxlite-guest");
+    assert_eq!(entries[14].1, 0);
+    assert_eq!(entries[14].2, 1);
+}
+
 #[tokio::test]
 #[ignore = "requires Linux x86_64 with /dev/kvm, VMM_KERNEL and a native runtime"]
 async fn online_resize_allows_other_execs_to_exit() {
-    const ORIGINAL_TOOL: &str = "BOXLITE_TEST_ORIGINAL_RESIZE2FS";
-    let Some(original) = std::env::var_os(ORIGINAL_TOOL) else {
-        // Override BOXLITE_RUNTIME_DIR in a child process so only this test VM's tool resolution sees it.
-        let tool = boxlite::util::find_binary("guest-resize2fs").unwrap();
-        let shim = boxlite::util::find_binary("boxlite-shim").unwrap();
-        let probe = std::env::var_os("VMM_GUEST_PROBE").expect("set VMM_GUEST_PROBE");
-        let fixture = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(probe, fixture.path().join("guest-resize2fs")).unwrap();
-        let paths = std::env::var_os("BOXLITE_RUNTIME_DIR")
-            .map(|value| std::env::split_paths(&value).collect())
-            .unwrap_or_else(|| vec![shim.parent().unwrap().to_owned()]);
-        let runtime_dirs =
-            std::env::join_paths(std::iter::once(fixture.path().to_owned()).chain(paths)).unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "online_resize_allows_other_execs_to_exit",
-            ])
-            .env(ORIGINAL_TOOL, tool)
-            .env("BOXLITE_RUNTIME_DIR", runtime_dirs)
-            .status()
-            .unwrap();
-        assert!(status.success(), "isolated resize regression: {status}");
-        return;
-    };
-
     let kernel = std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL");
+    let guest = std::env::var_os("VMM_GUEST")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            boxlite::util::find_binary("boxlite-guest").expect("find boxlite-guest")
+        });
+    let mke2fs = boxlite::util::find_binary("guest-mke2fs").expect("find guest-mke2fs");
+    let original_resize2fs =
+        boxlite::util::find_binary("guest-resize2fs").expect("find guest-resize2fs");
+    let probe = std::path::PathBuf::from(
+        std::env::var_os("VMM_GUEST_PROBE")
+            .filter(|value| !value.is_empty())
+            .expect("set VMM_GUEST_PROBE"),
+    );
+
+    let fixture = tempfile::tempdir().unwrap();
+    let initramfs_path = fixture.path().join("probe-initramfs.cpio");
+    build_probe_initramfs(&guest, &mke2fs, &probe, &initramfs_path).unwrap();
+
     let home = PerTestBoxHome::new();
     let runtime = native_runtime(&home);
     let mut options = common::alpine_opts();
@@ -285,9 +606,11 @@ async fn online_resize_allows_other_execs_to_exit() {
     options.disk_size_gb = Some(10);
     custom_kernel::configure(
         &mut options,
-        KernelOptions::new(kernel).with_format(KernelFormat::Elf),
+        KernelOptions::new(kernel)
+            .with_format(KernelFormat::Elf)
+            .with_initramfs(&initramfs_path),
     );
-    native_vmm::configure(&mut options);
+    options.advanced.vmm = Some(VmmKind::Native);
     let bx = runtime.create(options, None).await.unwrap();
     let layout = BoxFilesystemLayout::new(
         home.path.join("boxes").join(bx.id().as_str()),
@@ -296,7 +619,7 @@ async fn online_resize_allows_other_execs_to_exit() {
     );
     let gate = layout.shared_dir().join("resize-reaper-probe");
     std::fs::create_dir_all(&gate).unwrap();
-    std::fs::copy(original, gate.join("resize2fs")).unwrap();
+    std::fs::copy(original_resize2fs, gate.join("resize2fs")).unwrap();
     bx.start().await.unwrap();
 
     let mut exec = bx
@@ -307,6 +630,7 @@ async fn online_resize_allows_other_execs_to_exit() {
     std::fs::write(gate.join("armed"), b"").unwrap();
     let resize = bx.resize(ResizeOptions {
         disk_size_gb: Some(20),
+        ..ResizeOptions::default()
     });
     tokio::pin!(resize);
     let (exec_wait, ssh_disable) = tokio::select! {
@@ -361,7 +685,7 @@ async fn resize_after_snapshot_restore_uses_the_restored_disk_size() {
         &mut options,
         KernelOptions::new(kernel).with_format(KernelFormat::Elf),
     );
-    native_vmm::configure(&mut options);
+    options.advanced.vmm = Some(VmmKind::Native);
     let bx = runtime.create(options, None).await.unwrap();
     let id = bx.id().to_string();
     bx.start().await.unwrap();
@@ -379,6 +703,7 @@ async fn resize_after_snapshot_restore_uses_the_restored_disk_size() {
     let grown = bx
         .resize(ResizeOptions {
             disk_size_gb: Some(20),
+            ..ResizeOptions::default()
         })
         .await
         .unwrap();
@@ -414,6 +739,7 @@ async fn resize_after_snapshot_restore_uses_the_restored_disk_size() {
     let grown = bx
         .resize(ResizeOptions {
             disk_size_gb: Some(15),
+            ..ResizeOptions::default()
         })
         .await
         .unwrap();
@@ -450,7 +776,7 @@ async fn online_disk_growth_keeps_workloads_and_recovers_an_interrupted_filesyst
         &mut options,
         KernelOptions::new(kernel).with_format(KernelFormat::Elf),
     );
-    native_vmm::configure(&mut options);
+    options.advanced.vmm = Some(VmmKind::Native);
     let bx = runtime.create(options, None).await.unwrap();
     bx.start().await.unwrap();
     assert_eq!(
@@ -462,7 +788,8 @@ async fn online_disk_growth_keeps_workloads_and_recovers_an_interrupted_filesyst
     );
     assert!(matches!(
         bx.resize(ResizeOptions {
-            disk_size_gb: Some(9)
+            disk_size_gb: Some(9),
+            ..ResizeOptions::default()
         })
         .await,
         Err(BoxliteError::InvalidArgument(_))
@@ -485,6 +812,7 @@ async fn online_disk_growth_keeps_workloads_and_recovers_an_interrupted_filesyst
     assert_eq!(completed_disk_size_gb(&db, &bx).unwrap(), None);
     let target = ResizeOptions {
         disk_size_gb: Some(20),
+        ..ResizeOptions::default()
     };
     let initial_capacity = root_capacity_kib(&bx).await;
     if let Err(error) = resize_with_lost_shim_reply(&bx, target, &vmm_socket, &db).await {
@@ -567,6 +895,7 @@ async fn online_disk_growth_keeps_workloads_and_recovers_an_interrupted_filesyst
     let undispatched = bx
         .resize(ResizeOptions {
             disk_size_gb: Some(30),
+            ..ResizeOptions::default()
         })
         .await;
     std::fs::rename(&hidden_socket, &vmm_socket).unwrap();
@@ -613,6 +942,7 @@ async fn online_disk_growth_keeps_workloads_and_recovers_an_interrupted_filesyst
     let grown = restarted
         .resize(ResizeOptions {
             disk_size_gb: Some(24),
+            ..ResizeOptions::default()
         })
         .await
         .unwrap();
@@ -686,7 +1016,7 @@ async fn assert_native_boot_disk(scenario: BootDisk) {
         &mut options,
         KernelOptions::new(kernel).with_format(KernelFormat::Elf),
     );
-    native_vmm::configure(&mut options);
+    options.advanced.vmm = Some(VmmKind::Native);
     let mut bx = runtime.create(options, None).await.unwrap();
     let db = open_box_db(&home, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE);
     if matches!(
@@ -762,4 +1092,398 @@ async fn assert_native_boot_disk(scenario: BootDisk) {
     if let Some(marker) = marker {
         assert_eq!(marker, "preserved");
     }
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 KVM, the qualified VMM_KERNEL and current boxlite-guest"]
+async fn memory_resize_rejects_a_kernel_without_automatic_onlining() {
+    let kernel = std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL or run make vmm:boot");
+    let home = PerTestBoxHome::new();
+    let runtime = native_runtime(&home);
+    let mut options = common::alpine_opts();
+    options.memory_mib = Some(512);
+    custom_kernel::configure(
+        &mut options,
+        KernelOptions::new(kernel)
+            .with_format(KernelFormat::Elf)
+            .with_command_line("console=hvc0 panic=-1 reboot=k memhp_default_state=offline"),
+    );
+    options.advanced.vmm = Some(VmmKind::Native);
+    let bx = runtime.create(options, None).await.unwrap();
+    let result = std::panic::AssertUnwindSafe(async {
+        bx.start().await.unwrap();
+        let query = bx.resize(ResizeOptions::default()).await.unwrap();
+        assert_eq!(query.memory_mib, None);
+        let error = bx
+            .resize(ResizeOptions {
+                memory_mib: Some(768),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, BoxliteError::Unsupported(message) if message.contains("automatic onlining"))
+        );
+        bx.stop().await.unwrap();
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = runtime.remove(bx.id().as_str(), true).await;
+    if let Err(panic) = result {
+        if let Err(error) = cleanup {
+            eprintln!("box cleanup failed: {error}");
+        }
+        std::panic::resume_unwind(panic);
+    }
+    cleanup.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 KVM, the qualified VMM_KERNEL and current boxlite-guest"]
+async fn memory_resize_enforces_address_space_limit_during_growth() {
+    const CHILD: &str = "BOXLITE_TEST_MEMORY_RESIZE_RLIMIT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "memory_resize_enforces_address_space_limit_during_growth",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated RLIMIT_AS regression: {status}");
+        return;
+    }
+    // Set the limit only in the isolated test process and its shim descendants.
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid, stack-allocated `libc::rlimit` struct for `RLIMIT_AS`.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut limit) }, 0);
+    limit.rlim_cur = (4 << 30).min(limit.rlim_max);
+    // SAFETY: `limit` was populated by `getrlimit` and clamps `rlim_cur` to `rlim_max`.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) }, 0);
+
+    let kernel = std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL or run make vmm:boot");
+    let home = PerTestBoxHome::new();
+    let runtime = native_runtime(&home);
+    let mut options = common::alpine_opts();
+    options.memory_mib = Some(1024);
+    custom_kernel::configure(
+        &mut options,
+        KernelOptions::new(kernel).with_format(KernelFormat::Elf),
+    );
+    options.advanced.vmm = Some(VmmKind::Native);
+    let bx = runtime.create(options, None).await.unwrap();
+    let scenario = std::panic::AssertUnwindSafe(async {
+        bx.start()
+            .await
+            .expect("boot RAM fits the inherited address-space limit");
+        let request = |target| ResizeOptions {
+            memory_mib: Some(target),
+            ..Default::default()
+        };
+        let grown = bx.resize(request(1280)).await.unwrap();
+        assert_eq!(grown.memory_mib, Some(1280));
+        assert_eq!(grown.pending_memory_mib, None);
+
+        let error = bx.resize(request(4608)).await.unwrap_err();
+        assert!(
+            matches!(&error, BoxliteError::Engine(message) if message.contains("is incomplete")),
+            "unexpected resize error: {error}"
+        );
+        let progress = bx.resize(ResizeOptions::default()).await.unwrap();
+        assert_eq!(progress.requested_memory_mib, Some(4608));
+        assert_eq!(progress.memory_mib, Some(1280));
+        assert_eq!(progress.pending_memory_mib, Some(4608));
+        assert!(mapped_hotplug_mib(&home, &bx).await < 3584);
+
+        bx.stop().await.unwrap();
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = runtime.remove(bx.id().as_str(), true).await;
+    if let Err(panic) = scenario {
+        if let Err(error) = cleanup {
+            eprintln!("box cleanup failed: {error}");
+        }
+        std::panic::resume_unwind(panic);
+    }
+    cleanup.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 KVM, the qualified VMM_KERNEL and current boxlite-guest"]
+async fn memory_resize_preserves_runtime_mounts_across_restart() {
+    let kernel = std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL or run make vmm:boot");
+    let home = PerTestBoxHome::new();
+    let runtime = native_runtime(&home);
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("probe"), "mounted").unwrap();
+
+    let mut options = common::alpine_opts();
+    options.memory_mib = Some(512);
+    options.detach = true;
+    custom_kernel::configure(
+        &mut options,
+        KernelOptions::new(kernel).with_format(KernelFormat::Elf),
+    );
+    options.advanced.vmm = Some(VmmKind::Native);
+    let bx = runtime.create(options, None).await.unwrap();
+    let id = bx.id().to_string();
+
+    let result = std::panic::AssertUnwindSafe(async {
+        bx.start().await.unwrap();
+        let grown = bx
+            .resize(ResizeOptions {
+                memory_mib: Some(1024),
+                ..Default::default()
+            })
+            .await
+            .expect("resize must retain its baseline through the startup state write");
+        assert_eq!(grown.memory_mib, Some(1024));
+
+        let mount = bx
+            .mount()
+            .add(boxlite::MountOptions {
+                source: source.path().to_owned(),
+                target: "/resize-mount".into(),
+                read_only: true,
+                managed_volume: None,
+                sub_path: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(mount.state, boxlite::MountState::Mounted);
+        assert_eq!(
+            shell_output(&bx, "cat /resize-mount/probe").await,
+            "mounted"
+        );
+
+        bx.stop().await.unwrap();
+        let restarted = runtime.get(&id).await.unwrap().unwrap();
+        restarted.start().await.unwrap();
+        let restored = restarted.resize(ResizeOptions::default()).await.unwrap();
+        assert_eq!(restored.memory_mib, Some(1024));
+        assert_eq!(restored.plugged_hotplug_memory_mib, Some(512));
+        assert_eq!(
+            shell_output(&restarted, "cat /resize-mount/probe").await,
+            "mounted"
+        );
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = runtime.remove(&id, true).await;
+    if let Err(panic) = result {
+        if let Err(error) = cleanup {
+            eprintln!("box cleanup failed: {error}");
+        }
+        std::panic::resume_unwind(panic);
+    }
+    cleanup.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Linux x86_64 KVM, the qualified VMM_KERNEL and current boxlite-guest"]
+async fn online_memory_resize_updates_workload_limit_and_restores_completed_target() {
+    let kernel = std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL or run make vmm:boot");
+    let home = PerTestBoxHome::new();
+    let runtime = native_runtime(&home);
+    let mut options = common::alpine_opts();
+    options.rootfs = boxlite::runtime::options::RootfsSpec::Image("python:3.12-alpine".into());
+    options.memory_mib = Some(512);
+    options.detach = true;
+    // Reading physical page numbers requires CAP_SYS_ADMIN in the guest.
+    options.advanced.privileged = true;
+    custom_kernel::configure(
+        &mut options,
+        KernelOptions::new(kernel).with_format(KernelFormat::Elf),
+    );
+    options.advanced.vmm = Some(VmmKind::Native);
+    let bx = runtime.create(options, None).await.unwrap();
+    let box_id = bx.id().to_string();
+    let scenario = std::panic::AssertUnwindSafe(exercise_native_memory_resize(&home, runtime, bx))
+        .catch_unwind()
+        .await;
+    if let Err(panic) = scenario {
+        if let Err(error) = native_runtime(&home).remove(&box_id, true).await {
+            eprintln!("cleanup failed after scenario failure: {error}");
+        }
+        std::panic::resume_unwind(panic);
+    }
+}
+
+async fn exercise_native_memory_resize(
+    home: &PerTestBoxHome,
+    runtime: BoxliteRuntime,
+    bx: LiteBox,
+) {
+    bx.start().await.unwrap();
+    let query = ResizeOptions::default();
+    let request = |target| ResizeOptions {
+        memory_mib: Some(target),
+        ..Default::default()
+    };
+    let read_workload_limit =
+        r#"group=$(sed -n 's/^0:://p' /proc/self/cgroup); cat "/sys/fs/cgroup$group/memory.max""#;
+    assert_eq!(
+        shell_output(&bx, read_workload_limit).await.trim(),
+        "536870912"
+    );
+    let over_ceiling = bx.resize(request(4224)).await.unwrap_err();
+    assert!(
+        matches!(&over_ceiling, BoxliteError::InvalidArgument(msg) if msg.contains("4096")),
+        "unexpected over-ceiling error: {over_ceiling}"
+    );
+    let initial_guest_bytes = guest_managed_bytes(&bx).await;
+    let grown = bx.resize(request(1024)).await.unwrap();
+    assert_eq!(
+        guest_managed_bytes(&bx).await - initial_guest_bytes,
+        512 << 20
+    );
+    assert_eq!(grown.memory_mib, Some(1024));
+    assert_eq!(
+        shell_output(&bx, read_workload_limit).await.trim(),
+        "1073741824"
+    );
+
+    let pin_hotplug_page = r#"
+import ctypes, mmap, os, struct, time
+
+page = mmap.PAGESIZE
+length = 640 << 20
+ram = mmap.mmap(-1, length, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+ram[::page] = b'x' * (length // page)
+address = ctypes.addressof(ctypes.c_char.from_buffer(ram))
+with open('/proc/self/pagemap', 'rb', buffering=0) as pages:
+    pages.seek(address // page * 8)
+    entries = pages.read(length // page * 8)
+pfn_mask = (1 << 55) - 1
+for i, (entry,) in enumerate(struct.iter_unpack('Q', entries)):
+    physical = (entry & pfn_mask) * page
+    if entry >> 63 and (4 << 30) <= physical < (4 << 30) + (512 << 20):
+        break
+else:
+    raise RuntimeError('workload has no present page in the new RAM')
+
+class IOVec(ctypes.Structure):
+    _fields_ = [('address', ctypes.c_void_p), ('length', ctypes.c_size_t)]
+
+# vmsplice holds a page reference until the pipe is read. Drop all other pages
+# so the test exercises guest migration of this page without inducing an OOM.
+reader, writer = os.pipe()
+libc = ctypes.CDLL(None, use_errno=True)
+vec = IOVec(address + i * page, page)
+if libc.vmsplice(writer, ctypes.byref(vec), ctypes.c_ulong(1), 0) != page:
+    raise OSError(ctypes.get_errno(), 'vmsplice')
+ram.close()
+open('/tmp/mem-ready', 'w').close()
+while not os.path.exists('/tmp/mem-release'):
+    time.sleep(.05)
+assert os.read(reader, page)[0] == ord('x')
+"#;
+    let workload = bx
+        .exec(boxlite::BoxCommand::new("python3").args(["-c", pin_hotplug_page]))
+        .await
+        .unwrap();
+    shell_output(
+        &bx,
+        "for i in $(seq 1 100); do test -f /tmp/mem-ready && exit 0; sleep .1; done; exit 1",
+    )
+    .await;
+
+    let result = bx.resize(request(512)).await;
+    if let Ok(resources) = result {
+        shell_output(&bx, "touch /tmp/mem-release").await;
+        let exit = tokio::time::timeout(std::time::Duration::from_secs(3), workload.wait()).await;
+        panic!("busy shrink completed: {resources:?}; workload result: {exit:?}");
+    }
+    let incomplete = result.unwrap_err();
+    assert!(incomplete.to_string().contains("incomplete"));
+    let busy = bx.resize(query).await.unwrap();
+    assert_eq!(busy.requested_memory_mib, Some(512));
+    assert_eq!(busy.memory_mib, Some(1024));
+    assert!(busy.plugged_hotplug_memory_mib.unwrap_or(0) > 0);
+    assert_eq!(
+        shell_output(&bx, read_workload_limit).await.trim(),
+        "1073741824"
+    );
+
+    let box_id = bx.id().to_string();
+    let workload_id = workload.id().to_string();
+    let pid_file = home.path.join("boxes").join(&box_id).join("shim.pid");
+    let shim = std::fs::read(&pid_file).unwrap();
+    drop(workload);
+    drop(bx);
+    drop(runtime);
+
+    let runtime = native_runtime(home);
+    let bx = runtime.get(&box_id).await.unwrap().unwrap();
+    let progress = bx.resize(query).await.unwrap();
+    assert_eq!(std::fs::read(&pid_file).unwrap(), shim);
+    assert_eq!(progress.pending_memory_mib, Some(512));
+    assert_eq!(progress.memory_mib, Some(1024));
+    assert!(matches!(
+        bx.resize(request(768)).await,
+        Err(BoxliteError::InvalidState(_))
+    ));
+    let workload = bx.executions().get(&workload_id).await.unwrap();
+    shell_output(&bx, "touch /tmp/mem-release").await;
+    assert_eq!(workload.wait().await.unwrap().exit_code, 0);
+
+    // Keep a writer active across the shrink and verify all data written.
+    let writer = bx.exec(boxlite::BoxCommand::new("sh").args([
+        "-c",
+        "set -e; tr '\\0' 'B' < /dev/zero | head -c 1048576 > /tmp/io-block; tr '\\0' 'A' < /dev/zero | head -c 8388608 > /resize-io; while ! test -f /tmp/io-finish; do dd if=/tmp/io-block of=/resize-io bs=1M count=1 conv=notrunc; touch /tmp/io-ready; sleep 0.1; done; sync",
+    ])).await.unwrap();
+    shell_output(
+        &bx,
+        "for i in $(seq 1 100); do test -f /tmp/io-ready && exit 0; sleep .1; done; exit 1",
+    )
+    .await;
+    // Linux starts retrying busy unplug operations at 50 seconds and doubles
+    // that interval. Each SDK call still observes its own 60-second deadline.
+    let shrunk = tokio::time::timeout(Duration::from_secs(240), async {
+        loop {
+            match bx.resize(request(512)).await {
+                Ok(resources) => break resources,
+                Err(BoxliteError::Engine(message)) if message.contains("is incomplete") => {}
+                Err(error) => panic!("retrying the memory shrink failed: {error}"),
+            }
+        }
+    })
+    .await;
+    let shrunk = match shrunk {
+        Ok(shrunk) => shrunk,
+        Err(error) => panic!(
+            "released memory never converged: {error}; state: {:?}",
+            bx.resize(query).await
+        ),
+    };
+    assert_eq!(shrunk.memory_mib, Some(512));
+    assert_eq!(guest_managed_bytes(&bx).await, initial_guest_bytes);
+    assert_eq!(mapped_hotplug_mib(home, &bx).await, 0);
+    shell_output(&bx, "touch /tmp/io-finish").await;
+    assert_eq!(writer.wait().await.unwrap().exit_code, 0);
+    shell_output(&bx, "size=$(wc -c </resize-io); test \"$size\" -eq 8388608 && test \"$(sha256sum /resize-io | cut -d' ' -f1)\" = \"$({ tr '\\0' 'B' < /dev/zero | head -c 1048576; tr '\\0' 'A' < /dev/zero | head -c 7340032; } | sha256sum | cut -d' ' -f1)\"").await;
+    assert_eq!(
+        shell_output(&bx, read_workload_limit).await.trim(),
+        "536870912"
+    );
+
+    bx.resize(request(768)).await.unwrap();
+    bx.stop().await.unwrap();
+    let restarted = runtime.get(&box_id).await.unwrap().unwrap();
+    restarted.start().await.unwrap();
+    let restored = restarted.resize(query).await.unwrap();
+    assert_eq!(restored.memory_mib, Some(768));
+    assert_eq!(restored.plugged_hotplug_memory_mib, Some(256));
+    assert_eq!(
+        shell_output(&restarted, read_workload_limit).await.trim(),
+        "805306368"
+    );
+    restarted.stop().await.unwrap();
+    runtime.remove(&box_id, true).await.unwrap();
 }

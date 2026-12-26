@@ -315,9 +315,13 @@ per-box cache drops reports made within the previous 45 seconds.
 | Rejected credential       | box ID + credential hash | 2 min |
 | Activity already reported | box ID              | 45 s  |
 
-Inbound and credential checks cache 4xx refusals except 408 and 429. The request that
-consulted the API can return the specific reason. A cached boolean refusal returns
-`403 permission_denied` for inbound access or `401 unauthenticated` for a credential.
+Inbound and credential checks cache 4xx refusals except 408 and 429.
+A cached inbound denial returns `403 permission_denied`. The proxy rechecks
+accepted credentials on every request.
+
+The credential cache stores the public HTTP status so retries return the same
+code and message. For example, a key from another organization gets
+`404 not_found` on both requests.
 
 The caches live in Redis when `REDIS_HOST` is set, as in the local stack
 ([`native.py`](../infra-local/compose/native.py)). Otherwise each process keeps its own caches in

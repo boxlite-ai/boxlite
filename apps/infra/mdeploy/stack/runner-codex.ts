@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { guestFile, guestToolPolicy } from './guest-tools.ts'
 import { gzipSync } from 'node:zlib'
 import codex from '../runner-codex/codex.json' with { type: 'json' }
 import { artifactFetchCommand } from './runner-binary.ts'
@@ -12,7 +12,7 @@ export const CODEX_ARTIFACT = {
 
 const files = ['common.sh', 'setup.sh', 'start.sh', 'LICENSE', 'NOTICE'].map(name => {
   const source = name.endsWith('.sh') ? name : `codex.${name}`
-  const bytes = readFileSync(new URL(`../runner-codex/${source}`, import.meta.url))
+  const bytes = guestFile('codex', source)
   return { name, hash: createHash('sha256').update(bytes).digest('hex'), bytes: gzipSync(bytes).toString('base64') }
 })
 
@@ -21,23 +21,35 @@ const files = ['common.sh', 'setup.sh', 'start.sh', 'LICENSE', 'NOTICE'].map(nam
 export function renderStagedCodexPolicy(bucket: string) {
   const url = `gs://${bucket}/${CODEX_ARTIFACT.prefix}/${CODEX_ARTIFACT.name}`
   const fetch = artifactFetchCommand({ artifact: { transport: 'gcs' }, url, destination: '$work/archive' })
-  const sums = [{ name: 'codex', hash: codex.executableSha256 }, ...files]
+  const tools = guestToolPolicy(bucket, 'codex', '$work/bundle')
+  const sums = [{ name: 'bin/codex', hash: codex.executableSha256 }, ...files,
+    ...tools.assets.map(({ manifest }) => ({ name: manifest.file, hash: manifest.sha256 }))]
     .map(({ name, hash }) => `${hash}  ${name}`).join('\n')
-  // A script-only rollout must preserve every directory bound by existing Boxes.
-  const digest = createHash('sha256').update(sums).digest('hex')
-  const release = `${root}/${codex.version}/${codex.platform}-${digest}`
   const unpack = files.map(({ name, bytes }) =>
     `printf '%s' '${bytes}' | base64 -d | gzip -d > "$work/bundle/${name}"`).join('\n')
   const verify = `verify() (
   cd "$1" || exit 1
-  for file in codex common.sh setup.sh start.sh LICENSE NOTICE; do
+  set -o pipefail
+  # OS Config runs as root. Runner rejects archive-owned directories and helpers.
+  foreign=$(find . ! -uid "$(id -u)" -print -quit -o ! -gid "$(id -g)" -print -quit) || exit 1
+  [ -z "$foreign" ] || exit 1
+  for file in codex-package.json common.sh setup.sh start.sh LICENSE NOTICE; do
     [ -f "$file" ] && [ ! -L "$file" ] || exit 1
   done
-  [ -x codex ] || exit 1
+  [ -f busybox ] && [ ! -L busybox ] || exit 1
+  for exe in busybox bin/codex bin/codex-code-mode-host bin/codex-exec-server codex-resources/bwrap codex-path/rg; do
+    [ -x "$exe" ] || exit 1
+  done
+  # The pinned tree digest covers every packaged file, including nested libraries and notices.
+  paths=(bin codex-resources codex-path codex-package.json)
+  bad=$(find "\${paths[@]}" ! -type d ! -type f -print -quit) || exit 1
+  [ -z "$bad" ] || exit 1
+  tree=$(find "\${paths[@]}" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum) || exit 1
+  [ "$tree" = '${codex.packageSha256}  -' ] || exit 1
   printf '%s\\n' '${sums}' | sha256sum --check --status
 )
 ready() {
-  [ "$(readlink '${root}/current')" = '${release}' ] && verify '${release}'
+  [ ! -L '${root}' ] && verify '${root}'
 }`
   return {
     validate: `#!/bin/bash
@@ -49,25 +61,29 @@ set -euo pipefail
 ${verify}
 if ready; then exit 100; fi
 [[ $(uname -s)/$(uname -m) == Linux/x86_64 ]]
-install -d -m 0755 '${root}/${codex.version}'
-work=$(mktemp -d '${root}/.publish.XXXXXX')
+parent=$(dirname '${root}')
+install -d -m 0755 "$parent"
+work=$(mktemp -d "$(dirname "$parent")/.codex.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-if ! verify '${release}' 2>/dev/null; then
-  # Never replace a live bind, even when a host copy is damaged.
-  [[ ! -e '${release}' && ! -L '${release}' ]]
+(
   timeout --kill-after=5s 120s ${fetch}
   printf '%s  %s\\n' '${codex.archiveSha256}' "$work/archive" | sha256sum --check --status
   mkdir "$work/bundle"
-  tar -xOzf "$work/archive" codex-x86_64-unknown-linux-musl > "$work/bundle/codex"
+  tar --no-same-owner -xzf "$work/archive" -C "$work/bundle"
+  ${tools.install}
   ${unpack}
   chmod 0755 "$work/bundle"
-  chmod 0555 "$work/bundle/codex" "$work/bundle/"*.sh
+  chmod -R a+rX,go-w "$work/bundle"
+  chmod 0555 "$work/bundle/"*.sh
   chmod 0444 "$work/bundle/LICENSE" "$work/bundle/NOTICE"
   verify "$work/bundle"
-  mv -T -- "$work/bundle" '${release}'
-fi
-ln -s -- '${release}' "$work/current"
-mv -Tf -- "$work/current" '${root}/current'
+  # Drain this Runner before replacing files used by running Boxes.
+  if [[ -e '${root}' ]]; then mv -T -- '${root}' "$work/previous"; fi
+  if ! mv -T -- "$work/bundle" '${root}'; then
+    if [[ -d "$work/previous" ]]; then mv -T -- "$work/previous" '${root}' || trap - EXIT; fi
+    exit 1
+  fi
+)
 ready
 exit 100`,
   }

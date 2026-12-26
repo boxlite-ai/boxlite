@@ -13,12 +13,16 @@
 //! This ensures networking survives detach operations - the gvproxy lives in the
 //! shim subprocess, not the main boxlite process.
 
+mod builtin_assets;
 mod crash_capture;
 mod timesync;
 
 #[cfg(test)]
-#[path = "tests/outbound_bootstrap.rs"]
-mod outbound_bootstrap_tests;
+#[path = "../build_initramfs.rs"]
+mod build_initramfs;
+#[cfg(test)]
+#[path = "../build_kernel.rs"]
+mod build_kernel;
 
 use std::path::Path;
 use std::thread;
@@ -27,28 +31,14 @@ use std::time::{Duration, Instant};
 use boxlite::vmm::exit_info::ExitErrorKind;
 use boxlite::{
     util,
-    vmm::{self, ExitInfo, InstanceSpec, VmmConfig, controller::watchdog},
+    vmm::{self, BuiltinBootAssets, ExitInfo, InstanceSpec, VmmConfig, controller::watchdog},
 };
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use crash_capture::CrashCapture;
 #[allow(unused_imports)]
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
-use boxlite::net::OutboundRevision;
 use boxlite::net::gvproxy::GvproxyInstance;
-
-fn parse_config(json: &str) -> BoxliteResult<(InstanceSpec, Option<OutboundRevision>)> {
-    let value: serde_json::Value = serde_json::from_str(json)
-        .map_err(|e| BoxliteError::Engine(format!("Failed to parse config JSON: {e}")))?;
-    let revision =
-        serde_json::from_value(value.get("outbound_revision").cloned().unwrap_or_default())
-            .map_err(|e| {
-                BoxliteError::Engine(format!("Invalid outbound bootstrap revision: {e}"))
-            })?;
-    let config = serde_json::from_value(value)
-        .map_err(|e| BoxliteError::Engine(format!("Failed to parse config JSON: {e}")))?;
-    Ok((config, revision))
-}
 
 // No CLI args — all config (including engine type) is read from stdin pipe.
 // This avoids /proc/<pid>/cmdline exposure of secrets and CA keys.
@@ -108,7 +98,8 @@ fn main() -> BoxliteResult<()> {
     };
 
     #[allow(unused_mut)]
-    let (mut config, outbound_revision) = parse_config(&config_json)?;
+    let mut config: InstanceSpec = serde_json::from_str(&config_json)
+        .map_err(|e| BoxliteError::Engine(format!("Failed to parse config JSON: {e}")))?;
     timing("config parsed");
 
     // Initialize logging using box_dir derived from exit_file path.
@@ -136,7 +127,7 @@ fn main() -> BoxliteResult<()> {
     let exit_file = config.exit_file.clone();
 
     // Run the shim and handle errors
-    run_shim(config, outbound_revision.as_ref(), timing).inspect_err(|e| {
+    run_shim(config, timing).inspect_err(|e| {
         let info = ExitInfo::Error {
             exit_code: 1,
             message: e.to_string(),
@@ -150,11 +141,7 @@ fn main() -> BoxliteResult<()> {
 }
 
 #[allow(unused_mut)]
-fn run_shim(
-    mut config: InstanceSpec,
-    revision: Option<&OutboundRevision>,
-    timing: impl Fn(&str),
-) -> BoxliteResult<()> {
+fn run_shim(mut config: InstanceSpec, timing: impl Fn(&str)) -> BoxliteResult<()> {
     tracing::debug!(
         shares = ?config.fs_shares.shares(),
         "Filesystem shares configured"
@@ -173,10 +160,7 @@ fn run_shim(
     // The gvproxy instance is leaked intentionally - it must live for the entire
     // duration of the VM. When the shim process exits, OS cleans up all resources.
     if let Some(ref spec) = config.network_backend_spec {
-        let (gvproxy, endpoint) = match revision {
-            Some(revision) => GvproxyInstance::from_config_with_revision(spec, revision)?,
-            None => GvproxyInstance::from_config(spec)?,
-        };
+        let (gvproxy, endpoint) = GvproxyInstance::from_config(spec)?;
         config.network_backend_endpoint = Some(endpoint);
         timing("gvproxy created");
 
@@ -227,8 +211,18 @@ fn run_shim(
     let transport = config.transport.clone();
     let engine_kind = config.engine;
 
-    // Initialize engine options with defaults
-    let options = VmmConfig::default();
+    // Initialize engine options with boot assets embedded in this shim binary.
+    // SAFETY: `BUILTIN_KERNEL` and `BUILTIN_INITRAMFS` are emitted by
+    // `src/shim/build.rs` as `pub static` items referencing `include_bytes!`,
+    // so any `Some` slice points to immutable, read-only, file-backed `.rodata`
+    // mapping valid for the entire process lifetime.
+    let builtin_boot_assets = unsafe {
+        BuiltinBootAssets::from_embedded_rodata(
+            builtin_assets::BUILTIN_KERNEL,
+            builtin_assets::BUILTIN_INITRAMFS,
+        )
+    };
+    let options = VmmConfig::default().with_builtin_boot_assets(builtin_boot_assets);
 
     // Create engine using inventory pattern (no match statement needed!)
     // Engines auto-register themselves at compile time
@@ -252,9 +246,7 @@ fn run_shim(
     // Owned by the shim so detached Boxes keep synchronizing after creator exit.
     timesync::spawn(engine_kind, transport.clone());
 
-    // Install SIGTERM handler for graceful shutdown (all boxes, detached or not).
-    // When SIGTERM is received: Guest.Shutdown() RPC (flush qcow2) → re-raise SIGTERM.
-    install_graceful_shutdown_handler(transport);
+    install_graceful_shutdown_handler(transport, instance.stop_callback());
 
     // Start parent watchdog if detach=false.
     // The parent holds the write end of a pipe (fd 3 in this process).
@@ -282,22 +274,18 @@ fn run_shim(
     }
 }
 
-/// Timeout for graceful shutdown before force kill (in seconds).
+/// Time for an accepted engine stop to finish before re-raising SIGTERM.
 const GRACEFUL_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 
 /// Timeout for guest RPC shutdown (filesystem sync) in seconds.
 const GUEST_SHUTDOWN_TIMEOUT_SECS: u64 = 3;
 
-/// Install SIGTERM handler for graceful VM shutdown.
-///
-/// Uses `signal-hook` to catch SIGTERM in a dedicated thread.
-/// When received: Guest.Shutdown() RPC (flush qcow2) → re-raise SIGTERM.
-///
-/// This ensures any SIGTERM source (runtime shutdown, watchdog, systemd, manual kill)
-/// triggers a graceful guest shutdown with filesystem sync. Without this handler,
-/// SIGTERM would immediately kill the process, risking qcow2 COW disk buffer loss
-/// and ext4 filesystem corruption on next restart.
-fn install_graceful_shutdown_handler(transport: boxlite_shared::BoxTransport) {
+/// Give the guest a bounded flush window before stopping the engine. This
+/// thread remains independent of both the control socket and the watchdog.
+fn install_graceful_shutdown_handler(
+    transport: boxlite_shared::BoxTransport,
+    stop: impl FnOnce() -> bool + Send + 'static,
+) {
     use signal_hook::consts::signal::SIGTERM;
     use signal_hook::iterator::Signals;
 
@@ -327,19 +315,13 @@ fn install_graceful_shutdown_handler(transport: boxlite_shared::BoxTransport) {
                 let session = boxlite::GuestSession::new(transport);
                 let result = rt.block_on(async {
                     tokio::time::timeout(Duration::from_secs(GUEST_SHUTDOWN_TIMEOUT_SECS), async {
-                        match session.guest().await {
-                            Ok(mut guest) => {
-                                let _ = guest.shutdown().await;
-                            }
-                            Err(e) => {
-                                tracing::debug!("Could not connect to guest for shutdown: {e}");
-                            }
-                        }
+                        session.guest().await?.shutdown().await
                     })
                     .await
                 });
                 match result {
-                    Ok(()) => tracing::info!("Guest shutdown completed (filesystems synced)"),
+                    Ok(Ok(())) => tracing::info!("Guest shutdown completed (filesystems synced)"),
+                    Ok(Err(error)) => tracing::warn!(%error, "Guest shutdown failed"),
                     Err(_) => tracing::warn!(
                         timeout_secs = GUEST_SHUTDOWN_TIMEOUT_SECS,
                         "Guest shutdown timed out"
@@ -349,12 +331,61 @@ fn install_graceful_shutdown_handler(transport: boxlite_shared::BoxTransport) {
             Err(e) => tracing::warn!("Failed to build tokio runtime for guest shutdown: {e}"),
         }
 
+        if stop() {
+            // Returning from the VM ends the process, including this thread.
+            // Detached shims have no parent watchdog to enforce the deadline.
+            thread::sleep(Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECS));
+            tracing::warn!("VM did not exit after accepting shutdown");
+        }
+
         // Re-raise SIGTERM with default handler for correct exit status (128+15=143)
         unsafe {
             libc::signal(libc::SIGTERM, libc::SIG_DFL);
             libc::raise(libc::SIGTERM);
         }
     });
+}
+
+#[cfg(test)]
+#[test]
+fn detached_sigterm_uses_registered_control_or_falls_back() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    const MODE: &str = "BOXLITE_TEST_SHIM_SIGNAL";
+    if let Ok(mode) = std::env::var(MODE) {
+        let transport = boxlite_shared::BoxTransport::unix("/dev/null/absent.sock".into());
+        let accepted = mode == "accepted";
+        let (tx, rx) = std::sync::mpsc::channel();
+        install_graceful_shutdown_handler(transport, move || {
+            tx.send(()).unwrap();
+            mode != "unavailable"
+        });
+        // SAFETY: raise the handled signal only in this isolated subprocess.
+        unsafe { libc::raise(libc::SIGTERM) };
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if !accepted {
+            thread::park_timeout(Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECS + 2));
+            panic!("detached shim failed to terminate");
+        }
+        return;
+    }
+
+    for mode in ["accepted", "unavailable", "stalled"] {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "detached_sigterm_uses_registered_control_or_falls_back",
+            ])
+            .env(MODE, mode)
+            .status()
+            .unwrap();
+        if mode == "accepted" {
+            assert!(status.success());
+        } else {
+            assert_eq!(status.signal(), Some(libc::SIGTERM), "{mode}");
+        }
+    }
 }
 
 /// Start a watchdog thread that detects parent death via pipe POLLHUP.
@@ -394,7 +425,7 @@ fn start_parent_watchdog() {
             libc::kill(self_pid as i32, libc::SIGTERM);
         }
 
-        // Safety net: wait for handler to complete, then force kill
+        // Bound parent-death cleanup even if the signal thread stalls.
         thread::sleep(Duration::from_secs(
             GUEST_SHUTDOWN_TIMEOUT_SECS + GRACEFUL_SHUTDOWN_TIMEOUT_SECS,
         ));

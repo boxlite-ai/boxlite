@@ -18,7 +18,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { MoreHorizontal, Plus } from '@/components/ui/icon'
-import { Skeleton } from '@/components/ui/skeleton'
+import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { Spinner } from '@/components/ui/spinner'
 import { useState } from 'react'
 
@@ -96,9 +96,8 @@ export function PaymentMethodsPanel({
 
       <Panel className="divide-y divide-border">
         {isLoading ? (
-          <div className="flex items-center gap-5 px-[22px] py-5">
-            <Skeleton className="h-[52px] w-[82px] shrink-0" />
-            <Skeleton className="h-5 w-full max-w-xs" />
+          <div className="px-[22px] py-5">
+            <ResourceLoadingState title="Loading payment methods…" />
           </div>
         ) : isError ? (
           <div className="px-[22px] py-5">

@@ -7,6 +7,8 @@
 import type { NestFactory } from '@nestjs/core'
 import express from 'express'
 import { EventEmitter } from 'node:events'
+import { createServer } from 'node:http'
+import { connect, type AddressInfo } from 'node:net'
 import { join } from 'node:path'
 
 jest.mock('./tracing', () => ({ otelSdk: { start: jest.fn() } }))
@@ -47,6 +49,12 @@ jest.mock('./boxlite-rest/boxlite-ws-proxy.service', () => ({ BoxliteWsProxyServ
 jest.mock('./cloud-app/cloud-app.service', () => ({ CloudAppService: class {} }))
 jest.mock('./cloud-app/cloud-app-websocket', () => ({ CloudAppWebsocket: class {} }))
 jest.mock('./mcp/mcp.controller', () => ({ mcpStrategy: {} }))
+// The proxy controller's decorators and the relay's AuthGuard need the real
+// Nest Logger, which this spec mocks with a plain object; main only needs
+// the proxy's route list.
+jest.mock('./analytics/posthog-proxy.controller', () => ({
+  POSTHOG_PROXY_ROUTES: ['ingest/e', 'ingest/i/v0/e', 'ingest/batch', 'ingest/flags', 'ingest/array/:token/config'],
+}))
 jest.mock('./mcp/mcp-auth-metadata', () => ({ MCP_ROOT_ROUTES: [] }))
 jest.mock('./box/controllers/secret-credential.controller', () => ({
   SECRET_CREDENTIAL_PATH: 'internal/v1/credentials/introspect',
@@ -125,8 +133,38 @@ describe('API bootstrap listener', () => {
     jest.mocked(factory.create).mockResolvedValue(app as never)
     require('./main')
     await new Promise<void>((resolve) => setImmediate(resolve))
-    return { listen, httpServer, router, service: full, readFileSync, setGlobalPrefix: app.setGlobalPrefix }
+    return {
+      listen,
+      httpServer,
+      router,
+      service: full,
+      readFileSync,
+      enableCors: app.enableCors,
+      setGlobalPrefix: app.setGlobalPrefix,
+    }
   }
+
+  it('flushes a complete 404 for unknown upgrades before closing TCP', async () => {
+    resetProcess({})
+    const { httpServer, service } = await runBootstrap({ get: () => undefined })
+    const server = createServer()
+    server.on('upgrade', (...args) => httpServer.emit('upgrade', ...args))
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      for (const path of ['/', '/raw', '/ws', '/socket.io/', '/api/v1/raw']) {
+        const client = connect(port, '127.0.0.1')
+        client.write(`GET ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`)
+        let response = ''
+        for await (const chunk of client) response += chunk
+        expect(response).toBe('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
+      }
+      expect(service.upgrade).not.toHaveBeenCalled()
+    } finally {
+      server.close()
+    }
+    // The first bootstrap also loads and transpiles main's module graph.
+  }, 20_000)
 
   it.each([
     [undefined, undefined],
@@ -136,7 +174,7 @@ describe('API bootstrap listener', () => {
     resetProcess(specs ? { BOXLITE_OPENAPI_DIR: specs } : {})
     if (host !== undefined) process.env.BOXLITE_LISTEN_HOST = host
     else delete process.env.BOXLITE_LISTEN_HOST
-    const { listen, httpServer, router, service, readFileSync, setGlobalPrefix } = await runBootstrap({
+    const { listen, httpServer, router, service, readFileSync, enableCors, setGlobalPrefix } = await runBootstrap({
       get: (key: string) => {
         if (key === 'port') return 3300
         if (key === 'database.pool.min') return 2
@@ -145,8 +183,18 @@ describe('API bootstrap listener', () => {
     })
     expect(listen).toHaveBeenCalledWith(3300, host || '0.0.0.0')
     expect(httpServer.listeners('request')).toHaveLength(1)
+    expect(enableCors).toHaveBeenCalledWith(
+      expect.objectContaining({ exposedHeaders: ['Upload-Offset', 'Location', 'Retry-After'] }),
+    )
     expect(setGlobalPrefix).toHaveBeenCalledWith('api', {
-      exclude: ['internal/v1/credentials/introspect'],
+      exclude: [
+        'internal/v1/credentials/introspect',
+        'ingest/e',
+        'ingest/i/v0/e',
+        'ingest/batch',
+        'ingest/flags',
+        'ingest/array/:token/config',
+      ],
     })
     expect(service.query).toHaveBeenCalledTimes(2)
     expect(service.query).toHaveBeenCalledWith('SELECT 1')
@@ -173,6 +221,10 @@ describe('API bootstrap listener', () => {
     httpServer.emit('upgrade', ingress, socket, head)
     await Promise.resolve()
     expect(socket.end).toHaveBeenCalledWith(expect.stringContaining('403 Forbidden'))
+    const notification = { end: jest.fn(), destroy: jest.fn() }
+    httpServer.emit('upgrade', { url: '/api/socket.io/?transport=websocket' }, notification, head)
+    expect(notification.end).not.toHaveBeenCalled()
+    expect(notification.destroy).not.toHaveBeenCalled()
     expect(httpServer.requestTimeout).toBe(0)
     expect(service.start).toHaveBeenCalledTimes(1)
     expect(listen.mock.invocationCallOrder[0]).toBeLessThan(service.start.mock.invocationCallOrder[0])

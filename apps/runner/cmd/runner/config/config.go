@@ -52,6 +52,7 @@ type Config struct {
 	VolumeCleanupExclusionPeriod       time.Duration `envconfig:"VOLUME_CLEANUP_EXCLUSION_PERIOD" default:"120s" validate:"min=0s"`
 	PollTimeout                        time.Duration `envconfig:"POLL_TIMEOUT" default:"30s"`
 	PollLimit                          int           `envconfig:"POLL_LIMIT" default:"10" validate:"min=1,max=100"`
+	DirectCreateJobCacheCapacity       int           `envconfig:"DIRECT_CREATE_JOB_CACHE_CAPACITY" default:"2048" validate:"min=1,max=2048"`
 	CollectorWindowSize                int           `envconfig:"COLLECTOR_WINDOW_SIZE" default:"60" validate:"min=1"`
 	CPUUsageSnapshotInterval           time.Duration `envconfig:"CPU_USAGE_SNAPSHOT_INTERVAL" default:"5s" validate:"min=1s"`
 	AllocatedResourcesSnapshotInterval time.Duration `envconfig:"ALLOCATED_RESOURCES_SNAPSHOT_INTERVAL" default:"5s" validate:"min=1s"`
@@ -64,13 +65,13 @@ type Config struct {
 	InitializeDaemonTelemetry          bool          `envconfig:"INITIALIZE_DAEMON_TELEMETRY" default:"true"`
 	BuildEngine                        string        `envconfig:"BUILD_ENGINE" default:"buildkit" validate:"oneof=buildkit legacy"`
 	BoxliteHomeDir                     string        `envconfig:"BOXLITE_HOME_DIR"`
+	BoxliteVMM                         string        `envconfig:"BOXLITE_VMM"`
 	KernelPath                         string        `envconfig:"BOXLITE_KERNEL_PATH"`
 	ExperimentalFeatures               string        `envconfig:"BOXLITE_EXPERIMENTAL"`
 	InsecureRegistries                 string        `envconfig:"INSECURE_REGISTRIES"`
 	RegistryProxyHost                  string        `envconfig:"REGISTRY_PROXY_HOST"`
 	RegistryProxyUsername              string        `envconfig:"REGISTRY_PROXY_USERNAME"`
 	RegistryProxyPassword              string        `envconfig:"REGISTRY_PROXY_PASSWORD"`
-	MigrateWorkDir                     string        `envconfig:"MIGRATE_WORK_DIR"`
 	// Data disk identity injected by infra on GCP hosts (hyperdisk LLD §4.2).
 	// When all three are set, the healthcheck reports them as a dataDiskRef;
 	// if any is missing, the ref is omitted entirely.
@@ -111,6 +112,13 @@ func GetConfig() (*Config, error) {
 	err = validate.Struct(config)
 	if err != nil {
 		return nil, err
+	}
+
+	config.BoxliteVMM = strings.TrimSpace(config.BoxliteVMM)
+	switch config.BoxliteVMM {
+	case "", "libkrun", "native":
+	default:
+		return nil, fmt.Errorf("invalid BOXLITE_VMM %q: must be libkrun or native", config.BoxliteVMM)
 	}
 
 	if config.BoxliteApiUrl == "" {

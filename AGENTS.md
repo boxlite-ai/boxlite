@@ -42,7 +42,7 @@
 - High-cohesion facade (the shared Design rule's exemplar here): [`ImageManager`](src/boxlite/src/images/manager.rs) exposes `new`/`pull`/`list`/`load_from_local` and hides `Arc<ImageStore>`, blob sources, and manifest handling.
 - Facade exception — stateless utilities: [`jailer/common/`](src/boxlite/src/jailer/common/) async-signal-safe helpers.
 
-<!-- agent-tooling:guidance:begin rev=3a37a46d3737 sha256=73aba8416848 -->
+<!-- agent-tooling:guidance:begin rev=d230a10eaf64 sha256=93b233839c70 -->
 
 > Managed by **boxlite-ai/agent-tooling** — do not edit between the markers. Change `plugins/boxlite-agent-tooling/guidance/workflow.md` there, then rerun `./.agent-tooling/install.sh` here.
 
@@ -51,6 +51,7 @@
 Every change goes: understand → research → design → implement → test → verify.
 
 Apply the `boxlite-clean-code` skill for design, implementation, refactoring, and maintainability review.
+Apply the `boxlite-frontend-engineering` skill to web UI design or code.
 
 MANDATORY: File all agent-tooling issues from any consumer in [upstream GitHub Issues](https://github.com/boxlite-ai/agent-tooling/issues).
 
@@ -58,21 +59,14 @@ MANDATORY: File all agent-tooling issues from any consumer in [upstream GitHub I
 
 A passed stage starts the next one; never ask whether to continue.
 
-| When | Next, without asking |
-| --- | --- |
-| The edit gate requires a design | Research, write, register and audit it |
-| The design audit records PASS and advice is recorded | Start implementing |
-| Implementation is finished and its checks pass | Commit and push |
-| The commit and push audits record PASS and the push succeeds | Open a draft PR |
+A passed or overruled design starts coding; finished code that passes its checks is committed and pushed; a push gets a draft PR.
 
 Pause only when:
 
-- A gate asks for a human choice: PR size above 400, a stopped audit loop, an API compatibility decision, or a disclosure approval.
+- A gate asks for a human choice: a stopped audit loop or an API compatibility decision.
 - A recorded advice item would change the design's approach or scope.
-- The next action is destructive or cannot be undone.
+- The next action is destructive or cannot be undone, unless an unanswered ordinary question applied it after 5 minutes.
 - The request cannot answer a requirement that changes the result.
-
-Report design advisories and advice in the final reply and the PR; adopt an item only after the human accepts it.
 
 ### Understand
 
@@ -89,7 +83,7 @@ Apply the `boxlite-design-doc` skill before implementation.
 - Every PR, including drafts, must add or update meaningful project docs; prefer existing docs.
 - Explain changed behavior, usage, contracts, or maintenance, including refactor rationale.
 - Link the changed section and check it against the final diff.
-- Design links, PR summaries, file lists, formatting, and token edits alone do not count.
+- Investigation notes and review evidence never count as project docs. Design links, PR summaries, file lists, formatting, and token edits alone do not count.
 
 ### Implement
 
@@ -103,15 +97,11 @@ Apply the `boxlite-design-doc` skill before implementation.
 
 | Case | Rule |
 | --- | --- |
-| Target | Prefer 100–200 added code lines; 400 is a bypassable guideline, including drafts |
-| Measure | Estimate before coding; measure against the intended base before every PR creation/update |
+| Target | Prefer 100–200 added code lines; 400 is a guideline, including drafts |
+| Measure | Estimate before coding |
 | Count | Source, scripts, configuration, generated code, and unfamiliar files |
 | Exclude | `*.spec.ts`, `*_test.go`, `tests` directories, recognized documentation, data/assets, and lockfiles |
-| Above 400 | Ask the user to choose **Bypass limit** or **Split PR**; never infer a choice |
-| Bypass | Needs no written justification and applies only to the current diff; diff changes require a new decision |
 | Split | Tested PRs under one tracking issue, native GitHub stacks for dependencies; follow the installed plugin's `.agents/prompts/pr/split-pr-tracking-issue.md` |
-| Choice window | Allow **5 minutes**; silence defaults to splitting; follow the installed plugin's `.agents/prompts/pr/pr-size-exception.md` and `.agents/prompts/pr/pr-size-expired.md` |
-| Reconsider | A split choice or expired request, only after explicit human instruction |
 
 ### Test
 
@@ -141,8 +131,7 @@ For each test added with a fix, run these steps manually, in order:
 
 #### API contracts
 
-- OpenAPI files matching `*openapi*.yaml` require the installed plugin's `guidance/api-compatibility.md`; new optional SDK parameters need local before/after request tests.
-- For those files, explain breaking/default changes, recommend GitHub issue discussion, and require explicit user confirmation to skip the gate.
+OpenAPI files matching `*openapi*.yaml` require the installed plugin's `guidance/api-compatibility.md`; new optional SDK parameters need local before/after request tests.
 
 #### Test rules
 
@@ -151,11 +140,12 @@ For each test added with a fix, run these steps manually, in order:
 - Asserting on a value built entirely by the test proves nothing, for example a substring the test itself inserted.
 - Add or update tests when behavior changes around branching, parsing, retries, security checks, or boundaries.
 - Focus tests on the reason for the change, and test project code, not just stdlib or frameworks.
-- Put temporary tests without project-symbol references in a temporary directory, outside production tests.
 - Fix the code; never weaken a test to force a pass.
 
 ### Cross-cutting (apply at every phase)
 
+- Never create temporary files in the repository, even in ignored directories. Use a private temporary directory outside the repository for one-off scripts, tests, logs, and drafts.
+- Never create, stage, or commit investigation Markdown, before/after screenshots, recordings, or other review evidence in the repository, even under `docs/`. Summarize findings in the PR body.
 - Verify external findings against the working tree with `git grep` and `git diff` before acting; reviews, lint, and PR comments may reference stale code.
 - Fix every evidenced site of the same defect in one pass; do not speculate.
 - Different nearby defects are adjacent work; one site does not resolve a systemic bug.
@@ -166,18 +156,10 @@ Scope:
 
 - Stay inside the ask: do and discuss only what the request needs; "drop X" means drop X.
 - File adjacent bugs, cleanup, or topics in a GitHub/Linear issue or docs note; mention them in one closing line, never a change or section.
-- If SessionStart supplies a follow-up queue, record verified unresolved findings there. Acknowledge the exact pending revisions before Stop, including an empty list.
-
-### Disclosure
-
-- Public artifacts and delegates need public evidence or disclosure approval for the exact content and destination.
-- This covers private messages, memory citations, local paths, internal context, and paraphrases.
-- Omit uncertain material.
-- Edits invalidate approval; task authorization and hook passes grant none.
-- Exception: ledger issues the post-push hook files in the audited repository need no per-post approval; the hook posts only privacy-scanned text linking pushed code.
 
 ### Communication
 
+- Apply the `boxlite-research` skill before asking decision questions.
 - Apply the `boxlite-writing` skill.
 - Apply `boxlite-pr-preparation` for every PR, including drafts and description edits.
 

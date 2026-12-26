@@ -9,6 +9,7 @@ import { CustomNamingStrategy } from '../../common/utils/naming-strategy.util'
 import { Box } from '../entities/box.entity'
 import { BoxLastActivity } from '../entities/box-last-activity.entity'
 import { BoxMigration } from '../entities/box-migration.entity'
+import { Runner } from '../entities/runner.entity'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxMigrationState } from '../enums/box-migration-state.enum'
 import { BoxState } from '../enums/box-state.enum'
@@ -22,7 +23,7 @@ const organizationId = '00000000-0000-4000-8000-0000000000ff'
 
 function parkedBox(
   name: string,
-  overrides: Partial<Pick<Box, 'runnerId' | 'state' | 'desiredState' | 'pending'>> = {},
+  overrides: Partial<Pick<Box, 'updatedAt' | 'runnerId' | 'state' | 'desiredState' | 'pending'>> = {},
 ): Box {
   const box = new Box('us', name)
   box.organizationId = organizationId
@@ -51,7 +52,7 @@ describeIfDatabase('BoxRepository.markParkedBoxesForExport (integration, real Po
       password: process.env.DB_PASSWORD,
       database: process.env.DB_DATABASE,
       schema: schemaName,
-      entities: [Box, BoxLastActivity, BoxMigration],
+      entities: [Box, BoxLastActivity, BoxMigration, Runner],
       namingStrategy: new CustomNamingStrategy(),
       entitySkipConstructor: true,
       synchronize: false,
@@ -98,6 +99,18 @@ describeIfDatabase('BoxRepository.markParkedBoxesForExport (integration, real Po
     await dataSource.query(`DELETE FROM "${schemaName}"."box"`)
   })
 
+  it('leaves extended boxes on the source until its v2 capability is present', async () => {
+    const box = parkedBox('restricted')
+    box.outboundDenyNet = ['example.org']
+    await boxes.insert(box)
+    expect(await repository.markParkedBoxesForExport([drainingRunnerId])).toBe(0)
+    const source = new Runner({ region: 'us', name: 'draining', apiKey: 'fixture', apiVersion: '2' })
+    source.id = drainingRunnerId
+    source.capabilities = ['extended-outbound']
+    await dataSource.getRepository(Runner).save(source)
+    expect(await repository.markParkedBoxesForExport([drainingRunnerId])).toBe(1)
+  })
+
   it('opens the migration on a copy of the box stamp, leaving the box alone', async () => {
     const box = parkedBox('parked')
     await boxes.insert(box)
@@ -115,7 +128,7 @@ describeIfDatabase('BoxRepository.markParkedBoxesForExport (integration, real Po
   })
 
   it('breaks the timestamp equality on the next write from outside the migration', async () => {
-    const box = parkedBox('started-underneath')
+    const box = parkedBox('started-underneath', { updatedAt: new Date('2025-01-01T00:00:00Z') })
     await boxes.insert(box)
     await repository.markParkedBoxesForExport([drainingRunnerId])
 
@@ -127,14 +140,11 @@ describeIfDatabase('BoxRepository.markParkedBoxesForExport (integration, real Po
     const migration = await migrations.findOneByOrFail({ boxId: box.id })
     expect(migration.state).toBe(BoxMigrationState.PENDING_EXPORT)
     expect(migration.updatedAt).not.toEqual(interfered.updatedAt)
-    // Both stamps come from the server — TypeORM's update builder writes
-    // updatedAt as CURRENT_TIMESTAMP too — so the later write is strictly newer
-    // and this ordering carries no dependence on the test machine's clock.
     expect(migration.updatedAt.getTime()).toBeLessThan(interfered.updatedAt.getTime())
   })
 
   it('claims a box a previous drain already migrated', async () => {
-    const box = parkedBox('re-drained')
+    const box = parkedBox('re-drained', { updatedAt: new Date('2025-01-01T00:00:00Z') })
     await boxes.insert(box)
     const finished = await boxes.findOneByOrFail({ id: box.id })
     await migrations.insert({ boxId: box.id, state: BoxMigrationState.COMPLETED, updatedAt: finished.updatedAt })

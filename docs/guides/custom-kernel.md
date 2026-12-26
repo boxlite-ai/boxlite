@@ -26,6 +26,26 @@ one feature does not enable any other present or future RC feature.
 architecture-dependent. `--initramfs` and `--kernel-args` require `--kernel`.
 Boot files are copied into the box before the shim starts.
 
+On Linux x86_64, the native engine boots the standard pinned ELF64 kernel and
+uncompressed `newc` cpio initramfs embedded directly into `boxlite-shim`'s
+`.rodata` section at compile time via `include_bytes!` (with no sidecar files in
+`runtime/` or `shim_cache`, and without duplicating them into `libboxlite`),
+with no `custom-kernel` opt-in required. `EngineCapabilities` reports
+`builtin_kernel` and `builtin_initramfs` as `true` for Native on Linux x86_64,
+and Libkrun behavior is unchanged. Use `advanced.kernel` via the Rust API when
+you want to override the default kernel; the format, initramfs, and command-line
+override rules apply to custom overrides as well.
+
+With the native engine, omitting `--initramfs` boots from the embedded
+initramfs with no ext4 guest root disk fallback, so the kernel must support an
+external initramfs (for example, `CONFIG_BLK_DEV_INITRD`). Providing `--initramfs` skips attaching a guest root disk
+and does not inject `rdinit=`; your custom archive must include `boxlite-guest`
+and `exec` it from `/init` so it runs as PID 1 (or point `rdinit=` in
+`--kernel-args` to the `boxlite-guest` binary inside that archive).
+`boxlite-guest` performs initial rootfs promotion, read-only remount, and base
+filesystem setup only when running as PID 1; a custom `/init` wrapper that
+keeps PID 1 must perform root preparation, base mounts, and handoff itself.
+
 For the Rust SDK, opt in explicitly when constructing the runtime. The library
 does not read `BOXLITE_EXPERIMENTAL`:
 

@@ -37,9 +37,6 @@ impl RunnerRegistry {
             .clone_support
             .spawn(&self.root_pidns_fd, None, cgroup.as_ref(), || {
                 let setup = || -> Result<Command, RunError> {
-                    let mut keep = vec![ready.as_raw_fd(), gate.as_raw_fd(), notify.as_raw_fd()];
-                    stdio.keep_fds(&mut keep);
-                    process::close_inherited(&keep)?;
                     let cgroup_mount = if let Some(group) = private_cgroup {
                         unshare(CloneFlags::CLONE_NEWCGROUP).map_err(io::Error::from)?;
                         Some(group.open_for_mount()?)
@@ -56,6 +53,7 @@ impl RunnerRegistry {
                         notify.as_raw_fd(),
                     ])?;
                     process::credentials(&spec.process)?;
+                    process::enter_workdir(&spec.process.cwd, process::Workdir::Create)?;
                     Command::prepare(&spec.process)
                 };
                 let command = match setup() {

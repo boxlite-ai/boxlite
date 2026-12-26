@@ -152,6 +152,19 @@ type AdminAPI interface {
 	AdminGetRunnerByIdExecute(r AdminAPIAdminGetRunnerByIdRequest) (*AdminRunner, *http.Response, error)
 
 	/*
+	AdminGetRunnerDrain Get drain progress and blocked boxes
+
+	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+	@param id
+	@return AdminAPIAdminGetRunnerDrainRequest
+	*/
+	AdminGetRunnerDrain(ctx context.Context, id string) AdminAPIAdminGetRunnerDrainRequest
+
+	// AdminGetRunnerDrainExecute executes the request
+	//  @return DrainStatusDto
+	AdminGetRunnerDrainExecute(r AdminAPIAdminGetRunnerDrainRequest) (*DrainStatusDto, *http.Response, error)
+
+	/*
 	AdminListBoxesOverview List boxes with placement and health
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
@@ -285,6 +298,18 @@ type AdminAPI interface {
 	// AdminSetOrganizationNestedVirtualizationExecute executes the request
 	//  @return AdminOrganizationNestedVirtualization
 	AdminSetOrganizationNestedVirtualizationExecute(r AdminAPIAdminSetOrganizationNestedVirtualizationRequest) (*AdminOrganizationNestedVirtualization, *http.Response, error)
+
+	/*
+	AdminUpdateRunnerDrain Start or cancel a runner drain
+
+	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+	@param id
+	@return AdminAPIAdminUpdateRunnerDrainRequest
+	*/
+	AdminUpdateRunnerDrain(ctx context.Context, id string) AdminAPIAdminUpdateRunnerDrainRequest
+
+	// AdminUpdateRunnerDrainExecute executes the request
+	AdminUpdateRunnerDrainExecute(r AdminAPIAdminUpdateRunnerDrainRequest) (*http.Response, error)
 
 	/*
 	AdminUpdateRunnerScheduling Update runner scheduling status
@@ -1302,6 +1327,107 @@ func (a *AdminAPIService) AdminGetRunnerByIdExecute(r AdminAPIAdminGetRunnerById
 	}
 
 	localVarPath := localBasePath + "/admin/runners/{id}"
+	localVarPath = strings.Replace(localVarPath, "{"+"id"+"}", url.PathEscape(parameterValueToString(r.id, "id")), -1)
+
+	localVarHeaderParams := make(map[string]string)
+	localVarQueryParams := url.Values{}
+	localVarFormParams := url.Values{}
+
+	// to determine the Content-Type header
+	localVarHTTPContentTypes := []string{}
+
+	// set Content-Type header
+	localVarHTTPContentType := selectHeaderContentType(localVarHTTPContentTypes)
+	if localVarHTTPContentType != "" {
+		localVarHeaderParams["Content-Type"] = localVarHTTPContentType
+	}
+
+	// to determine the Accept header
+	localVarHTTPHeaderAccepts := []string{"application/json"}
+
+	// set Accept header
+	localVarHTTPHeaderAccept := selectHeaderAccept(localVarHTTPHeaderAccepts)
+	if localVarHTTPHeaderAccept != "" {
+		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
+	}
+	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
+
+	localVarHTTPResponse, err := a.client.callAPI(req)
+	if err != nil || localVarHTTPResponse == nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
+	localVarHTTPResponse.Body.Close()
+	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
+	if err != nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	if localVarHTTPResponse.StatusCode >= 300 {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: localVarHTTPResponse.Status,
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	err = a.client.decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+	if err != nil {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: err.Error(),
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	return localVarReturnValue, localVarHTTPResponse, nil
+}
+
+type AdminAPIAdminGetRunnerDrainRequest struct {
+	ctx context.Context
+	ApiService AdminAPI
+	id string
+}
+
+func (r AdminAPIAdminGetRunnerDrainRequest) Execute() (*DrainStatusDto, *http.Response, error) {
+	return r.ApiService.AdminGetRunnerDrainExecute(r)
+}
+
+/*
+AdminGetRunnerDrain Get drain progress and blocked boxes
+
+ @param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+ @param id
+ @return AdminAPIAdminGetRunnerDrainRequest
+*/
+func (a *AdminAPIService) AdminGetRunnerDrain(ctx context.Context, id string) AdminAPIAdminGetRunnerDrainRequest {
+	return AdminAPIAdminGetRunnerDrainRequest{
+		ApiService: a,
+		ctx: ctx,
+		id: id,
+	}
+}
+
+// Execute executes the request
+//  @return DrainStatusDto
+func (a *AdminAPIService) AdminGetRunnerDrainExecute(r AdminAPIAdminGetRunnerDrainRequest) (*DrainStatusDto, *http.Response, error) {
+	var (
+		localVarHTTPMethod   = http.MethodGet
+		localVarPostBody     interface{}
+		formFiles            []formFile
+		localVarReturnValue  *DrainStatusDto
+	)
+
+	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "AdminAPIService.AdminGetRunnerDrain")
+	if err != nil {
+		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
+	}
+
+	localVarPath := localBasePath + "/admin/runners/{id}/draining"
 	localVarPath = strings.Replace(localVarPath, "{"+"id"+"}", url.PathEscape(parameterValueToString(r.id, "id")), -1)
 
 	localVarHeaderParams := make(map[string]string)
@@ -2846,6 +2972,107 @@ func (a *AdminAPIService) AdminSetOrganizationNestedVirtualizationExecute(r Admi
 	}
 
 	return localVarReturnValue, localVarHTTPResponse, nil
+}
+
+type AdminAPIAdminUpdateRunnerDrainRequest struct {
+	ctx context.Context
+	ApiService AdminAPI
+	id string
+	updateDrainDto *UpdateDrainDto
+}
+
+func (r AdminAPIAdminUpdateRunnerDrainRequest) UpdateDrainDto(updateDrainDto UpdateDrainDto) AdminAPIAdminUpdateRunnerDrainRequest {
+	r.updateDrainDto = &updateDrainDto
+	return r
+}
+
+func (r AdminAPIAdminUpdateRunnerDrainRequest) Execute() (*http.Response, error) {
+	return r.ApiService.AdminUpdateRunnerDrainExecute(r)
+}
+
+/*
+AdminUpdateRunnerDrain Start or cancel a runner drain
+
+ @param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+ @param id
+ @return AdminAPIAdminUpdateRunnerDrainRequest
+*/
+func (a *AdminAPIService) AdminUpdateRunnerDrain(ctx context.Context, id string) AdminAPIAdminUpdateRunnerDrainRequest {
+	return AdminAPIAdminUpdateRunnerDrainRequest{
+		ApiService: a,
+		ctx: ctx,
+		id: id,
+	}
+}
+
+// Execute executes the request
+func (a *AdminAPIService) AdminUpdateRunnerDrainExecute(r AdminAPIAdminUpdateRunnerDrainRequest) (*http.Response, error) {
+	var (
+		localVarHTTPMethod   = http.MethodPatch
+		localVarPostBody     interface{}
+		formFiles            []formFile
+	)
+
+	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "AdminAPIService.AdminUpdateRunnerDrain")
+	if err != nil {
+		return nil, &GenericOpenAPIError{error: err.Error()}
+	}
+
+	localVarPath := localBasePath + "/admin/runners/{id}/draining"
+	localVarPath = strings.Replace(localVarPath, "{"+"id"+"}", url.PathEscape(parameterValueToString(r.id, "id")), -1)
+
+	localVarHeaderParams := make(map[string]string)
+	localVarQueryParams := url.Values{}
+	localVarFormParams := url.Values{}
+	if r.updateDrainDto == nil {
+		return nil, reportError("updateDrainDto is required and must be specified")
+	}
+
+	// to determine the Content-Type header
+	localVarHTTPContentTypes := []string{"application/json"}
+
+	// set Content-Type header
+	localVarHTTPContentType := selectHeaderContentType(localVarHTTPContentTypes)
+	if localVarHTTPContentType != "" {
+		localVarHeaderParams["Content-Type"] = localVarHTTPContentType
+	}
+
+	// to determine the Accept header
+	localVarHTTPHeaderAccepts := []string{}
+
+	// set Accept header
+	localVarHTTPHeaderAccept := selectHeaderAccept(localVarHTTPHeaderAccepts)
+	if localVarHTTPHeaderAccept != "" {
+		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
+	}
+	// body params
+	localVarPostBody = r.updateDrainDto
+	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
+	if err != nil {
+		return nil, err
+	}
+
+	localVarHTTPResponse, err := a.client.callAPI(req)
+	if err != nil || localVarHTTPResponse == nil {
+		return localVarHTTPResponse, err
+	}
+
+	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
+	localVarHTTPResponse.Body.Close()
+	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
+	if err != nil {
+		return localVarHTTPResponse, err
+	}
+
+	if localVarHTTPResponse.StatusCode >= 300 {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: localVarHTTPResponse.Status,
+		}
+		return localVarHTTPResponse, newErr
+	}
+
+	return localVarHTTPResponse, nil
 }
 
 type AdminAPIAdminUpdateRunnerSchedulingRequest struct {

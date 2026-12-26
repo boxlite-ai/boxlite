@@ -4,7 +4,6 @@ use crate::disk::{Disk, DiskFormat};
 use crate::litebox::box_impl::{BoxImpl, LiveState};
 use crate::metrics::BoxMetricsStorage;
 use crate::portal::GuestSession;
-use crate::vmm::controller::{VmmHandler, VmmMetrics};
 use boxlite_shared::{
     AttachRequest, BoxTransport, ExecOutput, ExecRequest, ExecResponse, ExecStdin,
     ExecStreamResponse, Execution as ExecutionService, ExecutionInfo as GuestExecutionInfo,
@@ -21,26 +20,6 @@ use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tonic::{Request, Response, Status, Streaming};
-
-struct DummyVmmHandler;
-
-impl VmmHandler for DummyVmmHandler {
-    fn stop(&mut self) -> BoxliteResult<()> {
-        Ok(())
-    }
-
-    fn metrics(&self) -> BoxliteResult<VmmMetrics> {
-        Ok(VmmMetrics::default())
-    }
-
-    fn is_running(&self) -> bool {
-        true
-    }
-
-    fn pid(&self) -> u32 {
-        0
-    }
-}
 
 type ExecFrame = Result<ExecStreamResponse, Status>;
 type WaitResponder = tokio::sync::oneshot::Sender<Result<WaitResponse, Status>>;
@@ -141,17 +120,7 @@ impl ExecutionService for MockExecService {
 
 fn spawn_mock_exec_server(
     socket_path: &Path,
-) -> (
-    mpsc::UnboundedReceiver<mpsc::UnboundedSender<ExecFrame>>,
-    mpsc::UnboundedReceiver<String>,
-    mpsc::UnboundedReceiver<WaitResponder>,
-    JoinHandle<()>,
-) {
-    spawn_mock_exec_server_with_list_executions(socket_path, None)
-}
-
-fn spawn_mock_exec_server_with_list_executions(
-    socket_path: &Path,
+    shim: crate::litebox::box_impl::ChildGuard,
     list_executions_fn: Option<ListExecutionsFn>,
 ) -> (
     mpsc::UnboundedReceiver<mpsc::UnboundedSender<ExecFrame>>,
@@ -174,6 +143,7 @@ fn spawn_mock_exec_server_with_list_executions(
     let (wait_entered_tx, wait_entered_rx) = mpsc::unbounded_channel();
     let (wait_responders_tx, wait_responders_rx) = mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
+        let _shim = shim;
         let _ = tonic::transport::Server::builder()
             .add_service(ExecutionServer::new(MockExecService {
                 streams: streams_tx,
@@ -221,18 +191,25 @@ async fn setup_running_box_with_mock_exec_and_wait_control(
         .expect("created box must be cached");
 
     let sock_path = box_impl.config.box_home.join("exec.sock");
+    let (child, vm) = crate::vmm::controller::stand_in_shim(
+        &box_impl.layout,
+        &box_id,
+        box_impl.config.engine_kind,
+    );
+    let shim = crate::litebox::box_impl::ChildGuard(child);
     let (streams_rx, wait_entered_rx, wait_responders_rx, server) =
-        spawn_mock_exec_server(&sock_path);
+        spawn_mock_exec_server(&sock_path, shim, None);
 
     {
         let mut state = box_impl.state.write();
         state.status = BoxStatus::Running;
+        state.pid = Some(vm.pid());
         state.mark_started();
         runtime.box_manager.save_box(&box_id, &state).unwrap();
     }
 
     let live = LiveState::new(
-        Arc::new(Mutex::new(Box::new(DummyVmmHandler))),
+        vm,
         GuestSession::new(BoxTransport::unix(sock_path)),
         None,
         None,
@@ -1445,18 +1422,25 @@ async fn setup_running_box_with_list_executions(
         .expect("created box must be cached");
 
     let sock_path = box_impl.config.box_home.join("exec.sock");
+    let (child, vm) = crate::vmm::controller::stand_in_shim(
+        &box_impl.layout,
+        &box_id,
+        box_impl.config.engine_kind,
+    );
+    let shim = crate::litebox::box_impl::ChildGuard(child);
     let (_streams_rx, wait_entered_rx, _wait_responders_rx, server) =
-        spawn_mock_exec_server_with_list_executions(&sock_path, Some(list_executions_fn));
+        spawn_mock_exec_server(&sock_path, shim, Some(list_executions_fn));
 
     {
         let mut state = box_impl.state.write();
         state.status = BoxStatus::Running;
+        state.pid = Some(vm.pid());
         state.mark_started();
         runtime.box_manager.save_box(&box_id, &state).unwrap();
     }
 
     let live = LiveState::new(
-        Arc::new(Mutex::new(Box::new(DummyVmmHandler))),
+        vm,
         GuestSession::new(BoxTransport::unix(sock_path)),
         None,
         None,

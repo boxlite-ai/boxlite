@@ -7,7 +7,7 @@
 import { Inject, Injectable, InternalServerErrorException, Logger } from '@nestjs/common'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Cron, CronExpression } from '@nestjs/schedule'
-import { In, MoreThan, Not, Repository } from 'typeorm'
+import { In, MoreThan, Not, Raw, Repository } from 'typeorm'
 import { RedisLockProvider } from '../common/redis-lock.provider'
 import { BoxRepository } from '../repositories/box.repository'
 import { Box } from '../entities/box.entity'
@@ -35,7 +35,10 @@ import {
 import { LogExecution } from '../../common/decorators/log-execution.decorator'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
+import { EXTENDED_OUTBOUND, DUAL_STACK, needsIPv6 } from '../utils/extended-outbound'
+
 export type FetchWarmPoolBoxParams = {
+  outbound?: { outboundAllowNet?: string[] | null; outboundDenyNet?: string[] | null }
   image: string
   target: string
   class: BoxClass
@@ -94,12 +97,14 @@ export class BoxWarmPoolService {
     if (warmPoolItem) {
       const availabilityScoreThreshold = this.getRequiredConfig<number>('runnerScore.thresholds.availability')
 
-      // Build subquery to find excluded runners (unschedulable OR low score)
+      // Build subquery to find excluded runners (draining, unschedulable or low score)
       const excludedRunnersSubquery = this.runnerRepository
         .createQueryBuilder('runner')
         .select('runner.id')
         .where('runner.region = :region')
-        .andWhere('(runner.unschedulable = true OR runner.availabilityScore < :scoreThreshold)')
+        .andWhere(
+          '(runner.draining = true OR runner.unschedulable = true OR runner.availabilityScore < :scoreThreshold)',
+        )
 
       const spec = warmPoolSpecOfRow(warmPoolItem)
       const queryBuilder = this.boxRepository
@@ -126,6 +131,16 @@ export class BoxWarmPoolService {
       // subquery, which a find-options where cannot express.
       for (const [column, value] of Object.entries(warmPoolBoxWhere(spec))) {
         queryBuilder.andWhere(`box.${column} = :${column}`, { [column]: value })
+      }
+
+      if (params.outbound) {
+        const caps = needsIPv6(params.outbound) ? [EXTENDED_OUTBOUND, DUAL_STACK] : [EXTENDED_OUTBOUND]
+        const capable = this.runnerRepository
+          .createQueryBuilder('source')
+          .select('source.id')
+          .where('source.apiVersion = :version')
+          .andWhere('source.capabilities @> :caps')
+        queryBuilder.andWhere(`box.runnerId IN (${capable.getQuery()})`, { version: '2', caps: JSON.stringify(caps) })
       }
 
       const candidateLimit = this.getRequiredConfig<number>('warmPool.candidateLimit')
@@ -161,6 +176,7 @@ export class BoxWarmPoolService {
     return this.boxRepository.count({
       where: {
         ...warmPoolBoxWhere(spec),
+        runnerId: Raw((column) => `${column} IN (SELECT id FROM runner WHERE NOT draining AND NOT unschedulable)`),
         organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
         desiredState: BoxDesiredState.STARTED,
         state: Not(In([BoxState.ERROR])),

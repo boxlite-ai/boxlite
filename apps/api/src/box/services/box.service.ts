@@ -65,6 +65,7 @@ import { ImageResolverService } from '../../image/services/image-resolver.servic
 import { ImageRegistrarService, ReportedImage } from '../../image/services/image-registrar.service'
 import { BoxWarmPoolService } from './box-warm-pool.service'
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter'
+import { RunnerEvents } from '../constants/runner-events'
 import { WarmPoolEvents } from '../constants/warmpool-events.constants'
 import { WarmPoolTopUpRequested } from '../events/warmpool-topup-requested.event'
 import { Runner } from '../entities/runner.entity'
@@ -141,6 +142,15 @@ import {
   VOLUME_MOUNT_OPTIONS_UNSUPPORTED_MESSAGE,
 } from '../utils/runner-volume-mount-options'
 import { SecretServerClient } from './secret-server-client'
+import {
+  extendedRequest,
+  placement,
+  DUAL_STACK,
+  needsIPv6,
+  storedDenies,
+  requiresExtendedOutbound,
+  supportsExtendedOutbound,
+} from '../utils/extended-outbound'
 import { OutboundPolicy, setRunnerOutbound } from '../runner-adapter/network-policy'
 import { isCuratedSelector, withoutRegistryProxy } from '../../image/utils/image-ref.util'
 import { failureCodeOf, sanitizeBoxError } from '../utils/sanitize-error.util'
@@ -333,6 +343,7 @@ export class BoxService {
   ): Promise<Box> {
     const runner = await this.runnerService.getRandomAvailableRunner({
       ...runnerParams,
+      ...placement(box),
       ...(box.privileged ? { requiresPrivileged: true } : {}),
       ...(box.requiresVolumeMountOptions || requiresVolumeMountOptions(box.volumes)
         ? { requiredCapability: VOLUME_MOUNT_OPTIONS_CAPABILITY }
@@ -422,8 +433,7 @@ export class BoxService {
     // Asserted curated a few lines up, so this is not a second opinion — it is
     // the same one, written down before the curated set can move under it.
     box.imageIsOrgOwned = false
-    //  TODO: default user should be configurable
-    box.osUser = 'boxlite'
+    box.osUser = warmPoolItem.osUser
     box.env = warmPoolItem.env || {}
 
     box.cpu = warmPoolItem.cpu
@@ -483,6 +493,10 @@ export class BoxService {
       runtimeLogsEnabled,
     })
     const outboundEnabled = createBoxDto.outboundEnabled ?? !organization.boxLimitedNetworkEgress
+    const extended = extendedRequest(createBoxDto)
+    const denies = this.resolveOutboundAllowNet(createBoxDto.outboundDenyNet ?? [])
+    const stored = storedDenies(createBoxDto.outboundAllowNet, denies)
+    if (extended) this.resolveOutboundAllowNet(createBoxDto.outboundAllowNet ?? [])
     if (hasDisabledOutboundRules(outboundEnabled ? 'enabled' : 'disabled', createBoxDto.outboundAllowNet)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
     }
@@ -535,7 +549,15 @@ export class BoxService {
           ? null
           : await appForEnvironment(this.boxRepository.manager, organization.id, options.appEnvironmentId)
       const needsFreshBox =
-        appId !== null || !!options.onPersist || requiresFreshBox(createBoxDto, organization, resolvedImage)
+        appId !== null ||
+        !!options.onPersist ||
+        requiresFreshBox(
+          extended && outboundEnabled
+            ? { ...createBoxDto, outboundEnabled: undefined, outboundAllowNet: undefined }
+            : createBoxDto,
+          organization,
+          resolvedImage,
+        )
 
       if (createBoxDto.volumes && createBoxDto.volumes.length > 0) {
         const volumes = await this.volumeService.validateVolumes(
@@ -583,6 +605,7 @@ export class BoxService {
         const skipWarmPool = (await this.redis.exists(`warm-pool:skip:${image}`)) === 1
         if (!skipWarmPool) {
           const warmPoolBox = await this.warmPoolService.fetchWarmPoolBox({
+            ...(extended && { outbound: createBoxDto }),
             organizationId: organization.id,
             image,
             target: region.id,
@@ -596,7 +619,9 @@ export class BoxService {
             state: BoxState.STARTED,
           })
 
-          if (warmPoolBox) {
+          const policyRunner =
+            extended && warmPoolBox?.runnerId ? await this.runnerService.findOne(warmPoolBox.runnerId) : undefined
+          if (warmPoolBox && (!extended || (policyRunner && supportsExtendedOutbound(policyRunner, createBoxDto)))) {
             checkBillingAdmission()
             try {
               const claimed = await this.assignWarmPoolBox(
@@ -605,6 +630,7 @@ export class BoxService {
                 organization,
                 ctx,
                 resolvedOptions,
+                policyRunner ?? undefined,
               )
               if (claimed.runnerId) otelTrace.getActiveSpan()?.setAttribute('box.runner_id', claimed.runnerId)
               return claimed
@@ -656,6 +682,7 @@ export class BoxService {
       // An explicit request wins; otherwise the organization's limited-egress
       // default decides.
       box.outboundEnabled = outboundEnabled
+      box.outboundDenyNet = stored
 
       if (createBoxDto.outboundAllowNet !== undefined) {
         box.outboundAllowNet = this.resolveOutboundAllowNet(createBoxDto.outboundAllowNet)
@@ -776,16 +803,11 @@ export class BoxService {
     organization: Organization,
     ctx: Context,
     options: BoxCreationOptions,
+    policyRunner?: Runner,
   ): Promise<BoxDto> {
     const { maxCreatedBoxes, onStarted } = options
     const speculative = options.speculativeAdmission !== undefined
-    // A warm-pool Box is already STARTED, so speculative admission gains no
-    // startup overlap and must not route through PENDING -> finalize: the
-    // quota reservation refuses a second claim on the same id, which would
-    // 409 the request and destroy a healthy pool Box. Resolve the in-flight
-    // Commerce reads and reserve quota for this Box id before the claim
-    // mutates the shared pool row, then persist it as already ADMITTED — the
-    // repository's warm-pool hook converts the reservation on commit.
+    // Finish Commerce checks before taking an already running pool Box.
     if (!warmPoolBox.runnerId) {
       // Pure check on the picked entity; before the reservation below so a
       // malformed pick cannot orphan its own quota reservation for a minute.
@@ -832,17 +854,45 @@ export class BoxService {
     // (possibly re-read) row currently says: cleanup tombstones a pool Box in
     // place — pending=true, desiredState=destroyed, state left standing — so
     // pinning the re-read row's own values would happily claim a tombstone.
-    const poolLifecycle = { state: BoxState.STARTED, desiredState: BoxDesiredState.STARTED, pending: false }
+    const poolLifecycle = {
+      state: BoxState.STARTED,
+      desiredState: BoxDesiredState.STARTED,
+      pending: false,
+      ...(policyRunner && { runnerId: policyRunner.id }),
+    }
     // Reserve as the last step before the claim, after every check that can
     // refuse the request: a refusal raised between the reservation and the
     // claim would pin a slot for the reservation grace window. No release
     // when the reservation itself fails: a limit rejection already restored
     // the count inside ACQUIRE, and a same-id conflict means another claim
     // owns the reservation — releasing it would break that claim.
-    if (reservedLimit !== undefined) {
-      await this.creationQuota?.reserveExisting(organization.id, warmPoolBox.id, reservedLimit)
+    const quota = this.creationQuota
+    const redisLimit = reservedLimit ?? (quota?.enabled ? maxCreatedBoxes : undefined)
+    const pgLimit = redisLimit === undefined ? maxCreatedBoxes : undefined
+    let reservation: string | undefined
+    if (policyRunner && redisLimit !== undefined) {
+      if (!quota) throw new BoxConflictError()
+      reservation = await quota.reserveWarm(organization.id, warmPoolBox.id, redisLimit)
+    } else if (reservedLimit !== undefined) {
+      await quota?.reserveExisting(organization.id, warmPoolBox.id, reservedLimit)
     }
     let updatedBox: Box
+    const claimData = policyRunner
+      ? {
+          ...updateData,
+          inboundEnabled: false,
+          outboundEnabled: warmPoolBox.outboundEnabled,
+          outboundAllowNet: warmPoolBox.outboundAllowNet,
+          creationAdmission: BoxCreationAdmission.PENDING,
+          creationAdmissionUpdatedAt: now,
+        }
+      : updateData
+    const pendingClaim = {
+      organizationId: organization.id,
+      runnerId: warmPoolBox.runnerId,
+      creationAdmission: BoxCreationAdmission.PENDING,
+      creationAdmissionUpdatedAt: now,
+    }
     try {
       // Resolve the name at persist time. A caller-provided name updates in one
       // shot (reusing the pre-fetched entity). A generated default falls back to
@@ -851,21 +901,61 @@ export class BoxService {
       // guard.
       updatedBox = createBoxDto.name
         ? await this.boxRepository.update(warmPoolBox.id, {
-            updateData: { ...updateData, name: createBoxDto.name },
+            updateData: { ...claimData, name: createBoxDto.name },
             entity: warmPoolBox,
-            maxCreatedBoxes,
+            maxCreatedBoxes: policyRunner ? pgLimit : maxCreatedBoxes,
             whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
             whereLifecycle: poolLifecycle,
           })
         : await persistWithGeneratedBoxName(warmPoolBox.id, (name) =>
             this.boxRepository.update(warmPoolBox.id, {
-              updateData: { ...updateData, name },
-              maxCreatedBoxes,
+              updateData: { ...claimData, name },
+              maxCreatedBoxes: policyRunner ? pgLimit : maxCreatedBoxes,
               whereOrganizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
               whereLifecycle: poolLifecycle,
             }),
           )
+      if (policyRunner) {
+        const allow = updateData.outboundAllowNet ?? []
+        const deny = this.resolveOutboundAllowNet(createBoxDto.outboundDenyNet ?? []) ?? []
+        await setRunnerOutbound(policyRunner, warmPoolBox.id, { mode: 'enabled', allow_net: allow, deny_net: deny })
+        if (reservation && quota) await quota.pinWarm(organization.id, warmPoolBox.id, reservation)
+        updatedBox = await this.boxRepository.updateWhere(warmPoolBox.id, {
+          whereCondition: { ...pendingClaim, ...poolLifecycle, inboundEnabled: false },
+          warmAdmission: pgLimit === undefined ? undefined : { organizationId: organization.id, limit: pgLimit },
+          updateData: {
+            outboundEnabled: true,
+            outboundAllowNet: allow.length ? allow : null,
+            outboundDenyNet: storedDenies(allow, deny),
+            inboundEnabled: updateData.inboundEnabled,
+            creationAdmission: BoxCreationAdmission.ADMITTED,
+            creationAdmissionUpdatedAt: new Date(),
+          },
+        })
+        if (reservation && quota) await quota.trackCommitted(organization.id, warmPoolBox.id)
+      }
     } catch (error) {
+      if (policyRunner) {
+        // A lost commit reply must never release a winner's quota or repeat its PUT.
+        await this.boxRepository
+          .updateWhere(warmPoolBox.id, {
+            whereCondition: pendingClaim,
+            updateData: {
+              creationAdmission: BoxCreationAdmission.REJECTED,
+              creationAdmissionUpdatedAt: new Date(),
+              creationAdmissionReason: 'Warm policy could not be confirmed',
+            },
+          })
+          .catch((rejection) => {
+            if (!(rejection instanceof BoxConflictError)) {
+              this.logger.warn(`Warm claim cleanup pending for Box ${warmPoolBox.id}`)
+            }
+          })
+        if (reservation && quota && (await this.claimAdmissionCommitted(warmPoolBox.id, organization.id)) === false) {
+          await quota.releaseWarm(organization.id, warmPoolBox.id, reservation)
+        }
+        throw error
+      }
       if (reservedLimit !== undefined) {
         // The reservation in our quota hash is still exclusively ours: a
         // same-organization concurrent claim conflicts at reserveExisting before
@@ -1269,6 +1359,19 @@ export class BoxService {
     return this.boxRepository.manager.create(Box, { ...snapshot, updatedAt: new Date(snapshot.updatedAt) })
   }
 
+  // Only the create request knows this pending identity. Public reads must still
+  // enforce admission and must never fall back to a name for a missing attempt.
+  async findCreatingBox(id: string, organizationId: string): Promise<Box> {
+    if (!id || !organizationId) throw new NotFoundException('Missing startup identity')
+    const box = await this.boxRepository.findOne({
+      where: { id, organizationId, state: Not(BoxState.DESTROYED) },
+      cache: false,
+    })
+    if (!box) throw new NotFoundException(`Box ${id} not found`)
+    await this.assertDeletionNotFailed(box)
+    return box
+  }
+
   @WithInstrumentation('box.lookup')
   async findOneByIdOrName(
     boxIdOrName: string,
@@ -1276,29 +1379,30 @@ export class BoxService {
     returnDestroyed?: boolean,
     lockTimeoutMs?: number,
     useCache = true,
+    lookup: 'id' | 'id-or-name' = 'id-or-name',
   ): Promise<Box> {
     // A locked lookup runs with cache:false and carries its own lock budget;
     // coalescing it would hand one read/lock window to every waiter that
     // arrived while it was in flight, so only identical cacheable reads share
     // a lane.
-    if (!useCache || lockTimeoutMs !== undefined) {
-      return this.loadOneByIdOrName(boxIdOrName, organizationId, returnDestroyed, lockTimeoutMs, false)
-    }
+    const cacheable = useCache && lockTimeoutMs === undefined
+    const load = () =>
+      this.loadOneByIdOrName(boxIdOrName, organizationId, returnDestroyed, lockTimeoutMs, cacheable, lookup)
+    if (!cacheable) return load()
 
-    const key = JSON.stringify([boxIdOrName, organizationId, returnDestroyed, lockTimeoutMs])
+    const key = JSON.stringify([boxIdOrName, organizationId, returnDestroyed, lookup])
     const singleflight = (this.boxLookupSingleflight ??= new Singleflight())
-    const box = await singleflight.run(key, () =>
-      this.loadOneByIdOrName(boxIdOrName, organizationId, returnDestroyed, lockTimeoutMs, true),
-    )
+    const box = await singleflight.run(key, load)
     return copyEntity(box)
   }
 
   private async loadOneByIdOrName(
     boxIdOrName: string,
-    organizationId?: string,
-    returnDestroyed?: boolean,
-    lockTimeoutMs?: number,
-    useCache = true,
+    organizationId: string | undefined,
+    returnDestroyed: boolean | undefined,
+    lockTimeoutMs: number | undefined,
+    useCache: boolean,
+    lookup: 'id' | 'id-or-name',
   ): Promise<Box> {
     const stateFilter = returnDestroyed ? {} : { state: Not(BoxState.DESTROYED) }
     const organizationFilter = organizationId ? { organizationId } : {}
@@ -1318,7 +1422,7 @@ export class BoxService {
         : undefined,
     })
 
-    if (!box) {
+    if (!box && lookup === 'id-or-name') {
       box = await this.boxRepository.findOne({
         lockTimeoutMs,
         where: {
@@ -1338,6 +1442,7 @@ export class BoxService {
     if (!box) {
       throw new NotFoundException(`Box with ID or name ${boxIdOrName} not found`)
     }
+    if (organizationId) this.assertCommerciallyAdmitted(box)
     if (!returnDestroyed) await this.assertDeletionNotFailed(box)
 
     return box
@@ -1460,12 +1565,21 @@ export class BoxService {
     organizationId: string | undefined,
     ctx: Context,
     lookup: 'id' | 'id-or-name' = 'id-or-name',
+    poolRunnerId?: string,
   ): Promise<Box> {
     const selected = await this.lifecycleBox(boxIdOrName, organizationId, lookup)
     const { box, checkpointState } = await this.boxRepository.findWithCheckpointState(
       selected.id,
       selected.organizationId,
     )
+    if (
+      poolRunnerId &&
+      (box.runnerId !== poolRunnerId ||
+        box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION ||
+        box.desiredState === BoxDesiredState.DESTROYED ||
+        checkpointState?.activeJobId)
+    )
+      throw new BoxConflictError()
     const waitingFilestoreRestart =
       box.state === BoxState.STOPPED &&
       box.desiredState === BoxDesiredState.STARTED &&
@@ -1477,7 +1591,9 @@ export class BoxService {
 
     const updatedBox = checkpointState?.activeJobId
       ? await this.boxRepository.deleteCheckpointTarget(box, checkpointState, ctx.actorKind)
-      : await this.boxRepository.requestDestroy(box)
+      : poolRunnerId
+        ? await this.boxRepository.requestDestroy(box, poolRunnerId)
+        : await this.boxRepository.requestDestroy(box)
 
     recordBoxRequested('box.delete', updatedBox, ctx)
 
@@ -1935,6 +2051,7 @@ export class BoxService {
       .delete()
       .where({ state: BoxState.DESTROYED, updatedAt: LessThan(twentyFourHoursAgo) })
       .andWhere(`NOT ${retained.sql}`, retained.parameters)
+      .andWhere(`NOT EXISTS (SELECT FROM box_migration m WHERE m."boxId" = "box"."id" AND m.state <> 'completed')`)
       .execute()
 
     if (destroyedBoxs.affected > 0) {
@@ -1955,6 +2072,7 @@ export class BoxService {
       .delete()
       .where({ state: BoxState.ERROR, desiredState: BoxDesiredState.DESTROYED, updatedAt: LessThan(sevenDaysAgo) })
       .andWhere(`NOT ${target.sql}`, target.parameters)
+      .andWhere(`NOT EXISTS (SELECT FROM box_migration m WHERE m."boxId" = "box"."id" AND m.state <> 'completed')`)
       .execute()
 
     if (result.affected > 0) {
@@ -2001,10 +2119,27 @@ export class BoxService {
     const allowNet = this.resolveOutboundAllowNet(policy.allow_net) ?? []
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
     this.assertCommerciallyAdmitted(box)
-    const resolved = { ...policy, allow_net: allowNet }
+    const resolved = {
+      ...policy,
+      allow_net: allowNet,
+      ...(policy.deny_net !== undefined && { deny_net: this.resolveOutboundAllowNet(policy.deny_net) ?? [] }),
+    }
     return this.boxRepository.replaceOutbound(box.id, organizationId, resolved, async (locked, next) => {
       const runner = await this.runnerService.findOne(locked.runnerId)
       if (!runner) throw new ConflictException('Box runner is unavailable')
+      if (
+        (requiresExtendedOutbound(locked) ||
+          next.deny_net !== undefined ||
+          next.allow_net.length > 10 ||
+          next.allow_net.some((rule) => rule.includes(':'))) &&
+        !supportsExtendedOutbound(runner)
+      ) {
+        throw new ConflictException('Extended outbound policy requires a capable v2 runner')
+      }
+      const fields = { outboundAllowNet: next.allow_net, outboundDenyNet: next.deny_net }
+      if ((needsIPv6(locked) || needsIPv6(fields)) && !runner.capabilities?.includes(DUAL_STACK)) {
+        throw new ConflictException('Native IPv6 requires a dual-stack v2 runner')
+      }
       await setRunnerOutbound(runner, locked.id, next)
     })
   }
@@ -2086,6 +2221,8 @@ export class BoxService {
         throw new BadRequestError('Box is not in a valid state to be updated')
       }
 
+      // Extended startups require the result of this job, not a guest observed running.
+      if (requiresExtendedOutbound(box)) return
       const stalledStartupJob = await this.findStalledStartupJob(box)
       if (!stalledStartupJob) {
         this.logger.debug(`Box ${boxId} start not yet confirmable; startup job still progressing`)
@@ -2146,9 +2283,14 @@ export class BoxService {
       updateData.desiredState = desiredState
     }
 
+    if (newState === BoxState.STOPPED) {
+      if (box.pending) throw new BoxConflictError()
+      await this.boxRepository.update(box.id, { updateData, entity: box })
+      return
+    }
     await this.boxRepository.updateWhere(box.id, {
       updateData,
-      whereCondition: { pending: false, state: oldState, desiredState: oldDesiredState },
+      whereCondition: { pending: false, state: oldState, desiredState: oldDesiredState, runnerId: box.runnerId },
     })
   }
 
@@ -2157,32 +2299,36 @@ export class BoxService {
     await this.createForWarmPool(event.warmPool)
   }
 
+  @OnEvent(RunnerEvents.DRAINING_STARTED)
+  private async reclaimDrainingPool(runnerId: string) {
+    await this.reclaimPoolBoxes([runnerId])
+  }
+
   @Cron(CronExpression.EVERY_MINUTE, { name: 'handle-unschedulable-runners' })
   @LogExecution('handle-unschedulable-runners')
   @WithInstrumentation()
   private async handleUnschedulableRunners() {
-    const runners = await this.runnerRepository.find({ where: { unschedulable: true } })
+    const runners = await this.runnerRepository.find({ where: [{ unschedulable: true }, { draining: true }] })
+    if (runners.length) await this.reclaimPoolBoxes(runners.map((runner) => runner.id))
+  }
 
-    if (runners.length === 0) {
-      return
-    }
-
-    //  find all boxes that are using the unschedulable runners and have organizationId = '00000000-0000-0000-0000-000000000000'
+  private async reclaimPoolBoxes(runnerIds: string[]) {
     const boxes = await this.boxRepository.find({
       where: {
-        runnerId: In(runners.map((runner) => runner.id)),
-        organizationId: '00000000-0000-0000-0000-000000000000',
-        state: BoxState.STARTED,
+        runnerId: In(runnerIds),
+        organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+        pending: false,
         desiredState: Not(BoxDesiredState.DESTROYED),
       },
     })
-
-    if (boxes.length === 0) {
-      return
-    }
-
     const destroyPromises = boxes.map((box) =>
-      this.destroy(box.id, undefined, Context.platform(PlatformReason.WARM_POOL)),
+      this.destroy(
+        box.id,
+        BOX_WARM_POOL_UNASSIGNED_ORGANIZATION,
+        Context.platform(PlatformReason.WARM_POOL),
+        'id',
+        box.runnerId,
+      ),
     )
     const results = await Promise.allSettled(destroyPromises)
 

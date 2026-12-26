@@ -1,4 +1,5 @@
 /* Copyright BoxLite AI, 2026 · SPDX-License-Identifier: AGPL-3.0 */
+import LoadingFallback from './LoadingFallback'
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { matchPath, useLocation } from 'react-router-dom'
 import { useAuth } from 'react-oidc-context'
@@ -215,14 +216,7 @@ export function OrganizationGate({ children }: { children: ReactNode }) {
       active = false
     }
   }, [userId, restoreId, restoreKey, attempted, organizationsApi])
-  if (restoreId && attempted !== restoreKey)
-    return (
-      <AccountEntryLayout size="compact" title="Opening Console">
-        <p role="status" className="text-body text-muted-foreground">
-          Checking organization access…
-        </p>
-      </AccountEntryLayout>
-    )
+  if (restoreId && attempted !== restoreKey) return <LoadingFallback />
   if (bypass || organizations.length === 1 || organizations.some((org) => org.id === selectedId)) return children
   return (
     <AccountEntryLayout
@@ -263,16 +257,11 @@ export function OrganizationSwitcher() {
   const destination = organizationSwitchPath(pathname, search)
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
-  const identity = (
-    <>
-      <Building2 className="size-[18px] shrink-0 text-muted-foreground" />
-      <span className="min-w-0 truncate text-body font-medium">{selectedOrganization?.name}</span>
-    </>
-  )
+  const identity = <span className="min-w-0 truncate text-meta font-medium">{selectedOrganization?.name}</span>
   return (
-    <div className="ml-3 min-w-0 flex-1 md:ml-6 md:flex-none">
+    <div className="workspace-organization">
       {organizations.length < 2 ? (
-        <div className="flex h-9 items-center gap-2 px-3" title={selectedOrganization?.id}>
+        <div className="flex h-6 items-center" title={selectedOrganization?.id}>
           {identity}
         </div>
       ) : (
@@ -286,7 +275,7 @@ export function OrganizationSwitcher() {
           <PopoverTrigger asChild>
             <Button
               variant="ghost"
-              className="h-9 w-full max-w-full justify-start gap-2 px-3 md:max-w-[280px]"
+              className="h-6 w-full justify-start gap-1 border-0 px-0 text-muted-foreground"
               aria-label={`Switch organization: ${selectedOrganization?.name}`}
             >
               {identity}

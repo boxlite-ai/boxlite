@@ -82,6 +82,79 @@ export interface AgentTurnState {
   requests: AgentRequest[];
   steering: AgentSteeringReceipt[];
 }
+/** Paging for `agent.items` and `agents.list`. */
+export interface AgentPageOptions {
+  /** 1 to 100; defaults to 50. */
+  pageSize?: number;
+  /** `nextPageToken` of the previous page. */
+  pageToken?: string;
+}
+export interface AgentFileChange {
+  kind: "add" | "delete" | "modify" | "move" | "copy";
+  path: string;
+  oldPath?: string;
+  /** Absent when the patch was cut. */
+  patch?: string;
+}
+export interface AgentToolCall {
+  name: string;
+  /** Agent Client Protocol tool kind. */
+  kind:
+    | "read"
+    | "edit"
+    | "delete"
+    | "move"
+    | "search"
+    | "execute"
+    | "think"
+    | "fetch"
+    | "switch_mode"
+    | "other";
+  title?: string;
+  input?: AgentJson;
+  output?: string;
+  changes: AgentFileChange[];
+}
+export interface AgentPlanEntry {
+  content: string;
+  status: "pending" | "in_progress" | "completed";
+}
+/** One message, reasoning block, tool call, plan or compaction marker. */
+export interface AgentItem {
+  /** Stable across reads. */
+  id: string;
+  turnId?: string;
+  parentId?: string;
+  type:
+    | "user_message"
+    | "agent_message"
+    | "reasoning"
+    | "tool_call"
+    | "plan"
+    | "compaction";
+  /** `completed` and `failed` are final. */
+  status: "pending" | "in_progress" | "completed" | "failed";
+  text?: string;
+  tool?: AgentToolCall;
+  plan?: AgentPlanEntry[];
+  error?: { message: string };
+  /** Some content was cut to keep the item within its bounds. */
+  truncated: boolean;
+}
+/** Items newest first. A page may be empty and still have a next page. */
+export interface AgentItemPage {
+  items: AgentItem[];
+  nextPageToken?: string;
+}
+export interface AgentSummary {
+  id: string;
+  agent: string;
+  title?: string;
+}
+export interface AgentPage {
+  agents: AgentSummary[];
+  nextPageToken?: string;
+}
 export interface AgentCapabilities {
   operations: string[];
   inputKinds: string[];
@@ -99,6 +172,8 @@ export interface AgentEvent {
 export interface Agents {
   create(agent: string, options?: AgentCreateOptions): Promise<Agent>;
   get(agentId: string): Promise<Agent>;
+  /** List the Box's conversations of one implementation, newest first. */
+  list(agent: string, options?: AgentPageOptions): Promise<AgentPage>;
 }
 export interface Agent {
   close(options?: AgentControlOptions): Promise<void>;
@@ -106,6 +181,10 @@ export interface Agent {
   getTurn(turnId: string): Promise<AgentTurn>;
   /** Open the agent's events, after an opaque cursor where the adapter supports it. */
   events(options?: AgentEventsOptions): AgentEventStream;
+  /** Read the state from the agent now; `state` is the handle's snapshot. */
+  getState(): Promise<AgentState>;
+  /** Read one page of the conversation, newest item first. */
+  items(options?: AgentPageOptions): Promise<AgentItemPage>;
   requests(): Promise<AgentRequest[]>;
   respond(
     requestId: string,
@@ -152,6 +231,8 @@ interface NativeAgent {
   send(text: string, options?: AgentSendOptions): Promise<NativeTurn>;
   getTurn(id: string): Promise<NativeTurn>;
   events(options?: AgentEventsOptions): NativeStream;
+  getState(): Promise<RecordValue>;
+  items(options?: AgentPageOptions): Promise<RecordValue>;
   requests(): Promise<RecordValue[]>;
   respond(
     id: string,
@@ -165,6 +246,7 @@ interface NativeAgent {
 export interface NativeAgents {
   create(agent: string, options?: RecordValue): Promise<NativeAgent>;
   get(id: string): Promise<NativeAgent>;
+  list(agent: string, options?: AgentPageOptions): Promise<RecordValue>;
 }
 
 function fields(
@@ -214,6 +296,44 @@ function agentState(record: RecordValue): AgentState {
   mapped.requests = (mapped.requests as RecordValue[]).map(request);
   mapped.steering = (mapped.steering as RecordValue[]).map(receipt);
   return mapped as unknown as AgentState;
+}
+function item(record: RecordValue): AgentItem {
+  const mapped = fields(record, { turn_id: "turnId", parent_id: "parentId" }, [
+    "turn_id",
+    "parent_id",
+    "text",
+    "tool",
+    "plan",
+    "error",
+  ]);
+  if (mapped.tool) {
+    const tool = fields(mapped.tool as RecordValue, {}, [
+      "title",
+      "input",
+      "output",
+    ]);
+    tool.changes = (tool.changes as RecordValue[]).map((change) =>
+      fields(change, { old_path: "oldPath" }, ["old_path", "patch"]),
+    );
+    mapped.tool = tool;
+  }
+  return mapped as unknown as AgentItem;
+}
+function itemPage(record: RecordValue): AgentItemPage {
+  const mapped = fields(record, { next_page_token: "nextPageToken" }, [
+    "next_page_token",
+  ]);
+  mapped.items = (mapped.items as RecordValue[]).map(item);
+  return mapped as unknown as AgentItemPage;
+}
+function agentPage(record: RecordValue): AgentPage {
+  const mapped = fields(record, { next_page_token: "nextPageToken" }, [
+    "next_page_token",
+  ]);
+  mapped.agents = (mapped.agents as RecordValue[]).map((agent) =>
+    fields(agent, {}, ["title"]),
+  );
+  return mapped as unknown as AgentPage;
 }
 function event(record: RecordValue): AgentEvent {
   return fields(record, { agent_id: "agentId", turn_id: "turnId" }, [
@@ -340,6 +460,12 @@ class WrappedAgent implements Agent {
   events(options?: AgentEventsOptions): AgentEventStream {
     return new EventStream(this.native.events(options));
   }
+  async getState(): Promise<AgentState> {
+    return agentState(await this.native.getState());
+  }
+  async items(options?: AgentPageOptions): Promise<AgentItemPage> {
+    return itemPage(await this.native.items(options));
+  }
   async requests(): Promise<AgentRequest[]> {
     return (await this.native.requests()).map(request);
   }
@@ -378,6 +504,7 @@ class WrappedAgent implements Agent {
 export function wrapAgents(native: NativeAgents): Agents {
   const create = native.create.bind(native);
   const get = native.get.bind(native);
+  const { list } = native;
   Object.defineProperties(native, {
     create: {
       configurable: true,
@@ -393,6 +520,11 @@ export function wrapAgents(native: NativeAgents): Agents {
     get: {
       configurable: true,
       value: async (id: string) => new WrappedAgent(await get(id)),
+    },
+    list: {
+      configurable: true,
+      value: async (agent: string, options?: AgentPageOptions) =>
+        agentPage(await list.call(native, agent, options)),
     },
   });
   return native as unknown as Agents;

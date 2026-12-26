@@ -14,6 +14,7 @@ import type { ExecOptions, ExecResult } from "./exec.js";
 import { getJsBoxlite } from "./native.js";
 import type { Agents } from "./agents.js";
 import type {
+  BoxVmm,
   JsBox,
   JsBoxInfo,
   JsBoxOptions,
@@ -34,7 +35,11 @@ import type {
   JsExecution,
 } from "./native-contracts.js";
 
-export type { SocketAddress, TunnelOptions } from "./native-contracts.js";
+export type {
+  BoxVmm,
+  SocketAddress,
+  TunnelOptions,
+} from "./native-contracts.js";
 
 export type SshCaConfig = JsSshCaConfig;
 export type SshAccount = JsSshAccount;
@@ -392,6 +397,8 @@ export interface AdvancedBoxOptions {
   /** Guest privilege; requires privileged_enabled from a REST server. */
   privileged?: boolean;
   capabilities?: ContainerCapabilities;
+  /** VMM backend (`"libkrun"` or `"native"`). Omit for runtime default. */
+  vmm?: BoxVmm;
 }
 
 /** Box-scoped network operations for a SimpleBox. */
@@ -619,6 +626,8 @@ export class SimpleBox {
       create: async (agent, options) =>
         (await this._ensureBox()).agents.create(agent, options),
       get: async (id) => (await this._ensureBox()).agents.get(id),
+      list: async (agent, options) =>
+        (await this._ensureBox()).agents.list(agent, options),
     };
   }
 
@@ -707,6 +716,7 @@ export class SimpleBox {
                   drop: [...(options.advanced.capabilities.drop ?? [])],
                 }
               : undefined,
+            vmm: options.advanced.vmm,
           }
         : undefined,
       security,

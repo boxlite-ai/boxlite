@@ -107,8 +107,8 @@ func TestCheckpointUnpublishedCandidateRemainsAvailableForExplicitCleanup(t *tes
 	}
 	defer lease.Close()
 	candidate, err := lease.UnpublishedCandidate()
-	if err != nil || candidate != "checkpoint-"+request.OperationID {
-		t.Fatalf("lost unpublished candidate: %q %v", candidate, err)
+	if err != nil || candidate == nil || candidate.CandidateName() != "checkpoint-"+request.OperationID {
+		t.Fatalf("lost unpublished candidate: %+v %v", candidate, err)
 	}
 	if err := lease.ClearPublished(); err != nil {
 		t.Fatal(err)

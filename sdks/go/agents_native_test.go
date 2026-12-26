@@ -60,6 +60,47 @@ func receiveAgent[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
+func TestAgentReadsReachCore(t *testing.T) {
+	_, a := testAgents(t, false)
+	agent := testCreateAgent(t, a)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	state, err := agent.GetState(ctx)
+	if err != nil || state.Status != AgentBusy || state.ActiveTurnID != "turn-1" {
+		t.Fatalf("state=%+v err=%v", state, err)
+	}
+	page, err := agent.Items(ctx, AgentPageOptions{PageSize: 7, PageToken: "token"})
+	if err != nil || len(page.Items) != 2 || *page.NextPageToken != "after-7" {
+		t.Fatalf("items=%+v err=%v", page, err)
+	}
+	call, message := page.Items[0], page.Items[1]
+	if call.Type != AgentItemToolCall || call.Status != AgentItemInProgress || *call.TurnID != "turn-1" || call.Text != nil {
+		t.Fatalf("call=%+v", call)
+	}
+	change := call.Tool.Changes[0]
+	if string(call.Tool.Input) != `{"n":1}` || change.Kind != "move" || *change.OldPath != "old.rs" || change.Patch != nil {
+		t.Fatalf("tool=%+v", call.Tool)
+	}
+	if message.Type != AgentItemUserMessage || *message.Text != "token" || message.TurnID != nil {
+		t.Fatalf("message=%+v", message)
+	}
+	first, err := agent.Items(ctx, AgentPageOptions{})
+	if err != nil || first.NextPageToken != nil || *first.Items[1].Text != "hello" {
+		t.Fatalf("default page=%+v err=%v", first, err)
+	}
+	var coreError *Error
+	if _, err := agent.Items(ctx, AgentPageOptions{PageSize: 101}); !errors.As(err, &coreError) || coreError.Code != ErrInvalidArgument {
+		t.Fatalf("oversized page: %v", err)
+	}
+	if _, err := a.List(ctx, "test", AgentPageOptions{PageToken: "a\x00b"}); !errors.As(err, &coreError) || coreError.Code != ErrInvalidArgument {
+		t.Fatalf("NUL token: %v", err)
+	}
+	list, err := a.List(ctx, "test", AgentPageOptions{PageToken: "next"})
+	if err != nil || len(list.Agents) != 1 || list.Agents[0].ID != "agent-1" || list.Agents[0].Agent != "test" || *list.Agents[0].Title != "First" || *list.NextPageToken != "next" {
+		t.Fatalf("list=%+v err=%v", list, err)
+	}
+}
+
 func TestAgentCallsAndGettersReachCore(t *testing.T) {
 	_, a := testAgents(t, false)
 	agent := testCreateAgent(t, a)

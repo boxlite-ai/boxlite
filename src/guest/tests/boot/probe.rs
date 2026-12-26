@@ -1,4 +1,4 @@
-//! Test-only ext4 launcher. Execs the production agent as PID 1 while a
+//! Test-only initramfs launcher. Execs the production agent as PID 1 while a
 //! child checks its observable state and Unix RPC service inside the VM.
 
 use boxlite_shared::{GuestClient, PingRequest};
@@ -6,7 +6,7 @@ use nix::{
     libc,
     mount::{mount, MsFlags},
     sys::stat::{umask, Mode},
-    unistd::{fork, ForkResult},
+    unistd::{chdir, chroot, fork, ForkResult},
 };
 use std::{
     fs,
@@ -102,10 +102,21 @@ fn main() {
             agent.args(["--listen", "unix:///run/guest.sock"]);
         }
         "fresh" | "premounted" => {
+            promote_root();
             if scenario == "fresh" {
                 // Expose the agent's mkdir mode even when the inherited umask
-                // is permissive. This launcher runs only inside its test VM.
+                // is permissive. On initramfs, mount devtmpfs before binding
+                // /dev so MOUNTPOINT_VIEW observes the same devtmpfs that the
+                // agent creates pts and shm under.
                 umask(Mode::empty());
+                mount(
+                    Some("devtmpfs"),
+                    "/dev",
+                    Some("devtmpfs"),
+                    MsFlags::empty(),
+                    None::<&str>,
+                )
+                .unwrap();
                 fs::create_dir_all(MOUNTPOINT_VIEW).unwrap();
                 // A nonrecursive bind keeps the underlying mountpoint
                 // directories visible after the agent mounts devpts and shm.
@@ -179,9 +190,30 @@ fn resize_probe() {
     );
 }
 
+// Promote the initial initramfs root before fork() in both `fresh` and
+// `premounted` so parent and child share the same root directory and
+// `premounted` keeps the mount IDs of its pre-mounted filesystems.
+fn promote_root() {
+    const PROMOTE_DIR: &str = "/.probe-root";
+    fs::create_dir(PROMOTE_DIR).unwrap();
+    mount(
+        Some("/"),
+        PROMOTE_DIR,
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REC,
+        None::<&str>,
+    )
+    .unwrap();
+    chdir(PROMOTE_DIR).unwrap();
+    mount(Some("."), "/", None::<&str>, MsFlags::MS_MOVE, None::<&str>).unwrap();
+    chroot(".").unwrap();
+    chdir("/").unwrap();
+    fs::remove_dir(PROMOTE_DIR).unwrap();
+}
+
 fn premount() {
-    // The kernel already mounts /dev when booting from the ext4 root.
     for (path, kind) in [
+        ("/dev", "devtmpfs"),
         ("/proc", "proc"),
         ("/sys", "sysfs"),
         ("/sys/fs/cgroup", "cgroup2"),
@@ -305,12 +337,9 @@ async fn verify(scenario: &str) {
         .iter()
         .find(|m| m.mount_point == std::path::Path::new("/"))
         .unwrap();
-    assert_eq!(root.fs_type, "ext4", "root filesystem: {root:?}");
-    assert_eq!(
-        fs::read_to_string("/sys/class/block/vdb/ro")
-            .unwrap()
-            .trim(),
-        "1"
+    assert!(
+        matches!(root.fs_type.as_str(), "rootfs" | "tmpfs" | "ramfs"),
+        "root filesystem: {root:?}"
     );
     let error = fs::write("/root-write-probe", b"must remain read-only").unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EROFS), "{error}");

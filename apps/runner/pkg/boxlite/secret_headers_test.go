@@ -66,13 +66,8 @@ func TestSecretHeadersAllowDistinctHeadersOnOneHost(t *testing.T) {
 	}
 }
 
-func TestSecretHeadersRecoveryKeepsOldBox(t *testing.T) {
-	t.Setenv("BOXLITE_API_URL", "http://127.0.0.1")
-	t.Setenv("BOXLITE_RUNNER_TOKEN", "test-token")
-	t.Setenv("RUNNER_DOMAIN", "localhost")
-	if _, err := runnerconfig.GetConfig(); err != nil {
-		t.Fatal(err)
-	}
+func invalidSecretHeaders(t *testing.T) map[string][]dto.SecretDTO {
+	t.Helper()
 	cases := map[string][]dto.SecretDTO{}
 	for _, name := range []string{"Host", "Connection", "Proxy-Connection", "proxy-authenticate", "Proxy-Authorization", "Keep-Alive", "TE", "Trailer", "Upgrade", "Content-Length", "Transfer-Encoding", "Bad Header", ""} {
 		cases["name "+name] = []dto.SecretDTO{secretHeadersFromWire(t, map[string]string{name: "{value}"}, "private-token")}
@@ -87,7 +82,35 @@ func TestSecretHeadersRecoveryKeepsOldBox(t *testing.T) {
 	for _, control := range []string{"\x00", "\x01", "\r", "\n", "\x7f"} {
 		cases["value "+control] = []dto.SecretDTO{secretHeadersFromWire(t, map[string]string{"Authorization": "Bearer {value}"}, "private-token"+control)}
 	}
-	for name, secrets := range cases {
+	return cases
+}
+
+func TestCreateRejectsSecretHeadersBeforeRuntimeAccess(t *testing.T) {
+	// No runtime: validation must finish before the first Box operation.
+	c := &Client{logger: slog.New(slog.DiscardHandler)}
+	for name, secrets := range invalidSecretHeaders(t) {
+		t.Run(name, func(t *testing.T) {
+			id, version, err := c.Create(t.Context(), dto.CreateBoxDTO{
+				Id: "invalid-headers", Image: "alpine", OutboundEnabled: new(bool), Secrets: secrets,
+			})
+			if !errdefs.IsInvalidArgument(err) || id != "" || version != "" {
+				t.Fatal("invalid headers must fail creation without returning a Box")
+			}
+			if strings.Contains(err.Error(), "private-token") {
+				t.Fatal("creation error exposed the secret value")
+			}
+		})
+	}
+}
+
+func TestSecretHeadersRecoveryKeepsOldBox(t *testing.T) {
+	t.Setenv("BOXLITE_API_URL", "http://127.0.0.1")
+	t.Setenv("BOXLITE_RUNNER_TOKEN", "test-token")
+	t.Setenv("RUNNER_DOMAIN", "localhost")
+	if _, err := runnerconfig.GetConfig(); err != nil {
+		t.Fatal(err)
+	}
+	for name, secrets := range invalidSecretHeaders(t) {
 		t.Run(name, func(t *testing.T) {
 			// No VM boot or external registry: even the broken recovery path
 			// can only attempt to pull from a closed local endpoint.
@@ -118,20 +141,5 @@ func TestSecretHeadersRecoveryKeepsOldBox(t *testing.T) {
 				t.Fatal("error exposed secret value")
 			}
 		})
-	}
-}
-
-func TestSecretHeadersCreateRejectsExplicitEmptyMap(t *testing.T) {
-	runtime, err := sdk.NewRuntime(sdk.WithHomeDir(t.TempDir()), sdk.WithImageRegistry(sdk.ImageRegistry{Host: "127.0.0.1:1", Search: true, Transport: sdk.RegistryTransportHTTP}))
-	if err != nil {
-		skipOrFailRuntimeStart(t, err)
-	}
-	defer runtime.Close()
-	client := &Client{runtime: runtime, logger: slog.Default(), boxes: map[string]*sdk.Box{}}
-	enabled := true
-	_, _, err = client.Create(t.Context(), dto.CreateBoxDTO{Id: "empty-headers", Image: "alpine:latest", OutboundEnabled: &enabled,
-		Secrets: []dto.SecretDTO{secretHeadersFromWire(t, map[string]string{}, "private-token")}})
-	if !errdefs.IsInvalidArgument(err) {
-		t.Fatalf("Create accepted an empty headers map: %v", err)
 	}
 }

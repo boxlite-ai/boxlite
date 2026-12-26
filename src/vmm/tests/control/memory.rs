@@ -149,3 +149,174 @@ fn doorbell_drain_retries_interruptions_until_empty() {
     drain(Scripted(&mut reads)).unwrap();
     assert!(reads.next().is_none());
 }
+
+#[test]
+fn pause_blocks_new_requests_and_resume_rewakes_pending() {
+    let (sender, device) = channel();
+    let mut source = device.prepare().unwrap();
+    source.worker_started();
+    let mut poll = mio::Poll::new().unwrap();
+    poll.registry()
+        .register(source.as_source(), mio::Token(1), mio::Interest::READABLE)
+        .unwrap();
+    let mut events = mio::Events::with_capacity(4);
+    let pending = queue(&sender).unwrap();
+
+    device.pause();
+    assert_eq!(
+        queue(&sender).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        sender
+            .request(Duration::ZERO, MemoryRequest::Status)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    // Drain the initial doorbell before resuming so resume() must re-ring the socket.
+    assert_eq!(device.batch_len().unwrap(), 1);
+    poll.poll(&mut events, Some(Duration::ZERO)).unwrap();
+    assert!(events.is_empty());
+
+    device.resume();
+    poll.poll(&mut events, Some(Duration::from_millis(200)))
+        .unwrap();
+    assert!(!events.is_empty());
+    assert_eq!(device.batch_len().unwrap(), 1);
+    let claimed = device.claim();
+    assert!(matches!(
+        claimed,
+        Some(MemoryRequest::SetTarget { added_mib: 128, .. })
+    ));
+    assert_eq!(pending.try_recv().unwrap_err(), TryRecvError::Empty);
+
+    // Resuming with an empty pending queue does not ring the doorbell.
+    device.pause();
+    device.resume();
+    poll.poll(&mut events, Some(Duration::ZERO)).unwrap();
+    assert!(events.is_empty());
+
+    // Resuming when the write end is broken clears activation cleanly.
+    let broken_pending = queue(&sender).unwrap();
+    device.pause();
+    lock(&device.0)
+        .activation
+        .as_ref()
+        .unwrap()
+        .write
+        .shutdown(Shutdown::Write)
+        .unwrap();
+    device.resume();
+    assert_eq!(
+        broken_pending.try_recv().unwrap_err(),
+        TryRecvError::Disconnected
+    );
+    assert!(lock(&device.0).activation.is_none());
+
+    // Closed takes precedence over paused.
+    device.pause();
+    sender.close();
+    assert_eq!(
+        queue(&sender).unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[test]
+fn request_status_if_active_only_bypasses_inactive_empty_unpaused_endpoints() {
+    let (sender, device) = channel();
+
+    // 1. Inactive, empty, unpaused -> Ok(None); strict request() stays WouldBlock.
+    assert_eq!(
+        sender.request_status_if_active(Duration::ZERO).unwrap(),
+        None
+    );
+    let strict = sender
+        .request(Duration::ZERO, MemoryRequest::Status)
+        .unwrap_err();
+    assert_eq!(strict.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(strict.to_string(), "virtio-mem is inactive");
+
+    // 2. Prepared but not yet started stays Ok(None) while empty.
+    let mut source = device.prepare().unwrap();
+    assert_eq!(
+        sender.request_status_if_active(Duration::ZERO).unwrap(),
+        None
+    );
+
+    // 3. Inactive with non-zero state -> WouldBlock("virtio-mem is inactive").
+    device.set_inactive_empty(false);
+    let non_empty = sender.request_status_if_active(Duration::ZERO).unwrap_err();
+    assert_eq!(non_empty.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(non_empty.to_string(), "virtio-mem is inactive");
+
+    // 4. Paused takes precedence even when inactive and empty.
+    device.set_inactive_empty(true);
+    device.pause();
+    let paused = sender.request_status_if_active(Duration::ZERO).unwrap_err();
+    assert_eq!(paused.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(paused.to_string(), "virtio-mem is paused");
+    device.resume();
+
+    // 5. Started & active replies with Ok(Some((status, retained))).
+    let expected = MemoryStatus {
+        capacity_mib: 256,
+        requested_mib: 128,
+        plugged_mib: 128,
+        mapped_mib: 128,
+    };
+    source.worker_started();
+    let sender_thread = sender.clone();
+    let handle =
+        std::thread::spawn(move || sender_thread.request_status_if_active(Duration::from_secs(1)));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let reply = loop {
+        if let Some(MemoryRequest::Status(reply)) = device.claim() {
+            break reply;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for Status request"
+        );
+        std::thread::yield_now();
+    };
+    reply.send(Ok((expected, 0))).unwrap();
+    assert_eq!(handle.join().unwrap().unwrap(), Some((expected, 0)));
+
+    // 6. Active & queue full -> WouldBlock("the memory control queue is full").
+    let _replies: Vec<_> = (0..CAPACITY).map(|_| queue(&sender).unwrap()).collect();
+    let full = sender.request_status_if_active(Duration::ZERO).unwrap_err();
+    assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(full.to_string(), "the memory control queue is full");
+
+    // 7. Closed takes precedence over paused and empty.
+    device.pause();
+    sender.close();
+    assert_eq!(
+        sender
+            .request_status_if_active(Duration::ZERO)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[test]
+fn claiming_set_target_clears_inactive_empty_across_worker_stop() {
+    let (sender, device) = channel();
+    let mut source = device.prepare().unwrap();
+    source.worker_started();
+    let _pending = queue(&sender).unwrap();
+    assert!(matches!(
+        device.claim(),
+        Some(MemoryRequest::SetTarget { added_mib: 128, .. })
+    ));
+
+    // A concurrent stop before set_target() finishes and re-syncs must not report empty.
+    source.worker_stopped();
+    let err = sender.request_status_if_active(Duration::ZERO).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(err.to_string(), "virtio-mem is inactive");
+}

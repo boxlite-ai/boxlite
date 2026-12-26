@@ -4,10 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import boxliteIconBlack from './boxlite-icon-black.png'
-import boxliteIconLight from './boxlite-icon-light.png'
-import boxliteLogoBlack from './boxlite-black.png'
-import boxliteLogoLight from './boxlite-light.png'
+import boxliteIconOnLight from './boxlite-icon-on-light.svg'
+import boxliteIconOnDark from './boxlite-icon-on-dark.svg'
+import boxliteLogoOnLight from './boxlite-on-light.svg'
+import boxliteLogoOnDark from './boxlite-on-dark.svg'
 
 type LogoProps = {
   className?: string
@@ -23,8 +23,8 @@ export function Logo({ className = 'h-7 w-7', decorative = false }: LogoProps) {
 
   return (
     <span className="inline-flex items-center justify-center">
-      <img {...imageProps} src={boxliteIconBlack} className={`block ${className} object-contain dark:hidden`} />
-      <img {...imageProps} src={boxliteIconLight} className={`hidden ${className} object-contain dark:block`} />
+      <img {...imageProps} src={boxliteIconOnLight} className={`block ${className} object-contain dark:hidden`} />
+      <img {...imageProps} src={boxliteIconOnDark} className={`hidden ${className} object-contain dark:block`} />
     </span>
   )
 }
@@ -34,8 +34,18 @@ export function LogoText({ className = 'h-9 w-auto' }: LogoTextProps = {}) {
 
   return (
     <span className="inline-flex items-center text-foreground">
-      <img src={boxliteLogoBlack} alt="BoxLite" className={`block dark:hidden ${imageClassName}`} />
-      <img src={boxliteLogoLight} alt="BoxLite" className={`hidden dark:block ${imageClassName}`} />
+      <img src={boxliteLogoOnLight} alt="BoxLite" className={`block dark:hidden ${imageClassName}`} />
+      <img src={boxliteLogoOnDark} alt="BoxLite" className={`hidden dark:block ${imageClassName}`} />
+    </span>
+  )
+}
+
+/** The public frame and signed-in navigation reserve the same space for the wordmark. */
+export function ConsoleBrand() {
+  return (
+    <span className="console-brand">
+      <Logo decorative className="size-full" />
+      <span>BoxLite</span>
     </span>
   )
 }

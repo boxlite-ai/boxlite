@@ -71,7 +71,9 @@ for (const apply of [false, true]) {
       const inputs = { components, stage: 'stage', apply }
       const needs = { resolve: { outputs: { version: pins.tag, selector: pins.tag, sha: pins.sha, registry_digests } } }
       const github = { job: 'plan', repository: 'example/fixture' }
-      const evaluate = expression => new Function('needs', 'inputs', 'github', 'return (' + expression.replace(/^\$\{\{\s*|\s*\}\}$/g, '') + ')')(needs, inputs, github)
+      const steps = { stage: { outputs: {} } }
+      const evaluate = expression => new Function('needs', 'inputs', 'github', 'steps',
+        'return (' + expression.replace(/^\$\{\{\s*|\s*\}\}$/g, '') + ')')(needs, inputs, github, steps)
       for (const step of jobs.plan.steps) {
         if (failure) break
         if (step.id === 'release_images' && evaluate(step.if)) {

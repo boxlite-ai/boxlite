@@ -130,3 +130,16 @@ func cBoxInfoResolvedImageTestFixtures() (known, unknown BoxInfo) {
 	withoutDigest := C.CBoxInfo{resolved_image_size: 0}
 	return cBoxInfoToGo(&withDigest), cBoxInfoToGo(&withoutDigest)
 }
+
+// cBoxInfoVmmTestFixtures converts native BoxInfo structs carrying libkrun,
+// native, and null vmm values.
+func cBoxInfoVmmTestFixtures() (libkrun, native, unknown BoxInfo) {
+	cLibkrun := C.CString("libkrun")
+	defer C.free(unsafe.Pointer(cLibkrun))
+	cNative := C.CString("native")
+	defer C.free(unsafe.Pointer(cNative))
+	withLibkrun := C.CBoxInfo{vmm: cLibkrun}
+	withNative := C.CBoxInfo{vmm: cNative}
+	withoutVmm := C.CBoxInfo{}
+	return cBoxInfoToGo(&withLibkrun), cBoxInfoToGo(&withNative), cBoxInfoToGo(&withoutVmm)
+}

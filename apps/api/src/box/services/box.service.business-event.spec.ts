@@ -16,6 +16,7 @@ jest.mock('../../common/utils/business-event.util', () => ({ recordBusinessEvent
 
 const startedBox = {
   id: 'box-1',
+  runnerId: 'runner-1',
   name: 'box-1',
   organizationId: 'org-1',
   state: BoxState.STARTED,
@@ -170,7 +171,13 @@ describe('BoxService business event actor', () => {
 
     await (service as any).handleUnschedulableRunners()
 
-    expect(destroy).toHaveBeenCalledWith('box-1', undefined, Context.platform(PlatformReason.WARM_POOL))
+    expect(destroy).toHaveBeenCalledWith(
+      'box-1',
+      '00000000-0000-0000-0000-000000000000',
+      Context.platform(PlatformReason.WARM_POOL),
+      'id',
+      startedBox.runnerId,
+    )
   })
 
   it('stops a suspended organization box as the platform, for the suspension', async () => {

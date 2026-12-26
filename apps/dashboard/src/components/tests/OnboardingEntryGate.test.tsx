@@ -22,8 +22,8 @@ vi.mock('@/hooks/useSuspensionBanner', () => ({ useSuspensionBanner: () => {} })
 vi.mock('@/components/VerifyEmailDialog', () => ({ VerifyEmailDialog: () => null }))
 vi.mock('@/components/ui/sonner', () => ({ Toaster: () => null }))
 vi.mock('@/components/first-run/WelcomeDialog', () => ({ WelcomeDialog: () => null }))
-vi.mock('@/components/Sidebar', () => ({
-  Sidebar: ({ children }: { children: ReactNode }) => (
+vi.mock('@/components/ConsoleNavigation', () => ({
+  ConsoleNavigation: ({ children }: { children: ReactNode }) => (
     <>
       <nav>Console navigation</nav>
       {children}

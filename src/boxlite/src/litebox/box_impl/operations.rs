@@ -1,7 +1,7 @@
 //! Lifecycle admission, state refresh, and observer reports for one box.
 
 use super::*;
-use crate::lock::LockGuard;
+use crate::lock::{LockGuard, OwnedLockGuard};
 use crate::runtime::rt_impl::RuntimeImpl;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -46,24 +46,25 @@ impl BoxImpl {
     where
         F: Future<Output = BoxliteResult<R>>,
     {
-        self.with_operation_lock(async {
-            self.refresh_state()?;
-            operation.await
-        })
-        .await
+        let _guard = self.enter_operation().await?;
+        operation.await
     }
 
-    /// Acquires lifecycle admission for callers that refresh state through their own read path.
-    pub(super) async fn with_operation_lock<F, R>(&self, operation: F) -> BoxliteResult<R>
-    where
-        F: Future<Output = BoxliteResult<R>>,
-    {
+    pub(super) async fn enter_operation(&self) -> BoxliteResult<OwnedLockGuard> {
+        let guard = self.acquire_operation_lock().await?;
+        self.refresh_state()?;
+        Ok(guard)
+    }
+
+    /// Acquire the box's exclusive lifecycle lock as an owned guard so it can be
+    /// transferred into `CleanupGuard` / `CleanupPayload` and held until rollback
+    /// finishes.
+    pub(super) async fn acquire_operation_lock(&self) -> BoxliteResult<OwnedLockGuard> {
         let lock_id = self.state.read().lock_id.ok_or_else(|| {
             BoxliteError::Internal(format!("box {} is missing lock_id", self.id()))
         })?;
         let locker = self.runtime.lock_manager.retrieve(lock_id)?;
-        let _guard = LockGuard::new_async(locker.as_ref()).await;
-        operation.await
+        Ok(OwnedLockGuard::new_async(locker).await)
     }
 
     /// Bring this handle's state in line with the persisted one. The caller
@@ -71,11 +72,10 @@ impl BoxImpl {
     /// between this read and the operation that follows it.
     pub(super) fn refresh_state(&self) -> BoxliteResult<crate::runtime::types::BoxState> {
         let current = self.runtime.box_manager.update_box(self.id())?;
-        self.refresh_cached_state(&current)?;
-        Ok(current)
+        self.refresh_cached_state(&current)
     }
 
-    pub(super) fn refresh_cached_state(&self, current: &BoxState) -> BoxliteResult<()> {
+    pub(super) fn refresh_cached_state(&self, current: &BoxState) -> BoxliteResult<BoxState> {
         let mut state = self.state.write();
         if self.live.initialized()
             && current.status == BoxStatus::Running
@@ -88,7 +88,7 @@ impl BoxImpl {
             ));
         }
         *state = current.clone();
-        Ok(())
+        Ok(current.clone())
     }
 
     pub(crate) fn try_with_operation<F, R>(

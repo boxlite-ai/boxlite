@@ -4,13 +4,15 @@
  */
 
 import { JobStateHandlerService } from './job-state-handler.service'
+import { ImagePullFailureService } from '../../image/services/image-pull-failure.service'
 import { Job } from '../entities/job.entity'
 import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import { ResourceType } from '../enums/resource-type.enum'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
 import { BoxState } from '../enums/box-state.enum'
-import { BOX_CREATE_TIMEOUT_ERROR_REASON } from '../constants/box.constants'
+import { BoxConflictError } from '../errors/box-conflict.error'
+import { BOX_CREATE_TIMEOUT_ERROR_REASON, BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
 import { getStateChangeLockKey } from '../utils/lock-key.util'
 
 describe('JobStateHandlerService migration job routing', () => {
@@ -61,9 +63,7 @@ describe('JobStateHandlerService migration job routing', () => {
     },
   )
 
-  // A migration job holds its own per-job lock and never the box's state-change
-  // lock, so releasing that lock here would drop one a concurrent start or stop
-  // of the same box is holding.
+  // A migration receipt must preserve the BOX lifecycle lock.
   it.each([
     JobType.EXPORT_BOX,
     JobType.IMPORT_BOX,
@@ -87,11 +87,26 @@ describe('JobStateHandlerService migration job routing', () => {
     expect(h.redisLockProvider.unlock).not.toHaveBeenCalledWith(getStateChangeLockKey('box-1'))
   })
 
+  it('does not unlock another operation when a drain stop fails', async () => {
+    const h = makeService()
+    const job = new Job({
+      type: JobType.STOP_BOX,
+      runnerId: 'runner-1',
+      status: JobStatus.FAILED,
+      resourceType: ResourceType.BOX,
+      resourceId: 'box-1',
+      payload: JSON.stringify({ force: true, reason: 'runner_drain' }),
+    })
+    await h.service.handleJobCompletion(job)
+    expect(h.redisLockProvider.unlock).not.toHaveBeenCalled()
+  })
+
   it('still releases the state-change lock for a box lifecycle job', async () => {
     const h = makeService()
     const job = new Job({
       id: 'job-2',
       type: JobType.STOP_BOX,
+      payload: JSON.stringify({ force: true }),
       status: JobStatus.COMPLETED,
       runnerId: 'runner-1',
       resourceType: ResourceType.BOX,
@@ -152,6 +167,44 @@ describe('JobStateHandlerService failed pulls', () => {
       expect.objectContaining({ id: BOX.id, image: BOX.image }),
       'failed to pull manifest [MANIFEST_UNKNOWN]: manifest unknown',
     )
+  })
+
+  it.each([JobType.CREATE_BOX, JobType.START_BOX])('classifies a registry refusal on extended %s', async (type) => {
+    const box = { ...BOX, runnerId: 'runner-1', imageIsOrgOwned: true }
+    const repository = {
+      findOne: jest.fn().mockResolvedValue(box),
+      updateWhere: jest.fn().mockResolvedValue(box),
+    }
+    const service = new JobStateHandlerService(
+      repository as never,
+      {} as never,
+      {} as never,
+      new ImagePullFailureService({} as never, {} as never),
+      {} as never,
+    )
+    const errorReason = 'failed to pull manifest [UNAUTHORIZED]: authentication required'
+    const report = JSON.stringify({ recoverable: false, errorReason })
+    await service.settleStartup(failed(type, report), jest.fn())
+
+    expect(repository.updateWhere.mock.calls[0][1].updateData).toMatchObject({
+      state: BoxState.ERROR,
+      failureCode: 'image_pull_failed',
+      errorReason: expect.stringContaining('quay.io refused the pull'),
+      runnerReported: true,
+      recoverable: false,
+    })
+  })
+
+  it('does not explain a pull against a Box that left the reporting Runner', async () => {
+    const h = makeService()
+    h.boxRepository.findOne.mockResolvedValue(null)
+    h.boxRepository.updateWhere = jest.fn().mockResolvedValue(BOX)
+    await expect(h.service.settleStartup(failed(JobType.CREATE_BOX), jest.fn())).rejects.toThrow(BoxConflictError)
+    expect(h.boxRepository.findOne).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ id: BOX.id, runnerId: 'runner-1', pending: true }) }),
+    )
+    expect(h.imagePullFailureService.reasonFor).not.toHaveBeenCalled()
+    expect(h.boxRepository.updateWhere).not.toHaveBeenCalled()
   })
 
   // The cold read above only feeds reasonFor; the CREATE_BOX failure lands
@@ -450,5 +503,218 @@ describe('JobStateHandlerService CREATE_BOX compensation trigger', () => {
 
     expect(h.creationCompensation.onCreateSettled).toHaveBeenCalledTimes(1)
     expect(h.redisLockProvider.unlock).not.toHaveBeenCalled()
+  })
+})
+
+// The completion callback carries the digest a runner's create resolved, so a
+// box that dies before the BoxSync tick can still pin its build. Same posture
+// as ImageRegistrarService.onBoxStarted's curated arm: ref from the box row,
+// sha256-shape refusal, first-write-wins upstream. Failure to pin never
+// touches the completion itself — the box is STARTED and the tick stays the
+// retry channel.
+describe('JobStateHandlerService CREATE_BOX completion image pin', () => {
+  const digest = 'sha256:' + 'a'.repeat(64)
+
+  function makePinService(completedBox: Record<string, unknown>) {
+    const boxRepository = {
+      findOne: jest.fn().mockResolvedValue(null),
+      update: jest.fn().mockResolvedValue(undefined),
+      failCreateBox: jest.fn(),
+      completeCreateBox: jest.fn().mockResolvedValue(completedBox),
+    } as any
+    const curatedImagePins = { remember: jest.fn().mockResolvedValue(undefined) }
+    const service = new JobStateHandlerService(
+      boxRepository,
+      { unlock: jest.fn().mockResolvedValue(undefined) } as any,
+      { handleJobCompletion: jest.fn() } as any,
+      { reasonFor: jest.fn(), isImageRelatedFailure: jest.fn().mockReturnValue(false) } as any,
+      { handleJobCompletion: jest.fn() } as any,
+      undefined,
+      undefined,
+      curatedImagePins as any,
+    )
+    return { service, boxRepository, curatedImagePins }
+  }
+
+  const create = () =>
+    new Job({
+      id: 'job-1',
+      type: JobType.CREATE_BOX,
+      status: JobStatus.COMPLETED,
+      runnerId: 'runner-1',
+      resourceType: ResourceType.BOX,
+      resourceId: 'box-1',
+    })
+
+  const box = {
+    id: 'box-1',
+    organizationId: 'org-1',
+    runnerId: 'runner-1',
+    image: 'ghcr.io/boxlite-ai/boxlite-agent-node:v0.1.0',
+    imageIsOrgOwned: false,
+    creationAdmission: 'admitted',
+    state: 'started',
+    desiredState: 'started',
+  }
+
+  it('pins the resolved digest for the creating runner', async () => {
+    const h = makePinService(box)
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.curatedImagePins.remember).toHaveBeenCalledWith('runner-1', box.image, digest)
+  })
+
+  it('pins an extended creation only after its transaction commits', async () => {
+    const h = makePinService(box)
+    h.boxRepository.updateWhere = jest.fn().mockRejectedValueOnce(new Error('rollback')).mockResolvedValue(box)
+    const settle = () => h.service.settleStartup(create(), jest.fn(), digest)
+    await expect(settle()).rejects.toThrow('rollback')
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+    await settle()
+    expect(h.curatedImagePins.remember).toHaveBeenCalledWith('runner-1', box.image, digest)
+  })
+
+  it('pins nothing when the callback carries no digest', async () => {
+    const h = makePinService(box)
+
+    await h.service.handleJobCompletion(create())
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+  })
+
+  it('pins nothing for an org-owned image', async () => {
+    const h = makePinService({ ...box, imageIsOrgOwned: true })
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+  })
+
+  it('pins nothing for a box without a runner', async () => {
+    const h = makePinService({ ...box, runnerId: null })
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+  })
+
+  it('refuses a digest of any shape other than sha256', async () => {
+    const h = makePinService(box)
+
+    await h.service.handleJobCompletion(create(), 'not-a-digest')
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+    // The completion itself still applied: the box is STARTED regardless.
+    expect(h.boxRepository.completeCreateBox).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the completion applied when the pin write fails', async () => {
+    const h = makePinService(box)
+    h.curatedImagePins.remember = jest.fn().mockRejectedValue(new Error('redis down'))
+
+    await expect(h.service.handleJobCompletion(create(), digest)).resolves.toBeUndefined()
+
+    expect(h.boxRepository.completeCreateBox).toHaveBeenCalledTimes(1)
+  })
+
+  // pinCreatedBoxImage runs before the unassigned-organization guard: warm-pool
+  // stock boxes are the main source of curated creations, so they pin like any
+  // other box. This test locks that order — moving the pin inside the guard
+  // would silently stop warm-pool pins behind a green suite.
+  it('pins warm-pool boxes too', async () => {
+    const h = makePinService({ ...box, organizationId: BOX_WARM_POOL_UNASSIGNED_ORGANIZATION })
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.curatedImagePins.remember).toHaveBeenCalledWith('runner-1', box.image, digest)
+  })
+
+  it('pins nothing on a FAILED callback even when it carries a digest', async () => {
+    const h = makePinService(box)
+    h.boxRepository.findOne = jest.fn().mockResolvedValue(box)
+
+    await h.service.handleJobCompletion(
+      new Job({
+        id: 'job-1',
+        type: JobType.CREATE_BOX,
+        status: JobStatus.FAILED,
+        runnerId: 'runner-1',
+        resourceType: ResourceType.BOX,
+        resourceId: 'box-1',
+      }),
+      digest,
+    )
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+  })
+
+  // A box recovered from a create timeout was stuck ERROR for the whole
+  // activity window; its digest used to be dropped here, leaving only the tick
+  // as the pin channel. The recovery arms now pin with the row already in hand.
+  it('pins on the cold path when the completion recovers a create timeout', async () => {
+    const h = makePinService(null)
+    h.boxRepository.findOne = jest.fn().mockResolvedValue({
+      id: 'box-1',
+      organizationId: 'org-1',
+      runnerId: 'runner-1',
+      image: box.image,
+      imageIsOrgOwned: false,
+      state: BoxState.ERROR,
+      desiredState: BoxDesiredState.STARTED,
+      errorReason: BOX_CREATE_TIMEOUT_ERROR_REASON,
+    })
+    h.boxRepository.recoverFromCreateTimeout = jest.fn().mockResolvedValue({
+      id: 'box-1',
+      organizationId: 'org-1',
+      runnerId: 'runner-1',
+      image: box.image,
+      imageIsOrgOwned: false,
+    })
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.boxRepository.recoverFromCreateTimeout).toHaveBeenCalledTimes(1)
+    expect(h.curatedImagePins.remember).toHaveBeenCalledWith('runner-1', box.image, digest)
+  })
+
+  // A box that already STARTED via a stalled start takes its pin only from the
+  // runner that still owns the row: the digest a foreign runner reports is that
+  // runner's own platform build. Losing the mismatch guard would file a
+  // wrong-architecture digest under the owning runner's account behind a
+  // green suite.
+  it('pins nothing on the stalled-start cold path when the runner no longer owns the box', async () => {
+    const h = makePinService(null)
+    h.boxRepository.findOne = jest.fn().mockResolvedValue({ ...box, runnerId: 'runner-2' })
+
+    await h.service.handleJobCompletion(create(), digest)
+
+    expect(h.curatedImagePins.remember).not.toHaveBeenCalled()
+  })
+
+  // A non-Error rejection exercises the String(error) arm of the failure log;
+  // the completion itself must still apply.
+  it('keeps the completion applied when the pin write rejects with a non-Error', async () => {
+    const h = makePinService(box)
+    h.curatedImagePins.remember = jest.fn().mockRejectedValue('redis down')
+
+    await expect(h.service.handleJobCompletion(create(), digest)).resolves.toBeUndefined()
+
+    expect(h.boxRepository.completeCreateBox).toHaveBeenCalledTimes(1)
+  })
+
+  // An unanswered pin write (Redis accepts the TCP connection but never
+  // replies; maxRetriesPerRequest bounds reconnects, not elapsed time) must
+  // not hold completion settlement: the pin is invoked detached, so a hung
+  // write cannot keep the state-change lock or the compensation trigger from
+  // running. Detaching it must stay the contract — re-awaiting this call
+  // turns this test into a timeout.
+  it('completes the job even when the pin write never settles', async () => {
+    const h = makePinService(box)
+    h.curatedImagePins.remember = jest.fn().mockReturnValue(new Promise(() => {}))
+
+    await expect(h.service.handleJobCompletion(create(), digest)).resolves.toBeUndefined()
+
+    expect(h.boxRepository.completeCreateBox).toHaveBeenCalledTimes(1)
   })
 })

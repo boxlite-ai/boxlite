@@ -6,7 +6,7 @@
 import { TabIcon } from '@/components/ui/TabIcon'
 import { ImageCatalog } from '@/components/images/ImageCatalog'
 import { RegistriesPanel } from '@/components/images/RegistriesPanel'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { RoutePath } from '@/enums/RoutePath'
 import { BOXLITE_CUSTOM_IMAGE_DOCS_URL } from '@/constants/ExternalLinks'
 import React, { useState } from 'react'
@@ -23,54 +23,44 @@ export type ImagesTab = 'images' | 'registries'
  * tab is a route, so a box's pull error can link straight to the second one.
  */
 const Images: React.FC<{ tab: ImagesTab }> = ({ tab }) => {
-  usePageTitle(tab === 'registries' ? 'Private registries' : 'Images')
+  const title = tab === 'registries' ? 'Private registries' : 'Images'
+  usePageTitle(title)
   const navigate = useNavigate()
   const { search } = useLocation()
   const [showImageHelp, setShowImageHelp] = useState(false)
 
   return (
-    <div className="page-container flex h-[var(--app-content-height,calc(100svh_-_60px))] min-h-0 flex-col pt-5 lg:pt-[26px]">
-      <div className="resource-page-header flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="font-display text-page font-semibold text-foreground">
-            {tab === 'registries' ? 'Private registries' : 'Images'}
-          </h1>
-          <p className="mt-2 text-body leading-relaxed text-muted-foreground">
-            {tab === 'images'
-              ? 'Customize your Box environment with container images.'
-              : 'Credentials for pulling images from private registries.'}
-            {tab === 'images' && (
-              <button
-                type="button"
-                aria-expanded={showImageHelp}
-                aria-controls="image-add-guide"
-                onClick={() => setShowImageHelp((open) => !open)}
-                className="resource-guide-link ml-3 inline"
-              >
-                How to add an image {showImageHelp ? '−' : '+'}
-              </button>
-            )}
-          </p>
-        </div>
-        <Tabs
-          className="md:hidden"
-          value={tab}
-          onValueChange={(value) =>
-            navigate(value === 'registries' ? `${RoutePath.IMAGE_REGISTRIES}${search}` : RoutePath.IMAGES)
-          }
-        >
-          <TabsList variant="underline" aria-label="Image views">
-            <TabsTrigger value="images">
-              <TabIcon name="images" />
-              Images
-            </TabsTrigger>
-            <TabsTrigger value="registries">
-              <TabIcon name="registries" />
-              Private registries
-            </TabsTrigger>
-          </TabsList>
-        </Tabs>
-      </div>
+    <Tabs
+      className="page-container resource-inventory gap-0"
+      value={tab}
+      onValueChange={(value) =>
+        navigate(value === 'registries' ? `${RoutePath.IMAGE_REGISTRIES}${search}` : RoutePath.IMAGES)
+      }
+    >
+      <header className="resource-page-header">
+        <h1 className="resource-title">{title}</h1>
+        {tab === 'images' && (
+          <button
+            type="button"
+            aria-expanded={showImageHelp}
+            aria-controls="image-add-guide"
+            onClick={() => setShowImageHelp((open) => !open)}
+            className="resource-guide-link min-h-6 text-body"
+          >
+            How to add an image {showImageHelp ? '−' : '+'}
+          </button>
+        )}
+        <TabsList variant="underline" aria-label="Image views" className="w-full md:hidden">
+          <TabsTrigger value="images">
+            <TabIcon name="images" />
+            Images
+          </TabsTrigger>
+          <TabsTrigger value="registries">
+            <TabIcon name="registries" />
+            Private registries
+          </TabsTrigger>
+        </TabsList>
+      </header>
 
       {tab === 'images' && (
         <div
@@ -106,8 +96,10 @@ const Images: React.FC<{ tab: ImagesTab }> = ({ tab }) => {
         </div>
       )}
 
-      {tab === 'images' ? <ImageCatalog /> : <RegistriesPanel />}
-    </div>
+      <TabsContent value={tab} className="flex min-h-0 flex-col" tabIndex={-1}>
+        {tab === 'images' ? <ImageCatalog /> : <RegistriesPanel />}
+      </TabsContent>
+    </Tabs>
   )
 }
 

@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 import boxlite
 import pytest
 
+from box_cleanup import remove_box
 from conftest import drain
 from network_fixtures import state
 
@@ -65,21 +66,7 @@ async def test_cpu_quota_cloud_create_restart(rt, cpus):
         await state(rt, box.id, "running")
         assert_host_quota(box.id, cpus)
     finally:
-        await remove_settled(rt, box.id)
-
-
-async def remove_settled(rt, box_id: str) -> None:
-    deadline = asyncio.get_running_loop().time() + 60
-    while True:
-        try:
-            await rt.remove(box_id, force=True)
-            return
-        except boxlite.InvalidArgumentError as error:
-            if "state change in progress" not in str(error).lower():
-                raise
-            if asyncio.get_running_loop().time() >= deadline:
-                raise
-            await asyncio.sleep(0.2)
+        await remove_box(rt, box.id, timeout=60)
 
 
 async def runner_post(path: str, body: dict) -> None:
@@ -123,4 +110,4 @@ async def test_fractional_cpus_runner_v0_create_and_recover(rt):
         assert_host_quota(box.id, 0.125)
         assert (await rt.get_info(box.id)).cpus == 0.125
     finally:
-        await remove_settled(rt, box.id)
+        await remove_box(rt, box.id, timeout=60)

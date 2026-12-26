@@ -13,6 +13,7 @@ import { OnboardingGuideDialog } from './OnboardingGuideDialog'
 import { quickstartRecipeFor } from '@/lib/quickstart/recipes'
 
 const mocks = vi.hoisted(() => ({
+  pendingHighlight: null as Promise<void> | null,
   orgId: 'org-1',
   post: vi.fn(async () => ({})),
   saveDraft: vi.fn(async (_org, text, revision) => ({ text, revision: revision + 1 })),
@@ -25,6 +26,16 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@/contexts/ThemeContext', () => ({ useTheme: () => ({ resolvedTheme: 'dark' }) }))
+vi.mock('prism-react-renderer', async (importOriginal) => {
+  const prism = await importOriginal<typeof import('prism-react-renderer')>()
+  return {
+    ...prism,
+    Highlight: (props: React.ComponentProps<typeof prism.Highlight>) => {
+      if (mocks.pendingHighlight) throw mocks.pendingHighlight
+      return <prism.Highlight {...props} />
+    },
+  }
+})
 vi.mock('@/lib/copy-text', () => ({ copyToClipboard: mocks.copy }))
 
 vi.mock('@/hooks/useApi', () => ({
@@ -89,6 +100,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  mocks.pendingHighlight = null
   act(() => root?.unmount())
   root = null
   document.body.innerHTML = ''
@@ -98,7 +110,7 @@ afterEach(() => {
 })
 
 describe('OnboardingGuideDialog tabs', () => {
-  it('renders SDK and editable local-agent handoff inline without a dialog or second scenario picker', async () => {
+  function inlinePreview() {
     const host = document.createElement('div')
     document.body.appendChild(host)
     const progress = vi.fn()
@@ -129,6 +141,30 @@ describe('OnboardingGuideDialog tabs', () => {
       })
       await flush()
     }
+    return { renderMethod, progress }
+  }
+
+  it('keeps keyboard focus when Quickstart finishes highlighting', async () => {
+    vi.useRealTimers()
+    const ready = Promise.withResolvers<void>()
+    mocks.pendingHighlight = ready.promise
+    await inlinePreview().renderMethod('sdk')
+    await act(async () => vi.dynamicImportSettled())
+    const pane = document.querySelector<HTMLPreElement>('pre.quickstart-code')
+    if (!pane) throw new Error('Quickstart code pane missing')
+    expect(pane.textContent).toContain('pip install')
+    pane.focus()
+    expect(document.activeElement).toBe(pane)
+    await act(async () => {
+      mocks.pendingHighlight = null
+      ready.resolve()
+    })
+    expect(document.querySelector('pre.quickstart-code .token-line')).not.toBeNull()
+    expect(document.activeElement === document.querySelector('pre.quickstart-code')).toBe(true)
+  })
+
+  it('renders SDK and editable local-agent handoff inline without a dialog or second scenario picker', async () => {
+    const { renderMethod, progress } = inlinePreview()
     await renderMethod('sdk')
     expect(document.querySelector('[role="dialog"]')).toBeNull()
     expect(document.querySelector('[aria-label="Quickstart action"]')).toBeNull()

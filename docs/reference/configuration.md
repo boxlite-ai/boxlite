@@ -63,10 +63,13 @@ Structured network configuration for outbound connectivity.
   such a host falls back to TCP; add the IP or CIDR to keep UDP open.
 - A hostname rule authorizes the **name**, not an address. Once the SNI / Host
   matches, the gateway resolves the name itself through the host resolver and
-  connects to its current address; the address the guest connected to is
-  ignored. A host that changes IP while the box runs stays reachable, each
+  connects to its resolved address; the address the guest connected to is
+  ignored. Successful, non-empty lookups are cached per dialer for 20 seconds
+  (errors and empty answers are never cached), so a host that changes IP while
+  the box runs is reached at its new address within that 20-second window. Each
   subdomain under a wildcard resolves to its own address, and a guest that
-  hard-codes another IP with an allowed SNI still reaches the allowed host. A
+  hard-codes another IP with an allowed SNI still reaches the allowed host.
+  Every connection — cached or fresh — still checks the resolved address: a
   name that resolves to a private, loopback or CGNAT address is not connected
   to unless an IP or CIDR rule also lists that range. Link-local (metadata,
   `169.254.0.0/16`) is refused outright on both paths: no rule re-admits it,
@@ -335,11 +338,11 @@ disk_size_gb=100    # At least 100 GB
 - Copy-on-write (thin provisioned)
 - Deleted when box is removed
 
-### `working_dir: str`
+### `working_dir: str | None`
 
 Working directory for command execution inside the box.
 
-**Default:** `"/root"`
+**Default:** `None`. BoxLite uses the image's `WORKDIR` or `/` if the image specifies none.
 
 **Example:**
 ```python
@@ -348,8 +351,9 @@ working_dir="/home/user/project"
 ```
 
 **Notes:**
-- Directory must exist in the container image
-- Commands execute with this as `$PWD`
+- At container startup, BoxLite creates missing directories as the container user, requesting mode `0755` subject to the umask and filesystem ACLs. Existing permissions and ownership stay unchanged.
+- Startup fails if the user cannot enter the directory or create a missing component. For example, a non-root user can typically create `/tmp/project` but cannot create `/workspace` under a root-owned `0755` directory.
+- A working directory specified for an individual command must already exist.
 
 ### `env: List[Tuple[str, str]]`
 

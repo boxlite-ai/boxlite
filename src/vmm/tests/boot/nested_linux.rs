@@ -13,11 +13,12 @@ fn main() {
     let archive = initramfs::newc_archive("init", &std::fs::read("/probe").unwrap());
     std::fs::write("/tmp/init.cpio", archive).unwrap();
     let config = VmConfig {
-        kernel: "/vmlinux".into(),
+        kernel: std::path::PathBuf::from("/vmlinux").into(),
         vcpu_count: 2,
+        max_vcpus: 2,
         memory_mib: 192,
         cmdline: "console=ttyS0 quiet reboot=k panic=-1".into(),
-        initramfs: Some("/tmp/init.cpio".into()),
+        initramfs: Some(std::path::PathBuf::from("/tmp/init.cpio").into()),
         disks: vec![],
         filesystem: None,
         vsock: None,

@@ -129,14 +129,58 @@ func checkpointMemorySizeBytes(memory json.RawMessage) (*int64, error) {
 	return size, nil
 }
 
+func validateFullCheckpointDualFiles(memory json.RawMessage) error {
+	var metadata map[string]json.RawMessage
+	if err := json.Unmarshal(memory, &metadata); err != nil {
+		return fmt.Errorf("invalid checkpoint manifest memory_checkpoint: %w", err)
+	}
+	var stateSize *int64
+	if raw := metadata["state_size_bytes"]; len(raw) != 0 {
+		if err := json.Unmarshal(raw, &stateSize); err != nil {
+			return fmt.Errorf("invalid checkpoint manifest memory_checkpoint.state_size_bytes: %w", err)
+		}
+	}
+	if stateSize == nil || *stateSize <= 0 {
+		return fmt.Errorf("checkpoint manifest requires a positive memory_checkpoint.state_size_bytes")
+	}
+	var stateChecksum string
+	if raw := metadata["state_checksum"]; len(raw) != 0 {
+		if err := json.Unmarshal(raw, &stateChecksum); err != nil {
+			return fmt.Errorf("invalid checkpoint manifest memory_checkpoint.state_checksum: %w", err)
+		}
+	}
+	if !strings.HasPrefix(stateChecksum, "sha256:") || len(stateChecksum) == len("sha256:") {
+		return fmt.Errorf("checkpoint manifest requires memory_checkpoint.state_checksum with sha256: prefix")
+	}
+	var memoryChecksum string
+	if raw := metadata["memory_checksum"]; len(raw) != 0 {
+		if err := json.Unmarshal(raw, &memoryChecksum); err != nil {
+			return fmt.Errorf("invalid checkpoint manifest memory_checkpoint.memory_checksum: %w", err)
+		}
+	}
+	if !strings.HasPrefix(memoryChecksum, "sparse-sha256:") || len(memoryChecksum) == len("sparse-sha256:") {
+		return fmt.Errorf("checkpoint manifest requires memory_checkpoint.memory_checksum with sparse-sha256: prefix")
+	}
+	return nil
+}
+
 func validateCheckpointImportMemory(data []byte, artifact checkpoint.Artifact) error {
 	var manifest map[string]json.RawMessage
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return err
 	}
+	var format string
+	if raw, ok := manifest["format"]; ok {
+		if err := json.Unmarshal(raw, &format); err != nil {
+			return fmt.Errorf("invalid checkpoint manifest format: %w", err)
+		}
+	}
 	memory := manifest["memory_checkpoint"]
 	switch artifact.NormalizedKind() {
 	case checkpoint.KindDisk:
+		if format == "full" {
+			return fmt.Errorf("disk checkpoint manifest must not use format %q", format)
+		}
 		if len(memory) != 0 && !bytes.Equal(memory, []byte("null")) {
 			return fmt.Errorf("disk checkpoint manifest must not contain a non-null memory_checkpoint")
 		}
@@ -146,13 +190,28 @@ func validateCheckpointImportMemory(data []byte, artifact checkpoint.Artifact) e
 				return fmt.Errorf("invalid checkpoint manifest version: %w", err)
 			}
 		}
-		// Match MEMORY_CHECKPOINT_ARCHIVE_VERSION in the native importer.
+		// Reject legacy version-8 draft manifests as disk checkpoints.
 		if version == 8 {
 			return fmt.Errorf("disk checkpoint manifest must not use memory checkpoint archive version %d", version)
 		}
 	case checkpoint.KindFull:
+		if format != "full" {
+			return fmt.Errorf("full checkpoint manifest requires format \"full\"")
+		}
+		var formatVersion uint32
+		if raw, ok := manifest["format_version"]; ok {
+			if err := json.Unmarshal(raw, &formatVersion); err != nil {
+				return fmt.Errorf("invalid checkpoint manifest format_version: %w", err)
+			}
+		}
+		if formatVersion < 1 {
+			return fmt.Errorf("full checkpoint manifest requires format_version >= 1")
+		}
 		size, err := checkpointMemorySizeBytes(memory)
 		if err != nil {
+			return err
+		}
+		if err := validateFullCheckpointDualFiles(memory); err != nil {
 			return err
 		}
 		if artifact.MemorySizeBytes == nil {
@@ -165,12 +224,28 @@ func validateCheckpointImportMemory(data []byte, artifact checkpoint.Artifact) e
 	return nil
 }
 
+func (c *Client) checkpointImportArchive(source *checkpoint.DownloadedArchive, env map[string]string) (string, error) {
+	return prepareImportArchive(source.Path, func(data []byte) ([]byte, error) {
+		if err := validateCheckpointImportMemory(data, source.Artifact); err != nil {
+			return nil, err
+		}
+		if source.Artifact.NormalizedKind() == checkpoint.KindDisk && source.Artifact.SourceNativeID == "" {
+			var err error
+			data, err = c.rebindAgentBundle(data)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return c.checkpointImportManifest(data, source.Artifact, env)
+	})
+}
+
 // Native export writes manifest.json first. Replace only that member, then copy
 // the raw tar tail unchanged: decoding/re-encoding disk members with Go's tar
 // writer would lose GNU sparse metadata. Native import owns all disk validation.
-// The plain tar stays beside the download until the restore worker releases it.
-func checkpointImportArchive(source *checkpoint.DownloadedArchive, env map[string]string) (_ string, err error) {
-	file, err := os.Open(source.Path)
+// Return the original path when a migration needs no manifest change.
+func prepareImportArchive(path string, rewrite func([]byte) ([]byte, error)) (_ string, err error) {
+	file, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
@@ -184,13 +259,14 @@ func checkpointImportArchive(source *checkpoint.DownloadedArchive, env map[strin
 	if err != nil {
 		return "", err
 	}
-	if err := validateCheckpointImportMemory(manifest, source.Artifact); err != nil {
-		return "", err
-	}
-	manifest, err = checkpointImportManifest(manifest, source.Artifact.PinnedImage, env)
+	updated, err := rewrite(manifest)
 	if err != nil {
 		return "", err
 	}
+	if bytes.Equal(updated, manifest) {
+		return path, nil
+	}
+	manifest = updated
 	var prefix bytes.Buffer
 	writer := tar.NewWriter(&prefix)
 	header.Size = int64(len(manifest))
@@ -203,7 +279,7 @@ func checkpointImportArchive(source *checkpoint.DownloadedArchive, env map[strin
 	if err := writer.Close(); err != nil {
 		return "", err
 	}
-	output, err := os.CreateTemp(filepath.Dir(source.Path), "import-*.tar")
+	output, err := os.CreateTemp(filepath.Dir(path), "import-*.tar")
 	if err != nil {
 		return "", err
 	}
@@ -223,8 +299,8 @@ func checkpointImportArchive(source *checkpoint.DownloadedArchive, env map[strin
 	return output.Name(), nil
 }
 
-func checkpointImportManifest(data []byte, image string, env map[string]string) ([]byte, error) {
-	pinned, err := checkpoint.PinImage(image, "")
+func (c *Client) checkpointImportManifest(data []byte, artifact checkpoint.Artifact, env map[string]string) ([]byte, error) {
+	pinned, err := checkpoint.PinImage(artifact.PinnedImage, "")
 	if err != nil {
 		return nil, err
 	}
@@ -243,6 +319,12 @@ func checkpointImportManifest(data []byte, image string, env map[string]string) 
 	var options map[string]json.RawMessage
 	if err := json.Unmarshal(manifest["box_options"], &options); err != nil || options == nil {
 		return nil, fmt.Errorf("checkpoint manifest has no editable box_options")
+	}
+	// Only migration exports retain the captured native ID.
+	if artifact.SourceNativeID != "" {
+		if err := c.rebindMigrationAgents(options); err != nil {
+			return nil, err
+		}
 	}
 	var variables [][2]string
 	if err := json.Unmarshal(options["env"], &variables); err != nil && len(options["env"]) != 0 {
@@ -267,4 +349,106 @@ func checkpointImportManifest(data []byte, image string, env map[string]string) 
 		return nil, err
 	}
 	return json.Marshal(manifest)
+}
+
+type migrationBind struct {
+	Host     string `json:"host_path"`
+	Guest    string `json:"guest_path"`
+	ReadOnly bool   `json:"read_only"`
+	Cloud    *bool  `json:"cloud_volume"`
+}
+
+// Compare archive paths literally. Never resolve them on the destination.
+func migrationAgentBinds(root string, binds []migrationBind) bool {
+	for _, v := range binds {
+		if !v.ReadOnly || (v.Cloud != nil && *v.Cloud) {
+			return false
+		}
+	}
+	switch len(binds) {
+	case 1:
+		prefix := filepath.Join(root, agentTarget, ".bundles") + "/"
+		return binds[0].Guest == agentTarget && (binds[0].Host == filepath.Join(root, agentTarget) || hasMountDigest(binds[0].Host, prefix))
+	case 2:
+		// These versions identify the split layout in existing archives,
+		// independently of the releases installed on this Runner.
+		codex, openCode := binds[0], binds[1]
+		if codex.Guest == openCodeTarget {
+			codex, openCode = openCode, codex
+		}
+		return codex.Cloud != nil && openCode.Cloud != nil &&
+			codex.Guest == codexTarget && openCode.Guest == openCodeTarget &&
+			openCode.Host == filepath.Join(root, openCodeTarget, "2.2.2/linux-amd64") &&
+			hasMountDigest(codex.Host, filepath.Join(root, codexTarget, "0.177.4/linux-amd64-"))
+	default:
+		return false
+	}
+}
+
+func hasMountDigest(path, prefix string) bool {
+	hash, ok := strings.CutPrefix(path, prefix)
+	return ok && len(hash) == 64 && strings.Trim(hash, "0123456789abcdef") == ""
+}
+
+func (c *Client) migrationBinds(options map[string]json.RawMessage) ([]migrationBind, error) {
+	if raw, ok := options["mounts"]; ok {
+		var mounts []json.RawMessage
+		if err := json.Unmarshal(raw, &mounts); err != nil || mounts == nil || len(mounts) != 0 {
+			return nil, checkpoint.ErrMigrationMounts
+		}
+	}
+	raw, ok := options["volumes"]
+	if !ok {
+		return nil, nil
+	}
+	var volumes []migrationBind
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&volumes); err != nil || volumes == nil {
+		return nil, checkpoint.ErrMigrationMounts
+	}
+	if len(volumes) == 0 {
+		return nil, nil
+	}
+	root, _ := c.agentRoot()
+	if !migrationAgentBinds(root, volumes) {
+		return nil, checkpoint.ErrMigrationMounts
+	}
+	return volumes, nil
+}
+
+func (c *Client) CheckMigrationAgents() error {
+	_, err := c.prepareMigrationAgents()
+	return err
+}
+
+func (c *Client) prepareMigrationAgents() (agentMounts, error) {
+	plan, err := c.planAgentMounts(nil)
+	if err != nil {
+		return agentMounts{}, fmt.Errorf("check migration Agent directory: %w", err)
+	}
+	// A source snapshot cannot tell us which tools the Box used.
+	if !plan.openCode {
+		return agentMounts{}, fmt.Errorf("migration requires OpenCode on the destination")
+	}
+	root, owner := c.agentRoot()
+	if err := checkAgentDirectory(filepath.Join(root, codexTarget), owner); err != nil {
+		return agentMounts{}, fmt.Errorf("migration requires Codex on the destination: %w", err)
+	}
+	return plan, nil
+}
+
+func (c *Client) rebindMigrationAgents(options map[string]json.RawMessage) error {
+	binds, err := c.migrationBinds(options)
+	if err != nil || len(binds) == 0 {
+		return err
+	}
+	plan, err := c.prepareMigrationAgents()
+	if err != nil {
+		return err
+	}
+	options["volumes"], err = json.Marshal([]migrationBind{{
+		Host: plan.source, Guest: agentTarget, ReadOnly: true, Cloud: new(bool),
+	}})
+	return err
 }

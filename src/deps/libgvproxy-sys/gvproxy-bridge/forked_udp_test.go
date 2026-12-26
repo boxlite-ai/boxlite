@@ -4,7 +4,6 @@ import (
 	"net"
 	"testing"
 
-	logrus "github.com/sirupsen/logrus"
 	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -36,7 +35,7 @@ func TestUDPDestinationAllowed_IPAndCIDRRules(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		if got := udpDestinationAllowed(ipv4Addr(t, tc.dest), filter); got != tc.want {
+		if got := udpDestinationAllowed(ipv4Addr(t, tc.dest), 8080, filter); got != tc.want {
 			t.Errorf("udpDestinationAllowed(%s) = %v, want %v (%s)", tc.dest, got, tc.want, tc.why)
 		}
 	}
@@ -49,13 +48,13 @@ func TestUDPDestinationAllowed_HostnameOnlyRulesDenyEverything(t *testing.T) {
 	filter := testFilter("api.openai.com", "*.example.com")
 
 	for _, dest := range []string{"1.2.3.4", "93.184.216.34", "8.8.8.8"} {
-		if udpDestinationAllowed(ipv4Addr(t, dest), filter) {
+		if udpDestinationAllowed(ipv4Addr(t, dest), 8080, filter) {
 			t.Errorf("udpDestinationAllowed(%s) = true, want false for a hostname-only allowlist", dest)
 		}
 	}
 
 	// Internal addresses stay reachable so the box can still boot and resolve.
-	if !udpDestinationAllowed(ipv4Addr(t, "192.168.127.1"), filter) {
+	if !udpDestinationAllowed(ipv4Addr(t, "192.168.127.1"), 8080, filter) {
 		t.Error("gateway must stay reachable under a hostname-only allowlist")
 	}
 }
@@ -65,19 +64,23 @@ func TestUDPDestinationAllowed_HostnameOnlyRulesDenyEverything(t *testing.T) {
 func TestUDPDestinationAllowed_LinkLocalAndBroadcastDenied(t *testing.T) {
 	filter := testFilter("169.254.0.0/16", "255.255.255.255")
 
-	if udpDestinationAllowed(ipv4Addr(t, "169.254.169.254"), filter) {
+	if udpDestinationAllowed(ipv4Addr(t, "169.254.169.254"), 8080, filter) {
 		t.Error("link-local must be denied even when a CIDR rule covers it")
 	}
-	if udpDestinationAllowed(header.IPv4Broadcast, filter) {
+	if udpDestinationAllowed(header.IPv4Broadcast, 8080, filter) {
 		t.Error("broadcast must be denied even when an exact rule covers it")
 	}
 }
 
-func TestBlockedDestinationLog_OneLinePerDestination(t *testing.T) {
-	hook := logrustest.NewLocal(logrus.StandardLogger())
-	defer hook.Reset()
-
+func newTestBlockedDestinationLog() (*blockedDestinationLog, *logrustest.Hook) {
+	logger, hook := logrustest.NewNullLogger()
 	blocked := newBlockedDestinationLog()
+	blocked.logger = logger
+	return blocked, hook
+}
+
+func TestBlockedDestinationLog_OneLinePerDestination(t *testing.T) {
+	blocked, hook := newTestBlockedDestinationLog()
 	dest := ipv4Addr(t, "1.2.3.4")
 
 	// Drops 2..9 are neither a new destination nor an order-of-magnitude
@@ -95,10 +98,7 @@ func TestBlockedDestinationLog_OneLinePerDestination(t *testing.T) {
 }
 
 func TestBlockedDestinationLog_LogsEachNewDestination(t *testing.T) {
-	hook := logrustest.NewLocal(logrus.StandardLogger())
-	defer hook.Reset()
-
-	blocked := newBlockedDestinationLog()
+	blocked, hook := newTestBlockedDestinationLog()
 	blocked.note(ipv4Addr(t, "1.2.3.4"), 53)
 	blocked.note(ipv4Addr(t, "1.2.3.4"), 443) // same IP, different port
 	blocked.note(ipv4Addr(t, "5.6.7.8"), 53)
@@ -109,10 +109,7 @@ func TestBlockedDestinationLog_LogsEachNewDestination(t *testing.T) {
 }
 
 func TestBlockedDestinationLog_BoundedByDestinationCap(t *testing.T) {
-	hook := logrustest.NewLocal(logrus.StandardLogger())
-	defer hook.Reset()
-
-	blocked := newBlockedDestinationLog()
+	blocked, hook := newTestBlockedDestinationLog()
 	// One drop per distinct port, past the cap. The milestone lines (drops
 	// 1, 10, 100) coincide with new destinations, so they add no extra
 	// entries; every drop past the cap must be silent.
@@ -130,10 +127,7 @@ func TestBlockedDestinationLog_BoundedByDestinationCap(t *testing.T) {
 }
 
 func TestBlockedDestinationLog_MilestoneKeepsFloodVisible(t *testing.T) {
-	hook := logrustest.NewLocal(logrus.StandardLogger())
-	defer hook.Reset()
-
-	blocked := newBlockedDestinationLog()
+	blocked, hook := newTestBlockedDestinationLog()
 	dest := ipv4Addr(t, "1.2.3.4")
 	for i := 0; i < 100; i++ {
 		blocked.note(dest, 53)

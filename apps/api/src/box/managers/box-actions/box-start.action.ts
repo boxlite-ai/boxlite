@@ -7,6 +7,7 @@
 import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
 import { BoxRepository } from '../../repositories/box.repository'
 import { Box } from '../../entities/box.entity'
+import { requiresExtendedOutbound, supportsExtendedOutbound } from '../../utils/extended-outbound'
 import type { BoxStateCause } from '../../events/box-state-updated.event'
 import { BoxState } from '../../enums/box-state.enum'
 import { BoxDesiredState } from '../../enums/box-desired-state.enum'
@@ -143,6 +144,8 @@ export class BoxStartAction extends BoxAction {
       runnerAdapter,
       this.configService.getOrThrow('runnerHealthTimeout') * 1000,
     )
+    if (!(await ownsBoxLock(this.redisLockProvider, box.id, context))) return DONT_SYNC_AGAIN
+    if (!this.outboundReady(runner, dispatchBox)) return DONT_SYNC_AGAIN
     const runtimeLogsEnabled = await this.resolveRuntimeLogsEnabled(box.organizationId)
     if (fenceCommittedSnapshot) {
       if (runtimeLogsEnabled) {
@@ -158,6 +161,15 @@ export class BoxStartAction extends BoxAction {
 
     await this.updateBoxState(box, BoxState.CREATING, context)
     return SYNC_AGAIN
+  }
+
+  private outboundReady(runner: Runner, box: Box): boolean {
+    if (!requiresExtendedOutbound(box)) return true
+    if (!supportsExtendedOutbound(runner)) {
+      throw new Error('Extended outbound policy requires a capable v2 runner')
+    }
+    // Route loss is transient. Leave the Box pending for the next sync.
+    return supportsExtendedOutbound(runner, box)
   }
 
   private async handleRunnerBoxStoppedStateOnDesiredStateStart(
@@ -210,6 +222,7 @@ export class BoxStartAction extends BoxAction {
       throw error
     }
     if (!(await ownsBoxLock(this.redisLockProvider, box.id, context))) return DONT_SYNC_AGAIN
+    if (!this.outboundReady(runner, dispatchBox)) return DONT_SYNC_AGAIN
     const runtimeLogsEnabled = await this.resolveRuntimeLogsEnabled(box.organizationId)
     if (runtimeLogsEnabled) {
       await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, box, true)
@@ -326,6 +339,9 @@ export class BoxStartAction extends BoxAction {
 
     const runnerAdapter = await this.runnerAdapterFactory.create(runner)
     const boxInfo = await runnerAdapter.boxInfo(box.id)
+    // Pending expiry and a terminal callback race at the job row. The
+    // activity timer cannot settle a Box whose job could still be claimed.
+    if (boxInfo.awaitingOutboundJob) return SYNC_AGAIN
 
     switch (boxInfo.state) {
       case BoxState.STARTED: {

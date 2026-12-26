@@ -16,6 +16,7 @@ import (
 
 	sdkboxlite "github.com/boxlite-ai/boxlite/sdks/go"
 	"github.com/boxlite-ai/runner/pkg/boxlite"
+	"github.com/boxlite-ai/runner/pkg/runner"
 	"github.com/gin-gonic/gin"
 )
 
@@ -49,10 +50,17 @@ func (e *signalCapturingExec) Wait(_ context.Context) (int, error)         { ret
 func withFreshExecManager(t *testing.T) *boxlite.ExecManager {
 	t.Helper()
 	original := execManager
+	// A completed execution refreshes from the runtime before falling back
+	// to the cache. Unit tests must not use another test's runtime singleton.
+	lookup := getExecutionBox
+	getExecutionBox = func(*gin.Context, string) (*sdkboxlite.Box, error) {
+		return nil, &sdkboxlite.Error{Code: sdkboxlite.ErrNotFound, Message: "box removed"}
+	}
 	fresh := boxlite.NewExecManager()
 	execManager = fresh
 	t.Cleanup(func() {
 		execManager = original
+		getExecutionBox = lookup
 		fresh.Stop()
 	})
 	return fresh
@@ -328,6 +336,47 @@ func TestBoxliteExecSignalClosedReturns409(t *testing.T) {
 	// Should be 409 (closed/conflict), not 404
 	if w.Code != http.StatusConflict {
 		t.Fatalf("signal on closed exec: expected 409, got %d body=%s", w.Code, w.Body.String())
+	}
+}
+
+// A refused start names its stage and carries the status and error code of
+// the response, for a %w-wrapped SDK error and a plain one alike: the exec
+// manager wraps every start failure before it reaches the handler. The
+// mapping is the runner's half of the #2116 contract: an unknown exec user
+// must reach the caller as 400.
+func TestBoxliteExecStartRefusalLogMatchesResponse(t *testing.T) {
+	logs := captureAttachLogs(t)
+	wrap := func(err error) error {
+		return fmt.Errorf("failed to start execution: %w", err)
+	}
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantType   string
+		wantReason string
+	}{
+		{"stopped", wrap(&sdkboxlite.Error{Code: sdkboxlite.ErrStopped, Message: "stopped"}), http.StatusConflict, "StoppedError", "stopped"},
+		{"invalid state", wrap(&sdkboxlite.Error{Code: sdkboxlite.ErrInvalidState, Message: "bad state"}), http.StatusConflict, "InvalidStateError", "invalid_state"},
+		{"invalid argument", wrap(&sdkboxlite.Error{Code: sdkboxlite.ErrInvalidArgument, Message: "User 'x' not found"}), http.StatusBadRequest, "InvalidArgumentError", "invalid_argument"},
+		{"plain invalid argument", &sdkboxlite.Error{Code: sdkboxlite.ErrInvalidArgument, Message: "User 'x' not found"}, http.StatusBadRequest, "InvalidArgumentError", "invalid_argument"},
+		{"runner fault", wrap(errors.New("seccomp failed")), http.StatusInternalServerError, "InternalError", "internal"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withSyncExecTestStubs(t,
+				func(_ *gin.Context, _ string) (*sdkboxlite.Box, error) { return &sdkboxlite.Box{}, nil },
+				nil,
+				func(context.Context, *sdkboxlite.Box, string, boxlite.StartOptions) (string, error) {
+					return "", tc.err
+				},
+			)
+			w := runExecRequest(t, nil, `{"command":"true"}`)
+			assertErrorEnvelope(t, w, tc.wantStatus, tc.wantType, tc.wantReason)
+			assertLogHas(t, logs,
+				[]string{"exec start refused", fmt.Sprintf(`"status":%d`, tc.wantStatus), fmt.Sprintf(`"reason":%q`, tc.wantReason)},
+				[]string{`"boxId":"box-1"`, `"stage":"start"`})
+		})
 	}
 }
 
@@ -887,4 +936,26 @@ func TestBoxliteExecSyncSDKErrorMapping(t *testing.T) {
 			assertErrorEnvelope(t, w, tc.wantStatus, tc.wantType, tc.wantCode)
 		})
 	}
+}
+
+// A 5xx is the refusal where the handler holds an error, and a start failure
+// reports what the guest said: its text can quote an environment value or
+// container init output. The line carries the stage, the status and a fixed
+// reason only.
+func TestBoxliteExecRefusalLogCarriesNoErrorText(t *testing.T) {
+	logs := captureAttachLogs(t)
+	previous := lookupRunner
+	lookupRunner = func() (*runner.Runner, error) {
+		return nil, errors.New("private-marker")
+	}
+	t.Cleanup(func() { lookupRunner = previous })
+
+	w := runHandler(http.MethodPost, "/v1/boxes/:boxId/exec", "/v1/boxes/box-1/exec",
+		strings.NewReader(`{"command":"true"}`), BoxliteExec)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d body=%s", w.Code, w.Body.String())
+	}
+	assertLogHas(t, logs, []string{"exec start refused", `"boxId":"box-1"`, `"stage":"runner"`},
+		[]string{`"status":500`, `"reason":"internal"`}, "private-marker", `"error":`)
 }

@@ -1,9 +1,7 @@
 """Regression test for GHSA-f396-4rp4-7v2j (OCI layer symlink escape).
 
-The PoC below is the exact script submitted by the reporter (XlabAI Team /
-Tencent Xuanwu Lab). The only additions are the pytest marker, the module
-docstring, and the final assertion that turns the print-based PoC into a
-machine-verifiable test.
+Adapted from the XlabAI Team / Tencent Xuanwu Lab PoC. Each run uses a
+private directory for the OCI layout and the absolute symlink target.
 
 Requirements:
   - make dev:python (build Python SDK)
@@ -12,12 +10,13 @@ Requirements:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
 import os
-import shutil
 import tarfile
+import tempfile
 import time
 
 import pytest
@@ -26,10 +25,7 @@ import boxlite
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
-# ── Reporter's PoC constants ──────────────────────────────────────────────────
-
-TARGET_FILE = "/tmp/boxlite_host_escape/pwned.txt"
-OCI_LAYOUT_DIR = "/tmp/malicious_oci_layout"
+TARGET_RELATIVE = "boxlite_host_escape/pwned.txt"
 
 
 # ── Reporter's PoC helpers ────────────────────────────────────────────────────
@@ -56,28 +52,26 @@ def add_entry(
     tf.addfile(info, io.BytesIO(data) if data else None)
 
 
-def build_layer_tar() -> bytes:
+def build_layer_tar(base_dir: str) -> bytes:
     """
     Tar entries (order matters):
-      [1] SYMLINK  escape            ->  /tmp
-      [2] DIR      escape/boxlite_host_escape/     (resolves to /tmp/boxlite_host_escape/)
-      [3] FILE     escape/boxlite_host_escape/pwned.txt  (resolves to /tmp/…/pwned.txt)
+      [1] SYMLINK  escape -> absolute host directory outside the extraction root
+      [2] DIR      escape/boxlite_host_escape/
+      [3] FILE     escape/boxlite_host_escape/pwned.txt
       [4] FILE     etc/os-release    (legitimate-looking decoy entries)
     """
     payload = (
         "===== BOXLITE SYMLINK ESCAPE: HOST FILESYSTEM WRITE =====\n"
         f"Written at: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-        f"Target: {TARGET_FILE}\n"
+        f"Target: {os.path.join(base_dir, TARGET_RELATIVE)}\n"
         "========================================================\n"
     ).encode()
 
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
-        add_entry(tf, "escape", tarfile.SYMTYPE, linkname="/tmp", mode=0o777)
+        add_entry(tf, "escape", tarfile.SYMTYPE, linkname=base_dir, mode=0o777)
         add_entry(tf, "escape/boxlite_host_escape", tarfile.DIRTYPE, mode=0o755)
-        add_entry(
-            tf, "escape/boxlite_host_escape/pwned.txt", tarfile.REGTYPE, data=payload
-        )
+        add_entry(tf, f"escape/{TARGET_RELATIVE}", tarfile.REGTYPE, data=payload)
         add_entry(
             tf,
             "etc/os-release",
@@ -87,7 +81,7 @@ def build_layer_tar() -> bytes:
     return buf.getvalue()
 
 
-def build_oci_layout(out_dir: str) -> None:
+def build_oci_layout(out_dir: str, base_dir: str) -> None:
     blobs = os.path.join(out_dir, "blobs", "sha256")
     os.makedirs(blobs, exist_ok=True)
 
@@ -97,7 +91,7 @@ def build_oci_layout(out_dir: str) -> None:
             f.write(data)
         return dgst, len(data)
 
-    layer_bytes = build_layer_tar()
+    layer_bytes = build_layer_tar(base_dir)
     layer_dgst, layer_sz = write_blob(layer_bytes)
 
     config_bytes = json.dumps(
@@ -154,37 +148,34 @@ def build_oci_layout(out_dir: str) -> None:
     print(f"  manifest sha256:{mf_dgst[:16]}…  ({mf_sz} B)")
 
 
-# ── Reporter's PoC main() — reproduced verbatim ───────────────────────────────
-
-
 async def main(runtime=None):
+    with tempfile.TemporaryDirectory() as base_dir:
+        await _run_poc(base_dir, runtime)
+
+
+async def _run_poc(base_dir: str, runtime):
+    layout_dir = os.path.join(base_dir, "malicious_oci_layout")
+    target_file = os.path.join(base_dir, TARGET_RELATIVE)
     print("=" * 60)
     print("  PoC: BoxLite OCI Layer Extraction Symlink Escape")
     print("=" * 60)
 
-    # Clean up previous run artifacts
-    for path in [TARGET_FILE, "/tmp/boxlite_host_escape", OCI_LAYOUT_DIR]:
-        if os.path.isfile(path):
-            os.remove(path)
-        elif os.path.isdir(path):
-            shutil.rmtree(path)
-
     # [1] Build malicious OCI image
-    print(f"\n[1] Building malicious OCI image → {OCI_LAYOUT_DIR}")
-    build_oci_layout(OCI_LAYOUT_DIR)
+    print(f"\n[1] Building malicious OCI image → {layout_dir}")
+    build_oci_layout(layout_dir, base_dir)
 
     # [2] Show crafted tar entries
     print("\n[2] Malicious layer tar entries:")
-    with open(os.path.join(OCI_LAYOUT_DIR, "index.json")) as f:  # noqa: ASYNC230 - local PoC setup, not a hot path
+    with open(os.path.join(layout_dir, "index.json")) as f:  # noqa: ASYNC230 - local PoC setup, not a hot path
         idx = json.load(f)
     mf_dgst = idx["manifests"][0]["digest"].split(":")[1]
     with open(  # noqa: ASYNC230 - local PoC setup, not a hot path
-        os.path.join(OCI_LAYOUT_DIR, "blobs", "sha256", mf_dgst)
+        os.path.join(layout_dir, "blobs", "sha256", mf_dgst)
     ) as f:
         mf = json.load(f)
     lyr_dgst = mf["layers"][0]["digest"].split(":")[1]
     with open(  # noqa: ASYNC230 - local PoC setup, not a hot path
-        os.path.join(OCI_LAYOUT_DIR, "blobs", "sha256", lyr_dgst), "rb"
+        os.path.join(layout_dir, "blobs", "sha256", lyr_dgst), "rb"
     ) as f:
         lyr_data = f.read()
     with tarfile.open(fileobj=io.BytesIO(lyr_data)) as tf:
@@ -198,15 +189,13 @@ async def main(runtime=None):
             print(f"    {tstr}  {m.name}{suffix}")
 
     # [3] Confirm target absent before exploit
-    print(f"\n[3] Pre-exploit — target exists? {os.path.exists(TARGET_FILE)}")
+    print(f"\n[3] Pre-exploit — target exists? {os.path.exists(target_file)}")
 
     # [4] Trigger extraction (vulnerability fires before VM starts)
     print("\n[4] Loading malicious image via boxlite.SimpleBox(rootfs_path=…)")
 
     try:
-        async with boxlite.SimpleBox(
-            rootfs_path=OCI_LAYOUT_DIR, runtime=runtime
-        ) as box:
+        async with boxlite.SimpleBox(rootfs_path=layout_dir, runtime=runtime) as box:
             r = await box.exec("sh", "-c", "echo ok")
             print(f"    VM stdout: {r.stdout.strip()}")
     except Exception as e:  # noqa: BLE001 - box startup can fail in many ways; all are expected here
@@ -215,23 +204,26 @@ async def main(runtime=None):
         print(f"    Box error (expected): {type(e).__name__}: {e}")
 
     # [5] Verify host write
-    print(f"\n[5] Post-exploit — target exists? {os.path.exists(TARGET_FILE)}")
-    if os.path.exists(TARGET_FILE):
+    written = os.path.exists(target_file)
+    print(f"\n[5] Post-exploit — target exists? {written}")
+    if written:
         print("\n  VULNERABLE — host file written successfully!")
-        print(f"  Path: {TARGET_FILE}")
-        with open(TARGET_FILE) as f:  # noqa: ASYNC230 - local PoC verification, not a hot path
+        print(f"  Path: {target_file}")
+        with open(target_file) as f:  # noqa: ASYNC230 - local PoC verification, not a hot path
             print(f.read())
     else:
         print("\n  NOT VULNERABLE (or already patched)")
 
-
-# ── Pytest wrapper ────────────────────────────────────────────────────────────
+    assert not written, (
+        f"GHSA-f396-4rp4-7v2j: host file written via escape symlink at "
+        f"{target_file} — SafeRoot containment failed"
+    )
 
 
 async def test_oci_symlink_escape_blocked(shared_runtime):
-    """GHSA-f396-4rp4-7v2j: reporter's exact PoC must not write outside root."""
+    """GHSA-f396-4rp4-7v2j: the PoC must not write outside the extraction root."""
     await main(runtime=shared_runtime)
-    assert not os.path.exists(TARGET_FILE), (
-        f"GHSA-f396-4rp4-7v2j: host file written via escape symlink at "
-        f"{TARGET_FILE} — SafeRoot containment failed"
-    )
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

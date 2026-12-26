@@ -1,6 +1,7 @@
 //! Codex 0.177.4. The Runner owns provisioning and startup. Only the
 //! app-server protocol crosses the Box tunnel.
 
+mod history;
 mod protocol;
 #[cfg(test)]
 mod tests;
@@ -21,7 +22,7 @@ use transport::Client;
 
 pub(super) const IMPLEMENTATION: &str = "codex";
 const ADAPTER: &str = "Codex 0.177.4";
-const MAX_CONNECTIONS: usize = 256;
+const MAX_CONNECTIONS: usize = 2048;
 const MAX_ADMISSIONS: usize = 32;
 const RETENTION: Duration = Duration::from_secs(600);
 
@@ -43,6 +44,8 @@ struct Key {
 type Slot = Arc<OnceCell<Arc<Session>>>;
 static SESSIONS: LazyLock<Mutex<HashMap<Key, Slot>>> = LazyLock::new(Default::default);
 static PERMITS: Semaphore = Semaphore::const_new(MAX_CONNECTIONS);
+
+pub(super) use history::list;
 
 struct Session {
     agent: String,
@@ -286,8 +289,11 @@ impl AgentBackend for Session {
             operations: [
                 "agents.create",
                 "agents.get",
+                "agents.list",
                 "agent.send",
                 "agent.get_turn",
+                "agent.get_state",
+                "agent.items",
                 "agent.events",
                 "agent.config",
                 "agent.capabilities",
@@ -333,6 +339,10 @@ impl AgentBackend for Session {
     }
 
     async fn turn(&self, id: &str) -> BoxliteResult<AgentTurnState> {
+        // Codex can reconstruct an unfinished turn as interrupted before
+        // the first model response. Capture activity before the read since
+        // turn/completed can overtake the history reply on this socket.
+        let was_active = self.client.active().as_deref() == Some(id);
         let result = self
             .client
             .call(
@@ -340,11 +350,23 @@ impl AgentBackend for Session {
                 json!({"threadId":self.thread,"includeTurns":true}),
             )
             .await?;
-        let state = protocol::lookup(&self.agent, &result["thread"], id)?;
+        let mut state = protocol::lookup(&self.agent, &result["thread"], id)?;
+        if was_active && state.status == AgentTurnStatus::Cancelled {
+            state.status = AgentTurnStatus::Running;
+            state.result = None;
+        }
         if state.result.is_some() {
             self.client.reconcile_finished_turn(id);
         }
         Ok(state)
+    }
+
+    async fn get_state(&self) -> BoxliteResult<AgentState> {
+        self.read_state().await
+    }
+
+    async fn items(&self, options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
+        super::within_deadline("agent.items", self.read_items(options)).await
     }
 
     async fn events(&self, options: &AgentEventsOptions) -> BoxliteResult<AgentEventStream> {

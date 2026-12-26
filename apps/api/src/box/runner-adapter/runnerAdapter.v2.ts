@@ -24,6 +24,12 @@ import { ResourceType } from '../enums/resource-type.enum'
 import { JobService } from '../services/job.service'
 import { RunnerCapabilityCacheService } from '../services/runner-capability-cache.service'
 import { BoxRepository } from '../repositories/box.repository'
+import {
+  hasExtendedOutbound,
+  supportsExtendedOutbound,
+  outboundJobFields,
+  requiresExtendedOutbound,
+} from '../utils/extended-outbound'
 import { RunnerState } from '../enums/runner-state.enum'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
@@ -143,8 +149,21 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     })
     const job = incompleteJob ?? (await this.jobRepository.findOne({ where, order }))
     const failedDestroy = !incompleteJob && job?.type === JobType.DESTROY_BOX && job.status === JobStatus.FAILED
+    const restrictedStartup =
+      job &&
+      job.runnerId === this.runner.id &&
+      hasExtendedOutbound(job) &&
+      (job.type === JobType.CREATE_BOX || job.type === JobType.START_BOX)
     return {
-      state: job ? this.inferStateFromJob(job, box) : box.state,
+      state:
+        restrictedStartup &&
+        job.status === JobStatus.FAILED &&
+        (box.state === BoxState.STARTING || box.state === BoxState.CREATING)
+          ? BoxState.ERROR
+          : job
+            ? this.inferStateFromJob(job, box)
+            : box.state,
+      ...(restrictedStartup && incompleteJob && { awaitingOutboundJob: true as const }),
       daemonVersion: job?.getResultMetadata()?.daemonVersion,
       ...(failedDestroy && { failedDestroyJob: true }),
     }
@@ -284,7 +303,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
    * the polled path does not deduplicate by job ID — so the job stays
    * IN_PROGRESS for the stale-job sweep or runner recovery and this method
    * resolves without failing the Box, which then advances to CREATING and
-   * converges through the callback or the sweep. In every non-rejected
+   * converges through the callback or the sweep. For ordinary jobs in every non-rejected
    * outcome the row leaves the direct-dispatching state, so a runner that
    * restarts after the dispatch resolves replays it like any other
    * IN_PROGRESS job; the startup replay lists once per process, so a restart
@@ -292,6 +311,9 @@ export class RunnerAdapterV2 implements RunnerAdapter {
    */
   private async dispatchDirectCreate(job: Job): Promise<void> {
     const outcome = await this.postDirectCreate(job)
+    // A 202 only confirms intake. The extended executor must acknowledge
+    // IN_PROGRESS before starting, so a lost dispatch remains eligible for expiry.
+    if (hasExtendedOutbound(job) && (outcome.kind === 'accepted' || outcome.kind === 'unknown')) return
     if (outcome.kind === 'accepted') {
       // The intake owns the job now: back to ordinary claimed semantics, so a
       // restart replays it normally. A row that changed underneath us — the
@@ -480,6 +502,10 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     }
 
     await this.assertFilestoreVolumeSupport(box)
+    const extended = requiresExtendedOutbound(box)
+    if (extended && !supportsExtendedOutbound(this.runner, box)) {
+      throw new Error('Extended outbound policy requires a capable v2 runner')
+    }
     const payload = {
       id: box.id,
       ...(nestedVirtualization ? { nestedVirtualization: true } : {}),
@@ -504,8 +530,9 @@ export class RunnerAdapterV2 implements RunnerAdapter {
         placeholder: secret.placeholder,
         headers: secret.headers,
       })),
-      outboundEnabled: box.outboundEnabled,
-      outboundAllowNet: box.outboundAllowNet ?? undefined,
+      ...(extended
+        ? outboundJobFields(box)
+        : { outboundEnabled: box.outboundEnabled, outboundAllowNet: box.outboundAllowNet ?? undefined }),
       metadata,
       authToken: box.authToken,
       organizationId: box.organizationId,
@@ -558,6 +585,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       {
         authToken,
         metadata,
+        ...outboundJobFields(boxSnapshot),
         ...(runtimeLogsEnabled ? { runtimeLogsEnabled: true } : {}),
       },
       { boxSnapshot },

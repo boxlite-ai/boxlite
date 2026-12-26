@@ -43,13 +43,15 @@ describe('custom domain subscription policy', () => {
   })
 
   it('distinguishes denied access from temporary inability to check eligibility', () => {
-    expect(() => requireDomainSubscription('active')).not.toThrow()
+    expect(() =>
+      requireDomainSubscription({ status: 'active', rank: 2000, expiresAt: Date.now() + 60_000 }),
+    ).not.toThrow()
     for (const [status, http, code] of [
       ['required', 403, 'subscription_required'],
       ['unavailable', 409, 'subscription_not_ready'],
     ] as const) {
       try {
-        requireDomainSubscription(status)
+        requireDomainSubscription({ status, expiresAt: Date.now() + 30_000 })
         throw new Error('expected rejection')
       } catch (error) {
         expect(error).toMatchObject({ status: http, response: { code, message: expect.any(String) } })

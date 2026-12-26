@@ -25,6 +25,8 @@ import { BASE_PATH, type RequestArgs, BaseAPI, operationServerMap } from '../bas
 import type { RunnerFull } from '../models';
 // @ts-ignore
 import type { RunnerHealthcheck } from '../models';
+// @ts-ignore
+import type { RunnerHealthcheckResponse } from '../models';
 /**
  * RunnersApi - axios parameter creator
  */
@@ -175,6 +177,7 @@ export const RunnersApiAxiosParamCreator = function (configuration?: Configurati
             // authentication oauth2 required
 
             localVarHeaderParameter['Content-Type'] = 'application/json';
+            localVarHeaderParameter['Accept'] = 'application/json';
 
             setSearchParams(localVarUrlObj, localVarQueryParameter);
             let headersFromBaseOptions = baseOptions && baseOptions.headers ? baseOptions.headers : {};
@@ -240,7 +243,7 @@ export const RunnersApiFp = function(configuration?: Configuration) {
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        async runnerHealthcheck(runnerHealthcheck: RunnerHealthcheck, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<void>> {
+        async runnerHealthcheck(runnerHealthcheck: RunnerHealthcheck, options?: RawAxiosRequestConfig): Promise<(axios?: AxiosInstance, basePath?: string) => AxiosPromise<RunnerHealthcheckResponse>> {
             const localVarAxiosArgs = await localVarAxiosParamCreator.runnerHealthcheck(runnerHealthcheck, options);
             const localVarOperationServerIndex = configuration?.serverIndex ?? 0;
             const localVarOperationServerBasePath = operationServerMap['RunnersApi.runnerHealthcheck']?.[localVarOperationServerIndex]?.url;
@@ -291,7 +294,7 @@ export const RunnersApiFactory = function (configuration?: Configuration, basePa
          * @param {*} [options] Override http request option.
          * @throws {RequiredError}
          */
-        runnerHealthcheck(runnerHealthcheck: RunnerHealthcheck, options?: RawAxiosRequestConfig): AxiosPromise<void> {
+        runnerHealthcheck(runnerHealthcheck: RunnerHealthcheck, options?: RawAxiosRequestConfig): AxiosPromise<RunnerHealthcheckResponse> {
             return localVarFp.runnerHealthcheck(runnerHealthcheck, options).then((request) => request(axios, basePath));
         },
     };

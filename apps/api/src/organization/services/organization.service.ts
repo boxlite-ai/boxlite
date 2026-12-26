@@ -142,6 +142,10 @@ export class OrganizationService implements OnModuleInit, TrackableJobExecutions
     })
   }
 
+  countReferredOrganizations(organizationId: string): Promise<number> {
+    return this.organizationRepository.countBy({ referredByOrganizationId: organizationId })
+  }
+
   async getAppHostingPermissions(id: string): Promise<OrganizationResourcePermission[]> {
     const org = await this.organizationRepository.findOne({
       where: { id },

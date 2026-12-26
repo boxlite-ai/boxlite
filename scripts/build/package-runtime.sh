@@ -42,6 +42,9 @@ done
 
 # Give the archive its release layout without copying the unpacked runtime.
 ln -s "$runtime_dir" "$staging/boxlite-runtime"
-tar -chzf "$staging/runtime.tar.gz" -C "$staging" boxlite-runtime/
+tar -chzf "$staging/runtime.tar.gz" \
+    --exclude='boxlite-runtime/guest-vmlinux' \
+    --exclude='boxlite-runtime/guest-initramfs.cpio' \
+    -C "$staging" boxlite-runtime/
 chmod 0644 "$staging/runtime.tar.gz"
 mv "$staging/runtime.tar.gz" "$archive"

@@ -10,6 +10,7 @@ import (
 	"context"
 
 	"github.com/boxlite-ai/runner/pkg/api/dto"
+	blclient "github.com/boxlite-ai/runner/pkg/boxlite"
 	"github.com/boxlite-ai/runner/pkg/checkpoint"
 	"github.com/boxlite-ai/runner/pkg/models"
 	"github.com/boxlite-ai/runner/pkg/storage"
@@ -28,11 +29,6 @@ type BoxBackend interface {
 	UpdateNetworkSettings(ctx context.Context, boxId string, settings dto.UpdateNetworkSettingsDTO) error
 	GetBoxInfo(ctx context.Context, boxId string) (models.BoxInfo, error)
 
-	// Migration — move a box between runners through a portable archive.
-	// ExportBox returns the archive path the runtime wrote inside destDir.
-	ExportBox(ctx context.Context, boxId, destDir string) (string, error)
-	ImportBox(ctx context.Context, boxId, archivePath string) error
-
 	// Health
 	Ping(ctx context.Context) error
 }
@@ -43,9 +39,23 @@ type CheckpointExporter interface {
 	ExportCheckpoint(ctx context.Context, boxId, destDir, kind string) (checkpoint.CaptureResult, error)
 }
 
+// ImageDigestReporter exposes the image digest a box's create resolved to,
+// while that report is still owed to the control plane. The CREATE_BOX
+// completion callback reads it so a box that dies before the BoxSync tick can
+// still pin its build for this runner. Optional capability on top of
+// BoxBackend; the adapter for the boxlite runtime implements it.
+type ImageDigestReporter interface {
+	PendingImageReport(boxId string) (blclient.PulledImage, bool)
+}
+
 type CheckpointRestorer interface {
 	RestoreCheckpoint(context.Context, checkpoint.RestoreRequest, string, checkpoint.Artifacts, storage.ArchiveStore) (checkpoint.RestoreResult, error)
 	RetireCheckpointTarget(context.Context, string) error
+}
+
+type MigrationCleaner interface {
+	CancelMigration(context.Context, checkpoint.RestoreRequest) error
+	DiscardMigrationSource(context.Context, string, string) error
 }
 
 // RuntimeLogsStarter starts a box with control-plane runtime logs enabled.

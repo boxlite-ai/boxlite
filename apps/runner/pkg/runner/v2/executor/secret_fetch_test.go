@@ -135,6 +135,18 @@ func TestSecretCredentialFetchAndReplay(t *testing.T) {
 	}
 }
 
+func TestSecretCredentialRejectsUnreadableWireValues(t *testing.T) {
+	job := secretJob(t, true, requestedSecrets())
+	var parsed createBoxJobPayload
+	if err := json.Unmarshal([]byte(*job.Payload), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	job.SetPayload(`{"secrets":"sensitive"}`)
+	if err := validateCreateSecrets(job, parsed); err == nil || err.Error() != "invalid secret credential payload" {
+		t.Fatalf("expected sanitized credential error, got %v", err)
+	}
+}
+
 func TestSecretCredentialWireValidationAndInline(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

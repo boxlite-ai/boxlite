@@ -40,6 +40,7 @@ import { Logger as PinoLogger, LoggerErrorInterceptor } from 'nestjs-pino'
 import { BoxliteWsProxyService } from './boxlite-rest/boxlite-ws-proxy.service'
 import { parse as parseYaml } from 'yaml'
 import { MCP_ROOT_ROUTES } from './mcp/mcp-auth-metadata'
+import { POSTHOG_PROXY_ROUTES } from './analytics/posthog-proxy.controller'
 import { mcpStrategy } from './mcp/mcp.controller'
 import { useApiBodyParsers } from './mcp/mcp-body'
 import { McpTools } from './mcp/mcp-tools'
@@ -129,6 +130,7 @@ async function bootstrap() {
   app.enableCors({
     origin: uniqueAllowedOrigins.length > 0 ? uniqueAllowedOrigins : true,
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',
+    exposedHeaders: ['Upload-Offset', 'Location', 'Retry-After'],
     credentials: true,
   })
 
@@ -179,7 +181,7 @@ async function bootstrap() {
   }
 
   const globalPrefix = 'api'
-  app.setGlobalPrefix(globalPrefix, { exclude: [...MCP_ROOT_ROUTES, SECRET_CREDENTIAL_PATH] })
+  app.setGlobalPrefix(globalPrefix, { exclude: [...MCP_ROOT_ROUTES, SECRET_CREDENTIAL_PATH, ...POSTHOG_PROXY_ROUTES] })
 
   // MCP uses the scanned controller routes; Swagger also documents the Applet contract.
   const document = SwaggerModule.createDocument(app, getOpenApiConfig(configService.get('oidc.issuer')))
@@ -234,7 +236,8 @@ async function bootstrap() {
       box: openapi('box.openapi.yaml'),
       admin: openapi('admin.openapi.yaml'),
       dashboard: document,
-      served: servedOperations(app.getHttpAdapter().getInstance(), (path) => !!wsProxy.matchAttachPath(path)),
+      // The MCP collector requires an execution-scoped ticket.
+      served: servedOperations(app.getHttpAdapter().getInstance(), (path) => !!wsProxy.matchAttachPath(path)?.execId),
     })
     app.get(RequestReplayPolicy).configure(app.getHttpAdapter().getInstance(), openapi('box.openapi.yaml'))
     // Started on its own, before listen(), so `/mcp` is ready with the first
@@ -294,7 +297,9 @@ async function bootstrap() {
         // Handled by NotificationGateway's socket.io upgrade listener.
         return
       }
-      socket.destroy()
+      if (socket.destroyed || socket.writableEnded) return
+      socket.once('error', () => socket.destroy())
+      socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n', () => socket.destroy())
     })
     await app.get(CiListenerService).start()
   } else {

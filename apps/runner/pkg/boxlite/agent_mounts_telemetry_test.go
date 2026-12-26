@@ -15,12 +15,12 @@ func TestAgentMountPlanningSpan(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		want codes.Code
-	}{{"unprovisioned", codes.Unset}, {"invalid release", codes.Error}} {
+	}{{"unprovisioned", codes.Unset}, {"empty agent directory", codes.Error}} {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder := spanRecorder(t)
 			client := &Client{testAgentRoot: t.TempDir()}
 			if tc.want == codes.Error {
-				if err := os.MkdirAll(filepath.Join(client.testAgentRoot, openCodeTarget), 0o755); err != nil {
+				if err := os.MkdirAll(filepath.Join(client.testAgentRoot, agentTarget), 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}

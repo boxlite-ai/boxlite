@@ -222,27 +222,20 @@ const Volumes: React.FC = () => {
   const showEmpty = volumes.length === 0
 
   return (
-    <div className="page-container flex h-[var(--app-content-height,calc(100svh_-_60px))] min-h-0 flex-col pt-5 lg:pt-[26px]">
-      <div className="resource-page-header flex items-end justify-between">
-        <div>
-          <h1 className="font-display text-page font-semibold text-foreground">Volumes</h1>
-          <p className="mt-2 text-body leading-relaxed text-muted-foreground">Persistent storage across your Boxes.</p>
-        </div>
-      </div>
-
-      <div className="resource-toolbar">
+    <div className="page-container resource-inventory">
+      <header className="resource-page-header">
+        <h1 className="resource-title">Volumes</h1>
         <ResourceFilter
           label="Filter volumes"
           disabled={inventory === undefined}
           value={filter}
-          onChange={(value) => setFilter(value)}
+          onChange={setFilter}
           count={inventory === undefined ? '—' : rows.length}
         />
-        <div className="flex-1" />
         {canWrite && (
           <AsciiButton
             variant="primary"
-            className="h-11 sm:h-9"
+            className="h-11 md:h-[38px]"
             type="button"
             data-console-action="new_volume"
             onClick={() => {
@@ -255,9 +248,9 @@ const Volumes: React.FC = () => {
             New Volume
           </AsciiButton>
         )}
-      </div>
+      </header>
 
-      <div className="resource-content scroll-edge mt-[14px]">
+      <div className="resource-content scroll-edge">
         {volumesError && inventory !== undefined && (
           <ResourceErrorNotice
             title="Could not refresh volumes. Showing previously loaded data."

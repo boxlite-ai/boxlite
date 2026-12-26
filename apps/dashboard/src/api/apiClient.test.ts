@@ -229,13 +229,32 @@ it('sends the dashboard activity source without inventing an SDK version', async
   await cloud.startBoxViaBoxApi(api, 'org-1', 'box-1')
   await cloud.stopBoxViaBoxApi(api, 'org-1', 'box-1')
   await cloud.deleteBoxViaBoxApi(api, 'org-1', 'box-1')
-  await api.webhookRequest('POST', '/webhooks', {})
+  await api.webhooksApi.getWebhookCallback('org-1')
   expect(requests).toHaveLength(6)
   for (const request of requests) {
     expect(request.headers['X-BoxLite-Source'], request.url).toBe('dashboard')
     expect(request.headers['X-BoxLite-SDK-Version']).toBeUndefined()
     expect(request.headers.Authorization).toBe('Bearer test-token')
   }
+})
+
+it('uses the organization webhook callback routes and sends only the URL on save', async () => {
+  const requests: import('axios').InternalAxiosRequestConfig[] = []
+  const api = await makeClient(vi.fn(), 202, { status: 'pending' }, requests)
+  const url = 'https://hooks.example.org/test?team=1'
+  const base = '/webhooks/organizations/org-1/callback'
+  await api.webhooksApi.saveWebhookCallback('org-1', { url })
+  await api.webhooksApi.testWebhookCallback('org-1')
+  await api.webhooksApi.getWebhookCallbackTest('org-1', 'test-1', 'org-1')
+  expect(requests.map(({ method, url }) => [method, url])).toEqual([
+    ['put', base],
+    ['post', base + '/test'],
+    ['get', base + '/tests/test-1'],
+  ])
+  expect(requests[0].data).toEqual(JSON.stringify({ url }))
+  expect(requests[0].headers['X-BoxLite-Organization-ID']).toBeUndefined()
+  expect(requests[1].data).toBeUndefined()
+  expect(requests[2].headers['X-BoxLite-Organization-ID']).toBe('org-1')
 })
 
 it('keeps usage and telemetry requests on the configured Analytics API', async () => {
@@ -298,6 +317,58 @@ it('uses the renewed token for billing requests', async () => {
 it.each([204, 401, 403, 503])('preserves HTTP %i when eligibility has no decision', async (status) => {
   const api = await makeClient(vi.fn(), status)
   await expect(api.billingApi.getPlanTrialEligibility('org')).rejects.toMatchObject({ cause: { response: { status } } })
+})
+
+describe('organization referral count', () => {
+  it('reads the total from the selected organization on the Cloud API', async () => {
+    const requests: import('axios').InternalAxiosRequestConfig[] = []
+    const api = await makeClient(vi.fn(), 200, { count: 7 }, requests)
+    const { signal } = new AbortController()
+    await expect(api.getOrganizationReferralCount('org/one', signal)).resolves.toBe(7)
+    expect(requests[0]).toMatchObject({
+      method: 'get',
+      baseURL: 'http://api.test/api',
+      url: '/organizations/org%2Fone/referrals/count',
+      headers: { Authorization: 'Bearer tok' },
+    })
+    expect(requests[0].signal).toBe(signal)
+  })
+
+  it.each([null, -1, 0.5])('rejects an invalid total (%j)', async (count) => {
+    const api = await makeClient(vi.fn(), 200, { count })
+    await expect(api.getOrganizationReferralCount('org')).rejects.toThrow('Invalid referral count')
+  })
+})
+
+describe('organization tag lookup', () => {
+  it('requests only the named tag with the current bearer token and cancellation signal', async () => {
+    const requests: import('axios').InternalAxiosRequestConfig[] = []
+    const tag = { organizationId: 'org/one', tag: 'ambassador', tagInfo: {}, visibleToUser: true }
+    const api = await makeClient(vi.fn(), 200, tag, requests, {}, { billingApiUrl: '/api/billing' } as never)
+    const { signal } = new AbortController()
+    api.setAccessToken('current')
+    await expect(api.billingApi.getOrganizationTag('org/one', 'ambassador', signal)).resolves.toEqual(tag)
+    expect(requests).toHaveLength(1)
+    expect(requests[0]).toMatchObject({
+      method: 'get',
+      baseURL: '/api/billing',
+      url: '/organization/org%2Fone/tags?tag=ambassador',
+      headers: { Authorization: 'Bearer current' },
+    })
+    expect(requests[0].signal).toBe(signal)
+  })
+
+  it('treats an absent or hidden tag as a successful empty result', async () => {
+    const api = await makeClient(vi.fn(), 404)
+    await expect(api.billingApi.getOrganizationTag('org', 'ambassador')).resolves.toBeNull()
+  })
+
+  it.each([400, 401, 403, 500, 503])('preserves HTTP %i as a lookup error', async (status) => {
+    const api = await makeClient(vi.fn(), status)
+    await expect(api.billingApi.getOrganizationTag('org', 'ambassador')).rejects.toMatchObject({
+      cause: { response: { status } },
+    })
+  })
 })
 
 describe('ApiClient Box API errors', () => {

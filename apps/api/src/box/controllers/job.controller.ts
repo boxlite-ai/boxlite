@@ -208,13 +208,27 @@ export class JobController {
   ): Promise<JobDto> {
     this.logger.debug(`Runner ${runnerContext.runnerId} updating job ${jobId} status to ${updateJobStatusDto.status}`)
 
-    const job = await this.jobService.updateRunnerJobStatus(
-      jobId,
-      runnerContext.runnerId,
-      updateJobStatusDto.status,
-      updateJobStatusDto.errorMessage,
-      updateJobStatusDto.resultMetadata,
-    )
+    const reportedImageDigest =
+      typeof updateJobStatusDto.reportedImage?.digest === 'string' ? updateJobStatusDto.reportedImage.digest : undefined
+
+    // Keep the historical positional contract when the callback carries no
+    // digest: only a reported image extends the call.
+    const job = reportedImageDigest
+      ? await this.jobService.updateRunnerJobStatus(
+          jobId,
+          runnerContext.runnerId,
+          updateJobStatusDto.status,
+          updateJobStatusDto.errorMessage,
+          updateJobStatusDto.resultMetadata,
+          reportedImageDigest,
+        )
+      : await this.jobService.updateRunnerJobStatus(
+          jobId,
+          runnerContext.runnerId,
+          updateJobStatusDto.status,
+          updateJobStatusDto.errorMessage,
+          updateJobStatusDto.resultMetadata,
+        )
 
     return new JobDto(job)
   }

@@ -4,9 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { act } from 'react'
+import { act, StrictMode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { toast } from 'sonner'
 import EmailVerify from './EmailVerify'
 import { RoutePath } from '@/enums/RoutePath'
 
@@ -16,6 +17,8 @@ const mocks = vi.hoisted(() => ({
   verifyOrganizationEmail: vi.fn(),
   onSelectOrganization: vi.fn(),
 }))
+
+vi.mock('sonner', () => ({ toast: { success: vi.fn() } }))
 
 vi.mock('react-router-dom', () => ({
   useNavigate: () => mocks.navigate,
@@ -48,9 +51,6 @@ beforeEach(() => {
   vi.useFakeTimers()
   mocks.navigate.mockReset()
   mocks.onSelectOrganization.mockReset().mockResolvedValue(true)
-  // A verification token is spendable once, so only the first call succeeds. That is what makes
-  // the re-run case below discriminating: cancel the pending redirect and there is no second
-  // chance to arm another.
   mocks.verifyOrganizationEmail
     .mockReset()
     .mockResolvedValueOnce(undefined)
@@ -83,8 +83,9 @@ describe('EmailVerify', () => {
     expect(mocks.onSelectOrganization).not.toHaveBeenCalled()
   })
 
-  it('does not redirect when organization selection is denied', async () => {
-    mocks.onSelectOrganization.mockResolvedValue(false)
+  it.each(['denied', 'rejected'])('does not redirect when organization selection is %s', async (outcome) => {
+    if (outcome === 'denied') mocks.onSelectOrganization.mockResolvedValue(false)
+    else mocks.onSelectOrganization.mockRejectedValue(new Error('offline'))
     await act(async () => root.render(<EmailVerify />))
     await flush()
     act(() => vi.advanceTimersByTime(1000))
@@ -95,8 +96,16 @@ describe('EmailVerify', () => {
 
   it('lets a failed verification return to billing with the action button', async () => {
     mocks.verifyOrganizationEmail.mockReset().mockRejectedValue(new Error('expired token'))
-    await act(async () => root.render(<EmailVerify />))
+    await act(async () =>
+      root.render(
+        <StrictMode>
+          <EmailVerify />
+        </StrictMode>,
+      ),
+    )
     await flush()
+    expect(mocks.verifyOrganizationEmail).toHaveBeenCalledOnce()
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('error occurred')
     const button = container.querySelector<HTMLButtonElement>('button')!
     expect(button.textContent).toBe('Go to billing')
 
@@ -106,40 +115,30 @@ describe('EmailVerify', () => {
     expect(mocks.onSelectOrganization).not.toHaveBeenCalled()
   })
 
-  it('redirects to billing after verifying, even when the effect re-runs', async () => {
-    await act(async () => {
-      root.render(<EmailVerify />)
-    })
-    await flush()
-
-    // A re-render is what a changed onSelectOrganization identity causes. The pending redirect
-    // must survive it — clearing the timer in the verify effect's own cleanup cancelled it.
-    await act(async () => {
-      root.render(<EmailVerify />)
-    })
-    await flush()
-
-    act(() => {
-      vi.advanceTimersByTime(1000)
-    })
-
-    expect(mocks.navigate).toHaveBeenCalledWith(RoutePath.BILLING)
+  it('opens billing immediately once after selection even when the effect re-runs', async () => {
+    await act(async () => root.render(<EmailVerify />))
+    expect(mocks.navigate).toHaveBeenCalledWith(RoutePath.BILLING, { replace: true })
+    await act(async () => root.render(<EmailVerify />))
+    expect(mocks.verifyOrganizationEmail).toHaveBeenCalledOnce()
+    expect(mocks.onSelectOrganization).toHaveBeenCalledOnce()
+    expect(mocks.navigate).toHaveBeenCalledOnce()
+    expect(toast.success).toHaveBeenCalledExactlyOnceWith('Email verified')
   })
 
-  it('does not redirect once the page is gone', async () => {
-    await act(async () => {
-      root.render(<EmailVerify />)
-    })
-    await flush()
-
-    act(() => root.unmount())
-    act(() => {
-      vi.advanceTimersByTime(1000)
-    })
-
+  it('does not redirect when the page closes during selection', async () => {
+    let select!: (value: boolean) => void
+    mocks.onSelectOrganization.mockReturnValue(
+      new Promise<boolean>((resolve) => {
+        select = resolve
+      }),
+    )
+    await act(async () => root.render(<EmailVerify />))
+    expect(mocks.onSelectOrganization).toHaveBeenCalledOnce()
+    expect(container.querySelector('[role=status]')).not.toBeNull()
     expect(mocks.navigate).not.toHaveBeenCalled()
-
-    // afterEach unmounts too; re-root so that stays valid.
+    act(() => root.unmount())
+    await act(async () => select(true))
+    expect(mocks.navigate).not.toHaveBeenCalled()
     root = createRoot(container)
   })
 })

@@ -21,13 +21,25 @@ pub(crate) enum MemoryRequest {
         added_mib: u32,
         reply: SyncSender<io::Result<()>>,
     },
-    Status(SyncSender<io::Result<MemoryStatus>>),
+    Status(SyncSender<io::Result<(MemoryStatus, u32)>>),
 }
 
-#[derive(Default)]
 struct Endpoint {
     closed: bool,
+    paused: bool,
+    inactive_empty: bool,
     activation: Option<Activation>,
+}
+
+impl Default for Endpoint {
+    fn default() -> Self {
+        Self {
+            closed: false,
+            paused: false,
+            inactive_empty: true,
+            activation: None,
+        }
+    }
 }
 
 struct Activation {
@@ -66,6 +78,21 @@ impl MemorySender {
     ) -> io::Result<T> {
         let (reply, done) = mpsc::sync_channel(1);
         self.submit(build(reply))?;
+        Self::wait_reply(done, timeout)
+    }
+
+    pub(super) fn request_status_if_active(
+        &self,
+        timeout: Duration,
+    ) -> io::Result<Option<(MemoryStatus, u32)>> {
+        let (reply, done) = mpsc::sync_channel(1);
+        if !self.submit_inner(MemoryRequest::Status(reply), true)? {
+            return Ok(None);
+        }
+        Self::wait_reply(done, timeout).map(Some)
+    }
+
+    fn wait_reply<T>(done: mpsc::Receiver<io::Result<T>>, timeout: Duration) -> io::Result<T> {
         done.recv_timeout(timeout).map_err(|error| match error {
             RecvTimeoutError::Timeout => io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -76,15 +103,33 @@ impl MemorySender {
     }
 
     fn submit(&self, request: MemoryRequest) -> io::Result<()> {
+        self.submit_inner(request, false).map(|_| ())
+    }
+
+    fn submit_inner(&self, request: MemoryRequest, allow_inactive_empty: bool) -> io::Result<bool> {
         let mut endpoint = lock(&self.0);
         if endpoint.closed {
             return Err(closed());
         }
-        let active = endpoint
+        if endpoint.paused {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "virtio-mem is paused",
+            ));
+        }
+        let Some(active) = endpoint
             .activation
             .as_mut()
             .filter(|activation| activation.started)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "virtio-mem is inactive"))?;
+        else {
+            if allow_inactive_empty && endpoint.inactive_empty {
+                return Ok(false);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "virtio-mem is inactive",
+            ));
+        };
         if active.pending.len() == CAPACITY {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -100,7 +145,7 @@ impl MemorySender {
             endpoint.activation = None;
             return Err(error);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn close(&self) {
@@ -150,7 +195,35 @@ impl MemoryRequests {
     }
 
     pub(crate) fn claim(&self) -> Option<MemoryRequest> {
-        lock(&self.0).activation.as_mut()?.pending.pop_front()
+        let mut endpoint = lock(&self.0);
+        let request = endpoint.activation.as_mut()?.pending.pop_front()?;
+        // Clear under the same lock as pop_front so a concurrent worker_stopped()
+        // cannot observe a stale inactive_empty = true while SetTarget is in flight.
+        if matches!(request, MemoryRequest::SetTarget { .. }) {
+            endpoint.inactive_empty = false;
+        }
+        Some(request)
+    }
+
+    pub(crate) fn set_inactive_empty(&self, empty: bool) {
+        lock(&self.0).inactive_empty = empty;
+    }
+
+    pub(crate) fn pause(&self) {
+        lock(&self.0).paused = true;
+    }
+
+    pub(crate) fn resume(&self) {
+        let mut endpoint = lock(&self.0);
+        endpoint.paused = false;
+        if let Some(active) = endpoint.activation.as_mut()
+            && active.started
+            && !active.pending.is_empty()
+            && let Err(error) = (&active.write).write_all(&[1])
+            && error.kind() != io::ErrorKind::WouldBlock
+        {
+            endpoint.activation = None;
+        }
     }
 }
 

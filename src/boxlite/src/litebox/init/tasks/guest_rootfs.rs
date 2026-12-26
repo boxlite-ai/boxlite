@@ -10,6 +10,7 @@ use crate::rootfs::guest::{GuestRootfs, GuestRootfsManager};
 use crate::runtime::constants::images;
 use crate::runtime::layout::BoxFilesystemLayout;
 use crate::runtime::rt_impl::SharedRuntimeImpl;
+use crate::vmm::VmmKind;
 use async_trait::async_trait;
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 
@@ -21,16 +22,21 @@ impl PipelineTask<InitCtx> for GuestRootfsTask {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
 
-        let (runtime, layout, reuse_rootfs) = {
+        let (runtime, layout, engine_kind, reuse_rootfs) = {
             let ctx = ctx.lock().await;
             let layout = ctx
                 .layout
                 .clone()
                 .ok_or_else(|| BoxliteError::Internal("filesystem task must run first".into()))?;
-            (ctx.runtime.clone(), layout, ctx.reuse_rootfs)
+            (
+                ctx.runtime.clone(),
+                layout,
+                ctx.config.engine_kind,
+                ctx.reuse_rootfs,
+            )
         };
 
-        let disk = run_guest_rootfs(&runtime, &layout, reuse_rootfs)
+        let disk = run_guest_rootfs(&runtime, &layout, engine_kind, reuse_rootfs)
             .await
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
@@ -45,33 +51,44 @@ impl PipelineTask<InitCtx> for GuestRootfsTask {
     }
 }
 
-/// Get or initialize bootstrap guest rootfs, then create/reuse per-box COW disk.
+/// Get or initialize bootstrap guest rootfs (ext4 for libkrun; native boots from
+/// its built-in initramfs and only cleans up legacy per-box overlays).
 async fn run_guest_rootfs(
     runtime: &SharedRuntimeImpl,
     layout: &BoxFilesystemLayout,
+    engine_kind: VmmKind,
     _reuse_rootfs: bool,
 ) -> BoxliteResult<Option<Disk>> {
-    // Initialize the shared minimal guest rootfs (the default boot rootfs).
-    let _ = runtime
-        .guest_rootfs
-        .get_or_try_init(|| async {
-            tracing::info!("Initializing minimal guest rootfs (first time only)");
+    match engine_kind {
+        VmmKind::Native => {
+            tracing::debug!(
+                "Skipping guest rootfs preparation for native engine (uses built-in initramfs)"
+            );
+        }
+        _ => {
+            // Initialize the shared minimal guest rootfs (the default boot rootfs).
+            let _ = runtime
+                .guest_rootfs
+                .get_or_try_init(|| async {
+                    tracing::info!("Initializing minimal guest rootfs (first time only)");
 
-            let runtime = runtime.clone();
-            let span = tracing::Span::current();
-            let guest_rootfs = tokio::task::spawn_blocking(move || {
-                span.in_scope(|| runtime.guest_rootfs_mgr.get_or_create_minimal())
-            })
-            .await
-            .map_err(|e| {
-                BoxliteError::Storage(format!("minimal rootfs init task failed: {e}"))
-            })??;
+                    let runtime = runtime.clone();
+                    let span = tracing::Span::current();
+                    let guest_rootfs = tokio::task::spawn_blocking(move || {
+                        span.in_scope(|| runtime.guest_rootfs_mgr.get_or_create_minimal())
+                    })
+                    .await
+                    .map_err(|e| {
+                        BoxliteError::Storage(format!("minimal rootfs init task failed: {e}"))
+                    })??;
 
-            tracing::info!("Minimal guest rootfs ready: {:?}", guest_rootfs.strategy);
+                    tracing::info!("Minimal guest rootfs ready: {:?}", guest_rootfs.strategy);
 
-            Ok::<_, BoxliteError>(guest_rootfs)
-        })
-        .await?;
+                    Ok::<_, BoxliteError>(guest_rootfs)
+                })
+                .await?;
+        }
+    }
 
     // The guest rootfs is now read-only (attached directly, no per-box COW
     // overlay). Remove any overlay left over from an older release.
@@ -189,5 +206,29 @@ mod tests {
         let layout = test_layout(dir.path());
 
         remove_legacy_guest_rootfs_overlay(&layout).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_engine_skips_runtime_guest_rootfs_and_cleans_legacy_overlay() {
+        use crate::runtime::{options::BoxliteOptions, rt_impl::RuntimeImpl};
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: dir.path().join("rt"),
+            ..Default::default()
+        })
+        .unwrap();
+        let layout = test_layout(&dir.path().join("box"));
+        let overlay = layout.guest_rootfs_disk_path();
+        std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
+        std::fs::write(&overlay, b"legacy overlay").unwrap();
+
+        let disk = run_guest_rootfs(&runtime, &layout, VmmKind::Native, false)
+            .await
+            .unwrap();
+
+        assert!(disk.is_none());
+        assert!(!overlay.exists());
+        assert!(runtime.guest_rootfs.get().is_none());
     }
 }

@@ -122,7 +122,7 @@ To test this PR's deployment program, dispatch the workflow with
 
 ## Runner convergence
 
-Runner hosts retain local box state and are protected against replacement. Existing GCP hosts keep their boot disk and disk attachments. Runner deployments update their startup script in place for the next boot.
+Runner hosts retain local box state and are protected against replacement. Existing GCP hosts keep their boot disk and disk attachments. Runner deployments update the startup script in place for the next boot when [both disk records verify](../docs/gcp/runners.md#data-disk).
 
 OS Config applies binary and unit-environment updates to running GCP hosts. AWS uses its own [Runner update procedure](../docs/aws/runners.md).
 
@@ -241,11 +241,11 @@ GCP workflow preflight rejects an API-only candidate that cannot read the instal
 New API secret references and a Runner release-to-build transition include their required read grants, even when absent from old state.
 Shared infrastructure changes require a full deployment; scoped updates skip the unrelated DNS/certificate preflight.
 
-On GCP, a Runner-only release validates the Runner manifest and archive digests. It publishes the existing canary and fleet assignments, then writes the same artifact into each VM's `metadata["startup-script"]`. The guest agent applies the running-service upgrade asynchronously. OS Config verifies the running executable even for a release with the same version and a matching disk record.
+On GCP, a Runner-only release validates the Runner manifest and archive digests. It publishes the existing canary and fleet assignments, then writes the same artifact into each verified VM's `metadata["startup-script"]`. The guest agent applies the running-service upgrade asynchronously. OS Config verifies the running executable even for a release with the same version and a matching disk record.
 
 When a boot script requests a release, the installer verifies the installed binary against its SHA-256-bound version receipt. A newer executable or one whose version cannot be verified stays in place while startup continues. Fresh hosts and verified forward upgrades install the selected release. Intentional downgrades use `runner:update --allow-downgrade`.
 
-A VM with the creation-time `metadataStartupScript` field is adopted automatically using its exact recorded script. The next update publishes the candidate script in place. A new VM receives the mutable key at creation, including its own registration token and disk settings.
+A VM with the creation-time `metadataStartupScript` field is adopted automatically using its exact recorded script. If either attachment list is missing or empty, the VM keeps its recorded script and any required artifact grant until both disk records verify. A new VM receives the mutable key at creation, including its own registration token and disk settings.
 
 API-only preserves the recorded grant and VM dependencies. During a GCS build-to-release switch, Runner-only and combined updates retain `RunnerArtifactsRead` through boot publication. A failed policy update stops boot publication.
 
@@ -263,7 +263,10 @@ API-only checks the API digest. A full deployment checks all images selected for
 For example, a full GCP `stage` deployment requires the Secret Server digest, which is absent from `v0.16.1`. The same version passes the API-only image check.
 On the dev/prod release path, API-only runs require a published release and can proceed without Runner attachments.
 For a commit, API-only runs verify and, when necessary, build the single API image shared by the API and CloudAppWorker.
-GCP dev Runner builds require verified OpenCode and Codex archives. The rollout waits for both agent policies alongside the Runner binary and other required policies.
+In every configured GCP stage, commit builds and non-manual Runner applies verify the pinned OpenCode and Codex archives in the stage bucket.
+A GHCR release skips the commit build, so the apply stages missing archives before updating OS Config.
+A cached Runner binary does not imply either agent is ready. Preview and API-only operations never publish archives.
+The conditional RunnerArtifactsRead grant remains while either policy can fetch from GCS, including after a release switch.
 
 For an intentional rollback, run `npm run runner:update -- --stage <stage> --version 1.2.1 --allow-downgrade` from `apps/infra`. Append `--confirm` for a protected stage. On GCP the operator needs the stage configuration, Pulumi passphrase and write access to its existing stack.
 
@@ -271,7 +274,7 @@ The command publishes the canary and then each zonal fleet policy. It waits for 
 
 Each manual batch retains the kernel pin and health port from its deployed binary policy. Pending stage configuration takes effect through a standard Runner deployment.
 
-When a batch retains `runner-opencode`, its policy still needs `RunnerArtifactsRead` to repair OpenCode from GCS. The command restores a missing grant with the policy. The release boot script fetches the Runner over HTTPS, so only the policy keeps that dependency.
+When a batch retains `runner-opencode` or `runner-codex`, it needs `RunnerArtifactsRead` to repair the managed release from GCS. The command restores a missing grant with the policy. The release boot script fetches the Runner over HTTPS, so only the policy keeps that dependency.
 
 The command confirms every host again after boot publication for explicit rollbacks and for releases that retain, restore or retire a GCS grant. Each batch needs a fresh assignment revision, and its hosts must finish any in-flight GCE startup script before checking the installed executable and release records. This covers an old script still waiting for APT when boot metadata changes.
 

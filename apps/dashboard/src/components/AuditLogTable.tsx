@@ -7,7 +7,7 @@
 import { AsciiButton } from '@/components/ascii'
 import { Pagination } from '@/components/Pagination'
 import { TableEmptyState } from '@/components/TableEmptyState'
-import { Skeleton } from '@/components/ui/skeleton'
+import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { cn, getRelativeTimeString } from '@/lib/utils'
@@ -109,7 +109,11 @@ export function AuditLogTable({
           </TableHeader>
           <TableBody>
             {loading ? (
-              <AuditLogTableSkeleton columns={columns} />
+              <TableRow>
+                <TableCell colSpan={columns.length}>
+                  <ResourceLoadingState title="Loading audit events…" />
+                </TableCell>
+              </TableRow>
             ) : table.getRowModel().rows?.length ? (
               table.getRowModel().rows.map((row) => (
                 <TableRow
@@ -155,35 +159,6 @@ export function AuditLogTable({
       />
       <AuditLogDetailsSheet log={selectedLog} onOpenChange={(open) => !open && setSelectedLog(null)} />
     </div>
-  )
-}
-
-function AuditLogTableSkeleton({ columns }: { columns: ColumnDef<AuditLog>[] }) {
-  return (
-    <>
-      {Array.from({ length: 25 }).map((_, rowIndex) => (
-        <TableRow key={rowIndex}>
-          {columns.map((column, columnIndex) => (
-            <TableCell
-              key={`${rowIndex}-${column.id ?? columnIndex}`}
-              style={{
-                minWidth: column.size,
-                maxWidth: column.size,
-              }}
-            >
-              {columnIndex === 0 || columnIndex === 3 || columnIndex === 4 ? (
-                <div className="space-y-1">
-                  <Skeleton className="h-4 w-24" />
-                  <Skeleton className="h-4 w-32" />
-                </div>
-              ) : (
-                <Skeleton className="h-4 w-32" />
-              )}
-            </TableCell>
-          ))}
-        </TableRow>
-      ))}
-    </>
   )
 }
 

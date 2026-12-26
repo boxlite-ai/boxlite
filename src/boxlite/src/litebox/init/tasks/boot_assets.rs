@@ -38,17 +38,25 @@ impl PipelineTask<InitCtx> for BootAssetsTask {
 
         let kernel = match configured {
             None => None,
-            Some(configured) => Some(
-                tokio::task::spawn_blocking(move || {
-                    let store = BootAssetStore::new(layout);
-                    store.prepare(&configured)
-                })
-                .await
-                .map_err(|error| {
-                    BoxliteError::Internal(format!("boot assets task panicked: {error}"))
-                })?
-                .inspect_err(|error| log_task_error(&box_id, task_name, error))?,
-            ),
+            Some(configured) => {
+                // Hold `InitCtx` across the blocking write so direct cancellation
+                // cannot drop `CleanupGuard` and release `op_lock` while boot
+                // assets are still being written or pruned.
+                let ctx_guard = std::sync::Arc::clone(&ctx);
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        let store = BootAssetStore::new(layout);
+                        let result = store.prepare(&configured);
+                        drop(ctx_guard);
+                        result
+                    })
+                    .await
+                    .map_err(|error| {
+                        BoxliteError::Internal(format!("boot assets task panicked: {error}"))
+                    })?
+                    .inspect_err(|error| log_task_error(&box_id, task_name, error))?,
+                )
+            }
         };
 
         ctx.lock().await.boot_assets = Some(PreparedBootAssets { kernel });
@@ -574,5 +582,133 @@ mod tests {
     fn generation_name_rejects_path_traversal() {
         assert!(validate_generation_name("../outside").is_err());
         assert!(validate_generation_name("valid_123-name").is_ok());
+    }
+
+    #[test]
+    fn cancelled_boot_assets_task_retains_init_ctx_and_op_lock_until_blocking_write_finishes() {
+        use std::future::Future;
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Waker};
+        use std::time::Duration;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let (_temp, layout, configured, _kernel, _initramfs) = fixture();
+            let home = tempfile::tempdir().unwrap();
+            let runtime = crate::runtime::rt_impl::RuntimeImpl::new_for_test(
+                crate::runtime::options::BoxliteOptions {
+                    home_dir: home.path().into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            let id = crate::runtime::id::BoxIDMint::mint();
+            let mut options = crate::runtime::options::BoxOptions::default();
+            options.advanced.kernel = Some(configured);
+            let config = crate::litebox::config::BoxConfig {
+                id: id.clone(),
+                name: None,
+                created_at: chrono::Utc::now(),
+                container: crate::litebox::config::ContainerRuntimeConfig {
+                    id: crate::runtime::types::ContainerID::new(),
+                },
+                options,
+                engine_kind: crate::vmm::VmmKind::Libkrun,
+                box_home: layout.root().to_path_buf(),
+            };
+            let mut state = crate::runtime::types::BoxState::new();
+            let lock_id = runtime.lock_manager.allocate().unwrap();
+            state.set_lock_id(lock_id);
+            runtime.box_manager.add_box(&config, &state).unwrap();
+
+            let locker = runtime.lock_manager.retrieve(lock_id).unwrap();
+            let op_lock = crate::lock::OwnedLockGuard::new_async(Arc::clone(&locker)).await;
+
+            let mut ctx = crate::litebox::init::types::InitPipelineContext::new(
+                config,
+                runtime.clone(),
+                false,
+                false,
+                None,
+            );
+            ctx.layout = Some(layout.clone());
+            ctx.guard.set_operation_lock(op_lock);
+            let ctx = Arc::new(tokio::sync::Mutex::new(ctx));
+            let ctx_weak = Arc::downgrade(&ctx);
+
+            // Occupy the single blocking worker so BootAssetsTask's write is
+            // queued in-flight when we cancel its future.
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            });
+            started_rx.await.unwrap();
+
+            let mut task_fut = Box::pin(Box::new(BootAssetsTask).run(Arc::clone(&ctx)));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                matches!(task_fut.as_mut().poll(&mut cx), Poll::Pending),
+                "BootAssetsTask should park waiting for spawn_blocking"
+            );
+
+            // Cancel the task and drop the caller's ctx handle while the
+            // blocking boot-assets write is still pending.
+            drop(task_fut);
+            drop(ctx);
+
+            assert_eq!(
+                ctx_weak.strong_count(),
+                1,
+                "in-flight boot_assets spawn_blocking must retain InitCtx (and CleanupGuard/op_lock) until write completes"
+            );
+            assert!(
+                crate::lock::LockGuard::try_new(locker.as_ref()).is_none(),
+                "op_lock must remain held while boot_assets write is in-flight"
+            );
+            assert!(
+                !layout.boot_dir().join(MANIFEST_FILE).exists(),
+                "boot assets manifest should not exist before blocker releases"
+            );
+
+            // Release the blocking worker and confirm the write completes
+            // before CleanupGuard drops and releases op_lock.
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let unlocked = crate::lock::LockGuard::try_new(locker.as_ref()).is_some();
+                let failed = runtime
+                    .box_manager
+                    .update_box(&id)
+                    .is_ok_and(|s| s.status == crate::litebox::BoxStatus::Failed);
+                if unlocked && failed {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for rollback after boot_assets write finished"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            assert!(
+                layout.boot_dir().join(MANIFEST_FILE).is_file(),
+                "boot_assets write should have finished before op_lock released"
+            );
+            assert_eq!(ctx_weak.strong_count(), 0);
+            assert_eq!(
+                runtime.box_manager.update_box(&id).unwrap().status,
+                crate::litebox::BoxStatus::Failed
+            );
+        });
     }
 }

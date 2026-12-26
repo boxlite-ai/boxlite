@@ -108,11 +108,26 @@ Standalone dev/stage apply results go to dev Slack. Release and prod apply resul
 
 ### Caller attribution
 
-Automation callers may supply the optional string inputs `requested_by` (a public GitHub username) and
-`request_id` (an opaque operation ID). When both are present, the run title appends
-` · @<public-login> · <opaque-operation-id>`. Omitting either preserves the native run title.
-These fields provide display and correlation metadata; they do not grant reviewer authority.
-Keep email addresses and credentials out of both inputs. Existing `apply`, `confirm` and Environment approval requirements still apply.
+Leave `requested_by` blank on the manual dispatch form. Backoffice can send this optional
+string through the same workflow dispatch API. Supply only a public username without `@`.
+Validate it before dispatch because GitHub renders the title before any job runs.
+Use 1–39 ASCII letters, digits, dots, underscores, plus signs or hyphens, starting with a
+letter or digit. Omit the input if no public username is available. Never send email
+addresses, credentials or internal identifiers.
+
+Slack approval and result messages show the complete GitHub title in **Run**.
+For a dev deployment of `#123`, the initial GitHub actor determines which name appears.
+
+| Initial actor | `requested_by` | GitHub title and Slack Run | Slack actor field |
+| --- | --- | --- | --- |
+| `boxlite-backoffice-deployments[bot]` | `demo` | `deploy dev · #123 · api · @demo` | **Backoffice actor** with `demo` |
+| Same App | Omitted or empty | `deploy dev · #123 · api` | **GitHub actor** with the App login |
+| Any other account | Any value | `deploy dev · #123 · api` | **GitHub actor** with the account login |
+
+Previews use the same suffix rule. Reusable release jobs keep the caller's title and actor.
+Notification summaries stay unchanged.
+Attribution is plain text. It grants no permissions and leaves `apply`, `confirm` and
+Environment approvals unchanged.
 
 ## Retained legacy AWS deployment
 

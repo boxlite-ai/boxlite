@@ -204,6 +204,7 @@ fn apply_mount(root: &OwnedFd, spec: &MountSpec) -> io::Result<()> {
     let is_bind = spec.kind.is_none();
     let directory = !is_bind || spec.source.metadata()?.is_dir();
     let target = scoped(root, &spec.destination, Some(directory))?;
+    let mut mounted = None;
     if is_bind {
         let bind_flags = opts.flags & (MsFlags::MS_BIND | MsFlags::MS_REC);
         if !bind_flags.contains(MsFlags::MS_BIND) {
@@ -219,13 +220,16 @@ fn apply_mount(root: &OwnedFd, spec: &MountSpec) -> io::Result<()> {
             bind_flags,
             None,
         )?;
-        let mounted = scoped(root, &spec.destination, None)?;
         let attrs = opts.flags - bind_flags;
-        if !attrs.is_empty() {
-            remount(&proc_path(&mounted), attrs)?;
-        }
-        if opts.recursive_readonly {
-            recursive_readonly(&mounted)?;
+        if !attrs.is_empty() || opts.recursive_readonly || !opts.propagation.is_empty() {
+            let fd = scoped(root, &spec.destination, None)?;
+            if !attrs.is_empty() {
+                remount(&proc_path(&fd), attrs)?;
+            }
+            if opts.recursive_readonly {
+                recursive_readonly(&fd)?;
+            }
+            mounted = Some(fd);
         }
     } else {
         let data = opts.data.join(",");
@@ -238,8 +242,11 @@ fn apply_mount(root: &OwnedFd, spec: &MountSpec) -> io::Result<()> {
         )?;
     }
     if !opts.propagation.is_empty() {
-        let mounted = scoped(root, &spec.destination, None)?;
-        mount_fs(None, &proc_path(&mounted), None, opts.propagation, None)?;
+        let fd = match mounted {
+            Some(fd) => fd,
+            None => scoped(root, &spec.destination, None)?,
+        };
+        mount_fs(None, &proc_path(&fd), None, opts.propagation, None)?;
     }
     Ok(())
 }

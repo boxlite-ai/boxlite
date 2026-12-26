@@ -1,0 +1,54 @@
+/* Streamdown draws code and tables as a frame inside a frame. The Console uses one rounded border.
+   Hooks are the data-streamdown attributes of streamdown 2.8. */
+.agent-markdown :is([data-streamdown='code-block'], [data-streamdown='table-wrapper']) {
+  gap: 0;
+  margin-block: 0.75rem;
+  overflow: hidden;
+  padding: 0;
+  @apply rounded-control border border-border bg-background;
+}
+/* Streamdown gives code outside the view a guessed height, so the conversation jumps as it comes into view. */
+.agent-markdown [data-streamdown='code-block'] {
+  contain-intrinsic-size: none !important;
+  content-visibility: visible !important;
+}
+.agent-markdown [data-streamdown='code-block-header'] {
+  @apply border-b border-border px-3;
+}
+.agent-markdown [data-streamdown='code-block-header'] > span {
+  margin: 0;
+}
+.agent-markdown [data-streamdown='code-block-actions'] {
+  @apply border-0 bg-transparent p-0;
+}
+.agent-markdown div:has(> [data-streamdown='code-block-actions']) {
+  top: 0;
+  right: 0.375rem;
+  height: 2rem;
+}
+.agent-markdown [data-streamdown='code-block-body'] {
+  @apply rounded-none border-0 p-3 text-meta;
+}
+/* Long lines wrap, so there is no sideways scroll area that a keyboard cannot reach. */
+.agent-markdown [data-streamdown='code-block-body'] :is(pre, code) {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.agent-markdown [data-streamdown='table-wrapper'] > div {
+  @apply rounded-none border-0;
+}
+.agent-markdown [data-streamdown='table-wrapper'] :is(th, td) {
+  overflow-wrap: break-word;
+  white-space: normal;
+  @apply px-3 py-2 text-left align-top text-body;
+}
+.agent-markdown :is(ul, ol) {
+  list-style-position: outside;
+  padding-left: 1.5rem;
+}
+.agent-markdown li > :is(ul, ol) {
+  margin-block: 0.25rem;
+}
+.agent-markdown > :first-child > :first-child {
+  margin-top: 0;
+}

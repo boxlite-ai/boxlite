@@ -15,6 +15,7 @@ import { Dialog, DialogDescription, DialogTitle, DialogTrigger } from '@/compone
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Switch } from '@/components/ui/switch'
 import { BoxPriceSummary } from './BoxPriceSummary'
+import { BoxSecrets, useBoxSecrets } from './BoxSecrets'
 import { RoutePath } from '@/enums/RoutePath'
 import { useCreateBoxMutation } from '@/hooks/mutations/useCreateBoxMutation'
 import { useConfig } from '@/hooks/useConfig'
@@ -72,24 +73,25 @@ export function resolvePerBoxLimits(org: OrgPerBoxLimits | null | undefined) {
 // never visually holds an over-limit value), and blur/Enter normalizes an empty
 // or shortened entry (parseInt("") → NaN → min).
 function Stepper({
+  resource,
   value,
   onChange,
   min = 1,
   max,
   onExceed,
   fractional = false,
-  wholeMiB = false,
   onValidityChange,
 }: {
+  resource: string
   value: number
   onChange: (v: number) => void
   min?: number
   max?: number
   onExceed?: () => void
-  wholeMiB?: boolean
   fractional?: boolean
   onValidityChange?: (valid: boolean) => void
 }) {
+  const wholeMiB = resource === 'Memory'
   const [invalid, setInvalid] = useState(false)
   const [text, setText] = useState(String(value))
   useEffect(() => {
@@ -167,6 +169,7 @@ function Stepper({
         −
       </button>
       <input
+        data-replay-field={resource}
         value={text}
         inputMode={fractional ? 'decimal' : 'numeric'}
         aria-invalid={invalid}
@@ -224,17 +227,17 @@ function ResourceField({
 }) {
   return (
     <div className="flex flex-col gap-[9px]">
-      <div className="font-sans text-label uppercase tracking-[1px]">
+      <div className="font-sans text-label uppercase tracking-[1px]" data-replay-label={label}>
         {label} <span className="normal-case tracking-normal text-muted-foreground">({unit})</span>
       </div>
       <Stepper
+        resource={label}
         value={value}
         onChange={onChange}
         min={fractional ? 0.125 : 1}
         max={max}
         onExceed={onExceed}
         fractional={fractional}
-        wholeMiB={label === 'Memory'}
         onValidityChange={onValidityChange}
       />
       {estimate && <span className="font-mono text-meta text-muted-foreground">{estimate} / hr</span>}
@@ -393,12 +396,16 @@ function SelectField({
   }
 
   if (customOpen) {
+    const unitLabel = DURATION_UNITS.find((u) => u.id === customUnit)?.label
     return (
       <div className="flex items-center justify-between gap-3">
-        <span className="font-sans text-meta font-medium">{label}</span>
+        <span className="font-sans text-meta font-medium" data-replay-label={label}>
+          {label}
+        </span>
         <div className="flex items-stretch">
           <input
             autoFocus
+            data-replay-field="duration"
             value={customText}
             inputMode="numeric"
             aria-label={ariaLabel}
@@ -414,13 +421,14 @@ function SelectField({
               aria-label={`${ariaLabel} unit`}
               className="flex min-w-[64px] items-center justify-between gap-1 border border-l-0 border-border bg-card px-[9px] py-[7px] font-mono text-meta text-muted-foreground outline-none data-[state=open]:border-brand"
             >
-              <span>{DURATION_UNITS.find((u) => u.id === customUnit)?.label}</span>
+              <span data-replay-label={unitLabel}>{unitLabel}</span>
               <ChevronDown className="size-3 shrink-0" />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="font-mono text-meta">
               {DURATION_UNITS.map((u) => (
                 <DropdownMenuItem
                   key={u.id}
+                  data-replay-label={u.label}
                   className={cn('cursor-pointer', u.id === customUnit && 'text-brand')}
                   onClick={() => {
                     setCustomUnit(u.id)
@@ -439,19 +447,22 @@ function SelectField({
 
   return (
     <div className="flex items-center justify-between gap-3">
-      <span className="font-sans text-meta font-medium">{label}</span>
+      <span className="font-sans text-meta font-medium" data-replay-label={label}>
+        {label}
+      </span>
       <DropdownMenu>
         <DropdownMenuTrigger
           aria-label={ariaLabel}
           className="flex min-w-[104px] items-center justify-between gap-2 border border-border bg-card px-[11px] py-[7px] font-mono text-meta text-foreground outline-none data-[state=open]:border-brand"
         >
-          <span>{current?.label ?? formatLifecycleSeconds(value)}</span>
+          <span data-replay-label={current?.label}>{current?.label ?? formatLifecycleSeconds(value)}</span>
           <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="font-mono text-meta">
           {options.map((o) => (
             <DropdownMenuItem
               key={o.seconds}
+              data-replay-label={o.label}
               className={cn('cursor-pointer', o.seconds === value && 'text-brand')}
               onClick={() => onChange(o.seconds)}
             >
@@ -588,6 +599,7 @@ export const CreateBoxDialog = ({
     if (open && selectedOrganization?.id) void refreshLimits({ cancelRefetch: false })
   }, [open, selectedOrganization?.id, refreshLimits])
   const createBoxMutation = useCreateBoxMutation()
+  const secrets = useBoxSecrets(open)
   const { data: availableVolumes = [] } = useVolumesQuery()
   const { data: catalogImages = [] } = useImagesQuery()
 
@@ -813,6 +825,7 @@ export const CreateBoxDialog = ({
         autoDelete,
         autoResume,
         volumes: mounts.length ? mounts : undefined,
+        secretNames: secrets.items.map((item) => item.name),
       })
       onCreated?.(box)
       toast.success('Box created')
@@ -834,7 +847,7 @@ export const CreateBoxDialog = ({
 
       <DialogContent className={cn('sm:max-w-[760px]', className)}>
         <DialogHeader>
-          <DialogTitle>New Box</DialogTitle>
+          <DialogTitle data-replay-label="New Box">New Box</DialogTitle>
           <DialogDescription className="sr-only">Create a Box for your agent.</DialogDescription>
         </DialogHeader>
 
@@ -935,6 +948,7 @@ export const CreateBoxDialog = ({
                 <div className="form-field-label mb-0">Size</div>
                 <AsciiButton
                   aria-label="Larger or custom box"
+                  data-replay-label="Larger or custom box"
                   aria-pressed={sizePreset === 'custom'}
                   variant="secondary"
                   className={sizePreset === 'custom' ? 'border-foreground bg-secondary' : undefined}
@@ -977,7 +991,9 @@ export const CreateBoxDialog = ({
                       )}
                     >
                       <span className="mb-1 flex items-center justify-between gap-2">
-                        <span className="text-body font-medium">{p.label}</span>
+                        <span className="text-body font-medium" data-replay-label={p.label}>
+                          {p.label}
+                        </span>
                         <svg
                           aria-hidden="true"
                           viewBox="0 0 32 32"
@@ -1074,6 +1090,8 @@ export const CreateBoxDialog = ({
               </div>
             )}
           </fieldset>
+
+          <BoxSecrets key={JSON.stringify([secrets.org, secrets.write])} selection={secrets} />
 
           {/* volumes — the only moment a box and a volume can be connected:
               there is no attach/detach endpoint, so a running box can never
@@ -1240,6 +1258,7 @@ export const CreateBoxDialog = ({
             className="h-11 sm:h-9"
             type="button"
             data-console-action="create_box"
+            data-replay-label="Create Box"
             onClick={handleCreate}
             disabled={
               submitting ||

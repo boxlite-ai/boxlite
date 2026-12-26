@@ -18,12 +18,17 @@ use tokio_tungstenite::tungstenite::{
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 use super::{AgentEvent, invalid, protocol};
+use crate::agents::items::invalid_page_token;
 use crate::litebox::{BoxCommand, NetworkHandle, TunnelOptions};
 use crate::runtime::backend::{BoxBackend, BoxNetworkBackend};
 use crate::{BoxliteError, BoxliteResult};
 
 const PORT: u16 = 47098;
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// A history read may be slow without retiring the connection others share.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// A whole-thread read has no size bound of its own, so it gets longer.
+const WHOLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const LIMIT: usize = 64;
 const RECENT_COMPLETIONS: usize = 64;
 const MAX_MESSAGE_BYTES: usize = 64 << 20;
@@ -81,8 +86,14 @@ impl Client {
     ) -> BoxliteResult<Self> {
         let lease = super::permit()?;
         timeout(TIMEOUT, async {
-            let command = BoxCommand::new("sh")
-                .args(["-c", r#"cat "${CODEX_HOME:-$HOME/.codex}/boxlite.token""#]);
+            let command = BoxCommand::new("sh").args([
+                "-c",
+                concat!(
+                    include_str!("../home.sh"),
+                    "\n",
+                    r#"cat "${CODEX_HOME:-${HOME:?missing HOME}/.codex}/boxlite.token""#
+                ),
+            ]);
             let mut execution = backend.exec(command).await?;
             let mut output = execution
                 .stdout()
@@ -184,7 +195,36 @@ impl Client {
             .ok_or_else(disconnected)
     }
 
-    pub(super) async fn call(&self, method: &'static str, params: Value) -> BoxliteResult<Value> {
+    /// Call a read-only method. A timeout fails this call alone: nothing it
+    /// did needs settling, so the connection and its event streams stay open.
+    pub(super) async fn read(&self, method: &'static str, params: Value) -> BoxliteResult<Value> {
+        self.read_within(READ_TIMEOUT, method, params).await
+    }
+
+    /// Read a thread with all its turns, for one Codex cannot page.
+    pub(super) async fn read_whole_thread(&self, thread: &str) -> BoxliteResult<Value> {
+        let params = json!({"threadId":thread,"includeTurns":true});
+        self.read_within(WHOLE_READ_TIMEOUT, "thread/read", params)
+            .await
+    }
+
+    async fn read_within(
+        &self,
+        limit: Duration,
+        method: &'static str,
+        params: Value,
+    ) -> BoxliteResult<Value> {
+        match timeout(limit, self.submit(method, params)?).await {
+            Ok(reply) => reply.map_err(|_| disconnected())?,
+            Err(_) => Err(invalid(&format!("{method}: timed out"))),
+        }
+    }
+
+    fn submit(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> BoxliteResult<oneshot::Receiver<BoxliteResult<Value>>> {
         let (reply, rx) = oneshot::channel();
         self.requests
             .try_send(Request {
@@ -196,7 +236,11 @@ impl Client {
                 mpsc::error::TrySendError::Full(_) => exhausted(),
                 mpsc::error::TrySendError::Closed(_) => disconnected(),
             })?;
-        match timeout(TIMEOUT, rx).await {
+        Ok(rx)
+    }
+
+    pub(super) async fn call(&self, method: &'static str, params: Value) -> BoxliteResult<Value> {
+        match timeout(TIMEOUT, self.submit(method, params)?).await {
             Ok(reply) => reply.map_err(|_| disconnected())?,
             Err(_) => {
                 // Retire the socket before another Get can reuse it. A dispatched
@@ -319,6 +363,11 @@ fn response(method: &str, mut message: Value) -> BoxliteResult<Value> {
     if let Some(result) = message.get_mut("result") {
         return Ok(result.take());
     }
+    // Codex refuses paged history for a legacy thread or one not indexed yet.
+    // Callers fall back on `Unsupported`; a lost connection is a different error.
+    if matches!(method, "thread/turns/list" | "thread/items/list") {
+        return super::unsupported(super::ADAPTER, "paged history for this thread");
+    }
     let error = &message["error"];
     let reason = error["message"]
         .as_str()
@@ -338,6 +387,9 @@ fn response(method: &str, mut message: Value) -> BoxliteResult<Value> {
         return Err(BoxliteError::NotFound(
             "Codex thread not found in this Box".into(),
         ));
+    }
+    if method == "thread/list" && reason.starts_with("invalid cursor") {
+        return Err(invalid_page_token());
     }
     let detail = if reason.contains("unauthorized")
         || reason.contains("api key")

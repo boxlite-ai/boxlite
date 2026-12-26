@@ -29,34 +29,37 @@ func (p *Proxy) hasBoxAccess(ctx context.Context, boxId string, authToken string
 
 	_, res, err := apiClient.PreviewAPI.HasBoxAccess(ctx, boxId).Execute()
 	if res != nil {
-		switch res.StatusCode {
-		case http.StatusOK:
+		if res.StatusCode == http.StatusOK {
 			// The status is the authorization decision. The API may send its
 			// successful boolean as plain text.
 			return nil, nil
-		case http.StatusUnauthorized:
-			return proxyFailure(http.StatusUnauthorized, "invalid platform credential"), nil
-		case http.StatusForbidden:
-			return proxyFailure(http.StatusForbidden, "box access denied"), nil
-		case http.StatusNotFound:
-			return proxyFailure(http.StatusNotFound, "box not found"), nil
 		}
 		if cacheableRefusal(res.StatusCode) {
-			if res.StatusCode == http.StatusBadRequest {
-				return proxyFailure(http.StatusBadRequest, "invalid authorization request"), nil
-			}
-			return proxyFailure(http.StatusUnauthorized, "invalid platform credential"), nil
+			return credentialRefusal(res.StatusCode), nil
 		}
 	}
 	failure := common_errors.ConvertOpenAPIError(err)
 	if failure == nil {
 		// A 2xx that carries no decision refuses the credential, as a 401 does.
-		return proxyFailure(http.StatusUnauthorized, "invalid platform credential"), nil
+		return credentialRefusal(http.StatusUnauthorized), nil
 	}
 	if common_errors.IsRetryableOpenAPIError(failure) {
 		return nil, failure
 	}
 	return nil, &utils.NonRetryableError{Err: failure}
+}
+
+func credentialRefusal(status int) *common_errors.CustomError {
+	switch status {
+	case http.StatusBadRequest:
+		return proxyFailure(status, "invalid authorization request")
+	case http.StatusForbidden:
+		return proxyFailure(status, "box access denied")
+	case http.StatusNotFound:
+		return proxyFailure(status, "box not found")
+	default:
+		return proxyFailure(http.StatusUnauthorized, "invalid platform credential")
+	}
 }
 
 type clientIPContextKey struct{}

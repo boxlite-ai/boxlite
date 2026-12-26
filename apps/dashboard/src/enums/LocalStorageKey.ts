@@ -9,5 +9,6 @@ export enum LocalStorageKey {
   OnboardingProgressPrefix = 'OnboardingProgress_',
   WelcomePrefix = 'Welcome_',
   AnnouncementBannerDismissed = 'AnnouncementBannerDismissed',
+  AgentLinksPrefix = 'AgentLinks_',
   BoxTableColumnVisibility = 'BoxTableColumnVisibilityV2',
 }

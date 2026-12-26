@@ -27,8 +27,10 @@ func TestStartupRecoveryListsAllJobs(t *testing.T) {
 		name                 string
 		failPage             int
 		expireAfterFirstPage bool
+		unsupportedMigration bool
 	}{
 		{name: "all active"},
+		{name: "skip migration on replacement worker", unsupportedMigration: true},
 		{name: "first page unavailable", failPage: 1},
 		{name: "second page unavailable", failPage: 2},
 		{name: "first job expires after first page", expireAfterFirstPage: true},
@@ -41,6 +43,9 @@ func TestStartupRecoveryListsAllJobs(t *testing.T) {
 				job := apiclient.NewJob(id, apiclient.JOBTYPE_CREATE_BOX, apiclient.JOBSTATUS_IN_PROGRESS, "BOX", id, "2026-01-01T00:00:00Z")
 				job.SetPayload(fmt.Sprintf(`{"id":%q}`, id))
 				jobs = append(jobs, *job)
+			}
+			if tc.unsupportedMigration {
+				jobs[0].Type = apiclient.JOBTYPE_ROLLBACK_IMPORT_BOX
 			}
 			var mu sync.Mutex
 			pageCalls, reports := map[int]int{}, map[string]int{}
@@ -143,7 +148,7 @@ func TestStartupRecoveryListsAllJobs(t *testing.T) {
 
 			seen := make(map[string]bool, count)
 			expected := count
-			if tc.expireAfterFirstPage {
+			if tc.expireAfterFirstPage || tc.unsupportedMigration {
 				expected--
 			}
 			for range expected {
@@ -166,7 +171,7 @@ func TestStartupRecoveryListsAllJobs(t *testing.T) {
 			defer mu.Unlock()
 			for _, job := range jobs {
 				want := 1
-				if tc.expireAfterFirstPage && job.Id == jobs[0].Id {
+				if (tc.expireAfterFirstPage || tc.unsupportedMigration) && job.Id == jobs[0].Id {
 					want = 0
 				}
 				if reports[job.Id] != want {

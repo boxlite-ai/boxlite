@@ -46,7 +46,7 @@ func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 		// Policy sees the pre-NAT destination, matching the TCP path
 		// (resolveTCPDestination, forked_tcp.go:83). Upstream applies NAT
 		// itself once the datagram is allowed through.
-		if !udpDestinationAllowed(id.LocalAddress, filter) {
+		if !udpDestinationAllowed(id.LocalAddress, id.LocalPort, filter) {
 			blocked.note(id.LocalAddress, id.LocalPort)
 			// Consumed: a silent drop. Returning false would make gVisor
 			// emit ICMP port-unreachable, handing the guest a probe oracle.
@@ -63,14 +63,15 @@ func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 // to peek at — so an allowlist holding only hostnames denies all UDP egress.
 // A guest must not be able to sidestep a hostname rule by addressing an
 // allowed name's current IP directly.
-func udpDestinationAllowed(dest tcpip.Address, filter *AllowNetFilter) bool {
+func udpDestinationAllowed(dest tcpip.Address, port uint16, filter *AllowNetFilter) bool {
 	// Link-local stays denied even when ec2MetadataAccess is on: IMDS speaks
 	// HTTP over TCP, so opening UDP to 169.254.0.0/16 would only add egress.
 	if linkLocalSubnet.Contains(dest) || dest == header.IPv4Broadcast {
 		return false
 	}
 	addr4 := dest.As4()
-	return filter.MatchesIP(net.IP(addr4[:]))
+	ip := net.IP(addr4[:])
+	return !filter.requiresName(port) && !filter.deniesAddress(ip, port) && filter.admitsAddress(ip, port)
 }
 
 // maxLoggedDestinations bounds the distinct destinations that earn their own
@@ -90,6 +91,7 @@ type udpDestination struct {
 // one per order-of-magnitude of total drops.
 type blockedDestinationLog struct {
 	mu            sync.Mutex
+	logger        *logrus.Logger
 	seen          map[udpDestination]bool
 	dropped       uint64
 	nextMilestone uint64
@@ -97,6 +99,7 @@ type blockedDestinationLog struct {
 
 func newBlockedDestinationLog() *blockedDestinationLog {
 	return &blockedDestinationLog{
+		logger:        logrus.StandardLogger(),
 		seen:          make(map[udpDestination]bool),
 		nextMilestone: 1,
 	}
@@ -123,7 +126,7 @@ func (b *blockedDestinationLog) note(addr tcpip.Address, port uint16) {
 		return
 	}
 
-	logrus.WithFields(logrus.Fields{
+	b.logger.WithFields(logrus.Fields{
 		"dst_ip":        addr,
 		"dst_port":      port,
 		"dropped_total": b.dropped,

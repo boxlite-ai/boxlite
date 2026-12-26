@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { data, Evaluator, Lexer, Parser } from '@actions/expressions'
 import { load } from 'js-yaml'
 import { runnerArtifactFor } from '../mdeploy/stack/runner-binary.ts'
 import { ReleasePipeline, releaseAssets, releaseReport, sendSlack, slackWebhook } from './release-pipeline.mjs'
@@ -123,6 +124,146 @@ const cliHarness = (t) => {
     }
   }
 }
+
+const deploy = load(readFileSync(new URL('.github/workflows/mdeploy-all.yml', root), 'utf8'))
+
+function deploymentExpressions(context, cancelled = false) {
+  const values = JSON.parse(JSON.stringify(context), data.reviver)
+  const functions = ['always', 'cancelled'].map(name => ({
+    name, minArgs: 0, maxArgs: 0, call: () => new data.BooleanData(name === 'always' || cancelled),
+  }))
+  const extensions = new Map(functions.map(fn => [fn.name, fn]))
+  const evaluate = source => {
+    const tokens = new Lexer(source.replace(/^\$\{\{\s*|\s*\}\}$/g, '')).lex().tokens
+    const ast = new Parser(tokens, Object.keys(context), functions).parse()
+    return new Evaluator(ast, values, extensions).evaluate()
+  }
+  return {
+    enabled: condition => !condition || evaluate(condition).value,
+    render: value => value.replace(/\$\{\{(.*?)\}\}/gs, (_, source) => evaluate(source).coerceString()),
+  }
+}
+
+function* deploymentCommands({ render, enabled }) {
+  for (const job of [deploy.jobs.resolve, deploy.jobs['notify-deploy'], deploy.jobs.result]) {
+    if (!enabled(job.if)) continue
+    for (const step of job.steps) {
+      const command = /^node apps\/infra\/scripts\/release-pipeline\.mjs (approval|result)$/.exec(step.run)?.[1]
+      if (!command || !enabled(step.if)) continue
+      const entries = Object.entries({ ...job.env, ...step.env })
+      yield { command, env: Object.fromEntries(entries.map(([key, value]) => [key, render(value)])) }
+    }
+  }
+}
+
+test('Backoffice attribution takes one optional dispatch input and leaves reusable calls alone', () => {
+  const inputs = deploy.on.workflow_dispatch.inputs
+  assert.deepEqual(Object.keys(inputs).sort(), ['apply', 'components', 'confirm', 'ref', 'requested_by', 'stage'])
+  assert.equal(inputs.requested_by.required, false)
+  assert.equal(inputs.requested_by.type, 'string')
+  assert.match(inputs.requested_by.description, /manual.*blank|blank.*manual/i)
+  assert.equal(deploy.on.workflow_call.inputs.requested_by, undefined)
+})
+
+test('Backoffice titles identify only a named App, including previews', () => {
+  const app = 'boxlite-backoffice-deployments[bot]'
+  for (const [actor, requested_by, suffix] of [
+    [app, 'demo', ' · @demo'], [app, 'test.user-1', ' · @test.user-1'],
+    [app, undefined, ''], [app, '', ''], [app, ' ', ''], [app, '@demo', ''],
+    [app, 'demo@example.invalid', ''], [app, 'demo\nextra', ''], [app, '<!channel>', ''],
+    ['manual-user', 'demo', ''], ['boxlite-backoffice-deployments-v2[bot]', 'demo', ''],
+  ]) {
+    for (const apply of [true, false]) {
+      const inputs = { stage: 'dev', components: 'api', ref: '#123', apply, requested_by }
+      const { render } = deploymentExpressions({ github: { actor }, inputs })
+      assert.equal(render(deploy['run-name']), (apply ? 'deploy' : 'preview') + ' dev · #123 · api' + suffix)
+    }
+  }
+})
+
+test('Backoffice approval and result steps send the GitHub title and a single plain-text actor', t => {
+  const cli = cliHarness(t)
+  const app = 'boxlite-backoffice-deployments[bot]'
+  const release = load(readFileSync(new URL('.github/workflows/mbuild-release.yml', root), 'utf8'))
+  const commit = ['Commit preparation approval', 'Commit deployment approval', 'Deployment result']
+  const published = ['Release deployment approval', 'Deployment result']
+  const named = 'Backoffice actor\ndemo'
+  const native = 'GitHub actor\n' + app
+  for (const [stage, actor, requested_by, expectedActor, phases, options = {}] of [
+    ['dev', app, 'demo', named, commit],
+    ['dev', app, 'demo', named, commit, { failure: true }],
+    ['dev', app, 'demo', named, published, { version: tag }],
+    ['prod', app, 'demo', named, published, { version: tag, failure: true }],
+    ['stage', app, 'demo', named, ['Deployment result']],
+    ['dev', app, undefined, native, commit],
+    ['dev', app, '', native, commit],
+    ['dev', app, '@demo', native, commit],
+    ['dev', app, 'demo\nextra', native, commit],
+    ['dev', app, 'demo@example.invalid', native, commit],
+    ['dev', app, '<!channel>', native, commit],
+    ['dev', 'manual-user', 'demo', 'GitHub actor\nmanual-user', commit],
+    ['dev', 'other[bot]', 'demo', 'GitHub actor\nother[bot]', commit],
+    ['dev', app, 'demo', named, [], { preview: true }],
+    ['dev', app, 'demo', named, commit.slice(0, 2), { cancelled: true }],
+    ['dev', app, undefined, native, published, { version: tag, reusable: true }],
+  ]) {
+    const { version = '', reusable, failure, preview, cancelled } = options
+    const github = { actor, ref: 'refs/heads/main', sha: 'a'.repeat(40) }
+    const inputs = { stage, apply: !preview, ref: version || '#123', components: 'api', requested_by }
+    if (reusable) inputs.release_sha = github.sha
+    const outcome = failure ? 'failure' : 'success'
+    const needs = {
+      resolve: { result: 'success', outputs: { version } },
+      plan: { result: version ? outcome : 'success' },
+      deploy: { result: version ? 'skipped' : outcome },
+    }
+    const steps = { classify: { outputs: { version } } }
+    const secrets = { SLACK_WEBHOOK_URL: webhook, SLACK_DEV_DEPLOYMENT_WEBHOOK_URL: webhook }
+    const { render, enabled } = deploymentExpressions({ github, inputs, needs, steps, secrets }, cancelled)
+    const title = reusable
+      ? deploymentExpressions({ github, inputs: { command: 'publish', tag } }).render(release['run-name'])
+      : render(deploy['run-name'])
+    const sent = []
+    for (const { command, env } of deploymentCommands({ render, enabled })) {
+      const response = cli(command, {
+        ...env, GITHUB_WORKFLOW: reusable ? release.name : deploy.name, GITHUB_ACTOR: actor, TEST_TITLE: title,
+      })
+      assert.equal(response.status, 0, response.stderr)
+      assert.deepEqual(response.requests.map(r => r.method), ['GET', 'POST'])
+      const message = response.requests[1].body
+      const fields = message.blocks.flatMap(block => block.fields ?? [])
+      assert.deepEqual(fields.filter(f => /^(Run|.* actor)\n/.test(f.text)), [
+        { type: 'plain_text', text: 'Run\n' + title },
+        { type: 'plain_text', text: expectedActor },
+      ])
+      assert.equal(message.text, command === 'approval' ? 'Deployment review requested' : stage + ' deployment: ' + outcome)
+      sent.push(fields.find(f => f.text.startsWith('Phase\n')).text.slice('Phase\n'.length))
+    }
+    assert.deepEqual(sent, phases)
+  }
+})
+
+test('Backoffice actor accepts a public username only on deployment notices', t => {
+  const cli = cliHarness(t)
+  const app = 'boxlite-backoffice-deployments[bot]'
+  const login = 'test.1+user_-'.padEnd(39, 'a')
+  const native = 'GitHub actor\n' + app
+  for (const [command, name, actor] of [
+    ['approval', login, 'Backoffice actor\n' + login],
+    ['result', login + 'b', native],
+    ['approval', '-demo', native],
+    ['result', 'demo/extra', native],
+    ['started', login, native],
+  ]) {
+    const result = cli(command, {
+      GITHUB_ACTOR: app, DEPLOY_REQUESTED_BY: name, DEPLOY_ENVIRONMENT: 'dev',
+      DEPLOY_REF: '#123', DEPLOY_RESULT: 'success', APPROVAL_PHASE: 'Commit preparation approval',
+    })
+    assert.equal(result.status, 0, result.stderr)
+    const fields = result.requests.at(-1).body.blocks.flatMap(block => block.fields ?? [])
+    assert.deepEqual(fields.filter(f => f.text.includes(' actor\n')), [{ type: 'plain_text', text: actor }])
+  }
+})
 
 test('release notifications reject invalid identities and commands before contacting Slack', t => {
   const cli = cliHarness(t)
@@ -418,6 +559,11 @@ test('release webhook links the failed attempt and its approval with a candidate
   const run = 'https://github.com/' + repo + '/actions/runs/10'
   assert.deepEqual(notice.blocks.at(-1).elements.map(b => b.url), [run + '/job/91', run])
   assert.match(request.summary, /Review deployments → release-e2e-override, enter your reason/)
+  assert.match(request.summary, /package publication/)
+  const api = cli('override-request', { EVIDENCE_ID: '810', E2E_ATTEMPT: '2', FAILURE_JOB_ID: '92', RUNNER_VERSION: 'v0.17.3' })
+  assert.equal(api.status, 0, api.stderr)
+  assert.match(api.summary, /Runner v0\.17\.3/)
+  assert.doesNotMatch(api.summary, /package publication/)
   const waived = cli('report', { RELEASE_RESULTS: JSON.stringify({
     dev: { result: 'success', outputs: { e2e_result: 'failure' } }, 'e2e-override': { result: 'success' },
   }) })

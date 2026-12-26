@@ -188,7 +188,7 @@ function Users({
           <GearButton onClick={onSettings} />
         </>
       }
-      padded={false}
+      wide={!error && !loading && shown.length > 0}
     >
       <div className="flex items-center gap-2 pb-3">
         <SearchField value={search} onChange={setSearch} placeholder="Filter users…" />
@@ -267,6 +267,40 @@ function MethodMenu({
   )
 }
 
+function SignInMethodRow({
+  provider,
+  onEdit,
+  detail,
+  active,
+  children,
+}: {
+  provider: string
+  onEdit: () => void
+  detail: ReactNode
+  active: boolean
+  children: ReactNode
+}) {
+  return (
+    <div className="flex min-h-14 items-center gap-2 border-b border-border/60 px-2 py-1.5 hover:bg-card/50">
+      <button
+        type="button"
+        data-testid={`method-${provider}`}
+        onClick={onEdit}
+        className="flex min-h-11 min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1 rounded-control text-left focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <span className={cn('flex items-center gap-3 font-semibold', !active && 'text-muted-foreground')}>
+          <ProviderLogo provider={provider} />
+          {providerLabel(provider)}
+        </span>
+        <span className="flex min-w-0 flex-1 basis-full flex-wrap items-center gap-2 break-words text-meta text-muted-foreground sm:basis-auto">
+          {detail}
+        </span>
+      </button>
+      {children}
+    </div>
+  )
+}
+
 function MethodRow({
   app,
   status,
@@ -281,72 +315,38 @@ function MethodRow({
   const label = providerLabel(method.provider)
   const copyUri = { label: 'Copy redirect URI', text: method.redirectUri, done: `${label} redirect URI copied` }
   const ready = method.status === 'ready'
-  // Clicking a method opens its OAuth app: BoxLite-managed keys or the app's own.
-  const rowProps = {
-    role: 'button' as const,
-    tabIndex: 0,
-    onClick: onEdit,
-    onKeyDown: (e: React.KeyboardEvent) => e.key === 'Enter' && e.target === e.currentTarget && onEdit(),
-    'data-testid': `method-${method.provider}`,
-  }
-  const stop = {
-    onClick: (e: React.MouseEvent) => e.stopPropagation(),
-    onKeyDown: (e: React.KeyboardEvent) => e.stopPropagation(),
-  }
-  if (!ready) {
-    return (
-      <div
-        {...rowProps}
-        className="flex min-h-[48px] cursor-pointer items-center gap-4 border-b border-border/60 px-2 text-muted-foreground outline-none transition-colors hover:bg-card/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand/35"
-      >
-        <span className="flex w-5 justify-center opacity-60">
-          <ProviderLogo provider={method.provider} />
-        </span>
-        <span>{label}</span>
-        <span className="truncate text-meta">Needs your own {label} OAuth app.</span>
-        <span className="ml-auto flex shrink-0 items-center gap-3" {...stop}>
-          <ToolButton requiresWrite onClick={onEdit}>
-            Set up
-          </ToolButton>
-          <MethodMenu items={[copyUri]} onEdit={onEdit} />
-        </span>
-      </div>
-    )
-  }
   const keys = method.keys === 'own' ? 'Your OAuth app' : 'BoxLite-managed'
+  const detail = ready ? (
+    <>
+      {!method.declared && <span>Ready, but not on this app&apos;s sign-in page</span>}
+      <Tag tone={method.declared ? 'good' : 'neutral'}>{keys} · ready</Tag>
+    </>
+  ) : (
+    <>Needs your own {label} OAuth app.</>
+  )
   return (
-    <div
-      {...rowProps}
-      className="flex min-h-[56px] cursor-pointer items-center gap-4 border-b border-border/60 px-2 outline-none transition-colors hover:bg-card/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand/35"
-    >
-      <span className="flex w-5 justify-center text-foreground">
-        <ProviderLogo provider={method.provider} />
-      </span>
-      <span className={cn('font-semibold', method.declared ? 'text-foreground' : 'text-muted-foreground')}>
-        {label}
-      </span>
-      {!method.declared && (
-        <span className="truncate text-meta text-muted-foreground">Ready, but not on this app&apos;s sign-in page</span>
+    <SignInMethodRow provider={method.provider} active={ready && method.declared} onEdit={onEdit} detail={detail}>
+      {!ready && (
+        <ToolButton requiresWrite onClick={onEdit}>
+          Set up
+        </ToolButton>
       )}
-      <span className="ml-auto flex shrink-0 items-center gap-3" {...stop}>
-        <Tag tone={method.declared ? 'good' : 'neutral'}>{keys} · ready</Tag>
-        <MethodMenu
-          onEdit={onEdit}
-          items={
-            method.declared
-              ? [copyUri]
-              : [
-                  {
-                    label: 'Copy instructions for your agent',
-                    text: addMethodPrompt(app, status, method.provider),
-                    done: 'Instructions copied. Paste them to your agent.',
-                  },
-                  copyUri,
-                ]
-          }
-        />
-      </span>
-    </div>
+      <MethodMenu
+        onEdit={onEdit}
+        items={
+          !ready || method.declared
+            ? [copyUri]
+            : [
+                {
+                  label: 'Copy instructions for your agent',
+                  text: addMethodPrompt(app, status, method.provider),
+                  done: 'Instructions copied. Paste them to your agent.',
+                },
+                copyUri,
+              ]
+        }
+      />
+    </SignInMethodRow>
   )
 }
 
@@ -354,67 +354,52 @@ function MethodRow({
 function EmailRow({ app, status, onEdit }: { app: AppDetail; status: AppAuthStatus; onEdit: () => void }) {
   const sender = status.emailSender
   const declared = status.providers.includes('email')
-  const rowProps = {
-    role: 'button' as const,
-    tabIndex: 0,
-    onClick: onEdit,
-    onKeyDown: (e: React.KeyboardEvent) => e.key === 'Enter' && e.target === e.currentTarget && onEdit(),
-    'data-testid': 'method-email',
-  }
-  const stop = {
-    onClick: (e: React.MouseEvent) => e.stopPropagation(),
-    onKeyDown: (e: React.KeyboardEvent) => e.stopPropagation(),
-  }
-  const row =
-    'flex cursor-pointer items-center gap-4 border-b border-border/60 px-2 outline-none transition-colors hover:bg-card/50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand/35'
   if (!sender?.configured) {
     return (
-      <div {...rowProps} className={cn(row, 'min-h-[48px] text-muted-foreground')}>
-        <span className="flex w-5 justify-center opacity-60">
-          <ProviderLogo provider="email" />
-        </span>
-        <span>Email code</span>
-        <span className="truncate text-meta">
-          {declared
-            ? 'On the sign-in page, but needs your mail sender to send codes.'
-            : 'Needs your mail sender (SMTP).'}
-        </span>
-        <span className="ml-auto flex shrink-0 items-center gap-3" {...stop}>
-          <ToolButton requiresWrite primary={declared} onClick={onEdit}>
-            Set up
-          </ToolButton>
-        </span>
-      </div>
+      <SignInMethodRow
+        provider="email"
+        active={false}
+        onEdit={onEdit}
+        detail={
+          declared ? 'On the sign-in page, but needs your mail sender to send codes.' : 'Needs your mail sender (SMTP).'
+        }
+      >
+        <ToolButton requiresWrite primary={declared} onClick={onEdit}>
+          Set up
+        </ToolButton>
+      </SignInMethodRow>
     )
   }
   return (
-    <div {...rowProps} className={cn(row, 'min-h-[56px]')}>
-      <span className="flex w-5 justify-center text-foreground">
-        <ProviderLogo provider="email" />
-      </span>
-      <span className={cn('font-semibold', declared ? 'text-foreground' : 'text-muted-foreground')}>Email code</span>
-      <span className="truncate text-meta text-muted-foreground">
-        {declared ? `from ${sender.from}` : "Ready, but not on this app's sign-in page"}
-      </span>
-      <span className="ml-auto flex shrink-0 items-center gap-3" {...stop}>
-        <Tag tone={declared ? 'good' : 'neutral'}>Your mail sender · ready</Tag>
-        <MethodMenu
-          onEdit={onEdit}
-          editLabel="Edit mail sender…"
-          items={
-            declared
-              ? []
-              : [
-                  {
-                    label: 'Copy instructions for your agent',
-                    text: addMethodPrompt(app, status, 'email'),
-                    done: 'Instructions copied. Paste them to your agent.',
-                  },
-                ]
-          }
-        />
-      </span>
-    </div>
+    <SignInMethodRow
+      provider="email"
+      active={declared}
+      onEdit={onEdit}
+      detail={
+        <>
+          <span className="break-all">
+            {declared ? `from ${sender.from}` : "Ready, but not on this app's sign-in page"}
+          </span>
+          <Tag tone={declared ? 'good' : 'neutral'}>Your mail sender · ready</Tag>
+        </>
+      }
+    >
+      <MethodMenu
+        onEdit={onEdit}
+        editLabel="Edit mail sender…"
+        items={
+          declared
+            ? []
+            : [
+                {
+                  label: 'Copy instructions for your agent',
+                  text: addMethodPrompt(app, status, 'email'),
+                  done: 'Instructions copied. Paste them to your agent.',
+                },
+              ]
+        }
+      />
+    </SignInMethodRow>
   )
 }
 

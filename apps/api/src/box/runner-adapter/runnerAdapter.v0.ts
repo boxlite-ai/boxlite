@@ -21,6 +21,7 @@ import {
   RecoverBoxDTO,
 } from '@boxlite-ai/runner-api-client'
 import { Box } from '../entities/box.entity'
+import { extendedRequest } from '../utils/extended-outbound'
 import { memoryGiBOf } from '../utils/memory-allocation'
 import { toRunnerVolumes } from '../utils/runner-volume-mount-options'
 import { BoxState } from '../enums/box-state.enum'
@@ -282,6 +283,7 @@ export class RunnerAdapterV0 implements RunnerAdapter {
     metadata?: { [key: string]: string },
     nestedVirtualization = false,
   ): Promise<StartBoxResponse | undefined> {
+    if (extendedRequest(box)) throw new Error('Cannot create extended outbound policy on v0')
     this.rejectSecretReferences(box)
     this.assertNoFilestoreVolumes(box)
     if (box.privileged && !this.runner.supportsPrivileged) {
@@ -367,6 +369,7 @@ export class RunnerAdapterV0 implements RunnerAdapter {
   }
 
   async recoverBox(box: Box): Promise<void> {
+    if (extendedRequest(box)) throw new Error('Cannot recreate extended outbound policy on v0')
     this.rejectSecretReferences(box)
     this.assertNoFilestoreVolumes(box)
     if (box.privileged && !this.runner.supportsPrivileged) {

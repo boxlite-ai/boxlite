@@ -3,6 +3,7 @@ package cpumonitor
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -29,6 +30,15 @@ func TestCPUIncidentReporterHTTPContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	event := Incident{EventID: "same-event", SamplingComplete: false}
+	if retry, err := report(t.Context(), Incident{CPUSeconds: math.NaN()}); err == nil || retry {
+		t.Fatalf("unencodable incident: retry=%v err=%v", retry, err)
+	}
+	if retry, err := report(nil, event); err == nil || retry {
+		t.Fatalf("invalid request context: retry=%v err=%v", retry, err)
+	}
+	if len(bodies) != 0 {
+		t.Fatal("sent invalid incident")
+	}
 	for _, check := range []struct {
 		status      int
 		retry, fail bool

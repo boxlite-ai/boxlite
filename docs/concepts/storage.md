@@ -125,40 +125,121 @@ two independent formats and version namespaces:
      | `6` | Fractional CPUs |
      | `7` | Managed/typed mounts |
 
-   - Future disk-only versions (`>= 8`, such as planned `max_memory_mib`
-     support) use `"format": "disk"` and `"format_version": <n>` without
-     top-level `"version"` or `"memory_checkpoint"`, so older importers fail
-     closed due to the missing required `"version"` field and disk-only
-     evolution stays decoupled from full memory checkpoints. Any
-     `"memory_checkpoint"` field on a `"format": "disk"` manifest (including
-     `null`) is rejected as a format error. The current build supports
-     disk-only archives through version `7`.
+   - `box_options` stores the last committed `cpus` and the optional `max_cpus`
+     without changing the archive version. After a resize, the copy records the
+     original ceiling even if it was implicit. Older readers can ignore
+     `max_cpus` and lose that ceiling when they re-export the box.
+
+   - Future disk-only versions (`>= 8`) use `"format": "disk"` and
+     `"format_version": <n>` without top-level `"version"` or
+     `"memory_checkpoint"`, so older importers fail closed due to the missing
+     required `"version"` field and disk-only evolution stays decoupled from full
+     memory checkpoints. Any `"memory_checkpoint"` field on a `"format": "disk"`
+     manifest (including `null`) is rejected as a format error. The current
+     build supports disk-only archives through version `7`.
 
 2. **Full memory checkpoint archives** (`ExportOptions::full()` / `include_memory: true`):
    - Use `"format": "full"` and `"format_version": 1`
      (`FullCheckpointManifest::FORMAT_VERSION = 1`), omit top-level `"version"`
      and `"guest_disk_checksum"`, and require `"box_options"` and
      `"memory_checkpoint"`.
-   - `memory_checkpoint` records `memory_size_bytes`, lowercase `engine` (e.g.
-     `"libkrun"`), checkpoint `platform`, `container_id`, `vmstate_checksum`,
-     `vmstate_size_bytes`, and `guest_rootfs_checksum`, plus an optional
-     `outbound_disabled` flag (defaulting to `false`). The `format: "full"`
-     archive payload includes `vmstate.krun` and `guest-rootfs.ext4` alongside
-     `disk.qcow2` after the leading `manifest.json`.
-   - `vmstate_checksum` uses a 64 KiB block-aligned canonical sparse digest
+   - `memory_checkpoint` records `memory_size_bytes` (logical size of
+     `memory`), lowercase `engine` (`"native"`), checkpoint `platform`,
+     `container_id`, `state_checksum`, `state_size_bytes`, `memory_checksum`,
+     optional `guest_rootfs_checksum` (present for disk-backed guest rootfs
+     checkpoints; omitted for initramfs native checkpoints whose rootfs lives in
+     guest memory), and an optional `outbound_disabled` flag (defaulting to
+     `false`). The `format: "full"` archive payload packs `disk.qcow2`,
+     `state`, `memory`, and optionally `guest-rootfs.ext4` in that order after
+     the leading `manifest.json`.
+   - `memory_checksum` uses a 64 KiB block-aligned canonical sparse digest
      (`sparse-sha256:<hex>`): it hashes the domain prefix
      `boxlite-sparse-sha256-v1\0`, the little-endian `u64` logical file length,
      and each non-zero 64 KiB block (`offset (u64 LE) || len (u32 LE) || bytes`,
      where an unaligned trailing block encodes its actual byte length), skipping
      all-zero blocks so sparse files with holes and solid zero-filled files of
-     the same length produce identical digests. `container_disk_checksum` and
-     `guest_rootfs_checksum` use `sha256:<hex>`.
-   - The current local VMM backend does not enable full checkpoint export or
-     import. The disk-only importer rejects `"format": "full"` manifests—as
-     well as legacy draft bare `"version": 8` manifests or legacy
-     `version`-based manifests carrying a non-null `"memory_checkpoint"`—with
-     `Unsupported` during preflight (`"format": "disk"` manifests with any
-     `"memory_checkpoint"`, including `null`, are rejected as a format error).
+     the same length produce identical digests. `container_disk_checksum`,
+     `state_checksum`, and `guest_rootfs_checksum` use `sha256:<hex>`.
+   - **Trusted import preflight and staging:** During import, `manifest.json` is
+     preflighted in memory before extracting payload members. Legacy draft bare
+     `"version": 8` manifests or legacy `version`-based manifests carrying a
+     non-null `"memory_checkpoint"` are rejected fail-closed with `Unsupported`
+     (and `"format": "disk"` manifests with any `"memory_checkpoint"`, including
+     `null`, are rejected as a format error). For `"format": "full"` archives,
+     import verifies non-empty `container_disk_checksum`, `state_size_bytes > 0`,
+     `memory_size_bytes > 0`, `ArchiveImportPolicy::Trusted` (untrusted uploads
+     are rejected with `Unsupported`), `"native"` engine/platform compatibility
+     (rejected for unsupported engines/platforms or nested virtualization),
+     the `sha256:` prefix on `state_checksum`, and the `sparse-sha256:` prefix
+     on `memory_checksum` before extracting, checking logical sizes of `state`
+     and `memory`, and verifying checksums (`disk.qcow2`, `state`, `memory`,
+     and `guest-rootfs.ext4` when `guest_rootfs_checksum` is present) in
+     parallel. When `guest_rootfs_checksum` is omitted, an unexpected
+     `guest-rootfs.ext4` member is rejected fail-closed.
+   - **Isolated staging, DB restore latch, and offline fencing:** Extracted
+     `disk.qcow2`, `state`, `memory`, and (when present) `guest-rootfs.ext4` are
+     staged inside
+     an isolated `import-staging-*` directory under the runtime `temp_dir` so
+     extra archive members cannot leak into `box_home`. No disk receipt file is
+     written; the box is provisioned in `Configured` status with
+     `pending_memory_restore = true` and `rootfs_initialized = Some(true)`.
+     Before a shim reads its launch configuration, `BoxStore::consume_memory_restore`
+     atomically clears `pending_memory_restore` and records `pid` inside an
+     `IMMEDIATE` SQLite transaction under `PRAGMA synchronous=FULL`. During
+     startup recovery, `recover_single_box` isolates per-box errors, classifies
+     live vs. dead/reused PIDs via `PidFileReader` fingerprints, fences live
+     uncommitted checkpoint shims as `Paused`, and deletes stale `checkpoint/`
+     directories only after persisting DB state. Offline disk mutations
+     (snapshots and clones) reject boxes with `pending_memory_restore`,
+     `Paused` status, or a live shim on a non-`Running` row.
+   - **Cancel-safe full checkpoint export (`format: "full"`):** Full checkpoint
+     export rejects boxes configured with `secrets` before capture. The Runtime
+     holds disk and lifecycle admission, checks for pending outbound revisions,
+     queries `vm.list_mounts()` before sending `Pause` (rejecting non-empty
+     active hot mounts with `Unsupported`, allowing empty results and
+     `VmmError::Unsupported`, and failing closed on any other error), and
+     freezes copy options. The original launch pins the writable container
+     disk (`vda`), immutable backing files in `images/disk-images` or `bases`,
+     and the read-only guest disk (`vdb`) in `bases` or the box's own
+     `checkpoint`; a reattached handle without that evidence cannot export
+     memory. Capture runs a serialized `Pause -> Save -> Resume` sequence over
+     the host-only `vmm.sock` control channel: while paused, the shim writes
+     dual checkpoint artifacts to `tmp/checkpoint/{state,memory}`, and the
+     Runtime verifies `tmp/checkpoint` as a real directory (`O_NOFOLLOW`),
+     opens both files with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, checks that
+     both are non-empty regular files owned by the current effective UID with
+     distinct inodes, and copies `vda` and `vdb` before sending `Resume`. A
+     host-side RAII guard removes `tmp/checkpoint` and sends best-effort
+     `Resume` (expecting `VmReply::Resumed`) on error or cancellation, without
+     resending `Resume` if the explicit `Resume` call already failed or
+     panicked. If post-pause capture fails and `Resume` also fails (including
+     `Save` timeout, mismatched reply, or explicit `Resume` failure), the
+     Runtime does not kill the VM; while still holding admission locks it
+     fences both in-memory and persisted state to `Paused` (keeping the
+     in-memory fence even if persistence fails) so subsequent `exec`, `export`,
+     and `clone` calls are rejected until an explicit `stop()` cleans up the
+     box. After `Resume` succeeds, the Runtime
+     removes `tmp/checkpoint`, copies both opened descriptors into staging, and
+     flattens the copied container disk against the pinned backing files. The
+     blocking worker retains admission through guest channel reset even on
+     cancellation. Finalization computes all four file checksums in parallel
+     (`disk.qcow2`, `state`, and `guest-rootfs.ext4` with `sha256_file`;
+     `memory` with `sparse_sha256_file`), derives `outbound_disabled` from the
+     captured policy, writes a `format: "full"` (`format_version: 1`) archive
+     with `engine: "native"` to a temporary file, and syncs it; only the
+     still-polling caller atomically renames the completed archive into place.
+   - **Platform enablement and jailed restore:** On Linux x86_64 builds with
+     the `native` feature, full checkpoint export and cross-box restore are
+     enabled under platform `"linux-x86_64-kvm"` for both unjailed
+     (`jailer_enabled = false`) and jailed (`jailer_enabled = true`) boxes when
+     Linux cgroup v2 is available. Jailed restore requires an absent or empty
+     per-box `cgroup.procs` before spawn, disables silent cgroup degradation
+     during sandbox setup, and waits for `cgroup.procs` to drain before
+     committing `Stopped` from `Paused`. Non-Linux hosts, cgroup v1,
+     non-directory/symlinked/unreadable/incomplete cgroup paths, non-empty
+     process trees, nested virtualization, other engines, and other platforms
+     fail closed. See the
+     [VM control contract](../contributing/architecture/vmm/README.md).
 
 **Fail-closed rejection rules:**
 
@@ -171,7 +252,7 @@ two independent formats and version namespaces:
 **Importer version boundaries for `full/1` and `"format": "disk"` (`>= 8`):**
 
 - **`<= v0.15.0`:** Extracts the full archive payload into a temporary directory before reading `manifest.json`; `"format": "full"` (`full/1`) and `"format": "disk"` (`>= 8`) still fail closed due to the missing required `"version"` field, but only after consuming temporary disk space to extract the payload.
-- **`v0.16.0`–`v0.16.3` (`#3104`):** Earliest importers to skip payload extraction on unsupported manifests—creates a `TempDir` and extracts the leading `manifest.json`, then validates immediately and fails on missing `"version"` without extracting trailing `disk.qcow2`, `vmstate.krun`, or `guest-rootfs.ext4` (`v0.16.3` tag is commit `73c5adc195`, which precedes `#3368`).
+- **`v0.16.0`–`v0.16.3` (`#3104`):** Earliest importers to skip payload extraction on unsupported manifests—creates a `TempDir` and extracts the leading `manifest.json`, then validates immediately and fails on missing `"version"` without extracting trailing `disk.qcow2`, `state`, `memory`, or `guest-rootfs.ext4` (`v0.16.3` tag is commit `73c5adc195`, which precedes `#3368`).
 - **Post-`v0.16.3` `main` (starting at commit `cef3f950a` / `#3368`, until a release tag includes it):** Preflights the leading `manifest.json` in memory before creating a `TempDir` or writing `manifest.json` to disk, rejecting `"format": "full"` and `"format": "disk"` (`>= 8`) with zero temporary disk usage during local extraction (REST upload endpoints still buffer the incoming HTTP upload to a temporary file before invoking the importer).
 
 ## File copy conflicts
@@ -196,8 +277,13 @@ late metadata update onto its own replacement; uploads keep earlier writes after
 a conflict. Request paths follow image directory symlinks such as
 `/lib -> /usr/lib`.
 
-REST runtimes refuse copy-in with `overwrite=false` when runner support cannot
-be established. This prevents older runners from silently replacing files.
+Before a host-to-box upload, REST runtimes probe `GET /v1/config` for
+`file_upload_chunks_enabled` and cache the response per client. When supported,
+host-to-box uploads stream in server-sized chunks and forward `overwrite=false`;
+when `/v1/config` returns `404`, the capability is absent or `false`, or the
+server returns `501`, `overwrite=true` falls back to `PUT /files` while
+`overwrite=false` is refused as unsupported so older runners never silently
+replace files.
 REST copy-out currently extracts with overwrite enabled and does not enforce
 `CopyOptions::no_overwrite()`.
 

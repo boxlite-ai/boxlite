@@ -37,7 +37,7 @@ pub(crate) fn spawn(engine: VmmKind, transport: BoxTransport) {
 }
 
 fn enabled_for(engine: VmmKind) -> bool {
-    cfg!(target_os = "linux") && engine == VmmKind::Native
+    boxlite::vmm::VmHandle::engine_capabilities(engine).clock_sync
 }
 
 #[cfg(target_os = "linux")]
@@ -106,10 +106,12 @@ impl Schedule {
             None => Some("no_successful_push"),
             Some(_) if elapsed >= GAP_THRESHOLD => Some("check_gap"),
             Some(_)
-                if now.wall.duration_since(previous.wall).map_or_else(
-                    |_| true,
-                    |wall_elapsed| elapsed.abs_diff(wall_elapsed) > CLOCK_STEP_THRESHOLD,
-                ) =>
+                if now
+                    .wall
+                    .duration_since(previous.wall)
+                    .map_or(true, |wall_elapsed| {
+                        elapsed.abs_diff(wall_elapsed) > CLOCK_STEP_THRESHOLD
+                    }) =>
             {
                 Some("host_clock_step")
             }
@@ -253,6 +255,36 @@ mod tests {
             }
         }
 
+        async fn cpu_resources(
+            &self,
+            _: tonic::Request<boxlite_shared::CpuResourcesRequest>,
+        ) -> Result<tonic::Response<boxlite_shared::CpuResourcesResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("CPU resources"))
+        }
+
+        async fn set_online_cpus(
+            &self,
+            _: tonic::Request<boxlite_shared::SetOnlineCpusRequest>,
+        ) -> Result<tonic::Response<boxlite_shared::SetOnlineCpusResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("test fake"))
+        }
+
+        async fn memory_observation(
+            &self,
+            _: tonic::Request<boxlite_shared::MemoryObservationRequest>,
+        ) -> Result<tonic::Response<boxlite_shared::MemoryObservationResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("memory observation"))
+        }
+
+        async fn set_container_memory_limit(
+            &self,
+            _: tonic::Request<boxlite_shared::SetContainerMemoryLimitRequest>,
+        ) -> Result<tonic::Response<boxlite_shared::SetContainerMemoryLimitResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("test fake"))
+        }
+
         async fn resize_filesystem(
             &self,
             _: tonic::Request<boxlite_shared::ResizeFilesystemRequest>,
@@ -297,7 +329,7 @@ mod tests {
 
     #[test]
     fn only_native_uses_the_shim_clock_worker() {
-        assert!(enabled_for(VmmKind::Native));
+        assert_eq!(enabled_for(VmmKind::Native), cfg!(target_arch = "x86_64"));
         assert!(!enabled_for(VmmKind::Libkrun));
         assert!(!enabled_for(VmmKind::Firecracker));
     }

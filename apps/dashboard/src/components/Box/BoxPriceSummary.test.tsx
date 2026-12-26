@@ -11,7 +11,7 @@ const state = vi.hoisted(() => ({
     isSuccess: true,
     isError: false,
     isPlaceholderData: false,
-    data: [{ id: 'starter', name: 'Starter', priceMonthlyCents: 500, includedQuotaCents: 2000, selfServe: true }],
+    data: [{ id: 'starter', name: 'Starter', priceMonthlyCents: 1000, includedQuotaCents: 10000, selfServe: true }],
   },
   subscription: { isSuccess: true, isError: false, isPlaceholderData: false, data: null as OrganizationPlan | null },
 }))
@@ -53,8 +53,8 @@ afterEach(() => {
 describe('Box subscription summary', () => {
   it('keeps PAYG primary and links plans in another tab without initiating checkout', () => {
     expect(render()).toContain('PAYG estimate$0.0666')
-    expect(host.textContent).toContain('75% lower effective hourly cost with a subscription')
-    expect(host.textContent).not.toContain('4× included usage per dollar')
+    expect(host.textContent).toContain('90% lower effective hourly cost with a subscription')
+    expect(host.textContent).not.toContain('10× included usage per dollar')
     expect(host.querySelector('a')?.target).toBe('_blank')
     expect(host.querySelector('a')?.getAttribute('href')).toBe('/dashboard/billing?tab=plans')
   })
@@ -65,12 +65,12 @@ describe('Box subscription summary', () => {
       status: 'active',
       cycleFrom: new Date(Date.now() - 10000),
       cycleTo: new Date(Date.now() + 86400000),
-      includedQuotaCents: 2000,
+      includedQuotaCents: 10000,
       quotaConsumedCents: 100,
-      quotaRemainingCents: 1900,
+      quotaRemainingCents: 9900,
     }
     expect(render()).toContain('PAYG estimate$0.0666')
-    expect(host.textContent).toContain('75% lower effective hourly cost with a subscription')
+    expect(host.textContent).toContain('90% lower effective hourly cost with a subscription')
   })
   it.each(['loading', 'error', 'placeholder', 'member', 'currency', 'catalog-error'])(
     'does not infer a subscription benefit from %s',
@@ -82,7 +82,7 @@ describe('Box subscription summary', () => {
       if (scenario === 'catalog-error') state.catalog.isError = true
       const text = render(scenario === 'currency' ? 'EUR' : 'USD')
       expect(text).not.toContain('effective')
-      expect(text).not.toContain('4×')
+      expect(text).not.toContain('10×')
       expect(text).toContain('PAYG estimate')
     },
   )

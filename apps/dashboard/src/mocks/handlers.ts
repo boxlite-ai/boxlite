@@ -5,6 +5,7 @@ import { subscriptionCancellationHandlers } from './subscription-cancellation-ha
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { agentHandlers } from './agent-handlers'
 import { auditHandlers } from './audit-handlers'
 import { secretHandlers } from './secret-handlers'
 import { apiKeyHandlers } from './api-key-handlers'
@@ -16,6 +17,7 @@ import { tunnelHandlers } from './tunnel-handlers'
 import { ciHandlers } from './ci-handlers'
 import { resourceStateHandlers } from './resource-state-handlers'
 import { cloudAppHandlers } from './cloud-app-handlers'
+import { usageHandlers } from './usage-handlers'
 import {
   OrganizationEmail,
   OrganizationPlan,
@@ -29,6 +31,7 @@ import {
 import { Invoice, PaginatedInvoices } from '@/billing-api/types/Invoice'
 import { PaymentUrl } from '@/billing-api/types/OrganizationWallet'
 import { Plan } from '@/billing-api/types/Plan'
+import { isLegacyStarter } from '@/components/billing/planBenefits'
 import {
   BoxProgressPhase,
   BoxState,
@@ -72,6 +75,8 @@ const billingPreview = (() => {
   }
 })()
 const newUserPreview = billingPreview === 'new-user' || billingPreview === 'new-user-unfunded'
+const starterPreview =
+  !billingPreview || billingPreview === 'subscription-cards' || billingPreview === 'trial-eligible' || newUserPreview
 const mockOrganizations =
   import.meta.env.VITE_MOCK_MULTIPLE_ORGANIZATIONS === 'true'
     ? [
@@ -151,7 +156,7 @@ function planCatalogHandlers(catalog: () => Plan[]) {
         billingPreview === 'new-user' ||
         (billingPreview === 'trial-eligible' && MOCK_PAYMENT_METHODS.some((method) => method.isDefault))
       const plans = catalog().map((plan) => {
-        const eligible = hasTrial && plan.selfServe && (plan.priceMonthlyCents ?? 0) > 0
+        const eligible = hasTrial && plan.selfServe && !isLegacyStarter(plan) && (plan.priceMonthlyCents ?? 0) > 0
         return { name: plan.name, eligible, durationSeconds: eligible ? 259200 : 0 }
       })
       return HttpResponse.json({ plans }, { headers: { 'Cache-Control': 'private, no-store' } })
@@ -161,11 +166,13 @@ function planCatalogHandlers(catalog: () => Plan[]) {
 
 export const handlers = [
   ...secretHandlers(),
+  ...agentHandlers,
   ...subscriptionCancellationHandlers(API_URL, BILLING_API_URL),
   ...auditHandlers(API_URL),
   ...resourceStateHandlers(API_URL),
   ...ciHandlers(newUserPreview),
   ...cloudAppHandlers(),
+  ...usageHandlers(API_URL),
   ...sshHandlers,
   ...tunnelHandlers,
   ...domainHandlers(),
@@ -184,6 +191,9 @@ export const handlers = [
     }),
   ),
   http.get(`${API_URL}/organizations`, () => HttpResponse.json(mockOrganizations)),
+  http.get(`${API_URL}/organizations/:organizationId/referrals/count`, ({ params }) =>
+    HttpResponse.json({ count: params.organizationId === MOCK_ORGANIZATION.id ? 12 : 0 }),
+  ),
   http.get(`${API_URL}/organizations/:organizationId`, ({ params }) => {
     const organization = mockOrganizations.find(({ id }) => id === params.organizationId)
     return organization ? HttpResponse.json(organization) : new HttpResponse(null, { status: 404 })
@@ -220,11 +230,30 @@ export const handlers = [
   ),
   // Latest-main Members also loads outgoing invitations; keep desktop preview offline.
   http.get(`${API_URL}/organizations/:organizationId/invitations`, () => HttpResponse.json([])),
+  http.get('*/api/analytics/organization/:organizationId/box/:boxId/telemetry/metrics', ({ request }) => {
+    const end = Date.parse(new URL(request.url).searchParams.get('to') ?? '')
+    if (!Number.isFinite(end)) return HttpResponse.json([], { status: 400 })
+    const samples = (metricName: string, values: number[]) =>
+      values.map((value, i) => ({
+        metricName,
+        value,
+        timestamp: new Date(end - ((values.length - 1 - i) * 3600000) / (values.length - 1)).toISOString(),
+      }))
+    return HttpResponse.json([
+      ...samples(
+        'boxlite.box.cpu.utilization',
+        [22, 30, 27, 31, 63, 35, 33, 29, 38, 74, 51, 53, 36, 26, 27, 46, 37, 87, 54, 58, 33, 32, 34],
+      ),
+      ...samples(
+        'boxlite.box.memory.utilization',
+        [28, 31, 33, 44, 45, 42, 47, 48, 50, 51, 56, 54, 58, 59, 60, 63, 57, 56],
+      ),
+    ])
+  }),
   http.get(`${API_URL}/box/paginated`, ({ request }) => {
-    // Respect the ?states=… filter so the fleet count cards (running / stopped)
-    // show real per-state counts in mock, not just the unfiltered total.
     const searchParams = new URL(request.url).searchParams
-    const states = searchParams.getAll('states').flatMap((s) => s.split(','))
+    const states = [...searchParams.getAll('states'), ...searchParams.getAll('states[]')].flatMap((s) => s.split(','))
+    const prefix = searchParams.get('name')?.toLowerCase()
     // A brand-new account has no boxes, which static fixtures cannot show;
     // `localStorage['qs-empty-demo'] = '1'` empties the list for that screen.
     if (
@@ -233,14 +262,19 @@ export const handlers = [
     ) {
       return HttpResponse.json({ ...MOCK_PAGINATED_BOXES, items: [], total: 0 })
     }
-    if (states.length === 0) {
-      const agentBox = quickstartHandoffDemoBox()
-      if (!agentBox) return HttpResponse.json(MOCK_PAGINATED_BOXES)
-      const items = [agentBox, ...MOCK_PAGINATED_BOXES.items]
-      return HttpResponse.json({ ...MOCK_PAGINATED_BOXES, items, total: items.length })
+    const agentBox = quickstartHandoffDemoBox()
+    const boxes = agentBox ? [agentBox, ...MOCK_BOXES] : MOCK_BOXES
+    const items = boxes.filter(
+      (box) =>
+        (!prefix || box.name?.toLowerCase().startsWith(prefix) || box.id === prefix) &&
+        (!states.length || (box.state != null && states.includes(box.state))),
+    )
+    const field = searchParams.get('sort')
+    const order = searchParams.get('order') === 'asc' ? 1 : -1
+    if (field === 'name' || field === 'state' || field === 'updatedAt') {
+      items.sort((a, b) => order * (a[field] ?? '').localeCompare(b[field] ?? ''))
     }
-    const items = MOCK_BOXES.filter((b) => b.state != null && states.includes(b.state))
-    return HttpResponse.json({ items, total: items.length, page: 1, totalPages: 1 })
+    return HttpResponse.json({ ...MOCK_PAGINATED_BOXES, items, total: items.length })
   }),
   // The Box API's create, which the New Box dialog calls on the page's own
   // origin. The box pulls for a moment, then starts; reaching STARTED is what
@@ -565,7 +599,13 @@ export const handlers = [
     return new HttpResponse(null, { status: 204 })
   }),
 
-  http.get(`${API_URL}/shared-regions`, () => HttpResponse.json([])),
+  http.get(`${API_URL}/shared-regions`, () =>
+    HttpResponse.json(
+      new URLSearchParams(globalThis.location?.search).get('preview') === 'fleet'
+        ? [{ id: 'mock', name: 'US West' }]
+        : [],
+    ),
+  ),
   ...apiKeyHandlers,
   http.get(`${BILLING_API_URL}/organization/:organizationId/portal-url`, async () => {
     return HttpResponse.json<string>(`${BILLING_API_URL}/portal`)
@@ -593,8 +633,8 @@ export const handlers = [
       concurrencyLimit: null,
       selfServe: false,
     }
-    // These previews, and the new-user ones, use the live tiers: Go (shown as Starter) and Team.
-    if (billingPreview === 'subscription-cards' || billingPreview === 'trial-eligible' || newUserPreview) {
+    // These previews, and the new-user ones, use the live tiers: Starter, Team and the retired Starter.
+    if (starterPreview) {
       return [
         {
           id: 'starter',
@@ -606,18 +646,26 @@ export const handlers = [
         },
         {
           id: 'pro',
-          name: 'Go',
-          priceMonthlyCents: 500,
-          includedQuotaCents: 2000,
-          concurrencyLimit: 40,
+          name: 'Starter',
+          priceMonthlyCents: 1000,
+          includedQuotaCents: 10000,
+          concurrencyLimit: 80,
           selfServe: true,
         },
         {
           id: 'max',
           name: 'Team',
           priceMonthlyCents: 10000,
-          includedQuotaCents: 40000,
+          includedQuotaCents: 100000,
           concurrencyLimit: 1000,
+          selfServe: true,
+        },
+        {
+          id: 'legacy',
+          name: 'Starter (legacy)',
+          priceMonthlyCents: 500,
+          includedQuotaCents: 2000,
+          concurrencyLimit: 40,
           selfServe: true,
         },
         ...(billingPreview === 'trial-eligible' ? [enterprise] : []),
@@ -718,6 +766,15 @@ export const handlers = [
     if (removed.isDefault && MOCK_PAYMENT_METHODS.length > 0) MOCK_PAYMENT_METHODS[0].isDefault = true
     return new HttpResponse(null, { status: 204 })
   }),
+  http.get(`${BILLING_API_URL}/organization/:organizationId/tags`, ({ params, request }) => {
+    const { organizationId } = params
+    const tag = new URL(request.url).searchParams.get('tag')
+    if (tag !== 'ambassador' || (organizationId !== MOCK_ORGANIZATION.id && organizationId !== 'demo-acme')) {
+      return new HttpResponse(null, { status: 404 })
+    }
+    const tagInfo = organizationId === MOCK_ORGANIZATION.id ? { ambassador: { name: 'Jordan Lee' } } : {}
+    return HttpResponse.json({ organizationId, tag, tagInfo, visibleToUser: true })
+  }),
   http.get(`${BILLING_API_URL}/organization/:organizationId/referral-code`, ({ params }) => {
     const index = mockOrganizations.findIndex(({ id }) => id === params.organizationId)
     const code = ['7KMNP4XZQ2', 'ABCD2345EF', 'GHJK6789LM'][index]
@@ -733,6 +790,7 @@ export const handlers = [
     const preview = billingPreview
     if (newUserPreview || preview === 'balance-wallet' || preview === 'trial-eligible') return HttpResponse.json({})
     const empty = preview === 'balance-empty' || preview === 'balance-wallet-fallback'
+    const includedQuotaCents = starterPreview ? 10000 : 25000
     // Mirrors the billing service's own mock seed: pro, a quarter used,
     // pinned mid-cycle so the meter renders deterministically. The real
     // route wraps this in a `plan` key ({} means no live plan), never a
@@ -740,13 +798,13 @@ export const handlers = [
     return HttpResponse.json<{ plan?: OrganizationPlan }>({
       plan: {
         planId: 'pro',
-        planName: preview === 'subscription-cards' ? 'Go' : 'Pro',
+        planName: starterPreview ? 'Starter' : 'Pro',
         status: 'active',
         cycleFrom: new Date(Date.UTC(2026, 7, 5)),
         cycleTo: new Date(Date.UTC(2026, 8, 5)),
-        includedQuotaCents: 25000,
-        quotaConsumedCents: empty ? 25000 : 6250,
-        quotaRemainingCents: empty ? 0 : 18750,
+        includedQuotaCents,
+        quotaConsumedCents: empty ? includedQuotaCents : includedQuotaCents / 4,
+        quotaRemainingCents: empty ? 0 : includedQuotaCents * 0.75,
       },
     })
   }),

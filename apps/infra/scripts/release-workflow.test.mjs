@@ -9,6 +9,7 @@ import test from 'node:test'
 import { data, Evaluator, Lexer, Parser } from '@actions/expressions'
 import { load } from 'js-yaml'
 import { selectRelease } from './release-selection.mjs'
+import './tests/publish-api.mjs'
 
 const readWorkflow = (name) =>
   load(readFileSync(new URL('../../../.github/workflows/' + name + '.yml', import.meta.url), 'utf8'))
@@ -261,7 +262,7 @@ test('release admission checks caller, tag, reviewers and deployment attempt bef
     assert.notEqual(run(guard.run, overrides), 0)
   assert.equal(run(guard.run, { STAGE: 'dev', ACCEPTED_ATTEMPT: '', GH_EXIT: '1' }), 0)
   const cloud = readWorkflow('e2e-cloud')
-  const e2eGuard = cloud.jobs.e2e.steps.find((step) => step.env?.DEPLOYMENT_ATTEMPT)
+  const e2eGuard = cloud.jobs.e2e.steps.find((step) => step.id === 'release_commit')
   for (const [attempt, sha, expected] of [
     ['2', base.RELEASE_SHA, 0],
     ['1', base.RELEASE_SHA, 0],
@@ -601,15 +602,16 @@ test('completed builds unlock dev and dev acceptance independently unlocks prod 
   for (const index of [download, validate, upload]) {
     const stageCandidate = new Function('inputs', 'return ' + prepare.steps[index].if)
     assert.ok(stageCandidate({ stage: 'dev', release_sha: 'release-commit' }))
+    assert.ok(!stageCandidate({ stage: 'dev', release_sha: 'release-commit', use_production_runner: true }))
     assert.ok(!stageCandidate({ stage: 'prod', release_sha: 'release-commit' }))
     assert.ok(!stageCandidate({ stage: 'dev' }))
   }
   for (const key of ['candidate_id', 'candidate_digest', 'registry_digests']) {
-    assert.equal(rollout.on.workflow_call.outputs[key].value, '$' + '{{ jobs.resolve.outputs.' + key + ' }}')
+    assert.equal(rollout.on.workflow_call.outputs[key].value, '$' + '{{ jobs.plan.outputs.' + key + ' }}')
     assert.equal(jobs.prod.with[key], '$' + '{{ needs.dev.outputs.' + key + ' }}')
   }
   for (const key of ['candidate_id', 'candidate_digest']) {
-    assert.equal(rollout.jobs.e2e.with[key], '$' + '{{ needs.resolve.outputs.' + key + ' }}')
+    assert.equal(rollout.jobs.e2e.with[key], '$' + '{{ needs.plan.outputs.' + key + ' }}')
   }
   assert.equal(jobs.dev.with.release_images, '$' + '{{ needs.resolve.outputs.artifacts }}')
   assert.equal(prepare.steps[validate].env.IMAGES, '$' + '{{ inputs.release_images }}')
@@ -999,22 +1001,32 @@ test('tag-only draft creation works without a git checkout and can be retried', 
   writeFileSync(join(dir, 'gh'), `#!/bin/sh
 set -eu
 case "$*" in
-  api*) if test -f release.json; then cat release.json; fi ;;
-  "release create "*) test "$GH_REPO" = org/repo; test ! -f release.json; jq -nc --arg tag "$TAG" --arg sha "$SHA" '{id:7,tag_name:$tag,target_commitish:$sha,draft:true}' > release.json ;;
+  "api repos/org/repo/commits/refs%2Ftags%2F$TAG --jq .sha") test -n "$TAG_SHA" || exit 1; echo "$TAG_SHA" ;;
+  "api --paginate "*) if test -f release.json; then cat release.json; fi ;;
+  "release create "*) test "$GH_REPO" = org/repo; test ! -f release.json; jq -nc --arg tag "$TAG" '{id:7,tag_name:$tag,target_commitish:"main",draft:true}' > release.json ;;
   *) exit 2 ;;
 esac
 `, { mode: 0o755 })
   const step = release.jobs.reuse.steps.find(s => s.id === 'draft')
   const environment = { ...process.env, GITHUB_REPOSITORY: 'org/repo', GITHUB_WORKSPACE: workspace, GITHUB_OUTPUT: join(dir,'outputs'),
     COMMAND: 'publish', TAG:'v0.16.3', SHA:'a'.repeat(40), PATH:dir + ':' + process.env.PATH }
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  const declared = step.env.GH_REPO ?? release.env.GH_REPO
+  function openDraft(tagSha) {
     writeFileSync(environment.GITHUB_OUTPUT,'')
-    const declared = step.env.GH_REPO ?? release.env.GH_REPO
-    const env = { ...environment, GH_REPO: declared === '${{ github.repository }}' ? 'org/repo' : '' }
-    const run = spawnSync('bash', ['-ec', step.run], {cwd:dir,encoding:'utf8',env})
+    const env = { ...environment, GH_REPO: declared === '${{ github.repository }}' ? 'org/repo' : '', TAG_SHA: tagSha }
+    return spawnSync('bash', ['-ec', step.run], {cwd:dir,encoding:'utf8',env})
+  }
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const run = openDraft(environment.SHA)
     assert.equal(run.status, 0, run.stderr)
     assert.match(readFileSync(environment.GITHUB_OUTPUT,'utf8'), /^id=7$/m)
   }
+  for (const tagSha of ['b'.repeat(40), '']) {
+    assert.notEqual(openDraft(tagSha).status, 0)
+    assert.equal(readFileSync(environment.GITHUB_OUTPUT, 'utf8'), '')
+  }
+  writeFileSync(join(dir, 'release.json'), JSON.stringify({ id: 7, tag_name: environment.TAG, draft: true, target_commitish: 'b'.repeat(40) }))
+  assert.notEqual(openDraft(environment.SHA).status, 0)
 })
 
 test('optional draft recovery setup failures allow builds; opening a missing draft remains required', () => {

@@ -7,6 +7,7 @@
 
 use std::{
     collections::{HashSet, VecDeque},
+    fmt::{self, Write as _},
     io,
     sync::{Arc, Condvar, Mutex},
 };
@@ -14,6 +15,101 @@ use std::{
 use boxlite_hypervisor::{
     Error, IoCompletion, MemoryRegion, Result, Vcpu, VcpuExit, VcpuHandle, Vm,
 };
+
+#[cfg(target_arch = "x86_64")]
+use std::sync::mpsc;
+use tracing::{Event, Level, Metadata, Subscriber, field::Field, span};
+
+pub(crate) fn capture_warnings<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    impl Subscriber for Warnings {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() == Level::WARN
+        }
+
+        fn event(&self, event: &Event<'_>) {
+            if self.enabled(event.metadata()) {
+                let mut warning = String::new();
+                event.record(&mut |field: &Field, value: &dyn fmt::Debug| {
+                    write!(warning, "{}={value:?} ", field.name()).unwrap();
+                });
+                self.0.lock().unwrap().push(warning);
+            }
+        }
+
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+    }
+
+    let warnings = Arc::new(Mutex::new(Vec::new()));
+    // Keep callsite interest independent of which test thread registers it first.
+    let _dispatcher = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let result = tracing::subscriber::with_default(Warnings(warnings.clone()), run);
+    let warnings = std::mem::take(&mut *warnings.lock().unwrap());
+    (result, warnings)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CpuOperation {
+    Bind,
+    ObservePark,
+    Detach,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum MockMpState {
+    #[default]
+    Halted,
+    AwaitingStartup,
+    Runnable,
+    ReadFailed,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Debug)]
+pub(crate) struct CpuPause {
+    id: u32,
+    operation: CpuOperation,
+    entered: mpsc::SyncSender<()>,
+    resume: Mutex<mpsc::Receiver<()>>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl CpuPause {
+    pub(crate) fn new(
+        id: u32,
+        operation: CpuOperation,
+    ) -> (Arc<Self>, mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (entered, wait) = mpsc::sync_channel(1);
+        let (release, resume) = mpsc::sync_channel(1);
+        (
+            Arc::new(Self {
+                id,
+                operation,
+                entered,
+                resume: Mutex::new(resume),
+            }),
+            wait,
+            release,
+        )
+    }
+
+    fn pause(&self, id: u32, operation: CpuOperation) {
+        if (self.id, self.operation) == (id, operation) {
+            let _ = self.entered.send(());
+            let _ = self.resume.lock().unwrap().recv();
+        }
+    }
+}
 
 /// One recorded call attempt, with the host address as an integer because
 /// `MemoryRegion` is not `Send`.
@@ -40,6 +136,12 @@ pub(crate) enum Call {
         id: u32,
     },
     DropVcpu {
+        id: u32,
+    },
+    ParkVcpu {
+        id: u32,
+    },
+    ResumeVcpu {
         id: u32,
     },
 }
@@ -130,6 +232,14 @@ pub(crate) struct MockVm {
     scripts: Vec<Vec<Step>>,
     /// The vCPU whose `set_cpu_features` fails.
     fail_setup: Option<u32>,
+    #[cfg(target_arch = "x86_64")]
+    fail_bind: Option<u32>,
+    #[cfg(target_arch = "x86_64")]
+    pause: Option<Arc<CpuPause>>,
+    #[cfg(target_arch = "x86_64")]
+    mp_state: MockMpState,
+    #[cfg(target_arch = "x86_64")]
+    kick_error: Option<(u32, Arc<Mutex<Option<io::ErrorKind>>>)>,
     /// The id of each vCPU entry into the guest, in order.
     entries: Arc<Mutex<Vec<u32>>>,
 }
@@ -170,6 +280,36 @@ impl MockVm {
             fail_setup: Some(id),
             ..Self::default()
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn failing_bind_of(id: u32) -> Self {
+        Self {
+            fail_bind: Some(id),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn with_cpu_pause(mut self, pause: Arc<CpuPause>) -> Self {
+        self.pause = Some(pause);
+        self
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn with_mp_state(mut self, state: MockMpState) -> Self {
+        self.mp_state = state;
+        self
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn with_kick_error(
+        mut self,
+        id: u32,
+        error: Arc<Mutex<Option<io::ErrorKind>>>,
+    ) -> Self {
+        self.kick_error = Some((id, error));
+        self
     }
 
     /// Also fails the setup of vCPU `id`, on top of the scripts.
@@ -238,7 +378,11 @@ impl MockVm {
                 source,
             },
             Call::SetIrqLine { line, .. } => Error::SetIrqLine { line, source },
-            Call::SetCpuFeatures { .. } | Call::SetBootRegisters { .. } | Call::DropVcpu { .. } => {
+            Call::SetCpuFeatures { .. }
+            | Call::SetBootRegisters { .. }
+            | Call::DropVcpu { .. }
+            | Call::ParkVcpu { .. }
+            | Call::ResumeVcpu { .. } => {
                 unreachable!("only memory and interrupt calls fail by index")
             }
         })
@@ -285,8 +429,22 @@ impl Vm for MockVm {
             steps: steps.into(),
             log: Arc::clone(&self.log),
             fail_setup: self.fail_setup == Some(id),
+            #[cfg(target_arch = "x86_64")]
+            fail_bind: self.fail_bind == Some(id),
+            #[cfg(target_arch = "x86_64")]
+            pause: self.pause.clone(),
+            #[cfg(target_arch = "x86_64")]
+            mp_state: self.mp_state,
             entries: Arc::clone(&self.entries),
-            kick: Arc::default(),
+            kick: Arc::new(Kick {
+                #[cfg(target_arch = "x86_64")]
+                error: self
+                    .kick_error
+                    .as_ref()
+                    .filter(|(target, _)| *target == id)
+                    .map(|(_, error)| Arc::clone(error)),
+                ..Kick::default()
+            }),
             data: [0; 4],
         })
     }
@@ -301,6 +459,12 @@ pub(crate) struct MockVcpu {
     steps: VecDeque<Step>,
     log: Arc<CallLog>,
     fail_setup: bool,
+    #[cfg(target_arch = "x86_64")]
+    fail_bind: bool,
+    #[cfg(target_arch = "x86_64")]
+    pause: Option<Arc<CpuPause>>,
+    #[cfg(target_arch = "x86_64")]
+    mp_state: MockMpState,
     entries: Arc<Mutex<Vec<u32>>>,
     kick: Arc<Kick>,
     data: [u8; 4],
@@ -323,15 +487,30 @@ impl Drop for MockVcpu {
 pub(crate) struct Kick {
     pending: Mutex<bool>,
     changed: Condvar,
+    #[cfg(target_arch = "x86_64")]
+    error: Option<Arc<Mutex<Option<io::ErrorKind>>>>,
 }
 
 #[derive(Clone)]
-pub(crate) struct MockHandle(Arc<Kick>);
+pub(crate) struct MockHandle {
+    kick: Arc<Kick>,
+    #[cfg(target_arch = "x86_64")]
+    id: u32,
+}
 
 impl VcpuHandle for MockHandle {
     fn kick(&self) -> Result<()> {
-        *self.0.pending.lock().unwrap() = true;
-        self.0.changed.notify_all();
+        #[cfg(target_arch = "x86_64")]
+        if let Some(error) = &self.kick.error
+            && let Some(kind) = *error.lock().unwrap()
+        {
+            return Err(Error::KickVcpu {
+                id: self.id,
+                source: kind.into(),
+            });
+        }
+        *self.kick.pending.lock().unwrap() = true;
+        self.kick.changed.notify_all();
         Ok(())
     }
 }
@@ -382,7 +561,11 @@ impl Vcpu for MockVcpu {
     }
 
     fn handle(&self) -> MockHandle {
-        MockHandle(Arc::clone(&self.kick))
+        MockHandle {
+            kick: Arc::clone(&self.kick),
+            #[cfg(target_arch = "x86_64")]
+            id: self.id,
+        }
     }
 }
 
@@ -396,7 +579,11 @@ impl boxlite_hypervisor::X86Vm for MockVm {
 #[cfg(target_arch = "x86_64")]
 impl boxlite_hypervisor::X86Vcpu for MockVcpu {
     fn detach(self) -> boxlite_hypervisor::VcpuDetach<Self> {
-        panic!("unexpected vCPU detach")
+        if let Some(pause) = &self.pause {
+            pause.pause(self.id, CpuOperation::Detach);
+        }
+        self.record(Call::ParkVcpu { id: self.id });
+        Ok(Box::new(ParkedMockVcpu(self)))
     }
 
     fn set_cpu_features(
@@ -420,5 +607,52 @@ impl boxlite_hypervisor::X86Vcpu for MockVcpu {
     fn set_boot_registers(&mut self, _state: &boxlite_hypervisor::X86BootRegisters) -> Result<()> {
         self.record(Call::SetBootRegisters { id: self.id });
         Ok(())
+    }
+}
+
+/// A parked mock vCPU; it keeps its script and kick state for the next resume.
+#[cfg(target_arch = "x86_64")]
+pub(crate) struct ParkedMockVcpu(MockVcpu);
+
+#[cfg(target_arch = "x86_64")]
+impl ParkedMockVcpu {
+    fn mp_state(&self) -> Result<MockMpState> {
+        if let Some(pause) = &self.0.pause {
+            pause.pause(self.0.id, CpuOperation::ObservePark);
+        }
+        match self.0.mp_state {
+            MockMpState::ReadFailed => Err(Error::ConfigureVcpu {
+                id: self.0.id,
+                operation: "read MP state",
+                source: io::ErrorKind::Interrupted.into(),
+            }),
+            state => Ok(state),
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl boxlite_hypervisor::X86DetachedVcpu for ParkedMockVcpu {
+    type Vcpu = MockVcpu;
+
+    fn is_quiescent(&self) -> Result<bool> {
+        Ok(matches!(
+            self.mp_state()?,
+            MockMpState::Halted | MockMpState::AwaitingStartup
+        ))
+    }
+
+    fn bind(self: Box<Self>) -> Result<MockVcpu> {
+        self.0.record(Call::ResumeVcpu { id: self.0.id });
+        if let Some(pause) = &self.0.pause {
+            pause.pause(self.0.id, CpuOperation::Bind);
+        }
+        if self.0.fail_bind {
+            return Err(Error::CreateVcpu {
+                id: self.0.id,
+                source: io::ErrorKind::InvalidInput.into(),
+            });
+        }
+        Ok(self.0)
     }
 }

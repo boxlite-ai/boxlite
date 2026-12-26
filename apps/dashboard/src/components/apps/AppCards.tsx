@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { ArrowUpRight, Plus, Trash2 } from '@/components/ui/icon'
 import { actorName, appStatusOf, capitalize, relTime, VISIBILITY_LABEL } from '@/lib/apps/format'
@@ -47,17 +48,7 @@ export function AppCards({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {loading ? (
-        <div className={GRID} aria-label="Loading apps" aria-busy="true">
-          {Array.from({ length: 3 }).map((_, i) => (
-            <div key={i} className="border border-border">
-              <div className="aspect-video animate-pulse bg-muted/30" />
-              <div className="space-y-3 p-5">
-                <div className="h-5 w-32 animate-pulse bg-muted/50" />
-                <div className="h-4 w-48 animate-pulse bg-muted/30" />
-              </div>
-            </div>
-          ))}
-        </div>
+        <ResourceLoadingState title="Loading apps…" />
       ) : error && apps.length === 0 ? (
         <div className="flex flex-col items-center justify-center gap-3 px-6 py-20 text-center font-sans">
           <div className="text-body font-semibold text-foreground">The apps could not be loaded</div>
@@ -65,7 +56,7 @@ export function AppCards({
           <button
             type="button"
             onClick={onRetry}
-            className="mt-2 border border-border px-[13px] py-[6px] text-meta transition-colors hover:border-brand"
+            className="mt-2 rounded-control border border-border px-[13px] py-[6px] text-meta transition-colors hover:border-brand"
           >
             Retry
           </button>
@@ -99,7 +90,7 @@ export function AppCards({
             return (
               <article
                 key={app.id}
-                className="group relative min-w-0 border border-border bg-background transition-colors hover:border-muted-foreground/60"
+                className="group relative min-w-0 rounded-surface border border-border bg-card transition-colors hover:border-muted-foreground/60"
               >
                 <AppPreview key={app.previewSrc || app.id} app={app} />
                 <div className="space-y-3 p-5">
@@ -108,7 +99,7 @@ export function AppCards({
                       <Link
                         to={generatePath(RoutePath.APP_DETAILS, { appId: app.id })}
                         aria-label={`Open ${app.name}`}
-                        className="outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-brand"
+                        className="rounded-inset outline-none after:absolute after:inset-0 after:rounded-surface focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-2 focus-visible:ring-offset-card"
                       >
                         {app.name}
                       </Link>
@@ -160,7 +151,7 @@ export function AppCards({
                       <button
                         type="button"
                         onClick={() => void openApp(app.id, 'main')}
-                        aria-label={`Open ${app.name} in a new tab`}
+                        aria-label={`Open app ${app.name} in a new tab`}
                         className="inline-flex items-center gap-1.5 font-sans text-meta text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-brand"
                       >
                         Open app <ArrowUpRight className="size-4" />
@@ -204,7 +195,7 @@ export function AppCards({
 function AppPreview({ app }: { app: AppSummary }) {
   const [loaded, setLoaded] = useState(false)
   return (
-    <div className="relative flex aspect-video items-center justify-center overflow-hidden border-b border-border bg-muted/20">
+    <div className="relative flex aspect-video items-center justify-center overflow-hidden rounded-t-surface border-b border-border bg-muted/20">
       <AppHostingIllustration
         compact
         draft={app.status === 'draft'}

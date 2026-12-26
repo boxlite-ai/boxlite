@@ -9,7 +9,8 @@ use std::{
 use crate::{
     BoxID,
     runtime::layout::{BoxFilesystemLayout, FilesystemLayout},
-    vmm::{InstanceSpec, VmmKind},
+    util::{PidRecord, ProcessMonitor},
+    vmm::{InstanceSpec, VmHandle, VmIdentity, VmmKind, VmmResult},
 };
 
 use boxlite_shared::errors::{BoxliteError, BoxliteResult};
@@ -23,6 +24,18 @@ use super::{
 // ============================================================================
 // SHIM HANDLER - Runtime operations on running VM
 // ============================================================================
+
+/// Graceful shutdown timeout before escalating to SIGKILL.
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+fn is_already_reaped_child(pid: libc::pid_t, error: &std::io::Error) -> bool {
+    // A host can consume the child's wait status. Signal zero checks
+    // whether the recorded PID is absent without signalling a new owner.
+    error.raw_os_error() == Some(libc::ECHILD)
+        && unsafe { libc::kill(pid, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
 
 /// Runtime handler for a running VM subprocess.
 ///
@@ -50,6 +63,11 @@ pub struct ShimHandler {
 }
 
 impl ShimHandler {
+    /// Graceful shutdown wait timeout before escalating to `SIGKILL`.
+    pub(crate) const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = GRACEFUL_SHUTDOWN_TIMEOUT;
+    /// Poll interval while waiting for graceful exit.
+    pub(crate) const STOP_POLL_INTERVAL: Duration = STOP_POLL_INTERVAL;
+
     /// Create a handler from a spawned shim.
     ///
     /// Takes ownership of the `SpawnedShim` (child process + keepalive) for
@@ -86,29 +104,173 @@ impl ShimHandler {
         }
     }
 
+    pub(in crate::vmm) fn rollback_start(&mut self, run: &VmIdentity) -> BoxliteResult<()> {
+        // The child handle remains authoritative if publication of shim.pid failed.
+        if self.process.is_some() {
+            self.stop()
+        } else {
+            self.stop_run(run, Duration::from_secs(2))
+        }
+    }
+
+    fn check_start_time(
+        pid: u32,
+        start_time: Option<u64>,
+        monitor: &ProcessMonitor,
+    ) -> BoxliteResult<bool> {
+        if let Some(expected) = start_time {
+            match crate::util::process_start_time(pid) {
+                Some(actual) if actual == expected => Ok(false),
+                None if !monitor.is_alive() => Ok(true),
+                _ => Err(BoxliteError::InvalidState("shim identity changed".into())),
+            }
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn try_exit_for_start_time(
+        monitor: &ProcessMonitor,
+        start_time: Option<u64>,
+    ) -> BoxliteResult<bool> {
+        match start_time {
+            Some(_) => Ok(monitor.try_wait().is_some()),
+            None => monitor.try_reap_or_gone().map_err(Into::into),
+        }
+    }
+
+    pub(in crate::vmm) fn request_rollback_start(
+        &mut self,
+        run: &VmIdentity,
+    ) -> BoxliteResult<Option<bool>> {
+        // The child handle remains authoritative if publication of shim.pid failed.
+        if self.process.is_some() {
+            return self.request_graceful_stop();
+        }
+        if self.stopped {
+            return Ok(Some(true));
+        }
+        run.verify_for_cleanup(self.pid)?;
+        let pid = self.valid_pid()?;
+        let monitor = ProcessMonitor::from_record(PidRecord {
+            pid: self.pid,
+            start_time: run.process.start_time,
+        });
+        if Self::check_start_time(self.pid, run.process.start_time, &monitor)?
+            || Self::try_exit_for_start_time(&monitor, run.process.start_time)?
+        {
+            return Ok(Some(true));
+        }
+        if unsafe { libc::kill(pid, libc::SIGTERM) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(Some(true));
+            }
+            return Err(error.into());
+        }
+        Ok(Some(Self::try_exit_for_start_time(
+            &monitor,
+            run.process.start_time,
+        )?))
+    }
+
+    pub(in crate::vmm) fn poll_rollback_stopped(
+        &mut self,
+        run: &VmIdentity,
+    ) -> BoxliteResult<bool> {
+        if self.process.is_some() {
+            return self.poll_stopped();
+        }
+        if self.stopped {
+            return Ok(true);
+        }
+        let monitor = ProcessMonitor::from_record(PidRecord {
+            pid: self.pid,
+            start_time: run.process.start_time,
+        });
+        Self::try_exit_for_start_time(&monitor, run.process.start_time)
+    }
+
+    pub(in crate::vmm) fn finish_rollback_start(&mut self, run: &VmIdentity) -> BoxliteResult<()> {
+        if self.process.is_some() {
+            return self.finish_stop();
+        }
+        if self.stopped {
+            return Ok(());
+        }
+        run.verify_for_cleanup(self.pid)?;
+        let pid = self.valid_pid()?;
+        let monitor = ProcessMonitor::from_record(PidRecord {
+            pid: self.pid,
+            start_time: run.process.start_time,
+        });
+        if !Self::try_exit_for_start_time(&monitor, run.process.start_time)?
+            && !Self::check_start_time(self.pid, run.process.start_time, &monitor)?
+        {
+            if unsafe { libc::kill(pid, libc::SIGKILL) } < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error.into());
+                }
+            }
+            let deadline = Instant::now() + Self::GRACEFUL_SHUTDOWN_TIMEOUT;
+            loop {
+                if Self::try_exit_for_start_time(&monitor, run.process.start_time)? {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(BoxliteError::Engine(format!(
+                        "shim {pid} did not exit after SIGKILL"
+                    )));
+                }
+                std::thread::sleep(STOP_POLL_INTERVAL);
+            }
+        }
+        run.check_record()?;
+        crate::jailer::reap_box(&self.box_id);
+        self.stopped = true;
+        Ok(())
+    }
+
+    pub(in crate::vmm) fn stop_run(
+        &mut self,
+        run: &VmIdentity,
+        timeout: Duration,
+    ) -> BoxliteResult<()> {
+        if self.stopped {
+            return Ok(());
+        }
+        run.verify_for_cleanup(self.pid)?;
+        self.graceful_stop(run.process.start_time, timeout)?;
+        run.check_record()?;
+        crate::jailer::reap_box(&self.box_id);
+        self.stopped = true;
+        Ok(())
+    }
+
+    fn valid_pid(&self) -> BoxliteResult<libc::pid_t> {
+        i32::try_from(self.pid)
+            .ok()
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| BoxliteError::InvalidArgument(format!("invalid shim PID {}", self.pid)))
+    }
+
     /// Graceful shutdown of the recorded process: SIGTERM, wait, then SIGKILL.
     ///
     /// Signals only `self.pid` (the outer launcher). The full process-tree
     /// sweep happens in `stop()` after this returns — see the comment there for
     /// why the order matters (libkrun must flush before the hard cgroup kill).
-    fn graceful_stop(&mut self) -> BoxliteResult<()> {
+    fn graceful_stop(&mut self, start_time: Option<u64>, timeout: Duration) -> BoxliteResult<()> {
         // Graceful shutdown: SIGTERM first, wait, then SIGKILL if needed.
         // This gives libkrun time to flush its virtio-blk buffers to disk,
         // preventing qcow2 corruption.
-        let timeout = Duration::from_secs(2);
-
         if self.stopped {
             return Ok(());
         }
         if let Some(child) = self.process.as_mut() {
             let pid = child.id() as libc::pid_t;
             Self::stop_spawned_child(child, timeout).or_else(|error| {
-                // A host can consume the child's wait status. Signal zero checks
-                // whether the recorded PID is absent without signalling a new owner.
-                if error.raw_os_error() == Some(libc::ECHILD)
-                    && unsafe { libc::kill(pid, 0) } == -1
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-                {
+                if is_already_reaped_child(pid, &error) {
                     Ok(())
                 } else {
                     Err(error.into())
@@ -117,14 +279,21 @@ impl ShimHandler {
         } else {
             // A reattached shim can still be our child. Both signal phases
             // wait for its exit status, including after escalation.
-            let pid = i32::try_from(self.pid)
-                .ok()
-                .filter(|pid| *pid > 0)
-                .ok_or_else(|| {
-                    BoxliteError::InvalidArgument(format!("invalid shim PID {}", self.pid))
-                })?;
-            let monitor = crate::util::ProcessMonitor::new(self.pid);
+            let pid = self.valid_pid()?;
+            let monitor = ProcessMonitor::from_record(PidRecord {
+                pid: self.pid,
+                start_time,
+            });
             for signal in [libc::SIGTERM, libc::SIGKILL] {
+                if let Some(expected) = start_time {
+                    match crate::util::process_start_time(self.pid) {
+                        Some(actual) if actual == expected => {}
+                        None if !monitor.is_alive() => return Ok(()),
+                        _ => {
+                            return Err(BoxliteError::InvalidState("shim identity changed".into()));
+                        }
+                    }
+                }
                 if unsafe { libc::kill(pid, signal) } < 0 {
                     let error = std::io::Error::last_os_error();
                     if error.raw_os_error() != Some(libc::ESRCH) {
@@ -133,13 +302,17 @@ impl ShimHandler {
                 }
                 let deadline = Instant::now() + timeout;
                 loop {
-                    if monitor.try_reap_or_gone()? {
+                    let exited = match start_time {
+                        Some(_) => monitor.try_wait().is_some(),
+                        None => monitor.try_reap_or_gone()?,
+                    };
+                    if exited {
                         return Ok(());
                     }
                     if Instant::now() >= deadline {
                         break;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    std::thread::sleep(STOP_POLL_INTERVAL);
                 }
             }
             Err(BoxliteError::Engine(format!(
@@ -165,9 +338,49 @@ impl ShimHandler {
                 child.wait()?;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(STOP_POLL_INTERVAL);
         }
         Ok(())
+    }
+
+    fn force_stop_spawned_child(child: &mut SpawnedChild) -> std::io::Result<()> {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        if let Err(error) = child.kill()
+            && error.raw_os_error() != Some(libc::ESRCH)
+        {
+            return Err(error);
+        }
+        child.wait()?;
+        Ok(())
+    }
+
+    fn force_stop_attached_pid(&self, timeout: Duration) -> BoxliteResult<()> {
+        let pid = self.valid_pid()?;
+        let monitor = crate::util::ProcessMonitor::new(self.pid);
+        if monitor.try_reap_or_gone()? {
+            return Ok(());
+        }
+        if unsafe { libc::kill(pid, libc::SIGKILL) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error.into());
+            }
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if monitor.try_reap_or_gone()? {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(STOP_POLL_INTERVAL);
+        }
+        Err(BoxliteError::Engine(format!(
+            "shim {pid} did not exit after SIGKILL"
+        )))
     }
 }
 
@@ -185,8 +398,120 @@ impl VmmHandlerTrait for ShimHandler {
         // by id — *after* graceful shutdown, so libkrun can flush its virtio-blk
         // buffers first (a cgroup kill is a hard kill; reaping mid-flush risks
         // qcow2 corruption). Best-effort and idempotent.
-        let result = self.graceful_stop();
-        self.stopped = result.is_ok();
+        let result = self.graceful_stop(None, GRACEFUL_SHUTDOWN_TIMEOUT);
+        if result.is_ok() {
+            self.stopped = true;
+        }
+        crate::jailer::reap_box(&self.box_id);
+        result
+    }
+
+    fn request_graceful_stop(&mut self) -> BoxliteResult<Option<bool>> {
+        if self.stopped {
+            return Ok(Some(true));
+        }
+        if let Some(child) = self.process.as_mut() {
+            let pid = child.id() as libc::pid_t;
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.stopped = true;
+                    return Ok(Some(true));
+                }
+                Ok(None) => {}
+                Err(error) if is_already_reaped_child(pid, &error) => {
+                    self.stopped = true;
+                    return Ok(Some(true));
+                }
+                Err(error) => return Err(error.into()),
+            }
+            // SAFETY: the PID comes from a successfully spawned child.
+            if unsafe { libc::kill(pid, libc::SIGTERM) } < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error.into());
+                }
+            }
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.stopped = true;
+                    Ok(Some(true))
+                }
+                Ok(None) => Ok(Some(false)),
+                Err(error) if is_already_reaped_child(pid, &error) => {
+                    self.stopped = true;
+                    Ok(Some(true))
+                }
+                Err(error) => Err(error.into()),
+            }
+        } else {
+            let pid = self.valid_pid()?;
+            let monitor = crate::util::ProcessMonitor::new(self.pid);
+            if monitor.try_reap_or_gone()? {
+                self.stopped = true;
+                return Ok(Some(true));
+            }
+            if unsafe { libc::kill(pid, libc::SIGTERM) } < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ESRCH) {
+                    self.stopped = true;
+                    return Ok(Some(true));
+                }
+                return Err(error.into());
+            }
+            if monitor.try_reap_or_gone()? {
+                self.stopped = true;
+                return Ok(Some(true));
+            }
+            Ok(Some(false))
+        }
+    }
+
+    fn poll_stopped(&mut self) -> BoxliteResult<bool> {
+        if self.stopped {
+            return Ok(true);
+        }
+        if let Some(child) = self.process.as_mut() {
+            let pid = child.id() as libc::pid_t;
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.stopped = true;
+                    Ok(true)
+                }
+                Ok(None) => Ok(false),
+                Err(error) if is_already_reaped_child(pid, &error) => {
+                    self.stopped = true;
+                    Ok(true)
+                }
+                Err(error) => Err(error.into()),
+            }
+        } else {
+            let monitor = crate::util::ProcessMonitor::new(self.pid);
+            let gone = monitor.try_reap_or_gone()?;
+            if gone {
+                self.stopped = true;
+            }
+            Ok(gone)
+        }
+    }
+
+    fn finish_stop(&mut self) -> BoxliteResult<()> {
+        let result = if self.stopped {
+            Ok(())
+        } else if let Some(child) = self.process.as_mut() {
+            let pid = child.id() as libc::pid_t;
+            Self::force_stop_spawned_child(child).or_else(|error| {
+                if is_already_reaped_child(pid, &error) {
+                    Ok(())
+                } else {
+                    Err(error.into())
+                }
+            })
+        } else {
+            self.force_stop_attached_pid(GRACEFUL_SHUTDOWN_TIMEOUT)
+        };
+        if result.is_ok() {
+            self.stopped = true;
+        }
         crate::jailer::reap_box(&self.box_id);
         result
     }
@@ -219,7 +544,7 @@ impl VmmHandlerTrait for ShimHandler {
     }
 
     fn is_running(&self) -> bool {
-        crate::util::is_process_alive(self.pid)
+        !self.stopped && crate::util::is_process_alive(self.pid)
     }
 }
 
@@ -263,7 +588,6 @@ pub struct ShimController {
     options: crate::runtime::options::BoxOptions,
     /// Box filesystem layout (provides paths for stderr, sockets, etc.)
     layout: BoxFilesystemLayout,
-    outbound_revision: Option<crate::net::OutboundRevision>,
 }
 
 impl ShimController {
@@ -300,35 +624,8 @@ impl ShimController {
             box_id,
             options,
             layout,
-            outbound_revision: None,
         })
     }
-
-    pub(crate) fn with_outbound_revision(
-        mut self,
-        revision: Option<crate::net::OutboundRevision>,
-    ) -> Self {
-        self.outbound_revision = revision;
-        self
-    }
-}
-
-fn serialize_shim_config(
-    config: &InstanceSpec,
-    revision: Option<&crate::net::OutboundRevision>,
-) -> BoxliteResult<String> {
-    #[derive(serde::Serialize)]
-    struct Launch<'a> {
-        #[serde(flatten)]
-        config: &'a InstanceSpec,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        outbound_revision: Option<&'a crate::net::OutboundRevision>,
-    }
-    serde_json::to_string(&Launch {
-        config,
-        outbound_revision: revision,
-    })
-    .map_err(|e| BoxliteError::Engine(format!("Failed to serialize shim config: {e}")))
 }
 
 fn build_serializable_config(
@@ -344,7 +641,9 @@ fn build_serializable_config(
         security: security.clone(),
         nested_virtualization: config.nested_virtualization,
         cpus: config.cpus,
+        max_cpus: config.max_cpus,
         memory_mib: config.memory_mib,
+        hotplug_mib: config.hotplug_mib,
         kernel: config.kernel.clone(),
         fs_shares: config.fs_shares.clone(),
         volume_access: Vec::new(),
@@ -366,8 +665,12 @@ fn build_serializable_config(
 
 fn collect_extra_ro_paths(config: &InstanceSpec) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(ref checkpoint_path) = config.checkpoint_restore {
-        paths.push(checkpoint_path.clone());
+    if let Some(ref files) = config.checkpoint_restore {
+        for path in [&files.state_path, &files.memory_path] {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
         for device in config.block_devices.devices() {
             if device.read_only && !paths.contains(&device.disk_path) {
                 paths.push(device.disk_path.clone());
@@ -377,12 +680,92 @@ fn collect_extra_ro_paths(config: &InstanceSpec) -> Vec<PathBuf> {
     paths
 }
 
+impl VmHandle {
+    /// A successful spawn does not imply guest readiness.
+    pub async fn start(ctx: &ShimController, spec: InstanceSpec) -> VmmResult<Self> {
+        Self::start_inner(ctx, spec, None).await
+    }
+
+    pub(crate) async fn start_restore(
+        ctx: &ShimController,
+        spec: InstanceSpec,
+        permit: impl FnOnce(u32) -> BoxliteResult<()> + Send,
+    ) -> VmmResult<Self> {
+        Self::start_inner(ctx, spec, Some(Box::new(permit))).await
+    }
+
+    async fn start_inner(
+        ctx: &ShimController,
+        spec: InstanceSpec,
+        permit: Option<super::spawn::BeforeWrite<'_>>,
+    ) -> VmmResult<Self> {
+        if spec.box_id != ctx.box_id.as_str() || spec.engine != ctx.engine_type {
+            return Err(BoxliteError::InvalidArgument("invalid instance identity".into()).into());
+        }
+        spec.validate_capabilities()?;
+        let mut handler = ctx.spawn_inner(&spec, permit).await?;
+        let pid = handler.pid();
+        let identity = VmIdentity {
+            box_id: ctx.box_id.clone(),
+            layout: ctx.layout.clone(),
+            engine: spec.engine,
+            process: PidRecord {
+                pid,
+                start_time: crate::util::process_start_time(pid),
+            },
+        };
+        if let Err(error) = identity.verify_strict() {
+            let exited = !crate::util::is_process_alive(pid);
+            tokio::task::spawn_blocking(move || handler.stop()).await??;
+            if exited {
+                let report = crate::litebox::CrashReport::from_exit_file(
+                    &ctx.layout.exit_file_path(),
+                    &ctx.layout.console_output_path(),
+                    &ctx.layout.stderr_file_path(),
+                    ctx.box_id.as_str(),
+                    None,
+                );
+                return Err(report.into_start_error().into());
+            }
+            return Err(error.into());
+        }
+        tracing::debug!(pid, "VmHandle started shim");
+        Ok(Self::new(identity, handler))
+    }
+}
+
 #[async_trait::async_trait]
 impl VmmController for ShimController {
     async fn start(&mut self, config: &InstanceSpec) -> BoxliteResult<Box<dyn VmmHandlerTrait>> {
+        Ok(Box::new(self.spawn(config).await?))
+    }
+}
+
+impl ShimController {
+    async fn spawn(&self, config: &InstanceSpec) -> BoxliteResult<ShimHandler> {
+        self.spawn_inner(config, None).await
+    }
+
+    async fn spawn_inner(
+        &self,
+        config: &InstanceSpec,
+        permit: Option<super::spawn::BeforeWrite<'_>>,
+    ) -> BoxliteResult<ShimHandler> {
         if config.checkpoint_restore.is_some() {
             self.engine_type
                 .validate_memory_checkpoint("restore", config.nested_virtualization)?;
+            if permit.is_none() {
+                return Err(BoxliteError::Unsupported(
+                    "restore requires a direct, authorized launch".into(),
+                ));
+            }
+            if self.options.advanced.security.jailer_enabled {
+                crate::jailer::verify_jailed_restore_ready(&self.box_id)?;
+            }
+        } else if permit.is_some() {
+            return Err(BoxliteError::InvalidState(
+                "missing checkpoint restore spec".into(),
+            ));
         }
 
         tracing::debug!(
@@ -412,8 +795,8 @@ impl VmmController for ShimController {
         );
 
         // Serialize the config for passing to subprocess
-        let config_json =
-            serialize_shim_config(&serializable_config, self.outbound_revision.as_ref())?;
+        let config_json = serde_json::to_string(&serializable_config)
+            .map_err(|e| BoxliteError::Engine(format!("Failed to serialize config: {}", e)))?;
 
         // Clean up stale socket file if it exists (defense in depth)
         // Only relevant for Unix sockets
@@ -465,7 +848,13 @@ impl VmmController for ShimController {
         .with_nested_virtualization(config.nested_virtualization)
         .with_volume_access(config.volume_access.clone())
         .with_extra_ro_paths(collect_extra_ro_paths(config));
-        let spawned = spawner.spawn_async(&config_json, config.detach).await?;
+        let spawned = if permit.is_some() {
+            spawner
+                .spawn_with_permit(&config_json, config.detach, permit)
+                .await?
+        } else {
+            spawner.spawn_async(&config_json, config.detach).await?
+        };
         // spawn_duration: time to create Box subprocess
         let shim_spawn_duration = shim_spawn_start.elapsed();
 
@@ -489,15 +878,9 @@ impl VmmController for ShimController {
             "VM subprocess started successfully"
         );
 
-        // Note: Child is dropped here, but process continues running
-        // Handler manages it by PID
-        Ok(Box::new(handler))
+        Ok(handler)
     }
 }
-
-#[cfg(test)]
-#[path = "tests/outbound_bootstrap.rs"]
-mod outbound_bootstrap_tests;
 
 #[cfg(test)]
 mod tests {

@@ -518,3 +518,89 @@ async fn remote_create_forwards_config_cwd_and_retry_key() {
     assert_eq!(agent.id(), "ses_test");
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn remote_agent_reads_state_items_and_list() {
+    use crate::agents::{AgentItemStatus, AgentPageOptions, AgentStatus, AgentToolKind};
+    const AGENT: &str = "/v1/boxes/remote-box/agents/ses_test";
+    let resource = r#"{"id":"ses_test","agent":"opencode","state":null,"config":{"tools":[],"mcp":[]},"capabilities":{"operations":[],"input_kinds":[],"max_queued_turns":null,"max_pending_steering":null,"idempotency_retention_seconds":null}}"#;
+    let state = r#"{"id":"ses_test","status":"busy","cursor":null,"active_turn_id":"msg_1","queued_turn_ids":[],"requests":[],"steering":[]}"#;
+    let items = r#"{"items":[{"id":"c","turn_id":"msg_1","parent_id":null,"type":"tool_call","status":"in_progress","text":null,"tool":{"name":"shell","kind":"execute","title":null,"input":{"n":9007199254740993},"output":null,"changes":[]},"plan":null,"error":null,"truncated":false}],"next_page_token":"n"}"#;
+    let list =
+        r#"{"agents":[{"id":"ses_test","agent":"opencode","title":"T"}],"next_page_token":null}"#;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let mut script = vec![
+            (format!("GET {AGENT} "), resource.to_owned()),
+            (format!("GET {AGENT}/state "), state.to_owned()),
+            (
+                format!("GET {AGENT}/state "),
+                state.replace("ses_test", "ses_other"),
+            ),
+            (
+                format!("GET {AGENT}/items?pageSize=5&pageToken=a%26b "),
+                items.to_owned(),
+            ),
+        ];
+        // Omitted paging sends no query, so the server applies its defaults.
+        script.push((format!("GET {AGENT}/items "), items.to_owned()));
+        let path = "GET /v1/boxes/remote-box/agents?agent=opencode";
+        script.push((format!("{path}&pageSize=1 "), list.to_owned()));
+        script.push((
+            format!("{path} "),
+            list.replace("\"opencode\"", "\"codex\""),
+        ));
+        for (expected, body) in script {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = String::from_utf8(read_request_head(&mut socket).await).unwrap();
+            assert!(head.starts_with(&expected), "{expected}: {head}");
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let rest_box = Arc::new(rest_box_for(port, "remote-box"));
+    let agents = crate::Agents::new(rest_box.clone(), rest_box);
+    let agent = agents.get("ses_test").await.unwrap();
+
+    let state = agent.get_state().await.unwrap();
+    assert_eq!(state.status, AgentStatus::Busy);
+    assert_eq!(state.active_turn_id.as_deref(), Some("msg_1"));
+    assert!(agent.get_state().await.is_err(), "state of another agent");
+
+    // Refused locally: the server script would fail on an extra request.
+    let bad = AgentPageOptions {
+        page_size: Some(0),
+        page_token: None,
+    };
+    assert!(matches!(
+        agent.items(bad).await,
+        Err(BoxliteError::InvalidArgument(_))
+    ));
+    let options = AgentPageOptions {
+        page_size: Some(5),
+        page_token: Some("a&b".into()),
+    };
+    let page = agent.items(options).await.unwrap();
+    assert_eq!(page.next_page_token.as_deref(), Some("n"));
+    assert_eq!(page.items[0].status, AgentItemStatus::InProgress);
+    let tool = page.items[0].tool.as_ref().unwrap();
+    assert_eq!(tool.kind, AgentToolKind::Execute);
+    let input = tool.input.as_ref().unwrap();
+    assert_eq!(input.to_string(), r#"{"n":9007199254740993}"#);
+
+    agent.items(Default::default()).await.unwrap();
+
+    let one = AgentPageOptions {
+        page_size: Some(1),
+        page_token: None,
+    };
+    let listed = agents.list("opencode", one).await.unwrap();
+    assert_eq!(listed.agents[0].title.as_deref(), Some("T"));
+    let foreign = agents.list("opencode", Default::default()).await;
+    assert!(foreign.is_err(), "another implementation");
+    server.await.unwrap();
+}

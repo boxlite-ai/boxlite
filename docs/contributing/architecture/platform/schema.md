@@ -32,6 +32,30 @@ uses a private SQLite store for the same controller records. The Go services —
 imports an ORM, `database/sql`, or an embedded store. Runner state reaches the
 control plane through `runner` telemetry columns, `job` results and CPU incident reports.
 
+## Console analytics preferences
+
+`product_analytics_consent.user_id` is the primary key and references `user.id` with cascading deletion.
+Without a row, usage, recording, error reports and signup attribution default to on. Defaults do not create an explicit grant.
+
+| Column | Meaning |
+| --- | --- |
+| `recording` | True by default. False blocks replay alone. |
+| `reports` | True by default. False blocks browser error reports alone. |
+| `signup` | True by default. False blocks signup attribution alone. |
+| `allowed` | False blocks all analytics. True at the current version records an explicit reporting grant for older clients. Null applies the switches without an explicit grant. |
+| `notice_version` | The `analytics_null_notice` check requires zero for null decisions so older version-based readers cannot infer a grant. |
+| `decided_at` | Decision timestamp. Repeating an active grant preserves its start time. |
+| `signup_claimed` | A successful signup claim sets this flag. Preference changes preserve it. |
+| `hubspot_claimed` | The one [HubSpot signup link](../../../../apps/api/README.md#hubspot-visit-linking) per account sets this flag before sending. Preference changes preserve it. |
+| `restrict_legacy_grants` | Defaults to true for all existing rows. New combined choices and signup claims insert false. The first independent save permanently sets it to true. |
+
+The [recording migration](../../../../apps/api/src/migrations/pre-deploy/1797800000000-add-recording-preference-migration.ts) refuses rollback when the combined schema cannot represent a saved choice.
+The [grant restriction migration](../../../../apps/api/src/migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration.ts) blocks rollback while any protected row exists.
+
+On protected rows, combined writes can only restrict collection. A signup claim on an existing row preserves its protection.
+
+See the [API rollout instructions](../../../../apps/api/README.md#console-recordings-relay) before deploying or rolling back.
+
 ## Experimental CI authorization state
 
 The SQL-owned tables below are created by
@@ -118,6 +142,7 @@ flowchart LR
     subgraph tenancy["Tenancy · access · audit"]
         t_org["organization"]
         t_orguser["organization_user"]
+        t_callback["organization_webhook"]
         t_role["organization_role"]
         t_invite["organization_invitation"]
         t_assign["organization_role_assignment"]
@@ -152,6 +177,7 @@ flowchart LR
     end
 
     t_orguser ==>|"organizationId"| t_org
+    t_callback ==>|"organizationId"| t_org
     t_role ==>|"organizationId"| t_org
     t_invite ==>|"organizationId"| t_org
     t_assign ==>|"organizationId, userId"| t_orguser
@@ -207,6 +233,7 @@ referred pointing at an id that no longer resolves.
 | From                                     | Column(s)                    | To                             | Enforcement | On delete |
 | ---------------------------------------- | ---------------------------- | ------------------------------ | ----------- | --------- |
 | `organization_user`                      | `organizationId`             | `organization.id`              | foreign key | `CASCADE` |
+| `organization_webhook`                   | `organizationId`             | `organization.id`              | foreign key | `CASCADE` |
 | `organization_role`                      | `organizationId`             | `organization.id`              | foreign key | `CASCADE` |
 | `organization_invitation`                | `organizationId`             | `organization.id`              | foreign key | `CASCADE` |
 | `organization_role_assignment`           | `organizationId`, `userId`   | `organization_user` (PK)       | foreign key | `CASCADE` |
@@ -236,7 +263,7 @@ referred pointing at an id that no longer resolves.
 | `box`                                    | `region`                     | `region.id`                    | application | holds the id, not the name |
 | `box`                                    | `runnerId`, `prevRunnerId`   | `runner.id`                    | application | nulled on destroy/archive |
 | `box`                                    | `volumes[].volumeId`         | `volume.id`                    | application | jsonb array, GIN-indexed |
-| `box_migration`                          | `runnerId`                   | `runner.id`                    | application | the migration's second runner |
+| `box_migration`                          | `runnerId`                   | `runner.id`                    | application | the pinned import target |
 | `runner`                                 | `region`                     | `region.id`                    | application | — |
 | `job`                                    | `runnerId`                   | `runner.id`                    | application | — |
 | `job`                                    | `resourceType`, `resourceId` | `box.id`                       | application | polymorphic across resource types |
@@ -291,13 +318,21 @@ state inline.
 | `suspensionReason` | `character varying` | nullable |
 | `suspensionCleanupGracePeriodHours` | `integer` | default `24` |
 | `image_count_limit` | `integer` | default `20`; catalog entries an organization may keep |
-| `domain_count_limit` | `integer` | default `1`; domain names an organization may hold, bound or released |
+| `domain_count_limit` | `integer` | default `1` for schema compatibility. Commerce rank determines managed domain admission |
 | `boxLimitedNetworkEgress` | `boolean` | default `false` |
 | `experimentalConfig` | `jsonb` | nullable |
 | `createdAt` / `updatedAt` | `timestamptz` | |
 
 The partial index `organization_referred_by_organization_idx` covers organizations with
 a non-null `referredByOrganizationId`. Deleting the inviter preserves the recorded ID.
+
+### `organization_webhook`
+
+One optional [callback](../../../../apps/api/src/webhook/README.md#organization-callback)
+per organization. The primary key is `organizationId`. The API encrypts `url`
+and `appliedUrl` and records the Svix endpoint ID, revision, synchronization status,
+retry count and last error code. A partial index on non-null `nextRetryAt` speeds
+up retry scans. Svix holds the signing secret.
 
 ### `organization_activation_facts`
 
@@ -541,18 +576,26 @@ create, start, checkpoint restore, stop, destroy — holds the soft delete off).
 | `volumes` | `jsonb` | array of `{ volumeId, mountPath }` |
 | `inboundEnabled` | `boolean` | default `false`; `true` lets the proxy serve exposed services under each tunnel's access policy (public: no sign-in; private: tunnel token or member) |
 | `outboundEnabled` | `boolean` | default `true`; `false` blocks all egress |
-| `outboundAllowNet` | `text[]` | nullable egress allowlist (hosts, wildcards, IPv4, CIDRs); null = full egress |
+| `outboundAllowNet` | `text[]` | nullable destination allowlist. A null or empty list leaves denials in effect. |
+| `outboundDenyNet` | `text[]` | nullable exclusions. Null preserves historical allow rules. An empty array marks port or IPv6 allows without exclusions. |
 | `authToken` | `character varying` | `nanoid(32)`, lowercased |
 | `daemonVersion` | `character varying` | nullable |
 | `createdAt` / `updatedAt` | `timestamptz` | |
 
-The network policy columns store the `/v1` NetworkSpec's `enabled` / `disabled`
-modes as booleans (`true` = `enabled`); the API converts `mode` strings at its
-edges, and its internal create input and the runner create, recover and
-network-settings bodies carry the same `outboundEnabled` / `outboundAllowNet`.
-The control-plane `Box` DTO reports them as `network.outbound {mode, allow_net}`
-and `network.inbound {mode, allow_net}`, the same `NetworkInfo` schema the `/v1`
-box read returns, and nothing else.
+**Network policy.** The control plane and `/v1` Box details map each enabled
+flag to `mode` (`enabled` or `disabled`). They return `network.inbound.allow_net`
+as `[]` and `network.outbound.allow_net` as the stored list or `[]` for null.
+
+The nullable column lets existing rows retain their original interpretation.
+Before dropping it, stop all writers and check for non-null values, including
+empty arrays. Dropping those markers can change port matching on restore.
+
+**Warm Box ownership.** Extended claims assign the tenant with
+`creationAdmission=pending` and inbound access disabled. After the Runner
+confirms the policy, the API checks the owner, Runner, lifecycle and
+`creationAdmissionUpdatedAt` before committing policy and admission. See
+[Cloud placement and recovery](../outbound-contract.md#cloud-placement-and-recovery)
+for expiration and retry behavior.
 
 **Unique:** `(organizationId, name)`.
 
@@ -939,10 +982,14 @@ A unit of work handed to exactly one runner. Optimistic-locked through
 | `resultMetadata`          | `character varying` | nullable; JSON text                                   |
 | `traceContext`            | `jsonb`             | nullable                                              |
 | `errorMessage`            | `text`              | nullable                                              |
-| `directDispatching`       | `boolean`           | default `false`; a direct CREATE_BOX dispatch is inserted IN_PROGRESS before its POST resolves, and while the flag is set the row stays invisible to the startup recovery listing. Every dispatch exit (the intake's 202, an ambiguous outcome, or the fallback requeue) clears it in the same UPDATE. Polled jobs never set it |
+| `directDispatching`       | `boolean`           | Defaults to `false`. Hides an `IN_PROGRESS` job from startup recovery while it awaits dispatch confirmation. |
 | `startedAt`               | `timestamptz`       | nullable                                              |
 | `completedAt`             | `timestamptz`       | nullable                                              |
 | `createdAt` / `updatedAt` | `timestamptz`       |                                                       |
+
+Direct creates set `directDispatching` before dispatch. Ordinary creates clear it on HTTP 202 or ambiguous delivery. Fallback to `PENDING` clears it in the same update.
+
+Polled extended creates and starts set the flag when claimed. Extended dispatches retain it until the executor acknowledges `IN_PROGRESS` once, even after HTTP 202 or ambiguous delivery. Unacknowledged jobs remain eligible for expiry.
 
 Job types: `CREATE_BOX`, `START_BOX`, `STOP_BOX`, `DESTROY_BOX`, `EXPORT_BOX`,
 `IMPORT_BOX`, `ROLLBACK_EXPORT_BOX`, `ROLLBACK_IMPORT_BOX`,
@@ -985,28 +1032,31 @@ any row has `kind = 'full'`.
 
 ### `box_migration`
 
-A box in flight between runners, one row per box being moved. The row _is_ the
-migration: it appears when the marker claims a parked box and is deleted once
-the box is no longer migrating, so "not migrating" has a single representation
-and the table stays the size of the work in flight rather than the size of the
-fleet.
+Each Box has at most one drain migration. A new claim on a previously migrated
+Box starts a fresh operation.
 
-| Column      | Type                | Notes                                                                                                   |
-| ----------- | ------------------- | ------------------------------------------------------------------------------------------------------- |
-| `boxId`     | `character varying` | primary key, FK → `box.id`                                                                              |
-| `state`     | `enum`              | `pending_export` \| `pending_import` \| `pending_discard_exported` \| `pending_rollback` \| `completed` |
-| `arcPath`   | `character varying` | default `''`; object key of the archive, empty means none to reclaim                                    |
-| `runnerId`  | `uuid`              | nullable; the migration's second runner                                                                 |
-| `updatedAt` | `timestamptz`       | a copy of `box.updatedAt`                                                                               |
+The marker copies the source timestamp inside
+PostgreSQL. The API checks it under the Box lock before committing ownership.
 
-`updatedAt` is the interlock. Every migration step copies `box.updatedAt`
-while holding the box row, so equality reads as "nothing outside the migration
-has touched this box". A write from anywhere else moves `box.updatedAt` past
-the copy and breaks the equality, which is the signal to roll back. The column
-type deliberately matches `box.updatedAt`: narrower precision would round the
-copy and fail the comparison it exists for.
+| Column | Meaning |
+| --- | --- |
+| `boxId`, `updatedAt` | Box primary key and captured source timestamp |
+| `operationId`, `sourceRunnerId`, `runnerId` | Unique migration, original source and pinned target |
+| `exportJobId`, `arcPath`, `archive` | Export job, assigned GCS object and verified disk metadata |
+| `activeJobId`, `targetSequence` | Durable job to replay and restore sequence shared with checkpoint recovery |
+| `state`, `blockReason`, `checkedAt` | Current phase, reason for waiting and last scheduling check |
 
-**Index:** `(state)`.
+The API advances from export to import to source discard. A destination
+preparation job owns only the Box's BACKUP slot. It cannot claim
+`runnerId`, `activeJobId` or `targetSequence`.
+
+Rollback removes the candidate and archive before releasing the row.
+A rejected source retains its failed `exportJobId` with an empty `arcPath`
+in `pending_export` after cleanup. The API keeps the reason visible until
+the Box changes or drain ends.
+
+A completed move retains its row until the Box is reclaimed or marked
+again. Physical Box deletion and Runner retirement wait for outstanding cleanup.
 
 ### `tunnel`
 
@@ -1060,14 +1110,14 @@ targets have no `app_id`, and a non-null `box_id` requires a valid port. App tar
 have no `box_id` or `port`. Unsupported target types and blank App references fail.
 
 Claim and binding run under `SELECT … FOR UPDATE` on the organization row; claim
-counts only platform names against `organization.domain_count_limit`. Neither
+counts only platform names against the effective subscription allowance. Neither
 operation touches `tunnel`. Binding a name held for another of the organization's
 ports sets the Box type/reference/port, clears `app_id` and `environment_id`, and leaves other names on
 that port alone. Unbinding (by full hostname, `DELETE /api/v1/domains/{hostname}/target`)
 clears the target references, environment and port, retaining the target type and the row.
 Destroying a Box and later deleting its database row preserve `box_id` and `port`.
 Lists and target resolution continue to return that stored target until explicit
-unbind or rebind. The REST binding endpoint validates the live Box and its
+unbind, rebind or domain deletion. The REST binding endpoint validates the live Box and its
 organization; no foreign key ties the domain's lifetime to Box cleanup.
 Revoking the tunnel also preserves the target: the name answers 404 until the port
 is declared again. Held names, including unbound names and bindings to deleted

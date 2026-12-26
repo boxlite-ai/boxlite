@@ -11,7 +11,7 @@ import { ORGANIZATION_SESSION_KEY } from '@/lib/organization-session'
 
 const capture = vi.hoisted(() => ({ props: undefined as AuthProviderProps | undefined }))
 vi.mock('@tanstack/react-query', () => ({
-  useSuspenseQuery: () => ({ data: { oidc: { issuer: 'https://idp.example.test', clientId: 'console' } } }),
+  useQuery: () => ({ data: { oidc: { issuer: 'https://idp.example.test', clientId: 'console' } } }),
 }))
 vi.mock('react-oidc-context', async (original) => ({
   ...(await original<object>()),

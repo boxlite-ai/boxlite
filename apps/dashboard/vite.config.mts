@@ -8,11 +8,12 @@ import { defineConfig } from 'vite'
 import { analyzer } from 'vite-bundle-analyzer'
 import checker from 'vite-plugin-checker'
 
-const outDir = '../dist/apps/dashboard'
-
 export default defineConfig((mode) => ({
   root: __dirname,
   cacheDir: '../../node_modules/.vite/apps/dashboard',
+  // Vitest blanks stylesheets, yet Vite still loads the PostCSS config for them. The Tailwind
+  // config then walks the workspace for seconds, long enough to time out waiting tests.
+  css: process.env.VITEST ? { postcss: { plugins: [] } } : undefined,
   server: {
     port: 3000,
     host: '0.0.0.0',
@@ -27,6 +28,11 @@ export default defineConfig((mode) => ({
         changeOrigin: true,
         rewriteWsOrigin: true,
       },
+      // posthog-js sends to the Console's own origin; the API serves this outside `/api`.
+      '/ingest': {
+        target: process.env.DASHBOARD_API_PROXY_TARGET || 'http://localhost:3001',
+        changeOrigin: true,
+      },
     },
     watch: {
       ignored: ['**/node_modules/**'],
@@ -36,6 +42,28 @@ export default defineConfig((mode) => ({
     react(),
     nxViteTsPaths(),
     nxCopyAssetsPlugin(['*.md']),
+    {
+      name: 'preload-console-frame',
+      apply: 'build',
+      transformIndexHtml(_, { path, bundle }) {
+        if (path !== '/index.html') return
+        // Fetch the frame without evaluating it before bootstrap clears the CI callback.
+        const frame = Object.values(bundle ?? {}).find((file) => file.type === 'chunk' && file.name === 'entry')
+        if (!frame) throw new Error('Missing Console frame in bootstrap imports')
+        return [
+          {
+            tag: 'link',
+            injectTo: 'head',
+            attrs: {
+              rel: 'modulepreload',
+              crossorigin: true,
+              href: '/' + frame.fileName,
+              referrerpolicy: 'no-referrer',
+            },
+          },
+        ]
+      },
+    },
     // enforce typechecking for build mode
     mode.command === 'build' &&
       checker({
@@ -47,9 +75,9 @@ export default defineConfig((mode) => ({
     {
       name: 'exclude-msw',
       apply: 'build',
-      writeBundle() {
-        if (mode.mode === 'production') {
-          const mswPath = path.resolve(__dirname, outDir, 'mockServiceWorker.js')
+      writeBundle({ dir }) {
+        if (mode.mode === 'production' && dir) {
+          const mswPath = path.join(dir, 'mockServiceWorker.js')
 
           if (fs.existsSync(mswPath)) {
             fs.rmSync(mswPath)
@@ -101,28 +129,29 @@ export default defineConfig((mode) => ({
     },
   },
   build: {
-    outDir,
+    outDir: '../dist/apps/dashboard',
     emptyOutDir: true,
     reportCompressedSize: true,
     commonjsOptions: {
       transformMixedEsModules: true,
     },
     // we'd ideally polyfill it but until https://github.com/davidmyersdev/vite-plugin-node-polyfills/issues/118 gets resolved we can just exclude it
-    rollupOptions: {
+    rolldownOptions: {
+      input: { index: path.resolve(__dirname, 'index.html'), error: path.resolve(__dirname, 'auth-error.html') },
       external: ['tar'],
       output: {
-        // Pin two broadly-shared vendor groups into stable, cacheable chunks:
-        // @tanstack/* (react-query + react-table are both on the first-paint
-        // boxes path) and react-router. Everything else is intentionally left
-        // to Rollup's default splitting, so deps used ONLY by lazy routes
-        // (recharts on Admin/Billing, xterm/monaco on box-details) land in those
-        // async chunks instead of the eager entry — a catch-all `vendor` bucket
-        // would force them back eager.
-        manualChunks(id) {
-          if (!id.includes('node_modules')) return undefined
-          if (id.includes('@tanstack')) return 'tanstack'
-          if (id.includes('react-router') || id.includes('@remix-run/router')) return 'router'
-          return undefined
+        // Earlier groups claim their static dependencies first. Keep the callback
+        // isolated from React, the frame independent of the app, and lazy routes split.
+        codeSplitting: {
+          groups: [
+            { name: 'bootstrap', tags: ['$initial'], test: /\.[jt]s$/ },
+            { name: 'entry', test: /\/dashboard\/src\/entry\.tsx$/ },
+            { name: 'analytics', test: /\/node_modules\/posthog-js\/react\// },
+            { name: 'router', test: /\/node_modules\/(react-router|@remix-run\/router)\// },
+            { name: 'api', test: /\/dashboard\/src\/api\/apiClient\.ts$/ },
+            { name: 'inventory', test: /\/dashboard\/src\/components\/BoxTable\/BoxBrowser\.tsx$/ },
+            { name: 'main', test: /\/dashboard\/src\/main\.tsx$/ },
+          ],
         },
       },
     },

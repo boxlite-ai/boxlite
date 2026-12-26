@@ -151,7 +151,10 @@ describe('McpTools.register', () => {
  */
 const API_KEY_ONLY = [
   'createAgent',
+  'listAgents',
   'getAgent',
+  'getAgentState',
+  'listAgentItems',
   'getAgentTurn',
   'closeAgent',
   'sendAgentTurn',

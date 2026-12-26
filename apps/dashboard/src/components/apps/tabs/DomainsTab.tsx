@@ -29,8 +29,8 @@ export function DomainsTab({ app }: { app: AppDetail }) {
     <div className="flex flex-col gap-10">
       <section>
         <SectionTitle title="App URL" />
-        <div className="flex min-h-[48px] items-center gap-3 border-b border-border/60 px-2 font-mono text-body">
-          <span className="inline-flex min-w-0 items-center gap-2">
+        <div className="flex min-h-[48px] flex-wrap items-center gap-3 border-b border-border/60 px-2 py-2 font-mono text-body">
+          <span className="inline-flex min-w-0 flex-1 items-center gap-2 max-sm:basis-full">
             {app.url && app.activeRelease ? (
               <button type="button" onClick={open} className="truncate font-semibold text-foreground hover:underline">
                 {host}
@@ -42,12 +42,7 @@ export function DomainsTab({ app }: { app: AppDetail }) {
             )}
             {app.url && <CopyIconButton text={app.url} title="Copy URL" />}
             {app.url && app.activeRelease && (
-              <button
-                type="button"
-                onClick={open}
-                aria-label={`Open ${host}`}
-                className="text-muted-foreground hover:text-foreground"
-              >
+              <button type="button" onClick={open} aria-label={`Open ${host}`} className="app-icon-action">
                 <ArrowUpRight className="size-3" />
               </button>
             )}

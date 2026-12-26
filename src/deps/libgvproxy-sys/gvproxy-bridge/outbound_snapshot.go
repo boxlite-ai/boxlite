@@ -10,23 +10,25 @@ import (
 // Published snapshots are immutable. A flow keeps its filter and dialer even
 // when a replacement publishes another snapshot or changes application state.
 type outboundSnapshot struct {
-	policy   outboundPolicy
-	revision string
-	filter   *AllowNetFilter
-	dialer   *egressDialer
-	state    string
+	policy outboundPolicy
+	filter *AllowNetFilter
+	dialer *egressDialer
+	state  string
 }
 
 type snapshotSource func() *outboundSnapshot
 
-func (p *outboundPolicyController) compile(policy outboundPolicy, revision string) (*outboundSnapshot, error) {
+func (p *outboundPolicyController) compile(policy outboundPolicy, replacement bool) (*outboundSnapshot, error) {
 	policy.AllowNet = append([]string{}, policy.AllowNet...)
-	filter := NewAllowNetFilter(policy.AllowNet, p.config.GatewayIP, p.guestIP)
+	filter, err := policy.filter(replacement, p.config.GatewayIP, p.guestIP)
+	if err != nil {
+		return nil, err
+	}
 	dialer, err := p.newDialer(filter)
 	if err != nil {
 		return nil, err
 	}
-	return &outboundSnapshot{policy: policy, revision: revision, filter: filter, dialer: dialer}, nil
+	return &outboundSnapshot{policy: policy, filter: filter, dialer: dialer}, nil
 }
 
 func (p *outboundPolicyController) publish(snapshot *outboundSnapshot, state string) {

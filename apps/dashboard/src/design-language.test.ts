@@ -7,25 +7,15 @@ import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
-/**
- * The console's visual language, held as a number that may only go down.
- *
- * Square corners and flat surfaces are load-bearing; the type scale is six
- * named sizes. All three were being eroded one `rounded-md`, one `shadow`, one
- * `text-[11.5px]` at a time — each invisible in review because the tailwind
- * config zeroes every radius token, so the code kept saying one thing while
- * the screen showed another. These counts are the current debt. A change may
- * pay it down; it may not add to it. Lower the ceiling when you do.
- */
+// Lower each ceiling as shared type, radius and elevation roles replace one-off values.
 const SRC = join(__dirname)
 
 const RULES = [
   {
-    // What is left are display numerals of 32px and over on the welcome screens and the
-    // stat tile; body text has none.
+    // The stat tile uses a display numeral.
     name: 'arbitrary font sizes (use text-label/meta/body/em/section/page)',
     pattern: /\btext-\[\d+(?:\.\d+)?px\]/g,
-    ceiling: 8,
+    ceiling: 1,
   },
   {
     // Tailwind's stock sizes are a second spelling of the same drift: `text-sm` is 14px,
@@ -39,11 +29,20 @@ const RULES = [
     pattern: /\} (?:vcpu|gib)\b/g,
     ceiling: 0,
   },
-  { name: 'rounded corners (the language is square)', pattern: /\brounded-(?:sm|md|lg|xl|2xl|3xl)\b/g, ceiling: 64 },
+  {
+    name: 'stock corner sizes (use rounded-inset, rounded-control or rounded-surface)',
+    pattern: /\brounded-(?:sm|md|lg|xl|2xl|3xl)\b/g,
+    ceiling: 56,
+  },
+  {
+    name: 'arbitrary corner sizes (use a shared radius)',
+    pattern: /\brounded-(?:[trbl]{1,2}-)?\[(?!inherit\])/g,
+    ceiling: 7,
+  },
   {
     name: 'resting shadows (shadow is for floating overlays only)',
     pattern: /(?<![-\w])shadow(?:-(?:xs|sm|md|lg|xl|card))?(?=[\s'"`])/g,
-    ceiling: 17,
+    ceiling: 14,
   },
 ] as const
 

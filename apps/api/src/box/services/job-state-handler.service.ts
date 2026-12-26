@@ -5,6 +5,9 @@
  */
 
 import { Injectable, Logger, Optional } from '@nestjs/common'
+import { PlatformReason } from '../../common/context/platform-reason.enum'
+import { EntityManager, In } from 'typeorm'
+import { hasExtendedOutbound } from '../utils/extended-outbound'
 import { BoxState } from '../enums/box-state.enum'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxCreationCompensationService } from './box-creation-compensation.service'
@@ -24,6 +27,10 @@ import { BoxConflictError } from '../errors/box-conflict.error'
 import { BoxMigrationJobReceiver, isMigrationJobType } from './box-migration-job-receiver.service'
 import { ImagePullFailureService } from '../../image/services/image-pull-failure.service'
 import { ImageResolverService } from '../../image/services/image-resolver.service'
+import { CuratedImagePinService } from '../../image/services/curated-image-pin.service'
+import { isSha256Digest } from '../../image/utils/image-ref.util'
+import { pullFailureOf } from '../../image/utils/pull-failure.util'
+import { boxImageIsOrgOwned } from '../utils/image-ownership.util'
 import { CheckpointJobReceiver, isCheckpointJobType } from './checkpoint-job-receiver.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
 
@@ -43,13 +50,77 @@ export class JobStateHandlerService {
     private readonly checkpointJobReceiver: CheckpointJobReceiver,
     @Optional() private readonly imageResolver?: ImageResolverService,
     @Optional() private readonly creationCompensation?: BoxCreationCompensationService,
+    @Optional() private readonly curatedImagePins?: CuratedImagePinService,
   ) {}
+
+  private async startupFailure(
+    box: Box | null,
+    failure: ReturnType<typeof sanitizeBoxError>,
+    fallback: string,
+  ): Promise<Partial<Box>> {
+    const { errorReason, recoverable, runnerReported } = failure
+    const reason = box ? await this.imagePullFailureService.reasonFor(box, errorReason) : errorReason
+    return {
+      state: BoxState.ERROR,
+      errorReason: reason || fallback,
+      recoverable,
+      failureCode: failureCodeOf(failure, Boolean(reason) && reason !== errorReason) ?? null,
+      // Only a control-plane failure can recover on a late creation report.
+      runnerReported,
+    }
+  }
+
+  // Keep the incomplete job slot until its Box transition commits. A late
+  // result cannot cross another claim or release its state-change lock.
+  async settleStartup(
+    job: Job,
+    onPersist: (manager: EntityManager) => Promise<void>,
+    reportedImageDigest?: string,
+  ): Promise<void> {
+    const create = job.type === JobType.CREATE_BOX
+    const whereCondition = {
+      runnerId: job.runnerId,
+      desiredState: BoxDesiredState.STARTED,
+      pending: true,
+      state: create ? In([BoxState.UNKNOWN, BoxState.CREATING]) : In([BoxState.STARTING, BoxState.STOPPED]),
+    }
+    const updateData: Partial<Box> = { pending: false }
+    if (job.status === JobStatus.COMPLETED) {
+      Object.assign(updateData, { state: BoxState.STARTED, errorReason: null, failureCode: null })
+      const version = job.getResultMetadata()?.daemonVersion
+      if (typeof version === 'string' && version) updateData.daemonVersion = version
+    } else {
+      const failure = sanitizeBoxError(job.errorMessage)
+      // Catalog queries must run before updateWhere holds a Box lock and a pool connection.
+      let source: Box | null = null
+      if (pullFailureOf(failure.errorReason)) {
+        source = await this.boxRepository.findOne({ where: { id: job.resourceId, ...whereCondition } })
+        if (!source) throw new BoxConflictError()
+      }
+      Object.assign(updateData, await this.startupFailure(source, failure, 'Extended startup failed'))
+    }
+    const box = await this.boxRepository.updateWhere(job.resourceId, {
+      whereCondition,
+      updateData,
+      onPersist,
+    })
+    if (create && job.status === JobStatus.COMPLETED) void this.pinCreatedBoxImage(box, reportedImageDigest)
+    if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
+      recordBoxJobOutcome(create ? 'box.create' : 'box.start', job.status, box, job)
+    }
+    if (create && box.creationAdmission !== BoxCreationAdmission.ADMITTED) {
+      await this.creationCompensation?.onCreateSettled(box.id)
+    }
+  }
 
   /**
    * Handle job completion and update entity state accordingly.
    * Called when a job status is updated to COMPLETED or FAILED.
+   * reportedImageDigest, when present, is the digest the runner's create
+   * resolved (a CREATE_BOX terminal callback). It is delivery-scoped — the job
+   * row never stores it — and is consumed by the create-completion handler.
    */
-  async handleJobCompletion(job: Job): Promise<void> {
+  async handleJobCompletion(job: Job, reportedImageDigest?: string): Promise<void> {
     if (job.status !== JobStatus.COMPLETED && job.status !== JobStatus.FAILED) {
       return
     }
@@ -58,15 +129,18 @@ export class JobStateHandlerService {
       return
     }
 
+    if ((job.type === JobType.START_BOX || job.type === JobType.CREATE_BOX) && hasExtendedOutbound(job)) {
+      // Callbacks and expiry settle the Box and job together in JobService.
+      return
+    }
+
     if (isCheckpointJobType(job.type)) {
       await this.checkpointJobReceiver.handleJobCompletion(job)
       return
     }
 
-    // A migration job carries its own lock — taken by the loop that submitted
-    // it, released by the receiver below — and never the box's state-change
-    // lock. Handing it to the tail of this method would delete a lock a
-    // concurrent start or stop of the same box is holding.
+    // Migration jobs use the BACKUP slot. The BOX state-change lock may
+    // belong to a concurrent start or stop and must stay with its owner.
     if (isMigrationJobType(job.type)) {
       await this.boxMigrationJobReceiver.handleJobCompletion(job)
       return
@@ -74,13 +148,15 @@ export class JobStateHandlerService {
 
     switch (job.type) {
       case JobType.CREATE_BOX:
-        if (!(await this.handleCreateBoxJobCompletion(job))) return
+        if (!(await this.handleCreateBoxJobCompletion(job, reportedImageDigest))) return
         break
       case JobType.START_BOX:
         await this.handleStartBoxJobCompletion(job)
         break
       case JobType.STOP_BOX:
         await this.handleStopBoxJobCompletion(job)
+        // The drain sweep queues its stop under the Box row lock. It never owns the Redis lifecycle lock.
+        if (job.getPayload()?.reason === PlatformReason.RUNNER_DRAIN) return
         break
       case JobType.DESTROY_BOX:
         if (!(await this.handleDestroyBoxJobCompletion(job))) return
@@ -114,7 +190,7 @@ export class JobStateHandlerService {
    * holds it now, and deleting it would let a second one in.
    */
   @WithInstrumentation('box.create_job_completion')
-  private async handleCreateBoxJobCompletion(job: Job): Promise<boolean> {
+  private async handleCreateBoxJobCompletion(job: Job, reportedImageDigest?: string): Promise<boolean> {
     const boxId = job.resourceId
     if (!boxId) return false
     let needsCompensation = false
@@ -137,10 +213,12 @@ export class JobStateHandlerService {
           // compensation's REJECTED gate filters boxes that were never
           // rejected, so arm the trigger and let the gate decide.
           needsCompensation = true
-          return await this.handleUnmatchedCreateBoxCompletion(job, updateData)
+          return await this.handleUnmatchedCreateBoxCompletion(job, updateData, reportedImageDigest)
         }
         applied = true
         needsCompensation = box.creationAdmission !== BoxCreationAdmission.ADMITTED
+
+        void this.pinCreatedBoxImage(box, reportedImageDigest)
 
         if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
           recordBoxJobOutcome('box.create', job.status, box, job)
@@ -172,19 +250,7 @@ export class JobStateHandlerService {
       }
 
       this.logger.error(`CREATE_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
-      const { recoverable, errorReason, code, runnerReported } = sanitizeBoxError(job.errorMessage)
-      // Creating is where a box first pulls its image.
-      const reason = await this.imagePullFailureService.reasonFor(box, errorReason)
-      const updateData: Partial<Box> = {
-        state: BoxState.ERROR,
-        errorReason: reason || 'Failed to create box',
-        recoverable,
-        failureCode: failureCodeOf({ code, recoverable }, Boolean(reason) && reason !== errorReason) ?? null,
-        // The row says whose words these are, so the completion cold path can
-        // tell a runner-reported failure from a sync error of this control
-        // plane — only the latter ever recovers.
-        runnerReported,
-      }
+      const updateData = await this.startupFailure(box, sanitizeBoxError(job.errorMessage), 'Failed to create box')
       // The findOne above only feeds reasonFor; the write itself is the
       // conditional-atomic failCreateBox, so a box that moved on (recovered,
       // destroyed, transferred, or already failed by another delivery) answers
@@ -230,6 +296,39 @@ export class JobStateHandlerService {
   }
 
   /**
+   * Pins, for the runner that just created the box, the digest its image
+   * resolved to. This is the second delivery channel for that digest: the
+   * runner also carries it on the BoxSync tick's owed-image report, but that
+   * tick only fires for a box still STARTED after ten seconds, so a short-lived
+   * box (burst tests, ephemeral runs) would otherwise never pin its build and
+   * every later creation would re-check the registry manifest.
+   *
+   * Same posture as ImageRegistrarService.onBoxStarted's curated arm: the ref
+   * comes from this box's row (not the runner's payload), a digest of any other
+   * shape than sha256 is refused, and first-write-wins keeps a bad report from
+   * displacing an existing pin. A failure is logged and dropped — the box is
+   * already STARTED here and the tick remains the retry channel. The write
+   * never rejects, so callers invoke this detached (void): settlement —
+   * outcome recording, the compensation trigger and the state-change lock —
+   * must not wait on an unanswered Redis command.
+   */
+  private async pinCreatedBoxImage(box: Box, digest: string | undefined): Promise<void> {
+    if (!digest || !box.runnerId || boxImageIsOrgOwned(box)) return
+    if (!isSha256Digest(digest)) {
+      this.logger.warn(`Refusing to pin image ${box.image} for runner ${box.runnerId}: digest is not sha256`)
+      return
+    }
+    try {
+      await this.curatedImagePins?.remember(box.runnerId, box.image, digest)
+      this.logger.debug(`Pinned image ${box.image} for runner ${box.runnerId} from the create completion`)
+    } catch (error) {
+      this.logger.warn(
+        `Failed to pin image ${box.image} for runner ${box.runnerId}: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+
+  /**
    * The completion whitelist only matches a pending, pre-STARTED box. A box
    * that moved on while the runner still held the job needs a second look
    * before the completion is dropped: three shapes are recoverable, everything
@@ -240,13 +339,18 @@ export class JobStateHandlerService {
    * decision for it.
    */
   @WithInstrumentation('box.create_job_completion_cold_path')
-  private async handleUnmatchedCreateBoxCompletion(job: Job, updateData: Partial<Box>): Promise<boolean> {
+  private async handleUnmatchedCreateBoxCompletion(
+    job: Job,
+    updateData: Partial<Box>,
+    reportedImageDigest?: string,
+  ): Promise<boolean> {
     const boxId = job.resourceId
     const box = await this.boxRepository.findOne({ where: { id: boxId }, cache: false })
     if (!box) {
       this.logger.warn(`Box ${boxId} was not eligible for CREATE_BOX completion for job ${job.id}`)
       return false
     }
+    const runnerMismatch = Boolean(box.runnerId) && box.runnerId !== job.runnerId
 
     // A stalled start completed the box before this CREATE_BOX job finished.
     // The state write already happened, so only the reported metadata may be
@@ -263,6 +367,7 @@ export class JobStateHandlerService {
           if (!(error instanceof BoxConflictError)) throw error
         }
       }
+      if (!runnerMismatch) void this.pinCreatedBoxImage(box, reportedImageDigest)
       if (box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
         recordBoxJobOutcome('box.create', job.status, box, job)
       }
@@ -272,7 +377,6 @@ export class JobStateHandlerService {
     // A startup timeout marked the box ERROR without cancelling its
     // still-PENDING job, and the runner finished that job late. Recover the row
     // with completion's statement machinery so the STARTED usage period opens.
-    const runnerMismatch = Boolean(box.runnerId) && box.runnerId !== job.runnerId
     if (
       box.state === BoxState.ERROR &&
       box.desiredState === BoxDesiredState.STARTED &&
@@ -288,6 +392,7 @@ export class JobStateHandlerService {
         return false
       }
       this.logger.warn(`Recovered box ${boxId} from a create timeout its CREATE_BOX job ${job.id} outlived`)
+      void this.pinCreatedBoxImage(recovered, reportedImageDigest)
       if (recovered.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
         recordBoxJobOutcome('box.create', job.status, recovered, job)
       }
@@ -329,6 +434,7 @@ export class JobStateHandlerService {
         return false
       }
       this.logger.warn(`Recovered box ${boxId} from a reconciliation error its CREATE_BOX job ${job.id} outlived`)
+      void this.pinCreatedBoxImage(recovered, reportedImageDigest)
       if (recovered.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION) {
         recordBoxJobOutcome('box.create', job.status, recovered, job)
       }
@@ -370,14 +476,10 @@ export class JobStateHandlerService {
         }
       } else if (job.status === JobStatus.FAILED) {
         this.logger.error(`START_BOX job ${job.id} failed for box ${boxId}: ${job.errorMessage}`)
-        updateData.state = BoxState.ERROR
-        const { recoverable, errorReason, code, runnerReported } = sanitizeBoxError(job.errorMessage)
-        // A box created without starting pulls nothing until it starts.
-        const reason = await this.imagePullFailureService.reasonFor(box, errorReason)
-        updateData.errorReason = reason || 'Failed to start box'
-        updateData.recoverable = recoverable
-        updateData.failureCode = failureCodeOf({ code, recoverable }, Boolean(reason) && reason !== errorReason) ?? null
-        updateData.runnerReported = runnerReported
+        Object.assign(
+          updateData,
+          await this.startupFailure(box, sanitizeBoxError(job.errorMessage), 'Failed to start box'),
+        )
       }
 
       await this.boxRepository.update(boxId, { updateData, entity: box })

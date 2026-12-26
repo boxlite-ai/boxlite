@@ -24,6 +24,7 @@
     "src/**/*.ts",
     "stack/**/*.ts",
     "pulumi/**/*.ts",
-    "test/**/*.ts"
+    "test/**/*.ts",
+    "tests/**/*.ts"
   ]
 }

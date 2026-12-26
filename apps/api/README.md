@@ -7,7 +7,7 @@ for its interfaces.
 
 ## Development runtime
 
-API development and tests require Node.js 22.14+ within the 22.x line, or 24.10+,
+API development and tests require Node.js 22.22+ within the 22.x line, or 24.10+,
 as declared in [`../package.json`](../package.json). The database must be PostgreSQL
 16 or later; startup reads `server_version_num` and refuses to serve on an older server.
 Use Node.js 24 locally to match the production image:
@@ -18,10 +18,25 @@ nvm use 24
 corepack enable
 ```
 
-The disposable-email dependency requires this runtime range. The Jest adapter uses
+The PostHog SDK sets the Node.js 22 minimum. The Jest adapter for disposable email uses
 Node's native loader to exercise the published ESM package and its bundled domain list.
 The API test configuration repeats the shared CI Listener aliases alongside that
 dependency's type mapping because TypeScript replaces inherited `paths` as a whole.
+
+### Test compilation
+
+Jest compiles each API file on its own (`isolatedModules` in
+[`tsconfig.spec.json`](tsconfig.spec.json)), so workers do not each type-check the
+whole program. `make test:apps:api` therefore passes on code with type errors. Run
+`make typecheck:apps:api` to check the API and its specs; `API Tests` does so in CI.
+
+Compiling a file alone makes TypeScript add a run-time guard around every decorator
+type it imports. [`test/jest-transformer.cjs`](test/jest-transformer.cjs) wraps
+`ts-jest` and hides those guards from Istanbul, because Codecov would report each one
+as a partly covered line. If a TypeScript upgrade changes the guard's text,
+`src/jest-transformer.spec.ts` fails; update the pattern in the wrapper.
+
+### Test fixtures
 
 Account-link flow tests load the Auth0 Action template with every deployment placeholder filled.
 Their SPA fixtures leave the optional MCP resource URL empty, matching the deployment default.
@@ -445,13 +460,13 @@ for the just-inserted Box, and per-command socket writes). Four coordinated
 changes bring that to ~21 without changing any invalidation target or read
 semantics:
 
-- `BoxLookupCacheInvalidationService.remove` issues one multi-key DEL naming
-  every variant key (same key set as before, one server-side command instead
-  of N). Redis Cluster rejects multi-key DELs spanning slots with CROSSSLOT;
-  the first such rejection latches the instance back onto the per-key pipeline
-  for the process lifetime. Other failures also fall back to per-key DELs while
-  time remains. If the multi-key DEL uses the entire 1s budget, the API
-  logs the failure without sending another batch.
+- `BoxLookupCacheInvalidationService.remove` sends a single DEL for all lookup
+  keys. A Redis error permits per-key deletes within the same one-second budget.
+  After a CROSSSLOT rejection, the instance uses per-key deletes for the rest
+  of its lifetime.
+  - A local timeout ends the attempt even if the wall clock shows time left.
+    The API logs the timeout and sends no second batch.
+  - Redis can still finish the original delete after the API stops waiting.
 - For a newly inserted Box marked `freshFromInsert`, the waiter skips the
   immediate cached read if Redis has already acknowledged the subscription.
   A pending subscription still needs this read after acknowledgement to
@@ -795,6 +810,59 @@ The `api:test` cache includes PostgreSQL and Redis hosts, ports, usernames, pass
 and the database name, so changing connection settings invalidates cached results.
 Coverage runs bypass the cache.
 
+## Hosted file upload sessions
+
+The hosted REST API accepts ordered, binary upload chunks when
+`FILE_UPLOAD_CHUNKS_ENABLED=true`. Enable it after the serving API revisions and
+Runner fleet support upload sessions. Session creation verifies that the Runner
+accepts upload admissions and that the target Box is currently running; it does
+not probe the live Guest's streaming version or cancellation capability.
+
+`GET /api/v1/config` advertises the switch as `capabilities.file_upload_chunks_enabled`.
+Turning it off stops new sessions while existing sessions can finish.
+
+Create a session with `POST /api/v1/boxes/{box_id}/file-uploads` and a JSON body
+containing a non-empty `path` (no NUL bytes) and optional boolean `overwrite`
+(default `true`). The `201` response returns `upload_id`, `chunk_size_bytes`
+(up to `1 MiB` / `1,048,576` bytes), and the canonical `upload_url` (also sent in
+`Location`).
+
+Send each chunk via `PATCH` to the returned `upload_url` with:
+
+- `Content-Type: application/octet-stream` (optional `Content-Encoding: identity`
+  only; other types or encodings return `415`)
+- a positive `Content-Length` without `Transfer-Encoding`, at most `1 MiB`
+  (`413` above the limit)
+- a single decimal `Upload-Offset` matching the session's next expected byte
+
+For example, a five-byte chunk at offset zero returns `204` with
+`Upload-Offset: 5`.
+
+After an interrupted append, query the session with `GET` (checking both `state`
+and `next_offset` to confirm the session is still `receiving` rather than in a
+terminal state) or `HEAD` (which returns `Cache-Control: no-store` and
+`Upload-Offset` with an empty body when only the offset is needed) before
+sending more bytes. Complete the session with `POST .../complete` and a JSON body
+containing positive `total_bytes`, then wait for the Guest extraction result.
+
+Suspended organizations are rejected on `POST` session creation, `PATCH` chunk
+append, and `POST .../complete` even when auto-resume is disabled or skipped;
+`GET`, `HEAD`, and cancel `DELETE` remain available. Upstream Runner `401`
+rejections are sanitized to `502 Bad Gateway` (`code: "upstream_unavailable"`).
+
+`POST /api/v1/boxes/{box_id}/file-uploads` records `UPLOAD_FILES` audit events
+on session creation (not extraction completion) using the same standard `@Audit`
+hook as `PUT /files`, without adding new Redis state. CORS exposes the
+`Upload-Offset`, `Location`, and `Retry-After` response headers. This REST
+upload path is outside the MCP catalog.
+
+```mermaid
+flowchart LR
+    Client -->|binary PATCH| API[Hosted API]
+    API -->|authenticated stream| Runner[Runner upload session]
+    Runner -->|ordered tar stream| Guest[Guest extractor]
+```
+
 ## Checkpoint capture
 
 `POST /api/v1/checkpoints` accepts `source_box_id`, an optional `name` and an optional
@@ -807,7 +875,15 @@ Coverage runs bypass the cache.
   lacks `memory_checkpoint`. When enabled, full capture requires an idle, running
   (`started`) Box on a runner with `memory_checkpoint`. Its responses include
   `kind: "full"` and omit `memory_size_bytes` while `creating`. Once `ready`, they
-  report the known memory size, including `0`.
+  report the known memory size, including `0`. Full checkpoints also persist the
+  source runner's `sourceCpuModel` and `sourceCpuFingerprint` (disk checkpoints
+  leave both `null`).
+
+Runners optionally report `cpuModel` and `cpuFingerprint` (strings, max 255
+characters) on `POST /runners/healthcheck`. Values are trimmed and empty or
+whitespace-only inputs are stored as `null`; heartbeats with `infoFailed` leave
+the stored values untouched. Changes to either field clear the candidate cache
+(`topScoreRunnersCache`) and bump `runnerSelectionGeneration`.
 
 `GET /api/v1/config` reports `capabilities.memory_checkpoints_enabled: false` when
 full capture is disabled and `true` when it is enabled.
@@ -844,8 +920,16 @@ write permission. `checkpoint_id` is mutually exclusive with `image` and
 `rootfs_path`. The Box inherits the checkpoint's saved settings, so any other
 field returns `400`. Requests without `checkpoint_id` are unchanged.
 The existing scheduler selects a compatible ready v2 runner; creation skips the
-warm pool. Box admission, the import operation and its job commit together, so
-quota, name conflicts or a checkpoint deleted during admission leave no job.
+warm pool. When restoring a `full` checkpoint that recorded a
+`sourceCpuFingerprint`, scheduling passes `requiredCpuFingerprint` to the SQL
+`where` filter (keeping `topScoreRunnersCache` active) and the transaction
+rechecks `runner.cpuFingerprint === checkpoint.sourceCpuFingerprint` in
+`assertRunner`, failing closed with `503` (`code: "upstream_unavailable"`) on a
+mismatch or `null` runner fingerprint. Legacy `full` checkpoints with
+`sourceCpuFingerprint: null` remain recoverable on any runner advertising
+`memory_checkpoint`, and `disk` checkpoints apply no CPU constraint. Box
+admission, the import operation and its job commit together, so quota, name
+conflicts or a checkpoint deleted during admission leave no job.
 
 `DELETE /api/v1/checkpoints/{id-or-name}` requires Box write permission and
 returns 204 after object and metadata deletion. It refuses active capture and
@@ -1069,7 +1153,22 @@ listen on the API's HTTP server, so each upgrade reaches both. The notification
 gateway disables engine.io's `destroyUpgrade` cleanup, which ends any upgrade
 outside its own path that has written nothing after one second: a legitimate
 attach handshake waits for the Box to resume and for the runner to answer.
-`main.ts` closes upgrades on every other path itself.
+After checking Cloud App, attach and notification routes, `main.ts` sends an
+empty HTTP 404 with `Connection: close` before closing an unmatched upgrade.
+
+`GET /api/v1/boxes/{boxId}/attach` connects to the existing main process.
+The optional organization prefix works as on execution attach. Use a bearer
+with Box write access. Execution tickets authorize only their named execution.
+The `101` response includes `x-boxlite-execution-id`. Connecting through the
+execution route while that socket is active returns `409`. Both routes accept
+`stdin=0` or `stdin=false` for read-only access. After authentication, the API
+rejects invalid or repeated `stdin` values with `400` before resuming the Box
+or updating its last activity time.
+
+For a failed handshake, find `http.request.completed` with `http.operation=box.attach`.
+Check `attach.stage` and `attach.reason`. When the request reached the Runner,
+use the event's trace ID to find its `trace_id`, `stage` and `reason` fields.
+For example, `claim` with `slot_occupied` identifies a second client.
 
 ```mermaid
 sequenceDiagram
@@ -1215,6 +1314,37 @@ invariant would then block destroy with "state change in progress". Real runtime
 exits (`stopped`, `error`) still write. A `started` report for a Box still shown
 as starting completes its stalled startup job once that job has stopped making
 progress on its own.
+
+## Runner disk expansion decisions
+
+Use one `runner.disk_expansion` entry with `disk.expansion_result` equal to
+`requested`, `not_accepted` or `rate_limited` to replay the capacity decision.
+The following fields use the `disk.` prefix.
+
+1. **Check the heartbeat.** `evaluated_at` is the time of this runner's decision,
+   before the cloud request. `heartbeat_at` is the API's receipt time (`lastChecked`).
+   Their difference is `heartbeat_age_ms`. Both heartbeat fields are absent when
+   the receipt time is unavailable. Timestamps use UTC.
+2. **Check free space.** `free_gib = from_gib - used_gib` uses the filesystem
+   capacity and usage from the runner. `usage_percent` is the reported percentage;
+   the comparison uses the GiB values directly.
+3. **Check growth.** `growth_start_at` and `growth_end_at` are **bucket start times**.
+   `growth_start_gib` and `growth_end_gib` are the maximum usage readings in those
+   `sample_interval_min` buckets. `growth_gib` is the largest positive increase
+   across pairs at most `growth_window_hours` apart within `sample_retention_hours`.
+   The first pair wins ties. With fewer than two samples, an oldest sample under
+   30 minutes old at round start, or no qualifying increase, growth is zero.
+   The four pair fields are absent and headroom falls back to the floor.
+4. **Check the trigger.** `headroom_gib = max(growth_gib × safety_factor, headroom_floor_gib)`.
+   Free space must be strictly below `trigger_threshold_gib`, the larger of
+   `headroom_gib` and `from_gib × trigger_percent / 100`. `trigger_reason` names
+   the larger threshold (`headroom` or `percentage`), or `both` for a tie.
+5. **Reproduce the requested device size.** `step_gib = max(headroom_gib, from_gib × step_percent / 100)`.
+   Apply the effective cap before rounding: `to_gib = ceil(min(cap_gib, from_gib + step_gib))`.
+
+For example, a 200 GiB filesystem with 55 GiB free and 60.5 GiB of headroom
+triggers at 60.5 GiB with `trigger_percent = 20`. With `step_percent = 25`
+and `cap_gib = 400`, the request is `ceil(200 + 60.5) = 261` GiB.
 
 ## Registry credential rotation
 
@@ -1732,7 +1862,7 @@ flowchart LR
     CI[Managed CI execution] --> Event[Business event]
     Image[Started tenant image] --> Event
     Ingest --> Event
-    Event --> Consent[Check personal and creator grants]
+    Event --> Consent[Check personal and creator choices]
     Consent -->|Eligible| PH[PostHog]
     Event --> OTLP[OTLP / HyperDX]
 ```
@@ -1745,14 +1875,20 @@ Older Guests return Unsupported. Run API ingestion before enabling reporting bin
 The Cloud reporter uses a dedicated HTTP transport, a one-second flush timer and a two-second request deadline, without retries or redirects.
 Forwarding and SSH authentication never await uploads; shutdown cancels uploads instead of flushing them synchronously.
 Overflow and collection failures have diagnostics, and failed uploads count observations as delivery-unconfirmed.
+
 API rejection counts are logged separately. Memory queues are volatile; process/Guest exits, failed drains and resource deletion can lose evidence.
+
 The hosted API records CI activity after accepting a signed GitHub `workflow_job` webhook for a connected organization.
 A BoxLite resource label on `queued` emits `cloud.ci.request` at `created_at`.
 An assigned runner ID and BoxLite JIT name on `in_progress` or `completed` emit `runner_started` at `started_at` or `runner_completed` at `completed_at`.
+
 Completion counts the reported end of execution for every conclusion, including failure.
-The creator's current analytics grant must cover Job creation (`ci.job_created_at` on usage events), including for delayed deliveries.
+Usage events carry `ci.job_created_at`. A creator's saved "off" stops them, including delayed deliveries.
+
 Each accepted receipt has its own event ID. All three phases share an opaque Job correlation ID, derived from installation, repository and Job IDs.
+
 Count distinct correlation IDs for unique Jobs or event IDs for observations. Missing webhooks and dropped analytics can leave a partial lifecycle.
+
 These observations identify the receiving API environment and organization. They do not identify the executing Box or Listener.
 
 Adoption is the intersection of feature-using organizations with an explicitly eligible, active organization cohort.
@@ -1790,6 +1926,8 @@ Filter on `properties.environment` to select the deployment for Cloud API operat
 
 Use `cloud.api.operation` for finished Cloud API requests. Select `properties['api.operation']` for the action, `properties['http.status_class']` for `2xx`, `4xx` or `5xx`, and `properties['client.source']` for attribution. For example, filter on `image.alias.create` and `2xx` to count successful alias requests across the supported clients. Each completed HTTP attempt counts separately, including client retries.
 
+`http.status_code` holds the exact code and `duration_ms` the time from admission to the finished response.
+
 | Product                        | Actions measured                                                                                                                                                            |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Boxes, executions, files       | Create, delete, start, stop, recover, request an attach ticket, start/signal/kill an execution, upload/download files                                                       |
@@ -1805,6 +1943,8 @@ For `volume.create`, group by `volume.storage_backend` to distinguish standard o
 
 Both v1 route spellings and the equivalent Console routes use the same action where available. The shared native SDK and CLI report `sdk`, the Dashboard reports `dashboard`, and verified in-process tool delegation reports `mcp`. Client source is descriptive; unmarked or unrecognized clients are `unattributed`.
 
+`client.family` tells unmarked REST clients apart. The API maps the user agent to `boxlite`, `python`, `node`, `go`, `curl`, `browser`, `other` or `none` and never adds the raw value to these events.
+
 The HTTP response must finish after the guards verify the actor's organization membership. The request admission time anchors the consent check for the member and the org creator. A full queue, disabled analytics or early disconnect drops the measurement. The listener does no network or database work that the handler must await.
 
 Status polling, terminal resize frames, credential introspection and local-only SDK calls produce no operation rows. File and execution requests contribute at most one row per finished HTTP response, regardless of stream size. Use `cloud.feature.use` for committed checkpoint outcomes, an actual SSH session or tunnel traffic; the HTTP rows measure different stages and should not be summed with click or feature events.
@@ -1814,13 +1954,27 @@ Status polling, terminal resize frames, credential introspection and local-only 
 The producer uses the existing `POSTHOG_API_KEY`, `POSTHOG_HOST` and `POSTHOG_ENVIRONMENT` settings.
 Cloud deployments set `POSTHOG_ENVIRONMENT` to the deployed stage name on both AWS and GCP.
 Without the key or host, analytics is disabled while business operations and operational logs continue.
-Product analytics requires a current, explicit personal grant. An organization inherits its recorded creator’s choice. An event that identifies both a person and an organization needs both grants. An unknown subject, an unavailable decision, or an event predating the most recent grant produces no PostHog event. Dashboard activity and Cloud metrics therefore describe the consenting population. Operational logging, metering and functional flag evaluation run independently.
 
-Each event gets an asynchronous consent check and, if eligible, one HTTP attempt. An API instance shares concurrent reads for the same subject.
+The API sends eligible events to `POST /i/v1/analytics/events` on the regional ingestion host.
+For a custom `POSTHOG_HOST`, the proxy must preserve the compressed body, project token in `Authorization`, `PostHog-*` headers and per-event results.
+Business events without a user ID set `options.process_person_profile` to `false` to avoid creating a person for a system actor.
+
+Product analytics is on by default; a saved "off" withdraws it.
+An organization inherits its recorded creator's choice, so an event is dropped when the member or the creator saved "off".
+
+Events keep their user distinct IDs, so they join the person the Console identifies with the same OIDC subject, including that person's earlier boxlite.ai visits.
+
+Masked [Console recordings](#console-recordings-relay) and redacted errors default to on unless the member or creator disables usage or the corresponding feature.
+Signup attribution defaults to on unless either person disables usage or attribution.
+An unknown subject or an unavailable decision produces no PostHog event.
+
+Operational logging, metering and functional flag evaluation run independently.
+
+Each event gets an asynchronous consent check and, if eligible, one HTTP attempt. Only ordinary usage events share concurrent reads for the same subject.
 Only messages needing a SQL lookup count towards the per-process backlog. Set `POSTHOG_CONSENT_BACKLOG_LIMIT` in the mstage API group to override the default of 1,000. Each excess message increments `posthog_consent_backlog_dropped_total`.
 Up to two SQL consent reads run concurrently on a pool of at least three connections, one on a pool of two, and none on a pool of one.
 The SQL slot is released after the query. HTTP deliveries have no application-level concurrency limit.
-Redis caches each organization creator and each user's grant time or denial for 30 seconds. A cache miss reads PostgreSQL without an explicit lock; the read finishes before the PostHog transfer.
+For usage events, Redis caches organization creators and user preferences for 30 seconds. A cache miss reads PostgreSQL before the PostHog transfer.
 Saving a choice invalidates that user's cache entry, and linking accounts invalidates the moved organizations' cached creators. An in-flight transfer may finish after withdrawal. A stale cache entry expires within 30 seconds.
 The Console reads membership and effective consent together when loading organization preferences. A saturated consent backlog or unavailable Redis, database or transport can lose optional analytics. Retention follows the PostHog project.
 
@@ -1869,6 +2023,27 @@ to report truncation. Include requested/exception outcomes plus successes for `o
 `user.login` and `user.registration`; ordinary success records confirm requests already listed.
 Only requested outcomes contribute to operation totals. Preview presence remains anonymous and sampled.
 
+### Account facts
+
+A blocked or lost browser request can leave a PostHog person without a name, and API-only users have no browser.
+So one delivered event per user every 24 hours also sets these person properties through `$set`:
+
+| Property | Value |
+| --- | --- |
+| `email`, `name`, `email_verified` | The BoxLite account's current values; an empty email or name is omitted |
+| `signed_up_at` | When the account was created |
+| `sign_in_method` | The connection part of the OIDC subject, such as `github` |
+| `organization_count`, `owns_organization` | Current memberships, and whether any has the owner role |
+
+The consent check runs first. A member who turned usage analytics off shares no facts, and a creator's refusal covers events tied to the organization.
+`user.login` belongs to no organization, so only the member's choice applies.
+
+Redis key `analytics:account-facts:<user id>` marks the window. If the database read or the delivery fails, the API deletes the key and a later event tries again. If Redis cannot claim the key, the event goes out without facts.
+
+A timeout can hide a delivery that PostHog accepted, so a second event can repeat the facts within the window.
+
+Nothing deletes the PostHog person when an account is deleted. Whoever handles the deletion must also find the user ID under **People** in PostHog and delete the person with their events and recordings.
+
 ### Console onboarding analytics
 
 Filter `console_onboarding_step` by `action` for Quickstart interactions. Use `selection` to break
@@ -1879,20 +2054,122 @@ The Console's welcome dialog records no analytics. Welcome actions such as `org_
 `use_case_selected` and `starter_sub_click` appear only in earlier events, which the shared contract
 still accepts and queries still return.
 
-The organization ID is the `organization` group. Selecting **Product analytics** starts Console submission
-for new clicks and pageviews in the current scope. Pageviews from before the selection are excluded.
+**Usage analytics** controls Console clicks and pageviews grouped by organization ID in the `organization` group.
+After a successful preference write the Console reads the effective decision for the current organization again.
+The API checks member and creator preferences before delivery.
 
-Saving the selection updates the personal preference without an additional GET.
-A fresh scoped consent response takes precedence once the opt-in write has settled.
-The API checks the saved user and creator grants against each event's original timestamp before delivery.
+### First-party PostHog proxy
+
+`/ingest/*` on the Console origin (for example `https://app.boxlite.ai/ingest`), outside the `/api` prefix, carries the Console's posthog-js traffic to PostHog. It mirrors a reverse proxy, so ad blockers that drop the PostHog host don't drop `$identify`. The name follows PostHog's proxy docs, which advise against paths such as `/ph` or `/posthog` that blockers match.
+
+The Console must call it on its own origin. The public API host prefixes every path with `/api`, so `/ingest` there returns 404. In local development, the dashboard's Vite server forwards `/ingest` to the API, like `/api`.
+
+| Path | Upstream |
+| --- | --- |
+| `POST /ingest/e`, `/i/v0/e`, `/batch`, `/flags` | The regional ingestion host for `POSTHOG_HOST` |
+| `GET /ingest/array/<project key>/config` | The regional asset host, for the configured key only |
+| Anything else, including recordings (`/s`) | 404, nothing forwarded |
+
+The proxy needs no credentials. Browsers whose account saved "off" opt out before sending.
+
+Both this proxy and the recordings relay forward `v=4` for typed flag values and `v=2` for older clients.
+They discard unknown flag versions.
+
+Before deploying the Console, verify that every serving API forwards both versions on `/ingest/flags/` and `/api/analytics/organizations/<id>/posthog/flags/`.
+Rolling back the Console leaves the loaded SDK running in open tabs.
+Keep both flag routes on APIs that forward v4 until those tabs reload the reverted Console or close.
+
+It forwards only the body and content type, with an 8 MB cap. It never forwards cookies, authorization or the client address, and it sets `ip=0`, so PostHog records no geolocation. It returns PostHog's status and `Retry-After`, so posthog-js backs off when rate-limited.
 
 ### Console recordings relay
 
-The Console sends masked session recordings (`$snapshot`) and unhandled errors (`$exception`) through `POST /api/analytics/organizations/<id>/posthog/e/` and `…/s/`. Each request needs the member's JWT. The relay calls `AnalyticsConsentService.dispatch` with the member and organization, so the member and creator grants must both predate the request. An ineligible batch gets 204 and is dropped, so posthog-js does not retry it.
+The Console sends batches under `/api/analytics/organizations/<id>/posthog/` with the member's JWT.
+The relay checks membership and drops ineligible batches with HTTP 204 so posthog-js does not retry them.
 
-While recording, posthog-js sends all its traffic to the relay, because its request headers carry the bearer token. `POST …/flags/` therefore forwards flag evaluation for any member without a consent check. `GET …/array/<project-key>/config` forwards the hourly remote-config refresh and accepts only the configured `POSTHOG_API_KEY`.
+| Endpoint | Data | Required decision |
+| --- | --- | --- |
+| `POST s/` | Masked snapshots | Neither the member nor creator has disabled recording |
+| `POST e/` | Redacted browser errors | Neither has disabled reports and the Console declares the redacted format |
 
-Forwarding streams the body with its `Content-Type` only: no cookies, `Authorization` or client address reach PostHog. The query is rebuilt with `ip=0` plus the known `compression`, `v` and `only_evaluate_survey_feature_flags` values; anything else the client sends is dropped. Bodies over 8 MiB get 413, and an upstream failure or 10-second timeout gets 502. PostHog Cloud app hosts in `POSTHOG_HOST` map to their regional ingestion and asset hosts as posthog-js does; a self-hosted host is used as-is. The relay paths skip the global JSON parsers so the original bytes are forwarded. Without `POSTHOG_API_KEY` the routes return 404.
+Each batch needs a fresh database check, a known creator and usage enabled for both people.
+`GET /api/analytics/organizations/<id>/consent` returns the member's own `recording`, `reports` and `signup` choices.
+Use `usage`, `recordingEnabled`, `reportsEnabled` and `signupEnabled` for effective organization decisions.
+
+All four features default to on for new and existing accounts without saved refusals. Earlier recording-only withdrawals that deleted the row receive the same defaults.
+The table shows effective choices after combining both accounts.
+
+| Usage | Recording allowed | Errors allowed | Signup allowed | Features eligible alongside usage |
+| --- | --- | --- | --- | --- |
+| Off | Any | Any | Any | None |
+| On | No | No | No | None |
+| On | No | No | Yes | Signup |
+| On | No | Yes | No | Errors |
+| On | No | Yes | Yes | Errors, signup |
+| On | Yes | No | No | Recording |
+| On | Yes | No | Yes | Recording, signup |
+| On | Yes | Yes | No | Recording, errors |
+| On | Yes | Yes | Yes | Recording, errors, signup |
+
+`PUT /api/analytics/preferences` changes one account switch per request.
+For example, `{"setting":"signup","enabled":false,"version":2}` stops signup attribution alone.
+
+| Action | Effect |
+| --- | --- |
+| Enable `recording` or `reports` with usage on | Enables just that feature. Only an explicit reports grant records a grant time. |
+| Repeat an enable or change another switch | Preserves an active error grant's start time |
+| Disable `reports` and enable it again | Starts a new error grant at the later decision time |
+| Disable `usage` | Stops all four features, preserves individual switches and clears the explicit grant |
+| Restore `usage` | Applies each saved switch or its default |
+
+Older Consoles receive `enabledFrom` only when both people explicitly granted reports at the current version and both browser features are eligible. Its value is the later error grant time.
+Otherwise the API returns null.
+
+Older Consoles use `PUT /api/analytics/consent` to combine choices. Existing rows do not identify which Console wrote them, so the upgrade protects all of them.
+For new rows, the first independent save through `PUT /api/analytics/preferences` turns on the same protection.
+
+| Combined choice | New rows before an independent save | Protected rows |
+| --- | --- | --- |
+| `false` | Disable usage | Disable usage |
+| `null` | Enable usage alone | Keep usage off if disabled. Otherwise disable recording, reports and signup. |
+| `true` | Enable usage, recording and reports. Preserve signup. | Keep all saved choices. |
+
+For example, a delayed combined grant cannot undo a creator's independent recording refusal. Use the updated Console to re-enable a protected feature.
+
+#### Rollout and rollback
+
+Use only synthetic accounts and a local collector. Keep these drafts out of real-user releases pending review of consent requirements, notices and eligibility controls.
+Keep the [preference schema](../../docs/contributing/architecture/platform/schema.md#console-analytics-preferences) during rollback.
+
+Before enabling collection for real users, review the [proposed notice](../dashboard/console-privacy-notice.md), retention and any required consent controls.
+Notify affected users by email or in the Console before the change takes effect, as [section 11](https://boxlite.ai/legal/privacy) requires.
+Align `LEGAL_PRIVACY_VERSION` and `LEGAL_PRIVACY_URL` with the published policy before the first upgraded instance accepts traffic.
+
+[Registration consent](#registration-consent) covers new accounts. Updating the version does not prompt existing users again or collect separate permission for replay.
+
+1. **Migration** — Pause both preference write routes and error forwarding. Apply the [grant restriction](src/migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration.ts) after the recording migration, including on databases that already have the recording columns. Neither migration starts collection.
+2. **First activation** — The first API instance with the new defaults can accept eligible snapshots, errors and signup claims. Resume writes and error forwarding only on instances enforcing both the grant restriction and the error format.
+3. **Mixed versions** — Route scoped reads, both preference routes, both relay paths and signup requests only to upgraded instances. Complete the API rollout before deploying the Console.
+4. **Staging** — Verify a sampled synthetic replay on `s/` and redacted errors on `e/`. Check that old tabs receive 204 for error batches without reaching the collector. The authenticated relay does not handle a project override to `i/v0/e/`.
+5. **Incompatible rollback** — Revert the Console first. Suspend consent reads and writes, replay and error forwarding, signup intake and dispatch before restoring an incompatible API. Keep them paused until every instance enforces all choices.
+
+During rollback, keep [both flag routes](#first-party-posthog-proxy) compatible with open Console tabs.
+
+#### Relay traffic
+
+The authenticated `e/` route requires `X-BoxLite-Error-Format: redacted-v1`. Missing or unknown formats get HTTP 204, including other events sharing that route in older tabs.
+The marker identifies Consoles that redact errors before sending them.
+
+The relay streams the body without inspecting its fields and strips the marker before forwarding. A client that falsely declares the format can still send arbitrary fields.
+
+While recording or reporting, posthog-js sends all its traffic to the relay, because its request headers carry the bearer token. `POST …/flags/` therefore forwards flag evaluation for any member without a consent check. `GET …/array/<project-key>/config` forwards the hourly remote-config refresh and accepts only the configured `POSTHOG_API_KEY`.
+
+Forwarding rules:
+
+- **Body:** streamed with its `Content-Type` only. No cookies, `Authorization` or client address reach PostHog. The relay paths skip the global JSON parsers, so the original bytes are forwarded.
+- **Query:** rebuilt with `ip=0` plus the known `compression`, `v` and `only_evaluate_survey_feature_flags` values. Anything else the client sends is dropped.
+- **Limits:** bodies over 8 MiB get 413, and an upstream failure or 10-second timeout gets 502.
+- **Response:** PostHog's status and `Retry-After` come back unchanged, so posthog-js backs off when rate-limited.
+- **Hosts:** PostHog Cloud app hosts in `POSTHOG_HOST` map to their regional ingestion and asset hosts, as posthog-js does. A self-hosted host is used as-is. Without `POSTHOG_API_KEY` the routes return 404.
 
 ### Signup attribution
 
@@ -1900,20 +2177,83 @@ The Console keeps the first eligible source in the current tab for up to 24 hour
 
 Use public campaign labels for `utm_source`, `ref`, `utm_medium`, `utm_campaign` and `utm_content`. Each label may contain 1–64 ASCII letters, digits, underscores or hyphens and must start with a letter or digit. For example, `spring_26` is valid.
 
-An identifier that fits the same format can also pass, so keep personal identifiers and secrets out of campaign links. For browser referrers, the Console keeps only the external hostname and skips login callbacks.
+The Console and API reject labels with BoxLite API key or tunnel token prefixes. Other identifiers can fit the same format, so keep personal identifiers and secrets out of campaign links. For browser referrers, the Console keeps only the external hostname and skips login callbacks.
 
-Signup attribution uses the same **Product analytics** choice as Console page visits and clicks. After a saved grant, the Console may submit the pending source to `POST /analytics/signup-source`. The API verifies the grant, the account creation window and the creator-owned default organization.
+Signup attribution has its own switch. After a fresh organization read returns `signupEnabled: true`, the updated Console submits the pending source to `POST /analytics/signup-source`. Older Consoles wait for a combined grant.
 
-The API accepts one eligible claim per account, including across UTC midnight and concurrent tabs. It marks the claim in the existing consent row and submits `signup_attributed` with `signup.source` and `signup.source_type` for best-effort delivery. A delivery failure after the claim can therefore leave the signup unattributed.
+The API checks the account's preferences, creation window and creator-owned default organization.
+
+The API accepts one eligible claim per account, including across UTC midnight and concurrent tabs. It inserts or updates a preference row atomically, preserving saved decisions, then submits `signup_attributed` with `signup.source` and `signup.source_type` for best-effort delivery. A delivery failure after the claim can therefore leave the signup unattributed.
+
+Before sending, the API reads each subject from PostgreSQL without reusing cached or pending reads.
+This check respects committed withdrawals even when Redis invalidation fails.
+
+```text
+Withdrawal first    API saves refusal → dispatch reads refusal → drop signup event
+Authorization first Dispatch reads permission → send starts → API saves refusal → transfer can finish
+```
 
 Filter the API's info logs by `event.name = signup.attribution`. The `received` outcome lists the
-validated source and source type, plus medium and campaign when present. It is emitted before eligibility
-checks, so a receipt can be followed by a skip or no PostHog delivery.
+validated source and source type, plus medium and campaign when present. The API emits it after a successful claim and before delivery.
 
-The `skipped` outcome includes a `reason`, `sending` marks the HTTP request start, and `delivered`
-includes the observed PostHog 2xx `http_status`. Visibility in PostHog queries depends on subsequent ingestion.
+The `skipped` outcome includes a `reason` and `sending` marks the HTTP request start.
+The API logs `delivered` with the 2xx `http_status` only after the SDK processes the response successfully.
+A dropped event or unreadable result produces a warning even on HTTP 200.
+
+Query visibility depends on subsequent ingestion.
 
 A refusal, account switch or expiry discards the pending source. Earlier page visits and clicks are never replayed.
+
+#### HubSpot visit linking
+
+With marketing consent, boxlite.ai adds its HubSpot visitor token to Console links as `#bl_hs=<32 hex>`. The Console keeps it like a signup source: it binds to the first account and holds while the decision loads. It drops on refusal, sign-out, another account or after 24 hours.
+
+Once `signupEnabled` is true, the Console posts the token once to `POST /analytics/organizations/:organizationId/hubspot-signup`. The API then claims the send in one database statement. The claim succeeds only when all of these hold:
+
+- Usage and signup choices are on for the member and the organization creator.
+- The user record has a verified email, and the account is under 24 hours old.
+- `product_analytics_consent.hubspot_claimed` is still false for the account. The claim sets it to true.
+
+So an account's email goes to HubSpot at most once, across tabs, organizations and API instances. A refusal saved before the claim starts prevents the send, and a later one can lose the race. A failed send is not retried.
+
+With a claim, the API submits the record email and token to the HubSpot Forms API secure endpoint. HubSpot attaches that browser's earlier boxlite.ai visits to the contact. The browser never supplies the email.
+
+```mermaid
+sequenceDiagram
+    participant W as boxlite.ai
+    participant C as Console (browser tab)
+    participant A as API
+    participant D as PostgreSQL
+    participant H as HubSpot Forms API
+    W->>C: Link with #bl_hs=token
+    C->>C: Check referrer, keep token, strip it from the URL
+    C->>C: Sign-in binds token to the account
+    C->>A: GET the organization's consent
+    A-->>C: signupEnabled
+    alt signupEnabled is true
+        C->>A: POST hubspot-signup with token (once)
+        A->>D: Claim the send if still allowed, verified, new and unclaimed
+        opt HubSpot configured and claim accepted
+            A->>H: Submit record email and token (3-second timeout)
+        end
+        A-->>C: 204
+    else Refused
+        C->>C: Drop token
+    end
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `HUBSPOT_ACCESS_TOKEN` | Secret. A HubSpot service key or private app token with the `forms` scope. mdeploy accepts only a [secret reference](../infra/docs/configuration.md#hubspot-signup-linking) |
+| `HUBSPOT_PORTAL_ID` | Numeric portal ID |
+| `HUBSPOT_SIGNUP_FORM_ID` | GUID of a HubSpot form with an email field |
+| `HUBSPOT_REGION` | Portal region such as `na2`; empty or `na1` uses `api.hsforms.com`, others `api-<region>.hsforms.com` |
+
+Without the token, portal and form, the route answers 204 and sends nothing. A HubSpot error or a 3-second timeout never affects the Console.
+
+Filter info logs by `event.name = hubspot.signup`. Outcomes are `delivered` or `rejected` with `http_status`, or `skipped` with a `reason`: `not_configured`, `invalid_token`, `claim_not_accepted`, `claim_failed` or `unreachable`. Logs never contain the email, token or access token.
+
+Roll out in this order: the Console and API first, then the HubSpot settings, then boxlite.ai starts adding `bl_hs`. An older Console ignores a fragment that doesn't start with `#bl_ph=`. It would leave `bl_hs` in the URL and hide `bl_referrer` from signup attribution.
 
 ### Who asked: the operation context
 
@@ -2214,6 +2554,35 @@ identity/query binding, expiration and failure. HTTP checks cover validation, gu
 exported DTO schemas. Regenerate the clients together with other API DTO changes and require
 a second uncached generation to produce no changes. These checks do not establish production
 load capacity or historical completeness.
+
+## Organization usage per Box
+
+`GET /api/organizations/{organizationId}/usage/boxes` answers the console's Billing → Usage card
+with one organization's archived resource usage over `[from, to)`: organization-wide totals plus a
+paginated per-Box breakdown ordered by CPU usage descending. Only organization owners may call it,
+like `/concurrency`.
+
+It reads `box_usage_periods_archive` only, so a running Box appears once its period closes (stop,
+or the 24-hour rollover) and the archive job moves it. A period counts by the same rule as
+`GET /v1/boxes/{boxId}/usage`: it must last longer than zero and pass the usage export's validation
+(memory rounded to six decimals). A period Commerce later rejects stays in the archive and is still
+counted.
+
+`to` defaults to now and is clamped to now; `from` defaults to 30 days before `to`, and ranges may
+span up to 92 days. Callers paginate with `page` (default `1`) and `pageSize` (default `20`,
+maximum `100`).
+
+Each total and Box item carries `cpuHours`, `memoryGibHours` and `diskGibHours`, rounded to six
+decimals; `total` also includes `boxCount`. The endpoint returns pure metering quantities and does
+not call Commerce or compute currency amounts—the dashboard multiplies these quantities by
+Commerce's public `GET /usage-prices` list prices to display estimated costs.
+
+Aggregation runs in PostgreSQL under a 5-second `statement_timeout`. More than 200000 periods in
+the range answers 422, while per-Box pagination removes any Box-count cap. The query bounds `endAt`
+on both ends (`endAt < to + 7 days`) so a historical range scans only nearby periods on the
+`("organizationId", "endAt")` index. Periods roll over after 24 hours; a period open longer than
+seven days, which needs the rollover job stalled for about six days, would be missed for ranges
+ending before its last week.
 
 ## Organization activation evidence
 
@@ -2567,7 +2936,8 @@ Audit metadata excludes command arguments, including the entire `cmd` and `entry
 fields on Box creation, as well as file contents, SSH secrets, tunnel tokens,
 attach tickets, and raw configuration bodies. Terminal resize, file download, metrics,
 runner/box/job callbacks, preview readiness and access exchanges, and onboarding helpers
-receive no new audit. Webhook portal access remains unchanged.
+receive no new audit. Webhook callback saves, removals, tests and signing secret
+requests record the organization ID. Audit metadata omits callback URLs and secrets.
 MCP calls inherit the target REST operation's audit without a second MCP record.
 Attach-ticket metadata accepts only string execution IDs; invalid objects and arrays
 are excluded before request validation runs.
@@ -2716,15 +3086,18 @@ The jsonb guard is `pg_input_is_valid`, the reason for the PostgreSQL 16 floor a
 
 ## Direct CREATE_BOX dispatch
 
-`RUNNER_DIRECT_CREATE_ENABLED` lets a fresh CREATE_BOX skip the runner's long-poll; it
-defaults to true and `RUNNER_DIRECT_CREATE_ENABLED=false` falls back to the long-poll
-chain. It has no organization override. Only an ordinary fresh CREATE_BOX
-assigned to a READY v2 runner whose latest heartbeat declares `direct-create-v1` and that
-has an `apiUrl` is dispatched directly: the API inserts the job as `IN_PROGRESS` and POSTs
-it to the runner's authenticated `POST /internal/jobs/:jobId/direct-create`, which
-registers the job ID and starts it in the background before answering 202. Every other
-job type, checkpoint recovery, unsupported runners, and the disabled configuration keep
-`PENDING` insertion, Redis notification and long-poll claiming.
+Direct dispatch defaults to enabled. Set `RUNNER_DIRECT_CREATE_ENABLED=false` to
+use long polling for every organization.
+
+A fresh CREATE_BOX can go directly to a READY v2 Runner with an `apiUrl` and
+`direct-create-v1` in its latest heartbeat. Extended requests also require
+a Runner that supports the requested outbound policy.
+
+The API inserts the job as `IN_PROGRESS` and sends it to the authenticated
+`POST /internal/jobs/:jobId/direct-create` endpoint. The Runner registers the
+job ID and starts background processing before returning 202. Other eligible
+work, including checkpoint recovery, uses `PENDING` insertion, Redis notification
+and long polling.
 
 The direct POST is not retried by the API. A rejection the runner itself answered — a
 status other than 202, 404, 502, 503, and 504 — marks the job FAILED under the same
@@ -2740,29 +3113,25 @@ never established
 the runner answering 404 (route missing, e.g. a rolled-back binary) or 503 (stopping, or
 direct-create capacity full) — returns the job to `PENDING` with a warn log
 (`box.direct_create_fallback`) and the normal Redis notification, so the long-poll chain
-takes it over. A timeout, reset, or gateway 502/504 after the request left the API is
-ambiguous: the runner may already be executing, so the job is left `IN_PROGRESS` for the
-stale-job sweep or runner recovery rather than risk a second native Create, and the Box
-simply advances to `CREATING` and converges through the callback or the sweep — the
-create call does not fail the Box. A running runner deduplicates repeats by job ID and
-re-sends only an unconfirmed terminal callback without repeating native Create; that
-cache is process-local and bounded, so the dedup guarantee holds within a single
-runner process only — a restart recovers with an empty cache, and the startup
-`IN_PROGRESS` replay re-registers the job, which recovery may therefore re-execute.
-Existing-box adoption through `runtime.GetOrCreate` is what keeps a repeated
-`CREATE_BOX` idempotent across a restart.
-The dispatch itself stays out of the replay's way: a direct row is inserted with the
-internal `directDispatching` flag set, `GET /jobs?status=IN_PROGRESS` (the replay's
-only data source) excludes flagged rows, and every dispatch exit clears the flag — the
-intake's 202, an ambiguous outcome, the fallback requeue in the same UPDATE as
-`PENDING`. Once the dispatch has resolved, the row replays normally after a restart,
-however fresh it is, and the stale-job sweep still covers every `IN_PROGRESS` row.
-The replay lists once per runner process, which is the accepted trade-off: a runner
-that starts while a dispatch is still unresolved — the 10s request timeout plus the
-clearing UPDATE, or for good when the API process dies before the dispatch exit or
-that UPDATE fails — never replays that row, which then converges through the
-callback or the sweep.
-The `directDispatching` filter is version-skew sensitive: the replay's listing only
+takes it over.
+
+A timeout, reset or gateway 502/504 can leave delivery uncertain. The job stays
+`IN_PROGRESS` and the Box advances to `CREATING` pending a callback or the stale
+job sweep. The Runner uses a bounded process-local cache keyed by job ID to
+retry an unconfirmed callback without repeating native creation.
+
+The startup scan runs once and skips jobs marked `directDispatching`. Ordinary
+creates clear this flag on acceptance, ambiguous delivery or requeue, and
+can adopt an existing Box through `runtime.GetOrCreate` on replay.
+
+Extended creates retain the flag after a direct 202 or ambiguous delivery.
+A polled extended create or start also sets the flag on claim. The Runner
+must acknowledge execution before the API clears it.
+
+The recovery listing excludes extended work for callers without
+`extended-outbound`. Unacknowledged startups expire through the sweep.
+
+The replay listing only
 excludes flagged rows once every API instance runs this version. During a rolling
 deploy, an older API instance still lists direct-dispatched rows to a Runner that
 restarts, so a row whose dispatch has not resolved can re-enter the restarted
@@ -2777,6 +3146,11 @@ callback as polled work, so completion handling and recovery are unchanged.
 A request that reaches the [Box startup timeout](#box-startup-timeouts) can use
 the returned `boxId` to observe that same Box. The explicit start endpoint also
 waits for readiness.
+
+Creation and startup use the same image pull classification for ordinary and
+extended outbound policies. If the Runner supplies no error code and the API
+can explain a registry refusal or missing image, it records `image_pull_failed`.
+A generic startup failure alone cannot identify a failed pull.
 
 The Listener retains the original ID and registers a JIT runner after it observes
 `running`.

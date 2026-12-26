@@ -471,10 +471,7 @@ func TestUploadCancelOnExplicitLifecycleOperations(t *testing.T) {
 
 		// Simulate box disappearing before ImportBox runs.
 		present.Store(false)
-		archivePath := filepath.Join(t.TempDir(), "box.tar")
-		if err := os.WriteFile(archivePath, []byte("archive"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		archivePath := writeDiskArchive(t, "[]")
 		if err := client.ImportBox(context.Background(), "box-1", archivePath); err != nil {
 			t.Fatalf("ImportBox: %v", err)
 		}

@@ -40,6 +40,13 @@ func TestServiceDataDiskRefAssemblyContract(t *testing.T) {
 	// these env keys; point it at the test server once for all cases.
 	t.Setenv("BOXLITE_API_URL", server.URL)
 	t.Setenv("BOXLITE_RUNNER_TOKEN", "wire-contract-test-token")
+	t.Setenv("RUNNER_DOMAIN", "runner.test")
+
+	t.Run("missing runtime prevents startup", func(t *testing.T) {
+		if service, err := NewService(&HealthcheckServiceConfig{}); service != nil || err == nil || err.Error() != "boxlite client is required for healthcheck service" {
+			t.Fatalf("without BoxLite: service=%v err=%v", service, err)
+		}
+	})
 
 	for _, tc := range []struct {
 		name     string
@@ -132,7 +139,7 @@ func TestServiceDataDiskRefAssemblyContract(t *testing.T) {
 			// Wire assertions through the production request path.
 			healthcheck := service.newHealthcheck(false)
 			req := service.client.RunnersAPI.RunnerHealthcheck(context.Background()).RunnerHealthcheck(*healthcheck)
-			_, err = req.Execute()
+			_, _, err = req.Execute()
 			if err != nil {
 				t.Fatal(err)
 			}

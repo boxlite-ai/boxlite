@@ -1,7 +1,9 @@
 {
-  "_comment": "The single-step login screen, shown only when Identifier First is off; it carries the same copy as login-id so the two variants never disagree when that toggle moves.",
   "login": {
-    "title": "Start building on BoxLite",
-    "description": "\u200b"
+    "title": "Sign in to BoxLite",
+    "description": "\u200b",
+    "signupActionText": "New to BoxLite?",
+    "signupActionLinkText": "Create an account",
+    "buttonText": "Sign in"
   }
 }

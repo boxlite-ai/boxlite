@@ -1,9 +1,10 @@
 import type { Cloud } from 'mstage/config'
 import type { Intent } from './deploy.ts'
 import { runnerFleetFrom } from './stack-env.ts'
+import { labelsKey, matchesRunnerFilter, runnerLabelsKey, type RunnerFilter } from './gcp-runner-inventory.ts'
 import { runnerSelectorFromIdentity, type RunnerBinarySelector } from '../stack/runner-binary.ts'
 import { runnerDataDiskNameFor, runnerPolicyBatches } from '../stack/runners.ts'
-import { grantUrn, runnerInstances } from '../stack/providers/gcp/runner-startup.ts'
+import { checkpointValue, grantUrn, runnerInstances } from '../stack/providers/gcp/runner-startup.ts'
 import { DATA_DISK_DEVICE, runnerLabelValue } from '../stack/providers/gcp/runners.ts'
 
 export type Components = 'api+runner' | 'api' | 'runner'
@@ -34,7 +35,7 @@ export type DeployedResource = {
   type: string
   delete?: boolean
   dependencies?: string[]
-  outputs?: { name?: string; location?: string; revisionId?: string }
+  outputs?: { name?: string; location?: string; revisionId?: string; instanceId?: string; attachedDisks?: unknown }
   inputs?: {
     attachedDisks?: unknown
     metadata?: unknown
@@ -43,12 +44,7 @@ export type DeployedResource = {
     location?: string
     description?: string
     labels?: Record<string, string>
-    instanceFilter?: {
-      all?: boolean
-      inclusionLabels?: { labels: Record<string, string> }[]
-      exclusionLabels?: unknown[]
-      inventories?: unknown[]
-    }
+    instanceFilter?: RunnerFilter
   }
 }
 
@@ -62,7 +58,6 @@ type ScopedStage = {
 const API = 'gcp:cloudrunv2/service:Service'
 const POLICY = 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment'
 const INSTANCE = 'gcp:compute/instance:Instance'
-const labelsKey = (labels: Record<string, string> = {}) => JSON.stringify(Object.entries(labels).sort())
 
 const fullDeployment = (components: Components) =>
   new Error(`${components} resources or fleet do not match the existing stage; run a full --components api+runner deployment first`)
@@ -75,14 +70,9 @@ export function runnerInventory({ app, stage, environment, resources }: ScopedSt
   return { app, stage, slots, instances: runnerInstances(app, stage, resources) }
 }
 
-function verifyDataDisk({ urn, inputs }: DeployedResource, project: string, name: string) {
-  const disks = inputs?.attachedDisks
-  const matches = Array.isArray(disks) ? disks.filter(disk => disk?.deviceName === DATA_DISK_DEVICE) : []
-  if (matches.length !== 1) {
-    throw new Error(`${urn} needs exactly one ${DATA_DISK_DEVICE} attachment. Verify the mount and migrate the VM if needed.`)
-  }
-
-  // Pulumi writes a relative disk ID. A provider refresh can record the Compute v1 selfLink.
+/** A missing list cannot vouch for the mount. A conflicting record must still stop publication. */
+function verifyDataDisk(vm: DeployedResource, project: string, name: string, log: (line: string) => void) {
+  const { urn, inputs } = vm
   const zone = inputs?.zone
   if (typeof zone !== 'string' || !/^[a-z0-9-]+$/.test(zone)) throw new Error(`Missing or invalid VM zone for ${urn}`)
   const expected = `projects/${project}/zones/${zone}/disks/${name}`
@@ -91,16 +81,31 @@ function verifyDataDisk({ urn, inputs }: DeployedResource, project: string, name
     `https://www.googleapis.com/compute/v1/${expected}`,
     `https://compute.googleapis.com/compute/v1/${expected}`,
   ]
-  if (!sources.includes(matches[0].source)) {
-    throw new Error(`${urn} requires ${DATA_DISK_DEVICE} to point to ${expected}. Verify the attachment and migrate data before retrying.`)
+  const missing: string[] = []
+  for (const field of ['inputs', 'outputs'] as const) {
+    const location = `${urn} ${field}.attachedDisks`
+    const disks = checkpointValue(vm[field]?.attachedDisks, location)
+    if (disks === undefined || (Array.isArray(disks) && !disks.length)) {
+      missing.push(field + '.attachedDisks')
+      continue
+    }
+    const matches = Array.isArray(disks) ? disks.filter(disk => disk?.deviceName === DATA_DISK_DEVICE) : []
+    if (matches.length !== 1 || !sources.includes(matches[0].source)) {
+      throw new Error(`${location} requires exactly one ${DATA_DISK_DEVICE} pointing to ${expected}. Verify the attachment and migrate data before retrying.`)
+    }
   }
+  if (!missing.length) return true
+  log(`Warning: ${urn} lacks ${DATA_DISK_DEVICE} in ${missing.join(' and ')}. Keeping the recorded startup script. Verify the mount before resizing.`)
+  return false
 }
 
 /** Installer-only updates keep the recorded mount and resize configuration. */
 export function runnerStartupPlan(
   { app, stage, slots, instances }: ReturnType<typeof runnerInventory>,
   script: { project: string } | 'installer-only',
+  log: (line: string) => void,
 ) {
+  const preserveStartup = new Set<string>()
   const legacy: string[] = []
   let hasExisting = false
   for (const vm of instances) {
@@ -108,11 +113,12 @@ export function runnerStartupPlan(
     if (!slot) continue
     hasExisting = true
     if (script !== 'installer-only') {
-      verifyDataDisk(vm, script.project, runnerDataDiskNameFor({ app, stage, host: slot.nameTag }))
+      const disk = runnerDataDiskNameFor({ app, stage, host: slot.nameTag })
+      if (!verifyDataDisk(vm, script.project, disk, log)) preserveStartup.add(vm.urn)
     }
     if (vm.inputs?.metadataStartupScript !== undefined) legacy.push(vm.urn)
   }
-  return { legacy: legacy.sort(), desiredVMs: [...slots.keys()].sort(), hasExisting }
+  return { preserveStartup, legacy: legacy.sort(), desiredVMs: [...slots.keys()].sort(), hasExisting }
 }
 
 /** Resolve membership independently of artifact identity so a partial policy rollout can be retried. */
@@ -125,9 +131,10 @@ export function readRunnerState(input: ScopedStage) {
   const byUrn = new Map(instances.map(vm => [vm.urn, vm]))
   const hosts = Array.from(slots, ([urn, slot]) => {
     const vm = byUrn.get(urn)
-    const labels = labelsKey({ 'boxlite-runner': runnerLabelValue(slot.controlPlaneRunnerName), 'boxlite-stage': stage })
+    const labels = runnerLabelsKey(stage, runnerLabelValue(slot.controlPlaneRunnerName))
     if (!vm?.inputs?.zone || labelsKey(vm.inputs.labels) !== labels) throw fullDeployment('runner')
-    return { zone: vm.inputs.zone, labels, name: slot.nameTag }
+    const instanceId = vm.outputs?.name === slot.nameTag ? vm.outputs.instanceId : undefined
+    return { zone: vm.inputs.zone, labels, name: slot.nameTag, instanceId }
   })
 
   const base = `${prefix}${POLICY}::RunnerBinary`
@@ -138,11 +145,8 @@ export function readRunnerState(input: ScopedStage) {
   if (recorded.length !== batches.length) throw fullDeployment('runner')
   const policies = batches.map(batch => {
     const policy = recorded.find(r => r.urn === `${prefix}${POLICY}::${batch.resourceName}`)
-    const filter = policy?.inputs?.instanceFilter
-    const expected = batch.hosts.map(host => host.labels).sort()
-    const actual = filter?.inclusionLabels?.map(entry => labelsKey(entry.labels)).sort()
-    if (!policy || policy.inputs?.location !== batch.zone || filter?.all || filter?.exclusionLabels?.length ||
-        filter?.inventories?.length || JSON.stringify(actual) !== JSON.stringify(expected)) {
+    if (!policy || policy.inputs?.location !== batch.zone ||
+        !matchesRunnerFilter(policy.inputs.instanceFilter, batch.hosts.map(host => host.labels))) {
       throw fullDeployment('runner')
     }
     return policy

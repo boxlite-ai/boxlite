@@ -3,34 +3,36 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { PostHog } from 'posthog-node'
 import { logSignupAttribution, signupAttributionEvent } from '../signup-attribution-log'
 
-export class ConsentBoundPostHog extends PostHog {
-  private readonly signupDelivery = new AsyncLocalStorage<boolean>()
+type DeliveryAttempt = { signup: boolean; status?: number; failed: boolean }
 
-  // The public captureImmediate in posthog-node 4.18 resolves before its HTTP request.
-  // Track the HTTP attempt through shutdown and report transport failures.
-  deliver({
-    distinctId,
-    event,
-    properties,
-    groups,
-    timestamp,
-    uuid,
-  }: Parameters<PostHog['capture']>[0]): Promise<void> {
-    const capture = () =>
-      this.captureStatelessImmediate(distinctId, event, { ...properties, $groups: groups }, { timestamp, uuid })
-    return event === signupAttributionEvent ? this.signupDelivery.run(true, capture) : capture()
+export class ConsentBoundPostHog extends PostHog {
+  private readonly delivery = new AsyncLocalStorage<DeliveryAttempt>()
+
+  constructor(...args: ConstructorParameters<typeof PostHog>) {
+    super(...args)
+    // Capture v1 reports per-event failures through 'error' even when HTTP returns 2xx.
+    this.on('error', () => {
+      const attempt = this.delivery.getStore()
+      if (attempt) attempt.failed = true
+    })
   }
 
-  override fetch(...args: Parameters<PostHog['fetch']>): ReturnType<PostHog['fetch']> {
-    if (!this.signupDelivery.getStore()) return super.fetch(...args)
+  /** Resolves to whether PostHog accepted the event. */
+  async deliver(event: Parameters<PostHog['captureImmediate']>[0]): Promise<boolean> {
+    const attempt: DeliveryAttempt = { signup: event.event === signupAttributionEvent, failed: false }
+    await this.delivery.run(attempt, () => this.captureImmediate(event))
+    const { signup, status, failed } = attempt
+    if (failed || status === undefined || status < 200 || status >= 300) return false
+    if (signup) logSignupAttribution({ outcome: 'delivered', http_status: status })
+    return true
+  }
 
-    // sendImmediate catches HTTP errors, so its completion alone does not prove delivery.
-    logSignupAttribution({ outcome: 'sending' })
-    return super.fetch(...args).then((response) => {
-      if (response.status >= 200 && response.status < 300) {
-        logSignupAttribution({ outcome: 'delivered', http_status: response.status })
-      }
-      return response
-    })
+  override async fetch(...args: Parameters<PostHog['fetch']>): ReturnType<PostHog['fetch']> {
+    const attempt = this.delivery.getStore()
+    if (!attempt) return super.fetch(...args)
+    if (attempt.signup) logSignupAttribution({ outcome: 'sending' })
+    const response = await super.fetch(...args)
+    attempt.status = response.status
+    return response
   }
 }

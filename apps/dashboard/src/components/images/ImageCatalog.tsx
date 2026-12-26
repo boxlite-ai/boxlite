@@ -218,7 +218,7 @@ export function ImageCatalog() {
                 }
                 className="min-w-0 text-left outline-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
                 title={image.curatedRef ?? image.name}
-                aria-label={image.name}
+                aria-label={image.curatedRef ?? image.name}
               >
                 <ResourceIdentity icon={<Layers />}>
                   <TechnicalText value={image.curatedRef ?? image.name} className="resource-name hover:underline" />

@@ -1,5 +1,5 @@
 use crate::cli::{
-    CapabilityFlags, GlobalFlags, KernelFlags, NetworkFlags, PublishFlags, ResourceFlags,
+    CapabilityFlags, GlobalFlags, KernelFlags, NetworkFlags, PublishFlags, ResourceFlags, VmmArg,
     VolumeFlags,
 };
 use boxlite::{BoxOptions, RootfsSpec};
@@ -52,6 +52,10 @@ pub struct CreateArgs {
     #[command(flatten)]
     pub network: NetworkFlags,
 
+    /// VMM to run this box (default: libkrun)
+    #[arg(long = "vmm", value_enum, value_name = "VMM")]
+    pub vmm: Option<VmmArg>,
+
     /// Command to run as the container's init (replaces the image CMD;
     /// the image ENTRYPOINT is preserved), mirroring `docker create`.
     #[arg(index = 2, trailing_var_arg = true)]
@@ -97,6 +101,7 @@ impl CreateArgs {
         self.publish.apply_to(&mut options)?;
         self.volume.apply_to(&mut options, global.home.as_deref())?;
         self.network.apply_to(&mut options)?;
+        options.advanced.vmm = self.vmm.map(Into::into);
 
         // A `create`d box is a background box: `create` then `start`/`exec` runs
         // its main command detached (docker's create → start), so the launching
@@ -151,6 +156,8 @@ mod tests {
             vec!["--auto-delete", "0"],
             vec!["--network", "enabled"],
             vec!["--inbound", "disabled"],
+            vec!["--vmm", "native"],
+            vec!["--vmm", "libkrun"],
             vec!["--env", "BOXLITE_CHECKPOINT_UNSET_TEST_VARIABLE"],
         ] {
             let mut argv = vec!["boxlite", "create", "--checkpoint", "base"];
@@ -290,5 +297,28 @@ mod tests {
         let capabilities = opts.advanced.capabilities().expect("capabilities set");
         assert_eq!(capabilities.add, vec!["SYS_ADMIN"]);
         assert_eq!(capabilities.drop, vec!["CAP_NET_RAW"]);
+    }
+
+    #[test]
+    fn create_vmm_flag_reaches_box_options_without_experimental() {
+        for (raw, expected) in [
+            ("libkrun", boxlite::VmmKind::Libkrun),
+            ("native", boxlite::VmmKind::Native),
+        ] {
+            let cli = Cli::try_parse_from(["boxlite", "create", "--vmm", raw, "alpine"])
+                .expect("vmm flag should parse");
+            let Commands::Create(args) = cli.command else {
+                panic!("expected create command");
+            };
+            let opts = args
+                .to_box_options(&cli.global)
+                .expect("vmm option must not require BOXLITE_EXPERIMENTAL");
+            assert_eq!(opts.advanced.vmm, Some(expected));
+        }
+
+        assert!(
+            Cli::try_parse_from(["boxlite", "create", "--vmm", "qemu", "alpine"]).is_err(),
+            "unknown vmm value must fail argument parsing"
+        );
     }
 }

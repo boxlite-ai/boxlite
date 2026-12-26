@@ -485,6 +485,11 @@ pub struct BoxInfo {
     #[serde(default)]
     pub privileged: Option<bool>,
 
+    /// VMM recorded at creation. `None` means a remote server did not report
+    /// the VMM; local metadata always contains the persisted VMM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmm: Option<crate::vmm::VmmKind>,
+
     /// Network configuration and current runtime publication metadata.
     ///
     /// Local producers always populate this field. `None` indicates metadata
@@ -572,9 +577,14 @@ impl BoxInfo {
                 RootfsSpec::RootfsPath(p) => format!("rootfs:{}", p),
                 RootfsSpec::Checkpoint(c) => format!("checkpoint:{}", c),
             },
-            cpus: config.options.cpus.unwrap_or(f64::from(DEFAULT_CPUS)),
+            cpus: state
+                .cpu_allocation
+                .map(|cpu| cpu.cores())
+                .or(config.options.cpus)
+                .unwrap_or(f64::from(DEFAULT_CPUS)),
             memory_mib: config.options.memory_mib.unwrap_or(DEFAULT_MEMORY_MIB),
             privileged: Some(config.options.advanced.privileged),
+            vmm: Some(config.engine_kind),
             network: Some(NetworkInfo::new(
                 OutboundNetworkInfo {
                     mode: network_config.outbound.mode,
@@ -612,6 +622,7 @@ impl PartialEq for BoxInfo {
             && self.cpus == other.cpus
             && self.memory_mib == other.memory_mib
             && self.privileged == other.privileged
+            && self.vmm == other.vmm
             && self.network == other.network
             && self.labels == other.labels
             && self.auto_stop == other.auto_stop

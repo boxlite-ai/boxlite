@@ -57,6 +57,7 @@ func (sdk agentResourceSDK) register(group *gin.RouterGroup, lookup agentBoxLook
 		}
 		sdk.writeResource(c, agent, http.StatusCreated)
 	})
+	group.GET("/:boxId/agents", lookup.whileRunning().list)
 	group.GET("/:boxId/agents/:agentId", func(c *gin.Context) {
 		box, agent, err := lookup.resolve(c.Request.Context(), c.Param("boxId"), c.Param("agentId"))
 		if err != nil {
@@ -112,6 +113,10 @@ func (sdk agentResourceSDK) stateRecord(agent *boxlite.Agent) (gin.H, error) {
 		}
 		return nil, err
 	}
+	return agentStateRecord(state)
+}
+
+func agentStateRecord(state *boxlite.AgentStateWithPresence) (gin.H, error) {
 	requests, err := agentRequestRecords(state.Requests)
 	if err != nil {
 		return nil, err

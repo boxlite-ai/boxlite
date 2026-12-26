@@ -144,6 +144,7 @@ describe('create box instrumentation contracts', () => {
 
   it('records create orchestration, event and runner dispatch stages', async () => {
     const createContext = {
+      resolveOutboundAllowNet: BoxService.prototype['resolveOutboundAllowNet'],
       organizationService: { isNestedVirtualizationEnabled: async () => false },
       organizationBoxLimits: { resolve: async () => ({}) },
       getValidatedOrDefaultRegion: async () => {

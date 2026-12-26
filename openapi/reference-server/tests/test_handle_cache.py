@@ -77,8 +77,27 @@ def _install_boxlite_stub() -> None:
                 )
             self.kwargs = kwargs
 
+    class _ImageRegistry:
+        def __init__(self, host, transport="https", skip_verify=False, search=False, **kwargs):
+            self.host = host
+            self.transport = transport
+            self.skip_verify = skip_verify
+            self.search = search
+
+    class _Options:
+        def __init__(self, home_dir=None, image_registries=None):
+            registries = list(image_registries or [])
+            for item in registries:
+                if not isinstance(item, _ImageRegistry):
+                    raise TypeError(
+                        f"image_registries items must be ImageRegistry, got {type(item).__name__}"
+                    )
+            self.home_dir = home_dir
+            self.image_registries = registries
+
     module.Boxlite = _Noop
-    module.Options = _Noop
+    module.Options = _Options
+    module.ImageRegistry = _ImageRegistry
     module.BoxOptions = _BoxOptions
     module.AdvancedBoxOptions = _Noop
     module.ContainerCapabilities = _Noop
@@ -117,7 +136,7 @@ def _make_box_handle(box_id: str, *, name: str = "test-box"):
     handle = SimpleNamespace(id=box_id, info=AsyncMock(return_value=info))
     handle.start = AsyncMock()
     handle.stop = AsyncMock()
-    handle.clone = AsyncMock()
+    handle.clone_box = AsyncMock()
     return handle
 
 
@@ -130,6 +149,20 @@ class _DummyRequest:
 
 
 class HandleCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_outbound_conditions_rejected_before_lookup(self):
+        from starlette.requests import Request
+
+        for name in (b"if-match", b"x-boxlite-outbound-revision"):
+            for values in ([b""], [b"*"], [b"old"], [b"old", b"new"]):
+                with self.subTest(name=name, values=values):
+                    request = Request({"type": "http", "headers": [(name, v) for v in values]})
+                    with patch.object(SERVER, "get_box_or_404", new_callable=AsyncMock) as lookup:
+                        response = await SERVER.set_outbound_network(
+                            "default", "box1", SERVER.NetworkSpec(mode="enabled"), request=request
+                        )
+                        self.assertEqual(response.status_code, 400)
+                        lookup.assert_not_called()
+
     def test_required_headers_reject_missing_null_empty(self):
         for extra in ({}, {"headers": None}, {"headers": {}}):
             with self.subTest(extra=extra), self.assertRaises(ValidationError):
@@ -332,7 +365,7 @@ class HandleCacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_clone_box_caches_cloned_handle(self) -> None:
         source = _make_box_handle("box-source")
         cloned = _make_box_handle("box-cloned")
-        source.clone = AsyncMock(return_value=cloned)
+        source.clone_box = AsyncMock(return_value=cloned)
         runtime = SimpleNamespace(get=AsyncMock(return_value=source))
         SERVER.state.runtime = runtime
 
@@ -344,6 +377,71 @@ class HandleCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(payload["box_id"], "box-cloned")
         self.assertIn("box-cloned", SERVER.state.active_boxes_by_id)
+        source.clone_box.assert_awaited_once_with(name="copy", options=ANY)
+
+    async def test_lifespan_wraps_image_registries_with_search_enabled(self) -> None:
+        SERVER.state.runtime_config = SERVER.RuntimeConfig(
+            home_dir="/tmp/boxlite-test",
+            image_registries=["mirror.gcr.io", "docker.io"],
+        )
+        created: list[object] = []
+
+        class _FakeRuntime:
+            def __init__(self, options):
+                created.append(options)
+
+            async def shutdown(self, timeout=None):
+                pass
+
+        with patch.object(SERVER.boxlite, "Boxlite", _FakeRuntime):
+            async with SERVER.lifespan(SERVER.app):
+                pass
+
+        self.assertEqual(len(created), 1)
+        registries = created[0].image_registries
+        self.assertEqual([r.host for r in registries], ["mirror.gcr.io", "docker.io"])
+        self.assertTrue(all(r.search is True for r in registries))
+
+    async def test_snapshot_create_uses_kw_args_and_handles_missing_guest_disk_bytes(self) -> None:
+        handle = _make_box_handle("box-snap")
+        snap_info = SimpleNamespace(
+            id="snap-1",
+            box_id="box-snap",
+            name="s1",
+            created_at=1_700_000_000,
+            container_disk_bytes=4096,
+            size_bytes=4096,
+        )
+        handle.snapshot = SimpleNamespace(create=AsyncMock(return_value=snap_info))
+        SERVER.state.active_boxes_by_id["box-snap"] = handle
+
+        response = await SERVER.create_snapshot(
+            "demo", "box-snap", SERVER.CreateSnapshotRequest(name="s1"), _auth={}
+        )
+
+        payload = json.loads(response.body)
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(payload["name"], "s1")
+        self.assertEqual(payload["guest_disk_bytes"], 0)
+        handle.snapshot.create.assert_awaited_once_with(name="s1", options=ANY)
+
+    async def test_export_box_uses_kw_args(self) -> None:
+        handle = _make_box_handle("box-export")
+
+        async def _export(*, dest, options=None):
+            archive_path = os.path.join(dest, "box.boxlite")
+            with open(archive_path, "wb") as f:
+                f.write(b"archive-bytes")
+            return archive_path
+
+        handle.export = AsyncMock(side_effect=_export)
+        SERVER.state.active_boxes_by_id["box-export"] = handle
+
+        response = await SERVER.export_box("demo", "box-export", req=None, _auth={})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.body, b"archive-bytes")
+        handle.export.assert_awaited_once_with(dest=ANY, options=ANY)
 
     async def test_import_box_caches_imported_handle(self) -> None:
         imported = _make_box_handle("box-imported")
@@ -611,6 +709,577 @@ class ExecutionRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(response.status_code, 204)
         self.assertTrue(execution.killed)
+
+
+class WebSocketAttachTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        SERVER.state.runtime = SimpleNamespace(get=AsyncMock(return_value=None))
+        SERVER.state.server_config = None
+        SERVER.state.active_executions = {}
+        SERVER.state.active_boxes_by_id = {}
+        SERVER.state.active_boxes_lock = asyncio.Lock()
+
+    async def _run_ws(
+        self,
+        path: str,
+        incoming: list[dict],
+        *,
+        headers: list[tuple[bytes, bytes]] | None = None,
+        query_string: bytes = b"",
+    ) -> list[dict]:
+        sent: list[dict] = []
+        queue: asyncio.Queue[dict] = asyncio.Queue()
+        await queue.put({"type": "websocket.connect"})
+        for msg in incoming:
+            await queue.put(msg)
+
+        async def receive():
+            return await queue.get()
+
+        async def send(msg):
+            sent.append(msg)
+
+        scope = {
+            "type": "websocket",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "scheme": "ws",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": query_string,
+            "headers": (
+                headers
+                if headers is not None
+                else [(b"authorization", b"Bearer test-token")]
+            ),
+            "extensions": {"websocket.http.response": {}},
+        }
+        await SERVER.app(scope, receive, send)
+        return sent
+
+    async def test_attach_streams_stdout_stderr_and_exit_even_after_fast_exit(self) -> None:
+        async def _chunks(items):
+            for item in items:
+                yield item
+
+        execution = SimpleNamespace(
+            id=lambda: "exec-fast",
+            stdout=lambda: _chunks(["hello\n"]),
+            stderr=lambda: _chunks([b"warn\n"]),
+            stdin=lambda: SimpleNamespace(send_input=AsyncMock(), close=AsyncMock()),
+            wait=AsyncMock(return_value=SimpleNamespace(exit_code=0, error_message=None)),
+        )
+        active = SERVER.ActiveExecution(
+            the_execution=execution,
+            box_id="box-1",
+            stdout=execution.stdout(),
+            stderr=execution.stderr(),
+            stdin=execution.stdin(),
+            output_queue=asyncio.Queue(),
+        )
+        SERVER.state.active_executions["exec-fast"] = active
+        await SERVER.watch_execution(active)
+
+        sent = await self._run_ws(
+            "/v1/default/boxes/box-1/executions/exec-fast/attach",
+            incoming=[],
+        )
+
+        self.assertEqual(sent[0]["type"], "websocket.accept")
+        binary_frames = [m["bytes"] for m in sent if m["type"] == "websocket.send" and "bytes" in m]
+        self.assertIn(b"\x01hello\n", binary_frames)
+        self.assertIn(b"\x02warn\n", binary_frames)
+        text_frames = [json.loads(m["text"]) for m in sent if m["type"] == "websocket.send" and "text" in m]
+        self.assertEqual(text_frames, [{"type": "exit", "exit_code": 0}])
+        self.assertEqual(sent[-1], {"type": "websocket.close", "code": 1000, "reason": ""})
+
+    async def test_attach_recovers_output_for_finished_execution(self) -> None:
+        async def _control_stdout():
+            if False:
+                yield b""
+
+        async def _retained_stdout():
+            yield "retained\n"
+
+        async def _empty_stderr():
+            if False:
+                yield b""
+
+        control_execution = SimpleNamespace(
+            stdout=lambda: _control_stdout(),
+            stderr=lambda: _empty_stderr(),
+            wait=AsyncMock(return_value=SimpleNamespace(exit_code=0, error_message=None)),
+        )
+        attached_execution = SimpleNamespace(
+            stdout=_retained_stdout,
+            stderr=_empty_stderr,
+            stdin=lambda: SimpleNamespace(send_input=AsyncMock(), close=AsyncMock()),
+            wait=AsyncMock(return_value=SimpleNamespace(exit_code=0, error_message=None)),
+        )
+        handle = _make_box_handle("box-1")
+        handle.executions = MagicMock(
+            return_value=SimpleNamespace(attach=AsyncMock(return_value=attached_execution))
+        )
+        SERVER.state.active_boxes_by_id["box-1"] = handle
+        active = SERVER.ActiveExecution(
+            the_execution=control_execution,
+            box_id="box-1",
+            stdout=None,
+            stderr=None,
+            stdin=None,
+            output_queue=None,
+        )
+        SERVER.state.active_executions["exec-finished-recovered"] = active
+        await SERVER.watch_execution(active)
+
+        sent = await self._run_ws(
+            "/v1/default/boxes/box-1/executions/exec-finished-recovered/attach",
+            incoming=[],
+        )
+
+        handle.executions.return_value.attach.assert_awaited_once_with(
+            "exec-finished-recovered", stdin=True
+        )
+        binary_frames = [m["bytes"] for m in sent if m["type"] == "websocket.send" and "bytes" in m]
+        self.assertEqual(binary_frames, [b"\x01retained\n"])
+        text_frames = [json.loads(m["text"]) for m in sent if m["type"] == "websocket.send" and "text" in m]
+        self.assertEqual(text_frames, [{"type": "exit", "exit_code": 0}])
+
+    async def test_attach_forwards_stdin_and_control_frames(self) -> None:
+        done = asyncio.Event()
+        stdin = SimpleNamespace(send_input=AsyncMock(), close=AsyncMock())
+        execution = SimpleNamespace(
+            resize_tty=AsyncMock(),
+            signal=AsyncMock(),
+            wait=AsyncMock(side_effect=lambda: done.wait()),
+        )
+        active = SERVER.ActiveExecution(
+            the_execution=execution,
+            box_id="box-1",
+            stdout=None,
+            stderr=None,
+            stdin=stdin,
+            output_queue=asyncio.Queue(),
+        )
+        SERVER.state.active_executions["exec-live"] = active
+
+        sent = await self._run_ws(
+            "/v1/default/boxes/box-1/executions/exec-live/attach",
+            incoming=[
+                {"type": "websocket.receive", "bytes": b"ping\n"},
+                {"type": "websocket.receive", "text": json.dumps({"type": "resize", "rows": 40, "cols": 120})},
+                {"type": "websocket.receive", "text": json.dumps({"type": "signal", "sig": 15})},
+                {"type": "websocket.receive", "text": json.dumps({"type": "signal", "sig": 9})},
+                {"type": "websocket.receive", "text": json.dumps({"type": "stdin_eof"})},
+                {"type": "websocket.disconnect", "code": 1000},
+            ],
+        )
+
+        stdin.send_input.assert_awaited_once_with(b"ping\n")
+        execution.resize_tty.assert_awaited_once_with(40, 120)
+        execution.signal.assert_awaited_once_with(15)
+        stdin.close.assert_awaited_once()
+        text_frames = [json.loads(m["text"]) for m in sent if m["type"] == "websocket.send" and "text" in m]
+        self.assertEqual(len(text_frames), 1)
+        self.assertEqual(text_frames[0]["type"], "error")
+        self.assertIn("signal 9 not allowed", text_frames[0]["message"])
+        self.assertFalse(active.attached)
+
+    async def test_attach_read_only_refuses_writes_and_closes_on_stdin(self) -> None:
+        stdin = SimpleNamespace(send_input=AsyncMock(), close=AsyncMock())
+        active = SERVER.ActiveExecution(
+            the_execution=SimpleNamespace(resize_tty=AsyncMock(), signal=AsyncMock()),
+            box_id="box-1",
+            stdout=None,
+            stderr=None,
+            stdin=stdin,
+            output_queue=asyncio.Queue(),
+        )
+        SERVER.state.active_executions["exec-ro"] = active
+
+        sent = await self._run_ws(
+            "/v1/default/boxes/box-1/executions/exec-ro/attach",
+            query_string=b"stdin=0",
+            incoming=[
+                {"type": "websocket.receive", "text": json.dumps({"type": "resize", "rows": 24, "cols": 80})},
+                {"type": "websocket.receive", "bytes": b"nope"},
+            ],
+        )
+
+        stdin.send_input.assert_not_awaited()
+        text_frames = [json.loads(m["text"]) for m in sent if m["type"] == "websocket.send" and "text" in m]
+        self.assertEqual([f["code"] for f in text_frames], ["read_only_attach", "read_only_attach"])
+        self.assertEqual(sent[-1]["type"], "websocket.close")
+        self.assertEqual(sent[-1]["code"], 1008)
+
+    async def test_read_only_attach_keeps_stdin_for_later_writable_attach(self) -> None:
+        release = asyncio.Event()
+        stream_release = asyncio.Event()
+
+        async def _block():
+            await release.wait()
+            return SimpleNamespace(exit_code=0, error_message=None)
+
+        stdin = SimpleNamespace(send_input=AsyncMock(), close=AsyncMock())
+
+        async def _stdout():
+            yield "early\n"
+            await stream_release.wait()
+            yield "late\n"
+
+        def _missing_stderr():
+            raise RuntimeError("stderr stream not available")
+
+        attached_exec = SimpleNamespace(
+            stdout=_stdout,
+            stderr=_missing_stderr,
+            stdin=lambda: stdin,
+            wait=AsyncMock(side_effect=_block),
+        )
+        handle = _make_box_handle("box-1")
+        handle.executions = MagicMock(
+            return_value=SimpleNamespace(attach=AsyncMock(return_value=attached_exec))
+        )
+        SERVER.state.active_boxes_by_id["box-1"] = handle
+        SERVER.state.active_executions["exec-ro-first"] = SERVER.ActiveExecution(
+            the_execution=SimpleNamespace(),
+            box_id="box-1",
+            stdout=None,
+            stderr=None,
+            stdin=None,
+            output_queue=None,
+        )
+
+        await self._run_ws(
+            "/v1/default/boxes/box-1/executions/exec-ro-first/attach",
+            query_string=b"stdin=0",
+            incoming=[{"type": "websocket.disconnect", "code": 1000}],
+        )
+        stdin.send_input.assert_not_awaited()
+        # Stdin is claimed with the single output reader, whatever this session allows.
+        handle.executions.return_value.attach.assert_awaited_once_with("exec-ro-first", stdin=True)
+
+        stream_release.set()
+        await asyncio.sleep(0.01)
+
+        sent = await self._run_ws(
+            "/v1/default/boxes/box-1/executions/exec-ro-first/attach",
+            incoming=[
+                {"type": "websocket.receive", "bytes": b"ping\n"},
+                {"type": "websocket.disconnect", "code": 1000},
+            ],
+        )
+        stdin.send_input.assert_awaited_once_with(b"ping\n")
+        # No second SDK attach: the same output queue keeps streaming across sessions.
+        handle.executions.return_value.attach.assert_awaited_once_with("exec-ro-first", stdin=True)
+        binary_frames = [m["bytes"] for m in sent if m["type"] == "websocket.send" and "bytes" in m]
+        self.assertEqual(binary_frames, [b"\x01late\n"])
+
+    async def _leased_execution(self, exec_id: str) -> tuple[MagicMock, SERVER.ActiveExecution, asyncio.Event]:
+        """Model the guest's single reader lease: a second attach while the first
+        output stream is open fails with AlreadyExists."""
+        release = asyncio.Event()
+        stream_release = asyncio.Event()
+        stdin = SimpleNamespace(send_input=AsyncMock(), close=AsyncMock())
+        stream_open = False
+
+        async def _stdout():
+            nonlocal stream_open
+            stream_open = True
+            yield "queued\n"
+            await stream_release.wait()
+            yield "after\n"
+            stream_open = False
+
+        async def _empty():
+            if False:
+                yield b""
+
+        async def _block():
+            await release.wait()
+            return SimpleNamespace(exit_code=0, error_message=None)
+
+        async def _attach(requested_id, *, stdin=True):
+            if stream_open:
+                raise RuntimeError("already exists: execution has an active reader")
+            return SimpleNamespace(
+                stdout=_stdout,
+                stderr=_empty,
+                stdin=lambda: handle_stdin,
+                wait=AsyncMock(side_effect=_block),
+            )
+
+        handle_stdin = stdin
+        attach = AsyncMock(side_effect=_attach)
+        handle = _make_box_handle("box-1")
+        handle.executions = MagicMock(return_value=SimpleNamespace(attach=attach))
+        SERVER.state.active_boxes_by_id["box-1"] = handle
+        active = SERVER.ActiveExecution(
+            the_execution=SimpleNamespace(),
+            box_id="box-1",
+            stdout=None,
+            stderr=None,
+            stdin=None,
+            output_queue=None,
+        )
+        SERVER.state.active_executions[exec_id] = active
+        self.addAsyncCleanup(self._finish_leased, active, release, stream_release)
+        return attach, active, stream_release
+
+    async def _finish_leased(self, active, release: asyncio.Event, stream_release: asyncio.Event) -> None:
+        stream_release.set()
+        release.set()
+        if active.watcher_task is not None:
+            try:
+                await asyncio.wait_for(active.watcher_task, 1)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                active.watcher_task.cancel()
+
+    async def test_attach_after_stdin_eof_keeps_reader_and_refuses_stdin(self) -> None:
+        attach, active, _ = await self._leased_execution("exec-eof")
+        path = "/v1/default/boxes/box-1/executions/exec-eof/attach"
+
+        first = await self._run_ws(
+            path,
+            incoming=[
+                {"type": "websocket.receive", "text": json.dumps({"type": "stdin_eof"})},
+                {"type": "websocket.disconnect", "code": 1000},
+            ],
+        )
+        self.assertEqual(first[0]["type"], "websocket.accept")
+        self.assertIsNone(active.stdin)
+        watcher = active.watcher_task
+        first_frames = [m["bytes"] for m in first if m["type"] == "websocket.send" and "bytes" in m]
+        self.assertEqual(first_frames, [b"\x01queued\n"])
+
+        second = await self._run_ws(
+            path,
+            incoming=[
+                {"type": "websocket.receive", "bytes": b"late\n"},
+                {"type": "websocket.disconnect", "code": 1000},
+            ],
+        )
+        self.assertEqual(second[0]["type"], "websocket.accept")
+        attach.assert_awaited_once_with("exec-eof", stdin=True)
+        binary_frames = [m["bytes"] for m in second if m["type"] == "websocket.send" and "bytes" in m]
+        # "queued" was delivered to the first session; the same watcher keeps the reader.
+        self.assertEqual(binary_frames, [])
+        self.assertIs(active.watcher_task, watcher)
+        self.assertFalse(watcher.done())
+        text_frames = [json.loads(m["text"]) for m in second if m["type"] == "websocket.send" and "text" in m]
+        self.assertEqual(
+            [(f["code"], f["message"]) for f in text_frames],
+            [("stdin_unavailable", "stdin is not available on this execution")],
+        )
+        self.assertFalse(active.attached)
+
+    async def test_attach_denials_auth_query_and_conflict(self) -> None:
+        active = SERVER.ActiveExecution(
+            the_execution=SimpleNamespace(),
+            box_id="box-1",
+            stdout=None,
+            stderr=None,
+            stdin=None,
+            attached=True,
+            output_queue=asyncio.Queue(),
+        )
+        SERVER.state.active_executions["exec-busy"] = active
+
+        cases = [
+            (401, [], b""),
+            (400, [(b"authorization", b"Bearer tok")], b"stdin=maybe"),
+            (409, [(b"authorization", b"Bearer tok")], b""),
+        ]
+        for expected_status, headers, query in cases:
+            with self.subTest(expected_status=expected_status):
+                sent = await self._run_ws(
+                    "/v1/default/boxes/box-1/executions/exec-busy/attach",
+                    incoming=[],
+                    headers=headers,
+                    query_string=query,
+                )
+                self.assertEqual(sent[0]["type"], "websocket.http.response.start")
+                self.assertEqual(sent[0]["status"], expected_status)
+
+    async def test_attach_recovered_execution_cancels_control_watcher_and_drains_output(self) -> None:
+        control_done = asyncio.Event()
+
+        async def _control_wait():
+            await control_done.wait()
+            return SimpleNamespace(exit_code=0, error_message=None)
+
+        async def _slow_stdout():
+            await asyncio.sleep(0.05)
+            yield "recovered-output\n"
+
+        def _missing_stderr():
+            raise RuntimeError("stderr stream not available")
+
+        attached_exec = SimpleNamespace(
+            stdout=_slow_stdout,
+            stderr=_missing_stderr,
+            stdin=lambda: SimpleNamespace(send_input=AsyncMock(), close=AsyncMock()),
+            wait=AsyncMock(return_value=SimpleNamespace(exit_code=0, error_message=None)),
+        )
+        handle = _make_box_handle("box-1")
+        handle.executions = MagicMock(
+            return_value=SimpleNamespace(
+                list=AsyncMock(return_value=[_make_execution_info("exec-rec")]),
+                get=AsyncMock(return_value=SimpleNamespace(wait=_control_wait)),
+                attach=AsyncMock(return_value=attached_exec),
+            )
+        )
+        SERVER.state.active_boxes_by_id["box-1"] = handle
+
+        # First recover via HTTP status (starts control-only watcher).
+        await SERVER.get_execution("default", "box-1", "exec-rec", _auth={})
+        old_watcher = SERVER.state.active_executions["exec-rec"].watcher_task
+        self.assertIsNotNone(old_watcher)
+
+        # Trigger control handle completion right as attach runs; old watcher must be cancelled.
+        control_done.set()
+        sent = await self._run_ws(
+            "/v1/default/boxes/box-1/executions/exec-rec/attach",
+            incoming=[],
+        )
+
+        self.assertTrue(old_watcher.cancelled() or old_watcher.done())
+        self.assertEqual(sent[0]["type"], "websocket.accept")
+        binary_frames = [m["bytes"] for m in sent if m["type"] == "websocket.send" and "bytes" in m]
+        self.assertIn(b"\x01recovered-output\n", binary_frames)
+        text_frames = [json.loads(m["text"]) for m in sent if m["type"] == "websocket.send" and "text" in m]
+        self.assertEqual(text_frames, [{"type": "exit", "exit_code": 0}])
+
+    async def test_attach_recovered_execution_prevents_concurrent_toctou_race(self) -> None:
+        attach_entered = asyncio.Event()
+        release_attach = asyncio.Event()
+
+        async def _blocking_attach(exec_id, stdin=True):
+            attach_entered.set()
+            await release_attach.wait()
+            async def _empty():
+                if False:
+                    yield b""
+            return SimpleNamespace(
+                stdout=_empty,
+                stderr=_empty,
+                stdin=lambda: None,
+                wait=AsyncMock(return_value=SimpleNamespace(exit_code=0, error_message=None)),
+            )
+
+        handle = _make_box_handle("box-1")
+        handle.executions = MagicMock(
+            return_value=SimpleNamespace(attach=AsyncMock(side_effect=_blocking_attach))
+        )
+        SERVER.state.active_boxes_by_id["box-1"] = handle
+        SERVER.state.active_executions["exec-race"] = SERVER.ActiveExecution(
+            the_execution=SimpleNamespace(),
+            box_id="box-1",
+            stdout=None,
+            stderr=None,
+            stdin=None,
+            output_queue=None,
+        )
+
+        first = asyncio.create_task(
+            self._run_ws(
+                "/v1/default/boxes/box-1/executions/exec-race/attach",
+                incoming=[{"type": "websocket.disconnect", "code": 1000}],
+            )
+        )
+        await attach_entered.wait()
+
+        second_sent = await self._run_ws(
+            "/v1/default/boxes/box-1/executions/exec-race/attach",
+            incoming=[],
+        )
+        self.assertEqual(second_sent[0]["type"], "websocket.http.response.start")
+        self.assertEqual(second_sent[0]["status"], 409)
+
+        release_attach.set()
+        await first
+        self.assertFalse(SERVER.state.active_executions["exec-race"].attached)
+
+    async def test_attach_sanitizes_runtime_and_control_exceptions(self) -> None:
+        secret = "secret-internal-path:/var/lib/boxlite/private.db"
+        handle = _make_box_handle("box-err")
+        handle.executions = MagicMock(
+            return_value=SimpleNamespace(
+                list=AsyncMock(side_effect=RuntimeError(f"invalid state: {secret}")),
+                attach=AsyncMock(side_effect=RuntimeError(f"internal error: {secret}")),
+            )
+        )
+        SERVER.state.active_boxes_by_id["box-err"] = handle
+
+        # Lookup RuntimeError must return classified status/code without raw exception text.
+        sent = await self._run_ws(
+            "/v1/default/boxes/box-err/executions/exec-1/attach",
+            incoming=[],
+        )
+        self.assertEqual(sent[0]["type"], "websocket.http.response.start")
+        self.assertEqual(sent[0]["status"], 409)
+        body = json.loads(
+            b"".join(m.get("body", b"") for m in sent if m["type"] == "websocket.http.response.body")
+        )
+        self.assertEqual(body["error"]["code"], "invalid_state")
+        self.assertNotIn(secret, body["error"]["message"])
+
+        # Attach RuntimeError must also sanitize the denial body.
+        SERVER.state.active_executions["exec-2"] = SERVER.ActiveExecution(
+            the_execution=SimpleNamespace(),
+            box_id="box-err",
+            stdout=None,
+            stderr=None,
+            stdin=None,
+            output_queue=None,
+        )
+        sent = await self._run_ws(
+            "/v1/default/boxes/box-err/executions/exec-2/attach",
+            incoming=[],
+        )
+        self.assertEqual(sent[0]["status"], 500)
+        body = json.loads(
+            b"".join(m.get("body", b"") for m in sent if m["type"] == "websocket.http.response.body")
+        )
+        self.assertEqual(body["error"]["code"], "internal")
+        self.assertNotIn(secret, body["error"]["message"])
+
+        # In-session stdin/control exceptions must not leak raw exception details.
+        done = asyncio.Event()
+        SERVER.state.active_executions["exec-3"] = SERVER.ActiveExecution(
+            the_execution=SimpleNamespace(
+                resize_tty=AsyncMock(side_effect=RuntimeError(secret)),
+                signal=AsyncMock(side_effect=RuntimeError(secret)),
+                wait=AsyncMock(side_effect=lambda: done.wait()),
+            ),
+            box_id="box-err",
+            stdout=None,
+            stderr=None,
+            stdin=SimpleNamespace(
+                send_input=AsyncMock(side_effect=RuntimeError(secret)),
+                close=AsyncMock(),
+            ),
+            output_queue=asyncio.Queue(),
+        )
+        sent = await self._run_ws(
+            "/v1/default/boxes/box-err/executions/exec-3/attach",
+            incoming=[
+                {"type": "websocket.receive", "bytes": b"hi"},
+                {"type": "websocket.receive", "text": "{bad-json"},
+                {"type": "websocket.receive", "text": json.dumps({"type": "resize", "rows": 24, "cols": 80})},
+                {"type": "websocket.receive", "text": json.dumps({"type": "signal", "sig": 15})},
+                {"type": "websocket.disconnect", "code": 1000},
+            ],
+        )
+        text_frames = [
+            json.loads(m["text"]) for m in sent if m["type"] == "websocket.send" and "text" in m
+        ]
+        self.assertEqual(
+            [f["message"] for f in text_frames],
+            ["stdin write failed", "invalid control frame", "resize failed", "signal 15 failed"],
+        )
+        for frame in text_frames:
+            self.assertNotIn(secret, frame["message"])
 
 
 if __name__ == "__main__":

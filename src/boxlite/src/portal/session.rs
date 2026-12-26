@@ -28,6 +28,11 @@ impl GuestSession {
         self.connection.independent_channel().await
     }
 
+    /// Start establishing the underlying transport channel in the background.
+    pub(crate) fn preconnect(&self) {
+        self.connection.preconnect();
+    }
+
     /// Get execution interface.
     pub async fn execution(&self) -> BoxliteResult<ExecutionInterface> {
         let channel = self.connection.channel().await?;

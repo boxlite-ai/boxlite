@@ -5,7 +5,9 @@
 package boxlite
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,8 +19,13 @@ import (
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 )
 
-// Exercise the Runner's real bind options without installing either CLI on the host.
+// Check the read-only bind and writable volume on restart and after disk transfer.
 func TestManagedAgentMountsVM(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { checkAgentTransfer(t, false) })
+	t.Run("legacy bundle", func(t *testing.T) { checkAgentTransfer(t, true) })
+}
+
+func checkAgentTransfer(t *testing.T, legacy bool) {
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -27,17 +34,8 @@ func TestManagedAgentMountsVM(t *testing.T) {
 	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	must(err)
-	stage := func(target, version, binary string) {
-		dir := filepath.Join(root, target)
-		release := filepath.Join(dir, version)
-		must(os.MkdirAll(release, 0o755))
-		for _, file := range []string{binary, "LICENSE", "NOTICE", "common.sh", "setup.sh", "start.sh"} {
-			must(os.WriteFile(filepath.Join(release, file), []byte(binary), 0o755))
-		}
-		must(os.Symlink(release, filepath.Join(dir, "current")))
-	}
-	stage(openCodeTarget, "2.2.2/linux-amd64", "opencode")
-	stage(codexTarget, codexRelease+"-"+strings.Repeat("a", 64), "codex")
+	installOpenCodeFixture(t, root)
+	writeAgentFixture(t, filepath.Join(root, codexTarget), "bin/codex")
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	cfg := ClientConfig{HomeDir: t.TempDir()}
@@ -59,25 +57,61 @@ func TestManagedAgentMountsVM(t *testing.T) {
 	must(err)
 	defer box.Close()
 	id := box.ID()
-	defer func() { must(client.runtime.ForceRemove(ctx, id)) }()
-	for boot := range 2 {
+	defer func() {
+		if id != "" {
+			must(client.runtime.ForceRemove(ctx, id))
+		}
+	}()
+	for boot := range 3 {
 		if boot == 1 {
 			must(box.Stop(ctx))
-			// Existing Boxes keep the verified release when the selector changes.
-			must(os.Remove(filepath.Join(root, openCodeTarget, "current")))
 			box, err = client.runtime.Get(ctx, id)
 			must(err)
 			defer box.Close()
 		}
+		if boot == 2 {
+			must(box.Stop(ctx))
+			archive, err := box.Export(ctx, t.TempDir())
+			must(err)
+			must(client.runtime.ForceRemove(ctx, id))
+			id = ""
+			must(os.RemoveAll(mounts.source))
+			installOpenCodeFixture(t, root)
+			writeAgentFixture(t, filepath.Join(root, codexTarget), "bin/codex")
+			must(os.WriteFile(filepath.Join(root, codexTarget, "NOTICE"), []byte("destination"), 0644))
+			if legacy {
+				// Represent the source host's saved path without writing to the test host's /opt.
+				archive, err = prepareImportArchive(archive, func(data []byte) ([]byte, error) {
+					source, _ := json.Marshal(mounts.source)
+					bundle, _ := json.Marshal(agentTarget + "/.bundles/" + strings.Repeat("a", 64))
+					if bytes.Count(data, source) != 1 {
+						return nil, fmt.Errorf("expected one source bind in exported manifest")
+					}
+					return bytes.Replace(data, source, bundle, 1), nil
+				})
+				must(err)
+			}
+			must(client.ImportBox(ctx, "restored-agents", archive))
+			box, err = client.runtime.Get(ctx, "restored-agents")
+			must(err)
+			defer box.Close()
+			id = box.ID()
+		}
 		must(box.Start(ctx))
 		result, err := box.Exec(ctx, "sh", "-ec", `awk '$5 ~ /^\/opt\/boxlite\/agents(\/|$)/ { n++; if ($5 == "/opt/boxlite/agents" && $6 ~ /^ro,/) ok=1 } END { exit !(n == 1 && ok) }' /proc/self/mountinfo || { echo "expected one read-only agents mount" >&2; exit 3; }
+if [ "$1" = 2 ]; then
+  test "$(cat /opt/boxlite/agents/codex/NOTICE)" = destination
+  test "$(cat /data/probe)" = writable
+fi
 echo writable > /data/probe
 test "$(cat /data/probe)" = writable
 for agent in codex opencode; do
   dir=/opt/boxlite/agents/$agent
-  test "$(cat "$dir/$agent")" = "$agent" || exit 1
+  cli=$agent
+  if [ "$agent" = codex ]; then cli=bin/codex; fi
+  test -x "$dir/$cli" || exit 1
   if touch "$dir/write-test"; then exit 2; fi
-done`)
+done`, "sh", fmt.Sprint(boot))
 		must(err)
 		if result.ExitCode != 0 {
 			t.Fatalf("boot %d: managed mount check failed: %s", boot, result.Stderr)

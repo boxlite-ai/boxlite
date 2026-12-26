@@ -20,6 +20,18 @@ as `{"text":"Review the change"}`. OpenCode uses queue mode. On success the
 runner returns 201 with the turn snapshot. Follow its `Location` with GET to
 read the turn under the same Box and agent.
 
+Three GET routes read a conversation from the agent's own store:
+
+- `state`, under the agent, returns its status and active turn now.
+- `items`, under the agent, returns messages and tool calls newest first.
+- `GET /v1/boxes/{boxId}/agents?agent={implementation}` lists the Box's conversations.
+
+`items` and the list accept `pageSize` (1 to 100) and `pageToken`. An unknown,
+repeated or empty parameter returns 400 before the Box lookup.
+
+These routes answer 409 with `invalid_state` unless the Box is running. The other
+Agent routes start a stopped one.
+
 Agent POST routes accept up to 2 MiB of JSON, including whitespace.
 Requests that exceed the limit return HTTP 413 with `resource_exhausted`.
 When authentication or input validation rejects an HTTP/1 request with a
@@ -106,55 +118,57 @@ decode this field as an integer and reject them.
 
 ## Managed OpenCode
 
-On [provisioned Runners](../infra/docs/runners.md#managed-opencode-on-gcp-dev),
-creation reserves `/opt/boxlite/agents` for one read-only bind. The Runner
-hard-links the approved files of each available release into a private staging
-directory on the same filesystem, then publishes it by atomic rename under
-`/opt/boxlite/agents/.bundles` on the host. Only the selected snapshot is
-exported. Each Box sees the CLIs and scripts under `opencode/` and `codex/`.
-A concurrent creator verifies the published file identities before reuse.
-Replace release files atomically. In-place writes also change hard links.
-Overlapping user volumes and incomplete installs fail creation. A host without
-the installation directory keeps the SDK's image CLI behavior.
+On [provisioned Runners](../infra/docs/runners.md#managed-opencode-on-gcp),
+creation reserves `/opt/boxlite/agents` for a single read-only mount of the
+Runner's installation directory. The Runner checks ownership and permissions
+on the export root, its ancestors and each top-level package directory. It
+rejects loose files, symlinks and hidden entries at the export root except
+for the `.bundles` directory. That directory must pass the same ownership
+and permission checks. New Boxes can read its snapshots through the bind.
+Deployment verifies package contents. User volumes cannot overlap the reserved path.
+Boxes created without managed agents retain that choice after transfer.
 
 The hosted routes call SDK Create and Get directly for OpenCode. Its Rust
 adapter checks the service and starts it as needed.
 
 ## Managed Codex
 
-GCP dev stages the pinned Linux amd64 release from
+Runner deployments in every GCP stage prepare the pinned Linux amd64 release from
 `apps/infra/mdeploy/runner-codex/codex.json`. The OS policy verifies the
-archive, executable, scripts and notices before publishing the release.
-The shared mount exposes Codex at `/opt/boxlite/agents/codex`
-read-only for ordinary and privileged Boxes. It records the native Box ID
-outside the bind only on fresh creation. Adopting an existing Box cannot
-add this receipt. If the Runner cannot save a required receipt, it fails
-creation and attempts to remove the new Box before starting it. On a
-provisioned Runner, a creation retry can reuse a Box only if its native ID
-has a valid receipt. This prevents a failed cleanup from leaving a Box
-that a retry could start without a verified bind. Missing provisioning
-permits ordinary Box creation but fails Codex requests before any guest
-script runs.
+archive, package tree, executable, scripts and notices before installation.
+Package upgrades can change the file list without a Runner rebuild.
 
-Before deleting the original Box, recovery checks the shared mount
-destination against user volumes and probes the Codex receipt directory
-with a temporary write. The replacement uses the releases selected during
-that check. Destroy resolves the native ID before removing a named Box so
-it can delete the matching receipt.
+The Runner adds a normal read-only directory bind with the same source and
+target path. The saved volume configuration supplies that path on restart and
+disk import. Both ordinary and privileged Boxes use the standard mount
+lifecycle. A privileged process can change its own mount view after startup.
 
-Keep each original bind source while any Box references it, including
-individual releases for Boxes created with separate mounts. Snapshot paths
-depend on host file identities. Reinstalling the same version on a different
-host does not recreate an existing snapshot path. An imported
-Box can fail at boot if its original bind source is missing. Migration and
-checkpoint restore assign a new native ID without a Codex receipt, so
-managed Codex access after import is unsupported. See
-[#3548](https://github.com/boxlite-ai/boxlite/issues/3548).
+For disk checkpoint restore and migration, the Runner recognizes the old
+read-only local bind from `/opt/boxlite/agents/.bundles/<64 lowercase hex digits>`
+to `/opt/boxlite/agents`. It validates the destination installation and rewrites
+the host path in the import copy. Other volumes keep their original settings.
+A local restart still needs the directory recorded when the Box was created.
+
+A disk restore or migration can assign a new Box ID. Provision the same
+Agent directories on the destination Runner. Authorize the caller against
+the destination Box, then look up the saved thread there by its original
+agent ID. Disk copies include conversation history and other home directory
+data, including any stored provider credentials.
+
+A Runner process holds at most 2,048 live Codex sessions. Session admission and
+the in-flight semaphore enforce the same cap; an idle sweep reclaims a session
+600 seconds after its client goes away.
+
+The SDK reads `$CODEX_HOME/boxlite.token` through a symlink to
+`/dev/shm/boxlite-codex/boxlite.token`. The disk copy preserves the link.
+On first use after boot, setup generates a fresh service token in memory.
+If the SDK path already holds a regular file or a link to another target,
+setup stops without overwriting it. This check leaves thread history intact.
 
 For example, `box.agents.create("codex")` on a fresh Box follows this path.
 
 ```text
-SDK → API → Runner (authorized Box lookup and bind receipt)
+SDK → API → Runner (authorized Box lookup)
              ├─ Box.Exec → setup.sh → start.sh only if stopped
              └─ Rust adapter → authenticated Box tunnel → Codex thread/start
 SDK ← API ← Runner ← thread ID exposed as codex_<uuid>
@@ -164,7 +178,7 @@ After Box lookup, Create with `codex` and lookups of `codex_<uuid>` share
 in-flight preparation by Box and implementation. The Runner uses Box.Exec
 for setup and conditional startup. The SDK authenticates over the internal
 tunnel to port 47098. Never publish this port. Keep `CODEX_HOME` private
-to the Box, including the service token and conversation history.
+to the Box, including conversation history and provider credentials.
 See [the SDK contract](../../docs/reference/agents.md#codex-on-a-provisioned-runner).
 
 ## Nested virtualization capability
@@ -316,7 +330,7 @@ the in-process TTL caches under `pkg/cache/`.
    boxlite-core would — `BOXLITE_HOME_DIR`, else `$BOXLITE_HOME`, else
    `.boxlite` under `$HOME` (or the passwd home when `$HOME` is unset) —
    passes it to core explicitly, and exposes it as `HomeDir()`, so the
-   rest of the runner (migration staging under `<home>/migrate`) reads the
+   rest of the runner (checkpoint staging under `<home>/work/checkpoints`) reads the
    same directory as the runtime.
 2. **Service singletons** are constructed and stashed on the
    `runner.GetInstance(...)` global: `BoxService`, `BackupInfoCache`,
@@ -430,6 +444,7 @@ process inside a VM. The endpoints below split create / status / kill
 | -------- | ----------------------- | ----------------------- | --------------------------------------------------------------- |
 | `POST`   | `exec`                  | `BoxliteExec`           | Async execution (`201 {execution_id}`) or synchronous (`sync: true` → `200 SyncExecResponse`) |
 | `GET`    | `executions`            | `BoxliteListExecutions` | Live guest inventory, including main; never boots a stopped box |
+| `GET`    | `attach`                | `BoxliteBoxAttach`      | Connect to the running main process                            |
 | `GET`    | `executions/:id/attach` | `BoxliteExecAttach`     | WebSocket upgrade; bidirectional stdio + control                |
 | `GET`    | `executions/:id`        | `BoxliteGetExecution`   | Status (`running` / `completed`, `exit_code` when done)         |
 | `POST`   | `executions/:id/signal` | `BoxliteExecSignal`     | Send a cooperative signal (whitelist)                           |
@@ -546,7 +561,7 @@ success-path logs or per-output-frame telemetry:
 | `job.wait` | Job `createdAt` → runner `Execute` starts; invalid/future timestamps are skipped | Inherited job context |
 | `job.prepare` | CREATE_BOX payload decoding start → backend create begins | `box_id` |
 | `box.create_prepare` | `Client.Create` validation/options/volume preparation → native lookup begins | `box_id` |
-| `box.plan_agent_mounts` | Child of `box.create_prepare` covering release checks and shared directory publication or reuse. Recovery reuses its preflight plan and skips this step. | `box_id` |
+| `box.plan_agent_mounts` | Child of `box.create_prepare` covering installation and volume conflict checks. Recovery reuses its preflight plan and skips this step. | `box_id` |
 | `box.get_or_create` | Immediately around `Runtime.GetOrCreate` | `box_id` |
 | `box.start` | Immediately around `Box.Start`; includes image pull and total VM startup | `box_id` |
 | `update_job_status` | Job status report → API response/retry outcome | `job.id`, `job.status` |
@@ -629,6 +644,15 @@ transition and which entry point triggers each.
 `GET /v1/boxes/{box_id}/executions/{exec_id}/attach` upgrades to a
 WebSocket carrying stdin, stdout, stderr, and control on one connection.
 
+`GET /v1/boxes/{box_id}/attach` selects the running main command and returns
+its `x-boxlite-execution-id` on upgrade. Both routes share one output reader
+and one client slot. A missing main session returns 404. A second client gets 409.
+
+On either route, `stdin=0` or `stdin=false` makes just that socket read-only.
+The first signal, resize and stdin EOF of each kind receive `read_only_attach`.
+Binary input receives that error followed by close code 1008. Omit `stdin` or
+use `1` or `true` for a writable connection. Other or repeated values return 400.
+
 ```
 Client → Server                       Server → Client
 ─────────────────                     ─────────────────
@@ -678,9 +702,15 @@ counts are logged — never headers, the request URL, stdin or output.
 
 | Line | Level | When |
 | --- | --- | --- |
-| `boxlite exec attach session ended` | DEBUG for `exec_done` and `client_close`, WARN otherwise, ERROR for `panic` | Every session, once |
-| `boxlite exec attach refused` | WARN | Attach slot claim refused |
+| `boxlite exec attach session ended` | INFO for `exec_done` and `client_close`, WARN otherwise, ERROR for `panic` | Every session, once |
+| `boxlite exec attach refused` | WARN | Invalid query, failed Box or execution lookup, or refused slot claim |
 | `boxlite exec attach upgrade failed` | WARN | Upgrade rejected after the slot was claimed |
+
+For handshake failures, match `trace_id` (when present) to the API trace.
+`stage`, `status` and `reason` distinguish a busy slot (`claim`, 409,
+`slot_occupied`) from an execution lookup failure (`resolve`, 404, `not_found`).
+Once the guest identifies the main execution, `execId` stays in the refusal log
+even if the Runner cannot open its output reader.
 
 The session-end line carries `boxId`, `execId`, `reason`, the first
 error's text, the client's Close status code when there was one, how long
@@ -696,6 +726,7 @@ A client Close that ends a running exec still includes its close details.
 | --- | --- |
 | `exec_done` | The exec finished; the exit frame was sent (or its drain timed out). |
 | `client_close` | The client sent a WebSocket Close frame. |
+| `read_only_attach` | The client sent binary input to a read-only connection (1008). |
 | `pong_timeout` | No frame from the client for 45 s (3 × keepalive). On a still-running exec this means the client stopped reading. |
 | `read_error` | Any other read failure: a dropped socket, a reset, a killed client process. These cannot be told apart from a network cut. |
 | `write_failed` | An output frame or a keepalive Ping could not be written. |
@@ -706,6 +737,59 @@ A client Close that ends a running exec still includes its close details.
 The `/metrics` endpoint exposes these events under `exec_attach_sessions_total{reason}`
 and `exec_attach_refusals_total{reason}`. Slot refusal reasons are `slot_occupied`,
 `reaping`, and `transport_lost`.
+
+#### Exec lifecycle logs
+
+Every async exec started through `POST /exec` leaves one line when the runner
+accepts it and one when it ends. A start the handler refuses leaves one line
+saying why. With the attach lines above, a query can count per `execId` how
+many execs reached a terminal state.
+
+A request with `sync: true` bypasses `ExecManager` and leaves neither line.
+It leaves a refusal line only when its body fails to decode, which is checked
+before the sync and async paths split.
+
+| Line | Level | When |
+| --- | --- | --- |
+| `boxlite exec accepted` | INFO | The SDK returns the execution ID |
+| `boxlite exec finished` | INFO | The process has exited and its output is drained |
+| `boxlite exec start refused` | WARN | The handler refuses a start |
+
+`accepted` carries `boxId`, `execId`, `tty` and `timeoutMs` (`0` is
+unbounded). `finished` carries `boxId`, `execId`, `exitCode` and
+`durationMs`, plus what applies:
+
+- `termination`: who ended the exec when the runner did. `client_kill` is
+  `DELETE /executions/{id}`; `reaper` is a signal or kill from the cleanup
+  loop. It is absent when the process exited on its own and when a client
+  signal sent through `POST /signal` ended it. `client_kill` outranks
+  `reaper` whichever came first: a client kill that the cleanup loop
+  finishes stays a `client_kill`.
+  A reattach drops a pending `reaper` signal with the escalation clock it
+  resets, so a signal the process ignored is not held against it.
+- `error`: `Wait` failed, for example because the box stopped. That exit is
+  not confirmed: count as an exit only a line without `error`.
+- `recovered=true`: the runner process did not start the exec; the manager
+  found it on the box, so it has no `durationMs`.
+
+`boxlite exec start refused` carries `boxId`, `stage`, `status` and a fixed
+`reason` per the table below. From `box_lookup` on they are the status and
+error code of the response the client gets, so any other SDK error class
+appears as the client sees it. It carries no error text at any status: a
+start failure reports what the guest said, which can quote an environment
+value or container init output.
+
+| `stage` | `status` | `reason` |
+| --- | --- | --- |
+| `runner` | 500 | `internal` |
+| `decode` | 400 | `invalid_request` |
+| `box_lookup` | 502 | `upstream_unavailable` |
+| `start` | 409 | `stopped`, `invalid_state` |
+| `start` | 400 | `invalid_argument` |
+| `start` | 500 | `internal` |
+
+Nothing from the request is logged: no command, arguments, environment,
+user or working directory, and no stdin or output.
 
 #### Reaping policy
 
@@ -756,6 +840,12 @@ a feature.
 | --- | --- | --- | --- |
 | `PUT` | `/v1/boxes/:boxId/files?path=<dest>&overwrite=false` | `BoxliteFileUpload` | Stream tar through Go/C to guest extraction |
 | `GET` | `/v1/boxes/:boxId/files?path=<src>` | `BoxliteFileDownload` | Stream guest tar as `application/x-tar` |
+| `POST` | `/v1/boxes/:boxId/file-uploads` | `FileUploadSessions` | Create a chunked upload session for a running box |
+| `GET` | `/v1/boxes/:boxId/file-uploads/:uploadId` | `FileUploadSessions` | Query session offset, state, and terminal error |
+| `HEAD` | `/v1/boxes/:boxId/file-uploads/:uploadId` | `FileUploadSessions` | Return `Cache-Control: no-store` and `Upload-Offset` without a body |
+| `PATCH` | `/v1/boxes/:boxId/file-uploads/:uploadId` | `FileUploadSessions` | Append one ordered binary chunk at `Upload-Offset` |
+| `POST` | `/v1/boxes/:boxId/file-uploads/:uploadId/complete` | `FileUploadSessions` | Finalize an upload session with `total_bytes` |
+| `DELETE` | `/v1/boxes/:boxId/file-uploads/:uploadId` | `FileUploadSessions` | Cancel an active upload session |
 
 Uploads default to `overwrite=true`. With `overwrite=false`, existing directories
 can receive new files, but an occupied file, symlink or incompatible directory
@@ -826,6 +916,44 @@ a bounded `4 × 1 MiB` queue (`fileUploadSlots = 4`, `fileUploadChunkBytes = 1 M
   the box's `lifetime` upload context. Canceling `lifetime` or a failed
   `checkBox` identity check cancels a `receiving` session or fails a
   `completing` session with `errUploadBoxStopped`.
+
+#### Upload session handlers
+
+[`NewFileUploadSessions`](pkg/api/controllers/boxlite_file_upload_sessions.go)
+registers the chunked upload routes on the authenticated `/v1/boxes` group
+in [`server.go`](pkg/api/server.go) using `PrepareBoxliteFileUpload`. When
+request logging is enabled, `PreserveFileUploadReadWriter` runs before
+`sloggin.New` so the underlying `gin.ResponseWriter` stays accessible for
+`http.ResponseController.SetReadDeadline` to interrupt blocked body reads when
+a session is canceled or expires.
+
+- **Headers and request bodies:** `POST /v1/boxes/:boxId/file-uploads` requires
+  `X-Boxlite-Upload-Organization` and `X-Boxlite-Upload-Principal` headers and
+  a single JSON metadata object (`<= 8 KiB`) with a non-empty `path` (no NUL
+  bytes) and optional boolean `overwrite` (default `true`). `PATCH` requires
+  one canonical `Upload-Offset` header, `Content-Type: application/octet-stream`,
+  at most one `Content-Encoding` header (`identity` only if present), and a
+  positive `Content-Length` without `Transfer-Encoding` (`<= 1 MiB`, otherwise
+  HTTP `413` `upload_chunk_too_large`), returning `204` with the updated
+  `Upload-Offset`. A `PATCH` body read interrupted by a deadline returns `504`
+  (`upload_timeout`), by session cancellation or box stop returns `409`
+  (`upload_state_conflict`), and by a truncated body returns `400`
+  (`incomplete_upload_chunk`). `POST .../complete` accepts a single JSON object (`<= 8 KiB`)
+  with positive `total_bytes`. Successful `GET` status responses include `Cache-Control: no-store`, `HEAD` returns `Cache-Control: no-store` and `Upload-Offset` with an empty body, and `429` (`upload_capacity`) responses include `Retry-After: 5`.
+- **Quota pre-reservation:** Before calling `PrepareBoxliteFileUpload` to lock
+  the box or probe the guest, `create` acquires `FileUploadSessions.mu` and
+  counts in-flight reservations (`pendingAll`, `pendingOrg`) together with
+  existing sessions against the global (`16` active / `1024` records) and
+  per-organization (`4` active / `256` records) limits. Exceeding any limit
+  returns `429` (`upload_capacity`, `Retry-After: 5`) without calling `prepare`.
+  If `prepare` fails or panics, a deferred cleanup releases the reservation.
+  After `prepare` succeeds, `create` releases the reservation and checks both
+  the request and the box upload context under the same lock. If either has been
+  canceled, it publishes no session. Published sessions outlive the request.
+
+Run the focused handler tests with
+`make test:apps:runner FILTER=TestFileUpload RACE=1`
+(add `BOXLITE_DEPS_STUB=1 SETUP_DONE=1` when using stubbed deps).
 
 ### 5. Per-box metrics
 
@@ -899,6 +1027,13 @@ to historical boxes.
 
 ### Instance configuration (API side)
 
+For local testing, start [standalone NFS](../infra-local/README.md#standalone-nfs)
+on the Linux runner host. Start the API with `NODE_ENV=development FILESTORE_LOCAL_MOCK=true`
+and create a volume with `{"name":"scratch","storageBackend":"performance"}`.
+The API selects `local-ganesha` and sends `127.0.0.1:/boxlite` to the runner
+without calling GCP. The switch requires development or test mode and empty
+or unset `FILESTORE_INSTANCES`. It does not emulate cloud IAM or provisioning.
+
 `FILESTORE_INSTANCES` is an environment variable of the **API** deployment —
 a JSON object list declaring which GCP Filestore instances a create may
 auto-assign to or a mount dispatch may resolve to:
@@ -909,17 +1044,16 @@ FILESTORE_INSTANCES='[{"instance":"boxlite-filestore-stage","project_id":"boxlit
 
 Validation runs when the API starts: invalid JSON, a duplicate instance, a name
 outside `^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$`, or invalid project/zone values refuse to
-start the API. Until removed, an unset variable temporarily defaults to
-`boxlite-dev-shared` in `boxlite-dev-project`, zone `us-east5-a`; stage deployments
-instead default to `boxlite-filestore-stage`, zone `us-east4-a`. An explicit
-empty value disables Filestore. A volume create naming an instance outside the
+start the API. Without the local mock, an unset or empty value disables
+Filestore. A volume create naming an instance outside the
 list fails loudly; the runner configures no instances of its own and mounts the
 resolved target the dispatch carries.
 
 `instance` is the logical mount identity, while `server` and `export` identify
 the NFS target. The runner validates all three on every reference before
 per-call mount deduplication, requires one target per instance within a request,
-and rejects Filestore `subpath` instead of silently ignoring it.
+and passes `subpath` and `readOnly` through for each Box mount. A first
+read-only mount cannot create the volume directory.
 
 ### How it mounts
 
@@ -1244,7 +1378,8 @@ for native Create or Start. Execution uses the same Executor, per-box lock, payl
 trace extraction and terminal callback as polled work. The accepted context is detached from
 request cancellation with `context.WithoutCancel`, so returning 202 does not cancel preparation.
 
-The direct job cache defaults to a 300-second TTL and 1,024 entries. Registration is atomic
+The direct job cache defaults to a 300-second TTL and 2,048 entries; set
+`DIRECT_CREATE_JOB_CACHE_CAPACITY` (1–2048) to override the capacity. Registration is atomic
 under concurrency, running work never expires, and completed entries are evicted under TTL or
 capacity pressure. A running duplicate does not execute again. A completed duplicate whose
 callback was confirmed does nothing; if confirmation failed, it retries only the saved
@@ -1333,8 +1468,26 @@ does not provide target recovery ownership.
 `EXPORT_CHECKPOINT` accepts an optional `kind`: `disk` (the default when omitted)
 requires a stopped source, and `full` requires a running source and native support
 for exporting memory. The runner checks the state under the source operation
-lease; it does not start or stop the source to make it eligible. The runner does
-not yet advertise the `memory_checkpoint` capability.
+lease; it does not start or stop the source to make it eligible.
+
+Each healthcheck reports host `cpuModel` and `cpuFingerprint` when detected
+(omitting empty fields so the control plane fails closed for full checkpoint
+restores). The runner advertises the `memory_checkpoint` capability when the
+host is `linux/amd64`, both `cpuModel` and `cpuFingerprint` are valid and
+non-empty, and `BOXLITE_KERNEL_PATH` is configured. Reporting does not depend
+on `BOXLITE_VMM`. Restoring a full memory checkpoint selects the native VMM
+automatically from the archive manifest; archives with a custom kernel require
+an accessible kernel file on the target runner and `custom-kernel` runtime
+support enabled by `BOXLITE_KERNEL_PATH`. Non-`linux/amd64` hosts, hosts with
+missing CPU identity, or runners without `BOXLITE_KERNEL_PATH` keep the
+capability list equal to `CompiledCapabilities()`.
+
+Select the VMM backend for newly created boxes with `BOXLITE_VMM`: empty
+(default) or `libkrun` uses `libkrun`, and `native` selects the native BoxLite
+VMM. Creating a new native source box for full checkpoint capture uses
+`BOXLITE_VMM=native` with a readable absolute `BOXLITE_KERNEL_PATH` at startup.
+Invalid `BOXLITE_VMM` values, and missing kernel paths when
+`BOXLITE_VMM=native`, fail fast before runtime startup.
 
 Checkpoint capture separates native export from upload. `EXPORT_CHECKPOINT`
 owns the source `BOX` job slot; it reports an immutable archive record and never
@@ -1356,8 +1509,89 @@ The accepted checkpoint job continues waiting for native export after caller
 cancellation. An upload retains its archive until the API acknowledges its
 terminal job status; a rejected callback leaves it for replay. Cleanup removes
 the large archive while retaining a small record that prevents a late export
-job from capturing the changed source again. These rules apply to checkpoint
-jobs; the migration job sequence keeps its existing export/upload contract.
+job from capturing the changed source again.
+
+Before a forced stop, an `EXPORT_BOX` job with `checkImageAt` reads the running
+Box's recorded image digest and effective export mounts. The Runner checks the
+same mount fields as the importer. Host paths stay local.
+
+| Source | Result |
+| --- | --- |
+| Missing original digest | Empty pin blocks stop |
+| No mounts | `agentMounts: none` skips tool preparation |
+| Supported platform layout | `agentMounts: required` requests preparation |
+| Other mounts | `agentMounts: unsupported` blocks stop |
+
+`checkpoint-migration` advertises protocol support. For Agent mounts an
+`IMPORT_BOX` probe with `checkAgentsFor` names the source check or export job.
+The destination checks its managed Agent directory, including the Codex
+and OpenCode subdirectories, before returning `agentsReady`. This probe
+downloads no disk and authorizes no Box.
+
+After stop, `EXPORT_BOX` validates the actual source again before capture.
+Its receipt includes the source native ID and sets `requiresAgents` when
+the destination must supply the Agent directory.
+
+`IMPORT_BOX` uses
+the checkpoint restore journal in create mode and returns the operation ID,
+sequence and target native ID. Both jobs require the `checkpoint-migration`
+poll capability.
+
+Provision both OpenCode and Codex on the destination. Drain accepts the
+direct read-only bind of `/opt/boxlite/agents` and older read-only snapshots
+under `.bundles/<64 lowercase hex digits>`. The other supported layout
+uses both of the following read-only local mounts, in either order.
+
+| Host path relative to `/opt/boxlite/agents/` | Guest directory under the same root |
+| --- | --- |
+| `codex/0.177.4/linux-amd64-<64 lowercase hex digits>` | `codex` |
+| `opencode/2.2.2/linux-amd64` | `opencode` |
+
+All three layouts use a single read-only bind from the destination's
+`/opt/boxlite/agents` to the same guest path. Only the import copy changes.
+An ordinary disk checkpoint can rebind a snapshot, but keeps separate
+mounts unchanged. Keep old source paths available to Boxes that still
+reference them locally.
+
+```text
+Check the installation → bind the local directory → import → verify → publish
+```
+
+A retry checks the operation key, native ID and saved mount configuration
+before publishing an interrupted import. An Agent candidate must already
+use the destination directory and pass the installation checks again.
+Boxes without Agent mounts skip those checks.
+
+Cleanup removes only the verified native disk. The shared Agent directory
+stays available for other Boxes.
+
+If runtime removal leaves a disk directory, cleanup retries against the
+captured native ID. A different Box reusing the name keeps its own disk.
+
+Once the API confirms the completed export job, the source releases the
+local archive and keeps the capture record. A failed callback leaves the
+sealed bytes available for replay.
+
+The remote archive stays available until rollback or source cleanup.
+Rollback blocks late exports and imports before removing their artifacts.
+
+Source cleanup checks the captured native ID before removing the disk.
+A name match alone cannot authorize deletion. If the native row disappears
+but its directory remains, discard stays pending until the directory is gone.
+
+Target rollback records the native ID and cancellation together before
+removal. During an interrupted import the temporary name only locates a
+candidate. The target checks the native SQLite row against the public
+Box ID, operation and sequence before accepting or reclaiming it.
+
+Canceling before import leaves any same-named Box untouched. If the runtime
+drops its row first, a retry reclaims only the recorded ID's directory.
+A newer disk for the same public Box remains intact.
+
+Run `make test:integration:runner FILTER='^TestMigrationNativeDiskAcrossIndependentRunners$'`
+from the repository root on a host that supports the native runtime. The test
+compares disk digests across two Runner homes, replays the import, then checks
+source cleanup and target rollback without starting a guest.
 
 Checkpoint downloads stay under the fixed
 `<BOXLITE_HOME_DIR>/work/checkpoints/<checkpoint-id>/` root, in a private
@@ -1392,12 +1626,52 @@ with an atomic file replacement and directory synchronization. All runner
 lookups and BoxSync use that mapping, including after process restart; candidates
 and obsolete predecessors are hidden from public inventory.
 
-Import retries first look up the deterministic candidate name, so a lost native
-receipt does not duplicate the import. Publication failure never removes the old
-Box. Cleanup failure leaves both disks and a retryable journal; retry removes the
-predecessor without downloading or importing again. Accepted work keeps the target
-lease after caller cancellation. These guarantees cover import failures and process
-restarts, while native disk persistence retains the existing import contract.
+#### Checkpoint restore ownership
+
+Runner supplies the target Box ID, operation UUID and target sequence to
+the local runtime separately from the archive. The runtime records this
+key with the new native ID in the same SQLite transaction. The key stays
+in the host configuration and never enters an exported archive.
+
+The Go bridge requires the `boxlite_runner` build tag. The C library enables
+the Rust `runner-internal` feature and keeps these symbols out of the public
+C header. Ordinary Rust and Go builds omit the Runner methods.
+
+```text
+importing → SQLite stores B1 and its restore key → publish P → B1
+                    │
+                    └─ lost reply → find temporary name
+                                    ├─ key matches → reuse B1
+                                    └─ missing or different → keep both disks
+```
+
+P is the public Box ID. Only the native Box B1 with the expected key can
+resume this import. An interrupted restore from an older Runner may lack
+the key. If ownership cannot be verified, preserve both disks and inspect
+the Runner journal before retrying. Already published mappings remain valid.
+
+An empty key cannot establish ownership. Until publication, an interrupted
+create hides the public name from lookup, start and inventory. A failed
+ordinary import or create gives deletion no right to a same-name disk.
+
+A replacement first reclaims any verified unpublished candidate. A failed
+download can leave the same ID in both journal fields. This is one live
+Box. If the published disk is gone but a distinct predecessor remains,
+retry deletion before creating or importing a replacement. Explicit deletion removes verified
+disks and reports any conflicting candidate for inspection.
+
+For a target with restore history, both create and import commit a
+replacement key derived from the superseded restore in the same SQLite
+write as the native ID. If Runner misses the reply, retry or deletion
+verifies that key before publishing or removing the exact ID. A competing
+same-name Box cannot satisfy a replacement create. For a Box without restore
+history, Runner creates and deletes by public name. Deletion calls
+`ForceRemove` directly. For recorded native IDs, Runner first verifies the
+exact ID so a different Box using a stale ID as its name survives.
+
+Publication failure retains the old Box. Cleanup retries remove the
+predecessor without another download or import. Accepted work keeps
+the target lease after caller cancellation.
 
 Ordinary create invalidates the previous checkpoint operation before changing
 the target. Explicit destroy durably retires the public target before native
@@ -1490,6 +1764,12 @@ the Swagger UI (development only).
 | `POST`   | `/v1/boxes/:boxId/executions/:execId/resize` | Resize TTY                                                                          |
 | `PUT`    | `/v1/boxes/:boxId/files?path=<dest>`         | Upload tar                                                                          |
 | `GET`    | `/v1/boxes/:boxId/files?path=<src>`          | Download tar                                                                        |
+| `POST`   | `/v1/boxes/:boxId/file-uploads`              | Create chunked upload session for a running box                                     |
+| `GET`    | `/v1/boxes/:boxId/file-uploads/:uploadId`    | Query upload session offset, state, and terminal error                              |
+| `HEAD`   | `/v1/boxes/:boxId/file-uploads/:uploadId`    | Return `Cache-Control: no-store` and `Upload-Offset` without a body                 |
+| `PATCH`  | `/v1/boxes/:boxId/file-uploads/:uploadId`    | Append ordered binary chunk at `Upload-Offset`                                      |
+| `POST`   | `/v1/boxes/:boxId/file-uploads/:uploadId/complete` | Finalize upload session with `total_bytes`                                    |
+| `DELETE` | `/v1/boxes/:boxId/file-uploads/:uploadId`    | Cancel active upload session                                                        |
 | `GET`    | `/v1/boxes/:boxId/metrics`                   | Per-box metrics                                                                     |
 | `POST`   | `/v1/boxes/:boxId/ssh`                       | Configure guest SSH once; running boxes only                                        |
 | `POST`   | `/v1/boxes/:boxId/ssh/enable`                | Enable saved guest SSH configuration on a running box; otherwise `409`; never boots |
@@ -1535,6 +1815,21 @@ development against the Rust SDK directly, see `boxlite serve` at
 ---
 
 ## Tests
+
+Run `make test:apps:runner FILTER=TestIntegrationBoxLifecycleHTTP` on a host
+with virtualization to exercise the HTTP handlers against a real Box. The
+test checks that a rejected recovery leaves the Box running, an asynchronous
+command reports its exit code, and a tunnel request cannot restart a stopped Box.
+Use `make test:apps:runner GOTEST_FILTER='-shuffle=on'` to check test isolation.
+To replay a failure, replace `on` with the seed printed after `-test.shuffle`.
+
+Linux x64 CI defers tests that need a local runtime until KVM is available.
+These include Box lifecycle and upload handlers, the backend adapter, startup
+with an empty inventory, service health and heartbeats. Configuration and
+telemetry validation still run in the ordinary pass. The KVM pass requires a
+working runtime; elsewhere these tests skip only on `ErrUnsupported` at setup.
+When adding a deferred test, include both its name and package in
+`make/coverage.mk` and check the selection in `tests/scripts/test_go_coverage.py`.
 
 Lifecycle test clients use test-owned temporary homes for checkpoint state.
 Shared fixtures allocate `t.TempDir()`; standalone runtime probes use a separate

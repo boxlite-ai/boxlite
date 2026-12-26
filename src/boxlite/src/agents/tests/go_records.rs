@@ -223,7 +223,51 @@ fn go_json_fixture_matches_core_records() {
         records::parse_response(&approval.to_string()).unwrap(),
         AgentResponse::Permission { approved: true }
     ));
+    let call = AgentItem {
+        turn_id: Some("turn".into()),
+        parent_id: Some("parent".into()),
+        plan: Some(vec![AgentPlanEntry {
+            content: "step".into(),
+            status: AgentPlanStatus::InProgress,
+        }]),
+        error: Some(AgentItemError {
+            message: "failed".into(),
+        }),
+        truncated: true,
+        ..AgentItem::tool_call(
+            "call".into(),
+            AgentItemStatus::Failed,
+            AgentToolCall {
+                name: "edit".into(),
+                kind: AgentToolKind::Edit,
+                title: Some("a.rs".into()),
+                input: Some(json!({ "path": "a.rs" })),
+                output: Some("done".into()),
+                changes: vec![AgentFileChange {
+                    kind: AgentFileChangeKind::Move,
+                    path: "b.rs".into(),
+                    old_path: Some("a.rs".into()),
+                    patch: Some("@@".into()),
+                }],
+            },
+        )
+    };
+    let message = AgentItem::message(
+        "message".into(),
+        AgentItemKind::UserMessage,
+        AgentItemStatus::Completed,
+        "hi",
+    );
+    let items = AgentItemPage {
+        items: vec![call, message],
+        next_page_token: Some("next".into()),
+    };
+    let agents = AgentPage {
+        agents: vec![AgentSummary::new("agent".into(), "codex", None)],
+        next_page_token: None,
+    };
     let fixture = json!({
+        "items": records::items(&items), "agents": records::agents(&agents),
         "numeric_data": numeric_data, "numeric_config": records::config(&numeric_config),
         "capabilities_max": records::capabilities(&max_capabilities),
         "capabilities_overflow": records::capabilities(&overflow_capabilities),

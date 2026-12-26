@@ -193,6 +193,12 @@ The list case is read-only. Each other positive case creates its own Box and use
 Submit the standalone Codex ZIP to OpenAI and the repository path `plugins/boxlite` to Claude Directory.
 Keep reviewer credentials in each portal's private access fields; do not include credentials, private organization IDs, or raw host transcripts in the ZIP.
 
+OpenAI requires explicit `authorizationUrl` and `tokenUrl` values in the ZIP's `mcp.json` even with CIMD.
+If the issuer changes either endpoint, update the [OpenAI declaration](../../plugins/boxlite-codex/mcp.json) and package checks together.
+Run `make plugin:boxlite:preflight:oauth` to verify production discovery.
+
+Claude uses its own [MCP configuration](../../plugins/boxlite/.mcp.json).
+
 OpenAI's portal currently supports OAuth connection setup, not API-key onboarding; native hosts configure API keys separately.
 Confirm eligibility for optional local execution before making a combined public-listing claim.
 Claude requires companion plugin and connector listings, and its connector review covers all exposed server tools.

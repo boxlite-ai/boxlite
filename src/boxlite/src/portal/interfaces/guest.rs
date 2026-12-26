@@ -219,6 +219,82 @@ impl GuestInterface {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) async fn managed_memory_bytes(&mut self, qualify: bool) -> BoxliteResult<u64> {
+        let observation = self
+            .client
+            .memory_observation(boxlite_shared::MemoryObservationRequest { qualify })
+            .await
+            .map_err(|error| match error.code() {
+                tonic::Code::Unimplemented | tonic::Code::FailedPrecondition => {
+                    BoxliteError::Unsupported(format!(
+                        "guest cannot observe hotplug memory: {error}"
+                    ))
+                }
+                _ => BoxliteError::Engine(format!("guest memory observation failed: {error}")),
+            })?
+            .into_inner();
+        if observation.version != 2 || observation.managed_bytes == 0 {
+            return Err(BoxliteError::Unsupported(
+                "guest does not support memory resize protocol v2".into(),
+            ));
+        }
+        Ok(observation.managed_bytes)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) async fn set_container_memory_limit(
+        &mut self,
+        container_id: &str,
+        memory_limit_bytes: u64,
+    ) -> BoxliteResult<()> {
+        self.client
+            .set_container_memory_limit(boxlite_shared::SetContainerMemoryLimitRequest {
+                container_id: container_id.to_string(),
+                memory_limit_bytes,
+            })
+            .await
+            .map_err(|error| match error.code() {
+                tonic::Code::Unimplemented | tonic::Code::FailedPrecondition => {
+                    BoxliteError::Unsupported(format!(
+                        "guest cannot update container memory limit: {error}"
+                    ))
+                }
+                tonic::Code::InvalidArgument => BoxliteError::InvalidArgument(format!(
+                    "invalid container memory limit request: {error}"
+                )),
+                _ => BoxliteError::Engine(format!(
+                    "guest container memory limit update failed: {error}"
+                )),
+            })?;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) async fn cpu_resources(
+        &mut self,
+        id: &str,
+        online_count: u32,
+        quota_us: u64,
+    ) -> BoxliteResult<()> {
+        let response = self
+            .client
+            .cpu_resources(boxlite_shared::CpuResourcesRequest {
+                container_id: id.into(),
+                online_count,
+                quota_us,
+            })
+            .await
+            .map_err(|err| BoxliteError::Engine(format!("guest CPU resize failed: {err}")))?
+            .into_inner();
+        if !response.online.into_iter().eq(0..online_count) {
+            return Err(BoxliteError::Engine(
+                "guest did not confirm the requested CPUs".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Fill the container root disk after the kernel observes its new capacity.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) async fn resize_filesystem(&mut self, minimum_bytes: u64) -> BoxliteResult<()> {
@@ -285,70 +361,6 @@ pub(crate) fn ensure_guest_version(version: &str, minimum: GuestVersion) -> Boxl
     Err(BoxliteError::Unsupported(format!(
         "guest {version} is older than the required {major}.{minor}.{patch}; recreate the box with the current runtime"
     )))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const MINIMUM: GuestVersion = (0, 9, 8);
-
-    #[test]
-    fn aggregate_mount_identity_survives_proto_conversion() {
-        let config = VolumeConfig::Virtiofs {
-            tag: "BoxLiteShared".into(),
-            device_tag: "boxlite".into(),
-            export_key: "shared".into(),
-            mount_point: String::new(),
-            read_only: true,
-            container_id: None,
-        };
-        let encoded = config.into_proto();
-        let Some(boxlite_shared::volume::Source::Virtiofs(fs)) = encoded.source else {
-            panic!("filesystem source")
-        };
-        assert_eq!(fs.tag, "BoxLiteShared");
-        assert_eq!(fs.device_tag, "boxlite");
-        assert_eq!(fs.export_key, "shared");
-        assert!(fs.read_only);
-        let legacy = VolumeConfig::virtiofs("BoxLiteShared", "", false, None).into_proto();
-        let Some(boxlite_shared::volume::Source::Virtiofs(fs)) = legacy.source else {
-            panic!("filesystem source")
-        };
-        assert!(fs.device_tag.is_empty() && fs.export_key.is_empty());
-    }
-
-    #[test]
-    fn guest_older_than_the_minimum_is_rejected() {
-        for version in ["0.9.7", "0.8.9", "0.9.7-rc1"] {
-            let error = ensure_guest_version(version, MINIMUM)
-                .expect_err("an old guest must not silently drop the field");
-
-            assert!(matches!(error, BoxliteError::Unsupported(_)));
-            assert!(
-                error.to_string().contains(version) && error.to_string().contains("0.9.8"),
-                "error should name both versions: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn guest_at_or_above_the_minimum_is_accepted() {
-        for version in ["0.9.8", "0.9.9", "0.10.0", "1.0.0", "0.9.8-rc1"] {
-            ensure_guest_version(version, MINIMUM)
-                .unwrap_or_else(|error| panic!("{version} should be accepted: {error}"));
-        }
-    }
-
-    #[test]
-    fn unparseable_guest_version_is_rejected() {
-        for version in ["", "0.9", "0.9.8.1", "abc", "0.x.8"] {
-            let error = ensure_guest_version(version, MINIMUM)
-                .expect_err("an unreadable version must fail closed");
-
-            assert!(matches!(error, BoxliteError::Unsupported(_)));
-        }
-    }
 }
 
 /// Configuration for guest initialization.
@@ -476,4 +488,386 @@ pub struct NetworkInitConfig {
     pub ip: Option<String>,
     /// Gateway address (e.g., "192.168.127.1")
     pub gateway: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMUM: GuestVersion = (0, 9, 8);
+
+    #[test]
+    fn aggregate_mount_identity_survives_proto_conversion() {
+        let config = VolumeConfig::Virtiofs {
+            tag: "BoxLiteShared".into(),
+            device_tag: "boxlite".into(),
+            export_key: "shared".into(),
+            mount_point: String::new(),
+            read_only: true,
+            container_id: None,
+        };
+        let encoded = config.into_proto();
+        let Some(boxlite_shared::volume::Source::Virtiofs(fs)) = encoded.source else {
+            panic!("filesystem source")
+        };
+        assert_eq!(fs.tag, "BoxLiteShared");
+        assert_eq!(fs.device_tag, "boxlite");
+        assert_eq!(fs.export_key, "shared");
+        assert!(fs.read_only);
+        let legacy = VolumeConfig::virtiofs("BoxLiteShared", "", false, None).into_proto();
+        let Some(boxlite_shared::volume::Source::Virtiofs(fs)) = legacy.source else {
+            panic!("filesystem source")
+        };
+        assert!(fs.device_tag.is_empty() && fs.export_key.is_empty());
+    }
+
+    #[test]
+    fn guest_older_than_the_minimum_is_rejected() {
+        for version in ["0.9.7", "0.8.9", "0.9.7-rc1"] {
+            let error = ensure_guest_version(version, MINIMUM)
+                .expect_err("an old guest must not silently drop the field");
+
+            assert!(matches!(error, BoxliteError::Unsupported(_)));
+            assert!(
+                error.to_string().contains(version) && error.to_string().contains("0.9.8"),
+                "error should name both versions: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn guest_at_or_above_the_minimum_is_accepted() {
+        for version in ["0.9.8", "0.9.9", "0.10.0", "1.0.0", "0.9.8-rc1"] {
+            ensure_guest_version(version, MINIMUM)
+                .unwrap_or_else(|error| panic!("{version} should be accepted: {error}"));
+        }
+    }
+
+    #[test]
+    fn unparseable_guest_version_is_rejected() {
+        for version in ["", "0.9", "0.9.8.1", "abc", "0.x.8"] {
+            let error = ensure_guest_version(version, MINIMUM)
+                .expect_err("an unreadable version must fail closed");
+
+            assert!(matches!(error, BoxliteError::Unsupported(_)));
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn managed_memory_bytes_handles_responses_and_status_codes() {
+        use std::sync::{Arc, Mutex};
+        use tonic::{Request, Response, Status};
+
+        type Reply = Result<boxlite_shared::MemoryObservationResponse, Status>;
+
+        struct MockGuest {
+            reply: Arc<Mutex<Reply>>,
+            last_qualify: Arc<Mutex<Option<bool>>>,
+        }
+
+        #[tonic::async_trait]
+        impl boxlite_shared::Guest for MockGuest {
+            async fn bootstrap(
+                &self,
+                _: Request<boxlite_shared::GuestBootstrapRequest>,
+            ) -> Result<Response<boxlite_shared::GuestBootstrapResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn init(
+                &self,
+                _: Request<boxlite_shared::GuestInitRequest>,
+            ) -> Result<Response<boxlite_shared::GuestInitResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn ping(
+                &self,
+                _: Request<boxlite_shared::PingRequest>,
+            ) -> Result<Response<boxlite_shared::PingResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn shutdown(
+                &self,
+                _: Request<boxlite_shared::ShutdownRequest>,
+            ) -> Result<Response<boxlite_shared::ShutdownResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn quiesce(
+                &self,
+                _: Request<boxlite_shared::QuiesceRequest>,
+            ) -> Result<Response<boxlite_shared::QuiesceResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn thaw(
+                &self,
+                _: Request<boxlite_shared::ThawRequest>,
+            ) -> Result<Response<boxlite_shared::ThawResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn sync_clock(
+                &self,
+                _: Request<boxlite_shared::SyncClockRequest>,
+            ) -> Result<Response<boxlite_shared::SyncClockResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn cpu_resources(
+                &self,
+                _: Request<boxlite_shared::CpuResourcesRequest>,
+            ) -> Result<Response<boxlite_shared::CpuResourcesResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn set_online_cpus(
+                &self,
+                _: Request<boxlite_shared::SetOnlineCpusRequest>,
+            ) -> Result<Response<boxlite_shared::SetOnlineCpusResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn memory_observation(
+                &self,
+                request: Request<boxlite_shared::MemoryObservationRequest>,
+            ) -> Result<Response<boxlite_shared::MemoryObservationResponse>, Status> {
+                *self.last_qualify.lock().unwrap() = Some(request.into_inner().qualify);
+                self.reply.lock().unwrap().clone().map(Response::new)
+            }
+            async fn set_container_memory_limit(
+                &self,
+                _: Request<boxlite_shared::SetContainerMemoryLimitRequest>,
+            ) -> Result<Response<boxlite_shared::SetContainerMemoryLimitResponse>, Status>
+            {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn resize_filesystem(
+                &self,
+                _: Request<boxlite_shared::ResizeFilesystemRequest>,
+            ) -> Result<Response<boxlite_shared::ResizeFilesystemResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+        }
+
+        let reply = Arc::new(Mutex::new(Ok(boxlite_shared::MemoryObservationResponse {
+            version: 2,
+            managed_bytes: 512 << 20,
+        })));
+        let last_qualify = Arc::new(Mutex::new(None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let svc = MockGuest {
+            reply: Arc::clone(&reply),
+            last_qualify: Arc::clone(&last_qualify),
+        };
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(boxlite_shared::GuestServer::new(svc))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut guest = GuestInterface::new(channel);
+
+        assert_eq!(guest.managed_memory_bytes(true).await.unwrap(), 512 << 20);
+        assert_eq!(*last_qualify.lock().unwrap(), Some(true));
+
+        for bad in [
+            boxlite_shared::MemoryObservationResponse {
+                version: 1,
+                managed_bytes: 512 << 20,
+            },
+            boxlite_shared::MemoryObservationResponse {
+                version: 3,
+                managed_bytes: 512 << 20,
+            },
+            boxlite_shared::MemoryObservationResponse {
+                version: 2,
+                managed_bytes: 0,
+            },
+        ] {
+            *reply.lock().unwrap() = Ok(bad);
+            assert!(matches!(
+                guest.managed_memory_bytes(false).await,
+                Err(BoxliteError::Unsupported(_))
+            ));
+        }
+
+        for code in [tonic::Code::Unimplemented, tonic::Code::FailedPrecondition] {
+            *reply.lock().unwrap() = Err(Status::new(code, "unsupported"));
+            assert!(matches!(
+                guest.managed_memory_bytes(false).await,
+                Err(BoxliteError::Unsupported(_))
+            ));
+        }
+
+        *reply.lock().unwrap() = Err(Status::permission_denied("denied"));
+        assert!(matches!(
+            guest.managed_memory_bytes(false).await,
+            Err(BoxliteError::Engine(_))
+        ));
+
+        server.abort();
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[tokio::test]
+    async fn set_container_memory_limit_handles_responses_and_status_codes() {
+        use std::sync::{Arc, Mutex};
+        use tonic::{Request, Response, Status};
+
+        type Reply = Result<boxlite_shared::SetContainerMemoryLimitResponse, Status>;
+
+        struct MockGuest {
+            reply: Arc<Mutex<Reply>>,
+            last_request: Arc<Mutex<Option<(String, u64)>>>,
+        }
+
+        #[tonic::async_trait]
+        impl boxlite_shared::Guest for MockGuest {
+            async fn bootstrap(
+                &self,
+                _: Request<boxlite_shared::GuestBootstrapRequest>,
+            ) -> Result<Response<boxlite_shared::GuestBootstrapResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn init(
+                &self,
+                _: Request<boxlite_shared::GuestInitRequest>,
+            ) -> Result<Response<boxlite_shared::GuestInitResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn ping(
+                &self,
+                _: Request<boxlite_shared::PingRequest>,
+            ) -> Result<Response<boxlite_shared::PingResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn shutdown(
+                &self,
+                _: Request<boxlite_shared::ShutdownRequest>,
+            ) -> Result<Response<boxlite_shared::ShutdownResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn quiesce(
+                &self,
+                _: Request<boxlite_shared::QuiesceRequest>,
+            ) -> Result<Response<boxlite_shared::QuiesceResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn thaw(
+                &self,
+                _: Request<boxlite_shared::ThawRequest>,
+            ) -> Result<Response<boxlite_shared::ThawResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn sync_clock(
+                &self,
+                _: Request<boxlite_shared::SyncClockRequest>,
+            ) -> Result<Response<boxlite_shared::SyncClockResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn cpu_resources(
+                &self,
+                _: Request<boxlite_shared::CpuResourcesRequest>,
+            ) -> Result<Response<boxlite_shared::CpuResourcesResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn set_online_cpus(
+                &self,
+                _: Request<boxlite_shared::SetOnlineCpusRequest>,
+            ) -> Result<Response<boxlite_shared::SetOnlineCpusResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn memory_observation(
+                &self,
+                _: Request<boxlite_shared::MemoryObservationRequest>,
+            ) -> Result<Response<boxlite_shared::MemoryObservationResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn set_container_memory_limit(
+                &self,
+                request: Request<boxlite_shared::SetContainerMemoryLimitRequest>,
+            ) -> Result<Response<boxlite_shared::SetContainerMemoryLimitResponse>, Status>
+            {
+                let req = request.into_inner();
+                *self.last_request.lock().unwrap() =
+                    Some((req.container_id, req.memory_limit_bytes));
+                self.reply.lock().unwrap().clone().map(Response::new)
+            }
+            async fn resize_filesystem(
+                &self,
+                _: Request<boxlite_shared::ResizeFilesystemRequest>,
+            ) -> Result<Response<boxlite_shared::ResizeFilesystemResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+        }
+
+        let reply = Arc::new(Mutex::new(Ok(
+            boxlite_shared::SetContainerMemoryLimitResponse {},
+        )));
+        let last_request = Arc::new(Mutex::new(None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let svc = MockGuest {
+            reply: Arc::clone(&reply),
+            last_request: Arc::clone(&last_request),
+        };
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(boxlite_shared::GuestServer::new(svc))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut guest = GuestInterface::new(channel);
+
+        guest
+            .set_container_memory_limit("container-1", 512 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            *last_request.lock().unwrap(),
+            Some(("container-1".to_string(), 512 << 20))
+        );
+
+        for code in [tonic::Code::Unimplemented, tonic::Code::FailedPrecondition] {
+            *reply.lock().unwrap() = Err(Status::new(code, "unsupported"));
+            assert!(matches!(
+                guest
+                    .set_container_memory_limit("container-1", 512 << 20)
+                    .await,
+                Err(BoxliteError::Unsupported(_))
+            ));
+        }
+
+        *reply.lock().unwrap() = Err(Status::invalid_argument("invalid"));
+        assert!(matches!(
+            guest.set_container_memory_limit("container-1", 0).await,
+            Err(BoxliteError::InvalidArgument(_))
+        ));
+
+        for status in [
+            Status::permission_denied("denied"),
+            Status::not_found("missing"),
+            Status::internal("failed"),
+        ] {
+            *reply.lock().unwrap() = Err(status);
+            assert!(matches!(
+                guest
+                    .set_container_memory_limit("container-1", 512 << 20)
+                    .await,
+                Err(BoxliteError::Engine(_))
+            ));
+        }
+
+        server.abort();
+    }
 }

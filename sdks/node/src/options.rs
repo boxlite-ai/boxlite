@@ -414,6 +414,8 @@ pub struct JsSecret {
     /// Placeholder string visible to the guest.
     pub placeholder: Option<String>,
     /// Required, non-empty header-name to template map.
+    // Route omitted headers through the same map validation as explicit null.
+    #[serde(default)]
     #[napi(ts_type = "Record<string, string>")]
     pub headers: serde_json::Value,
 }
@@ -652,6 +654,12 @@ impl TryFrom<JsBoxOptions> for CreateBoxOptions {
             .as_ref()
             .and_then(|a| a.privileged)
             .unwrap_or(false);
+        let vmm = js_opts
+            .advanced
+            .as_ref()
+            .and_then(|a| a.vmm.as_deref())
+            .map(boxlite::VmmKind::parse_selectable)
+            .transpose()?;
         let capabilities: Option<ContainerCapabilities> = js_opts
             .advanced
             .and_then(|advanced| advanced.capabilities)
@@ -695,11 +703,13 @@ impl TryFrom<JsBoxOptions> for CreateBoxOptions {
         let mut advanced = AdvancedBoxOptions::default();
         advanced.set_privileged(privileged);
         advanced.set_capabilities(capabilities)?;
+        advanced.vmm = vmm;
         advanced.security = security;
         advanced.health_check = health_check;
 
         Ok(CreateBoxOptions {
             cpus: js_opts.cpus,
+            max_cpus: None,
             memory_mib: js_opts.memory_mib,
             disk_size_gb: js_opts.disk_size_gb.map(|v| v as u64),
             working_dir: js_opts.working_dir,
@@ -1200,6 +1210,7 @@ mod tests {
                 add: Some(vec!["NET_ADMIN".into(), "SYS_PTRACE".into()]),
                 drop: Some(vec!["MKNOD".into(), "NET_RAW".into()]),
             }),
+            vmm: None,
         });
         let with_capabilities = CreateBoxOptions::try_from(with_capabilities).unwrap();
         let capabilities = with_capabilities
@@ -1213,11 +1224,42 @@ mod tests {
         privileged.advanced = Some(JsAdvancedBoxOptions {
             privileged: Some(true),
             capabilities: None,
+            vmm: None,
         });
         let privileged = CreateBoxOptions::try_from(privileged).unwrap();
         assert!(privileged.advanced.privileged);
         assert_eq!(privileged.advanced.security, SecurityOptions::default());
         assert!(privileged.advanced.capabilities().is_none());
+        assert_eq!(privileged.advanced.vmm, None);
+
+        for (raw, expected) in [
+            ("libkrun", boxlite::VmmKind::Libkrun),
+            ("native", boxlite::VmmKind::Native),
+        ] {
+            let mut with_vmm = js.clone();
+            with_vmm.advanced = Some(JsAdvancedBoxOptions {
+                privileged: None,
+                capabilities: None,
+                vmm: Some(raw.into()),
+            });
+            let converted = CreateBoxOptions::try_from(with_vmm).unwrap();
+            assert_eq!(converted.advanced.vmm, Some(expected));
+        }
+
+        for invalid in ["", "firecracker", "NATIVE", "Libkrun", "bogus"] {
+            let mut with_invalid_vmm = js.clone();
+            with_invalid_vmm.advanced = Some(JsAdvancedBoxOptions {
+                privileged: None,
+                capabilities: None,
+                vmm: Some(invalid.into()),
+            });
+            let err = CreateBoxOptions::try_from(with_invalid_vmm)
+                .expect_err("invalid vmm must fail conversion");
+            assert!(
+                matches!(err, boxlite::BoxliteError::InvalidArgument(_)),
+                "expected InvalidArgument for {invalid:?}, got {err:?}"
+            );
+        }
 
         let opts = CreateBoxOptions::try_from(js).unwrap();
         assert!(!opts.auto_remove);

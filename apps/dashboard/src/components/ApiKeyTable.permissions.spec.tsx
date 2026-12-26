@@ -26,9 +26,7 @@ describe('API key inventory permissions', () => {
       expiresAt: new Date(0),
       permissions: [P.WRITE_BOXES],
     }
-    await act(async () =>
-      root.render(<ApiKeyTable data={[key]} loading={false} isLoadingKey={() => false} onRevoke={vi.fn()} />),
-    )
+    await act(async () => root.render(<ApiKeyTable data={[key]} isLoadingKey={() => false} onRevoke={vi.fn()} />))
     expect(document.body.textContent).toContain('Box operations')
     expect(document.body.textContent).toContain('Expired')
     expect(document.body.textContent).not.toContain('Restricted')
@@ -44,9 +42,7 @@ describe('API key inventory permissions', () => {
       expiresAt: null,
       permissions: [futurePermission],
     }
-    await act(async () =>
-      root.render(<ApiKeyTable data={[key]} loading={false} isLoadingKey={() => false} onRevoke={vi.fn()} />),
-    )
+    await act(async () => root.render(<ApiKeyTable data={[key]} isLoadingKey={() => false} onRevoke={vi.fn()} />))
     expect(document.body.textContent).toContain(futurePermission)
     expect(document.body.textContent).toContain('No expiration')
   })

@@ -58,6 +58,19 @@ function makeManager(startFailure: Error) {
 }
 
 describe('BoxManager sync errors', () => {
+  it('releases only the original owner after the Box lock changes', async () => {
+    const { manager, start, locks } = makeManager(new Error('unexpected dispatch'))
+    start.run.mockImplementation(async () => {
+      locks.getCode.mockResolvedValue({ getCode: () => 'replacement' })
+      return DONT_SYNC_AGAIN
+    })
+    await manager.syncInstanceState(BOX.id)
+    expect(start.run).toHaveBeenCalledTimes(1)
+    const [key, , owner] = locks.lock.mock.calls[0]
+    expect(locks.releaseLease).toHaveBeenCalledWith(key, owner)
+    expect(locks.unlock).not.toHaveBeenCalled()
+  })
+
   it('skips a failed lock check and continues syncing unlocked boxes', async () => {
     const { manager, boxRepository, locks } = makeManager(new Error('must not start'))
     const rows = Readable.from([{ box_id: 'unknown' }, { box_id: 'locked' }, { box_id: 'free' }])

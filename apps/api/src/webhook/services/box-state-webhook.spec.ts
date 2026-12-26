@@ -37,14 +37,27 @@ function lifecycle() {
   const sendWebhook = jest.fn()
   const handler = new WebhookEventHandlerService({ isEnabled: () => true, sendWebhook } as never)
   events.on(BoxEvents.STATE_UPDATED, (event) => handler.handleBoxStateUpdated(event))
-  const repo = new BoxRepository({ getRepository: () => ({}) } as never, events, {
+  // Exercise the repository's stop transition and event attribution. Stub
+  // storage below both update paths so they never call back into each other.
+  const update = {
+    update: jest.fn().mockReturnThis(),
+    set: jest.fn().mockReturnThis(),
+    where: jest.fn().mockReturnThis(),
+    returning: jest.fn().mockReturnThis(),
+    execute: async () => ({ raw: [{ updatedAt: new Date(box.updatedAt.getTime() + 1) }] }),
+  }
+  const storage = {
+    findOne: async (entity: unknown) => (entity === Box ? box : { draining: false }),
+    createQueryBuilder: () => update,
+    upsert: jest.fn(),
+    query: jest.fn(),
+  }
+  const transactionManager = { transaction: (work: (em: typeof storage) => unknown) => work(storage) }
+  const repo = new BoxRepository({ getRepository: () => ({ manager: transactionManager }) } as never, events, {
     invalidateAndWait: jest.fn(),
   } as never)
   jest.spyOn(repo as any, 'updateWithLastActivity').mockResolvedValue(undefined)
   jest.spyOn(repo as any, 'withCreationAdmission').mockResolvedValue(undefined)
-  jest
-    .spyOn(repo, 'updateWhere')
-    .mockImplementation(async (id, { updateData, cause }) => repo.update(id, { entity: box, updateData, cause }))
   jest.spyOn(repo, 'requestDestroy').mockImplementation(async () => Object.assign(box, Box.getSoftDeleteUpdate(box)))
   jest
     .spyOn(repo, 'conditionalStartForProxy')

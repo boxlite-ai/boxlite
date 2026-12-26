@@ -32,6 +32,37 @@ fn disk_manifest_round_trips_v7_without_emitting_memory_checkpoint() {
     assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy);
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn disk_manifest_preserves_fractional_allocation_and_capacity() {
+    let mut options = crate::BoxOptions {
+        cpus: Some(1.5),
+        max_cpus: Some(8),
+        ..Default::default()
+    };
+    options.advanced.vmm = Some(crate::vmm::VmmKind::Native);
+    let manifest = ArchiveManifest {
+        version: archive_version_for_options(&options),
+        box_options: Some(options),
+        box_name: None,
+        image: "alpine".into(),
+        guest_disk_checksum: String::new(),
+        container_disk_checksum: String::new(),
+        exported_at: String::new(),
+    };
+    let mut wire = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(wire["version"], 6);
+    assert!(wire.get("format").is_none());
+    assert!(wire.get("format_version").is_none());
+    let options = parse_manifest(&serde_json::to_vec(&wire).unwrap())
+        .unwrap()
+        .box_options
+        .unwrap();
+    assert_eq!((options.cpus, options.max_cpus), (Some(1.5), Some(8)));
+    wire["box_options"]["max_cpus"] = 1.into();
+    assert!(parse_manifest(&serde_json::to_vec(&wire).unwrap()).is_err());
+}
+
 #[test]
 fn disk_parse_manifest_rejects_tagged_disk_and_legacy_v8() {
     let tagged_v8 = br#"{"format":"disk","format_version":8,"image":"alpine:latest","guest_disk_checksum":"","container_disk_checksum":"","exported_at":"2026-07-26T00:00:00Z"}"#;
@@ -522,13 +553,16 @@ fn disk_extract_and_verify_rejects_full_checkpoints_and_legacy_drafts_before_tem
         box_options: BoxOptions::default(),
         memory_checkpoint: MemoryCheckpointMetadata {
             memory_size_bytes: 64 * 1024 * 1024,
-            engine: "libkrun".into(),
+            engine: "native".into(),
             platform: "linux-x86_64-kvm".into(),
             container_id: "container".into(),
-            vmstate_checksum: "sparse-sha256:vmstate".into(),
-            vmstate_size_bytes: 64 * 1024 * 1024,
-            guest_rootfs_checksum: "sha256:guest".into(),
+            state_checksum: "sha256:state".into(),
+            state_size_bytes: 4096,
+            memory_checksum: "sparse-sha256:memory".into(),
+            guest_rootfs_checksum: Some("sha256:guest".into()),
             outbound_disabled: false,
+            cpu_model: None,
+            cpu_fingerprint: None,
         },
         container_disk_checksum: "sha256:abc".into(),
         exported_at: "2026-07-26T00:00:00Z".into(),
@@ -551,7 +585,7 @@ fn disk_extract_and_verify_rejects_full_checkpoints_and_legacy_drafts_before_tem
         ),
         (
             "legacy_v8_3368_8_fields",
-            br#"{"version":8,"image":"alpine:latest","memory_checkpoint":{"memory_size_bytes":1024,"engine":"libkrun","platform":"linux-x86_64-kvm","container_id":"container","vmstate_checksum":"sparse-sha256:vmstate","vmstate_size_bytes":1024,"guest_rootfs_checksum":"sha256:guest","outbound_disabled":false}}"#.to_vec(),
+            br#"{"version":8,"image":"alpine:latest","memory_checkpoint":{"memory_size_bytes":1024,"engine":"native","platform":"linux-x86_64-kvm","container_id":"container","state_checksum":"sha256:state","state_size_bytes":256,"memory_checksum":"sparse-sha256:memory","guest_rootfs_checksum":"sha256:guest","outbound_disabled":false}}"#.to_vec(),
         ),
         (
             "legacy_v8_corrupt_mc",
@@ -728,7 +762,7 @@ fn archive_manifest_serde_deserialize_enforces_disk_only_contract() {
     // out-of-range/null version, or any format/format_version key (including null)
     let rejected = [
         base_with(
-            r#""version":7,"memory_checkpoint":{"memory_size_bytes":1024,"engine":"libkrun","platform":"linux-x86_64-kvm","container_id":"c","vmstate_checksum":"sparse-sha256:x","vmstate_size_bytes":1024,"guest_rootfs_checksum":"sha256:y","outbound_disabled":false}"#,
+            r#""version":7,"memory_checkpoint":{"memory_size_bytes":1024,"engine":"native","platform":"linux-x86_64-kvm","container_id":"c","state_checksum":"sha256:s","state_size_bytes":256,"memory_checksum":"sparse-sha256:x","guest_rootfs_checksum":"sha256:y","outbound_disabled":false}"#,
         ),
         base_with(r#""version":7,"memory_checkpoint":{}"#),
         base_with(r#""version":7,"memory_checkpoint":"corrupted""#),
@@ -850,13 +884,16 @@ fn pre_3453_archive_manifest_fails_closed_on_full_and_tagged_disk() {
         box_options: BoxOptions::default(),
         memory_checkpoint: MemoryCheckpointMetadata {
             memory_size_bytes: 1024,
-            engine: "libkrun".into(),
+            engine: "native".into(),
             platform: "linux-x86_64-kvm".into(),
             container_id: "container".into(),
-            vmstate_checksum: "sparse-sha256:vmstate".into(),
-            vmstate_size_bytes: 1024,
-            guest_rootfs_checksum: "sha256:guest".into(),
+            state_checksum: "sha256:state".into(),
+            state_size_bytes: 256,
+            memory_checksum: "sparse-sha256:memory".into(),
+            guest_rootfs_checksum: Some("sha256:guest".into()),
             outbound_disabled: false,
+            cpu_model: None,
+            cpu_fingerprint: None,
         },
         container_disk_checksum: String::new(),
         exported_at: "2026-07-26T00:00:00Z".into(),

@@ -1,12 +1,13 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { isLegacyStarter } from './planBenefits'
 import { PlanComparison } from './PlanComparison'
 import { SubscriptionCancellationAction } from './SubscriptionCancellation'
 import { Button } from '@/components/ui/button'
-import { Skeleton } from '@/components/ui/skeleton'
+import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { useOwnerPlanQuery, useOwnerTrialEligibilityQuery } from '@/hooks/queries/billingQueries'
 import { usePlansQuery } from '@/hooks/queries/usePlansQuery'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
-import { prepareSignIn } from '@/lib/auth-session'
+import { openHostedSignIn, prepareSignIn } from '@/lib/auth-session'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { isAxiosError } from 'axios'
 import { useAuth } from 'react-oidc-context'
@@ -31,7 +32,7 @@ export function PlansSection() {
   function signInAgain() {
     const returnTo = location.pathname + location.search + location.hash
     prepareSignIn(returnTo)
-    void signinRedirect({ state: { returnTo } })
+    void openHostedSignIn(signinRedirect, returnTo)
   }
   return (
     <section className="plans-section">
@@ -76,14 +77,10 @@ export function PlansSection() {
           </Button>
         </div>
       ) : loading ? (
-        <div role="status" className="space-y-3">
-          <span className="sr-only">Loading plans</span>
-          <Skeleton className="h-36 w-full" />
-          <Skeleton className="h-64 w-full" />
-        </div>
+        <ResourceLoadingState title="Loading plans…" />
       ) : (
         <PlanComparison
-          plans={catalog.data?.filter((plan) => plan.selfServe) ?? []}
+          plans={catalog.data?.filter((plan) => plan.selfServe || isLegacyStarter(plan)) ?? []}
           organizationPlan={subscription.data}
           canManage={canManage}
           trialOffers={trialOffers}

@@ -77,6 +77,18 @@ func TestBoxliteAdapterExportCheckpoint(t *testing.T) {
 	})
 }
 
+func TestBoxliteAdapterMigrationCleanupRespectsCancellation(t *testing.T) {
+	var cleaner MigrationCleaner = NewBoxliteAdapter(&blclient.Client{})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := cleaner.CancelMigration(ctx, checkpoint.RestoreRequest{Target: "candidate"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("rollback started after cancellation: %v", err)
+	}
+	if err := cleaner.DiscardMigrationSource(ctx, "source", "captured"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("discard started after cancellation: %v", err)
+	}
+}
+
 func TestBoxliteAdapterExportCheckpointRejectsInvalidKindWithoutRuntime(t *testing.T) {
 	adapter := NewBoxliteAdapter(&blclient.Client{})
 	res, err := adapter.ExportCheckpoint(t.Context(), "checkpoint-source", t.TempDir(), "invalid")
@@ -130,4 +142,24 @@ func writeStoppedBoxArchive(t *testing.T, image string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+// TestBoxliteAdapterPendingImageReport pins the CREATE_BOX completion's
+// capability: the adapter must forward the owed-report lookup to the boxlite
+// client rather than answer from its own state.
+func TestBoxliteAdapterPendingImageReport(t *testing.T) {
+	client, err := blclient.NewClient(t.Context(), blclient.ClientConfig{HomeDir: t.TempDir()})
+	var runtimeErr *sdk.Error
+	if errors.As(err, &runtimeErr) && runtimeErr.Code == sdk.ErrUnsupported {
+		t.Skipf("runtime could not start (infrastructure prerequisite): %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	var reporter ImageDigestReporter = NewBoxliteAdapter(client)
+	if _, owed := reporter.PendingImageReport("no-such-box"); owed {
+		t.Fatal("fresh client owed an image report for a box it never created")
+	}
 }

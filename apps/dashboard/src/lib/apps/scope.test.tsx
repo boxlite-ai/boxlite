@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 const state = vi.hoisted(() => ({
   organization: { id: 'org-a' } as { id: string } | null,
   organizationAppPermissions: ['read:apps'],
+  organizationMembersStatus: 'ready',
   permitted: true,
   refreshPermissions: vi.fn(async () => undefined),
   api: null as ApiClient | null,
@@ -32,6 +33,7 @@ vi.mock('@/hooks/useSelectedOrganization', () => ({
       appHostingPermissions: state.organizationAppPermissions,
     },
     authenticatedUserHasPermission: () => state.permitted,
+    organizationMembersStatus: state.organizationMembersStatus,
     refreshOrganizationPermissions: state.refreshPermissions,
   }),
 }))
@@ -73,6 +75,7 @@ describe('cloud App organization isolation', () => {
     globalThis.IS_REACT_ACT_ENVIRONMENT = true
     state.organization = { id: 'org-a' }
     state.organizationAppPermissions = ['read:apps']
+    state.organizationMembersStatus = 'ready'
     state.permitted = true
     requests = []
     respond = async (request) => response(request, [{ id: 'one', name: 'current-app' }])
@@ -336,17 +339,36 @@ describe('cloud App organization isolation', () => {
     expect(host.textContent).toBe('/dashboard/apps')
   })
 
-  it('directs a member without read permission to their administrator in an invited organization', () => {
-    state.permitted = false
-    function Management() {
-      useAppsQuery()
-      return <button>New app</button>
-    }
+  function AppList() {
+    useAppsQuery()
+    return <button>New app</button>
+  }
+
+  function renderAppList() {
     render(
       <OrganizationScope>
-        <Management />
+        <AppList />
       </OrganizationScope>,
     )
+  }
+
+  it('waits for member permissions before loading Apps or showing management controls', async () => {
+    state.organizationMembersStatus = 'loading'
+    renderAppList()
+    expect(host.querySelector('[role="status"]')?.textContent).toBe('Loading App permissions…')
+    expect(host.querySelector('button')).toBeNull()
+    expect(requests).toEqual([])
+
+    state.organizationMembersStatus = 'ready'
+    renderAppList()
+    await settled()
+    expect(host.querySelector('button')?.textContent).toBe('New app')
+    expect(requests.map((request) => request.url)).toEqual(['/v1/org-a/apps'])
+  })
+
+  it('directs a member without read permission to their administrator in an invited organization', () => {
+    state.permitted = false
+    renderAppList()
     expect(host.querySelector('button')).toBeNull()
     expect(host.textContent).toContain('read permission')
     expect(host.textContent).not.toContain('New app')

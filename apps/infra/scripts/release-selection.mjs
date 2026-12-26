@@ -15,6 +15,10 @@ const groups = {
 }
 
 export function selectRelease(command, buildOnly, source) {
+  if (command === 'publish-api') {
+    assert.ok(!buildOnly && !source, 'publish-api requires a stable tag and build-only=false')
+    return { mode: 'api', builds: [], group: '', producer: '' }
+  }
   if (command === 'publish') {
     assert.ok(!source, 'A full release requires its product tag')
     return { mode: buildOnly ? 'ghcr' : 'release', builds: buildOnly ? ['c', 'runner'] : Object.keys(groups), group: '', producer: '' }

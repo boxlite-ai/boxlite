@@ -7,11 +7,13 @@ or rename in the proxy controller surfaces.
 from __future__ import annotations
 
 import asyncio
+import json
 
 import boxlite
 import pytest
 
 from conftest import drain
+from preview import api
 
 
 @pytest.mark.asyncio
@@ -75,3 +77,38 @@ async def test_exec_tty_missing_program_returns_127(rt, image):
         assert err == "", f"TTY rejection must not use stderr: {err!r}"
     finally:
         await rt.remove(box.id, force=True)
+
+
+async def test_sync_exec_output_limits(box, e2e_auth):
+    path = f"boxes/{box.id}/exec"
+    for size in (1024, 1025):
+        reply = await api(e2e_auth, "POST", path, {
+            "command": "sh",
+            "args": ["-c", f"printf '%0{size}d' 0; printf diagnostic >&2; exit 7"],
+            "sync": True,
+            "max_output_bytes": 1024,
+        })
+        assert reply.status == 200
+        result = json.loads(reply.body)
+        assert result["exit_code"] == 7
+        assert result["stdout"] == "0" * 1024
+        assert result["stdout_truncated"] is (size > 1024)
+        assert result["stderr"] == "diagnostic"
+        assert result["stderr_truncated"] is False
+
+    invalid = await api(e2e_auth, "POST", path, {
+        "command": "true", "sync": True, "max_output_bytes": 1023,
+    })
+    assert invalid.status == 400
+
+
+async def test_sync_exec_timeout_leaves_box_usable(box, e2e_auth):
+    path = f"boxes/{box.id}/exec"
+    reply = await api(e2e_auth, "POST", path, {
+        "command": "sleep", "args": ["10"], "sync": True, "timeout_seconds": 1,
+    })
+    assert reply.status == 408
+    assert json.loads(reply.body)["code"] == "timeout"
+    probe = await api(e2e_auth, "POST", path, {"command": "true", "sync": True})
+    assert probe.status == 200
+    assert json.loads(probe.body)["exit_code"] == 0

@@ -8,7 +8,7 @@
 # - Python: pytest with -m "not integration"
 # - Node.js: vitest unit project
 # - Go: SDK, networking bridge, runner, image service and Secret Server; API: Jest with Postgres and Redis
-# - Dashboard: vitest with jsdom, v8 coverage
+# - Dashboard: Vitest coverage, browser journeys, Lighthouse and production sign-in
 # - Plugins: Python package tests and real CLI check/dist commands
 # - Nix: the flake dev shell builds the CLI and boots a box (non-blocking)
 name: Test
@@ -54,7 +54,10 @@ on:
       - 'apps/image-service/**'
       - 'apps/secret-server/**'
       - 'apps/dashboard/**'
+      - 'assets/logo/**'
+      - '.github/assets/boxlite-banner-*.png'
       - 'apps/libs/api-client/**'
+      - 'apps/libs/analytics-api-client/**'
       - 'apps/runner/**'
       - 'apps/go.work'
       - 'apps/go.work.sum'
@@ -65,6 +68,9 @@ on:
       - '**/Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/test.yml'
+      - '.github/workflows/auth0-branding.yml'
+      - '.github/workflows/dashboard-production.yml'
+      - '.github/workflows/mdeploy-all.yml'
       - '.github/workflows/lint.yml'
       - '.pre-commit-config.yaml'
       - '.github/workflows/config.yml'
@@ -304,6 +310,8 @@ jobs:
               - 'make/coverage.mk'
               - 'make/dev.mk'
               - 'apps/api/**/!(*.md)'
+              - 'apps/infra/auth0/branding/tenant.json'
+              - 'apps/dashboard/public/auth0/boxlite-black-*.png'
               - 'apps/secret-server/**/!(*.md|*_test.go)'
               - 'apps/shared/**/!(*.md)'
               - 'apps/api/src/cloud-app/agent/**'
@@ -320,9 +328,22 @@ jobs:
               - '.github/workflows/test.yml'
             dashboard:
               - '.github/actions/setup-boxlite-runner/**/!(*.md)'
+              - '.github/workflows/dashboard-production.yml'
+              - 'make/test.mk'
               - 'apps/dashboard/**/!(*.md)'
+              - 'apps/infra/auth0/*.ts'
+              - 'apps/infra/auth0/tests/hosted-login*.ts'
+              - 'apps/infra/auth0/tests/interrupt-login.mjs'
+              - 'apps/infra/auth0/branding/{theme.json,forms.css,page.html,prompts/**/*.json}'
+              - 'apps/infra/bootstrap/account-link-form.ts'
+              - 'apps/infra/bootstrap/auth0/{account-link-form.json,account-link-form/*,email-verification-form.json}'
+              - 'assets/logo/**/!(*.md)'
+              - 'src/cli/web/favicon.svg'
+              - 'src/cli/web/favicon.ico'
+              - 'src/cli/web/logo.svg'
               - 'apps/shared/**/!(*.md)'
               - 'apps/libs/api-client/**/!(*.md)'
+              - 'apps/libs/analytics-api-client/**/!(*.md)'
               - 'apps/package.json'
               - 'apps/yarn.lock'
               - 'apps/nx.json'
@@ -349,6 +370,8 @@ jobs:
               - '.github/workflows/test.yml'
             infra:
               - 'apps/infra/**/!(*.md)'
+              - 'apps/dashboard/public/auth0/**'
+              - 'apps/dashboard/{console-theme.json,src/index.css}'
               - '.github/**/!(*.md)'
               - 'sdks/python/pyproject.toml'
               - 'Makefile'
@@ -519,12 +542,29 @@ jobs:
         with:
           name: test-guest-${{ runner.arch }}
           path: ${{ runner.temp }}
+      - name: Restore the VMM boot kernel
+        id: vmm-kernel
+        if: matrix.platform.target == 'linux-x64-gnu'
+        uses: actions/cache@v4
+        with:
+          path: target/vmm/boot/x86_64
+          key: vmm-kernel-${{ hashFiles('src/vmm/boot/kernel.lock', 'src/vmm/boot/kernel.config', 'scripts/build/build-vmm-boot.sh') }}
+      - name: Build the VMM boot kernel
+        if: matrix.platform.target == 'linux-x64-gnu' && steps.vmm-kernel.outputs.cache-hit != 'true'
+        timeout-minutes: 20
+        run: |
+          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils libelf-dev \
+            gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu
+          make vmm:boot:host
       - &assemble-test-runtime
         name: Assemble runtime from the matching Linux guest
         run: |
           guest="target/$(scripts/util.sh --target)/debug"
           mkdir -p "$guest"
           tar -xzf "$RUNNER_TEMP/guest.tar.gz" -C "$guest" boxlite-guest mke2fs resize2fs
+          if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
+            export SKIP_VMM_KERNEL_BUILD=1
+          fi
           SKIP_GUEST_BUILD=1 make runtime:debug
       - name: Pack standalone runtime files
         id: pack
@@ -681,7 +721,7 @@ jobs:
 
       - name: Run real-kernel boot tests with coverage
         if: matrix.platform.target == 'linux-x64-gnu' && needs.changes.outputs.vmm == 'true'
-        timeout-minutes: 5
+        timeout-minutes: 15
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: x86_64-linux-musl-gcc
           CC_x86_64_unknown_linux_musl: x86_64-linux-musl-gcc
@@ -1182,6 +1222,25 @@ jobs:
       - name: Check the flake
         run: nix flake check
 
+      # Restore the shared VMM boot kernel read-only (build-test-runtime owns
+      # cache writes) and build it on the host on a miss so the dev shell reuses
+      # target/vmm/boot/x86_64/vmlinux without recompiling Linux.
+      - name: Restore the VMM boot kernel
+        id: vmm-kernel
+        uses: actions/cache/restore@v4
+        with:
+          path: target/vmm/boot/x86_64
+          key: vmm-kernel-${{ hashFiles('src/vmm/boot/kernel.lock', 'src/vmm/boot/kernel.config', 'scripts/build/build-vmm-boot.sh') }}
+
+      - name: Build the VMM boot kernel
+        if: steps.vmm-kernel.outputs.cache-hit != 'true'
+        timeout-minutes: 20
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y -o Acquire::Retries=3 build-essential bc bison flex curl xz-utils libelf-dev \
+            gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu
+          make vmm:boot:host
+
       # Drop the runner's environment so preinstalled compilers cannot mask a
       # tool missing from flake.nix. The flake puts $CARGO_HOME/bin first on
       # PATH, where the runner preinstalls rustup, so both Rust homes start
@@ -1190,6 +1249,7 @@ jobs:
       - name: Build the CLI in the dev shell
         run: |
           export CARGO_HOME="$RUNNER_TEMP/cargo" RUSTUP_HOME="$RUNNER_TEMP/rustup"
+          export SKIP_VMM_KERNEL_BUILD=1
           if [ -n "${RUSTC_WRAPPER:-}" ]; then
             RUSTC_WRAPPER="$(command -v "$RUSTC_WRAPPER")"
             export RUSTC_WRAPPER
@@ -1197,6 +1257,7 @@ jobs:
           nix develop --ignore-environment --keep HOME --keep USER \
             --keep CARGO_HOME --keep RUSTUP_HOME --keep RUSTC_WRAPPER \
             --keep CARGO_INCREMENTAL --keep SCCACHE_IGNORE_SERVER_IO_ERROR \
+            --keep SKIP_VMM_KERNEL_BUILD \
             -c make cli
 
       - name: Enable KVM and verify unprivileged user namespaces
@@ -1278,16 +1339,70 @@ jobs:
         run: |
           createdb -h 127.0.0.1 -U postgres secret_list_test
           make test:apps:secret-server:secret-list-api
+      # Jest transpiles each file alone, so this is the only check of types in API specs.
+      - name: Type-check the API and its specs
+        working-directory: .
+        run: make typecheck:apps:api
       - name: Run API unit tests
         run: "yarn nx run api:test --coverage --skip-nx-cache"
-      - name: Run shared and standalone CI Listener tests
-        working-directory: .
-        run: make coverage:ci-listener coverage:github-ci-runner
 
       - name: Upload API coverage to Codecov
         uses: codecov/codecov-action@v5
         with:
-          files: target/coverage/api/lcov.info,target/coverage/ci-listener/lcov.info,target/coverage/github-ci-runner/lcov.info
+          files: target/coverage/api/lcov.info
+          flags: api
+          use_oidc: true
+          disable_search: true
+          fail_ci_if_error: true
+
+  # The API filter selects these suites because the API embeds the shared listener.
+  ci-listener:
+    name: CI Listener Tests
+    needs: changes
+    if: ${{ needs.changes.outputs.api == 'true' }}
+    runs-on: ubuntu-latest
+    permissions: # Read source; OIDC authenticates the coverage upload.
+      contents: read
+      id-token: write
+    services:
+      postgres: # Shared state and journal contracts run against a real database.
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: boxlite
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env: # Service connection values are non-secret CI-local defaults.
+      DB_HOST: localhost
+      DB_PORT: 5432
+      DB_USERNAME: postgres
+      DB_PASSWORD: postgres
+      DB_DATABASE: boxlite
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Enable Corepack
+        run: corepack enable
+      - uses: actions/setup-node@v4
+        with: # Match the apps workspace toolchain and cache key.
+          node-version: '22'
+          cache: yarn
+          cache-dependency-path: apps/yarn.lock
+      - name: Install app dependencies
+        working-directory: apps
+        run: yarn install --immutable
+      - name: Run shared and standalone CI Listener tests
+        run: make coverage:ci-listener coverage:github-ci-runner
+      - name: Upload CI Listener coverage to Codecov
+        uses: codecov/codecov-action@v5
+        with:
+          files: target/coverage/ci-listener/lcov.info,target/coverage/github-ci-runner/lcov.info
           flags: api
           use_oidc: true
           disable_search: true
@@ -1336,6 +1451,27 @@ jobs:
           use_oidc: true
           disable_search: true
           fail_ci_if_error: true
+
+      - name: Install Chromium for the dashboard
+        run: yarn playwright-core install --with-deps --no-shell chromium
+      - name: Check the rendered dashboard and Lighthouse budgets
+        id: quality
+        working-directory: .
+        timeout-minutes: 15
+        run: make test:apps:dashboard:quality
+      - name: Save dashboard quality reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-quality
+          path: target/dashboard-quality/
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Check sign-in from the production dashboard build
+        if: ${{ !cancelled() && (steps.quality.outcome == 'success' || steps.quality.outcome == 'failure') }}
+        working-directory: .
+        timeout-minutes: 10
+        run: make test:apps:dashboard:production
 
   plugins:
     name: Plugin package coverage
@@ -1427,6 +1563,7 @@ jobs:
       - secret-server-postgres
       - setup
       - api
+      - ci-listener
       - dashboard
       - plugins
       - guest_artifacts

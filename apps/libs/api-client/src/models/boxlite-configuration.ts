@@ -56,6 +56,10 @@ export interface BoxliteConfiguration {
      */
     'webhooksEnabled'?: boolean;
     /**
+     * Whether the Agents console is enabled on this deployment
+     */
+    'agentsConsoleEnabled'?: boolean;
+    /**
      * System announcements
      */
     'announcements': { [key: string]: Announcement; };
@@ -63,6 +67,10 @@ export interface BoxliteConfiguration {
      * Pylon application ID
      */
     'pylonAppId'?: string;
+    /**
+     * Google Tag Manager container ID the Console loads for usage analytics
+     */
+    'googleTagManagerId'?: string;
     /**
      * Proxy template URL
      */

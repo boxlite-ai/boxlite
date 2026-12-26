@@ -69,6 +69,7 @@ import { Tunnel } from './entities/tunnel.entity'
 import { Domain } from './entities/domain.entity'
 import { DomainService } from './services/domain.service'
 import { CustomDomainMaintenanceController } from './controllers/custom-domain-maintenance.controller'
+import { ManagedDomainController } from './controllers/managed-domain.controller'
 import { CustomDomainController } from './controllers/custom-domain.controller'
 import { CustomDomainService } from './services/custom-domain.service'
 import { CustomDomainSubscriptionService } from './services/custom-domain-subscription.service'
@@ -128,6 +129,7 @@ import { BoxCreationCompensationService } from './services/box-creation-compensa
     VolumeController,
     JobController,
     CustomDomainController,
+    ManagedDomainController,
     CustomDomainMaintenanceController,
     FeatureUsageController,
     BoxLogController,

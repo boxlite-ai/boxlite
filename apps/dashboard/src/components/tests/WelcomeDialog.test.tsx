@@ -39,9 +39,6 @@ vi.mock('@/hooks/queries/billingQueries', () => ({
   useOwnerWalletQuery: () => ({ data: state.wallet }),
   useOwnerTrialEligibilityQuery: () => ({ data: state.offers, isSuccess: true, isFetching: false }),
 }))
-vi.mock('@/components/ProductAnalyticsPreferences', () => ({
-  WelcomeAnalyticsConsent: () => <p data-testid="analytics-consent">analytics opt-in</p>,
-}))
 vi.mock('@/hooks/mutations/useUpgradePlanMutation', () => ({
   useUpgradePlanMutation: () => ({ mutateAsync: state.upgrade }),
 }))
@@ -278,25 +275,15 @@ it('makes no trial claim and opens card setup when no trial applies', async () =
   expect(state.navigate).not.toHaveBeenCalled()
 })
 
-it('shows Billing’s display name for the catalog’s Go plan', async () => {
+it('keeps the catalog name for an unrecognized trial plan', async () => {
   billingWithoutCard()
   starter.name = 'Go'
   try {
     state.offers = [{ name: 'Go', eligible: true, durationSeconds: 259_200 }]
     localStorage.setItem('boxlite:welcome:user:org', JSON.stringify({ completedAt: 1 }))
     await mount()
-    expect(dialog()!.querySelector('h2')?.textContent).toBe('Try Starter free for 3 days')
+    expect(dialog()!.querySelector('h2')?.textContent).toBe('Try Go free for 3 days')
   } finally {
     starter.name = 'Starter'
   }
-})
-
-it('asks for the product analytics opt-in on the first visit only', async () => {
-  billingWithoutCard()
-  await mount()
-  expect(dialog()!.querySelector('[data-testid="analytics-consent"]')).not.toBeNull()
-  await clickOutside()
-  await remount()
-  expect(dialog()!.textContent).toContain('Add payment method')
-  expect(dialog()!.querySelector('[data-testid="analytics-consent"]')).toBeNull()
 })

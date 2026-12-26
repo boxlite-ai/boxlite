@@ -19,27 +19,22 @@
  * carries that peering, for that reason.
  */
 
-import type { Database, DatabaseProvider, DatabaseRequest } from '../../database.ts'
+import { isDatabaseAlias, type Database, type DatabaseProvider, type DatabaseRequest } from '../../database.ts'
 import type { NetworkBinding } from '../../network.ts'
 import { instanceFor } from 'naming'
 import { secretServerVersion } from './secret-server.ts'
 
-/**
- * What each requested size answers to, and the edition that tier is legal in.
- *
- * One constant rather than two, because they are one decision. `ENTERPRISE_PLUS`
- * accepts only the predefined `db-perf-optimized-N-*` machines; every tier here
- * is shared-core or custom, and those are `ENTERPRISE`'s alone. Leaving the
- * edition to the API is what makes this a create-time failure rather than a
- * choice — a PostgreSQL 16 instance defaults to `ENTERPRISE_PLUS`, and the
- * refusal that follows names the tier (`Invalid Tier (db-f1-micro) for
- * (ENTERPRISE_PLUS) Edition`) without mentioning the setting that caused it.
- */
 export const MACHINE = {
-  small: { tier: 'db-f1-micro', edition: 'ENTERPRISE' },
-  standard: { tier: 'db-g1-small', edition: 'ENTERPRISE' },
-  medium: { tier: 'db-custom-2-7680', edition: 'ENTERPRISE' },
+  small: 'db-f1-micro',
+  standard: 'db-g1-small',
+  medium: 'db-custom-2-7680',
 } as const
+
+// PostgreSQL 16 defaults to Enterprise Plus in Cloud SQL. Preserve Enterprise unless the stage opts in.
+export const cloudSqlMachine = (size: string, edition: DatabaseRequest['edition'] = 'ENTERPRISE') => ({
+  tier: isDatabaseAlias(size) ? MACHINE[size] : size,
+  edition,
+})
 
 /** Cloud SQL's own port, and the only one it listens on. */
 const PORT = '5432'
@@ -86,9 +81,7 @@ export const gcpDatabaseProvider =
         // both, because they refuse different callers.
         deletionProtection: request.protected,
         settings: {
-          tier: MACHINE[request.size].tier,
-          // Declared beside the tier, never left to the API. See the note above.
-          edition: MACHINE[request.size].edition,
+          ...cloudSqlMachine(request.size, request.edition),
           // Regional survives the loss of one zone, at roughly double the cost.
           availabilityType: request.highlyAvailable ? 'REGIONAL' : 'ZONAL',
           backupConfiguration: {

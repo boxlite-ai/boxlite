@@ -13,7 +13,7 @@ use boxlite_hypervisor::X86BootRegisters;
 use vm_memory::GuestAddress;
 
 use crate::{
-    config::VmConfig,
+    config::{BootBlob, VmConfig},
     error::{Error, Result},
     memory::{GuestMemoryMmap, GuestRam},
     x86_boot_layout::{self, CheckedBootLeaf, PageSize},
@@ -68,7 +68,7 @@ pub(crate) struct BootSetup {
 
 /// Loads `config.kernel` and, when set, `config.initramfs` into `ram`, writes
 /// the zero page, its E820 map, the command line and the MP table for
-/// `config.vcpu_count` vCPUs, then sets up the long-mode entry.
+/// `config.max_vcpus` vCPUs, then sets up the long-mode entry.
 ///
 /// `ram` must be fresh and zero-filled. Its backed ranges determine the E820
 /// map, initramfs placement and identity mappings. A failure may have written
@@ -81,17 +81,34 @@ pub(crate) fn prepare(
     let memory = ram.boot_memory().as_ref();
     let ranges: Vec<(GuestAddress, usize)> = ram.ranges().collect();
     let load_kernel = |source: io::Error| Error::LoadKernel {
-        path: config.kernel.clone(),
+        artifact: config.kernel.clone(),
         source,
     };
-    let mut kernel = File::open(&config.kernel).map_err(load_kernel)?;
-    let kernel = elf::load_elf(memory, &mut kernel).map_err(load_kernel)?;
+    let kernel = match &config.kernel {
+        BootBlob::Path(path) => {
+            let mut file = File::open(path).map_err(load_kernel)?;
+            elf::load_elf(memory, &mut file).map_err(load_kernel)?
+        }
+        BootBlob::Bytes(bytes) => elf::load_elf_bytes(memory, bytes).map_err(load_kernel)?,
+    };
     let initramfs = config
         .initramfs
         .as_ref()
-        .map(|path| {
-            load_initramfs_file(memory, &ranges, path).map_err(|source| Error::LoadInitramfs {
-                path: path.clone(),
+        .map(|blob| {
+            let result = match blob {
+                BootBlob::Path(path) => {
+                    load_initramfs_file(memory, &ranges, (kernel.start, kernel.end), path)
+                }
+                BootBlob::Bytes(bytes) => initramfs::load_initramfs_bytes(
+                    memory,
+                    &ranges,
+                    (kernel.start, kernel.end),
+                    bytes,
+                )
+                .map(|start| (start, bytes.len())),
+            };
+            result.map_err(|source| Error::LoadInitramfs {
+                artifact: blob.clone(),
                 source,
             })
         })
@@ -109,14 +126,13 @@ pub(crate) fn prepare(
     .map_err(table_error)?;
     let fast = plan.tables().0 == x86_boot_layout::TABLES_BASE;
     let reserved = plan.reserved(fast);
-    let zero_page =
-        params::write_boot_params(memory, &config.cmdline, &ranges, initramfs, &reserved).map_err(
-            |source| Error::WriteBootData {
-                what: "boot parameters",
-                source,
-            },
-        )?;
-    mptable::write_mptable(memory, config.vcpu_count).map_err(|source| Error::WriteBootData {
+    let cmdline = config.kernel_cmdline()?;
+    let zero_page = params::write_boot_params(memory, &cmdline, &ranges, initramfs, &reserved)
+        .map_err(|source| Error::WriteBootData {
+            what: "boot parameters",
+            source,
+        })?;
+    mptable::write_mptable(memory, config.max_vcpus).map_err(|source| Error::WriteBootData {
         what: "MP table",
         source,
     })?;
@@ -130,11 +146,12 @@ pub(crate) fn prepare(
 fn load_initramfs_file(
     memory: &GuestMemoryMmap,
     ranges: &[(GuestAddress, usize)],
+    kernel: (u64, u64),
     path: &Path,
 ) -> io::Result<(GuestAddress, usize)> {
     let mut file = File::open(path)?;
     let size = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
-    let start = initramfs::load_initramfs(memory, ranges, &mut file, size)?;
+    let start = initramfs::load_initramfs(memory, ranges, kernel, &mut file, size)?;
     Ok((start, size))
 }
 

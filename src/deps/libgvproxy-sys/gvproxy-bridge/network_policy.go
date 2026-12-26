@@ -1,12 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -18,7 +17,48 @@ import (
 
 type outboundPolicy struct {
 	Mode     string   `json:"mode"`
-	AllowNet []string `json:"allow_net"`
+	AllowNet ruleList `json:"allow_net"`
+	DenyNet  ruleList `json:"deny_net,omitzero"`
+}
+
+// A missing list and an explicit [] have distinct replacement semantics.
+type ruleList []string
+
+func (list *ruleList) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(data, []byte("null")) {
+		return fmt.Errorf("expected a rule array")
+	}
+	return json.Unmarshal(data, (*[]string)(list))
+}
+
+// Only the startup wire nests both lists in the legacy array slot. An old
+// bridge cannot silently accept an extended configuration and drop its denies.
+func (cfg *GvproxyConfig) UnmarshalJSON(data []byte) error {
+	type plain GvproxyConfig
+	wire := struct {
+		*plain
+		Rules json.RawMessage `json:"allow_net"`
+	}{plain: (*plain)(cfg)}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	if len(wire.Rules) == 0 {
+		return nil
+	}
+	if wire.Rules[0] == '[' {
+		return json.Unmarshal(wire.Rules, &cfg.AllowNet)
+	}
+	var lists struct {
+		Allow ruleList `json:"allow_net"`
+		Deny  ruleList `json:"deny_net"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(wire.Rules))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&lists); err != nil || lists.Allow == nil || lists.Deny == nil {
+		return fmt.Errorf("invalid startup outbound rules")
+	}
+	cfg.AllowNet, cfg.DenyNet = lists.Allow, lists.Deny
+	return nil
 }
 
 type egressTransport struct {
@@ -36,7 +76,6 @@ type nicOperations interface {
 // Forwarders capture immutable snapshots, so established flows keep their policy and transport.
 type outboundPolicyController struct {
 	mu        sync.Mutex
-	writes    sync.Map // candidate revision -> in-flight versioned write
 	active    atomic.Pointer[outboundSnapshot]
 	config    *types.Configuration
 	guestIP   string
@@ -44,9 +83,13 @@ type outboundPolicyController struct {
 	nic       tcpip.NICID
 	nicOps    nicOperations
 	transport egressTransport
+
+	// Under mu, only a failed transition between two unmarked policies
+	// can be retried by a Runtime that cannot send deny_net.
+	legacyNICRetry bool
 }
 
-func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *types.Configuration, guestIP string, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy, initialRevision string, transport egressTransport) (*outboundPolicyController, error) {
+func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *types.Configuration, guestIP string, ca *BoxCA, secrets *SecretHostMatcher, initial outboundPolicy, transport egressTransport) (*outboundPolicyController, error) {
 	s, err := stackOf(vn)
 	if err != nil {
 		return nil, err
@@ -59,16 +102,7 @@ func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *type
 	for id := range nics {
 		p.nic = id
 	}
-	if initialRevision == "" {
-		initialRevision, err = newOutboundRevision()
-		if err != nil {
-			return nil, err
-		}
-	}
-	if !validOutboundRevision(initialRevision) {
-		return nil, fmt.Errorf("invalid initial outbound revision")
-	}
-	snapshot, err := p.compile(initial, initialRevision)
+	snapshot, err := p.compile(initial, false)
 	if err != nil {
 		return nil, err
 	}
@@ -100,11 +134,8 @@ func (p *outboundPolicyController) newDialer(filter *AllowNetFilter) (*egressDia
 	return dialer, nil
 }
 
-func (p *outboundPolicyController) apply(policy outboundPolicy, revision string) error {
-	candidate, err := p.compile(policy, revision)
-	if err != nil {
-		return err
-	}
+func (p *outboundPolicyController) apply(candidate *outboundSnapshot) error {
+	policy := candidate.policy
 	previous := p.active.Load()
 	transition := previous
 	var nicErr tcpip.Error
@@ -118,38 +149,27 @@ func (p *outboundPolicyController) apply(policy outboundPolicy, revision string)
 		nicErr = p.nicOps.EnableNIC(p.nic)
 	}
 	if nicErr != nil {
+		p.legacyNICRetry = previous.policy.DenyNet == nil && policy.DenyNet == nil
 		p.publish(transition, "uncertain")
 		return fmt.Errorf("change guest NIC state: %s", nicErr)
 	}
+	p.legacyNICRetry = false
 	p.publish(candidate, "confirmed")
 	return nil
 }
 
 func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == outboundStatusPath {
-		p.serveStatus(w, r)
-		return
-	}
-	if r.URL.Path == outboundSnapshotPath {
-		if r.Method != http.MethodPut {
-			w.Header().Set("Allow", "PUT")
-			http.Error(w, "PUT required", http.StatusMethodNotAllowed)
-			return
-		}
-		if len(r.Header.Values(outboundRevisionHeader)) == 0 {
-			http.Error(w, "snapshot replacement requires a candidate revision", http.StatusBadRequest)
-			return
-		}
-	} else if r.URL.Path != "/network/outbound" {
+	if r.URL.Path != "/network/outbound" {
 		http.NotFound(w, r)
-		return
-	} else if len(r.Header.Values(outboundRevisionHeader)) != 0 {
-		http.Error(w, "coordinator metadata requires the snapshot resource", http.StatusBadRequest)
 		return
 	}
 	switch r.Method {
 	case http.MethodGet:
 	case http.MethodPut:
+		if len(r.Header.Values("If-Match")) != 0 || len(r.Header.Values("X-Boxlite-Outbound-Revision")) != 0 {
+			http.Error(w, "conditional outbound updates are unsupported", http.StatusBadRequest)
+			return
+		}
 		var policy outboundPolicy
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 		decoder.DisallowUnknownFields()
@@ -161,34 +181,25 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 			http.Error(w, "expected one outbound policy", http.StatusBadRequest)
 			return
 		}
-		if err := policy.validate(); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		if r.URL.Path == outboundSnapshotPath {
-			candidate, err := requestedOutboundCandidate(r)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			if _, running := p.writes.LoadOrStore(candidate, struct{}{}); running {
-				http.Error(w, "candidate write in progress", http.StatusServiceUnavailable)
-				return
-			}
-			defer p.writes.Delete(candidate)
-		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if r.Context().Err() != nil {
 			http.Error(w, "outbound request canceled", http.StatusServiceUnavailable)
 			return
 		}
-		revision, status, err := revisionForOutboundUpdate(r, p.active.Load().revision)
-		if err != nil {
-			http.Error(w, err.Error(), status)
+		// An earlier request can reach this lock after a newer rule was installed.
+		current := p.active.Load()
+		canReplace := current.state == "confirmed" || (current.state == "uncertain" && p.legacyNICRetry)
+		if policy.DenyNet == nil && (len(current.policy.DenyNet) != 0 || !canReplace) {
+			http.Error(w, "specify deny_net to replace this policy", http.StatusBadRequest)
 			return
 		}
-		if err := p.apply(policy, revision); err != nil {
+		candidate, err := p.compile(policy, true)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := p.apply(candidate); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -203,43 +214,5 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("ETag", outboundETag(snapshot.revision))
 	_ = json.NewEncoder(w).Encode(snapshot.policy)
-}
-
-func (p outboundPolicy) validate() error {
-	if p.Mode != "enabled" && p.Mode != "disabled" {
-		return fmt.Errorf("mode must be enabled or disabled")
-	}
-	if p.Mode == "disabled" && len(p.AllowNet) != 0 {
-		return fmt.Errorf("disabled policy cannot include allow_net")
-	}
-	for _, rule := range p.AllowNet {
-		// NewAllowNetFilter trims rules, and create accepts padded ones.
-		rule = strings.TrimSpace(rule)
-		if ip := net.ParseIP(rule); ip != nil && ip.To4() != nil {
-			continue
-		}
-		if ip, _, err := net.ParseCIDR(rule); err == nil && ip.To4() != nil {
-			continue
-		}
-		host := strings.TrimPrefix(rule, "*.")
-		if host == "" || len(host) > 253 {
-			return fmt.Errorf("invalid allow_net rule %q", rule)
-		}
-		if strings.Count(host, ".") == 3 && strings.Trim(host, "0123456789.") == "" {
-			return fmt.Errorf("invalid IPv4 rule %q", rule)
-		}
-		for _, label := range strings.Split(host, ".") {
-			if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
-				return fmt.Errorf("invalid allow_net rule %q", rule)
-			}
-			for _, c := range label {
-				if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
-					return fmt.Errorf("invalid allow_net rule %q", rule)
-				}
-			}
-		}
-	}
-	return nil
 }

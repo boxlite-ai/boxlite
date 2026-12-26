@@ -18,13 +18,15 @@ import { gcpRunnerProvider } from '../stack/providers/gcp/runners.ts'
 import { resolveRunnerBinary } from '../stack/runner-binary.ts'
 import { awsImages, gcpImages } from '../stack/image.ts'
 import { waitForPolicyCompliance } from '../src/upgrade-runners.ts'
-import { gcpTarget, pulumiDeploy, type PulumiDeployInput } from '../src/pulumi.ts'
+import { gcpTarget, pulumiDeploy as deployWithPulumi, type PulumiDeployInput } from '../src/pulumi.ts'
 import { gcpProgram, type ProgramInput } from '../pulumi/program.ts'
 import type { StackOutputs } from '../stack/index.ts'
 import type { RunnerBinary as StackRunnerBinary } from '../stack/runners.ts'
 import { awsTarget } from '../src/sst.ts'
 import { run } from '../src/run.ts'
 import { mockRunnerStack } from './support/gcp-runner-stack.ts'
+
+const pulumiDeploy = (input: PulumiDeployInput) => deployWithPulumi({ stageAgents: () => true, ...input })
 
 const environment = { MSTAGE_CONFIG: fileURLToPath(new URL('../../.mstage.config.example.json', import.meta.url)) }
 const cwd = fileURLToPath(new URL('../..', import.meta.url))
@@ -60,8 +62,8 @@ const unwrap = (input: any): any =>
 
 /** Capture real provider constructor calls, taking resource types from the installed SDK. */
 const runnerState = (count: number, build = false, {
-  runnerZones, prior = [], targetStage = stage, installed, manualPolicy, manualBoot, runnerEnv, phase = 'full',
-}: { runnerZones?: Map<string, string>; prior?: DeployedResource[]; targetStage?: string; installed?: StackRunnerBinary; manualPolicy?: ProgramInput['manualPolicy']; manualBoot?: ProgramInput['manualBoot']; runnerEnv?: string; phase?: ProgramInput['phase'] } = {}) => {
+  runnerZones, prior = [], targetStage = stage, installed, manualPolicy, manualBoot, runnerEnv, preserveStartup, phase = 'full',
+}: { runnerZones?: Map<string, string>; prior?: DeployedResource[]; targetStage?: string; installed?: StackRunnerBinary; manualPolicy?: ProgramInput['manualPolicy']; manualBoot?: ProgramInput['manualBoot']; runnerEnv?: string; preserveStartup?: ReadonlySet<string>; phase?: ProgramInput['phase'] } = {}) => {
   const prefix = `urn:pulumi:${targetStage}::${app}::`
   const resources: (DeployedResource & { name: string; options: any })[] = []
   const namespace = (sdk: object, path: string[] = []): any =>
@@ -70,6 +72,9 @@ const runnerState = (count: number, build = false, {
       construct: (_target, [name, args, options]) => {
         const type = path.reduce((value: any, key) => value[key], sdk).__pulumiType as string
         const resource = { name, type, urn: `${prefix}${type}::${name}`, inputs: unwrap(args), options,
+          ...(type === 'gcp:compute/instance:Instance' && {
+            outputs: { name: args.name, attachedDisks: unwrap(args.attachedDisks) },
+          }),
           ...(type === 'gcp:osconfig/osPolicyAssignment:OsPolicyAssignment' && {
             outputs: { name: args.name, location: args.location, revisionId: 'fixture-revision' },
           }),
@@ -100,7 +105,7 @@ const runnerState = (count: number, build = false, {
   })
   gcpRunnerProvider({
     project,
-    ...{ startup: { phase, resources: prior, manualPolicy, manualBoot } },
+    ...{ startup: { phase, resources: prior, manualPolicy, manualBoot, preserveStartup } },
     runnerZones,
     legacyFleetZone: legacyFleetZoneFromState(app, targetStage, prior),
     zone: scope.zone ?? `${region}-a`,
@@ -134,8 +139,10 @@ function resourceNamed(resources: Checkpoint, name: string) {
   return resource
 }
 
-function dataAttachment(vm: Checkpoint[number]) {
-  const disks = vm.inputs?.attachedDisks
+function dataAttachment(vm: Checkpoint[number], field: 'inputs' | 'outputs' = 'inputs') {
+  const record = vm[field]
+  assert.ok(record && 'attachedDisks' in record)
+  const disks = record.attachedDisks
   assert.ok(Array.isArray(disks) && disks.length === 1 && typeof disks[0].source === 'string')
   return disks[0] as { source: string; deviceName: string }
 }
@@ -293,19 +300,37 @@ for (const intent of ['diff', 'deploy'] as const) {
   })
 }
 
-for (const components of ['runner', 'api+runner'] as const) {
+function protectedValue(value: unknown) {
+  return {
+    '4dabf18193072939515e22adb298388d': '1b47061264138c4ac30d75fd1eb44270',
+    plaintext: JSON.stringify(value),
+  }
+}
+
+for (const [components, field] of [
+  ['runner', 'inputs'], ['runner', 'outputs'],
+  ['api+runner', 'inputs'], ['api+runner', 'outputs'],
+] as const) {
   for (const intent of ['diff', 'deploy'] as const) {
-    for (const problem of ['missing device', 'wrong device', 'replacement', 'other project', 'other zone',
-      'other host', 'missing source', 'duplicate device', 'untrusted URL'] as const) {
-      test(`${components} ${intent} refuses an unsafe Runner disk before any write: ${problem}`, async () => {
+    for (const problem of ['malformed list', 'wrong device', 'replacement', 'other project', 'other zone',
+      'other host', 'missing source', 'duplicate device', 'untrusted URL', 'invalid secret', 'missing peer'] as const) {
+      test(`${components} ${intent} rejects unsafe ${field}.attachedDisks before any write: ${problem}`, async () => {
         const resources = runnerState(2)
         const vm = resourceNamed(resources, 'Runner-runner-2')
-        assert.ok(vm.inputs)
-        const disk = dataAttachment(vm)
+        const properties = vm[field]
+        assert.ok(properties)
+        const disk = dataAttachment(vm, field)
         switch (problem) {
-          case 'missing device':
-            Reflect.deleteProperty(vm.inputs, 'attachedDisks')
-            startupMetadata(vm)['startup-script'] = '#!/bin/bash\n# Existing root disk setup\n'
+          case 'malformed list': Object.assign(properties, { attachedDisks: null }); break
+          case 'missing peer': {
+            const peer = field === 'inputs' ? vm.outputs : vm.inputs
+            assert.ok(peer?.attachedDisks)
+            delete peer.attachedDisks
+            disk.source += '-replacement'
+            break
+          }
+          case 'invalid secret':
+            Object.assign(properties, { attachedDisks: { ...protectedValue([disk]), plaintext: 'invalid-private-value' } })
             break
           case 'wrong device': disk.deviceName = 'other'; break
           case 'replacement': disk.source += '-replacement'; break
@@ -313,7 +338,7 @@ for (const components of ['runner', 'api+runner'] as const) {
           case 'other zone': disk.source = disk.source.replace(/\/zones\/[^/]+\//, '/zones/us-west1-f/'); break
           case 'other host': disk.source = dataAttachment(resourceNamed(resources, 'Runner')).source; break
           case 'missing source': Reflect.deleteProperty(disk, 'source'); break
-          case 'duplicate device': Object.assign(vm.inputs, { attachedDisks: [disk, { ...disk, source: disk.source + '-copy' }] }); break
+          case 'duplicate device': Object.assign(properties, { attachedDisks: [disk, { ...disk, source: disk.source + '-copy' }] }); break
           case 'untrusted URL': disk.source = 'https://example.test/compute/v1/' + disk.source; break
         }
         const writes: string[] = []
@@ -325,40 +350,97 @@ for (const components of ['runner', 'api+runner'] as const) {
             exportStack: async () => ({ deployment: { resources } }), info: async () => undefined,
             setAllConfig: record, up: record, preview: record, refresh: record, destroy: record,
           }),
-        }), /Runner-runner-2.*boxlite-data.*migrat/i)
+        }), (error: Error) => {
+          assert.match(error.message, /Runner-runner-2/)
+          assert.ok(error.message.includes(field + '.attachedDisks'))
+          assert.doesNotMatch(error.message, /invalid-private-value/)
+          if (problem !== 'invalid secret') assert.match(error.message, /boxlite-data.*migrat/i)
+          return true
+        })
         assert.deepEqual(writes, [])
       })
     }
   }
 
-  for (const change of ['removed', 'replaced'] as const) {
-    test(`${components} rechecks a ${change} disk under the stack lock before registering resources`, async () => {
-      const before = runnerState(2)
-      const current = runnerState(2)
+  for (const [change, managed] of [['removed', true], ['removed', false], ['replaced', true]] as const) {
+    test(`${components} rechecks a ${change} disk in ${field} under the stack lock (managed agents: ${managed})`, async () => {
+      const before = runnerState(2, true)
+      const published = runnerState(2, false, { phase: 'policy', prior: before })
+      const current = managed ? published : legacyRelease(published, true)
       const vm = resourceNamed(current, 'Runner-runner-2')
-      assert.ok(vm.inputs)
-      if (change === 'removed') Object.assign(vm.inputs, { attachedDisks: [] })
-      else dataAttachment(vm).source += '-replacement'
+      const properties = vm[field]
+      assert.ok(properties)
+      if (change === 'removed') Object.assign(properties, { attachedDisks: [] })
+      else dataAttachment(vm, field).source += '-replacement'
       const logs: string[] = []
       let reads = 0
-      let registrations = 0
+      const rendered: Checkpoint[] = []
+      let message: string | undefined
       const result = await pulumiDeploy({
         components, intent: 'deploy', config, scope, identity, state: { bucket: 'test-state' },
         stageEnvironment: { RUNNERS: '2', PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: line => logs.push(line),
-        programWith: () => async () => { registrations++; return {} },
+        lookupPolicyRevision: () => 'fixture-revision',
+        programWith: input => async () => {
+          rendered.push(runnerState(2, false, { ...input, prior: current }))
+          return {}
+        },
         createStackWith: async ({ program }) => ({
           exportStack: async () => ({ deployment: { resources: reads++ ? current : before } }),
-          up: async () => { await program() },
-          setAllConfig: async () => {}, info: async () => undefined,
+          up: async options => { await program(); message = options.message },
+          setAllConfig: async () => {}, info: async () => ({ message, result: 'succeeded' }),
           preview: async () => assert.fail(), refresh: async () => assert.fail(), destroy: async () => assert.fail(),
         }),
       })
-      assert.equal(registrations, 0)
-      assert.equal(result, 1)
+      if (change === 'removed') {
+        assert.equal(result, 0, logs.join('\n'))
+        const boot = rendered.at(-1)
+        assert.ok(boot, 'Expected a rendered boot checkpoint')
+        const kept = resourceNamed(boot, vm.name)
+        assert.equal(startupMetadata(kept)['startup-script'], startupMetadata(vm)['startup-script'])
+        assert.ok(kept.dependencies?.includes(resourceNamed(boot, 'RunnerArtifactsRead').urn))
+        assert.match(startupMetadata(resourceNamed(boot, 'Runner'))['startup-script'], /RUNNER_TAG=/)
+        assert.match(logs.join('\n'), /warning.*Runner-runner-2/i)
+      } else {
+        assert.equal(rendered.length, 0)
+        assert.equal(result, 1)
+      }
       assert.match(logs.join('\n'), /Runner-runner-2.*boxlite-data/)
+      assert.ok(logs.join('\n').includes(field + '.attachedDisks'))
     })
   }
 }
+
+test('a combined preview retains the root disk boot script when both attachment lists are missing', async () => {
+  const resources = runnerState(1, true)
+  const vm = resourceNamed(resources, 'Runner')
+  const metadata = startupMetadata(vm)
+  const original = metadata['startup-script']
+  Reflect.deleteProperty(metadata, 'startup-script')
+  assert.ok(vm.inputs && vm.outputs)
+  vm.inputs.metadataStartupScript = protectedValue(original)
+  delete vm.inputs.attachedDisks
+  vm.outputs.attachedDisks = []
+  const logs: string[] = []
+  let planned: Checkpoint = []
+  const code = await pulumiDeploy({
+    components: 'api+runner', intent: 'diff', config, scope, identity, state: { bucket: 'fixture' },
+    stageEnvironment: { PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: line => logs.push(line),
+    programWith: input => async () => {
+      planned = runnerState(1, false, { ...input, prior: resources })
+      return {}
+    },
+    createStackWith: async ({ program }) => ({
+      exportStack: async () => ({ deployment: { resources } }), setAllConfig: async () => {}, info: async () => undefined,
+      preview: async () => { await program() },
+      up: async () => assert.fail(), refresh: async () => assert.fail(), destroy: async () => assert.fail(),
+    }),
+  })
+  assert.equal(code, 0, logs.join('\n'))
+  assert.match(logs.join('\n'), /warning.*Runner.*boxlite-data/i)
+  assert.doesNotMatch(logs.join('\n'), /publish the candidate startup script/)
+  assert.equal(startupMetadata(resourceNamed(planned, vm.name))['startup-script'], original)
+  assert.ok(resourceNamed(planned, vm.name).dependencies?.includes(resourceNamed(planned, 'RunnerArtifactsRead').urn))
+})
 
 test('missing, deleted and foreign-stack workloads never become empty or full target sets', () => {
   for (const resources of [
@@ -387,9 +469,14 @@ for (const components of ['api', 'runner', 'api+runner'] as const) {
       const calls: { method: string; options: any }[] = []
       const logs: string[] = []
       const runners = runnerState(1)
-      const disk = dataAttachment(resourceNamed(runners, 'Runner'))
+      const vm = resourceNamed(runners, 'Runner')
+      const disk = dataAttachment(vm, intent === 'diff' ? 'inputs' : 'outputs')
       if (components === 'api') disk.source += '-replacement'
       else disk.source = `https://${intent === 'diff' ? 'www' : 'compute'}.googleapis.com/compute/v1/${disk.source}`
+      const field = intent === 'diff' ? 'inputs' : 'outputs'
+      const record = vm[field]
+      assert.ok(record)
+      Object.assign(record, { attachedDisks: protectedValue([dataAttachment(vm, field)]) })
       const resources = [...apiState(), ...runners]
       const result = await run({
         argv: ['--stage', stage, '--components', components, ...(intent === 'diff' ? ['--diff'] : [])],
@@ -405,6 +492,7 @@ for (const components of ['api', 'runner', 'api+runner'] as const) {
             identity,
             backend: {} as any,
             stateBucket: async () => 'test-state',
+            ...(intent === 'deploy' && components !== 'api' ? { stageAgents: () => true } : {}),
             createStackWith: async (input) => {
               assert.equal(input.selectOnly, components === 'api+runner' ? undefined : true)
               return {
@@ -469,14 +557,13 @@ test('API updates require a consistent installed Runner across all fleet zones',
   const released = runnerState(3, false, { runnerZones })
   const fleet = (resource: DeployedResource) => resource.urn.endsWith('::RunnerBinaryFleet-' + b)
   const grant = (resource: DeployedResource) => resource.urn.endsWith('::RunnerArtifactsRead')
-  const retainedGrant = [...released, ...previous.filter(grant)]
   const conflicts = [
     previous.filter(resource => !fleet(resource)),
     [...previous.filter(resource => !fleet(resource)), ...released.filter(fleet)],
     previous.map(resource => fleet(resource) ? { ...resource, inputs: { ...resource.inputs, description: 'unknown' } } : resource),
     previous.filter(resource => !grant(resource)),
   ]
-  for (const records of [previous, retainedGrant, ...conflicts]) {
+  for (const records of [previous, released, ...conflicts]) {
     let selected: ProgramInput['installedRunner']
     let reads = 0
     const logs: string[] = []
@@ -485,7 +572,7 @@ test('API updates require a consistent installed Runner across all fleet zones',
       stageEnvironment: { RUNNERS: '3', PULUMI_CONFIG_PASSPHRASE: 'test' },
       log: line => logs.push(line),
       programWith: ({ installedRunner }) => async () => {
-        assert.ok(records === previous || records === retainedGrant, 'workload program ran with ambiguous Runner state')
+        assert.ok(records === previous || records === released, 'workload program ran with ambiguous Runner state')
         selected = installedRunner
         return {}
       },
@@ -495,13 +582,167 @@ test('API updates require a consistent installed Runner across all fleet zones',
         setAllConfig: async () => {}, up: program, preview: program, destroy: program, refresh: program,
       }),
     })
-    if (records === previous || records === retainedGrant) {
+    if (records === previous || records === released) {
       assert.equal(result, 0, logs.join('\n'))
       assert.deepEqual(selected, records === previous ? { kind: 'build', version: '1.2.3', ref: 'a'.repeat(40) } : { kind: 'release', version: '1.2.3' })
     } else {
       assert.equal(result, 1)
       assert.match(logs.join('\n'), /--components api\+runner/)
     }
+  }
+})
+
+function checkpointOutputs(resources: Checkpoint, name: string) {
+  const { outputs } = resourceNamed(resources, name)
+  assert.ok(outputs, `Missing checkpoint outputs for ${name}`)
+  return outputs
+}
+
+function apiPromotion() {
+  const runner = { ...runnerPins, tag: 'v1.2.3', sha: 'a'.repeat(40) }
+  const pins = { tag: 'v1.2.4', sha: 'b'.repeat(40), images: allImages, runner }
+  const stageEnvironment = { RUNNERS: '2', PULUMI_CONFIG_PASSPHRASE: 'test', BOXLITE_RELEASE_DIGESTS: JSON.stringify(pins) }
+  const installed = resolveRunnerBinary({ environment: { ...stageEnvironment, VERSION: runner.tag }, configRoot: config.root })
+  const a = region + '-a', b = region + '-b'
+  const runnerZones = new Map([['Runner', a], ['Runner-runner-2', b]])
+  const resources = runnerState(2, false, { installed, runnerZones })
+  const hosts = resources.filter(r => r.type.endsWith('/instance:Instance')).map(({ inputs, outputs }, index) => {
+    assert.ok(outputs?.name && inputs?.zone && inputs.labels, 'Expected a named Runner with a zone and labels')
+    const id = String(100 + index)
+    outputs.instanceId = id
+    return { id, name: outputs.name, labels: { ...inputs.labels }, zone: inputs.zone, status: 'RUNNING' }
+  })
+  const assignments = resources.filter(r => r.type.endsWith('/osPolicyAssignment:OsPolicyAssignment')).map(({ inputs, outputs }) => {
+    assert.ok(outputs?.name && outputs.revisionId && inputs?.instanceFilter, 'Expected a scoped Runner policy revision')
+    return { ...structuredClone(inputs), name: outputs.name, revisionId: outputs.revisionId }
+  })
+  const [canary, peer] = hosts
+  const [canaryPolicy, fleetPolicy] = assignments
+  assert.ok(canary && peer && canaryPolicy && fleetPolicy, 'Expected two Runner hosts and two policies')
+  const events: string[] = []
+  const logs: string[] = []
+  const state = { resources, hosts, assignments, events, logs, pins, afterConfig() {}, afterFleetReport() {},
+    canaryTime: Date.now(), canaryState: 'COMPLIANT' }
+  const runGcloud = (command: string, args: string[]) => {
+    assert.equal(command, 'gcloud')
+    const ok = (value: unknown) => ({ ok: true, status: 0, stderr: '', stdout: typeof value === 'string' ? value : JSON.stringify(value) })
+    if (args[1] === 'instances') return ok(hosts)
+    if (args[1] === 'regions') return ok({ zones: [a, b] })
+    const zone = args.find(arg => arg.startsWith('--location='))?.slice('--location='.length)
+    assert.ok(zone, 'Missing policy location')
+    const local = assignments.filter(policy => policy.location === zone)
+    if (args[3] === 'list') return ok(local.map(({ name }) => ({ name })))
+    const policy = local.find(p => p.name === args[4])
+    assert.ok(policy, `Missing policy ${args[4]} in ${zone}`)
+    if (args[2] === 'os-policy-assignments') return ok(args.includes('--format=json') ? policy : policy.revisionId)
+    assert.equal(args[2], 'os-policy-assignment-reports')
+    const isCanary = zone === a
+    if (!isCanary) state.afterFleetReport()
+    return ok({ osPolicyAssignment: '/' + policy.name + '@' + policy.revisionId,
+      updateTime: new Date(isCanary ? state.canaryTime : Date.now()).toISOString(),
+      osPolicyCompliances: [{ osPolicyId: 'runner-enrolled-binary', complianceState: isCanary ? state.canaryState : 'COMPLIANT' }] })
+  }
+  const deploy = () => pulumiDeploy({
+    components: 'api', intent: 'deploy', config, scope, identity, state: { bucket: 'test-state' },
+    stageEnvironment: { ...stageEnvironment, BOXLITE_RELEASE_DIGESTS: JSON.stringify(pins) },
+    log: line => logs.push(line), runGcloud,
+    lookupPolicyRevision: (name, location) => assignments.find(p => p.name === name && p.location === location)?.revisionId ?? '',
+    waitForCompliance: request => {
+      assert.deepEqual(request.release, { tag: runner.tag, pins: { ...runnerPins, sha: runner.sha } })
+      assert.equal(request.targets.length, 1)
+      const result = waitForPolicyCompliance({ ...request, run: runGcloud, sleep() {}, deadlineSeconds: 30 })
+      events.push('verified')
+      return result
+    },
+    programWith: ({ installedRunner }) => async () => {
+      events.push('apply')
+      assert.deepEqual(installedRunner, { kind: 'release', version: '1.2.3' })
+      return {}
+    },
+    createStackWith: async ({ program }) => ({
+      exportStack: async () => ({ deployment: { resources: [...apiState(), ...state.resources] } }),
+      info: async () => undefined,
+      setAllConfig: async () => { events.push('config'); state.afterConfig() },
+      up: program, preview: program, destroy: program, refresh: program,
+    }),
+  })
+  return { state, deploy, canary, peer, canaryPolicy, fleetPolicy }
+}
+
+test('scoped API promotion verifies the released fleet before Pulumi writes', async () => {
+  const { state, deploy } = apiPromotion()
+  state.pins.runner.tag = 'v1.2.4'
+  await assert.rejects(deploy(), /Invalid release candidate pins/)
+  state.pins.runner.tag = 'v1.2.3'
+  assert.equal(await deploy(), 0, state.logs.join('\n'))
+  assert.deepEqual(state.events, ['verified', 'verified', 'config', 'apply'])
+})
+
+test('promotion reconciles live GCE hosts and assignments with the checkpoint before configuration', async t => {
+  for (const change of ['extra host', 'missing host', 'new instance', 'wrong label', 'wrong zone', 'missing policy', 'orphan policy', 'filter', 'live revision']) {
+    await t.test(change, async () => {
+      const { state, deploy, canary, peer, canaryPolicy, fleetPolicy } = apiPromotion()
+      const { hosts, assignments, events } = state
+      switch (change) {
+        case 'extra host': hosts.push({ ...canary, name: canary.name + '-extra' }); break
+        case 'missing host': hosts.pop(); break
+        case 'new instance': canary.id = '999'; break
+        case 'wrong label': canary.labels['boxlite-runner'] = 'other'; break
+        case 'wrong zone': peer.zone = canary.zone; break
+        case 'missing policy': assignments.pop(); break
+        case 'orphan policy': assignments.push({ ...fleetPolicy, location: canary.zone }); break
+        case 'filter': canaryPolicy.instanceFilter = { ...canaryPolicy.instanceFilter, all: true }; break
+        case 'live revision': canaryPolicy.revisionId = 'outside'; break
+      }
+      await assert.rejects(deploy(), /fleet|assignments?|revision|policy|digests/i)
+      assert.deepEqual(events, [])
+    })
+  }
+})
+
+test('the last batch cannot mask a changed canary report', async t => {
+  for (const change of ['stale', 'noncompliant']) await t.test(change, async () => {
+    const { state, deploy } = apiPromotion()
+    state.afterFleetReport = () => {
+      if (change === 'stale') state.canaryTime -= 91 * 60_000
+      else state.canaryState = 'NON_COMPLIANT'
+    }
+    await assert.rejects(deploy(), /compliant|stale|expired/i)
+    assert.ok(!state.events.includes('config'))
+  })
+})
+
+test('the API program checks the same release, hosts and policy revisions again', async t => {
+  for (const change of ['different release', 'changed checkpoint and live revision', 'live revision', 'extra host', 'replaced host', 'new zone']) {
+    await t.test(change, async () => {
+      const { state, deploy, canary, peer, canaryPolicy, fleetPolicy } = apiPromotion()
+      state.afterConfig = () => {
+        const { hosts, resources } = state
+        if (change === 'different release') {
+          for (const policy of resources.filter(r => r.name.startsWith('RunnerBinary'))) {
+            assert.ok(policy.inputs)
+            policy.inputs.description = 'BoxLite runner binary 1.2.4'
+          }
+        } else if (change === 'extra host') hosts.push({ ...canary, name: canary.name + '-extra' })
+        else if (change === 'replaced host') {
+          canary.id = '999'
+          checkpointOutputs(resources, 'Runner').instanceId = canary.id
+        } else if (change === 'new zone') {
+          const next = canary.zone
+          peer.zone = next
+          fleetPolicy.location = next
+          state.resources = runnerState(2, false, { runnerZones: new Map([['Runner', next], ['Runner-runner-2', next]]) })
+          checkpointOutputs(state.resources, 'Runner').instanceId = canary.id
+          checkpointOutputs(state.resources, 'Runner-runner-2').instanceId = peer.id
+        } else {
+          canaryPolicy.revisionId = 'changed'
+          if (change !== 'live revision') checkpointOutputs(resources, 'RunnerBinary').revisionId = 'changed'
+        }
+      }
+      assert.equal(await deploy(), 1, state.logs.join('\n'))
+      assert.deepEqual(state.events, ['verified', 'verified', 'config'])
+      assert.match(state.logs.join('\n'), /revision|fleet|changed|Invalid release candidate pins/i)
+    })
   }
 })
 
@@ -953,9 +1194,7 @@ test('adoption preserves each old boot script and keeps the grant through boot p
     if (!r.type.endsWith(':Instance')) return r
     const inputs = r.inputs as any
     const { ['startup-script']: boot, ...metadata } = inputs.metadata
-    return { ...r, inputs: { ...inputs, metadata, metadataStartupScript: {
-      '4dabf18193072939515e22adb298388d': '1b47061264138c4ac30d75fd1eb44270', plaintext: JSON.stringify(boot),
-    } } }
+    return { ...r, inputs: { ...inputs, metadata, metadataStartupScript: protectedValue(boot) } }
   })
   const policy = runnerState(2, false, { prior: legacy, phase: 'policy' })
   assert.ok(policy.some(r => r.name === 'RunnerArtifactsRead'), 'old VM scripts still require their read grant')
@@ -976,13 +1215,22 @@ test('API-only retains the grant edges of VMs awaiting new boot metadata', () =>
   const old = runnerState(2, true)
   const release = runnerState(2)
   const mixed = release.map(r => r.name === 'Runner' ? resourceNamed(old, r.name) : r)
-  mixed.push(resourceNamed(old, 'RunnerArtifactsRead'))
   const api = runnerState(2, false, { prior: mixed, phase: 'api' })
   assert.ok(api.some(r => r.name === 'RunnerArtifactsRead'), 'API evaluation dropped an existing VM prerequisite')
   for (const r of api.filter(r => r.type.endsWith(':Instance') || r.type.endsWith(':OsPolicyAssignment'))) {
-    assert.equal(r.options.dependsOn.some((dep: any) => dep.urn.endsWith('::RunnerArtifactsRead')), r.name === 'Runner')
+    assert.equal(r.options.dependsOn.some((dep: any) => dep.urn.endsWith('::RunnerArtifactsRead')), r.name === 'Runner' || r.type.endsWith(':OsPolicyAssignment'))
   }
 })
+
+// Model a checkpoint from a release without agent policies for the grant retirement tests.
+function legacyRelease(resources: Checkpoint, keepGrant: boolean) {
+  for (const policy of resources.filter(r => r.type.endsWith(':OsPolicyAssignment'))) {
+    const inputs = policy.inputs as any
+    inputs.osPolicies = inputs.osPolicies.filter((p: { id: string }) => !['runner-opencode', 'runner-codex'].includes(p.id))
+    policy.dependencies = policy.dependencies?.filter(urn => !urn.endsWith('::RunnerArtifactsRead'))
+  }
+  return keepGrant ? resources : resources.filter(r => r.name !== 'RunnerArtifactsRead')
+}
 
 function reportStartup(checkpoint: () => Checkpoint, hosts: string[], blocked = false) {
   return {
@@ -1034,7 +1282,7 @@ test('Runner publication retries failures from recorded state and refuses an int
       stageEnvironment: { RUNNERS: '2', PULUMI_CONFIG_PASSPHRASE: 'fixture' }, log: () => {},
       programWith: ({ phase, readResources }) => async () => {
         assert.ok(readResources)
-        desired = runnerState(2, false, { prior: await readResources(), phase })
+        desired = legacyRelease(runnerState(2, false, { prior: await readResources(), phase }), phase !== 'retire-grant')
         if (phase === 'confirm-startup' && error !== 'reuse') {
           for (const policy of desired) if (policy.outputs) policy.outputs.revisionId = 'post-boot'
         }
@@ -1153,7 +1401,7 @@ test('an out-of-band OS Config revision change stops boot publication', async ()
   assert.equal(result, 1)
 })
 
-test('combined rollout keeps existing boot inputs through a failed canary and gives new VMs the candidate', async () => {
+for (const managed of [true, false]) test(`combined rollout preserves boot inputs across a failed canary (managed agents: ${managed})`, async () => {
   const initial = runnerState(2, true)
   const boot = (resources: Checkpoint, name: string) => startupMetadata(resourceNamed(resources, name))['startup-script']
   let checkpoint = initial
@@ -1171,6 +1419,7 @@ test('combined rollout keeps existing boot inputs through a failed canary and gi
       assert.ok(phase)
       phases.push(phase)
       attempted = runnerState(3, false, { phase, prior: checkpoint })
+      if (!managed) attempted = legacyRelease(attempted, phase !== 'retire-grant')
       if (phase === 'confirm-startup') {
         for (const policy of attempted) if (policy.outputs) policy.outputs.revisionId = 'post-boot'
       }
@@ -1196,6 +1445,16 @@ test('combined rollout keeps existing boot inputs through a failed canary and gi
   assert.ok(attempted.some(r => r.name === 'RunnerArtifactsRead'))
 
   failCanary = false
+  if (managed) {
+    assert.equal(await deploy(), 0)
+    assert.deepEqual(phases, ['full-policy', 'full-policy', 'boot'])
+    const grant = resourceNamed(checkpoint, 'RunnerArtifactsRead').urn
+    for (const policy of checkpoint.filter(r => r.type.endsWith(':OsPolicyAssignment'))) {
+      assert.ok(policy.dependencies?.includes(grant))
+    }
+    for (const name of ['Runner', 'Runner-runner-2', 'Runner-runner-3']) assert.match(boot(checkpoint, name), /RUNNER_TAG=/)
+    return
+  }
   assert.equal(await deploy(), 1, 'a stale startup report must block grant retirement')
   assert.ok(checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
   assert.deepEqual(phases, ['full-policy', 'full-policy', 'boot', 'confirm-startup'])
@@ -1346,7 +1605,8 @@ async function manualRollout(t: TestContext, { from = 'build', rollback, fault, 
   const pinned = from === 'pinned' ? resolveRunnerBinary({ configRoot: config.root, environment: {
     VERSION: '1.2.3', BOXLITE_RELEASE_DIGESTS: JSON.stringify({ tag: 'v1.2.3', sha: 'c'.repeat(40), runner: runnerPins }),
   } }) : undefined
-  const initial = runnerState(2, from === 'build', { installed: pinned, runnerEnv: publishedEnv })
+  const deployed = runnerState(2, from === 'build', { installed: pinned, runnerEnv: publishedEnv })
+  const initial = from === 'build' ? deployed : legacyRelease(deployed, false)
   const initialVMs = initial.filter(r => r.type.endsWith(':Instance'))
   for (const vm of initialVMs) {
     const metadata = startupMetadata(vm)
@@ -1528,3 +1788,61 @@ for (const [fault, reason, written] of [
     assert.ok(checkpoint.some(r => r.name === 'RunnerArtifactsRead'))
   })
 }
+
+test('manual HTTPS retirement follows retained policies even on managed stages', () => {
+  for (const targetStage of ['dev', 'prod', 'stage', 'preview']) {
+    const prior = runnerState(1, true, { targetStage })
+    for (const needsAgentGrant of [false, true]) {
+      const manualBoot = { scripts: new Map<string, string>(), needsAgentGrant }
+      const desired = runnerState(1, false, { prior, targetStage, manualBoot, phase: 'retire-grant' })
+      assert.equal(desired.some(r => r.name === 'RunnerArtifactsRead'), needsAgentGrant)
+    }
+  }
+})
+
+test('API rollout checks the public Agents switch even when release E2E is skipped', async (t) => {
+  let deployed = false
+  let served = false
+  const urls: string[] = []
+  t.mock.method(globalThis, 'setTimeout', (resolve: () => void) => resolve())
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    assert.ok(deployed)
+    urls.push(url)
+    return Response.json({ agentsConsoleEnabled: served })
+  })
+  const deploy = (flag: string | undefined, args: string[] = [], code = 0) =>
+    run({
+      argv: ['--stage', stage, ...args],
+      environment,
+      cwd,
+      checkLogin: async () => 0,
+      log: () => {},
+      fetchEnv: async () => ({
+        source: 'fixture',
+        values: { STACK_DOMAIN: 'example.org', ...(flag && { AGENTS_CONSOLE_ENABLED: flag }) },
+      }),
+      targetWith: async () => ({
+        cloud: 'gcp',
+        engine: 'pulumi',
+        backend: {} as any,
+        environmentGroups: () => ['api'],
+        run: async () => {
+          deployed = true
+          return code
+        },
+      }),
+    })
+  await assert.rejects(deploy('true'), /agentsConsoleEnabled.*true.*false/)
+  assert.ok(urls.length > 0)
+  assert.ok(urls.every((url) => url === 'https://api.example.org/api/config'))
+  urls.length = 0
+  assert.equal(await deploy(undefined), 0)
+  assert.equal(await deploy('true', ['--diff']), 0)
+  assert.equal(await deploy('true', ['--components', 'runner']), 0)
+  assert.equal(await deploy('true', [], 1), 1)
+  assert.equal(urls.length, 0)
+  assert.equal(await deploy('false'), 0)
+  served = true
+  assert.equal(await deploy('true', ['--components', 'api']), 0)
+  assert.equal(urls.length, 2)
+})

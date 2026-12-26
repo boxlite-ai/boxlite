@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::io::Write;
 use std::path::PathBuf;
 
-use boxlite::{BoxliteError, MountInfo, MountOptions, experimental::ExperimentalFeature};
+use boxlite::{BoxliteError, MountInfo, MountOptions};
 use clap::{Args, Subcommand, ValueEnum};
 use tabled::Tabled;
 
@@ -174,9 +174,6 @@ enum Operation {
 }
 
 pub async fn execute(args: MountArgs, global: &GlobalFlags) -> anyhow::Result<()> {
-    global
-        .experimental_features()
-        .require(ExperimentalFeature::NativeVmm)?;
     let (box_id, operation) = match args.command {
         MountCommand::Add {
             box_id,
@@ -345,7 +342,7 @@ mod tests {
     fn mount_add_refuses_a_sub_path_for_a_host_directory_before_resolving_the_box() {
         let cli = crate::ssh_cloud_fixture::cli_executable();
         Command::new(&cli)
-            .env("BOXLITE_EXPERIMENTAL", "native-vmm")
+            .env_remove("BOXLITE_EXPERIMENTAL")
             .args([
                 "--url",
                 "http://127.0.0.1:1",
@@ -369,36 +366,21 @@ mod tests {
     }
 
     #[test]
-    fn runtime_mount_command_is_hidden_until_opted_in() {
+    fn runtime_mount_command_is_visible_in_help_and_completions() {
         let cli = crate::ssh_cloud_fixture::cli_executable();
         Command::new(&cli)
             .env_remove("BOXLITE_EXPERIMENTAL")
             .arg("--help")
             .assert()
             .success()
-            .stdout(contains("runtime directory mounts").not());
-        Command::new(&cli)
-            .env_remove("BOXLITE_EXPERIMENTAL")
-            .args(["mount", "ls", "box"])
-            .assert()
-            .failure()
-            .stderr(contains("BOXLITE_EXPERIMENTAL=native-vmm"));
-        Command::new(&cli)
-            .env("BOXLITE_EXPERIMENTAL", "native-vmm")
-            .arg("--help")
-            .assert()
-            .success()
             .stdout(contains("runtime directory mounts"));
-        for (features, visible) in [(None, false), (Some("native-vmm"), true)] {
-            let mut command = Command::new(&cli);
-            match features {
-                Some(value) => command.env("BOXLITE_EXPERIMENTAL", value),
-                None => command.env_remove("BOXLITE_EXPERIMENTAL"),
-            };
-            let output = command.args(["completion", "bash"]).output().unwrap();
-            assert!(output.status.success());
-            let completion = String::from_utf8(output.stdout).unwrap();
-            assert_eq!(completion.contains("boxlite,mount)"), visible);
-        }
+        let output = Command::new(&cli)
+            .env_remove("BOXLITE_EXPERIMENTAL")
+            .args(["completion", "bash"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let completion = String::from_utf8(output.stdout).unwrap();
+        assert!(completion.contains("boxlite,mount)"));
     }
 }

@@ -76,6 +76,25 @@ impl Sandbox for CompositeSandbox {
         }
     }
 
+    fn try_apply(
+        &self,
+        ctx: &SandboxContext,
+        cmd: &mut Command,
+        require_cgroup: bool,
+    ) -> BoxliteResult<()> {
+        if !require_cgroup {
+            self.apply(ctx, cmd);
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if self.bwrap_only && self.is_available() {
+            return self.sandboxes[0].try_apply(ctx, cmd, true);
+        }
+        Err(boxlite_shared::errors::BoxliteError::Unsupported(
+            crate::jailer::JAILED_RESTORE_UNSUPPORTED.into(),
+        ))
+    }
+
     fn name(&self) -> &'static str {
         self.name
     }
@@ -117,9 +136,20 @@ impl CompositeSandbox {
         super::BwrapSandbox::new().wrap_command(ctx, cmd);
     }
 
-    pub(crate) async fn setup_async(&self, ctx: &SandboxContext<'_>) -> BoxliteResult<()> {
+    pub(crate) async fn setup_async(
+        &self,
+        ctx: &SandboxContext<'_>,
+        require_cgroup: bool,
+    ) -> BoxliteResult<()> {
         if self.bwrap_only {
-            return super::BwrapSandbox::new().setup_async(ctx).await;
+            return super::BwrapSandbox::new()
+                .setup_async(ctx, require_cgroup)
+                .await;
+        }
+        if require_cgroup {
+            return Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                crate::jailer::JAILED_RESTORE_UNSUPPORTED.into(),
+            ));
         }
         self.setup(ctx)
     }

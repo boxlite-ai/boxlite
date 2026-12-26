@@ -24,6 +24,7 @@ import (
 	"github.com/boxlite-ai/runner/cmd/runner/config"
 	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"github.com/boxlite-ai/runner/pkg/validutil"
+	"github.com/containerd/errdefs"
 )
 
 const volumeMountPrefix = "boxlite-volume-"
@@ -327,10 +328,7 @@ func (c *Client) filestoreVolumeMount(ctx context.Context, boxID string, vol dto
 		}
 	} else if os.IsNotExist(err) {
 		if vol.ReadOnly {
-			return volumeMount{}, fmt.Errorf(
-				"VOLUME_SUBPATH_NOT_FOUND: read-only filestore volume root %s does not exist",
-				dataDir,
-			)
+			return volumeMount{}, errdefs.ErrInvalidArgument.WithMessage("VOLUME_SUBPATH_NOT_FOUND: read-only filestore volume root does not exist")
 		}
 	} else {
 		return volumeMount{}, fmt.Errorf(
@@ -557,6 +555,21 @@ func validateVolumeDTOShape(vol dto.VolumeDTO) error {
 		return fmt.Errorf("invalid filestore instance %q: must match %s", vol.Filestore.Instance, filestoreInstanceNamePattern)
 	}
 	return validateFilestoreTarget(vol.Filestore)
+}
+
+// Guest resolution runs at start, after the volume root has been mounted.
+// Translate only managed subpath failures, not missing images or Boxes.
+func classifyMountStartError(err error) error {
+	var sdkErr *boxlite.Error
+	if errors.As(err, &sdkErr) && strings.Contains(sdkErr.Message, "resolve managed volume sub_path:") {
+		if boxlite.IsNotFound(err) && strings.Contains(sdkErr.Message, "VOLUME_SUBPATH_NOT_FOUND:") {
+			return errdefs.ErrInvalidArgument.WithMessage("VOLUME_SUBPATH_NOT_FOUND: volume subpath does not exist")
+		}
+		if boxlite.IsInvalidArgument(err) && strings.Contains(sdkErr.Message, "VOLUME_SUBPATH_INVALID:") {
+			return errdefs.ErrInvalidArgument.WithMessage("VOLUME_SUBPATH_INVALID: invalid volume subpath")
+		}
+	}
+	return err
 }
 
 func validateCloudSubPath(subPath string) error {

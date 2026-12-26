@@ -3,8 +3,7 @@
 //!
 //! SQLite holds the declarations a box boots with and the last committed
 //! progress of its current VM. A running change also coordinates a shim export
-//! with a guest mount. Mount operations require the `native-vmm` experimental
-//! feature.
+//! with a guest mount.
 //!
 //! Only the native engine changes mounts; other builds carry the public types.
 #![cfg_attr(
@@ -175,6 +174,22 @@ impl MountHandle {
     /// mount lazily, preserving open descriptors. A missing target returns `NotFound`.
     pub async fn remove(&self, target: impl AsRef<Path>) -> BoxliteResult<()> {
         self.backend.mount_remove(target.as_ref()).await
+    }
+
+    /// Return only the two mount fields that a local disk export would write.
+    /// Runtime mount listing omits archive format details and requires native VMM.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub async fn runner_export_mounts(&self) -> BoxliteResult<serde_json::Value> {
+        let local = Arc::clone(&self.backend)
+            .as_any_arc()
+            .downcast::<super::box_impl::BoxImpl>()
+            .map_err(|_| BoxliteError::Unsupported("export mounts require a local box".into()))?;
+        let options = local.options_for_copy().await?;
+        Ok(serde_json::json!({
+            "volumes": options.volumes,
+            "mounts": options.mounts,
+        }))
     }
 
     /// Read effective declarations and current delivery progress from the store.

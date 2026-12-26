@@ -3,12 +3,15 @@
 ## User flow
 
 An account that still needs setup stays outside the Console navigation until its
-next destination is known. Sign-in, sign-out recovery, verification, account confirmation, organization
-preparation, and retry share AccountEntryLayout: the same header, left-aligned heading and top spacing.
-Registration uses a 560px outer container; single-step authentication uses the
-compact variant with a 360px inner content width. Authentication shows only the brand, title, description and primary action.
+next destination is known. Fresh visits open hosted sign-in directly.
+
+Back and Cancel return to the homepage. A sign-in failure shows the
+[recovery card](../../README.md#sign-in-to-boxlite) with Scout above the heading and account actions.
+
+Sign-out recovery, verification, account confirmation and organization selection share the header and left-aligned heading in `AccountEntryLayout`.
+Registration uses a 560px outer container.
 Registration retains its setup caption, Account setup label and another-account footer.
-Session checks and authentication errors stay inside this shell. Returning users
+Session checks show the Console loader. Returning users
 do not repeat registration consent. Existing accounts
 enter Boxes; explicit resource links retain their destination and admit the Console
 for later navigation within the same user and organization. Entry matching follows
@@ -71,4 +74,4 @@ use case is not treated as proof that every onboarding step is complete.
 
 The login organization chooser uses the compact account entry shell and the same `OrganizationChoices` rows as the Dashboard organization switcher. Both show organization name, full ID and default marker with identical row density and feedback; the entry header retains the signed-in email.
 
-The short signed-out form is vertically centered below the header, with a small upward optical adjustment on larger screens. Registration remains top-aligned; short viewports can scroll naturally.
+The sign-in error card is centered in the viewport. Registration remains top-aligned. Short viewports can scroll naturally.

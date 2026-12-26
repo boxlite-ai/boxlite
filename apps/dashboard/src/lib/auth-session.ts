@@ -3,14 +3,67 @@
  * Modified by BoxLite AI, 2025-2026
  * SPDX-License-Identifier: AGPL-3.0
  */
+import type { AuthContextProps } from 'react-oidc-context'
 import { clearSignupSource } from './signup-attribution'
+import { clearWebsiteHubspotVisitor } from './website-visitor'
 import { RoutePath } from '@/enums/RoutePath'
 import { CI_CALLBACK_PATH, clearCiConnectSession } from './ci-connect'
 import { ORGANIZATION_SESSION_KEY } from './organization-session'
 import { clearPendingPlanUpgrade } from './pending-plan-upgrade'
 
 const SIGN_IN_INTENT_KEY = 'boxlite-just-logged-out'
+const HOSTED_CONSOLE = 'https://app.boxlite.ai'
+const HOMEPAGE = 'https://boxlite.ai/'
+const LOGOUT_STATE = 'return-to-homepage'
 type SignInIntent = { signedOut: boolean; returnTo: string }
+
+export function logoutRequest(idToken?: string) {
+  return {
+    id_token_hint: idToken,
+    ...(window.location.origin === HOSTED_CONSOLE ? { state: LOGOUT_STATE } : {}),
+  }
+}
+
+// The provider initializes the user before it finishes validating a logout return.
+export function isLogoutReturn(): boolean {
+  const { origin, pathname, search } = window.location
+  if (origin !== HOSTED_CONSOLE || pathname !== RoutePath.LANDING || !getSignInIntent()?.signedOut) return false
+  const params = new URLSearchParams(search)
+  return !window.location.hash && params.size === 1 && Boolean(params.get('state'))
+}
+
+export function finishLogout(response?: { userState: unknown }) {
+  if (!isLogoutReturn() || response?.userState !== LOGOUT_STATE) throw new Error('Unexpected sign-out response')
+  window.location.replace(HOMEPAGE)
+}
+
+export function leaveSignIn() {
+  try {
+    // Cancelling abandons the destination, not the requirement to authenticate again.
+    if (readSignInIntent()?.signedOut) prepareSignIn(RoutePath.DASHBOARD)
+    else sessionStorage.removeItem(SIGN_IN_INTENT_KEY)
+  } catch {
+    // The browser can revoke storage access while the provider is open.
+  }
+  window.location.replace(HOMEPAGE)
+}
+
+export async function openHostedSignIn(
+  redirect: AuthContextProps['signinRedirect'],
+  returnTo: string,
+  prompt?: 'login',
+) {
+  const previous = window.history.state
+  window.history.replaceState({ ...previous, boxliteSignIn: true }, '')
+  // The wrapper returns null on failure. A rejected request also leaves the user here.
+  let result: unknown = null
+  try {
+    result = await redirect({ ...(prompt && { prompt }), state: { returnTo } })
+    return result
+  } finally {
+    if (result === null) window.history.replaceState(previous, '')
+  }
+}
 
 export function safeReturnTo(value: unknown): string {
   if (
@@ -35,22 +88,32 @@ export function safeReturnTo(value: unknown): string {
   return RoutePath.DASHBOARD
 }
 
-// Reading never consumes intent: refresh, Back and StrictMode must remain manual.
+function readSignInIntent(): SignInIntent | null {
+  const raw = sessionStorage.getItem(SIGN_IN_INTENT_KEY)
+  if (!raw) return null
+  try {
+    const intent = JSON.parse(raw)
+    if (typeof intent?.signedOut === 'boolean') {
+      return { signedOut: intent.signedOut, returnTo: safeReturnTo(intent.returnTo) }
+    }
+  } catch {
+    // Treat damaged records like the original "1" marker and require provider login.
+  }
+  return { signedOut: true, returnTo: RoutePath.DASHBOARD }
+}
+
 export function getSignInIntent(): SignInIntent | null {
   try {
-    const raw = sessionStorage.getItem(SIGN_IN_INTENT_KEY)
-    if (!raw) return null
-    if (raw === '1') return { signedOut: true, returnTo: RoutePath.DASHBOARD }
-    const intent = JSON.parse(raw)
-    return { signedOut: intent.signedOut === true, returnTo: safeReturnTo(intent.returnTo) }
+    return readSignInIntent()
   } catch {
-    // A failed read must not authorize an automatic SSO redirect.
+    // Rendering can fall back to a safe path. Starting a request requires a successful read.
     return { signedOut: false, returnTo: RoutePath.DASHBOARD }
   }
 }
 
 export function markJustLoggedOut(returnTo?: unknown) {
   clearSignupSource()
+  clearWebsiteHubspotVisitor()
   clearPendingPlanUpgrade()
   sessionStorage.setItem(SIGN_IN_INTENT_KEY, JSON.stringify({ signedOut: true, returnTo: safeReturnTo(returnTo) }))
   sessionStorage.removeItem(ORGANIZATION_SESSION_KEY)
@@ -61,7 +124,7 @@ export function prepareSignIn(returnTo: unknown) {
   sessionStorage.setItem(
     SIGN_IN_INTENT_KEY,
     JSON.stringify({
-      signedOut: getSignInIntent()?.signedOut ?? false,
+      signedOut: readSignInIntent()?.signedOut ?? false,
       returnTo: safeReturnTo(returnTo),
     }),
   )

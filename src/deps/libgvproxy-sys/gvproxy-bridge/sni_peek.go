@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -52,6 +53,23 @@ func peekClientHelloSNI(br *bufio.Reader) string {
 	return sni
 }
 
+func inspectName(br *bufio.Reader, filter *AllowNetFilter) observedName {
+	first, err := br.Peek(1)
+	if err != nil {
+		return observedName{}
+	}
+	// Match the parser that stored the allowlist, including historical
+	// names such as api_internal.example. Both parsers reject IP literals.
+	normalize := outboundObservedName
+	if filter != nil && filter.policy == nil {
+		normalize = canonicalHostname
+	}
+	if first[0] == 0x16 {
+		return observedName{name: normalize(peekClientHelloSNI(br)), tls: true}
+	}
+	return observedName{name: normalize(peekHTTPHost(br))}
+}
+
 // peekHTTPHost extracts the Host header from an HTTP/1.x request
 // without consuming any bytes from br.
 // Returns "" if not HTTP or no Host header found.
@@ -60,7 +78,7 @@ func peekHTTPHost(br *bufio.Reader) string {
 	for peekSize := 1; peekSize <= maxPeek; peekSize++ {
 		b, err := br.Peek(peekSize)
 		// Use actual buffered amount if larger
-		if n := br.Buffered(); n > peekSize {
+		if n := min(br.Buffered(), maxPeek); n > peekSize {
 			b, _ = br.Peek(n)
 			peekSize = n
 		}
@@ -75,33 +93,22 @@ func peekHTTPHost(br *bufio.Reader) string {
 				if err != nil {
 					return ""
 				}
+				// Absolute-form and CONNECT can override Host with a different authority.
+				if req.URL.Host != "" || req.URL.IsAbs() || req.Method == http.MethodConnect {
+					return ""
+				}
 				host := req.Host
-				if h, _, err := net.SplitHostPort(host); err == nil {
+				if h, port, err := net.SplitHostPort(host); err == nil {
+					if p, err := strconv.ParseUint(port, 10, 16); err != nil || p == 0 {
+						return ""
+					}
 					host = h
 				}
 				return strings.ToLower(host)
 			}
 		}
 		if err != nil {
-			return extractHostFallback(b)
-		}
-	}
-	return ""
-}
-
-// extractHostFallback does a best-effort Host header extraction from partial data.
-func extractHostFallback(b []byte) string {
-	for _, prefix := range [][]byte{[]byte("\nHost:"), []byte("\nhost:")} {
-		if i := bytes.Index(b, prefix); i != -1 {
-			rest := b[i+len(prefix):]
-			if j := bytes.IndexByte(rest, '\n'); j != -1 {
-				rest = rest[:j]
-			}
-			host := strings.TrimSpace(string(rest))
-			if h, _, err := net.SplitHostPort(host); err == nil {
-				return strings.ToLower(h)
-			}
-			return strings.ToLower(host)
+			return ""
 		}
 	}
 	return ""

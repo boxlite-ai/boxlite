@@ -9,6 +9,7 @@ import { getRepositoryToken } from '@nestjs/typeorm'
 import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import { AddressInfo } from 'node:net'
+import { noAccountFacts } from '../../../test/no-account-facts'
 import { AnalyticsService } from '../../analytics/services/analytics.service'
 import { AnalyticsConsentService } from '../../analytics/services/analytics-consent.service'
 import { TypedConfigService } from '../../config/typed-config.service'
@@ -16,6 +17,7 @@ import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { subscribeBusinessEvents } from '../../common/utils/business-event.util'
 import { FeatureUsageController } from './feature-usage.controller'
 import { Box } from '../entities/box.entity'
+import { readPostHogRequest } from '../../../test/posthog-request'
 
 describe('authenticated Cloud feature usage ingestion', () => {
   const boxId = 'AbCdEf123456'
@@ -92,12 +94,10 @@ describe('authenticated Cloud feature usage ingestion', () => {
       firstBatchDelivered = resolve
     })
     const sink = createServer(async (request, response) => {
-      const chunks: Buffer[] = []
-      for await (const chunk of request) chunks.push(chunk)
-      const { batch } = JSON.parse(Buffer.concat(chunks).toString())
+      const { batch } = await readPostHogRequest(request)
       received.push(...batch.map((entry: { uuid: string }) => entry.uuid))
       if (received.length === 98) firstBatchDelivered()
-      response.writeHead(200).end('{"status":1}')
+      response.writeHead(200).end('{"results":{}}')
     })
     let consentChecks = 0
     let release!: () => void
@@ -122,6 +122,7 @@ describe('authenticated Cloud feature usage ingestion', () => {
             return true
           },
         } as AnalyticsConsentService,
+        noAccountFacts,
       )
       expect(await (await send(observations.slice(0, 100))).json()).toEqual({ accepted: 100 })
       expect(consentChecks).toBe(100)

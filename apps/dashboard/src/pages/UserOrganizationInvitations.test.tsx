@@ -9,7 +9,6 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, Route, Routes, useLocation, useNavigationType } from 'react-router-dom'
 import { toast } from 'sonner'
-import { clear } from 'suspend-react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LocalStorageKey } from '@/enums/LocalStorageKey'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
@@ -86,7 +85,6 @@ describe('review regressions: UserOrganizationInvitations', () => {
 
   beforeEach(() => {
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-    clear()
     vi.resetAllMocks()
     sessionStorage.clear()
     localStorage.clear()
@@ -138,7 +136,19 @@ describe('review regressions: UserOrganizationInvitations', () => {
         </QueryClientProvider>,
       )
     })
+    await vi.waitFor(async () => {
+      await act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)))
+      expect(host.querySelector('[data-testid="location"]')).not.toBeNull()
+    })
   }
+
+  it('keeps the invitation in progress without a separate page heading', async () => {
+    organizationsApi.acceptOrganizationInvitation.mockReturnValueOnce(new Promise(() => {}))
+    await renderInvitations('/dashboard/user/invitations?id=inv-1', true)
+    expect(organizationsApi.acceptOrganizationInvitation).toHaveBeenCalledOnce()
+    expect(document.querySelector('[role=status]')).not.toBeNull()
+    expect(document.querySelector('h1')).toBeNull()
+  })
 
   it('preloads only the selected organization without replacing membership metadata', async () => {
     organizationsApi.listOrganizations.mockReset().mockResolvedValue({

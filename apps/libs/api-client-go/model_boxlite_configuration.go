@@ -33,10 +33,14 @@ type BoxliteConfiguration struct {
 	LinkedAccountsEnabled bool `json:"linkedAccountsEnabled"`
 	// Whether webhooks are enabled on this deployment
 	WebhooksEnabled *bool `json:"webhooksEnabled,omitempty"`
+	// Whether the Agents console is enabled on this deployment
+	AgentsConsoleEnabled *bool `json:"agentsConsoleEnabled,omitempty"`
 	// System announcements
 	Announcements map[string]Announcement `json:"announcements"`
 	// Pylon application ID
 	PylonAppId *string `json:"pylonAppId,omitempty"`
+	// Google Tag Manager container ID the Console loads for usage analytics
+	GoogleTagManagerId *string `json:"googleTagManagerId,omitempty"`
 	// Proxy template URL
 	ProxyTemplateUrl string `json:"proxyTemplateUrl"`
 	// Dashboard URL
@@ -281,6 +285,38 @@ func (o *BoxliteConfiguration) SetWebhooksEnabled(v bool) {
 	o.WebhooksEnabled = &v
 }
 
+// GetAgentsConsoleEnabled returns the AgentsConsoleEnabled field value if set, zero value otherwise.
+func (o *BoxliteConfiguration) GetAgentsConsoleEnabled() bool {
+	if o == nil || IsNil(o.AgentsConsoleEnabled) {
+		var ret bool
+		return ret
+	}
+	return *o.AgentsConsoleEnabled
+}
+
+// GetAgentsConsoleEnabledOk returns a tuple with the AgentsConsoleEnabled field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *BoxliteConfiguration) GetAgentsConsoleEnabledOk() (*bool, bool) {
+	if o == nil || IsNil(o.AgentsConsoleEnabled) {
+		return nil, false
+	}
+	return o.AgentsConsoleEnabled, true
+}
+
+// HasAgentsConsoleEnabled returns a boolean if a field has been set.
+func (o *BoxliteConfiguration) HasAgentsConsoleEnabled() bool {
+	if o != nil && !IsNil(o.AgentsConsoleEnabled) {
+		return true
+	}
+
+	return false
+}
+
+// SetAgentsConsoleEnabled gets a reference to the given bool and assigns it to the AgentsConsoleEnabled field.
+func (o *BoxliteConfiguration) SetAgentsConsoleEnabled(v bool) {
+	o.AgentsConsoleEnabled = &v
+}
+
 // GetAnnouncements returns the Announcements field value
 func (o *BoxliteConfiguration) GetAnnouncements() map[string]Announcement {
 	if o == nil {
@@ -335,6 +371,38 @@ func (o *BoxliteConfiguration) HasPylonAppId() bool {
 // SetPylonAppId gets a reference to the given string and assigns it to the PylonAppId field.
 func (o *BoxliteConfiguration) SetPylonAppId(v string) {
 	o.PylonAppId = &v
+}
+
+// GetGoogleTagManagerId returns the GoogleTagManagerId field value if set, zero value otherwise.
+func (o *BoxliteConfiguration) GetGoogleTagManagerId() string {
+	if o == nil || IsNil(o.GoogleTagManagerId) {
+		var ret string
+		return ret
+	}
+	return *o.GoogleTagManagerId
+}
+
+// GetGoogleTagManagerIdOk returns a tuple with the GoogleTagManagerId field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *BoxliteConfiguration) GetGoogleTagManagerIdOk() (*string, bool) {
+	if o == nil || IsNil(o.GoogleTagManagerId) {
+		return nil, false
+	}
+	return o.GoogleTagManagerId, true
+}
+
+// HasGoogleTagManagerId returns a boolean if a field has been set.
+func (o *BoxliteConfiguration) HasGoogleTagManagerId() bool {
+	if o != nil && !IsNil(o.GoogleTagManagerId) {
+		return true
+	}
+
+	return false
+}
+
+// SetGoogleTagManagerId gets a reference to the given string and assigns it to the GoogleTagManagerId field.
+func (o *BoxliteConfiguration) SetGoogleTagManagerId(v string) {
+	o.GoogleTagManagerId = &v
 }
 
 // GetProxyTemplateUrl returns the ProxyTemplateUrl field value
@@ -554,9 +622,15 @@ func (o BoxliteConfiguration) ToMap() (map[string]interface{}, error) {
 	if !IsNil(o.WebhooksEnabled) {
 		toSerialize["webhooksEnabled"] = o.WebhooksEnabled
 	}
+	if !IsNil(o.AgentsConsoleEnabled) {
+		toSerialize["agentsConsoleEnabled"] = o.AgentsConsoleEnabled
+	}
 	toSerialize["announcements"] = o.Announcements
 	if !IsNil(o.PylonAppId) {
 		toSerialize["pylonAppId"] = o.PylonAppId
+	}
+	if !IsNil(o.GoogleTagManagerId) {
+		toSerialize["googleTagManagerId"] = o.GoogleTagManagerId
 	}
 	toSerialize["proxyTemplateUrl"] = o.ProxyTemplateUrl
 	toSerialize["dashboardUrl"] = o.DashboardUrl
@@ -628,8 +702,10 @@ func (o *BoxliteConfiguration) UnmarshalJSON(data []byte) (err error) {
 		delete(additionalProperties, "oidc")
 		delete(additionalProperties, "linkedAccountsEnabled")
 		delete(additionalProperties, "webhooksEnabled")
+		delete(additionalProperties, "agentsConsoleEnabled")
 		delete(additionalProperties, "announcements")
 		delete(additionalProperties, "pylonAppId")
+		delete(additionalProperties, "googleTagManagerId")
 		delete(additionalProperties, "proxyTemplateUrl")
 		delete(additionalProperties, "dashboardUrl")
 		delete(additionalProperties, "maintananceMode")

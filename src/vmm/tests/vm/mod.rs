@@ -8,8 +8,7 @@
 use std::{
     cell::Cell,
     error::Error as _,
-    fmt::{self, Write as _},
-    io,
+    fmt, io,
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -17,7 +16,6 @@ use std::{
 };
 
 use boxlite_hypervisor::{Error as HypervisorError, MemoryRegion, Vm as HostVm};
-use tracing::{Event, Level, Metadata, Subscriber, field::Field, span};
 use vm_memory::{GuestAddress, GuestAddressSpace, GuestMemoryBackend};
 
 use super::{BootRegisters, Vm};
@@ -28,7 +26,7 @@ use crate::{
     error::Error,
     irq::IrqLine,
     memory::{GuestMemoryMmap, GuestRam, RAM_START, ram_ranges},
-    mock_vm::{Call, MockVm},
+    mock_vm::{Call, MockVm, capture_warnings},
     virtio::{
         DeviceContext, DeviceError, VirtioDevice, VirtioInterrupt, WorkerContext,
         worker::{PauseError, ShutdownError, SlotId, VirtioWorkers, WorkerRuntime},
@@ -55,8 +53,9 @@ fn bare<H: boxlite_hypervisor::Vm + 'static>(
 fn config(vcpu_count: u8, memory_mib: u32) -> VmConfig {
     VmConfig {
         vcpu_count,
+        max_vcpus: vcpu_count,
         memory_mib,
-        kernel: "vmlinux".into(),
+        kernel: std::path::PathBuf::from("vmlinux").into(),
         cmdline: "console=ttyS0".into(),
         initramfs: None,
         disks: Vec::new(),
@@ -327,42 +326,6 @@ fn assert_boot_error(error: Error) {
         Error::WriteBootData { what: "boot data", source }
             if source.kind() == io::ErrorKind::InvalidData
     ));
-}
-
-fn capture_warnings<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
-    struct Warnings(Arc<Mutex<Vec<String>>>);
-
-    impl Subscriber for Warnings {
-        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-            *metadata.level() == Level::WARN
-        }
-
-        fn event(&self, event: &Event<'_>) {
-            if self.enabled(event.metadata()) {
-                let mut warning = String::new();
-                event.record(&mut |field: &Field, value: &dyn fmt::Debug| {
-                    write!(warning, "{}={value:?} ", field.name()).unwrap();
-                });
-                self.0.lock().unwrap().push(warning);
-            }
-        }
-
-        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
-            span::Id::from_u64(1)
-        }
-
-        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
-        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
-        fn enter(&self, _: &span::Id) {}
-        fn exit(&self, _: &span::Id) {}
-    }
-
-    let warnings = Arc::new(Mutex::new(Vec::new()));
-    // Keep callsite interest independent of which test thread registers it first.
-    let _dispatcher = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
-    let result = tracing::subscriber::with_default(Warnings(warnings.clone()), run);
-    let warnings = std::mem::take(&mut *warnings.lock().unwrap());
-    (result, warnings)
 }
 
 struct DropCheckedVm {
@@ -1968,7 +1931,11 @@ fn new_names_a_kernel_it_cannot_load() {
     let error = Vm::new(config(1, 16), Box::new(io::sink())).expect_err("no kernel file");
 
     assert!(
-        matches!(&error, Error::LoadKernel { path, .. } if path.as_os_str() == "vmlinux"),
+        matches!(
+            &error,
+            Error::LoadKernel { artifact, .. }
+                if artifact.as_path() == Some(std::path::Path::new("vmlinux"))
+        ),
         "{error:?}"
     );
 }
@@ -1983,7 +1950,7 @@ fn new_device_less_stops_before_run_and_rejects_a_second_run() {
     let kernel = directory.path().join("kernel.elf");
     std::fs::write(&kernel, crate::boot::elf::tests::fixture()).unwrap();
     let mut configuration = config(1, 16);
-    configuration.kernel = kernel;
+    configuration.kernel = kernel.into();
 
     let mut vm = Vm::new_device_less(configuration).unwrap();
     let control = vm.control();
@@ -2077,7 +2044,7 @@ fn rtc_coexists_with_max_disks_balloon_and_aggregate_filesystem() {
         })
         .collect();
     let mut configuration = config(1, 2);
-    configuration.kernel = kernel;
+    configuration.kernel = kernel.into();
     configuration.cmdline = "console=ttyS0".into();
     configuration.disks = disks;
     configuration.filesystem = Some(crate::FsConfig {
@@ -2394,6 +2361,396 @@ fn a_hotplug_capacity_adds_virtio_mem_and_registers_its_control() {
         }
         drop(vm);
         console.finish();
+    }
+}
+
+/// Parked vCPUs and [`crate::VmControl`] on the mock backend, whose vCPUs
+/// without a script wait in the guest until kicked.
+#[cfg(target_arch = "x86_64")]
+mod vcpu_control {
+    use std::{
+        sync::{Arc, Mutex, mpsc},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+    use crate::VmExit;
+
+    /// A VM with `online` vCPUs running at boot out of `max`, running on its
+    /// own thread until [`Running::stop`].
+    struct Running {
+        control: crate::VmControl,
+        stop: crate::StopHandle,
+        entries: Arc<Mutex<Vec<u32>>>,
+        log: Arc<Mutex<Vec<Call>>>,
+        thread: thread::JoinHandle<crate::Result<VmExit>>,
+    }
+
+    impl Running {
+        fn start(online: u8, max: u8) -> Self {
+            Self::start_with(MockVm::new(), online, max)
+        }
+
+        fn start_with(backend: MockVm, online: u8, max: u8) -> Self {
+            let (entries, log) = (backend.entries(), backend.log());
+            let config = VmConfig {
+                max_vcpus: max,
+                ..config(online, 16)
+            };
+            let mut vm = bare(config, || Ok(backend)).unwrap();
+            let running = Self {
+                control: vm.control(),
+                stop: vm.stop_handle(),
+                entries,
+                log,
+                thread: thread::spawn(move || vm.run()),
+            };
+            running.wait_entered(0);
+            running
+        }
+
+        fn calls(&self) -> Vec<Call> {
+            self.log.lock().unwrap().clone()
+        }
+
+        /// Asks for `count` vCPUs from another thread, so a request the VM
+        /// never answers fails the test instead of hanging it.
+        fn answer(&self, count: u8) -> crate::Result<u8> {
+            self.request(count)
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the VM never answered the request")
+        }
+
+        fn request(&self, count: u8) -> mpsc::Receiver<crate::Result<u8>> {
+            let control = self.control.clone();
+            let (sent, answered) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = sent.send(control.set_online_vcpus(count));
+            });
+            answered
+        }
+
+        /// Waits until vCPU `id` has entered the guest.
+        fn wait_entered(&self, id: u32) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !self.entries.lock().unwrap().contains(&id) {
+                assert!(
+                    Instant::now() < deadline,
+                    "vCPU {id} never entered the guest"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn stop(self) -> crate::Result<VmExit> {
+            self.stop.stop();
+            self.thread.join().unwrap()
+        }
+    }
+
+    fn parks(calls: &[Call]) -> Vec<u32> {
+        calls
+            .iter()
+            .filter_map(|call| match call {
+                Call::ParkVcpu { id } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stop_during_startup_detach_keeps_boot_cpu_out_of_guest() {
+        use crate::mock_vm::{CpuOperation, CpuPause};
+
+        let (pause, entered, release) = CpuPause::new(1, CpuOperation::Detach);
+        let backend = MockVm::new().with_cpu_pause(pause);
+        let entries = backend.entries();
+        let config = VmConfig {
+            max_vcpus: 2,
+            ..config(1, 16)
+        };
+        let mut vm = bare(config, || Ok(backend)).unwrap();
+        let control = vm.control();
+        let (done, result) = mpsc::channel();
+        let task = thread::spawn(move || done.send(vm.run()).unwrap());
+
+        let timeout = Duration::from_secs(5);
+        entered.recv_timeout(timeout).unwrap();
+        assert!(matches!(
+            control.enqueue_vcpu_resize(2),
+            Err(Error::VcpuResizeBusy)
+        ));
+        assert!(matches!(
+            control.granted_vcpus(),
+            Err(Error::VcpuResizeBusy)
+        ));
+        control.stop();
+        release.send(()).unwrap();
+        assert_eq!(
+            result.recv_timeout(timeout).unwrap().unwrap(),
+            VmExit::StopRequested
+        );
+        task.join().unwrap();
+        assert!(entries.lock().unwrap().is_empty());
+        assert!(matches!(control.granted_vcpus(), Err(Error::VmNotRunning)));
+    }
+
+    #[test]
+    fn vcpus_past_the_online_count_are_configured_then_parked_without_entering() {
+        let vm = Running::start(1, 3);
+        // An answered request means every boot thread has settled.
+        assert_eq!(vm.control.set_online_vcpus(1).unwrap(), 1);
+        vm.wait_entered(0);
+        let calls = vm.calls();
+        let entries = vm.entries.lock().unwrap().clone();
+        assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+
+        let configured = calls
+            .iter()
+            .filter(|call| matches!(call, Call::SetCpuFeatures { .. }))
+            .count();
+        assert_eq!(
+            configured, 3,
+            "every possible vCPU is configured: {calls:?}"
+        );
+        let mut parked = parks(&calls);
+        parked.sort_unstable();
+        assert_eq!(parked, [1, 2]);
+        assert!(entries.iter().all(|&id| id == 0), "{entries:?}");
+    }
+
+    #[test]
+    fn grants_bind_the_lowest_first_and_revokes_park_the_highest_first() {
+        let vm = Running::start(1, 3);
+        assert_eq!(vm.control.granted_vcpus().unwrap(), 1);
+        assert_eq!(vm.control.set_online_vcpus(3).unwrap(), 3);
+        assert_eq!(vm.control.granted_vcpus().unwrap(), 3);
+        vm.wait_entered(1);
+        vm.wait_entered(2);
+        let grants: Vec<_> = vm
+            .calls()
+            .into_iter()
+            .filter(|call| matches!(call, Call::ResumeVcpu { .. }))
+            .collect();
+        assert_eq!(
+            grants,
+            [Call::ResumeVcpu { id: 1 }, Call::ResumeVcpu { id: 2 },]
+        );
+
+        let before = parks(&vm.calls()).len();
+        assert_eq!(vm.control.set_online_vcpus(2).unwrap(), 2);
+        assert_eq!(vm.control.granted_vcpus().unwrap(), 2);
+        assert_eq!(vm.control.set_online_vcpus(1).unwrap(), 1);
+        assert_eq!(parks(&vm.calls())[before..], [2, 1]);
+        // A revoked vCPU can be granted again.
+        assert_eq!(vm.control.set_online_vcpus(2).unwrap(), 2);
+        assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+    }
+
+    /// Both a failed bind and a retry with a lost descriptor roll back every grant.
+    #[test]
+    fn a_failed_grant_parks_the_vcpus_it_started_again() {
+        let vm = Running::start_with(MockVm::failing_bind_of(3), 1, 4);
+
+        let before = vm.calls().len();
+        assert!(matches!(vm.answer(4), Err(Error::Hypervisor(_))));
+        assert!(!vm.entries.lock().unwrap().contains(&3));
+        assert_eq!(parks(&vm.calls()[before..]), [2, 1]);
+
+        let before = vm.calls().len();
+        assert!(matches!(
+            vm.answer(4),
+            Err(Error::VcpuNotParked { vcpu: 3 })
+        ));
+        assert_eq!(parks(&vm.calls()[before..]), [2, 1]);
+        assert_eq!(vm.answer(1).unwrap(), 1);
+        assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+    }
+
+    /// A lost vCPU prevents success for any target that includes its ID.
+    #[test]
+    fn a_lost_vcpu_prevents_a_sparse_grant_from_succeeding() {
+        let vm = Running::start_with(MockVm::failing_bind_of(1), 1, 3);
+        assert!(vm.answer(2).is_err());
+
+        assert!(vm.answer(2).is_err());
+        assert!(vm.answer(3).is_err());
+        assert_eq!(vm.answer(1).unwrap(), 1);
+        assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn export_rejects_a_lost_slot_or_failed_retirement_before_capture() {
+        use crate::{ControlReason, mock_vm::MockMpState};
+
+        for (backend, boot, target) in [
+            (MockVm::failing_bind_of(2), 2, 3),
+            (MockVm::new().with_mp_state(MockMpState::ReadFailed), 3, 2),
+        ] {
+            let vm = Running::start_with(backend, boot, 3);
+            assert!(vm.answer(target).is_err());
+            vm.control.request_pause().unwrap();
+            vm.control.wait_paused(Duration::from_secs(5)).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("state");
+            let memory = dir.path().join("memory");
+            assert!(matches!(
+                vm.control.export(&state, &memory),
+                Err(Error::Control {
+                    operation: "export",
+                    reason: ControlReason::InvalidState
+                })
+            ));
+            assert!(!state.exists() && !memory.exists());
+            assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+        }
+    }
+
+    #[test]
+    fn stop_replies_while_a_resize_worker_is_still_busy() {
+        use crate::mock_vm::{CpuOperation, CpuPause};
+
+        for (operation, boot, target, max, fail) in [
+            (CpuOperation::Bind, 1, 2, 2, false),
+            (CpuOperation::ObservePark, 2, 1, 2, false),
+            (CpuOperation::ObservePark, 1, 3, 3, true),
+        ] {
+            let backend = if fail {
+                MockVm::failing_bind_of(2)
+            } else {
+                MockVm::new()
+            };
+            let (pause, entered, release) = CpuPause::new(1, operation);
+            let vm = Running::start_with(backend.with_cpu_pause(pause), boot, max);
+            let answer = vm.request(target);
+            entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                vm.control.granted_vcpus(),
+                Err(Error::VcpuResizeBusy)
+            ));
+            vm.stop.stop();
+            let result = answer.recv_timeout(Duration::from_secs(2));
+            assert_eq!(vm.control.status(), crate::VmStatus::Stopping);
+            assert!(!vm.thread.is_finished());
+            release.send(()).unwrap();
+            let entries = vm.entries.clone();
+            assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+            assert!(
+                matches!(result, Ok(Err(Error::VmNotRunning))),
+                "{operation:?}: {result:?}"
+            );
+            if operation == CpuOperation::Bind {
+                assert!(!entries.lock().unwrap().contains(&1));
+            }
+        }
+    }
+
+    #[test]
+    fn stop_wins_during_resize_completion() {
+        use crate::mock_vm::{CpuOperation, CpuPause};
+
+        for (backend, boot, target) in [(MockVm::new(), 2, 1), (MockVm::failing_bind_of(2), 1, 3)] {
+            let (pause, entered, release) = CpuPause::new(1, CpuOperation::ObservePark);
+            let vm = Running::start_with(backend.with_cpu_pause(pause), boot, 3);
+            let answer = vm.request(target);
+            entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            vm.stop.stop();
+            release.send(()).unwrap();
+            let result = answer.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+            assert!(
+                matches!(result, Err(Error::VmNotRunning)),
+                "{boot} -> {target}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slow_revoke_retries_the_kick_and_finishes_the_resize() {
+        let kick_error = Arc::new(Mutex::new(None));
+        let backend = MockVm::new().with_kick_error(3, Arc::clone(&kick_error));
+        let vm = Running::start_with(backend, 4, 4);
+        vm.wait_entered(3);
+        *kick_error.lock().unwrap() = Some(std::io::ErrorKind::WouldBlock);
+        let answer = vm.control.enqueue_vcpu_resize(2).unwrap();
+        let early = answer.recv_timeout(Duration::from_millis(5200));
+        *kick_error.lock().unwrap() = None;
+        let late = answer.recv_timeout(Duration::from_secs(2));
+        let parked = parks(&vm.calls());
+        if matches!(late, Ok(Ok(2))) {
+            vm.control.request_pause().unwrap();
+            vm.control.wait_paused(Duration::from_secs(2)).unwrap();
+            vm.control.resume().unwrap();
+            assert_eq!(vm.answer(4).unwrap(), 4);
+        }
+        assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "{early:?}"
+        );
+        assert_eq!(late.unwrap().unwrap(), 2);
+        assert_eq!(parked, [3, 2]);
+    }
+
+    #[test]
+    fn slow_grant_waits_for_bind_and_completes() {
+        use crate::mock_vm::{CpuOperation, CpuPause};
+
+        let (pause, entered, release) = CpuPause::new(1, CpuOperation::Bind);
+        let vm = Running::start_with(MockVm::new().with_cpu_pause(pause), 1, 2);
+        let answer = vm.control.enqueue_vcpu_resize(2).unwrap();
+        entered.recv_timeout(Duration::from_secs(2)).unwrap();
+        let pause = vm.control.request_pause();
+        let early = answer.recv_timeout(Duration::from_millis(5200));
+        let premature_entry = vm.entries.lock().unwrap().contains(&1);
+        release.send(()).unwrap();
+        let late = answer.recv_timeout(Duration::from_secs(2));
+        if matches!(late, Ok(Ok(2))) {
+            vm.wait_entered(1);
+            assert_eq!(vm.answer(1).unwrap(), 1);
+        }
+        assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+        assert!(matches!(
+            pause,
+            Err(Error::Control {
+                reason: crate::ControlReason::InvalidState,
+                ..
+            })
+        ));
+        assert!(!premature_entry);
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "{early:?}"
+        );
+        assert!(matches!(late, Ok(Ok(2))), "{late:?}");
+    }
+
+    #[test]
+    fn requests_before_run_are_refused() {
+        let vm = bare(config(1, 16), || Ok(MockVm::new())).unwrap();
+        assert!(matches!(
+            vm.control().set_online_vcpus(1),
+            Err(Error::VmNotRunning)
+        ));
+    }
+
+    #[test]
+    fn counts_outside_one_to_max_and_requests_after_the_end_are_refused() {
+        let vm = Running::start(1, 2);
+        for count in [0, 3] {
+            assert!(matches!(
+                vm.control.set_online_vcpus(count),
+                Err(Error::InvalidVcpuCount(c)) if c == count
+            ));
+        }
+        let control = vm.control.clone();
+        assert_eq!(vm.stop().unwrap(), VmExit::StopRequested);
+        assert!(matches!(
+            control.set_online_vcpus(2),
+            Err(Error::VmNotRunning)
+        ));
     }
 }
 

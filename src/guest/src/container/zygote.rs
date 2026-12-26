@@ -65,7 +65,9 @@ enum Request {
     BuildInit(InitBuildSpec),
     Start(String),
     Status(String),
+    SetCpuQuota(String, u64),
     Signal { id: String, force: bool },
+    SetMemoryMax { id: String, bytes: u64 },
     Remove(String),
 }
 
@@ -75,7 +77,9 @@ enum Response {
     BuildInit(BuildResult),
     Start(Result<(), BuildResult>),
     Status(Status),
+    SetCpuQuota(Result<(), String>),
     Signal(Result<(), String>),
+    SetMemoryMax(Result<(), String>),
     Remove(Result<(), String>),
 }
 
@@ -148,6 +152,13 @@ impl Zygote {
         }
     }
 
+    pub(crate) fn set_cpu_quota(&self, id: String, quota: u64) -> BoxliteResult<()> {
+        match self.exchange(Request::SetCpuQuota(id, quota), &[], 0)?.0 {
+            Response::SetCpuQuota(result) => result.map_err(BoxliteError::Internal),
+            other => Err(protocol(other)),
+        }
+    }
+
     pub(super) fn status(&self, id: &str) -> BoxliteResult<Status> {
         match self.exchange(Request::Status(id.into()), &[], 0)?.0 {
             Response::Status(status) => Ok(status),
@@ -168,6 +179,23 @@ impl Zygote {
             .0
         {
             Response::Signal(result) => result.map_err(BoxliteError::Internal),
+            other => Err(protocol(other)),
+        }
+    }
+
+    pub(super) fn set_memory_max(&self, id: &str, bytes: u64) -> BoxliteResult<()> {
+        match self
+            .exchange(
+                Request::SetMemoryMax {
+                    id: id.into(),
+                    bytes,
+                },
+                &[],
+                0,
+            )?
+            .0
+        {
+            Response::SetMemoryMax(result) => result.map_err(BoxliteError::Internal),
             other => Err(protocol(other)),
         }
     }
@@ -251,9 +279,22 @@ fn serve(sock: OwnedFd, mut registry: RunnerRegistry) {
                 Response::BuildInit(result)
             }
             Request::Start(id) => Response::Start(registry.start(&id).map_err(Into::into)),
+            Request::SetCpuQuota(id, quota) => Response::SetCpuQuota(
+                registry
+                    .set_cpu_quota(&id, quota)
+                    .map_err(|e| e.to_string()),
+            ),
             Request::Status(id) => Response::Status(registry.status(&id)),
             Request::Signal { id, force } => {
                 Response::Signal(registry.signal(&id, force).map_err(|e| e.to_string()))
+            }
+            Request::SetMemoryMax { id, bytes } => {
+                Response::SetMemoryMax(registry.set_memory_max(&id, bytes).map_err(|error| {
+                    match error {
+                        super::runner::RunError::Failed(message) => message,
+                        super::runner::RunError::Rejected(rejection) => rejection.message,
+                    }
+                }))
             }
             Request::Remove(id) => {
                 Response::Remove(registry.remove(&id).map_err(|e| e.to_string()))

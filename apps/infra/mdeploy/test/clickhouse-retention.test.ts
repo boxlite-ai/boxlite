@@ -13,7 +13,7 @@ test('GCP bootstrap uses 30 days while the policy uses configured hours', () => 
     adminRef: 'admin', writerRef: 'writer', readerRef: 'reader',
   })
   const encoded = /printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d/.exec(script)![1]
-  assert.equal((Buffer.from(encoded, 'base64').toString().match(/INTERVAL 720 HOUR/g) ?? []).length, 7)
+  assert.equal((Buffer.from(encoded, 'base64').toString().match(/INTERVAL 720 HOUR/g) ?? []).length, 8)
   assert.notEqual(clickHouseRetentionPolicy(168, 'admin').validate, clickHouseRetentionPolicy(720, 'admin').validate)
 })
 
@@ -26,7 +26,7 @@ set -eu
 if [ "\${FAIL_SQL:-}" = 1 ]; then exit 42; fi
 if [ "$2" = --multiquery ]; then
   cat > "$SQL_FILE"
-  printf '%s' "\${COUNT_AFTER:-7}" > "$STATE_FILE"
+  printf '%s' "\${COUNT_AFTER:-8}" > "$STATE_FILE"
 else
   printf '%s' "$3" > "$QUERY_FILE"
   cat "$STATE_FILE"
@@ -39,20 +39,21 @@ fi
     }
     const run = (script: string, extra = {}) => spawnSync('bash', ['-c', script], { env: { ...environment, ...extra }, encoding: 'utf8' })
     for (const script of Object.values(scripts)) assert.equal(spawnSync('bash', ['-n'], { input: script }).status, 0)
-    writeFileSync(environment.STATE_FILE, '7')
+    writeFileSync(environment.STATE_FILE, '8')
     assert.equal(run(scripts.validate).status, 100)
-    writeFileSync(environment.STATE_FILE, '6')
+    writeFileSync(environment.STATE_FILE, '7')
     assert.equal(run(scripts.validate).status, 101)
     const query = readFileSync(environment.QUERY_FILE, 'utf8')
     // The same marker the AWS readiness check matches: ClickHouse's own
     // spelling of the interval, not of the whole TTL expression.
     assert.match(query, /position\(create_table_query, 'toIntervalHour\(168\)'\) > 0/)
     assert.doesNotMatch(query, /toDateTime\(/)
-    for (const table of ['otel_logs', 'otel_traces', 'otel_metrics_gauge']) assert.match(query, new RegExp(`'${table}'`))
+    for (const table of ['otel_logs', 'otel_internal_logs', 'otel_traces', 'otel_metrics_gauge']) assert.match(query, new RegExp(`'${table}'`))
     assert.equal(run(scripts.enforce).status, 100)
     const sql = readFileSync(environment.SQL_FILE, 'utf8')
-    assert.equal((sql.match(/ALTER TABLE otel\./g) ?? []).length, 7)
-    assert.equal((sql.match(/INTERVAL 168 HOUR/g) ?? []).length, 7)
+    assert.equal((sql.match(/ALTER TABLE otel\./g) ?? []).length, 8)
+    assert.equal((sql.match(/INTERVAL 168 HOUR/g) ?? []).length, 8)
+    assert.match(sql, /otel_internal_logs MODIFY TTL toDateTime\(TimestampTime\)/)
     assert.match(sql, /otel_logs MODIFY TTL toDateTime\(TimestampTime\)/)
     assert.match(sql, /otel_traces MODIFY TTL toDateTime\(Timestamp\)/)
     assert.match(sql, /otel_metrics_gauge MODIFY TTL toDateTime\(TimeUnix\)/)
