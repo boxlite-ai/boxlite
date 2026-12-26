@@ -1881,6 +1881,125 @@ func isOwnedMountPath(path string) bool {
 	return false
 }
 
+// RecoverVolumeMounts repairs reclaim state a killed runner left behind. It
+// runs once at startup, before the API server or the job poller can dispatch
+// anything.
+//
+// Records are the only proof a reclaim trusts (design §4.5), and a record
+// whose Box is gone keeps counting a reference forever: a runner killed
+// between runtime removal and record deletion, a stack torn down under live
+// Boxes, or a create whose host died mid-flight each leave one behind. The
+// steady state cannot tell such a record from a live reference — telling them
+// apart needs the "no create is in flight" guarantee that only startup has —
+// so every later cleanup keeps the instance's mount, and the orphan the
+// record was written to prevent survives for good.
+//
+// At startup a record naming no local Box is stale by construction, so its
+// file is pruned; the follow-up cleanup then reclaims whatever the prune
+// freed, honoring the dry-run mode. A listing failure proves nothing either
+// way, so it skips the prune and leaves every record alone — the cleanup
+// still runs and keeps its usual refusal to act on unreadable records.
+func (c *Client) RecoverVolumeMounts(ctx context.Context) {
+	live, err := c.localVolumeBoxIDs(ctx)
+	if err != nil {
+		c.logger.WarnContext(ctx, "skipping volume mount record recovery, local boxes unknown", "error", err)
+	} else if pruned, pruneErr := c.pruneStaleVolumeMountRecords(ctx, live); pruneErr != nil {
+		c.logger.WarnContext(ctx, "volume mount record recovery failed", "error", pruneErr)
+	} else if pruned > 0 {
+		c.logger.InfoContext(ctx, "pruned stale box volume mount records", "records", pruned)
+	}
+	c.CleanupOrphanedVolumeMounts(ctx)
+}
+
+// localVolumeBoxIDs collects every Box identity the local runtime or its disk
+// still knows: runtime IDs and names (records are keyed by the public ID,
+// which checkpoint publishing keeps as the name), plus the box directories
+// under the home dir. A record naming none of these has no owner anywhere.
+func (c *Client) localVolumeBoxIDs(ctx context.Context) (map[string]bool, error) {
+	live, err := c.runtimeBoxIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if c.homeDir == "" {
+		return live, nil
+	}
+	entries, err := os.ReadDir(filepath.Join(c.homeDir, "boxes"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return live, nil
+		}
+		return nil, err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			live[entry.Name()] = true
+		}
+	}
+	return live, nil
+}
+
+// runtimeBoxIDs answers which boxes the runtime itself still knows. The seam
+// replaces only this listing; the box-directory union in localVolumeBoxIDs
+// always applies.
+func (c *Client) runtimeBoxIDs(ctx context.Context) (map[string]bool, error) {
+	if c.testLocalBoxes != nil {
+		return c.testLocalBoxes(ctx)
+	}
+	infos, err := c.runtime.ListInfo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return liveBoxIDSet(infos), nil
+}
+
+// liveBoxIDSet folds runtime box infos into the liveness set the prune
+// consults: records are keyed by the public ID, which checkpoint publishing
+// keeps as the name, so both identifiers count as live.
+func liveBoxIDSet(infos []boxlite.BoxInfo) map[string]bool {
+	live := make(map[string]bool, len(infos)*2)
+	for _, info := range infos {
+		live[info.ID] = true
+		live[info.Name] = true
+	}
+	return live
+}
+
+// pruneStaleVolumeMountRecords deletes every record whose Box no longer
+// exists locally. There is no rollback: the file names a Box that is gone,
+// so keeping it can only wedge reclaim.
+func (c *Client) pruneStaleVolumeMountRecords(ctx context.Context, live map[string]bool) (int, error) {
+	recordDir := getVolumeMountRecordDir()
+	entries, err := os.ReadDir(recordDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+
+	pruned := 0
+	var firstErr error
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		boxID := strings.TrimSuffix(entry.Name(), ".json")
+		if live[boxID] {
+			continue
+		}
+		if err := os.Remove(filepath.Join(recordDir, entry.Name())); err != nil {
+			c.logger.WarnContext(ctx, "failed to remove stale volume mount record", "box", boxID, "error", err)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		pruned++
+		c.logger.InfoContext(ctx, "removed stale volume mount record", "box", boxID)
+	}
+	return pruned, firstErr
+}
+
 func (c *Client) unmountAndRemoveDir(ctx context.Context, path string) {
 	mountBasePath := getVolumeMountBasePath()
 	cleanPath := normalizeVolumePath(path)
