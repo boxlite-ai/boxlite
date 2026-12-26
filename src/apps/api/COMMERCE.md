@@ -131,6 +131,51 @@ closes it in the same statement that stores the new state and result.
 | Delete | Last live allocation | None |
 | Daily rollover | Current allocation after 24 hours | Same allocation and epoch |
 
+### Delete recovery
+
+When [Delete fails](README.md#recover-a-failed-forced-delete), the API
+keeps the original failure for replay. It saves the open allocation's
+state in `usage_before_delete` as the Box enters `PENDING_VERIFY`.
+
+```mermaid
+sequenceDiagram
+    participant A as Reconciling API
+    participant R as Original Runner
+    participant P as PostgreSQL
+    participant V as Original Create slice
+    A->>P: Save failed Delete and preserve the allocation
+    Note over P,V: The grant remains in use during verification
+    A->>R: Request cleanup for the original instance and run
+    alt Cleanup succeeds
+        R-->>A: Return the cleanup result
+    else Runner already cleaned up
+        R-->>A: Reject the attempt
+        A->>A: Verify the closed attempt, original failure and full release
+    end
+    A->>R: Check for the instance or residuals by Box ID
+    R-->>A: No remaining target
+    A->>P: Commit verified cleanup, destruction and the final period
+    P-->>A: Commit or matching result on readback
+    A->>V: Release the matching Box and Create receipt
+    V-->>A: Released or already settled
+```
+
+A capacity release alone cannot close the period. While verification is
+pending, daily rollover skips the Box and the snapshot worker withholds
+the full replacement. Other closed periods can still reach Commerce.
+
+| Outcome | Accounting |
+| --- | --- |
+| Cleanup also fails | Keep the grant and open period in `PENDING_VERIFY` |
+| Running Box destroyed | Close CPU, memory and disk |
+| Stopped Box destroyed | Close only the retained disk |
+| Outbox insert fails | Roll back destruction and keep the period open |
+| Quota release interrupted | A peer reads the committed outcome and retries release without adding a period |
+
+The next complete snapshot omits the destroyed Box.
+
+### Daily rollover and delivery
+
 The daily job skips busy Boxes and processes up to 64 at once. A lifecycle
 writer that waited for the same row uses the updated start. Equal boundaries
 produce no zero-length event.
@@ -191,6 +236,11 @@ The [lifecycle tests](../tests/tests/box_lifecycle/commerce.rs) use HTTP,
 Runner RPC, SQLite, PostgreSQL and Envoy with both Redis and Valkey.
 They supply test identities, inventory, fixed host samples, a simulated VM
 and a loopback Commerce service.
+
+The [cleanup tests](../tests/tests/box_lifecycle/commerce/cleanup.rs)
+cover a successful cleanup request and a Runner restart on the same SQLite
+database. Each test stops the original API's recovery tasks after the primary
+commits. A second API releases one grant and replays the original HTTP 502.
 
 The [slice checks](../tests/tests/box_lifecycle/commerce/authorization.rs)
 move a single grant through all 16 slices. Each Create must record the

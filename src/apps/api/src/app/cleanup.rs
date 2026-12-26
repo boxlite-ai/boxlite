@@ -58,6 +58,7 @@ impl Core {
             .as_ref()
             .is_none_or(|r| r.outcome() == ExecutionOutcome::Succeeded);
         if destroyed {
+            self.ops.release(&cleanup).await?;
             self.capacity.retire(failed).await?;
         } else {
             tracing::warn!(
