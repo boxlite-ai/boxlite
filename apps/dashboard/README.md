@@ -2352,11 +2352,11 @@ can create secrets and delete those they can see. System administrators have bot
 
 ### Create a secret
 
-Choose **Create secret** and search by provider or host. When the organization
-has no secrets, members with both permissions can choose a template directly on the page.
+Choose **Create secret** and search by provider, service or host. When the organization
+has no secrets, members with both permissions can choose a shortcut or **Browse all 19 providers**.
 
-- **OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter or GitHub** — Check the allowed
-  host and request header shown in the form. Paste the API key or token into **Secret value**.
+- **Provider preset** — Check the allowed host and request header shown in the form.
+  Paste the API key, token or other requested credential into **Secret value**.
 - **Custom secret** — Enter the value and at least one trusted host, one per line.
   You can edit the first header, which defaults to `Authorization` and `Bearer {value}`.
   **Add header** opens a blank row.
@@ -2370,6 +2370,43 @@ like `registry-pull` and `registry_pull` conflict in the same organization.
 Choose **Create secret** to save. The value stays hidden after saving.
 The dashboard clears your draft when you choose **Back**, close the form,
 save or switch organizations.
+
+### HTTPS service presets
+
+Each preset replaces an existing header on HTTPS requests to its allowed host.
+Use the HTTP drivers listed below for databases. Native database connections
+and AWS request signing fall outside these presets.
+
+The six shortcuts cover OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter and GitHub.
+The full chooser also includes the services below.
+
+| Service | Allowed host | Enter | Request header |
+| --- | --- | --- | --- |
+| [AWS Bedrock Runtime](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html) | `bedrock-runtime.us-east-1.amazonaws.com` | Bedrock API key for US East (N. Virginia) | `Authorization: Bearer {value}` |
+| [Discord](https://docs.discord.com/developers/reference) | `discord.com` | Bot token | `Authorization: Bot {value}` |
+| [Google Cloud Storage](https://docs.cloud.google.com/storage/docs/getting-bucket-metadata) | `storage.googleapis.com` | OAuth access token | `Authorization: Bearer {value}` |
+| [Google Sheets](https://developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets/get) | `sheets.googleapis.com` | OAuth access token | `Authorization: Bearer {value}` |
+| [Hugging Face Hub](https://huggingface.co/docs/hub/en/security-tokens) | `huggingface.co` | Access token | `Authorization: Bearer {value}` |
+| [MongoDB Atlas Administration API](https://www.mongodb.com/docs/atlas/configure-api-access/) | `cloud.mongodb.com` | OAuth access token | `Authorization: Bearer {value}` |
+| [MySQL via PlanetScale HTTP](https://github.com/planetscale/database-js) | `<region>.connect.psdb.cloud` or `<provider>.connect.psdb.cloud` | Username and password | `Authorization: Basic {value}` |
+| [OpenTelemetry OTLP/HTTP](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/extension/bearertokenauthextension/README.md) | Your trusted HTTPS collector | Bearer token | `Authorization: Bearer {value}` |
+| [Postgres via Neon HTTP](https://github.com/neondatabase/serverless) | `api.<region>.<cloud>.neon.tech` | Postgres connection URI | `Neon-Connection-String: {value}` |
+| [Qdrant Cloud](https://qdrant.tech/documentation/cloud/cluster-access/) | `<cluster-id>.<region>.<provider>.cloud.qdrant.io` | Database API key | `api-key: {value}` |
+| [Slack Web API](https://docs.slack.dev/apis/web-api/) | `slack.com` | Access token | `Authorization: Bearer {value}` |
+| [Twilio](https://www.twilio.com/docs/usage/requests-to-twilio) | `api.twilio.com` | API key SID and secret | `Authorization: Basic {value}` |
+| [Weights & Biases](https://docs.coreweave.com/products/wandb/ref/python) | `api.forge.coreweave.com` | API key only | `Authorization: Basic {value}` |
+
+For PlanetScale, Neon, Qdrant and OpenTelemetry, enter one exact hostname
+without a scheme, port, path or wildcard. Choose a trusted collector that
+accepts bearer tokens. The collector controls its response and could echo
+the credential back to the Box.
+
+For Basic authentication, enter the original credentials. The dashboard
+encodes the ASCII `username:password` pair locally in Base64 before saving.
+Twilio uses the key SID as the username and Weights & Biases uses `api`.
+
+For Cloud Storage, Sheets and Atlas, enter an OAuth access token.
+The form rejects JSON keys. BoxLite does not refresh expired tokens.
 
 ### Inspect or delete a secret
 
@@ -2420,7 +2457,9 @@ value only on HTTPS requests to `api.openai.com`. See the
 [injection rules](../../docs/reference/configuration.md#secrets).
 
 Provider icons come from @lobehub/icons-static-svg 1.107.0 under the
-[MIT license](public/providers/LICENSE.txt).
+[MIT license](public/providers/LICENSE.txt) and Simple Icons 16.41.0 under
+[CC0](src/assets/templates/SIMPLE-ICONS-LICENSE.txt). Slack and Twilio use
+Simple Icons 11.15.0 under the same CC0 license.
 
 ## Agents preview
 

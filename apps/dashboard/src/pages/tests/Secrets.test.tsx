@@ -345,6 +345,158 @@ describe('organization secrets', () => {
     })
   })
 
+  it('opens the full catalog from an empty inventory and searches by provider or service', async () => {
+    respond = () => reply(200, { secrets: [] })
+    render()
+    click(await screen.findByRole('button', { name: /Browse all 19 providers/ }))
+    const picker = within(screen.getByRole('dialog'))
+    expect(picker.getByRole('button', { name: /^AWS / })).toBeTruthy()
+    act(() => input('Search templates', '  WEIGHTS & BIASES  '))
+    expect(picker.getByRole('button', { name: /^Weights & Biases / })).toBeTruthy()
+    expect(picker.queryByRole('button', { name: /^MySQL / })).toBeNull()
+    act(() => input('Search templates', 'planetscale'))
+    click(picker.getByRole('button', { name: /^MySQL / }))
+    input('Username', 'dummy-user')
+    input('Secret value', 'synthetic-value')
+    click(button('Back'))
+    expect(picker.getByLabelText<HTMLInputElement>('Search templates').value).toBe('')
+    click(picker.getByRole('button', { name: /^MySQL / }))
+    expect(picker.getByLabelText<HTMLInputElement>('Username').value).toBe('')
+    expect(picker.getByLabelText<HTMLInputElement>('Secret value').value).toBe('')
+    expect(requests.map((request) => request.method)).toEqual(['get'])
+  })
+
+  describe('HTTPS service presets', () => {
+    const value = 'synthetic-value'
+    const postgresURI = 'postgresql://user:synthetic-value@ep-demo.us-east-2.aws.neon.tech/database'
+    const bearer = { Authorization: 'Bearer {value}' }
+    const basic = { Authorization: 'Basic {value}' }
+
+    function choose(provider: string) {
+      session.read = false
+      respond = () => reply(201)
+      render()
+      click(button('Create secret'))
+      click(screen.getByRole('button', { name: new RegExp(`^${provider} `) }))
+      expect(screen.getByLabelText<HTMLInputElement>('Secret value').type).toBe('password')
+    }
+
+    it.each([
+      { provider: 'AWS', name: 'aws', host: 'bedrock-runtime.us-east-1.amazonaws.com', headers: bearer },
+      { provider: 'Google Cloud', name: 'google-cloud', host: 'storage.googleapis.com', headers: bearer },
+      { provider: 'Google Sheets', name: 'google-sheets', host: 'sheets.googleapis.com', headers: bearer },
+      { provider: 'MongoDB', name: 'mongodb', host: 'cloud.mongodb.com', headers: bearer },
+      { provider: 'Hugging Face', name: 'hugging-face', host: 'huggingface.co', headers: bearer },
+      { provider: 'Slack', name: 'slack', host: 'slack.com', headers: bearer },
+      { provider: 'Discord', name: 'discord', host: 'discord.com', headers: { Authorization: 'Bot {value}' } },
+      {
+        provider: 'MySQL',
+        name: 'mysql',
+        host: 'aws.connect.psdb.cloud',
+        headers: basic,
+        credentials: ['Username', 'dummy-user'],
+        stored: btoa('dummy-user:synthetic-value'),
+      },
+      {
+        provider: 'Postgres',
+        name: 'postgres',
+        host: 'api.us-east-2.aws.neon.tech',
+        headers: { 'Neon-Connection-String': '{value}' },
+        stored: postgresURI,
+      },
+      {
+        provider: 'Qdrant Cloud',
+        name: 'qdrant',
+        host: 'test.us-east-2.aws.cloud.qdrant.io',
+        headers: { 'api-key': '{value}' },
+      },
+      {
+        provider: 'Twilio',
+        name: 'twilio',
+        host: 'api.twilio.com',
+        headers: basic,
+        credentials: ['API key SID', 'SKdummy'],
+        stored: btoa('SKdummy:synthetic-value'),
+      },
+      {
+        provider: 'Weights & Biases',
+        name: 'wandb',
+        host: 'api.forge.coreweave.com',
+        headers: basic,
+        stored: btoa('api:synthetic-value'),
+      },
+      { provider: 'OpenTelemetry', name: 'opentelemetry', host: 'otel.example.test', headers: bearer },
+    ])('posts the $provider secret', async ({ provider, name, host, headers, credentials, stored }) => {
+      choose(provider)
+      if (['MySQL', 'Postgres', 'Qdrant Cloud', 'OpenTelemetry'].includes(provider)) {
+        expect(screen.getByLabelText<HTMLInputElement>('Allowed host').value).toBe('')
+        input('Allowed host', host)
+      } else {
+        expect(screen.getByText(host)).toBeTruthy()
+      }
+      if (credentials) {
+        const [label, username] = credentials
+        expect(screen.getByLabelText<HTMLInputElement>(label).type).toBe('password')
+        input(label, username)
+      }
+      input('Secret value', provider === 'Postgres' ? postgresURI : value)
+      submit()
+      await screen.findByText('Secret created.')
+      expect(requests.map((request) => request.method)).toEqual(['post'])
+      expect(requests[0].url).toBe('/v1/secrets')
+      expect(JSON.parse(requests[0].data)).toEqual({ name, hosts: [host], headers, value: stored ?? value })
+    })
+
+    it.each(['Google Cloud', 'Google Sheets', 'MongoDB'])('rejects JSON in place of a %s token', async (provider) => {
+      choose(provider)
+      input('Secret value', '{"type":"service_account","private_key":"synthetic-value"}')
+      await act(async () => submit())
+      expect(requests).toHaveLength(0)
+      expect(screen.getByRole('alert').textContent).toMatch(/token|JSON/i)
+      expect(document.body.textContent).not.toContain(value)
+    })
+
+    it('rejects a colon in the Basic username before encoding credentials', async () => {
+      choose('Twilio')
+      input('API key SID', 'SK:dummy')
+      input('Secret value', value)
+      await act(async () => submit())
+      expect(requests).toHaveLength(0)
+      expect(screen.getByRole('alert').textContent).toMatch(/username|colon/i)
+    })
+
+    it('requires a Postgres connection URI in the masked value field', async () => {
+      choose('Postgres')
+      input('Allowed host', 'api.us-east-2.aws.neon.tech')
+      input('Secret value', value)
+      await act(async () => submit())
+      expect(requests).toHaveLength(0)
+      expect(screen.getByRole('alert').textContent).toMatch(/Postgres|URI/i)
+    })
+
+    it.each([
+      ['OpenTelemetry', 'https://otel.example.test/v1/traces'],
+      ['OpenTelemetry', 'otel.example.test:4318'],
+      ['OpenTelemetry', '*.example.test'],
+      ['MySQL', 'mysql://dummy-user@aws.connect.psdb.cloud'],
+      ['MySQL', 'aws.connect.psdb.cloud.example.test'],
+      ['Postgres', 'postgresql://ep-demo.us-east-2.aws.neon.tech/database'],
+      ['Postgres', 'ep-demo.us-east-2.aws.neon.tech'],
+      ['Postgres', 'api.us-west-2.aws.neon.tech'],
+      ['Postgres', 'api.us-east-2.aws.neon.tech.example.test'],
+      ['Qdrant Cloud', 'test.us-east-2.aws.cloud.qdrant.io.example.test'],
+    ])('blocks %s from using %s as an allowed host', async (provider, host) => {
+      choose(provider)
+      if (provider === 'MySQL') input('Username', 'dummy-user')
+      input('Secret value', provider === 'Postgres' ? postgresURI : value)
+      input('Allowed host', host)
+      await act(async () => submit())
+      expect(requests).toHaveLength(0)
+      expect(screen.getByRole('alert').textContent).toMatch(/host/i)
+      expect(document.body.textContent).not.toContain(value)
+    })
+  })
+
   it('clears drafts across providers and lets a writer rename a conflicting preset', async () => {
     session.read = false
     respond = () => reply(requests.length === 1 ? 409 : 201)

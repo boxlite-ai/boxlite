@@ -3,7 +3,7 @@ import { useState, type FormEvent } from 'react'
 import { BoxliteError } from '@/api/errors'
 import type { SecretSpec } from '@/api/secret-types'
 import { AsciiButton } from './ascii'
-import { bearerHeader, type SecretTemplate } from './secretPresets'
+import { bearerHeader, presetSpec, type SecretTemplate } from './secretPresets'
 import { SecretIcon, SecretTemplates } from './SecretTemplates'
 import { ArrowLeft, Plus } from './ui/icon'
 import { Dialog, DialogDescription, DialogTitle } from './ui/dialog'
@@ -47,9 +47,11 @@ export function CreateSecretDialog({ onClose, onCreate, initialTemplate, restore
     setSubmitted(true)
     const data = new FormData(event.currentTarget)
     const field = (key: string) => String(data.get(key) ?? '')
-    const credential = { name: field('name'), value: field('value') }
     if (preset) {
-      void onCreate({ ...credential, hosts: [preset.host], headers: { [preset.header]: preset.template } })
+      const spec = presetSpec(preset, field)
+      if (typeof spec === 'string') return setValidation(spec)
+      setValidation('')
+      void onCreate(spec)
       return
     }
     const hosts = field('hosts')
@@ -65,7 +67,8 @@ export function CreateSecretDialog({ onClose, onCreate, initialTemplate, restore
       return setValidation('Each header template needs exactly one {value} and no other braces.')
     setValidation('')
     void onCreate({
-      ...credential,
+      name: field('name'),
+      value: field('value'),
       hosts,
       headers: Object.fromEntries(names.map((name, index) => [name, templates[index]])),
       ...(field('placeholder') && { placeholder: field('placeholder') }),
@@ -87,14 +90,14 @@ export function CreateSecretDialog({ onClose, onCreate, initialTemplate, restore
                 : 'Choose a provider or set your own hosts and headers.'}
           </DialogDescription>
         </FormDialogHeader>
-        <FormDialogBody>
+        <FormDialogBody key={choice ? 'fields' : 'choices'}>
           {!choice ? (
             <div className="grid min-w-0 gap-4">
               <Input
                 autoFocus
                 type="search"
                 aria-label="Search templates"
-                placeholder="Search by provider or host"
+                placeholder="Search by provider, service or host"
                 className="h-10"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
@@ -108,8 +111,14 @@ export function CreateSecretDialog({ onClose, onCreate, initialTemplate, restore
               onSubmit={submit}
               autoComplete="off"
             >
+              {preset?.instructions && (
+                <p className="text-body text-muted-foreground" id="secret-instructions">
+                  {preset.service && <strong className="text-foreground">{preset.service}. </strong>}
+                  {preset.instructions}
+                </p>
+              )}
               <div className="grid min-w-0 gap-4 sm:grid-cols-2 [&_input]:h-10">
-                <div>
+                <div className={preset?.usernameLabel ? 'sm:col-span-full' : undefined}>
                   <label>
                     <span className="form-field-label">Name</span>
                     <Input
@@ -126,16 +135,33 @@ export function CreateSecretDialog({ onClose, onCreate, initialTemplate, restore
                     Use 1–64 characters (A–Z, a–z, 0–9, - or _).
                   </p>
                 </div>
+                {preset?.usernameLabel && (
+                  <label>
+                    <span className="form-field-label">{preset.usernameLabel}</span>
+                    <Input name="username" type="password" autoComplete="new-password" required />
+                  </label>
+                )}
                 <div>
                   <label>
                     <span className="form-field-label">Secret value</span>
-                    <Input type="password" name="value" autoComplete="new-password" required />
+                    <Input
+                      type="password"
+                      name="value"
+                      autoComplete="new-password"
+                      required
+                      aria-describedby={preset?.instructions ? 'secret-instructions' : undefined}
+                    />
                   </label>
                   <div className="mt-1.5 flex flex-wrap justify-between gap-2 text-meta text-muted-foreground">
                     Hidden after saving.
                     {preset && (
                       <a href={preset.url} target="_blank" rel="noreferrer" className="resource-guide-link min-h-6">
-                        Get {preset.provider === 'GitHub' ? 'token' : 'API key'} ↗
+                        {preset.instructions
+                          ? 'Setup guide'
+                          : preset.provider === 'GitHub'
+                            ? 'Get token'
+                            : 'Get API key'}{' '}
+                        ↗
                       </a>
                     )}
                   </div>
@@ -143,8 +169,27 @@ export function CreateSecretDialog({ onClose, onCreate, initialTemplate, restore
               </div>
               {preset ? (
                 <dl className="grid grid-cols-1 gap-3 rounded-control border bg-muted/40 p-4 text-meta sm:grid-cols-[auto_1fr] sm:gap-x-6">
-                  <dt className="text-muted-foreground">Allowed host</dt>
-                  <dd className="font-mono [overflow-wrap:anywhere]">{preset.host}</dd>
+                  <dt className="self-center text-muted-foreground">
+                    {preset.hostSuffix === undefined ? (
+                      'Allowed host'
+                    ) : (
+                      <label htmlFor="secret-host">Allowed host</label>
+                    )}
+                  </dt>
+                  <dd className="min-w-0 font-mono [overflow-wrap:anywhere]">
+                    {preset.hostSuffix === undefined ? (
+                      preset.host
+                    ) : (
+                      <Input
+                        name="host"
+                        id="secret-host"
+                        placeholder={preset.host}
+                        required
+                        autoCapitalize="none"
+                        spellCheck={false}
+                      />
+                    )}
+                  </dd>
                   <dt className="text-muted-foreground">Request header</dt>
                   <dd className="font-mono [overflow-wrap:anywhere]">
                     {preset.header}: {preset.template}
