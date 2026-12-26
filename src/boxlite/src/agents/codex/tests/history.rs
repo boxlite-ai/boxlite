@@ -5,17 +5,25 @@ use crate::agents::items::{MAX_ITEM_BYTES, MAX_PAGE_BYTES};
 /// Answer each expected request in order. `Err` replies with a JSON-RPC error.
 async fn serve(mut socket: Socket, script: Vec<(&str, Result<Value, &str>)>) -> Vec<Value> {
     let mut params = Vec::new();
+    answer(&mut socket, script, &mut params).await;
+    params
+}
+
+async fn answer(
+    socket: &mut Socket,
+    script: Vec<(&str, Result<Value, &str>)>,
+    params: &mut Vec<Value>,
+) {
     for (method, reply) in script {
-        let request = receive(&mut socket, method).await;
+        let request = receive(socket, method).await;
+        params.push(request["params"].clone());
         let id = &request["id"];
         let reply = match reply {
             Ok(result) => json!({"id":id,"result":result}),
             Err(message) => json!({"id":id,"error":{"code":-32600,"message":message}}),
         };
-        write(&mut socket, reply).await;
-        params.push(request["params"].clone());
+        write(socket, reply).await;
     }
-    params
 }
 
 fn thread(status: &str) -> Result<Value, &'static str> {
@@ -47,13 +55,45 @@ async fn state_of(script: Vec<(&str, Result<Value, &str>)>) -> (AgentState, Vec<
     (state.unwrap(), params)
 }
 
+/// Read items from a scripted server. After the script the thread is idle and
+/// lists no turns, for tests that look at items only.
 async fn items_of(
     script: Vec<(&str, Result<Value, &str>)>,
     options: AgentPageOptions,
 ) -> (BoxliteResult<AgentItemPage>, Vec<Value>) {
-    let (client, socket) = pair().await;
+    let (client, mut socket) = pair().await;
     let agent = session_for_lookup(client);
-    tokio::join!(agent.items(options), serve(socket, script))
+    let mut params = Vec::new();
+    let server = async {
+        answer(&mut socket, script, &mut params).await;
+        loop {
+            let request = receive_any(&mut socket).await;
+            write(&mut socket, idle_reply(&request)).await;
+        }
+    };
+    let result = tokio::select! {
+        result = agent.items(options) => result,
+        () = server => unreachable!(),
+    };
+    (result, params)
+}
+
+/// What an idle thread without turns answers to the reads that settle turns.
+fn idle_reply(request: &Value) -> Value {
+    let result = match request["method"].as_str().unwrap() {
+        "thread/read" => thread("idle"),
+        "thread/turns/list" => page(vec![], None),
+        method => panic!("unexpected {method}"),
+    };
+    json!({"id":request["id"],"result":result.unwrap()})
+}
+
+/// The turns of a page with their status and error.
+fn turns_of(page: &AgentItemPage) -> Vec<(&str, AgentTurnStatus, Option<&str>)> {
+    let turns = page.turns.iter();
+    turns
+        .map(|turn| (turn.id.as_str(), turn.status, turn.error.as_deref()))
+        .collect()
 }
 
 #[tokio::test]
@@ -275,6 +315,8 @@ async fn a_running_call_stays_open_and_a_cut_off_one_fails() {
             ("thread/items/list", running()),
             ("thread/read", thread("active")),
             ("thread/turns/list", turns("live", "inProgress")),
+            ("thread/read", thread("active")),
+            ("thread/turns/list", turns("live", "inProgress")),
         ],
         Default::default(),
     )
@@ -289,6 +331,8 @@ async fn a_running_call_stays_open_and_a_cut_off_one_fails() {
             ("thread/items/list", page(entries, None)),
             ("thread/read", thread("active")),
             ("thread/turns/list", turns(&long, "inProgress")),
+            ("thread/read", thread("active")),
+            ("thread/turns/list", turns(&long, "inProgress")),
         ],
         Default::default(),
     )
@@ -299,6 +343,8 @@ async fn a_running_call_stays_open_and_a_cut_off_one_fails() {
     let (result, _) = items_of(
         vec![
             ("thread/items/list", running()),
+            ("thread/read", thread("active")),
+            ("thread/turns/list", turns("live", "inProgress")),
             ("thread/read", thread("idle")),
             ("thread/items/list", running()),
         ],
@@ -311,6 +357,8 @@ async fn a_running_call_stays_open_and_a_cut_off_one_fails() {
     let (result, _) = items_of(
         vec![
             ("thread/items/list", running()),
+            ("thread/read", thread("active")),
+            ("thread/turns/list", turns("live", "inProgress")),
             ("thread/read", thread("idle")),
             (
                 "thread/items/list",
@@ -328,11 +376,178 @@ async fn a_running_call_stays_open_and_a_cut_off_one_fails() {
             ("thread/items/list", running()),
             ("thread/read", thread("active")),
             ("thread/turns/list", Err("legacy")),
+            ("thread/read", thread("active")),
+            ("thread/turns/list", Err("legacy")),
         ],
         Default::default(),
     )
     .await;
     assert_eq!(result.unwrap().items[0].status, AgentItemStatus::InProgress);
+}
+
+fn said(turn: &str) -> Value {
+    entry(
+        turn,
+        json!({"type":"agentMessage","id":format!("m-{turn}"),"text":"x"}),
+    )
+}
+
+fn turn_page(turns: &[(&str, &str)], next: Option<&str>) -> Result<Value, &'static str> {
+    let turn = |(id, status): &(&str, &str)| {
+        json!({"id":id,"status":status,"items":[],"error":{
+            "message":"Bearer secret","codexErrorInfo":"usageLimitExceeded"}})
+    };
+    page(turns.iter().map(turn).collect(), next)
+}
+
+#[tokio::test]
+async fn a_page_tells_how_each_of_its_turns_ended() {
+    use AgentTurnStatus::{Cancelled, Completed, Failed, Running, Unknown};
+    // The newest turn can look interrupted before the first model response.
+    for (status, native, expected) in [
+        ("active", "interrupted", Running),
+        ("active", "inProgress", Running),
+        ("active", "completed", Completed),
+        ("idle", "interrupted", Cancelled),
+        ("idle", "inProgress", Unknown),
+    ] {
+        let entries = ["t5", "t4", "t3", "t2"].map(said).to_vec();
+        let (result, params) = items_of(
+            vec![
+                ("thread/items/list", page(entries, None)),
+                ("thread/read", thread(status)),
+                (
+                    "thread/turns/list",
+                    turn_page(&[("t5", native), ("t4", "interrupted")], Some("next")),
+                ),
+                (
+                    "thread/turns/list",
+                    turn_page(&[("t3", "failed"), ("t2", "completed")], Some("more")),
+                ),
+            ],
+            Default::default(),
+        )
+        .await;
+        assert_eq!(
+            turns_of(&result.unwrap()),
+            [
+                ("t5", expected, None),
+                ("t4", Cancelled, None),
+                ("t3", Failed, Some("Codex provider quota exhausted")),
+                ("t2", Completed, None),
+            ],
+            "{status} {native}"
+        );
+        assert_eq!(params[2]["itemsView"], "notLoaded");
+        assert_eq!(params[3]["cursor"], "next");
+    }
+}
+
+#[tokio::test]
+async fn a_later_page_leaves_out_the_turn_listed_before() {
+    let record = |turn: &str, id: &str| entry(turn, json!({"type":"plan","id":id,"text":"x"}));
+    let entries = [record("t2", "d"), record("t2", "c"), record("t1", "b")];
+    let all = || turn_page(&[("t2", "completed"), ("t1", "completed")], None);
+    let mut listed = Vec::new();
+    let mut page_token = None;
+    loop {
+        let options = AgentPageOptions {
+            page_size: Some(1),
+            page_token,
+        };
+        // Each read finds the record its token names, then the next one.
+        let native = |index: usize| {
+            let next = (index + 1 < entries.len()).then(|| (index + 1).to_string());
+            page(vec![entries[index].clone()], next.as_deref())
+        };
+        let at = options.position().unwrap();
+        let start = at
+            .as_ref()
+            .and_then(|at| at.cursor.as_deref()?.parse().ok());
+        let start: usize = start.unwrap_or(0);
+        let end = (start + 1 + usize::from(at.is_some())).min(entries.len());
+        let mut script: Vec<_> = (start..end)
+            .map(|index| ("thread/items/list", native(index)))
+            .collect();
+        script.push(("thread/read", thread("idle")));
+        script.push(("thread/turns/list", all()));
+        let page = items_of(script, options).await.0.unwrap();
+        listed.push(
+            page.turns
+                .into_iter()
+                .map(|turn| turn.id)
+                .collect::<Vec<_>>(),
+        );
+        page_token = page.next_page_token;
+        if page_token.is_none() {
+            break;
+        }
+    }
+    assert_eq!(listed, [vec!["t2"], vec![], vec!["t1"]]);
+}
+
+#[tokio::test]
+async fn a_turn_that_is_not_found_stays_unknown() {
+    // Codex cannot page this thread's turns.
+    let (result, _) = items_of(
+        vec![
+            ("thread/items/list", page(vec![said("t")], None)),
+            ("thread/read", thread("idle")),
+            ("thread/turns/list", Err("Bearer secret: legacy thread")),
+        ],
+        Default::default(),
+    )
+    .await;
+    assert_eq!(
+        turns_of(&result.unwrap()),
+        [("t", AgentTurnStatus::Unknown, None)]
+    );
+
+    // The turn lies behind the 1,000 newest ones.
+    let newer: Vec<_> = (0..50).map(|n| format!("n{n}")).collect();
+    let newer: Vec<_> = newer.iter().map(|id| (id.as_str(), "completed")).collect();
+    let mut script = vec![
+        ("thread/items/list", page(vec![said("t")], None)),
+        ("thread/read", thread("idle")),
+    ];
+    script.extend((0..20).map(|_| ("thread/turns/list", turn_page(&newer, Some("next")))));
+    let (result, params) = items_of(script, Default::default()).await;
+    assert_eq!(
+        turns_of(&result.unwrap()),
+        [("t", AgentTurnStatus::Unknown, None)]
+    );
+    assert_eq!(params.len(), 22);
+}
+
+#[tokio::test]
+async fn a_thread_read_whole_tells_how_its_turns_ended() {
+    use AgentTurnStatus::{Cancelled, Failed, Running};
+    let turn = |id: &str, status: &str| {
+        json!({"id":id,"status":status,"error":{"message":"Bearer secret"},
+               "items":[{"type":"agentMessage","id":id,"text":"x"}]})
+    };
+    let turns = [
+        turn("t1", "failed"),
+        turn("t2", "interrupted"),
+        turn("t3", "interrupted"),
+    ];
+    let whole = json!({"thread":{"id":THREAD,"status":{"type":"active"},"turns":turns}});
+    let (result, _) = items_of(
+        vec![
+            ("thread/items/list", Err("legacy thread")),
+            ("thread/read", Ok(whole)),
+        ],
+        Default::default(),
+    )
+    .await;
+    assert_eq!(
+        turns_of(&result.unwrap()),
+        [
+            ("t3", Running, None),
+            ("t2", Cancelled, None),
+            ("t1", Failed, Some("Codex turn failed")),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -371,7 +586,7 @@ async fn native_pages_continue_from_the_page_token() {
 
 #[tokio::test]
 async fn a_thread_codex_cannot_page_is_read_whole() {
-    let whole = json!({"thread":{"id":THREAD,"turns":[
+    let whole = json!({"thread":{"id":THREAD,"status":{"type":"idle"},"turns":[
         {"id":"t1","status":"completed","items":[
             {"type":"userMessage","id":"item-1","content":[{"type":"text","text":"a"}]},
             {"type":"agentMessage","id":"item-2","text":"b"}]},
@@ -399,7 +614,7 @@ async fn a_thread_codex_cannot_page_is_read_whole() {
     assert_eq!(ids, ["item-3", "item-2", "item-1"]);
 
     // A thread before its first message has no turns.
-    let empty = json!({"thread":{"id":THREAD,"turns":[]}});
+    let empty = json!({"thread":{"id":THREAD,"status":{"type":"idle"},"turns":[]}});
     let (page, _) = items_of(
         vec![
             ("thread/items/list", Err("not materialized")),
@@ -441,7 +656,11 @@ async fn a_page_token_continues_with_a_smaller_page_size() {
         let agent = session_for_lookup(client);
         let server = async {
             loop {
-                let request = receive(&mut socket, "thread/items/list").await;
+                let request = receive_any(&mut socket).await;
+                if request["method"] != "thread/items/list" {
+                    write(&mut socket, idle_reply(&request)).await;
+                    continue;
+                }
                 let params = &request["params"];
                 let start: usize = params["cursor"].as_str().map_or(0, |c| c.parse().unwrap());
                 let end = 40.min(start + params["limit"].as_u64().unwrap() as usize);
@@ -468,6 +687,52 @@ async fn a_page_token_continues_with_a_smaller_page_size() {
         page_token: first.next_page_token,
     });
     assert_eq!(second.await.unwrap().items[0].id, "i30");
+}
+
+/// A smaller page keeps the reply under the frame limit, which ends the
+/// connection that every reader of the Box shares.
+#[tokio::test]
+async fn a_small_page_asks_codex_for_few_records() {
+    for (page_size, limit) in [(Some(1), 1), (Some(30), 30), (None, 50), (Some(100), 50)] {
+        let options = AgentPageOptions {
+            page_size,
+            page_token: None,
+        };
+        let script = vec![("thread/items/list", page(vec![], None))];
+        let (_, params) = items_of(script, options).await;
+        assert_eq!(params[0]["limit"], limit, "{page_size:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_read_without_items_stops_at_its_record_budget() {
+    // Codex answers in full with records that carry no item, and never ends.
+    let (client, mut socket) = pair().await;
+    let agent = session_for_lookup(client);
+    let mut limits = Vec::new();
+    let server = async {
+        loop {
+            let request = receive(&mut socket, "thread/items/list").await;
+            let limit = request["params"]["limit"].as_u64().unwrap();
+            limits.push(limit);
+            let entries = (0..limit)
+                .map(|_| entry("t", json!({"type":"sleep","id":"z"})))
+                .collect();
+            let reply = json!({"id":request["id"],"result":page(entries, Some("next")).unwrap()});
+            write(&mut socket, reply).await;
+        }
+    };
+    let options = AgentPageOptions {
+        page_size: Some(30),
+        page_token: None,
+    };
+    let read = tokio::select! {
+        result = agent.items(options) => result.unwrap(),
+        () = server => unreachable!(),
+    };
+    assert!(read.items.is_empty() && read.next_page_token.is_some());
+    assert_eq!(limits.iter().sum::<u64>(), 1000, "{limits:?}");
+    assert_eq!(limits.last(), Some(&10));
 }
 
 #[tokio::test]
@@ -501,7 +766,10 @@ async fn a_long_turn_id_is_not_processed_again_for_every_item() {
     let (result, _) = items_of(
         vec![
             ("thread/items/list", Err("legacy")),
-            ("thread/read", Ok(json!({"thread":{"turns":[turn]}}))),
+            (
+                "thread/read",
+                Ok(json!({"thread":{"status":{"type":"idle"},"turns":[turn]}})),
+            ),
         ],
         Default::default(),
     )
@@ -513,15 +781,18 @@ async fn a_long_turn_id_is_not_processed_again_for_every_item() {
 
 #[tokio::test]
 async fn a_native_page_longer_than_requested_is_refused() {
-    let entries = (0..51)
-        .map(|n| entry("t", json!({"type":"plan","id":n.to_string(),"text":"x"})))
-        .collect();
-    let (result, _) = items_of(
-        vec![("thread/items/list", page(entries, None))],
-        Default::default(),
-    )
-    .await;
-    assert!(result.is_err());
+    for (page_size, count) in [(None, 51), (Some(1), 2)] {
+        let entries = (0..count)
+            .map(|n| entry("t", json!({"type":"plan","id":n.to_string(),"text":"x"})))
+            .collect();
+        let options = AgentPageOptions {
+            page_size,
+            page_token: None,
+        };
+        let script = vec![("thread/items/list", page(entries, None))];
+        let (result, _) = items_of(script, options).await;
+        assert!(result.is_err(), "{page_size:?}");
+    }
 }
 
 #[tokio::test]

@@ -21,6 +21,8 @@ pub mod net;
 pub mod pipeline;
 pub mod runtime;
 pub mod system_check;
+#[doc(hidden)]
+pub mod telemetry;
 pub mod util;
 pub mod vmm;
 
@@ -46,7 +48,7 @@ pub use portal::GuestSession;
 pub use runtime::{
     AuthHandle, BoxliteRuntime, CheckpointHandle, CheckpointInfo, CheckpointKind,
     CheckpointOptions, CheckpointState, Domain, DomainHandle, DomainList, DomainTarget,
-    ImageHandle, Principal,
+    ImageHandle, Principal, SecretHandle, SecretIdentity, SecretMetadata,
 };
 
 pub use boxlite_shared::BoxByteStream;

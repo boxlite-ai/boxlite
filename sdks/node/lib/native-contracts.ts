@@ -317,6 +317,26 @@ export interface JsSecret {
   headers: Record<string, string>;
 }
 
+/** Use the name to bind a Box and the ID to remove the secret. */
+export interface SecretIdentity {
+  id: string;
+  name: string;
+}
+
+export interface SecretMetadata extends SecretIdentity {
+  hosts: string[];
+  headers: Record<string, string>;
+  placeholder: string;
+}
+
+export interface SecretHandle {
+  create(secret: JsSecret): Promise<SecretIdentity>;
+  /** Read metadata across all pages in server order. */
+  list(): Promise<SecretMetadata[]>;
+  /** Remove an unused organization secret by UUID. */
+  remove(id: string): Promise<void>;
+}
+
 export interface JsSecurityOptions {
   jailerEnabled?: boolean;
   seccompEnabled?: boolean;
@@ -521,6 +541,9 @@ export interface JsBoxMetrics {
   guestBootDurationMs?: number;
   cpuPercent?: number;
   memoryBytes?: number;
+  memoryTotalBytes?: number;
+  diskUsedBytes?: number;
+  diskTotalBytes?: number;
   networkBytesSent?: number;
   networkBytesReceived?: number;
   networkTcpConnections?: number;
@@ -864,6 +887,8 @@ export interface JsBoxlite {
   readonly images: ImageHandle;
   readonly volumes: VolumeHandle;
   readonly checkpoints: CheckpointHandle;
+  /** Manage named secrets on an authenticated hosted runtime. */
+  readonly secrets: SecretHandle;
   /**
    * The organization's domains.
    *

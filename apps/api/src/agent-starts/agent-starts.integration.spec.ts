@@ -1,0 +1,406 @@
+// Copyright 2026 BoxLite AI
+// SPDX-License-Identifier: AGPL-3.0
+
+import { NotFoundException, ValidationPipe } from '@nestjs/common'
+import { randomUUID } from 'node:crypto'
+import { Readable } from 'node:stream'
+import { text } from 'node:stream/consumers'
+import tar from 'tar-stream'
+import { DataSource } from 'typeorm'
+import type { AgentAccountsService } from '../agent-accounts/agent-accounts.service'
+import type { AgentModelService } from '../agent-model/agent-model.service'
+import { AgentIndex } from '../boxlite-rest/agent-console'
+import type { BoxService } from '../box/services/box.service'
+import type { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
+import type { TypedConfigService } from '../config/typed-config.service'
+import type { McpDispatcher } from '../mcp/mcp-dispatcher'
+import { AgentConsole1798000000000 } from '../migrations/pre-deploy/1798000000000-agent-console-migration'
+import { AddAgentAccountsAndStarts1798210800000 } from '../migrations/pre-deploy/1798210800000-add-agent-accounts-and-starts-migration'
+import { AgentStartsController, StartAgentInput } from './agent-starts.controller'
+import { AgentStartsService, type StartInput } from './agent-starts.service'
+
+// Reached through `McpDispatcher`; it ships ESM that Jest does not transform.
+jest.mock('http-proxy-middleware', () => ({ createProxyMiddleware: jest.fn() }))
+
+const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
+const schema = `agent_starts_${process.pid}_${randomUUID().replaceAll('-', '')}`
+const KEY = 'blm_the-key-of-the-box'
+
+type Call = { user: Record<string, unknown>; method: string; path: string; body: any }
+
+describeIfDatabase('agent starts (real PostgreSQL)', () => {
+  const org = randomUUID()
+  const as = (userId: string) => ({ organizationId: org, userId }) as OrganizationAuthContext
+  const ana = as('ana')
+  const task: StartInput = {
+    task: 'Fix the build\nand the tests',
+    agent: 'codex',
+    account: 'openai',
+    model: 'gpt-6',
+    repository: 'octocat/Hello-World',
+  }
+  let db: DataSource
+  let calls: Call[]
+  let made: number
+  /** Runs before a route answers. Throw or return an answer to change what happens. */
+  let on: (call: Call) => Promise<{ status: number; json?: unknown } | void> | void
+  const destroy = jest.fn()
+  let service: AgentStartsService
+
+  /** The API's routes, as far as a start uses them. */
+  const request = async (user: Call['user'], method: string, url: string, body: unknown) => {
+    const call = { user, method, path: url.replace(`/api/v1/${org}`, ''), body: body as Call['body'] }
+    calls.push(call)
+    const other = await on(call)
+    if (other) return other
+    if (call.path === '/boxes') {
+      const id = `box-${++made}`
+      await db.query('INSERT INTO box VALUES ($1, $2, $3)', [id, org, call.body.name])
+      return { status: 201, json: { box_id: id } }
+    }
+    if (call.path.endsWith('/exec')) return { status: 200, json: { exit_code: 0 } }
+    if (call.path.endsWith('/agents')) return { status: 201, json: { id: 'codex_1' } }
+    return { status: 200, json: {} }
+  }
+  const issueKey = jest.fn()
+  const instance = (url: string | undefined = 'https://api.example.com/api/agent-model/v1') =>
+    new AgentStartsService(
+      db,
+      {
+        get: () => url,
+        getOrThrow: () => url,
+      } as unknown as TypedConfigService,
+      {
+        models: async () => ['gpt-6'],
+        credential: async () => ({ api: 'https://api.openai.com/v1', token: 'the-real-credential' }),
+      } as unknown as AgentAccountsService,
+      { issueKey } as unknown as AgentModelService,
+      { destroy } as unknown as BoxService,
+      { request } as unknown as McpDispatcher,
+    )
+  const ended = async (id: string) => {
+    for (;;) {
+      const start = await service.get(ana, id)
+      if (start.error || start.phase === 'done') return start
+      await new Promise((next) => setTimeout(next, 5))
+    }
+  }
+  const goSilent = () => db.query(`UPDATE agent_start SET seen_at = now() - interval '3 minutes'`)
+  const boxes = async () => (await db.query(`SELECT id FROM box WHERE "desiredState" <> 'destroyed'`)).length
+  /** Stops the job inside a step until `go` is called. */
+  const pauseAt = (step: (call: Call) => boolean) => {
+    let go = () => undefined as void
+    const paused = new Promise<void>((reached) => {
+      const wait = new Promise<void>((resume) => (go = resume))
+      on = async (call) => {
+        if (!step(call)) return
+        reached()
+        await wait
+      }
+    })
+    return { paused, go: () => go() }
+  }
+
+  beforeAll(async () => {
+    db = await new DataSource({
+      type: 'postgres',
+      host: process.env.DB_HOST,
+      port: Number(process.env.DB_PORT || 5432),
+      username: process.env.DB_USERNAME,
+      password: process.env.DB_PASSWORD,
+      database: process.env.DB_DATABASE,
+      extra: { options: `-c search_path=${schema}` },
+    }).initialize()
+    await db.query(`CREATE SCHEMA "${schema}"`)
+    await db.query('CREATE TABLE organization (id uuid PRIMARY KEY)')
+    await db.query(`CREATE TABLE box (id varchar PRIMARY KEY, "organizationId" uuid, name text,
+      state text DEFAULT 'started', "desiredState" text DEFAULT 'started')`)
+    await db.query('INSERT INTO organization VALUES ($1)', [org])
+    const runner = db.createQueryRunner()
+    await new AgentConsole1798000000000().up(runner)
+    await new AddAgentAccountsAndStarts1798210800000().up(runner)
+    await runner.release()
+  })
+  afterAll(async () => {
+    if (!db?.isInitialized) return
+    await db.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
+    await db.destroy()
+  })
+  beforeEach(async () => {
+    calls = []
+    made = 0
+    issueKey.mockReset().mockResolvedValue(KEY)
+    on = () => undefined
+    await db.query('TRUNCATE box, agent_start, console_agent, agent_account CASCADE')
+    destroy.mockReset().mockImplementation(async (id: string) => {
+      const [, deleted] = await db.query(`UPDATE box SET "desiredState" = 'destroyed' WHERE id = $1`, [id])
+      if (!deleted) throw new NotFoundException()
+    })
+    service = instance()
+  })
+
+  it('makes a Box, sets up the agent and gives it the task', async () => {
+    const { id } = await service.start(ana, task)
+    expect(await ended(id)).toEqual({
+      id,
+      task: task.task,
+      agent: 'codex',
+      phase: 'done',
+      box_id: 'box-1',
+      agent_id: 'codex_1',
+    })
+    expect(calls.map(({ method, path }) => `${method} ${path}`)).toEqual([
+      'POST /boxes',
+      'POST /boxes/box-1/exec',
+      'PUT /boxes/box-1/files?path=%2Fhome%2Fboxlite',
+      'POST /boxes/box-1/exec',
+      'POST /boxes/box-1/agents',
+      'PATCH /boxes/box-1/agents/codex_1',
+      'POST /boxes/box-1/agents/codex_1/turns',
+    ])
+    expect(calls.every(({ user }) => user.userId === 'ana')).toBe(true)
+    expect(calls[0].body.name).toMatch(/^agent-[0-9a-f]{12}$/)
+    expect(calls[4].body).toEqual({
+      agent: 'codex',
+      options: { cwd: '/workspace/Hello-World', config: { model: 'gpt-6' } },
+    })
+    expect(calls[5].body).toEqual({ title: 'Fix the build' })
+    expect(calls[6].body).toEqual({ text: task.task })
+    expect(
+      await db.query('SELECT box_id, agent_id, account_provider, repository, created_by FROM console_agent'),
+    ).toEqual([
+      {
+        box_id: 'box-1',
+        agent_id: 'codex_1',
+        account_provider: 'openai',
+        repository: task.repository,
+        created_by: 'ana',
+      },
+    ])
+    expect(issueKey.mock.calls).toEqual([[ana, 'box-1', 'openai']])
+    await expect(service.get(as('ben'), id)).rejects.toBeInstanceOf(NotFoundException)
+  })
+
+  it('puts only the key of the Box in it, in a file its owner alone can read', async () => {
+    await ended((await service.start(ana, task)).id)
+    const files: Record<string, { mode?: number; text: string }> = {}
+    const extract = tar.extract()
+    Readable.from(calls[2].body).pipe(extract)
+    for await (const entry of extract) files[entry.header.name] = { mode: entry.header.mode, text: await text(entry) }
+    expect(files['.boxlite-agent/model-key']).toEqual({ mode: 0o600, text: KEY })
+    expect(files['.codex/config.toml'].text).toContain('base_url = "https://api.example.com/api/agent-model/v1"')
+    const others = JSON.stringify([calls.filter((_, i) => i !== 2), await db.query('SELECT * FROM agent_start')])
+    expect(others).not.toContain(KEY)
+    expect(others + JSON.stringify(files)).not.toContain('the-real-credential')
+  })
+
+  it("gives OpenCode the repository's guide, but not its settings", async () => {
+    await ended((await service.start(ana, { ...task, agent: 'opencode' })).id)
+    expect(calls[0].body.env).toEqual({ OPENCODE_DISABLE_PROJECT_CONFIG: '1' })
+    const extract = tar.extract()
+    Readable.from(calls[2].body).pipe(extract)
+    let settings = ''
+    for await (const entry of extract) {
+      const content = await text(entry)
+      if (entry.header.name === '.config/opencode/opencode.jsonc') settings = content
+    }
+    expect(JSON.parse(settings).instructions).toEqual(['/workspace/Hello-World/AGENTS.md'])
+    expect(calls[4].body.options.cwd).toBe('/workspace/Hello-World')
+  })
+
+  it.each([
+    ['box', (c: Call) => c.path === '/boxes', 'You reached your Box limit.', 0],
+    ['install', (c: Call) => c.path.includes('/files'), 'You reached your Box limit.', 1],
+    ['repository', (c: Call) => c.body?.args?.[1]?.includes('git clone'), 'You reached your Box limit.', 1],
+    ['agent', (c: Call) => c.path.endsWith('/turns'), 'You reached your Box limit.', 1],
+  ])('says why it failed in %s, and leaves no Box', async (phase, step, message, deleted) => {
+    on = async (call) => (step(call) ? { status: 403, json: { error: { message } } } : undefined)
+    expect(await ended((await service.start(ana, task)).id)).toMatchObject({ phase, error: message })
+    await new Promise((next) => setTimeout(next, 20))
+    expect(destroy).toHaveBeenCalledTimes(deleted)
+    expect(await boxes()).toBe(0)
+  })
+
+  it('names the repository that could not be read, and hides a server fault', async () => {
+    on = async (call) =>
+      call.body?.args?.[1]?.includes('git clone')
+        ? { status: 200, json: { exit_code: 128, stderr: 'fatal' } }
+        : undefined
+    expect((await ended((await service.start(ana, task)).id)).error).toContain('Could not get octocat/Hello-World')
+    await db.query('TRUNCATE box CASCADE')
+    on = async (call) => (call.path.endsWith('/agents') ? { status: 502, json: { message: 'at 10.0.0.7' } } : undefined)
+    expect((await ended((await service.start(ana, task)).id)).error).toBe(
+      'Something went wrong. Start the agent again.',
+    )
+  })
+
+  it('fails the start, and leaves no Box, when the account is gone by then', async () => {
+    issueKey.mockRejectedValue(new Error('no account'))
+    expect(await ended((await service.start(ana, task)).id)).toMatchObject({ phase: 'install' })
+    await service.cleanUp()
+    expect(await boxes()).toBe(0)
+  })
+
+  it('names the account in the list of agents only to its owner', async () => {
+    await ended((await service.start(ana, task)).id)
+    const list = async (userId: string) => (await new AgentIndex(db).list(org, userId)).items
+    expect(await list('ana')).toEqual([
+      expect.objectContaining({ box_id: 'box-1', repository: task.repository, account: 'openai' }),
+    ])
+    expect(await list('ben')).toEqual([
+      expect.objectContaining({ box_id: 'box-1', repository: task.repository, account: null }),
+    ])
+  })
+
+  it('tells every member when the key of an agent is gone', async () => {
+    await ended((await service.start(ana, task)).id)
+    await db.query(
+      `WITH a AS (INSERT INTO agent_account (org_id, user_id, provider, credential, status)
+         VALUES ($1, 'ana', 'openai', 'sealed', 'connected') RETURNING id)
+       INSERT INTO agent_model_key (box_id, key_hash, account_id) SELECT 'box-1', 'hash', id FROM a`,
+      [org],
+    )
+    await db.query(`INSERT INTO box (id, "organizationId", name) VALUES ('own', $1, 'own')`, [org])
+    await db.query(
+      `INSERT INTO console_agent (org_id, box_id, agent_id, provider, created_by) VALUES ($1, 'own', 'a', 'codex', 'ana')`,
+      [org],
+    )
+    const revoked = async (userId: string) =>
+      Object.fromEntries(
+        (await new AgentIndex(db).list(org, userId)).items.map((item) => [item.box_id, item.key_revoked]),
+      )
+    // An agent someone set up in a Box never had a key.
+    expect(await revoked('ana')).toEqual({ 'box-1': false, own: false })
+    await db.query('DELETE FROM agent_account')
+    expect(await revoked('ana')).toEqual({ 'box-1': true, own: false })
+    expect(await revoked('ben')).toEqual({ 'box-1': true, own: false })
+  })
+
+  it('makes nothing without the address of the relay, or with agents turned off', async () => {
+    await expect(instance('').start(ana, task)).rejects.toMatchObject({ status: 503 })
+    const before = process.env.AGENTS_CONSOLE_ENABLED
+    process.env.AGENTS_CONSOLE_ENABLED = 'false'
+    try {
+      const controller = new AgentStartsController(service)
+      expect(() => controller.start(ana, task)).toThrow(NotFoundException)
+      expect(() => controller.get(ana, randomUUID())).toThrow(NotFoundException)
+    } finally {
+      if (before === undefined) delete process.env.AGENTS_CONSOLE_ENABLED
+      else process.env.AGENTS_CONSOLE_ENABLED = before
+    }
+    expect(await db.query('SELECT 1 FROM agent_start')).toEqual([])
+    expect(calls).toEqual([])
+  })
+
+  it('refuses a model the account does not offer, before anything is made', async () => {
+    await expect(service.start(ana, { ...task, model: 'gpt-1' })).rejects.toMatchObject({ status: 409 })
+    expect(await db.query('SELECT 1 FROM agent_start')).toEqual([])
+  })
+
+  it.each([
+    ['install', (c: Call) => c.path.includes('/files')],
+    ['repository', (c: Call) => c.body?.args?.[1]?.includes('git clone')],
+    ['agent', (c: Call) => c.path.endsWith('/agents')],
+  ])('ends a start that went silent in %s, and the old job can no longer change it', async (phase, step) => {
+    const { paused, go } = pauseAt(step)
+    const { id } = await service.start(ana, task)
+    await paused
+    await instance().cleanUp()
+    expect(await service.get(ana, id)).toEqual(expect.not.objectContaining({ error: expect.anything() }))
+    expect(await boxes()).toBe(1)
+    await goSilent()
+    await instance().cleanUp()
+    const over = await service.get(ana, id)
+    expect(over).toMatchObject({ phase, error: expect.stringContaining('interrupted') })
+    expect(await boxes()).toBe(0)
+    go()
+    await new Promise((next) => setTimeout(next, 50))
+    expect(await service.get(ana, id)).toEqual(over)
+    expect(calls.some(({ path }) => path.endsWith('/turns') && phase !== 'agent')).toBe(false)
+  })
+
+  it('deletes a Box that appears only after the start was ended', async () => {
+    const { paused, go } = pauseAt((call) => call.path === '/boxes')
+    const { id } = await service.start(ana, task)
+    await paused
+    await goSilent()
+    await instance().cleanUp()
+    destroy.mockRejectedValueOnce(new Error('this instance stops here'))
+    go()
+    while (!(await boxes())) await new Promise((next) => setTimeout(next, 5))
+    await new Promise((next) => setTimeout(next, 20))
+    expect(await boxes()).toBe(1)
+    await instance().cleanUp()
+    expect(await boxes()).toBe(0)
+    expect((await service.get(ana, id)).error).toContain('interrupted')
+  })
+
+  it('remembers a failed start for as long as its Box cannot be deleted', async () => {
+    on = async (call) => (call.path.includes('/files') ? { status: 500 } : undefined)
+    destroy.mockRejectedValue(new Error('the Runner is away'))
+    await ended((await service.start(ana, task)).id)
+    await db.query(`UPDATE agent_start SET created_at = now() - interval '25 hours'`)
+    await service.cleanUp()
+    expect([await boxes(), (await db.query('SELECT 1 FROM agent_start')).length]).toEqual([1, 1])
+    destroy.mockImplementation((id: string) =>
+      db.query(`UPDATE box SET "desiredState" = 'destroyed' WHERE id = $1`, [id]),
+    )
+    await service.cleanUp()
+    expect([await boxes(), (await db.query('SELECT 1 FROM agent_start')).length]).toEqual([0, 0])
+  })
+
+  it('cleans up nothing else', async () => {
+    await ended((await service.start(ana, task)).id)
+    const failAt = async (step: (call: Call) => boolean) => {
+      on = async (call) => (step(call) ? { status: 500 } : undefined)
+      const { id } = await service.start(ana, task)
+      await ended(id)
+      return (await db.query('SELECT box_name FROM agent_start WHERE id = $1', [id]))[0].box_name
+    }
+    const freed = await failAt((call) => call.path.includes('/files'))
+    const unused = await failAt((call) => call.path === '/boxes')
+    await db.query(`INSERT INTO box VALUES ('reused-name', $1, $2), ('other-organization', $3, $4)`, [
+      org,
+      freed,
+      randomUUID(),
+      unused,
+    ])
+    await goSilent()
+    await service.cleanUp()
+    expect(await boxes()).toBe(3)
+    await db.query(`UPDATE agent_start SET created_at = now() - interval '25 hours'`)
+    await service.cleanUp()
+    expect(await db.query('SELECT 1 FROM agent_start')).toEqual([])
+  })
+})
+
+describe('what a start accepts', () => {
+  const check = (change: object) =>
+    new ValidationPipe({ transform: true }).transform(
+      { task: 'Do it', agent: 'codex', account: 'openai', model: 'gpt-6', ...change },
+      { type: 'body', metatype: StartAgentInput },
+    )
+  it.each([{}, { repository: 'a/b' }, { repository: 'my-org/.github' }, { agent: 'opencode' }])(
+    'takes %j',
+    async (change) => {
+      await expect(check(change)).resolves.toMatchObject(change)
+    },
+  )
+  it.each([
+    { task: ' \n' },
+    { task: undefined },
+    { task: 'x'.repeat(20_001) },
+    { agent: 'claude' },
+    { agent: 'constructor' },
+    { account: 'copilot' },
+    { model: 1 },
+    { repository: 'a' },
+    { repository: 'a/..' },
+    { repository: '../b' },
+    { repository: 'a/b/c' },
+    { repository: '--upload-pack=x' },
+    { repository: 'a/b\n' },
+  ])('refuses %j', async (change) => {
+    await expect(check(change)).rejects.toMatchObject({ status: 400 })
+  })
+})

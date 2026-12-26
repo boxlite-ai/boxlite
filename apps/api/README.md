@@ -137,6 +137,26 @@ and drops a unique schema, requires a loopback database host, and skips without
 `DB_HOST`. It exercises the production authorization guard and repository queries;
 JWT identity setup, rate limiting, and Redis transport use test doubles.
 
+### Permissions a member loses
+
+A key keeps its own permissions, so it is deleted when its owner loses one of them. This happens when an owner of the
+organization gives a member another role, edits a role, or deletes one.
+
+For example, Ben and Cara both have the role Dev, and an owner removes `write:boxes` from it:
+
+| Member | Other roles | Result |
+| --- | --- | --- |
+| Ben | None | Every API key of Ben's that holds `write:boxes` is deleted, even if it holds other permissions too |
+| Cara | Ops, which has `write:boxes` | Cara's API keys stay |
+
+When anyone loses `write:boxes`, the organization's [Box keys](#agent-model-relay) are deleted too.
+
+- `PERMISSIONS_UNASSIGNED` carries the lost permissions of one member. Listeners delete keys in the transaction that changes
+  the role, so a failure changes nothing. Caches clear after the commit, within the [limits below](#request-metadata-caches).
+- Role edits and deletions in one organization wait for each other. Otherwise two at once could each count on the other role.
+- **Limit:** a key can still be missed if a role is edited while its owner's roles change, or while the key is created.
+- **Older keys:** keys that outlived a role edit made by an earlier API version stay. Delete them on the API Keys page.
+
 ## Organization suspension
 
 Organization access caches organization records as JSON for 30 minutes in Redis,
@@ -230,19 +250,14 @@ rejects a key that no longer matches, so a key rotated in place never reaches th
 previous key's holder through that window. `ENABLE_RUNNER_AUTH_CACHE=false` bypasses that LRU
 without a redeploy.
 
-`isNestedVirtualizationEnabled` keeps the policy in a 1,000-entry in-process LRU for
-60 seconds and coalesces concurrent misses through the same singleflight. That cache
-serves create admission only. Create dispatch reads the current row through
-`readNestedVirtualizationPolicy`, never the cache, so an administrator's disable takes
-effect on the next dispatch on every instance; a nested Box is never downgraded after
-the fact, so this is the one read that must not be stale. `ENABLE_API_MODULE_CACHE`
-defaults to true; set it to false to read the policy from PostgreSQL on every call.
-`setNestedVirtualizationEnabled` drops the local entry, so an administrator change
-reaches the instance that made it immediately. Warm-pool eligibility is part of admission,
-so for up to 60 seconds after enabling, another instance may still claim a plain warm
-Box; disabling is immediate on every instance. Both `ENABLE_API_MODULE_CACHE` and
-`ENABLE_RUNNER_AUTH_CACHE` are read when configuration loads; changing either requires
-a restart.
+Box creation reads the [organization VMM and nesting policies](../../docs/contributing/architecture/platform/api.md#native-vmm-rollout-by-organization)
+together before checking warm-pool eligibility and again at dispatch. Within
+one API process, concurrent requests for the same organization and stage share
+one query until it completes.
+
+Admission caches both flags for 60 seconds by default. Set `ENABLE_API_MODULE_CACHE=false`
+to disable this cache and region caching. Dispatch always bypasses the admission
+cache. Both stages still share concurrent reads when caching is disabled.
 
 ## Registration configuration
 
@@ -332,6 +347,128 @@ real PostgreSQL queries, REST validation and MCP dispatch. The suite uses a uniq
 schema and drops it afterward; it skips without `DB_HOST`. Authentication guards
 and enrichment dependencies are replaced in this harness, so it does not establish
 credential-policy enforcement or deployed infrastructure behavior.
+
+## Agent accounts
+
+A person connects their own ChatGPT subscription or OpenAI API key once, for the agents they start.
+The routes exist while `AGENTS_CONSOLE_ENABLED=true`.
+
+| Route under `/v1/{organizationId}` | Result |
+| --- | --- |
+| `GET /agent-accounts` | The caller's accounts, their state and the models each agent can run |
+| `POST /agent-accounts/chatgpt/connect` | `{url}`, where the person signs in |
+| `POST /agent-accounts/chatgpt/complete` | Takes `code`, `state` and `client_id` from the caller's own browser |
+| `POST /agent-accounts/openai/connect` | Takes `{key}`, tries it, then saves it |
+| `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | Test, and remove. `{revoked: false}` means OpenAI did not confirm the end of the session |
+
+Connecting and removing need a person who is signed in to the Dashboard: an API key gets `403`.
+No response or log contains a credential. For example, Ana's list shows `"status": "connected"`, and Ben's shows `"none"`.
+
+| Setting | Use |
+| --- | --- |
+| `AGENT_ACCOUNT_ENCRYPTION_KEYS` | Comma-separated keys, each the base64 of 32 random bytes. The first encrypts, and all of them decrypt. Without one no account is available |
+| `OPENAI_SIGN_IN_REDIRECT_URI` | This API's `/api/agent-accounts/chatgpt/callback`. Without it only API keys are available |
+| `OPENAI_SIGN_IN_CLIENT_ID` | The client ID OpenAI approved. Needed unless the redirect address is `http://127.0.0.1` with a port, such as `:3000` |
+| `OPENAI_API_URL` | Where API keys are used, by default `https://api.openai.com/v1`. A ChatGPT token always goes to OpenAI |
+
+- **ChatGPT plan:** it works only while the person is the organization's only member. Members share Boxes, and [OpenAI's terms](https://openai.com/policies/sign-in-with-chatgpt-terms/), section 3.1, forbid answering one person's requests with another's plan.
+- **When someone joins:** the next use of the plan gets `409`, and the list shows `unavailable` with a `message`. The account stays, can be removed, and works again once the others have left. API keys are not affected.
+
+How an account is kept:
+
+- **Sign-in:** a sign-in works once, for 15 minutes, and only for the person who started it.
+- **Storage:** each credential is encrypted for one person, organization and provider, so a copied row does not open.
+- **Renewal:** `credential()` locks the row, because each refresh token works once. If OpenAI's answer is lost, the account becomes `expired`.
+- **Refusal:** after a `401` the token is renewed once. If the new one is refused too, the account becomes `expired`. A `403` is a policy or region limit, so the account stays.
+- **Leaving:** a person who leaves the organization loses the account in the same transaction. A sign-in that was still running is not saved.
+- **Linked sign-ins:** when one sign-in is linked into another, its accounts are deleted, because they are encrypted for the old user ID. The person connects again and starts new agents, while their BoxLite API keys keep working.
+- **Audit:** connecting and removing an account are recorded as `create` and `delete` of an `agent_account`.
+
+To replace the encryption key without asking anyone to connect again:
+
+1. Set `AGENT_ACCOUNT_ENCRYPTION_KEYS=OLD,NEW` and deploy, so every API instance can read both.
+2. Set it to `NEW,OLD` and deploy. An hourly job then encrypts the stored accounts with `NEW`.
+3. Wait for its log line `Sealed … accounts with the first key`, then for an hour without one. If the line keeps saying `no key opens 2`, those two accounts were lost earlier and do not hold you up.
+4. Set it to `NEW` and deploy. An account whose key is gone has to be connected again.
+
+To try it with a local model, set `OPENAI_API_URL=http://127.0.0.1:11434/v1` for Ollama and connect any key.
+
+## Agent model relay
+
+An agent in a Box calls its model through `/api/agent-model/v1`. The Box holds a random key, and only the
+relay ever sees the real credential of the person who started the agent.
+
+```
+agent in Ana's Box --Box key--> relay --Ana's credential--> OpenAI
+```
+
+For example, Codex posts to `/api/agent-model/v1/responses` with `Authorization: Bearer blm_…`. The relay finds the
+account behind the key, swaps the header and streams the reply back unchanged.
+
+| Condition | Answer |
+| --- | --- |
+| Unknown key, stopped or deleted Box, the person left, or the organization is suspended | `401` |
+| The account needs a new sign-in | `401`, asking to connect it |
+| A ChatGPT plan in an organization with other members | `403` |
+| More than eight requests at once from one Box, counted across API instances | `429` |
+| A body over 32 MiB, or one that takes over 60 seconds to arrive | `413`, or a closed connection |
+| One API instance holds 256 MiB of requests, or 64 MiB for this organization | `503` with `Retry-After` |
+
+Any route other than `responses` and `models` answers `404`.
+
+Teammates can open the Box, so they can use the account through its agent, and could copy the key. These rules limit that:
+
+- `AgentModelService.issueKey` ties a key to one person's account and replaces the Box's earlier key. Only its hash is stored.
+- Removing the account deletes its keys, so connecting again does not bring a copied key back. An account that only expired keeps them.
+- Asking to delete a Box ends its key at once.
+- When anyone leaves the organization or [loses `write:boxes`](#permissions-a-member-loses), all its keys are deleted. Its agents get no more replies and have to be started again.
+- An API version from before the relay does not delete keys. After rolling back to one, empty `agent_model_key` before updating again.
+
+How a request is passed on:
+
+- When OpenAI answers `401`, the relay asks OpenAI itself whether the credential still works. Only that answer renews or expires
+  the account, so nothing an agent sends can disconnect the person's other agents.
+- Headers that choose an organization or project are not passed on.
+- A request is held in memory until OpenAI starts to answer, because it may have to be sent twice.
+- A streaming reply counts as Box activity every 50 seconds, so a working Box is not auto-stopped.
+- Logs name the Box, route, status, size and time, never the content or a credential.
+
+## Agent starts
+
+`POST /v1/{org}/agent-starts` makes a Box with an agent at work in it and answers `202` with an
+`id`. `GET /v1/{org}/agent-starts/{id}` reports progress, and only the person who started it can read it.
+
+```json
+{ "task": "Fix the build", "agent": "codex", "account": "openai", "model": "gpt-6", "repository": "octocat/Hello-World" }
+```
+
+The job moves through `box`, `install`, `repository`, `agent` and `done`. It calls the public Box and agent routes as that
+person through `McpDispatcher`, so quotas, billing, permissions and audit apply.
+
+Who can do what:
+
+- **Sharing:** members share the Box, like every other one. `GET /v1/{org}/agents` names the account only to the person who started the agent.
+- **Lost key:** `key_revoked` in that list is `true` once the Box's [key](#agent-model-relay) is deleted. The agent then has to be started again, even if the account is connected again.
+- **API keys:** they cannot start an agent, because that would spend the person's connected account.
+- **Repository settings:** OpenCode ignores a repository's own settings and plugins, which could send the Box's key elsewhere. It still reads its `AGENTS.md`.
+- **Idle stop:** the Box stops after 30 minutes without activity, unlike [other new Boxes](#idle-shutdown-for-new-boxes). A message wakes it.
+- **Analytics:** the job's calls have `client.source` `dashboard`, not `mcp`.
+
+When something goes wrong:
+
+- **Failure:** the response carries `error`, and the job deletes its Box.
+- **Interruption:** the row is refreshed every 15 seconds. After two minutes of silence, `cleanUp` ends the start.
+- **Retries:** a client that lost the answer repeats its [`Idempotency-Key`](#request-idempotency-and-replay) and gets the same `id`.
+- **Late Boxes:** the Box name is saved before the Box exists, so `cleanUp` also deletes one that appears afterwards. Once its ID is known, only that Box is deleted.
+- **Retention:** rows are deleted after a day. The row of a failed start stays until its Box can be deleted.
+
+| Setting                        | Use                                                                              |
+| ------------------------------ | -------------------------------------------------------------------------------- |
+| `AGENTS_CONSOLE_ENABLED`       | Turns on the agent routes, starts and the relay                                  |
+| `AGENT_ACCOUNT_ENCRYPTION_KEYS` | Encrypts [agent accounts](#agent-accounts)                                      |
+| `AGENT_MODEL_URL`              | The relay's address as a Box reaches it, ending in `/api/agent-model/v1`         |
+
+Without `AGENT_MODEL_URL`, starts answer `503`. The Box image must hold the agent programs under `/opt/boxlite/agents`.
 
 ## Box lookup cache and exec admission snapshots
 
@@ -1323,28 +1460,91 @@ The following fields use the `disk.` prefix.
 
 1. **Check the heartbeat.** `evaluated_at` is the time of this runner's decision,
    before the cloud request. `heartbeat_at` is the API's receipt time (`lastChecked`).
-   Their difference is `heartbeat_age_ms`. Both heartbeat fields are absent when
-   the receipt time is unavailable. Timestamps use UTC.
+   Their difference, `heartbeat_age_ms`, must be between 0 and 60,000 inclusive.
+   The same heartbeat must identify the disk and report both capacity and usage.
 2. **Check free space.** `free_gib = from_gib - used_gib` uses the filesystem
    capacity and usage from the runner. `usage_percent` is the reported percentage;
    the comparison uses the GiB values directly.
-3. **Check growth.** `growth_start_at` and `growth_end_at` are **bucket start times**.
-   `growth_start_gib` and `growth_end_gib` are the maximum usage readings in those
-   `sample_interval_min` buckets. `growth_gib` is the largest positive increase
-   across pairs at most `growth_window_hours` apart within `sample_retention_hours`.
-   The first pair wins ties. With fewer than two samples, an oldest sample under
-   30 minutes old at round start, or no qualifying increase, growth is zero.
-   The four pair fields are absent and headroom falls back to the floor.
-4. **Check the trigger.** `headroom_gib = max(growth_gib × safety_factor, headroom_floor_gib)`.
-   Free space must be strictly below `trigger_threshold_gib`, the larger of
-   `headroom_gib` and `from_gib × trigger_percent / 100`. `trigger_reason` names
-   the larger threshold (`headroom` or `percentage`), or `both` for a tie.
-5. **Reproduce the requested device size.** `step_gib = max(headroom_gib, from_gib × step_percent / 100)`.
+3. **Read the evidence.** `readings` encodes up to five JSON triples:
+   `[evaluation minute since Unix epoch, heartbeat epoch milliseconds, used GiB]`.
+   Only the first round using a heartbeat counts. Missing rounds, repeated reports,
+   a disk or capacity change, and heartbeat gaps outside `(0, 90]` seconds break
+   the sequence. The controller reads the preceding five evaluation minutes,
+   including the extra minute needed to recognize a repeat at the left edge.
+4. **Check `trigger_reason`.** Let `W = max(from_gib × trigger_percent / 100, headroom_floor_gib)`.
+   The first matching rule supplies `trigger_threshold_gib`:
+   - `critical`: free space is at most `min(W / 2, 20 GiB)`.
+   - `deadline`: both latest intervals last at least 30 seconds and usage rises
+     in both. Take the slower rate `v` in GiB/min. Free space is at most
+     `v × (7 + 1 + heartbeat_age_ms / 60000)`. Seven minutes estimates resize
+     latency; one more minute allows for the next evaluation.
+   - `sustained`: five consecutive readings span at least 210 seconds, each with
+     usage strictly above `from_gib - W`. Defer each round that frees at least 1%
+     of capacity. Recovery to the line resets confirmation.
+5. **Reproduce the requested device size.** `step_gib = max(headroom_floor_gib, from_gib × step_percent / 100)`.
    Apply the effective cap before rounding: `to_gib = ceil(min(cap_gib, from_gib + step_gib))`.
 
-For example, a 200 GiB filesystem with 55 GiB free and 60.5 GiB of headroom
-triggers at 60.5 GiB with `trigger_percent = 20`. With `step_percent = 25`
-and `cap_gib = 400`, the request is `ceil(200 + 60.5) = 261` GiB.
+With defaults on a 200 GiB filesystem, 150 → 161 → 150 GiB used costs nothing.
+Five minute readings at 161 GiB request 250 GiB, assuming a cap of at least 250.
+At 144 → 150 → 156 GiB, one minute apart, the deadline rule already applies:
+44 GiB free covers less than eight minutes at 6 GiB/min. The target is still
+250 GiB. A fast burst can still trigger a purchase just before cleanup.
+
+`growth_window_hours` governs the accepted-request budget. The API still validates
+`RUNNER_DISK_EXPANSION_SAFETY_FACTOR` for configuration compatibility and ignores
+it when deciding whether or how much to buy. Apply migration `1798200000000`
+before rolling out the API. A writer that updates `lastChecked` without a matching
+`diskMetricsAt` cannot supply evidence. Existing peak samples need no backfill.
+
+Pending attempts, cooldowns, budget and cap checks still allow sampling without
+reading history. The round ends after 20 resize requests. Runners beyond that
+limit miss a sample, so their next evaluation starts a new sequence. A fresh
+critical reading can still trigger immediately.
+
+### Preview resize requests
+
+Set `RUNNER_DISK_EXPANSION_DRY_RUN=true` on every API instance that can run
+the job. It defaults to `false`. An older instance or one without the setting
+can still resize disks. `RUNNER_DISK_EXPANSION_ENABLED=false` stops the whole job.
+
+Previews keep sampling, scheduling checks, confirmation of existing requests
+and read-only performance planning. Even a critical decision only logs the
+request. It creates no pending row, sends no resize and consumes no budget or
+cooldown. Repeated previews can fill all 20 slots each minute, leaving later
+runners unevaluated.
+
+The same `requested` log carries `[DRYRUN]`, `disk.dry_run=true` and
+`disk.operation=DRYRUN` in place of a cloud operation name. Exclude
+`disk.dry_run=true` when counting actual requests.
+
+### Test the controller with a mounted Linux loop device
+
+Use a disposable Docker host with loop support and a trusted image containing
+`losetup`, `mkfs.ext4`, `mount` and `resize2fs`. The container needs privileges
+to mount a fresh sparse image. From the repository root, with `DB_HOST`, `DB_PORT`,
+`DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD`, `REDIS_HOST` and `REDIS_PORT` pointing
+to isolated test services (the database user needs `CREATEDB`):
+
+```bash
+(
+  set -eu
+  fixture=$(mktemp -d)
+  trap 'rm -f "$fixture/loop.test"; rmdir "$fixture"' EXIT
+  arch=$(docker version --format '{{.Server.Arch}}')
+  (cd apps/runner && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go test -c -o "$fixture/loop.test" ./internal/diskresize)
+  container=$(docker run -d --rm --network none --privileged rust:1-bookworm tail -f /dev/null)
+  trap 'docker stop "$container"; rm -f "$fixture/loop.test"; rmdir "$fixture"' EXIT
+  docker cp "$fixture/loop.test" "$container:/loop.test"
+  docker exec "$container" /loop.test -test.v -test.skip '^TestLoopForAPI$'
+  BOXLITE_LOOP_TEST_CONTAINER="$container" NX_SKIP_NX_CACHE=true \
+    make test:apps:api TEST_FILES='runner-disk-expansion'
+)
+```
+
+The API test runs `TestLoopForAPI` over stdin, using a 1 GiB floor for the
+2 GiB fixture. Mock GCP grows the device to 3 and then 4 GiB. The test withholds
+`resize2fs` for one tick and checks that confirmation waits for mounted ext4 to
+grow. Without the container variable, the API suite skips this privileged test.
 
 ## Registry credential rotation
 
@@ -3142,6 +3342,27 @@ callback as polled work, so completion handling and recovery are unchanged.
 
 ## Box creation and readiness
 
+### Idle shutdown for new Boxes
+
+**Breaking change.** New Cloud Boxes keep running when the request omits
+`auto_stop` or sets it to zero. Running Boxes may continue to incur charges.
+
+Set `"auto_stop": 900` to restore the 15-minute idle timer. Positive intervals
+must be at least 60 seconds. Work inside the guest alone does not refresh the
+activity timestamp.
+
+Fresh creates and warm-pool assignments both apply the caller's policy.
+Hosted Apps use the same default unless `CLOUD_APP_AUTO_STOP_SECONDS` is configured.
+
+Existing Boxes and checkpoint restores keep their saved intervals. The database
+migration changes only the default for future inserts, including on rollback.
+
+A positive `auto_delete` only applies to stopped Boxes. With wake on access
+enabled, a preview request can restart a stopped Box. Delete a disposable
+preview Box when finished.
+
+### Startup and recovery
+
 `POST /v1/{prefix}/boxes` returns HTTP 201 once the stored Box state reaches `STARTED`.
 A request that reaches the [Box startup timeout](#box-startup-timeouts) can use
 the returned `boxId` to observe that same Box. The explicit start endpoint also
@@ -3155,8 +3376,9 @@ A generic startup failure alone cannot identify a failed pull.
 The Listener retains the original ID and registers a JIT runner after it observes
 `running`.
 
-A lost creation response leaves the outcome uncertain. Verify the original request
-before retrying creation or adopting a Box by name.
+A Box can finish starting after a timeout, so check its ID before retrying.
+If the response was lost, list the organization's Boxes and verify the original
+request before adopting a Box by name. Stop or remove unwanted Boxes explicitly.
 
 Ordinary fresh UNKNOWN v2 inserts carry their committed Box and a null checkpoint
 snapshot into CREATED reconciliation without a separate lifecycle-manager SELECT.
@@ -3803,7 +4025,7 @@ Timing boundaries matter:
 - `filestore_lookup_duration` covers the actual Filestore lookup, rather than a cache hit.
 - `secret_credential_issue_duration` records one issuance once, including when the public method opens its own transaction.
 
-Create entry tracing also covers `auth.api_key_validate`, `auth.organization_access`, `audit.request_prepare`, warm-pool work, `box.repository_insert`, Region lookup, organization nested-virtualization lookup, and Commerce resource-limit resolution. `DatabaseTelemetry` exposes PostgreSQL pool counts as `db_pool_connections_total`, `db_pool_connections_idle`, and `db_pool_requests_waiting`, plus `db_pool_connection_wait_duration` for pool acquisition. TypeORM query-cache reads use `typeorm.query_cache_read` and report `hit`, `miss`, or `stale`; these metrics observe the existing main-branch storage behavior without changing transaction or insert boundaries.
+Create entry tracing also covers `auth.api_key_validate`, `auth.organization_access`, `audit.request_prepare`, warm-pool work, `box.repository_insert`, Region lookup, organization Box creation policy lookup, and Commerce resource-limit resolution. `DatabaseTelemetry` exposes PostgreSQL pool counts as `db_pool_connections_total`, `db_pool_connections_idle`, and `db_pool_requests_waiting`, plus `db_pool_connection_wait_duration` for pool acquisition. TypeORM query-cache reads use `typeorm.query_cache_read` and report `hit`, `miss`, or `stale`; these metrics observe the existing main-branch storage behavior without changing transaction or insert boundaries.
 
 With `OTEL_ENABLED=true`, the API starts its SDK before importing Nest and creates one HTTP `SERVER` root before body parsing. It extracts Cloud Trace and W3C context, suppresses duplicate automatic incoming/framework spans, and records the standard `http.server.request.duration` histogram in seconds. Pre-header disconnects omit the response status, 4xx responses leave the server span status unset, and 5xx responses record `error.type`. `db.transaction` spans include TypeORM commit or rollback. Redis spans retain only the command name in `db.statement` and classify cache, state-notification, quota/admission, cleanup, and other operations without exporting keys, arguments, or values. Outbound HTTP instrumentation suppresses only ticketed attach upgrades, so single-use MCP attach tickets are not exported; other outbound requests remain traced. WebSocket attach upgrades start a separate `SERVER` root because they bypass HTTP middleware. A prepend Node HTTP `request` listener captures the earliest application ingress before Express. Each request exports an `http.request_pre_route` span, a `http.request.pre_route.duration_ms` route-span attribute, and the `http.server.pre_route.duration` histogram with the same low-cardinality method/route/status attributes. Joining this span with the Cloud Run request log separates Cloud Run-to-Node waiting, Node-to-route dispatch, and route execution for both create and exec.
 

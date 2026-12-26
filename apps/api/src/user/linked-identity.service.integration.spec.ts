@@ -3,14 +3,20 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { AnalyticsConsentService } from '../analytics/services/analytics-consent.service'
 import { ProductAnalyticsConsent1795420800000 } from '../migrations/pre-deploy/1795420800000-product-analytics-consent-migration'
 import { AddRecordingPreference1797800000000 } from '../migrations/pre-deploy/1797800000000-add-recording-preference-migration'
 import { RestrictLegacyGrants1797868800000 } from '../migrations/pre-deploy/1797868800000-restrict-legacy-grants-migration'
+import { EventEmitter2, EventEmitterModule } from '@nestjs/event-emitter'
+import { Test, type TestingModule } from '@nestjs/testing'
 import Redis from 'ioredis'
 import { DataSource } from 'typeorm'
+import { AgentAccountsService, type Person } from '../agent-accounts/agent-accounts.service'
+import type { OpenAiClient, SignInAttempt } from '../agent-accounts/openai.client'
+import { AgentConsole1798000000000 } from '../migrations/pre-deploy/1798000000000-agent-console-migration'
+import { AddAgentAccountsAndStarts1798210800000 } from '../migrations/pre-deploy/1798210800000-add-agent-accounts-and-starts-migration'
 import { ConfigService } from '@nestjs/config'
 import { configuration } from '../config/configuration'
 import { TypedConfigService } from '../config/typed-config.service'
@@ -22,6 +28,7 @@ import { OrganizationInvitation } from '../organization/entities/organization-in
 import { OrganizationRole } from '../organization/entities/organization-role.entity'
 import { OrganizationUser } from '../organization/entities/organization-user.entity'
 import { OrganizationMemberRole } from '../organization/enums/organization-member-role.enum'
+import { UserEvents } from './constants/user-events.constant'
 import { LinkedIdentityService } from './linked-identity.service'
 import { User } from './user.entity'
 
@@ -34,6 +41,15 @@ const SOCIAL = 'google-oauth2|103'
 describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', () => {
   let dataSource: DataSource
   let service: LinkedIdentityService
+  let events: EventEmitter2
+  let listeners: TestingModule
+  let accounts: AgentAccountsService
+  const openai = {
+    models: async () => ['gpt'],
+    signInUrl: (_attempt: SignInAttempt, state: string) => state,
+    exchange: async () => ({ access: 'access', refresh: 'refresh', idToken: 'id', subject: 'ada', expiresIn: 3600 }),
+    revoke: jest.fn<Promise<boolean>, [clientId: string, refresh: string]>(async () => true),
+  }
   // The API key cache, which ApiKeyStrategy fills and adopt prunes.
   const cache = new Map<string, string>()
   const redis = {
@@ -57,10 +73,34 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
     }).initialize()
     await dataSource.query(`CREATE SCHEMA "${schemaName}"`)
     await dataSource.synchronize()
-    service = new LinkedIdentityService(dataSource, redis as unknown as Redis)
+    await dataSource.query('CREATE TABLE box (id varchar PRIMARY KEY)')
+    const runner = dataSource.createQueryRunner()
+    await new AgentConsole1798000000000().up(runner)
+    await new AddAgentAccountsAndStarts1798210800000().up(runner)
+    await runner.release()
+    const settings: Record<string, string> = {
+      'agentAccounts.encryptionKeys': randomBytes(32).toString('base64'),
+      'agentAccounts.openaiRedirectUri': 'http://127.0.0.1:3000/callback',
+      'agentAccounts.openaiClientId': 'client',
+    }
+    const read = (name: string) => settings[name]
+    accounts = new AgentAccountsService(
+      dataSource,
+      { get: read, getOrThrow: read } as unknown as TypedConfigService,
+      openai as unknown as OpenAiClient,
+    )
+    // Registers the listeners as production does.
+    listeners = await Test.createTestingModule({
+      imports: [EventEmitterModule.forRoot()],
+      providers: [{ provide: AgentAccountsService, useValue: accounts }],
+    }).compile()
+    await listeners.init()
+    events = listeners.get(EventEmitter2)
+    service = new LinkedIdentityService(dataSource, redis as unknown as Redis, events)
   })
 
   afterAll(async () => {
+    await listeners?.close()
     if (!dataSource?.isInitialized) return
     try {
       await dataSource.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`)
@@ -73,7 +113,8 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
     cache.clear()
     redis.del.mockClear()
     redis.eval.mockClear()
-    for (const table of ['api_key', 'organization_role_assignment', 'organization_user', 'organization_role']) {
+    openai.revoke.mockClear()
+    for (const table of ['box', 'api_key', 'organization_role_assignment', 'organization_user', 'organization_role']) {
       await dataSource.query(`DELETE FROM "${table}"`)
     }
     await dataSource.query(`DELETE FROM "organization"`)
@@ -192,7 +233,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
       const subjects = { users: [], organizations: [org] }
       const send = jest.fn(async () => {})
       expect(await consent.dispatch(subjects, new Date(), send)).toBe(true)
-      await new LinkedIdentityService(dataSource, client).adopt(PRIMARY, SOCIAL)
+      await new LinkedIdentityService(dataSource, client, events).adopt(PRIMARY, SOCIAL)
       expect(await consent.dispatch(subjects, new Date(), send)).toBe(false)
       expect(send).toHaveBeenCalledTimes(1)
     } finally {
@@ -360,7 +401,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
       await client.set(apiKeyValidationCacheKey(own), ownEntry)
       await client.set(apiKeyValidationCacheKey(moved), staleEntry)
 
-      await new LinkedIdentityService(dataSource, client).adopt(PRIMARY, SOCIAL)
+      await new LinkedIdentityService(dataSource, client, events).adopt(PRIMARY, SOCIAL)
 
       expect(await client.get(apiKeyValidationCacheKey(own))).toBe(ownEntry)
       const reseededJson = await client.get(apiKeyValidationCacheKey(moved))
@@ -399,7 +440,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
       })
       await client.set(apiKeyValidationCacheKey(keyHash), fresh)
 
-      await new LinkedIdentityService(dataSource, client).adopt(PRIMARY, SOCIAL)
+      await new LinkedIdentityService(dataSource, client, events).adopt(PRIMARY, SOCIAL)
 
       expect(await client.get(apiKeyValidationCacheKey(keyHash))).toBe(fresh)
     } finally {
@@ -418,6 +459,102 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
 
     expect(redis.del).toHaveBeenCalledTimes(1)
     expect(await dataSource.getRepository(ApiKey).findOneByOrFail({ name: 'ci' })).toMatchObject({ userId: PRIMARY })
+  })
+
+  describe('agent accounts', () => {
+    let own: Person
+    let shared: Person
+
+    const connected = async () => {
+      const rows: { user_id: string; provider: string }[] = await dataSource.query(
+        'SELECT user_id, provider FROM agent_account ORDER BY user_id, provider',
+      )
+      return rows.map((row) => `${row.user_id} ${row.provider}`)
+    }
+    const boxKeys = async () =>
+      (await dataSource.query('SELECT box_id FROM agent_model_key ORDER BY box_id')).map(
+        (row: { box_id: string }) => row.box_id,
+      )
+    const keyFor = async (box: string, { organizationId, userId }: Person, provider: string) => {
+      await dataSource.query('INSERT INTO box VALUES ($1)', [box])
+      await dataSource.query(
+        `INSERT INTO agent_model_key (box_id, key_hash, account_id)
+         SELECT $1::text, $1::text, id FROM agent_account WHERE org_id = $2 AND user_id = $3 AND provider = $4`,
+        [box, organizationId, userId, provider],
+      )
+    }
+
+    beforeEach(async () => {
+      for (const id of [PRIMARY, SOCIAL]) await user(id)
+      own = { organizationId: await organization(SOCIAL, 'own'), userId: SOCIAL }
+      shared = { organizationId: await organization(PRIMARY, 'shared'), userId: SOCIAL }
+      await member(own.organizationId, SOCIAL, OrganizationMemberRole.OWNER, true)
+      await member(shared.organizationId, SOCIAL, OrganizationMemberRole.MEMBER, false)
+      await member(shared.organizationId, PRIMARY, OrganizationMemberRole.OWNER, true)
+      await accounts.completeSignIn(own, { code: 'code', state: await accounts.startSignIn(own) })
+      await accounts.connectKey(shared, 'sk-social')
+      await accounts.connectKey({ ...shared, userId: PRIMARY }, 'sk-primary')
+      await keyFor('box-own', own, 'chatgpt')
+      await keyFor('box-shared', shared, 'openai')
+      await keyFor('box-primary', { ...shared, userId: PRIMARY }, 'openai')
+      // A sign-in that is still under way.
+      await accounts.startSignIn(own)
+    })
+
+    it('removes the folded account’s in every organization, with their Box keys, and no one else’s', async () => {
+      const hash = await apiKey(own.organizationId, SOCIAL, 'ci')
+
+      await service.adopt(PRIMARY, SOCIAL)
+
+      expect(await connected()).toEqual([`${PRIMARY} openai`])
+      expect(await boxKeys()).toEqual(['box-primary'])
+      expect(await dataSource.query('SELECT 1 FROM agent_account_attempt')).toEqual([])
+      expect(await dataSource.getRepository(ApiKey).findOneBy({ keyHash: hash })).toMatchObject({ userId: PRIMARY })
+      expect(openai.revoke.mock.calls).toEqual([['client', 'refresh']])
+    })
+
+    it('does not make the login wait for OpenAI', async () => {
+      let answer: (ended: boolean) => void = () => {}
+      openai.revoke.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)))
+
+      const outcome = await Promise.race([service.adopt(PRIMARY, SOCIAL).then(() => 'linked'), delay(2000, 'waiting')])
+
+      answer(true)
+      expect(outcome).toBe('linked')
+      expect(openai.revoke).toHaveBeenCalledTimes(1)
+    })
+
+    it('changes nothing when a listener fails', async () => {
+      const fail = async () => Promise.reject(new Error('listener failed'))
+      events.on(UserEvents.LINKED, fail)
+
+      await expect(service.adopt(PRIMARY, SOCIAL).finally(() => events.off(UserEvents.LINKED, fail))).rejects.toThrow(
+        'listener failed',
+      )
+
+      expect(await connected()).toEqual([`${PRIMARY} openai`, `${SOCIAL} chatgpt`, `${SOCIAL} openai`])
+      expect(await boxKeys()).toEqual(['box-own', 'box-primary', 'box-shared'])
+      expect(await membershipsOf(SOCIAL)).toHaveLength(2)
+      expect(openai.revoke).not.toHaveBeenCalled()
+    })
+
+    it('does not save an account that the folded person connects meanwhile', async () => {
+      let attempt: Promise<string> | undefined
+      const connect = async () => {
+        attempt = accounts.connectKey(own, 'sk-late').then(
+          () => 'saved',
+          (error) => error.message,
+        )
+        // Long enough for its save to reach the membership that is being moved.
+        await Promise.race([attempt, delay(300)])
+      }
+      events.on(UserEvents.LINKED, connect)
+
+      await service.adopt(PRIMARY, SOCIAL).finally(() => events.off(UserEvents.LINKED, connect))
+
+      expect(await attempt).toBe('You are not a member of this organization any more.')
+      expect(await connected()).toEqual([`${PRIMARY} openai`])
+    })
   })
 
   it('moves nothing the second time', async () => {

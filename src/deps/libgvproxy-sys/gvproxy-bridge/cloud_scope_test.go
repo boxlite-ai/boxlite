@@ -4,14 +4,67 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func TestManagedProbePressure(t *testing.T) {
+	for _, cause := range []string{"descriptors", "scan slots"} {
+		t.Run(cause, func(t *testing.T) {
+			verify := func(context.Context) error { return syscall.EMFILE }
+			if cause == "scan slots" {
+				for range cap(deliveryScans) {
+					deliveryScans <- struct{}{}
+					defer func() { <-deliveryScans }()
+				}
+				verify = func(context.Context) error { return nil }
+				d := egressDialer{guard: platformGuard{cloud: true}}
+				target := egressTarget{ConnectionIP: netip.MustParseAddr("2001:db8::1")}
+				_, err := d.scopedDial(t.Context(), target, func() (net.Conn, error) {
+					t.Fatal("dialed without verification")
+					return nil, nil
+				})
+				if err == nil || !strings.Contains(err.Error(), "capacity") {
+					t.Fatalf("expected saturated probes to reject setup, got %v", err)
+				}
+			}
+			for _, read := range []bool{false, true} {
+				host, server := net.Pipe()
+				defer server.Close()
+				guest, client := net.Pipe()
+				defer client.Close()
+				conn := &cloudScopedConn{Conn: host, verify: verify}
+				bindCloudPeer(conn, guest)
+				for _, c := range []net.Conn{host, server, client} {
+					_ = c.SetDeadline(time.Now().Add(time.Second))
+				}
+				var n int
+				var err error
+				if read {
+					go func() { _, _ = server.Write([]byte("reply")) }()
+					n, err = conn.Read(make([]byte, 5))
+				} else {
+					n, err = conn.Write([]byte("request"))
+				}
+				if n != 0 || err == nil || (cause == "descriptors" && !errors.Is(err, syscall.EMFILE)) {
+					t.Fatalf("unchecked I/O: %d, %v", n, err)
+				}
+				for _, peer := range []net.Conn{server, client} {
+					if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+						t.Fatalf("peer did not see closure: %v", err)
+					}
+				}
+			}
+		})
+	}
+}
 
 func TestScopeCancellationDoesNotWaitForInterfaceScan(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})

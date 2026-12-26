@@ -24,7 +24,7 @@ fn guest(token: String) -> (Agents, mpsc::UnboundedReceiver<UnixStream>) {
         token,
         sockets,
     });
-    (Agents::new(guest.clone(), guest), rx)
+    (Agents::new(guest.clone(), guest, &Default::default()), rx)
 }
 
 #[async_trait]
@@ -220,7 +220,7 @@ async fn session_reuse_is_scoped_to_the_box_and_disconnect_requires_lookup() {
     let create = async {
         let mut ws = accept(&mut rx).await;
         let start = receive(&mut ws, "thread/start").await;
-        assert_eq!(start["params"]["sandbox"], "workspace-write");
+        assert_eq!(start["params"]["sandbox"], "danger-full-access");
         write(
             &mut ws,
             json!({"id":start["id"],"result":{"thread":{"id":THREAD},"model":"selected"}}),
@@ -271,6 +271,7 @@ async fn session_reuse_is_scoped_to_the_box_and_disconnect_requires_lookup() {
         )
         .await;
         let resume = receive(&mut ws, "thread/resume").await;
+        assert_eq!(resume["params"]["sandbox"], "danger-full-access");
         write(&mut ws,json!({"id":resume["id"],"result":{"thread":{"id":THREAD,"turns":[{"id":"busy","status":"inProgress"}]}}})).await;
         let read = receive(&mut ws, "thread/read").await;
         write(&mut ws,json!({"id":read["id"],"result":{"thread":{"id":THREAD,"turns":[{"id":"busy","status":"completed","items":[]}]}}})).await;

@@ -225,10 +225,10 @@ Every edge that crosses a plane boundary — including `box.organizationId`,
 the most widely joined column in the system — is a bare `uuid` or
 `character varying` column with no constraint behind it.
 
-The practical consequence: deleting an `organization` row cascades its roles,
-users, invitations, and role assignments, and leaves its boxes, API
-keys, audit entries, regions, volumes, usage history, and the organizations it
-referred pointing at an id that no longer resolves.
+Deleting an `organization` row cascades its roles, users, invitations, role
+assignments, agent accounts and agent starts. Its boxes, API keys, audit entries, regions,
+volumes, and usage history stay, and so do the organizations it referred. They
+then point at an id that no longer resolves.
 
 | From                                     | Column(s)                    | To                             | Enforcement | On delete |
 | ---------------------------------------- | ---------------------------- | ------------------------------ | ----------- | --------- |
@@ -240,6 +240,11 @@ referred pointing at an id that no longer resolves.
 | `organization_role_assignment`           | `roleId`                     | `organization_role.id`         | foreign key | `NO ACTION` |
 | `organization_role_assignment_invitation`| `invitationId`               | `organization_invitation.id`   | foreign key | `CASCADE` |
 | `organization_role_assignment_invitation`| `roleId`                     | `organization_role.id`         | foreign key | `NO ACTION` |
+| `agent_account`                          | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
+| `agent_account_attempt`                  | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
+| `agent_model_key`                        | `box_id`                     | `box.id`                       | foreign key | `CASCADE` |
+| `agent_model_key`                        | `account_id`                 | `agent_account.id`             | foreign key | `CASCADE` |
+| `agent_start`                            | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
 | `box_last_activity`                      | `boxId`                      | `box.id`                       | foreign key | `CASCADE` |
 | `box_migration`                          | `boxId`                      | `box.id`                       | foreign key | `CASCADE` |
 | `tunnel`                                 | `box_id`                     | `box.id`                       | foreign key | `CASCADE` |
@@ -452,6 +457,9 @@ transaction. Key and membership caches are cleared and notification sockets
 leave those organization rooms only after commit. A shared default organization
 and its other members' keys remain; the existing fallback-owner rule still applies.
 
+A member can also [lose a permission](../../../../apps/api/README.md#permissions-a-member-loses), through another role or a
+change to theirs. The keys that hold it are deleted in the transaction that changes the role.
+
 Removal events capture membership identifiers before deleting the entity,
 because TypeORM clears its primary columns during removal.
 
@@ -469,6 +477,28 @@ because TypeORM clears its primary columns during removal.
 | `expiresAt`      | `timestamp`         | nullable                         |
 
 **Index:** `api_key_org_user_idx (organizationId, userId)`.
+
+### `agent_account`
+
+A model account that one person connected for their own agents in one organization. See
+[Agent accounts](../../../../apps/api/README.md#agent-accounts).
+
+| Column | Type | Notes |
+| ------ | ---- | ----- |
+| `id` | `uuid` | primary key, default `gen_random_uuid()`; stays when the person connects the account again |
+| `org_id` | `uuid` | references `organization`, cascades |
+| `user_id` | `character varying` | the person; (`org_id`, `user_id`, `provider`) is unique. Linking this sign-in into another deletes the row |
+| `provider` | `text` | `chatgpt` \| `openai` |
+| `credential` | `text` | encrypted; starts with the ID of the key that encrypted it |
+| `status` | `text` | `connected` \| `expired` |
+| `connected_at` | `timestamptz` | default `now()` |
+| `renew_at` | `timestamptz` | nullable; when the access token is due for renewal |
+| `expires_at` | `timestamptz` | nullable; when the person has to sign in again |
+
+Two small tables serve the ChatGPT sign-in:
+
+- `agent_account_attempt` holds a sign-in under way: `state_hash` (key), `org_id`, `user_id`, the encrypted `attempt` and `expires_at`.
+- `agent_account_host` holds one row, the `id` by which OpenAI knows this installation.
 
 ### `audit_log`
 
@@ -567,7 +597,7 @@ create, start, checkpoint restore, stop, destroy — holds the soft delete off).
 | `mem` | `integer` | default `4`; compatibility GiB ceiling |
 | `memory_mib` | `integer` | nullable; authoritative exact MiB; null falls back to `mem * 1024` |
 | `disk` | `integer` | default `10` |
-| `autoStop` | `integer` | seconds, default `900`; `0` disables |
+| `autoStop` | `integer` | Idle seconds. New Boxes default to `0` (disabled). Existing Boxes keep their stored intervals. |
 | `autoDelete` | `integer` | default `0` = disabled |
 | `autoResume` | `boolean` | default `true` |
 | `osUser` | `character varying` | |
@@ -627,6 +657,43 @@ state <> 'destroyed'`, created concurrently and unconditionally.
 `(runnerId, state)` · `(organizationId)` · `(region)` ·
 `(cpu, mem, disk, gpu)` · `(authToken)` · `(image)`.
 
+### `agent_model_key`
+
+The key with which an agent in a Box reaches the [model relay](../../../../apps/api/README.md#agent-model-relay).
+
+| Column | Type | Notes |
+| ------ | ---- | ----- |
+| `box_id` | `character varying` | primary key; references `box`, cascades |
+| `key_hash` | `text` | unique; SHA-256 of the key, which is stored nowhere else |
+| `account_id` | `uuid` | the account it uses; references `agent_account`, cascades |
+| `issued_at` | `timestamptz` | default `now()`; set again when a new key replaces the earlier one |
+
+**Index:** `agent_model_key_account_idx (account_id)`.
+
+The row of a deleted Box stays, so the API deletes its key when the deletion is asked for.
+
+### `agent_start`
+
+One [agent start](../../../../apps/api/README.md#agent-starts): the job that makes a Box with an agent at work in it. Rows are
+deleted after a day, or once the Box of a failed start is deleted, if that takes longer.
+
+| Column | Type | Notes |
+| ------ | ---- | ----- |
+| `id` | `uuid` | primary key |
+| `org_id` | `uuid` | references `organization`, cascades |
+| `user_id` | `character varying` | who started it, and the only one who can read it |
+| `task`, `agent` | `text` | what the person asked for |
+| `phase` | `text` | `box` \| `install` \| `repository` \| `agent` \| `done`, default `box` |
+| `error` | `text` | nullable; set when the start failed, which also ends it |
+| `box_name` | `character varying` | saved before the Box exists, so clean-up can find it |
+| `box_id`, `agent_id` | `character varying`, `text` | nullable until they exist |
+| `worker` | `uuid` | the API instance's job that may write the row |
+| `seen_at` | `timestamptz` | refreshed while the job runs |
+| `created_at` | `timestamptz` | default `now()` |
+
+A start also fills `account_provider` and `repository` of `console_agent`, the Dashboard's list of agents.
+Both are null for agents made another way.
+
 ### `runner`
 
 A host machine. Roughly half the columns are live telemetry the scheduler
@@ -664,6 +731,7 @@ a derived availability score.
 | `apiVersion`                   | `character varying` | default `0`                                                                                                       |
 | `serviceHealth`                | `jsonb`             | nullable                                                                                                          |
 | `lastChecked`                  | `timestamptz`       | nullable                                                                                                          |
+| `diskMetricsAt`                | `timestamptz`       | nullable; equals `lastChecked` on a heartbeat with expandable disk identity, capacity and valid usage together |
 | `createdAt` / `updatedAt`      | `timestamptz`       |                                                                                                                   |
 
 **Unique:** `(region, name)`. **Index:**
@@ -769,9 +837,9 @@ rate-limit cooldown, and per-runner history all query by it.
 
 ### `runner_disk_usage_sample`
 
-Per-runner disk usage history for the expansion water level, created by pre-deploy
+Per-runner disk usage history for expansion, created by pre-deploy
 migration `1794528003000-add-runner-disk-usage-sample`. Once per round the expansion
-cron samples each READY runner that reports an expandable disk, upserting into the
+cron samples each evaluated READY runner with an expandable disk, upserting into the
 runner's current bucket and keeping the maximum usage seen in it: a spike is
 preserved when a round still sees it as the runner's latest heartbeat state, while
 one that appears and recovers entirely between two rounds is lost. The expansion
@@ -783,6 +851,15 @@ Used figure the runner reports as `currentAllocatedDiskGiB`, not a sum of box si
 | `runnerId` / `bucketAt` | composite primary key | `bucketAt` is the bucket start, truncated to the sampling interval |
 | `usedGiB` | `double precision` | max `df` Used seen in the bucket |
 | `capacityGiB` | `double precision` | filesystem total at the time of the sample |
+| `recent` | `jsonb` | nullable; at most five candidates ordered by evaluation minute, one per minute in this bucket |
+
+Pre-deploy migration `1798200000000` adds `runner.diskMetricsAt` and `recent`
+without backfilling either column. Each candidate records `roundMinute`,
+`observedAtMs` (API heartbeat receipt), `diskKey` (provider, project, zone, name
+and normalized type), `capacityGiB` and `usedGiB`. Only fresh reports qualify.
+The controller reads across bucket boundaries, counts each heartbeat once and
+requires a continuous sequence for rate or duration decisions. The bucket peak
+is for inspection and cannot supply missing readings.
 
 **Foreign key:** `runnerId` cascades with the runner row.
 
@@ -1302,6 +1379,9 @@ boundary.
 | ClickHouse database `otel` | written by [`otel-collector`](../../../../apps/otel-collector/config.yaml), read by `apps/api` | `otel_logs`, `otel_traces`, `otel_metrics_gauge` — the upstream ClickHouse exporter's own schema, queried by [`box-telemetry`](../../../../apps/api/src/box-telemetry/services/box-telemetry.service.ts) to serve per-box logs, traces, and metrics. The collector uses `create_schema: false`; self-hosted infrastructure owns table TTLs through `CLICKHOUSE_RETENTION_HOURS`, defaulting to 720 hours (30 days). |
 | Rauthy's embedded SQLite (local stacks only) | [`rauthy`](../../../../apps/rauthy/config.toml) | Rauthy's own OIDC state — users, clients, auth codes, refresh tokens, signing keys. The control plane knows a person only by the subject Rauthy issues, stored as `user.id`. |
 | Redis | `apps/api` | Advisory locks, rate-limit counters, and caches. Not a table store, and not a source of truth: because the locks expire, the invariants that matter live in the partial unique indexes listed above. |
+
+The [Box metric history contract](../../../../apps/infra/docs/clickhouse.md#box-metric-history-contract)
+uses `otel.box_metric` for 30-second samples with an independent seven-day TTL.
 
 ## Known gaps
 

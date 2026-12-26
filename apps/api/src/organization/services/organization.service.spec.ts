@@ -51,52 +51,99 @@ const makeService = (found: Organization | null) => {
   return { service, organizationRepository, configService, redis }
 }
 
-describe('OrganizationService nested virtualization cache', () => {
-  it.each([true, false])('uses the 60-second cache only when enabled=%s', async (cacheEnabled) => {
-    const { service, organizationRepository, configService } = makeService(
-      organization({ nestedVirtualizationEnabled: true }),
-    )
-    configService.get.mockImplementation((key: string) => (key === 'apiModuleCache.enabled' ? cacheEnabled : undefined))
+describe('OrganizationService Box creation policy', () => {
+  const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve))
 
-    await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(true)
-    await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(true)
+  it.each([
+    ['admission', true],
+    ['admission', false],
+    ['dispatch', true],
+    ['dispatch', false],
+  ] as const)('shares an active %s query across callbacks with caching %s', async (stage, enabled) => {
+    const { service, organizationRepository, configService } = makeService(organization())
+    configService.get.mockReturnValue(enabled)
+    let release!: (row: Organization) => void
+    organizationRepository.findOne.mockReturnValueOnce(new Promise<Organization>((resolve) => (release = resolve)))
 
-    expect(organizationRepository.findOne).toHaveBeenCalledTimes(cacheEnabled ? 1 : 2)
-  })
-
-  it('reads the dispatch-time policy from the database even when the cache is enabled', async () => {
-    const { service, organizationRepository, configService } = makeService(
-      organization({ nestedVirtualizationEnabled: false }),
-    )
-    configService.get.mockImplementation((key: string) => key === 'apiModuleCache.enabled')
-    await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(false)
-
-    organizationRepository.findOne.mockResolvedValue(organization({ nestedVirtualizationEnabled: true }))
-    // An administrator's disable must reach the next dispatch on this replica at once.
-    await expect(service.readNestedVirtualizationPolicy('org-1')).resolves.toBe(true)
-    await expect(service.readNestedVirtualizationPolicy('org-1')).resolves.toBe(true)
-    expect(organizationRepository.findOne).toHaveBeenCalledTimes(3)
-
-    // The dispatch read never feeds the admission cache.
-    await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(false)
-    expect(organizationRepository.findOne).toHaveBeenCalledTimes(3)
-  })
-
-  it('coalesces concurrent cache misses', async () => {
-    const { service, organizationRepository, configService } = makeService(
-      organization({ nestedVirtualizationEnabled: true }),
-    )
-    configService.get.mockReturnValue(true)
-    let release!: (value: Organization | null) => void
-    organizationRepository.findOne.mockReturnValue(new Promise<Organization | null>((resolve) => (release = resolve)))
-
-    const first = service.isNestedVirtualizationEnabled('org-1')
-    const second = service.isNestedVirtualizationEnabled('org-1')
-    await Promise.resolve()
+    const reads = [service.readBoxCreationPolicy('org-1', stage)]
+    for (let i = 1; i < 24; i++) {
+      await nextTurn()
+      reads.push(service.readBoxCreationPolicy('ORG-1', stage))
+    }
     release(organization({ nestedVirtualizationEnabled: true }))
-
-    await expect(Promise.all([first, second])).resolves.toEqual([true, true])
+    const policies = await Promise.all(reads)
     expect(organizationRepository.findOne).toHaveBeenCalledTimes(1)
+    expect(policies.every((policy) => policy.nestedVirtualizationEnabled)).toBe(true)
+
+    if (stage === 'dispatch' || !enabled) {
+      const next = await service.readBoxCreationPolicy('org-1', stage)
+      expect(next.nestedVirtualizationEnabled).toBe(false)
+      expect(organizationRepository.findOne).toHaveBeenCalledTimes(2)
+    }
+  })
+
+  it('shares queries only within the same organization and stage', async () => {
+    const { service, organizationRepository } = makeService(organization())
+    await Promise.all([
+      service.readBoxCreationPolicy('org-1', 'admission'),
+      service.readBoxCreationPolicy('ORG-1', 'admission'),
+      service.readBoxCreationPolicy('org-1', 'dispatch'),
+      service.readBoxCreationPolicy('org-2', 'admission'),
+    ])
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(3)
+  })
+
+  it('caches admission for 60 seconds while dispatch reads independently without refreshing admission', async () => {
+    const { service, organizationRepository, configService } = makeService(organization())
+    configService.get.mockReturnValue(true)
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(0)
+    try {
+      const admission = () => service.readBoxCreationPolicy('org-1', 'admission')
+      await expect(admission()).resolves.toHaveProperty('nativeVmmEnabled', false)
+      const updated = { nativeVmmEnabled: true, nestedVirtualizationEnabled: true }
+      organizationRepository.findOne.mockResolvedValue(organization(updated))
+      clock.mockReturnValue(59_999)
+      await expect(service.readBoxCreationPolicy('org-1', 'dispatch')).resolves.toEqual(updated)
+      await expect(admission()).resolves.toEqual({ nativeVmmEnabled: false, nestedVirtualizationEnabled: false })
+      clock.mockReturnValue(60_000)
+      await expect(admission()).resolves.toEqual(updated)
+      expect(organizationRepository.findOne).toHaveBeenCalledTimes(3)
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it.each([
+    ['setNativeVmmEnabled', 'nativeVmmEnabled'],
+    ['setNestedVirtualizationEnabled', 'nestedVirtualizationEnabled'],
+  ] as const)('evicts cached admission on %s and prevents late reads from refilling it', async (setFlag, flag) => {
+    const { service, organizationRepository, configService } = makeService(organization())
+    configService.get.mockReturnValue(true)
+    const admission = () => service.readBoxCreationPolicy('org-1', 'admission')
+    await expect(admission()).resolves.toHaveProperty(flag, false)
+    await service[setFlag]('ORG-1', true)
+    let release!: (row: Organization) => void
+    organizationRepository.findOne.mockReturnValueOnce(new Promise<Organization>((resolve) => (release = resolve)))
+    const pending = admission()
+    await nextTurn()
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(2)
+    await service[setFlag]('ORG-1', false)
+    await expect(admission()).resolves.toHaveProperty(flag, false)
+    release(organization({ [flag]: true }))
+    await expect(pending).resolves.toHaveProperty(flag, true)
+    await expect(admission()).resolves.toHaveProperty(flag, false)
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(3)
+  })
+
+  it.each(['admission', 'dispatch'] as const)('retries %s after a shared read fails', async (stage) => {
+    const { service, organizationRepository, configService } = makeService(organization())
+    configService.get.mockReturnValue(true)
+    const read = () => service.readBoxCreationPolicy('org-1', stage)
+    const failure = new Error('database unavailable')
+    organizationRepository.findOne.mockRejectedValueOnce(failure)
+    await Promise.all([expect(read()).rejects.toBe(failure), expect(read()).rejects.toBe(failure)])
+    await expect(read()).resolves.toHaveProperty('nativeVmmEnabled', false)
+    expect(organizationRepository.findOne).toHaveBeenCalledTimes(2)
   })
 })
 
@@ -222,34 +269,14 @@ describe('OrganizationService.unsuspend', () => {
       expectOrganizationInvalidated(redis)
     })
 
-    it('drops the local nested-policy entry and the shared organization entry after a policy change', async () => {
-      const { service, organizationRepository, configService, redis } = makeService(
-        organization({ nestedVirtualizationEnabled: false }),
-      )
-      configService.get.mockImplementation((key: string) => key === 'apiModuleCache.enabled')
-      await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(false)
-
-      organizationRepository.findOne.mockResolvedValue(organization({ nestedVirtualizationEnabled: true }))
-      await service.setNestedVirtualizationEnabled('org-1', true)
-
+    it.each([
+      ['setNestedVirtualizationEnabled', 'nestedVirtualizationEnabled'],
+      ['setNativeVmmEnabled', 'nativeVmmEnabled'],
+    ] as const)('invalidates shared organization access and writes only the flag for %s', async (method, field) => {
+      const { service, organizationRepository, redis } = makeService(organization())
+      await service[method]('ORG-1', true)
+      expect(organizationRepository.update).toHaveBeenCalledWith('ORG-1', { [field]: true })
       expectOrganizationInvalidated(redis)
-      // The next read observes the new policy rather than the cached one.
-      await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(true)
-    })
-
-    // A write endpoint receives the identifier as typed in the URL; PostgreSQL matches the
-    // uuid either way, so the eviction must reach the entry its canonical form filled.
-    it('drops the local nested-policy entry when the policy change arrives with a mixed-case id', async () => {
-      const { service, organizationRepository, configService } = makeService(
-        organization({ nestedVirtualizationEnabled: false }),
-      )
-      configService.get.mockImplementation((key: string) => key === 'apiModuleCache.enabled')
-      await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(false)
-
-      organizationRepository.findOne.mockResolvedValue(organization({ nestedVirtualizationEnabled: true }))
-      await service.setNestedVirtualizationEnabled('ORG-1', true)
-
-      await expect(service.isNestedVirtualizationEnabled('org-1')).resolves.toBe(true)
     })
   })
 

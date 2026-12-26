@@ -1,8 +1,8 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
-import { useState, type ComponentType, type ReactNode } from 'react'
+import { useRef, useState, type ComponentType, type ReactNode } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { generatePath, Link, useLocation, useNavigate } from 'react-router-dom'
-import type { AgentAccount, StartInput } from '@/api/agents'
+import { isUnanswered, type AgentAccount, type StartInput } from '@/api/agents'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -22,7 +22,8 @@ import { harness, HARNESSES, problem, provider } from './catalog'
 type Mark = ComponentType<{ className?: string }>
 const NO_REPOSITORY = 'No repository'
 
-function PickerButton({ label, value, Icon, ...props }: { label: string; value: string; Icon?: Mark }) {
+type Trigger = { label: string; value: string; disabled: boolean; Icon?: Mark }
+function PickerButton({ label, value, Icon, ...props }: Trigger) {
   return (
     <Button {...props} type="button" variant="quiet" size="sm" aria-label={`${label}: ${value}`}>
       {Icon && <Icon className="size-4" />}
@@ -31,20 +32,10 @@ function PickerButton({ label, value, Icon, ...props }: { label: string; value: 
     </Button>
   )
 }
-function Picker({
-  children,
-  onOpen,
-  ...button
-}: {
-  label: string
-  value: string
-  Icon?: Mark
-  onOpen?: () => void
-  children: ReactNode
-}) {
+function Picker({ children, onOpen, ...button }: Trigger & { onOpen?: () => void; children: ReactNode }) {
   return (
     <DropdownMenu onOpenChange={(open) => open && onOpen?.()}>
-      <DropdownMenuTrigger asChild>
+      <DropdownMenuTrigger asChild disabled={button.disabled}>
         <PickerButton {...button} />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="min-w-60">
@@ -77,12 +68,20 @@ function Option({
     </DropdownMenuItem>
   )
 }
-function RepositoryPicker({ value, pick }: { value: string; pick: (value: string) => void }) {
+function RepositoryPicker({
+  value,
+  disabled,
+  pick,
+}: {
+  value: string
+  disabled: boolean
+  pick: (value: string) => void
+}) {
   const [open, setOpen] = useState(false)
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <PickerButton label="Repository" value={value || NO_REPOSITORY} Icon={Github} />
+        <PickerButton label="Repository" disabled={disabled} value={value || NO_REPOSITORY} Icon={Github} />
       </PopoverTrigger>
       <PopoverContent align="start" className="w-80">
         <form
@@ -173,12 +172,21 @@ export function AgentPrompt() {
   const ready = account?.status === 'connected'
   const unlisted = ready && !models.length
 
+  /** The start whose answer got lost. Asking for the same again repeats its key, so there is still one agent. */
+  const unanswered = useRef<{ input: string; key: string }>(undefined)
   const start = useMutation({
-    mutationFn: (input: StartInput) => api.start(input),
+    mutationFn: (choices: StartInput) => {
+      const input = JSON.stringify(choices)
+      if (unanswered.current?.input !== input) unanswered.current = { input, key: crypto.randomUUID() }
+      return api.start(choices, unanswered.current.key)
+    },
     onSuccess: ({ id }, draft) =>
       navigate(generatePath(RoutePath.AGENT_START, { startId: id }), { state: { draft } satisfies StartDraft }),
-    // The model may have been withdrawn since the list was read.
-    onError: () => void refetch(),
+    onError: (error) => {
+      if (!isUnanswered(error)) unanswered.current = undefined
+      // The model may have been withdrawn since the list was read.
+      void refetch()
+    },
   })
   const blocked = !task.trim() || !account || account.status === 'unavailable' || unlisted || start.isPending
   const begin = () =>
@@ -188,6 +196,8 @@ export function AgentPrompt() {
     if (ready) begin()
     else setConnecting(true)
   }
+  /** A choice made while a start is on its way could send a second one. */
+  const disabled = start.isPending
   /** A new choice clears what went wrong with the last one. */
   const choose = (pick: () => void) => () => {
     start.reset()
@@ -218,7 +228,7 @@ export function AgentPrompt() {
           }}
         />
         <div className="mt-2 flex flex-wrap items-center gap-1">
-          <Picker label="Agent" value={name} Icon={Mark}>
+          <Picker disabled={disabled} label="Agent" value={name} Icon={Mark}>
             {Object.entries(HARNESSES).map(([id, item]) => (
               <Option key={id} on={id === agent} Icon={item.Mark} onSelect={choose(() => setAgent(id))}>
                 {item.name}
@@ -227,11 +237,16 @@ export function AgentPrompt() {
           </Picker>
           {shown && (
             <Picker
+              disabled={disabled}
               label="Account"
               value={
                 { connected: '', expired: 'Sign in to ', none: 'Connect ', unavailable: '' }[account.status] +
                 shown.short +
-                (account.status === 'unavailable' ? ' (not available yet)' : '')
+                (account.status === 'unavailable'
+                  ? account.message
+                    ? ' (not available here)'
+                    : ' (not available yet)'
+                  : '')
               }
               Icon={shown.Mark}
             >
@@ -243,7 +258,7 @@ export function AgentPrompt() {
                     on={choice === account}
                     Icon={item.Mark}
                     disabled={choice.status === 'unavailable'}
-                    note={accountNote[choice.status]}
+                    note={choice.message ? 'Not available here' : accountNote[choice.status]}
                     onSelect={choose(() => setPicked(choice.provider))}
                   >
                     {item.name}
@@ -257,7 +272,7 @@ export function AgentPrompt() {
             </Picker>
           )}
           {model && (
-            <Picker label="Model" value={modelName(model)} onOpen={() => void refetch()}>
+            <Picker disabled={disabled} label="Model" value={modelName(model)} onOpen={() => void refetch()}>
               {models.map((item) => (
                 <Option key={item} on={item === model} onSelect={choose(() => setModel(item))}>
                   {modelName(item)}
@@ -265,7 +280,7 @@ export function AgentPrompt() {
               ))}
             </Picker>
           )}
-          <RepositoryPicker value={repository} pick={setRepository} />
+          <RepositoryPicker disabled={disabled} value={repository} pick={setRepository} />
           <Button type="submit" className="ml-auto" disabled={blocked}>
             {start.isPending ? 'Starting…' : 'Start'}
           </Button>
@@ -273,7 +288,7 @@ export function AgentPrompt() {
       </form>
       {start.isError && (
         <p role="alert" className="mt-2 text-body text-destructive-foreground">
-          {problem(start.error)}
+          {isUnanswered(start.error) ? 'No answer from the server. Press Start again.' : problem(start.error)}
         </p>
       )}
       {(isError || unlisted) && (

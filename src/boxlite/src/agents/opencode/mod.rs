@@ -505,10 +505,18 @@ impl Session {
     }
 
     async fn inbox_inputs(&self) -> BoxliteResult<Vec<String>> {
+        let inbox = self.inbox().await?;
+        let ids = inbox.iter().filter_map(input_id);
+        Ok(ids.map(str::to_owned).collect())
+    }
+
+    /// What waits for delivery, in the order OpenCode admitted it.
+    async fn inbox(&self) -> BoxliteResult<Vec<Value>> {
         let path = format!("/api/session/{}/inbox", self.id);
-        let inbox = self.server.client.get(&path).await?;
-        let items = inbox["data"].as_array().into_iter().flatten();
-        Ok(items.filter_map(input_id).map(str::to_owned).collect())
+        Ok(match self.server.client.get(&path).await?["data"].take() {
+            Value::Array(entries) => entries,
+            _ => Vec::new(),
+        })
     }
 
     /// The turn's input message and the history after it, oldest first. Pages
@@ -1008,6 +1016,9 @@ struct Observed {
     status: AgentTurnStatus,
     /// Present once `status` is terminal.
     result: Option<AgentResult>,
+    /// Why a failed turn failed, without the rest of the native error, which
+    /// can hold a provider's whole response.
+    error_message: Option<String>,
     /// Assistant messages the turn produced before any later input.
     steps: Vec<String>,
     /// Creation time of the next input that ended the turn's own output.
@@ -1060,8 +1071,8 @@ fn observe(turn_id: &str, later: &[Value]) -> Observed {
                 }
                 steps.push(message["id"].as_str().unwrap_or_default().to_owned());
                 usage.push(json!({ "message_id": message["id"], "tokens": message["tokens"], "cost": message["cost"] }));
-                if let Some(failure) = error_text(&message["error"]) {
-                    step_error = Some(failure);
+                if !message["error"].is_null() {
+                    step_error = Some(&message["error"]);
                 }
                 last_finish = message["finish"].as_str();
                 continuing = false;
@@ -1088,7 +1099,7 @@ fn observe(turn_id: &str, later: &[Value]) -> Observed {
                     Some("interrupted") => AgentTurnStatus::Cancelled,
                     _ => AgentTurnStatus::Unknown,
                 });
-                idle_error = error_text(&message["error"]);
+                idle_error = Some(&message["error"]).filter(|error| !error.is_null());
                 break;
             }
             _ => {}
@@ -1100,11 +1111,17 @@ fn observe(turn_id: &str, later: &[Value]) -> Observed {
         AgentTurnStatus::Completed | AgentTurnStatus::Failed | AgentTurnStatus::Cancelled
     );
     // A step error that a continuation recovered from is not the turn's error.
-    let error = (status == AgentTurnStatus::Failed).then(|| {
-        idle_error
-            .or(step_error)
-            .unwrap_or_else(|| "OpenCode reported a failed execution".into())
-    });
+    let native_error = idle_error.or(step_error);
+    let failure = |text: Option<String>| {
+        (status == AgentTurnStatus::Failed)
+            .then(|| text.unwrap_or_else(|| "OpenCode reported a failed execution".into()))
+    };
+    let error = failure(native_error.and_then(error_text));
+    let error_message = failure(
+        native_error
+            .and_then(|error| error["message"].as_str())
+            .map(str::to_owned),
+    );
     let result = is_terminal.then(|| AgentResult {
         turn_id: turn_id.to_owned(),
         status,
@@ -1118,6 +1135,7 @@ fn observe(turn_id: &str, later: &[Value]) -> Observed {
     Observed {
         status,
         result,
+        error_message,
         steps,
         next_input,
         continued,

@@ -257,7 +257,9 @@ fn validate_link(
             "gvproxy deployment scope mismatch".into(),
         ));
     }
-    if purpose == LinkUse::Disable {
+    // A local restore can resume IPv4 before Guest confirmation. The bridge
+    // checks both policies under its write lock before admitting native rules.
+    if purpose == LinkUse::Disable || (purpose == LinkUse::Recovered && expected.is_none()) {
         return Ok(None);
     }
     if link.launch.is_some() && link.confirmed != (purpose == LinkUse::Recovered) {

@@ -3,6 +3,7 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAuth } from 'react-oidc-context'
 import { useApi } from '@/hooks/useApi'
+import { usePageTitle } from '@/hooks/usePageTitle'
 import { useConfig } from '@/hooks/useConfig'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { useConsoleAnalytics } from '@/hooks/useConsoleAnalytics'
@@ -191,20 +192,20 @@ function PreferenceSwitch({
 }) {
   const unavailable = !choice || choice.allowed === undefined
   return (
-    <div className="mt-4 flex items-start justify-between gap-4">
-      <div>
-        <label htmlFor={id} data-replay-label={label} className="text-body font-semibold">
-          {label}
-        </label>
-        <p id={`${id}-scope`} className="mt-1 max-w-lg text-meta text-muted-foreground">
-          {description}
-        </p>
-      </div>
-      <div className="flex items-center gap-2">
-        <span aria-live="polite" className="text-meta">
-          {!choice
-            ? 'Unavailable'
-            : choice.saving === setting
+    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 px-4 py-4 sm:px-5 sm:py-5">
+      <label htmlFor={id} data-replay-label={label} className="text-body font-semibold">
+        {label}
+      </label>
+      <p
+        id={`${id}-scope`}
+        className="col-span-2 row-start-2 max-w-2xl text-meta leading-relaxed text-muted-foreground sm:col-span-1"
+      >
+        {description}
+      </p>
+      <div className="col-start-2 row-start-1 flex items-center gap-2 sm:row-span-2">
+        {choice && (
+          <span aria-live="polite" className="text-meta text-muted-foreground">
+            {choice.saving === setting
               ? 'Saving…'
               : unavailable
                 ? choice.loadError || choice.saveError
@@ -213,7 +214,8 @@ function PreferenceSwitch({
                 : checked
                   ? 'On'
                   : 'Off'}
-        </span>
+          </span>
+        )}
         <Switch
           id={id}
           aria-describedby={`${id}-scope`}
@@ -227,18 +229,42 @@ function PreferenceSwitch({
 }
 
 export function ProductAnalyticsSettings() {
+  usePageTitle('Privacy')
+  return (
+    <main data-analytics-preferences className="page-container max-w-5xl pb-6 pt-4 md:pt-[23px]">
+      <header className="mb-6 space-y-2">
+        <h1 className="resource-title" data-replay-label="Privacy">
+          Privacy
+        </h1>
+        <p className="max-w-2xl text-body leading-relaxed text-muted-foreground">
+          Your choices apply across your account. Turning a feature off also disables it for everyone in organizations
+          you created. In other organizations, the creator can turn it off for you.
+        </p>
+      </header>
+      <AnalyticsOptions />
+    </main>
+  )
+}
+
+function AnalyticsOptions() {
   const choice = useContext(Preferences)
   const error = choice?.saveError ?? choice?.loadError
   const usage = choice?.allowed !== false
   return (
-    <section data-analytics-preferences aria-labelledby="privacy-preferences" className="border border-border p-5">
-      <h2 id="privacy-preferences" data-replay-label="Privacy Preferences" className="text-em font-semibold">
-        Privacy Preferences
-      </h2>
+    <section
+      aria-labelledby="privacy-preferences"
+      className="divide-y divide-border rounded-surface border border-border"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-4 sm:px-5">
+        <h2 id="privacy-preferences" className="text-body font-semibold">
+          Analytics and reporting
+        </h2>
+        {!choice && <p className="text-meta text-muted-foreground">Unavailable in this environment</p>}
+      </div>
       <PreferenceSwitch
         id="product-analytics"
         label="Usage analytics"
-        description="On by default. Shares your name, email, sign-in method, signup date, organization count and ownership with PostHog, and Console, API and feature usage with PostHog and Google Analytics. Turning it off stops all analytics for your account and the organizations you created."
+        description="On by default. Shares your name, email, sign-in method, signup date, organization count and ownership with PostHog, and Console, API and feature usage with PostHog and Google Analytics. Turning this off stops all analytics and keeps your other choices saved."
         checked={usage}
         choice={choice}
         setting="usage"
@@ -271,7 +297,7 @@ export function ProductAnalyticsSettings() {
         setting="signup"
       />
       {choice && error && (
-        <div className="mt-2 flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 p-4 sm:px-5">
           <p role="alert" className="text-meta text-destructive">
             {error}
           </p>

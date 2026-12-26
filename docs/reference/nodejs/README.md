@@ -215,6 +215,7 @@ Configuration options for creating a box.
 | `secrets` | `Secret[]` | `[]` | Secrets rendered into configured headers of outbound HTTPS requests |
 | `advanced` | `AdvancedBoxOptions` | `{}` | Expert-only options, including `vmm` (`BoxVmm`: `"libkrun" \| "native"`, local runtime only), `privileged`, and `capabilities` |
 | `autoDelete` | `number` | - | `0` keeps the box after stop; above `0`, a remote runtime deletes it that many seconds after stop and a local runtime at stop. Unset keeps the runtime's default: `autoRemove` locally, the server's policy on a remote runtime |
+| `autoStop` | `number` | - | Idle seconds. Omission uses the server default, off in Cloud. Set `900` for 15 minutes or `0` to disable. |
 | `autoRemove` | `boolean` | `false` | Deprecated: use `autoDelete`. Auto cleanup when stopped |
 | `detach` | `boolean` | `false` | Survive parent process exit |
 
@@ -1103,10 +1104,13 @@ Per-box resource metrics.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `cpuPercent` | `number \| undefined` | CPU usage (0.0-100.0) |
-| `memoryBytes` | `number \| undefined` | Memory usage in bytes |
-| `networkBytesSent` | `number \| undefined` | Network bytes sent |
-| `networkBytesReceived` | `number \| undefined` | Network bytes received |
+| `cpuPercent` | `number \| undefined` | Box CPU usage on the host (0.0-100.0) |
+| `memoryBytes` | `number \| undefined` | Guest memory usage in bytes (`MemTotal - MemAvailable`) |
+| `memoryTotalBytes` | `number \| undefined` | Guest total memory in bytes (`MemTotal`) |
+| `diskUsedBytes` | `number \| undefined` | Container root disk usage in bytes (Disk strategy only) |
+| `diskTotalBytes` | `number \| undefined` | Container root disk total bytes (Disk strategy only) |
+| `networkBytesSent` | `number \| undefined` | Network bytes sent (host → guest; Box RX) |
+| `networkBytesReceived` | `number \| undefined` | Network bytes received (guest → host; Box TX) |
 | `networkTcpConnections` | `number \| undefined` | Current TCP connections |
 | `networkTcpErrors` | `number \| undefined` | Total TCP errors |
 

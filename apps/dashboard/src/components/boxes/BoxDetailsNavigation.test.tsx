@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   volumes: vi.fn(),
   organizationId: 'org-1',
 }))
+vi.mock('@/hooks/useBoxMetrics', () => ({ useBoxMetrics: () => ({}) }))
 vi.mock('@/hooks/queries/useBoxQuery', () => ({
   useBoxQuery: () => ({
     data: mocks.box,
@@ -168,6 +169,7 @@ describe('BoxTerminal page', () => {
     expect(links.map((link) => [link.textContent, link.getAttribute('aria-current')])).toEqual([
       ['Overview', null],
       ['Terminal', 'page'],
+      ['Metrics', null],
       ['Audit', null],
     ])
     await act(async () =>
@@ -383,15 +385,18 @@ describe('BoxTerminal page', () => {
   )
 
   it.each([
-    ['omits', false, true, ['Overview', 'Terminal']],
-    ['shows', true, false, ['Overview', 'Terminal', 'Audit']],
+    ['omits', false, true, ['Overview', 'Terminal', 'Metrics']],
+    ['shows', true, false, ['Overview', 'Terminal', 'Metrics', 'Audit']],
   ] as const)(
     '%s the Audit tab when audit read is %s and Box write is %s',
     async (_, canReadAuditLogs, writable, expected) => {
       mocks.canReadAuditLogs = canReadAuditLogs
       mocks.writable = writable
       await renderPage()
-      const tabs = [...document.querySelectorAll('nav[aria-label="Box pages"] a')].map((link) => link.textContent)
+      const nav = document.querySelector('nav[aria-label="Box pages"]')
+      expect(nav?.className).toContain('max-w-full')
+      expect(nav?.className).toContain('overflow-x-auto')
+      const tabs = [...(nav?.querySelectorAll('a') ?? [])].map((link) => link.textContent)
       expect(tabs).toEqual(expected)
     },
   )

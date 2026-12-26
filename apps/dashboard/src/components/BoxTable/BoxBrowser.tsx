@@ -14,7 +14,7 @@ interface BrowserProps extends BoxTableProps {
   onSelectionChange: (id?: string, replace?: boolean) => void
 }
 
-type Tab = 'Overview' | 'Audit' | 'Terminal'
+type Tab = 'Overview' | 'Metrics' | 'Audit' | 'Terminal'
 
 /** Selection belongs to one organization. Only the initial desktop visit selects automatically. */
 export function BoxBrowser({ listFallback, onSelectionChange, ...props }: BrowserProps) {
@@ -36,7 +36,6 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
   const selection = selectedId ?? (window.innerWidth >= 665 ? inspectorRows[0]?.id : undefined)
   const index = inspectorRows.findIndex((box) => box.id === selection)
   const box = inspectorRows[index]
-  const [expanded, setExpanded] = useState(false)
   const [detail, setDetail] = useState<{ tab: Tab; id?: string }>({ tab: 'Overview' })
   // History navigation must never start a shell on a different Box.
   const tab = detail.tab === 'Terminal' && detail.id !== box?.id ? 'Overview' : detail.tab
@@ -44,7 +43,6 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
   function select(next?: Box, terminal = false) {
     onSelectionChange(next?.id)
     setDetail({ id: next?.id, tab: terminal ? 'Terminal' : 'Overview' })
-    if (!next) setExpanded(false)
   }
   function move(delta: number) {
     const next = data[index + delta]
@@ -69,7 +67,6 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
     }
   }, [selectedId, box, confirmed, isPageLocked, onSelectionChange])
   useEffect(() => {
-    if (!box) setExpanded(false)
     if (detail.tab === 'Terminal' && (detail.id !== box?.id || box?.state !== 'started')) {
       setDetail({ tab: 'Overview' })
     }
@@ -81,7 +78,7 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
       trigger.scrollIntoView({ block: 'nearest' })
       if (document.activeElement?.matches('.box-name')) trigger.focus({ preventScroll: true })
     } else if (window.innerWidth < 665) root.current?.querySelector<HTMLElement>('h2')?.focus({ preventScroll: true })
-  }, [box?.id, view, expanded])
+  }, [box?.id, view])
   useEffect(() => {
     if (!box) return
     function onKey(event: KeyboardEvent) {
@@ -107,7 +104,7 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
     return () => document.removeEventListener('keydown', onKey)
   })
   return (
-    <div ref={root} className="box-split" data-expanded={expanded && !!box}>
+    <div ref={root} className="box-split">
       {listFallback || (
         <BoxTable
           {...props}
@@ -124,11 +121,9 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
           box={box}
           index={index}
           total={inspectorRows.length}
-          expanded={expanded}
           isPageLocked={!!isPageLocked}
           busy={!!(props.boxIsLoading[box.id] || props.boxStateIsTransitioning[box.id])}
           onMove={move}
-          onExpand={() => setExpanded(!expanded)}
           onClose={close}
           tab={tab}
           setTab={(tab) => setDetail({ tab, id: box.id })}

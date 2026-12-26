@@ -134,7 +134,7 @@ func nativeRules(filter *AllowNetFilter) bool {
 func (l *guestLink) configure(ctx context.Context, d *egressDialer, previous *outboundSnapshot, disabled bool) error {
 	native := !disabled && nativeRules(d.filter)
 	// Closing the NIC must remain possible after the host loses its IPv6 route.
-	if !disabled && (native || (previous != nil && nativeRules(previous.filter))) {
+	if !disabled && (native || (previous != nil && previous.policy.Mode == "enabled" && nativeRules(previous.filter))) {
 		if l == nil || l.launch == nil || (previous != nil && !l.confirmed.Load()) {
 			return errNativeUnavailable
 		}

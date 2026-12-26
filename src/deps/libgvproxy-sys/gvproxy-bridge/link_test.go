@@ -73,6 +73,11 @@ func TestNativeRollbackRequiresRoute(t *testing.T) {
 		t.Fatal("route loss prevented disabling outbound")
 	}
 	replacePolicy(t, tap, `{"mode":"enabled","deny_net":["2001:db8::1"]}`, http.StatusPreconditionFailed)
+	replacePolicy(t, tap, `{"mode":"enabled","allow_net":["192.0.2.1"]}`, http.StatusBadRequest)
+	replacePolicy(t, tap, `{"mode":"enabled","allow_net":["192.0.2.1"],"deny_net":[]}`, http.StatusOK)
+	if tap.policy.active.Load().policy.Mode != "enabled" || nativeRules(tap.policy.active.Load().filter) {
+		t.Fatal("failed to replace disabled policy with IPv4 rules")
+	}
 }
 
 func TestNativeRuleRequiresConfirmedLink(t *testing.T) {
@@ -418,6 +423,7 @@ func TestNativeRouteErrorClassification(t *testing.T) {
 		status int
 	}{
 		{syscall.ENETUNREACH, http.StatusPreconditionFailed},
+		{syscall.EMFILE, http.StatusBadRequest},
 		{context.DeadlineExceeded, http.StatusBadRequest},
 		{context.Canceled, http.StatusBadRequest},
 	} {

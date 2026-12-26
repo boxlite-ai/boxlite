@@ -42,7 +42,7 @@ jobs:
       queue: max
     name: resolve ${{ inputs.tag }}
     if: ${{ github.ref == 'refs/heads/main' }}
-    runs-on: boxlite
+    runs-on: &default-runner ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || 'boxlite' }}
     # GitHub only exposes draft releases to callers with push access.
     permissions:
       contents: write
@@ -217,7 +217,7 @@ jobs:
     name: Restore Linux x64 and Runner
     needs: resolve
     if: github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release'
-    runs-on: boxlite-2vcpu-4gbmem-30gbdisk
+    runs-on: &draft-runner ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || 'boxlite-2vcpu-4gbmem-30gbdisk' }}
     permissions: { contents: write, actions: read }
     env:
       DRAFT_FILES: ${{ needs.resolve.outputs.linux_drafts }}
@@ -260,7 +260,7 @@ jobs:
     name: Restore Linux arm64 and macOS
     needs: resolve
     if: github.ref == 'refs/heads/main' && needs.resolve.outputs.mode == 'release'
-    runs-on: boxlite-2vcpu-4gbmem-30gbdisk
+    runs-on: *draft-runner
     # Downloading private draft assets needs the same access as listing them.
     permissions: { contents: write, actions: read }
     env:
@@ -784,7 +784,7 @@ jobs:
       needs.dev.outputs.runner_version != '' && needs.dev.outputs.deployment_attempt == needs.dev.outputs.e2e_attempt)) &&
       needs.dev.result == 'success' && needs.dev.outputs.e2e_result == 'failure' &&
       needs.dev.outputs.failure_evidence_id != '' && needs.dev.outputs.e2e_attempt == github.run_attempt }}
-    runs-on: boxlite
+    runs-on: *default-runner
     permissions:
       contents: read
       actions: read
@@ -820,7 +820,7 @@ jobs:
     needs: [resolve, dev, request-e2e-override]
     if: github.ref == 'refs/heads/main' && needs.request-e2e-override.result == 'success'
     environment: release-e2e-override
-    runs-on: boxlite
+    runs-on: *default-runner
     permissions:
       contents: read
       actions: read
@@ -1331,7 +1331,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    runs-on: boxlite
+    runs-on: *default-runner
     steps:
       - uses: actions/checkout@v5
         with:

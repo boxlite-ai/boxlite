@@ -19,8 +19,8 @@ use cases as optional single-choice tiles.
   primary button or when the dialog closes. The save keeps any note already stored.
 - **Terms:** a notice links the Terms of Service and Privacy Policy. It records no
   consent; registration owns that record.
-- **Analytics:** the unchecked PostHog opt-in saves the account's grant when checked and
-  withdraws it when unchecked, as Privacy Preferences does.
+
+Manage [analytics preferences](README.md#product-analytics-preferences) from **Profile → Privacy**.
 
 Closing records completion under `boxlite:welcome:<user>:<organization>` in local
 storage, so the welcome does not return in that browser. With a use case picked, completion
@@ -78,14 +78,16 @@ using the repository's pinned OpenAPI generator.
 
 ## SDK Quickstart previews
 
-The SDK/CLI path continues from running a command to serving a small HTTP page
-on port 3000. Python, Node, Go, Rust, C, CLI and REST all use the same three-part
-program: create a Box with inbound networking enabled, execute a command, then
-start a Python HTTP server in the guest and print its public preview URL.
-The URL is public and does not require the API key. The script exits without
-stopping or deleting the Box; users manage their resources in Boxes. Cloud idle
-auto-stop still applies (15 minutes by default), so the URL is not guaranteed
-to remain available indefinitely.
+The Python, Node, Go, Rust, C, CLI and REST examples all follow three steps.
+They create a Box with inbound networking enabled, run a command and start a
+Python HTTP server on port 3000. Each example prints the public preview URL.
+
+The URL is public and does not require the API key. The script leaves the Box
+running with idle shutdown disabled, so it may continue to incur charges.
+
+Choose **Stop** in **Boxes** to pause compute. With **Wake on access** enabled, a
+preview request can restart the Box. Save any needed files and delete the
+demo Box when finished to end access.
 
 Save the three displayed parts in order in the named file, or use **Copy full
 example**, then run the file once. Each section and the full example come from

@@ -109,10 +109,11 @@ func DualStackReadyContext(parent context.Context) bool {
 	if ctx.Err() != nil {
 		return false
 	}
+	slots := readinessSlots
 	select {
-	case readinessSlots <- struct{}{}:
+	case slots <- struct{}{}:
 		if ctx.Err() != nil {
-			<-readinessSlots
+			<-slots
 			return false
 		}
 	case <-ctx.Done():
@@ -120,7 +121,7 @@ func DualStackReadyContext(parent context.Context) bool {
 	}
 	result := make(chan bool, 1)
 	go func() {
-		defer func() { <-readinessSlots }()
+		defer func() { <-slots }()
 		result <- probeDualStack()
 	}()
 	select {

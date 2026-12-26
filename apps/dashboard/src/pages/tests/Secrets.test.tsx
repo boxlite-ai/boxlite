@@ -14,6 +14,7 @@ const session = vi.hoisted(() => ({
   org: 'a',
   read: true,
   write: true,
+  createBox: false,
   status: 'ready',
   systemAdmin: false,
   refreshMembers: vi.fn<() => Promise<void>>(),
@@ -25,8 +26,26 @@ vi.mock('@/hooks/useSelectedOrganization', () => ({
     authenticatedUserOrganizationMember: { role: 'member', isSystemAdmin: session.systemAdmin },
     organizationMembersStatus: session.status,
     authenticatedUserHasPermission: (permission: string) =>
-      permission === 'read:secrets' ? session.read : permission === 'write:secrets' && session.write,
+      permission === 'read:secrets'
+        ? session.read
+        : permission === 'write:boxes'
+          ? session.createBox
+          : permission === 'write:secrets' && session.write,
   }),
+}))
+vi.mock('@/components/Box/CreateBoxDialog', () => ({
+  CreateBoxDialog: ({
+    prefillSecret,
+    onOpenChange,
+  }: {
+    prefillSecret: unknown
+    onOpenChange: (open: boolean) => void
+  }) => (
+    <div role="dialog" aria-label="New Box">
+      <output>{JSON.stringify(prefillSecret)}</output>
+      <button onClick={() => onOpenChange(false)}>Cancel</button>
+    </div>
+  ),
 }))
 
 const original = {
@@ -73,7 +92,7 @@ function input(label: string, value: string) {
 }
 function fillSecret() {
   click(button('Create secret'))
-  click(button('Custom secret'))
+  click(button('Custom secret Set your own hosts and headers'))
   input('Name', 'registry')
   input('Secret value', sentinel)
   input('Hosts (one per line)', 'registry.example.test\napi.example.test')
@@ -92,7 +111,7 @@ function deferred() {
 }
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-  Object.assign(session, { org: 'a', read: true, write: true, status: 'ready', systemAdmin: false })
+  Object.assign(session, { org: 'a', read: true, write: true, createBox: false, status: 'ready', systemAdmin: false })
   session.refreshMembers.mockReset()
   requests = []
   respond = () => reply(200, { secrets: [original] })
@@ -111,9 +130,192 @@ afterEach(() => {
   act(() => root.unmount())
   client.clear()
   document.body.replaceChildren()
+  vi.unstubAllGlobals()
 })
 
 describe('organization secrets', () => {
+  it('prefills the first custom header and lets writers change it', async () => {
+    session.read = false
+    respond = () => reply(201)
+    render()
+    for (const change of [false, true]) {
+      click(button('Create secret'))
+      click(button('Custom secret Set your own hosts and headers'))
+      input('Name', change ? 'second' : 'first')
+      input('Secret value', sentinel)
+      input('Hosts (one per line)', 'api.example.test')
+      if (change) {
+        input('Header name', 'x-api-key')
+        input('Template', '{value}')
+        click(button('Add header'))
+        expect(screen.getAllByLabelText<HTMLInputElement>('Header name')[1].value).toBe('')
+        expect(screen.getAllByLabelText<HTMLInputElement>('Template')[1].value).toBe('')
+        click(screen.getAllByRole('button', { name: 'Remove' })[1])
+      }
+      submit()
+      await screen.findByText('Secret created.')
+    }
+    expect(requests.map((r) => JSON.parse(r.data).headers)).toEqual([
+      { Authorization: 'Bearer {value}' },
+      { 'x-api-key': '{value}' },
+    ])
+  })
+
+  it('opens New Box for a reader with Box write access and closes on observed name reuse', async () => {
+    render()
+    await screen.findByText(original.name)
+    expect(screen.queryByRole('button', { name: /New Box/ })).toBeNull()
+    Object.assign(session, { write: false, createBox: true })
+    render()
+    const action = await screen.findByRole('button', { name: 'New Box with registry' })
+    click(action)
+    const draft = await screen.findByRole('dialog', { name: 'New Box' })
+    expect(JSON.parse(within(draft).getByRole('status').textContent ?? '')).toEqual({
+      name: original.name,
+      hosts: original.hosts,
+    })
+    click(button('Cancel'))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    click(action)
+    expect(await screen.findByRole('dialog')).toBeTruthy()
+    respond = () => reply(200, { secrets: [replacement] })
+    await act(async () => client.invalidateQueries({ queryKey: ['organization-secrets'] }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  })
+
+  it('defers page shifts caused by adding another secret until New Box closes', async () => {
+    session.createBox = true
+    respond = () => reply(200, { secrets: [original], next_page_token: 'next' })
+    render()
+    click(await screen.findByRole('button', { name: 'New Box with registry' }))
+    respond = () => reply(200, { secrets: [{ ...replacement, name: 'another' }], next_page_token: 'next' })
+    await act(async () => client.invalidateQueries({ queryKey: ['organization-secrets'] }))
+    expect(screen.getByRole('dialog', { name: 'New Box' })).toBeTruthy()
+    click(button('Cancel'))
+    await screen.findByText('another')
+    expect(screen.queryByText(original.name)).toBeNull()
+  })
+
+  it('keeps New Box through a temporary refresh failure and closes it on denial', async () => {
+    session.createBox = true
+    render()
+    click(await screen.findByRole('button', { name: 'New Box with registry' }))
+    respond = () => reply(503)
+    await act(async () => client.invalidateQueries({ queryKey: ['organization-secrets'] }))
+    await screen.findByText('Secret list temporarily unavailable')
+    expect(screen.getByRole('dialog', { name: 'New Box' })).toBeTruthy()
+    respond = () => reply(403)
+    await act(async () => client.invalidateQueries({ queryKey: ['organization-secrets'] }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  })
+
+  it('discards New Box across access changes and ignores an old organization refresh', async () => {
+    session.createBox = true
+    render()
+    click(await screen.findByRole('button', { name: 'New Box with registry' }))
+    await screen.findByRole('dialog')
+    session.createBox = false
+    render()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    session.createBox = true
+    render()
+    click(await screen.findByRole('button', { name: 'New Box with registry' }))
+    await screen.findByRole('dialog')
+    const late = deferred()
+    respond = (request) =>
+      request.headers.get('X-BoxLite-Organization-ID') === 'a' ? late.pending : reply(200, { secrets: [] })
+    const count = requests.length
+    void client.invalidateQueries({ queryKey: ['organization-secrets'] })
+    await waitFor(() => expect(requests.length).toBeGreaterThan(count))
+    session.org = 'b'
+    render()
+    await screen.findByText('No secrets yet.')
+    await act(async () => late.finish(reply(200, { secrets: [original] })))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByText(original.name)).toBeNull()
+  })
+
+  it('creates an OpenAI secret from an empty inventory and returns focus to the persistent action', async () => {
+    const saved = { ...original, name: 'openai', hosts: ['api.openai.com'] }
+    let created = false
+    respond = ({ method }) => {
+      if (method === 'post') {
+        created = true
+        return reply(201, { id: saved.id, name: saved.name })
+      }
+      return reply(200, { secrets: created ? [saved] : [] })
+    }
+    render()
+    const shortcut = await screen.findByRole('button', { name: 'OpenAI api.openai.com' })
+    const create = button('Create secret')
+    shortcut.focus()
+    click(shortcut)
+    expect(screen.getByLabelText('Secret value').getAttribute('type')).toBe('password')
+    input('Secret value', sentinel)
+    submit()
+    await screen.findByRole('button', { name: saved.name })
+    expect(requests.map((request) => request.method)).toEqual(['get', 'post', 'get'])
+    expect(JSON.parse(requests[1].data)).toEqual({
+      name: 'openai',
+      value: sentinel,
+      hosts: ['api.openai.com'],
+      headers: { Authorization: 'Bearer {value}' },
+    })
+    expect(shortcut.isConnected).toBe(false)
+    await waitFor(() => expect(document.activeElement).toBe(create))
+  })
+
+  it('hides template shortcuts from readers without write access', async () => {
+    session.write = false
+    respond = () => reply(200, { secrets: [] })
+    render()
+    await screen.findByText('No secrets yet.')
+    expect(screen.queryByRole('button', { name: /Create secret|OpenAI|Custom secret/ })).toBeNull()
+  })
+
+  it('keeps template shortcuts off empty pages in a paginated inventory', async () => {
+    respond = ({ params }) => reply(200, params.pageToken ? { secrets: [] } : { secrets: [], next_page_token: 'next' })
+    render()
+    await screen.findByText('No secrets on this page')
+    expect(screen.queryByRole('button', { name: /OpenAI|Custom secret/ })).toBeNull()
+    click(button('Next page'))
+    await waitFor(() => expect(requests[1]?.params.pageToken).toBe('next'))
+    await screen.findByText('No secrets on this page')
+    expect(screen.queryByRole('button', { name: /OpenAI|Custom secret/ })).toBeNull()
+  })
+
+  it('lets a write-only member search by host and return to template search without retaining a draft', async () => {
+    session.read = false
+    render()
+    click(button('Create secret'))
+    act(() => input('Search templates', '  GENERATIVELANGUAGE.GOOGLEAPIS.COM  '))
+    expect(screen.queryByRole('button', { name: 'OpenAI api.openai.com' })).toBeNull()
+    click(button('Gemini generativelanguage.googleapis.com'))
+    input('Secret value', sentinel)
+    click(button('Back'))
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText('Search templates')))
+    act(() => input('Search templates', 'not-a-provider.test'))
+    expect(screen.queryByRole('button', { name: 'Gemini generativelanguage.googleapis.com' })).toBeNull()
+    click(button('Custom secret Set your own hosts and headers'))
+    expect(screen.getByLabelText<HTMLInputElement>('Secret value').value).toBe('')
+    expect(requests).toHaveLength(0)
+  })
+
+  it('explains HTTPS header injection and copies only the guest variable name', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    respond = () => reply(200, { secrets: [{ ...original, name: 'Chat-Prod_2', value: sentinel }] })
+    render()
+    click(await screen.findByRole('button', { name: 'Chat-Prod_2' }))
+    const details = screen.getByRole('dialog')
+    expect(within(details).getByText('BOXLITE_SECRET_CHAT_PROD_2')).toBeTruthy()
+    expect(details.textContent).toContain('HTTPS')
+    expect(details.textContent).toMatch(/(?:existing|already)[^.]*header|header[^.]*already/i)
+    expect(document.body.textContent).not.toContain(sentinel)
+    await act(async () => button('Copy variable name').click())
+    expect(writeText.mock.calls).toEqual([['BOXLITE_SECRET_CHAT_PROD_2']])
+  })
+
   it.each([
     ['OpenAI', 'openai', 'api.openai.com', 'Authorization', 'Bearer {value}'],
     ['Anthropic', 'anthropic', 'api.anthropic.com', 'x-api-key', '{value}'],
@@ -126,7 +328,7 @@ describe('organization secrets', () => {
     respond = () => reply(201)
     render()
     click(button('Create secret'))
-    click(button(provider))
+    click(button(`${provider} ${host}`))
     expect(screen.getByText(host)).toBeTruthy()
     expect(screen.getByText(`${header}: ${template}`)).toBeTruthy()
     expect(screen.getByLabelText('Secret value').getAttribute('type')).toBe('password')
@@ -143,6 +345,158 @@ describe('organization secrets', () => {
     })
   })
 
+  it('opens the full catalog from an empty inventory and searches by provider or service', async () => {
+    respond = () => reply(200, { secrets: [] })
+    render()
+    click(await screen.findByRole('button', { name: /Browse all 19 providers/ }))
+    const picker = within(screen.getByRole('dialog'))
+    expect(picker.getByRole('button', { name: /^AWS / })).toBeTruthy()
+    act(() => input('Search templates', '  WEIGHTS & BIASES  '))
+    expect(picker.getByRole('button', { name: /^Weights & Biases / })).toBeTruthy()
+    expect(picker.queryByRole('button', { name: /^MySQL / })).toBeNull()
+    act(() => input('Search templates', 'planetscale'))
+    click(picker.getByRole('button', { name: /^MySQL / }))
+    input('Username', 'dummy-user')
+    input('Secret value', 'synthetic-value')
+    click(button('Back'))
+    expect(picker.getByLabelText<HTMLInputElement>('Search templates').value).toBe('')
+    click(picker.getByRole('button', { name: /^MySQL / }))
+    expect(picker.getByLabelText<HTMLInputElement>('Username').value).toBe('')
+    expect(picker.getByLabelText<HTMLInputElement>('Secret value').value).toBe('')
+    expect(requests.map((request) => request.method)).toEqual(['get'])
+  })
+
+  describe('HTTPS service presets', () => {
+    const value = 'synthetic-value'
+    const postgresURI = 'postgresql://user:synthetic-value@ep-demo.us-east-2.aws.neon.tech/database'
+    const bearer = { Authorization: 'Bearer {value}' }
+    const basic = { Authorization: 'Basic {value}' }
+
+    function choose(provider: string) {
+      session.read = false
+      respond = () => reply(201)
+      render()
+      click(button('Create secret'))
+      click(screen.getByRole('button', { name: new RegExp(`^${provider} `) }))
+      expect(screen.getByLabelText<HTMLInputElement>('Secret value').type).toBe('password')
+    }
+
+    it.each([
+      { provider: 'AWS', name: 'aws', host: 'bedrock-runtime.us-east-1.amazonaws.com', headers: bearer },
+      { provider: 'Google Cloud', name: 'google-cloud', host: 'storage.googleapis.com', headers: bearer },
+      { provider: 'Google Sheets', name: 'google-sheets', host: 'sheets.googleapis.com', headers: bearer },
+      { provider: 'MongoDB', name: 'mongodb', host: 'cloud.mongodb.com', headers: bearer },
+      { provider: 'Hugging Face', name: 'hugging-face', host: 'huggingface.co', headers: bearer },
+      { provider: 'Slack', name: 'slack', host: 'slack.com', headers: bearer },
+      { provider: 'Discord', name: 'discord', host: 'discord.com', headers: { Authorization: 'Bot {value}' } },
+      {
+        provider: 'MySQL',
+        name: 'mysql',
+        host: 'aws.connect.psdb.cloud',
+        headers: basic,
+        credentials: ['Username', 'dummy-user'],
+        stored: btoa('dummy-user:synthetic-value'),
+      },
+      {
+        provider: 'Postgres',
+        name: 'postgres',
+        host: 'api.us-east-2.aws.neon.tech',
+        headers: { 'Neon-Connection-String': '{value}' },
+        stored: postgresURI,
+      },
+      {
+        provider: 'Qdrant Cloud',
+        name: 'qdrant',
+        host: 'test.us-east-2.aws.cloud.qdrant.io',
+        headers: { 'api-key': '{value}' },
+      },
+      {
+        provider: 'Twilio',
+        name: 'twilio',
+        host: 'api.twilio.com',
+        headers: basic,
+        credentials: ['API key SID', 'SKdummy'],
+        stored: btoa('SKdummy:synthetic-value'),
+      },
+      {
+        provider: 'Weights & Biases',
+        name: 'wandb',
+        host: 'api.forge.coreweave.com',
+        headers: basic,
+        stored: btoa('api:synthetic-value'),
+      },
+      { provider: 'OpenTelemetry', name: 'opentelemetry', host: 'otel.example.test', headers: bearer },
+    ])('posts the $provider secret', async ({ provider, name, host, headers, credentials, stored }) => {
+      choose(provider)
+      if (['MySQL', 'Postgres', 'Qdrant Cloud', 'OpenTelemetry'].includes(provider)) {
+        expect(screen.getByLabelText<HTMLInputElement>('Allowed host').value).toBe('')
+        input('Allowed host', host)
+      } else {
+        expect(screen.getByText(host)).toBeTruthy()
+      }
+      if (credentials) {
+        const [label, username] = credentials
+        expect(screen.getByLabelText<HTMLInputElement>(label).type).toBe('password')
+        input(label, username)
+      }
+      input('Secret value', provider === 'Postgres' ? postgresURI : value)
+      submit()
+      await screen.findByText('Secret created.')
+      expect(requests.map((request) => request.method)).toEqual(['post'])
+      expect(requests[0].url).toBe('/v1/secrets')
+      expect(JSON.parse(requests[0].data)).toEqual({ name, hosts: [host], headers, value: stored ?? value })
+    })
+
+    it.each(['Google Cloud', 'Google Sheets', 'MongoDB'])('rejects JSON in place of a %s token', async (provider) => {
+      choose(provider)
+      input('Secret value', '{"type":"service_account","private_key":"synthetic-value"}')
+      await act(async () => submit())
+      expect(requests).toHaveLength(0)
+      expect(screen.getByRole('alert').textContent).toMatch(/token|JSON/i)
+      expect(document.body.textContent).not.toContain(value)
+    })
+
+    it('rejects a colon in the Basic username before encoding credentials', async () => {
+      choose('Twilio')
+      input('API key SID', 'SK:dummy')
+      input('Secret value', value)
+      await act(async () => submit())
+      expect(requests).toHaveLength(0)
+      expect(screen.getByRole('alert').textContent).toMatch(/username|colon/i)
+    })
+
+    it('requires a Postgres connection URI in the masked value field', async () => {
+      choose('Postgres')
+      input('Allowed host', 'api.us-east-2.aws.neon.tech')
+      input('Secret value', value)
+      await act(async () => submit())
+      expect(requests).toHaveLength(0)
+      expect(screen.getByRole('alert').textContent).toMatch(/Postgres|URI/i)
+    })
+
+    it.each([
+      ['OpenTelemetry', 'https://otel.example.test/v1/traces'],
+      ['OpenTelemetry', 'otel.example.test:4318'],
+      ['OpenTelemetry', '*.example.test'],
+      ['MySQL', 'mysql://dummy-user@aws.connect.psdb.cloud'],
+      ['MySQL', 'aws.connect.psdb.cloud.example.test'],
+      ['Postgres', 'postgresql://ep-demo.us-east-2.aws.neon.tech/database'],
+      ['Postgres', 'ep-demo.us-east-2.aws.neon.tech'],
+      ['Postgres', 'api.us-west-2.aws.neon.tech'],
+      ['Postgres', 'api.us-east-2.aws.neon.tech.example.test'],
+      ['Qdrant Cloud', 'test.us-east-2.aws.cloud.qdrant.io.example.test'],
+    ])('blocks %s from using %s as an allowed host', async (provider, host) => {
+      choose(provider)
+      if (provider === 'MySQL') input('Username', 'dummy-user')
+      input('Secret value', provider === 'Postgres' ? postgresURI : value)
+      input('Allowed host', host)
+      await act(async () => submit())
+      expect(requests).toHaveLength(0)
+      expect(screen.getByRole('alert').textContent).toMatch(/host/i)
+      expect(document.body.textContent).not.toContain(value)
+    })
+  })
+
   it('clears drafts across providers and lets a writer rename a conflicting preset', async () => {
     session.read = false
     respond = () => reply(requests.length === 1 ? 409 : 201)
@@ -152,10 +506,10 @@ describe('organization secrets', () => {
       click(button('Back'))
       click(button(value))
     }
-    choose('GitHub')
+    choose('GitHub api.github.com')
     expect(screen.getByLabelText<HTMLInputElement>('Secret value').value).toBe('')
     input('Secret value', sentinel)
-    choose('OpenAI')
+    choose('OpenAI api.openai.com')
     expect(screen.getByLabelText<HTMLInputElement>('Secret value').value).toBe('')
     input('Secret value', sentinel)
     submit()
@@ -283,7 +637,7 @@ describe('organization secrets', () => {
     expect(requests[1].headers.get('X-BoxLite-Organization-ID')).toBe('a')
     expect(document.body.textContent).not.toMatch(/lead|SYNTHETIC|tail/)
     click(button('Create secret'))
-    click(button('Custom secret'))
+    click(button('Custom secret Set your own hosts and headers'))
     expect((screen.getByLabelText('Secret value') as HTMLInputElement).value).toBe('')
   })
   it('rejects blank hosts and duplicate headers until the draft is corrected', async () => {
@@ -378,7 +732,7 @@ describe('organization secrets', () => {
     expect(JSON.parse(requests[0].data)).not.toHaveProperty('placeholder')
     click(button('Cancel'))
     click(button('Create secret'))
-    click(button('Custom secret'))
+    click(button('Custom secret Set your own hosts and headers'))
     expect((screen.getByLabelText('Secret value') as HTMLInputElement).value).toBe('')
   })
   it('withholds requests and actions until current organization permissions are ready', () => {
@@ -469,7 +823,7 @@ describe('organization secrets', () => {
     expect(screen.queryByText('registry')).toBeNull()
     expect(requests.at(-1)?.params.pageToken).toBeUndefined()
     click(button('Create secret'))
-    click(button('Custom secret'))
+    click(button('Custom secret Set your own hosts and headers'))
     expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('')
     expect((screen.getByLabelText('Secret value') as HTMLInputElement).value).toBe('')
   })

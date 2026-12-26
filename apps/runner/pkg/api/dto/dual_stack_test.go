@@ -65,16 +65,12 @@ func TestDualStackPlacementBlockedKernel(t *testing.T) {
 	if err := ValidateNetworkScope(); err != nil {
 		t.Fatal(err)
 	}
+	old := readinessSlots
+	defer func() { readinessSlots = old }()
+	acquired := make(chan struct{}, 1)
+	readinessSlots = acquired
 	result := make(chan bool, 1)
 	go func() { result <- DualStackReady() }()
-	defer func() {
-		file, err := os.OpenFile(pipe, os.O_RDWR|syscall.O_NONBLOCK, 0)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		file.Close()
-	}()
 	select {
 	case ready := <-result:
 		if ready {
@@ -82,6 +78,23 @@ func TestDualStackPlacementBlockedKernel(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("heartbeat blocked by unresponsive kernel file")
+	}
+
+	// The kernel reader outlives the caller, even if another test replaces the pool.
+	readinessSlots = make(chan struct{}, 1)
+	readinessSlots <- struct{}{}
+	file, err := os.OpenFile(pipe, os.O_RDWR|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	select {
+	case acquired <- struct{}{}:
+		if len(readinessSlots) != 1 {
+			t.Fatal("worker consumed a replacement pool slot")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker failed to release its original slot")
 	}
 }
 

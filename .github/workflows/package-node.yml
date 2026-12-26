@@ -13,7 +13,7 @@ permissions:
 jobs:
   package:
     name: Pack npm distributions
-    runs-on: boxlite-4vcpu-16gbmem-30gbdisk
+    runs-on: ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || 'boxlite-4vcpu-16gbmem-30gbdisk' }}
 
     steps:
       - uses: actions/checkout@v4

@@ -19,8 +19,9 @@ use opencode::{BINARY_ENV, ModelLog, provider_config, start_fake_model};
 
 use boxlite::agents::{
     Agent, AgentControlOptions, AgentCreateOptions, AgentEventsOptions, AgentItem, AgentItemKind,
-    AgentItemStatus, AgentPageOptions, AgentRequestKind, AgentResponse, AgentSendOptions,
-    AgentStatus, AgentSteeringStatus, AgentToolKind, AgentTurnStatus, AgentWaitOptions,
+    AgentItemPage, AgentItemStatus, AgentPageOptions, AgentRequestKind, AgentResponse,
+    AgentSendOptions, AgentStatus, AgentSteeringStatus, AgentToolKind, AgentTurnStatus,
+    AgentWaitOptions,
 };
 use boxlite::runtime::options::{BoxOptions, RootfsSpec};
 use boxlite::{BoxCommand, BoxliteError, BoxliteOptions, BoxliteRuntime, CopyOptions, LiteBox};
@@ -230,21 +231,30 @@ async fn opencode_agent_creates_sends_streams_and_waits() {
 
 /// Every item of the conversation, read in pages of `size`.
 async fn all_items(agent: &Agent, size: u32) -> Vec<AgentItem> {
-    let mut items = Vec::new();
-    let mut page_token = None;
-    loop {
-        let options = AgentPageOptions {
-            page_size: Some(size),
-            page_token,
-        };
-        let page = agent.items(options).await.unwrap();
+    whole_conversation(agent, size).await.items
+}
+
+/// All pages of `size` as one: every item, and every turn once.
+async fn whole_conversation(agent: &Agent, size: u32) -> AgentItemPage {
+    let options = |page_token| AgentPageOptions {
+        page_size: Some(size),
+        page_token,
+    };
+    let mut whole = agent.items(options(None)).await.unwrap();
+    while let Some(token) = whole.next_page_token.take() {
+        let page = agent.items(options(Some(token))).await.unwrap();
         assert!(page.items.len() <= size as usize);
-        items.extend(page.items);
-        page_token = page.next_page_token;
-        if page_token.is_none() {
-            return items;
-        }
+        whole.items.extend(page.items);
+        whole.turns.extend(page.turns);
+        whole.next_page_token = page.next_page_token;
     }
+    whole
+}
+
+/// How each turn of a conversation stands, newest first.
+fn outcomes(page: &AgentItemPage) -> Vec<(&str, AgentTurnStatus)> {
+    let turns = page.turns.iter();
+    turns.map(|turn| (turn.id.as_str(), turn.status)).collect()
 }
 
 #[tokio::test]
@@ -279,8 +289,18 @@ async fn a_conversation_reads_back_as_state_items_and_list() {
     assert_eq!(state.status, AgentStatus::Busy);
     assert_eq!(state.active_turn_id.as_deref(), Some(slow_id.as_str()));
     assert_eq!(state.queued_turn_ids, std::slice::from_ref(&queued_id));
-    let running = all_items(&agent, 100).await;
+    let page = whole_conversation(&agent, 100).await;
+    assert_eq!(
+        outcomes(&page),
+        [
+            (queued_id.as_str(), AgentTurnStatus::Queued),
+            (slow_id.as_str(), AgentTurnStatus::Running),
+        ]
+    );
+    assert_eq!(page.turns[0].text.as_deref(), Some("hello"));
+    let running = page.items;
     assert_eq!(running.last().unwrap().id, slow_id);
+    assert!(running.iter().all(|item| item.id != queued_id));
     assert!(
         running
             .iter()
@@ -301,8 +321,22 @@ async fn a_conversation_reads_back_as_state_items_and_list() {
     let state = agent.get_state().await.unwrap();
     assert_eq!(state.status, AgentStatus::Ready);
     assert_eq!(state.active_turn_id, None);
-    let items = all_items(&agent, 100).await;
-    assert_eq!(items, all_items(&agent, 2).await, "pages match one read");
+    let whole = whole_conversation(&agent, 100).await;
+    for size in [1, 2, 3] {
+        let pages = whole_conversation(&agent, size).await;
+        assert_eq!(whole, pages, "pages of {size} match one read");
+    }
+    assert_eq!(
+        outcomes(&whole),
+        [
+            (last_id.as_str(), AgentTurnStatus::Completed),
+            (queued_id.as_str(), AgentTurnStatus::Completed),
+            (slow_id.as_str(), AgentTurnStatus::Cancelled),
+        ]
+    );
+    let items = whole.items;
+    let delivered = items.iter().filter(|item| item.id == queued_id);
+    assert_eq!(delivered.count(), 1);
     let turn: Vec<_> = items
         .iter()
         .filter(|item| item.turn_id.as_deref() == Some(last_id.as_str()))
@@ -344,6 +378,62 @@ async fn a_conversation_reads_back_as_state_items_and_list() {
     expected.sort();
     assert_eq!(listed, expected);
 
+    runtime
+        .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs a VM, network and BOXLITE_TEST_OPENCODE_BINARY; see the module docs"]
+async fn failed_commands_and_turns_read_as_failed_after_a_restart() {
+    let home = common::home::PerTestBoxHome::new();
+    let (runtime, sandbox, _) = opencode_box(&home).await;
+    let agent = sandbox
+        .agents()
+        .create("opencode", fake_model_options())
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    for (prompt, status) in [
+        ("RUN true", AgentTurnStatus::Completed),
+        ("RUN exit 3", AgentTurnStatus::Completed),
+        ("RUN kill -9 $$", AgentTurnStatus::Completed),
+        ("REFUSE", AgentTurnStatus::Failed),
+    ] {
+        let turn = agent
+            .send(prompt, AgentSendOptions::default())
+            .await
+            .unwrap();
+        let id = turn.state().unwrap().id;
+        wait_for_status(&agent, &id, status).await;
+        expected.insert(0, (id, status));
+    }
+    let whole = whole_conversation(&agent, 100).await;
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|(id, status)| (id.as_str(), *status))
+        .collect();
+    assert_eq!(outcomes(&whole), expected);
+    let error = whole.turns[0].error.as_deref().unwrap();
+    assert!(error.contains("refused by the fake model"), "{error}");
+    let commands: Vec<_> = whole
+        .items
+        .iter()
+        .filter_map(|item| Some((item.tool.as_ref()?.title.as_deref()?, item.status)))
+        .collect();
+    assert_eq!(
+        commands,
+        [
+            ("kill -9 $$", AgentItemStatus::Failed),
+            ("exit 3", AgentItemStatus::Failed),
+            ("true", AgentItemStatus::Completed),
+        ]
+    );
+
+    let sandbox = restart(&runtime, sandbox).await;
+    let agent = sandbox.agents().get(agent.id()).await.unwrap();
+    assert_eq!(whole, whole_conversation(&agent, 100).await);
     runtime
         .shutdown(Some(common::TEST_SHUTDOWN_TIMEOUT))
         .await

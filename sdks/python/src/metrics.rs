@@ -62,6 +62,12 @@ pub(crate) struct PyBoxMetrics {
     #[pyo3(get)]
     pub(crate) memory_bytes: Option<u64>,
     #[pyo3(get)]
+    pub(crate) memory_total_bytes: Option<u64>,
+    #[pyo3(get)]
+    pub(crate) disk_used_bytes: Option<u64>,
+    #[pyo3(get)]
+    pub(crate) disk_total_bytes: Option<u64>,
+    #[pyo3(get)]
     pub(crate) network_bytes_sent: Option<u64>,
     #[pyo3(get)]
     pub(crate) network_bytes_received: Option<u64>,
@@ -110,6 +116,9 @@ impl From<BoxMetrics> for PyBoxMetrics {
             guest_boot_duration_ms: metrics.guest_boot_duration_ms(),
             cpu_percent: metrics.cpu_percent(),
             memory_bytes: metrics.memory_bytes(),
+            memory_total_bytes: metrics.memory_total_bytes(),
+            disk_used_bytes: metrics.disk_used_bytes(),
+            disk_total_bytes: metrics.disk_total_bytes(),
             network_bytes_sent: metrics.network_bytes_sent(),
             network_bytes_received: metrics.network_bytes_received(),
             network_tcp_connections: metrics.network_tcp_connections(),
@@ -121,5 +130,53 @@ impl From<BoxMetrics> for PyBoxMetrics {
             stage_box_spawn_ms: metrics.stage_box_spawn_ms(),
             stage_container_init_ms: metrics.stage_container_init_ms(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn box_metrics(disk: Option<(u64, u64)>, cpu: Option<f32>) -> BoxMetrics {
+        BoxMetrics {
+            commands_executed_total: 2,
+            exec_errors_total: 0,
+            bytes_sent_total: 0,
+            bytes_received_total: 0,
+            total_create_duration_ms: None,
+            guest_boot_duration_ms: None,
+            cpu_percent: cpu,
+            memory_bytes: Some(0),
+            memory_total_bytes: Some(512),
+            disk_used_bytes: disk.map(|d| d.0),
+            disk_total_bytes: disk.map(|d| d.1),
+            network_bytes_sent: Some(0),
+            network_bytes_received: None,
+            network_tcp_connections: Some(0),
+            network_tcp_errors: None,
+            stage_filesystem_setup_ms: None,
+            stage_image_prepare_ms: None,
+            stage_guest_rootfs_ms: None,
+            stage_box_config_ms: None,
+            stage_box_spawn_ms: None,
+            stage_container_init_ms: None,
+        }
+    }
+
+    #[test]
+    fn py_box_metrics_preserves_none_zero_and_disk_values() {
+        let missing = PyBoxMetrics::from(box_metrics(None, None));
+        assert_eq!(missing.cpu_percent, None);
+        assert_eq!(missing.memory_bytes, Some(0));
+        assert_eq!(missing.memory_total_bytes, Some(512));
+        assert_eq!(missing.disk_used_bytes, None);
+        assert_eq!(missing.disk_total_bytes, None);
+        assert_eq!(missing.network_bytes_sent, Some(0));
+        assert_eq!(missing.network_bytes_received, None);
+
+        let populated = PyBoxMetrics::from(box_metrics(Some((10, 100)), Some(0.0)));
+        assert_eq!(populated.cpu_percent, Some(0.0));
+        assert_eq!(populated.disk_used_bytes, Some(10));
+        assert_eq!(populated.disk_total_bytes, Some(100));
     }
 }

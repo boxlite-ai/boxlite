@@ -33,6 +33,7 @@ fn cli(dir: &Path, url: &str) -> Command {
     command
         .current_dir(dir)
         .env_clear()
+        .env("BOXLITE_TELEMETRY", "off")
         .env("HOME", dir)
         .env("PATH", "")
         .env("BOXLITE_API_KEY", "fixture-org-key")

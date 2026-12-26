@@ -27,7 +27,7 @@ export function BoxDetailField({
   className?: string
 }) {
   return (
-    <div className="grid min-h-9 grid-cols-[80px_minmax(0,1fr)] items-baseline gap-4 py-2 sm:grid-cols-[88px_minmax(0,1fr)]">
+    <div className="grid min-h-9 grid-cols-[88px_minmax(0,1fr)] items-baseline gap-2 py-2 sm:gap-4">
       <dt className="text-body text-muted-foreground">{label}</dt>
       <dd className={cn('min-w-0 font-mono text-body [overflow-wrap:anywhere]', className)}>{children}</dd>
     </div>

@@ -57,11 +57,14 @@ LOG_READER_HASH=$(printf %s "$LOG_READER_PASSWORD" | sha256sum | cut -d' ' -f1)
 printf '%s' ${shellLiteral(logReaderSqlBase64)} | base64 -d | sed "s/__PASSWORD_SHA256__/$LOG_READER_HASH/g" | CLICKHOUSE_PASSWORD="$ADMIN_PASSWORD" docker exec -i -e CLICKHOUSE_PASSWORD boxlite-clickhouse clickhouse-client --user boxlite_admin --multiquery
 unset LOG_READER_PASSWORD LOG_READER_HASH
 ` : ''}${describeTables}
+CLICKHOUSE_PASSWORD="$ADMIN_PASSWORD" docker exec -e CLICKHOUSE_PASSWORD boxlite-clickhouse clickhouse-client --user boxlite_admin --query "DESCRIBE TABLE otel.box_metric" >/dev/null
 test "$(CLICKHOUSE_PASSWORD="$ADMIN_PASSWORD" docker exec -e CLICKHOUSE_PASSWORD boxlite-clickhouse clickhouse-client --user boxlite_admin --query "SELECT count() FROM system.tables WHERE database='otel' AND position(create_table_query, 'toIntervalHour(${retentionHours})') > 0")" = "7"
+test "$(CLICKHOUSE_PASSWORD="$ADMIN_PASSWORD" docker exec -e CLICKHOUSE_PASSWORD boxlite-clickhouse clickhouse-client --user boxlite_admin --query "SELECT count() FROM system.tables WHERE database='otel' AND name='box_metric' AND position(create_table_query, 'toIntervalDay(7)') > 0")" = "1"
 CLICKHOUSE_PASSWORD="$ADMIN_PASSWORD" docker exec -e CLICKHOUSE_PASSWORD boxlite-clickhouse clickhouse-client --user boxlite_admin --query "SHOW GRANTS FOR otel_writer" | grep -q 'SHOW COLUMNS'
 CLICKHOUSE_PASSWORD="$ADMIN_PASSWORD" docker exec -e CLICKHOUSE_PASSWORD boxlite-clickhouse clickhouse-client --user boxlite_admin --query "SHOW GRANTS FOR otel_reader" | grep -q 'SELECT'
 ${inserts}
 CLICKHOUSE_PASSWORD="$READER_PASSWORD" docker exec -e CLICKHOUSE_PASSWORD boxlite-clickhouse clickhouse-client --user otel_reader --query "SELECT count() FROM otel.otel_logs" >/dev/null
+CLICKHOUSE_PASSWORD="$READER_PASSWORD" docker exec -e CLICKHOUSE_PASSWORD boxlite-clickhouse clickhouse-client --user otel_reader --query "SELECT count() FROM otel.box_metric" >/dev/null
 unset ADMIN_PASSWORD WRITER_PASSWORD READER_PASSWORD`
 }
 

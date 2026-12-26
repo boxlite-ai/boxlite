@@ -537,6 +537,18 @@ impl PySecret {
     }
 }
 
+impl From<PySecret> for boxlite::Secret {
+    fn from(secret: PySecret) -> Self {
+        Self {
+            placeholder: secret.get_placeholder(),
+            name: secret.name,
+            hosts: secret.hosts,
+            value: secret.value,
+            headers: secret.headers,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum PyCreateSecret {
     Inline(PySecret),
@@ -871,15 +883,7 @@ impl TryFrom<PyBoxOptions> for CreateBoxOptions {
         for entry in py_opts.secrets {
             match entry {
                 PyCreateSecret::Named(name) => options.secrets.push_reference(name),
-                PyCreateSecret::Inline(s) => options.secrets.push(boxlite::Secret {
-                    placeholder: s
-                        .placeholder
-                        .unwrap_or_else(|| format!("<BOXLITE_SECRET:{}>", s.name)),
-                    name: s.name,
-                    hosts: s.hosts,
-                    value: s.value,
-                    headers: s.headers,
-                }),
+                PyCreateSecret::Inline(s) => options.secrets.push(s.into()),
             }
         }
         Ok(options)
@@ -1822,6 +1826,16 @@ mod tests {
                 .contains("sub_path requires managed_volume"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn auto_stop_preserves_omission_and_explicit_seconds() {
+        for seconds in [None, Some(0), Some(900)] {
+            let mut options = py_box_options_with_tty(None);
+            options.auto_stop = seconds;
+            let core = CreateBoxOptions::try_from(options).unwrap();
+            assert_eq!(core.auto_stop, seconds);
+        }
     }
 
     /// `tty` is a concrete `bool` on core `BoxOptions`, not an `Option`, so the

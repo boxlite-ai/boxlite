@@ -84,6 +84,9 @@ func TestAgentReadsReachCore(t *testing.T) {
 	if message.Type != AgentItemUserMessage || *message.Text != "token" || message.TurnID != nil {
 		t.Fatalf("message=%+v", message)
 	}
+	if turn := page.Turns[0]; len(page.Turns) != 1 || turn.ID != "turn-1" || turn.Status != AgentTurnRunning || turn.Error != nil {
+		t.Fatalf("turns=%+v", page.Turns)
+	}
 	first, err := agent.Items(ctx, AgentPageOptions{})
 	if err != nil || first.NextPageToken != nil || *first.Items[1].Text != "hello" {
 		t.Fatalf("default page=%+v err=%v", first, err)

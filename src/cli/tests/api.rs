@@ -1,4 +1,7 @@
 //! Platform requests preserve response bytes and scope credentials to the selected organization.
+#[path = "api/secrets.rs"]
+mod secrets;
+
 use assert_cmd::Command;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -6,7 +9,7 @@ use tempfile::tempdir;
 
 fn cli() -> Command {
     let mut command = Command::new(assert_cmd::cargo::cargo_bin!("boxlite"));
-    command.env_clear();
+    command.env_clear().env("BOXLITE_TELEMETRY", "off");
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
         command.env("LLVM_PROFILE_FILE", profile);
     }

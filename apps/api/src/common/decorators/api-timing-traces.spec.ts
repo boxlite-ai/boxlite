@@ -105,7 +105,7 @@ describe('API timing trace relationships', () => {
     })
     const service = {
       organizationService: {
-        isNestedVirtualizationEnabled: async () => false,
+        readBoxCreationPolicy: async () => ({ nestedVirtualizationEnabled: false, nativeVmmEnabled: false }),
         assertOrganizationIsNotSuspended: () => undefined,
       },
       getValidatedOrDefaultRegion: async () => ({ id: 'us' }),

@@ -234,6 +234,7 @@ Configuration options for creating a box.
 | `secrets` | `list` | `[]` | Inline `Secret` objects and hosted organization references such as `{"secret": "openai"}` for outbound HTTPS headers |
 | `advanced` | `AdvancedBoxOptions \| None` | `None` | Expert-only options, including `vmm` (`"libkrun"` or `"native"`, local runtime only, raising `InvalidArgumentError` on invalid values), `privileged`, and `capabilities` |
 | `auto_delete` | `int \| None` | `None` | `0` keeps the box after stop; above `0`, a REST runtime deletes it that many seconds after stop and a local runtime at stop. `None` keeps the runtime's default (`auto_remove` locally) |
+| `auto_stop` | `int \| None` | `None` | Idle seconds. Omission uses the server default, off in Cloud. Set `900` for 15 minutes or `0` to disable. |
 | `auto_remove` | `bool` | `True` | Deprecated: use `auto_delete`. Auto cleanup when stopped |
 | `detach` | `bool` | `False` | Survive parent process exit |
 
@@ -1320,16 +1321,22 @@ Per-box resource usage metrics.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `cpu_time_ms` | `int` | Total CPU time in milliseconds |
-| `memory_usage_bytes` | `int` | Current memory usage in bytes |
-| `network_bytes_sent` | `int` | Total bytes sent |
-| `network_bytes_received` | `int` | Total bytes received |
+| `cpu_percent` | `float \| None` | Box CPU usage on the host (0–100) |
+| `memory_bytes` | `int \| None` | Guest memory usage in bytes (`MemTotal - MemAvailable`) |
+| `memory_total_bytes` | `int \| None` | Guest total memory in bytes (`MemTotal`) |
+| `disk_used_bytes` | `int \| None` | Container root disk usage in bytes (Disk strategy only) |
+| `disk_total_bytes` | `int \| None` | Container root disk total bytes (Disk strategy only) |
+| `network_bytes_sent` | `int \| None` | Network bytes sent (host → guest; Box RX) |
+| `network_bytes_received` | `int \| None` | Network bytes received (guest → host; Box TX) |
+| `network_tcp_connections` | `int \| None` | Active ESTABLISHED TCP connections |
+| `network_tcp_errors` | `int \| None` | Failed TCP connection attempts |
 
 ```python
 metrics = await box.metrics()
 
-print(f"CPU time: {metrics.cpu_time_ms}ms")
-print(f"Memory: {metrics.memory_usage_bytes / (1024**2):.2f} MB")
+print(f"CPU: {metrics.cpu_percent}%")
+print(f"Memory: {metrics.memory_bytes} bytes")
+print(f"Disk: {metrics.disk_used_bytes} / {metrics.disk_total_bytes} bytes")
 ```
 
 ---

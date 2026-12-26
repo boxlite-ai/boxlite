@@ -169,6 +169,15 @@ A local memory restore checks the installed address and route with a fresh
 Guest ping challenge. Old or mismatched replies leave native IPv6 closed.
 Managed memory restores lack a verified source kernel digest and use IPv4.
 
+After a local restore without Guest confirmation, a recovered handle can
+still replace IPv4 rules, disable networking and re-enable IPv4. The bridge
+checks the active policy and its replacement under the same lock.
+
+When IPv6 routing is unavailable, disable networking before replacing an
+active native policy. To re-enable with IPv4 only, send the IPv4 rules and
+explicitly clear any retained denials with `deny_net: []`. The Runner still
+needs extended policy support for that request.
+
 If SQLite confirms a failed save, the Runtime attempts to restore the prior
 policy once. A private pre-apply IPv6 rejection during that replay allows
 one local disable while holding the lock. The update still fails and the

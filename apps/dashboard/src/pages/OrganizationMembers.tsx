@@ -154,12 +154,15 @@ const OrganizationMembers: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-body text-muted-foreground">Manage organization members and pending invitations.</p>
-        {authenticatedUserIsOwner && (
-          <CreateOrganizationInvitationDialog className="ml-auto" onCreateInvitation={handleCreateInvitation} />
-        )}
-      </div>
+      {authenticatedUserIsOwner && (
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-body text-muted-foreground">New members join as owners.</p>
+          <CreateOrganizationInvitationDialog
+            className="min-h-11 shrink-0 md:min-h-9"
+            onCreateInvitation={handleCreateInvitation}
+          />
+        </div>
+      )}
 
       <OrganizationMemberTable
         data={organizationMembers}

@@ -150,6 +150,8 @@ typedef struct CBoxCopyInStream CBoxCopyInStream;
 // Opaque handle for a streaming copy-out (pull archive bytes from the guest).
 typedef struct CBoxCopyOutStream CBoxCopyOutStream;
 
+typedef struct CBoxliteSecretHandle CBoxliteSecretHandle;
+
 // Opaque credential handle. Wraps a core `Arc<dyn Credential>` so the
 // concrete credential kind (today only `ApiKeyCredential`) is hidden
 // behind one C type, matching the trait/interface surface in the other
@@ -739,6 +741,9 @@ typedef struct CBoxMetrics {
   int64_t network_bytes_received;
   int network_tcp_connections;
   int network_tcp_errors;
+  int64_t memory_total_bytes;
+  int64_t disk_used_bytes;
+  int64_t disk_total_bytes;
 } CBoxMetrics;
 
 // Per-box metrics completion.
@@ -1031,7 +1036,7 @@ enum BoxliteErrorCode boxlite_agent_get_state(struct CAgent *agent_arg,
                                               CBoxliteError *out_error);
 
 // Read one page of the conversation, newest item first.
-// The callback receives {"items": [...], "next_page_token": ...}.
+// The callback receives {"items": [...], "turns": [...], "next_page_token": ...}.
 // out_error may be null or writable.
 enum BoxliteErrorCode boxlite_agent_items(struct CAgent *agent_arg,
                                           const struct CAgentPageOptions *options_arg,
@@ -2408,6 +2413,44 @@ void boxlite_runtime_free(CBoxliteRuntime *runtime);
 //
 // Returns the number of dispatched events, or `-1` on error.
 int boxlite_runtime_drain(CBoxliteRuntime *runtime, int timeout_ms, CBoxliteError *out_error);
+
+// Acquire a hosted secret handle. Free it with boxlite_free_secret_handle.
+//
+// # Safety
+// Borrow runtime for the call. Supply writable out_handle and optional error.
+enum BoxliteErrorCode boxlite_runtime_secrets(CBoxliteRuntime *runtime,
+                                              struct CBoxliteSecretHandle **out_handle,
+                                              CBoxliteError *error);
+
+// Create from UTF-8 JSON with name, value, hosts, headers and optional placeholder.
+// Success returns owned JSON with id and name. Release with boxlite_free_string.
+//
+// # Safety
+// Borrow handle and NUL-terminated spec for the call. Supply writable out_json and optional error.
+enum BoxliteErrorCode boxlite_secret_create(struct CBoxliteSecretHandle *handle,
+                                            const char *spec,
+                                            char **out_json,
+                                            CBoxliteError *error);
+
+// Return all pages as an owned JSON array of metadata. Release with boxlite_free_string.
+//
+// # Safety
+// Borrow handle for the call. Supply writable out_json and optional error.
+enum BoxliteErrorCode boxlite_secret_list(struct CBoxliteSecretHandle *handle,
+                                          char **out_json,
+                                          CBoxliteError *error);
+
+// Remove a secret by UUID after destroying every Box that references it.
+//
+// # Safety
+// Borrow handle and NUL-terminated id for the call. An optional error must be writable.
+enum BoxliteErrorCode boxlite_secret_remove(struct CBoxliteSecretHandle *handle,
+                                            const char *id,
+                                            CBoxliteError *error);
+
+// # Safety
+// Pass NULL or an owned handle exactly once, after all operations finish.
+void boxlite_free_secret_handle(struct CBoxliteSecretHandle *handle);
 
 // Queue SSH configuration replacement. The caller's JSON is copied and
 // deserialized into the runtime's `SshConfig` at entry — a malformed or

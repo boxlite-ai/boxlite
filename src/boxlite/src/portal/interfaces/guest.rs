@@ -336,6 +336,26 @@ impl GuestInterface {
             })?;
         Ok(())
     }
+
+    /// Sample guest resource metrics.
+    ///
+    /// Returns `Ok(None)` when the guest predates `GetMetrics` (`UNIMPLEMENTED`).
+    pub async fn get_metrics(
+        &mut self,
+        container_id: Option<String>,
+    ) -> BoxliteResult<Option<boxlite_shared::GetMetricsResponse>> {
+        match self
+            .client
+            .get_metrics(boxlite_shared::GetMetricsRequest { container_id })
+            .await
+        {
+            Ok(response) => Ok(Some(response.into_inner())),
+            Err(status) if status.code() == tonic::Code::Unimplemented => Ok(None),
+            Err(status) => Err(BoxliteError::Engine(format!(
+                "guest GetMetrics RPC failed: {status}"
+            ))),
+        }
+    }
 }
 
 impl From<GuestInitConfig> for GuestInitRequest {
@@ -663,6 +683,12 @@ mod tests {
             ) -> Result<Response<boxlite_shared::ResizeFilesystemResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn get_metrics(
+                &self,
+                _: Request<boxlite_shared::GetMetricsRequest>,
+            ) -> Result<Response<boxlite_shared::GetMetricsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
         }
 
         let reply = Arc::new(Mutex::new(Ok(boxlite_shared::MemoryObservationResponse {
@@ -823,6 +849,12 @@ mod tests {
             ) -> Result<Response<boxlite_shared::ResizeFilesystemResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn get_metrics(
+                &self,
+                _: Request<boxlite_shared::GetMetricsRequest>,
+            ) -> Result<Response<boxlite_shared::GetMetricsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
         }
 
         let reply = Arc::new(Mutex::new(Ok(
@@ -892,3 +924,7 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "guest_tests.rs"]
+mod metrics_tests;

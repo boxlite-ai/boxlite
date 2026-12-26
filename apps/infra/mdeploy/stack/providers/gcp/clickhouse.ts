@@ -19,7 +19,7 @@
  */
 
 import { publishClickStack } from './clickstack.ts'
-import { OPENAPI_READER_USERNAME, renderClickHouseLogReaderSql, renderClickHouseSchema } from '../../clickhouse-host.ts'
+import { boxMetricSchema, OPENAPI_READER_USERNAME, renderBaseClickHouseSchema, renderClickHouseLogReaderSql } from '../../clickhouse-host.ts'
 import type { ClickHouse, ClickHouseProvider, ClickHouseRequest } from '../../clickhouse.ts'
 import type { NetworkBinding } from '../../network.ts'
 import { identityFor, instanceFor } from 'naming'
@@ -68,13 +68,14 @@ const clickHouseSecret = (resourceName: string, project: string, secretId: strin
 
 /**
  * The OTLP schema the host applies at boot, base64 so that one quoting problem
- * cannot become two. Always rendered at the default retention: the startup
- * script replaces the VM when it changes, so the configured value must never
- * appear in it. The policy below carries that value instead.
+ * cannot become two. Always rendered from the base seven telemetry tables at
+ * the default retention: the startup script replaces the VM when it changes, so
+ * neither the configured retention nor additive tables like `otel.box_metric`
+ * appear here. The OS Config policy below converges both in place.
  */
 // Keep the internal table identical to the pinned exporter schema, including indexes and TTL.
 function gcpSchema(hours?: number) {
-  const schema = renderClickHouseSchema(hours)
+  const schema = renderBaseClickHouseSchema(hours)
   const logs = schema.match(/CREATE TABLE IF NOT EXISTS `otel`\.`otel_logs`[^;]+;/)?.[0]
   if (!logs) throw new Error('Missing ClickHouse log schema')
   return schema + '\n' + logs.replace('`otel_logs`', '`otel_internal_logs`') + '\n'
@@ -103,7 +104,7 @@ set -euo pipefail
 CLICKHOUSE_PASSWORD=$(gcloud secrets versions access '${adminRef}' --format='get(payload.data)' | base64 -d)
 export CLICKHOUSE_PASSWORD
 check_ttl() {
-  clickhouse-client --receive_timeout=60 --query "SELECT count() FROM system.tables WHERE database = 'otel' AND name IN (${names}) AND position(create_table_query, 'toIntervalHour(${retentionHours})') > 0"
+  clickhouse-client --receive_timeout=60 --query "SELECT if((SELECT count() FROM system.tables WHERE database = 'otel' AND name = 'box_metric') = 1, count(), 0) FROM system.tables WHERE database = 'otel' AND name IN (${names}) AND position(create_table_query, 'toIntervalHour(${retentionHours})') > 0"
 }
 `
   return {
@@ -111,6 +112,7 @@ check_ttl() {
 if [ "$count" = ${tables.length} ]; then exit 100; else exit 101; fi
 `,
     enforce: `${auth}clickhouse-client --receive_timeout=60 --multiquery <<'SQL'
+${boxMetricSchema}
 ${tables.map(([, table, ttl]) => `ALTER TABLE otel.${table} MODIFY TTL ${ttl.trim()};`).join('\n')}
 SQL
 test "$(check_ttl)" = ${tables.length}

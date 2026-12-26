@@ -25,6 +25,9 @@ const ADAPTER: &str = "Codex 0.177.4";
 const MAX_CONNECTIONS: usize = 2048;
 const MAX_ADMISSIONS: usize = 32;
 const RETENTION: Duration = Duration::from_secs(600);
+/// No sandbox inside the Box: the Box is the boundary. The Codex sandbox would
+/// block the network and leave commands that look denied out of the history.
+const SANDBOX: &str = "danger-full-access";
 
 pub(super) fn is_agent_id(id: &str) -> bool {
     protocol::thread_id(id).is_some()
@@ -80,7 +83,7 @@ fn start_params(options: &AgentCreateOptions) -> BoxliteResult<Value> {
             "custom tools, MCP, permissions, limits, output schema or retry keys",
         );
     }
-    let mut params = json!({"approvalPolicy":"never","sandbox":"workspace-write"});
+    let mut params = json!({"approvalPolicy":"never","sandbox":SANDBOX});
     if let Some(cwd) = &options.cwd {
         params["cwd"] = json!(cwd);
     }
@@ -162,7 +165,10 @@ pub(super) async fn attach(
         .await?
         .clone();
     *session.last_access.lock() = Instant::now();
-    Ok(Agent { backend: session })
+    Ok(Agent {
+        usage: Default::default(),
+        backend: session,
+    })
 }
 
 fn retain_until_idle(key: Key, slot: Slot) {
@@ -231,7 +237,7 @@ impl Session {
                 let params = json!({
                     "threadId": self.thread,
                     "approvalPolicy": "never",
-                    "sandbox": "workspace-write",
+                    "sandbox": SANDBOX,
                 });
                 let result = self.client.call("thread/resume", params).await?;
                 if result["thread"]["id"] != self.thread {

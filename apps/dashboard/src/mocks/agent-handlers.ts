@@ -1,21 +1,50 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { http, HttpResponse, type HttpResponseResolver } from 'msw'
-import type { StartInput } from '@/api/agents'
-import { mockAccounts, mockAgents, type MockAgent } from './agent-fixtures'
+import type { AgentItemPage, AgentState, StartInput } from '@/api/agents'
+import { mockAccounts, mockAgents, mockMessage, type MockAgent } from './agent-fixtures'
 import { MOCK_BOXES } from './fixtures'
 
 const base = '*/v1/:organizationId/boxes/:boxId/agents'
 const missing = () => HttpResponse.json({ message: 'Not found' }, { status: 404 })
-const PHASES = ['box', 'install', 'account', 'repository', 'agent', 'done'] as const
+const PHASES = ['box', 'install', 'repository', 'agent', 'done'] as const
 const START_BOX = 'mock-box-running'
 
 type Body = { text?: string }
-type Call = { agent: MockAgent; body: Body; param: (name: string) => string }
+type Call = { agent: MockAgent; body: Body; param: (name: string) => string; query: URLSearchParams }
+
+type Conversation = Pick<MockAgent, 'turns' | 'queue' | 'requests'>
+export function stateOf({ turns, queue, requests }: Conversation): AgentState {
+  const running = turns.find((turn) => turn.status === 'running')
+  return {
+    status: running ? 'busy' : 'ready',
+    active_turn_id: running?.id ?? null,
+    queued_turn_ids: queue.map(({ id }) => id),
+    requests,
+  }
+}
+/** Newest first. The token counts the items given before. */
+export function itemsOf({ turns, queue }: Conversation, query: URLSearchParams): AgentItemPage {
+  const start = Number(query.get('pageToken') ?? 0)
+  const all = turns.flatMap((turn) => turn.items).reverse()
+  const items = all.slice(start, start + Number(query.get('pageSize') ?? 50))
+  const listed = new Set(items.map((item) => item.turn_id))
+  const queued = start ? [] : queue.map(({ id, text }) => ({ id, status: 'queued', text, error: null }))
+  const begun = turns
+    .filter((turn) => listed.has(turn.id))
+    .map(({ id, status, error = null }) => ({ id, status, text: null, error }))
+  const end = start + items.length
+  return {
+    items,
+    turns: [...queued, ...begun.reverse()],
+    next_page_token: end < all.length ? String(end) : null,
+  }
+}
 
 /** Each call starts from the untouched samples. */
 export function createAgentHandlers() {
   const agents = mockAgents()
   const accounts = mockAccounts()
+  const revoked = new Set<MockAgent>()
   const starts = new Map<string, StartInput & { agentId: string; reads: number }>()
   let nextId = 1
 
@@ -26,7 +55,8 @@ export function createAgentHandlers() {
       const agent = agents.find((a) => a.id === params.agentId && a.boxId === params.boxId)
       if (!agent) return missing()
       const text = await request.text()
-      return reply({ agent, body: text ? JSON.parse(text) : {}, param: (name) => String(params[name]) })
+      const query = new URL(request.url).searchParams
+      return reply({ agent, body: text ? JSON.parse(text) : {}, param: (name) => String(params[name]), query })
     }
   const forAccount =
     (reply: (account: (typeof accounts)[number]) => Response): HttpResponseResolver =>
@@ -34,10 +64,13 @@ export function createAgentHandlers() {
       const account = accounts.find((item) => item.provider === params.provider)
       return account ? reply(account) : missing()
     }
-  const current = (agent: MockAgent) => {
+  const begin = (agent: MockAgent, id: string, text = '') =>
+    agent.turns.push({ id, status: 'running', items: [mockMessage(id, id, text)] })
+  /** A message that joins the running turn begins a turn of its own in OpenCode, but not in Codex. */
+  const join = (agent: MockAgent, id: string, text = '') => {
     const turn = agent.turns.at(-1)
-    if (!turn) return { id: '', status: 'idle', requests: [] }
-    return { id: turn.id, status: turn.status ?? 'unknown', requests: agent.requests }
+    if (agent.provider === 'codex' && turn) turn.items.push(mockMessage(turn.id, id, text))
+    else begin(agent, id, text)
   }
 
   return [
@@ -57,6 +90,7 @@ export function createAgentHandlers() {
             updated_at: box.updatedAt,
             account: agent.account,
             repository: agent.repository,
+            key_revoked: revoked.has(agent),
           }
         }),
       }),
@@ -79,10 +113,10 @@ export function createAgentHandlers() {
       '*/v1/:organizationId/agent-accounts/:provider',
       forAccount((account) => {
         account.status = 'none'
-        return new HttpResponse(null, { status: 204 })
+        for (const agent of agents) if (agent.account === account.provider) revoked.add(agent)
+        return HttpResponse.json({ revoked: true })
       }),
     ),
-    http.post('*/v1/:organizationId/boxes/:boxId/agent-account', () => new HttpResponse(null, { status: 204 })),
     http.post('*/v1/:organizationId/agent-starts', async ({ request }) => {
       const input = (await request.json()) as StartInput
       const id = `start_mock${nextId++}`
@@ -97,19 +131,20 @@ export function createAgentHandlers() {
       const { agentId, agent: provider, account, repository, task } = start
       if (phase === 'done' && !agents.some((agent) => agent.id === agentId)) {
         const id = `msg_mock${nextId++}`
-        const turns = [{ id, status: 'running', items: [{ id, type: 'user', text: task }] }]
         const title = task.split('\n')[0]
-        agents.unshift({
+        const started: MockAgent = {
           id: agentId,
           boxId: START_BOX,
           provider,
           title,
           account,
           repository,
-          turns,
+          turns: [],
           queue: [],
           requests: [],
-        })
+        }
+        begin(started, id, task)
+        agents.unshift(started)
       }
       return HttpResponse.json({
         id: params.startId,
@@ -121,12 +156,12 @@ export function createAgentHandlers() {
       })
     }),
     http.get(
-      `${base}/:agentId/status`,
-      forAgent(({ agent }) => HttpResponse.json(current(agent))),
+      `${base}/:agentId/state`,
+      forAgent(({ agent }) => HttpResponse.json(stateOf(agent))),
     ),
     http.get(
-      `${base}/:agentId/turns`,
-      forAgent(({ agent }) => HttpResponse.json({ items: [...agent.turns].reverse(), queue: agent.queue })),
+      `${base}/:agentId/items`,
+      forAgent(({ agent, query }) => HttpResponse.json(itemsOf(agent, query))),
     ),
     // The stream stays open and silent. The page also polls, so sample turns still update.
     http.get(
@@ -137,13 +172,10 @@ export function createAgentHandlers() {
       `${base}/:agentId/turns`,
       forAgent(({ agent, body }) => {
         const id = `msg_mock${nextId++}`
-        const message = { id, type: 'user', text: body.text }
-        if (agent.turns.at(-1)?.status === 'running') {
-          agent.queue.push(message)
-          return HttpResponse.json({ id, status: 'queued' }, { status: 201 })
-        }
-        agent.turns.push({ id, status: 'running', items: [message] })
-        return HttpResponse.json(current(agent), { status: 201 })
+        const waits = agent.turns.at(-1)?.status === 'running'
+        if (waits) agent.queue.push({ id, text: body.text ?? '' })
+        else begin(agent, id, body.text)
+        return HttpResponse.json({ id, status: waits ? 'queued' : 'running' }, { status: 201 })
       }),
     ),
     http.post(
@@ -152,7 +184,7 @@ export function createAgentHandlers() {
         const turn = agent.turns.find((t) => t.id === param('turnId'))
         if (!turn) return missing()
         const id = `msg_mock${nextId++}`
-        turn.items.push({ id, type: 'user', text: body.text })
+        join(agent, id, body.text)
         return HttpResponse.json({ id, turn_id: turn.id, status: 'accepted' })
       }),
     ),
@@ -162,16 +194,15 @@ export function createAgentHandlers() {
         const message = agent.queue.find((m) => m.id === param('turnId'))
         if (!message) return missing()
         agent.queue = agent.queue.filter((m) => m !== message)
-        agent.turns.at(-1)?.items.push(message)
-        return HttpResponse.json(current(agent))
+        join(agent, message.id, message.text)
+        return HttpResponse.json({ id: message.id, status: 'accepted' })
       }),
     ),
     http.post(
       `${base}/:agentId/turns/:turnId/interrupt`,
       forAgent(({ agent, param }) => {
-        const turn = agent.turns.find((t) => t.id === param('turnId'))
-        if (!turn) return missing()
-        turn.status = 'cancelled'
+        if (!agent.turns.some((t) => t.id === param('turnId'))) return missing()
+        for (const turn of agent.turns) if (turn.status === 'running') turn.status = 'cancelled'
         agent.requests = []
         return new HttpResponse(null, { status: 204 })
       }),
@@ -181,7 +212,7 @@ export function createAgentHandlers() {
       forAgent(({ agent, param }) => {
         if (!agent.requests.some((r) => r.id === param('requestId'))) return missing()
         agent.requests = agent.requests.filter((r) => r.id !== param('requestId'))
-        return HttpResponse.json(current(agent))
+        return HttpResponse.json({})
       }),
     ),
   ]

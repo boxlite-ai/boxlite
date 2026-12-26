@@ -22,6 +22,7 @@ import (
 	"github.com/boxlite-ai/common-go/pkg/telemetry"
 	"github.com/boxlite-ai/runner/cmd/runner/config"
 	"github.com/boxlite-ai/runner/internal"
+	"github.com/boxlite-ai/runner/internal/boxmetrics"
 	"github.com/boxlite-ai/runner/internal/cpumonitor"
 	"github.com/boxlite-ai/runner/internal/diskresize"
 	"github.com/boxlite-ai/runner/internal/memorymonitor"
@@ -112,8 +113,16 @@ func run() int {
 		return 2
 	}
 	defer boxliteClient.Close()
+	stopMetrics := boxmetrics.Start(ctx, boxliteClient, cfg.BoxMetricsEndpoint, cfg.ApiToken)
+	defer stopMetrics()
 
 	logger.Info("BoxLite runtime initialized")
+
+	// Repair mount-record state a killed runner left behind, before anything
+	// can dispatch a Box: with no create in flight, a record naming no local
+	// Box is provably stale, and it would otherwise wedge orphan reclaim
+	// forever. See blclient.(*Client).RecoverVolumeMounts.
+	boxliteClient.RecoverVolumeMounts(ctx)
 
 	observeSSHInventory, stopSSHUsage := startSSHUsage(ctx, cfg, boxliteClient, logger)
 	defer stopSSHUsage()
@@ -349,6 +358,7 @@ func run() int {
 		return 1
 	case <-interruptChannel:
 		stopIntake()
+		stopMetrics()
 		// The default poll takes up to 30s. Overlap its drain with VM and HTTP
 		// shutdown and leave headroom inside the unit's 60s stop deadline.
 		pollDeadline, cancelDrain := context.WithTimeout(ctx, 45*time.Second)
@@ -438,6 +448,7 @@ func buildBoxliteClientConfig(cfg *config.Config, logger *slog.Logger) blclient.
 		HomeDir:              cfg.BoxliteHomeDir,
 		VMM:                  cfg.BoxliteVMM,
 		KernelPath:           cfg.KernelPath,
+		NativeKernelPath:     cfg.NativeKernelPath,
 		ExperimentalFeatures: cfg.ExperimentalFeatures,
 		InsecureRegistries:   insecureRegs,
 		RegistryProxy: blclient.RegistryProxy{

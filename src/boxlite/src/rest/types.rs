@@ -517,7 +517,7 @@ pub(crate) struct BoxResponse {
     /// honest answer when it cannot say.
     #[serde(default)]
     pub exit_code: Option<i32>,
-    #[serde(default = "default_auto_stop")]
+    #[serde(default)]
     pub auto_stop: u32,
     #[serde(default = "default_auto_delete")]
     pub auto_delete: u32,
@@ -593,10 +593,6 @@ impl BoxResponse {
             resolved_image: None,
         })
     }
-}
-
-fn default_auto_stop() -> u32 {
-    900
 }
 
 fn default_auto_delete() -> u32 {
@@ -1063,6 +1059,9 @@ pub(crate) struct BoxMetricsResponse {
     pub bytes_received_total: u64,
     pub cpu_percent: Option<f32>,
     pub memory_bytes: Option<u64>,
+    pub memory_total_bytes: Option<u64>,
+    pub disk_used_bytes: Option<u64>,
+    pub disk_total_bytes: Option<u64>,
     pub network_bytes_sent: Option<u64>,
     pub network_bytes_received: Option<u64>,
     pub network_tcp_connections: Option<u64>,
@@ -1519,6 +1518,22 @@ mod tests {
     }
 
     #[test]
+    fn idle_timeout_is_omitted_unless_explicitly_set() {
+        for auto_stop in [None, Some(0), Some(900)] {
+            let options = BoxOptions {
+                auto_stop,
+                ..Default::default()
+            };
+            let request = CreateBoxRequest::from_options(&options.into_entries(), None);
+            let json = serde_json::to_value(request).unwrap();
+            assert_eq!(
+                json.get("auto_stop").cloned(),
+                auto_stop.map(serde_json::Value::from)
+            );
+        }
+    }
+
+    #[test]
     fn test_box_response_deserialization() {
         let json = r#"{
             "box_id": "01J0000000000000000000000A",
@@ -1538,7 +1553,7 @@ mod tests {
         assert_eq!(resp.status, "running");
         assert_eq!(resp.pid, Some(1234));
         assert_eq!(resp.cpus, 2.0);
-        assert_eq!(resp.auto_stop, 900);
+        assert_eq!(resp.auto_stop, 0);
         assert_eq!(resp.auto_delete, 0);
         assert!(
             resp.network.is_none(),

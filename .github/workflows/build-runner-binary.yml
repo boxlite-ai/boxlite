@@ -31,7 +31,7 @@ jobs:
     name: Prepare build configuration and commit
     runs-on: >-
       ${{ github.workflow_ref == format('{0}/.github/workflows/mbuild-release.yml@refs/heads/main', github.repository)
-      && 'boxlite' || 'ubuntu-latest' }}
+      && vars.BOXLITE_CI_DISABLE != 'true' && 'boxlite' || 'ubuntu-latest' }}
     outputs:
       sha: ${{ steps.ref.outputs.sha }}
       go-version: ${{ steps.config.outputs.go-version }}

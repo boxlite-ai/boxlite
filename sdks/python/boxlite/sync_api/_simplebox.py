@@ -345,5 +345,10 @@ class SyncSimpleBox:
         self._started = False
 
     def metrics(self):
-        """Get box metrics (CPU, memory usage)."""
+        """Get box metrics (CPU, memory, disk, network usage)."""
+        if not self._started:
+            raise RuntimeError(
+                "Box not started. Use 'with SyncSimpleBox(...) as box:' "
+                "or call 'box.start()' first."
+            )
         return self._box.metrics()

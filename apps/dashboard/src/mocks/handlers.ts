@@ -33,6 +33,7 @@ import { PaymentUrl } from '@/billing-api/types/OrganizationWallet'
 import { Plan } from '@/billing-api/types/Plan'
 import { isLegacyStarter } from '@/components/billing/planBenefits'
 import {
+  type Box,
   BoxProgressPhase,
   BoxState,
   NetworkMode,
@@ -62,6 +63,11 @@ import {
 
 const BILLING_API_URL = `${window.location.origin}/api/billing`
 const API_URL = import.meta.env.VITE_API_URL
+// Keep startup arguments on detail reads, outside the shared list fixtures.
+const startupByBox = new Map<string, Pick<Box, 'entrypoint' | 'cmd' | 'exitCode'>>([
+  ['mock-box-running', { entrypoint: ['python'], cmd: ['server.py', '--port', '3000'] }],
+  ['mock-box-stopped', { entrypoint: [], cmd: [], exitCode: 0 }],
+])
 // Keep the selected billing fixture through client-side navigation and refreshes in this tab;
 // open a URL with another `?preview=` value to switch fixtures.
 const previewKey = 'boxlite:mock-billing-preview'
@@ -230,25 +236,30 @@ export const handlers = [
   ),
   // Latest-main Members also loads outgoing invitations; keep desktop preview offline.
   http.get(`${API_URL}/organizations/:organizationId/invitations`, () => HttpResponse.json([])),
-  http.get('*/api/analytics/organization/:organizationId/box/:boxId/telemetry/metrics', ({ request }) => {
-    const end = Date.parse(new URL(request.url).searchParams.get('to') ?? '')
-    if (!Number.isFinite(end)) return HttpResponse.json([], { status: 400 })
-    const samples = (metricName: string, values: number[]) =>
-      values.map((value, i) => ({
-        metricName,
-        value,
-        timestamp: new Date(end - ((values.length - 1 - i) * 3600000) / (values.length - 1)).toISOString(),
-      }))
-    return HttpResponse.json([
-      ...samples(
-        'boxlite.box.cpu.utilization',
-        [22, 30, 27, 31, 63, 35, 33, 29, 38, 74, 51, 53, 36, 26, 27, 46, 37, 87, 54, 58, 33, 32, 34],
-      ),
-      ...samples(
-        'boxlite.box.memory.utilization',
-        [28, 31, 33, 44, 45, 42, 47, 48, 50, 51, 56, 54, 58, 59, 60, 63, 57, 56],
-      ),
-    ])
+  http.get(`${API_URL}/box/:boxId/metrics/history`, ({ request }) => {
+    const params = new URL(request.url).searchParams
+    const start = Number(params.get('from'))
+    const end = Number(params.get('to'))
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return HttpResponse.json([], { status: 400 })
+    const cpu = [22, 30, 27, 31, 63, 35, 33, 29, 38, 74, 51, 53, 36, 26, 27, 46, 37, 87, 54, 58, 33, 32, 34]
+    const mem = [28, 31, 33, 44, 45, 42, 47, 48, 50, 51, 56, 54, 58, 59, 60, 63, 57, 56, 55, 58, 54, 53, 56]
+    const gib = 1024 ** 3
+    const memTotal = 4 * gib
+    const diskTotal = 20 * gib
+    return HttpResponse.json(
+      cpu.map((v, i) => ({
+        timestamp_ms: Math.round(start + (i * (end - start)) / (cpu.length - 1)),
+        cpu_percent: v,
+        peak_cpu_percent: Math.min(100, v + 12),
+        memory_bytes: Math.round((mem[i] / 100) * memTotal),
+        peak_memory_bytes: Math.min(memTotal, Math.round(((mem[i] + 4) / 100) * memTotal)),
+        memory_total_bytes: memTotal,
+        disk_used_bytes: Math.round((4.2 + i * 0.04) * gib),
+        disk_total_bytes: diskTotal,
+        rx_bytes_per_second: 120_000 + (i % 5) * 45_000,
+        tx_bytes_per_second: 65_000 + (i % 4) * 30_000,
+      })),
+    )
   }),
   http.get(`${API_URL}/box/paginated`, ({ request }) => {
     const searchParams = new URL(request.url).searchParams
@@ -286,6 +297,8 @@ export const handlers = [
       image?: string
       cpus?: number
       memory_mib?: number
+      entrypoint?: string[]
+      cmd?: string[]
     }
     if (body.checkpoint_id !== undefined) {
       if (!body.checkpoint_id || Object.keys(body).some((key) => key !== 'checkpoint_id' && key !== 'name'))
@@ -303,6 +316,7 @@ export const handlers = [
       memory: body.memory_mib ? body.memory_mib / 1024 : 1,
       progress: { phase: BoxProgressPhase.PREPARING_IMAGE, retryAfterMs: 5000 },
     })
+    startupByBox.set(id, { entrypoint: body.entrypoint ?? [], cmd: body.cmd ?? [] })
     MOCK_BOXES.unshift(box)
     MOCK_PAGINATED_BOXES.items = MOCK_BOXES
     MOCK_PAGINATED_BOXES.total = MOCK_BOXES.length
@@ -335,7 +349,8 @@ export const handlers = [
       (demo && demo.id === params.boxIdOrName ? demo : undefined) ??
       MOCK_BOXES.find((b) => b.id === params.boxIdOrName) ??
       MOCK_BOXES[0]
-    return box ? HttpResponse.json(box) : new HttpResponse(null, { status: 404 })
+    if (!box) return new HttpResponse(null, { status: 404 })
+    return HttpResponse.json({ ...box, ...(startupByBox.get(box.id) ?? { entrypoint: [], cmd: [] }) })
   }),
 
   // Network / preview surface. `network.inbound` is mutated in place so the

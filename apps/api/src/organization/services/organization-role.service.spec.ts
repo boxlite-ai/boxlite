@@ -4,32 +4,46 @@
  */
 
 import { OrganizationResourcePermission } from '../enums/organization-resource-permission.enum'
+import { TransactionalEvent } from '../../common/events/transactional.event'
 import { OrganizationRole } from '../entities/organization-role.entity'
 import { OrganizationRoleService } from './organization-role.service'
 
 const role = (users: Array<{ organizationId: string; userId: string }>) =>
-  Object.assign(new OrganizationRole(), { id: 'role-1', organizationId: 'org-1', isGlobal: false, users })
+  Object.assign(new OrganizationRole(), {
+    id: 'role-1',
+    organizationId: 'org-1',
+    isGlobal: false,
+    permissions: [],
+    users,
+  })
 
 const MEMBERS = [
   { organizationId: 'org-1', userId: 'user-1' },
   { organizationId: 'org-1', userId: 'user-2' },
 ]
 
-// The service only reads and writes the role repository and Redis; the rest of the
-// constructor is unused stubs.
-function makeService(found: OrganizationRole | null) {
-  const manager = { query: jest.fn() }
+// The service only reads and writes roles and Redis here: these members lose nothing, so
+// no event is sent. The controller's integration suite covers lost permissions.
+function makeService(found: OrganizationRole | null, eventEmitter: unknown = {}) {
+  const manager = {
+    query: jest.fn(),
+    findOne: jest.fn(async (entity: unknown) => (entity === OrganizationRole ? found : null)),
+    find: jest.fn().mockResolvedValue([]),
+    save: jest.fn(async (_entity: unknown, saved: OrganizationRole) => saved),
+  }
   const organizationRoleRepository = {
     findOne: jest.fn().mockResolvedValue(found),
-    save: jest.fn().mockImplementation((saved: OrganizationRole) => Promise.resolve(saved)),
     existsBy: jest.fn().mockResolvedValue(true),
     manager: { transaction: jest.fn(async (operation) => operation(manager)) },
   }
   const redis = { eval: jest.fn().mockResolvedValue(1) }
-  const service = new OrganizationRoleService(organizationRoleRepository as never)
+  const service = new OrganizationRoleService(organizationRoleRepository as never, eventEmitter as never)
   ;(service as any).redis = redis
   return { service, organizationRoleRepository, redis, manager }
 }
+
+// The row that the conditional role delete returns.
+const GONE = { permissions: [] }
 
 // One delete attempt runs three statements: the assignment delete returns the
 // memberships that lost the role, the invitation delete returns nothing, and the
@@ -68,7 +82,7 @@ describe('OrganizationRoleService access cache invalidation', () => {
 
   it('invalidates every member that lost the role after it is deleted, in one attempt', async () => {
     const { service, redis, manager, organizationRoleRepository } = makeService(role(MEMBERS))
-    deleteStatements(manager, [[MEMBERS, [{ id: 'role-1' }]]])
+    deleteStatements(manager, [[MEMBERS, [GONE]]])
 
     await service.delete('org-1', 'role-1')
 
@@ -85,7 +99,7 @@ describe('OrganizationRoleService access cache invalidation', () => {
     const late = { organizationId: 'org-1', userId: 'late-user' }
     deleteStatements(manager, [
       [MEMBERS, []],
-      [[...MEMBERS, late], [{ id: 'role-1' }]],
+      [[...MEMBERS, late], [GONE]],
     ])
 
     await service.delete('org-1', 'role-1')
@@ -102,8 +116,8 @@ describe('OrganizationRoleService access cache invalidation', () => {
     const { service, redis, manager, organizationRoleRepository } = makeService(role(MEMBERS))
     const late = { organizationId: 'org-1', userId: 'late-user' }
     const real = deleteStatements(manager, [
-      [MEMBERS, [{ id: 'role-1' }]],
-      [[...MEMBERS, late], [{ id: 'role-1' }]],
+      [MEMBERS, [GONE]],
+      [[...MEMBERS, late], [GONE]],
     ])
     const foreignKey = Object.assign(new Error('delete on table violates foreign key constraint'), {
       driverError: { code: '23503', constraint: 'organization_role_assignment_roleId_fk' },
@@ -127,7 +141,7 @@ describe('OrganizationRoleService access cache invalidation', () => {
 
   it('surfaces a foreign-key error from an unrelated constraint instead of retrying', async () => {
     const { service, redis, manager } = makeService(role(MEMBERS))
-    const real = deleteStatements(manager, [[MEMBERS, [{ id: 'role-1' }]]])
+    const real = deleteStatements(manager, [[MEMBERS, [GONE]]])
     const unrelated = Object.assign(new Error('unrelated'), {
       driverError: { code: '23503', constraint: 'organization_user_organizationId_fk' },
     })
@@ -163,6 +177,23 @@ describe('OrganizationRoleService access cache invalidation', () => {
     await expect(service.delete('org-1', 'role-1')).rejects.toThrow('The role is being assigned')
     expect(organizationRoleRepository.manager.transaction).toHaveBeenCalledTimes(3)
     expect(redis.eval).not.toHaveBeenCalled()
+  })
+
+  it('invalidates the memberships without waiting for the lost keys to leave their caches', async () => {
+    const found = Object.assign(role(MEMBERS), { permissions: [OrganizationResourcePermission.WRITE_BOXES] })
+    let clearKeys: () => void = () => {}
+    const slow = new Promise<void>((resolve) => (clearKeys = resolve))
+    const emitAsync = async (_name: string, event: TransactionalEvent) => event.afterCommit(() => slow)
+    const { service, redis, manager } = makeService(found, { emitAsync })
+    manager.find.mockResolvedValue([{ userId: 'user-1', assignedRoles: [] }])
+
+    const update = service.update('org-1', 'role-1', { name: 'ops', description: '', permissions: [] })
+    await new Promise(setImmediate)
+    const invalidated = redis.eval.mock.calls.length
+    clearKeys()
+    await update
+
+    expect(invalidated).toBe(MEMBERS.length)
   })
 
   it('touches no cache when the role has no assigned members', async () => {

@@ -198,6 +198,10 @@ export class Runner {
   })
   lastChecked: Date
 
+  /** Matches lastChecked only for a complete report about the identified data disk. */
+  @Column({ type: 'timestamp with time zone', nullable: true })
+  diskMetricsAt: Date | null
+
   @Column({
     default: false,
   })

@@ -98,18 +98,28 @@ fn checked_id(id: &str) -> BoxliteResult<&str> {
 /// Obtained via [`BoxliteRuntime::registries`](crate::BoxliteRuntime::registries).
 #[derive(Clone)]
 pub struct RegistryHandle {
+    usage: crate::telemetry::usage::Usage,
     backend: Arc<dyn RegistryBackend>,
 }
 
 impl RegistryHandle {
     /// Internal constructor used by `BoxliteRuntime`.
-    pub(crate) fn new(backend: Arc<dyn RegistryBackend>) -> Self {
-        Self { backend }
+    pub(crate) fn new(
+        backend: Arc<dyn RegistryBackend>,
+        usage: &crate::telemetry::usage::Usage,
+    ) -> Self {
+        Self {
+            usage: usage.clone(),
+            backend,
+        }
     }
 
     /// Every login the caller's organization holds, oldest first.
     pub async fn list(&self) -> BoxliteResult<Vec<RegistryCredential>> {
-        self.backend.list_registries().await
+        self.backend
+            .list_registries()
+            .await
+            .inspect(|_| self.usage.count(&["registry.list"]))
     }
 
     /// Add a login. Fails with `AlreadyExists` while one is held for the same
@@ -118,14 +128,20 @@ impl RegistryHandle {
         &self,
         credential: &NewRegistryCredential,
     ) -> BoxliteResult<RegistryCredential> {
-        self.backend.create_registry(credential).await
+        self.backend
+            .create_registry(credential)
+            .await
+            .inspect(|_| self.usage.count(&["registry.create"]))
     }
 
     /// Remove a login by id. Fails with `InvalidState`, naming the boxes,
     /// while a box still pulls through it, and with `NotFound` when no login
     /// has the id.
     pub async fn remove(&self, id: &str) -> BoxliteResult<()> {
-        self.backend.remove_registry(checked_id(id)?).await
+        self.backend
+            .remove_registry(checked_id(id)?)
+            .await
+            .inspect(|_| self.usage.count(&["registry.delete"]))
     }
 }
 

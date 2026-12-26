@@ -20,7 +20,7 @@ jobs:
   package:
     name: Stage runtime distribution
     needs: config
-    runs-on: boxlite
+    runs-on: ${{ vars.BOXLITE_CI_DISABLE == 'true' && 'ubuntu-latest' || 'boxlite' }}
     permissions:
       contents: read
       id-token: write

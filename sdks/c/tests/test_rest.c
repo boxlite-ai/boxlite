@@ -14,6 +14,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static void test_rest_options_null_out_rejected(void) {
   printf("\nTEST: REST - null out_options is rejected\n");
@@ -68,6 +69,11 @@ static void test_rest_url_only(void) {
   assert(code == Ok);
   assert(rt != NULL);
 
+  CBoxliteSecretHandle *secrets = NULL;
+  assert(boxlite_runtime_secrets(rt, &secrets, &error) == Config);
+  assert(secrets == NULL);
+  boxlite_error_free(&error);
+
   boxlite_rest_options_free(opts);
   boxlite_runtime_free(rt);
   printf("  ✓ constructed + freed via boxlite_runtime_free\n");
@@ -104,6 +110,52 @@ static void test_rest_credential_and_prefix(void) {
   printf("  ✓ constructed with credential + prefix + freed\n");
 }
 
+static void test_secret_handle(void) {
+  CBoxliteCredential *cred = NULL;
+  CBoxliteRestOptions *opts = NULL;
+  CBoxliteRuntime *rt = NULL;
+  CBoxliteError error = {0};
+  CBoxliteSecretHandle *secrets = NULL;
+  assert(boxlite_api_key_credential_new("test", &cred, &error) == Ok);
+  assert(boxlite_rest_options_new("http://127.0.0.1:1", &opts, &error) == Ok);
+  boxlite_rest_options_set_credential(opts, cred);
+  assert(boxlite_rest_runtime_new_with_options(opts, &rt, &error) == Ok);
+  boxlite_rest_options_free(opts);
+  boxlite_credential_free(cred);
+  assert(boxlite_runtime_secrets(rt, NULL, NULL) == InvalidArgument);
+  assert(boxlite_runtime_secrets(rt, &secrets, &error) == Ok);
+  assert(secrets != NULL);
+
+  char sentinel = 0;
+  char *result = &sentinel;
+  const char *malformed = "{\"hosts\":\"sensitive-marker\"}";
+  assert(boxlite_secret_create(secrets, malformed, &result, &error) ==
+         InvalidArgument);
+  assert(result == NULL && error.message != NULL);
+  assert(strstr(error.message, "sensitive-marker") == NULL);
+  boxlite_error_free(&error);
+  const char *duplicate = "{\"name\":\"one\",\"value\":\"test\","
+                          "\"hosts\":[\"trusted.example\"],"
+                          "\"headers\":{\"X-Key\":\"{value}\","
+                          "\"X-Key\":\"other {value}\"}}";
+  assert(boxlite_secret_create(secrets, duplicate, &result, NULL) ==
+         InvalidArgument);
+  assert(result == NULL);
+  assert(boxlite_secret_create(secrets, NULL, &result, NULL) ==
+         InvalidArgument);
+  assert(boxlite_secret_list(secrets, NULL, NULL) == InvalidArgument);
+  assert(boxlite_secret_remove(secrets, NULL, NULL) == InvalidArgument);
+  assert(boxlite_secret_remove(NULL, "id", NULL) == InvalidArgument);
+
+  boxlite_runtime_free(rt);
+  result = &sentinel;
+  assert(boxlite_secret_list(secrets, &result, &error) == Stopped);
+  assert(result == NULL && error.code == Stopped);
+  boxlite_error_free(&error);
+  boxlite_free_secret_handle(secrets);
+  boxlite_free_secret_handle(NULL);
+}
+
 int main(void) {
   printf("=== BoxLite C SDK: REST runtime tests ===\n");
   test_rest_options_null_out_rejected();
@@ -111,6 +163,7 @@ int main(void) {
   test_runtime_null_options_rejected();
   test_rest_url_only();
   test_rest_credential_and_prefix();
+  test_secret_handle();
   printf("\nAll REST runtime tests passed.\n");
   return 0;
 }

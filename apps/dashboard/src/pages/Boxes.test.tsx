@@ -7,6 +7,7 @@
 import { act, useReducer, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { NuqsTestingAdapter } from 'nuqs/adapters/testing'
+import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import Boxes from './Boxes'
 import type { BoxQueryParams } from '@/hooks/useBoxes'
@@ -181,7 +182,8 @@ vi.mock('@tanstack/react-query', () => ({
 vi.mock('react-oidc-context', () => ({
   useAuth: () => ({ user: { profile: { sub: 'user-1', email: 'user@example.test' } } }),
 }))
-vi.mock('react-router-dom', () => ({
+vi.mock('react-router-dom', async (original) => ({
+  ...(await original<typeof import('react-router-dom')>()),
   generatePath: (path: string) => path,
   useNavigate: () => navigate,
   useSearchParams: () => [new URLSearchParams(), vi.fn()],
@@ -296,7 +298,9 @@ describe('Boxes page, empty account', () => {
     act(() => {
       root?.render(
         <NuqsTestingAdapter searchParams={params} onUrlUpdate={mocks.url} hasMemory>
-          <QueryResult />
+          <MemoryRouter>
+            <QueryResult />
+          </MemoryRouter>
         </NuqsTestingAdapter>,
       )
     })
@@ -703,6 +707,15 @@ describe('Boxes page, empty account', () => {
     expect(document.querySelector('.resource-filter')?.textContent).toBe('3')
   })
 
+  it('links the Boxes toolbar to Quickstart without leaving the inventory automatically', () => {
+    state.items = [{ id: 'box-1', name: 'web-api', state: 'started', createdAt: '2026-06-01T00:00:00.000Z' }]
+    state.total = 1
+    render()
+    const guide = document.querySelector('header a[href="/dashboard/quickstart"]')
+    expect(guide?.textContent).toBe('Quickstart')
+    expect(navigate).not.toHaveBeenCalled()
+  })
+
   it('sends an organization with no Boxes, running or stopped, to Quickstart', () => {
     state.fleetTotal = 0
     render()
@@ -820,10 +833,19 @@ describe('Boxes page, empty account', () => {
     render()
     const panel = required(document.querySelector('aside'), 'details')
     expect(panel.textContent).toContain('Allocated resources')
-    expect(panel.textContent).toContain('After 1 h idle if stopped')
+    expect(panel.textContent).not.toMatch(/Lifecycle|Auto-delete|Created|Last activity|Last event/)
+    expect([...panel.querySelectorAll('dt')].map((field) => field.textContent)).toEqual([
+      'CPU',
+      'Memory',
+      'Disk',
+      'Image',
+      'Region',
+      'Network',
+    ])
     expect([...panel.querySelectorAll('button')].map((button) => button.textContent).filter(Boolean)).toEqual([
       'Terminal',
       'Overview',
+      'Metrics',
     ])
   })
 

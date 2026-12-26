@@ -1,13 +1,14 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
-import type { AgentAccount, AgentRequest, HistoryTurn } from '@/api/agents'
+import type { AgentAccount, AgentItem, AgentRequest, AgentTool, FileChange } from '@/api/agents'
 
+export type MockTurn = { id: string; status: string; error?: string; items: AgentItem[] }
 export type MockAgent = {
   id: string
   boxId: string
   provider: string
   title: string | null
-  turns: HistoryTurn[]
-  queue: { id: string; type: string; text?: string }[]
+  turns: MockTurn[]
+  queue: { id: string; text: string }[]
   requests: AgentRequest[]
   account?: string
   repository?: string
@@ -27,8 +28,7 @@ export const mockAccounts = (): AgentAccount[] => [
   { provider: 'copilot', status: 'unavailable', models: {} },
 ]
 
-// Records follow the shapes the Runner forwards: OpenCode 2.2.2 session messages
-// and Codex 0.177.4 thread items. Both agents do the same task.
+// The items that the API returns for OpenCode 2.2.2 and Codex 0.177.4. Both agents do the same task.
 const patch = `@@ -1,5 +1,6 @@
  export async function retry<T>(run: () => Promise<T>, attempts = 3) {
 -  for (let i = 0; i < attempts; i++) {
@@ -56,15 +56,29 @@ const task = 'Fix the retry helper.\nKeep its signature.'
 const output = ' ✓ src/retry.test.ts (4 tests) 12ms\n\n Test Files  1 passed (1)\n      Tests  4 passed (4)\n'
 const newTest = "import { expect, it } from 'vitest'\nit('stops after three attempts', async () => {})\n"
 
-const todo = (content: string, status: string) => ({ content, status })
-const tool = (id: string, name: string, state: object) => ({ type: 'tool', id, name, state })
-const done = (input: object, text: string, metadata = {}) => ({
+export const mockItem = (turn: string, id: string, type: AgentItem['type'], fields: Partial<AgentItem>): AgentItem => ({
+  id,
+  turn_id: turn,
+  type,
   status: 'completed',
-  input,
-  content: [{ type: 'text', text }],
-  metadata,
+  text: null,
+  tool: null,
+  plan: null,
+  error: null,
+  truncated: false,
+  ...fields,
 })
+export const mockMessage = (turn: string, id: string, text: string) => mockItem(turn, id, 'user_message', { text })
+const tool = (turn: string, id: string, name: string, call: Partial<AgentTool>, fields: Partial<AgentItem> = {}) =>
+  mockItem(turn, id, 'tool_call', {
+    tool: { name, title: null, input: null, output: null, changes: [], ...call },
+    ...fields,
+  })
+const change = (kind: FileChange['kind'], path: string, text: string) => ({ kind, path, old_path: null, patch: text })
+const command = (line: string) => ({ title: line, input: { command: line } })
 
+const OPENCODE = 'msg_mockretry'
+const CODEX = 'turn_mockretry'
 export const mockAgents = (): MockAgent[] => [
   {
     id: 'ses_mockretry',
@@ -76,54 +90,48 @@ export const mockAgents = (): MockAgent[] => [
     requests: [
       {
         id: 'per_mockread',
+        turn_id: OPENCODE,
         kind: { type: 'permission', tool: 'shell', arguments: { resources: ['git push origin fix-retry'] } },
       },
     ],
     queue: [],
     turns: [
       {
-        id: 'msg_mockretry',
+        id: OPENCODE,
         status: 'running',
         items: [
-          { id: 'msg_mockretry', type: 'user', text: task },
-          {
-            id: 'msg_mockreply',
-            type: 'assistant',
-            content: [
-              { type: 'reasoning', text: thinking },
-              tool(
-                'call_plan',
-                'todowrite',
-                done({}, 'Todos updated', {
-                  todos: [
-                    todo('Find the off-by-one error', 'completed'),
-                    todo('Add backoff', 'completed'),
-                    todo('Push the branch', 'in_progress'),
-                  ],
-                }),
-              ),
-              tool('call_read', 'read', done({ path: 'src/retry.ts' }, '1: export async function retry<T>(')),
-              tool(
-                'call_edit',
-                'edit',
-                done({ path: 'src/retry.ts' }, 'Edited src/retry.ts (1 replacement)', {
-                  files: [{ file: 'src/retry.ts', status: 'modified', additions: 2, deletions: 1, patch }],
-                }),
-              ),
-              tool('call_lint', 'shell', {
-                status: 'error',
-                input: { command: 'yarn lint' },
-                error: { type: 'tool', message: 'Command not found: yarn' },
-              }),
-              tool('call_test', 'shell', done({ command: 'npx vitest run src/retry.test.ts' }, output, { exit: 0 })),
-              { type: 'text', text: reply },
-              tool('call_push', 'shell', {
-                status: 'running',
-                input: { command: 'git push origin fix-retry' },
-                metadata: {},
-              }),
+          mockMessage(OPENCODE, OPENCODE, task),
+          mockItem(OPENCODE, 'msg_mockreply:reasoning:0', 'reasoning', { text: thinking }),
+          mockItem(OPENCODE, 'msg_mockreply:call_plan', 'plan', {
+            plan: [
+              { content: 'Find the off-by-one error', status: 'completed' },
+              { content: 'Add backoff', status: 'completed' },
+              { content: 'Push the branch', status: 'in_progress' },
             ],
-          },
+          }),
+          tool(OPENCODE, 'msg_mockreply:call_read', 'read', {
+            title: 'src/retry.ts',
+            input: { path: 'src/retry.ts' },
+            output: '1: export async function retry<T>(',
+          }),
+          tool(OPENCODE, 'msg_mockreply:call_edit', 'edit', {
+            title: 'src/retry.ts',
+            input: { path: 'src/retry.ts' },
+            output: 'Edited src/retry.ts (1 replacement)',
+            changes: [change('modify', 'src/retry.ts', patch)],
+          }),
+          tool(OPENCODE, 'msg_mockreply:call_lint', 'shell', command('yarn lint'), {
+            status: 'failed',
+            error: { message: 'Command not found: yarn' },
+          }),
+          tool(OPENCODE, 'msg_mockreply:call_test', 'shell', {
+            ...command('npx vitest run src/retry.test.ts'),
+            output,
+          }),
+          mockItem(OPENCODE, 'msg_mockreply:text:6', 'agent_message', { text: reply }),
+          tool(OPENCODE, 'msg_mockreply:call_push', 'shell', command('git push origin fix-retry'), {
+            status: 'in_progress',
+          }),
         ],
       },
     ],
@@ -137,30 +145,20 @@ export const mockAgents = (): MockAgent[] => [
     queue: [],
     turns: [
       {
-        id: 'turn_mockretry',
+        id: CODEX,
         status: 'completed',
         items: [
-          { id: 'item_1', type: 'user', content: [{ type: 'text', text: task }] },
-          { id: 'item_2', type: 'reasoning', summary: [thinking], content: [] },
-          { id: 'item_3', type: 'plan', text: '1. Find the off-by-one error\n2. Add backoff\n3. Add a test' },
-          {
-            id: 'item_4',
-            type: 'fileChange',
-            status: 'completed',
-            changes: [
-              { path: 'src/retry.ts', kind: { type: 'update', move_path: null }, diff: patch },
-              { path: 'src/retry.test.ts', kind: { type: 'add' }, diff: newTest },
-            ],
-          },
-          {
-            id: 'item_5',
-            type: 'commandExecution',
-            command: 'npx vitest run src/retry.test.ts',
-            status: 'completed',
-            aggregatedOutput: output,
-            exitCode: 0,
-          },
-          { id: 'item_6', type: 'assistant', text: reply },
+          mockMessage(CODEX, 'item_1', task),
+          mockItem(CODEX, 'item_2', 'reasoning', { text: thinking }),
+          mockItem(CODEX, 'item_3', 'agent_message', {
+            text: '1. Find the off-by-one error\n2. Add backoff\n3. Add a test',
+          }),
+          tool(CODEX, 'item_4', 'apply_patch', {
+            title: 'src/retry.ts',
+            changes: [change('modify', 'src/retry.ts', patch), change('add', 'src/retry.test.ts', newTest)],
+          }),
+          tool(CODEX, 'item_5', 'shell', { ...command("/bin/bash -lc 'npx vitest run src/retry.test.ts'"), output }),
+          mockItem(CODEX, 'item_6', 'agent_message', { text: reply }),
         ],
       },
     ],

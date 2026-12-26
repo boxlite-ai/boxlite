@@ -1,8 +1,26 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  joinEarlier,
+  joinNewest,
+  latestTurn,
+  readEarlier,
+  readNewest,
+  type History,
+  type ReadPage,
+} from '@/api/agent-history'
 import { followText, NOTHING_LIVE } from '@/api/agent-live'
-import { agentsApi, agentStatus, readAgentEvents, type AgentEntry, type AgentTurn, type AgentsApi } from '@/api/agents'
+import {
+  agentsApi,
+  agentStatus,
+  isBusy,
+  readAgentEvents,
+  type AgentEntry,
+  type AgentNow,
+  type AgentsApi,
+} from '@/api/agents'
+import { BoxliteError } from '@/api/errors'
 import { useApi } from './useApi'
 import { useSelectedOrganization } from './useSelectedOrganization'
 
@@ -21,7 +39,7 @@ export const agentKeys = {
   task: (org: string, id: string) => ['agent-task', org, id] as const,
 }
 
-type Statuses = Record<string, AgentTurn>
+type Statuses = Record<string, AgentNow>
 /** Reads each running agent's status, four at a time. An agent whose read fails keeps its last known status. */
 async function readStatuses(api: AgentsApi, entries: AgentEntry[], signal: AbortSignal, last: Statuses = {}) {
   const found: Statuses = {}
@@ -29,8 +47,8 @@ async function readStatuses(api: AgentsApi, entries: AgentEntry[], signal: Abort
   await Promise.all(
     Array.from({ length: 4 }, async () => {
       for (let entry = todo.shift(); entry && !signal.aborted; entry = todo.shift()) {
-        const turn = await api.status(entry, signal).catch(() => last[entry.agent_id])
-        if (turn) found[entry.agent_id] = turn
+        const now = await api.now(entry, signal).catch(() => last[entry.agent_id])
+        if (now) found[entry.agent_id] = now
       }
     }),
   )
@@ -89,38 +107,79 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
   const { api, org } = useAgentsApi()
   const cache = useQueryClient()
   const key = useMemo(() => agentKeys.conversation(org, agentId), [org, agentId])
+  const historyKey = useMemo(() => [...key, 'history'], [key])
   const enabled = awake && !!agentId && !!org
-  const turn = useQuery({
-    queryKey: [...key, 'status'],
-    queryFn: ({ signal }) => api.status({ box_id: boxId, agent_id: agentId }, signal),
+  const state = useQuery({
+    queryKey: [...key, 'state'],
+    queryFn: ({ signal }) => api.state(boxId, agentId, signal),
     enabled,
     refetchInterval: 5000,
   })
-  const active = agentStatus(awake ? 'started' : 'stopped', turn.data).status === 'working'
-  const current = turn.data?.id ?? ''
+  /** What the agent does, once enough is read to tell. */
+  const nowWith = (held?: History): AgentNow | undefined =>
+    state.data && (held || isBusy(state.data)) ? { state: state.data, latest: held && latestTurn(held) } : undefined
+  const isWorking = (now?: AgentNow) => agentStatus(awake ? 'started' : 'stopped', now).status === 'working'
+  const history = useQuery({
+    queryKey: historyKey,
+    queryFn: async ({ signal }) => {
+      const fresh = await readNewest(api.items(boxId, agentId, signal), cache.getQueryData<History>(historyKey))
+      // Earlier messages can have arrived meanwhile, so join with what is held now.
+      return joinNewest(cache.getQueryData<History>(historyKey), fresh)
+    },
+    enabled,
+    // Codex sends no event when a command or an edit finishes.
+    refetchInterval: (query) => isWorking(nowWith(query.state.data)) && 2000,
+  })
+  const now = nowWith(history.data)
+  const latest = history.data && latestTurn(history.data)
+  const active = isWorking(now)
+  const current = latest?.id ?? ''
   /** The turn that was the latest when this page sent a message, so the next one has yet to begin. */
   const [sentAfter, setTurnBefore] = useState(isNew ? '' : undefined)
   /** Only the first connection after a message is open before its reply begins. */
   const opensBeforeReply = useRef(isNew)
-  const setSentAfter = (turnId: string | undefined) => {
-    opensBeforeReply.current = turnId !== undefined
-    setTurnBefore(turnId)
+  const [live, setLive] = useState(NOTHING_LIVE)
+  /** What a turn wrote before a message that failed. Codex does not save a stopped reply, so this can be its only copy. */
+  const [kept, setKept] = useState({ turn: '', texts: NOTHING_LIVE.texts })
+  const texts = live.texts.length || kept.turn !== current ? live.texts : kept.texts
+  /** Call before a message is sent to an agent that is not working. */
+  const expectReply = () => {
+    // Text of the turn before must not look like the reply to the new message.
+    setLive(NOTHING_LIVE)
+    setKept({ turn: '', texts: [] })
+    opensBeforeReply.current = true
+    setTurnBefore(current)
   }
-  const listening = enabled && (active || sentAfter === current)
-  const history = useInfiniteQuery({
-    queryKey: [...key, 'history'],
-    initialPageParam: undefined as string | undefined,
-    queryFn: ({ pageParam, signal }) => api.history(boxId, agentId, pageParam, signal),
-    getNextPageParam: (page) => page.next_page_token || undefined,
-    enabled,
-    // Codex sends no event when a command or an edit finishes.
-    refetchInterval: active && 2000,
+  /**
+   * Call when that message could not be sent, from the render that sent it: its text is the text of
+   * the turn before. The agent can have begun a reply all the same, and then that reply shows.
+   */
+  const expectNoReply = () => {
+    opensBeforeReply.current = false
+    setTurnBefore(undefined)
+    setKept({ turn: current, texts })
+  }
+  // Until both reads have an answer, nobody can tell that the reply has begun and ended.
+  const listening = enabled && (active || sentAfter === current || (sentAfter !== undefined && !now))
+  const earlier = useMutation({
+    mutationFn: async () => {
+      const read: ReadPage = api.items(boxId, agentId)
+      const token = cache.getQueryData<History>(historyKey)?.next
+      if (!token) return
+      try {
+        const found = await readEarlier(read, token)
+        cache.setQueryData<History>(historyKey, (held) => held && joinEarlier(held, token, found))
+      } catch (error) {
+        // The agent no longer has the place where that read would begin, so what is shown is out of date.
+        if (!(error instanceof BoxliteError && error.statusCode === 400)) throw error
+        cache.setQueryData<History>(historyKey, await readNewest(read))
+      }
+    },
   })
   // Read the result once more when a turn ends, because its last items are saved late.
   useEffect(() => {
-    if (enabled) void cache.invalidateQueries({ queryKey: [...key, 'history'] })
-  }, [active, enabled, cache, key])
-  const [live, setLive] = useState(NOTHING_LIVE)
+    if (enabled) void cache.invalidateQueries({ queryKey: historyKey })
+  }, [active, enabled, cache, historyKey])
   useEffect(() => {
     if (!listening) return
     const stop = new AbortController()
@@ -156,7 +215,7 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
             setLive(next)
           })
         } catch {
-          // The timed status read covers the gap until the next attempt.
+          // The timed reads cover the gap until the next attempt.
         }
         await new Promise((resolve) => setTimeout(resolve, 2000))
       }
@@ -168,5 +227,6 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
       setTimeout(() => void cache.invalidateQueries({ queryKey: key }), 1500)
     }
   }, [api, boxId, agentId, listening, cache, key])
-  return { history, turn, live: live.texts, setSentAfter, refresh: () => cache.invalidateQueries({ queryKey: key }) }
+  const refresh = () => cache.invalidateQueries({ queryKey: key })
+  return { history, earlier, state, now, latest, live: texts, expectReply, expectNoReply, refresh }
 }

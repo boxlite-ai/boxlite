@@ -19,14 +19,28 @@ type Harness = {
   queues: boolean
 }
 export const HARNESSES: Record<string, Harness> = {
-  opencode: { name: 'OpenCode', Mark: OpenCodeMark, accounts: ['chatgpt', 'copilot', 'local'], queues: true },
-  codex: { name: 'Codex', Mark: CodexMark, accounts: ['chatgpt'], queues: false },
+  opencode: { name: 'OpenCode', Mark: OpenCodeMark, accounts: ['chatgpt', 'openai', 'copilot', 'local'], queues: true },
+  codex: { name: 'Codex', Mark: CodexMark, accounts: ['chatgpt', 'openai'], queues: false },
 }
 export const harness = (id: string): Harness => HARNESSES[id] ?? { name: id, Mark: Cpu, accounts: [], queues: false }
 
-type Provider = { name: string; short: string; Mark: Mark; use: string }
+type Provider = {
+  name: string
+  short: string
+  Mark: Mark
+  use: string
+  /** Where the person makes a key. Set only for an account that is a key instead of a sign-in. */
+  keys?: string
+}
 const PROVIDERS: Record<string, Provider> = {
   chatgpt: { name: 'ChatGPT subscription', short: 'ChatGPT', Mark: CodexMark, use: 'OpenCode and Codex' },
+  openai: {
+    name: 'OpenAI API key',
+    short: 'OpenAI key',
+    Mark: CodexMark,
+    use: 'OpenCode and Codex',
+    keys: 'https://platform.openai.com/api-keys',
+  },
   claude: { name: 'Claude subscription', short: 'Claude', Mark: ClaudeMark, use: 'Claude Code' },
   copilot: { name: 'GitHub Copilot subscription', short: 'GitHub Copilot', Mark: Github, use: 'OpenCode' },
 }
@@ -44,7 +58,6 @@ export const STATUS_ORDER: AgentStatus[] = ['needs_input', 'working', 'idle', 'f
 export const PHASES = {
   box: 'Creating a Box',
   install: 'Installing the agent',
-  account: 'Adding your account',
   repository: 'Getting the repository',
   agent: 'Starting the agent',
   done: 'Opening the agent',

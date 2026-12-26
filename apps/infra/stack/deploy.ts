@@ -321,6 +321,7 @@ export async function deployStack() {
   // it owns the API repository: CI stages the object before this stack can consume it. The name
   // is derived in one helper shared with the preflight and the staging command.
   await buildRunners({
+    boxMetricsEnabled: clickHouseResources.active,
     foundation,
     api,
     otelCollectorOtlpHttpUrl,

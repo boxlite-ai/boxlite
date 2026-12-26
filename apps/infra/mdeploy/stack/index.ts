@@ -340,6 +340,9 @@ export const deployStack = ({
   }
 
   const collectorEnvironment = {
+    ...(!inputs.collectorSecrets.BOXLITE_API_URL
+      ? { BOXLITE_API_URL: runnerApiUrl(`https://${publicHostsFor({ domain: inputs.domain }).api}`) }
+      : {}),
     ...inputs.collectorEnvironment,
     ...clickHouseEnvironment(clickhouse, 'writer'),
     ...(collectorKeyValue ? { [COLLECTOR_API_KEY_VARIABLE]: collectorKeyValue } : {}),
@@ -575,6 +578,7 @@ export const deployStack = ({
   const { RUNNER_INTERNAL_LOGS_ENABLED, ...runnerSettings } = inputs.runnerEnvironment
   const runnerEnvironment: Record<string, $util.Input<string>> = {
     ...runnerSettings,
+    ...(clickhouse.active ? { BOX_METRICS_ENDPOINT: collector.otlpUrl } : {}),
     OTEL_EXPORTER_OTLP_ENDPOINT: collector.otlpUrl,
   }
   // OS Config publishes the fetch URL and enrolled host identity together.

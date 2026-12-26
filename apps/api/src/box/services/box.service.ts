@@ -467,24 +467,21 @@ export class BoxService {
     const admissionPromise = speculative
       ? Promise.resolve(undefined)
       : Promise.resolve(options.maxCreatedBoxesPromise ?? options.maxCreatedBoxes)
-    const nestedPromise = this.organizationService.isNestedVirtualizationEnabled(organization.id)
+    const policyPromise = this.organizationService.readBoxCreationPolicy(organization.id, 'admission')
     const regionPromise = this.getValidatedOrDefaultRegion(organization, createBoxDto.target)
     const limitsPromise = speculative
       ? Promise.resolve(null)
       : this.organizationBoxLimits.resolve(organization, { forCreation: true })
-    const [admission, nested, regionResult, limitsResult] = await Promise.allSettled([
+    const [admission, policy, regionResult, limitsResult] = await Promise.allSettled([
       admissionPromise,
-      nestedPromise,
+      policyPromise,
       regionPromise,
       limitsPromise,
     ])
 
     if (admission.status === 'rejected') throw admission.reason
     const maxCreatedBoxes = admission.value
-    if (nested.status === 'rejected') throw nested.reason
-    organization = Object.assign(Object.create(Object.getPrototypeOf(organization)) as Organization, organization, {
-      nestedVirtualizationEnabled: nested.value,
-    })
+    if (policy.status === 'rejected') throw policy.reason
     const outboundEnabled = createBoxDto.outboundEnabled ?? !organization.boxLimitedNetworkEgress
     const extended = extendedRequest(createBoxDto)
     const denies = this.resolveOutboundAllowNet(createBoxDto.outboundDenyNet ?? [])
@@ -548,7 +545,7 @@ export class BoxService {
           extended && outboundEnabled
             ? { ...createBoxDto, outboundEnabled: undefined, outboundAllowNet: undefined }
             : createBoxDto,
-          organization,
+          { ...policy.value, boxLimitedNetworkEgress: organization.boxLimitedNetworkEgress },
           resolvedImage,
         )
 
@@ -2132,7 +2129,7 @@ export class BoxService {
       const fields = { outboundAllowNet: next.allow_net, outboundDenyNet: next.deny_net }
       if (
         next.mode !== 'disabled' &&
-        (needsIPv6(locked) || needsIPv6(fields)) &&
+        (needsIPv6(fields) || (locked.outboundEnabled !== false && needsIPv6(locked))) &&
         !runner.capabilities?.includes(DUAL_STACK)
       ) {
         throw new ConflictException('Native IPv6 requires a dual-stack v2 runner')

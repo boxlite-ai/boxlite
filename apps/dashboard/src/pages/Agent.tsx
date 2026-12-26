@@ -2,7 +2,8 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { replaceEqualDeep, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { generatePath, Link, useLocation, useNavigate, useParams } from 'react-router-dom'
-import { agentStatus, type AgentStatus } from '@/api/agents'
+import type { History } from '@/api/agent-history'
+import { agentStatus, type AgentStatus, type AgentTurn } from '@/api/agents'
 import { Responding } from '@/components/agents/AgentBlocks'
 import { AgentChat, type ChatActions } from '@/components/agents/AgentChat'
 import { AgentPreview } from '@/components/agents/AgentPreview'
@@ -138,6 +139,10 @@ function useUnchanged<T>(value: T): T {
   return kept.current
 }
 
+const NOTHING_READ: History = { items: [], turns: [], next: null }
+/** Codex cannot name the active turn of an old conversation, but its items can. */
+const unendedId = (turn?: AgentTurn) => (turn && ['running', 'unknown'].includes(turn.status) ? turn.id : undefined)
+
 function Pane({ open, children }: { open: boolean; children: ReactNode }) {
   return <div className={open ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>{children}</div>
 }
@@ -152,7 +157,12 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   const [signingIn, setSigningIn] = useState(false)
   const awake = agent.box_state === 'started'
   const task = cache.getQueryData<string>(agentKeys.task(org, agentId))
-  const { history, turn, live, setSentAfter, refresh } = useConversation(boxId, agentId, awake, !!task)
+  const { history, earlier, state, now, latest, live, expectReply, expectNoReply, refresh } = useConversation(
+    boxId,
+    agentId,
+    awake,
+    !!task,
+  )
   const accounts = useAgentAccounts()
 
   const refreshAll = () =>
@@ -166,31 +176,42 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   // Shown until the saved history has it.
   const [sent, setSending] = useState<Sending>()
 
-  const pages = useMemo(() => history.data?.pages ?? [], [history.data])
-  const messages = useUnchanged(useMemo(() => toMessages(pages, turn.data), [pages, turn.data]))
-  const saved = useMemo(() => toQueue(pages), [pages])
-  const { status } = turn.data ? agentStatus(agent.box_state, turn.data) : agent
+  /** The messages this page sent on to the running turn while they waited. */
+  const [steered, setSteered] = useState<ReadonlySet<string>>(new Set())
+  const steer = (id: string) => setSteered((ids) => new Set(ids).add(id))
+
+  const held = history.data ?? NOTHING_READ
+  const requests = state.data?.requests
+  const messages = useUnchanged(useMemo(() => toMessages(held, requests), [held, requests]))
+  const saved = useMemo(() => toQueue(held, steered), [held, steered])
+  const { status } = now ? agentStatus(agent.box_state, now) : agent
+  // An account that was removed or expired since this page opened can be why the turn failed.
+  const failedTurn = status === 'failed' ? latest?.id : undefined
+  useEffect(() => {
+    if (failedTurn) void cache.invalidateQueries({ queryKey: agentKeys.accounts(org) })
+  }, [cache, org, failedTurn])
   const active = status === 'working' || status === 'needs_input'
-  const current = turn.data?.id ?? ''
-  /** The turn that Stop and Send now act on. Unknown until the status names one that is running. */
-  const running = active ? turn.data?.id : undefined
+  /** The turn that a reply belongs to. The one to stop can be older, when a message joined it. */
+  const current = latest?.id ?? ''
+  /** The turn that Stop and Send now act on. Unknown until the state or the items name one that runs. */
+  const running = active && state.data ? (state.data.active_turn_id ?? unendedId(latest)) : undefined
   // An agent can accept a message seconds before it saves it. A turn that ended has saved all it will.
   const over = !act.isPending && !active && (sent?.as !== 'message' || sent.turn !== current)
   const sending = sent && !over && !hasArrived(sent, messages, saved) ? sent : undefined
   // A new agent opens before its first records and status are read.
-  const opening = !!task && !(messages.length && turn.data) && !history.error && !turn.error
+  const opening = !!task && !(messages.length && state.data) && !history.error && !state.error
   const working = status === 'working' || (sent?.as === 'message' && (act.isPending || !!sending)) || opening
 
   const [stopped, setStopped] = useState<string>()
   // The mutation shows the error; the composer takes the text back.
   const deliver = async (text: string, as: Sending['as'], work: () => Promise<unknown>) => {
     setSending({ text, as, before: saidIds(messages, saved), turn: current })
-    if (as === 'message') setSentAfter(current)
+    if (as === 'message') expectReply()
     try {
       await act.mutateAsync(work)
     } catch (error) {
       setSending(undefined)
-      setSentAfter(undefined)
+      if (as === 'message') expectNoReply()
       throw error
     }
   }
@@ -202,9 +223,13 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
       }),
     steer: async (text) => {
       if (!running) throw new Error('No turn is running')
-      await deliver(text, 'steering', () => api.steer(boxId, agentId, running, text))
+      await deliver(text, 'steering', async () => steer((await api.steer(boxId, agentId, running, text)).id))
     },
-    promote: (id) => act.mutate(() => api.promote(boxId, agentId, id)),
+    promote: (id) =>
+      act.mutate(async () => {
+        await api.promote(boxId, agentId, id)
+        steer(id)
+      }),
     stop: async () => {
       if (!running) return
       setStopped(running)
@@ -213,9 +238,17 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   }
 
   const account = accounts.data?.find((item) => item.provider === agent.account)
-  const accountName = agent.account ? provider(agent.account, account?.name).short : null
+  const { short, keys } = provider(agent.account ?? '', account?.name)
+  const accountName = agent.account ? short : null
+  // The agent itself may only say that it could not finish.
   const expired = account?.status === 'expired'
-  const failure = act.error ?? wake.error ?? (history.data ? null : history.error)
+  // Removing an account deletes the keys of its agents, and the list of agents can be older than that.
+  const ended = !!agent.key_revoked || account?.status === 'none'
+  // The newest one says why the last click did nothing.
+  const failed = [act, wake, earlier].filter(({ isError }) => isError).sort((a, b) => b.submittedAt - a.submittedAt)[0]
+  const failure = failed?.error ?? (history.data ? null : history.error)
+  // An idle conversation is not read again by itself.
+  const again = awake && failure === history.error ? history.refetch : undefined
   const queue =
     sending && sending.as !== 'message'
       ? [...saved, { id: 'sending', text: sending.text, steering: sending.as === 'steering' }]
@@ -270,9 +303,11 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
       {!awake && (
         <div className="flex flex-wrap items-center gap-3 border-b border-border bg-muted px-4 py-2 text-body">
           <p className="min-w-0 flex-1 basis-56">
-            {shown.length
-              ? 'This Box is asleep. A message wakes it.'
-              : 'This Box is asleep. Its conversation is saved and shows once it wakes.'}
+            {ended
+              ? 'This Box is asleep. Wake it to see its files.'
+              : shown.length
+                ? 'This Box is asleep. A message wakes it.'
+                : 'This Box is asleep. Its conversation is saved and shows once it wakes.'}
           </p>
           <Button size="sm" disabled={wake.isPending} onClick={() => wake.mutate()}>
             {wake.isPending ? 'Waking…' : 'Wake'}
@@ -295,6 +330,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
             stopping={!!running && stopped === running}
             progress={progress}
             actions={actions}
+            readOnly={ended && !active}
             before={
               history.isLoading && awake && !shown.length ? (
                 <div role="status" aria-label="Loading conversation" className="grid gap-4">
@@ -302,15 +338,15 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
                   <Skeleton className="h-24" />
                 </div>
               ) : (
-                history.hasNextPage && (
+                history.data?.next && (
                   <Button
                     size="sm"
                     variant="outline"
                     className="justify-self-center"
-                    disabled={history.isFetchingNextPage}
-                    onClick={() => history.fetchNextPage()}
+                    disabled={earlier.isPending}
+                    onClick={() => earlier.mutate()}
                   >
-                    {history.isFetchingNextPage ? 'Loading…' : 'Show earlier messages'}
+                    {earlier.isPending ? 'Loading…' : 'Show earlier messages'}
                   </Button>
                 )
               )
@@ -320,31 +356,44 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
                 {failure && (
                   <div role="alert" className="mb-2 flex flex-wrap items-center gap-3 text-body">
                     <p className="min-w-0 flex-1 basis-56 text-destructive-foreground">{problem(failure)}</p>
-                    {/* Not read forever: this read can start the agent's service, which counts as using the Box. */}
-                    {awake && failure === history.error && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={history.isFetching}
-                        onClick={() => history.refetch()}
-                      >
+                    {again && (
+                      <Button size="sm" variant="outline" disabled={history.isFetching} onClick={() => again()}>
                         Try again
                       </Button>
                     )}
                   </div>
                 )}
-                {expired && agent.account && (
+                {ended ? (
                   <section
-                    aria-label="Sign in"
+                    aria-label="Agent ended"
                     className="mb-3 flex flex-wrap items-center gap-3 rounded-control border border-warning-separator bg-warning-background p-3 text-body"
                   >
                     <p className="min-w-0 flex-1 basis-56 text-warning-foreground">
-                      Your {accountName} sign-in expired. Sign in to carry on with this agent.
+                      This agent can no longer use its account. Start a new agent to carry on.
                     </p>
-                    <Button size="sm" onClick={() => setSigningIn(true)}>
-                      Sign in
+                    <Button asChild size="sm">
+                      <Link to={RoutePath.AGENTS}>New agent</Link>
                     </Button>
                   </section>
+                ) : account?.message ? (
+                  <p role="alert" className="mb-2 text-body text-destructive-foreground">
+                    {account.message}
+                  </p>
+                ) : (
+                  expired && (
+                    <section
+                      aria-label="Sign in"
+                      className="mb-3 flex flex-wrap items-center gap-3 rounded-control border border-warning-separator bg-warning-background p-3 text-body"
+                    >
+                      <p className="min-w-0 flex-1 basis-56 text-warning-foreground">
+                        Your {accountName} {keys ? 'stopped working. Enter a new one' : 'sign-in expired. Sign in'} to
+                        carry on with this agent.
+                      </p>
+                      <Button size="sm" onClick={() => setSigningIn(true)}>
+                        {keys ? 'Enter a key' : 'Sign in'}
+                      </Button>
+                    </section>
+                  )
                 )}
               </>
             }
@@ -352,7 +401,6 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
           <ConnectAccountDialog
             account={signingIn && agent.account ? agent.account : null}
             close={() => setSigningIn(false)}
-            connected={() => act.mutate(() => api.renew(boxId, agent.account ?? ''))}
           />
         </Responding.Provider>
       </Pane>

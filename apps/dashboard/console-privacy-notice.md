@@ -36,7 +36,7 @@ The Console at app.boxlite.ai uses necessary cookies to keep you signed in and s
 
 Where the law requires consent, we must obtain it before collection.
 
-In the Console, choose **Management → Organization → Settings → [Privacy Preferences](https://app.boxlite.ai/dashboard/settings?tab=settings)** to change your choices without losing access.
+In the Console, choose **Profile → [Privacy](https://app.boxlite.ai/dashboard/user/privacy)** to change your choices without losing access.
 You can turn off recordings, error reports and signup attribution separately. For example, turning off recordings leaves your error reporting and signup choices unchanged.
 
 Turning off **Usage analytics** stops all four, including server-side usage events and account details.
@@ -47,7 +47,7 @@ We check both choices before sending recordings, errors or signup attribution.
 Server-side usage events can take up to 30 seconds to stop, and transfers already in progress may finish.
 
 **If you previously turned off recording alone**, the Console may have deleted that choice.
-Without a saved opt-out, recording can start again. You can turn it off in Privacy Preferences.
+Without a saved opt-out, recording can start again. You can turn it off under **Privacy**.
 
 **What these settings cover**
 

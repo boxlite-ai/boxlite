@@ -81,7 +81,7 @@ Unlike Docker, BoxLite doesn't require a daemon process. It's an embeddable libr
 |-----|--------------------|----------|
 | **[Python](./quickstart-python.md)** | Python 3.10+ | AI agents, scripting, rapid prototyping |
 | **[Node.js](./quickstart-nodejs.md)** | Node.js 18+ | Web services, TypeScript projects |
-| **[Rust](./quickstart-rust.md)** | Rust 1.88+ | Performance-critical, embedded systems |
+| **[Rust](./quickstart-rust.md)** | Rust 1.89+ | Performance-critical, embedded systems |
 | **[C](./quickstart-c.md)** | C11-compatible compiler (GCC/Clang) | C/C++ applications, system integration |
 | **[Go](../../sdks/go/README.md)** | Go 1.24+ with CGO | Go services and native integrations |
 

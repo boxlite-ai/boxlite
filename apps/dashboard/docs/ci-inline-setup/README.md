@@ -3,11 +3,11 @@
 ## Contract
 CI uses one entry under Applications, two page tabs and inline workflow setup in the Runners
 empty inventory. Keep the existing Console shell, capacity/filter toolbar,
-Runners/Connects routes, connection authorization and runner inventory intact.
+Runners and GitHub connections routes, connection authorization and runner inventory intact.
 An empty runner inventory is not evidence of first use or completion.
 
 For an owner with confirmed available CI and no connections, show the existing
-new-tab Connects route beside a read-only workflow diff. An ordered two-step list uses aligned 01/02 markers and equal heading levels; desktop adds a directional connector, while narrow screens stack the steps. Numbering expresses sequence, not completion. With connections present,
+new-tab GitHub connections route beside a read-only workflow diff. An ordered two-step list uses aligned 01/02 markers and equal heading levels; desktop adds a directional connector, while narrow screens stack the steps. Numbering expresses sequence, not completion. With connections present,
 retain “No active runners” and offer an initially expanded, collapsible workflow
 section. The section copies only `runs-on: boxlite` and exposes separate inline disclosures for a test workflow and troubleshooting. The test disclosure reuses the existing workflow constant and copy component; it shows only the filename, default-branch instruction, YAML and GitHub trigger path. Troubleshooting lists three checks. The header guide remains available for the full reference. No new billing eligibility or
 job-result states are inferred. A connection does not certify repository access.

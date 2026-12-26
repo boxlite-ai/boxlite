@@ -75,6 +75,9 @@ service Guest {
   // Grow the container root filesystem after its block device has grown.
   rpc ResizeFilesystem(ResizeFilesystemRequest) returns (ResizeFilesystemResponse);
 
+  // Sample live guest resource metrics (immediate return).
+  rpc GetMetrics(GetMetricsRequest) returns (GetMetricsResponse);
+
   // Bring guest CPUs online or offline so the lowest `count` present CPUs
   // are online. Grant host vCPUs before raising the count, and revoke them
   // only after lowering it. A write still in flight after the 15-second
@@ -343,6 +346,22 @@ message ResizeFilesystemRequest {
 }
 
 message ResizeFilesystemResponse {}
+
+message GetMetricsRequest {
+  // Optional explicit container_id; empty selects the sole container.
+  optional string container_id = 1;
+}
+
+message GetMetricsResponse {
+  // Guest memory usage in bytes (MemTotal - MemAvailable from /proc/meminfo).
+  optional uint64 memory_used_bytes = 1;
+  // Guest total memory in bytes (MemTotal from /proc/meminfo).
+  optional uint64 memory_total_bytes = 2;
+  // Container root disk usage in bytes (statvfs on shared_rootfs, Disk strategy only).
+  optional uint64 disk_used_bytes = 3;
+  // Container root disk total capacity in bytes (Disk strategy only).
+  optional uint64 disk_total_bytes = 4;
+}
 
 message CpuResourcesRequest {
   string container_id = 1;
