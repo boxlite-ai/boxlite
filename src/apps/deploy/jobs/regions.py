@@ -17,6 +17,7 @@ ULTRA_MOCK_MAX_INSTANCES = 4
 # field sets and policy revisions before publishing any new values.
 PUBLISH = """
 local meta = redis.call("HGET", KEYS[1], "meta")
+if ARGV[5] and (meta ~= ARGV[5] or redis.call("HGET", KEYS[1], ARGV[3]) ~= ARGV[6]) then return -1 end
 local expected = tonumber(ARGV[1])
 local version = cjson.decode(ARGV[2]).config_version
 if not meta and redis.call("EXISTS", KEYS[1]) == 1 then return -1 end
@@ -158,7 +159,7 @@ def canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def publish(settings, expected, ops):
+def publish(settings, expected, ops, *, trial=None):
     validate_scope(settings)
     version = settings["pool"]["config_version"]
     if integer(expected) >= version:
@@ -170,11 +171,19 @@ def publish(settings, expected, ops):
     meta = canonical(dict(directory, region_order=[region]))
     entry = canonical(area)
     raw = canonical(settings)
-    ops.config(f"{config_name(env)}-v{version}", raw, immutable=True)
+    before = ()
+    if trial is None:
+        ops.config(f"{config_name(env)}-v{version}", raw, immutable=True)
+    else:
+        before = trial.freeze(ops, raw)
     key = f"bl:v1:{env}:regions"
-    if ops.redis("EVAL", PUBLISH, "1", key, str(expected), meta, region, entry) not in (0, 1):
+    changed = ops.redis("EVAL", PUBLISH, "1", key, str(expected), meta, region, entry, *before)
+    if changed not in (0, 1) or (trial is not None and changed != 1):
         raise ValueError("directory compare-and-set conflict")
     if ops.redis("HMGET", key, "meta", region) != [meta, entry]:
         raise RuntimeError("inconsistent directory readback")
+    if trial is not None:
+        trial.stop(ops)
+        raise RuntimeError("unexpected rehearsal continuation")
     ops.config(config_name(env), raw, immutable=False)
     return version

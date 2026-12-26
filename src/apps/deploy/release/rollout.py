@@ -51,6 +51,30 @@ def mock_pair(env, previous, candidate):
                 f"gs://{bucket}/releases/{item['tag']}/") for item in (previous, candidate)))
 
 
+class RehearsalInterrupted(RuntimeError):
+    """Keep the original release lock and pause after verified policy removal."""
+
+
+def validate_interruption(req, target):
+    """Reject any other rollout before the engine records a write intent."""
+    from infra import isolation, rehearsal
+    hosts = target.get("hosts")
+    if (not isolation.personal() or not rehearsal.enabled.get() or req["environment"] != "ultra"
+            or req["component"] != "runner" or req["action"] != "deploy"
+            or not req["tag"].startswith("mock-") or not req["options"]["previous_tag"].startswith("mock-")
+            or target["binary_digest"] == target["previous_digest"]
+            or not isinstance(hosts, dict) or len(hosts) != 1):
+        raise ValueError("interruption requires a single-host Mac ultra mock deployment")
+    (key, host), = hosts.items()
+    labels = host["labels"]
+    if (key != host["id"] or host.get("channel") != "mock" or host["status"] != "RUNNING"
+            or host["project"] != isolation.PROJECT or len(host["disk_ids"]) != 2
+            or len(set(host["disk_ids"])) != 2 or labels != {
+                "boxlite-host": key, "boxlite-stage": "ultra", "boxlite-role": "runner",
+                "boxlite-pool": "next", "boxlite-plan": host["plan"]}):
+        raise ValueError("unverified interruption target")
+
+
 def options(custom, *, mock=False):
     require(isinstance(custom, dict), "Invalid runnerRollout settings")
     cfg = dict(canaryInstances=1, canaryWaitSeconds=300, zoneConcurrencyPercent=10, minWaitSeconds=30)
@@ -384,7 +408,7 @@ class Rollout:
         batch["ready"] = self.until_ready(batch, resumed)
         self.save()
 
-    def run_batch(self, batch, target):
+    def run_batch(self, batch, target, interruption=None):
         ids = batch["ids"]
         self.guard()
         self.fixed()
@@ -431,6 +455,18 @@ class Rollout:
             self.save()
         # Avoid two policies fighting over the same installed path.
         self.withdraw(batch)
+        if interruption and "interrupted_request" not in batch:
+            # The policy is gone. Do not inject during a POST or a pointer change.
+            require(pointer(self.guard()) == pair(self.old), "Premature stable pointer")
+            self.fixed()
+            require(batch["withdrawn"] and self.c.os.inspect(batch) is None
+                    and batch["compliant"] == {i: batch["revision"] for i in ids}
+                    and self.checked(ids, target, stopped=True) == batch["recovered"],
+                    "Unconfirmed interruption boundary")
+            self.probe(batch["recovered"], stopped=True)
+            batch["interrupted_request"] = interruption[0]
+            self.save()
+            raise RehearsalInterrupted("mock batch stopped before admission")
         self.reopen(batch, target)
 
     def abort(self):
@@ -516,13 +552,19 @@ class Rollout:
                     "Pending policy")
         return self.finish(target, outcome)
 
-    def run(self, action="deploy", defer_resume=False):
+    def run(self, action="deploy", defer_resume=False, *, interruption=None):
         self.reconcile()
         if self.state["commands"] and self.state["commands"][-1]["action"] == "resume":
             return self.confirm()
         require(action == "deploy" or "mode" in self.state, "No existing release to recover")
         self.pause()
         self.freeze()
+        if interruption:
+            expected = interruption[1]
+            require(action == "deploy" and mock_pair(self.c.env, self.old, self.new)
+                    and len(expected) == 1 and self.state["hosts"] == expected
+                    and self.state["initial"][next(iter(expected))]["binary_digest"] == self.old["runner"]["binary_digest"],
+                    "Rehearsal target changed after freeze")
         if action == "abort":
             self.abort()
             return self.finish(self.old, "ABORTED", defer_resume)
@@ -536,7 +578,7 @@ class Rollout:
         target = self.new if action == "deploy" else self.old
         for batch in self.state["batches"]:
             if batch["action"] == action:
-                self.run_batch(batch, target)
+                self.run_batch(batch, target, interruption)
         return self.finish(target, "SUCCESS" if action == "deploy" else "ROLLED_BACK", defer_resume)
 
 

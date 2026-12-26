@@ -247,7 +247,7 @@ def _finish(ctx, receipt, result, owner, fence):
     return result
 
 
-def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None):
+def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None, drill=False):
     """Hold the same lock for drift checks, durable intent, dispatch and readback."""
     if ctx.audit()["entry"] == "local-ultra":
         raise ValueError("read-only local binding")
@@ -289,11 +289,16 @@ def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None):
             state.check_pause(req, runner_ops.pool(client))
         phase = "resume" if resume else "apply"
         claims = ctx.approve(doc, checksum, phase, reason)
+        if drill:
+            from release import interruption
+            trial = interruption.prepare(ctx, doc, client, work, resume, constraints, prior)
         fence()
         work.mkdir(mode=0o700, exist_ok=True)
         event = dict(plan_id=plan_id, digest=checksum, request_id=req["request_id"],
                      release_id=req["release_id"], reason=reason, account=doc["scope"]["account"],
                      approver=claims["approver"], phase=phase, started=int(time.time()), **ctx.audit())
+        if drill:
+            event["drill"] = "finish-region-cutover" if resume else "rehearse-interruption"
         state.publish(work / f"audit-{uuid.uuid4()}.json", event)
         write_record(active, owner)
         if not prior:
@@ -306,7 +311,21 @@ def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None):
             fence()
             operation = dict(req, reason=reason) if req["action"] in targets.adapter(
                 req["component"]).ACTIONS.get(req["component"], ()) else req
+            if drill:
+                if state.read(active) != owner:
+                    raise RuntimeError("release ownership lost")
+                if resume:
+                    trial.finish()
+                elif req["component"] == "regions":
+                    operation = dict(operation, region_trial=trial)
+                elif req["component"] == "runner":
+                    operation = dict(operation, interrupt_after_withdrawal=doc["facts"]["target"]["hosts"])
+                else:
+                    operation = dict(operation, replay_only=True)
             status, evidence = _route(operation, doc["facts"]["target"], work, client, resume)
+            if drill and not resume and req["component"] == "migrate":
+                # The psql session completed COMMIT. Drop its result before recording success.
+                raise interruption.LostMigrationResponse()
             if status == "VERIFIED" and not req["options"].get("bootstrap"):
                 after = runner_ops.pool(client)
                 state.check_pause(req, after)

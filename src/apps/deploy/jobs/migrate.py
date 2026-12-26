@@ -9,7 +9,7 @@ from urllib.parse import urlsplit, unquote, parse_qs
 MIGRATIONS = Path(__file__).resolve().parents[2] / "migrations"
 
 
-def script(manifest, env, region):
+def script(manifest, env, region, *, replay_only=False):
     if env not in {"dev", "stage", "prod", "ultra"} or not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", region):
         raise ValueError("invalid migration scope")
     expected = manifest["migrations"]
@@ -24,11 +24,30 @@ CREATE TABLE IF NOT EXISTS cp_migrations (
     name text PRIMARY KEY, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now()
 );
 """]
+    if replay_only:
+        # Check once more under the migration lock. A rehearsal cannot install
+        # a missing migration or initialize a missing pool.
+        sql.append(f"""LOCK TABLE cp_migrations IN SHARE MODE;
+DO $replay$
+BEGIN
+    IF (SELECT count(*) FROM cp_migrations) <> {len(paths)}
+        OR NOT EXISTS (SELECT FROM pool_control WHERE env='{env}'
+            AND region_id='{region}' AND pool_id='{env}-{region}-next' FOR KEY SHARE) THEN
+        RAISE EXCEPTION 'replay requires installed pool and migration set';
+    END IF;
+END $replay$;""")
     for path in paths:
         raw = path.read_bytes()
         checksum = hashlib.sha256(raw).hexdigest()
         if not re.fullmatch(r"[0-9]+_[a-z0-9_]+\.sql", path.name) or expected[path.name] != checksum:
             raise ValueError("migration digest mismatch")
+        if replay_only:
+            sql.append(f"""DO $replay$
+BEGIN
+    IF NOT EXISTS(SELECT FROM cp_migrations WHERE name='{path.name}' AND sha256='{checksum}') THEN
+        RAISE EXCEPTION 'replay checksum mismatch';
+    END IF;
+END $replay$;""")
         if path.name == "0001_control_plane.sql":
             # Pre-ledger installations must already have the shared schema.
             # Check the columns and constraints used by both readers before

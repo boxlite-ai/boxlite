@@ -97,6 +97,9 @@ def parser():
             p.add_argument("--reason", required=True)
             p.add_argument("--component")
             p.add_argument("--action")
+            flag = "--rehearse-interruption" if verb == "apply" else "--finish-region-cutover"
+            p.add_argument(flag, action="store_true", dest="drill",
+                           help="explicit single-request Mac IAM mock rehearsal only")
     return command
 
 
@@ -225,7 +228,7 @@ def execute(args, ctx):
         if ctx.run and (not args.digest or not {"component", "action", "request_id", "release_id"} <= supplied.keys()):
             raise ValueError("incomplete workflow plan reference")
         return engine.apply(ctx, args.plan_id, args.digest, args.reason,
-                            resume=args.command == "resume", constraints=supplied)
+                            resume=args.command == "resume", constraints=supplied, drill=args.drill)
     if args.command == "approval-message":
         doc, checksum = ctx.load_plan(args.plan_id, args.digest)
         if not args.reason.strip() or plan.sanitize(args.reason) != args.reason:

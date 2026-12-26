@@ -273,7 +273,7 @@ def configure(request, manifest, stacks, cluster):
     if bootstrap and (settings["mode"] != "observe" or expected != 0):
         raise ValueError("initial configuration must start in observe mode")
     cluster.check_images(manifest["runner_next"], settings)
-    regions.publish(settings, expected, cluster)
+    regions.publish(settings, expected, cluster, trial=request.get("region_trial"))
     result = {"config_version": version, "sha256": manifests.digest(regions.canonical(settings).encode())}
     if bootstrap:
         result["pending_initial_consumers"] = ["api", "autoscaler"]
@@ -290,7 +290,8 @@ def run(request, manifest, stacks):
     if request["component"] == "migrate":
         if action == "rollback":
             raise ValueError("schema changes are forward-only")
-        sql = migrate.script(manifest, gke["environment"], gke["region"])
+        sql = migrate.script(manifest, gke["environment"], gke["region"],
+                             replay_only=request.get("replay_only") is True)
         if action == "preview":
             return {"migrations": manifest["migrations"]}
         return {"migrations": migrate.apply(sql, stacks["alloydb"], manifest["migrations"])}

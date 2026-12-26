@@ -47,13 +47,24 @@ def runner(request, work, path, client, manifest):
     if action == "mock-smoke":
         return smoke.rehearse(client, work, request, old, manifest)
     from infra import isolation
+    if "interrupt_after_withdrawal" in request and not isolation.personal():
+        raise ValueError("mock interruption requires the Mac rehearsal")
     if isolation.personal():
         from release import rollout
         path = work / "rollout.json"
         config = rollout.rollout_options(json.loads(MSTAGE.read_bytes()), "ultra") if not path.exists() else {}
         job = rollout.Rollout(client, path, rollout.rollout_target(old, old_hash),
                               rollout.rollout_target(manifest, request["sha256"]), config)
-        job.run(action)
+        stop = None
+        if "interrupt_after_withdrawal" in request:
+            hosts = request["interrupt_after_withdrawal"]
+            rollout.validate_interruption(request, dict(hosts=hosts,
+                previous_digest=job.old["runner"]["binary_digest"], binary_digest=job.new["runner"]["binary_digest"]))
+            if (not rollout.mock_pair(client.env, job.old, job.new) or client.discover() != hosts
+                    or request["release_id"] != client.release_id):
+                raise ValueError("interruption scope changed")
+            stop = request["request_id"], hosts
+        job.run(action, interruption=stop)
         return dict(record="rollout.json", after=client.scaler("status"))
     command = [sys.executable, "-B", str(candidate.APPS / "deploy/release/rollout.py"),
                "--env", client.env, "--project", client.project, "--region", client.region,
