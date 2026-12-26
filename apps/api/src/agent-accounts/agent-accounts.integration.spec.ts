@@ -120,7 +120,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
   let service: AgentAccountsService
   const org = randomUUID()
   const ana: Person = { organizationId: org, userId: 'ana' }
-  const ben: Person = { organizationId: org, userId: 'ben' }
+  const ben: Person = { organizationId: randomUUID(), userId: 'ben' }
   const key = randomBytes(32).toString('base64')
 
   /** One API instance. */
@@ -164,7 +164,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
     }).initialize()
     await db.query(`CREATE SCHEMA "${schema}"`)
     await db.query('CREATE TABLE organization (id uuid PRIMARY KEY)')
-    await db.query('INSERT INTO organization VALUES ($1)', [org])
+    await db.query('INSERT INTO organization VALUES ($1), ($2)', [org, ben.organizationId])
     await db.query('CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar)')
     const runner = db.createQueryRunner()
     await new AddAgentAccounts1798203600000().up(runner)
@@ -179,7 +179,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
   })
   beforeEach(async () => {
     await db.query('TRUNCATE agent_account, agent_account_attempt, organization_user')
-    await db.query(`INSERT INTO organization_user VALUES ($1, 'ana'), ($1, 'ben')`, [org])
+    await db.query(`INSERT INTO organization_user VALUES ($1, 'ana'), ($2, 'ben')`, [org, ben.organizationId])
     Object.assign(openai, {
       requests: [],
       scope: 'openid chatgpt.tokens.use.direct',
@@ -218,7 +218,10 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
 
   it('completes a sign-in once, in time, and only for the person who started it', async () => {
     const answer = openai.approve(await service.startSignIn(ana))
-    await expect(service.completeSignIn(ben, answer)).rejects.toMatchObject(refused)
+    // Someone who took Ana's place in the same organization, and Ana herself in another one.
+    await db.query(`UPDATE organization_user SET "userId" = 'eve' WHERE "userId" = 'ana'`)
+    await expect(service.completeSignIn({ ...ana, userId: 'eve' }, answer)).rejects.toMatchObject(refused)
+    await db.query(`UPDATE organization_user SET "userId" = 'ana' WHERE "userId" = 'eve'`)
     await expect(service.completeSignIn({ ...ana, organizationId: randomUUID() }, answer)).rejects.toMatchObject(
       refused,
     )
@@ -405,9 +408,53 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
 
   it('cannot be used by copying the row to another person', async () => {
     await signIn()
-    await db.query(`INSERT INTO agent_account SELECT org_id, 'ben', provider, credential, status FROM agent_account`)
+    await db.query(`INSERT INTO agent_account SELECT $1, 'ben', provider, credential, status FROM agent_account`, [
+      ben.organizationId,
+    ])
     await expect(service.credential(ben, 'chatgpt')).rejects.toBeInstanceOf(AccountNotConnected)
     expect(await chatgpt(ben)).toMatchObject({ status: 'expired' })
+  })
+
+  describe('in an organization with other members', () => {
+    const message = 'A ChatGPT plan works only in an organization where you are the only member. Use an API key here.'
+    const join = () => db.query(`INSERT INTO organization_user VALUES ($1, 'carol')`, [org])
+    const leave = () => db.query(`DELETE FROM organization_user WHERE "userId" = 'carol'`)
+
+    it('does not start or finish a ChatGPT sign-in', async () => {
+      const answer = openai.approve(await service.startSignIn(ana))
+      await join()
+      await expect(service.startSignIn(ana)).rejects.toMatchObject({ status: 409, message })
+      await expect(service.completeSignIn(ana, answer)).rejects.toMatchObject({ status: 409, message })
+      expect(openai.requests).toEqual([])
+      expect(await chatgpt()).toEqual({ provider: 'chatgpt', status: 'unavailable', message, models: {} })
+    })
+
+    it('stops a connected plan at once, and gives it back when the others are gone', async () => {
+      await signIn()
+      await service.test(ana, 'chatgpt')
+      await expireSoon()
+      await join()
+      openai.requests = []
+      await expect(service.credential(ana, 'chatgpt')).rejects.toMatchObject({ status: 409, message })
+      await expect(service.test(ana, 'chatgpt')).rejects.toMatchObject({ status: 409, message })
+      // `connected_at` tells the page that there is something to remove.
+      expect(await chatgpt()).toMatchObject({ status: 'unavailable', message, connected_at: expect.any(String) })
+      expect(openai.requests).toEqual([])
+      await leave()
+      await service.test(ana, 'chatgpt')
+      expect(await chatgpt()).toMatchObject({ status: 'connected' })
+    })
+
+    it('still removes the plan, and still takes an API key', async () => {
+      await signIn()
+      await join()
+      openai.valid.add('sk-right')
+      await service.connectKey(ana, 'sk-right')
+      expect((await service.credential(ana, 'openai')).token).toBe('sk-right')
+      expect(await service.remove(ana, 'chatgpt')).toBe(true)
+      expect(openai.sent('/revoke', 'token')).toHaveLength(1)
+      expect((await service.credential(ana, 'openai')).token).toBe('sk-right')
+    })
   })
 
   describe('replacing the encryption key', () => {
