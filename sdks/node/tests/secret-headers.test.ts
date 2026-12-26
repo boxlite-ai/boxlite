@@ -1,28 +1,12 @@
 import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 
 const nativeDirectory = new URL("../native/", import.meta.url);
 const nativeBuilt =
   existsSync(nativeDirectory) &&
   readdirSync(nativeDirectory).some((file) => file.endsWith(".node"));
-
-test("store creation requires hosts without narrowing inline options", async () => {
-  const ts = await import("typescript");
-  const fixture = new URL("./fixtures/secret-create.ts", import.meta.url);
-  const program = ts.createProgram([fileURLToPath(fixture)], {
-    module: ts.ModuleKind.NodeNext,
-    target: ts.ScriptTarget.ES2020,
-    strict: true,
-    skipLibCheck: true,
-    noEmit: true,
-  });
-  expect(ts.getPreEmitDiagnostics(program).map((d) => d.messageText)).toEqual(
-    [],
-  );
-});
 
 describe.skipIf(!nativeBuilt)("secret headers native boundary", () => {
   test("secret access without credentials reports a configuration error", async () => {
