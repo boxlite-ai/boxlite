@@ -317,7 +317,8 @@ describeIfDatabase('RunnerDiskExpansionService (integration, real Postgres)', ()
       const runner = await saveRunner()
       await samples.save({ runnerId: runner.id, bucketAt: new Date(), capacityGiB: 200, usedGiB: 123 })
       await dataSource.transaction(async (manager) => {
-        const connection = manager.queryRunner!
+        const connection = manager.queryRunner
+        if (!connection) throw new Error('Expected a query runner for the migration transaction')
         await migration.down(connection)
         await migration.up(connection)
         expect(await manager.findOneByOrFail(Runner, { id: runner.id })).toMatchObject({ diskMetricsAt: null })
@@ -601,10 +602,10 @@ describeIfDatabase('RunnerDiskExpansionService (integration, real Postgres)', ()
       60_000,
     )
 
-    it.each([
+    it.each<[number, number, string]>([
       [195.8027, 103, 'the #3882 replay'],
       [200, 161, 'a single small crossing'],
-    ] as const)('holds at %d GiB with %d used during %s', async (diskGiB, currentAllocatedDiskGiB, _case) => {
+    ])('holds at %d GiB with %d used during %s', async (diskGiB, currentAllocatedDiskGiB) => {
       resizeDisk.mockClear()
       const runner = await thirstyRunner({ diskGiB, currentAllocatedDiskGiB })
       await samples.save({

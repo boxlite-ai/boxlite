@@ -755,7 +755,8 @@ describe('RunnerDiskExpansionService round', () => {
       const { service, dataSource, samplesRepository, gcpDiskClient } = makeService(opts)
       await service.evaluateAndConfirm()
       expect(samplesRepository.find).not.toHaveBeenCalled()
-      const parameters = jest.mocked(dataSource.query).mock.calls[0][1]!
+      const parameters = jest.mocked(dataSource.query).mock.calls[0]?.[1]
+      if (!parameters) throw new Error('Expected query parameters for the disk usage sample')
       expect(JSON.parse(parameters[4])).toMatchObject([{ usedGiB: 190, capacityGiB: 200 }])
       expect(gcpDiskClient.resizeDisk).not.toHaveBeenCalled()
     },
