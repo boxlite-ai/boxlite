@@ -42,6 +42,22 @@ impl Inventory {
     }
 }
 
+// Removing NEG membership changes routing, not VM, reservation, IP or disk
+// allocation. Only identify this operation on its own zonal resource.
+fn endpoint_detach(project: &str, op: &Value) -> bool {
+    let (Some(zone), Some(target)) = (op["zone"].as_str(), op["targetLink"].as_str()) else {
+        return false;
+    };
+    let prefix = format!("https://www.googleapis.com/compute/v1/projects/{project}/zones/");
+    op["operationType"] == "DetachNetworkEndpoints"
+        && op["status"] == "RUNNING"
+        && zone.strip_prefix(&prefix).is_some_and(name)
+        && target
+            .strip_prefix(zone)
+            .and_then(|path| path.strip_prefix("/networkEndpointGroups/"))
+            .is_some_and(name)
+}
+
 impl Cloud {
     // Empty zones are explicit NO_RESULTS_ON_PAGE scopes. Retain only the
     // fields required to compute totals across pages and zones.
@@ -100,10 +116,11 @@ impl Cloud {
     pub(super) async fn require_idle_project(&self) -> Result<()> {
         // A pending bulk operation need not expose its total shape. Wait for
         // a settled inventory rather than treating it as one instance.
-        if !self
+        if self
             .aggregated("operations", "status != DONE")
             .await?
-            .is_empty()
+            .iter()
+            .any(|op| !self.config.is_mock_pool() || !endpoint_detach(&self.config.project, op))
         {
             return Err("project has unresolved compute operations".into());
         }

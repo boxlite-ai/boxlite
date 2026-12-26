@@ -198,6 +198,36 @@ async fn sparse_reconciliation_fails_closed_on_unknown_project_state() {
 }
 
 #[tokio::test]
+async fn only_unambiguous_endpoint_detaches_can_coexist_with_quota_sampling() {
+    let zone = "https://www.googleapis.com/compute/v1/projects/example-ultra/zones/us-east5-a";
+    let detach = json!({"status":"RUNNING","operationType":"DetachNetworkEndpoints",
+        "zone":zone,"targetLink":format!("{zone}/networkEndpointGroups/test")});
+    for (ops, allowed) in [
+        (json!([detach]), true),
+        (
+            json!([detach, {"operationType":"bulkInsert","status":"RUNNING"}]),
+            false,
+        ),
+        (
+            json!([{"operationType":"DetachNetworkEndpoints","status":"RUNNING"}]),
+            false,
+        ),
+    ] {
+        let mut c = rehearsal();
+        let original = c.transport.mock.take().unwrap();
+        c.transport.mock = Some(Arc::new(move |method, path, query, body| {
+            if path.ends_with("aggregated/operations") {
+                return Ok(serde_json::to_vec(&json!({
+                    "items":{"zones/us-east5-a":{"operations":ops}}
+                }))?);
+            }
+            original(method, path, query, body)
+        }));
+        assert_eq!(c.capacity(NOW).await.is_ok(), allowed);
+    }
+}
+
+#[tokio::test]
 async fn new_operation_during_quota_collection_blocks_the_decision() {
     let mut c = rehearsal();
     let original = c.transport.mock.take().unwrap();
