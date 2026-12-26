@@ -48,6 +48,7 @@ type Client struct {
 	logger                 *slog.Logger
 	homeDir                string
 	kernelPath             string
+	nativeKernelPath       string
 	mu                     sync.RWMutex
 	boxes                  map[string]*boxlite.Box
 	uploadCancels          map[string]*uploadCancel
@@ -102,6 +103,7 @@ type ClientConfig struct {
 	HomeDir                      string
 	VMM                          string
 	KernelPath                   string
+	NativeKernelPath             string
 	ExperimentalFeatures         string
 	InsecureRegistries           []string
 	RegistryProxy                RegistryProxy
@@ -348,51 +350,98 @@ func parseVmm(raw string) (boxlite.Vmm, error) {
 	}
 }
 
+func validateKernelPath(envName, path string) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("%s must be absolute", envName)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", envName, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s must be a readable regular file", envName)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", envName, err)
+	}
+	file.Close()
+	return nil
+}
+
+func (c *Client) kernelPathForVmm(vmm boxlite.Vmm) string {
+	if vmm == boxlite.VmmNative {
+		return c.nativeKernelPath
+	}
+	return c.kernelPath
+}
+
+func buildRuntimeFeatures(raw, kernelPath, nativeKernelPath string) []string {
+	var features []string
+	if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		features = strings.Split(trimmed, ",")
+		for i := range features {
+			features[i] = strings.TrimSpace(features[i])
+		}
+	}
+	if (strings.TrimSpace(kernelPath) != "" || strings.TrimSpace(nativeKernelPath) != "") && !slices.Contains(features, "custom-kernel") {
+		features = append(features, "custom-kernel")
+	}
+	return features
+}
+
+func memoryCheckpointEnabled(goos, goarch string, vmm boxlite.Vmm, kernelPath string, hostCPU HostCPUIdentity) bool {
+	if vmm != boxlite.VmmNative && strings.TrimSpace(kernelPath) == "" {
+		return false
+	}
+	return memoryCheckpointAvailable(goos, goarch, hostCPU)
+}
+
 // NewClient creates a new BoxLite client backed by the BoxLite VM runtime.
 func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
+	logger := config.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	vmm, err := parseVmm(config.VMM)
 	if err != nil {
 		return nil, err
 	}
-	if vmm == boxlite.VmmNative && strings.TrimSpace(config.KernelPath) == "" {
-		return nil, fmt.Errorf("BOXLITE_VMM=native requires BOXLITE_KERNEL_PATH")
+	var kernelPath, nativeKernelPath string
+	if vmm == boxlite.VmmLibkrun && config.KernelPath != "" {
+		if err := validateKernelPath("BOXLITE_KERNEL_PATH", config.KernelPath); err != nil {
+			return nil, err
+		}
+		kernelPath = config.KernelPath
 	}
-	if config.KernelPath != "" {
-		if !filepath.IsAbs(config.KernelPath) {
-			return nil, fmt.Errorf("BOXLITE_KERNEL_PATH must be absolute")
+	if config.NativeKernelPath != "" {
+		if err := validateKernelPath("BOXLITE_NATIVE_KERNEL_PATH", config.NativeKernelPath); err != nil {
+			return nil, err
 		}
-		info, err := os.Stat(config.KernelPath)
-		if err != nil {
-			return nil, fmt.Errorf("stat BOXLITE_KERNEL_PATH: %w", err)
-		}
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("BOXLITE_KERNEL_PATH must be a readable regular file")
-		}
-		file, err := os.Open(config.KernelPath)
-		if err != nil {
-			return nil, fmt.Errorf("open BOXLITE_KERNEL_PATH: %w", err)
-		}
-		file.Close()
+		nativeKernelPath = config.NativeKernelPath
 	}
 	homeDir, err := resolveHomeDir(config.HomeDir)
 	if err != nil {
 		return nil, err
 	}
-	var features []string
-	if raw := strings.TrimSpace(config.ExperimentalFeatures); raw != "" {
-		features = strings.Split(raw, ",")
-		for i := range features {
-			features[i] = strings.TrimSpace(features[i])
+	if vmm == boxlite.VmmNative && strings.TrimSpace(config.KernelPath) != "" {
+		if strings.TrimSpace(config.NativeKernelPath) != "" {
+			logger.Info(
+				"Ignoring legacy BOXLITE_KERNEL_PATH for new native boxes; using BOXLITE_NATIVE_KERNEL_PATH instead (keeping custom-kernel runtime support enabled)",
+				"vmm", vmm,
+				"ignoredKernelPath", config.KernelPath,
+				"nativeKernelPath", config.NativeKernelPath,
+			)
+		} else {
+			logger.Info(
+				"Ignoring legacy BOXLITE_KERNEL_PATH for new native boxes; using embedded kernel (keeping custom-kernel runtime support enabled)",
+				"vmm", vmm,
+				"ignoredKernelPath", config.KernelPath,
+			)
 		}
 	}
-	if config.KernelPath != "" && !slices.Contains(features, "custom-kernel") {
-		features = append(features, "custom-kernel")
-	}
+	features := buildRuntimeFeatures(config.ExperimentalFeatures, config.KernelPath, config.NativeKernelPath)
 	opts := []boxlite.RuntimeOption{boxlite.WithHomeDir(homeDir), boxlite.WithExperimentalFeatures(features...)}
-	logger := config.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
 	warnOnPartialRegistryProxy(logger, config.RegistryProxy)
 
 	insecureRegistries := normalizeRegistryHosts(config.InsecureRegistries)
@@ -414,7 +463,8 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		runtime:             rt,
 		logger:              logger,
 		homeDir:             homeDir,
-		kernelPath:          config.KernelPath,
+		kernelPath:          kernelPath,
+		nativeKernelPath:    nativeKernelPath,
 		boxes:               make(map[string]*boxlite.Box),
 		pendingImageReports: make(map[string]PulledImage),
 		awsRegion:           config.AWSRegion,
@@ -504,11 +554,11 @@ func (c *Client) HostCPUIdentity() HostCPUIdentity {
 
 // MemoryCheckpointEnabled reports whether this runner supports cloud full memory
 // checkpoints: host OS/arch is linux/amd64, host CPU identity is valid, and
-// BOXLITE_KERNEL_PATH is configured (enabling custom-kernel runtime support and
-// providing the kernel file prerequisite), independent of BOXLITE_VMM.
+// either BOXLITE_VMM=native (which uses the embedded kernel or an optional
+// BOXLITE_NATIVE_KERNEL_PATH) or a libkrun runner has BOXLITE_KERNEL_PATH
+// configured.
 func (c *Client) MemoryCheckpointEnabled() bool {
-	return strings.TrimSpace(c.kernelPath) != "" &&
-		memoryCheckpointAvailable(runtime.GOOS, runtime.GOARCH, c.hostCPU)
+	return memoryCheckpointEnabled(runtime.GOOS, runtime.GOARCH, c.vmm, c.kernelPath, c.hostCPU)
 }
 
 // Create creates a new box (VM) from the given image and configuration.
@@ -809,11 +859,11 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 // GetOrCreate checks privileges and treats an omitted VMM as libkrun, so a
 // replay must pass the saved engine even if organization policy has changed.
 func (c *Client) getOrCreateBox(ctx context.Context, boxDto dto.CreateBoxDTO, replacementKey string, opts []boxlite.BoxOption) (*boxlite.Box, bool, error) {
-	vmm, kernelPath := c.vmm, c.kernelPath
+	vmm := c.vmm
 	if boxDto.NativeVmm {
-		// Organization-selected Native Boxes use the shim's embedded kernel.
-		vmm, kernelPath = boxlite.VmmNative, ""
+		vmm = boxlite.VmmNative
 	}
+	kernelPath := c.kernelPathForVmm(vmm)
 	nested := boxDto.NestedVirtualization
 	if replacementKey == "" {
 		info, err := c.runtime.GetInfo(ctx, boxDto.Id)

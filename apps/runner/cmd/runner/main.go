@@ -438,6 +438,7 @@ func buildBoxliteClientConfig(cfg *config.Config, logger *slog.Logger) blclient.
 		HomeDir:              cfg.BoxliteHomeDir,
 		VMM:                  cfg.BoxliteVMM,
 		KernelPath:           cfg.KernelPath,
+		NativeKernelPath:     cfg.NativeKernelPath,
 		ExperimentalFeatures: cfg.ExperimentalFeatures,
 		InsecureRegistries:   insecureRegs,
 		RegistryProxy: blclient.RegistryProxy{
