@@ -147,7 +147,7 @@ child vCPU to `KVM_EXIT_HLT`, boot the pinned Linux kernel with two child vCPUs
 restore a jailed V5 checkpoint on cgroup v2, and export/restore an active L2
 guest.
 
-## Application-Level Snapshot Fast Create
+## Application-level snapshot fast create
 
 On Linux x86_64 with the Native VMM, BoxLite supports an explicit-prepare,
 read-only-hit fast-create model. Callers explicitly pre-warm templates via

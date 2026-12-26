@@ -448,15 +448,18 @@ where
     Fut: std::future::Future<Output = BoxliteResult<T>> + Send + 'static,
 {
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let rollback = cleanup.runtime.begin_rollback();
     tokio::spawn(async move {
         let op_result = op(Arc::clone(&builder_box)).await;
         if let Err((_result, builder_box, cleanup)) = tx.send((op_result, builder_box, cleanup)) {
-            let _rollback = cleanup.runtime.begin_rollback();
+            let _rollback = rollback;
             if builder_box.state.read().status != crate::runtime::types::BoxStatus::Paused {
                 let _ = builder_box.stop().await;
             }
             drop(builder_box);
             drop(cleanup);
+        } else {
+            drop(rollback);
         }
     });
     rx.await.map_err(|_| {
@@ -539,8 +542,8 @@ where
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let rollback = cleanup.runtime.begin_rollback();
     tokio::spawn(async move {
-        let rollback = cleanup.runtime.begin_rollback();
         stop(Arc::clone(&builder_box)).await;
         drop(builder_box);
         let remove_rt = Arc::clone(&cleanup.runtime);
@@ -2078,5 +2081,94 @@ mod tests {
             verify_staged_boot_assets_match_expected(&boot_dir, kernel_sha, None)
                 .expect_err("unexpected initramfs digest must fail");
         assert!(matches!(unexpected_initrd, BoxliteError::Engine(_)));
+    }
+
+    #[tokio::test]
+    async fn drain_pending_rollbacks_waits_for_cancelled_builder_op_and_stop() {
+        use std::time::Duration;
+
+        let (rt, _dir) = make_runtime(None, ExperimentalFeatures::default());
+
+        // 1. run_guarded_builder_op registers rollback before spawning its task.
+        let op_bx = rt
+            .create_box_impl(BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:latest".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("create op builder box");
+        let op_box_id = op_bx.id().clone();
+        let op_cleanup = BuilderBoxCleanupGuard::new(Arc::clone(&rt), op_box_id.clone());
+        let (op_release_tx, op_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut op_fut = Box::pin(run_guarded_builder_op(
+            "test-op",
+            op_bx,
+            op_cleanup,
+            move |_bx| async move {
+                let _ = op_release_rx.await;
+                Ok(())
+            },
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut op_fut => panic!("builder op must wait on gate"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(op_fut);
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                crate::runtime::BoxliteRuntime::drain_pending_rollbacks(Some(5)),
+            )
+            .await
+            .is_err(),
+            "drain_pending_rollbacks must not return before cancelled builder op releases its rollback guard"
+        );
+        let _ = op_release_tx.send(());
+        crate::runtime::BoxliteRuntime::drain_pending_rollbacks(Some(5))
+            .await
+            .expect("drain completes after builder op gate opens");
+        assert!(rt.box_manager.box_by_id(&op_box_id).unwrap().is_none());
+
+        // 2. run_guarded_builder_stop registers rollback before spawning its task.
+        let stop_bx = rt
+            .create_box_impl(BoxOptions {
+                rootfs: RootfsSpec::Image("alpine:latest".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("create stop builder box");
+        let stop_box_id = stop_bx.id().clone();
+        let stop_cleanup = BuilderBoxCleanupGuard::new(Arc::clone(&rt), stop_box_id.clone());
+        let (stop_release_tx, stop_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut stop_fut = Box::pin(run_guarded_builder_stop(
+            stop_bx,
+            stop_cleanup,
+            move |_bx| async move {
+                let _ = stop_release_rx.await;
+            },
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut stop_fut => panic!("builder stop must wait on gate"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(stop_fut);
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                crate::runtime::BoxliteRuntime::drain_pending_rollbacks(Some(5)),
+            )
+            .await
+            .is_err(),
+            "drain_pending_rollbacks must not return before cancelled builder stop releases its rollback guard"
+        );
+        let _ = stop_release_tx.send(());
+        crate::runtime::BoxliteRuntime::drain_pending_rollbacks(Some(5))
+            .await
+            .expect("drain completes after builder stop gate opens");
+        assert!(rt.box_manager.box_by_id(&stop_box_id).unwrap().is_none());
     }
 }

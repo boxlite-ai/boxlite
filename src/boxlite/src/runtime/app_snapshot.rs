@@ -267,7 +267,14 @@ impl AppSnapshotConfig {
     /// Reject the effective template root directory when it overlaps
     /// `layout.temp_dir()` or `layout.boxes_dir()`, whether configured
     /// explicitly or resolved from the default `<home_dir>/app-snapshots`.
+    ///
+    /// Skips layout validation when application snapshots are disabled and no
+    /// explicit directory is configured so unrelated homes with a pre-existing
+    /// `<home_dir>/app-snapshots` path are unaffected.
     pub fn validate_against_layout(&self, layout: &FilesystemLayout) -> BoxliteResult<()> {
+        if !self.enabled && self.dir.is_none() {
+            return Ok(());
+        }
         let dir = self.template_root(layout);
         let normalized_dir = normalize_path(&dir);
         for (label, forbidden) in [
@@ -1125,5 +1132,62 @@ mod tests {
         };
         assert!(result.reused);
         assert_eq!(result.image, "alpine:latest");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_init_skips_layout_validation_only_when_disabled_and_default_dir() {
+        use crate::runtime::options::BoxliteOptions;
+        use crate::runtime::rt_impl::RuntimeImpl;
+
+        let make_home = || {
+            let temp = TempDir::new().unwrap();
+            let home = temp.path().join("home");
+            let layout = FilesystemLayout::new(home.clone(), FsLayoutConfig::without_bind_mount());
+            std::fs::create_dir_all(layout.temp_dir()).unwrap();
+            std::os::unix::fs::symlink(layout.temp_dir(), layout.app_snapshots_dir()).unwrap();
+            (temp, home, layout)
+        };
+
+        let (_t1, home1, _layout1) = make_home();
+        let disabled_default = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home1,
+            app_snapshots: Some(AppSnapshotConfig {
+                enabled: false,
+                dir: None,
+                profiles: Vec::new(),
+            }),
+            ..Default::default()
+        });
+        assert!(
+            disabled_default.is_ok(),
+            "disabled default app_snapshots must allow conflicting <home>/app-snapshots symlink"
+        );
+
+        let (_t2, home2, _layout2) = make_home();
+        let enabled_default = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home2,
+            app_snapshots: Some(enabled_config(vec![default_profile("alpine:latest")])),
+            ..Default::default()
+        });
+        assert!(
+            matches!(enabled_default, Err(BoxliteError::Config(_))),
+            "enabled app_snapshots must still reject conflicting <home>/app-snapshots symlink"
+        );
+
+        let (_t3, home3, layout3) = make_home();
+        let disabled_explicit = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home3,
+            app_snapshots: Some(AppSnapshotConfig {
+                enabled: false,
+                dir: Some(layout3.temp_dir().join("sub")),
+                profiles: Vec::new(),
+            }),
+            ..Default::default()
+        });
+        assert!(
+            matches!(disabled_explicit, Err(BoxliteError::Config(_))),
+            "explicit app_snapshots.dir must still reject layout overlap even when disabled"
+        );
     }
 }

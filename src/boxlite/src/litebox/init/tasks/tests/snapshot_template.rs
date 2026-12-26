@@ -1767,3 +1767,21 @@ fn validate_app_template_dir_rejects_non_private_dirs_and_invalid_container_id()
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn copy_file_create_new_refuses_existing_symlink() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let src = dir.path().join("src");
+    let target = dir.path().join("target");
+    let dst = dir.path().join("dst");
+
+    fs::write(&src, b"new-payload").unwrap();
+    fs::write(&target, b"original-target").unwrap();
+    std::os::unix::fs::symlink(&target, &dst).unwrap();
+
+    let err = copy_file_create_new(&src, &dst).expect_err("must refuse overwriting symlink");
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&target).unwrap(), b"original-target");
+    assert!(fs::symlink_metadata(&dst).unwrap().file_type().is_symlink());
+}
