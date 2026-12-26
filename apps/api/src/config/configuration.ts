@@ -488,6 +488,10 @@ function boundedNumber(
  * whose side effect is reading the process environment.
  */
 export function runnerDiskConfig(env: NodeJS.ProcessEnv = process.env) {
+  const dryRun = env.RUNNER_DISK_EXPANSION_DRY_RUN?.trim().toLowerCase()
+  if (dryRun && dryRun !== 'true' && dryRun !== 'false') {
+    throw new Error('RUNNER_DISK_EXPANSION_DRY_RUN must be true or false')
+  }
   return {
     // Hard disk admission for runner selection; see RunnerService.findAvailableRunners.
     overcommitRatio: boundedNumber(
@@ -512,6 +516,7 @@ export function runnerDiskConfig(env: NodeJS.ProcessEnv = process.env) {
       // Master switch. Off stops the controller and sampling.
       // Existing disk_expand_exhausted marks are not lifted while off.
       enabled: env.RUNNER_DISK_EXPANSION_ENABLED?.trim().toLowerCase() !== 'false',
+      dryRun: dryRun === 'true',
       // Expansion ceiling. Unset resolves at evaluation time to the admission
       // expand limit, then to a per-runner default of twice the disk's
       // baseline size — the size at its first expansion attempt, fixed across

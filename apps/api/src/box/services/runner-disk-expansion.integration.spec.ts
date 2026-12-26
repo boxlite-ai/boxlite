@@ -547,19 +547,18 @@ describeIfDatabase('RunnerDiskExpansionService (integration, real Postgres)', ()
             disk = await command(`grow ${size}`)
             return { operation: `grow-${size}` }
           })
-          const controller = makeService(
-            { headroomFloorGiB: 1 },
-            {
-              resizeDisk: grow,
-              getDisk: async () => ({ sizeGb: String(disk.device) }),
-              getZoneOperation: async () => ({ status: 'DONE' }),
-            },
-          )
-          async function round(action?: string) {
+          const client: GcpDiskClientLike = {
+            resizeDisk: grow,
+            getDisk: jest.fn(async () => ({ sizeGb: String(disk.device) })),
+            getZoneOperation: async () => ({ status: 'DONE' }),
+          }
+          const controller = makeService({ headroomFloorGiB: 1 }, client)
+          const preview = makeService({ headroomFloorGiB: 1, dryRun: true }, client)
+          async function round(action?: string, evaluator = controller) {
             if (action) disk = await command(action)
             at(Date.now() + 60_000)
             await report(runner, disk.used, disk.capacity)
-            await controller.evaluateAndConfirm()
+            await evaluator.evaluateAndConfirm()
           }
           await round('fill 1100')
           await round('release')
@@ -568,6 +567,11 @@ describeIfDatabase('RunnerDiskExpansionService (integration, real Postgres)', ()
           await round('fill 1100')
           for (let i = 0; i < 3; i++) await round()
           expect(grow).not.toHaveBeenCalled()
+          await round(undefined, preview)
+          expect(client.getDisk).toHaveBeenCalledWith(ref)
+          expect(grow).not.toHaveBeenCalled()
+          expect(disk.device).toBe(2)
+          expect(await expansions.countBy({ runnerId: runner.id })).toBe(0)
           await round()
           expect(grow).toHaveBeenCalledWith(ref, 3)
           expect(disk.device).toBe(3)

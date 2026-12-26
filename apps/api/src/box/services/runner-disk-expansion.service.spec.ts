@@ -302,6 +302,58 @@ describe('runner disk expansion decision logs', () => {
     jest.useRealTimers()
   })
 
+  it('previews the same capacity and performance request without writing an attempt or resizing', async () => {
+    const log = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => {})
+    const diskSnapshot = { sizeGb: '200', provisionedIops: '3600', provisionedThroughput: '240' }
+    const live = makeService({ diskSnapshot })
+    const preview = makeService({ diskSnapshot, expansion: { dryRun: true } })
+    await live.service.evaluateAndConfirm()
+    await preview.service.evaluateAndConfirm()
+
+    expect(live.gcpDiskClient.resizeDisk).toHaveBeenCalledWith(ref, 250, { iops: '4500', throughput: '300' })
+    expect(preview.gcpDiskClient.getDisk).toHaveBeenCalledWith(ref)
+    expect(preview.gcpDiskClient.resizeDisk).not.toHaveBeenCalled()
+    expect(preview.expansions.insert).not.toHaveBeenCalled()
+    expect(preview.expansions.update).not.toHaveBeenCalled()
+    expect(preview.dataSource.query).toHaveBeenCalledTimes(1)
+    expect(log).toHaveBeenCalledTimes(2)
+    const [message, attributes] = log.mock.calls[0]
+    expect(attributes).not.toHaveProperty(['disk.dry_run'])
+    expect(log.mock.calls[1][0]).toBe(`[DRYRUN] ${message}`)
+    expect(log.mock.calls[1][1]).toEqual({ ...attributes, 'disk.dry_run': true, 'disk.operation': 'DRYRUN' })
+  })
+
+  it('marks the performance fallback and still previews a size-only request on a failed read', async () => {
+    const log = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => {})
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => {})
+    const { service, gcpDiskClient, expansions } = makeService({
+      expansion: { dryRun: true },
+      getDiskError: new Error('read failed'),
+    })
+    await service.evaluateAndConfirm()
+    expect(warn.mock.calls[0][1]).toMatchObject({ 'disk.dry_run': true, 'disk.expansion_result': 'perf_read_failed' })
+    expect(log.mock.calls[0][1]).toMatchObject({
+      'disk.dry_run': true,
+      'disk.expansion_result': 'requested',
+      'disk.to_gib': 250,
+    })
+    expect(gcpDiskClient.resizeDisk).not.toHaveBeenCalled()
+    expect(expansions.insert).not.toHaveBeenCalled()
+  })
+
+  it('limits previews per round without sending any PATCHes', async () => {
+    const log = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => {})
+    const { service, gcpDiskClient } = makeService({
+      readyRunners: Array.from({ length: MAX_PATCHES_PER_ROUND + 1 }, (_, i) => gcpRunner({ id: `runner-${i}` })),
+      hasRecentPerformance: true,
+      expansion: { dryRun: true },
+    })
+    await service.evaluateAndConfirm()
+    expect(log).toHaveBeenCalledTimes(MAX_PATCHES_PER_ROUND)
+    expect(gcpDiskClient.getDisk).not.toHaveBeenCalled()
+    expect(gcpDiskClient.resizeDisk).not.toHaveBeenCalled()
+  })
+
   it.each([
     ['requested', undefined],
     ['not_accepted', new Error('rejected')],
@@ -430,8 +482,8 @@ describe('runner disk expansion decision logs', () => {
 })
 
 describe('RunnerDiskExpansionService round', () => {
-  it('stays dormant while disabled', async () => {
-    const { service, expansions, redisLockProvider } = makeService({ expansion: { enabled: false } })
+  it.each([false, true])('stays dormant while disabled, dryRun=%s', async (dryRun) => {
+    const { service, expansions, redisLockProvider } = makeService({ expansion: { enabled: false, dryRun } })
 
     await service.evaluateAndConfirm()
 
@@ -828,12 +880,13 @@ describe('RunnerDiskExpansionService round', () => {
         confirmedAt: null,
       }) as RunnerDiskExpansion
 
-    it('confirms once the runner reports the new filesystem size', async () => {
+    it.each([false, true])('confirms real requests after filesystem growth, dryRun=%s', async (dryRun) => {
       // 0.979 sits between the 0.975 tolerance and 1.0 — the measured ext4
       // overhead zone. A confirmation that only passed on exact equality
       // would flag every real resize as unconfirmed.
       const runner = gcpRunner({ diskGiB: 250 * 0.979 })
       const { service, expansions } = makeService({
+        expansion: { dryRun },
         readyRunners: [runner],
         pendingExpansions: [pendingRow()],
         zoneOperation: { status: 'DONE' },

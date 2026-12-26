@@ -304,25 +304,16 @@ const systemImagesFrom = (environment: Environment): Record<string, string> => {
   }
 }
 
-/**
- * The online disk-expansion switch and its cap, delivered only when the stage
- * set them.
- *
- * A key absent from the container's environment is the API's own default: the
- * switch off and the cap unset, which is exactly the behavior of every stage
- * before this mechanism existed. Delivering `false` unconditionally would
- * read the same but say more than the stage did — and the cap's absence is
- * load-bearing, because the controller skips uncapped runners loudly rather
- * than silently growing disks to wherever the default lands. A value that is
- * neither true nor false is refused here rather than left for the API to read
- * as off, which is how a typo'd switch would stay closed forever.
- */
+/** Leave defaults to the API. Reject misspelled booleans before they can allow a real resize. */
 const runnerDiskExpansionFrom = (environment: Environment): Record<string, string> => {
   const enabled = optional(environment, 'RUNNER_DISK_EXPANSION_ENABLED')
+  const dryRun = optional(environment, 'RUNNER_DISK_EXPANSION_DRY_RUN')
   const cap = optional(environment, 'RUNNER_DISK_EXPANSION_CAP_GIB')
   if (enabled !== null) flag(environment, 'RUNNER_DISK_EXPANSION_ENABLED')
+  if (dryRun !== null) flag(environment, 'RUNNER_DISK_EXPANSION_DRY_RUN')
   return {
     ...(enabled ? { RUNNER_DISK_EXPANSION_ENABLED: enabled } : {}),
+    ...(dryRun ? { RUNNER_DISK_EXPANSION_DRY_RUN: dryRun } : {}),
     ...(cap ? { RUNNER_DISK_EXPANSION_CAP_GIB: cap } : {}),
   }
 }

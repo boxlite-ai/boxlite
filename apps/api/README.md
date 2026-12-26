@@ -1364,6 +1364,22 @@ reading history. The round ends after 20 resize requests. Runners beyond that
 limit miss a sample, so their next evaluation starts a new sequence. A fresh
 critical reading can still trigger immediately.
 
+### Preview resize requests
+
+Set `RUNNER_DISK_EXPANSION_DRY_RUN=true` on every API instance that can run
+the job. It defaults to `false`. An older instance or one without the setting
+can still resize disks. `RUNNER_DISK_EXPANSION_ENABLED=false` stops the whole job.
+
+Previews keep sampling, scheduling checks, confirmation of existing requests
+and read-only performance planning. Even a critical decision only logs the
+request. It creates no pending row, sends no resize and consumes no budget or
+cooldown. Repeated previews can fill all 20 slots each minute, leaving later
+runners unevaluated.
+
+The same `requested` log carries `[DRYRUN]`, `disk.dry_run=true` and
+`disk.operation=DRYRUN` in place of a cloud operation name. Exclude
+`disk.dry_run=true` when counting actual requests.
+
 ### Test the controller with a mounted Linux loop device
 
 Use a disposable Docker host with loop support and a trusted image containing

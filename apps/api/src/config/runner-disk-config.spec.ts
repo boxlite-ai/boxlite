@@ -13,6 +13,7 @@ describe('runnerDiskConfig', () => {
     // explicit false disables sampling, marks and GCP calls.
     expect(config.expansion).toEqual({
       enabled: true,
+      dryRun: false,
       capGiB: undefined,
       triggerPercentage: 20,
       headroomFloorGiB: 20,
@@ -54,6 +55,18 @@ describe('runnerDiskConfig', () => {
     })
   })
 
+  it.each([
+    ['true', true],
+    [' True ', true],
+    ['false', false],
+    ['', false],
+  ] as const)('reads RUNNER_DISK_EXPANSION_DRY_RUN=%s independently of the master switch', (value, dryRun) => {
+    expect(runnerDiskConfig({ RUNNER_DISK_EXPANSION_DRY_RUN: value }).expansion).toMatchObject({
+      enabled: true,
+      dryRun,
+    })
+  })
+
   // Each of these parses to a value that silently changes admission or the
   // expansion water level: NaN or 0 rejects every runner, a truncated limit
   // admits almost nothing, a negative floor lets usage pass 100%, and a zero
@@ -69,6 +82,7 @@ describe('runnerDiskConfig', () => {
     ['RUNNER_DISK_MIN_FREE_PERCENTAGE', '-10'],
     ['RUNNER_DISK_MIN_FREE_PERCENTAGE', '100'],
     ['RUNNER_DISK_EXPANSION_CAP_GIB', '4096.5'],
+    ['RUNNER_DISK_EXPANSION_DRY_RUN', 'treu'],
     ['RUNNER_DISK_EXPANSION_TRIGGER_PERCENT', '0'],
     ['RUNNER_DISK_EXPANSION_STEP_PERCENT', '150'],
     ['RUNNER_DISK_EXPANSION_SAFETY_FACTOR', '0'],

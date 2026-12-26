@@ -47,7 +47,7 @@ export { CONFIRM_TOLERANCE_RATIO, deviceReachedGiB } from './runner-disk-expansi
 /** Fixed behaviors, deliberately not configurable (misconfiguration surface). */
 /** How long a GCP throttle rejection (RESOURCE_EXHAUSTED) keeps the runner out of new attempts. */
 export const RATE_LIMIT_COOLDOWN_MS = 30 * 60 * 1000
-/** Per round, cap on runners actually sent to GCP; the rest wait for the next round. */
+/** Per round, cap on real or previewed requests; the rest wait for the next round. */
 export const MAX_PATCHES_PER_ROUND = 20
 
 /** Relative cap default multiplier: one default-ceiling generation per 100% growth. */
@@ -461,10 +461,10 @@ export class RunnerDiskExpansionService {
     this.gaugeValues.missingRef = ready.filter((r) => !isDiskCapacityExpandable(r.dataDiskRef)).length
     this.gaugeValues.uncapped = 0
 
-    let patchesThisRound = 0
+    let requestsThisRound = 0
     for (const runner of ready) {
       signal.throwIfAborted()
-      if (patchesThisRound >= MAX_PATCHES_PER_ROUND) {
+      if (requestsThisRound >= MAX_PATCHES_PER_ROUND) {
         break
       }
       const dataDiskRef = runner.dataDiskRef
@@ -472,14 +472,14 @@ export class RunnerDiskExpansionService {
         continue
       }
       try {
-        const patched = await this.evaluateRunner(runner, {
+        const requested = await this.evaluateRunner(runner, {
           expansion,
           expandLimitGiB,
           policy,
           now,
           dataDiskRef,
         })
-        patchesThisRound += patched ? 1 : 0
+        requestsThisRound += requested ? 1 : 0
       } catch (e) {
         this.logger.error(`Error evaluating data-disk expansion for runner ${runner.id}`, e)
       }
@@ -560,7 +560,7 @@ export class RunnerDiskExpansionService {
     }
     if (decision.action === 'hold') return false
 
-    await this.initiate(runner, dataDiskRef, decision.toGiB, now, {
+    await this.initiate(runner, dataDiskRef, decision.toGiB, now, expansion.dryRun, {
       'disk.used_gib': current.usedGiB,
       'disk.free_gib': current.capacityGiB - current.usedGiB,
       'disk.usage_percent': runner.currentDiskUsagePercentage,
@@ -650,8 +650,16 @@ export class RunnerDiskExpansionService {
     ref: RunnerDataDiskRef,
     toGiB: number,
     now: Date,
+    dryRun: boolean,
     decision: Record<string, string | number>,
   ): Promise<void> {
+    // A preview must never own a pending slot or start a cooldown.
+    if (dryRun) {
+      const performance = await this.resolvePerformanceFields(runner, ref, toGiB, now, dryRun)
+      this.logRequest(runner, ref, toGiB, decision, performance.attributes, null)
+      return
+    }
+
     // The intent row lands before the cloud call. It is what keeps a later
     // round from re-requesting this resize while one is in flight (the
     // pending gate reads it), and it separates persistence failures from
@@ -677,7 +685,7 @@ export class RunnerDiskExpansionService {
     // runners pay the disk read. A read failure degrades to size-only here —
     // it must never reach the resizeDisk catch, which would misclassify it
     // as a cloud rejection and drop the capacity PATCH the design protects.
-    const performance = await this.resolvePerformanceFields(runner, ref, toGiB, now)
+    const performance = await this.resolvePerformanceFields(runner, ref, toGiB, now, dryRun)
     let operation: string
     try {
       ;({ operation } = performance?.fields
@@ -723,14 +731,26 @@ export class RunnerDiskExpansionService {
       operation,
       ...(performance?.fields && { performanceUpdated: true }),
     })
-    this.logger.log(`Runner ${runner.id} data disk expansion requested`, {
-      ...expansionLogBase(runner, ref),
-      'disk.operation': operation,
+    this.logRequest(runner, ref, toGiB, decision, performance.attributes, operation)
+  }
+
+  private logRequest(
+    runner: Runner,
+    ref: RunnerDataDiskRef,
+    toGiB: number,
+    decision: Record<string, string | number>,
+    performance: Record<string, string | number>,
+    operation: string | null,
+  ): void {
+    const dryRun = operation === null
+    this.logger.log(`${dryRun ? '[DRYRUN] ' : ''}Runner ${runner.id} data disk expansion requested`, {
+      ...expansionLogBase(runner, ref, dryRun),
+      'disk.operation': operation ?? 'DRYRUN',
       'disk.from_gib': runner.diskGiB,
       'disk.to_gib': toGiB,
       'disk.expansion_result': 'requested',
       ...decision,
-      ...performance?.attributes,
+      ...performance,
     })
   }
 
@@ -752,6 +772,7 @@ export class RunnerDiskExpansionService {
     ref: RunnerDataDiskRef,
     toGiB: number,
     now: Date,
+    dryRun: boolean,
   ): Promise<{ fields: GcpDiskPerformanceFields | undefined; attributes: Record<string, string | number> }> {
     const cooldownStart = new Date(now.getTime() - PERFORMANCE_COOLDOWN_MS)
     let perfCooldownActive = false
@@ -766,7 +787,7 @@ export class RunnerDiskExpansionService {
       this.logger.warn(
         `Runner ${runner.id} performance cooldown gate query failed, expanding size only: ${errorMessage(e)}`,
         {
-          ...expansionLogBase(runner, ref),
+          ...expansionLogBase(runner, ref, dryRun),
           'disk.expansion_result': 'perf_gate_query_failed',
         },
       )
@@ -783,7 +804,7 @@ export class RunnerDiskExpansionService {
       disk = await raceDeadline(this.gcpDiskClient.getDisk(ref))
     } catch (e) {
       this.logger.warn(`Runner ${runner.id} disk read failed, expanding size only: ${errorMessage(e)}`, {
-        ...expansionLogBase(runner, ref),
+        ...expansionLogBase(runner, ref, dryRun),
         'disk.expansion_result': 'perf_read_failed',
       })
       return { fields: undefined, attributes: {} }
@@ -795,19 +816,21 @@ export class RunnerDiskExpansionService {
       // appears, and a silent size-only would be indistinguishable from the
       // cooldown window in the requested logs.
       this.logger.warn(`Runner ${runner.id} disk snapshot lacks provisioned performance values, expanding size only`, {
-        ...expansionLogBase(runner, ref),
+        ...expansionLogBase(runner, ref, dryRun),
         'disk.expansion_result': 'perf_baseline_missing',
         'disk.perf_baseline_size_gib': String(disk.sizeGb ?? ''),
       })
       return { fields: undefined, attributes: {} }
     }
 
-    for (const field of target.ceilingFields) {
-      perfCeilingCounter().add(1, { field })
+    if (!dryRun) {
+      for (const field of target.ceilingFields) {
+        perfCeilingCounter().add(1, { field })
+      }
     }
     if (target.ceilingHit) {
       this.logger.warn(`Runner ${runner.id} data-disk performance target clipped to the per-disk ceiling`, {
-        ...expansionLogBase(runner, ref),
+        ...expansionLogBase(runner, ref, dryRun),
         'disk.expansion_result': 'perf_ceiling',
         'disk.perf_ceiling_fields': target.ceilingFields.join(','),
         'disk.perf_baseline_size_gib': String(disk.sizeGb ?? ''),
@@ -940,11 +963,13 @@ export class RunnerDiskExpansionService {
 function expansionLogBase(
   runner: Pick<Runner, 'id' | 'name'>,
   ref?: Pick<RunnerDataDiskRef, 'project' | 'zone' | 'diskName'> | null,
-): Record<string, string> {
+  dryRun = false,
+): Record<string, string | boolean> {
   return {
     'event.name': 'runner.disk_expansion',
     'runner.id': runner.id,
     'runner.name': runner.name,
+    ...(dryRun && { 'disk.dry_run': true }),
     ...(ref ? { 'disk.name': ref.diskName, 'disk.zone': ref.zone, 'disk.project': ref.project } : {}),
   }
 }
