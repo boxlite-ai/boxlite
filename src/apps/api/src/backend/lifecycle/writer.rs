@@ -1,10 +1,13 @@
 //! An admitted result outlives its HTTP waiter. Only database work holds a pool lease.
 use super::{
-    ApiError, Database, Event, Item, ReservationRef, RunnerResult, STALE, UNAVAILABLE, UNKNOWN,
-    Value, bigint, binding, receipt, verify_stored,
+    ApiError, Database, Event, Item, ReservationRef, STALE, UNAVAILABLE, UNKNOWN, Value, bigint,
+    binding, receipt, verify_stored,
 };
+use crate::store::operation::Operation;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use cp_contracts::dispatch::{ExecutionOutcome, ExecutionResult};
 use cp_database::BatchPolicy;
+use prost::Message;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, QueryBuilder, Row, postgres::PgRow};
@@ -26,7 +29,10 @@ const CLOSED: ApiError = ApiError::new(503, "commit_queue_closed");
 struct Creation {
     binding: ReservationRef,
     hash: String,
-    terminal: RunnerResult,
+    result_id: String,
+    state: String,
+    instance_id: Option<String>,
+    typed: bool,
     digest: String,
     proof: Vec<u8>,
     response: Value,
@@ -72,7 +78,10 @@ impl Creation {
             binding: r.clone(),
             hash: item.request_hash.clone(),
             run_epoch: bigint(terminal.run_epoch.unwrap_or_default())?,
-            terminal,
+            result_id: terminal.result_id,
+            state: terminal.kind,
+            instance_id: terminal.instance_id,
+            typed: false,
             digest: format!("{:x}", Sha256::digest(&event.result_bytes)),
             proof,
             response,
@@ -137,6 +146,53 @@ impl Writer {
 
     /// Limit time waiting for queue space. Once admitted, cancellation cannot cancel a commit.
     pub async fn persist(&self, item: &Item, event: &Event, body: &Value) -> Outcome {
+        self.enqueue(Creation::new(item, event, body)?).await
+    }
+
+    /// Preserve the exact typed evidence. Process UUIDs and journal epochs
+    /// have different lifetimes and are never converted to a host counter.
+    pub(crate) async fn record(
+        &self,
+        op: &Operation,
+        result: &ExecutionResult,
+        region: &str,
+    ) -> Outcome {
+        let t = op.target()?;
+        let raw = result.encode_to_vec();
+        let success = result.outcome() == ExecutionOutcome::Succeeded;
+        let binding = ReservationRef {
+            org_id: op.org.clone(),
+            operation_id: op.id.clone(),
+            box_id: op.box_id.clone(),
+            runner_id: t.runner.clone(),
+            attempt_no: op.attempt,
+            region_id: region.to_owned(),
+            hold_id: t.hold.clone(),
+            ledger_epoch: t.ledger,
+            stream_epoch: t.stream,
+            ..Default::default()
+        };
+        let proof = serde_json::to_vec(&json!({
+            "dispatch":STANDARD.encode(&raw),"body":op.body,"amount":op.amount,
+            "hold":t.hold,"stream":t.stream,"ledger":t.ledger,"process":t.process,
+        }))
+        .map_err(|_| UNKNOWN)?;
+        self.enqueue(Creation {
+            binding,
+            hash: op.hash.clone(),
+            result_id: result.result_id.clone(),
+            state: if success { "STARTED" } else { "FAILED" }.into(),
+            instance_id: success.then(|| result.instance_id.clone()),
+            typed: true,
+            digest: format!("{:x}", Sha256::digest(&raw)),
+            proof,
+            response: op.body.clone(),
+            run_epoch: bigint(result.run_epoch)?,
+        })
+        .await
+    }
+
+    async fn enqueue(&self, row: Creation) -> Outcome {
         let sender = self
             .ingress
             .lock()
@@ -147,7 +203,6 @@ impl Writer {
             .await
             .map_err(|_| BUSY)?
             .map_err(|_| CLOSED)?;
-        let row = Creation::new(item, event, body)?;
         let (reply, result) = oneshot::channel();
         drop(permit.send(Job { row, reply }));
         result.await.unwrap_or(Err(UNKNOWN))
@@ -185,7 +240,8 @@ pub(super) async fn readback(
     let rows=sqlx::query("SELECT org_id::text,operation_id,box_id,request_hash,attempt_no,creation_result_id,creation_result_hash,
         creation_response,runner_id::text,owner_version,box_version,instance_id,run_epoch,state,
         EXISTS(SELECT FROM box_lifecycle_intent i WHERE i.org_id=b.org_id AND i.box_id=b.box_id
-            AND i.target_version>b.box_version) AS superseded
+            AND (i.target_version>b.box_version OR
+                (i.precedes_creation AND i.target_version=2 AND i.creation_operation_id=b.operation_id))) AS superseded
         FROM box_lifecycle b WHERE (org_id,operation_id) IN
             (SELECT org::uuid,op FROM unnest($1::text[],$2::text[]) AS wanted(org,op))")
         .bind(orgs).bind(ops).fetch_all(db.pool()).await.map_err(|_|UNAVAILABLE)?;
@@ -250,7 +306,7 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
             .push_bind(&r.operation_id)
             .push_bind(&row.hash)
             .push_bind(i64::from(r.attempt_no))
-            .push_bind(&row.terminal.result_id)
+            .push_bind(&row.result_id)
             .push_bind(&row.digest)
             .push_bind(&row.proof)
             .push_bind(&r.region_id)
@@ -259,8 +315,8 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
             .push("1")
             .push("1")
             .push_bind(row.run_epoch)
-            .push_bind(&row.terminal.instance_id)
-            .push_bind(&row.terminal.kind)
+            .push_bind(&row.instance_id)
+            .push_bind(&row.state)
             .push("now()")
             .push("now()");
     });
@@ -325,7 +381,21 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
                 .ok()
                 .and_then(|records| records.get(&row.key()))
                 .ok_or(UNKNOWN)
-                .and_then(|stored| verify_stored(stored, &row.binding, &row.hash));
+                .and_then(|stored| {
+                    if !row.typed {
+                        return verify_stored(stored, &row.binding, &row.hash);
+                    }
+                    if stored.get::<&[u8], _>("creation_response") != row.proof
+                        || stored.get::<&str, _>("request_hash") != row.hash
+                        || stored.get::<&str, _>("creation_result_hash") != row.digest
+                    {
+                        return Err(UNKNOWN);
+                    }
+                    if stored.get::<bool, _>("superseded") {
+                        return Err(STALE);
+                    }
+                    Ok(row.response.clone())
+                });
         }
     }
     Ok(replies)

@@ -24,6 +24,7 @@ fn record(status: &str) -> Value {
 }
 
 impl Backend for TestApi {
+    const SYNC_EXEC: bool = true;
     async fn authenticate(&self, token: String) -> Result<Identity, ApiError> {
         if token != "test" {
             return Err(ApiError::new(401, "unauthorized"));
@@ -50,7 +51,15 @@ impl Backend for TestApi {
             json!({"exit_code":0,"stdout":"done","stderr":"","stdout_truncated":false,"stderr_truncated":false}),
         )
     }
-    async fn stop(&self, _: Identity, box_id: String) -> Result<Value, ApiError> {
+    async fn lifecycle(
+        &self,
+        _: Identity,
+        box_id: String,
+        request: cp_api::Lifecycle,
+    ) -> Result<Value, ApiError> {
+        if request.action != cp_api::Action::Stop {
+            return Err(ApiError::new(404, "unsupported"));
+        }
         assert_eq!(box_id, "K7mQ2xP9aB1c");
         Ok(record("stopped"))
     }
@@ -70,6 +79,82 @@ impl Backend for TestApi {
 }
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires net.core.somaxconn >= 400 and a file descriptor limit of at least 1280"]
+async fn a_full_server_can_queue_one_more_wave_of_connections() -> TestResult {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const CONNECTIONS: usize = 400;
+    let server = HttpServer::bind_with_audit(
+        ([127, 0, 0, 1], 0).into(),
+        Limits {
+            connections: CONNECTIONS,
+            ..Default::default()
+        },
+        TestApi::default(),
+        std::io::sink(),
+    )
+    .await?;
+
+    // Keep each HTTP slot occupied so the kernel has to queue the next wave.
+    let mut active = Vec::new();
+    for _ in 0..CONNECTIONS {
+        let mut stream = TcpStream::connect(server.addr()).await?;
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await?;
+        let mut status = [0; 15];
+        stream.read_exact(&mut status).await?;
+        assert_eq!(&status, b"HTTP/1.1 200 OK");
+        active.push(stream);
+    }
+    let mut queued = Vec::new();
+    for _ in 0..CONNECTIONS {
+        let next = TcpStream::connect(server.addr());
+        let Ok(stream) = tokio::time::timeout(Duration::from_millis(500), next).await else {
+            break;
+        };
+        queued.push(stream?);
+    }
+    let connected = queued.len();
+    drop(queued);
+    drop(active);
+    server.shutdown().await?;
+    assert_eq!(
+        connected, CONNECTIONS,
+        "the listen queue rejected a connection"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn accepts_and_drains_while_the_request_worker_is_busy() -> TestResult {
+    let backend = TestApi::default();
+    let waiting = backend.waiting.clone();
+    let server = HttpServer::bind_with_audit(
+        ([127, 0, 0, 1], 0).into(),
+        Limits::default(),
+        backend,
+        std::io::sink(),
+    )
+    .await?;
+    // Keep the only request worker occupied until the connection owns its
+    // backend. A socket still in the listen queue gets reset on shutdown.
+    let idle = Arc::strong_count(&waiting);
+    let limit = Duration::from_secs(2);
+    let mut client = std::net::TcpStream::connect_timeout(&server.addr(), limit)?;
+    client.set_read_timeout(Some(limit))?;
+    let start = std::time::Instant::now();
+    while Arc::strong_count(&waiting) == idle && start.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    server.shutdown().await?;
+    let received = std::io::Read::read(&mut client, &mut [0]);
+    assert!(matches!(received, Ok(0)), "expected EOF, got {received:?}");
+    Ok(())
+}
 
 #[tokio::test]
 async fn rust_rest_client_creates_executes_and_stops() -> TestResult {

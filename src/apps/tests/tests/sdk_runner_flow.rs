@@ -77,6 +77,7 @@ impl Local {
     }
 }
 impl Backend for Local {
+    const SYNC_EXEC: bool = true;
     async fn authenticate(&self, token: String) -> Result<Identity, ApiError> {
         if token != "local-test" {
             return Err(ApiError::new(401, "unauthorized"));
@@ -145,7 +146,15 @@ impl Backend for Local {
             json!({"stdout":String::from_utf8_lossy(&output.payload),"stderr":"","exit_code":0,"stdout_truncated":false,"stderr_truncated":false}),
         )
     }
-    async fn stop(&self, who: Identity, box_id: String) -> Result<Value, ApiError> {
+    async fn lifecycle(
+        &self,
+        who: Identity,
+        box_id: String,
+        request: cp_api::Lifecycle,
+    ) -> Result<Value, ApiError> {
+        if request.action != cp_api::Action::Stop {
+            return Err(ApiError::new(404, "unsupported"));
+        }
         self.dispatch
             .operate(
                 &who.org_id,

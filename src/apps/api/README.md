@@ -1,4 +1,431 @@
-# HTTP prototype
+# Control-plane HTTP API
+
+## TL;DR
+
+`Boxes` waits for the typed Runner result, capacity evidence and PostgreSQL commit before returning a running Box.
+
+## Synchronous lifecycle
+
+Run from the repository root with Docker and Compose.
+
+```sh
+make cp-local-check CP_GROUP=api  # API integration tests
+make cp-local-check               # Both Valkey and Redis through Envoy
+```
+
+The [lifecycle tests](../tests/tests/box_lifecycle.rs) run the REST SDK,
+HTTP service, typed TCP sessions, real Runner and its SQLite journal.
+The harness uses an [in-memory runtime and fixed host samples](../tests/tests/support/runner.rs)
+and [test identities and Runner inventory](../tests/tests/support/mod.rs).
+
+| Request | Success | Effect |
+| --- | --- | --- |
+| `POST /v1/boxes` | 201 | Place, launch and persist an image-based Box |
+| `GET /v1/boxes/{id}` | 200 | Read the current committed state in the caller's organisation |
+| `POST /v1/boxes/{id}/stop` | 200 | Release CPU and memory and retain the disk |
+| `POST /v1/boxes/{id}/start` | 200 | Reuse the instance and advance its run epoch |
+| `DELETE /v1/boxes/{id}` | 204 | Destroy the instance. A running Box requires `?force=true` |
+
+Send a bearer token on every request. This example shows the default
+resource values for Create.
+
+```json
+{"image":"alpine","cpus":1,"memory_mib":1024,"disk_size_gb":10}
+```
+
+CPU accepts multiples of 0.001 in the range 0.125 to 255.
+The [image mapper](src/app/spec.rs) rejects host paths, mounts, secrets,
+guest privilege and unsupported network options. This backend omits
+Commerce quotas, execution and attachment.
+
+For keyed writes, reuse the same UUID in `Idempotency-Key` and the same
+payload on retry. A successful Create replays the original 201 and body
+even after Stop or Delete. Distinct unkeyed calls create separate Boxes.
+
+| Response | Meaning |
+| --- | --- |
+| 409 `idempotency_request_mismatch` | Same operation key, different parameters |
+| 409 `idempotency_in_progress` | The first request is still in progress |
+| 409 `stale_box_version` | Another request claimed the target version. The same key replays this terminal conflict |
+| 422 `idempotency_outcome_unknown` | A write or a dispatched result is unconfirmed. Keep the key while recovery checks the original operation |
+| 429 `queue_full` | No candidate accepted the request and the organisation's queue grant for this slice is full |
+| 503 `scheduler_unavailable` | The API could not reach a scheduling dependency or finish an unbound lifecycle change |
+| 503 `no_capacity` | Waiting is unavailable, its budget ran out, or the Runner durably closed the attempt |
+| 503 `startup_failed` | Launch failed. Actual RELEASE events determine the refund |
+
+On a cache miss, Start, Stop and Delete [read the committed reply and
+current owner](src/store/lifecycle.rs) in one PostgreSQL statement. A
+matching reply wins even after deletion. Reusing the key for another
+Box still returns 409.
+
+For a new change, the API registers the operation before writing its target
+version to PostgreSQL. If acquiring a connection for that write fails, the API records
+`scheduler_unavailable` immediately. [Other APIs replay the rejection](../tests/tests/box_lifecycle/intent.rs)
+after the pool recovers, so use a new key to retry a confirmed rejection.
+
+If the terminal save is unconfirmed, the caller gets 422. If only the
+initial record remains, a peer fences any late intent at the deadline
+before recording `scheduler_unavailable`. Once SQL has been sent, a
+missing reply alone cannot prove that the write failed.
+
+When Stop claims the next version before creation commits, the launch result
+determines both replies.
+
+| Runner outcome | Create | Waiting Stop |
+| --- | --- | --- |
+| Started, then stopped | 409 `stale_box_version` | 200 with the stopped Box |
+| Startup failed | 503 `startup_failed` | 404 and release the pending version |
+
+If the Create reply expires before the [waiting operation resumes](../tests/tests/box_lifecycle/intent.rs),
+the API checks PostgreSQL for a failed launch of that same Box and Create.
+A missing owner alone cannot settle the waiting operation.
+
+The [intent](src/store/lifecycle.rs) records whether the creation row was
+absent at admission. An early Stop or forced Delete still blocks a delayed
+success after version 2 commits, even after reply loss or cache expiry.
+A later Stop keeps the original 201.
+
+### Stop or delete after a guest exits
+
+GET reads committed lifecycle state. A Runner can observe an exit and return
+compute while that state still says `running`.
+
+1. The [ledger](src/store/events.lua) records which launch released CPU and
+   memory. Starting a new run clears that evidence.
+2. [Stop](src/store/terminal.lua) can complete without a new RELEASE only
+   when the evidence matches the same owner, launch and run epoch.
+3. A forced Delete still waits for the disk release. Neither path returns
+   compute twice. Missing or conflicting evidence keeps the request pending.
+
+## Embed the service
+
+1. Apply the [control-plane migrations](../migrations) in order. Create one
+   `cp_database::Database` and one shared `Arc<cp_valkey::Valkey>` per process.
+2. Implement [`Access`](src/app/boxes.rs) for authentication, permissions
+   and inventory. In `verify_runner`, validate the VM proof, approved plan,
+   image digest, disk, address, hardware and capabilities. Return the verified
+   project, zone, instance ID, disk reference, expected executable digest
+   (`binary_digest`) and control decision. Keep the local
+   control listener and cache private.
+3. Construct `Boxes::new(settings, pod_uid, db, cache, access)`. Pass the
+   Pod's `metadata.uid` as a nonzero UUID. The [Autoscaler](../autoscaler/src/valkey_source.rs)
+   lists queues by this UID.
+4. Use a distinct environment for the typed pool. Match the region,
+   required capabilities, commitment multipliers and ledger epoch across
+   Pods. Populate [`Key::Regions`](../crates/contracts/src/config/mod.rs)
+   with the region publisher's `PoolConfig::fields()`.
+5. Call `Boxes::listen` on loopback for Runner registration and reports.
+   Bind `HttpServer::bind` with a backend clone and the OTLP endpoint.
+   Give the HTTP timeout room for the operation budget and response delivery.
+6. Stop both listeners, call `Boxes::shutdown` and then close the shared
+   clients. See the [isolated setup](../tests/tests/support/mod.rs).
+
+### Runner records in the typed pool
+
+| Hash | Writer | What to check |
+| --- | --- | --- |
+| [Registration](src/store/runner/registration.rs) | API | `runner_id` derives from the environment, project, zone and VM instance ID. Each process binds its boot counter, disk, digests, wire formats, route and control revision. The proof stays out of Redis. |
+| [Snapshot](../runner/src/next/heartbeat.rs) | Runner | `sampled_through` identifies the load measurement. `event_seq` identifies the allocation reading. `acked_seq` is the last acknowledgement the Runner has seen. |
+| [Ledger](src/store/events.lua) | API | `applied_through` tracks contiguous events. `applied_snapshot_seq` and `sampled_through` identify the last accepted physical sample, when available. |
+
+The [Native records](../crates/contracts/src/redis/native.rs) require
+`dispatch-v1`, `prost-v1` and an approved binary digest. Retries keep
+the same boot counter.
+
+A new process on the same VM and disk must have a higher `boot_seq`.
+It inherits the contiguous journal position and control fence and
+supplies its own first sample.
+
+Only a newer heartbeat from the registered process and epochs can
+[renew the route](src/store/route.lua). The heartbeat and snapshot share
+one sequence, sampling time and deadline, at most 60 seconds after sampling.
+After expiry the host needs identity verification and a fresh heartbeat.
+
+The reservation script rechecks the selected host and can adopt a newer
+eligible sample in the same slot. A missing control acknowledgement, a
+sample ahead of the ledger or an expired route blocks Create and Start.
+
+The [regional catalog](src/store/catalog.rs) checks the published config
+version every ten seconds with staggered starts. A malformed or older
+update leaves the last valid version in place. A cold API without a policy
+cannot place Create or Start. Stop and Delete can still release resources.
+Each binding records its policy version. The [host script](src/store/bind.lua)
+rejects stale policy and control versions.
+
+### Stop, resume and retire
+
+1. Implement `Access::authorize_drain` to verify the plan and VM. Resume
+   requires cancellation of the original plan and no unresolved deletion.
+2. Pass the plan, current process and expected revision to
+   [`Boxes::set_draining`](src/app/boxes.rs). The [decision](src/store/control.lua)
+   blocks new bindings before the API delivers it to the Runner. Retry the
+   same change after an interrupted delivery.
+3. Treat the returned revision as publication. Only the Runner can confirm
+   application through a matching `applied_control_rev`.
+4. Implement `Access::verify_retirement` using the plan's verified inventory,
+   session and usage records. Reject missing evidence.
+5. Pass the plan and confirmed stop revision to
+   [`Boxes::retire_runner`](src/app/boxes/retirement.rs). Retain that revision
+   on retries. The first successful call publishes a higher revision and
+   returns `None`.
+6. Retry until a fresh `retired` sample matches that decision. The receipt
+   identifies the process, plan and sample checked. The Autoscaler owns
+   the separate cloud deletion decision.
+
+The API checks the primary for owners and pending intents, queries the
+Runner for instances, cleanup and unconfirmed results, and checks the
+final capacity prefix. A stopped Box with a retained disk blocks retirement.
+
+### Account for samples
+
+Only CPU and memory consume logical capacity. The ledger's disk counters
+stay zero. A per-Box balance proves disk retention across Stop and Start
+and validates the final release.
+
+For ranking, divide measured usage by
+physical capacity. A fresh sample can update the mounted disk size without
+changing VM identity or compute capacity.
+
+The [sample calculation](src/store/sample.lua) keeps open Create holds and
+live compute allocations accepted after the sample cut. For example, if
+events 1 and 2 allocate one and two cores, a sample through 1 leaves two
+cores in `held_estimate`. The event acknowledgement stays at 2. A sample
+ahead of the ledger waits for contiguous events. A new process must supply
+its own sample before the API publishes estimates again.
+
+Registration, Submit, Poll and capacity replies bind each acknowledgement
+to `ledger_epoch` and `stream_epoch`. Heartbeats never advance this prefix.
+
+The [Native integration tests](../tests/tests/box_lifecycle/native.rs) send
+old acknowledgements over TCP, check SQLite journal retention and run the
+[Autoscaler reader](../autoscaler/src/valkey_source.rs) against the API and
+Runner hashes. The [ledger tests](../tests/tests/box_lifecycle/ledger.rs)
+inject controlled cutoffs, invalid samples and disk growth.
+
+## Scheduling and recovery
+
+```mermaid
+sequenceDiagram
+    participant S as SDK
+    participant A as API
+    participant V as Valkey
+    participant R as Runner
+    participant P as PostgreSQL
+    S->>A: Create
+    A->>A: Rank up to three candidates
+    A->>V: Check replay and try each candidate
+    opt No available candidate and no pending hold
+        A->>A: Refresh and rank again
+        opt Still no capacity
+            A->>V: Request a queue position within the original deadline
+            break Queue full
+                A-->>S: 429
+            end
+            V-->>A: Capacity change
+            A->>V: Recheck and leave the queue
+        end
+    end
+    V-->>A: One attempt bound and compute reserved
+    A->>R: Submit
+    R-->>A: Queued
+    alt Result available
+        A->>R: PollRunner
+        R-->>A: SQLite receipt, result and capacity events
+    else Lost session
+        A->>P: Check original commit
+        break Matching commit already exists
+            A->>R: Confirm the stored result
+        end
+        A->>R: Query original attempt
+        R-->>A: Recover the journaled outcome
+    end
+    A->>V: Match result and apply contiguous events
+    par Capacity reporting
+        R->>A: ReportCapacityEvents
+        A-->>R: ACK through applied sequence
+    and Successful creation
+        A->>P: Commit owner and result
+        P-->>A: Committed
+        A-->>S: 201 if still current and connected
+        A->>R: ConfirmResult asynchronously
+    end
+```
+
+- For Create, the [scheduler](src/scheduler.rs) ranks up to three candidates using
+  samples from the last 60 seconds. Disk pressure affects ranking. Host
+  CPU and memory must each exceed the request, while available commitments
+  can match it exactly.
+- Each API [tracks regional changes](src/scheduler/replica.rs) independently.
+  A refresh reads through its starting sequence, fetches each changed host
+  once and replies to the waiting requests. Other requests wake on a
+  changed view or after at most 500 ms.
+- The [operation bucket](src/store/operation.lua) checks replay before
+  admitting either a candidate or a waiter. The [host slot](src/store/bind.lua)
+  rechecks the snapshot and holds CPU and memory for Create. Start uses
+  the original Runner without a hold or a Create queue position.
+- [RunnerSession](src/runner/session.rs) bounds batches by item count and
+  encoded size. A malformed item leaves queued neighbours intact. The API
+  matches receipts and results by organisation, operation and attempt.
+- The [ledger](src/store/events.lua) applies only contiguous events.
+  A Create OCCUPY waits for its result. A RELEASE must match the allocation's
+  owner and run epoch so retries cannot free a later run.
+- [LifecycleStore](src/store/lifecycle.rs) batches creation writes and assigns
+  a unique target version to each change. A higher Stop or Delete intent
+  blocks delivery of a delayed creation. Cancellation releases the version
+  and retains the operation ID to reject late inserts.
+- The [reconciler](src/worker/reconcile.rs) checks the primary and original
+  journal after lost replies. A timeout or missing journal entry cannot release
+  a hold. Capacity ACKs progress separately from post-commit result confirmation.
+
+Pending attempts do not expire. Completed responses remain for 24 hours.
+
+### How a Pod learns about capacity
+
+1. On startup or after losing its replica, the Pod reads the regional
+   sequence before loading the Runner directory. A hole in the stream or
+   a sequence rollback invalidates the local view until it can be rebuilt.
+2. [Registration](src/store/runner/registration.rs) publishes the Runner ID before
+   acknowledging success. Reservations, releases and capacity reports
+   publish to the same stream. Each Pod reads bounded pages with `XRANGE`
+   through Envoy and advances its cursor after applying the batch.
+3. Runner heartbeats go directly to Redis. Every 100 ms the API checks
+   process IDs, heartbeat sequences and ledger revisions for up to 64
+   hosts. This finds first samples and detects missed capacity updates.
+4. The [host script](src/store/bind.lua) rechecks the current record even
+   when its version advanced. A replaced process, expired sample or unhealthy
+   host blocks Create and Start. Only Create needs enough available CPU
+   and memory and a [score](src/store/score.lua) that meets the
+   [local ranking](src/scheduler/score.rs) threshold.
+
+### Waiting for a Runner
+
+Create tries up to three hosts. If none accepts a reservation and no write
+is uncertain, the API [refreshes and ranks up to three again](../tests/tests/box_lifecycle/refresh.rs)
+in the same HTTP request. Queue grants are independent of Commerce.
+
+1. The control plane supplies `limit_version` and `queue_granted` per
+   organisation and slice in the [QueueLimit hash](../crates/contracts/src/redis/mod.rs).
+2. The [queue script](src/store/operation.lua) updates the shared `queued_count`
+   and the waiting Pod's index together. Retries reuse the original position.
+   The [waiting Pod](src/scheduler/queue.rs) batches reads of queued
+   operations before reselection and checks the owner, state, revision and
+   original deadline.
+3. The API reserves time for execution and caps queueing at 120 seconds.
+   The queue script checks the deadline against both the request timestamp
+   and the slot's clock at execution.
+4. A late admission creates no queue record. A late promotion returns
+   `503 no_capacity` without reserving a host.
+5. Trying another candidate preserves the deadline. If the Pod exits,
+   [a peer removes the expired waiter](../tests/tests/box_lifecycle/queue.rs)
+   without dispatching it.
+
+When the slice has no queue configuration, the API returns `503 no_capacity`
+after both selections fail. An eligible host can still serve Create directly.
+
+| Retry with the same key and payload | Result |
+| --- | --- |
+| The API never recorded an attempt | Selection can run again once capacity is available |
+| A recorded attempt ended with `no_capacity` | The API replays 503. Use a new key for a new Create |
+| A [peer expires a waiter](../tests/tests/box_lifecycle/queue.rs) before the owner finishes cancelling it | The owner verifies the same cancellation or its immediate result and returns it without decrementing the queue twice |
+| An attempt is still uncertain | Keep the original key while the API checks the journal |
+| The response expired and the queue is unavailable or full | The API checks PostgreSQL for the original result before rejecting the retry |
+
+### How the Autoscaler reads waiting requests
+
+The [API script](src/store/operation.lua) publishes [CreateOperation](../crates/contracts/src/scheduling/mod.rs)
+at the same revision as the recovery record, Pod index and queue count.
+The [Autoscaler](../autoscaler/src/valkey_source.rs) reads these records
+through Envoy and [checks the remaining quota](../autoscaler/src/lib.rs).
+
+| Transition | API writes | Autoscaler counts |
+| --- | --- | --- |
+| Enter the queue | Pod UID, deadline, resources, region and index entry | One live request if quota remains |
+| Retry the same key | Keeps the original entry | The same request once |
+| Lose a reservation and requeue | Clears the host and hold, advances the round and retains the deadline | One request until the original deadline |
+| Bind or cancel | Clears waiting fields, removes the index entry and decrements the count | Zero |
+
+The [reader tests](../tests/tests/box_lifecycle/native.rs) supply Pod UIDs,
+entitlements and quota grants. Missing quota data or conflicting queue
+owners make the reading incomplete.
+
+For a fresh pool, configure [Autoscaler slices](../autoscaler/src/service.rs)
+with all 16 strings from `"00"` through `"15"`. The reader scans only the
+listed names. Redis treats `"7"` and `"07"` as distinct keys.
+
+The [API](src/store/operation.rs) maps the first hex digit of each
+operation ID to a decimal slice. For an ID starting with `b`, the operation,
+Pod queue, quota, queue limit and [recovery checks](src/worker/reconcile.rs)
+share the `{o:11}` hash tag.
+
+Keep the same mapping across Pods and retries. Renaming slices in a
+populated pool would hide pending operations.
+
+### Recovery across retries and restarts
+
+| Interruption | Required evidence |
+| --- | --- |
+| A candidate loses capacity | Try the remaining candidates first. A [failed queue write](../tests/tests/box_lifecycle/queue.rs) retains the last binding for recovery. |
+| An [old admission](../tests/tests/box_lifecycle/expiry.rs) outlives the response cache | Compare its event sequence with the contiguous prefix returned at reservation. The local candidate can lag behind the ledger. |
+| The owner loses the reservation reply before it saves dispatch authorization | A peer checks the original result and journal. Only for an expired, unauthorized binding can it fence the old revision and record a later prefix before releasing the duplicate hold. |
+| A accepts, B finishes, C replays | Check the [current sender, original attempt and registered producer](src/store/terminal.lua) against the same Runner journal. |
+
+The [restart test](../tests/tests/box_lifecycle/recovery.rs) runs three
+successive Runner instances on one SQLite file. The API keeps the ACK at
+zero while B's registration evidence is missing. After that evidence
+returns, C can replay the result and the ACK advances to one.
+
+### CPU and memory on each Runner
+
+Both factors in [`Settings::overcommit`](src/app/boxes.rs) default to
+10,000 basis points (1×) for the default tag. For Create,
+[ranking](src/scheduler/candidates.rs) and the [reservation script](src/store/bind.lua)
+compute each dimension independently.
+
+```text
+net       = max(0, physical − host overhead − fixed reserve)
+available = floor(net × basis points / 10000) − allocated − held
+```
+
+| Resource | Net capacity | Setting | Maximum commitment |
+| --- | --- | --- | --- |
+| CPU | 16 cores | `cpu_bps: 20_000` (2×) | 32 cores |
+| Memory | 32 GiB | `memory_bps: 15_000` (1.5×) | 48 GiB |
+
+Start looks up the original Runner by ID. It checks the route and the
+Runner's readiness to accept Start, skips scoring and free-capacity checks,
+and sends the retained instance ID and run epoch. It can proceed even
+when another API [holds the last slot](../tests/tests/box_lifecycle/refresh.rs).
+
+The [ledger](src/store/events.lua) charges the actual CPU and memory once
+on the Runner's Start acceptance event. Usage can exceed the Create budget
+after a Start or a [limit reduction](../tests/tests/box_lifecycle/overcommit.rs).
+Stop and Delete can free capacity for further Creates.
+
+### Retrying Create after the response expires
+
+A retry may launch on another host after the 24-hour replay window. The
+original creation row still determines the public response and request hash.
+The API [checks the primary](src/store/lifecycle/creation.rs) on a write
+conflict, a journal conflict or exhausted capacity, keeping fresh requests
+free of a pre-dispatch lookup.
+
+| Evidence | [Recovery action](src/app/collision.rs) |
+| --- | --- |
+| Original result and binding match | Confirm the existing result |
+| Same journal already finished a different Box for this operation | Verify its admission predates the retry hold, even after result pruning, then return only that hold |
+| Same request launched a second instance | Hide it, check the primary owner and journal again, then target that instance and run with Destroy |
+| Fingerprint conflict or changed ownership | Keep the candidate isolated and retain its capacity and evidence for review |
+
+1. The worker retries unresolved candidates and warns at the operation deadline.
+2. The API checks ownership before sending Destroy and verifies the returned
+   instance, Box version and run epoch against the target.
+3. The ledger returns resources on a contiguous RELEASE. The worker saves
+   both result versions before acknowledging either journal result.
+
+The [expiry tests](../tests/tests/box_lifecycle/expiry.rs) shorten only the
+completed operation's TTL and keep the primary, journals and ledger intact.
+
+## HTTP and prototype fixtures
 
 Run `make cp-test CRATE=cp-api` from the repository root for the existing
 Rust REST client and loopback tests. The tests bind ephemeral ports, use a
@@ -20,12 +447,53 @@ opening a session. The attach hook must return the upstream socket after a succe
 WebSocket upgrade. The default hook denies access. The HTTP layer enforces
 bounded request bodies and concurrency, adds a request ID and limits shutdown time.
 
+Each [HTTP listener](src/http/server.rs) accepts sockets on a dedicated
+thread. The caller's Tokio workers run HTTP handlers and WebSocket tunnels.
+Shutdown uses one `Limits::drain` budget for all three waits below.
+
+```mermaid
+sequenceDiagram
+    participant S as HttpServer
+    participant A as Accept thread
+    participant W as Tokio workers
+    participant L as Audit writer
+    A->>A: Accept a socket in a free slot
+    A->>W: Spawn the HTTP connection task
+    Note over A,W: Keep accepting while workers run
+    S->>S: Cancel the shared stop token
+    par Listener sees cancellation
+        A->>A: Drop the listener and close the tunnel tracker
+    and Connections see cancellation
+        W->>W: Begin graceful HTTP shutdown
+    end
+    Note over A,L: Start one drain deadline after closing the tracker
+    alt All three waits finish in time
+        A->>A: Join the HTTP tasks
+        A->>A: Wait for tunnels, then drop the service state
+        L-->>A: Signal that audit output has drained
+        A-->>S: Shutdown complete
+    else A wait fails or times out
+        A-->>S: Return the error
+    end
+```
+
+The listener asks the kernel to queue up to `Limits::connections` pending
+connections (1,024 by default). The kernel can impose a smaller limit.
+At the active connection limit the listener pauses until a slot opens.
+
+The Linux queue test requires `net.core.somaxconn` of at least 400
+and a file descriptor limit of at least 1,280.
+
+```sh
+make cp-test CRATE=cp-api CP_TEST_ARGS="--test http -- --include-ignored"
+```
+
 The prototype accepts single-scope paths and an optional organisation ID prefix.
 The backend receives the generated create operation ID and the request fingerprint
 separately. A failed write can outlive its HTTP caller. Reconcile against the
 primary and the original Runner before deciding how to finish it.
 
-## Admission and capacity
+## Prototype admission and capacity
 
 `backend::admission` uses the local environment and quota slice 07. The Lua
 scripts expect version 1 quota grants and valid timestamps. Enqueue when no
@@ -39,7 +507,7 @@ the contiguous prefix. An invalid binding prevents the pending prefix from
 being published. Only call `settle` after the primary has confirmed the matching
 terminal result. Failure also requires evidence that resources were released.
 
-## Connect a service
+## Prototype service wiring
 
 Follow [the end-to-end test](../tests/tests/sdk_runner_flow.rs) for initialization and shutdown.
 The verifier in `backend::registration::register` supplies the trusted VM,
