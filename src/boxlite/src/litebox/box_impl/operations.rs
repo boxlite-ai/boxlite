@@ -113,57 +113,6 @@ impl BoxImpl {
         operation()
     }
 
-    pub(super) async fn verify_exited_run(&self, run: BoxRun) -> BoxliteResult<()> {
-        let captured = self.runtime.watchers.tracked_shim(self.id(), run);
-        let record = crate::util::PidFileReader::at(self.layout.pid_file_path()).read();
-        if let Ok(record) = &record
-            && (record.pid != run.pid
-                || captured.is_some_and(|shim| shim.start_time.is_some() && *record != shim))
-        {
-            return Err(BoxliteError::InvalidState(
-                "shim identity changed before cleanup".into(),
-            ));
-        }
-        if captured.is_some_and(|shim| shim.start_time.is_some()) {
-            record
-                .as_ref()
-                .map_err(|error| BoxliteError::InvalidState(error.to_string()))?;
-        }
-        #[cfg(target_os = "linux")]
-        if self.config.options.detach && self.config.options.advanced.security.jailer_enabled {
-            let launcher = record?;
-            let lock_id = self.state.read().lock_id;
-            let shutdown = &self.runtime.shutdown_token;
-            let current = || {
-                self.runtime
-                    .box_manager
-                    .update_box(self.id())
-                    .is_ok_and(|state| {
-                        state.status.is_active()
-                            && state.lock_id == lock_id
-                            && BoxRun::from_state(&state) == Some(run)
-                    })
-                    && crate::util::PidFileReader::at(self.layout.pid_file_path())
-                        .read()
-                        .ok()
-                        == Some(launcher)
-            };
-            // An explicit stop can finish an empty sandbox after shutdown.
-            // Never signal survivors once the runtime has begun shutting down.
-            let may_signal = || !shutdown.is_cancelled() && current();
-            crate::jailer::detached::settle(self.id(), &self.layout, launcher, may_signal)
-                .await.map_err(|e| BoxliteError::InvalidState(format!(
-                    "cannot verify detached sandbox exit: {e}. Check process visibility and retry stop"
-                )))?;
-            if !current() {
-                return Err(BoxliteError::InvalidState(
-                    "run changed during cleanup".into(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) async fn apply_observation(
         &self,
         run: BoxRun,
@@ -182,14 +131,6 @@ impl BoxImpl {
                     || (current.status.is_active() && current.pid != Some(run.pid))
                 {
                     return Ok(None);
-                }
-                if current.status.is_active() {
-                    self.verify_exited_run(run).await?;
-                    if self.runtime.shutdown_token.is_cancelled() {
-                        return Err(BoxliteError::InvalidState(
-                            "runtime shut down during exit observation".into(),
-                        ));
-                    }
                 }
                 let commit = self.finish_stop(StopReason::Exited { health_checked })?;
                 if current.status.is_active() {

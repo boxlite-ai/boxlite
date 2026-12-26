@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -188,6 +189,10 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 		}
 		candidate, err := p.compile(r.Context(), policy, current)
 		if err != nil {
+			if errors.Is(err, errNativeUnavailable) && r.Context().Err() == nil {
+				http.Error(w, err.Error(), http.StatusPreconditionFailed)
+				return
+			}
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}

@@ -3,12 +3,12 @@ package main
 import (
 	"context"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -109,11 +109,20 @@ func TestManagedLinuxSockets(t *testing.T) {
 	if os.Getenv("BOXLITE_TEST_MANAGED_NET") != "1" {
 		t.Skip("requires an isolated Linux network namespace")
 	}
+	// The new network namespace has no default IPv6 route.
+	t.Run("local confirmation needs a route", func(t *testing.T) {
+		cfg := dualConfig()
+		tap := startNetworkWith(t, cfg)
+		tap.policy.transport.link.guard = platformGuard{}
+		confirmLink(t, tap, cfg.IPv6, http.StatusConflict)
+		if tap.policy.transport.link.ready() {
+			t.Fatal("confirmed native forwarding without a route")
+		}
+	})
 	tcp, udp := managedListeners(t)
 	cfg := testGvproxyConfig()
-	cfg.CloudScope = &cloudScope{Version: 1, Stage: "dev", Box: "test", Instance: strings.Repeat("0", 32),
-		Runner: "10.8.0.0/24", RunnerIPv6: "2600:1900::/64", CloudRun: "198.51.100.0/24", ManagedProxy: "10.0.1.0/24",
-		GKEPods: "10.1.0.0/16", GKEServices: "10.2.0.0/16", PrivateServices: "10.3.0.0/16"}
+	cfg.CloudScope = &cloudScope{Version: 1, Stage: "dev", Box: "test",
+		Runner: "10.8.0.0/24", RunnerIPv6: "2600:1900::/64"}
 	if err := cfg.preparePlatformScope(); err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +141,13 @@ func TestManagedLinuxSockets(t *testing.T) {
 	}
 	d.guard = cfg.guard
 	d.nativeReady = func() bool { return true }
-	t.Run("private Google access", func(t *testing.T) {
+	t.Run("explicit deny covers direct and resolved destinations", func(t *testing.T) {
+		restricted := *d
+		denied, err := (&outboundPolicy{Mode: "enabled", DenyNet: managedVIPs[:]}).filter(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restricted.filter = denied
 		const host = "secret.example"
 		matcher := NewSecretHostMatcher([]SecretConfig{{Hosts: []string{host}}})
 		route, destination := decideTCPInspectRoute(observedName{name: host, tls: true}, net.ParseIP(managedPeer), 443, filter, matcher)
@@ -143,19 +158,19 @@ func TestManagedLinuxSockets(t *testing.T) {
 			addr := netip.MustParseAddr(vip)
 			for _, proto := range []string{"tcp", "udp"} {
 				target := egressTarget{Protocol: proto, PolicyIP: addr, ConnectionIP: addr, Port: 443}
-				if conn, err := d.dialTarget(t.Context(), proto, target); err == nil {
+				if conn, err := restricted.dialTarget(t.Context(), proto, target); err == nil {
 					conn.Close()
 					t.Errorf("opened %s to %s", proto, vip)
 				}
 			}
-			d.resolveFamily = func(_ context.Context, family, _ string) ([]net.IP, error) {
+			restricted.resolveFamily = func(_ context.Context, family, _ string) ([]net.IP, error) {
 				if family == "ip6" {
 					return []net.IP{net.ParseIP(vip)}, nil
 				}
 				return nil, nil
 			}
 			target := egressTarget{Hostname: host, PolicyIP: netip.MustParseAddr(managedPeer), Port: 443}
-			if conn, err := d.byName(target)(t.Context()); err == nil {
+			if conn, err := restricted.byName(target)(t.Context()); err == nil {
 				conn.Close()
 				t.Errorf("secret hostname reached %s", vip)
 			}

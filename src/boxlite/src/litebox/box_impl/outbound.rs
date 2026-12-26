@@ -2,7 +2,8 @@
 use super::*;
 use crate::db::SaveError;
 use crate::lock::OwnedLockGuard;
-use crate::runtime::options::OutboundNetworkConfig;
+use crate::net::gvproxy::link::NATIVE_REJECTED;
+use crate::runtime::options::{NetworkMode, OutboundNetworkConfig};
 use crate::util::{PidFileReader, process_start_time};
 
 #[derive(Clone, Copy)]
@@ -94,6 +95,14 @@ impl BoxImpl {
             ));
         }
         let backend = self.outbound_backend(&effective)?;
+        if matches!(origin, HandleOrigin::Recovered(..)) {
+            crate::net::gvproxy::link::verify_recovered(
+                &self.layout.net_backend_socket_path(),
+                &id,
+                policy.mode == NetworkMode::Disabled,
+            )
+            .await?;
+        }
         let previous = match backend.outbound().await {
             Ok(value) => Some(value),
             Err(BoxliteError::Network(message)) if message == crate::net::NIC_UNCERTAIN => None,
@@ -107,7 +116,14 @@ impl BoxImpl {
         // Box guard and the Runtime home lock through save and compensation.
         let ownership = (guard, self.runtime.clone());
         tokio::spawn(async move {
-            backend.set_outbound(&policy).await?;
+            match backend.set_outbound(&policy).await {
+                Err(BoxliteError::Network(reason)) if reason == NATIVE_REJECTED => {
+                    return Err(BoxliteError::Network(
+                        "IPv6 link or route unavailable".into(),
+                    ));
+                }
+                result => result?,
+            }
             #[cfg(test)]
             if let Some(barrier) = pause {
                 barrier.wait().await;
@@ -127,14 +143,7 @@ impl BoxImpl {
                     Ok(())
                 }
                 Err(SaveError::NotApplied(error)) => {
-                    if let Some(prior) = previous.filter(|p| p.validate().is_ok())
-                        && backend.set_outbound(&prior).await.is_ok()
-                    {
-                        return Err(error);
-                    }
-                    Err(BoxliteError::InvalidState(format!(
-                        "outbound persistence failed ({error}); live policy is uncertain"
-                    )))
+                    Err(restore_outbound(backend.as_ref(), previous, error).await)
                 }
                 Err(unknown) => Err(unknown.error()),
             }
@@ -144,4 +153,32 @@ impl BoxImpl {
             BoxliteError::InvalidState(format!("outbound update is uncertain: {error}"))
         })?
     }
+}
+
+async fn restore_outbound(
+    backend: &dyn NetworkBackend,
+    previous: Option<OutboundNetworkConfig>,
+    error: BoxliteError,
+) -> BoxliteError {
+    if let Some(prior) = previous.filter(|p| p.validate().is_ok()) {
+        match backend.set_outbound(&prior).await {
+            Ok(()) => return error,
+            Err(BoxliteError::Network(reason)) if reason == NATIVE_REJECTED => {
+                // A confirmed pre-apply rejection leaves the unsaved policy live.
+                let closed = OutboundNetworkConfig {
+                    mode: NetworkMode::Disabled,
+                    ..Default::default()
+                };
+                if backend.set_outbound(&closed).await.is_ok() {
+                    return BoxliteError::InvalidState(format!(
+                        "outbound persistence failed ({error}), live networking disabled"
+                    ));
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    BoxliteError::InvalidState(format!(
+        "outbound persistence failed ({error}); live policy is uncertain"
+    ))
 }

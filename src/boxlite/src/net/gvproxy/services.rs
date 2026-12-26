@@ -412,6 +412,7 @@ impl NetworkBackend for GvproxyBackend {
         let (status, body) = result?;
         match status {
             200..=299 => Ok(()),
+            412 => Err(BoxliteError::Network(super::link::NATIVE_REJECTED.into())),
             404 | 405 => Err(BoxliteError::Unsupported(
                 "gvproxy does not support policy updates; restart with an updated runtime".into(),
             )),
@@ -1576,6 +1577,29 @@ mod tests {
             let result = backend.set_outbound(policy).await;
             assert_eq!(result.is_ok(), confirmed, "{body}: {result:?}");
             server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_native_replay_only_trusts_the_private_status() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let (backend, ctl, _) = test_backend(&dir);
+        for status in [400, 500, 412] {
+            let body = if status == 412 {
+                "opaque"
+            } else {
+                "native link unavailable before apply"
+            };
+            let server = spawn_services_response(&ctl, status, body);
+            let err = backend.set_outbound(&Default::default()).await.unwrap_err();
+            assert_eq!(
+                server.await.unwrap().request_line,
+                "PUT /network/outbound HTTP/1.1"
+            );
+            assert_eq!(
+                matches!(err,BoxliteError::Network(m) if m=="native link unavailable before apply"),
+                status == 412
+            );
         }
     }
 

@@ -22,7 +22,7 @@ struct Route {
 
 const _: () = assert!(std::mem::size_of::<Route>() == std::mem::size_of::<libc::in6_rtmsg>());
 
-pub(crate) async fn configure(plan: &boxlite_shared::GuestIpv6) -> BoxliteResult<()> {
+fn link(plan: &boxlite_shared::GuestIpv6) -> BoxliteResult<(i32, Ipv6Addr, Ipv6Addr)> {
     let guest = parse(&plan.guest)?;
     let gateway = parse(&plan.gateway)?;
     if plan.interface != "eth0"
@@ -40,6 +40,11 @@ pub(crate) async fn configure(plan: &boxlite_shared::GuestIpv6) -> BoxliteResult
             std::io::Error::last_os_error()
         )));
     }
+    Ok((index, guest, gateway))
+}
+
+pub(crate) async fn configure(plan: &boxlite_shared::GuestIpv6) -> BoxliteResult<()> {
+    let (index, guest, gateway) = link(plan)?;
     // SAFETY: a successful call returns a new descriptor with a single owner.
     let raw = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if raw < 0 {
@@ -86,13 +91,7 @@ pub(crate) async fn configure(plan: &boxlite_shared::GuestIpv6) -> BoxliteResult
         )));
     }
     for _ in 0..80 {
-        let addresses = tokio::fs::read_to_string("/proc/net/if_inet6")
-            .await
-            .map_err(|err| BoxliteError::Network(format!("read /proc/net/if_inet6: {err}")))?;
-        let routes = tokio::fs::read_to_string("/proc/net/ipv6_route")
-            .await
-            .map_err(|err| BoxliteError::Network(format!("read /proc/net/ipv6_route: {err}")))?;
-        if ready(&addresses, &routes, index, guest, gateway) {
+        if installed(index, guest, gateway).await? {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -100,6 +99,23 @@ pub(crate) async fn configure(plan: &boxlite_shared::GuestIpv6) -> BoxliteResult
     Err(BoxliteError::Network(
         "Guest IPv6 address or route not ready".into(),
     ))
+}
+
+// A restored Guest already owns its interface. Never change its routes on ping.
+pub(crate) async fn verify(plan: &boxlite_shared::GuestIpv6) -> BoxliteResult<bool> {
+    let (index, guest, gateway) = link(plan)?;
+    installed(index, guest, gateway).await
+}
+
+async fn installed(index: i32, guest: Ipv6Addr, gateway: Ipv6Addr) -> BoxliteResult<bool> {
+    let addresses = tokio::fs::read_to_string("/proc/net/if_inet6")
+        .await
+        .map_err(|err| BoxliteError::Network(format!("read /proc/net/if_inet6: {err}")))?;
+    let routes = tokio::fs::read_to_string("/proc/net/ipv6_route")
+        .await
+        .map_err(|err| BoxliteError::Network(format!("read /proc/net/ipv6_route: {err}")))?;
+
+    Ok(ready(&addresses, &routes, index, guest, gateway))
 }
 
 fn parse(raw: &str) -> BoxliteResult<Ipv6Addr> {

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -12,135 +11,62 @@ import (
 	"time"
 )
 
-var (
-	gcpDNS = netip.MustParseAddrPort("169.254.169.254:53")
-	// Private and restricted Google API VIPs in both address families.
-	// https://cloud.google.com/vpc/docs/configure-private-google-access
-	gcpPrivateAccess = []netip.Prefix{
-		netip.MustParsePrefix("199.36.153.8/30"),
-		netip.MustParsePrefix("2600:2d00:2:2000::/56"),
-		netip.MustParsePrefix("199.36.153.4/30"),
-		netip.MustParsePrefix("2600:2d00:2:1000::/56"),
-	}
-)
-
 // Cloud scope comes from the Runner's deployment, independently of Box policy.
 type cloudScope struct {
-	Version         int    `json:"version"`
-	Stage           string `json:"stage"`
-	Box             string `json:"box"`
-	Instance        string `json:"instance"`
-	Runner          string `json:"runner"`
-	RunnerIPv6      string `json:"runner_ipv6,omitempty"`
-	CloudRun        string `json:"cloud_run"`
-	ManagedProxy    string `json:"managed_proxy"`
-	GKEPods         string `json:"gke_pods"`
-	GKEServices     string `json:"gke_services"`
-	PrivateServices string `json:"private_services"`
+	Version    int    `json:"version"`
+	Stage      string `json:"stage"`
+	Box        string `json:"box"`
+	Runner     string `json:"runner"`
+	RunnerIPv6 string `json:"runner_ipv6,omitempty"`
 }
 
 func (scope *cloudScope) UnmarshalJSON(data []byte) error {
 	type wireScope cloudScope
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	return decoder.Decode((*wireScope)(scope))
+	// Older shims include a launch nonce and unrelated service subnets.
+	return decoder.Decode(&struct {
+		*wireScope
+		Instance any `json:"instance"`
+		CloudRun any `json:"cloud_run"`
+		Proxy    any `json:"managed_proxy"`
+		Pods     any `json:"gke_pods"`
+		Services any `json:"gke_services"`
+		Private  any `json:"private_services"`
+	}{wireScope: (*wireScope)(scope)})
 }
 
-func (scope cloudScope) prefixes() ([]netip.Prefix, error) {
+func (scope cloudScope) validate() error {
 	if scope.Version != 1 || scope.Stage == "" || scope.Box == "" {
-		return nil, fmt.Errorf("Cloud scope requires a supported version, stage, and Box identity")
+		return fmt.Errorf("Cloud scope requires a supported version, stage, and Box identity")
 	}
-	if decoded, err := hex.DecodeString(scope.Instance); err != nil || len(decoded) != 16 {
-		return nil, fmt.Errorf("Cloud scope requires a launch instance identity")
-	}
-	var prefixes []netip.Prefix
-	for _, value := range []string{scope.Runner, scope.CloudRun, scope.ManagedProxy, scope.GKEPods, scope.GKEServices, scope.PrivateServices} {
-		prefix, err := netip.ParsePrefix(value)
-		if err != nil || !prefix.Addr().Is4() || prefix.Bits() == 0 || prefix != prefix.Masked() {
-			return nil, fmt.Errorf("Cloud scope requires canonical IPv4 ranges for every managed resource")
-		}
-		prefixes = append(prefixes, prefix)
+	runner, err := netip.ParsePrefix(scope.Runner)
+	if err != nil || !runner.Addr().Is4() || runner.Bits() == 0 || runner != runner.Masked() {
+		return fmt.Errorf("Cloud scope requires a canonical Runner IPv4 range")
 	}
 	if scope.RunnerIPv6 != "" {
 		prefix, err := netip.ParsePrefix(scope.RunnerIPv6)
 		if err != nil || prefix.Bits() != 64 || prefix != prefix.Masked() ||
 			prefix.String() != scope.RunnerIPv6 || !globalEgressIPv6(prefix.Addr()) {
-			return nil, fmt.Errorf("Cloud scope requires a canonical public IPv6 /64 for the Runner")
+			return fmt.Errorf("Cloud scope requires a canonical public IPv6 /64 for the Runner")
 		}
-		prefixes = append(prefixes, prefix)
 	}
-	return prefixes, nil
-}
-
-func cloudLocalPrefixes() ([]netip.Prefix, error) {
-	interfaces, err := net.InterfaceAddrs()
-	if err != nil {
-		return nil, fmt.Errorf("read Cloud host addresses: %w", err)
-	}
-	var prefixes []netip.Prefix
-	for _, address := range interfaces {
-		literal, _, _ := strings.Cut(address.String(), "/")
-		ip, err := netip.ParseAddr(literal)
-		if err != nil {
-			return nil, fmt.Errorf("invalid Cloud host interface address: %w", err)
-		}
-		ip = ip.WithZone("").Unmap()
-		prefixes = append(prefixes, netip.PrefixFrom(ip, ip.BitLen()))
-	}
-	return prefixes, nil
-}
-
-func (config *GvproxyConfig) preparePlatformScope() error {
-	guard, err := compilePlatformGuard(config.CloudScope != nil, config.Subnet)
-	if err != nil {
-		return err
-	}
-	if scope := config.CloudScope; scope != nil {
-		prefixes, err := scope.prefixes()
-		if err != nil {
-			return err
-		}
-		local, err := cloudLocalPrefixes()
-		if err != nil {
-			return err
-		}
-		guard.protected = append(guard.protected, gcpPrivateAccess...)
-		guard.protected = append(guard.protected, prefixes...)
-		guard.protected = append(guard.protected, local...)
-		guard.scope = scope
-		config.cloudResolvers = []netip.AddrPort{gcpDNS}
-	}
-	config.guard = guard
 	return nil
 }
 
-func (guard platformGuard) checkLiveScope(ctx context.Context, dest netip.AddrPort, resolver bool) error {
-	if guard.scope == nil {
-		return fmt.Errorf("Cloud forwarding has no managed scope")
-	}
-	runner, err := netip.ParsePrefix(guard.scope.Runner)
-	if err != nil {
-		return err
-	}
-	local, err := cloudLocalPrefixes()
-	if err != nil {
-		return err
-	}
-	hasRunnerAddress := false
-	for _, prefix := range local {
-		hasRunnerAddress = hasRunnerAddress || runner.Contains(prefix.Addr())
-		if !resolver && prefix.Contains(dest.Addr()) {
-			return fmt.Errorf("Cloud destination is assigned to the Runner")
+func (config *GvproxyConfig) preparePlatformScope() error {
+	if config.CloudScope != nil {
+		if err := config.CloudScope.validate(); err != nil {
+			return err
 		}
 	}
-	if !hasRunnerAddress {
-		return fmt.Errorf("Cloud host addresses do not match the Runner network")
-	}
-	if !resolver && guard.denies(dest.Addr()) {
-		return fmt.Errorf("Cloud destination denied by platform")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
+	config.guard = platformGuard{cloud: config.CloudScope != nil, scope: config.CloudScope}
+	return nil
+}
+
+func (guard platformGuard) checkLiveScope(ctx context.Context, dest netip.AddrPort) error {
+	if guard.scope == nil {
+		return fmt.Errorf("Cloud forwarding has no managed scope")
 	}
 	if dest.Addr().Is6() {
 		uplink, err := guard.scope.ipv6Uplink(ctx)
@@ -151,6 +77,32 @@ func (guard platformGuard) checkLiveScope(ctx context.Context, dest netip.AddrPo
 			return fmt.Errorf("Cloud IPv6 uplink changed")
 		}
 		return uplink.checkRoute(ctx, dest)
+	}
+	runner, err := netip.ParsePrefix(guard.scope.Runner)
+	if err != nil {
+		return err
+	}
+	interfaces, err := net.InterfaceAddrs()
+	if err != nil {
+		return fmt.Errorf("read Cloud host addresses: %w", err)
+	}
+	hasRunnerAddress := false
+	for _, address := range interfaces {
+		literal, _, _ := strings.Cut(address.String(), "/")
+		ip, err := netip.ParseAddr(literal)
+		if err != nil {
+			return fmt.Errorf("invalid Cloud host interface address: %w", err)
+		}
+		if runner.Contains(ip.Unmap()) {
+			hasRunnerAddress = true
+			break
+		}
+	}
+	if !hasRunnerAddress {
+		return fmt.Errorf("Cloud host addresses do not match the Runner network")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -185,24 +137,15 @@ func boundedScan(ctx context.Context, slots chan struct{}, check func(context.Co
 	case <-ctx.Done():
 		return ctx.Err()
 	case err := <-result:
-		if err != nil {
-			return err
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		deadline, _ := ctx.Deadline()
 		if !time.Now().Before(deadline) {
 			return context.DeadlineExceeded
 		}
-		return ctx.Err()
+		return err
 	}
-}
-
-// The timeout also closes the relay when a host interface or route check is stuck.
-func withCloudScope(ctx context.Context, check func(context.Context) error, onFailure func()) error {
-	err := boundedScan(ctx, deliveryScans, check)
-	if err != nil && onFailure != nil {
-		onFailure()
-	}
-	return err
 }
 
 // A connected UDP socket asks the kernel to select a route and source without

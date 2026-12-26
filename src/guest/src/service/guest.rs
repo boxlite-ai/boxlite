@@ -81,6 +81,7 @@ fn guest_info() -> PingResponse {
         version: env!("CARGO_PKG_VERSION").to_string(),
         safe_managed_volume_sub_path: true,
         records_boot_mounts: crate::storage::attach::identifies_namespaces(),
+        ipv6: None,
     }
 }
 
@@ -218,9 +219,15 @@ impl GuestService for GuestServer {
         }))
     }
 
-    async fn ping(&self, _request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
+    async fn ping(&self, request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
         debug!("Received ping request");
-        Ok(Response::new(guest_info()))
+        let mut info = guest_info();
+        if let Some(plan) = request.into_inner().ipv6 {
+            if crate::network::ipv6::verify(&plan).await.unwrap_or(false) {
+                info.ipv6 = Some(plan);
+            }
+        }
+        Ok(Response::new(info))
     }
 
     async fn shutdown(
@@ -989,7 +996,10 @@ mod tests {
                 .await
                 .unwrap();
             let mut guest = boxlite_shared::GuestClient::new(channel);
-            guest.ping(boxlite_shared::PingRequest {}).await.unwrap();
+            guest
+                .ping(boxlite_shared::PingRequest::default())
+                .await
+                .unwrap();
             guest
                 .memory_observation(boxlite_shared::MemoryObservationRequest { qualify: false })
                 .await

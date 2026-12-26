@@ -545,24 +545,12 @@ export const gcpNetworkProvider =
 
     const cloudScope = $resolve([
       subnetwork.ipCidrRange,
-      cloudRunEgress.ipCidrRange,
-      managedProxy.ipCidrRange,
-      subnetwork.secondaryIpRanges,
-      serviceRange.address,
-      serviceRange.prefixLength,
       request.runnerExternalIpv6 ? subnetwork.externalIpv6Prefix : undefined,
-    ]).apply(([runner, cloudRun, proxy, secondary, serviceAddress, servicePrefix, runnerIpv6]) => {
-      const ranges = (secondary ?? []) as { rangeName: string; ipCidrRange: string }[]
-      const range = (name: string) => ranges.find((entry) => entry.rangeName === name)?.ipCidrRange
+    ]).apply(([runner, runnerIpv6]) => {
       const scope = {
         version: 1,
         stage: $app.stage,
         runner,
-        cloud_run: cloudRun,
-        managed_proxy: proxy,
-        gke_pods: range(GKE_POD_RANGE),
-        gke_services: range(GKE_SERVICE_RANGE),
-        private_services: serviceAddress && servicePrefix ? `${serviceAddress}/${servicePrefix}` : undefined,
         ...(request.runnerExternalIpv6 && { runner_ipv6: runnerIpv6 }),
       }
       if (Object.values(scope).some((value) => !value)) {

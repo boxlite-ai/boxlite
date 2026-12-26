@@ -20,7 +20,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/netip"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -195,7 +194,6 @@ type GvproxyConfig struct {
 	CloudScope       *cloudScope `json:"cloud_scope,omitempty"`
 	IPv6             *linkLaunch `json:"ipv6_link,omitempty"`
 	guard            platformGuard
-	cloudResolvers   []netip.AddrPort
 	OutboundDisabled bool           `json:"outbound_disabled,omitempty"`
 	Secrets          []SecretConfig `json:"secrets,omitempty"`
 	CACertPEM        string         `json:"ca_cert_pem,omitempty"`
@@ -260,7 +258,6 @@ func buildTapConfig(config GvproxyConfig, protocol types.Protocol) *types.Config
 	}
 
 	return &types.Configuration{
-		Delivery:          &deliveryGate{},
 		Debug:             config.Debug,
 		MTU:               int(config.MTU),
 		Subnet:            config.Subnet,

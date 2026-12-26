@@ -297,12 +297,9 @@ impl BoxImpl {
 
     /// Adopted runs need exit observation even after callers release their handles.
     pub(crate) fn watch_running_box(&self) -> BoxliteResult<()> {
-        let state = self.state.read();
-        let identity = crate::util::PidFileReader::at(self.layout.pid_file_path())
-            .read()
-            .ok()
-            .filter(|identity| Some(identity.pid) == state.pid);
-        self.runtime.watchers.arm(self, &state, None, identity)
+        self.runtime
+            .watchers
+            .arm(self, &self.state.read(), None, None)
     }
 
     // ========================================================================
@@ -1081,14 +1078,9 @@ impl BoxImpl {
         let exit_observed = status != BoxStatus::Paused
             && non_running_shim.is_none()
             && run.is_some_and(|run| self.runtime.watchers.exit_observed(self.id(), run));
-        let verify_tree = cfg!(target_os = "linux")
-            && self.config.options.detach
-            && self.config.options.advanced.security.jailer_enabled;
         let mut stopped_by_handler = false;
         if exit_observed {
-            if !verify_tree {
-                crate::jailer::reap_box(self.id());
-            }
+            crate::jailer::reap_box(self.id());
         } else if should_attach {
             // Recovered boxes lazy-attach here via vmm_attach (identity-gated).
             // Live boxes hit the cached LiveState. A shim that cannot be
@@ -1139,11 +1131,11 @@ impl BoxImpl {
                 let remaining = remaining.map(|left| left.saturating_sub(started.elapsed()));
                 if flushed {
                     live.vm
-                        .stop_after_guest_with_guard(remaining, make_stop_guard(), !verify_tree)
+                        .stop_after_guest_with_guard(remaining, make_stop_guard())
                         .await?;
                 } else {
                     live.vm
-                        .stop_by_signal_with_guard(remaining, make_stop_guard(), !verify_tree)
+                        .stop_by_signal_with_guard(remaining, make_stop_guard())
                         .await?;
                 }
                 stopped_by_handler = true;
@@ -1157,7 +1149,7 @@ impl BoxImpl {
                 engine: self.config.engine_kind,
                 process,
             });
-            vm.stop_by_signal_with_guard(remaining, make_stop_guard(), true)
+            vm.stop_by_signal_with_guard(remaining, make_stop_guard())
                 .await?;
             match crate::util::PidFileReader::at(self.layout.pid_file_path())
                 .inspect_for_pid(state_pid)
@@ -1178,13 +1170,6 @@ impl BoxImpl {
             // Reap any surviving detached sandbox process tree by box ID
             // without signalling a potentially reused bare PID.
             crate::jailer::reap_box(self.id());
-        }
-        // The detached owner verifies the same run before committing Stopped.
-        if should_attach
-            && (verify_tree || !stopped_by_handler)
-            && let Some(run) = run
-        {
-            self.verify_exited_run(run).await?;
         }
         // Always drain and verify the cgroup process tree before committing
         // `Stopped` for a paused jailed Linux box, including after stopping a

@@ -24,15 +24,10 @@ const networkEnv = "BOXLITE_GCP_NETWORK"
 const kernelDigest = "3c6cfc8015a1ba05cebabecd37967d665f2a0f81424b69f8d43d6e87feaceb92"
 
 type networkScope struct {
-	Version  int          `json:"version"`
-	Stage    string       `json:"stage"`
-	Runner   netip.Prefix `json:"runner"`
-	IPv6     netip.Prefix `json:"runner_ipv6"`
-	CloudRun netip.Prefix `json:"cloud_run"`
-	Proxy    netip.Prefix `json:"managed_proxy"`
-	Pods     netip.Prefix `json:"gke_pods"`
-	Services netip.Prefix `json:"gke_services"`
-	Private  netip.Prefix `json:"private_services"`
+	Version int          `json:"version"`
+	Stage   string       `json:"stage"`
+	Runner  netip.Prefix `json:"runner"`
+	IPv6    netip.Prefix `json:"runner_ipv6"`
 }
 
 func readNetworkScope() (*networkScope, error) {
@@ -41,21 +36,28 @@ func readNetworkScope() (*networkScope, error) {
 		return nil, nil
 	}
 	data, err := base64.RawURLEncoding.DecodeString(raw)
-	var scope networkScope
+	// Accept full settings from hosts deployed before the compact format.
+	var settings struct {
+		networkScope
+		CloudRun any `json:"cloud_run"`
+		Proxy    any `json:"managed_proxy"`
+		Pods     any `json:"gke_pods"`
+		Services any `json:"gke_services"`
+		Private  any `json:"private_services"`
+	}
+	scope := &settings.networkScope
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if err != nil || decoder.Decode(&scope) != nil || decoder.Decode(new(any)) != io.EOF || scope.Version != 1 || scope.Stage == "" {
+	if err != nil || decoder.Decode(&settings) != nil || decoder.Decode(new(any)) != io.EOF || scope.Version != 1 || scope.Stage == "" {
 		return nil, fmt.Errorf("missing or invalid %s", networkEnv)
 	}
-	for _, prefix := range []netip.Prefix{scope.Runner, scope.CloudRun, scope.Proxy, scope.Pods, scope.Services, scope.Private} {
-		if !prefix.Addr().Is4() || prefix.Bits() < 1 || prefix.Masked() != prefix {
-			return nil, fmt.Errorf("invalid managed IPv4 range")
-		}
+	if prefix := scope.Runner; !prefix.Addr().Is4() || prefix.Bits() < 1 || prefix.Masked() != prefix {
+		return nil, fmt.Errorf("invalid Runner IPv4 range")
 	}
 	if p := scope.IPv6; p.IsValid() && (p.Bits() != 64 || p.Masked() != p || !netip.MustParsePrefix("2000::/3").Contains(p.Addr())) {
 		return nil, fmt.Errorf("invalid managed IPv6 range")
 	}
-	return &scope, nil
+	return scope, nil
 }
 
 func ValidateNetworkScope() error {
@@ -109,7 +111,11 @@ func DualStackReadyContext(parent context.Context) bool {
 	}
 	select {
 	case readinessSlots <- struct{}{}:
-	default:
+		if ctx.Err() != nil {
+			<-readinessSlots
+			return false
+		}
+	case <-ctx.Done():
 		return false
 	}
 	result := make(chan bool, 1)

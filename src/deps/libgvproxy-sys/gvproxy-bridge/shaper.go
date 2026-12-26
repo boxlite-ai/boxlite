@@ -395,7 +395,8 @@ func (s *shaperStats) snapshot() shaperSnapshot {
 // block, so it sleeps off the bucket debt in place; Write (RX) must never block
 // or fail, so it queues and a pacer goroutine delivers at the configured rate.
 type shapedConn struct {
-	probes probeClock
+	probes  probeClock
+	writeMu sync.Mutex
 	net.Conn
 
 	// Nil in an unlimited direction; that side then passes through untouched.
@@ -412,6 +413,8 @@ type shapedConn struct {
 	// count (the channel capacity) and by bytes (maxQueueBytes); a frame that
 	// would exceed either is dropped and counted rather than blocking Write.
 	queue         chan queuedFrame
+	nativeQueue   func() chan queuedFrame
+	queueFrames   atomic.Int64
 	queueBytes    atomic.Int64 // bytes currently queued
 	maxQueueBytes int64
 
@@ -454,7 +457,14 @@ func newShapedConn(conn net.Conn, prefixLen int, cfg *RateLimitConfig, now func(
 		queueBytes, queueFrames := queueBounds(cfg.RX)
 		c.maxQueueBytes = queueBytes
 		c.queue = make(chan queuedFrame, queueFrames)
-		go c.pace()
+		go c.pace(c.queue)
+		// Only a managed native route needs a second pacer. Both share one
+		// frame and byte budget, token bucket and physical writer.
+		c.nativeQueue = sync.OnceValue(func() chan queuedFrame {
+			q := make(chan queuedFrame, queueFrames)
+			go c.pace(q)
+			return q
+		})
 	}
 	return c
 }
@@ -629,12 +639,15 @@ func (c *probeClock) stamp() time.Duration {
 	return c.elapsed
 }
 
-func (c *probeClock) check(frame queuedFrame) bool {
+func (c *probeClock) check(frame queuedFrame) (time.Time, bool) {
+	if frame.probe == nil {
+		return time.Time{}, true
+	}
 	c.mu.Lock()
 	remaining := cloudScopeTimeout - (c.elapsed - frame.stamp)
 	if remaining <= 0 {
 		c.mu.Unlock()
-		return false
+		return time.Time{}, false
 	}
 	c.started = time.Now()
 	deadline := c.started.Add(remaining)
@@ -647,7 +660,7 @@ func (c *probeClock) check(frame queuedFrame) bool {
 	c.elapsed += time.Since(c.started)
 	c.started = time.Time{}
 	c.mu.Unlock()
-	return ok && time.Now().Before(deadline)
+	return deadline, ok && time.Now().Before(deadline)
 }
 
 type queuedFrame struct {
@@ -690,7 +703,14 @@ func (c *shapedConn) WriteChecked(p []byte, admit func() bool, probe func(contex
 	}
 
 	size := int64(len(p))
-	if c.queueBytes.Load()+size > c.maxQueueBytes {
+	if c.queueFrames.Add(1) > int64(cap(c.queue)) {
+		c.queueFrames.Add(-1)
+		c.dropped(size)
+		return len(p), nil
+	}
+	if c.queueBytes.Add(size) > c.maxQueueBytes {
+		c.queueBytes.Add(-size)
+		c.queueFrames.Add(-1)
 		c.dropped(size)
 		return len(p), nil
 	}
@@ -699,15 +719,13 @@ func (c *shapedConn) WriteChecked(p []byte, admit func() bool, probe func(contex
 	copy(frame, p)
 
 	queued := queuedFrame{data: frame, admit: admit, probe: probe}
+	queue := c.queue
 	if probe != nil {
 		queued.stamp = c.probes.stamp()
+		queue = c.nativeQueue()
 	}
-	select {
-	case c.queue <- queued:
-		c.queueBytes.Add(size)
-	default:
-		c.dropped(size)
-	}
+	// The shared frame reservation guarantees one free channel slot.
+	queue <- queued
 	return len(p), nil
 }
 
@@ -718,16 +736,17 @@ func (c *shapedConn) dropped(size int64) {
 
 func (c *shapedConn) dequeue(frame []byte) {
 	c.queueBytes.Add(-int64(len(frame)))
+	c.queueFrames.Add(-1)
 }
 
 // pace drains the RX queue at the configured rate.
-func (c *shapedConn) pace() {
+func (c *shapedConn) pace(queue <-chan queuedFrame) {
 	for {
 		select {
 		case <-c.stop:
-			c.drain()
+			c.drain(queue)
 			return
-		case queued := <-c.queue:
+		case queued := <-queue:
 			frame := queued.data
 			c.dequeue(frame)
 
@@ -741,7 +760,7 @@ func (c *shapedConn) pace() {
 				c.stats.rxThrottledEvents.Add(1)
 				c.stats.rxThrottledNs.Add(int64(d))
 				if !c.sleep(d) {
-					c.drain()
+					c.drain(queue)
 					return
 				}
 			}
@@ -755,11 +774,20 @@ func (c *shapedConn) pace() {
 // writeFrame reports whether the pacer should keep running.
 func (c *shapedConn) writeFrame(frame queuedFrame, charge int64) bool {
 	for {
-		if (frame.probe != nil && !c.probes.check(frame)) || (frame.admit != nil && !frame.admit()) {
+		expires, ok := c.probes.check(frame)
+		if !ok {
+			c.dropped(int64(len(frame.data)))
+			return true
+		}
+		c.writeMu.Lock()
+		// A stalled device write can outlast a successful route probe.
+		if (frame.admit != nil && !frame.admit()) || (!expires.IsZero() && !time.Now().Before(expires)) {
+			c.writeMu.Unlock()
 			c.dropped(int64(len(frame.data)))
 			return true
 		}
 		n, err := c.Conn.Write(frame.data)
+		c.writeMu.Unlock()
 		if err != nil || n != len(frame.data) {
 			if n == 0 && errors.Is(err, syscall.ENOBUFS) {
 				// The same retry upstream performs (gvisor-tap-vsock#367), but
@@ -781,10 +809,10 @@ func (c *shapedConn) writeFrame(frame queuedFrame, charge int64) bool {
 	}
 }
 
-func (c *shapedConn) drain() {
+func (c *shapedConn) drain(queue <-chan queuedFrame) {
 	for {
 		select {
-		case queued := <-c.queue:
+		case queued := <-queue:
 			frame := queued.data
 			c.dequeue(frame)
 			c.dropped(int64(len(frame)))

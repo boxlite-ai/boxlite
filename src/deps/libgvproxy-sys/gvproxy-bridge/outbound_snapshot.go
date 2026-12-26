@@ -29,7 +29,7 @@ func (p *outboundPolicyController) compile(ctx context.Context, policy outboundP
 	if err != nil {
 		return nil, err
 	}
-	if err := p.transport.link.configure(ctx, dialer, previous); err != nil {
+	if err := p.transport.link.configure(ctx, dialer, previous, policy.Mode == "disabled"); err != nil {
 		return nil, err
 	}
 	return &outboundSnapshot{policy: policy, filter: filter, dialer: dialer}, nil
@@ -38,18 +38,11 @@ func (p *outboundPolicyController) compile(ctx context.Context, policy outboundP
 func (p *outboundPolicyController) publish(snapshot *outboundSnapshot, state string) {
 	next := *snapshot
 	next.state = state
-	gate := p.config.Delivery
 	enabled := state == "confirmed" && snapshot.policy.Mode == "enabled"
-	if gate != nil && !enabled {
-		gate.SetEnabled(false)
-	}
 	if p.transport.link != nil {
 		p.transport.link.enabled.Store(enabled)
 	}
 	p.active.Store(&next)
-	if gate != nil && enabled {
-		gate.SetEnabled(true)
-	}
 }
 
 // The input/forward gate precedes endpoint demultiplexing, including registered

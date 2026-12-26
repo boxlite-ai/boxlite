@@ -120,6 +120,7 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 	if err != nil {
 		t.Fatalf("virtualnetwork.New: %v", err)
 	}
+	transport.link.guard.localProbe = func(context.Context) error { return nil }
 	policy, err := newOutboundPolicyController(vn, tapConfig, cfg.GuestIP, seams.ca, seams.secretMatcher, outboundPolicy{Mode: "enabled", AllowNet: cfg.AllowNet, DenyNet: cfg.DenyNet}, transport)
 	if err != nil {
 		t.Fatal(err)

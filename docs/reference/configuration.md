@@ -54,7 +54,7 @@ Structured network configuration for outbound connectivity.
 **Notes:**
 - `"enabled"` gives the guest outbound connectivity.
 - `"disabled"` removes the guest network interface entirely.
-- An empty or omitted `allow_net` leaves the platform restrictions in effect.
+- An empty or omitted `allow_net` permits outbound traffic subject to the address checks below.
 - A non-empty `allow_net` restricts both TCP and UDP egress. IP and CIDR rules
   match the destination address and apply to both. Hostname rules are enforced
   by inspecting TLS SNI / HTTP Host, which only TCP carries, so an `allow_net`
@@ -62,17 +62,24 @@ Structured network configuration for outbound connectivity.
   sidestep the rule by addressing an allowed name's IP directly. QUIC/HTTP3 to
   such a host falls back to TCP; add the IP or CIDR to keep UDP open.
 
+**Dual stack**
+
+Set `BOXLITE_GUEST_DUAL_STACK=1` before starting a local Box on a host with a usable IPv6 route. Running IPv4 Boxes keep their network until restart.
+
+The Guest verifies its IPv6 address and route. Before confirming the link, the host checks source selection with a UDP socket without sending a packet. Disabling outbound access and stopping a Box remain available after route loss.
+
+Both address families use a 90-second UDP idle timeout. Disabling outbound access blocks forwarding while the NIC is disabled. If you turn it back on quickly, a delayed reply from before the change can still arrive.
+
 **Hostname resolution**
 
-A hostname rule authorizes the **name**. After matching SNI or Host, the gateway resolves the name independently of the IP supplied by the guest. Local links use the host resolver and managed links use the configured DNS endpoints.
+A hostname rule authorizes the **name**. After matching SNI or Host, the gateway resolves the name independently of the IP supplied by the guest. Both local and managed links use the host resolver for these connections.
 
 Each dialer caches successful, nonempty lookups for 20 seconds. Dual-stack lookups cache A and AAAA separately under one entry limit. An empty answer or error leaves that family eligible for retry on the next connection.
 
-Each connection checks the resolved address even on a cache hit. For private, loopback and CGNAT IPv4 answers, the result depends on the link and filter.
+Each connection checks the resolved address even on a cache hit. For private, loopback and CGNAT IPv4 answers, the result depends on the destination filter.
 
-- A local Box with a destination filter needs an explicit IP or CIDR grant covering the address and port.
-- Without a destination filter, a local Box can reach these addresses by name, including when only `secrets` is configured.
-- Managed links block these ranges even with a matching grant.
+- A Box with a destination filter needs an explicit IP or CIDR grant covering the address and port.
+- Without a destination filter, a Box can reach these addresses by name, including when only `secrets` is configured.
 
 The gateway refuses resolved addresses in the Box subnet. Link-local addresses such as metadata at `169.254.0.0/16` remain blocked for names and direct connections.
 
@@ -81,21 +88,21 @@ Guest DNS at `192.168.127.1` forwards external lookups even for denied destinati
 **Internal services and secrets**
 
 - With networking enabled, a `secrets` host can qualify for TLS on port 443 without its own allow rule.
-  Address and platform checks still apply. The grant excludes plain HTTP, UDP and other ports.
+  Address checks still apply. The grant excludes plain HTTP, UDP and other ports.
 - The gateway's DNS resolver and DHCP are internal services and stay reachable
   regardless of `allow_net`.
-- On local links, `host.boxlite.internal` maps to `192.168.127.254` for access to host loopback services.
+- `host.boxlite.internal` maps to `192.168.127.254` for access to host loopback services.
   A nonempty allowlist must include the address or a covering CIDR.
-  Managed links block both the guest subnet and the translated loopback address.
 
 **Security considerations**
 
 Allowing the local host alias without port restrictions can expose all host loopback services.
-Managed links enforce platform restrictions before evaluating any allow rule.
+Restrict the alias to the services a Box needs.
 
 External DNS queries can carry data even when connections to the requested name are blocked.
-They reach the host resolver on local links and configured DNS endpoints on managed links.
 Account for DNS traffic separately from connection policy.
+
+Managed dual-stack Guests use the GCP resolver for external AAAA queries. IPv4 retains the host resolver.
 
 **Supported patterns:**
 - Exact hostname: `"api.openai.com"`
@@ -208,7 +215,7 @@ including an empty value, triggers injection on a matching host.
 - **A secret also grants TLS access on port 443.** A matching host needs no
   separate hostname grant, and a wildcard matches one subdomain level.
   The hostname resolution rules above still apply, including
-  address restrictions on managed links.
+  private address checks on both local and managed links.
 - Injection is HTTPS-only. A plain-HTTP request carries no real value, which is
   the other reason port 80 is not opened here.
 - Under `mode` `"disabled"` a secret does nothing: no network backend is
@@ -427,8 +434,7 @@ ports=[
   `box.network.tunnel(target, options)`; each returned tunnel is one-shot.
 - OCI `EXPOSE` is metadata and does not publish a host port.
 - Port mappings are only for host → box traffic.
-  Local Boxes can use `host.boxlite.internal:<port>` for permitted host loopback traffic.
-  Managed links block that route.
+  Boxes can use `host.boxlite.internal:<port>` for permitted host loopback traffic.
 
 ### `auto_delete: int | None`
 

@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -51,7 +53,7 @@ func TestManagedConfirmationSurvivesRouteLoss(t *testing.T) {
 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &status) != nil || !status.Confirmed {
 		t.Fatalf("lost Guest confirmation: %d %s", w.Code, w.Body)
 	}
-	replacePolicy(t, tap, `{"mode":"enabled","deny_net":["2001:db8::1"]}`, http.StatusBadRequest)
+	replacePolicy(t, tap, `{"mode":"enabled","deny_net":["2001:db8::1"]}`, http.StatusPreconditionFailed)
 	replacePolicy(t, tap, `{"mode":"enabled","deny_net":["198.51.100.1"]}`, http.StatusOK)
 }
 
@@ -62,17 +64,22 @@ func TestNativeRollbackRequiresRoute(t *testing.T) {
 	replacePolicy(t, tap, `{"mode":"enabled","deny_net":["2001:db8::1"]}`, http.StatusOK)
 	before := tap.policy.active.Load()
 	tap.policy.transport.link.guard = platformGuard{cloud: true, scope: &cloudScope{Runner: "127.0.0.1/32"}}
-	replacePolicy(t, tap, `{"mode":"enabled","deny_net":[]}`, http.StatusBadRequest)
+	replacePolicy(t, tap, `{"mode":"enabled","deny_net":[]}`, http.StatusPreconditionFailed)
 	if tap.policy.active.Load() != before {
 		t.Fatal("replaced policy without a restorable predecessor")
 	}
+	replacePolicy(t, tap, `{"mode":"disabled","deny_net":["2001:db8::1"]}`, http.StatusOK)
+	if tap.policy.active.Load().policy.Mode != "disabled" || tap.policy.transport.link.ready() {
+		t.Fatal("route loss prevented disabling outbound")
+	}
+	replacePolicy(t, tap, `{"mode":"enabled","deny_net":["2001:db8::1"]}`, http.StatusPreconditionFailed)
 }
 
 func TestNativeRuleRequiresConfirmedLink(t *testing.T) {
 	const native = `{"mode":"enabled","deny_net":["[2606:4700:4700::1111]:443"]}`
 	single := startNetwork(t, []string{"original.example"})
 	before := single.policy.active.Load()
-	replacePolicy(t, single, native, http.StatusBadRequest)
+	replacePolicy(t, single, native, http.StatusPreconditionFailed)
 	if single.policy.active.Load() != before {
 		t.Fatal("incompatible update replaced active policy")
 	}
@@ -81,7 +88,7 @@ func TestNativeRuleRequiresConfirmedLink(t *testing.T) {
 	other := *cfg.IPv6
 	other.Challenge = strings.Repeat("b", 32)
 	confirmLink(t, dual, &other, http.StatusConflict)
-	replacePolicy(t, dual, native, http.StatusBadRequest)
+	replacePolicy(t, dual, native, http.StatusPreconditionFailed)
 	confirmLink(t, dual, cfg.IPv6, http.StatusNoContent)
 	confirmLink(t, dual, cfg.IPv6, http.StatusConflict)
 	replacePolicy(t, dual, native, http.StatusOK)
@@ -241,63 +248,6 @@ func nativeSender(t *testing.T, tap *guestTap, cfg GvproxyConfig) func(uint16) {
 
 }
 
-func TestNativeUDPFlowLifetime(t *testing.T) {
-	cfg := dualConfig()
-	listener, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	pending := make(chan struct{}, 4)
-	release := make(chan struct{})
-	tap := startNetworkWithSeams(t, cfg, networkSeams{dial: func(ctx context.Context, network, peer string) (net.Conn, error) {
-		pending <- struct{}{}
-		select {
-		case <-release:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		return (&net.Dialer{}).DialContext(ctx, network, listener.LocalAddr().String())
-	}})
-	pool := tap.policy.transport.link.flows
-	ctx, cancel := context.WithCancel(pool.ctx)
-	defer cancel()
-	pool.ctx = ctx
-	pool.slots = make(chan struct{}, 1)
-	pool.idleTimeout = 300 * time.Millisecond
-	confirmLink(t, tap, cfg.IPv6, http.StatusNoContent)
-	send := nativeSender(t, tap, cfg)
-	send(4000)
-	waitDelivery(t, func() bool { return len(pending) == 1 })
-	send(4001)
-	// A second frame on the synchronous guest pipe fences consumption of 4001.
-	send(4002)
-	if len(pending) != 1 || len(pool.slots) != 1 {
-		t.Fatal("setup exceeded flow cap")
-	}
-	close(release)
-	receive := func() {
-		_ = listener.SetReadDeadline(time.Now().Add(forwardWindow))
-		buf := make([]byte, 8)
-		n, _, err := listener.ReadFromUDP(buf)
-		if err != nil || string(buf[:n]) != "udp" {
-			t.Fatalf("missing relay: %v", err)
-		}
-	}
-	receive()
-	waitDelivery(t, func() bool { return len(pool.slots) == 0 })
-	if len(pending) != 1 {
-		t.Fatal("queued excess datagrams opened sockets")
-	}
-	send(4003)
-	receive()
-	if len(pending) != 2 || len(pool.slots) != 1 {
-		t.Fatal("slot not reused")
-	}
-	cancel()
-	waitDelivery(t, func() bool { return len(pool.slots) == 0 })
-}
-
 func TestNativeAndMappedDial(t *testing.T) {
 	for _, tc := range []struct{ ip, network, local string }{
 		{"::ffff:192.0.2.1", "tcp4", "127.0.0.1:0"},
@@ -319,11 +269,7 @@ func TestNativeAndMappedDial(t *testing.T) {
 				}
 				return (&net.Dialer{}).DialContext(ctx, network, listener.Addr().String())
 			}}
-			d.guard.protected = []netip.Prefix{netip.PrefixFrom(ip.Unmap(), ip.Unmap().BitLen())}
-			if _, err := d.byAddress(target)(t.Context()); err == nil || calls != 0 {
-				t.Fatal("protected destination reached dial")
-			}
-			d.guard.protected = nil
+
 			conn, err := d.byAddress(target)(t.Context())
 			if err != nil {
 				t.Fatal(err)
@@ -346,11 +292,11 @@ func TestNativeAndMappedDial(t *testing.T) {
 	}
 }
 
-func TestNativeUDPReplyInterval(t *testing.T) {
+func TestNativeUDPReplyAfterReenable(t *testing.T) {
 	for _, disable := range []bool{true, false} {
 		name, want := "enabled", "BC"
 		if disable {
-			name, want = "reenabled", "C"
+			name = "reenabled"
 		}
 		t.Run(name, func(t *testing.T) {
 			cfg := dualConfig()
@@ -359,8 +305,24 @@ func TestNativeUDPReplyInterval(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer listener.Close()
+			stalled, resume := make(chan struct{}), make(chan struct{})
+			var checks atomic.Int32
 			tap := startNetworkWithSeams(t, cfg, networkSeams{dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, network, listener.LocalAddr().String())
+				conn, err := (&net.Dialer{}).DialContext(ctx, network, listener.LocalAddr().String())
+				if err != nil {
+					return nil, err
+				}
+				return &cloudScopedConn{Conn: conn, verify: func(ctx context.Context) error {
+					if checks.Add(1) == 2 {
+						close(stalled)
+						select {
+						case <-resume:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
+					return nil
+				}}, nil
 			}})
 			confirmLink(t, tap, cfg.IPv6, http.StatusNoContent)
 			nativeSender(t, tap, cfg)(3100)
@@ -370,35 +332,34 @@ func TestNativeUDPReplyInterval(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Backpressure on a different flow holds the Box writer while B queues.
-			pool := tap.policy.transport.link.flows
-			blocked, reader := net.Pipe()
-			defer reader.Close()
-			defer blocked.Close()
-			if !pool.queueReply(udpGuestReply{admit: pool.delivery.Capture(), flow: t.Context(), guest: blocked, datagram: []byte("A"), closeFlow: func() { blocked.Close() }}, false) {
-				t.Fatal("writer unavailable")
+			if _, err := listener.WriteToUDP([]byte("B"), peer); err != nil {
+				t.Fatal(err)
 			}
-			waitDelivery(t, func() bool { return len(pool.replies) == 0 })
-			queue := func(payload string, count int) {
-				t.Helper()
-				if _, err := listener.WriteToUDP([]byte(payload), peer); err != nil {
-					t.Fatal(err)
-				}
-				waitDelivery(t, func() bool { return len(pool.replies) == count })
+			select {
+			case <-stalled:
+			case <-time.After(forwardWindow):
+				t.Fatal("missing scope check")
 			}
-			queue("B", 1)
+			v4, port := listenUDP(t)
+			tap.send(t, udpFrame(t, unlistedIP, port, []byte("4")))
+			_ = v4.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+			if _, _, err := v4.ReadFrom(make([]byte, 8)); err != nil {
+				t.Fatal("IPv4 stalled behind IPv6", err)
+			}
 			if disable {
 				replacePolicy(t, tap, `{"mode":"disabled"}`, http.StatusOK)
 			}
 			replacePolicy(t, tap, `{"mode":"enabled","deny_net":["example.org"]}`, http.StatusOK)
-			queue("C", 2)
+			if _, err := listener.WriteToUDP([]byte("C"), peer); err != nil {
+				t.Fatal(err)
+			}
 
 			// Teach the newly enabled NIC the guest's link address before release.
 			gateway := linkIPv6(cfg.IPv6.Plan.Gateway.String())
 			group := header.SolicitedNodeAddr(gateway)
 			guest := mac(t, cfg.GuestMac)
 			tap.send(t, icmp6Frame(guest, header.EthernetAddressFromMulticastIPv6Address(group), linkIPv6(cfg.IPv6.Plan.Guest.String()), group, solicitation(gateway, guest)))
-			reader.Close()
+			close(resume)
 			got := ""
 			deadline := time.After(forwardWindow)
 			for !strings.HasSuffix(got, "C") {
@@ -420,4 +381,52 @@ func TestNativeUDPReplyInterval(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNativeUDPConcurrentSources(t *testing.T) {
+	cfg := dualConfig()
+	server, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	tap := startNetworkWithSeams(t, cfg, networkSeams{dial: func(ctx context.Context, network, peer string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, server.LocalAddr().String())
+	}})
+	confirmLink(t, tap, cfg.IPv6, http.StatusNoContent)
+	send := nativeSender(t, tap, cfg)
+	buf := make([]byte, 16)
+	for i := range 260 {
+		send(uint16(4000 + i))
+		_ = server.SetReadDeadline(time.Now().Add(forwardWindow))
+		n, _, err := server.ReadFromUDP(buf)
+		if err != nil || string(buf[:n]) != "udp" {
+			t.Fatalf("source %d failed: %v", i+1, err)
+		}
+	}
+}
+
+func TestNativeRouteErrorClassification(t *testing.T) {
+	cfg := dualConfig()
+	tap := startNetworkWith(t, cfg)
+	confirmLink(t, tap, cfg.IPv6, http.StatusNoContent)
+	link := tap.policy.transport.link
+	before := tap.policy.active.Load()
+	const native = `{"mode":"enabled","deny_net":["2606:4700::1"]}`
+	for _, tc := range []struct {
+		err    error
+		status int
+	}{
+		{syscall.ENETUNREACH, http.StatusPreconditionFailed},
+		{context.DeadlineExceeded, http.StatusBadRequest},
+		{context.Canceled, http.StatusBadRequest},
+	} {
+		link.guard.localProbe = func(context.Context) error { return tc.err }
+		replacePolicy(t, tap, native, tc.status)
+		if tap.policy.active.Load() != before {
+			t.Fatal("rejected probe changed policy")
+		}
+	}
+	link.guard.localProbe = func(context.Context) error { t.Error("disable tried to verify route"); return nil }
+	replacePolicy(t, tap, `{"mode":"disabled","deny_net":[]}`, http.StatusOK)
 }

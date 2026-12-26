@@ -112,13 +112,27 @@ impl GuestInterface {
     /// Ping the guest (health check).
     #[allow(dead_code)] // API method for future health checks
     pub async fn ping(&mut self) -> BoxliteResult<()> {
-        let _response = self.client.ping(PingRequest {}).await?;
+        let _response = self.client.ping(PingRequest::default()).await?;
         Ok(())
+    }
+
+    pub(crate) async fn verify_restored_link(
+        &mut self,
+        plan: boxlite_shared::GuestIpv6,
+    ) -> BoxliteResult<bool> {
+        let response = self
+            .client
+            .ping(PingRequest {
+                ipv6: Some(plan.clone()),
+            })
+            .await?
+            .into_inner();
+        Ok(response.ipv6.as_ref() == Some(&plan))
     }
 
     async fn bootstrap_info(&mut self) -> BoxliteResult<&BootstrapInfo> {
         if self.bootstrap_info.is_none() {
-            let response = self.client.ping(PingRequest {}).await?.into_inner();
+            let response = self.client.ping(PingRequest::default()).await?.into_inner();
             self.bootstrap_info = Some(BootstrapInfo {
                 version: response.version,
                 safe_managed_volume_sub_path: response.safe_managed_volume_sub_path,
@@ -163,7 +177,7 @@ impl GuestInterface {
         {
             Some(records) => records,
             None => {
-                let response = self.client.ping(PingRequest {}).await?.into_inner();
+                let response = self.client.ping(PingRequest::default()).await?.into_inner();
                 let records = response.records_boot_mounts;
                 self.bootstrap_info = Some(BootstrapInfo {
                     version: response.version,

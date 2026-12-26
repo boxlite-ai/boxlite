@@ -132,14 +132,6 @@ impl PipelineTask<InitCtx> for VmmAttachTask {
             runtime.network_factory.create(&config)
         });
 
-        if network_backend.is_some() {
-            crate::net::gvproxy::link::inspect(
-                &layout.net_backend_socket_path(),
-                box_id.as_str(),
-                true,
-            )
-            .await?;
-        }
         let mut ctx = ctx.lock().await;
         ctx.guard.set_layout(layout.clone());
         ctx.layout = Some(layout);

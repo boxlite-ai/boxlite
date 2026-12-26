@@ -65,7 +65,7 @@ type egressDialer struct {
 	nativeReady   func() bool
 	nativeSubnet  netip.Prefix
 	resolveFamily familyResolver
-	flows         *udpFlowPool
+	nativeUDP     *nativeUDPForwarder
 	enabled       func() bool
 	filter        *AllowNetFilter // an IP/CIDR rule may re-admit an address unroutableEgress refuses
 	boxSubnet     *net.IPNet      // the virtual network itself is never a by-name destination
@@ -276,7 +276,7 @@ func (d *egressDialer) dialTarget(ctx context.Context, network string, target eg
 	if target.Protocol != "udp" {
 		target.Protocol = "tcp"
 	}
-	if d.nativeReady != nil || target.ConnectionIP.Is6() || d.guard.cloud || target.Protocol == "udp" {
+	if d.nativeReady != nil || target.ConnectionIP.Is6() || target.Protocol == "udp" {
 		network = socketFamily(target.Protocol, target.ConnectionIP)
 	}
 	return d.scopedDial(ctx, target, func() (net.Conn, error) {

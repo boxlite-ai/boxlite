@@ -9,18 +9,18 @@ import (
 )
 
 func (d *egressDialer) scopedDial(ctx context.Context, target egressTarget, dial func() (net.Conn, error)) (net.Conn, error) {
-	if !d.guard.cloud {
+	if !d.guard.cloud || !target.ConnectionIP.Is6() {
 		return dial()
 	}
 	verify := func(ctx context.Context) error {
 		if target.PolicyIP != target.ConnectionIP {
-			if err := d.guard.checkLiveScope(ctx, netip.AddrPortFrom(target.PolicyIP, target.Port), false); err != nil {
+			if err := d.guard.checkLiveScope(ctx, netip.AddrPortFrom(target.PolicyIP, target.Port)); err != nil {
 				return err
 			}
 		}
-		return d.guard.checkLiveScope(ctx, netip.AddrPortFrom(target.ConnectionIP, target.Port), false)
+		return d.guard.checkLiveScope(ctx, netip.AddrPortFrom(target.ConnectionIP, target.Port))
 	}
-	if err := withCloudScope(ctx, verify, nil); err != nil {
+	if err := boundedScan(ctx, deliveryScans, verify); err != nil {
 		return nil, err
 	}
 	conn, err := dial()
@@ -32,12 +32,10 @@ func (d *egressDialer) scopedDial(ctx context.Context, target egressTarget, dial
 		_ = conn.Close()
 		return nil, fmt.Errorf("managed socket peer mismatch")
 	}
-	if target.ConnectionIP.Is6() {
-		local, err := netip.ParseAddrPort(conn.LocalAddr().String())
-		if err != nil || local.Addr() != d.guard.uplink.source {
-			_ = conn.Close()
-			return nil, fmt.Errorf("managed IPv6 source mismatch")
-		}
+	local, err := netip.ParseAddrPort(conn.LocalAddr().String())
+	if err != nil || local.Addr() != d.guard.uplink.source {
+		_ = conn.Close()
+		return nil, fmt.Errorf("managed IPv6 source mismatch")
 	}
 	return &cloudScopedConn{Conn: conn, verify: verify}, nil
 }
@@ -56,11 +54,7 @@ func bindCloudPeer(host, guest net.Conn) {
 }
 
 func (conn *cloudScopedConn) check(ctx context.Context) error {
-	return conn.checkWith(ctx, deliveryScans)
-}
-
-func (conn *cloudScopedConn) checkWith(ctx context.Context, slots chan struct{}) error {
-	err := boundedScan(ctx, slots, conn.verify)
+	err := boundedScan(ctx, deliveryScans, conn.verify)
 	if err != nil {
 		conn.abort.Do(func() {
 			_ = conn.Close()

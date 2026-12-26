@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 pub(crate) const SHIM_LINK: &str = "BOXLITE_SHIM_NETWORK";
 const SCOPE: &str = "BOXLITE_GCP_NETWORK";
 const PATH: &str = "/network/guest-link";
+pub(crate) const NATIVE_REJECTED: &str = "native link unavailable before apply";
 const KERNEL: &str = "sha256:3c6cfc8015a1ba05cebabecd37967d665f2a0f81424b69f8d43d6e87feaceb92";
 
 fn scope() -> BoxliteResult<Option<Value>> {
@@ -20,13 +21,40 @@ fn scope() -> BoxliteResult<Option<Value>> {
     let bytes = URL_SAFE_NO_PAD
         .decode(raw.as_encoded_bytes())
         .map_err(|_| BoxliteError::Network("invalid host scope".into()))?;
-    let scope: Value = serde_json::from_slice(&bytes)?;
-    if !scope.is_object() || scope["stage"].as_str().is_none_or(str::is_empty) {
+    let mut scope: Value = serde_json::from_slice(&bytes)?;
+    normalize_scope(&mut scope)?;
+    Ok(Some(scope))
+}
+
+// The Runner network determines the source. Older deployments also list service subnets.
+fn normalize_scope(scope: &mut Value) -> BoxliteResult<()> {
+    let Some(fields) = scope.as_object_mut() else {
+        return Err(BoxliteError::Network(
+            "invalid managed network settings".into(),
+        ));
+    };
+    for key in [
+        "cloud_run",
+        "managed_proxy",
+        "gke_pods",
+        "gke_services",
+        "private_services",
+    ] {
+        fields.remove(key);
+    }
+    if fields.len() != 3 + usize::from(fields.contains_key("runner_ipv6"))
+        || scope["version"] != 1
+        || scope["stage"].as_str().is_none_or(str::is_empty)
+        || scope["runner"].as_str().is_none_or(str::is_empty)
+        || scope
+            .get("runner_ipv6")
+            .is_some_and(|v| v.as_str().is_none_or(str::is_empty))
+    {
         return Err(BoxliteError::Network(
             "missing managed network settings".into(),
         ));
     }
-    Ok(Some(scope))
+    Ok(())
 }
 
 fn local_dual() -> bool {
@@ -45,13 +73,12 @@ pub(crate) async fn launch(config: &crate::vmm::InstanceSpec) -> BoxliteResult<O
     }
     let mut fields = json!({});
     let dual = if let Some(mut scope) = scope()? {
-        let native = scope["runner_ipv6"].as_str().is_some_and(|s| !s.is_empty())
+        let native = scope.get("runner_ipv6").is_some()
             && match &config.kernel {
                 Some(kernel) => kernel_matches(kernel.path.to_path_buf(), KERNEL).await,
                 None => false,
             };
         scope["box"] = json!(config.box_id);
-        scope["instance"] = json!(uuid::Uuid::new_v4().simple().to_string());
         fields["cloud_scope"] = scope;
         native
     } else {
@@ -137,15 +164,53 @@ impl PendingLink {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum LinkUse {
+    Launch,
+    Recovered,
+    Disable,
+}
+
+pub(crate) async fn verify_recovered(
+    data_socket: &Path,
+    box_id: &str,
+    disabling: bool,
+) -> BoxliteResult<()> {
+    let expected = scope()?;
+    if expected.is_none() && (disabling || !local_dual()) {
+        return Ok(());
+    }
+    read_link(
+        data_socket,
+        box_id,
+        expected,
+        if disabling {
+            LinkUse::Disable
+        } else {
+            LinkUse::Recovered
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn inspect(
     data_socket: &Path,
     box_id: &str,
-    adopting: bool,
 ) -> BoxliteResult<Option<PendingLink>> {
     let expected = scope()?;
     if expected.is_none() && !local_dual() {
         return Ok(None);
     }
+    read_link(data_socket, box_id, expected, LinkUse::Launch).await
+}
+
+async fn read_link(
+    data_socket: &Path,
+    box_id: &str,
+    expected: Option<Value>,
+    purpose: LinkUse,
+) -> BoxliteResult<Option<PendingLink>> {
     let socket = super::control_socket_path(data_socket);
     let (status, body) =
         GvproxyBackend::exchange(&socket, 4096, Method::GET, PATH, None, &mut false).await?;
@@ -154,36 +219,109 @@ pub(crate) async fn inspect(
             "missing managed or dual-stack link".into(),
         ));
     }
-    let mut link: Status = serde_json::from_str(&body)?;
+    let launch = validate_link(&body, box_id, expected, purpose)?;
+    Ok(launch.map(|launch| PendingLink { socket, launch }))
+}
+
+fn validate_link(
+    body: &str,
+    box_id: &str,
+    expected: Option<Value>,
+    purpose: LinkUse,
+) -> BoxliteResult<Option<Launch>> {
+    let mut link: Status = serde_json::from_str(body)?;
+    let mut expected = expected;
     if let Some(actual) = &mut link.scope {
         let Some(object) = actual.as_object_mut() else {
             return Err(BoxliteError::Network("invalid gvproxy scope".into()));
         };
-        if object.remove("box") != Some(json!(box_id))
-            || object
-                .remove("instance")
-                .and_then(|v| v.as_str().map(str::len))
-                != Some(32)
-        {
+        if object.remove("box") != Some(json!(box_id)) {
             return Err(BoxliteError::Network("gvproxy identity mismatch".into()));
         }
+        object.remove("instance");
+        normalize_scope(actual)?;
+        // A host upgrade cannot add a native interface to a running IPv4 Guest.
+        if purpose != LinkUse::Launch
+            && link.launch.is_none()
+            && !link.confirmed
+            && actual.get("runner_ipv6").is_none()
+            && let Some(Value::Object(host)) = &mut expected
+        {
+            host.remove("runner_ipv6");
+        }
     }
-    if link.scope != expected || (expected.is_none() && link.launch.is_none()) {
+    if link.scope != expected
+        || (purpose == LinkUse::Launch && expected.is_none() && link.launch.is_none())
+    {
         return Err(BoxliteError::Network(
             "gvproxy deployment scope mismatch".into(),
         ));
     }
-    if link.launch.is_some() && link.confirmed != adopting {
+    if purpose == LinkUse::Disable {
+        return Ok(None);
+    }
+    if link.launch.is_some() && link.confirmed != (purpose == LinkUse::Recovered) {
         return Err(BoxliteError::Network(
             "stale or unconfirmed IPv6 link".into(),
         ));
     }
-    Ok(link.launch.map(|launch| PendingLink { socket, launch }))
+    Ok(link.launch)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovered_ipv4_shim_survives_host_ipv6_opt_in() {
+        let live = json!({
+            "scope": {"version": 1, "stage": "dev", "box": "box1", "runner": "10.0.0.0/24", "instance": "1".repeat(32), "cloud_run":"10.1.0.0/16"},
+            "confirmed": false
+        }).to_string();
+        let mut host = json!({"version": 1, "stage": "dev", "runner": "10.0.0.0/24", "runner_ipv6": "2001:db8::/64"});
+        for purpose in [LinkUse::Recovered, LinkUse::Disable] {
+            assert!(validate_link(&live, "box1", Some(host.clone()), purpose).is_ok());
+        }
+        assert!(validate_link(&live, "box1", Some(host.clone()), LinkUse::Launch).is_err());
+        host["runner"] = json!("10.0.1.0/24");
+        for purpose in [LinkUse::Recovered, LinkUse::Disable] {
+            assert!(validate_link(&live, "box1", Some(host.clone()), purpose).is_err());
+        }
+    }
+
+    #[test]
+    fn dual_stack_recovery_checks_owner_before_native_use() {
+        use LinkUse::*;
+        let ipv4 = r#"{"confirmed":false}"#;
+        assert!(
+            validate_link(ipv4, "box1", None, Recovered)
+                .unwrap()
+                .is_none()
+        );
+        assert!(validate_link(ipv4, "box1", None, Launch).is_err());
+
+        let mut status = json!({
+            "scope":{"stage":"test","box":"box1","version":1,"runner":"10.0.0.0/24","runner_ipv6":"2600:1900::/64"},
+            "launch":{"plan":{"interface":"eth0","guest":"fd12::2","gateway":"fd12::1"},"challenge":"a".repeat(32)},
+            "confirmed":false
+        });
+        let valid = |body: &Value, id: &str, purpose| {
+            validate_link(
+                &body.to_string(),
+                id,
+                Some(json!({"stage":"test","version":1,"runner":"10.0.0.0/24","runner_ipv6":"2600:1900::/64"})),
+                purpose,
+            )
+            .is_ok()
+        };
+        assert!(!valid(&status, "box2", Disable));
+        assert!(valid(&status, "box1", Disable));
+        assert!(!valid(&status, "box1", Recovered));
+        status["confirmed"] = json!(true);
+        assert!(valid(&status, "box1", Recovered));
+        status["scope"]["runner_ipv6"] = json!("2600:1901::/64");
+        assert!(!valid(&status, "box1", Disable));
+    }
 
     #[tokio::test]
     async fn managed_kernel_pin_uses_archive_digest_format() {

@@ -1,10 +1,12 @@
 package dto
 
 import (
+	"context"
 	"encoding/base64"
 	"os"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -32,6 +34,24 @@ func TestDualStackPlacement(t *testing.T) {
 	t.Setenv(networkEnv, "bad")
 	if ValidateNetworkScope() == nil {
 		t.Fatal("malformed scope")
+	}
+}
+
+func TestCompactNetworkScope(t *testing.T) {
+	for _, tc := range []struct {
+		extra string
+		valid bool
+	}{
+		{"", true},
+		{`,"runner_ipv6":"2600:1900::/64"`, true},
+		{`,"runner_ipv6":"2600:1900::1/64"`, false},
+		{`,"unknown":true`, false},
+	} {
+		raw := `{"stage":"dev","version":1,"runner":"10.0.0.0/16"` + tc.extra + `}`
+		t.Setenv(networkEnv, base64.RawURLEncoding.EncodeToString([]byte(raw)))
+		if err := ValidateNetworkScope(); (err == nil) != tc.valid {
+			t.Errorf("scope %s returned %v", raw, err)
+		}
 	}
 }
 
@@ -63,4 +83,42 @@ func TestDualStackPlacementBlockedKernel(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("heartbeat blocked by unresponsive kernel file")
 	}
+}
+
+func TestDualStackBusyReadiness(t *testing.T) {
+	t.Setenv(networkEnv, "")
+	if err := os.Unsetenv(networkEnv); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GCP_PROJECT_ID", "")
+	t.Setenv("BOXLITE_GUEST_DUAL_STACK", "1")
+	synctest.Test(t, func(t *testing.T) {
+		old := readinessSlots
+		readinessSlots = make(chan struct{}, 4)
+		defer func() { readinessSlots = old }()
+		for range cap(readinessSlots) {
+			readinessSlots <- struct{}{}
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		waiting, aborted := make(chan bool, 1), make(chan bool, 1)
+		go func() { waiting <- DualStackReadyContext(t.Context()) }()
+		go func() { aborted <- DualStackReadyContext(ctx) }()
+		synctest.Wait()
+		if len(waiting)+len(aborted) != 0 {
+			t.Fatal("probe rejected before deadline")
+		}
+		cancel()
+		if <-aborted {
+			t.Fatal("cancelled probe advertised readiness")
+		}
+		<-readinessSlots
+		if !<-waiting {
+			t.Fatal("did not use freed slot")
+		}
+		synctest.Wait()
+		if len(readinessSlots) != 3 {
+			t.Fatal("probe leaked slot")
+		}
+	})
 }

@@ -739,14 +739,10 @@ async fn disk_lock_b1_running_auto_delete_stop_retries_busy_removal() {
 #[tokio::test]
 async fn disk_lock_natural_exit_auto_delete_waits_for_disk_and_completes() {
     let mut fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
-    // Observe the exit of the same shim recorded in the PID file.
-    let pid = fixture._shim.0.id();
-    fixture._shim.0.kill().unwrap();
-    fixture._shim.0.wait().unwrap();
     let bx = Arc::get_mut(&mut fixture.box_impl).unwrap();
     bx.config.options.auto_delete = Some(1);
     bx.config.options.detach = false;
-    bx.state.write().set_pid(Some(pid));
+    bx.state.write().set_pid(Some(u32::MAX));
     bx.runtime.box_manager.remove_box(bx.id()).unwrap();
     bx.runtime
         .box_manager

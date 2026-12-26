@@ -108,6 +108,7 @@ struct ProxyState {
     writes: Vec<OutboundNetworkConfig>,
     read_error: Option<&'static str>,
     reject: Option<OutboundNetworkConfig>,
+    rejection: Option<&'static str>,
     applied: Option<Arc<tokio::sync::Barrier>>,
 }
 
@@ -138,7 +139,9 @@ impl NetworkBackend for Recorder {
             let mut proxy = self.0.lock().unwrap();
             proxy.writes.push(value.clone());
             if proxy.reject.as_ref() == Some(value) {
-                return Err(BoxliteError::Network("restore failed".into()));
+                return Err(BoxliteError::Network(
+                    proxy.rejection.unwrap_or("restore failed").into(),
+                ));
             }
             proxy.live = value.clone();
             proxy.applied.take()
@@ -1146,4 +1149,30 @@ async fn outbound_rejects_persisted_paused_box() {
     );
     assert_eq!(bx.state.read().status, BoxStatus::Paused);
     assert!(backend.0.lock().unwrap().writes.is_empty());
+}
+
+#[tokio::test]
+async fn outbound_native_replay_rejection_closes_live_network_only() {
+    let (fixture, backend) = recording_box().await;
+    let bx = fixture.box_impl.as_ref();
+    let saved = OutboundNetworkConfig::default();
+    bx.update_outbound(saved.clone()).await.unwrap();
+    {
+        let mut proxy = backend.0.lock().unwrap();
+        proxy.reject = Some(saved.clone());
+        proxy.rejection = Some("native link unavailable before apply");
+    }
+    reject_save(bx);
+    let candidate = OutboundNetworkConfig {
+        allow_net: vec!["test.example".into()],
+        ..Default::default()
+    };
+    let result = bx.update_outbound(candidate.clone()).await;
+    assert!(result.is_err());
+    check_details(bx, &saved).await;
+    assert_eq!(backend.outbound().await.unwrap(), disabled());
+    assert_eq!(
+        backend.0.lock().unwrap().writes,
+        vec![saved.clone(), candidate, saved, disabled()]
+    );
 }

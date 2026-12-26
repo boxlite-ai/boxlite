@@ -294,7 +294,10 @@ message NetworkInit {
   optional string gateway = 3; // gateway address
 }
 
-message PingRequest {}
+message PingRequest {
+  // A memory restore can verify the installed link without reinitializing it.
+  GuestIpv6 ipv6 = 1;
+}
 
 message PingResponse {
   string version = 1;  // Guest agent version
@@ -302,6 +305,7 @@ message PingResponse {
   // Records the mounts Container.Init makes for declared directories, so the
   // host can detach them with Container.Detach while the container runs.
   bool records_boot_mounts = 3;
+  GuestIpv6 ipv6 = 4;
 }
 
 message ShutdownRequest {}

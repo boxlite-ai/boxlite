@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -19,11 +20,11 @@ func TestScopeCancellationDoesNotWaitForInterfaceScan(t *testing.T) {
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		result <- withCloudScope(ctx, func(context.Context) error {
+		result <- boundedScan(ctx, deliveryScans, func(context.Context) error {
 			close(started)
 			<-release
 			return nil
-		}, nil)
+		})
 	}()
 	<-started
 	cancel()
@@ -37,10 +38,26 @@ func TestScopeCancellationDoesNotWaitForInterfaceScan(t *testing.T) {
 	}
 }
 
+func TestCompactRunnerScope(t *testing.T) {
+	for _, extra := range []string{"", `,"cloud_run":"10.2.0.0/16","instance":"old"`} {
+		var scope cloudScope
+		if err := json.Unmarshal([]byte(`{"version":1,"stage":"dev","box":"box1","runner":"10.0.0.0/16"`+extra+`}`), &scope); err != nil {
+			t.Fatal(err)
+		}
+		if err := scope.validate(); err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(scope)
+		if err != nil || strings.Contains(string(data), "cloud_run") || strings.Contains(string(data), "instance") {
+			t.Fatalf("unexpected live scope %s: %v", data, err)
+		}
+	}
+}
+
 func TestManagedScopeBoundaries(t *testing.T) {
 	cfg := testGvproxyConfig()
-	cfg.CloudScope = &cloudScope{Version: 1, Stage: "dev", Box: "test", Instance: strings.Repeat("0", 32),
-		Runner: "127.0.0.1/32", CloudRun: "198.51.100.0/24", ManagedProxy: "10.0.1.0/24", GKEPods: "10.1.0.0/16", GKEServices: "10.2.0.0/16", PrivateServices: "10.3.0.0/16", RunnerIPv6: "2600:1900::/64"}
+	cfg.CloudScope = &cloudScope{Version: 1, Stage: "dev", Box: "test",
+		Runner: "127.0.0.1/32", RunnerIPv6: "2600:1900::/64"}
 	if err := cfg.preparePlatformScope(); err != nil {
 		t.Fatal(err)
 	}
@@ -52,14 +69,10 @@ func TestManagedScopeBoundaries(t *testing.T) {
 		"199.36.153.4", "199.36.153.11", "::ffff:199.36.153.7",
 		"2600:2d00:2:1000::", "2600:2d00:2:10ff:ffff:ffff:ffff:ffff",
 		"2600:2d00:2:2000::", "2600:2d00:2:20ff:ffff:ffff:ffff:ffff",
+		"2600:2d00:2:1100::", "2600:2d00:2:2100::",
 	} {
-		if !qualified.denies(netip.MustParseAddr(literal)) {
-			t.Errorf("managed API address %s allowed", literal)
-		}
-	}
-	for _, literal := range []string{"2600:2d00:2:1100::", "2600:2d00:2:2100::"} {
 		if qualified.denies(netip.MustParseAddr(literal)) {
-			t.Errorf("address outside managed API ranges %s blocked", literal)
+			t.Errorf("deployment scope overrode policy for %s", literal)
 		}
 	}
 	policy := outboundPolicy{Mode: "enabled", AllowNet: []string{"0.0.0.0/0", "::/0"}}
@@ -79,7 +92,7 @@ func TestManagedScopeBoundaries(t *testing.T) {
 		t.Fatal("direct fallback")
 		return nil, unavailable
 	}
-	for _, literal := range []string{"127.0.0.1", "::ffff:169.254.169.254", "10.1.0.4", "100.64.0.1", "199.36.153.8", "198.51.100.8", "2600:1900::12", "fd12::2", "2002::1"} {
+	for _, literal := range []string{"2600:1900::12", "fd12::2", "2002::1"} {
 		ip := netip.MustParseAddr(literal)
 		for _, protocol := range []string{"udp", "tcp"} {
 			target := egressTarget{PolicyIP: ip, ConnectionIP: ip, Port: 443, Protocol: protocol}
@@ -88,15 +101,15 @@ func TestManagedScopeBoundaries(t *testing.T) {
 			}
 		}
 	}
-	public := netip.MustParseAddr("203.0.113.45")
-	target := egressTarget{PolicyIP: public, ConnectionIP: public, Port: 443}
+	private := netip.MustParseAddr("10.1.0.4")
+	target := egressTarget{PolicyIP: private, ConnectionIP: private, Port: 443}
 	if _, err = d.byAddress(target)(t.Context()); !errors.Is(err, unavailable) || calls != 1 {
-		t.Fatalf("unexpected public dial %v, calls %d", err, calls)
+		t.Fatalf("unexpected private dial %v, calls %d", err, calls)
 	}
-	d.resolve = staticResolve("::ffff:169.254.169.254", "198.51.100.7")
+	d.resolve = staticResolve("::ffff:169.254.169.254")
 	target.Hostname = "api.example.com"
 	if _, err = d.byName(target)(t.Context()); err == nil || calls != 1 {
-		t.Fatal("protected redial reached transport")
+		t.Fatal("metadata redial reached transport")
 	}
 	link := guestLink{guard: d.guard}
 	check := func(want int) {

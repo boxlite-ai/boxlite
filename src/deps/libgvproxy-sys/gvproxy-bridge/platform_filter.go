@@ -2,63 +2,66 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"syscall"
 )
 
-// The platform guard is fixed by host startup and shared across policy updates.
+// Scope identifies the Runner uplink. Destination policy belongs to the Box.
 type platformGuard struct {
-	protected []netip.Prefix
-	cloud     bool
-	scope     *cloudScope
-	uplink    cloudIPv6Uplink
-	guest     netip.Prefix
-}
-
-func compilePlatformGuard(cloud bool, subnet string) (platformGuard, error) {
-	guard := platformGuard{cloud: cloud}
-	if cloud {
-		guest, err := netip.ParsePrefix(subnet)
-		if err != nil || !guest.Addr().Is4() {
-			return platformGuard{}, fmt.Errorf("Cloud platform guard requires an IPv4 guest subnet")
-		}
-		guard.guest = guest.Masked()
-	}
-	return guard, nil
+	cloud      bool
+	scope      *cloudScope
+	uplink     cloudIPv6Uplink
+	localProbe func(context.Context) error
 }
 
 func (guard platformGuard) denies(address netip.Addr) bool {
 	address = address.Unmap()
-	for _, prefix := range guard.protected {
-		if prefix.Contains(address) {
-			return true
-		}
-	}
-	if !guard.cloud {
-		return false
-	}
-	if address.Is6() {
-		return guard.uplink.device == "" || !globalEgressIPv6(address)
-	}
-	if !address.Is4() || guard.guest.Contains(address) {
-		return true
-	}
-	_, restricted := unroutableEgress(address.AsSlice())
-	return restricted
+	return guard.cloud && address.Is6() && (guard.uplink.device == "" || !globalEgressIPv6(address))
 }
 
-func (guard platformGuard) supportsIPv6(ctx context.Context, slots chan struct{}) bool {
-	if !guard.cloud {
-		return true
+var errNativeUnavailable = errors.New("native IPv6 requires a confirmed link and route")
+
+func probeLocalRoute(ctx context.Context) error {
+	conn, err := (&net.Dialer{}).DialContext(ctx, "udp6", cloudIPv6Probe.String())
+	if err != nil {
+		return err
 	}
-	if guard.uplink.device == "" || guard.scope == nil {
-		return false
+	defer conn.Close()
+	source := conn.LocalAddr().(*net.UDPAddr).AddrPort().Addr()
+	if !source.Is6() || !source.IsGlobalUnicast() {
+		return errNativeUnavailable
 	}
-	return boundedScan(ctx, slots, func(ctx context.Context) error {
+	return nil
+}
+
+func (guard platformGuard) checkIPv6(ctx context.Context, slots chan struct{}) error {
+	err := boundedScan(ctx, slots, func(ctx context.Context) error {
+		if !guard.cloud {
+			if guard.localProbe != nil {
+				return guard.localProbe(ctx)
+			}
+			return probeLocalRoute(ctx)
+		}
+		if guard.uplink.device == "" || guard.scope == nil {
+			return errNativeUnavailable
+		}
 		uplink, err := guard.scope.ipv6Uplink(ctx)
-		if err != nil || uplink != guard.uplink {
-			return fmt.Errorf("managed IPv6 uplink unavailable")
+		if err != nil {
+			return err
+		}
+		if uplink != guard.uplink {
+			return fmt.Errorf("managed IPv6 uplink changed")
 		}
 		return uplink.checkRoute(ctx, cloudIPv6Probe)
-	}) == nil
+	})
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, syscall.ENETUNREACH) {
+		return errNativeUnavailable
+	}
+	return err
 }

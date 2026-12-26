@@ -102,8 +102,14 @@ Its error is returned without selecting the direct socket dialer; an unset conne
 Configure resolver and transport seams before installing the forwarder. Policy replacement recompiles the filter and retains the same resolver, socket dialer, and connector. An established flow continues with the dialer captured when it started.
 
 Initial unrestricted TCP also installs this boundary.
-Local IPv4 UDP uses the upstream forwarder after any applicable filtering.
-Managed UDP and native IPv6 UDP use the bounded relay even without a destination filter.
+
+Both families use UDPProxy after policy checks. IPv4 uses the upstream forwarder and IPv6 supplies a connected endpoint with source and peer checks. Idle flows expire after 90 seconds.
+
+There is no per-Box UDP flow quota or shared reply queue. Each active flow uses host memory and a socket. A failed dial drops that datagram and a later datagram can retry.
+
+The switch checks the current NIC state before each write and retry, including paced writes. A disable cannot recall a write already handed to the device. A delayed reply can reach the Guest after a quick disable and re-enable.
+
+IPv6 route probes run outside the shared writer lock. An unpaced device write that holds the lock can delay both address families until the device accepts the frame or disconnects.
 
 Address setup and controlled hostname resolution each use a bounded setup context, including candidate retries and MITM redials.
 
@@ -149,10 +155,24 @@ sequenceDiagram
     Runtime->>Guest: Initialize the container
 ```
 
-On reattachment, the runtime checks the recorded process and the link's
-confirmation state. For managed links it checks the Box ID and deployment
-scope. It checks the length of the instance ID without comparing it to a
-saved launch value.
+Stop uses the recorded process identity without requiring network access.
+A recovered managed update verifies process identity, Box ID, scope version,
+stage and Runner prefixes under the Box lock. Disable checks ownership
+without requiring a working IPv6 route.
+
+If a host gains IPv6, an existing IPv4 shim without a pending or confirmed
+native link can still accept IPv4 updates and disable requests. It rejects
+enabled policies containing native IPv6 prefixes. A new dual-stack launch
+requires matching prefixes and Guest confirmation.
+
+A local memory restore checks the installed address and route with a fresh
+Guest ping challenge. Old or mismatched replies leave native IPv6 closed.
+Managed memory restores lack a verified source kernel digest and use IPv4.
+
+If SQLite confirms a failed save, the Runtime attempts to restore the prior
+policy once. A private pre-apply IPv6 rejection during that replay allows
+one local disable while holding the lock. The update still fails and the
+saved policy remains unchanged.
 
 An unavailable IPv6 route can leave an IPv4-only Guest usable. The host
 probe alone cannot authorize policy placement. Check the Runner's advertised
@@ -162,7 +182,7 @@ capabilities and the Guest link separately.
 
 The current policy shape is `{ "mode": "enabled" | "disabled", "allow_net": [...] }`.
 An omitted `allow_net` has the existing empty-list meaning; disabled mode rejects a nonempty allowlist.
-This foundation preserves the current rule grammar and does not increase rule limits or enable IPv6 forwarding.
+Enabling a dual-stack link leaves this public rule grammar and its limits unchanged.
 
 Configuration contains user policy only.
 Application status, platform constraints, and proxy authentication material belong outside the public policy object.

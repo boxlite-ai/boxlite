@@ -2,8 +2,8 @@ package main
 
 // forked_udp.go — UDP forwarding gated by the allow_net allowlist.
 //
-// Local IPv4 uses the upstream forwarder. Managed and native flows use
-// a bounded relay with a checked, connected peer.
+// IPv4 uses the upstream forwarder. IPv6 uses the same UDPProxy
+// with a connected endpoint and native source checks.
 //
 // Traffic that never reaches here: upstream's DNS server (bound to
 // GatewayIP:53, services.go:62) and DHCP (bound to :67, dhcp.go:93) are
@@ -25,8 +25,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-// UDPWithFilter delegates permitted local IPv4 traffic to the upstream
-// forwarder. Managed and IPv6 traffic must pass the relay's peer checks.
+// UDPWithFilter delegates permitted IPv4 traffic to the upstream
+// forwarder. Native traffic verifies its peer before forwarding.
 // Disabled snapshots consume packets without opening a socket.
 func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 	natLock *sync.Mutex, snapshot snapshotSource) func(stack.TransportEndpointID, *stack.PacketBuffer) bool {
@@ -40,8 +40,8 @@ func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 		}
 		filter := current.filter
 		dialer := current.dialer
-		if id.LocalAddress.Len() == 16 || (dialer != nil && dialer.guard.cloud) {
-			if dialer == nil || dialer.flows == nil || !udpDestinationAllowed(id.LocalAddress, id.LocalPort, filter) {
+		if id.LocalAddress.Len() == 16 {
+			if dialer == nil || dialer.nativeUDP == nil || !udpDestinationAllowed(id.LocalAddress, id.LocalPort, filter) {
 				return true
 			}
 			ip, translated := resolveTCPDestination(id.LocalAddress, nat, natLock)
@@ -51,7 +51,7 @@ func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 			if dialer.guard.denies(target.PolicyIP) || dialer.guard.denies(target.ConnectionIP) {
 				return true
 			}
-			dialer.flows.admit(s, id, pkt, target, func(ctx context.Context, destination egressTarget) (net.Conn, error) {
+			dialer.nativeUDP.forward(s, id, pkt, target, func(ctx context.Context, destination egressTarget) (net.Conn, error) {
 				return dialer.dialTarget(ctx, "udp", destination)
 			})
 			return true

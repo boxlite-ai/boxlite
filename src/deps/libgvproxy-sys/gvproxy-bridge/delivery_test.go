@@ -17,17 +17,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-type observedGate struct {
-	types.DeliveryGate
-	captured chan struct{}
-}
-
-func (g observedGate) Capture() func() bool {
-	admit := g.DeliveryGate.Capture()
-	g.captured <- struct{}{}
-	return admit
-}
-
 type deliveryPeer struct {
 	*fakeConn
 	connected chan struct{}
@@ -49,15 +38,23 @@ func waitDelivery(t *testing.T, ready func() bool) {
 	}
 }
 
-func TestIPv4DeliveryInterval(t *testing.T) {
+func TestIPv4DeliveryUsesCurrentNICState(t *testing.T) {
 	for _, path := range []string{"switch", "pacer", "retry"} {
 		for _, mode := range []string{"enabled", "disabled", "reenabled", "failed"} {
 			t.Run(path+"/"+mode, func(t *testing.T) {
 				link := startNetwork(t, nil)
 				sw := tap.NewSwitch(false, 1500)
-				captures := make(chan struct{}, 2)
-				sw.Delivery = observedGate{link.policy.config.Delivery, captures}
 				started, release := make(chan struct{}), make(chan struct{})
+				entered := make(chan struct{})
+				signal := sync.OnceFunc(func() { close(entered) })
+				sw.Enabled = func() bool {
+					select {
+					case <-started:
+						signal()
+					default:
+					}
+					return link.policy.transport.link.enabled.Load()
+				}
 				resume := sync.OnceFunc(func() { close(release) })
 				var first sync.Once
 				peer := &deliveryPeer{newFakeConn(func(b []byte) (int, error) {
@@ -97,7 +94,11 @@ func TestIPv4DeliveryInterval(t *testing.T) {
 				want := 1
 				if path == "switch" {
 					writers.Go(send)
-					waitDelivery(t, func() bool { return len(captures) == 2 })
+					select {
+					case <-entered:
+					case <-time.After(forwardWindow):
+						t.Fatal("second writer did not reach the switch")
+					}
 				} else if path == "pacer" {
 					send()
 				} else {
@@ -112,6 +113,7 @@ func TestIPv4DeliveryInterval(t *testing.T) {
 					replacePolicy(t, link, `{"mode":"disabled"}`, http.StatusOK)
 					if mode == "reenabled" {
 						replacePolicy(t, link, `{"mode":"enabled","deny_net":[]}`, http.StatusOK)
+						want++
 					}
 				}
 				resume()
@@ -139,26 +141,12 @@ func TestIPv4DeliveryInterval(t *testing.T) {
 	}
 }
 
-type sampledGate struct {
-	*deliveryGate
-	probe func(context.Context) bool
-}
-
-func (g sampledGate) Frame(_ []byte, native bool) (func() bool, func(context.Context) bool) {
-	if native {
-		return nil, g.probe
-	}
-	return nil, nil
-}
-
 func TestNativeAttemptRechecksRoute(t *testing.T) {
 	for _, mode := range []string{"unpaced", "paced"} {
 		t.Run(mode, func(t *testing.T) {
 			sw := tap.NewSwitch(false, 1500)
-			gate := &deliveryGate{}
-			gate.SetEnabled(true)
 			probes := make(chan struct{}, 4)
-			sw.Delivery = sampledGate{gate, func(context.Context) bool { probes <- struct{}{}; return len(probes) == 1 }}
+			sw.CheckNative = func(context.Context) bool { probes <- struct{}{}; return len(probes) == 1 }
 			sw.ConfigureIPv6(nil, &types.IPv6Link{AllowTraffic: func() bool { return true }})
 			first := make(chan struct{})
 			var once sync.Once
@@ -195,5 +183,81 @@ func TestNativeAttemptRechecksRoute(t *testing.T) {
 				t.Fatalf("native retry crossed route loss: probes=%d written=%d", len(probes), len(peer.written))
 			}
 		})
+	}
+}
+
+func TestPacedNativeProofExpiresBehindIPv4Write(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	peer := newFakeConn(func(data []byte) (int, error) {
+		if string(data) == "v4" {
+			close(started)
+			<-release
+		}
+		return len(data), nil
+	})
+	conn := newShapedConn(peer, 0, &RateLimitConfig{RX: bucketCfg(1_000_000, 100)}, nil)
+	defer conn.Close()
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	conn.Write([]byte("v4"))
+	select {
+	case <-started:
+	case <-time.After(forwardWindow):
+		t.Fatal("IPv4 writer did not start")
+	}
+	deadline := make(chan time.Time, 1)
+	conn.WriteChecked([]byte("v6"), nil, func(ctx context.Context) bool {
+		expires, _ := ctx.Deadline()
+		deadline <- expires
+		return true
+	})
+	select {
+	case expires := <-deadline:
+		time.Sleep(time.Until(expires))
+	case <-time.After(forwardWindow):
+		t.Fatal("native probe did not run while IPv4 held the writer")
+	}
+	resume()
+	waitDelivery(t, func() bool {
+		s := conn.stats.snapshot()
+		return s.RxDeliveredBytes/2+s.RxDroppedFrames == 2
+	})
+	if got := peer.frames(); len(got) != 1 || string(got[0]) != "v4" {
+		t.Fatalf("delivered with expired native proof: %q", got)
+	}
+}
+
+func TestPacedIPv4ProgressDuringNativeProbe(t *testing.T) {
+	peer := newFakeConn(nil)
+	conn := newShapedConn(peer, 0, &RateLimitConfig{RX: bucketCfg(1_000_000, 100)}, nil)
+	defer conn.Close()
+	started, release, timedOut := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	conn.WriteChecked([]byte("v6"), nil, func(ctx context.Context) bool {
+		close(started)
+		select {
+		case <-release:
+			return true
+		case <-ctx.Done():
+			close(timedOut)
+			return false
+		}
+	})
+	select {
+	case <-started:
+	case <-time.After(forwardWindow):
+		t.Fatal("no native probe")
+	}
+	conn.Write([]byte("v4"))
+	waitDelivery(t, func() bool { return len(peer.frames()) > 0 })
+	close(release)
+	waitDelivery(t, func() bool { return len(peer.frames()) == 2 })
+	select {
+	case <-timedOut:
+		t.Fatal("IPv4 delivery waited for the IPv6 route timeout")
+	default:
+	}
+	got := peer.frames()
+	if string(got[0]) != "v4" || string(got[1]) != "v6" || conn.stats.snapshot().RxDeliveredBytes != 4 {
+		t.Fatalf("expected IPv4 then IPv6 delivery, got %q", got)
 	}
 }

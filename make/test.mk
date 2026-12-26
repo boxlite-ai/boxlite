@@ -374,7 +374,9 @@ $(VMM_BALLOON_INIT) $(VMM_DISK_GROW_INIT) $(VMM_BLK_SNAPSHOT_INIT) $(VMM_FS_SNAP
 	@mkdir -p "$(@D)"
 	$(CC) -O2 -nostdlib -static -fno-pie -no-pie -fno-stack-protector -fno-builtin -Wl,--build-id=none "$<" -o "$@"
 
-$(VMM_GVPROXY_E2E): $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge/cmd/gvproxy-e2e/main.go
+GVPROXY_BRIDGE_DIR := $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge
+$(VMM_GVPROXY_E2E): $(wildcard $(GVPROXY_BRIDGE_DIR)/cmd/gvproxy-e2e/*.go) \
+	$(addprefix $(GVPROXY_BRIDGE_DIR)/,go.mod go.sum go-with-gvproxy-patch.sh write-vendor-overlay.go gvisor-tap-vsock.patch)
 	@mkdir -p "$(@D)"
 	cd $(PROJECT_ROOT)/src/deps/libgvproxy-sys/gvproxy-bridge && bash go-with-gvproxy-patch.sh build -o "$@" ./cmd/gvproxy-e2e
 

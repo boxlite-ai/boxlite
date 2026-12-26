@@ -39,6 +39,7 @@ async fn spawn_versioned_guest() -> (u16, VersionedGuest, tokio::task::JoinHandl
         bootstrap_calls: Arc::default(),
         bootstrap_gate: None,
         ping_calls: Arc::default(),
+        stall_link_ping: false,
         guest_init_calls: Arc::default(),
         container_init_calls: Arc::default(),
         container_mounts: Arc::default(),

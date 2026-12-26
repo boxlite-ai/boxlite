@@ -92,9 +92,11 @@ for (const enabled of [false, true]) {
       const scope = JSON.parse(Buffer.from(cloudScope, 'base64url').toString())
       assert.equal(scope.stage, 'dev')
       assert.equal(scope.runner_ipv6, enabled ? '2600:1900::/64' : undefined)
-      for (const name of ['runner','cloud_run','managed_proxy','gke_pods','gke_services','private_services']) {
-        assert.match(scope[name], /^\d+\.\d+\.\d+\.\d+\/\d+$/)
-      }
+      assert.match(scope.runner, /^\d+\.\d+\.\d+\.\d+\/\d+$/)
+      assert.equal(scope.version, 1)
+      assert.deepEqual(Object.keys(scope).sort(), enabled
+        ? ['runner', 'runner_ipv6', 'stage', 'version']
+        : ['runner', 'stage', 'version'])
       const policy = unitEnvironmentBlock({apiUrl:'https://api.example.com',cloudScope})
       assert.ok(policy.includes('BOXLITE_GCP_NETWORK='+cloudScope))
       assert.throws(()=>unitEnvironmentBlock({apiUrl:'https://api.example.com',cloudScope:"bad'config"}))

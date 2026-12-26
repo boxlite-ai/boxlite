@@ -566,7 +566,6 @@ async fn stop_by_signal_with_guard_retains_guard_until_worker_exits_and_drops_on
                 dropped: Arc::clone(&zero_dropped),
                 notify: None,
             },
-            true,
         )
         .await;
     assert!(matches!(
@@ -589,7 +588,6 @@ async fn stop_by_signal_with_guard_retains_guard_until_worker_exits_and_drops_on
                 dropped: Arc::clone(&worker_dropped),
                 notify: Some(tx),
             },
-            true,
         ),
     )
     .await;

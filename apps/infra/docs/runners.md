@@ -247,7 +247,7 @@ for SDK opt-in and kernel persistence.
 ## Runner networking
 
 GCP Runners default to private IPv4 and Cloud NAT. The deployment generates
-`BOXLITE_GCP_NETWORK` from the stage's subnet and service ranges for both
+`BOXLITE_GCP_NETWORK` from the stage and Runner subnet prefixes for both
 new hosts and OS Config upgrades.
 
 Do not set it through Runner overrides.
@@ -277,12 +277,25 @@ the generated network scope. An old startup script can drop the settings
 on reboot even when the current service is healthy. Check the scope after
 a restart before admitting that host.
 
-On Linux a detached VM can survive its launcher. If the runtime cannot
-prove that the remaining processes belong to this run, leave the Box
-out of service.
+On fleets that require the full set of service subnets, run `runner:update`
+with unchanged IPv4 settings first. Verify that every batch accepts both
+formats before applying compact settings or adding `runner_ipv6`.
 
-Check the PID record, sandbox mounts, cgroup membership and process
-visibility before retrying stop. Keep the PID file for identity checks.
+Reacquire a running IPv4 Box after opt-in. Verify that an IPv4 update,
+disable and stop still work, and that a native IPv6 rule fails without
+changing the live or saved policy. Repeat disable after route loss.
+
+Before downgrading, pause launches and restore full settings. Keep the
+compatible readers until all running shims match the older reader's
+format and Runner prefixes. Drain incompatible shims first.
+
+The network scope selects the native IPv6 uplink. It does not isolate
+destinations on the Runner or other deployment subnets. Review firewall
+rules and Box policies before enabling connectivity.
+
+Both address families use UDPProxy with a 90-second idle timeout. Monitor
+host socket counts and memory under sustained traffic. Active flows can
+consume host resources outside the Guest memory limit.
 
 On a Linux test host with iproute2 and permission to create network
 namespaces and veth pairs, run `make test:integration:gvproxy`. It checks

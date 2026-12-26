@@ -23,7 +23,7 @@ type linkLaunch struct {
 type guestLink struct {
 	launch        *linkLaunch
 	guard         platformGuard
-	flows         *udpFlowPool
+	nativeUDP     *nativeUDPForwarder
 	confirmed     atomic.Bool
 	enabled       atomic.Bool
 	initialNative bool
@@ -35,16 +35,18 @@ func (l *guestLink) ready() bool {
 
 func (l *guestLink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if l.guard.cloud && boundedScan(r.Context(), controlScans, func(ctx context.Context) error {
-		return l.guard.checkLiveScope(ctx, gcpDNS, true)
+		return l.guard.checkLiveScope(ctx, netip.AddrPort{})
 	}) != nil {
 		http.Error(w, "managed link outside Runner network", http.StatusServiceUnavailable)
 		return
 	}
 	switch r.Method {
 	case http.MethodPost:
+		// Local opt-in enables IPv6 even without an explicit native rule.
+		needsRoute := l.enabled.Load() && (!l.guard.cloud || l.initialNative)
 		var proof linkLaunch
 		if l.launch == nil || json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&proof) != nil ||
-			proof != *l.launch || (l.initialNative && !l.guard.supportsIPv6(r.Context(), controlScans)) ||
+			proof != *l.launch || (needsRoute && l.guard.checkIPv6(r.Context(), controlScans) != nil) ||
 			!l.confirmed.CompareAndSwap(false, true) {
 			http.Error(w, "invalid guest link confirmation", http.StatusConflict)
 			return
@@ -68,6 +70,7 @@ func openNetwork(ctx context.Context, cfg GvproxyConfig, tap *types.Configuratio
 	}
 	link := &guestLink{launch: cfg.IPv6, guard: cfg.guard}
 	transport.link = link
+	tap.Enabled = link.enabled.Load
 	if cfg.IPv6 != nil && cfg.CloudScope != nil {
 		var selected cloudIPv6Uplink
 		err := boundedScan(ctx, controlScans, func(ctx context.Context) error {
@@ -86,11 +89,11 @@ func openNetwork(ctx context.Context, cfg GvproxyConfig, tap *types.Configuratio
 			link.guard.uplink = selected
 		}
 	}
-	link.flows = newUDPFlowPool(ctx, tap.Delivery, link.launch != nil)
 	if link.launch != nil {
-		if gate, ok := tap.Delivery.(*deliveryGate); ok && link.guard.cloud {
-			gate.checkNative = func(ctx context.Context) bool {
-				return link.guard.supportsIPv6(ctx, switchScans)
+		link.nativeUDP = &nativeUDPForwarder{ctx: ctx}
+		if link.guard.cloud {
+			tap.CheckNative = func(ctx context.Context) bool {
+				return link.guard.checkIPv6(ctx, switchScans) == nil
 			}
 		}
 		plan := cfg.IPv6.Plan
@@ -104,9 +107,9 @@ func openNetwork(ctx context.Context, cfg GvproxyConfig, tap *types.Configuratio
 		}
 		tap.IPv6Link = &types.IPv6Link{Gateway: gateway, Guest: plan.Guest, GuestMAC: mac, AllowTraffic: link.enabled.Load, AllowData: link.ready}
 	}
-	if cfg.CloudScope != nil {
-		resolver := &cloudDNSResolver{endpoints: cfg.cloudResolvers, guard: link.guard}
-		transport.resolve, transport.resolveFamily = resolver.lookupHost, resolver.lookupFamily
+
+	if link.launch != nil && cfg.CloudScope != nil {
+		resolver := &cloudDNSResolver{endpoint: netip.MustParseAddrPort("169.254.169.254:53")}
 		vn, err := virtualnetwork.NewWithDNSResolver(ctx, tap, resolver)
 		return vn, transport, err
 	}
@@ -128,17 +131,22 @@ func nativeRules(filter *AllowNetFilter) bool {
 	return false
 }
 
-func (l *guestLink) configure(ctx context.Context, d *egressDialer, previous *outboundSnapshot) error {
-	native := nativeRules(d.filter)
-	if (native || (previous != nil && nativeRules(previous.filter))) &&
-		(l == nil || l.launch == nil || (previous != nil && !l.confirmed.Load()) || !l.guard.supportsIPv6(ctx, controlScans)) {
-		return fmt.Errorf("native IPv6 requires a dual-stack guest link")
+func (l *guestLink) configure(ctx context.Context, d *egressDialer, previous *outboundSnapshot, disabled bool) error {
+	native := !disabled && nativeRules(d.filter)
+	// Closing the NIC must remain possible after the host loses its IPv6 route.
+	if !disabled && (native || (previous != nil && nativeRules(previous.filter))) {
+		if l == nil || l.launch == nil || (previous != nil && !l.confirmed.Load()) {
+			return errNativeUnavailable
+		}
+		if err := l.guard.checkIPv6(ctx, controlScans); err != nil {
+			return err
+		}
 	}
 	if l != nil {
 		if previous == nil {
 			l.initialNative = native
 		}
-		d.guard, d.flows, d.enabled = l.guard, l.flows, l.enabled.Load
+		d.guard, d.nativeUDP, d.enabled = l.guard, l.nativeUDP, l.enabled.Load
 		if l.launch != nil {
 			d.nativeReady = l.ready
 			d.nativeSubnet = netip.PrefixFrom(l.launch.Plan.Guest, 64).Masked()

@@ -4,9 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
-	"net/http"
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -61,81 +61,49 @@ func TestInspectedScopeLoss(t *testing.T) {
 	}
 }
 
-func startReplyRelay(t *testing.T, pool *udpFlowPool, addr string, verify func(context.Context) error) (net.Conn, net.Conn) {
-	t.Helper()
-	guest, client := net.Pipe()
-	host, server := net.Pipe()
-	t.Cleanup(func() { client.Close(); server.Close() })
-	pool.slots <- struct{}{}
-	target := egressTarget{PolicyIP: netip.MustParseAddr(addr), Port: 53}
-	go pool.relay(guest, target, func(context.Context, egressTarget) (net.Conn, error) {
-		if verify != nil {
-			return &cloudScopedConn{Conn: host, verify: verify}, nil
-		}
-		return host, nil
-	}, time.Now().Add(forwardWindow))
-	_ = client.SetDeadline(time.Now().Add(4 * time.Second))
-	_ = server.SetDeadline(time.Now().Add(4 * time.Second))
-	if _, err := client.Write([]byte("Q")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := server.Read(make([]byte, 1)); err != nil {
-		t.Fatal(err)
-	}
-	return client, server
-}
+type udpTestEndpoint struct{ net.Conn }
 
-func TestMixedReplyIsolation(t *testing.T) {
-	for _, stage := range []string{"read", "write"} {
-		t.Run(stage, func(t *testing.T) {
-			cfg := dualConfig()
-			tap := startNetworkWith(t, cfg)
-			confirmLink(t, tap, cfg.IPv6, http.StatusNoContent)
-			pool := tap.policy.transport.link.flows
-			stall, release := make(chan struct{}), make(chan struct{})
-			count := 0
-			blocked := 2
-			if stage == "write" {
-				blocked = 3
-			}
-			six, server := startReplyRelay(t, pool, "2606:4700:4700::1111", func(ctx context.Context) error {
-				count++
-				if count == blocked {
-					close(stall)
-					select {
-					case <-release:
-					case <-ctx.Done():
-						return ctx.Err()
-					}
-				}
-				return nil
-			})
-			four, v4 := startReplyRelay(t, pool, "198.51.100.22", nil)
-			if _, err := server.Write([]byte("A")); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case <-stall:
-			case <-time.After(forwardWindow):
-				t.Fatal("native check not reached")
-			}
-			if _, err := v4.Write([]byte("4")); err != nil {
-				t.Fatal(err)
-			}
-			_ = four.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+func (udpTestEndpoint) RemoteAddr() net.Addr { return &net.UDPAddr{IP: net.IPv6loopback, Port: 1234} }
+
+func TestNativeUDPFlowLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		guest, client := net.Pipe()
+		host, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		forwarder := nativeUDPForwarder{ctx: t.Context()}
+		target := egressTarget{PolicyIP: netip.MustParseAddr("2606:4700::1"), Port: 53}
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			forwarder.serve(udpTestEndpoint{guest}, target, func(context.Context, egressTarget) (net.Conn, error) { return host, nil })
+		}()
+		transfer := func(src, dst net.Conn) {
+			t.Helper()
+			go func() { _, _ = src.Write([]byte("Q")) }()
 			var b [1]byte
-			if _, err := four.Read(b[:]); err != nil || b[0] != '4' {
-				t.Error("native check blocked IPv4", err)
+			if _, err := dst.Read(b[:]); err != nil || b[0] != 'Q' {
+				t.Fatalf("relay %q %v", b, err)
 			}
-			replacePolicy(t, tap, `{"mode":"disabled"}`, http.StatusOK)
-			replacePolicy(t, tap, `{"mode":"enabled","deny_net":[]}`, http.StatusOK)
-			close(release)
-			if _, err := server.Write([]byte("B")); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := six.Read(b[:]); err != nil || b[0] != 'B' {
-				t.Fatalf("expected new interval B, got %q %v", b, err)
-			}
-		})
-	}
+			synctest.Wait()
+		}
+		transfer(client, server)
+		for range 3 {
+			time.Sleep(60 * time.Second)
+			transfer(server, client)
+		}
+		time.Sleep(89 * time.Second)
+		select {
+		case <-closed:
+			t.Fatal("early idle expiry")
+		default:
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		select {
+		case <-closed:
+		default:
+			t.Fatal("listener still active after 90s idle")
+		}
+	})
 }

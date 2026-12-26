@@ -109,7 +109,7 @@ impl ShimHandler {
         if self.process.is_some() {
             self.stop()
         } else {
-            self.stop_run(run, Duration::from_secs(2), true)
+            self.stop_run(run, Duration::from_secs(2))
         }
     }
 
@@ -236,7 +236,6 @@ impl ShimHandler {
         &mut self,
         run: &VmIdentity,
         timeout: Duration,
-        reap_group: bool,
     ) -> BoxliteResult<()> {
         if self.stopped {
             return Ok(());
@@ -244,9 +243,7 @@ impl ShimHandler {
         run.verify_for_cleanup(self.pid)?;
         self.graceful_stop(run.process.start_time, timeout)?;
         run.check_record()?;
-        if reap_group {
-            crate::jailer::reap_box(&self.box_id);
-        }
+        crate::jailer::reap_box(&self.box_id);
         self.stopped = true;
         Ok(())
     }

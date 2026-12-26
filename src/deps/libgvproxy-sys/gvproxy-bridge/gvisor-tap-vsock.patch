@@ -1,12 +1,15 @@
 diff --git a/pkg/services/dns/dns.go b/pkg/services/dns/dns.go
-index 92b00da..949e7c0 100644
+index 92b00da..4ba38be 100644
 --- a/pkg/services/dns/dns.go
 +++ b/pkg/services/dns/dns.go
-@@ -10,2 +10,3 @@ import (
+@@ -9,4 +9,5 @@ import (
+ 	"strings"
  	"sync"
 +	"time"
 
-@@ -16,3 +17,11 @@ import (
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+@@ -15,5 +16,13 @@ import (
+ )
 
 +// Resolver provides upstream answers for a registered DNS service.
 +type Resolver interface {
@@ -18,7 +21,9 @@ index 92b00da..949e7c0 100644
 +	resolver  Resolver
 +	allowAAAA func() bool
  	zones     []types.Zone
-@@ -94,2 +103,29 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
+ 	zonesLock sync.RWMutex
+@@ -93,4 +102,28 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
+ 			return
  		}
 +		if q.Qtype == dns.TypeAAAA && (h.allowAAAA == nil || !h.allowAAAA()) {
 +			continue
@@ -35,20 +40,19 @@ index 92b00da..949e7c0 100644
 +				return
 +			}
 +		}
-+		if h.resolver != nil {
-+			switch q.Qtype {
-+			case dns.TypeA, dns.TypeAAAA, dns.TypeCNAME, dns.TypeMX, dns.TypeNS, dns.TypeSRV, dns.TypeTXT:
-+				answers, rcode := h.resolver.ResolveDNS(h.ctx, q)
-+				m.Answer = append(m.Answer, answers...)
-+				m.Rcode = rcode
-+				if rcode != dns.RcodeSuccess {
-+					return
-+				}
++		if h.resolver != nil && q.Qtype == dns.TypeAAAA {
++			answers, rcode := h.resolver.ResolveDNS(h.ctx, q)
++			m.Answer = append(m.Answer, answers...)
++			m.Rcode = rcode
++			if rcode != dns.RcodeSuccess {
++				return
 +			}
 +			continue
 +		}
 
-@@ -119,2 +155,31 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
+ 		resolver := net.Resolver{
+@@ -118,4 +151,33 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
+ 				})
  			}
 +		case dns.TypeAAAA:
 +			ctx, cancel := context.WithTimeout(h.ctx, 4*time.Second)
@@ -80,7 +84,9 @@ index 92b00da..949e7c0 100644
 +				}
 +			}
  		case dns.TypeCNAME:
-@@ -215,3 +280,7 @@ type Server struct {
+ 			cname, err := resolver.LookupCNAME(context.TODO(), q.Name)
+@@ -214,5 +276,9 @@ type Server struct {
+
  func New(udpConn net.PacketConn, tcpLn net.Listener, zones []types.Zone) (*Server, error) {
 -	handler := &dnsHandler{zones: zones}
 +	return NewWithResolver(context.Background(), udpConn, tcpLn, zones, nil, nil)
@@ -89,30 +95,35 @@ index 92b00da..949e7c0 100644
 +func NewWithResolver(ctx context.Context, udpConn net.PacketConn, tcpLn net.Listener, zones []types.Zone, resolver Resolver, allowAAAA func() bool) (*Server, error) {
 +	handler := &dnsHandler{ctx: ctx, resolver: resolver, zones: zones, allowAAAA: allowAAAA}
  	return &Server{udpConn: udpConn, tcpLn: tcpLn, handler: handler}, nil
+ }
 diff --git a/pkg/tap/link.go b/pkg/tap/link.go
 index 3735945..203be6b 100644
 --- a/pkg/tap/link.go
 +++ b/pkg/tap/link.go
-@@ -120,3 +120,3 @@ func (e *LinkEndpoint) writePacket(r stack.RouteInfo, protocol tcpip.NetworkProt
+@@ -119,5 +119,5 @@ func (e *LinkEndpoint) writePacket(r stack.RouteInfo, protocol tcpip.NetworkProt
+
  	h := header.ARP(pkt.NetworkHeader().Slice())
 -	if h.IsValid() &&
 +	if protocol == header.ARPProtocolNumber && h.IsValid() &&
  		h.Op() == header.ARPReply {
+ 		ip := tcpip.AddrFromSlice(h.ProtocolAddressSender()).String()
 diff --git a/pkg/tap/switch.go b/pkg/tap/switch.go
-index 3b02fd7..dc08b43 100644
+index 3b02fd7..8f5a9d3 100644
 --- a/pkg/tap/switch.go
 +++ b/pkg/tap/switch.go
-@@ -10,4 +10,5 @@
+@@ -10,4 +10,5 @@ import (
  	"sync/atomic"
  	"syscall"
 +	"time"
 
  	"github.com/containers/gvisor-tap-vsock/pkg/types"
-@@ -46,9 +47,23 @@
+@@ -46,7 +47,22 @@ type Switch struct {
  	camLock sync.RWMutex
 
-+	Delivery  types.DeliveryGate
- 	writeLock sync.Mutex
+-	writeLock sync.Mutex
++	Enabled     func() bool
++	CheckNative func(context.Context) bool
++	writeLock   sync.Mutex
 
  	gateway VirtualDevice
 +
@@ -122,17 +133,15 @@ index 3b02fd7..dc08b43 100644
 +	ipv6Guest      tcpip.Address
 +	ipv6GuestMAC   tcpip.LinkAddress
 +	ipv6GuestLocal tcpip.Address
- }
-
++}
++
 +type ipv6GatewayAddress struct {
 +	address       tcpip.Address
 +	prefix        tcpip.Subnet
 +	solicitedNode tcpip.Address
-+}
-+
- func NewSwitch(debug bool, mtu int) *Switch {
- 	return &Switch{
-@@ -74,4 +89,21 @@
+ }
+
+@@ -74,4 +90,21 @@ func (e *Switch) Connect(ep VirtualDevice) {
  }
 
 +// ConfigureIPv6 sets the link addresses and admission policy before accepting peers.
@@ -154,7 +163,7 @@ index 3b02fd7..dc08b43 100644
 +
  func (e *Switch) DeliverNetworkPacket(_ tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
  	if err := e.tx(pkt); err != nil {
-@@ -106,4 +138,8 @@
+@@ -106,4 +139,8 @@ func (e *Switch) connect(conn protocolConn) (int, bool) {
  	defer e.connLock.Unlock()
 
 +	if e.ipv6Guest.Len() != 0 && len(e.conns) != 0 {
@@ -163,7 +172,7 @@ index 3b02fd7..dc08b43 100644
 +
  	id := e.nextConnID
  	e.nextConnID++
-@@ -118,14 +154,15 @@
+@@ -118,14 +155,14 @@ func (e *Switch) tx(pkt *stack.PacketBuffer) error {
 
  func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
 -	e.writeLock.Lock()
@@ -173,9 +182,8 @@ index 3b02fd7..dc08b43 100644
 -	defer e.connLock.Unlock()
 -
 -	buf := pkt.ToView().AsSlice()
-+	var admit func() bool
-+	if e.Delivery != nil {
-+		admit = e.Delivery.Capture()
++	if e.Enabled != nil && !e.Enabled() {
++		return nil
 +	}
 +	view := pkt.ToView()
 +	defer view.Release()
@@ -186,7 +194,7 @@ index 3b02fd7..dc08b43 100644
 +	ipv6 := e.allowIPv6 != nil && eth.Type() == header.IPv6ProtocolNumber
 
  	size := pkt.Size()
-@@ -133,60 +170,138 @@
+@@ -133,60 +170,135 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
  		return fmt.Errorf("packet size out of range")
  	}
 -	if dst == header.EthernetBroadcastAddress {
@@ -215,10 +223,18 @@ index 3b02fd7..dc08b43 100644
 +		}
 +		e.connLock.Unlock()
 +		for _, id := range ids {
-+			if err := e.txBuf(id, buf, ipv6, admit); err != nil {
++			if err := e.txBuf(id, buf, ipv6); err != nil {
  				return err
  			}
-+		}
+-
+-			atomic.AddUint64(&e.Sent, uint64(size))
+ 		}
+-	} else {
+-		e.camLock.RLock()
+-		id, ok := e.cam[dst]
+-		if !ok {
+-			e.camLock.RUnlock()
+-			return nil
 +		return nil
 +	}
 +	e.camLock.RLock()
@@ -227,11 +243,10 @@ index 3b02fd7..dc08b43 100644
 +	if !ok {
 +		return nil
 +	}
-+	return e.txBuf(id, buf, ipv6, admit)
++	return e.txBuf(id, buf, ipv6)
 +}
-
--			atomic.AddUint64(&e.Sent, uint64(size))
-+func (e *Switch) txBuf(id int, buf []byte, ipv6 bool, interval func() bool) error {
++
++func (e *Switch) txBuf(id int, buf []byte, ipv6 bool) error {
 +	var bootstrap bool
 +	if ipv6 && e.allowIPv6Data != nil {
 +		ip := header.IPv6(buf[header.EthernetMinimumSize:])
@@ -249,28 +264,18 @@ index 3b02fd7..dc08b43 100644
 +				}
 +			}
  		}
--	} else {
--		e.camLock.RLock()
--		id, ok := e.cam[dst]
--		if !ok {
--			e.camLock.RUnlock()
--			return nil
--		}
 -		e.camLock.RUnlock()
 -		conn := e.conns[id]
 -		err := e.txBuf(id, conn, buf)
 -		if err != nil {
 +	}
-+	var valid func() bool
 +	var probe func(context.Context) bool
-+	if gate, ok := e.Delivery.(interface {
-+		Frame([]byte, bool) (func() bool, func(context.Context) bool)
-+	}); ok {
-+		valid, probe = gate.Frame(buf, ipv6 && !bootstrap)
++	if ipv6 && !bootstrap {
++		probe = e.CheckNative
 +	}
 +	admit := func() bool {
-+		return (!ipv6 || (e.allowIPv6() && (bootstrap || e.allowIPv6Data == nil || e.allowIPv6Data()))) &&
-+			(interval == nil || interval()) && (valid == nil || valid())
++		return (e.Enabled == nil || e.Enabled()) &&
++			(!ipv6 || (e.allowIPv6() && (bootstrap || e.allowIPv6Data == nil || e.allowIPv6Data())))
 +	}
 +	for admit() {
 +		retry, err := e.writeAttempt(id, buf, admit, probe)
@@ -284,10 +289,6 @@ index 3b02fd7..dc08b43 100644
  }
 
 -func (e *Switch) txBuf(id int, conn protocolConn, buf []byte) error {
--	if conn.protocolImpl.Stream() {
--		size := conn.protocolImpl.(streamProtocol).Buf()
--		conn.protocolImpl.(streamProtocol).Write(size, len(buf))
--		buf = append(size, buf...)
 +type pacedPeer interface {
 +	Paced() bool
 +	WriteChecked([]byte, func() bool, func(context.Context) bool) (int, error)
@@ -299,6 +300,39 @@ index 3b02fd7..dc08b43 100644
 +	e.connLock.Unlock()
 +	if !ok {
 +		return false, nil
++	}
++	pacer, shaped := conn.Conn.(pacedPeer)
++	paced := shaped && pacer.Paced()
++	var expires time.Time
++	if probe != nil && !paced {
++		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++		defer cancel()
++		expires, _ = ctx.Deadline()
++		if !probe(ctx) || !e.writeLock.TryLock() {
++			return false, nil
++		}
++		defer e.writeLock.Unlock()
++		if !e.connLock.TryLock() {
++			return false, nil
++		}
++	} else {
++		e.writeLock.Lock()
++		defer e.writeLock.Unlock()
++		e.connLock.Lock()
++	}
++	defer e.connLock.Unlock()
++	if _, live := e.conns[id]; !live {
++		return false, nil
++	}
++	size := len(buf)
+ 	if conn.protocolImpl.Stream() {
+-		size := conn.protocolImpl.(streamProtocol).Buf()
+-		conn.protocolImpl.(streamProtocol).Write(size, len(buf))
+-		buf = append(size, buf...)
++		stream := conn.protocolImpl.(streamProtocol)
++		prefix := stream.Buf()
++		stream.Write(prefix, size)
++		buf = append(prefix, buf...)
  	}
 -	for {
 -		if _, err := conn.Write(buf); err != nil {
@@ -310,37 +344,6 @@ index 3b02fd7..dc08b43 100644
 -			}
 -			e.disconnect(id, conn)
 -			return err
-+	pacer, shaped := conn.Conn.(pacedPeer)
-+	paced := shaped && pacer.Paced()
-+	var expires time.Time
-+	if probe != nil && !paced {
-+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-+		defer cancel()
-+		expires, _ = ctx.Deadline()
-+		if !probe(ctx) || !e.writeLock.TryLock() {
-+			return false, nil
- 		}
--		return nil
-+		defer e.writeLock.Unlock()
-+		if !e.connLock.TryLock() {
-+			return false, nil
-+		}
-+	} else {
-+		e.writeLock.Lock()
-+		defer e.writeLock.Unlock()
-+		e.connLock.Lock()
- 	}
-+	defer e.connLock.Unlock()
-+	if _, live := e.conns[id]; !live {
-+		return false, nil
-+	}
-+	size := len(buf)
-+	if conn.protocolImpl.Stream() {
-+		stream := conn.protocolImpl.(streamProtocol)
-+		prefix := stream.Buf()
-+		stream.Write(prefix, size)
-+		buf = append(prefix, buf...)
-+	}
 +	if !admit() || (!expires.IsZero() && !time.Now().Before(expires)) {
 +		return false, nil
 +	}
@@ -357,15 +360,16 @@ index 3b02fd7..dc08b43 100644
 +	if err != nil || n != len(buf) {
 +		if err == nil {
 +			err = io.ErrShortWrite
-+		}
+ 		}
+-		return nil
 +		e.disconnect(id, conn)
 +		return false, err
-+	}
+ 	}
 +	atomic.AddUint64(&e.Sent, uint64(size))
 +	return false, nil
  }
 
-@@ -259,4 +374,8 @@
+@@ -259,4 +371,8 @@ loop:
 
  func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
 +	if len(buf) < header.EthernetMinimumSize {
@@ -374,7 +378,7 @@ index 3b02fd7..dc08b43 100644
 +
  	if e.debug {
  		packet := gopacket.NewPacket(buf, layers.LayerTypeEthernet, gopacket.Default)
-@@ -265,8 +384,18 @@
+@@ -265,8 +381,18 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
 
  	eth := header.Ethernet(buf)
 +	if eth.Type() == header.IPv6ProtocolNumber {
@@ -396,7 +400,7 @@ index 3b02fd7..dc08b43 100644
 +	e.learnSource(eth.SourceAddress(), id)
 
  	if eth.DestinationAddress() != e.gateway.LinkAddress() {
-@@ -280,11 +409,5 @@
+@@ -280,11 +406,5 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
  	}
  	if eth.DestinationAddress() == e.gateway.LinkAddress() || eth.DestinationAddress() == header.EthernetBroadcastAddress {
 -		data := buffer.MakeWithData(buf)
@@ -409,7 +413,7 @@ index 3b02fd7..dc08b43 100644
 +		e.deliver(eth.Type(), buf)
  	}
 
-@@ -292,4 +415,122 @@
+@@ -292,4 +412,122 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
  }
 
 +func (e *Switch) learnSource(source tcpip.LinkAddress, id int) {
@@ -533,14 +537,17 @@ index 3b02fd7..dc08b43 100644
  func protocolImplementation(protocol types.Protocol) protocol {
  	switch protocol {
 diff --git a/pkg/types/configuration.go b/pkg/types/configuration.go
-index 8535a94..573a643 100644
+index 8535a94..350e0d9 100644
 --- a/pkg/types/configuration.go
 +++ b/pkg/types/configuration.go
-@@ -4,2 +4,3 @@ import (
+@@ -2,9 +2,22 @@ package types
+
+ import (
++	"context"
  	"net"
 +	"net/netip"
  	"regexp"
-@@ -7,3 +8,18 @@ import (
+ )
 
 +type IPv6Link struct {
 +	Gateway      netip.Prefix
@@ -550,44 +557,52 @@ index 8535a94..573a643 100644
 +	AllowData    func() bool
 +}
 +
-+type DeliveryGate interface {
-+	Capture() func() bool
-+	SetEnabled(bool)
-+}
-+
  type Configuration struct {
-+	Delivery DeliveryGate `json:"-"`
++	Enabled     func() bool                `json:"-"`
++	CheckNative func(context.Context) bool `json:"-"`
 +
  	// Print packets on stderr
-@@ -27,2 +43,4 @@ type Configuration struct {
+ 	Debug bool
+@@ -26,4 +39,6 @@ type Configuration struct {
+ 	GatewayMacAddress string
 
 +	IPv6Link *IPv6Link `json:"-"`
 +
  	// Built-in DNS records that will be served by the DNS server embedded in the gateway
+ 	DNS []Zone
 diff --git a/pkg/virtualnetwork/services.go b/pkg/virtualnetwork/services.go
 index 6c4155e..a2d5676 100644
 --- a/pkg/virtualnetwork/services.go
 +++ b/pkg/virtualnetwork/services.go
-@@ -3,2 +3,3 @@ package virtualnetwork
+@@ -2,4 +2,5 @@ package virtualnetwork
+
  import (
 +	"context"
  	"net"
-@@ -22,3 +23,3 @@ import (
+ 	"net/http"
+@@ -21,5 +22,5 @@ import (
+ )
 
 -func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap.IPPool) (http.Handler, error) {
 +func addServices(ctx context.Context, configuration *types.Configuration, s *stack.Stack, ipPool *tap.IPPool, resolver dns.Resolver) (http.Handler, error) {
  	var natLock sync.Mutex
-@@ -31,3 +32,3 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
+ 	translation := parseNATTable(configuration)
+@@ -30,5 +31,5 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
+ 	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
 
 -	dnsMux, err := dnsServer(configuration, s)
 +	dnsMux, err := dnsServer(ctx, configuration, s, resolver)
  	if err != nil {
-@@ -60,3 +61,3 @@ func parseNATTable(configuration *types.Configuration) map[tcpip.Address]tcpip.A
+ 		return nil, err
+@@ -59,5 +60,5 @@ func parseNATTable(configuration *types.Configuration) map[tcpip.Address]tcpip.A
+ }
 
 -func dnsServer(configuration *types.Configuration, s *stack.Stack) (http.Handler, error) {
 +func dnsServer(ctx context.Context, configuration *types.Configuration, s *stack.Stack, resolver dns.Resolver) (http.Handler, error) {
  	udpConn, err := gonet.DialUDP(s, &tcpip.FullAddress{
-@@ -79,3 +80,7 @@ func dnsServer(configuration *types.Configuration, s *stack.Stack) (http.Handler
+ 		NIC:  1,
+@@ -78,5 +79,9 @@ func dnsServer(configuration *types.Configuration, s *stack.Stack) (http.Handler
+ 	}
 
 -	server, err := dns.New(udpConn, tcpLn, configuration.DNS)
 +	var allowAAAA func() bool
@@ -596,27 +611,34 @@ index 6c4155e..a2d5676 100644
 +	}
 +	server, err := dns.NewWithResolver(ctx, udpConn, tcpLn, configuration.DNS, resolver, allowAAAA)
  	if err != nil {
+ 		return nil, err
 diff --git a/pkg/virtualnetwork/virtualnetwork.go b/pkg/virtualnetwork/virtualnetwork.go
-index 5d35445..294b2be 100644
+index 5d35445..efdb9a3 100644
 --- a/pkg/virtualnetwork/virtualnetwork.go
 +++ b/pkg/virtualnetwork/virtualnetwork.go
-@@ -3,2 +3,3 @@ package virtualnetwork
+@@ -2,4 +2,5 @@ package virtualnetwork
+
  import (
 +	"context"
  	"math"
-@@ -8,2 +9,3 @@ import (
+ 	"net"
+@@ -7,11 +8,14 @@ import (
+ 	"os"
 
 +	"github.com/containers/gvisor-tap-vsock/pkg/services/dns"
  	"github.com/containers/gvisor-tap-vsock/pkg/tap"
-@@ -12,2 +14,3 @@ import (
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+ 	"github.com/pkg/errors"
  	"gvisor.dev/gvisor/pkg/tcpip"
 +	"gvisor.dev/gvisor/pkg/tcpip/header"
  	"gvisor.dev/gvisor/pkg/tcpip/link/sniffer"
-@@ -15,2 +18,3 @@ import (
+ 	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
  	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 +	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
  	"gvisor.dev/gvisor/pkg/tcpip/stack"
-@@ -30,2 +34,13 @@ type VirtualNetwork struct {
+ 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
+@@ -29,4 +33,15 @@ type VirtualNetwork struct {
+
  func New(configuration *types.Configuration) (*VirtualNetwork, error) {
 +	return newNetwork(context.Background(), configuration, nil)
 +}
@@ -630,9 +652,12 @@ index 5d35445..294b2be 100644
 +
 +func newNetwork(ctx context.Context, configuration *types.Configuration, resolver dns.Resolver) (*VirtualNetwork, error) {
  	_, subnet, err := net.ParseCIDR(configuration.Subnet)
-@@ -52,2 +67,10 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
+ 	if err != nil {
+@@ -51,4 +66,13 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
+ 	}
  	networkSwitch := tap.NewSwitch(configuration.Debug, mtu)
-+	networkSwitch.Delivery = configuration.Delivery
++	networkSwitch.Enabled = configuration.Enabled
++	networkSwitch.CheckNative = configuration.CheckNative
 +	ipv6Addresses, err := configuredIPv6Addresses(configuration, tapEndpoint.LinkAddress())
 +	if err != nil {
 +		return nil, err
@@ -641,17 +666,22 @@ index 5d35445..294b2be 100644
 +		networkSwitch.ConfigureIPv6(ipv6Addresses, configuration.IPv6Link)
 +	}
  	tapEndpoint.Connect(networkSwitch)
-@@ -69,3 +92,3 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
+ 	networkSwitch.Connect(tapEndpoint)
+@@ -68,10 +92,10 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
+ 	}
 
 -	stack, err := createStack(configuration, endpoint)
 +	stack, err := createStack(configuration, endpoint, ipv6Addresses)
  	if err != nil {
-@@ -74,3 +97,3 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
+ 		return nil, errors.Wrap(err, "cannot create network stack")
+ 	}
 
 -	mux, err := addServices(configuration, stack, ipPool)
 +	mux, err := addServices(ctx, configuration, stack, ipPool, resolver)
  	if err != nil {
-@@ -102,4 +125,34 @@ func (n *VirtualNetwork) BytesReceived() uint64 {
+ 		return nil, errors.Wrap(err, "cannot add network services")
+@@ -101,6 +125,36 @@ func (n *VirtualNetwork) BytesReceived() uint64 {
+ }
 
 -func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint) (*stack.Stack, error) {
 -	s := stack.New(stack.Options{
@@ -688,7 +718,9 @@ index 5d35445..294b2be 100644
 +func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint, ipv6Addresses []tcpip.AddressWithPrefix) (*stack.Stack, error) {
 +	options := stack.Options{
  		NetworkProtocols: []stack.NetworkProtocolFactory{
-@@ -113,3 +166,8 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
+ 			ipv4.NewProtocol,
+@@ -112,5 +166,10 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
+ 			icmp.NewProtocol4,
  		},
 -	})
 +	}
@@ -698,12 +730,16 @@ index 5d35445..294b2be 100644
 +	}
 +	s := stack.New(options)
 
-@@ -138,3 +196,3 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
+ 	if err := s.CreateNIC(1, endpoint); err != nil {
+@@ -137,5 +196,5 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
+ 		return nil, errors.Wrap(err, "cannot parse subnet")
  	}
 -	s.SetRouteTable([]tcpip.Route{
 +	routes := []tcpip.Route{
  		{
-@@ -144,3 +202,14 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
+ 			Destination: subnet,
+@@ -143,5 +202,16 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
+ 			NIC:         1,
  		},
 -	})
 +	}
@@ -718,4 +754,6 @@ index 5d35445..294b2be 100644
 +		routes = append(routes, tcpip.Route{Destination: address.Subnet(), NIC: 1})
 +	}
 +	s.SetRouteTable(routes)
+
+ 	return s, nil
 

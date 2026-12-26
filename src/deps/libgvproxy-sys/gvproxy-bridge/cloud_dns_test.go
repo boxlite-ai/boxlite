@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,30 +19,26 @@ func TestManagedDialerCachesOnlySuccessfulFamilies(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			const host = "service.example"
 			var a, aaaa atomic.Int32
-			ip4 := testRR(t, host+". 30 IN A 203.0.113.8")
-			ip6 := testRR(t, host+". 30 IN AAAA 2606:4700::8")
-			endpoint, _ := startTestCloudResolver(t, func(_ string, q *dns.Msg) *dns.Msg {
-				reply := new(dns.Msg).SetReply(q)
-				if q.Question[0].Qtype == dns.TypeA {
+			lookup := func(_ context.Context, family, _ string) ([]net.IP, error) {
+				if family == "ip4" {
 					a.Add(1)
-					reply.Answer = []dns.RR{ip4}
-				} else {
-					aaaa.Add(1)
-					switch mode {
-					case "dual":
-						reply.Answer = []dns.RR{ip6}
-					case "failure":
-						reply.Rcode = dns.RcodeServerFailure
-					}
+					return []net.IP{net.ParseIP("203.0.113.8")}, nil
 				}
-				return reply
-			})
-			resolver := &cloudDNSResolver{endpoints: []netip.AddrPort{netip.MustParseAddrPort(endpoint)}}
+				aaaa.Add(1)
+				switch mode {
+				case "dual":
+					return []net.IP{net.ParseIP("2606:4700::8")}, nil
+				case "failure":
+					return nil, context.DeadlineExceeded
+				default:
+					return nil, nil
+				}
+			}
 			controller := outboundPolicyController{
 				config:    &types.Configuration{Subnet: "192.168.127.0/24"},
-				transport: egressTransport{resolve: resolver.lookupHost, resolveFamily: resolver.lookupFamily},
+				transport: egressTransport{resolve: func(ctx context.Context, name string) ([]net.IP, error) { return lookup(ctx, "ip4", name) }, resolveFamily: lookup},
 			}
-			filter, err := (&outboundPolicy{Mode: "enabled", DenyNet: []string{"203.0.113.8:80"}}).filter(true)
+			filter, err := (&outboundPolicy{Mode: "enabled", DenyNet: []string{"203.0.113.8:80", "[2606:4700::8]:80"}}).filter(true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -60,9 +55,8 @@ func TestManagedDialerCachesOnlySuccessfulFamilies(t *testing.T) {
 			if err != nil || len(ips) != want {
 				t.Fatalf("initial lookup: %v %v", ips, err)
 			}
-			d.guard.protected = []netip.Prefix{netip.MustParsePrefix("2606:4700::/64")}
 			if ips, err := d.candidates(t.Context(), host, 80); err == nil {
-				t.Fatalf("cached answers bypassed scope or port denial: %v", ips)
+				t.Fatalf("cached answers bypassed port denial: %v", ips)
 			}
 			expected := map[string]int32{"ipv4": 0, "dual": 1, "empty": 2, "failure": 2}
 			if a.Load() != 1 || aaaa.Load() != expected[mode] {
@@ -73,7 +67,7 @@ func TestManagedDialerCachesOnlySuccessfulFamilies(t *testing.T) {
 }
 
 func TestGuestAAAA(t *testing.T) {
-	endpoint, _ := startTestCloudResolver(t, func(_ string, q *dns.Msg) *dns.Msg {
+	endpoint := startTestCloudResolver(t, func(_ string, q *dns.Msg) *dns.Msg {
 		answer := new(dns.Msg).SetReply(q)
 		switch q.Question[0].Name {
 		case "native.test.":
@@ -86,7 +80,7 @@ func TestGuestAAAA(t *testing.T) {
 		}
 		return answer
 	})
-	resolver := &cloudDNSResolver{endpoints: []netip.AddrPort{netip.MustParseAddrPort(endpoint)}}
+	resolver := &cloudDNSResolver{endpoint: endpoint}
 	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -119,89 +113,55 @@ func TestGuestAAAA(t *testing.T) {
 	}
 }
 
-func TestCloudAliasValidation(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		records []string
-		allowed bool
-	}{
-		{"chain", []string{"a. 30 IN CNAME b.", "b. 30 IN A 192.0.2.1", "unrelated. 30 IN A 127.0.0.1"}, true},
-		{"conflict", []string{"a. 30 IN CNAME b.", "a. 30 IN CNAME c.", "c. 30 IN A 192.0.2.1"}, false},
-		{"wrong-family", []string{"a. 30 IN AAAA ::1"}, false},
-		{"cycle", []string{"a. 30 IN CNAME b.", "b. 30 IN CNAME a."}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			endpoint, _ := startTestCloudResolver(t, func(network string, q *dns.Msg) *dns.Msg {
-				response := new(dns.Msg).SetReply(q)
-				if network == "udp" {
-					response.Truncated = true
-					return response
-				}
-				for _, v := range tc.records {
-					response.Answer = append(response.Answer, testRR(t, v))
-				}
-				return response
-			})
-			resolver := cloudDNSResolver{endpoints: []netip.AddrPort{netip.MustParseAddrPort(endpoint)}}
-			ips, err := resolver.lookupHost(t.Context(), "a.")
-			if (err == nil) != tc.allowed || tc.allowed && (len(ips) != 1 || ips[0].String() != "192.0.2.1") {
-				t.Fatalf("lookup: %v %v", ips, err)
-			}
-		})
-	}
-}
-
-func TestCloudDNSRetriesConfiguredEndpointsAndCancelsLookup(t *testing.T) {
-	silent := make(chan struct{})
+func TestCloudDNSTruncationAndCancellation(t *testing.T) {
 	entered := make(chan struct{}, 1)
-	first, _ := startTestCloudResolver(t, func(_ string, q *dns.Msg) *dns.Msg {
+	answer := testRR(t, "retry.example.net. 30 IN AAAA 2001:db8::23")
+	endpoint := startTestCloudResolver(t, func(network string, q *dns.Msg) *dns.Msg {
 		if q.Question[0].Name == "cancel.example.net." {
 			entered <- struct{}{}
-			<-silent
+			return nil
 		}
-		return new(dns.Msg).SetRcode(q, dns.RcodeServerFailure)
-	})
-	t.Cleanup(func() { close(silent) })
-	var retries atomic.Int32
-	answer := testRR(t, "retry.example.net. 30 IN A 203.0.113.23")
-	second, _ := startTestCloudResolver(t, func(_ string, q *dns.Msg) *dns.Msg {
-		retries.Add(1)
 		reply := new(dns.Msg).SetReply(q)
-		reply.Answer = []dns.RR{answer}
+		if network == "udp" {
+			reply.Truncated = true
+		} else {
+			reply.Answer = []dns.RR{answer}
+		}
 		return reply
 	})
-	resolver := &cloudDNSResolver{endpoints: []netip.AddrPort{
-		netip.MustParseAddrPort(first), netip.MustParseAddrPort(second),
-	}}
-	ips, err := resolver.lookupHost(t.Context(), "retry.example.net")
-	if err != nil || len(ips) != 1 || ips[0].String() != "203.0.113.23" || retries.Load() != 1 {
-		t.Fatalf("approved retry: addresses=%v retries=%d err=%v", ips, retries.Load(), err)
+	resolver := &cloudDNSResolver{endpoint: endpoint}
+	question := func(name string) dns.Question {
+		return dns.Question{Name: name, Qtype: dns.TypeAAAA, Qclass: dns.ClassINET}
+	}
+	ips, err := resolver.query(t.Context(), question("retry.example.net."))
+	if err != nil || len(ips.Answer) != 1 || ips.Answer[0].String() != answer.String() {
+		t.Fatalf("TCP fallback: addresses=%v err=%v", ips, err)
 	}
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := resolver.lookupHost(ctx, "cancel.example.net")
+		_, err := resolver.query(ctx, question("cancel.example.net."))
 		done <- err
 	}()
 	select {
 	case <-entered:
 	case <-time.After(forwardWindow):
-		t.Fatal("the first resolver did not receive the query")
+		t.Fatal("the resolver did not receive the query")
 	}
 	cancel()
 	select {
 	case err := <-done:
-		if !errors.Is(err, context.Canceled) || retries.Load() != 1 {
-			t.Fatalf("canceled lookup: retries=%d err=%v", retries.Load(), err)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled lookup: %v", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("cancellation did not interrupt the pending DNS exchange")
 	}
 }
 
-func startTestCloudResolver(t *testing.T, reply func(string, *dns.Msg) *dns.Msg) (string, func()) {
+func startTestCloudResolver(t *testing.T, reply func(string, *dns.Msg) *dns.Msg) netip.AddrPort {
 	t.Helper()
 	tcp, port := listenTCP(t)
 	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})
@@ -232,7 +192,7 @@ func startTestCloudResolver(t *testing.T, reply func(string, *dns.Msg) *dns.Msg)
 			t.Fatal("test resolver did not start")
 		}
 	}
-	stop := sync.OnceFunc(func() {
+	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), forwardWindow)
 		defer cancel()
 		if err := udpServer.ShutdownContext(ctx); err != nil {
@@ -242,8 +202,7 @@ func startTestCloudResolver(t *testing.T, reply func(string, *dns.Msg) *dns.Msg)
 			t.Error(err)
 		}
 	})
-	t.Cleanup(stop)
-	return tcp.Addr().String(), stop
+	return tcp.Addr().(*net.TCPAddr).AddrPort()
 }
 
 func testRR(t *testing.T, record string) dns.RR {
