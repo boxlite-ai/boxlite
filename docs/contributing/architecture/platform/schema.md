@@ -243,7 +243,7 @@ then point at an id that no longer resolves.
 | `agent_account`                          | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
 | `agent_account_attempt`                  | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
 | `agent_model_key`                        | `box_id`                     | `box.id`                       | foreign key | `CASCADE` |
-| `agent_model_key`                        | `org_id`, `user_id`, `provider` | `agent_account` (PK)        | foreign key | `CASCADE` |
+| `agent_model_key`                        | `account_id`                 | `agent_account.id`             | foreign key | `CASCADE` |
 | `agent_start`                            | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
 | `box_last_activity`                      | `boxId`                      | `box.id`                       | foreign key | `CASCADE` |
 | `box_migration`                          | `boxId`                      | `box.id`                       | foreign key | `CASCADE` |
@@ -482,8 +482,9 @@ A model account that one person connected for their own agents in one organizati
 
 | Column | Type | Notes |
 | ------ | ---- | ----- |
+| `id` | `uuid` | primary key, default `gen_random_uuid()`; stays when the person connects the account again |
 | `org_id` | `uuid` | references `organization`, cascades |
-| `user_id` | `character varying` | the person; the key is (`org_id`, `user_id`, `provider`) |
+| `user_id` | `character varying` | the person; (`org_id`, `user_id`, `provider`) is unique |
 | `provider` | `text` | `chatgpt` \| `openai` |
 | `credential` | `text` | encrypted; starts with the ID of the key that encrypted it |
 | `status` | `text` | `connected` \| `expired` |
@@ -661,14 +662,17 @@ The key with which an agent in a Box reaches the [model relay](../../../../apps/
 | ------ | ---- | ----- |
 | `box_id` | `character varying` | primary key; references `box`, cascades |
 | `key_hash` | `text` | unique; SHA-256 of the key, which is stored nowhere else |
-| `org_id`, `user_id`, `provider` | `uuid`, `character varying`, `text` | the account it uses; references `agent_account`, cascades |
+| `account_id` | `uuid` | the account it uses; references `agent_account`, cascades |
+| `issued_at` | `timestamptz` | default `now()`; set again when a new key replaces the earlier one |
 
-**Index:** `agent_model_key_account_idx (org_id, user_id, provider)`.
+**Index:** `agent_model_key_account_idx (account_id)`.
+
+The row of a deleted Box stays, so the API deletes its key when the deletion is asked for.
 
 ### `agent_start`
 
 One [agent start](../../../../apps/api/README.md#agent-starts): the job that makes a Box with an agent at work in it. Rows are
-deleted after a day.
+deleted after a day, or once the Box of a failed start is deleted, if that takes longer.
 
 | Column | Type | Notes |
 | ------ | ---- | ----- |
@@ -684,7 +688,7 @@ deleted after a day.
 | `seen_at` | `timestamptz` | refreshed while the job runs |
 | `created_at` | `timestamptz` | default `now()` |
 
-A start also fills `account` and `repository` of `console_agent`, the Dashboard's list of agents.
+A start also fills `account_provider` and `repository` of `console_agent`, the Dashboard's list of agents.
 Both are null for agents made another way.
 
 ### `runner`

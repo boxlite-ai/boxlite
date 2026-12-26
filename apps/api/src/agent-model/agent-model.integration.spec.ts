@@ -11,12 +11,16 @@ import { type AddressInfo, connect } from 'node:net'
 import { DataSource } from 'typeorm'
 import { AccountNotConnected, AgentAccountsService, type Person } from '../agent-accounts/agent-accounts.service'
 import { OpenAiClient } from '../agent-accounts/openai.client'
+import { BoxEvents } from '../box/constants/box-events.constants'
+import type { Box } from '../box/entities/box.entity'
+import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
+import { BoxDesiredStateUpdatedEvent } from '../box/events/box-desired-state-updated.event'
 import type { BoxService } from '../box/services/box.service'
 import { SealingKeys } from '../common/utils/sealed'
 import type { TypedConfigService } from '../config/typed-config.service'
 import { useApiBodyParsers } from '../mcp/mcp-body'
-import { AddAgentAccounts1798203600000 } from '../migrations/pre-deploy/1798203600000-add-agent-accounts-migration'
-import { AddAgentModelKey1798207200000 } from '../migrations/pre-deploy/1798207200000-add-agent-model-key-migration'
+import { AgentConsole1798000000000 } from '../migrations/pre-deploy/1798000000000-agent-console-migration'
+import { AddAgentAccountsAndStarts1798210800000 } from '../migrations/pre-deploy/1798210800000-add-agent-accounts-and-starts-migration'
 import { OrganizationEvents } from '../organization/constants/organization-events.constant'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { OrganizationResourcePermissionsUnassignedEvent } from '../organization/events/organization-resource-permissions-unassigned.event'
@@ -70,10 +74,12 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     await db.query(`CREATE SCHEMA "${schema}"`)
     await db.query('CREATE TABLE organization (id uuid PRIMARY KEY, suspended boolean, "suspendedUntil" timestamptz)')
     await db.query('CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar)')
-    await db.query('CREATE TABLE box (id varchar PRIMARY KEY, "organizationId" uuid, state text)')
+    await db.query(
+      'CREATE TABLE box (id varchar PRIMARY KEY, "organizationId" uuid, state text, "desiredState" text DEFAULT \'started\')',
+    )
     const runner = db.createQueryRunner()
-    await new AddAgentAccounts1798203600000().up(runner)
-    await new AddAgentModelKey1798207200000().up(runner)
+    await new AgentConsole1798000000000().up(runner)
+    await new AddAgentAccountsAndStarts1798210800000().up(runner)
     await runner.release()
     await db.query('CREATE UNIQUE INDEX ON organization_user ("organizationId", "userId")')
     redis = new Redis({ host: process.env.REDIS_HOST, port: Number(process.env.REDIS_PORT || 6379) })
@@ -117,7 +123,10 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     await db.query('INSERT INTO organization VALUES ($1, false, NULL)', [org])
     await db.query(`INSERT INTO organization_user VALUES ($1, 'ana')`, [org])
     await db.query(`INSERT INTO box VALUES ($1, $2, 'started')`, [box, org])
-    await db.query(`INSERT INTO agent_account VALUES ($1, 'ana', 'openai', 'sealed', 'connected')`, [org])
+    await db.query(
+      `INSERT INTO agent_account (org_id, user_id, provider, credential, status) VALUES ($1, 'ana', 'openai', 'sealed', 'connected')`,
+      [org],
+    )
     key = await service.issueKey(ana, box, 'openai')
   })
   afterEach(() => redis.del(`agent-model:slots:${box}`))
@@ -188,11 +197,37 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     expect((await ask()).status).toBe(200)
   })
 
+  it('says when a key was issued, also when it replaces one', async () => {
+    const issued = async () =>
+      (await db.query('SELECT now() - issued_at < $1 AS fresh FROM agent_model_key', ['1 minute']))[0].fresh
+    expect(await issued()).toBe(true)
+    await db.query(`UPDATE agent_model_key SET issued_at = now() - interval '1 day'`)
+    expect(await issued()).toBe(false)
+    await service.issueKey(ana, box, 'openai')
+    expect(await issued()).toBe(true)
+  })
+
+  it.each([
+    [BoxDesiredState.DESTROYED, 0],
+    [BoxDesiredState.STOPPED, 1],
+  ])('when a Box is to be %s, leaves %i keys of it and every key of others', async (wanted, left) => {
+    const other = `box-${randomUUID()}`
+    await db.query(`INSERT INTO box VALUES ($1, $2, 'started')`, [other, org])
+    await service.issueKey(ana, other, 'openai')
+    await emit(
+      BoxEvents.DESIRED_STATE_UPDATED,
+      new BoxDesiredStateUpdatedEvent({ id: box } as Box, BoxDesiredState.STARTED, wanted),
+    )
+    const keys = async (id: string) => (await db.query('SELECT 1 FROM agent_model_key WHERE box_id = $1', [id])).length
+    expect([await keys(box), await keys(other)]).toEqual([left, 1])
+  })
+
   it.each([
     ['is unknown', () => (key = `blm_${'x'.repeat(43)}`)],
     ['is missing', () => (key = '')],
     ['belongs to a stopped Box', () => db.query(`UPDATE box SET state = 'stopped'`)],
     ['belongs to a deleted Box', () => db.query(`UPDATE box SET state = 'destroyed'`)],
+    ['belongs to a Box that is about to be deleted', () => db.query(`UPDATE box SET "desiredState" = 'destroyed'`)],
     [
       'belongs to a Box of another organization',
       () => db.query('UPDATE box SET "organizationId" = $1', [randomUUID()]),
@@ -219,9 +254,10 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     await db.query('INSERT INTO organization VALUES ($1, false, NULL)', [other.organizationId])
     await db.query(`INSERT INTO organization_user VALUES ($1, 'ana'), ($2, 'ben')`, [other.organizationId, org])
     await db.query(`INSERT INTO box VALUES ($1, $2, 'started')`, [theirs, other.organizationId])
-    await db.query(`INSERT INTO agent_account VALUES ($1, 'ana', 'openai', 'sealed', 'connected')`, [
-      other.organizationId,
-    ])
+    await db.query(
+      `INSERT INTO agent_account (org_id, user_id, provider, credential, status) VALUES ($1, 'ana', 'openai', 'sealed', 'connected')`,
+      [other.organizationId],
+    )
     const theirKey = await service.issueKey(other, theirs, 'openai')
     // Ben could open Ana's Box, and may have copied its key.
     await db.transaction((tx) =>
@@ -348,9 +384,10 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
       await db.query('INSERT INTO organization VALUES ($1, false, NULL)', [neighbour.organizationId])
       await db.query(`INSERT INTO organization_user VALUES ($1, 'eve')`, [neighbour.organizationId])
       await db.query(`INSERT INTO box VALUES ($1, $2, 'started')`, [theirs, neighbour.organizationId])
-      await db.query(`INSERT INTO agent_account VALUES ($1, 'eve', 'openai', 'sealed', 'connected')`, [
-        neighbour.organizationId,
-      ])
+      await db.query(
+        `INSERT INTO agent_account (org_id, user_id, provider, credential, status) VALUES ($1, 'eve', 'openai', 'sealed', 'connected')`,
+        [neighbour.organizationId],
+      )
       neighbourKey = await service.issueKey(neighbour, theirs, 'openai')
     })
     afterEach(() => Object.assign(services[0], { memory: new BodyMemory(), arrivesWithin: 60_000 }))
@@ -574,7 +611,10 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
         const plan = { clientId: 'c', subject: 's', idToken: 'i', access: 'old', refresh: 'r1' }
         const binding = JSON.stringify([org, 'ana', 'chatgpt'])
         const sealed = new SealingKeys(keys, 'KEYS').seal(JSON.stringify(plan), binding)
-        await db.query(`INSERT INTO agent_account VALUES ($1, 'ana', 'chatgpt', $2, 'connected')`, [org, sealed])
+        await db.query(
+          `INSERT INTO agent_account (org_id, user_id, provider, credential, status) VALUES ($1, 'ana', 'chatgpt', $2, 'connected')`,
+          [org, sealed],
+        )
         // Its tokens only go to OpenAI's real address, which this test must not call.
         jest.spyOn(accounts as unknown as { api: () => string }, 'api').mockReturnValue(providerUrl)
         refresh = jest

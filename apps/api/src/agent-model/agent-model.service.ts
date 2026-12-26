@@ -3,6 +3,7 @@
 
 import { InjectRedis } from '@nestjs-modules/ioredis'
 import { ForbiddenException, HttpException, Injectable, Logger, UnauthorizedException } from '@nestjs/common'
+import { OnEvent } from '@nestjs/event-emitter'
 import type { Request, Response } from 'express'
 import type { Redis } from 'ioredis'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
@@ -17,6 +18,9 @@ import {
   PlanNotShared,
   type Provider,
 } from '../agent-accounts/agent-accounts.service'
+import { BoxEvents } from '../box/constants/box-events.constants'
+import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
+import type { BoxDesiredStateUpdatedEvent } from '../box/events/box-desired-state-updated.event'
 import { BoxService } from '../box/services/box.service'
 import { OnAsyncEvent } from '../common/decorators/on-async-event.decorator'
 import { OrganizationEvents } from '../organization/constants/organization-events.constant'
@@ -104,11 +108,11 @@ export class AgentModelService {
   async issueKey(who: Person, boxId: string, provider: Provider): Promise<string> {
     const key = `blm_${randomBytes(32).toString('base64url')}`
     const saved = await this.db.query(
-      `INSERT INTO agent_model_key (box_id, key_hash, org_id, user_id, provider)
-       SELECT $1, $2, org_id, user_id, provider FROM agent_account
+      `INSERT INTO agent_model_key (box_id, key_hash, account_id)
+       SELECT $1, $2, id FROM agent_account
        WHERE org_id = $3 AND user_id = $4 AND provider = $5 FOR KEY SHARE
-       ON CONFLICT (box_id) DO UPDATE SET key_hash = EXCLUDED.key_hash, org_id = EXCLUDED.org_id,
-         user_id = EXCLUDED.user_id, provider = EXCLUDED.provider RETURNING box_id`,
+       ON CONFLICT (box_id) DO UPDATE SET key_hash = EXCLUDED.key_hash,
+         account_id = EXCLUDED.account_id, issued_at = EXCLUDED.issued_at RETURNING box_id`,
       [boxId, hash(key), who.organizationId, who.userId, provider],
     )
     if (!saved.length) throw new AccountNotConnected()
@@ -125,6 +129,15 @@ export class AgentModelService {
   @OnAsyncEvent({ event: OrganizationEvents.PERMISSIONS_UNASSIGNED })
   async handlePermissionsUnassigned(event: OrganizationResourcePermissionsUnassignedEvent): Promise<void> {
     if (event.unassignedPermissions.includes(OrganizationResourcePermission.WRITE_BOXES)) await this.deleteKeys(event)
+  }
+
+  /** The row of a deleted Box stays, so nothing else deletes its key. `caller` refuses it even if this fails. */
+  @OnEvent(BoxEvents.DESIRED_STATE_UPDATED)
+  async handleBoxDeleted({ box, newDesiredState }: BoxDesiredStateUpdatedEvent): Promise<void> {
+    if (newDesiredState !== BoxDesiredState.DESTROYED) return
+    await this.db
+      .query('DELETE FROM agent_model_key WHERE box_id = $1', [box.id])
+      .catch(() => this.logger.warn(`Could not delete the model key of Box ${box.id}`))
   }
 
   /** Answers one request of the agent in a Box with the provider's own answer, byte for byte. */
@@ -171,18 +184,23 @@ export class AgentModelService {
     entityManager,
     organizationId,
   }: OrganizationUserRemovedEvent | OrganizationResourcePermissionsUnassignedEvent) {
-    await entityManager.query('DELETE FROM agent_model_key WHERE org_id = $1', [organizationId])
+    await entityManager.query(
+      'DELETE FROM agent_model_key k USING agent_account a WHERE a.id = k.account_id AND a.org_id = $1',
+      [organizationId],
+    )
   }
 
   private async caller(authorization = ''): Promise<Caller | undefined> {
     const [, key] = /^Bearer (blm_[\w-]{43})$/.exec(authorization) ?? []
     if (!key) return undefined
     const [row] = await this.db.query(
-      `SELECT k.provider, k.box_id AS "boxId", k.org_id AS "organizationId", k.user_id AS "userId"
+      `SELECT a.provider, k.box_id AS "boxId", a.org_id AS "organizationId", a.user_id AS "userId"
        FROM agent_model_key k
-       JOIN box b ON b.id = k.box_id AND b."organizationId" = k.org_id AND b.state = 'started'
-       JOIN organization_user u ON u."organizationId" = k.org_id AND u."userId" = k.user_id
-       JOIN organization o ON o.id = k.org_id
+       JOIN agent_account a ON a.id = k.account_id
+       JOIN box b ON b.id = k.box_id AND b."organizationId" = a.org_id AND b.state = 'started'
+         AND b."desiredState" <> 'destroyed'
+       JOIN organization_user u ON u."organizationId" = a.org_id AND u."userId" = a.user_id
+       JOIN organization o ON o.id = a.org_id
          AND NOT (o.suspended AND (o."suspendedUntil" IS NULL OR o."suspendedUntil" > now()))
        WHERE k.key_hash = $1`,
       [hash(key)],

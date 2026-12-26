@@ -399,6 +399,7 @@ Teammates can open the Box, so they can use the account through its agent, and c
 
 - `AgentModelService.issueKey` ties a key to one person's account and replaces the Box's earlier key. Only its hash is stored.
 - Removing the account deletes its keys, so connecting again does not bring a copied key back. An account that only expired keeps them.
+- Asking to delete a Box ends its key at once.
 - When anyone leaves the organization, or is given a role without `write:boxes`, all its keys are deleted. Its agents get no more replies and have to be started again.
 - Editing or deleting a role deletes no keys. To end them after that, remove the account and connect it again.
 - An API version from before the relay does not delete keys. After rolling back to one, empty `agent_model_key` before updating again.
@@ -430,6 +431,7 @@ Who can do what:
 - **Lost key:** `key_revoked` in that list is `true` once the Box's [key](#agent-model-relay) is deleted. The agent then has to be started again, even if the account is connected again.
 - **API keys:** they cannot start an agent, because that would spend the person's connected account.
 - **Repository settings:** OpenCode ignores a repository's own settings and plugins, which could send the Box's key elsewhere. It still reads its `AGENTS.md`.
+- **Idle stop:** the Box stops after 30 minutes without activity, unlike [other new Boxes](#idle-shutdown-for-new-boxes). A message wakes it.
 - **Analytics:** the job's calls have `client.source` `dashboard`, not `mcp`.
 
 When something goes wrong:
@@ -438,7 +440,7 @@ When something goes wrong:
 - **Interruption:** the row is refreshed every 15 seconds. After two minutes of silence, `cleanUp` ends the start.
 - **Retries:** a client that lost the answer repeats its [`Idempotency-Key`](#request-idempotency-and-replay) and gets the same `id`.
 - **Late Boxes:** the Box name is saved before the Box exists, so `cleanUp` also deletes one that appears afterwards. Once its ID is known, only that Box is deleted.
-- **Retention:** rows are deleted after a day.
+- **Retention:** rows are deleted after a day. The row of a failed start stays until its Box can be deleted.
 
 | Setting                        | Use                                                                              |
 | ------------------------------ | -------------------------------------------------------------------------------- |

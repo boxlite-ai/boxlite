@@ -33,6 +33,9 @@ const HOME = '/home/boxlite'
 const HEARTBEAT_MS = 15_000
 const SILENT = '2 minutes'
 const IDLE_SECONDS = 30 * 60
+/** Box `b` is what failed start `s` left. Once its ID is known, a Box that got the freed name does not count. */
+const LEFT_BEHIND = `s.error IS NOT NULL AND b."organizationId" = s.org_id AND b."desiredState" <> 'destroyed'
+  AND CASE WHEN s.box_id IS NULL THEN b.name = s.box_name ELSE b.id = s.box_id END`
 
 /** What the person reads when a step fails. Anything else is logged, and they get a general sentence. */
 class StartFailed extends Error {}
@@ -84,8 +87,8 @@ export class AgentStartsService {
 
   /**
    * Ends starts whose API instance went away, and deletes every Box a failed start still has. A Box
-   * that a paused instance creates later is found too, because the row keeps its name for a day. Once
-   * the ID is known only that Box counts, since a person may give the freed name to another one.
+   * that a paused instance creates later is found too, because the row keeps its name for a day, and
+   * for as long as its Box cannot be deleted.
    */
   @Cron(CronExpression.EVERY_30_SECONDS, { name: 'agent-starts-cleanup', waitForCompletion: true })
   async cleanUp(): Promise<void> {
@@ -94,14 +97,12 @@ export class AgentStartsService {
        WHERE phase <> 'done' AND error IS NULL AND seen_at < now() - $1::interval`,
       [SILENT],
     )
-    const left = await this.db.query(
-      `SELECT b.id, b."organizationId" FROM agent_start s
-       JOIN box b ON b."organizationId" = s.org_id
-         AND CASE WHEN s.box_id IS NULL THEN b.name = s.box_name ELSE b.id = s.box_id END
-       WHERE s.error IS NOT NULL AND b."desiredState" <> 'destroyed'`,
-    )
+    const left = await this.db.query(`SELECT b.id, b."organizationId" FROM agent_start s JOIN box b ON ${LEFT_BEHIND}`)
     for (const box of left) await this.deleteBox(box.id, box.organizationId)
-    await this.db.query(`DELETE FROM agent_start WHERE created_at < now() - interval '1 day'`)
+    await this.db.query(
+      `DELETE FROM agent_start s WHERE created_at < now() - interval '1 day'
+       AND NOT EXISTS (SELECT 1 FROM box b WHERE ${LEFT_BEHIND})`,
+    )
   }
 
   private async run(
@@ -183,9 +184,9 @@ export class AgentStartsService {
       })
       // The route that made the agent may add this row too, and either can be first.
       await this.db.query(
-        `INSERT INTO console_agent (org_id, box_id, agent_id, provider, created_by, account, repository)
+        `INSERT INTO console_agent (org_id, box_id, agent_id, provider, created_by, account_provider, repository)
          VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (org_id, box_id, agent_id)
-         DO UPDATE SET account = EXCLUDED.account, repository = EXCLUDED.repository`,
+         DO UPDATE SET account_provider = EXCLUDED.account_provider, repository = EXCLUDED.repository`,
         [who.organizationId, boxId, agent.id, input.agent, who.userId, input.account, input.repository ?? null],
       )
       const path = `${at}/agents/${encodeURIComponent(agent.id)}`

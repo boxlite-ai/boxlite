@@ -9,7 +9,8 @@ import { DataSource } from 'typeorm'
 import { PostgresQueryRunner } from 'typeorm/driver/postgres/PostgresQueryRunner'
 import { SealingKeys } from '../common/utils/sealed'
 import type { TypedConfigService } from '../config/typed-config.service'
-import { AddAgentAccounts1798203600000 } from '../migrations/pre-deploy/1798203600000-add-agent-accounts-migration'
+import { AgentConsole1798000000000 } from '../migrations/pre-deploy/1798000000000-agent-console-migration'
+import { AddAgentAccountsAndStarts1798210800000 } from '../migrations/pre-deploy/1798210800000-add-agent-accounts-and-starts-migration'
 import { OrganizationUserRemovedEvent } from '../organization/events/organization-user-removed.event'
 import { AccountNotConnected, AgentAccountsService, type Person } from './agent-accounts.service'
 import { OPENAI_API, OpenAiClient } from './openai.client'
@@ -165,9 +166,11 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
     await db.query(`CREATE SCHEMA "${schema}"`)
     await db.query('CREATE TABLE organization (id uuid PRIMARY KEY)')
     await db.query('INSERT INTO organization VALUES ($1), ($2)', [org, ben.organizationId])
+    await db.query('CREATE TABLE box (id varchar PRIMARY KEY)')
     await db.query('CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar)')
     const runner = db.createQueryRunner()
-    await new AddAgentAccounts1798203600000().up(runner)
+    await new AgentConsole1798000000000().up(runner)
+    await new AddAgentAccountsAndStarts1798210800000().up(runner)
     await runner.release()
   })
   afterAll(async () => {
@@ -178,7 +181,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
     await db.destroy()
   })
   beforeEach(async () => {
-    await db.query('TRUNCATE agent_account, agent_account_attempt, organization_user')
+    await db.query('TRUNCATE agent_account, agent_account_attempt, organization_user CASCADE')
     await db.query(`INSERT INTO organization_user VALUES ($1, 'ana'), ($2, 'ben')`, [org, ben.organizationId])
     Object.assign(openai, {
       requests: [],
@@ -229,7 +232,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
     await service.completeSignIn(ana, answer)
     await expect(service.completeSignIn(ana, answer)).rejects.toMatchObject(refused)
 
-    await db.query('TRUNCATE agent_account')
+    await db.query('TRUNCATE agent_account CASCADE')
     const late = openai.approve(await service.startSignIn(ana))
     await db.query('UPDATE agent_account_attempt SET expires_at = now()')
     await expect(service.completeSignIn(ana, late)).rejects.toMatchObject(refused)
@@ -408,9 +411,10 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
 
   it('cannot be used by copying the row to another person', async () => {
     await signIn()
-    await db.query(`INSERT INTO agent_account SELECT $1, 'ben', provider, credential, status FROM agent_account`, [
-      ben.organizationId,
-    ])
+    await db.query(
+      `INSERT INTO agent_account (org_id, user_id, provider, credential, status) SELECT $1, 'ben', provider, credential, status FROM agent_account`,
+      [ben.organizationId],
+    )
     await expect(service.credential(ben, 'chatgpt')).rejects.toBeInstanceOf(AccountNotConnected)
     expect(await chatgpt(ben)).toMatchObject({ status: 'expired' })
   })

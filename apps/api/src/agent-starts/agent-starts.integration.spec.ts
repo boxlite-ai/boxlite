@@ -15,7 +15,7 @@ import type { OrganizationAuthContext } from '../common/interfaces/auth-context.
 import type { TypedConfigService } from '../config/typed-config.service'
 import type { McpDispatcher } from '../mcp/mcp-dispatcher'
 import { AgentConsole1798000000000 } from '../migrations/pre-deploy/1798000000000-agent-console-migration'
-import { AddAgentStart1798210800000 } from '../migrations/pre-deploy/1798210800000-add-agent-start-migration'
+import { AddAgentAccountsAndStarts1798210800000 } from '../migrations/pre-deploy/1798210800000-add-agent-accounts-and-starts-migration'
 import { AgentStartsController, StartAgentInput } from './agent-starts.controller'
 import { AgentStartsService, type StartInput } from './agent-starts.service'
 
@@ -116,10 +116,9 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     await db.query(`CREATE TABLE box (id varchar PRIMARY KEY, "organizationId" uuid, name text,
       state text DEFAULT 'started', "desiredState" text DEFAULT 'started')`)
     await db.query('INSERT INTO organization VALUES ($1)', [org])
-    await db.query('CREATE TABLE agent_model_key (box_id varchar PRIMARY KEY REFERENCES box(id) ON DELETE CASCADE)')
     const runner = db.createQueryRunner()
     await new AgentConsole1798000000000().up(runner)
-    await new AddAgentStart1798210800000().up(runner)
+    await new AddAgentAccountsAndStarts1798210800000().up(runner)
     await runner.release()
   })
   afterAll(async () => {
@@ -132,7 +131,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     made = 0
     issueKey.mockReset().mockResolvedValue(KEY)
     on = () => undefined
-    await db.query('TRUNCATE box, agent_start, console_agent CASCADE')
+    await db.query('TRUNCATE box, agent_start, console_agent, agent_account CASCADE')
     destroy.mockReset().mockImplementation(async (id: string) => {
       const [, deleted] = await db.query(`UPDATE box SET "desiredState" = 'destroyed' WHERE id = $1`, [id])
       if (!deleted) throw new NotFoundException()
@@ -167,8 +166,16 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     })
     expect(calls[5].body).toEqual({ title: 'Fix the build' })
     expect(calls[6].body).toEqual({ text: task.task })
-    expect(await db.query('SELECT box_id, agent_id, account, repository, created_by FROM console_agent')).toEqual([
-      { box_id: 'box-1', agent_id: 'codex_1', account: 'openai', repository: task.repository, created_by: 'ana' },
+    expect(
+      await db.query('SELECT box_id, agent_id, account_provider, repository, created_by FROM console_agent'),
+    ).toEqual([
+      {
+        box_id: 'box-1',
+        agent_id: 'codex_1',
+        account_provider: 'openai',
+        repository: task.repository,
+        created_by: 'ana',
+      },
     ])
     expect(issueKey.mock.calls).toEqual([[ana, 'box-1', 'openai']])
     await expect(service.get(as('ben'), id)).rejects.toBeInstanceOf(NotFoundException)
@@ -247,7 +254,12 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
 
   it('tells every member when the key of an agent is gone', async () => {
     await ended((await service.start(ana, task)).id)
-    await db.query(`INSERT INTO agent_model_key VALUES ('box-1')`)
+    await db.query(
+      `WITH a AS (INSERT INTO agent_account (org_id, user_id, provider, credential, status)
+         VALUES ($1, 'ana', 'openai', 'sealed', 'connected') RETURNING id)
+       INSERT INTO agent_model_key (box_id, key_hash, account_id) SELECT 'box-1', 'hash', id FROM a`,
+      [org],
+    )
     await db.query(`INSERT INTO box (id, "organizationId", name) VALUES ('own', $1, 'own')`, [org])
     await db.query(
       `INSERT INTO console_agent (org_id, box_id, agent_id, provider, created_by) VALUES ($1, 'own', 'a', 'codex', 'ana')`,
@@ -259,7 +271,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
       )
     // An agent someone set up in a Box never had a key.
     expect(await revoked('ana')).toEqual({ 'box-1': false, own: false })
-    await db.query('DELETE FROM agent_model_key')
+    await db.query('DELETE FROM agent_account')
     expect(await revoked('ana')).toEqual({ 'box-1': true, own: false })
     expect(await revoked('ben')).toEqual({ 'box-1': true, own: false })
   })
@@ -321,6 +333,20 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     await instance().cleanUp()
     expect(await boxes()).toBe(0)
     expect((await service.get(ana, id)).error).toContain('interrupted')
+  })
+
+  it('remembers a failed start for as long as its Box cannot be deleted', async () => {
+    on = async (call) => (call.path.includes('/files') ? { status: 500 } : undefined)
+    destroy.mockRejectedValue(new Error('the Runner is away'))
+    await ended((await service.start(ana, task)).id)
+    await db.query(`UPDATE agent_start SET created_at = now() - interval '25 hours'`)
+    await service.cleanUp()
+    expect([await boxes(), (await db.query('SELECT 1 FROM agent_start')).length]).toEqual([1, 1])
+    destroy.mockImplementation((id: string) =>
+      db.query(`UPDATE box SET "desiredState" = 'destroyed' WHERE id = $1`, [id]),
+    )
+    await service.cleanUp()
+    expect([await boxes(), (await db.query('SELECT 1 FROM agent_start')).length]).toEqual([0, 0])
   })
 
   it('cleans up nothing else', async () => {
