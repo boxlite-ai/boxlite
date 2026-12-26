@@ -1198,6 +1198,12 @@ After a plan upgrade, a target beyond the running VM's reservation returns
 A downgrade preserves existing allocations and permits reductions. Growth
 above the current plan returns `400 invalid_argument`.
 
+Shared warm-pool Boxes start on libkrun without tenant reservations. On cold
+start, a tenant Box uses fresh organization settings. A resize response reports
+only allocations confirmed by the Runner. Missing disk capacity makes the
+result incomplete (`500`), and the requested sizes are never used for billing.
+A stopped handle returns `409` and exhausted host resources return `429`.
+
 | Method   | Path                                                          | What it does                                            |
 | -------- | ------------------------------------------------------------- | ------------------------------------------------------- |
 | `POST`   | `/v1[/{prefix}]/boxes/{boxId}/resize`                     | Resizes CPU, memory, and/or root disk (or queries current allocation when empty) via a `RESIZE_BOX` runner job. |

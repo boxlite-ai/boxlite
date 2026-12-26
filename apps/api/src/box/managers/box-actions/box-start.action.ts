@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
+import { Inject, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
+import { OrganizationBoxLimitsService } from '../../../organization/services/organization-box-limits.service'
+import { MAX_CPU_PER_BOX, MAX_MEMORY_PER_BOX_GB, PerBoxLimits } from '../../services/per-box-limits'
+import { runnerSupportsBoxResize } from '../../utils/runner-box-operations'
 import { BoxRepository } from '../../repositories/box.repository'
 import { Box } from '../../entities/box.entity'
 import { requiresExtendedOutbound, supportsExtendedOutbound } from '../../utils/extended-outbound'
@@ -39,6 +42,18 @@ import { resolveNestedVirtualization } from '../../runner-adapter/nested-virtual
 @Injectable()
 export class BoxStartAction extends BoxAction {
   protected readonly logger = new Logger(BoxStartAction.name)
+  @Inject(OrganizationBoxLimitsService)
+  private readonly organizationBoxLimits: OrganizationBoxLimitsService
+
+  private async bootLimits(runner: Runner, organization: (PerBoxLimits & { id: string }) | null) {
+    if (!organization || !runnerSupportsBoxResize(runner)) return undefined
+    const { maxCpuPerBox, maxMemoryPerBox } = await this.organizationBoxLimits.resolve(organization)
+    return {
+      cpus: maxCpuPerBox > 0 ? Math.min(maxCpuPerBox, MAX_CPU_PER_BOX) : undefined,
+      memoryMib: maxMemoryPerBox > 0 ? Math.min(maxMemoryPerBox, MAX_MEMORY_PER_BOX_GB) * 1024 : undefined,
+    }
+  }
+
   constructor(
     protected runnerService: RunnerService,
     protected runnerAdapterFactory: RunnerAdapterFactory,
@@ -121,10 +136,7 @@ export class BoxStartAction extends BoxAction {
       return DONT_SYNC_AGAIN
     }
 
-    const organization = await this.organizationService.findOne(box.organizationId, true)
-
     const volumes = await this.resolveBoxVolumes(box)
-    const metadata = this.volumeMetadata({ ...organization?.boxMetadata }, volumes)
 
     // A tenant's image was pinned by the resolver when the box was created. A
     // curated one keeps its tag on the box — the warm pool matches on it — and
@@ -138,15 +150,21 @@ export class BoxStartAction extends BoxAction {
     }
 
     const dispatchBox = this.withVolumes(box, volumes)
-    const policy = await this.organizationService.readBoxCreationPolicy(box.organizationId, 'dispatch')
+    const policy =
+      box.organizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION
+        ? null
+        : await this.organizationService.readBoxCreationPolicy(box.organizationId, 'dispatch')
+    const metadata = this.volumeMetadata({ ...policy?.boxMetadata }, volumes)
+    const bootLimits = await this.bootLimits(runner, policy)
     const nestedVirtualization =
-      policy.nestedVirtualizationEnabled &&
+      policy?.nestedVirtualizationEnabled === true &&
       (await resolveNestedVirtualization(runnerAdapter, this.configService.getOrThrow('runnerHealthTimeout') * 1000))
     if (!(await ownsBoxLock(this.redisLockProvider, box.id, context))) return DONT_SYNC_AGAIN
     if (!this.outboundReady(runner, dispatchBox)) return DONT_SYNC_AGAIN
     await runnerAdapter.createBox(dispatchBox, image, metadata, {
       nestedVirtualization,
-      nativeVmm: box.organizationId !== BOX_WARM_POOL_UNASSIGNED_ORGANIZATION && policy.nativeVmmEnabled,
+      nativeVmm: policy?.nativeVmmEnabled === true,
+      bootLimits,
       fenceCommittedSnapshot,
     })
 
@@ -167,8 +185,6 @@ export class BoxStartAction extends BoxAction {
     box: Box,
     context: BoxActionContext,
   ): Promise<SyncState> {
-    const organization = await this.organizationService.findOne(box.organizationId, true)
-
     //  A stopped box restarts on its own runner. Cross-runner recovery is not supported.
     if (box.runnerId === null) {
       await this.updateBoxState(box, BoxState.ERROR, context, {
@@ -201,7 +217,11 @@ export class BoxStartAction extends BoxAction {
       throw error
     }
     const dispatchBox = this.withVolumes(box, volumes)
+    const shared = box.organizationId === BOX_WARM_POOL_UNASSIGNED_ORGANIZATION
+    const organization = shared ? null : await this.organizationService.findOne(box.organizationId)
+    if (!shared && !organization) throw new Error(`Organization ${box.organizationId} not found`)
     const metadata = this.volumeMetadata({ ...organization?.boxMetadata }, volumes)
+    const bootLimits = await this.bootLimits(runner, organization)
 
     try {
       await runnerAdapter.assertFilestoreVolumeSupport(dispatchBox)
@@ -214,7 +234,7 @@ export class BoxStartAction extends BoxAction {
     }
     if (!(await ownsBoxLock(this.redisLockProvider, box.id, context))) return DONT_SYNC_AGAIN
     if (!this.outboundReady(runner, dispatchBox)) return DONT_SYNC_AGAIN
-    await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, box)
+    await runnerAdapter.startBox(dispatchBox.id, dispatchBox.authToken, metadata, box, bootLimits)
 
     await this.updateBoxState(box, BoxState.STARTING, context)
     return SYNC_AGAIN

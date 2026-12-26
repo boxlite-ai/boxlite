@@ -50,7 +50,7 @@ func TestRunnerClientAdapterLifecycle(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if version, err := a.Start(cancelled, id, nil, nil); !errors.Is(err, context.Canceled) || version != "" {
+	if version, err := a.Start(cancelled, id, dto.StartBoxOptions{}); !errors.Is(err, context.Canceled) || version != "" {
 		t.Fatalf("cancelled start = %q, %v", version, err)
 	}
 	if err := a.Stop(cancelled, id, true); !errors.Is(err, context.Canceled) {

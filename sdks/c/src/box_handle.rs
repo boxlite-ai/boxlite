@@ -478,7 +478,7 @@ unsafe fn start_box(
             "start",
             async move {
                 match limits {
-                    Some((cpus, memory_mib)) => lite.start_for_runner(cpus, memory_mib).await,
+                    Some((cpus, memory_mib)) => lite.start_with_limits(cpus, memory_mib).await,
                     None => lite.start().await,
                 }
             },

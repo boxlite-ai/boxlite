@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/boxlite-ai/runner/pkg/api/dto"
 	"io"
 	"log/slog"
 	"net/http"
@@ -43,7 +44,7 @@ func (b *jobStatusBackend) Stop(ctx context.Context, boxID string, force bool) e
 	return nil
 }
 
-func (b *jobStatusBackend) Start(context.Context, string, *string, map[string]string) (string, error) {
+func (b *jobStatusBackend) Start(context.Context, string, dto.StartBoxOptions) (string, error) {
 	b.starts++
 	return "daemon-v1", nil
 }

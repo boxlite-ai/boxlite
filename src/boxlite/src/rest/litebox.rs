@@ -239,7 +239,12 @@ impl BoxBackend for RestBox {
         self.validate_info(info)
     }
 
-    async fn start(&self) -> BoxliteResult<()> {
+    async fn start(&self, limits: Option<crate::litebox::state::BootLimits>) -> BoxliteResult<()> {
+        if limits.is_some() {
+            return Err(BoxliteError::Unsupported(
+                "Boot limits require a local Box".into(),
+            ));
+        }
         let box_id = self.box_id_str();
         let path = format!("/boxes/{}/start", box_id);
         let resp: BoxResponse = self.client.post_empty(&path).await?;
@@ -248,6 +253,7 @@ impl BoxBackend for RestBox {
     }
 
     async fn resize(&self, options: crate::ResizeOptions) -> BoxliteResult<crate::BoxResources> {
+        options.validate()?;
         let path = format!("/boxes/{}/resize", self.box_id_str());
         let resp = self
             .client

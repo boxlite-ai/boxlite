@@ -41,8 +41,8 @@ func (a *BoxliteAdapter) PendingImageReport(boxId string) (blclient.PulledImage,
 	return a.client.PendingImageReport(boxId)
 }
 
-func (a *BoxliteAdapter) Start(ctx context.Context, boxId string, authToken *string, metadata map[string]string) (string, error) {
-	return a.client.Start(ctx, boxId, authToken, metadata)
+func (a *BoxliteAdapter) Start(ctx context.Context, boxId string, opts dto.StartBoxOptions) (string, error) {
+	return a.client.Start(ctx, boxId, opts)
 }
 
 func (a *BoxliteAdapter) Stop(ctx context.Context, boxId string, force bool) error {

@@ -6,6 +6,15 @@
 import { JobType } from '../enums/job-type.enum'
 import type { Runner } from '../entities/runner.entity'
 
+export function resizeResult(metadata: Record<string, unknown> | null) {
+  if (typeof metadata?.disk_size_gb !== 'number') return null
+  return {
+    disk_size_gb: metadata.disk_size_gb,
+    cpus: typeof metadata.cpus === 'number' ? metadata.cpus : undefined,
+    memory_mib: typeof metadata.memory_mib === 'number' ? metadata.memory_mib : undefined,
+  }
+}
+
 export const BOX_RESIZE_CAPABILITY = 'box-resize'
 export const RUNTIME_MOUNTS_CAPABILITY = 'runtime-mounts'
 

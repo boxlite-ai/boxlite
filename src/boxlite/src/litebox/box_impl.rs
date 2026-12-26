@@ -2694,8 +2694,8 @@ impl crate::runtime::backend::BoxBackend for BoxImpl {
         Ok(BoxImpl::info(self))
     }
 
-    async fn start(&self) -> BoxliteResult<()> {
-        self.start().await
+    async fn start(&self, limits: Option<super::state::BootLimits>) -> BoxliteResult<()> {
+        self.start_with_limits(limits).await
     }
 
     async fn resize(&self, options: crate::ResizeOptions) -> BoxliteResult<crate::BoxResources> {

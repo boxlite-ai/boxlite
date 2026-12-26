@@ -45,12 +45,6 @@ impl BoxImpl {
         target: CpuCount,
         resources: &mut BoxResources,
     ) -> BoxliteResult<()> {
-        let boot_options = live
-            .boot_config
-            .as_ref()
-            .map(|cfg| &cfg.options)
-            .unwrap_or(&self.config.options);
-        self.validate_cpu_resize(boot_options, target, true)?;
         timeout(CPU_TIMEOUT, async {
             let manager = &self.runtime.box_manager;
             let vm = &live.vm;

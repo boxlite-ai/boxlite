@@ -87,21 +87,6 @@ pub struct LiteBox {
 }
 
 impl LiteBox {
-    /// Apply the Runner's allocation limits only when starting a new VM.
-    #[cfg(feature = "runner-internal")]
-    #[doc(hidden)]
-    pub async fn start_for_runner(&self, cpus: u8, memory_mib: u32) -> BoxliteResult<()> {
-        let local = Arc::clone(&self.box_backend)
-            .as_any_arc()
-            .downcast::<box_impl::BoxImpl>()
-            .map_err(|_| {
-                boxlite_shared::BoxliteError::Unsupported("Runner requires a local Box".into())
-            })?;
-        local
-            .start_with_limits(Some(state::BootLimits { cpus, memory_mib }))
-            .await
-    }
-
     /// Check host-only restore provenance against this exact native identity.
     #[cfg(feature = "runner-internal")]
     #[doc(hidden)]
@@ -167,7 +152,19 @@ impl LiteBox {
     /// A Running VM may still have an unstarted container; this starts its main command once.
     /// Also called implicitly by exec() if the box is not running.
     pub async fn start(&self) -> BoxliteResult<()> {
-        self.box_backend.start().await?;
+        self.start_inner(None).await
+    }
+
+    /// Reserve hotplug capacity for a cold boot. Zero keeps the local default.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub async fn start_with_limits(&self, cpus: u8, memory_mib: u32) -> BoxliteResult<()> {
+        self.start_inner(Some(state::BootLimits { cpus, memory_mib }))
+            .await
+    }
+
+    async fn start_inner(&self, limits: Option<state::BootLimits>) -> BoxliteResult<()> {
+        self.box_backend.start(limits).await?;
         self.usage.operation(Operation::Start(&self.id));
         Ok(())
     }
@@ -184,7 +181,6 @@ impl LiteBox {
     /// Retry the same target after a partial or uncertain result. The operation
     /// continues if the caller cancels its wait.
     pub async fn resize(&self, options: ResizeOptions) -> BoxliteResult<BoxResources> {
-        options.validate()?;
         let backend = Arc::clone(&self.box_backend);
         tokio::spawn(async move { backend.resize(options).await })
             .await

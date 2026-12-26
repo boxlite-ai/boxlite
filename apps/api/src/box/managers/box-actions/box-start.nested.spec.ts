@@ -7,7 +7,7 @@ import { LockCode } from '../../common/redis-lock.provider'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../../constants/box.constants'
 
 describe('Cloud Box creation policy', () => {
-  function fixture(allowlisted: boolean, supported: unknown, nativeVmm = false) {
+  function fixture(allowlisted: boolean, supported: unknown, nativeVmm = false, capabilities: string[] = []) {
     const box = Object.assign(new Box('region', 'saved'), {
       id: 'box',
       organizationId: 'org',
@@ -26,7 +26,7 @@ describe('Cloud Box creation policy', () => {
       .mockResolvedValue({ nestedVirtualizationEnabled: allowlisted, nativeVmmEnabled: nativeVmm })
     const getCode = jest.fn().mockResolvedValue(lock)
     const action = new BoxStartAction(
-      { findOneOrFail: jest.fn().mockResolvedValue({ id: 'runner', state: RunnerState.READY }) } as any,
+      { findOneOrFail: jest.fn().mockResolvedValue({ id: 'runner', state: RunnerState.READY, capabilities }) } as any,
       {
         create: jest.fn().mockResolvedValue({
           startBox,
@@ -95,9 +95,26 @@ describe('Cloud Box creation policy', () => {
     )
   })
 
-  it('keeps shared warm pool allocations on libkrun even if the placeholder row opts in', async () => {
-    const f = fixture(false, false, true)
+  it('refreshes boot limits on restart without changing the allocation', async () => {
+    const f = fixture(false, false, true, ['box-resize'])
+    const resolve = jest
+      .fn()
+      .mockResolvedValueOnce({ maxCpuPerBox: 8, maxMemoryPerBox: 32 })
+      .mockResolvedValueOnce({ maxCpuPerBox: 20, maxMemoryPerBox: 64 })
+    Object.assign(f.action, { organizationBoxLimits: { resolve } })
+    Object.assign(f.box, { state: BoxState.UNKNOWN, image: 'alpine', cpu: 1, memoryMib: 512 })
+    await f.action.run(f.box, { lockCode: f.lock })
+    expect(f.createBox.mock.calls[0][3].bootLimits).toEqual({ cpus: 8, memoryMib: 32768 })
+    f.box.state = BoxState.STOPPED
+    await f.action.run(f.box, { lockCode: f.lock })
+    expect(f.startBox.mock.calls[0][4]).toEqual({ cpus: 16, memoryMib: 65536 })
+    expect(f.box).toMatchObject({ cpu: 1, memoryMib: 512 })
+  })
+
+  it('keeps the shared warm pool on libkrun without a tenant policy', async () => {
+    const f = fixture(false, false, true, ['box-resize'])
     f.box.organizationId = BOX_WARM_POOL_UNASSIGNED_ORGANIZATION
+    f.policy.mockRejectedValue(new Error('no tenant policy for the shared pool'))
     f.box.state = BoxState.UNKNOWN
     f.box.image = 'alpine'
     await f.action.run(f.box, { lockCode: f.lock })
@@ -116,7 +133,7 @@ describe('Cloud Box creation policy', () => {
   it.each([true, false])('keeps start independent of current organization policy %p', async (allowed) => {
     const f = fixture(allowed, true)
     await f.action.run(f.box, { lockCode: f.lock })
-    expect(f.startBox).toHaveBeenCalledWith('box', f.box.authToken, {}, f.box)
+    expect(f.startBox).toHaveBeenCalledWith('box', f.box.authToken, {}, f.box, undefined)
     expect(f.policy).not.toHaveBeenCalled()
     expect(f.runnerInfo).not.toHaveBeenCalled()
     expect(f.box.state).toBe(BoxState.STARTING)

@@ -4,6 +4,18 @@
 
 package dto
 
+// BootLimits is supplied only by trusted create and start jobs.
+type BootLimits struct {
+	CPUs      uint8  `json:"cpus"`
+	MemoryMiB uint32 `json:"memoryMib"`
+}
+
+type StartBoxOptions struct {
+	BootLimits BootLimits        `json:"bootLimits"`
+	AuthToken  *string           `json:"authToken,omitempty"`
+	Metadata   map[string]string `json:"metadata,omitempty"`
+}
+
 // CreateBoxDTO carries two unrelated "user" fields. OsUser is a Daytona-era
 // provisioning label: it only ever became a DAYTONA_SANDBOX_USER env var for a
 // computer-use daemon that never read it, and nothing acts on it today.
@@ -49,7 +61,8 @@ type CreateBoxDTO struct {
 
 	// RequireExisting is internal to credential-bearing CREATE_BOX replays.
 	// It prevents a concurrent deletion from turning adoption into creation.
-	RequireExisting bool `json:"-"`
+	RequireExisting bool       `json:"-"`
+	BootLimits      BootLimits `json:"-"`
 } //	@name	CreateBoxDTO
 
 // Same outbound policy shape as CreateBoxDTO; an omitted field is left unchanged.

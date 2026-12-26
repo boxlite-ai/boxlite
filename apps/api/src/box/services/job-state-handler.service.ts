@@ -38,6 +38,7 @@ import { BoxEvents } from '../constants/box-events.constants'
 import { BoxResourcesUpdatedEvent } from '../events/box-resources-updated.event'
 import { BoxVolume } from '../dto/box.dto'
 import { memoryMibOf } from '../utils/memory-allocation'
+import { resizeResult } from '../utils/runner-box-operations'
 
 /**
  * Service for handling entity state updates based on job completion (v2 runners only).
@@ -599,29 +600,26 @@ export class JobStateHandlerService {
       ? await this.boxRepository.findOne({ where: { id: job.resourceId }, cache: false })
       : null
     if (!box || box.runnerId !== job.runnerId) return
-    if (job.status === JobStatus.FAILED) {
+    const metadata = job.status === JobStatus.COMPLETED ? job.getResultMetadata() : null
+    const result = resizeResult(metadata)
+    if (!result) {
       await this.clearBoxOperationPending(box, job)
       return
     }
-
-    const metadata = job.getResultMetadata() ?? {}
-    const payload = job.getPayload<{ cpus?: number; memoryMib?: number; diskSizeGb?: number }>() ?? {}
-    const nextCpu = typeof metadata.cpus === 'number' ? metadata.cpus : payload.cpus
-    const nextMemoryMib = typeof metadata.memory_mib === 'number' ? metadata.memory_mib : payload.memoryMib
-    const nextDisk = typeof metadata.disk_size_gb === 'number' ? metadata.disk_size_gb : payload.diskSizeGb
-
+    const { cpus: nextCpu, memory_mib: nextMemoryMib, disk_size_gb: nextDisk } = result
     const specUpdate: Partial<Box> = {}
     if (nextCpu !== undefined && Math.abs(nextCpu - box.cpu) >= 1e-6) specUpdate.cpu = nextCpu
     if (nextMemoryMib !== undefined && nextMemoryMib !== memoryMibOf(box)) {
       specUpdate.memoryMib = nextMemoryMib
       specUpdate.mem = Math.max(1, Math.round(nextMemoryMib / 1024))
     }
-    if (nextDisk !== undefined && nextDisk !== box.disk) specUpdate.disk = nextDisk
+    if (nextDisk !== box.disk) specUpdate.disk = nextDisk
 
     const cleared = await this.clearBoxOperationPending(box, job, specUpdate)
     if (cleared && Object.keys(specUpdate).length > 0) {
       Object.assign(box, specUpdate, { pending: false })
-      const effectiveAt = typeof metadata.effective_at === 'string' ? new Date(metadata.effective_at) : undefined
+      const effective = metadata?.effective_at
+      const effectiveAt = typeof effective === 'string' ? new Date(effective) : undefined
       this.eventEmitter?.emit(BoxEvents.RESOURCES_UPDATED, new BoxResourcesUpdatedEvent(box, effectiveAt))
     }
   }

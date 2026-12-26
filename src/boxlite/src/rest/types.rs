@@ -616,18 +616,6 @@ pub(crate) struct ListBoxesResponse {
 // Named volumes (`/v1/volumes`)
 // ============================================================================
 
-/// Body for `POST /v1/volumes`.
-///
-/// `name` is omitted from the wire when unset, so an unnamed create still sends
-/// `{}` and the server falls back to the assigned id.
-#[derive(Debug, Serialize)]
-pub(crate) struct CreateVolumeRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(rename = "storageBackend", skip_serializing_if = "Option::is_none")]
-    pub storage_backend: Option<String>,
-}
-
 /// A single volume as returned by the REST API.
 #[derive(Debug, Deserialize)]
 pub(crate) struct VolumeResponse {
@@ -1334,23 +1322,24 @@ mod tests {
     /// marks the body optional and its schema `additionalProperties: false`.
     #[test]
     fn unnamed_volume_create_omits_the_name_key() {
-        let json = serde_json::to_value(CreateVolumeRequest {
+        use crate::runtime::volumes::VolumeOptions;
+        let json = serde_json::to_value(VolumeOptions {
             name: None,
             storage_backend: None,
         })
         .unwrap();
         assert_eq!(json, serde_json::json!({}));
 
-        let named = serde_json::to_value(CreateVolumeRequest {
-            name: Some("my-data".into()),
+        let named = serde_json::to_value(VolumeOptions {
+            name: Some("my-data"),
             storage_backend: None,
         })
         .unwrap();
         assert_eq!(named, serde_json::json!({"name": "my-data"}));
 
-        let with_backend = serde_json::to_value(CreateVolumeRequest {
-            name: Some("fast".into()),
-            storage_backend: Some("performance".into()),
+        let with_backend = serde_json::to_value(VolumeOptions {
+            name: Some("fast"),
+            storage_backend: Some("performance"),
         })
         .unwrap();
         assert_eq!(

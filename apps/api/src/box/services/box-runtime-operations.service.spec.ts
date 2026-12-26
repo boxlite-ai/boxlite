@@ -62,8 +62,23 @@ function fixture(state = BoxState.STARTED, capabilities = [BOX_RESIZE_CAPABILITY
 }
 
 describe('BoxRuntimeOperationsService', () => {
+  it.each([
+    ['boxlite: stopped: handle is invalidated (code=11)', 409],
+    ['boxlite: resource exhausted: no space left (code=20)', 429],
+    ['boxlite: invalid state: exceeds online limit (code=4)', 409],
+  ])('maps %s to HTTP %i', async (errorMessage, status) => {
+    const { service, result } = fixture()
+    Object.assign(result, { status: JobStatus.FAILED, errorMessage })
+    await expect(service.resizeBox(id, org, { cpus: 3 })).rejects.toMatchObject({ status })
+  })
+
+  it('does not report requested resources when the runner omits the result', async () => {
+    await expect(fixture().service.resizeBox(id, org, { cpus: 3 })).rejects.toMatchObject({ status: 500 })
+  })
+
   it('allows reductions after downgrade and rejects further growth', async () => {
-    const { service, box, jobs } = fixture()
+    const { service, box, jobs, result } = fixture()
+    result.getResultMetadata.mockReturnValue({ cpus: 12, disk_size_gb: 110 })
     Object.assign(box, { cpu: 16, memoryMib: 32768, disk: 110 })
     await expect(service.resizeBox(id, org, { cpus: 12 })).resolves.toMatchObject({ cpus: 12 })
     await expect(service.resizeBox(id, org, { memory_mib: 32896 })).rejects.toBeInstanceOf(BadRequestException)

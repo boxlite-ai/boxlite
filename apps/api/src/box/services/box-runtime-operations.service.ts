@@ -8,6 +8,8 @@ import {
   BadRequestException,
   ConflictException,
   GatewayTimeoutException,
+  HttpException,
+  HttpStatus,
   Injectable,
   InternalServerErrorException,
   NotFoundException,
@@ -37,6 +39,7 @@ import { validateMountPaths, validateSubpaths } from '../utils/volume-mount-path
 import {
   BOX_RESIZE_CAPABILITY,
   RUNTIME_MOUNTS_CAPABILITY,
+  resizeResult,
   runnerSupportsBoxResize,
   runnerSupportsRuntimeMounts,
 } from '../utils/runner-box-operations'
@@ -66,6 +69,24 @@ function toMountInfo(volume: BoxVolume, boxState: BoxState): MountInfoDto {
 function mapRunnerError(message: string | null | undefined, fallback: string): Error {
   const text = (message || fallback).trim()
   const lower = text.toLowerCase()
+  const code = /\(code=(\d+)\)$/.exec(text)?.[1]
+  switch (code) {
+    case '2':
+      return new NotFoundException({ message: text, code: 'not_found' })
+    case '3':
+      return new ConflictException({ message: text, code: 'already_exists' })
+    case '4':
+      return new ConflictException({ message: text, code: 'invalid_state' })
+    case '5':
+      return new BadRequestException({ message: text, code: 'invalid_argument' })
+    case '11':
+      return new ConflictException({ message: text, code: 'stopped' })
+    case '13':
+    case '19':
+      return new NotImplementedException({ message: text, code: 'unsupported' })
+    case '20':
+      return new HttpException({ message: text, code: 'resource_exhausted' }, HttpStatus.TOO_MANY_REQUESTS)
+  }
   if (lower.includes('unsupported') || lower.includes('not implemented') || lower.includes('requires the native')) {
     return new NotImplementedException({ message: text, code: 'unsupported' })
   }
@@ -104,16 +125,6 @@ export class BoxRuntimeOperationsService {
     if (dto.cpus === undefined && dto.memory_mib === undefined && dto.disk_size_gb === undefined) {
       return { disk_size_gb: found.disk, cpus: found.cpu, memory_mib: memoryMibOf(found) }
     }
-    if (dto.disk_size_gb !== undefined && dto.disk_size_gb < found.disk) {
-      throw new BadRequestException({
-        message: `Cannot shrink disk from ${found.disk} GiB to ${dto.disk_size_gb} GiB`,
-        code: 'invalid_argument',
-      })
-    }
-
-    const targetCpu = dto.cpus ?? found.cpu
-    const targetMemoryMib = dto.memory_mib ?? memoryMibOf(found)
-    const targetDisk = dto.disk_size_gb ?? found.disk
     const limits = await this.organizationBoxLimits.resolve(organization, { forCreation: true })
 
     const { job, runnerId } = await this.enqueueBoxOperation(
@@ -139,6 +150,12 @@ export class BoxRuntimeOperationsService {
         const cpu = dto.cpus ?? box.cpu
         const memoryMib = dto.memory_mib ?? memory
         const disk = dto.disk_size_gb ?? box.disk
+        if (disk < box.disk) {
+          throw new BadRequestException({
+            message: `Cannot shrink disk from ${box.disk} GiB to ${disk} GiB`,
+            code: 'invalid_argument',
+          })
+        }
         assertWithinPerBoxLimits(cpu, memoryMib / 1024, disk, {
           ...limits,
           maxCpuPerBox: cpu > box.cpu ? limits.maxCpuPerBox : 0,
@@ -149,12 +166,9 @@ export class BoxRuntimeOperationsService {
     )
 
     const completed = await this.awaitJob(runnerId, job.id, 'Resize operation failed')
-    const metadata = completed.getResultMetadata() ?? {}
-    return {
-      disk_size_gb: typeof metadata.disk_size_gb === 'number' ? metadata.disk_size_gb : targetDisk,
-      cpus: typeof metadata.cpus === 'number' ? metadata.cpus : targetCpu,
-      memory_mib: typeof metadata.memory_mib === 'number' ? metadata.memory_mib : targetMemoryMib,
-    }
+    const resources = resizeResult(completed.getResultMetadata())
+    if (!resources) throw new InternalServerErrorException({ message: 'Missing resize result', code: 'internal' })
+    return resources
   }
 
   async listMounts(boxIdOrName: string, organizationId: string): Promise<MountInfoDto[]> {
@@ -208,10 +222,8 @@ export class BoxRuntimeOperationsService {
       ? await this.filestoreInstanceResolver.resolve(resolvedVolume.instance, 'configured')
       : undefined
     const dispatchVolume = boxVolumeForDispatch({
+      ...candidate,
       volumeId: resolvedVolume.id,
-      mountPath: target,
-      ...(subpath ? { subpath } : {}),
-      readOnly: dto.read_only ?? false,
       ...(filestoreTarget ? { filestore: { instance: resolvedVolume.instance, ...filestoreTarget } } : {}),
     })
 

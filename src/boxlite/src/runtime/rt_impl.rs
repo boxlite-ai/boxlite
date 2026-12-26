@@ -3675,10 +3675,9 @@ impl super::images::ImageBackend for LocalRuntime {
 impl super::volumes::VolumeBackend for LocalRuntime {
     async fn create_volume(
         &self,
-        name: Option<&str>,
-        storage_backend: Option<&str>,
+        options: super::volumes::VolumeOptions<'_>,
     ) -> BoxliteResult<crate::volumes::VolumeInfo> {
-        if let Some(backend) = storage_backend {
+        if let Some(backend) = options.storage_backend {
             return Err(BoxliteError::Unsupported(format!(
                 "storage_backend ({backend}) is only supported by remote runtimes"
             )));
@@ -3689,7 +3688,7 @@ impl super::volumes::VolumeBackend for LocalRuntime {
             ));
         }
         let store = self.0.local_volume_store.clone();
-        let name = name.map(str::to_owned);
+        let name = options.name.map(str::to_owned);
         tokio::task::spawn_blocking(move || store.create(name.as_deref()))
             .await
             .map_err(|error| {
@@ -3769,7 +3768,7 @@ mod tests {
     use crate::runtime::backend::RuntimeBackend;
     use crate::runtime::images::ImageBackend;
     use crate::runtime::options::{RootfsSpec, VolumeSpec};
-    use crate::runtime::volumes::VolumeBackend;
+    use crate::runtime::volumes::{VolumeBackend, VolumeOptions};
     use crate::vmm::guest_binary::GuestBinary;
     use tempfile::TempDir;
 
@@ -4204,6 +4203,11 @@ mod tests {
         (runtime, temp_dir)
     }
 
+    const WORKSPACE: VolumeOptions<'static> = VolumeOptions {
+        name: Some("workspace"),
+        storage_backend: None,
+    };
+
     #[tokio::test]
     async fn local_volume_crud_uses_canonical_ids_without_implicit_creation() {
         let (runtime, _dir) = create_test_runtime();
@@ -4217,7 +4221,7 @@ mod tests {
         assert!(matches!(error, BoxliteError::NotFound(_)), "{error:?}");
 
         let created = local
-            .create_volume(Some("workspace"), None)
+            .create_volume(WORKSPACE)
             .await
             .expect("create a local volume");
         assert_eq!(created.name, "workspace");
@@ -4228,7 +4232,7 @@ mod tests {
         assert_eq!(created.size_bytes, None);
 
         let error = local
-            .create_volume(Some("workspace"), None)
+            .create_volume(WORKSPACE)
             .await
             .expect_err("a duplicate name must be rejected");
         assert!(matches!(error, BoxliteError::AlreadyExists(_)), "{error:?}");
@@ -4258,7 +4262,7 @@ mod tests {
     async fn local_volume_remove_rejects_persisted_holders_even_with_force() {
         let (runtime, _dir) = create_test_runtime();
         let local = LocalRuntime(Arc::clone(&runtime));
-        let volume = local.create_volume(Some("workspace"), None).await.unwrap();
+        let volume = local.create_volume(WORKSPACE).await.unwrap();
         let box_id = BoxIDMint::mint();
         let config = BoxConfig {
             id: box_id.clone(),
@@ -4300,7 +4304,7 @@ mod tests {
     async fn local_box_create_persists_canonical_volume_id_and_rejects_duplicates() {
         let (runtime, _dir) = create_test_runtime();
         let local = LocalRuntime(Arc::clone(&runtime));
-        let volume = local.create_volume(Some("workspace"), None).await.unwrap();
+        let volume = local.create_volume(WORKSPACE).await.unwrap();
         let litebox = RuntimeBackend::create(
             &local,
             BoxOptions {

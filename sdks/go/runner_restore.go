@@ -20,20 +20,14 @@ import (
 	"unsafe"
 )
 
-// RunnerBootLimits carries the organization's effective limits for one boot job.
-type RunnerBootLimits struct {
-	CPUs      uint8  `json:"cpus"`
-	MemoryMiB uint32 `json:"memoryMib"`
-}
-
-// WithContext scopes the reservation to this job, including its first Start after Create.
-func (limits RunnerBootLimits) WithContext(ctx context.Context) context.Context {
-	if limits == (RunnerBootLimits{}) {
-		return ctx
+// StartWithLimits reserves capacity on cold boot. Zero selects the local default.
+func (b *Box) StartWithLimits(ctx context.Context, cpus uint8, memoryMiB uint32) error {
+	if cpus == 0 && memoryMiB == 0 {
+		return b.Start(ctx)
 	}
-	return context.WithValue(ctx, runnerStartKey{}, runnerStart(func(handle *C.CBoxHandle, cb C.CBoxStartBoxCb, data unsafe.Pointer, err *C.CBoxliteError) C.enum_BoxliteErrorCode {
-		return C.boxlite_internal_runner_start(handle, C.uint8_t(limits.CPUs), C.uint32_t(limits.MemoryMiB), cb, data, err)
-	}))
+	return b.start(ctx, func(handle *C.CBoxHandle, data unsafe.Pointer, err *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.boxlite_internal_runner_start(handle, C.uint8_t(cpus), C.uint32_t(memoryMiB), C.cbStartBox(), data, err)
+	})
 }
 
 // RunnerCreate persists the replacement key with a fresh native Box.

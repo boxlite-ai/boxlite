@@ -52,7 +52,8 @@ func (e *Executor) createBox(ctx context.Context, job *apiclient.Job) (any, erro
 	}
 	prepareSpan.End()
 
-	_, daemonVersion, err := e.backend.Create(payload.BootLimits.WithContext(ctx), createBoxDto)
+	createBoxDto.BootLimits = payload.BootLimits
+	_, daemonVersion, err := e.backend.Create(ctx, createBoxDto)
 	if err != nil {
 		common.ContainerOperationCount.WithLabelValues("create", string(common.PrometheusOperationStatusFailure)).Inc()
 		if payload.SecretCredential != nil {
@@ -69,13 +70,13 @@ func (e *Executor) createBox(ctx context.Context, job *apiclient.Job) (any, erro
 }
 
 func (e *Executor) startBox(ctx context.Context, job *apiclient.Job) (any, error) {
-	var payload StartBoxPayload
+	var payload dto.StartBoxOptions
 	err := e.parsePayload(job.Payload, &payload)
 	if err != nil {
 		return nil, fmt.Errorf("failed to unmarshal payload: %w", err)
 	}
 
-	daemonVersion, err := e.backend.Start(payload.BootLimits.WithContext(ctx), job.ResourceId, payload.AuthToken, payload.Metadata)
+	daemonVersion, err := e.backend.Start(ctx, job.ResourceId, payload)
 	if err != nil {
 		return nil, common.FormatRecoverableError(err)
 	}
