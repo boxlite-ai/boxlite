@@ -142,7 +142,8 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
     return made
   }
   const signIn = async (who = ana) => service.completeSignIn(who, openai.approve(await service.startSignIn(who)))
-  const expireSoon = () => db.query('UPDATE agent_account SET renew_at = now()')
+  // By a margin, because the API compares it with its own clock, which may be behind the database's.
+  const expireSoon = () => db.query(`UPDATE agent_account SET renew_at = now() - interval '1 minute'`)
   const chatgpt = async (who = ana) => (await service.list(who)).find((account) => account.provider === 'chatgpt')
   const refused = { status: 409 }
   const fail = (): never => {
@@ -442,7 +443,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
       // The renewal happens after the job has read the row, and before it writes.
       const read = jest.spyOn(db, 'query').mockImplementationOnce(async (sql: string, values?: unknown[]) => {
         const rows = await query(sql, values)
-        await query('UPDATE agent_account SET renew_at = now()')
+        await expireSoon()
         await service.credential(ana, 'chatgpt')
         return rows
       })
