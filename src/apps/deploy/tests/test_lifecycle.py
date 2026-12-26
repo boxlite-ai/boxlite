@@ -211,6 +211,11 @@ class Lifecycle(TestCase):
         binding = dict(urn=prefix+f"kubernetes:{group}/v1:RoleBinding::scaler", op="create",
                        newState=dict(inputs=details))
         self.assertEqual(check_rbac_recovery([live, binding], expected), {binding["urn"]})
+        builtin = prefix + "pulumi:providers:pulumi::default"
+        self.assertEqual(check_rbac_recovery([live, binding], {**expected, builtin: ["id"]}), {binding["urn"]})
+        for missing in ("pulumi:providers:gcp::gke", "pulumi:providers:pulumi::other", "kubernetes:core/v1:Service::api"):
+            with self.assertRaises(ValueError):
+                check_rbac_recovery([live, binding], {**expected, prefix + missing: ["id"]})
         for steps in ([binding], [live], [live, binding, binding], [live, dict(binding, op="replace")],
                       [live, dict(binding, urn=original)], [dict(live, newState=dict(id="other")), binding]):
             with self.assertRaises(ValueError):
