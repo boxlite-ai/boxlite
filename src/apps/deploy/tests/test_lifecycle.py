@@ -120,6 +120,19 @@ class Lifecycle(TestCase):
         self.assertEqual(self.run_env("destroy")["changed"], [])
         self.assertEqual(len(self.writes), 2 * len(order))
 
+    def test_missing_scaler_access_blocks_preview_without_dispatch(self):
+        self.run_env("create", "--module", "network")
+        for url, message in (("", "endpoint is not configured"),
+                             ("https://autoscaler.stage.internal", "unexpected ultra scaler endpoint"),
+                             ("https://autoscaler.ultra.internal", "authentication is not configured")):
+            with patch.dict(os.environ, CP_SCALER_URL=url):
+                code, result = self.invoke("plan", "runner", "reserve", "--count", "1", "--ttl", "5m")
+            self.assertEqual(code, 3, result)
+            self.assertIn(message, result["reason"])
+            self.assertNotIn("stage.internal", json.dumps(result))
+        self.assertFalse((self.volume / "active.json").exists())
+        self.assertEqual(self.writes, [("up", "network")])
+
     def test_iam_operator_plan_and_write_once(self):
         self.run_env("create", "--module", "gke")
         pool = Pool()

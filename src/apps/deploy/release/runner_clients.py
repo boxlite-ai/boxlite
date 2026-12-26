@@ -100,10 +100,12 @@ class Clients:
         if isolation.personal():
             from pathlib import Path
             from release.candidate import digest
+            require(os.getenv("CP_SCALER_URL"), "ultra Autoscaler endpoint is not configured (CP_SCALER_URL)")
             endpoint = urlsplit(os.environ["CP_SCALER_URL"])
             require(endpoint.hostname in {"autoscaler.ultra.svc", "autoscaler.ultra.svc.cluster.local",
                                           "autoscaler.ultra.internal", "localhost", "127.0.0.1"},
                     "unexpected ultra scaler endpoint")
+            require(os.getenv("CP_SCALER_TOKEN"), "ultra Autoscaler authentication is not configured")
             command = os.environ["CP_LOCAL_SCALER"]
             require(digest(Path(command)) == os.environ["CP_LOCAL_SCALER_HASH"], "unverified scaler executable")
         args = [command, action, "--env", self.env, "--region", self.region]
