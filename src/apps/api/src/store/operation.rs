@@ -1,0 +1,338 @@
+use super::Cache;
+use crate::{Action, ApiError, CONFLICT, INVALID, ResultOf, UNKNOWN, now};
+use cp_contracts::{redis::Key, types::Resources};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub(crate) const BUCKETS: &[u8] = b"0123456789abcdef";
+pub(crate) const QUEUE_FULL: ApiError = ApiError::new(429, "queue_full");
+pub(crate) const NO_CAPACITY: ApiError = ApiError::new(503, "no_capacity");
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Waiting,
+    Following,
+    Binding,
+    Dispatched,
+    Uncertain,
+    Cancelling,
+    Quarantined,
+    Confirming,
+    Done,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub runner: String,
+    pub process: String,
+    pub stream: u64,
+    pub ledger: u64,
+    /// Contiguous journal prefix proven before dispatch could be authorized.
+    pub acked_before: u64,
+    pub revision: u64,
+    pub heartbeat: u64,
+    pub hold: String,
+    pub token: String,
+}
+
+/// The primary owns the client reply. The enclosing operation retains the
+/// distinct candidate's identity until its journal and capacity are settled.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Recovery {
+    pub hash: String,
+    pub box_id: String,
+    pub result_id: String,
+    pub body: Value,
+    pub status: u16,
+    pub destroy_version: Option<u64>,
+    pub alerted: bool,
+}
+
+/// Durable recovery information contains public Box metadata only. In
+/// particular, the runtime payload and bearer/idempotency headers stay local.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Operation {
+    pub org: String,
+    pub id: String,
+    pub hash: String,
+    pub pod: String,
+    pub box_id: String,
+    pub action: Action,
+    pub rev: u64,
+    pub phase: Phase,
+    pub deadline: u64,
+    /// Fixed at admission. Re-selecting a host cannot extend the queue budget.
+    pub queue_deadline: u64,
+    pub attempt: u32,
+    pub target: Option<Target>,
+    pub amount: Resources,
+    pub required_caps: Vec<String>,
+    pub creation: String,
+    pub owner: u64,
+    pub runner: String,
+    pub version: u64,
+    pub instance: String,
+    pub epoch: u64,
+    pub body: Value,
+    pub status: u16,
+    pub result_version: u64,
+    pub keyed: bool,
+    pub recovery: Option<Recovery>,
+}
+
+impl Operation {
+    pub fn waiting_until(&self) -> u64 {
+        if self.action == Action::Create {
+            self.queue_deadline
+        } else {
+            self.deadline
+        }
+    }
+
+    pub fn check_id(&self) -> String {
+        format!("{}:{}:{}", self.id, self.attempt, self.rev)
+    }
+
+    pub fn target(&self) -> ResultOf<&Target> {
+        self.target.as_ref().ok_or(UNKNOWN)
+    }
+
+    pub fn replay(&self, org: &str, hash: &str) -> ResultOf<Value> {
+        let original = self.recovery.as_ref();
+        if self.org != org || original.map_or(&self.hash, |r| &r.hash) != hash {
+            return Err(ApiError::new(409, "idempotency_request_mismatch"));
+        }
+        match self.phase {
+            Phase::Quarantined | Phase::Confirming | Phase::Done => {
+                match original.map_or(self.status, |r| r.status) {
+                    200 | 201 | 204 => Ok(original.map_or(&self.body, |r| &r.body).clone()),
+                    404 => Err(crate::NOT_FOUND),
+                    409 => Err(ApiError::new(409, "stale_box_version")),
+                    429 => Err(QUEUE_FULL),
+                    503 if original.is_some() || self.result_version > 0 => {
+                        Err(ApiError::new(503, "startup_failed"))
+                    }
+                    503 => Err(NO_CAPACITY),
+                    _ => Err(ApiError::new(502, "runner_operation_failed")),
+                }
+            }
+            Phase::Uncertain => Err(UNKNOWN),
+            _ if self.deadline <= now() => Err(UNKNOWN),
+            _ => Err(CONFLICT),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct OperationStore(pub Cache);
+
+fn bucket(id: &str) -> ResultOf<&str> {
+    id.get(..1)
+        .filter(|s| BUCKETS.contains(&s.as_bytes()[0]))
+        .ok_or(INVALID)
+}
+
+impl OperationStore {
+    fn checks(&self, bucket: &str) -> ResultOf<String> {
+        Ok(format!(
+            "{}:checks",
+            self.0.key(Key::Queue(bucket, "sched"))?
+        ))
+    }
+    fn key(&self, id: &str) -> ResultOf<String> {
+        self.0.key(Key::Operation(bucket(id)?, id))
+    }
+
+    pub async fn find(&self, id: &str) -> ResultOf<Option<Operation>> {
+        let raw: Option<String> = self
+            .0
+            .read(redis::cmd("HGET").arg(self.key(id)?).arg("data"))
+            .await?;
+        raw.map(|s| serde_json::from_str(&s).map_err(|_| UNKNOWN))
+            .transpose()
+    }
+
+    /// A missing or unreadable wait record cannot authorize a reservation.
+    /// Keep per-operation failures separate from a failed pipeline.
+    pub async fn waiters<'a>(
+        &self,
+        ids: impl Iterator<Item = &'a str>,
+    ) -> ResultOf<Vec<ResultOf<Operation>>> {
+        let commands = ids
+            .map(|id| Ok(redis::cmd("HGET").arg(self.key(id)?).arg("data").clone()))
+            .collect::<ResultOf<Vec<_>>>()?;
+        let rows = self.0.batch::<Option<String>>(commands).await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| serde_json::from_str(&row.ok_or(UNKNOWN)?).map_err(|_| UNKNOWN))
+            .collect())
+    }
+
+    pub async fn creating(&self, org: &str, box_id: &str) -> ResultOf<Option<Operation>> {
+        if bucket(box_id).is_err() {
+            return Ok(None);
+        }
+        let key = format!("{}:creating", self.key(box_id)?);
+        let id: Option<String> = self.0.read(redis::cmd("GET").arg(key)).await?;
+        let Some(id) = id else { return Ok(None) };
+        Ok(self
+            .find(&id)
+            .await?
+            .filter(|op| op.org == org && op.box_id == box_id))
+    }
+
+    /// The first candidate or queue admission checks replay in the same script.
+    /// A rejected candidate can be replaced without consuming a queue position.
+    pub async fn schedule(
+        &self,
+        op: &mut Operation,
+        target: Option<Target>,
+    ) -> ResultOf<Option<Operation>> {
+        let phase = if target.is_some() {
+            Phase::Binding
+        } else {
+            Phase::Waiting
+        };
+        self.transition(op, phase, target).await
+    }
+
+    pub async fn save(&self, op: &mut Operation, phase: Phase) -> ResultOf<()> {
+        self.transition(op, phase, None).await.map(|_| ())
+    }
+
+    /// Compare the owner and revision on every transition, including leave,
+    /// timeout and takeover. Creating the recovery index precedes any host I/O.
+    async fn transition(
+        &self,
+        op: &mut Operation,
+        phase: Phase,
+        target: Option<Target>,
+    ) -> ResultOf<Option<Operation>> {
+        let keyed = op.keyed && op.rev == 0 && matches!(phase, Phase::Waiting | Phase::Binding);
+        let mut next = op.clone();
+        next.rev += 1;
+        next.phase = phase;
+        // Keep the last binding available for recovery until Redis confirms
+        // the next candidate or the return to the queue.
+        if let Some(target) = target {
+            next.attempt = op.attempt.checked_add(1).ok_or(CONFLICT)?;
+            next.target = Some(target);
+        } else if phase == Phase::Waiting {
+            next.target = None;
+        }
+        let bucket = bucket(&op.id)?;
+        let key = self.key(&op.id)?;
+        let mapping = if op.action == Action::Create {
+            format!("{}:creating", self.key(&op.box_id)?)
+        } else {
+            key.clone()
+        };
+        let due = match phase {
+            Phase::Waiting => op.waiting_until(),
+            Phase::Binding | Phase::Dispatched => op.deadline,
+            Phase::Uncertain => now() + 200,
+            _ => now(),
+        };
+        let code: String = self
+            .0
+            .eval(
+                include_str!("operation.lua"),
+                &[
+                    key,
+                    self.checks(bucket)?,
+                    mapping,
+                    self.0.key(Key::Queue(bucket, &op.pod))?,
+                    self.0.key(Key::QueueLimit(bucket, &op.org))?,
+                ],
+                &[
+                    &op.rev.to_string(),
+                    &op.pod,
+                    &op.id,
+                    &serde_json::to_string(&next).map_err(|_| INVALID)?,
+                    &due.to_string(),
+                    if phase == Phase::Done {
+                        "done"
+                    } else if phase == Phase::Waiting && op.action == Action::Create {
+                        "wait"
+                    } else {
+                        "active"
+                    },
+                    &now().to_string(),
+                    &op.deadline.to_string(),
+                    if keyed { "replay" } else { "unique" },
+                    if matches!(phase, Phase::Dispatched | Phase::Binding) {
+                        "live"
+                    } else {
+                        "any"
+                    },
+                    &next.check_id(),
+                ],
+            )
+            .await?;
+        match code.as_str() {
+            "saved" => {
+                *op = next;
+                Ok(None)
+            }
+            "full" => Err(QUEUE_FULL),
+            "expired" | "missing_grant" => Err(NO_CAPACITY),
+            "unknown" => Err(UNKNOWN),
+            "conflict"
+                if op.action == Action::Create
+                    && op.rev > 0
+                    && op.phase == Phase::Waiting
+                    && phase == Phase::Binding
+                    && now() >= op.queue_deadline =>
+            {
+                // A peer may have expired this waiter during promotion. The
+                // cancellation path verifies the exact revision and outcome.
+                Err(NO_CAPACITY)
+            }
+            "conflict" if op.phase == Phase::Waiting && phase == Phase::Cancelling => {
+                // The owner and a reconciler can observe the same timeout.
+                // Accept only the exact cancellation or its immediate result.
+                let current = self.find(&op.id).await?.ok_or(CONFLICT)?;
+                if current.phase == Phase::Done {
+                    next.phase = Phase::Done;
+                    next.rev += 1;
+                    if op.keyed && op.action == Action::Create {
+                        // The peer also checked the primary for an expired reply.
+                        next.recovery = current.recovery.clone();
+                    }
+                }
+                if next != current {
+                    return Err(CONFLICT);
+                }
+                *op = current;
+                Ok(None)
+            }
+            "conflict" => Err(CONFLICT),
+            _ if keyed => {
+                let stored: Operation = serde_json::from_str(&code).map_err(|_| UNKNOWN)?;
+                if stored.id != op.id {
+                    return Err(UNKNOWN);
+                }
+                Ok(Some(stored))
+            }
+            _ => Err(UNKNOWN),
+        }
+    }
+
+    /// Moving the next check forward bounds competing workers after a Pod
+    /// disappears. A worker crash leaves the item discoverable on the next pass.
+    pub async fn due(&self, bucket: &str, limit: usize) -> ResultOf<Vec<String>> {
+        self.0
+            .eval(
+                "local ids=redis.call('zrangebyscore',KEYS[1],'-inf',ARGV[1],'LIMIT',0,ARGV[3])
+             for _,id in ipairs(ids) do redis.call('zadd',KEYS[1],ARGV[2],id) end
+             return ids",
+                &[self.checks(bucket)?],
+                &[
+                    &now().to_string(),
+                    &(now() + 1500).to_string(),
+                    &limit.min(32).to_string(),
+                ],
+            )
+            .await
+    }
+}

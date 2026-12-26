@@ -36,6 +36,7 @@ Use `make cp-test CRATE=cp-contracts` to select one package.
 | Component | Standalone command | Observable result |
 | --- | --- | --- |
 | [API](api/README.md) | `make cp-local-up CP_GROUP=api && make cp-api` | Rust REST create, exec and stop. A failed launch returns 503. Retry and replacement API checks keep one row per operation. |
+| [Typed lifecycle](api/README.md#synchronous-lifecycle) | `make cp-local-check CP_GROUP=api` | Create, Get, Stop, Start and Delete with the SQLite Runner and a test runtime. No VM is required. |
 | [Runner](runner/README.md) | `make cp-runner` | One success, one failure, byte-exact replay after restart and four confirmed capacity events |
 | [Autoscaler](autoscaler/README.md) | `make cp-autoscaler` | Five eligible requests and a deficit of one host |
 | [Telemetry](crates/common/README.md) | `make cp-telemetry` | Correlated HTTP and Runner traces using a local OTLP receiver |

@@ -57,6 +57,7 @@ struct Probe {
 const UNAVAILABLE: ApiError = ApiError::new(503, "unavailable");
 
 impl Backend for Probe {
+    const SYNC_EXEC: bool = true;
     async fn authenticate(&self, token: String) -> Result<Identity, ApiError> {
         if token != self.bearer {
             return Err(ApiError::new(401, "unauthorized"));
@@ -107,7 +108,12 @@ impl Backend for Probe {
     async fn exec(&self, _: Identity, _: String, _: Exec) -> Result<Value, ApiError> {
         Err(UNAVAILABLE)
     }
-    async fn stop(&self, _: Identity, _: String) -> Result<Value, ApiError> {
+    async fn lifecycle(
+        &self,
+        _: Identity,
+        _: String,
+        _: cp_api::Lifecycle,
+    ) -> Result<Value, ApiError> {
         Err(UNAVAILABLE)
     }
 }

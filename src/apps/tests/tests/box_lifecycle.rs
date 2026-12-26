@@ -1,0 +1,1059 @@
+#[path = "box_lifecycle/expiry.rs"]
+mod expiry;
+#[path = "box_lifecycle/intent.rs"]
+mod intent;
+#[path = "box_lifecycle/overcommit.rs"]
+mod overcommit;
+#[path = "box_lifecycle/queue.rs"]
+mod queue;
+#[path = "box_lifecycle/recovery.rs"]
+mod recovery;
+#[path = "box_lifecycle/refresh.rs"]
+mod refresh;
+mod support;
+use cp_contracts::dispatch::Resources;
+use serde_json::{Value, json};
+use std::{sync::atomic::Ordering, time::Duration};
+use support::{Rig, Test};
+use uuid::Uuid;
+
+async fn response(req: reqwest::RequestBuilder, status: u16) -> Test<Value> {
+    let res = req.send().await?;
+    let code = res.status().as_u16();
+    let raw = res.bytes().await?;
+    assert_eq!(code, status, "{}", String::from_utf8_lossy(&raw));
+    if status == 204 {
+        assert!(raw.is_empty());
+        return Ok(Value::Null);
+    }
+    Ok(serde_json::from_slice(&raw)?)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn create_stop_start_delete_uses_one_journal_and_one_owner() -> Test {
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 2500,
+            mem_mib: 4608,
+            disk_bytes: 8 << 30,
+        },
+        Duration::from_secs(5),
+    )
+    .await?;
+    let key = Uuid::new_v4().to_string();
+    let spec = json!({"image":"alpine","cpus":2,"memory_mib":4096,"disk_size_gb":20,"labels":{"team":"api"}});
+    let create = || rig.post("").header("Idempotency-Key", &key).json(&spec);
+    let first = response(create(), 201).await?;
+    let id = first["box_id"].as_str().unwrap();
+    let url = format!("{}/{id}", rig.url());
+    assert_eq!(first["status"], "running");
+    let read = || rig.client.get(&url).bearer_auth("owner");
+    assert_eq!(response(read(), 200).await?["labels"]["team"], "api");
+    let ledger = rig.ledger().await?;
+    assert_eq!(ledger["held_cpu_milli"], "0");
+    assert_eq!(ledger["allocated_cpu_milli"], "2000");
+    assert_eq!(ledger["allocated_mem_mib"], "4096");
+    let disk = (20_u64 << 30).to_string();
+    assert_eq!(ledger.get("allocated_disk_bytes"), Some(&disk));
+    assert_eq!(ledger["held_disk_bytes"], "0");
+    assert_eq!(ledger["applied_through"], "1");
+    let record = || {
+        sqlx::query_as::<_,(String,i64,i64,String)>(
+        "SELECT state,box_version,run_epoch,instance_id FROM box_lifecycle WHERE box_id=$1 AND org_id=$2::text::uuid"
+    ).bind(id).bind(&rig.inventory.org).fetch_one(rig.db.pool())
+    };
+    let (state, version, epoch, instance) = record().await?;
+    assert_eq!((state.as_str(), version, epoch), ("STARTED", 1, 1));
+    assert_eq!(response(create(), 201).await?, first);
+    response(
+        rig.post("")
+            .header("Idempotency-Key", &key)
+            .json(&json!({"image":"other"})),
+        409,
+    )
+    .await?;
+    response(rig.client.delete(&url).bearer_auth("owner"), 409).await?;
+    let stop_key = Uuid::new_v4().to_string();
+    let stop = || {
+        rig.post(&format!("/{id}/stop"))
+            .header("Idempotency-Key", &stop_key)
+    };
+    let stopped = response(stop(), 200).await?;
+    assert_eq!(stopped["status"], "stopped");
+    let ledger = rig.ledger().await?;
+    assert_eq!(ledger["allocated_cpu_milli"], "0");
+    assert_eq!(ledger["allocated_disk_bytes"], disk);
+    assert_eq!(rig.runner.progress().allocated.disk_bytes, 20 << 30);
+    assert_eq!(
+        record().await?,
+        ("STOPPED".to_owned(), 2, 1, instance.clone())
+    );
+    let restarted = response(rig.post(&format!("/{id}/start")), 200).await?;
+    assert_eq!(restarted["status"], "running");
+    assert_eq!(rig.ledger().await?["allocated_disk_bytes"], disk);
+    assert_eq!(
+        record().await?,
+        ("STARTED".to_owned(), 3, 2, instance.clone())
+    );
+    assert_eq!(response(stop(), 200).await?, stopped);
+    assert_eq!(response(read(), 200).await?["status"], "running");
+    let delete_key = Uuid::new_v4().to_string();
+    let delete = || {
+        rig.client
+            .delete(format!("{url}?force=true"))
+            .bearer_auth("owner")
+            .header("Idempotency-Key", &delete_key)
+    };
+    response(delete(), 204).await?;
+    response(delete(), 204).await?;
+    response(read(), 404).await?;
+    assert_eq!(record().await?, ("DESTROYED".to_owned(), 4, 2, instance));
+    assert_eq!(response(create(), 201).await?, first);
+    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 2);
+    rig.wait_until(|| {
+        let p = rig.runner.progress();
+        p.acked_seq == 4 && p.pending_results == 0
+    })
+    .await?;
+    assert_eq!(rig.runner.progress().allocated, Resources::default());
+    let ledger = rig.ledger().await?;
+    for field in [
+        "held_cpu_milli",
+        "held_mem_mib",
+        "held_disk_bytes",
+        "allocated_cpu_milli",
+        "allocated_mem_mib",
+        "allocated_disk_bytes",
+        "holds",
+    ] {
+        assert_eq!(ledger[field], "0", "{field}");
+    }
+    assert_eq!(ledger["applied_through"], "4");
+    let journal: (i64, i64, i64, i64) = rig.sqlite()?.query_row(
+        "SELECT count(*),count(result_confirmed_ms),count(nullif(hold_id,'')),count(result_bytes)
+         FROM operation WHERE box_id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    assert_eq!(journal, (4, 4, 1, 0));
+    let (hold, attempt): (String, u32) = rig.sqlite()?.query_row(
+        "SELECT hold_id,accepted_attempt_no FROM operation WHERE kind='CREATE' AND box_id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let key = cp_contracts::redis::Key::Hold(&rig.inventory.runner.runner_id, &hold, attempt)
+        .name(&rig.cfg.environment)?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        use redis::AsyncCommands;
+        while rig.redis.clone().pttl::<_, i64>(&key).await? <= 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Test::Ok(())
+    })
+    .await??;
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn sdk_runs_on_the_typed_path_and_enforces_access_and_input() -> Test {
+    use boxlite_rest::{BoxOptions, BoxStatus, BoxliteRestOptions, BoxliteRuntime};
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 4000,
+            mem_mib: 8192,
+            disk_bytes: 8 << 30,
+        },
+        Duration::from_secs(4),
+    )
+    .await?;
+    let request = || rig.client.post(rig.url()).json(&json!({"image":"alpine"}));
+    response(request(), 401).await?;
+    response(request().bearer_auth("expired"), 401).await?;
+    response(request().bearer_auth("reader"), 403).await?;
+    for input in [
+        json!({"image":"alpine","memory_mib":0}),
+        json!({"image":"alpine","privileged":true}),
+        json!({"image":"alpine","volumes":[{"source":"/tmp"}]}),
+        json!({"rootfs_path":"/tmp"}),
+    ] {
+        response(rig.post("").json(&input), 400).await?;
+    }
+    assert_eq!(rig.runner.progress().event_seq, 0);
+    let sdk = BoxliteRuntime::rest(
+        BoxliteRestOptions::new(format!("http://{}", rig.http.addr())).with_api_key("owner"),
+    )?;
+    let bx = sdk.create(BoxOptions::default(), None).await?;
+    assert_eq!(bx.info().await?.status, BoxStatus::Running);
+    let url = format!("{}/{}", rig.url(), bx.id());
+    response(rig.client.get(&url).bearer_auth("other"), 404).await?;
+    response(
+        rig.client.post(format!("{url}/stop")).bearer_auth("other"),
+        404,
+    )
+    .await?;
+    response(
+        rig.client
+            .delete(format!("{url}?force=true"))
+            .bearer_auth("other"),
+        404,
+    )
+    .await?;
+    response(
+        rig.client.post(format!("{url}/stop")).bearer_auth("reader"),
+        403,
+    )
+    .await?;
+    response(
+        rig.client
+            .delete(format!("{url}?force=true&force=false"))
+            .bearer_auth("owner"),
+        400,
+    )
+    .await?;
+    assert_eq!(rig.runner.progress().event_seq, 1);
+    bx.stop().await?;
+    assert_eq!(bx.info().await?.status, BoxStatus::Stopped);
+    bx.start().await?;
+    assert_eq!(bx.info().await?.status, BoxStatus::Running);
+    sdk.remove(bx.id().as_ref(), true).await?;
+    response(rig.client.get(&url).bearer_auth("reader"), 404).await?;
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn occupied_prefix_waits_for_result_and_later_stop_wins() -> Test {
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 1500,
+            mem_mib: 1536,
+            disk_bytes: 8 << 30,
+        },
+        Duration::from_secs(6),
+    )
+    .await?;
+    rig.runtime.blocked.send_replace(true);
+    let key = Uuid::new_v4().to_string();
+    let create = || {
+        rig.post("")
+            .header("Idempotency-Key", &key)
+            .json(&json!({"image":"alpine"}))
+    };
+    let job = tokio::spawn(response(create(), 409));
+    rig.wait_until(|| rig.runtime.starts.load(Ordering::Relaxed) == 1)
+        .await?;
+    let id: String = rig.sqlite()?.query_row(
+        "SELECT box_id FROM operation WHERE kind='CREATE'",
+        [],
+        |r| r.get(0),
+    )?;
+    let read = || {
+        rig.client
+            .get(format!("{}/{id}", rig.url()))
+            .bearer_auth("owner")
+    };
+    response(read(), 404).await?;
+    assert_eq!(
+        response(create(), 409).await?["code"],
+        "idempotency_in_progress"
+    );
+    assert_eq!(rig.runner.progress().event_seq, 1);
+    let ledger = rig.ledger().await?;
+    assert_eq!(ledger["held_cpu_milli"], "1000");
+    assert_eq!(ledger["allocated_cpu_milli"], "0");
+    assert_eq!(ledger["applied_through"], "0");
+    assert_eq!(ledger["held_disk_bytes"], "0");
+    assert_eq!(ledger["allocated_disk_bytes"], "0");
+    assert!(!job.is_finished());
+    let stop = || rig.post(&format!("/{id}/stop"));
+    let follow = tokio::spawn(response(stop(), 200));
+    tokio::time::timeout(Duration::from_secs(3),async {
+        loop {
+            let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM box_lifecycle_intent WHERE box_id=$1 AND desired_state='STOPPED')")
+                .bind(&id).fetch_one(rig.db.pool()).await?;
+            if pending {return Test::Ok(())}
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }).await??;
+    rig.runtime.blocked.send_replace(false);
+    job.await??;
+    assert_eq!(follow.await??["status"], "stopped");
+    assert_eq!(response(read(), 200).await?["status"], "stopped");
+    response(create(), 409).await?;
+    expiry::expire(&rig, &key).await?;
+    assert_eq!(response(create(), 409).await?["code"], "stale_box_version");
+    assert_eq!(rig.runner.progress().event_seq, 2);
+    assert_eq!(rig.ledger().await?["allocated_cpu_milli"], "0");
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn another_api_recovers_after_losing_the_poll_session() -> Test {
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 2000,
+            mem_mib: 4096,
+            disk_bytes: 8 << 30,
+        },
+        Duration::from_secs(3),
+    )
+    .await?;
+    let peer = cp_api::Boxes::new(
+        rig.cfg.clone(),
+        rig.db.clone(),
+        rig.cache.clone(),
+        rig.inventory.clone(),
+    )?;
+    let http = cp_api::HttpServer::bind_with_audit(
+        support::LOCAL,
+        Default::default(),
+        peer.clone(),
+        std::io::sink(),
+    )
+    .await?;
+    let key = Uuid::new_v4().to_string();
+    let request = |url: String| {
+        rig.client
+            .post(url)
+            .bearer_auth("owner")
+            .header("Idempotency-Key", &key)
+            .json(&json!({"image":"alpine"}))
+    };
+    rig.runtime.blocked.send_replace(true);
+    let first = tokio::spawn(response(
+        request(format!("http://{}/v1/boxes", http.addr())),
+        422,
+    ));
+    rig.wait_until(|| rig.runner.progress().event_seq == 1)
+        .await?;
+    peer.shutdown().await;
+    first.await??;
+    http.shutdown().await?;
+    assert_eq!(rig.ledger().await?["held_cpu_milli"], "1000");
+    assert_eq!(
+        response(request(rig.url()), 422).await?["code"],
+        "idempotency_outcome_unknown"
+    );
+    rig.runtime.blocked.send_replace(false);
+    rig.wait_until(|| {
+        let p = rig.runner.progress();
+        p.acked_seq == 1 && p.pending_results == 0
+    })
+    .await?;
+    let original = response(request(rig.url()), 201).await?;
+    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 1);
+    assert_eq!(rig.ledger().await?["held_cpu_milli"], "0");
+    assert_eq!(rig.ledger().await?["allocated_cpu_milli"], "1000");
+    let original_id: String = rig.sqlite()?.query_row(
+        "SELECT box_id FROM operation WHERE kind='CREATE'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(original["box_id"], original_id);
+    rig.shutdown().await
+}
+
+#[path = "../../crates/clients/database/tests/support/mod.rs"]
+pub mod pg_fault;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn missing_primary_commit_reply_recovers_original_evidence() -> Test {
+    recover_create_after_stop(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn early_stop_still_suppresses_create_after_commit_reply_loss_and_expiry() -> Test {
+    recover_create_after_stop(true).await
+}
+
+async fn recover_create_after_stop(early: bool) -> Test {
+    use tokio::net::TcpListener;
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 4000,
+            mem_mib: 8192,
+            disk_bytes: 8 << 30,
+        },
+        Duration::from_secs(6),
+    )
+    .await?;
+    let mut url = pg_fault::local_url();
+    let primary = std::net::SocketAddr::from(([127, 0, 0, 1], url.port().unwrap()));
+    let listener = TcpListener::bind(support::LOCAL).await?;
+    url.set_port(Some(listener.local_addr()?.port())).unwrap();
+    url.set_query(Some("sslmode=disable"));
+    let (resume, hold) = tokio::sync::watch::channel(early);
+    let (done, mut shutdown) = tokio::sync::watch::channel(());
+    let fault = tokio::spawn(async move {
+        let mut clients = tokio::task::JoinSet::new();
+        loop {
+            let (mut client, _) = tokio::select! {
+                _ = shutdown.changed() => break,
+                result = listener.accept() => result?,
+            };
+            let mut gate = hold.clone();
+            let mut closed = shutdown.clone();
+            clients.spawn(async move {
+                let intercepted = tokio::select! {
+                    result = pg_fault::forward_until_commit(&mut client, primary) => result?,
+                    _ = closed.changed() => false,
+                };
+                if intercepted {
+                    let _ = gate.wait_for(|blocked| !*blocked).await;
+                }
+                std::io::Result::Ok(intercepted)
+            });
+        }
+        let mut intercepted = 0;
+        while let Some(result) = clients.join_next().await {
+            intercepted += usize::from(result??);
+        }
+        std::io::Result::Ok(intercepted)
+    });
+    let db = cp_database::Database::connect(url.as_str(), &Default::default()).await?;
+    let api = cp_api::Boxes::new(
+        rig.cfg.clone(),
+        db.clone(),
+        rig.cache.clone(),
+        rig.inventory.clone(),
+    )?;
+    let http = cp_api::HttpServer::bind_with_audit(
+        support::LOCAL,
+        Default::default(),
+        api.clone(),
+        std::io::sink(),
+    )
+    .await?;
+    let key = Uuid::new_v4().to_string();
+    let create = |url: String| {
+        rig.client
+            .post(url)
+            .bearer_auth("owner")
+            .header("Idempotency-Key", &key)
+            .json(&json!({"image":"alpine"}))
+    };
+    rig.runtime.blocked.send_replace(early);
+    let expected = if early { 409 } else { 201 };
+    let job = tokio::spawn(response(
+        create(format!("http://{}/v1/boxes", http.addr())),
+        expected,
+    ));
+    if early {
+        rig.wait_until(|| rig.runtime.starts.load(Ordering::Relaxed) == 1)
+            .await?;
+        let id: String = rig.sqlite()?.query_row(
+            "SELECT box_id FROM operation WHERE kind='CREATE'",
+            [],
+            |r| r.get(0),
+        )?;
+        let stop = tokio::spawn(response(rig.post(&format!("/{id}/stop")), 200));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM box_lifecycle_intent WHERE box_id=$1 AND target_version=2)",
+            )
+            .bind(&id)
+            .fetch_one(rig.db.pool())
+            .await?
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Test::Ok(())
+        })
+        .await??;
+        rig.runtime.blocked.send_replace(false);
+        // Either worker can finish the Stop before the creator observes reply loss.
+        assert_eq!(stop.await??["status"], "stopped");
+    }
+    resume.send_replace(false);
+    let first = job.await??;
+    if early {
+        assert_eq!(first["code"], "stale_box_version");
+    } else {
+        let id = first["box_id"].as_str().unwrap();
+        response(rig.post(&format!("/{id}/stop")), 200).await?;
+    }
+    http.shutdown().await?;
+    api.shutdown().await;
+    db.close().await?;
+    // End idle relays when the pool closes, even if their sockets have no traffic.
+    drop(done);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(4), fault)
+            .await
+            .expect("commit proxy did not drain")??,
+        1
+    );
+    assert_eq!(response(create(rig.url()), expected).await?, first);
+    expiry::expire(&rig, &key).await?;
+    assert_eq!(response(create(rig.url()), expected).await?, first);
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM box_lifecycle WHERE org_id=$1::text::uuid")
+            .bind(&rig.inventory.org)
+            .fetch_one(rig.db.pool())
+            .await?;
+    assert_eq!(count, 1);
+    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 1);
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn start_waits_for_cpu_and_memory_then_reuses_the_stopped_instance() -> Test {
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 1500,
+            mem_mib: 1536,
+            disk_bytes: 8 << 30,
+        },
+        Duration::from_secs(3),
+    )
+    .await?;
+    queue::grant_each_slice(&rig, 0).await?;
+    let create = || rig.post("").json(&json!({"image":"alpine"}));
+    let (a, b) = tokio::join!(create().send(), create().send());
+    let (a, b) = (a?, b?);
+    let (success, busy) = if a.status() == 201 { (a, b) } else { (b, a) };
+    assert_eq!(success.status(), 201);
+    assert_eq!(busy.status(), 503);
+    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 1);
+    let first = success.json::<Value>().await?["box_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    response(rig.post(&format!("/{first}/stop")), 200).await?;
+    let second = response(create(), 201).await?["box_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(first, second);
+    let start = || rig.post(&format!("/{first}/start"));
+    let job = tokio::spawn(response(start(), 200));
+    tokio::time::timeout(Duration::from_secs(1),async {
+        loop {
+            let start:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM box_lifecycle_intent WHERE box_id=$1 AND desired_state='STARTED')")
+                .bind(&first).fetch_one(rig.db.pool()).await?;
+            if start {return Test::Ok(())}
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await??;
+    response(start(), 409).await?;
+    assert!(!job.is_finished());
+    assert_eq!(rig.ledger().await?["holds"], "0");
+    assert_eq!(rig.runner.progress().event_seq, 3);
+    response(rig.post(&format!("/{second}/stop")), 200).await?;
+    assert_eq!(job.await??["box_id"], first);
+    assert_eq!(rig.runner.progress().event_seq, 5);
+    assert_eq!(rig.ledger().await?["allocated_cpu_milli"], "1000");
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn registration_and_capacity_reports_are_fenced_and_ordered() -> Test {
+    use cp_contracts::dispatch::{
+        CapacityEvent, CapacityEventKind, ControlPlaneRequest, ReportCapacityEventsRequest,
+        control_plane_request::Msg as Q, control_plane_response::Msg as R,
+    };
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 4000,
+            mem_mib: 8192,
+            disk_bytes: 8 << 30,
+        },
+        Duration::from_secs(4),
+    )
+    .await?;
+    let peer = cp_rpc::DispatchClient::<ControlPlaneRequest>::new(
+        rig.control.addr(),
+        rig.cfg.rpc.clone(),
+    )?;
+    let call = |q| peer.call(ControlPlaneRequest { msg: Some(q) });
+    let mut registration = rig.inventory.runner.clone();
+    registration.runner_process_id = rig.runner.process_id().into();
+    registration.stream_epoch = rig.runner.progress().stream_epoch;
+    let reg_key = || cp_contracts::redis::Key::Registration(&registration.runner_id);
+    let reg = rig.fields(reg_key()).await?;
+    assert_eq!(reg.get("runner_id"), Some(&registration.runner_id));
+    assert_eq!(reg["process_id"], rig.runner.process_id());
+    assert_eq!(reg["tag"], "default");
+    assert_eq!(
+        reg["physical_disk_bytes"],
+        registration.physical.unwrap().disk_bytes.to_string()
+    );
+    assert_eq!(reg["runtime_version"], registration.runtime_version);
+    assert_eq!(reg["rpc_version"], registration.protocol_version);
+    let ledger = rig.ledger().await?;
+    assert_eq!(ledger["runner_id"], registration.runner_id);
+    assert_eq!(ledger["region_id"], rig.cfg.region);
+    assert_eq!(ledger["applied_through"], "0");
+    let mut forged = registration.clone();
+    forged.identity_proof.clear();
+    assert!(matches!(
+        call(Q::RegisterRunner(forged)).await?.msg,
+        Some(R::Error(_))
+    ));
+    let mut reset = registration.clone();
+    reset.stream_epoch += 1;
+    assert!(matches!(
+        call(Q::RegisterRunner(reset)).await?.msg,
+        Some(R::Error(_))
+    ));
+    let first = response(rig.post("").json(&json!({"image":"alpine"})), 201).await?;
+    let ledger = rig.ledger().await?;
+    let (operation_id, hold_id, attempt_no): (String, String, u32) = rig.sqlite()?.query_row(
+        "SELECT operation_id,hold_id,accepted_attempt_no FROM operation WHERE kind='CREATE'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let event = CapacityEvent {
+        event_seq: 1,
+        runner_id: registration.runner_id.clone(),
+        runner_process_id: registration.runner_process_id.clone(),
+        stream_epoch: registration.stream_epoch,
+        ledger_epoch: ledger["ledger_epoch"].parse()?,
+        org_id: rig.inventory.org.clone(),
+        box_id: first["box_id"].as_str().unwrap().into(),
+        operation_id,
+        hold_id,
+        attempt_no,
+        kind: CapacityEventKind::Occupy as i32,
+        resources: Some(rig.runner.progress().allocated),
+    };
+    let report = |e: CapacityEvent, sender: &str| {
+        Q::ReportCapacityEvents(ReportCapacityEventsRequest {
+            runner_id: e.runner_id.clone(),
+            runner_process_id: sender.into(),
+            stream_epoch: e.stream_epoch,
+            from_seq: e.event_seq,
+            events: vec![e],
+        })
+    };
+    let mut gap = event.clone();
+    gap.event_seq = 3;
+    gap.kind = CapacityEventKind::Release as i32;
+    let mut spoof = gap.clone();
+    spoof.event_seq = 2;
+    spoof.operation_id = Uuid::new_v4().to_string();
+    for e in [event.clone(), gap, spoof] {
+        let Some(R::ReportCapacityEvents(reply)) =
+            call(report(e, &registration.runner_process_id)).await?.msg
+        else {
+            panic!("missing ack")
+        };
+        assert_eq!(reply.position.unwrap().acked_seq, 1);
+        assert_eq!(rig.ledger().await?, ledger);
+    }
+    assert!(matches!(
+        call(report(event.clone(), "previous")).await?.msg,
+        Some(R::Error(_))
+    ));
+    let id = first["box_id"].as_str().unwrap();
+    response(rig.post(&format!("/{id}/stop")), 200).await?;
+    response(rig.post(&format!("/{id}/start")), 200).await?;
+    let mut stale = event;
+    stale.event_seq = 4;
+    stale.kind = CapacityEventKind::Release as i32;
+    let Some(R::ReportCapacityEvents(reply)) = call(report(stale, &registration.runner_process_id))
+        .await?
+        .msg
+    else {
+        panic!("missing ack")
+    };
+    assert_eq!(
+        reply.position.unwrap().acked_seq,
+        3,
+        "an earlier run cannot release today's occupancy"
+    );
+    assert_eq!(rig.ledger().await?["allocated_cpu_milli"], "1000");
+    let mut next = registration.clone();
+    next.runner_process_id = Uuid::new_v4().to_string();
+    next.event_seq = 3;
+    let Some(R::RegisterRunner(accepted)) = call(Q::RegisterRunner(next)).await?.msg else {
+        panic!("restart rejected")
+    };
+    assert_eq!(accepted.position.unwrap().acked_seq, 3);
+    assert_eq!(
+        rig.fields(reg_key()).await?["process_id"],
+        accepted.runner_process_id
+    );
+    assert_eq!(rig.ledger().await?["applied_through"], "3");
+    registration.event_seq = 3;
+    assert!(matches!(
+        call(Q::RegisterRunner(registration)).await?.msg,
+        Some(R::Error(_))
+    ));
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn failed_creation_replays_failure_after_the_release_is_accounted() -> Test {
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 2000,
+            mem_mib: 4096,
+            disk_bytes: 8 << 30,
+        },
+        Duration::from_secs(4),
+    )
+    .await?;
+    rig.runtime.reject.store(true, Ordering::Relaxed);
+    let key = Uuid::new_v4().to_string();
+    let create = || {
+        rig.post("")
+            .header("Idempotency-Key", &key)
+            .json(&json!({"image":"alpine"}))
+    };
+    assert_eq!(response(create(), 503).await?["code"], "startup_failed");
+    rig.runtime.reject.store(false, Ordering::Relaxed);
+    assert_eq!(response(create(), 503).await?["code"], "startup_failed");
+    let saved: String =
+        sqlx::query_scalar("SELECT state FROM box_lifecycle WHERE org_id=$1::text::uuid")
+            .bind(&rig.inventory.org)
+            .fetch_one(rig.db.pool())
+            .await?;
+    assert_eq!(saved, "FAILED");
+    let ledger = rig.ledger().await?;
+    assert_eq!(ledger["applied_through"], "2");
+    assert_eq!(ledger["allocated_disk_bytes"], "0");
+    assert_eq!(ledger["holds"], "0");
+    assert_eq!(ledger["allocated_cpu_milli"], "0");
+    assert_eq!(rig.runner.progress().allocated, Resources::default());
+    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 0);
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn unreachable_host_keeps_the_hold_until_the_journal_closes_it() -> Test {
+    let mut rig = Rig::start(
+        Resources {
+            cpu_milli: 2000,
+            mem_mib: 4096,
+            disk_bytes: 8 << 30,
+        },
+        Duration::from_secs(3),
+    )
+    .await?;
+    let server = rig.server.take().unwrap();
+    let addr = server.addr();
+    server.shutdown().await?;
+    let key = Uuid::new_v4().to_string();
+    let create = || {
+        rig.post("")
+            .header("Idempotency-Key", &key)
+            .json(&json!({"image":"alpine"}))
+    };
+    response(create(), 422).await?;
+    assert_eq!(rig.ledger().await?["held_cpu_milli"], "1000");
+    assert_eq!(rig.runner.progress().event_seq, 0);
+    rig.server = Some(rig.runner.listen(addr).await?);
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while rig.ledger().await?["holds"] != "0" {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        Test::Ok(())
+    })
+    .await??;
+    let closed: bool = rig.sqlite()?.query_row(
+        "SELECT closed_through_attempt>0 AND accepted_attempt_no IS NULL FROM operation",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(closed);
+    assert_eq!(rig.runner.progress().event_seq, 0);
+    assert_eq!(rig.ledger().await?["allocated_cpu_milli"], "0");
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn no_eligible_runner_removes_only_its_waiter_and_preserves_replay() -> Test {
+    use cp_contracts::{redis::Key, scheduling::operation_id};
+    use redis::AsyncCommands;
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 2000,
+            mem_mib: 4096,
+            disk_bytes: 8 << 30,
+        },
+        Duration::from_secs(3),
+    )
+    .await?;
+    let mut cfg = rig.cfg.clone();
+    cfg.operation_timeout = Duration::from_millis(800);
+    cfg.execution_reserve = Duration::from_millis(400);
+    cfg.required_capabilities = vec!["absent".into()];
+    let (other, http) = rig.peer(cfg).await?;
+    let url = format!("http://{}/v1/boxes", http.addr());
+    let key = Uuid::new_v4().to_string();
+    let org = &rig.inventory.org;
+    let op = operation_id(org, "owner", Some(&key))?;
+    let limit = queue::grant(&rig, &op[..1], 0).await?;
+    let record = Key::Operation(&op[..1], &op).name(&rig.cfg.environment)?;
+    let submit = || {
+        rig.client
+            .post(&url)
+            .bearer_auth("owner")
+            .header("Idempotency-Key", &key)
+            .json(&json!({"image":"alpine"}))
+    };
+    let task = tokio::spawn(response(submit(), 503));
+    let mut redis = rig.redis.clone();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !redis.hexists::<_, _, bool>(&record, "pod").await? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Test::Ok(())
+    })
+    .await??;
+    let pod: String = redis.hget(&record, "pod").await?;
+    let queue = Key::Queue(&op[..1], &pod).name(&rig.cfg.environment)?;
+    assert_eq!(redis.zcard::<_, u64>(&queue).await?, 1);
+    assert_eq!(redis.hget::<_, _, u64>(&limit, "queued_count").await?, 1);
+    assert_eq!(redis.pttl::<_, i64>(&record).await?, -1);
+    response(submit(), 409).await?;
+    assert_eq!(task.await??["code"], "no_capacity");
+    assert_eq!(redis.zcard::<_, u64>(&queue).await?, 0);
+    assert_eq!(redis.hget::<_, _, u64>(&limit, "queued_count").await?, 0);
+    assert!(redis.pttl::<_, i64>(&record).await? > 86_000_000);
+    assert_eq!(rig.runner.progress().event_seq, 0);
+    let next = Uuid::new_v4().to_string();
+    let spec = json!({"image":"alpine"});
+    let created = response(
+        rig.post("").header("Idempotency-Key", &next).json(&spec),
+        201,
+    )
+    .await?;
+    let replay = rig
+        .client
+        .post(&url)
+        .bearer_auth("owner")
+        .header("Idempotency-Key", &next)
+        .json(&spec);
+    assert_eq!(response(replay, 201).await?, created);
+    assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 1);
+    http.shutdown().await?;
+    other.shutdown().await;
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn failed_startup_resolves_early_stop_and_releases_the_target() -> Test {
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 2000,
+            mem_mib: 4096,
+            disk_bytes: 8 << 30,
+        },
+        Duration::from_secs(5),
+    )
+    .await?;
+    rig.runtime.blocked.send_replace(true);
+    rig.runtime.reject.store(true, Ordering::Relaxed);
+    let key = Uuid::new_v4().to_string();
+    let create = || {
+        rig.post("")
+            .header("Idempotency-Key", &key)
+            .json(&json!({"image":"alpine"}))
+    };
+    let launching = tokio::spawn(create().send());
+    rig.wait_until(|| rig.runner.progress().event_seq == 1)
+        .await?;
+    let id: String = rig.sqlite()?.query_row(
+        "SELECT box_id FROM operation WHERE kind='CREATE'",
+        [],
+        |row| row.get(0),
+    )?;
+    let stop_key = Uuid::new_v4().to_string();
+    let stop = || {
+        rig.post(&format!("/{id}/stop"))
+            .header("Idempotency-Key", &stop_key)
+    };
+    let stopping = tokio::spawn(stop().send());
+    let pending = || {
+        sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT FROM box_lifecycle_intent WHERE box_id=$1 AND target_version=2 AND terminal IS NULL)"
+    ).bind(&id).fetch_one(rig.db.pool())
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !pending().await? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Test::Ok(())
+    })
+    .await??;
+    rig.runtime.blocked.send_replace(false);
+    let launched = launching.await??;
+    let stopped = stopping.await??;
+    assert_eq!(
+        (launched.status().as_u16(), stopped.status().as_u16()),
+        (503, 404)
+    );
+    assert!(!pending().await?);
+    assert_eq!(response(create(), 503).await?["code"], "startup_failed");
+    response(stop(), 404).await?;
+    assert_eq!(rig.runner.progress().allocated, Resources::default());
+    assert_eq!(rig.ledger().await?["applied_through"], "2");
+    rig.shutdown().await
+}
+
+// Let the real Runner discover a guest-initiated exit. Only the maintenance
+// timer advances, so neither journal nor ledger is manufactured by the test.
+async fn guest_exit(rig: &Rig, id: &str, seq: u64) -> Test {
+    use cp_runner::next::InstanceRuntime;
+    rig.wait_until(|| {
+        let p = rig.runner.progress();
+        p.pending_results == 0 && p.acked_seq == seq - 1
+    })
+    .await?;
+    rig.runtime
+        .get(id.to_owned(), true)
+        .await
+        .unwrap()
+        .stop()
+        .await
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    rig.wait_until(|| rig.runner.progress().acked_seq == seq)
+        .await?;
+    let state: String =
+        rig.sqlite()?
+            .query_row("SELECT state FROM instance WHERE box_id=?", [id], |row| {
+                row.get(0)
+            })?;
+    assert_eq!(state, "EXITED");
+    assert_eq!(rig.ledger().await?["allocated_cpu_milli"], "0");
+    assert_eq!(rig.ledger().await?["allocated_mem_mib"], "0");
+    let url = format!("{}/{id}", rig.url());
+    assert_eq!(
+        response(rig.client.get(url).bearer_auth("owner"), 200).await?["status"],
+        "running"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn stop_after_guest_exit_reuses_the_journaled_compute_release() -> Test {
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 2500,
+            mem_mib: 4096,
+            disk_bytes: 20 << 30,
+        },
+        Duration::from_secs(4),
+    )
+    .await?;
+    let first = response(rig.post("").json(&json!({"image":"alpine"})), 201).await?;
+    let id = first["box_id"].as_str().unwrap();
+    guest_exit(&rig, id, 2).await?;
+    let key = Uuid::new_v4().to_string();
+    let stop = || {
+        rig.post(&format!("/{id}/stop"))
+            .header("Idempotency-Key", &key)
+    };
+    let stopped = response(stop(), 200).await?;
+    assert_eq!(stopped["status"], "stopped");
+    assert_eq!(response(stop(), 200).await?, stopped);
+    assert_eq!(rig.runner.progress().event_seq, 2);
+    assert_eq!(rig.runner.progress().allocated.disk_bytes, 10 << 30);
+    response(rig.post(&format!("/{id}/start")), 200).await?;
+    assert_eq!(rig.ledger().await?["allocated_cpu_milli"], "1000");
+    response(rig.post(&format!("/{id}/stop")), 200).await?;
+    assert_eq!(rig.runner.progress().event_seq, 4);
+    assert_eq!(rig.ledger().await?["allocated_cpu_milli"], "0");
+    rig.shutdown().await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn force_delete_after_guest_exit_releases_only_the_disk() -> Test {
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 2500,
+            mem_mib: 4096,
+            disk_bytes: 20 << 30,
+        },
+        Duration::from_secs(4),
+    )
+    .await?;
+    let first = response(rig.post("").json(&json!({"image":"alpine"})), 201).await?;
+    let id = first["box_id"].as_str().unwrap();
+    response(rig.post(&format!("/{id}/stop")), 200).await?;
+    response(rig.post(&format!("/{id}/start")), 200).await?;
+    guest_exit(&rig, id, 4).await?;
+    let url = format!("{}/{id}", rig.url());
+    response(
+        rig.client
+            .delete(format!("{url}?force=true"))
+            .bearer_auth("owner"),
+        204,
+    )
+    .await?;
+    response(rig.client.get(&url).bearer_auth("owner"), 404).await?;
+    rig.wait_until(|| {
+        let p = rig.runner.progress();
+        p.acked_seq == 5 && p.pending_results == 0
+    })
+    .await?;
+    assert_eq!(rig.runner.progress().allocated, Resources::default());
+    let row: (String, i64, i64) = sqlx::query_as(
+        "SELECT state,box_version,(SELECT count(*) FROM box_lifecycle_intent WHERE box_id=$1 AND terminal IS NULL)
+         FROM box_lifecycle WHERE box_id=$1"
+    ).bind(id).fetch_one(rig.db.pool()).await?;
+    assert_eq!(row, ("DESTROYED".into(), 4, 0));
+    let ledger = rig.ledger().await?;
+    assert_eq!(ledger["allocated_cpu_milli"], "0");
+    assert_eq!(ledger["allocated_mem_mib"], "0");
+    rig.shutdown().await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn stop_waits_for_exit_evidence_from_its_own_run() -> Test {
+    use cp_contracts::redis::Key;
+    use redis::AsyncCommands;
+    let rig = Rig::start(
+        Resources {
+            cpu_milli: 2500,
+            mem_mib: 4096,
+            disk_bytes: 20 << 30,
+        },
+        Duration::from_secs(2),
+    )
+    .await?;
+    let created = response(rig.post("").json(&json!({"image":"alpine"})), 201).await?;
+    let id = created["box_id"].as_str().unwrap();
+    guest_exit(&rig, id, 2).await?;
+    let ledger = Key::Ledger(&rig.inventory.runner.runner_id).name(&rig.cfg.environment)?;
+    let binding = format!("{ledger}:box:{}:{id}", rig.inventory.org);
+    let mut redis = rig.redis.clone();
+    let run: u64 = redis.hget(&binding, "run").await?;
+    redis.hset::<_, _, _, ()>(&binding, "run", run + 1).await?;
+    let key = Uuid::new_v4().to_string();
+    let stop = || {
+        rig.post(&format!("/{id}/stop"))
+            .header("Idempotency-Key", &key)
+    };
+    assert_eq!(
+        response(stop(), 422).await?["code"],
+        "idempotency_outcome_unknown"
+    );
+    assert_eq!(rig.runner.progress().pending_results, 1);
+    redis.hset::<_, _, _, ()>(&binding, "run", run).await?;
+    rig.wait_until(|| rig.runner.progress().pending_results == 0)
+        .await?;
+    assert_eq!(response(stop(), 200).await?["status"], "stopped");
+    assert_eq!(rig.runner.progress().event_seq, 2);
+    assert_eq!(rig.ledger().await?["allocated_cpu_milli"], "0");
+    rig.shutdown().await
+}
