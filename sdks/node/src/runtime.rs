@@ -12,7 +12,7 @@ use crate::images::JsImageHandle;
 use crate::info::JsBoxInfo;
 use crate::metrics::JsRuntimeMetrics;
 use crate::options::{JsBoxOptions, JsBoxliteRestOptions, JsOptions, js_options_into_core};
-use crate::secrets::JsSecretHandle;
+use crate::secrets::{JsSecretHandle, secret_error};
 use crate::util::map_err;
 use crate::volumes::JsVolumeHandle;
 
@@ -331,9 +331,12 @@ impl JsBoxlite {
 
     /// Manage the organization's named secrets on a hosted runtime.
     #[napi(getter)]
-    pub fn secrets(&self) -> Result<JsSecretHandle> {
+    pub fn secrets(&self, env: Env) -> Result<JsSecretHandle> {
         Ok(JsSecretHandle {
-            handle: self.runtime.secrets().map_err(map_err)?,
+            handle: self
+                .runtime
+                .secrets()
+                .map_err(|err| secret_error(env, err))?,
         })
     }
 

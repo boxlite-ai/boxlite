@@ -254,11 +254,19 @@ const policies = await rt.secrets.list();
 const options = { image: 'alpine:latest', secrets: [{ secret: saved.name }] };
 ```
 
-Pass `options` to `rt.create()` to bind by name. Choose trusted hosts because a server can echo injected headers back to the guest.
+Pass `options` to `rt.create()` to bind by name. Names such as `api-key` and `API_KEY` select the same secret.
+Supply bare hostnames or single-level wildcards such as `*.example.org`. With networking enabled, binding grants HTTPS access on port 443 even outside `allowNet`.
+The proxy replaces a configured header only when the guest sends it. Choose trusted hosts because a server can echo injected headers back to the guest.
+
 Create returns a `SecretIdentity` with the name and ID. List collects every page of `SecretMetadata` with hosts, header templates and placeholders.
 Neither result contains the secret value.
 
+Use `error.code` or `errorCode(error)` for runtime failures. Invalid input returns `invalid_argument`, a duplicate name returns `already_exists`, and denied access returns `config_error`.
+If the create response is lost, check metadata before retrying. Listing needs read permission and cannot verify the value.
+
 Call `await rt.secrets.remove(saved.id)` after destroying every Box that references the secret. Stopped Boxes retain their references.
+On `invalid_state`, wait for destruction to finish, then retry with the same UUID.
+See [organization secrets](../../docs/reference/configuration.md#organization-secrets) for address restrictions and recovery steps.
 
 ### Runtime Registry Options
 

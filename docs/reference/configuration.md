@@ -257,6 +257,31 @@ boxes with `headers`, for example `{"X-Key": "{value}"}`. For Bearer authenticat
 use `{"Authorization": "Bearer {value}"}`. An unconverted singular field does not
 satisfy the required-headers contract.
 
+#### Organization secrets
+
+On a hosted runtime the credential selects the organization. The path prefix
+routes Box requests only. Save a secret once with `write:secrets`, bind it by
+name when creating a Box, and keep the returned UUID for removal.
+
+- Use bare hostnames such as `api.example.org`. A leading `*.` matches one
+  subdomain level. The SDKs and CLI reject URLs, ports and IP addresses on
+  hosted secret creation.
+- With networking enabled, binding a secret grants access to its hosts on
+  HTTPS port 443 even outside `allow_net`. The [address restrictions](#secrets)
+  still apply. Any process in the Box can use a credential by sending its
+  configured header. Use trusted services that keep those headers private.
+- Names contain 1–64 characters. For lookup and uniqueness, BoxLite uppercases
+  ASCII letters, keeps ASCII digits and replaces every other character with
+  `_`. For example, `api-key`, `api.key` and `API_KEY` select the same secret.
+  The guest receives a dummy value in `BOXLITE_SECRET_API_KEY`.
+
+| Outcome | Next step |
+| --- | --- |
+| Creation returned HTTP 409 | Check for an equivalent name before choosing another. |
+| Creation lost its reply | The write may have succeeded. With `read:secrets`, check the list or ask a reader to check before retrying. Metadata cannot confirm which value was saved. |
+| Removal returned HTTP 409 | Wait for every referencing Box to finish destruction, including stopped Boxes. Retry with the same UUID. |
+| Removal lost its reply | Repeat removal by UUID. Retrying that ID cannot delete a replacement with the same name. |
+
 ### `advanced.capabilities`
 
 Linux capability overrides for the container's init and all later exec

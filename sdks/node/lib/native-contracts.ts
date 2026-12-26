@@ -330,7 +330,8 @@ export interface SecretMetadata extends SecretIdentity {
 }
 
 export interface SecretHandle {
-  create(secret: JsSecret): Promise<SecretIdentity>;
+  /** Store a credential for at least one trusted hostname or wildcard. */
+  create(secret: JsSecret & { hosts: string[] }): Promise<SecretIdentity>;
   /** Read metadata across all pages in server order. */
   list(): Promise<SecretMetadata[]>;
   /** Remove an unused organization secret by UUID. */

@@ -223,8 +223,13 @@ let worker = runtime.create(options, None).await?;
 
 Each request has a 30-second timeout and a 16 MiB response limit. Listing
 fails without partial results if a cursor repeats or the operation exceeds
-1,000 pages, 64 MiB of JSON or five minutes. After a lost create response,
-check the list before retrying.
+1,000 pages, 64 MiB of JSON or five minutes.
+
+Use bare hostnames or a wildcard such as `*.example.org`. With networking
+enabled, a binding also grants HTTPS access to matching hosts outside
+`allow_net`. Names such as `api-key` and `API_KEY` select the same credential.
+See [organization secrets](../configuration.md#organization-secrets) for
+address restrictions, uncertain writes and retries after Box destruction.
 
 Binding by name needs no list request. Only bind
 [trusted hosts](../configuration.md#secrets) that keep injected headers private.

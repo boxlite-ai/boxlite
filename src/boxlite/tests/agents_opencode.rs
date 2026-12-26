@@ -900,7 +900,6 @@ async fn agent_with_a_completed_turn(sandbox: &LiteBox) -> String {
     turn.state().unwrap().agent_id
 }
 
-#[cfg(feature = "test-support")]
 async fn restart(runtime: &BoxliteRuntime, sandbox: LiteBox) -> LiteBox {
     sandbox.stop().await.unwrap();
     // stop() invalidates the handle; a restarted Box comes from the runtime.

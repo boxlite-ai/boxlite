@@ -79,6 +79,72 @@ async fn authenticated_lifecycle_uses_the_root_and_follows_opaque_cursors() {
 }
 
 #[tokio::test]
+async fn hosted_hosts_are_checked_before_sending_the_value() {
+    let (port, server) = capture_server(vec![(201, CREATED)]).await;
+    let handle = store(port);
+    let mut secret = input();
+    for host in [
+        "https://api.example.org",
+        "https://user:private@api.example.org/",
+        "api.example.org/path",
+        "api.example.org:443",
+        " api.example.org",
+        "127.0.0.1",
+        "[::1]",
+        "foo.*.example.org",
+        "*",
+        "a..example.org",
+        &"x".repeat(64),
+    ] {
+        secret.hosts = vec!["allowed.example.org".into(), host.into()];
+        let err = handle.create(&secret).await.unwrap_err();
+        assert!(matches!(err, BoxliteError::InvalidArgument(_)));
+        assert!(err.to_string().contains("hostname"));
+        assert!(!err.to_string().contains("private"));
+    }
+    secret.hosts = vec!["*.Example.org".into(), "service".into(), "x".repeat(63)];
+    handle.create(&secret).await.unwrap();
+    let requests = server.await.unwrap();
+    let body: Value = serde_json::from_str(&requests[0].1).unwrap();
+    assert_eq!(body["hosts"], json!(secret.hosts));
+}
+
+#[tokio::test]
+async fn lost_create_reply_explains_the_unknown_outcome() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let handle = store(listener.local_addr().unwrap().port());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (_, body) = read_request(&mut socket).await;
+        assert!(body.contains("dummy-input"));
+        // Close after accepting the write, before sending a response.
+    });
+    let err = handle.create(&input()).await.unwrap_err();
+    server.await.unwrap();
+    assert!(matches!(err, BoxliteError::Network(_)));
+    assert!(err.to_string().contains("could not confirm"));
+    assert!(!err.to_string().contains("dummy-input"));
+}
+
+#[tokio::test]
+async fn conflicting_creates_explain_normalized_names() {
+    let (port, server) = capture_server(vec![(409, "dummy-input")]).await;
+    let err = store(port).create(&input()).await.unwrap_err();
+    assert!(err.to_string().contains("API_KEY"));
+    assert!(!err.to_string().contains("dummy-input"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn removal_conflicts_explain_pending_destruction() {
+    let (port, server) = capture_server(vec![(409, "dummy-input")]).await;
+    let err = store(port).remove(ID).await.unwrap_err();
+    assert!(err.to_string().contains("destruction"));
+    assert!(!err.to_string().contains("dummy-input"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn rejects_invalid_inputs_before_transport_and_accepts_the_byte_limit() {
     let (port, server) = capture_server(vec![(201, CREATED)]).await;
     let handle = store(port);
