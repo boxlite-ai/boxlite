@@ -292,10 +292,10 @@ impl BwrapSandbox {
             bwrap_cmd.setenv("RUST_BACKTRACE", rust_backtrace);
         }
         apply_thp_env(&mut bwrap_cmd, std::env::var_os("KRUN_USE_THP").as_deref());
-        apply_shim_timing_env(
-            &mut bwrap_cmd,
-            std::env::var_os("BOXLITE_SHIM_TIMING").as_deref(),
-        );
+        // Benchmark branch: always-on shim timing. --clearenv wipes the child
+        // env, so the flag must ride this explicit --setenv whitelist; reading
+        // only the host env (the release behavior) keeps it off here.
+        apply_shim_timing_env(&mut bwrap_cmd, Some(std::ffi::OsStr::new("1")));
 
         bwrap_cmd.chdir("/");
         bwrap_cmd
