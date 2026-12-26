@@ -2465,11 +2465,15 @@ mock stores routing metadata and discards the entered credential value.
 With `read:secrets` and `write:boxes`, choose **New Box** on a secret’s row.
 The form shows that secret and its hosts above **Size**.
 
-Choose **Remove** to undo the selection. With nothing selected, the request
+Choose **Remove** (× on phones) to undo the selection. With nothing selected, the request
 omits `secrets`.
 
 Choose **Add secret** in New Box to search loaded names and hosts.
 Use **Load more secrets** for later pages. Check the secrets you need and choose **Done**.
+
+Both the picker and your selection show every allowed host below the secret name.
+As on the Secrets page, a single matching host identifies the provider.
+A lock marks secrets with multiple hosts or an unrecognized host.
 
 Readers with `write:secrets` can also choose **Create new secret**.
 Saving selects the new secret and stores it in the organization even if you cancel

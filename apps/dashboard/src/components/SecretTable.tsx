@@ -6,18 +6,13 @@ import { secretVariable } from '@/lib/secret-variable'
 import { AsciiButton } from './ascii'
 import { CopyButton } from './CopyButton'
 import { ResourceIdentity, ResourceFilter, ResourceFilterEmptyState } from './ResourceLayout'
-import { secretPresets, validHost } from './secretPresets'
-import { SecretIcon } from './SecretTemplates'
+import { SavedSecretIcon } from './SecretTemplates'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from './ui/dropdown-menu'
 import { MoreHorizontal, Trash2, X } from './ui/icon'
 import { Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from './ui/sheet'
 
 function SecretDetails({ secret }: { secret: SecretMetadata }) {
-  const preset =
-    secret.hosts.length === 1
-      ? secretPresets.find((item) => item.hostSuffix !== '' && validHost(item, secret.hosts[0]))
-      : undefined
-  const icon = <SecretIcon template={preset ?? 'custom'} />
+  const icon = <SavedSecretIcon hosts={secret.hosts} />
   const variable = secretVariable(secret.name)
   return (
     <Sheet>

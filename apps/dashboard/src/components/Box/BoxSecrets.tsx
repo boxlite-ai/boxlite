@@ -5,6 +5,9 @@ import { OrganizationRolePermissionsEnum as Permission } from '@boxlite-ai/api-c
 import type { SecretSpec } from '@/api/secret-types'
 import { AsciiButton, BRAND, PanelNote } from '@/components/ascii'
 import { CreateSecretDialog, creationError } from '@/components/CreateSecretDialog'
+import { ResourceIdentity } from '@/components/ResourceLayout'
+import { SavedSecretIcon } from '@/components/SecretTemplates'
+import { X } from '@/components/ui/icon'
 import { Input } from '@/components/ui/input'
 import { useApi } from '@/hooks/useApi'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
@@ -54,8 +57,14 @@ export function BoxSecrets({ selection }: { selection: ReturnType<typeof useBoxS
       {items.map(({ name, hosts }) => (
         <div className="flex items-center justify-between gap-2" key={name}>
           <SecretLabel name={name} hosts={hosts} />
-          <AsciiButton size="sm" aria-label={'Remove ' + name} onClick={() => remove(name)}>
-            Remove
+          <AsciiButton
+            size="sm"
+            className="max-sm:size-10 max-sm:p-0"
+            aria-label={'Remove ' + name}
+            onClick={() => remove(name)}
+          >
+            <X aria-hidden className="sm:hidden" />
+            <span className="hidden sm:inline">Remove</span>
           </AsciiButton>
         </div>
       ))}
@@ -85,10 +94,12 @@ export function BoxSecrets({ selection }: { selection: ReturnType<typeof useBoxS
 
 function SecretLabel({ name, hosts }: Choice) {
   return (
-    <span className="grid min-w-0 gap-1 break-all text-meta">
-      <strong>{name}</strong>
-      <span className="font-mono text-muted-foreground">{hosts.join(', ')}</span>
-    </span>
+    <ResourceIdentity icon={<SavedSecretIcon hosts={hosts} />}>
+      <span className="grid min-w-0 gap-0.5 font-mono [overflow-wrap:anywhere]">
+        <strong className="text-body font-semibold">{name}</strong>
+        <span className="text-meta text-muted-foreground">{hosts.join(', ')}</span>
+      </span>
+    </ResourceIdentity>
   )
 }
 
@@ -159,17 +170,24 @@ function Picker({
           </AsciiButton>
         </div>
       ) : (
-        <div className="max-h-52 divide-y divide-border overflow-y-auto">
-          {!results.length && <p role="status">{options.length ? 'No matching secrets.' : 'No secrets yet.'}</p>}
+        <div className="-mx-3 max-h-52 overflow-y-auto">
+          {!results.length && (
+            <p className="px-3" role="status">
+              {options.length ? 'No matching secrets.' : 'No secrets yet.'}
+            </p>
+          )}
           {results.map(({ id, name, hosts }) => (
-            <label key={id} className="flex min-h-11 cursor-pointer items-center gap-3 py-2">
+            <label
+              key={id}
+              className="resource-list-row flex cursor-pointer items-center justify-between gap-2 last:border-b-0 has-[:checked]:bg-selection max-sm:px-2"
+            >
+              <SecretLabel name={name} hosts={hosts} />
               <input
                 type="checkbox"
                 className="size-4 shrink-0 accent-brand"
                 checked={items.some((item) => item.name === name)}
                 onChange={() => toggle({ name, hosts })}
               />
-              <SecretLabel name={name} hosts={hosts} />
             </label>
           ))}
         </div>
