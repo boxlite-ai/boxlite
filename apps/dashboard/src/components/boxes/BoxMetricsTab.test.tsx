@@ -221,10 +221,12 @@ describe('BoxMetricsTab', () => {
     )
 
     expect(container.textContent).toContain('Live · 30s samples')
-    expect(container.textContent).toContain('CPU')
-    expect(container.textContent).toContain('Memory')
-    expect(container.textContent).toContain('Network')
-    expect(container.textContent).toContain('Filesystem')
+    expect(Array.from(container.querySelectorAll('h2'), (heading) => heading.textContent)).toEqual([
+      'CPU',
+      'Memory',
+      'Network',
+      'Disk',
+    ])
     expect(container.textContent).toContain('100%')
     expect(container.textContent).toContain('1.90 GiB / 2.00 GiB')
     expect(container.textContent).toContain('16.5 GiB / 20.0 GiB')
@@ -267,7 +269,7 @@ describe('BoxMetricsTab', () => {
     })
     await flush()
 
-    // Toggle both Memory and Filesystem panels from % to GiB and back to %
+    // Toggle both Memory and Disk panels from % to GiB and back to %
     const gibButtons = Array.from(container.querySelectorAll('button')).filter((b) => b.textContent?.trim() === 'GiB')
     expect(gibButtons.length).toBe(2)
     await act(async () => {
@@ -285,6 +287,34 @@ describe('BoxMetricsTab', () => {
       pctButtons[1].click()
     })
     expect(container.querySelector('[data-testid="area-memPct"]')).toBeTruthy()
+    expect(container.querySelector('[data-testid="area-diskPct"]')).toBeTruthy()
+  })
+
+  it('keeps a single CPU chart and its latest value identifiable without a selector', async () => {
+    mocks.get.mockResolvedValue({
+      data: SAMPLE_ROWS.map(({ timestamp_ms, cpu_percent }) => ({ timestamp_ms, cpu_percent })),
+    })
+    await renderTab('cpu-only', true)
+    await flush()
+
+    expect(container.querySelector('[data-testid="area-cpu"]')).toBeTruthy()
+    expect(container.querySelector('[aria-label="Metric chart"]')).toBeNull()
+    const heading = container.querySelector('h3')
+    expect(heading?.textContent).toBe('CPU')
+    expect(heading?.closest('section')?.textContent).toContain('100%')
+  })
+
+  it('distinguishes time range and unit groups and keeps each resource’s unit independent', async () => {
+    mocks.get.mockResolvedValue({ data: SAMPLE_ROWS })
+    await renderTab()
+    await flush()
+
+    const groups = Array.from(container.querySelectorAll('[role="group"]'), (group) => group.getAttribute('aria-label'))
+    expect(groups).toEqual(['Time range', 'Memory unit', 'Disk unit'])
+    const memoryUnits = container.querySelectorAll<HTMLButtonElement>('[aria-label="Memory unit"] [role="radio"]')
+    const gib = Array.from(memoryUnits).find((unit) => unit.textContent === 'GiB')
+    await act(async () => gib?.click())
+    expect(container.querySelector('[data-testid="area-memUsedGiB"]')).toBeTruthy()
     expect(container.querySelector('[data-testid="area-diskPct"]')).toBeTruthy()
   })
 
