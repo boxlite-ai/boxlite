@@ -4,9 +4,10 @@ use crate::{
     store::{operation::Operation, runner::Host},
 };
 use cp_contracts::dispatch::{
-    CloseAttemptRequest, CloseOutcome, ConfirmOutcome, ConfirmResultRequest, OperationSubmission,
-    QueryOperationProgressRequest, QueryOperationProgressResponse, RunnerRequest, SubmitRequest,
-    runner_request::Msg as Request, runner_response::Msg as Reply,
+    CloseAttemptRequest, CloseOutcome, ConfirmOutcome, ConfirmResultRequest, ListInstancesRequest,
+    ListUnconfirmedResultsRequest, OperationSubmission, QueryOperationProgressRequest,
+    QueryOperationProgressResponse, RunnerRequest, SubmitRequest, runner_request::Msg as Request,
+    runner_response::Msg as Reply,
 };
 use cp_rpc::DispatchClient;
 use std::{
@@ -38,7 +39,14 @@ impl RunnerClient {
                     Some(job) = rx.recv() => job,
                     else => break,
                 };
-                let key = (host.id.clone(), host.process.clone(), host.addr);
+                // Each session coalesces only acknowledgements for one journal and ledger.
+                let key = (
+                    host.id.clone(),
+                    host.process.clone(),
+                    host.addr,
+                    host.position.stream_epoch,
+                    host.position.ledger_epoch,
+                );
                 if let Some(handle) = connections.get(&key).filter(|h| !h.submit.is_closed()) {
                     let _ = reply.send(Ok(handle.clone()));
                     continue;
@@ -108,6 +116,36 @@ impl RunnerClient {
             .map_err(|_| UNKNOWN)?
             .msg
             .ok_or(UNKNOWN)
+    }
+
+    /// Any first entry (including cleanup without a live instance) rules
+    /// out retirement. Only an empty, final page can prove an empty list.
+    pub async fn inventory_empty(&self, host: &Host) -> ResultOf<bool> {
+        let instances = Request::ListInstances(ListInstancesRequest {
+            runner_process_id: host.process.clone(),
+            limit: 1,
+            cursor: String::new(),
+        });
+        let results = Request::ListUnconfirmedResults(ListUnconfirmedResultsRequest {
+            runner_process_id: host.process.clone(),
+            limit: 1,
+            cursor: String::new(),
+        });
+        let (Reply::ListInstances(instances), Reply::ListUnconfirmedResults(results)) =
+            tokio::try_join!(self.call(host, instances), self.call(host, results))?
+        else {
+            return Err(UNKNOWN);
+        };
+        if instances.runner_process_id != host.process
+            || instances.stream_epoch != host.position.stream_epoch
+            || results.runner_process_id != host.process
+        {
+            return Err(UNKNOWN);
+        }
+        Ok(instances.entries.is_empty()
+            && instances.next_cursor.is_empty()
+            && results.results.is_empty()
+            && results.next_cursor.is_empty())
     }
 
     /// An idle session needs the same control update as one carrying work.

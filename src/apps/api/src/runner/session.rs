@@ -166,7 +166,7 @@ impl RunnerSession {
             runner_process_id: self.host.process.clone(),
             wait_ms: 25,
             position: Some(self.host.position),
-            ledger_epoch: self.host.ledger,
+            ledger_epoch: self.host.position.ledger_epoch,
             control: Some(self.host.control),
         });
         let Some(Reply::PollRunner(response)) = self

@@ -29,6 +29,9 @@ use tokio_util::{
 };
 use uuid::Uuid;
 
+mod retirement;
+pub use retirement::{RetirementChecks, RetirementReceipt};
+
 /// Cloud identity and current plan decision established by the API's verifier.
 /// The disk reference identifies the attachment. It must not contain credentials.
 #[derive(Clone, Debug)]
@@ -37,6 +40,8 @@ pub struct VerifiedRunner {
     pub zone: String,
     pub vm_instance_id: String,
     pub data_disk_ref: String,
+    /// Approved executable for this VM, from inventory or its rollout plan.
+    pub binary_digest: String,
     pub control: ControlState,
     /// Plan that owns an existing drain, when known from verified inventory.
     pub drain_plan_id: Option<String>,
@@ -74,6 +79,14 @@ pub trait Access: Send + Sync + 'static {
     /// Check the plan, VM and authority to stop or resume. A resume requires a
     /// cancelled plan, no unresolved deletion and no other stop in force.
     fn authorize_drain(&self, change: &DrainChange) -> ResultOf<()>;
+    /// Verify the plan's VM and disk and check external dependencies at this
+    /// exact process and cut. Return an error for missing or partial inventory.
+    fn verify_retirement(
+        &self,
+        change: &DrainChange,
+        info: &cp_contracts::redis::native::RunnerInfo,
+        sample: &cp_contracts::redis::native::RunnerSnapshot,
+    ) -> ResultOf<RetirementChecks>;
 }
 
 /// Commitment multipliers for the default Runner tag, in basis points (10,000 = 1×).

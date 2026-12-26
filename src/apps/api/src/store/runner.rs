@@ -17,7 +17,6 @@ pub(crate) struct Host {
     pub addr: SocketAddr,
     pub process: String,
     pub position: CapacityPosition,
-    pub ledger: u64,
     pub control: ControlState,
 }
 
@@ -121,7 +120,10 @@ impl RunnerStore {
                 concat!(
                     include_str!("../backend/core.lua"),
                     "\n",
-                    include_str!("sample.lua")
+                    include_str!("sample.lua"),
+                    "\nif adopt(KEYS[1],KEYS[2],KEYS[3],KEYS[4],unpack(ARGV)) then
+                        return redis.call('hgetall',KEYS[3])
+                    end return false"
                 ),
                 &[
                     self.cache.key(Key::Registration(id))?,
@@ -132,15 +134,27 @@ impl RunnerStore {
                 &[
                     id,
                     &host.process,
-                    &host.ledger.to_string(),
+                    &host.position.ledger_epoch.to_string(),
                     &host.position.stream_epoch.to_string(),
                     &self.cache.region,
                     seq,
                     &crate::now().to_string(),
+                    &self
+                        .catalog
+                        .version(crate::Action::Start)
+                        .map(|v| v.to_string())
+                        .unwrap_or_default(),
                 ],
             )
             .await?;
         if let Some(ledger) = updated {
+            snapshot.registration.insert(
+                "physical_disk_bytes".into(),
+                sample
+                    .get("physical_disk_bytes")
+                    .ok_or(UNAVAILABLE)?
+                    .clone(),
+            );
             snapshot.host.position.acked_seq = ledger
                 .get("applied_through")
                 .and_then(|s| s.parse().ok())
@@ -194,9 +208,9 @@ impl RunnerStore {
         let expiry: u64 = self.cache.eval(
             concat!(include_str!("route.lua"), "\n",
                     "if redis.call('hget',KEYS[2],'heartbeat_seq') ~= ARGV[6] then return 0 end\n",
-                    "return route(KEYS[1],KEYS[2],ARGV[1],ARGV[2],ARGV[3],ARGV[4],tonumber(ARGV[5]))"),
+                    "return route(KEYS[1],KEYS[2],ARGV[1],ARGV[2],ARGV[3],ARGV[4],ARGV[7],tonumber(ARGV[5]))"),
             &[self.cache.key(Key::Registration(id))?,self.cache.key(Key::Snapshot(id))?],
-            &[&host.process,&host.position.stream_epoch.to_string(),id,&self.cache.region,&now.to_string(),seq],
+            &[&host.process,&host.position.stream_epoch.to_string(),id,&self.cache.region,&now.to_string(),seq,&host.position.ledger_epoch.to_string()],
         ).await?;
         if expiry > 0 {
             reg.insert("route_until_ms".into(), expiry.to_string());
@@ -226,7 +240,6 @@ impl RunnerStore {
             id: id.to_owned(),
             addr,
             process: reg.get("runner_process_id")?.clone(),
-            ledger: self.cache.epoch,
             control: ControlState {
                 control_version: reg
                     .get("control_rev")?
@@ -237,6 +250,7 @@ impl RunnerStore {
                 retiring: parse_flag(reg.get("retiring")?)?,
             },
             position: CapacityPosition {
+                ledger_epoch: self.cache.epoch,
                 stream_epoch: ledger.get("stream_epoch")?.parse().ok()?,
                 acked_seq: ledger.get("applied_through")?.parse().ok()?,
             },

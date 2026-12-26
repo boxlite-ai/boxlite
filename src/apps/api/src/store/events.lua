@@ -1,11 +1,13 @@
 -- The acknowledgement is the contiguous committed prefix. Replaying any
 -- prefix after a lost reply cannot charge the same event twice.
 local reg, ledger, known, uncovered = unpack(KEYS)
-local process, stream, epoch, events = unpack(ARGV)
+local process, stream, epoch, events, runner, region = unpack(ARGV)
 local function get(k,f) return redis.call('hget',k,f) end
 local function number(k,f) return tonumber(get(k,f) or 0) end
 local function inc(k,f,n) redis.call('hincrby',k,f,n) end
-if get(reg,'runner_process_id') ~= process or get(ledger,'runner_process_id') ~= process
+if get(reg,'runner_id') ~= runner or get(ledger,'runner_id') ~= runner
+    or get(reg,'region_id') ~= region or get(ledger,'region_id') ~= region
+    or get(reg,'runner_process_id') ~= process or get(ledger,'runner_process_id') ~= process
     or get(reg,'stream_epoch') ~= stream or get(ledger,'stream_epoch') ~= stream
     or get(ledger,'ledger_epoch') ~= epoch
     or redis.call('hlen',uncovered) ~= tonumber(get(ledger,'uncovered_count')) then return {-1,0} end
@@ -95,7 +97,8 @@ for i,e in ipairs(cjson.decode(events)) do
         local sign = e.occupy and 1 or -1
         inc(ledger,'allocated_cpu_milli',sign*e.cpu)
         inc(ledger,'allocated_mem_mib',sign*e.mem)
-        inc(ledger,'allocated_disk_bytes',sign*e.disk)
+        -- The per-Box disk balance proves retention and cleanup. Only compute
+        -- consumes the host's scheduling budget.
         inc(box,'cpu',sign*e.cpu)
         inc(box,'mem',sign*e.mem)
         inc(box,'disk',sign*e.disk)
