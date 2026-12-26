@@ -91,15 +91,17 @@ compute while that state still says `running`.
    project, zone, instance ID, disk reference, expected executable digest
    (`binary_digest`) and control decision. Keep the local
    control listener and cache private.
-3. Construct `Boxes::new(settings, db, cache, access)`. All pods sharing a
-   pool must agree on environment, region, required capabilities, commitment
-   multipliers and ledger epoch. Use a distinct environment for this typed
-   pool. Populate [`Key::Regions`](../crates/contracts/src/config/mod.rs)
+3. Construct `Boxes::new(settings, pod_uid, db, cache, access)`. Pass the
+   Pod's `metadata.uid` as a nonzero UUID. The [Autoscaler](../autoscaler/src/valkey_source.rs)
+   lists queues by this UID.
+4. Use a distinct environment for the typed pool. Match the region,
+   required capabilities, commitment multipliers and ledger epoch across
+   Pods. Populate [`Key::Regions`](../crates/contracts/src/config/mod.rs)
    with the region publisher's `PoolConfig::fields()`.
-4. Call `Boxes::listen` on loopback for Runner registration and reports.
+5. Call `Boxes::listen` on loopback for Runner registration and reports.
    Bind `HttpServer::bind` with a backend clone and the OTLP endpoint.
    Give the HTTP timeout room for the operation budget and response delivery.
-5. Stop both listeners, call `Boxes::shutdown` and then close the shared
+6. Stop both listeners, call `Boxes::shutdown` and then close the shared
    clients. See the [isolated setup](../tests/tests/support/mod.rs).
 
 ### Runner records in the typed pool
@@ -311,6 +313,28 @@ after both selections fail. An eligible host can still serve Create directly.
 | A [peer expires a waiter](../tests/tests/box_lifecycle/queue.rs) before the owner finishes cancelling it | The owner verifies the same cancellation or its immediate result and returns it without decrementing the queue twice |
 | An attempt is still uncertain | Keep the original key while the API checks the journal |
 | The response expired and the queue is unavailable or full | The API checks PostgreSQL for the original result before rejecting the retry |
+
+### How the Autoscaler reads waiting requests
+
+The [API script](src/store/operation.lua) publishes [CreateOperation](../crates/contracts/src/scheduling/mod.rs)
+at the same revision as the recovery record, Pod index and queue count.
+The [Autoscaler](../autoscaler/src/valkey_source.rs) reads these records
+through Envoy and [checks the remaining quota](../autoscaler/src/lib.rs).
+
+| Transition | API writes | Autoscaler counts |
+| --- | --- | --- |
+| Enter the queue | Pod UID, deadline, resources, region and index entry | One live request if quota remains |
+| Retry the same key | Keeps the original entry | The same request once |
+| Lose a reservation and requeue | Clears the host and hold, advances the round and retains the deadline | One request until the original deadline |
+| Bind or cancel | Clears waiting fields, removes the index entry and decrements the count | Zero |
+
+The [reader tests](../tests/tests/box_lifecycle/native.rs) supply Pod UIDs,
+entitlements and quota grants. Missing quota data or conflicting queue
+owners make the reading incomplete.
+
+The tests pass the API's hexadecimal slice names directly to the reader.
+The [service configuration](../autoscaler/src/service.rs) accepts digits
+only. A configured service cannot observe queues in slices `a` through `f`.
 
 ### Recovery across retries and restarts
 

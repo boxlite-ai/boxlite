@@ -26,6 +26,7 @@ async fn cancelling_before_or_after_intent_insert_releases_only_that_version()
         phase: Phase::Dispatched,
         deadline: crate::now() + 5000,
         queue_deadline: crate::now() + 4000,
+        round_id: 1,
         attempt: 1,
         target: Some(Target {
             runner: Uuid::new_v4().to_string(),

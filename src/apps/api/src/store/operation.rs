@@ -1,6 +1,10 @@
 use super::Cache;
 use crate::{Action, ApiError, CONFLICT, INVALID, ResultOf, UNKNOWN, now};
-use cp_contracts::{redis::Key, types::Resources};
+use cp_contracts::{
+    redis::{HashRecord, Key},
+    scheduling::CreateOperation,
+    types::Resources,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -65,6 +69,7 @@ pub(crate) struct Operation {
     pub deadline: u64,
     /// Fixed at admission. Re-selecting a host cannot extend the queue budget.
     pub queue_deadline: u64,
+    pub round_id: u64,
     pub attempt: u32,
     pub target: Option<Target>,
     pub amount: Resources,
@@ -83,6 +88,52 @@ pub(crate) struct Operation {
 }
 
 impl Operation {
+    /// The Autoscaler reads this projection from the same hash as the
+    /// recovery record. Only queued Create operations have a waiting Pod.
+    fn create_fields(&self, slice: &str, region: &str, at: u64) -> ResultOf<String> {
+        if self.action != Action::Create {
+            return Ok(String::new());
+        }
+        let waiting = self.phase == Phase::Waiting;
+        let target = self.target.as_ref();
+        let phase = match self.phase {
+            Phase::Waiting => "queued",
+            Phase::Binding => "bound",
+            Phase::Dispatched => "authorized",
+            Phase::Uncertain => "uncertain",
+            Phase::Cancelling => "cancelling",
+            Phase::Quarantined => "quarantined",
+            Phase::Confirming => "confirming",
+            Phase::Done => "done",
+            Phase::Following => return Err(INVALID),
+        };
+        let create = CreateOperation {
+            operation_id: self.id.clone(),
+            box_id: self.box_id.clone(),
+            request_hash: self.hash.clone(),
+            org_id: self.org.clone(),
+            slice_id: slice.into(),
+            requested: self.amount,
+            required_caps: self.required_caps.clone(),
+            mode: "auto".into(),
+            allowed_regions: vec![region.into()],
+            preferred_region: None,
+            ordered_tags: vec!["default".into()],
+            phase: phase.into(),
+            op_rev: self.rev,
+            pod_uid: waiting.then(|| self.pod.clone()),
+            enqueued_ms: waiting.then_some(at),
+            deadline_ms: waiting.then_some(self.queue_deadline),
+            round_id: self.round_id,
+            attempt_no: self.attempt,
+            quota_hold_id: None,
+            target_region_id: target.map(|_| region.into()),
+            runner_id: target.map(|t| t.runner.clone()),
+            hold_id: target.map(|t| t.hold.clone()),
+        };
+        serde_json::to_string(&create.fields().map_err(|_| INVALID)?).map_err(|_| INVALID)
+    }
+
     pub fn waiting_until(&self) -> u64 {
         if self.action == Action::Create {
             self.queue_deadline
@@ -221,6 +272,9 @@ impl OperationStore {
             next.target = Some(target);
         } else if phase == Phase::Waiting {
             next.target = None;
+            if op.rev != 0 && op.phase != Phase::Waiting {
+                next.round_id = op.round_id.checked_add(1).ok_or(CONFLICT)?;
+            }
         }
         let bucket = bucket(&op.id)?;
         let key = self.key(&op.id)?;
@@ -229,16 +283,21 @@ impl OperationStore {
         } else {
             key.clone()
         };
+        let at = now();
         let due = match phase {
             Phase::Waiting => op.waiting_until(),
             Phase::Binding | Phase::Dispatched => op.deadline,
-            Phase::Uncertain => now() + 200,
-            _ => now(),
+            Phase::Uncertain => at + 200,
+            _ => at,
         };
         let code: String = self
             .0
             .eval(
-                include_str!("operation.lua"),
+                concat!(
+                    include_str!("../backend/core.lua"),
+                    "\n",
+                    include_str!("operation.lua")
+                ),
                 &[
                     key,
                     self.checks(bucket)?,
@@ -259,7 +318,7 @@ impl OperationStore {
                     } else {
                         "active"
                     },
-                    &now().to_string(),
+                    &at.to_string(),
                     &op.deadline.to_string(),
                     if keyed { "replay" } else { "unique" },
                     if matches!(phase, Phase::Dispatched | Phase::Binding) {
@@ -268,6 +327,7 @@ impl OperationStore {
                         "any"
                     },
                     &next.check_id(),
+                    &next.create_fields(bucket, &self.0.region, at)?,
                 ],
             )
             .await?;

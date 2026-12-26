@@ -252,6 +252,7 @@ pub(super) async fn api_via(
     let cache = Arc::new(cp_valkey::Valkey::connect(proxy, &Default::default()).await?);
     let api = cp_api::Boxes::new(
         rig.cfg.clone(),
+        Uuid::new_v4(),
         rig.db.clone(),
         cache.clone(),
         rig.inventory.clone(),
@@ -572,6 +573,7 @@ async fn a_peer_cleans_an_abandoned_waiter_at_its_queue_deadline_without_dispatc
     cfg.execution_reserve = Duration::from_secs(10);
     let api = cp_api::Boxes::new(
         cfg,
+        Uuid::new_v4(),
         rig.db.clone(),
         rig.cache.clone(),
         rig.inventory.clone(),

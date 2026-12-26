@@ -155,13 +155,16 @@ pub(crate) struct Core {
 }
 
 impl Boxes {
+    /// Use the Pod UID listed by the Autoscaler for this API replica.
     pub fn new(
-        cfg: Settings,
+        mut cfg: Settings,
+        pod_uid: Uuid,
         db: Database,
         valkey: Arc<Valkey>,
         access: Arc<dyn Access>,
     ) -> ResultOf<Self> {
-        if cfg.minimum_score > 100
+        if pod_uid.is_nil()
+            || cfg.minimum_score > 100
             || cfg.operation_timeout <= cfg.execution_reserve
             || !(1..=cp_contracts::types::MAX_LUA).contains(&cfg.ledger_epoch)
             || cfg.required_capabilities.iter().any(String::is_empty)
@@ -171,6 +174,8 @@ impl Boxes {
         {
             return Err(INVALID);
         }
+        cfg.required_capabilities.sort_unstable();
+        cfg.required_capabilities.dedup();
         let cache = Cache::new(
             valkey,
             cfg.environment.clone(),
@@ -190,7 +195,7 @@ impl Boxes {
             scheduler: Scheduler::new(runners.clone(), &tasks, stop.clone()),
             client: RunnerClient::new(cfg.rpc.clone(), &tasks, stop.clone()),
             cfg,
-            pod: Uuid::new_v4().to_string(),
+            pod: pod_uid.to_string(),
             access,
             tasks,
             stop: stop.clone(),
@@ -321,6 +326,7 @@ impl Core {
             phase: Phase::Waiting,
             deadline: at + budget,
             queue_deadline: queue_deadline(at, budget, reserve).unwrap_or(at),
+            round_id: 1,
             attempt: 0,
             target: None,
             amount: Default::default(),
