@@ -3966,7 +3966,7 @@ components:
         auto_stop:
           type: integer
           minimum: 0
-          default: 900
+          default: 0
           description: Idle time in seconds before AutoStop; 0 disables AutoStop
         auto_delete:
           type: integer
@@ -4259,7 +4259,7 @@ components:
         auto_stop:
           type: integer
           minimum: 0
-          default: 900
+          default: 0
           description: |
             Idle time in seconds before AutoStop; 0 disables AutoStop. A floor
             on non-zero values is vendor-specific — boxlite cloud rejects

@@ -1536,7 +1536,7 @@ does not expose remove-on-stop.
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--name NAME` | — | Assign a name to the box |
-| `--auto-stop DURATION` | — | Stop the box after this much inactivity; `0` disables |
+| `--auto-stop DURATION` | — | Idle shutdown is off by default in Cloud. Use `15m` for 15 idle minutes or `0` to disable. Cloud requires at least 60 seconds when enabled. |
 | `--auto-delete DURATION` | — | Delete the box this long after it stops; `0` disables |
 | `--no-auto-resume` | — | Ask a REST server to refuse implicit resume after a box has run; first boot is unaffected, and the embedded runtime records but does not enforce it |
 | `--security <enable\|disable>` | — | Sandbox security for the embedded runtime (env `BOXLITE_SECURITY`, default `enable`); REST servers own this policy and do not accept a client override |

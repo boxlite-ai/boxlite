@@ -3142,6 +3142,27 @@ callback as polled work, so completion handling and recovery are unchanged.
 
 ## Box creation and readiness
 
+### Idle shutdown for new Boxes
+
+**Breaking change.** New Cloud Boxes keep running when the request omits
+`auto_stop` or sets it to zero. Running Boxes may continue to incur charges.
+
+Set `"auto_stop": 900` to restore the 15-minute idle timer. Positive intervals
+must be at least 60 seconds. Work inside the guest alone does not refresh the
+activity timestamp.
+
+Fresh creates and warm-pool assignments both apply the caller's policy.
+Hosted Apps use the same default unless `CLOUD_APP_AUTO_STOP_SECONDS` is configured.
+
+Existing Boxes and checkpoint restores keep their saved intervals. The database
+migration changes only the default for future inserts, including on rollback.
+
+A positive `auto_delete` only applies to stopped Boxes. With wake on access
+enabled, a preview request can restart a stopped Box. Delete a disposable
+preview Box when finished.
+
+### Startup and recovery
+
 `POST /v1/{prefix}/boxes` returns HTTP 201 once the stored Box state reaches `STARTED`.
 A request that reaches the [Box startup timeout](#box-startup-timeouts) can use
 the returned `boxId` to observe that same Box. The explicit start endpoint also
@@ -3155,8 +3176,9 @@ A generic startup failure alone cannot identify a failed pull.
 The Listener retains the original ID and registers a JIT runner after it observes
 `running`.
 
-A lost creation response leaves the outcome uncertain. Verify the original request
-before retrying creation or adopting a Box by name.
+A Box can finish starting after a timeout, so check its ID before retrying.
+If the response was lost, list the organization's Boxes and verify the original
+request before adopting a Box by name. Stop or remove unwanted Boxes explicitly.
 
 Ordinary fresh UNKNOWN v2 inserts carry their committed Box and a null checkpoint
 snapshot into CREATED reconciliation without a separate lifecycle-manager SELECT.

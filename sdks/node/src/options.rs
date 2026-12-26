@@ -1071,6 +1071,16 @@ mod tests {
     }
 
     #[test]
+    fn auto_stop_preserves_omission_and_explicit_seconds() {
+        for seconds in [None, Some(0), Some(900)] {
+            let mut options = empty_js_box_options();
+            options.auto_stop = seconds;
+            let core = CreateBoxOptions::try_from(options).unwrap();
+            assert_eq!(core.auto_stop, seconds);
+        }
+    }
+
+    #[test]
     fn js_volume_requires_exactly_one_origin() {
         let error = JsVolumeSpec {
             managed_volume: Some("my-data".into()),

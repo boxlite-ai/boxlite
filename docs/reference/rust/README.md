@@ -1314,6 +1314,10 @@ pub struct BoxOptions {
     /// Port mappings
     pub ports: Vec<PortSpec>,
 
+    /// Idle seconds. None uses the server default, off in Cloud.
+    /// Some(900) enables a 15-minute timer. Some(0) disables it.
+    pub auto_stop: Option<u32>,
+
     /// Seconds after stop before the box is deleted: `Some(0)` keeps it, and a
     /// local runtime deletes at stop for any other value. `None` (default) falls
     /// back to `auto_remove` locally and to the server's policy on REST.

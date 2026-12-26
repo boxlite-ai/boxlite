@@ -567,7 +567,7 @@ create, start, checkpoint restore, stop, destroy — holds the soft delete off).
 | `mem` | `integer` | default `4`; compatibility GiB ceiling |
 | `memory_mib` | `integer` | nullable; authoritative exact MiB; null falls back to `mem * 1024` |
 | `disk` | `integer` | default `10` |
-| `autoStop` | `integer` | seconds, default `900`; `0` disables |
+| `autoStop` | `integer` | Idle seconds. New Boxes default to `0` (disabled). Existing Boxes keep their stored intervals. |
 | `autoDelete` | `integer` | default `0` = disabled |
 | `autoResume` | `boolean` | default `true` |
 | `osUser` | `character varying` | |
