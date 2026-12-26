@@ -91,6 +91,10 @@ The default range covers the last hour. Select a range from **15m** to **7d**, o
 | Memory and Disk | Switch each chart between **%** and **GiB** independently. In GiB, the dashed line shows the memory limit or total disk space. |
 | Network | The solid line shows downloads to the Box. The dashed line shows uploads from the Box. |
 
+When only peaks are available for a resource, both views show **CPU peak** in percent or **Memory peak** in GiB.
+The headline is the highest peak in the selected range. Hover to read each sample. A dot marks an isolated peak, and gaps stay open.
+If the response contains only capacity limits, both views show **No metrics available**.
+
 See [Box metric history](../infra/docs/clickhouse.md#box-metric-history-contract) for sampling intervals, aggregation and gaps.
 
 ## Production dashboard checks

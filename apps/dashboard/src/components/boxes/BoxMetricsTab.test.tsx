@@ -290,18 +290,38 @@ describe('BoxMetricsTab', () => {
     expect(container.querySelector('[data-testid="area-diskPct"]')).toBeTruthy()
   })
 
-  it('keeps a single CPU chart and its latest value identifiable without a selector', async () => {
-    mocks.get.mockResolvedValue({
-      data: SAMPLE_ROWS.map(({ timestamp_ms, cpu_percent }) => ({ timestamp_ms, cpu_percent })),
-    })
-    await renderTab('cpu-only', true)
+  it.each([
+    ['CPU', 'cpu_percent', 100, 'cpu', '100%'],
+    ['CPU peak', 'peak_cpu_percent', 0, 'cpuPeak', '0.0%'],
+    ['Memory peak', 'peak_memory_bytes', 1.5 * GIB, 'memPeakGiB', '1.50 GiB'],
+  ] as const)('identifies a single %s reading without a selector', async (title, field, value, series, formatted) => {
+    mocks.get.mockResolvedValue({ data: [{ timestamp_ms: 1000, [field]: value }] })
+    await renderTab('single', true)
     await flush()
 
-    expect(container.querySelector('[data-testid="area-cpu"]')).toBeTruthy()
+    expect(container.querySelector(`[data-testid="area-${series}"]`)).toBeTruthy()
     expect(container.querySelector('[aria-label="Metric chart"]')).toBeNull()
-    const heading = container.querySelector('h3')
-    expect(heading?.textContent).toBe('CPU')
-    expect(heading?.closest('section')?.textContent).toContain('100%')
+    expect(container.querySelector('h3')?.textContent).toBe(title)
+    expect(container.querySelector('section > div')?.textContent).toContain(formatted)
+  })
+
+  it('plots only the reported peaks on the full page, without inventing average readings', async () => {
+    mocks.get.mockResolvedValue({ data: [{ timestamp_ms: 1000, peak_cpu_percent: 42, peak_memory_bytes: GIB }] })
+    await renderTab()
+    await flush()
+
+    expect(Array.from(container.querySelectorAll('h2'), (el) => el.textContent)).toEqual(['CPU peak', 'Memory peak'])
+    expect(container.querySelector('[data-testid="chart-tooltip"]')?.textContent).toContain('42.0%')
+    expect(container.textContent).not.toContain('Avg')
+    expect(container.querySelector('[aria-label="Memory unit"]')).toBeNull()
+  })
+
+  it('shows the empty state when history only contains capacity metadata', async () => {
+    mocks.get.mockResolvedValue({ data: [{ timestamp_ms: 1000, memory_total_bytes: GIB }] })
+    await renderTab()
+    await flush()
+    expect(container.textContent).toContain('No metrics available')
+    expect(container.textContent).not.toContain('Live')
   })
 
   it('distinguishes time range and unit groups and keeps each resource’s unit independent', async () => {

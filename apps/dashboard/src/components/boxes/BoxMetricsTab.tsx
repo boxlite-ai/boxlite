@@ -51,6 +51,8 @@ interface UnifiedPoint {
   memPct: number | null
   memUsed: number | null
   memTotal: number | null
+  memPeak: number | null
+  memPeakGiB: number | null
   memUsedGiB: number | null
   memTotalGiB: number | null
   diskPct: number | null
@@ -131,6 +133,7 @@ function buildUnifiedData(series: MetricSeries[]): UnifiedPoint[] {
     .map((timestamp) => {
       const memUsed = read('memory.usage', timestamp)
       const memTotal = read('memory.limit', timestamp)
+      const memPeak = read('memory.peak', timestamp)
       const diskUsed = read('filesystem.usage', timestamp)
       const diskTotal = read('filesystem.total', timestamp)
       return {
@@ -140,6 +143,8 @@ function buildUnifiedData(series: MetricSeries[]): UnifiedPoint[] {
         memPct: read('memory.utilization', timestamp),
         memUsed,
         memTotal,
+        memPeak,
+        memPeakGiB: toGiB(memPeak),
         memUsedGiB: toGiB(memUsed),
         memTotalGiB: toGiB(memTotal),
         diskPct: read('filesystem.utilization', timestamp),
@@ -188,6 +193,7 @@ function summarize(points: UnifiedPoint[]) {
     memPctCur: last('memPct'),
     memUsedCur: last('memUsed'),
     memTotalCur: last('memTotal'),
+    memPeak: peak('memPeak'),
     diskPctCur: last('diskPct'),
     diskUsedCur: last('diskUsed'),
     diskTotalCur: last('diskTotal'),
@@ -295,6 +301,25 @@ interface MetricPanel {
   rows: React.ComponentProps<typeof RichTooltip>['rows']
 }
 
+function peakPanel(key: 'cpu' | 'memory', peak: number): MetricPanel {
+  const cpu = key === 'cpu'
+  const title = cpu ? 'CPU peak' : 'Memory peak'
+  const color = COLOR[key]
+  return {
+    key,
+    title,
+    icon: cpu ? Cpu : MemoryStick,
+    color,
+    summary: (
+      <span className="font-mono text-section font-medium text-foreground">{cpu ? fmtPct(peak) : fmtGiB(peak)}</span>
+    ),
+    series: cpu ? 'cpuPeak' : 'memPeakGiB',
+    axis: cpu ? '%' : 'GiB',
+    threshold: cpu ? 80 : undefined,
+    rows: (pt) => [{ label: title, value: cpu ? fmtPct(pt.cpuPeak) : fmtGiB(pt.memPeak), color }],
+  }
+}
+
 function capacityPanel(
   key: 'memory' | 'disk',
   stats: ReturnType<typeof summarize>,
@@ -363,8 +388,17 @@ function HistoryChart({
   compact: boolean
 }) {
   const gradient = React.useId()
-  const { color, overlay, axis, capacity } = metric
+  const { color, overlay, axis, capacity, series } = metric
   const max = axis === '%' ? 100 : capacity ? Number((capacity / BYTES_TO_GIB).toFixed(2)) : 'auto'
+  const peakOnly = series === 'cpuPeak' || series === 'memPeakGiB'
+
+  function isolatedPeak({ index, cx, cy }: { index: number; cx: number; cy: number | null }) {
+    if (cy == null || points[index - 1]?.[series] != null || points[index + 1]?.[series] != null) {
+      return <React.Fragment key={index} />
+    }
+    return <circle key={index} cx={cx} cy={cy} r={3} fill={color} />
+  }
+
   return (
     <ChartContainer
       config={EMPTY_CONFIG}
@@ -401,11 +435,11 @@ function HistoryChart({
         <ChartTooltip isAnimationActive={false} content={(props) => <RichTooltip {...props} rows={metric.rows} />} />
         <Area
           type="linear"
-          dataKey={metric.series}
+          dataKey={series}
           stroke={color}
           strokeWidth={2}
           fill={`url(#${gradient})`}
-          dot={false}
+          dot={peakOnly ? isolatedPeak : false}
           activeDot={{ r: 3 }}
           connectNulls={false}
           isAnimationActive={false}
@@ -455,13 +489,12 @@ export function BoxMetricsTab({ boxId, compact = false }: { boxId: string; compa
   const stats = useMemo(() => summarize(points), [points])
   const xFmt = useCallback((ts: string) => fmtTime(ts, multiDay), [multiDay])
 
-  const hasCpu = points.some((p) => p.cpu != null)
   const hasMemory = points.some((p) => p.memPct != null || p.memUsed != null)
   const hasNetwork = points.some((p) => p.rx != null || p.tx != null)
   const hasDisk = points.some((p) => p.diskPct != null || p.diskUsed != null)
 
   const panels: MetricPanel[] = []
-  if (hasCpu)
+  if (stats.cpuCur != null)
     panels.push({
       key: 'cpu',
       title: 'CPU',
@@ -480,7 +513,9 @@ export function BoxMetricsTab({ boxId, compact = false }: { boxId: string; compa
           : []),
       ],
     })
+  else if (stats.cpuPeak != null) panels.push(peakPanel('cpu', stats.cpuPeak))
   if (hasMemory) panels.push(capacityPanel('memory', stats, memUnit, setMemUnit))
+  else if (stats.memPeak != null) panels.push(peakPanel('memory', stats.memPeak))
   if (hasNetwork)
     panels.push({
       key: 'network',
@@ -526,7 +561,7 @@ export function BoxMetricsTab({ boxId, compact = false }: { boxId: string; compa
           ))}
         </ToggleGroup>
         <div className="ml-auto flex items-center gap-3 max-sm:contents">
-          {!compact && !isLoading && !isError && points.length > 0 && (
+          {!compact && !isLoading && !isError && panels.length > 0 && (
             <span className="inline-flex items-center gap-1.5 text-meta text-muted-foreground max-sm:order-last max-sm:w-full">
               <span className="size-1.5 rounded-full bg-success" />
               Live · {granularityLabel}
@@ -557,7 +592,7 @@ export function BoxMetricsTab({ boxId, compact = false }: { boxId: string; compa
             Retry
           </Button>
         </Empty>
-      ) : !points.length ? (
+      ) : !panels.length ? (
         <Empty role="status" className="border border-solid border-border">
           <EmptyHeader>
             <EmptyMedia variant="icon">
