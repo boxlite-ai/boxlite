@@ -78,6 +78,7 @@ def preflight(ctx):
         try:
             data = request(url, token, missing=True, fields=fields, **kwargs)
         except HTTPError as error:
+            error.close()
             if error.code != 403 or name == "project":
                 raise
             denied.append(name)

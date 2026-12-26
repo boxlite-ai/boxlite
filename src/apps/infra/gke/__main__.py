@@ -67,7 +67,10 @@ if not shared_project:
         title="Runner instance inventory", permissions=["compute.instances.get", "compute.instances.list"],
         opts=options)
     member("api-inventory", inventory.name, workload_account("api"))
-api = endpoint(provider, net, "api", "api", 8443, "https", dependencies=[ns])
+# The prototype has no dispatch listener. Only opt in once an authenticated
+# dispatch endpoint is available behind the API's existing private address.
+dispatch = cfg.get_int("nativeDispatchPort") if shared_project else None
+api = endpoint(provider, net, "api", "api", 8443, "https", dependencies=[ns], dispatch=dispatch)
 envoy = endpoint(provider, net, "envoy", "envoy", 6379, "redis", dependencies=[ns])
 publish(cluster=cluster.name, namespace=namespace, api=api, envoy=envoy, **credentials)
 

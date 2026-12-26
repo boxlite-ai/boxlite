@@ -94,9 +94,15 @@ def workload_account(account):
             f"workloadIdentityPools/{project}.svc.id.goog/subject/ns/{namespace}/sa/{account}")
 
 
-def endpoint(provider, net, name, app, port, protocol, *, target=None, dependencies=()):
+def endpoint(provider, net, name, app, port, protocol, *, target=None, dependencies=(), dispatch=None):
     import pulumi_kubernetes as k8s
 
+    ports = [{"name": name, "port": port, "targetPort": target or port}]
+    if dispatch is not None:
+        if (not shared_project or name != "api" or app != "api" or type(dispatch) is not int
+                or not 1024 <= dispatch <= 65535 or dispatch in (port, 8080)):
+            raise ValueError("invalid ultra private dispatch listener")
+        ports.append({"name": "dispatch", "port": dispatch, "targetPort": dispatch})
     address = gcp.compute.Address(name, address_type="INTERNAL", region=region,
                                   subnetwork=net["subnet_id"], opts=protected,
                                   **({"name": f"{namespace}-{name}"} if shared_project else {}))
@@ -108,7 +114,7 @@ def endpoint(provider, net, name, app, port, protocol, *, target=None, dependenc
         "type": "LoadBalancer", "loadBalancerIP": address.address,
         "loadBalancerSourceRanges": [net["cidr"], net["pod_cidr"]],
         "selector": {"app": app},
-        "ports": [{"name": name, "port": port, "targetPort": target or port}],
+        "ports": ports,
     }, opts=pulumi.ResourceOptions(provider=provider, depends_on=list(dependencies)))
     fqdn = f"{name}.{env}.internal"
     gcp.dns.RecordSet(name, name=f"{fqdn}.", type="A", ttl=30,

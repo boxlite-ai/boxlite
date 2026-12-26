@@ -23,9 +23,9 @@ def name(value):
     return value
 
 
-def pages(get, path, fields):
+def pages(get, path, fields, **query):
     seen = set()
-    params = {"fields": f"kind,id,items({fields}),nextPageToken,warning"}
+    params = {"fields": f"kind,id,items({fields}),nextPageToken,warning", **query}
     while True:
         page = get(path, **params)
         if "warning" in page:
@@ -63,6 +63,34 @@ def bind_disks(get, path, hosts):
             seen.add(key)
             numeric.append(key)
         host["disk_ids"] = numeric
+
+
+def bind_runtime(get, path, hosts):
+    """Only request metadata for the already selected Runners, in bounded URL batches."""
+    fields = "id,name,zone,labels,metadata(items(key,value))"
+    for offset in range(0, len(hosts), 50):
+        group = {h["name"]: h for h in hosts[offset:offset + 50]}
+        selector = " OR ".join(f'(name = "{name}")' for name in group)
+        seen = {}
+        for vm in pages(get, path, fields, filter=selector):
+            host = group.get(vm["name"])
+            if not host:
+                continue
+            labels = vm.get("labels", {})
+            require(vm["id"] == host["id"] and vm["zone"].endswith(
+                        f'/projects/{host["project"]}/zones/{host["zone"]}')
+                    and all(labels.get(key) == value for key, value in host["labels"].items())
+                    and ("channel" not in host or labels.get("boxlite-channel") == host["channel"]),
+                    f"Changed Runner identity on {host['id']}")
+            # Never copy other metadata (including startup scripts) into release state.
+            pins = [item.get("value") for item in vm.get("metadata", {}).get("items", [])
+                    if item["key"] == "boxlite-native-sha256"]
+            require(seen.setdefault(host["name"], pins) == pins, "Changing native runtime identity")
+            if pins:
+                require(len(pins) == 1 and isinstance(pins[0], str) and re.fullmatch("[0-9a-f]{64}", pins[0]),
+                        f"Invalid native runtime identity for {host['id']}")
+                host["native_sha256"] = pins[0]
+        require(seen.keys() == group.keys(), "Incomplete runtime metadata inventory")
 
 
 def discover(get, project, region, env, *, fixed=True):
@@ -120,6 +148,7 @@ def discover(get, project, region, env, *, fixed=True):
             selected[vm_id] = record
             local.append(record)
         bind_disks(get, f"compute/v1/projects/{project}/zones/{zone}/disks", local)
+        bind_runtime(get, path, local)
     return dict(sorted(selected.items(), key=lambda item: (item[1]["zone"], int(item[0]))))
 
 

@@ -75,6 +75,7 @@ def _runner(req, client, tmp, directory):
         if action == "mock-smoke":
             facts["host"], _ = smoke.inspect_host(client, opts, old["runner_next"])
             return facts
+        rollout.check_native_pair(old["runner_next"], manifest["runner_next"])
         path = directory / client.release_id / "rollout.json"
         if action in ("rollback", "abort"):
             record = state.read(path)
@@ -91,6 +92,7 @@ def _runner(req, client, tmp, directory):
                                  rollout.rollout_target(manifest, req["sha256"]))
         facts["policy"] = rollout.options(rollout.rollout_options(state.read(regions.MSTAGE), client.env), mock=mock)
     facts["hosts"] = client.discover()
+    rollout.check_native_hosts(facts["hosts"], manifest["runner_next"])
     if action == "bind" and facts["hosts"]:
         raise ValueError("unexpected Runner VM during first binding")
     return facts

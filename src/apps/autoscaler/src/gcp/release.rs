@@ -24,6 +24,54 @@ struct Artifact {
     template_version: String,
     system_image: Image,
     data_image: Image,
+    // Missing on pre-native releases. Explicit null or a partial set of pins
+    // cannot silently select the older bootstrap protocol.
+    #[serde(default, deserialize_with = "pin")]
+    native_sha256: Option<String>,
+    #[serde(default, deserialize_with = "pin")]
+    build_sha256: Option<String>,
+    #[serde(default, deserialize_with = "pin")]
+    image_digest: Option<String>,
+}
+
+fn pin<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+impl Artifact {
+    fn native(&self, c: &Config) -> Result<Option<Native>> {
+        match (&self.native_sha256, &self.build_sha256, &self.image_digest) {
+            (None, None, None) => Ok(None),
+            (Some(runtime), Some(build), Some(image))
+                if !c.is_mock_pool()
+                    && hex(runtime, 64)
+                    && hex(build, 64)
+                    && image.strip_prefix("sha256:").is_some_and(|s| hex(s, 64)) =>
+            {
+                Ok(Some(Native {
+                    runtime: runtime.clone(),
+                    image: image.clone(),
+                }))
+            }
+            _ => Err("invalid or incomplete native Runner release".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct Native {
+    pub runtime: String,
+    pub image: String,
+}
+
+impl Native {
+    fn metadata<'a>(&'a self, c: &'a Config) -> [(&'static str, &'a str); 3] {
+        [
+            ("boxlite-native-sha256", &self.runtime),
+            ("boxlite-image-digest", &self.image),
+            ("boxlite-environment", &c.environment),
+        ]
+    }
 }
 
 #[derive(Debug)]
@@ -52,6 +100,8 @@ pub struct Batch {
     pub tag: String,
     pub manifest_sha256: String,
     pub binary_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) native: Option<Native>,
     pub system_image: Image,
     pub data_image: Image,
     pub body: Value,
@@ -236,8 +286,17 @@ fn properties(c: &Config, p: &Value, a: &Artifact) -> Result<Value> {
         {
             return Err("sensitive template metadata cannot be frozen in a plan".into());
         }
-        if !keys.insert(key.to_owned())
-            || matches!(key, "boxlite-api" | "boxlite-envoy" | "boxlite-otlp")
+        if !keys.insert(lower.clone())
+            || matches!(
+                lower.as_str(),
+                "boxlite-api"
+                    | "boxlite-envoy"
+                    | "boxlite-otlp"
+                    | "boxlite-environment"
+                    | "boxlite-image-digest"
+            )
+            || lower.starts_with("boxlite-native-")
+            || lower.starts_with("boxlite-mock-")
         {
             return Err("duplicate or prebound Runner endpoint".into());
         }
@@ -258,9 +317,11 @@ fn properties(c: &Config, p: &Value, a: &Artifact) -> Result<Value> {
             ("boxlite-mock-archive", a.package_sha256.as_str()),
             ("boxlite-mock-binary", a.binary_digest.as_str()),
         ] {
-            if keys.contains(key) {
-                return Err("prebound mock payload".into());
-            }
+            items.push(json!({"key":key,"value":value}));
+        }
+    }
+    if let Some(native) = a.native(c)? {
+        for (key, value) in native.metadata(c) {
             items.push(json!({"key":key,"value":value}));
         }
     }
@@ -273,8 +334,11 @@ fn properties(c: &Config, p: &Value, a: &Artifact) -> Result<Value> {
     for (i, disk) in disks.iter_mut().enumerate() {
         let boot = i == 0;
         // GCE can omit false in a template GET. Our replacement array must
-        // explicitly retain the mock data disk, regardless of API defaults.
-        if !boot && c.is_mock_pool() && disk.get("autoDelete").is_none() {
+        // explicitly retain the data disk, regardless of API defaults.
+        if !boot
+            && (c.is_mock_pool() || a.native_sha256.is_some())
+            && disk.get("autoDelete").is_none()
+        {
             disk["autoDelete"] = json!(false);
         }
         if disk["boot"].as_bool().unwrap_or(false) != boot
@@ -360,6 +424,7 @@ impl Release {
             tag: self.tag.clone(),
             manifest_sha256: self.manifest_sha256.clone(),
             binary_digest: self.artifact.binary_digest.clone(),
+            native: self.artifact.native(c)?,
             system_image: self.artifact.system_image.clone(),
             data_image: self.artifact.data_image.clone(),
             body,
@@ -419,6 +484,45 @@ impl Release {
 }
 
 impl Batch {
+    pub(crate) fn matches_registration(
+        &self,
+        info: &cp_contracts::redis::native::RunnerInfo,
+    ) -> bool {
+        info.matches_binary(&self.binary_digest)
+            && self
+                .native
+                .as_ref()
+                .is_none_or(|n| info.image_digest == n.image)
+    }
+
+    pub(super) fn check_native(&self, c: &Config) -> Result<()> {
+        let items = array(&self.body["instanceProperties"]["metadata"]["items"])?;
+        let Some(n) = &self.native else {
+            if items
+                .iter()
+                .any(|item| item["key"] == "boxlite-native-sha256")
+            {
+                return Err("missing frozen native Runner identity".into());
+            }
+            return Ok(());
+        };
+        if c.is_mock_pool()
+            || !hex(&n.runtime, 64)
+            || !n.image.strip_prefix("sha256:").is_some_and(|s| hex(s, 64))
+        {
+            return Err("invalid frozen native Runner identity".into());
+        }
+        for (key, value) in n.metadata(c) {
+            let mut matches = items.iter().filter(|item| item["key"] == key);
+            if !matches.next().is_some_and(|item| item["value"] == value)
+                || matches.next().is_some()
+            {
+                return Err("native Runner metadata changed after planning".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn zones(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.candidate.zone.as_str())
             .chain(self.fallback_zones.iter().map(String::as_str))

@@ -1,0 +1,224 @@
+"""Native Runner launch checks with private metadata fixtures and a real SQLite journal."""
+from contextlib import closing
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from release import native_image
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location("native_boot", ROOT / "deploy/runner-image/native_boot.py")
+boot = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(boot)
+
+
+def profile():
+    return dict(api_port=50052, listen_port=50051, audience="https://api.{environment}.internal/runner",
+                capabilities=["isolation"], queue=1024, reserved_cpu_milli=500, reserved_mem_mib=512,
+                results=dict(items=4096, bytes=67108864, age_seconds=120),
+                events=dict(items=8192, bytes=67108864, age_seconds=120))
+
+
+class NativeBoot(TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(TemporaryDirectory()))
+        self.data = self.work / "data"
+        self.data.mkdir()
+        (self.data / "lost+found").mkdir()
+        self.enterContext(patch.multiple(boot, ROOT=self.work, ROOT_UID=os.geteuid(), DATA=self.data,
+                                         RUN=self.work / "run", BOOT_BINDING=self.work / "binding"))
+        self.attrs = {
+            "instance/id": "123",
+            "instance/name": "ultra-next-test-0001",
+            "project/project-id": "example-ultra",
+            "instance/zone": "projects/7/zones/us-east5-a",
+            "instance/service-accounts/default/email": "ultra-runner@example-ultra.iam.gserviceaccount.com",
+            "instance/network-interfaces/0/ip": "10.0.0.8",
+            "instance/attributes/boxlite-api": "https://api.ultra.internal:8443",
+            "instance/attributes/boxlite-envoy": "redis://envoy.ultra.internal:6379",
+            "instance/attributes/boxlite-otlp": "http://otel.ultra.internal:4318",
+            "instance/attributes/boxlite-environment": "ultra",
+            "instance/attributes/boxlite-image-digest": "sha256:" + "4" * 64,
+            "instance/attributes/boxlite-native-sha256": "1" * 64,
+        }
+        self.identity = ("instance/service-accounts/default/identity?"
+                         "audience=https%3A%2F%2Fapi.ultra.internal%2Frunner&format=full")
+        self.attrs[self.identity] = "test.first.proof"
+
+    def launch_mocks(self):
+        self.enterContext(patch.object(boot, "check_host"))
+        self.enterContext(patch.object(boot, "mount_data"))
+        self.enterContext(patch.object(boot, "capacity",
+                                       return_value=dict(cpu_milli=4000, mem_mib=8192, disk_bytes=8 << 30)))
+        self.enterContext(patch.object(boot, "reachable", side_effect=lambda host, port: f"10.0.0.9:{port}"))
+        self.resize = self.enterContext(patch.object(boot.subprocess, "run"))
+        self.verify = self.enterContext(patch.object(boot, "verify_runtime", return_value=profile()))
+
+    def journal(self, identity, disk):
+        (self.data / "runner.disk").write_text(disk)
+        with closing(sqlite3.connect(self.data / "runner.sqlite")) as conn:
+            conn.executescript((ROOT / "runner/src/next/store/schema.sql").read_text())
+            conn.execute("INSERT INTO host_meta(id, schema_version, runner_id, stream_epoch, created_at_ms)"
+                         " VALUES(1,3,?,1,1)", [identity])
+            conn.commit()
+
+    def test_boot_and_restart_keep_identity_refresh_proof_and_preserve_journal(self):
+        self.launch_mocks()
+        boot.configure(self.attrs.__getitem__)
+        self.verify.assert_called_once_with("1" * 64)
+        self.resize.assert_called_once_with(["resize2fs", str(boot.DEVICE)], check=True)
+        settings = boot.RUN / "runner.json"
+        config = json.loads(settings.read_bytes())
+        self.assertEqual(config["runner_id"], "ca7a3981-7e62-822a-ad1c-2402a311ab26")
+        self.assertEqual(config["api"], "10.0.0.9:50052")
+        self.assertEqual(config["listen"], "10.0.0.8:50051")
+        self.assertEqual(config["cpu_milli"], 4000)
+        self.assertEqual(config["data_dir"], str(self.data))
+        self.assertEqual(bytes(config["identity_proof"]).decode(), self.attrs[self.identity])
+        env = boot.RUN / "runner.env"
+        self.assertIn("RUNNER_REDIS_URL=redis://envoy.ultra.internal:6379\n", env.read_text())
+        self.assertNotIn("proof", env.read_text())
+        self.assertNotIn("proof", boot.BOOT_BINDING.read_text())
+        self.assertEqual(boot.RUN.stat().st_mode & 0o777, 0o700)
+        for path in (settings, env, boot.BOOT_BINDING, self.data / ".native-binding"):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.journal(config["runner_id"], config["disk_identity"])
+        before = (self.data / "runner.sqlite").read_bytes()
+        self.attrs[self.identity] = "test.second.proof"
+        boot.configure(self.attrs.__getitem__)
+        config["identity_proof"] = list(b"test.second.proof")
+        self.assertEqual(config, json.loads(settings.read_bytes()))
+        self.assertEqual(before, (self.data / "runner.sqlite").read_bytes())
+
+    def test_mismatched_identity_stale_or_missing_state_never_reinitializes(self):
+        self.launch_mocks()
+        disk = boot.bind_disk("existing")
+        self.journal("existing", disk)
+        with self.assertRaisesRegex(ValueError, "wrong Runner volume"):
+            boot.configure(self.attrs.__getitem__)
+        self.resize.assert_not_called()
+        with closing(sqlite3.connect(self.data / "runner.sqlite")) as conn:
+            conn.execute("UPDATE host_meta SET schema_version=2")
+            conn.commit()
+        with self.assertRaisesRegex(ValueError, "journal owner or schema"):
+            boot.inspect_disk("existing")
+        for path in (self.data / "runner.sqlite", boot.BOOT_BINDING):
+            path.unlink()
+            with self.assertRaises(ValueError):
+                boot.inspect_disk("existing")
+        self.assertEqual((self.data / "runner.disk").read_text(), disk)
+
+    def test_replaced_volume_and_interrupted_first_boot_block_registration(self):
+        boot.bind_disk("existing")
+        with self.assertRaisesRegex(ValueError, "incomplete Runner"):
+            boot.inspect_disk("existing")
+        (self.data / ".native-binding").unlink()
+        with self.assertRaises(ValueError):
+            boot.inspect_disk("existing")
+        with patch.object(Path, "is_block_device", return_value=True), \
+             patch.object(Path, "is_mount", return_value=True), \
+             patch.object(boot.subprocess, "check_output", return_value="/dev/wrong ext4"), \
+             patch.object(os.path, "samefile", return_value=False):
+            with self.assertRaisesRegex(ValueError, "wrong Runner volume"):
+                boot.mount_data()
+
+    def test_wrong_environment_identity_network_and_proof_fail_closed(self):
+        self.launch_mocks()
+        for key, value in [("instance/attributes/boxlite-environment", "stage"),
+                           ("instance/attributes/boxlite-envoy", "redis://envoy.stage.internal:6379"),
+                           ("instance/attributes/boxlite-otlp", "http://otel.ultra.internal:4318\nX=Y"),
+                           ("instance/attributes/boxlite-api", "https://api.ultra.internal:50052"),
+                           ("instance/service-accounts/default/email", "other"),
+                           ("instance/network-interfaces/0/ip", "127.0.0.1"),
+                           ("instance/id", "0123"), (self.identity, "no-proof")]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                boot.configure({**self.attrs, key: value}.__getitem__)
+            self.assertFalse(boot.BOOT_BINDING.exists())
+            self.assertFalse(boot.RUN.exists())
+
+    def test_runtime_uses_builder_manifest_and_validates_every_file(self):
+        files = {name: hashlib.sha256(name.encode()).hexdigest() for name in native_image.INPUTS}
+        raw = native_image.manifest(dict(native=dict(files, profile=profile()), runtime="v1", base_raw_sha256="d"*64))
+        (self.work / "native.json").write_bytes(raw)
+        targets = {}
+        for name, dest in native_image.INPUTS.items():
+            targets[dest] = name.encode()
+        for dest, src in native_image.SCRIPTS.items():
+            targets[dest] = src.read_bytes()
+        for dest, payload in targets.items():
+            path = self.work / dest[1:]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+            path.chmod(0o755)
+        with patch.object(boot, "Path", side_effect=lambda p: self.work / p[1:]):
+            self.assertEqual(boot.verify_runtime(hashlib.sha256(raw).hexdigest()), profile())
+            with self.assertRaisesRegex(ValueError, "wrong native image"):
+                boot.verify_runtime("2" * 64)
+            for dest, payload in targets.items():
+                path = self.work / dest[1:]
+                path.write_bytes(b"corrupt")
+                with self.subTest(path=dest), self.assertRaisesRegex(ValueError, "checksum"):
+                    boot.verify_runtime()
+                path.write_bytes(payload)
+        unit = native_image.SCRIPTS[boot.UNIT].read_text()
+        self.assertIn("ExecStartPre=/usr/bin/python3 -I /opt/boxlite/bin/native_boot.py", unit)
+        self.assertIn("ExecStart=/opt/boxlite/bin/runner-next /run/boxlite/runner.json", unit)
+        self.assertIn("KillMode=process", unit)
+
+    def test_host_requires_kvm_and_controller_evidence(self):
+        with patch.object(boot.platform, "machine", return_value="x86_64"), \
+             patch.object(boot.platform, "system", return_value="Linux"), \
+             patch("builtins.open", return_value=io.BytesIO()), \
+             patch.object(boot, "CGROUP", self.work), patch.object(boot.fcntl, "ioctl", return_value=8):
+            with self.assertRaisesRegex(ValueError, "KVM API"):
+                boot.check_host()
+            (self.work / "cgroup.controllers").write_text("memory pids")
+            with patch("builtins.open", return_value=io.BytesIO()), patch.object(boot.fcntl, "ioctl", return_value=12):
+                with self.assertRaisesRegex(ValueError, "cgroup v2"):
+                    boot.check_host()
+
+    def test_host_capacity_tracks_online_cores_memory_and_resized_filesystem(self):
+        counters = {"/proc/stat": "cpu  1 2\ncpu0 1\ncpu2 2\nintr 3\n",
+                    "/proc/meminfo": "MemTotal:       4194304 kB\nMemFree: 1 kB\n"}
+        with patch.object(Path, "read_text", autospec=True, side_effect=lambda path: counters[str(path)]), \
+             patch.object(os, "statvfs", return_value=Mock(f_frsize=4096, f_blocks=4096)) as usage:
+            self.assertEqual(boot.capacity(), dict(cpu_milli=2000, mem_mib=4096, disk_bytes=1 << 24))
+            usage.return_value.f_blocks *= 2
+            self.assertEqual(boot.capacity()["disk_bytes"], 1 << 25)
+            counters["/proc/meminfo"] = ""
+            with self.assertRaisesRegex(ValueError, "capacity"):
+                boot.capacity()
+
+    def test_invalid_profiles_fail_without_saving_secrets(self):
+        for option in (dict(api_port=0), dict(api_port=1023), dict(api_port=8080), dict(api_port=8443),
+                       dict(listen_port=65536), dict(queue=True),
+                       dict(events={}), dict(results=dict(items=0, bytes=1, age_seconds=1)),
+                       dict(capabilities=["x", "x"]), dict(reserved_mem_mib=-1),
+                       dict(audience="https://api.ultra.internal/runner"), dict(identity_proof=[])):
+            with self.subTest(option=option), self.assertRaises(ValueError):
+                boot.validate_profile({**profile(), **option})
+
+    def test_metadata_and_dns_reject_redirection_and_mixed_address_sets(self):
+        self.assertIsNone(boot.NoRedirect().redirect_request(None))
+        for flavor, data in [("other", b"abc"), ("Google", b"x" * 16385)]:
+            response = io.BytesIO(data)
+            response.status = 200
+            response.headers = {"Metadata-Flavor": flavor}
+            opener = Mock()
+            opener.open.return_value = response
+            with patch.object(boot, "build_opener", return_value=opener), self.assertRaises(ValueError):
+                boot.metadata("instance/id")
+        for other in ("127.0.0.1", "192.0.2.20", "10.0.0.4"):
+            records = [(None, None, None, None, (addr, 80)) for addr in ("10.0.0.5", other)]
+            with patch.object(boot.socket, "getaddrinfo", return_value=records), \
+                 patch.object(boot.socket, "create_connection") as connect, self.assertRaises(ValueError):
+                boot.reachable("api.ultra.internal", 80)
+            connect.assert_not_called()

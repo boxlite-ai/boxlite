@@ -174,7 +174,7 @@ impl Controller {
             .filter(|v| {
                 lookup.get(v.id.as_str()).is_some_and(|(i, s, l)| {
                     i.zone == v.zone
-                        && i.matches_binary(&b.binary_digest)
+                        && b.matches_registration(i)
                         && i.can_create(s, l, obs.at)
                         && s.accepting_start
                 })

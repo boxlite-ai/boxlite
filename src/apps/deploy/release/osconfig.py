@@ -13,7 +13,21 @@ def assignment_id(release, key, env=None):
     return prefix + hashlib.sha256(json.dumps([release, key]).encode()).hexdigest()[:28]
 
 
-def policy(artifact, groups, seconds):
+def native_args(pin, groups, stopped):
+    """Bind a delayed OS Config assignment to the exact stopped journal incarnations."""
+    require(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin)
+            and stopped and set(stopped) == {g["labels"]["boxlite-host"] for g in groups},
+            "Invalid native runtime or stop evidence")
+    sources = {host["binary_digest"] for host in stopped.values()}
+    require(len(sources) == 1 and re.fullmatch("sha256:[0-9a-f]{64}", next(iter(sources))),
+            "Unexpected native source versions")
+    fields = ("runner_id", "runner_process_id", "boot_seq", "control_rev")
+    tokens = [hashlib.sha256(json.dumps([record[k] for k in fields]).encode()).hexdigest()
+              for record in stopped.values()]
+    return f"{pin} {sources.pop()} {','.join(sorted(tokens))}"
+
+
+def policy(artifact, groups, seconds, *, stopped=None):
     digest = artifact["binary_digest"]
     package = artifact["package_uri"]
     checksum = artifact["package_sha256"]
@@ -26,7 +40,15 @@ def policy(artifact, groups, seconds):
     check = ("pid=$(systemctl show -p MainPID --value runner-next.service) && "
              'test "$pid" -gt 0 && systemctl is-active --quiet runner-next.service && '
              f'echo "{digest[7:]}  /proc/$pid/exe" | sha256sum -c - && exit 100\nexit 101')
-    enforce = f"/opt/boxlite/bin/install-runner-next {package} {checksum} {digest} && exit 100\nexit 1"
+    command = f"/opt/boxlite/bin/install-runner-next {package} {checksum} {digest}"
+    if "native_sha256" in artifact:
+        pin = artifact["native_sha256"]
+        command += " " + native_args(pin, groups, stopped)
+        check = (f'echo "{pin}  /opt/boxlite/native.json" | sha256sum -c - && '
+                 "python3 -I /opt/boxlite/bin/native_boot.py --verify-runtime || exit 1\n"
+                 f'echo "{digest[7:]}  /opt/boxlite/bin/runner-next" | sha256sum -c - || exit 101\n'
+                 + check)
+    enforce = f"{command} && exit 100\nexit 1"
     resource = {"id": "runner-next", "exec": {
         "validate": {"interpreter": "SHELL", "script": check},
         "enforce": {"interpreter": "SHELL", "script": enforce}}}

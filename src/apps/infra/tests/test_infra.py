@@ -65,7 +65,14 @@ class Infra(TestCase):
             with self.subTest(env=env, module=module), patch.dict(os.environ, environment(env)):
                 self.check_stack(env, module)
 
-    def check_stack(self, env, module):
+    def test_native_dispatch_uses_only_the_existing_private_api(self):
+        with patch.dict(os.environ, environment("ultra")):
+            self.check_stack("ultra", "gke", dispatch=50052)
+            for port in (0, 8443, 8080, 65536, True):
+                with self.subTest(port=port), self.assertRaisesRegex(ValueError, "dispatch listener"):
+                    self.check_stack("ultra", "gke", dispatch=port)
+
+    def check_stack(self, env, module, dispatch=None):
         folder = run.ROOT / module
         self.assertIn(f"name: cp-{module}\n", (folder / "Pulumi.yaml").read_text())
         values = dict(line.strip()[3:].split(": ", 1)
@@ -76,6 +83,7 @@ class Infra(TestCase):
         p.get_project.return_value = "cp-" + module
         settings = p.Config.return_value
         settings.require.side_effect = values.__getitem__
+        settings.get_int.side_effect = lambda key: dispatch if key == "nativeDispatchPort" else None
         settings.require_int.side_effect = lambda key: int(values[key])
         settings.require_bool.side_effect = lambda key: values[key] == "true"
         modules = {"pulumi": p, "pulumi_gcp": gcp, "pulumi_kubernetes": k,
@@ -104,6 +112,14 @@ class Infra(TestCase):
             self.assertEqual(gcp.compute.Network.call_args.kwargs["name"], prefix)
             self.assertEqual(gcp.compute.Subnetwork.call_args_list[0].kwargs["name"], prefix)
         if module == "gke":
+            services = {call.args[0]: call.kwargs for call in k.core.v1.Service.call_args_list}
+            ports = [{"name": "api", "port": 8443, "targetPort": 8443}]
+            if dispatch is not None:
+                ports.append({"name": "dispatch", "port": dispatch, "targetPort": dispatch})
+            self.assertEqual(services["api"]["spec"]["ports"], ports)
+            self.assertEqual(services["api"]["metadata"]["annotations"]["networking.gke.io/load-balancer-type"],
+                             "Internal")
+            self.assertEqual(len(services["envoy"]["spec"]["ports"]), 1)
             cluster = gcp.container.Cluster.call_args.kwargs
             if env == "ultra":
                 self.assertIn("master_authorized_networks_config", cluster)

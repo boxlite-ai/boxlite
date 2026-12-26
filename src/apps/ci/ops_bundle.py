@@ -24,6 +24,7 @@ PATTERNS = (
     "deploy/observability/hyperdx.json", "infra/*.py", "infra/*/*.py", "infra/*/Pulumi*.yaml",
     "infra/requirements.txt", "migrations/*.sql",
     "deploy/runner-image/runner-next.service", "deploy/runner-image/runner-metadata",
+    "deploy/runner-image/native-runner.service", "deploy/runner-image/native_boot.py",
     "deploy/runner-image/mock-runner-env", "deploy/runner-image/ultra-first-boot",
     "deploy/scripts/install-runner-next",
 )

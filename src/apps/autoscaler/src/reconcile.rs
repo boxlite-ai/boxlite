@@ -73,6 +73,7 @@ fn bounds(rt: &Runtime) -> (u32, u32) {
 struct Frozen {
     candidate: crate::gcp::Candidate,
     project: String,
+    image_digest: Option<String>,
     count: u32,
 }
 
@@ -129,24 +130,32 @@ async fn load_history(
             .get(spec.plan_id.as_str())
             .ok_or("unexpected history")?;
         let project = spec.project.clone();
+        let image_digest = spec.native.as_ref().map(|n| n.image.clone());
         let candidate = spec.placed(&rt.settings.gcp, zone)?;
         frozen.insert(
             p.spec.plan_id,
             Frozen {
                 candidate,
                 project,
+                image_digest,
                 count,
             },
         );
     }
     let mut counts = HashMap::<&str, u32>::new();
+    let registered = obs.index();
     for vm in &obs.machines {
         let count = counts.entry(&vm.plan_id).or_default();
         *count = count.checked_add(1).ok_or("instance count overflow")?;
-        frozen
-            .get(&vm.plan_id)
-            .ok_or("unrecognized VM plan")?
-            .check(vm, *count)?;
+        let original = frozen.get(&vm.plan_id).ok_or("unrecognized VM plan")?;
+        original.check(vm, *count)?;
+        // Online upgrades replace the program, never the original boot image.
+        if let (Some(image), Some(sample)) =
+            (&original.image_digest, registered.get(vm.id.as_str()))
+            && sample.0.image_digest != *image
+        {
+            return Err("Runner boot image differs from create plan".into());
+        }
     }
     Ok(())
 }
@@ -243,7 +252,7 @@ impl Controller {
                 known.insert(vm.id.as_str());
                 visible += 1;
                 if let Some((i, s, l)) = idx.get(vm.id.as_str()).copied()
-                    && i.matches_binary(&b.binary_digest)
+                    && b.matches_registration(i)
                     && i.can_create(s, l, obs.at)
                     && s.accepting_start
                 {

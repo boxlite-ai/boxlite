@@ -2,8 +2,17 @@
 # Called by the OS Config agent under its root-only installation policy.
 set -euo pipefail
 umask 077
-[[ $# == 3 && $1 =~ ^gs://[a-z0-9.-]+/[a-zA-Z0-9_./-]+$ && $1 != *'..'* ]]
+[[ $# == 3 || $# == 6 ]]
+[[ $1 =~ ^gs://[a-z0-9.-]+/[a-zA-Z0-9_./-]+$ && $1 != *'..'* ]]
 [[ $2 =~ ^[0-9a-f]{64}$ && $3 =~ ^sha256:[0-9a-f]{64}$ ]]
+native=/opt/boxlite/native.json
+if [[ $# == 6 ]]; then
+  [[ -f $native && ! -e /opt/boxlite/bin/mock-runner-env ]]
+  [[ $4 =~ ^[0-9a-f]{64}$ && $5 =~ ^sha256:[0-9a-f]{64}$ && $5 != "$3" ]]
+  [[ $6 =~ ^[0-9a-f]{64}(,[0-9a-f]{64})*$ ]]
+else
+  [[ ! -e $native && ! -e /opt/boxlite/bin/native_boot.py ]]
+fi
 if [[ -x /opt/boxlite/bin/mock-runner-env ]]; then
   [[ $1 =~ ^gs://ultra-mock-[a-z0-9-]+/releases/mock-[a-z0-9.-]+/runner-next\.tar\.gz$ ]]
 else
@@ -12,6 +21,39 @@ fi
 path=/opt/boxlite/bin/runner-next
 exec 9>/run/lock/boxlite-runner-next.lock
 flock -w 60 9
+
+running() {
+  local pid
+  pid=$(systemctl show -p MainPID --value runner-next.service) &&
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && systemctl is-active --quiet runner-next.service &&
+    echo "${1#sha256:}  /proc/$pid/exe" | sha256sum -c -
+}
+
+verify_source() {
+  echo "$1  $native" | sha256sum -c -
+  python3 -I /opt/boxlite/bin/native_boot.py --verify-runtime
+  running "$2"
+  # Read the live WAL. An immutable SQLite connection would miss a later
+  # cancellation, restart or retirement of the original stop.
+  python3 -I - "$3" <<'PY'
+import hashlib
+import json
+import sqlite3
+import sys
+
+db = sqlite3.connect("file:/var/lib/boxlite/runner.sqlite?mode=ro", uri=True)
+row = db.execute("""SELECT runner_id,runner_process_id,boot_seq,control_version
+                    FROM host_meta WHERE id=1 AND schema_version=3
+                    AND draining=1 AND retiring=0""").fetchone()
+if not row or hashlib.sha256(json.dumps(list(map(str, row))).encode()).hexdigest() not in sys.argv[1].split(","):
+    sys.exit("Native Runner stop changed or incompatible journal")
+PY
+}
+
+if [[ $# == 6 ]]; then
+  verify_source "$4" "$5" "$6"
+  echo "${5#sha256:}  $path" | sha256sum -c -
+fi
 work=$(mktemp -d /opt/boxlite/bin/.install.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 token=$(curl -fsS --max-time 10 -H "Metadata-Flavor: Google" \
@@ -24,17 +66,24 @@ tar -xOzf "$work/package" runner-next > "$work/runner-next"
 echo "${3#sha256:}  $work/runner-next" | sha256sum -c -
 chmod 755 "$work/runner-next"
 cp -p "$path" "$work/previous"
+if [[ $# == 6 ]]; then
+  echo "${5#sha256:}  $work/previous" | sha256sum -c -
+  verify_source "$4" "$5" "$6"
+fi
 mv -f "$work/previous" "$path.previous"
 mv -f "$work/runner-next" "$path"
 if systemctl restart runner-next.service; then
   for ((i=0; i<30; i++)); do
-    if pid=$(systemctl show -p MainPID --value runner-next.service) \
-      && [[ $pid =~ ^[1-9][0-9]*$ ]] && systemctl is-active --quiet runner-next.service \
-      && echo "${3#sha256:}  /proc/$pid/exe" | sha256sum -c -; then
+    if running "$3"; then
       exit 0
     fi
     sleep 1
   done
+fi
+if [[ $# == 6 ]]; then
+  # An unknown restart is not authority to replace a running program.
+  systemctl is-failed --quiet runner-next.service
+  echo "${5#sha256:}  $path.previous" | sha256sum -c -
 fi
 cp -p "$path.previous" "$work/restore"
 mv -f "$work/restore" "$path"

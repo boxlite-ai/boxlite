@@ -1,5 +1,6 @@
 """Build the upgrade bundle and GCE system image from one executable."""
 import gzip
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -7,6 +8,7 @@ import subprocess
 import tarfile
 import tempfile
 
+from release import native_image
 from release.candidate import APPS, HASH, ULTRA_PROJECT, digest, match
 
 SOURCE = APPS / "deploy/runner-image"
@@ -22,7 +24,6 @@ def package(binary, archive):
 
 
 def verify(archive, installed):
-    import hashlib
     with tarfile.open(archive, "r:gz") as tar:
         members = tar.getmembers()
         if (len(members) != 1 or members[0].name != "runner-next" or not members[0].isfile()
@@ -38,7 +39,14 @@ def verify(archive, installed):
 
 
 def execute(*args, **kwargs):
-    return subprocess.run(args, check=True, timeout=3600, text=True, **kwargs)
+    if args[0] not in ("gcloud", "docker"):
+        return subprocess.run(args, check=True, timeout=3600, text=True, **kwargs)
+    # The CLI echoes registry, project and bucket identifiers, even on success.
+    kwargs.setdefault("stdout", subprocess.DEVNULL)
+    try:
+        return subprocess.run(args, check=True, timeout=3600, text=True, stderr=subprocess.DEVNULL, **kwargs)
+    except subprocess.SubprocessError:
+        raise RuntimeError(f"{args[0]} artifact operation failed, verify private build state") from None
 
 
 def upload(path, uri):
@@ -57,32 +65,14 @@ def publish_disk(raw, project, name, prefix):
     return {"path": f"projects/{project}/global/images/{name}", "id": identifier}
 
 
-def build(binary, folder, spec, tag, sha):
-    project = match("[a-z0-9-]+", spec["image_project"])
-    prefix = "gs://" + match("[a-z0-9.-]+", spec["bucket"]) + "/releases/" + tag
-    mock = "mock_tag" in spec
-    disk_prefix = "ultra-mock-" if mock else "ultra-" if spec["bucket"].startswith("ultra-") else ""
-    # A tag can select a different compiled mock version at the same commit.
-    suffix = digest(binary)[:20] if disk_prefix else sha[:20]
-    base = Path(os.environ["CP_BASE_RAW"])
-    if digest(base) != match(HASH, spec["base_raw_sha256"]):
-        raise ValueError("untrusted base disk")
-    archive = folder / "runner-next.tar.gz"
-    package(binary, archive)
-    with tempfile.TemporaryDirectory(dir=folder) as work:
-        raw = Path(work) / "disk.raw"
-        shutil.copyfile(base, raw)
-        # guestfish only sees fixed relative input paths and fixed guest paths.
-        shutil.copyfile(binary, raw.parent / "runner-next")
-        for name in ("runner-next.service", "runner-metadata"):
-            shutil.copyfile(SOURCE / name, raw.parent / name)
-        if mock:
-            if project != match(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", ULTRA_PROJECT):
-                raise ValueError("unexpected mock image project")
-            (raw.parent / "ultra-project").write_text(project)
-            shutil.copyfile(SOURCE / "mock-runner-env", raw.parent / "mock-runner-env")
-        shutil.copyfile(SOURCE.parent / "scripts/install-runner-next", raw.parent / "install-runner-next")
-        execute("guestfish", "--rw", "-a", "disk.raw", "-i", cwd=work, input="""mkdir-p /opt/boxlite/bin
+def install_mock(work, project):
+    if project != match(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", ULTRA_PROJECT):
+        raise ValueError("unexpected mock image project")
+    (work / "ultra-project").write_text(project)
+    for name in ("runner-next.service", "runner-metadata", "mock-runner-env"):
+        shutil.copyfile(SOURCE / name, work / name)
+    shutil.copyfile(SOURCE.parent / "scripts/install-runner-next", work / "install-runner-next")
+    execute("guestfish", "--rw", "-a", "disk.raw", "-i", cwd=work, input="""mkdir-p /opt/boxlite/bin
 mkdir-p /var/lib/boxlite
 mkdir-p /etc/systemd/system/multi-user.target.wants
 upload runner-next /opt/boxlite/bin/runner-next
@@ -93,13 +83,45 @@ chmod 0755 /opt/boxlite/bin/runner-metadata
 chmod 0755 /opt/boxlite/bin/install-runner-next
 upload runner-next.service /etc/systemd/system/runner-next.service
 ln-sf /etc/systemd/system/runner-next.service /etc/systemd/system/multi-user.target.wants/runner-next.service
-""" + ("""upload ultra-project /opt/boxlite/ultra-project
+upload ultra-project /opt/boxlite/ultra-project
 upload mock-runner-env /opt/boxlite/bin/mock-runner-env
 chmod 0755 /opt/boxlite/bin/mock-runner-env
-""" if mock else "") + "sync\n")
+sync
+""")
+
+
+def build(binary, folder, spec, tag, sha):
+    project = match("[a-z0-9-]+", spec["image_project"])
+    prefix = "gs://" + match("[a-z0-9.-]+", spec["bucket"]) + "/releases/" + tag
+    mock = "mock_tag" in spec
+    disk_prefix = "ultra-mock-" if mock else "ultra-" if spec["bucket"].startswith("ultra-") else ""
+    extra = {}
+    if mock:
+        suffix = digest(binary)[:20]
+    else:
+        manifest = native_image.manifest(spec)
+        extra = native_image.fingerprints(spec, manifest)
+        # Runtime pins can change with an unchanged Runner binary.
+        key = native_image.encode([tag, sha, digest(binary), extra["build_sha256"]])
+        suffix = hashlib.sha256(key).hexdigest()[:20]
+    base = Path(os.environ["CP_BASE_RAW"])
+    archive = folder / "runner-next.tar.gz"
+    package(binary, archive)
+    with tempfile.TemporaryDirectory(dir=folder) as work:
+        raw = Path(work) / "disk.raw"
+        shutil.copyfile(base, raw)
+        if digest(raw) != match(HASH, spec["base_raw_sha256"]):
+            raise ValueError("untrusted base disk")
+        shutil.copyfile(binary, raw.parent / "runner-next")
+        if mock:
+            install_mock(raw.parent, project)
+        else:
+            native_image.install(raw.parent, manifest, execute)
         execute("guestfish", "--ro", "-a", "disk.raw", "-i", "download",
                 "/opt/boxlite/bin/runner-next", "verified", cwd=work)
         binary_digest = verify(archive, raw.parent / "verified")
+        if not mock:
+            extra["image_digest"] = "sha256:" + digest(raw)
         system = publish_disk(raw, project, disk_prefix + "runner-next-" + suffix, prefix)
     data = spec.get("data_image")
     if not data:
@@ -113,7 +135,7 @@ chmod 0755 /opt/boxlite/bin/mock-runner-env
     upload(archive, package_uri)
     return dict(pool="next", package_uri=package_uri, package_sha256=digest(archive),
                 binary_digest=binary_digest, system_image=system, data_image=data,
-                template_version=spec["template_version"])
+                template_version=spec["template_version"], **extra)
 
 
 def oci(program, component, registry, sha):

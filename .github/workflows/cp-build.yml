@@ -8,7 +8,7 @@ on:
       previous_sha256: {required: false, type: string}
 
 permissions:
-  contents: write
+  contents: read
   id-token: write
 
 jobs:
@@ -39,12 +39,12 @@ jobs:
       - name: Build immutable artifacts for the tested commit
         env:
           CP_BUILD_CHANNEL: ${{ inputs.ultra_mock && 'ultra-mock' || 'release' }}
-          GH_TOKEN: ${{ !inputs.ultra_mock && github.token || '' }}
           TAG: ${{ inputs.tag }}
           PREVIOUS: ${{ inputs.previous }}
           PREVIOUS_HASH: ${{ inputs.previous_sha256 }}
           CP_BUILD_SPEC: ${{ vars.CP_BUILD_SPEC }}
           CP_BASE_RAW: ${{ vars.CP_BASE_RAW }}
+          CP_NATIVE_RUNTIME_DIR: ${{ vars.CP_NATIVE_RUNTIME_DIR }}
           PYTHONPATH: src/apps/deploy
         run: |
           set -eu
@@ -55,5 +55,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: cp-candidate-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/candidate-${{ github.run_attempt }}/release-candidate.*
+          # The manifest contains private image and bucket locations.
+          path: ${{ runner.temp }}/candidate-${{ github.run_attempt }}/release-candidate.sha256
           if-no-files-found: error

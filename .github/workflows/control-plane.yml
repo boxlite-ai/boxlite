@@ -78,6 +78,7 @@ jobs:
         run: |
           make cp-fmt CP_FMT_ARGS=--check
           make cp-build cp-lint cp-test
+          make cp-native-deploy-test
           make cp-load-test
           git diff --exit-code -- Cargo.lock src/apps/Cargo.lock
       - name: CI-2 Check dependency boundaries and isolated library builds
@@ -120,7 +121,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.build_tag != '' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes')
     needs: check
     permissions:
-      contents: write
+      contents: read
       id-token: write
     uses: ./.github/workflows/cp-build.yml
     with:

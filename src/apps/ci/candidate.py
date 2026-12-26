@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from release import candidate, images
+from release import candidate, images, native_image
 
 APPS = candidate.APPS
 PROGRAMS = {"api": "cp-api", "runner": "cp-runner", "autoscaler": "autoscaler-next"}
@@ -19,12 +19,19 @@ def affected(paths):
                             "src/apps/deploy/runner-image/", "src/apps/ci/candidate.py",
                             "src/apps/deploy/release/images.py")):
             targets.update(PROGRAMS)
-        if name.startswith(("src/boxlite/", "src/vmm/", "src/guest/", "src/apps/deploy/scripts/install-runner-next")):
+        if name.startswith(("src/boxlite/", "src/vmm/", "src/guest/", "src/apps/deploy/scripts/install-runner-next",
+                            "src/apps/deploy/release/native_image.py")):
             targets.add("runner")
         for component in PROGRAMS:
             if name.startswith(f"src/apps/{component}/"):
                 targets.add(component)
     return targets
+
+
+def reusable_runner(previous, spec):
+    pins = native_image.fingerprints(spec, native_image.manifest(spec))
+    runner = previous["runner_next"]
+    return bool(runner.get("image_digest")) and all(runner.get(key) == value for key, value in pins.items())
 
 
 def binary(component, sha, spec, *, mock=False):
@@ -80,7 +87,7 @@ def build(args):
     sha = git("rev-parse", "HEAD")
     if sha != args.sha or sha != git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"):
         raise ValueError("build checkout or release tag moved")
-    spec = json.loads(args.spec.read_bytes())
+    spec = json.loads(args.spec.read_bytes(), object_pairs_hook=candidate.distinct)
     mock = os.environ.get("CP_BUILD_CHANNEL") == "ultra-mock"
     if mock != tag.startswith("mock-") or "mock_tag" in spec:
         raise ValueError("mock tag and builder must agree")
@@ -102,10 +109,14 @@ def build(args):
     folder.mkdir(parents=True, exist_ok=False)
     previous, targets = {}, set(PROGRAMS)
     if args.previous:
-        _, previous = candidate.download(args.previous, args.previous_sha256, folder / "previous")
+        _, previous = candidate.download(args.previous, args.previous_sha256, folder / "previous",
+                                         bucket=spec["bucket"],
+                                         environment="ultra" if spec["bucket"].startswith("ultra-") else None)
         candidate.validate(previous)
         git("merge-base", "--is-ancestor", previous["sha"], sha)
         targets = affected(git("diff", "--name-only", previous["sha"], sha).splitlines())
+        if "runner" not in targets and not reusable_runner(previous, spec):
+            targets.add("runner")
     programs = {name: binary(name, sha, spec, mock=mock) for name in sorted(targets)}
     configs, migrations = candidate.snapshots()
     refs = {k: images.oci(v, k, spec["registry"], sha) for k, v in programs.items() if k != "runner"}
@@ -115,9 +126,8 @@ def build(args):
     manifest.write_bytes(raw)
     (folder / "release-candidate.sha256").write_text(checksum + "\n")
     images.upload(manifest, f"gs://{candidate.match('[a-z0-9.-]+', spec['bucket'])}/releases/{tag}/{manifest.name}")
-    if not mock:
-        images.execute("gh", "release", "upload", tag, manifest, folder / "release-candidate.sha256",
-                       "--repo", "boxlite-ai/boxlite")
+    # Manifests contain project-scoped object and disk references. Distribute
+    # only via the private bucket, including incremental builds reusing disks.
     print(json.dumps(dict(tag=tag, sha=sha, sha256=checksum, rebuilt=sorted(targets))))
 
 

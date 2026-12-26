@@ -25,6 +25,12 @@ cp-api:
 	$(if $(CP_DATABASE_URL),,python3 -B src/apps/local/with_endpoints.py )cargo test $(CP_MANIFEST) -p cp-api -p cp-integration-tests -- --ignored --nocapture
 cp-autoscaler:
 	cargo run $(CP_MANIFEST) -p cp-autoscaler --example handoff_local
+
+.PHONY: cp-native-deploy-test
+cp-native-deploy-test:
+	$(MAKE) cp-build CRATE=cp-runner CP_BUILD_ARGS="--bin cp-runner"
+	CP_NATIVE_TEST_RUNNER="$(abspath $(or $(CARGO_TARGET_DIR),src/apps/target))/debug/cp-runner" \
+	  $(MAKE) cp-test CRATE=cp-autoscaler CP_TEST_ARGS="--lib gcp::tests::native -- --nocapture"
 include make/cp-bench.mk
 include make/cp-ci.mk
 include make/cp-peers.mk

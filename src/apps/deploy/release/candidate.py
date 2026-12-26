@@ -44,6 +44,19 @@ def distinct(pairs):
     return data
 
 
+def check_native(runner, mock):
+    # Pre-native release records remain readable during recovery. A partial
+    # new record must never take the legacy path.
+    pins = {"native_sha256", "build_sha256", "image_digest"}
+    if pins.isdisjoint(runner):
+        return
+    if mock or not pins.issubset(runner):
+        raise ValueError("incompatible or incomplete native Runner pins")
+    match(HASH, runner["native_sha256"])
+    match(HASH, runner["build_sha256"])
+    match("sha256:" + HASH, runner["image_digest"])
+
+
 def parse(raw, tag, sha256):
     if hashlib.sha256(raw).hexdigest() != match(HASH, sha256):
         raise ValueError("candidate file replaced")
@@ -54,6 +67,7 @@ def parse(raw, tag, sha256):
     for name in ("archive", "manifest"):
         match("sha256:" + HASH, data["runner"][name])
     r = data["runner_next"]
+    check_native(r, tag.startswith("mock-"))
     if r["pool"] != "next":
         raise ValueError("wrong pool")
     match("sha256:" + HASH, r["binary_digest"])
@@ -74,6 +88,7 @@ def check_channel(manifest, environment, bucket):
         match(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", ULTRA_PROJECT)
     mock = manifest["tag"].startswith("mock-")
     runner = manifest["runner_next"]
+    check_native(runner, mock)
     if mock:
         if environment != "ultra" or manifest.get("mock_environment") != "ultra":
             raise ValueError("mock artifacts require ultra")
@@ -99,22 +114,34 @@ def check_channel(manifest, environment, bucket):
     return mock
 
 
-def download(tag, expected, directory, *, environment=None):
+def download(tag, expected, directory, *, environment=None, bucket=None):
     folder = Path(directory)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "release-candidate.json"
     mock = match(TAG, tag).startswith("mock-")
-    bucket = os.environ.get("CP_RELEASE_BUCKET", "")
+    if bucket is None:
+        bucket = os.environ.get("CP_RELEASE_BUCKET", "")
     if mock and environment != "ultra":
         raise ValueError("mock tag outside ultra")
-    if not path.exists() and mock:
-        uri = f"gs://{match(MOCK_BUCKET, bucket)}/releases/{tag}/{path.name}"
-        subprocess.run(["gcloud", "storage", "cp", uri, path], check=True, timeout=120)
+    if mock or environment == "ultra" or bucket:
+        match(MOCK_BUCKET if mock else r"[a-z0-9][a-z0-9.-]*[a-z0-9]", bucket)
+        if mock != bucket.startswith("ultra-mock-") or (environment == "ultra") != bucket.startswith("ultra-"):
+            raise ValueError("release bucket outside requested channel")
+    if not path.exists() and bucket:
+        uri = f"gs://{bucket}/releases/{tag}/{path.name}"
+        try:
+            subprocess.run(["gcloud", "storage", "cp", uri, path], check=True, timeout=120,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except subprocess.SubprocessError:
+            raise RuntimeError("private candidate download failed") from None
     elif not path.exists():
         subprocess.run(["gh", "release", "download", match(TAG, tag), "--repo",
                         "boxlite-ai/boxlite", "--pattern", path.name, "--dir", folder],
                        check=True, timeout=120)
     manifest = parse(path.read_bytes(), tag, expected)
+    if "native_sha256" in manifest["runner_next"]:
+        if not bucket or not manifest["runner_next"]["package_uri"].startswith(f"gs://{bucket}/releases/"):
+            raise ValueError("native release requires its private artifact bucket")
     check_channel(manifest, environment, bucket)
     return path, manifest
 

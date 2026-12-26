@@ -254,6 +254,55 @@ no stage credentials or service addresses. The build specification uses the foll
 | `runner` | Existing legacy fields including `archive` and `manifest` SHA-256 digests |
 | `programs` | For services without a binary target, entries keyed by component with `file`, `commit` and `sha256` for qualified Linux executables |
 | `runtime`, `compatibility` | Pinned runtime dependencies and compatibility metadata including `minimum` |
+| `native` | Required for non-mock builds. Supply the five file checksums and the host profile described below. |
+
+### Native Runner inputs
+
+Set `CP_NATIVE_RUNTIME_DIR` on the trusted builder to a directory of
+qualified Linux x86_64 ELF files. Pin their lowercase SHA-256 values in
+`native` using the following mapping. Obtain the pins independently from
+the approved runtime build.
+
+| Key | File |
+| --- | --- |
+| `shim` | `boxlite-shim` |
+| `guest` | `boxlite-guest` |
+| `kernel` | `vmlinux` (uncompressed) |
+| `guest-mke2fs` | `guest-mke2fs` |
+| `guest-resize2fs` | `guest-resize2fs` |
+
+Use this shape for `native.profile`. Keep the audience template literal.
+Match capabilities, reserves and backlog limits to the pool.
+
+```json
+{
+  "api_port": 50052, "listen_port": 50051,
+  "audience": "https://api.{environment}.internal/runner",
+  "capabilities": ["kvm"], "queue": 1024,
+  "reserved_cpu_milli": 500, "reserved_mem_mib": 512,
+  "results": {"items": 4096, "bytes": 67108864, "age_seconds": 120},
+  "events": {"items": 8192, "bytes": 67108864, "age_seconds": 120}
+}
+```
+
+The guest needs Python 3.10+, SQLite 3.37+, util-linux, KVM, PSI and
+writable CPU, memory and PID controllers under cgroup v2. Attach a clean
+ext4 data disk as `data`. Preserve both volumes on restart. If the two
+binding files or the journal disagree, isolate the VM and inspect both
+volumes before recovery. Never regenerate the missing identity by hand.
+
+Enable the optional private API listener in the ultra GKE stack with
+`cp:nativeDispatchPort` matching `api_port` only after the API supports
+authenticated dispatch. Match `listen_port` to the network stack's
+`cp:rpcPort`. The service fetches a fresh instance proof at each start.
+Keep proofs out of the build spec, instance attributes and logs.
+
+Set `CP_RELEASE_BUCKET` on release clients to the same private bucket as
+the builder. The workflow uploads only the manifest checksum to Actions.
+Keep native and mock channels separate. A changed host profile, base
+disk, runtime, bootstrap or journal schema requires new hosts. Binary-only
+rollouts and rollbacks require matching `native_sha256` on both releases
+and on the selected hosts.
 
 CI packages the same executable that it injects into the disk, then reads
 it back with guestfish. Keep all referenced packages, manifests and images

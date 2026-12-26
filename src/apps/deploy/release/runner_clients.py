@@ -30,6 +30,7 @@ def request(url, token, *, method="GET", body=None, missing=False, **params):
             return json.loads(data)
     except HTTPError as error:
         if missing and error.code == 404:
+            error.close()
             return None
         raise
 

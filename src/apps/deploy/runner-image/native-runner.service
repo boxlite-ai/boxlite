@@ -1,0 +1,27 @@
+[Unit]
+Description=BoxLite Native Runner
+After=network-online.target google-guest-agent.service
+Wants=network-online.target
+RequiresMountsFor=/var/lib/boxlite
+
+[Service]
+Type=exec
+User=root
+UMask=0077
+RuntimeDirectory=boxlite
+RuntimeDirectoryMode=0700
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+ExecStartPre=/usr/bin/python3 -I /opt/boxlite/bin/native_boot.py
+EnvironmentFile=-/run/boxlite/runner.env
+ExecStart=/opt/boxlite/bin/runner-next /run/boxlite/runner.json
+Restart=on-failure
+RestartSec=5
+KillMode=process
+TimeoutStartSec=180
+TimeoutStopSec=120
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

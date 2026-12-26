@@ -1,0 +1,189 @@
+"""Run system image assembly with a file-backed guestfish double, without cloud credentials."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import struct
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+from ci import candidate as builder
+from release import candidate, images, native_image
+
+
+def executable(label):
+    header = struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01", 2, 62, 1,
+                         0x400000, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    segment = struct.pack("<IIQQQQQQ", 1, 5, 120, 0x400000, 0, len(label), len(label), 1)
+    return header + segment + label
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class NativeImage(TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        base = self.root / "base"
+        base.write_bytes(b"clean Linux disk")
+        self.binary = self.root / "cp-runner"
+        self.binary.write_bytes(executable(b"runner"))
+        self.enterContext(patch.dict(os.environ, CP_BASE_RAW=str(base),
+                                     CP_NATIVE_RUNTIME_DIR=str(self.root), CP_BUILD_CHANNEL="release"))
+        budget = dict(items=100, bytes=65536, age_seconds=60)
+        profile = dict(api_port=50052, listen_port=50051, audience="https://api.{environment}.internal/runner",
+                       capabilities=["isolation"], queue=1024, reserved_cpu_milli=500, reserved_mem_mib=512,
+                       results=budget, events=budget)
+        native = dict(profile=profile)
+        for name, dest in native_image.INPUTS.items():
+            path = self.root / Path(dest).name
+            path.write_bytes(executable(name.encode()))
+            native[name] = candidate.digest(path)
+        private = candidate.ULTRA_PROJECT
+        self.spec = dict(base_raw_sha256=candidate.digest(base), template_version="next-v1",
+                         image_project=private, bucket="ultra-builds", native=native, runtime="v1",
+                         data_image=dict(path=f"projects/{private}/global/images/ultra-data", id="12"))
+        self.disk = {}
+        self.modes = {}
+        self.corrupt = None
+        self.execute = self.enterContext(patch.object(images, "execute", side_effect=self.guestfish))
+        self.upload = self.enterContext(patch.object(images, "upload"))
+        self.publish = self.enterContext(patch.object(images, "publish_disk", side_effect=self.publish_disk))
+
+    def publish_disk(self, raw, project, name, prefix):
+        self.system_hash = candidate.digest(raw)
+        return dict(path=f"projects/{project}/global/images/{name}", id="11")
+
+    def guestfish(self, *args, cwd, input=None, **kwargs):
+        self.assertEqual(args[:5], ("guestfish", args[1], "-a", "disk.raw", "-i"))
+        if input is None:
+            self.assertEqual(args[5], "download")
+            (Path(cwd) / args[7]).write_bytes(self.disk[args[6]])
+            return
+        output = []
+        for instruction in input.splitlines():
+            op, *params = instruction.split()
+            dest = params[-1] if params else None
+            if op == "upload":
+                self.assertEqual(args[1], "--rw")
+                self.disk[dest] = (Path(cwd) / params[0]).read_bytes()
+            elif op == "chmod":
+                self.modes[dest] = int(params[0], 8)
+            elif op == "exists":
+                output.append(str(dest in self.disk).lower())
+            elif op == "checksum":
+                self.assertEqual(args[1], "--ro")
+                output.append(sha(self.disk[dest]) if dest != self.corrupt else "0" * 64)
+            elif op == "sync":
+                (Path(cwd) / "disk.raw").write_bytes(b"".join(self.disk.values()))
+            else:
+                self.assertIn(op, ("mkdir-p", "ln-sf", "chown"))
+        return SimpleNamespace(stdout="\n".join(output) + "\n")
+
+    def build(self, tag="v1"):
+        directory = self.root / tag
+        directory.mkdir()
+        return images.build(self.binary, directory, self.spec, tag, "a" * 40)
+
+    def test_installed_bytes_match_native_boot_contract_and_online_archive(self):
+        artifact = self.build()
+        raw = self.disk["/opt/boxlite/native.json"]
+        self.assertEqual(sha(raw), artifact["native_sha256"])
+        self.assertEqual("sha256:" + self.system_hash, artifact["image_digest"])
+        self.assertEqual("sha256:" + candidate.digest(self.binary), artifact["binary_digest"])
+        self.assertNotIn("/opt/boxlite/bin/mock-runner-env", self.disk)
+        self.assertNotIn("audience", json.dumps(artifact))
+        self.assertIn(b"/run/boxlite/runner.json", self.disk[native_image.UNIT])
+        boot = runpy.run_path(str(native_image.SOURCE / "native_boot.py"))
+        descriptor = json.loads(raw)
+        self.assertEqual(set(descriptor["files"]), boot["FILES"])
+        self.assertEqual((descriptor["schema"], descriptor["journal"]), (1, 3))
+        for path, pin in descriptor["files"].items():
+            self.assertEqual(sha(self.disk[path]), pin)
+        for key, dest in native_image.INPUTS.items():
+            self.assertEqual(sha(self.disk[dest]), self.spec["native"][key])
+            self.assertEqual(self.modes[dest], 0o644 if key == "kernel" else 0o755)
+        self.assertTrue(builder.reusable_runner(dict(runner_next=artifact), self.spec))
+        self.assertEqual(builder.affected(["src/apps/deploy/release/native_image.py"]), {"runner"})
+        self.spec["native"]["profile"]["queue"] += 1
+        self.assertFalse(builder.reusable_runner(dict(runner_next=artifact), self.spec))
+        other = self.build("v2")
+        self.assertEqual(artifact["binary_digest"], other["binary_digest"])
+        self.assertNotEqual(artifact["native_sha256"], other["native_sha256"])
+        self.assertNotEqual(artifact["system_image"]["path"], other["system_image"]["path"])
+
+    def test_reject_mismatched_elf_or_runtime_before_guest_writes(self):
+        guest = self.root / "boxlite-guest"
+        original = guest.read_bytes()
+        guest.write_bytes(original + b"modified")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.build()
+        for tag, bad in [("arch", original[:18] + b"\xb7" + original[19:]), ("short", original[:65])]:
+            guest.write_bytes(bad)
+            self.spec["native"]["guest"] = sha(bad)
+            with self.assertRaisesRegex(ValueError, "ELF"):
+                self.build(tag)
+        self.execute.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_private_build_changes_invalidate_reuse_without_publishing_profile(self):
+        artifact = self.build()
+        self.assertFalse(builder.reusable_runner(dict(runner_next={}), self.spec))
+        for key, change in [("base_raw_sha256", "c"*64), ("template_version", "next-v2"),
+                            ("runtime", "v2"), ("bucket", "ultra-other")]:
+            with self.subTest(key=key):
+                self.assertFalse(builder.reusable_runner(dict(runner_next=artifact),
+                                                         {**self.spec, key: change}))
+        self.assertNotIn("ultra-builds", self.disk["/opt/boxlite/native.json"].decode())
+        for key, change in (("runtime", "v2"), ("base_raw_sha256", "c"*64)):
+            self.assertNotEqual(sha(native_image.manifest({**self.spec, key: change})), artifact["native_sha256"])
+        self.spec["native"]["profile"]["audience"] = "https://api.dev.internal/runner"
+        with self.assertRaisesRegex(ValueError, "audience"):
+            native_image.manifest(self.spec)
+
+    def test_reject_corrupt_readback_and_contaminated_base_before_publication(self):
+        self.corrupt = native_image.INPUTS["kernel"]
+        with self.assertRaisesRegex(ValueError, "readback"):
+            self.build()
+        self.corrupt = None
+        self.disk["/opt/boxlite/bin/mock-runner-env"] = b"mock"
+        with self.assertRaisesRegex(ValueError, "readback"):
+            self.build("v2")
+        self.upload.assert_not_called()
+        self.publish.assert_not_called()
+
+    def test_mock_keeps_its_own_unit_and_no_native_dependency(self):
+        self.spec.pop("native")
+        self.spec.update(mock_tag="mock-v1", bucket="ultra-mock-builds")
+        artifact = self.build("mock-v1")
+        self.assertNotIn("native_sha256", artifact)
+        self.assertNotIn("/opt/boxlite/native.json", self.disk)
+        self.assertIn("/opt/boxlite/bin/mock-runner-env", self.disk)
+        self.assertEqual(self.disk[native_image.UNIT], (images.SOURCE / "runner-next.service").read_bytes())
+
+    def test_incremental_native_manifest_published_to_private_bucket_only(self):
+        runner = self.build()
+        ref = "example/app@sha256:" + "b" * 64
+        self.spec.update(upstream_images={k: ref for k in ("envoy", "otel-collector", "hyperdx")},
+                         registry="example", compatibility={"minimum": "v1"},
+                         runner=dict(archive="sha256:" + "b" * 64, manifest="sha256:" + "c" * 64))
+        previous, _ = builder.compose("v1", "a"*40, self.spec, {}, {"api": ref, "autoscaler": ref},
+                                      runner, *candidate.snapshots(), "local")
+        args = SimpleNamespace(tag="v2", sha="d"*40, spec=self.root / "private.json",
+                               previous="v1", previous_sha256=sha(previous), output=self.root / "candidate",
+                               evidence="local")
+        args.spec.write_text(json.dumps(self.spec))
+        self.execute.reset_mock()
+        self.upload.reset_mock()
+        with patch.object(candidate, "download", return_value=(None, json.loads(previous))) as download, \
+                patch.object(builder, "git", side_effect=[args.sha, args.sha, "", ""]):
+            builder.build(args)
+        self.assertEqual(download.call_args.kwargs, dict(environment="ultra", bucket=self.spec["bucket"]))
+        self.execute.assert_not_called()
+        self.upload.assert_called_once_with(args.output / "release-candidate.json",
+                                            "gs://ultra-builds/releases/v2/release-candidate.json")
+        self.assertEqual(json.loads((args.output / "release-candidate.json").read_bytes())["runner_next"], runner)

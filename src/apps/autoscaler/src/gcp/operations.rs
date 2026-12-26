@@ -184,6 +184,7 @@ impl Cloud {
     /// Call only after a durable transition of a newly prepared plan.
     pub async fn submit(&self, batch: &Batch) -> Result<Receipt> {
         self.check_batch(batch)?;
+        batch.check_native(&self.config)?;
         // Older persisted batches used preferences alone. Keep them
         // readable for reconciliation, but never submit an unpinned batch.
         if batch.body["locationPolicy"]

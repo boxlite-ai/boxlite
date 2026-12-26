@@ -32,6 +32,19 @@ def rollout_target(manifest, digest):
     return dict(tag=manifest["tag"], sha256=digest, runner=manifest["runner_next"])
 
 
+def check_native_pair(previous, candidate):
+    """The online archive replaces only the executable. A changed host needs a new VM."""
+    if "native_sha256" in previous or "native_sha256" in candidate:
+        pin = previous.get("native_sha256")
+        require(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin)
+                and candidate.get("native_sha256") == pin, "Incompatible native runtime or journal")
+
+
+def check_native_hosts(hosts, runner):
+    require(all(host.get("native_sha256") == runner.get("native_sha256") for host in hosts.values()),
+            "Runner host and release runtime mismatch")
+
+
 def rollout_options(data, env):
     require(isinstance(data, dict), "Invalid rollout settings")
     if "stages" not in data:
@@ -126,6 +139,10 @@ class Rollout:
     def __init__(self, clients, path, previous, candidate, cfg, clock=time):
         self.c, self.clock, self.path = clients, clock, Path(path)
         require(pair(previous) != pair(candidate), "Already stable")
+        check_native_pair(previous["runner"], candidate["runner"])
+        if "native_sha256" in candidate["runner"]:
+            require(not any(t["tag"].startswith("mock-") for t in (previous, candidate)),
+                    "Mock artifacts cannot upgrade native hosts")
         self.old, self.new = previous, candidate
         self.release = clients.release_id
         mock = mock_pair(clients.env, previous, candidate)
@@ -181,6 +198,8 @@ class Rollout:
             require("mode" not in self.state, "Existing release lost its pause")
             require(pointer(s) == pair(self.old) and s["verified"] and s["instances"] > 0,
                     "Need a verified non-empty pool at the expected stable version")
+            if "native_sha256" in self.old["runner"]:
+                require(len(self.fixed()) == s["instances"], "Incomplete native host inventory")
             self.capacity()
             self.state.update(mode=s["mode"], config_version=s["config_version"], before=pointer(s))
             self.command("pause", ttl="15m", expected_revision=s["revision"])
@@ -220,6 +239,7 @@ class Rollout:
 
     def fixed(self):
         live = self.c.discover()
+        check_native_hosts(live, self.new["runner"])
         if "hosts" in self.state:
             require(live == self.state["hosts"], "Frozen inventory changed")
         return live
@@ -429,7 +449,11 @@ class Rollout:
                 self.probe(batch["stopped"], stopped=True)
                 self.guard()
                 selection = exact_selection(self.fixed(), hosts)
-                batch["policy"] = policy(target["runner"], selection, batch["wait"])
+                if "native_sha256" in target["runner"]:
+                    source = self.old if batch["action"] == "deploy" else self.new
+                    require(all(item["binary_digest"] == source["runner"]["binary_digest"]
+                                for item in batch["stopped"].values()), "Unexpected native source version")
+                batch["policy"] = policy(target["runner"], selection, batch["wait"], stopped=batch["stopped"])
                 batch["dispatch"] = self.clock.time()
                 self.save()
                 batch["operation"] = self.c.os.send(batch)
@@ -491,6 +515,8 @@ class Rollout:
             digest = record["binary_digest"]
             require(re.fullmatch("sha256:[a-f0-9]{64}", digest), f"Unknown running version on {i}")
             if digest != self.old["runner"]["binary_digest"]:
+                if "native_sha256" in self.new["runner"]:
+                    require(digest == self.new["runner"]["binary_digest"], f"Unknown native executable on {i}")
                 ids.append(i)
             elif record["draining"] == "1":
                 # A failed upgrade may have restored the original process.
