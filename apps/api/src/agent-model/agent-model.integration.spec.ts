@@ -417,15 +417,21 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     })
 
     it('counts a body without a stated length, and one that never arrives only for a while', async () => {
-      Object.assign(services[0], { arrivesWithin: 300 })
+      const memory = new BodyMemory(16 * block, 4 * block)
+      Object.assign(services[0], { memory, arrivesWithin: 2_000 })
       const endless = new ReadableStream({ start: (controller) => controller.enqueue(Buffer.alloc(3 * block)) })
       const stalled = ask({ body: endless, duplex: 'half' } as RequestInit).then(
         ({ status }) => status,
         () => 'cut off',
       )
-      let status = 200
-      for (let i = 0; status !== 503 && i < 50; i++) status = (await ask({ body: 'x'.repeat(2 * block) })).status
-      expect(status).toBe(503)
+      // Asking before it holds its share could take the room first, and the relay would refuse the stalled one instead.
+      const hasRoom = () => {
+        const room = memory.take(org, 2 * block)
+        if (room) memory.free(org, 2 * block)
+        return room
+      }
+      while (hasRoom()) await new Promise((next) => setTimeout(next, 5))
+      expect((await ask({ body: 'x'.repeat(2 * block) })).status).toBe(503)
       expect(await stalled).toBe('cut off')
       expect((await ask({ body: 'x'.repeat(4 * block) })).status).toBe(200)
     })
