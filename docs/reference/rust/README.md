@@ -221,6 +221,11 @@ let worker = runtime.create(options, None).await?;
 - `list()` requires `read:secrets` and returns `Vec<SecretMetadata>` in server order. Each entry includes ID, name, hosts, header templates and placeholder. Neither result includes the value.
 - `secrets.remove(&saved.id).await?` requires `write:secrets` and a hyphenated UUID. A stopped Box retains its reference, so removal returns `InvalidState` until all consumers are destroyed.
 
+If the credential cannot form a valid authorization header, all three operations
+return `BoxliteError::Config` before sending a request. Correct the credential
+and try again. If the connection drops after a create request, check the
+organization's secret list before retrying because the store may have saved it.
+
 Each request has a 30-second timeout and a 16 MiB response limit. Listing
 fails without partial results if a cursor repeats or the operation exceeds
 1,000 pages, 64 MiB of JSON or five minutes.

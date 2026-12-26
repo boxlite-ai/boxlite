@@ -1,16 +1,16 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, test } from "vitest";
+import {
+  ApiKeyCredential,
+  BoxliteRestOptions,
+  errorCode,
+  JsBoxlite,
+} from "../lib/index.js";
 
-const nativeDirectory = new URL("../native/", import.meta.url);
-const nativeBuilt =
-  existsSync(nativeDirectory) &&
-  readdirSync(nativeDirectory).some((file) => file.endsWith(".node"));
-
-describe.skipIf(!nativeBuilt)("secret headers native boundary", () => {
-  test("secret access without credentials reports a configuration error", async () => {
-    const { JsBoxlite, BoxliteRestOptions } = await import("../lib/index.js");
+describe("secret headers native boundary", () => {
+  test("secret access without credentials reports a configuration error", () => {
     const runtime = JsBoxlite.rest(
       new BoxliteRestOptions({ url: "http://127.0.0.1" }),
     );
@@ -32,8 +32,6 @@ describe.skipIf(!nativeBuilt)("secret headers native boundary", () => {
   ] as const)(
     "organization secrets report %s",
     async (scenario, status, code) => {
-      const { ApiKeyCredential, JsBoxlite, BoxliteRestOptions, errorCode } =
-        await import("../lib/index.js");
       const value = "synthetic-secret";
       const urlHost = "https://api.example.org/path";
       const requests: string[] = [];
@@ -88,8 +86,6 @@ describe.skipIf(!nativeBuilt)("secret headers native boundary", () => {
   );
 
   test("organization secrets use authenticated requests and return metadata", async () => {
-    const { ApiKeyCredential, JsBoxlite, BoxliteRestOptions } =
-      await import("../lib/index.js");
     const identity = {
       id: "00000000-0000-4000-8000-000000000001",
       name: "bot",
@@ -173,7 +169,6 @@ describe.skipIf(!nativeBuilt)("secret headers native boundary", () => {
   });
 
   test("secret headers survive the REST request", async () => {
-    const { JsBoxlite, BoxliteRestOptions } = await import("../lib/index.js");
     const requests: Record<string, any>[] = [];
     const metadata: unknown[] = [];
     const server = createServer(async (request, response) => {
@@ -257,10 +252,16 @@ describe.skipIf(!nativeBuilt)("secret headers native boundary", () => {
     }
   });
 
-  test.each([{}, "", ["{value}"], { "Bad Header": "{value}" }])(
+  test.each([
+    [undefined, /headers/],
+    [null, /headers/],
+    [{}, /headers/],
+    ["", /header/i],
+    [["{value}"], /header/i],
+    [{ "Bad Header": "{value}" }, /header/i],
+  ] as const)(
     "secret headers reject invalid input %j",
-    async (headers) => {
-      const { JsBoxlite } = await import("../lib/index.js");
+    async (headers, expected) => {
       const home = mkdtempSync("/tmp/boxlite-headers-node-");
       const rootfs = mkdtempSync("/tmp/boxlite-headers-rootfs-");
       const runtime = new JsBoxlite({ homeDir: home });
@@ -276,7 +277,7 @@ describe.skipIf(!nativeBuilt)("secret headers native boundary", () => {
             rootfsPath: rootfs,
             secrets: [secret as any],
           });
-        }).rejects.toThrow(/header/i);
+        }).rejects.toThrow(expected);
       } finally {
         runtime.close();
         rmSync(home, { recursive: true, force: true });

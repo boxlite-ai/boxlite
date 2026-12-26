@@ -856,13 +856,15 @@ Apache 2.0 - See [../../LICENSE](../../LICENSE)
 
 ## Testing secret headers
 
-Run `make coverage:node` from the repository root for the JavaScript unit suite.
-Secret-header boundary tests require the native addon and skip when it is absent,
-so they import the native SDK inside each test rather than during discovery.
-To exercise those checks, first run `make dev:node`, then
-`make test:unit:node FILTER=headers`. All three missing/null/empty-header cases
-must execute and reject creation in this native run; an import failure is not a
-successful validation result.
+From the repository root, run
+`make test:integration:node FILTER='secret headers native boundary'`.
+This builds the native addon and tests organization secret operations against
+a loopback HTTP server. Missing, null, empty and malformed headers must fail
+before Box creation. The suite requires the addon and runs without starting a VM.
+
+`make coverage:node` measures TypeScript unit tests. Use
+`make coverage:bindings:external` to measure the Rust binding through the
+Node integration suite and the other SDKs.
 
 ## Support
 

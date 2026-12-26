@@ -299,6 +299,22 @@ impl ApiClient {
             .bearer_auth(token))
     }
 
+    /// Keep credential-bearing requests and transport details out of diagnostics.
+    pub(super) async fn execute_secret_request(
+        &self,
+        builder: RequestBuilder,
+        network_error: &'static str,
+    ) -> BoxliteResult<reqwest::Response> {
+        // A request that failed to build cannot have reached the store.
+        let request = builder
+            .build()
+            .map_err(|_| BoxliteError::Config("failed to build secret store request".into()))?;
+        self.single_attempt
+            .execute(request)
+            .await
+            .map_err(|_| BoxliteError::Network(network_error.into()))
+    }
+
     /// Return a usable bearer, re-requesting from the credential when the
     /// cached token is absent or within [`REFRESH_LEEWAY`] of `expires_at`.
     /// `expires_at == None` (API keys) → fetched once, cached forever.
