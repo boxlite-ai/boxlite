@@ -163,8 +163,6 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     ])
   const wake = useMutation({ mutationFn: () => api.wake(boxId), onSettled: refreshAll })
   const act = useMutation({ mutationFn: (work: () => Promise<unknown>) => work(), onSettled: refreshAll })
-  /** The person has signed in again, so only the Box still needs the new sign-in. */
-  const renew = useMutation({ mutationFn: () => api.renew(boxId, agent.account ?? ''), onSettled: refreshAll })
   // Shown until the saved history has it.
   const [sent, setSending] = useState<Sending>()
 
@@ -172,6 +170,11 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   const messages = useUnchanged(useMemo(() => toMessages(pages, turn.data), [pages, turn.data]))
   const saved = useMemo(() => toQueue(pages), [pages])
   const { status } = turn.data ? agentStatus(agent.box_state, turn.data) : agent
+  // An account that was removed or expired since this page opened can be why the turn failed.
+  const failedTurn = status === 'failed' ? turn.data?.id : undefined
+  useEffect(() => {
+    if (failedTurn) void cache.invalidateQueries({ queryKey: agentKeys.accounts(org) })
+  }, [cache, org, failedTurn])
   const active = status === 'working' || status === 'needs_input'
   const current = turn.data?.id ?? ''
   /** The turn that Stop and Send now act on. Unknown until the status names one that is running. */
@@ -215,13 +218,17 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   }
 
   const account = accounts.data?.find((item) => item.provider === agent.account)
-  const accountName = agent.account ? provider(agent.account, account?.name).short : null
+  const { short, keys } = provider(agent.account ?? '', account?.name)
+  const accountName = agent.account ? short : null
+  // The agent itself may only say that it could not finish.
   const expired = account?.status === 'expired'
+  // Removing an account deletes the keys of its agents, and the list of agents can be older than that.
+  const ended = !!agent.key_revoked || account?.status === 'none'
   // The newest one says why the last click did nothing.
-  const failed = [renew, act, wake].filter(({ isError }) => isError).sort((a, b) => b.submittedAt - a.submittedAt)[0]
+  const failed = [act, wake].filter(({ isError }) => isError).sort((a, b) => b.submittedAt - a.submittedAt)[0]
   const failure = failed?.error ?? (history.data ? null : history.error)
   // The history is not read forever: that read can start the agent's service, which counts as using the Box.
-  const again = failed === renew ? renew.mutate : awake && failure === history.error ? history.refetch : undefined
+  const again = awake && failure === history.error ? history.refetch : undefined
   const queue =
     sending && sending.as !== 'message'
       ? [...saved, { id: 'sending', text: sending.text, steering: sending.as === 'steering' }]
@@ -276,9 +283,11 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
       {!awake && (
         <div className="flex flex-wrap items-center gap-3 border-b border-border bg-muted px-4 py-2 text-body">
           <p className="min-w-0 flex-1 basis-56">
-            {shown.length
-              ? 'This Box is asleep. A message wakes it.'
-              : 'This Box is asleep. Its conversation is saved and shows once it wakes.'}
+            {ended
+              ? 'This Box is asleep. Wake it to see its files.'
+              : shown.length
+                ? 'This Box is asleep. A message wakes it.'
+                : 'This Box is asleep. Its conversation is saved and shows once it wakes.'}
           </p>
           <Button size="sm" disabled={wake.isPending} onClick={() => wake.mutate()}>
             {wake.isPending ? 'Waking…' : 'Wake'}
@@ -301,6 +310,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
             stopping={!!running && stopped === running}
             progress={progress}
             actions={actions}
+            readOnly={ended && !active}
             before={
               history.isLoading && awake && !shown.length ? (
                 <div role="status" aria-label="Loading conversation" className="grid gap-4">
@@ -327,29 +337,43 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
                   <div role="alert" className="mb-2 flex flex-wrap items-center gap-3 text-body">
                     <p className="min-w-0 flex-1 basis-56 text-destructive-foreground">{problem(failure)}</p>
                     {again && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={failed !== renew && history.isFetching}
-                        onClick={() => again()}
-                      >
+                      <Button size="sm" variant="outline" disabled={history.isFetching} onClick={() => again()}>
                         Try again
                       </Button>
                     )}
                   </div>
                 )}
-                {expired && agent.account && (
+                {ended ? (
                   <section
-                    aria-label="Sign in"
+                    aria-label="Agent ended"
                     className="mb-3 flex flex-wrap items-center gap-3 rounded-control border border-warning-separator bg-warning-background p-3 text-body"
                   >
                     <p className="min-w-0 flex-1 basis-56 text-warning-foreground">
-                      Your {accountName} sign-in expired. Sign in to carry on with this agent.
+                      This agent can no longer use its account. Start a new agent to carry on.
                     </p>
-                    <Button size="sm" onClick={() => setSigningIn(true)}>
-                      Sign in
+                    <Button asChild size="sm">
+                      <Link to={RoutePath.AGENTS}>New agent</Link>
                     </Button>
                   </section>
+                ) : account?.message ? (
+                  <p role="alert" className="mb-2 text-body text-destructive-foreground">
+                    {account.message}
+                  </p>
+                ) : (
+                  expired && (
+                    <section
+                      aria-label="Sign in"
+                      className="mb-3 flex flex-wrap items-center gap-3 rounded-control border border-warning-separator bg-warning-background p-3 text-body"
+                    >
+                      <p className="min-w-0 flex-1 basis-56 text-warning-foreground">
+                        Your {accountName} {keys ? 'stopped working. Enter a new one' : 'sign-in expired. Sign in'} to
+                        carry on with this agent.
+                      </p>
+                      <Button size="sm" onClick={() => setSigningIn(true)}>
+                        {keys ? 'Enter a key' : 'Sign in'}
+                      </Button>
+                    </section>
+                  )
                 )}
               </>
             }
@@ -357,7 +381,6 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
           <ConnectAccountDialog
             account={signingIn && agent.account ? agent.account : null}
             close={() => setSigningIn(false)}
-            connected={() => renew.mutate()}
           />
         </Responding.Provider>
       </Pane>

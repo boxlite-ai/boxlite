@@ -328,6 +328,128 @@ schema and drops it afterward; it skips without `DB_HOST`. Authentication guards
 and enrichment dependencies are replaced in this harness, so it does not establish
 credential-policy enforcement or deployed infrastructure behavior.
 
+## Agent accounts
+
+A person connects their own ChatGPT subscription or OpenAI API key once, for the agents they start.
+The routes exist while `AGENTS_CONSOLE_ENABLED=true`.
+
+| Route under `/v1/{organizationId}` | Result |
+| --- | --- |
+| `GET /agent-accounts` | The caller's accounts, their state and the models each agent can run |
+| `POST /agent-accounts/chatgpt/connect` | `{url}`, where the person signs in |
+| `POST /agent-accounts/chatgpt/complete` | Takes `code`, `state` and `client_id` from the caller's own browser |
+| `POST /agent-accounts/openai/connect` | Takes `{key}`, tries it, then saves it |
+| `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | Test, and remove. `{revoked: false}` means OpenAI did not confirm the end of the session |
+
+Connecting and removing need a person who is signed in to the Dashboard: an API key gets `403`.
+No response or log contains a credential. For example, Ana's list shows `"status": "connected"`, and Ben's shows `"none"`.
+
+| Setting | Use |
+| --- | --- |
+| `AGENT_ACCOUNT_ENCRYPTION_KEYS` | Comma-separated keys, each the base64 of 32 random bytes. The first encrypts, and all of them decrypt. Without one no account is available |
+| `OPENAI_SIGN_IN_REDIRECT_URI` | This API's `/api/agent-accounts/chatgpt/callback`. Without it only API keys are available |
+| `OPENAI_SIGN_IN_CLIENT_ID` | The client ID OpenAI approved. Needed unless the redirect address is `http://127.0.0.1` with a port, such as `:3000` |
+| `OPENAI_API_URL` | Where API keys are used, by default `https://api.openai.com/v1`. A ChatGPT token always goes to OpenAI |
+
+- **ChatGPT plan:** it works only while the person is the organization's only member. Members share Boxes, and [OpenAI's terms](https://openai.com/policies/sign-in-with-chatgpt-terms/), section 3.1, forbid answering one person's requests with another's plan.
+- **When someone joins:** the next use of the plan gets `409`, and the list shows `unavailable` with a `message`. The account stays, can be removed, and works again once the others have left. API keys are not affected.
+
+How an account is kept:
+
+- **Sign-in:** a sign-in works once, for 15 minutes, and only for the person who started it.
+- **Storage:** each credential is encrypted for one person, organization and provider, so a copied row does not open.
+- **Renewal:** `credential()` locks the row, because each refresh token works once. If OpenAI's answer is lost, the account becomes `expired`.
+- **Refusal:** after a `401` the token is renewed once. If the new one is refused too, the account becomes `expired`. A `403` is a policy or region limit, so the account stays.
+- **Leaving:** a person who leaves the organization loses the account in the same transaction. A sign-in that was still running is not saved.
+- **Audit:** connecting and removing an account are recorded as `create` and `delete` of an `agent_account`.
+
+To replace the encryption key without asking anyone to connect again:
+
+1. Set `AGENT_ACCOUNT_ENCRYPTION_KEYS=OLD,NEW` and deploy, so every API instance can read both.
+2. Set it to `NEW,OLD` and deploy. An hourly job then encrypts the stored accounts with `NEW`.
+3. Wait for its log line `Sealed … accounts with the first key`, then for an hour without one. If the line keeps saying `no key opens 2`, those two accounts were lost earlier and do not hold you up.
+4. Set it to `NEW` and deploy. An account whose key is gone has to be connected again.
+
+To try it with a local model, set `OPENAI_API_URL=http://127.0.0.1:11434/v1` for Ollama and connect any key.
+
+## Agent model relay
+
+An agent in a Box calls its model through `/api/agent-model/v1`. The Box holds a random key, and only the
+relay ever sees the real credential of the person who started the agent.
+
+```
+agent in Ana's Box --Box key--> relay --Ana's credential--> OpenAI
+```
+
+For example, Codex posts to `/api/agent-model/v1/responses` with `Authorization: Bearer blm_…`. The relay finds the
+account behind the key, swaps the header and streams the reply back unchanged.
+
+| Condition | Answer |
+| --- | --- |
+| Unknown key, stopped or deleted Box, the person left, or the organization is suspended | `401` |
+| The account needs a new sign-in | `401`, asking to connect it |
+| A ChatGPT plan in an organization with other members | `403` |
+| More than eight requests at once from one Box, counted across API instances | `429` |
+| A body over 32 MiB, or one that takes over 60 seconds to arrive | `413`, or a closed connection |
+| One API instance holds 256 MiB of requests, or 64 MiB for this organization | `503` with `Retry-After` |
+
+Any route other than `responses` and `models` answers `404`.
+
+Teammates can open the Box, so they can use the account through its agent, and could copy the key. These rules limit that:
+
+- `AgentModelService.issueKey` ties a key to one person's account and replaces the Box's earlier key. Only its hash is stored.
+- Removing the account deletes its keys, so connecting again does not bring a copied key back. An account that only expired keeps them.
+- Asking to delete a Box ends its key at once.
+- When anyone leaves the organization, or is given a role without `write:boxes`, all its keys are deleted. Its agents get no more replies and have to be started again.
+- Editing or deleting a role deletes no keys. To end them after that, remove the account and connect it again.
+- An API version from before the relay does not delete keys. After rolling back to one, empty `agent_model_key` before updating again.
+
+How a request is passed on:
+
+- When OpenAI answers `401`, the relay asks OpenAI itself whether the credential still works. Only that answer renews or expires
+  the account, so nothing an agent sends can disconnect the person's other agents.
+- Headers that choose an organization or project are not passed on.
+- A request is held in memory until OpenAI starts to answer, because it may have to be sent twice.
+- A streaming reply counts as Box activity every 50 seconds, so a working Box is not auto-stopped.
+- Logs name the Box, route, status, size and time, never the content or a credential.
+
+## Agent starts
+
+`POST /v1/{org}/agent-starts` makes a Box with an agent at work in it and answers `202` with an
+`id`. `GET /v1/{org}/agent-starts/{id}` reports progress, and only the person who started it can read it.
+
+```json
+{ "task": "Fix the build", "agent": "codex", "account": "openai", "model": "gpt-6", "repository": "octocat/Hello-World" }
+```
+
+The job moves through `box`, `install`, `repository`, `agent` and `done`. It calls the public Box and agent routes as that
+person through `McpDispatcher`, so quotas, billing, permissions and audit apply.
+
+Who can do what:
+
+- **Sharing:** members share the Box, like every other one. `GET /v1/{org}/agents` names the account only to the person who started the agent.
+- **Lost key:** `key_revoked` in that list is `true` once the Box's [key](#agent-model-relay) is deleted. The agent then has to be started again, even if the account is connected again.
+- **API keys:** they cannot start an agent, because that would spend the person's connected account.
+- **Repository settings:** OpenCode ignores a repository's own settings and plugins, which could send the Box's key elsewhere. It still reads its `AGENTS.md`.
+- **Idle stop:** the Box stops after 30 minutes without activity, unlike [other new Boxes](#idle-shutdown-for-new-boxes). A message wakes it.
+- **Analytics:** the job's calls have `client.source` `dashboard`, not `mcp`.
+
+When something goes wrong:
+
+- **Failure:** the response carries `error`, and the job deletes its Box.
+- **Interruption:** the row is refreshed every 15 seconds. After two minutes of silence, `cleanUp` ends the start.
+- **Retries:** a client that lost the answer repeats its [`Idempotency-Key`](#request-idempotency-and-replay) and gets the same `id`.
+- **Late Boxes:** the Box name is saved before the Box exists, so `cleanUp` also deletes one that appears afterwards. Once its ID is known, only that Box is deleted.
+- **Retention:** rows are deleted after a day. The row of a failed start stays until its Box can be deleted.
+
+| Setting                        | Use                                                                              |
+| ------------------------------ | -------------------------------------------------------------------------------- |
+| `AGENTS_CONSOLE_ENABLED`       | Turns on the agent routes, starts and the relay                                  |
+| `AGENT_ACCOUNT_ENCRYPTION_KEYS` | Encrypts [agent accounts](#agent-accounts)                                      |
+| `AGENT_MODEL_URL`              | The relay's address as a Box reaches it, ending in `/api/agent-model/v1`         |
+
+Without `AGENT_MODEL_URL`, starts answer `503`. The Box image must hold the agent programs under `/opt/boxlite/agents`.
+
 ## Box lookup cache and exec admission snapshots
 
 Box lookups by ID, name and auth token are served through TypeORM query-result

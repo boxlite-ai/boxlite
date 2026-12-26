@@ -6,7 +6,7 @@ import { MOCK_BOXES } from './fixtures'
 
 const base = '*/v1/:organizationId/boxes/:boxId/agents'
 const missing = () => HttpResponse.json({ message: 'Not found' }, { status: 404 })
-const PHASES = ['box', 'install', 'account', 'repository', 'agent', 'done'] as const
+const PHASES = ['box', 'install', 'repository', 'agent', 'done'] as const
 const START_BOX = 'mock-box-running'
 
 type Body = { text?: string }
@@ -16,6 +16,7 @@ type Call = { agent: MockAgent; body: Body; param: (name: string) => string }
 export function createAgentHandlers() {
   const agents = mockAgents()
   const accounts = mockAccounts()
+  const revoked = new Set<MockAgent>()
   const starts = new Map<string, StartInput & { agentId: string; reads: number }>()
   let nextId = 1
 
@@ -57,6 +58,7 @@ export function createAgentHandlers() {
             updated_at: box.updatedAt,
             account: agent.account,
             repository: agent.repository,
+            key_revoked: revoked.has(agent),
           }
         }),
       }),
@@ -79,10 +81,10 @@ export function createAgentHandlers() {
       '*/v1/:organizationId/agent-accounts/:provider',
       forAccount((account) => {
         account.status = 'none'
-        return new HttpResponse(null, { status: 204 })
+        for (const agent of agents) if (agent.account === account.provider) revoked.add(agent)
+        return HttpResponse.json({ revoked: true })
       }),
     ),
-    http.post('*/v1/:organizationId/boxes/:boxId/agent-account', () => new HttpResponse(null, { status: 204 })),
     http.post('*/v1/:organizationId/agent-starts', async ({ request }) => {
       const input = (await request.json()) as StartInput
       const id = `start_mock${nextId++}`

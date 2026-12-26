@@ -60,13 +60,19 @@ export class AgentIndex {
     })
   }
 
-  async list(org: string) {
+  /**
+   * The account is shown only to the person whose it is. `key_revoked` says that the agent can never use
+   * an account again, even one that is connected again, so it has to be started again.
+   */
+  async list(org: string, userId: string) {
     const items = await this.db.query(
       `SELECT a.box_id, a.agent_id, a.title, a.provider, a.turn_id, a.updated_at,
+      a.repository, CASE WHEN a.created_by=$2 THEN a.account_provider END AS account,
+      a.account_provider IS NOT NULL AND NOT EXISTS (SELECT 1 FROM agent_model_key k WHERE k.box_id=a.box_id) AS key_revoked,
       b.name AS box_name, b.state AS box_state FROM console_agent a JOIN box b
       ON b.id=a.box_id AND b."organizationId"=a.org_id WHERE a.org_id=$1
       AND b.state NOT IN ('destroyed','destroying') ORDER BY a.updated_at DESC, a.box_id, a.agent_id`,
-      [org],
+      [org, userId],
     )
     return { items }
   }
@@ -106,6 +112,6 @@ export class AgentConsoleController {
   @Get('agents')
   list(@AuthContext() auth: OrganizationAuthContext) {
     requireConsole()
-    return this.index.list(auth.organizationId)
+    return this.index.list(auth.organizationId, auth.userId)
   }
 }

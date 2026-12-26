@@ -101,6 +101,46 @@ for (const home of ['aws', 'gcp'] as const) {
     )
   })
 
+  test(`${home}: agent accounts get their key as a secret reference and their addresses from the API host`, () => {
+    const AGENT_ACCOUNT_ENCRYPTION_KEYS = JSON.stringify({ address: references[home] })
+    const relay = 'https://api.example.com/api/agent-model/v1'
+    const withKeys = assemble(home, { ...fixture(home), AGENT_ACCOUNT_ENCRYPTION_KEYS })
+    assert.equal(withKeys.secrets.AGENT_ACCOUNT_ENCRYPTION_KEYS, references[home])
+    assert.equal(withKeys.environment.AGENT_ACCOUNT_ENCRYPTION_KEYS, undefined)
+    assert.equal(withKeys.environment.AGENT_MODEL_URL, relay)
+    assert.equal(withKeys.environment.OPENAI_SIGN_IN_REDIRECT_URI, undefined)
+
+    const withSignIn = assemble(home, {
+      ...fixture(home),
+      AGENT_ACCOUNT_ENCRYPTION_KEYS,
+      OPENAI_SIGN_IN_CLIENT_ID: 'approved-client',
+    })
+    assert.equal(withSignIn.environment.OPENAI_SIGN_IN_CLIENT_ID, 'approved-client')
+    assert.equal(
+      withSignIn.environment.OPENAI_SIGN_IN_REDIRECT_URI,
+      'https://api.example.com/api/agent-accounts/chatgpt/callback',
+    )
+    assert.throws(
+      () => assemble(home, { ...fixture(home), AGENT_ACCOUNT_ENCRYPTION_KEYS: 'plaintext-key' }),
+      (error: Error) =>
+        /AGENT_ACCOUNT_ENCRYPTION_KEYS/.test(error.message) && !error.message.includes('plaintext-key'),
+    )
+  })
+
+  test(`${home}: a stage without agent settings gets none of them`, () => {
+    for (const change of [{}, { OPENAI_SIGN_IN_CLIENT_ID: ' ' }]) {
+      const { environment, secrets } = assemble(home, { ...fixture(home), ...change })
+      for (const key of ['AGENT_MODEL_URL', 'OPENAI_SIGN_IN_REDIRECT_URI', 'AGENT_ACCOUNT_ENCRYPTION_KEYS']) {
+        assert.equal(environment[key], undefined, key)
+        assert.equal(secrets[key], undefined, key)
+      }
+    }
+    assert.throws(
+      () => assemble(home, { ...fixture(home), AGENT_ACCOUNT_ENCRYPTION_KEYS: ' ' }),
+      /AGENT_ACCOUNT_ENCRYPTION_KEYS/,
+    )
+  })
+
   test(`${home}: Turnstile secret must be a reference for the selected cloud`, () => {
     for (const value of ['plaintext-credential', JSON.stringify({ address: references[home === 'aws' ? 'gcp' : 'aws'] })]) {
       assert.throws(

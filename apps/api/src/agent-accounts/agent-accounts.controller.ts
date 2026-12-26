@@ -1,0 +1,150 @@
+// Copyright 2026 BoxLite AI
+// SPDX-License-Identifier: AGPL-3.0
+
+import {
+  Body,
+  Controller,
+  Delete,
+  ForbiddenException,
+  Get,
+  HttpCode,
+  NotFoundException,
+  Param,
+  Post,
+  Query,
+  Res,
+  UseGuards,
+} from '@nestjs/common'
+import { ApiExcludeController } from '@nestjs/swagger'
+import { IsOptional, IsString, Matches, MaxLength } from 'class-validator'
+import type { Response } from 'express'
+import { RoutePath } from '../../../shared/console-routes'
+import { CombinedAuthGuard } from '../auth/combined-auth.guard'
+import { requireConsole } from '../boxlite-rest/agent-console'
+import { AuthContext } from '../common/decorators/auth-context.decorator'
+import { Audit } from '../audit/decorators/audit.decorator'
+import { AuditAction } from '../audit/enums/audit-action.enum'
+import { AuditTarget } from '../audit/enums/audit-target.enum'
+import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
+import type { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
+import { TypedConfigService } from '../config/typed-config.service'
+import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
+import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
+import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
+import { AgentAccountsService, isProvider, type Provider } from './agent-accounts.service'
+
+// Codes, states and keys are printable ASCII without spaces.
+const TOKEN = /^[\x21-\x7e]+$/
+
+export class ConnectKeyInput {
+  @IsString({ message: 'Enter an API key.' })
+  @MaxLength(500)
+  @Matches(TOKEN, { message: 'This does not look like an API key.' })
+  key: string
+}
+export class CompleteSignInInput {
+  @IsString()
+  @MaxLength(4096)
+  @Matches(TOKEN)
+  code: string
+  @IsString()
+  @MaxLength(200)
+  @Matches(TOKEN)
+  state: string
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  @Matches(/^[\w-]+$/)
+  client_id?: string
+}
+
+function known(provider: string): Provider {
+  requireConsole()
+  if (!isProvider(provider)) throw new NotFoundException('Unknown account')
+  return provider
+}
+
+/** An API key may sit in a Box or a script. With it, nobody may point a person's agents at another account. */
+function requireSignedIn(who: OrganizationAuthContext) {
+  requireConsole()
+  if (who.apiKey) throw new ForbiddenException('Sign in to the Dashboard to connect or remove an account.')
+}
+
+@ApiExcludeController()
+@Controller('v1/:prefix/agent-accounts')
+@UseGuards(CombinedAuthGuard, AuthenticatedRateLimitGuard, OrganizationResourceActionGuard)
+@RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
+export class AgentAccountsController {
+  constructor(private readonly accounts: AgentAccountsService) {}
+
+  @Get()
+  async list(@AuthContext() who: OrganizationAuthContext) {
+    requireConsole()
+    return { items: await this.accounts.list(who) }
+  }
+
+  /** Changes nothing yet, so the audit log only gets {@link complete}. */
+  @Post('chatgpt/connect')
+  @HttpCode(200)
+  async startSignIn(@AuthContext() who: OrganizationAuthContext) {
+    requireSignedIn(who)
+    return { url: await this.accounts.startSignIn(who) }
+  }
+
+  @Post('chatgpt/complete')
+  @HttpCode(204)
+  @Audit({ action: AuditAction.CREATE, targetType: AuditTarget.AGENT_ACCOUNT, targetIdFromRequest: () => 'chatgpt' })
+  complete(@AuthContext() who: OrganizationAuthContext, @Body() { code, state, client_id }: CompleteSignInInput) {
+    requireSignedIn(who)
+    return this.accounts.completeSignIn(who, { code, state, clientId: client_id })
+  }
+
+  @Post('openai/connect')
+  @HttpCode(200)
+  @Audit({ action: AuditAction.CREATE, targetType: AuditTarget.AGENT_ACCOUNT, targetIdFromRequest: () => 'openai' })
+  async connectKey(@AuthContext() who: OrganizationAuthContext, @Body() { key }: ConnectKeyInput) {
+    requireSignedIn(who)
+    await this.accounts.connectKey(who, key)
+    return {}
+  }
+
+  @Post(':provider/test')
+  @HttpCode(204)
+  test(@AuthContext() who: OrganizationAuthContext, @Param('provider') provider: string) {
+    return this.accounts.test(who, known(provider))
+  }
+
+  @Delete(':provider')
+  @Audit({
+    action: AuditAction.DELETE,
+    targetType: AuditTarget.AGENT_ACCOUNT,
+    targetIdFromRequest: (req) => req.params.provider,
+  })
+  async remove(@AuthContext() who: OrganizationAuthContext, @Param('provider') provider: string) {
+    requireSignedIn(who)
+    return { revoked: await this.accounts.remove(who, known(provider)) }
+  }
+}
+
+/**
+ * Where OpenAI sends the browser. It carries no session here, so this only passes the answer on to
+ * the Dashboard, where the signed-in person completes their own attempt.
+ */
+@ApiExcludeController()
+@Controller('agent-accounts/chatgpt/callback')
+export class AgentAccountCallbackController {
+  constructor(private readonly config: TypedConfigService) {}
+
+  @Get()
+  callback(@Query() query: Record<string, unknown>, @Res() res: Response) {
+    requireConsole()
+    const answer = new URLSearchParams()
+    for (const name of ['code', 'state', 'client_id', 'error']) {
+      const value = query[name]
+      if (typeof value === 'string' && value.length <= 4096) answer.set(name, value)
+    }
+    res.setHeader('Cache-Control', 'no-store')
+    res.setHeader('Referrer-Policy', 'no-referrer')
+    res.redirect(302, `${this.config.getOrThrow('dashboardUrl')}${RoutePath.AGENT_ACCOUNTS}?${answer}`)
+  }
+}

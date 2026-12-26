@@ -2434,23 +2434,25 @@ Each agent runs in its own Box.
 
 ### Server endpoints
 
-The page reads the hosted agent routes above and these, which the API does not serve yet.
-Until it does, starting an agent and **Agent accounts** report an error, so keep the switch off outside development.
+The page reads the hosted agent routes above and these. [Agent accounts](../api/README.md#agent-accounts) and
+[Agent starts](../api/README.md#agent-starts) describe how the API answers them.
 
 | Route under `/v1/{organizationId}` | Use |
 | --- | --- |
 | `GET /agent-accounts` | The person's own accounts, their state and their models |
-| `POST /agent-accounts/{provider}/connect` | A sign-in address and, if the provider needs one, a one-time code |
+| `POST /agent-accounts/{provider}/connect` | Saves the `key` it is given, or answers with a sign-in address |
+| `POST /agent-accounts/chatgpt/complete` | Finishes the sign-in when ChatGPT sends the person back to **Agent accounts** |
 | `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | **Test** and **Remove** |
 | `POST /agent-starts`, `GET /agent-starts/{id}` | Start an agent, then follow its phase until `done` or `error` |
-| `POST /boxes/{boxId}/agent-account` | Give a running agent the renewed sign-in |
 
-The Dashboard never receives an account's token. The person signs in on the provider's own page.
+The Dashboard never receives an account's token. The person signs in on the provider's own page, or enters a key
+that the page sends once and does not keep.
 
-The server must enforce two rules when these routes ship. They keep one person's sign-in out of another person's Box:
+How the page reads `GET /agents`:
 
-- `GET /agents` may return `account` only to the person who started the agent. Without it the page never asks for a sign-in.
-- `POST /boxes/{boxId}/agent-account` must refuse anyone else.
+- **`account`:** only the person who started the agent gets it. Without it the page never asks for a sign-in.
+- **After a new sign-in:** a running agent works again without a change to its Box.
+- **`key_revoked`:** when it is `true`, the agent has lost its account for good, so the page offers a new agent.
 
 ### Radix versions
 

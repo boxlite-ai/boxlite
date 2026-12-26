@@ -67,11 +67,11 @@ it('records a sent message as the newest turn', async () => {
 
 it('starts an agent phase by phase, then lists it', async () => {
   const input = { task: 'Add docs', agent: 'opencode', account: 'chatgpt', model: 'openai/gpt-6.2' }
-  const { id } = await api.start({ ...input, repository: 'octocat/Hello-World' })
+  const { id } = await api.start({ ...input, repository: 'octocat/Hello-World' }, crypto.randomUUID())
   const phases: string[] = []
   let start = await api.starting(id)
   for (; start.phase !== 'done' && phases.length < 10; start = await api.starting(id)) phases.push(start.phase)
-  expect(phases).toEqual(['box', 'install', 'account', 'repository', 'agent'])
+  expect(phases).toEqual(['box', 'install', 'repository', 'agent'])
   expect((await api.list())[0]).toMatchObject({
     agent_id: start.agent_id,
     box_id: start.box_id,
