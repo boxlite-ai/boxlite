@@ -17,6 +17,8 @@ from boxlite.sync_api import SyncBoxlite, SyncSimpleBox
 
 def test_sync_agent_calls_and_streams_forward_to_async_handles():
     payload = {"turn_id": "inner", "value": None}
+    queued = {"id": "turn", "status": "queued", "text": "next", "error": None}
+    page = {"items": [], "turns": [queued], "next_page_token": "n"}
     native_stream = SimpleNamespace(
         next=AsyncMock(
             side_effect=[json.dumps({"kind": "message", "data": payload}), None]
@@ -43,7 +45,7 @@ def test_sync_agent_calls_and_streams_forward_to_async_handles():
         get_turn=AsyncMock(return_value=native_turn),
         requests=AsyncMock(return_value=json.dumps([{"id": "request"}])),
         read_state=AsyncMock(return_value=json.dumps({"status": "busy"})),
-        items=AsyncMock(return_value=json.dumps({"items": [], "next_page_token": "n"})),
+        items=AsyncMock(return_value=json.dumps(page)),
         respond=AsyncMock(return_value=native_turn),
         events=AsyncMock(return_value=native_stream),
     )
@@ -68,7 +70,7 @@ def test_sync_agent_calls_and_streams_forward_to_async_handles():
         assert agent.capabilities == {"operations": ["agent.send"]}
         assert agent.get_state() == {"status": "busy"}
         paging = AgentPageOptions(page_size=2, page_token="t")
-        assert agent.items(paging) == {"items": [], "next_page_token": "n"}
+        assert agent.items(paging) == page
         native_agent.items.assert_awaited_once_with(2, "t")
         assert box.agents.list("codex") == {"agents": [{"id": "agent"}]}
         native_agents.list.assert_awaited_once_with("codex", None, None)

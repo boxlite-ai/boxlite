@@ -1034,7 +1034,7 @@ enum BoxliteErrorCode boxlite_agent_get_state(struct CAgent *agent_arg,
                                               CBoxliteError *out_error);
 
 // Read one page of the conversation, newest item first.
-// The callback receives {"items": [...], "next_page_token": ...}.
+// The callback receives {"items": [...], "turns": [...], "next_page_token": ...}.
 // out_error may be null or writable.
 enum BoxliteErrorCode boxlite_agent_items(struct CAgent *agent_arg,
                                           const struct CAgentPageOptions *options_arg,

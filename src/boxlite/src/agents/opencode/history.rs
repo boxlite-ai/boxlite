@@ -2,21 +2,25 @@
 //!
 //! ```text
 //! message pages, newest first ─► HistoryWalk ─► PageBuilder ─► items
-//!                                     │
-//!        an item's turn: the nearest earlier user message
+//!                                     │              │
+//!        an item's turn: the nearest earlier         │
+//!        user message                                ▼
+//! inbox ─► messages that still wait ──────────────► turns
 //! ```
+
+use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
 use super::{
-    ADAPTER, HISTORY_MAX_PAGES, HISTORY_PAGE, IMPLEMENTATION, Server, Session, is_message_id,
-    is_session_id, is_url_safe, running_inputs,
+    ADAPTER, HISTORY_MAX_PAGES, HISTORY_PAGE, IMPLEMENTATION, Server, Session, input_id,
+    is_message_id, is_session_id, is_url_safe, observe, running_inputs,
 };
 use crate::agents::items::{PageBuilder, carried_cursor, invalid_page_token};
 use crate::agents::{
     AgentFileChange, AgentFileChangeKind, AgentItem, AgentItemError, AgentItemKind, AgentItemPage,
     AgentItemStatus, AgentPage, AgentPageOptions, AgentPlanEntry, AgentPlanStatus, AgentSummary,
-    AgentToolCall, AgentToolKind,
+    AgentToolCall, AgentToolKind, AgentTurnStatus,
 };
 use crate::{BoxliteError, BoxliteResult};
 
@@ -154,7 +158,13 @@ impl Session {
         &self,
         options: &AgentPageOptions,
     ) -> BoxliteResult<AgentItemPage> {
-        let page = self.read_item_page(options).await?;
+        // The inbox comes first: a message delivered since then is in history,
+        // while the other order could miss it in both.
+        let inbox = match options.page_token {
+            None => self.inbox().await?,
+            Some(_) => Vec::new(),
+        };
+        let page = self.read_item_page(options, &inbox).await?;
         let mut ended = page.unfinished_turns();
         if ended.is_empty() {
             return Ok(page);
@@ -172,12 +182,16 @@ impl Session {
         }
         // The turn may have finished after the first read, so only a read
         // that follows its end can call an item cut off.
-        let mut page = self.read_item_page(options).await?;
+        let mut page = self.read_item_page(options, &inbox).await?;
         page.fail_unfinished(&ended);
         Ok(page)
     }
 
-    async fn read_item_page(&self, options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
+    async fn read_item_page(
+        &self,
+        options: &AgentPageOptions,
+        inbox: &[Value],
+    ) -> BoxliteResult<AgentItemPage> {
         let mut page = PageBuilder::new(options)?;
         if page
             .start_cursor()
@@ -185,7 +199,9 @@ impl Session {
         {
             return Err(invalid_page_token());
         }
+        let is_newest = page.start_cursor().is_none();
         let mut walk = HistoryWalk::new(self, page.start_cursor());
+        let mut history = Vec::new();
         let mut more = false;
         loop {
             let Some(message) = walk.next().await? else {
@@ -197,6 +213,7 @@ impl Session {
                 break;
             };
             let Some(id) = message["id"].as_str().filter(|id| is_message_id(id)) else {
+                history.push(message);
                 continue;
             };
             let is_input = message["type"] == "user";
@@ -215,11 +232,38 @@ impl Session {
                 needs_turn = !is_input;
                 item.turn_id = is_input.then(|| id.to_owned());
             }
+            history.push(message);
             if page.is_full() && !needs_turn {
                 break;
             }
         }
-        page.finish(more)
+        history.reverse();
+        let mut page = page.finish(more)?;
+        settle_turns(&mut page, &history, is_newest);
+        let delivered: HashSet<&str> = history.iter().filter_map(input_id).collect();
+        page.list_queued(inbox.iter().filter_map(|entry| {
+            let id = input_id(entry).filter(|id| !delivered.contains(id))?;
+            Some((id, entry["payload"]["text"].as_str().unwrap_or_default()))
+        }));
+        Ok(page)
+    }
+}
+
+/// Settle each turn on the page from the messages after its input, given
+/// oldest first. Only a read that began at the newest message can call a turn
+/// running: an older page may just not hold the turn's end.
+fn settle_turns(page: &mut AgentItemPage, history: &[Value], is_newest: bool) {
+    for turn in &mut page.turns {
+        let is_input = |message: &Value| input_id(message) == Some(&turn.id);
+        let Some(input) = history.iter().position(is_input) else {
+            continue;
+        };
+        let observed = observe(&turn.id, &history[input + 1..]);
+        let status = match observed.status {
+            AgentTurnStatus::Running if !is_newest => AgentTurnStatus::Unknown,
+            status => status,
+        };
+        turn.settle(status, observed.error_message.as_deref());
     }
 }
 
@@ -363,7 +407,9 @@ fn tool_item(message_id: &str, part: &Value) -> AgentItem {
     let status = match state["status"].as_str() {
         Some("streaming") => AgentItemStatus::Pending,
         Some("running") => AgentItemStatus::InProgress,
-        Some("completed") => AgentItemStatus::Completed,
+        Some("completed") if name != "shell" || has_succeeded(&state["metadata"]) => {
+            AgentItemStatus::Completed
+        }
         _ => AgentItemStatus::Failed,
     };
     let error = error(&state["error"]);
@@ -393,6 +439,15 @@ fn tool_item(message_id: &str, part: &Value) -> AgentItem {
         error,
         ..AgentItem::tool_call(id, status, call)
     }
+}
+
+/// Whether a shell command ended well, or runs on in the background. OpenCode
+/// completes the call of every command that ran.
+fn has_succeeded(metadata: &Value) -> bool {
+    let exit = &metadata["exit"];
+    (exit.is_null() || exit.as_f64() == Some(0.0))
+        && metadata["signal"].is_null()
+        && metadata["timeout"] != true
 }
 
 /// Kinds of OpenCode's built-in tools; plugins and MCP tools are `other`.

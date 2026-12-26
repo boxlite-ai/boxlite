@@ -6,8 +6,8 @@ mod common;
 use std::time::Duration;
 
 use boxlite::agents::{
-    Agent, AgentItem, AgentItemKind, AgentItemStatus, AgentPageOptions, AgentStatus, AgentToolKind,
-    AgentTurnStatus, AgentWaitOptions,
+    Agent, AgentItem, AgentItemKind, AgentItemPage, AgentItemStatus, AgentPageOptions, AgentStatus,
+    AgentToolKind, AgentTurnStatus, AgentWaitOptions,
 };
 use boxlite::runtime::options::{BoxOptions, RootfsSpec, VolumeSpec};
 use boxlite::{BoxCommand, BoxliteOptions, BoxliteRuntime, LiteBox};
@@ -154,21 +154,30 @@ async fn managed_codex_over_rest() {
 
 /// Every item of the conversation, newest first, read in pages of `size`.
 async fn all_items(agent: &Agent, size: u32) -> Vec<AgentItem> {
-    let mut items = Vec::new();
-    let mut page_token = None;
-    loop {
-        let options = AgentPageOptions {
-            page_size: Some(size),
-            page_token,
-        };
-        let page = agent.items(options).await.unwrap();
+    whole_conversation(agent, size).await.items
+}
+
+/// All pages of `size` as one: every item, and every turn once.
+async fn whole_conversation(agent: &Agent, size: u32) -> AgentItemPage {
+    let options = |page_token| AgentPageOptions {
+        page_size: Some(size),
+        page_token,
+    };
+    let mut whole = agent.items(options(None)).await.unwrap();
+    while let Some(token) = whole.next_page_token.take() {
+        let page = agent.items(options(Some(token))).await.unwrap();
         assert!(page.items.len() <= size as usize);
-        items.extend(page.items);
-        page_token = page.next_page_token;
-        if page_token.is_none() {
-            return items;
-        }
+        whole.items.extend(page.items);
+        whole.turns.extend(page.turns);
+        whole.next_page_token = page.next_page_token;
     }
+    whole
+}
+
+/// How each turn of a conversation stands, newest first.
+fn outcomes(page: &AgentItemPage) -> Vec<(&str, AgentTurnStatus)> {
+    let turns = page.turns.iter();
+    turns.map(|turn| (turn.id.as_str(), turn.status)).collect()
 }
 
 /// The kind and text of each item of one turn, newest first.
@@ -267,8 +276,25 @@ async fn exercise(runtime: &BoxliteRuntime, sandbox: &LiteBox, hosted: bool) {
     run_command(&agent, "denied-shell", Failed, DENIED).await;
 
     assert_eq!(agent.get_state().await.unwrap().status, AgentStatus::Ready);
-    let items = all_items(&agent, 100).await;
-    assert_eq!(items, all_items(&agent, 1).await, "pages match one read");
+    let refused = agent
+        .send("refuse-turn", Default::default())
+        .await
+        .unwrap()
+        .wait(wait.clone())
+        .await
+        .unwrap();
+    assert_eq!(refused.status, AgentTurnStatus::Failed);
+
+    let whole = whole_conversation(&agent, 100).await;
+    let pages = whole_conversation(&agent, 1).await;
+    assert_eq!(whole, pages, "pages match one read");
+    use AgentTurnStatus as Turn;
+    let statuses: Vec<_> = whole.turns.iter().map(|turn| turn.status).collect();
+    let done = Turn::Completed;
+    assert_eq!(statuses, [Turn::Failed, done, done, done, done]);
+    assert_eq!(whole.turns[0].id, refused.turn_id);
+    assert_eq!(whole.turns[0].error, refused.error);
+    let items = whole.items.clone();
     use AgentItemKind::{AgentMessage, UserMessage};
     assert_eq!(
         texts(&items, &turn_id),
@@ -301,9 +327,9 @@ async fn exercise(runtime: &BoxliteRuntime, sandbox: &LiteBox, hosted: bool) {
     assert_eq!(history.turn_id, turn_id);
     assert_eq!(history.text, result.text);
     assert_eq!(
-        items,
-        all_items(&recovered, 100).await,
-        "a restart keeps items"
+        whole,
+        whole_conversation(&recovered, 100).await,
+        "a restart keeps items and turns"
     );
     // A cold lookup must resume the original thread before accepting controls.
     let mut events = recovered.events(Default::default()).await.unwrap();
@@ -330,7 +356,9 @@ async fn exercise(runtime: &BoxliteRuntime, sandbox: &LiteBox, hosted: bool) {
         let state = recovered.get_state().await.unwrap();
         assert_eq!(state.status, AgentStatus::Busy);
         assert_eq!(state.active_turn_id.as_deref(), Some(current.as_str()));
-        let held = all_items(&recovered, 100).await;
+        let held = whole_conversation(&recovered, 100).await;
+        assert_eq!(outcomes(&held)[0], (current.as_str(), Turn::Running));
+        let held = held.items;
         let open: Vec<_> = held
             .iter()
             .filter(|item| item.turn_id.as_deref() == Some(current.as_str()))
@@ -364,6 +392,8 @@ async fn exercise(runtime: &BoxliteRuntime, sandbox: &LiteBox, hosted: bool) {
         } else {
             assert_eq!(outcome.status, AgentTurnStatus::Cancelled);
         }
+        let after = whole_conversation(&recovered, 100).await;
+        assert_eq!(outcomes(&after)[0], (current.as_str(), outcome.status));
     }
     let state = recovered.get_state().await.unwrap();
     assert_eq!(state.status, AgentStatus::Ready);

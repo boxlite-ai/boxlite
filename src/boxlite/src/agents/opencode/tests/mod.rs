@@ -1341,7 +1341,7 @@ async fn a_session_whose_only_turn_was_declined_is_ready() {
 async fn a_declined_step_reads_as_its_own_items_only() {
     let page = || history(vec![declined_step("msg_2"), user("msg_1", 10.0)]);
     // The walk to the start of history reads a last, empty page.
-    let (session, _) = scripted_session(vec![page(), empty()]);
+    let (session, _) = scripted_session(vec![empty(), page(), empty()]);
 
     let items = session
         .items(&AgentPageOptions::default())
