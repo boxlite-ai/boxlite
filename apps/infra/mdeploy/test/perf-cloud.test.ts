@@ -84,11 +84,16 @@ test('a missing, short or foreign result fails with its reason', () => {
 })
 
 const STAGES = ['dev', 'stage', 'prod']
-const KEYS = STAGES.map((stage) => `BOXLITE_${stage.toUpperCase()}_API_KEY`)
+const keyOf = (stage: string) => `BOXLITE_${stage.toUpperCase()}_API_KEY`
 const sweep = step('Remove boxes an earlier run left')
 
 /** Evaluate one `${{ }}` expression the way Actions does. */
-const evaluate = (source: string, stage: string, secrets: Record<string, string>, vars: Record<string, string> = {}) => {
+const evaluate = (
+  source: string,
+  stage: string,
+  secrets: Record<string, string>,
+  vars: Record<string, string> = {},
+) => {
   const context = (values: Record<string, string>) =>
     new data.Dictionary(...Object.entries(values).map(([key, value]) => ({ key, value: new data.StringData(value) })))
   const tokens = new Lexer(source.trim().slice(3, -2)).lex().tokens
@@ -97,16 +102,18 @@ const evaluate = (source: string, stage: string, secrets: Record<string, string>
     { key: 'secrets', value: context(secrets) },
     { key: 'vars', value: context(vars) },
   )
-  return new Evaluator(new Parser(tokens, ['inputs', 'secrets', 'vars'], []).parse(), contexts).evaluate().coerceString()
+  return new Evaluator(new Parser(tokens, ['inputs', 'secrets', 'vars'], []).parse(), contexts)
+    .evaluate()
+    .coerceString()
 }
 
 test('each stage gets only its own key and URL', () => {
   assert.deepEqual(workflow.on.workflow_dispatch.inputs.stage.options, STAGES)
   assert.equal(workflow.on.workflow_dispatch.inputs.stage.default, 'dev')
-  const secrets = Object.fromEntries(KEYS.map((name) => [name, `value-of-${name}`]))
+  const secrets = Object.fromEntries(STAGES.map(keyOf).map((name) => [name, `value-of-${name}`]))
   const urls = ['https://api.dev.boxlite.ai', 'https://api.stage.boxlite.ai', 'https://api.boxlite.ai']
   STAGES.forEach((stage, index) => {
-    const own = KEYS[index]!
+    const own = keyOf(stage)
     for (const key of [sweep.env.BOXLITE_E2E_API_KEY, step('Run the TTI case').env.BOXLITE_API_KEY]) {
       assert.equal(evaluate(key, stage, secrets), `value-of-${own}`)
       // A missing key must not fall through to another stage's.
