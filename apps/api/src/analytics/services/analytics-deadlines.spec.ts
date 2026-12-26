@@ -70,3 +70,90 @@ it('delivers the event and finishes shutdown while Redis accepts connections but
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 }, 10000)
+
+it('fails closed and drops a queued SQL read when Redis times out and every slot is busy', async () => {
+  const never = () => new Promise<never>(() => {})
+  const redis = {
+    status: 'ready',
+    get: jest.fn(never),
+    set: jest.fn(never),
+    del: jest.fn(never),
+    expire: jest.fn(never),
+    eval: jest.fn(never),
+  } as unknown as Redis
+  const query = jest.fn(async (sql: string) => {
+    if (sql.includes('SELECT CASE WHEN NOT allowed')) return [{ value: 'default' }]
+    return []
+  })
+  const db = { options: { extra: { max: 2 } }, query } as unknown as DataSource
+  const consent = new AnalyticsConsentService(db, redis, { getOrThrow: () => 1000 } as unknown as TypedConfigService)
+  let releaseSlot!: () => void
+  const occupied = consent.withSqlSlot(() => new Promise<void>((resolve) => (releaseSlot = resolve)))
+  const send = jest.fn(async () => {})
+  const started = Date.now()
+  await expect(consent.dispatch({ users: ['member'], organizations: [] }, new Date(), send)).resolves.toBe(false)
+  const elapsed = Date.now() - started
+  expect(send).not.toHaveBeenCalled()
+  expect(query).not.toHaveBeenCalled()
+  expect(elapsed).toBeGreaterThanOrEqual(1500)
+  expect(elapsed).toBeLessThan(4000)
+  releaseSlot()
+  await occupied
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  expect(query).not.toHaveBeenCalled()
+}, 8000)
+
+it('finishes shutdown when the consent SQL fallback query stalls after Redis times out', async () => {
+  const received: unknown[] = []
+  const server = createServer((request, response) => {
+    received.push(request.url)
+    response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"results":{}}')
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const never = () => new Promise<never>(() => {})
+  const redis = {
+    status: 'ready',
+    get: jest.fn(never),
+    set: jest.fn(never),
+    del: jest.fn(never),
+    expire: jest.fn(never),
+    eval: jest.fn(never),
+  } as unknown as Redis
+  const query = jest.fn((sql: string) => {
+    if (sql.includes('SELECT CASE WHEN NOT allowed')) return never()
+    return Promise.resolve([])
+  })
+  const db = { options: { extra: { max: 10 } }, query } as unknown as DataSource
+  const consent = new AnalyticsConsentService(db, redis, { getOrThrow: () => 1000 } as unknown as TypedConfigService)
+  const accountFacts = new AccountFactsService(db, redis, consent)
+  const config = {
+    'posthog.apiKey': 'test-key',
+    'posthog.host': 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
+    'posthog.environment': 'test',
+  }
+  const analytics = new AnalyticsService(
+    { get: (key: keyof typeof config) => config[key] } as unknown as TypedConfigService,
+    consent,
+    accountFacts,
+  )
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('analytics shutdown waited for stalled SQL')), 5000)
+  })
+  try {
+    const started = Date.now()
+    analytics.capture(
+      { event: 'deadline.sql', distinctId: 'member', uuid: randomUUID() },
+      { users: ['member'], organizations: [] },
+    )
+    await Promise.race([analytics.onApplicationShutdown(), deadline])
+    const elapsed = Date.now() - started
+    expect(elapsed).toBeLessThan(4500)
+    expect(received).toHaveLength(0)
+    expect(query.mock.calls.some(([sql]) => String(sql).includes('SELECT CASE WHEN NOT allowed'))).toBe(true)
+  } finally {
+    if (timer) clearTimeout(timer)
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+}, 10000)

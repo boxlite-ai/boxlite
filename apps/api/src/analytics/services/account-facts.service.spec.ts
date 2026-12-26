@@ -59,6 +59,23 @@ class TestRedis {
     return 1
   }
 
+  async eval(script: string, _numKeys: number, key: string, ...args: (string | number)[]): Promise<number> {
+    this.prune()
+    const entry = this.entries.get(key)
+    if (!entry || entry.value !== String(args[0])) return 0
+    if (script.includes("'del'")) {
+      this.entries.delete(key)
+      return 1
+    }
+    if (script.includes("'expire'")) {
+      const seconds = Number(args[1])
+      entry.expiresAt = this.clock + seconds * 1000
+      this.expired.push([key, seconds])
+      return 1
+    }
+    throw new Error('unsupported script')
+  }
+
   advance(ms: number) {
     this.clock += ms
     this.prune()
@@ -100,7 +117,7 @@ async function until(condition: () => boolean) {
 }
 
 describe('AccountFactsService', () => {
-  it('claims for 60 seconds and extends to 24 hours only after PostHog accepts', async () => {
+  it('claims for 60 seconds while gathering, then records the daily marker before PostHog accepts', async () => {
     const redis = new TestRedis()
     const { db } = makeDb()
     const facts = new AccountFactsService(db, redis as unknown as Redis, freeSlotConsent())
@@ -115,8 +132,8 @@ describe('AccountFactsService', () => {
     try {
       await until(() => deliver.mock.calls.length === 1)
       expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ email: 'ana@example.test' }))
-      expect(redis.ttlSeconds(accountFactsKey('ana'))).toBe(60)
-      expect(redis.expired).toEqual([])
+      expect(redis.expired).toEqual([[accountFactsKey('ana'), 86_400]])
+      expect(redis.ttlSeconds(accountFactsKey('ana'))).toBe(86_400)
       settle(true)
       await attaching
     } finally {
@@ -126,14 +143,30 @@ describe('AccountFactsService', () => {
     expect(redis.ttlSeconds(accountFactsKey('ana'))).toBe(86_400)
   })
 
-  it('keeps the 60-second claim when release fails, then retries after a minute', async () => {
+  it('keeps the daily marker when releasing a refused delivery fails', async () => {
     const redis = new TestRedis()
     const { db } = makeDb()
     const facts = new AccountFactsService(db, redis as unknown as Redis, freeSlotConsent())
-    const release = jest.spyOn(redis, 'del').mockRejectedValueOnce(new Error('redis failed'))
-    const failed = jest.fn(async () => false)
+    const evaluate = redis.eval.bind(redis)
+    jest.spyOn(redis, 'eval').mockImplementation((script, ...rest) => {
+      if (script.includes("'del'")) return Promise.reject(new Error('redis failed'))
+      return evaluate(script, ...rest)
+    })
+    const refused = jest.fn(async () => false)
+    await facts.attach('ana', refused)
+    expect(refused).toHaveBeenCalledWith(expect.objectContaining({ email: 'ana@example.test' }))
+    expect(redis.ttlSeconds(accountFactsKey('ana'))).toBe(86_400)
+  })
+
+  it('keeps the 60-second claim when releasing a failed read fails, then retries after a minute', async () => {
+    const redis = new TestRedis()
+    const { db, query } = makeDb()
+    query.mockRejectedValueOnce(new Error('read failed'))
+    const facts = new AccountFactsService(db, redis as unknown as Redis, freeSlotConsent())
+    const release = jest.spyOn(redis, 'eval').mockRejectedValueOnce(new Error('redis failed'))
+    const failed = jest.fn(async () => true)
     await facts.attach('ana', failed)
-    expect(failed).toHaveBeenCalledWith(expect.objectContaining({ email: 'ana@example.test' }))
+    expect(failed).toHaveBeenCalledWith(undefined)
     expect(redis.ttlSeconds(accountFactsKey('ana'))).toBe(60)
     release.mockRestore()
 
@@ -143,6 +176,34 @@ describe('AccountFactsService', () => {
     expect(accepted).toHaveBeenCalledWith(expect.objectContaining({ email: 'ana@example.test' }))
     expect(redis.ttlSeconds(accountFactsKey('ana'))).toBe(86_400)
   })
+
+  it('does not delete a successor claim when an abandoned claim reply arrives late', async () => {
+    const redis = new TestRedis()
+    const { db } = makeDb()
+    const facts = new AccountFactsService(db, redis as unknown as Redis, freeSlotConsent())
+    const originalSet = redis.set.bind(redis)
+    let resolveFirst!: (value: string | null) => void
+    let first = true
+    jest.spyOn(redis, 'set').mockImplementation((key, value, ...args) => {
+      if (!first) return originalSet(key, value, ...args)
+      first = false
+      void originalSet(key, value, ...args)
+      return new Promise<string | null>((resolve) => (resolveFirst = resolve))
+    })
+    await facts.attach(
+      'ana',
+      jest.fn(async () => false),
+    )
+    redis.advance(60_000)
+    const accepted = jest.fn(async () => true)
+    await facts.attach('ana', accepted)
+    expect(accepted).toHaveBeenCalledWith(expect.objectContaining({ email: 'ana@example.test' }))
+    expect(redis.ttlSeconds(accountFactsKey('ana'))).toBe(86_400)
+
+    resolveFirst('OK')
+    await new Promise<void>((resolve) => setTimeout(resolve, 10))
+    expect(redis.ttlSeconds(accountFactsKey('ana'))).toBe(86_400)
+  }, 5000)
 
   it('sends without facts after about one second when the Redis claim never replies', async () => {
     const redis = new TestRedis()
@@ -218,4 +279,23 @@ describe('cached consent Redis read', () => {
     expect(elapsed).toBeGreaterThanOrEqual(800)
     expect(elapsed).toBeLessThan(2500)
   }, 5000)
+
+  it('keeps sharing one stalled Redis read until it settles', async () => {
+    const redis = new TestRedis()
+    let resolveGet!: (value: string | null) => void
+    const get = jest
+      .spyOn(redis, 'get')
+      .mockImplementation(() => new Promise<string | null>((resolve) => (resolveGet = resolve)))
+    const set = jest.spyOn(redis, 'set')
+    const { db } = makeDb()
+    const consent = new AnalyticsConsentService(db, redis as unknown as Redis, consentConfig)
+    const send = jest.fn(async () => {})
+    await expect(consent.dispatch({ users: ['member'], organizations: [] }, new Date(), send)).resolves.toBe(true)
+    await expect(consent.dispatch({ users: ['member'], organizations: [] }, new Date(), send)).resolves.toBe(true)
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(get).toHaveBeenCalledTimes(1)
+    expect(set).not.toHaveBeenCalled()
+    resolveGet('default')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+  }, 8000)
 })
