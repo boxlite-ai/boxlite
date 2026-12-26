@@ -38,11 +38,15 @@ async fn retry_from_peer(
     Ok((api, http, request))
 }
 
-// Expire only the completed operation. Keep the actual journal, holds, capacity
-// stream and primary intact, just as they are when a client returns a day later.
 pub(super) async fn expire(rig: &Rig, key: &str) -> Test<String> {
     let id = operation_id(&rig.inventory.org, "owner", Some(key))?;
-    let name = Key::Operation(&operation_slice(&id), &id).name(&rig.cfg.environment)?;
+    expire_operation(rig, &id).await
+}
+
+// Expire only the completed operation. Keep the actual journal, holds, capacity
+// stream and primary intact, just as they are when a client returns a day later.
+pub(super) async fn expire_operation(rig: &Rig, id: &str) -> Test<String> {
+    let name = Key::Operation(&operation_slice(id), id).name(&rig.cfg.environment)?;
     let mut redis = rig.redis.clone();
     tokio::time::timeout(TIMEOUT, async {
         while redis.pttl::<_, i64>(&name).await? <= 0 {

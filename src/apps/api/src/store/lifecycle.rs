@@ -12,7 +12,7 @@ use cp_contracts::{
 use cp_database::{BatchPolicy, Database};
 use prost::Message;
 use serde_json::Value;
-use sqlx::Row;
+use sqlx::{Row, postgres::PgRow};
 
 mod creation;
 pub(crate) use creation::Creation;
@@ -36,6 +36,11 @@ pub(crate) struct Owner {
     pub body: Value,
     pub amount: Resources,
     pub pending: Option<String>,
+}
+
+pub(crate) enum Lookup {
+    Replay(Value),
+    Current(Option<Owner>),
 }
 
 pub(crate) struct Committed {
@@ -95,16 +100,51 @@ impl LifecycleStore {
     }
 
     pub async fn read(&self, org: &str, id: &str) -> ResultOf<Option<Owner>> {
-        let row = sqlx::query(
-            "SELECT operation_id, runner_id::text, instance_id, box_version, owner_version, run_epoch, state,
-                creation_response, to_char(updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS updated,
+        let row = self.snapshot(org, id, None).await?;
+        Self::owner(&row, id)
+    }
+
+    /// A completed operation takes precedence even if the Box was deleted
+    /// or the same key was presented for a different Box.
+    pub async fn lookup(&self, op: &Operation) -> ResultOf<Lookup> {
+        let row = self.snapshot(&op.org, &op.box_id, Some(&op.id)).await?;
+        if row.get::<Option<&str>, _>("box_id").is_some() {
+            return Self::decode_committed(&row, op)?
+                .replay()
+                .map(Lookup::Replay);
+        }
+        Self::owner(&row, &op.box_id).map(Lookup::Current)
+    }
+
+    async fn snapshot(&self, org: &str, id: &str, key: Option<&str>) -> ResultOf<PgRow> {
+        sqlx::query(
+            "SELECT done.request_hash, done.response, done.terminal, done.box_id,
+                b.operation_id, b.runner_id::text, b.instance_id, b.box_version, b.owner_version,
+                b.run_epoch, b.state, b.creation_response,
+                to_char(b.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS updated,
                 (SELECT i.operation_id FROM box_lifecycle_intent i
                     WHERE i.org_id=b.org_id AND i.box_id=b.box_id AND i.target_version>b.box_version
                     ORDER BY i.target_version DESC LIMIT 1) AS pending
-             FROM box_lifecycle b WHERE org_id=$1::text::uuid AND box_id=$2 AND region_id=$3
-             AND NOT delete_requested AND state IN ('STARTED','STOPPED')"
-        ).bind(org).bind(id).bind(&self.region).fetch_optional(self.db.pool()).await.map_err(|_|UNAVAILABLE)?;
-        let Some(row) = row else { return Ok(None) };
+             FROM (VALUES ($1::text::uuid, $2::text)) AS request(org_id, box_id)
+             LEFT JOIN box_lifecycle_intent done
+               ON done.org_id=request.org_id AND done.operation_id=$4 AND done.terminal IS NOT NULL
+             LEFT JOIN box_lifecycle b
+               ON done.box_id IS NULL AND b.org_id=request.org_id AND b.box_id=request.box_id
+              AND b.region_id=$3 AND NOT b.delete_requested AND b.state IN ('STARTED','STOPPED')",
+        )
+        .bind(org)
+        .bind(id)
+        .bind(&self.region)
+        .bind(key)
+        .fetch_one(self.db.pool())
+        .await
+        .map_err(|_| UNAVAILABLE)
+    }
+
+    fn owner(row: &PgRow, id: &str) -> ResultOf<Option<Owner>> {
+        let Some(creation) = row.get::<Option<String>, _>("operation_id") else {
+            return Ok(None);
+        };
         let mut proof = value(row.get("creation_response"))?;
         let amount = serde_json::from_value(proof["amount"].take()).map_err(|_| UNKNOWN)?;
         let state: String = row.get("state");
@@ -120,7 +160,7 @@ impl LifecycleStore {
         .into();
         body["updated_at"] = Value::String(row.get("updated"));
         Ok(Some(Owner {
-            creation: row.get("operation_id"),
+            creation,
             runner: row.get("runner_id"),
             instance: row
                 .get::<Option<String>, _>("instance_id")
@@ -277,7 +317,13 @@ impl LifecycleStore {
         .fetch_optional(self.db.pool())
         .await
         .map_err(|_| UNAVAILABLE)?;
-        let Some(row) = found else { return Ok(None) };
+        found
+            .as_ref()
+            .map(|row| Self::decode_committed(row, op))
+            .transpose()
+    }
+
+    fn decode_committed(row: &PgRow, op: &Operation) -> ResultOf<Committed> {
         if row.get::<Option<&str>, _>("request_hash") != Some(&op.hash) {
             return Err(ApiError::new(409, "idempotency_request_mismatch"));
         }
@@ -295,7 +341,7 @@ impl LifecycleStore {
         {
             return Err(UNKNOWN);
         }
-        Ok(Some(Committed { result, response }))
+        Ok(Committed { result, response })
     }
 
     pub async fn digest(&self, r: &ReportImageDigestRequest) -> ResultOf<()> {
