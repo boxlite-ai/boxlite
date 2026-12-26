@@ -13,44 +13,7 @@ For a quick start, see [`src/cli/README.md`](../../../src/cli/README.md).
 - [Global Options](#global-options)
 - [Environment Variables](#environment-variables)
 - [Connecting to the cloud](#connecting-to-the-cloud)
-- [Commands](#commands)
-  - [`boxlite app`](#boxlite-app)
-  - [`boxlite api`](#boxlite-api)
-  - [`boxlite context`](#boxlite-context)
-  - [`boxlite auth login`](#boxlite-auth-login)
-  - [`boxlite auth logout`](#boxlite-auth-logout)
-  - [`boxlite auth status`](#boxlite-auth-status)
-  - [`boxlite auth whoami`](#boxlite-auth-whoami)
-  - [`boxlite secret`](#boxlite-secret)
-  - [`boxlite run`](#boxlite-run)
-  - [`boxlite exec`](#boxlite-exec)
-  - [`boxlite top`](#boxlite-top)
-  - [`boxlite attach`](#boxlite-attach)
-  - [`boxlite kill`](#boxlite-kill)
-  - [`boxlite signal`](#boxlite-signal)
-  - [`boxlite create`](#boxlite-create)
-  - [`boxlite list`](#boxlite-list)
-  - [`boxlite rm`](#boxlite-rm)
-  - [`boxlite start`](#boxlite-start)
-  - [`boxlite stop`](#boxlite-stop)
-  - [`boxlite restart`](#boxlite-restart)
-  - [`boxlite pull`](#boxlite-pull)
-  - [`boxlite images`](#boxlite-images)
-  - [`boxlite inspect`](#boxlite-inspect)
-  - [`boxlite cp`](#boxlite-cp)
-  - [`boxlite info`](#boxlite-info)
-  - [`boxlite telemetry`](#boxlite-telemetry)
-  - [`boxlite logs`](#boxlite-logs)
-  - [`boxlite stats`](#boxlite-stats)
-  - [`boxlite network tunnel`](#boxlite-network-tunnel)
-  - [`boxlite network inbound / outbound`](#boxlite-network-inbound--outbound)
-  - [`boxlite ssh`](#boxlite-ssh)
-  - [`boxlite agent`](#boxlite-agent)
-  - [`boxlite serve`](#boxlite-serve)
-  - [`boxlite mount`](#boxlite-mount)
-  - [`boxlite volume`](#boxlite-volume)
-  - [`boxlite domain`](#boxlite-domain)
-  - [`boxlite completion`](#boxlite-completion)
+- [Commands](#commands), listed by group in the table below
 - [Shared Flag Groups](#shared-flag-groups)
 - [Volume Mount Syntax](#volume-mount-syntax)
 - [Port Publish Syntax](#port-publish-syntax)
@@ -58,6 +21,17 @@ For a quick start, see [`src/cli/README.md`](../../../src/cli/README.md).
 - [Configuration File](#configuration-file)
 - [Exit Codes](#exit-codes)
 - [See Also](#see-also)
+
+Commands by group:
+
+| Group | Commands |
+| --- | --- |
+| Cloud and accounts | [`app`](#boxlite-app), [`api`](#boxlite-api), [`context`](#boxlite-context), [`auth login`](#boxlite-auth-login), [`auth logout`](#boxlite-auth-logout), [`auth status`](#boxlite-auth-status), [`auth whoami`](#boxlite-auth-whoami), [`secret`](#boxlite-secret) |
+| Run and manage boxes | [`run`](#boxlite-run), [`exec`](#boxlite-exec), [`top`](#boxlite-top), [`attach`](#boxlite-attach), [`kill`](#boxlite-kill), [`signal`](#boxlite-signal), [`create`](#boxlite-create), [`list`](#boxlite-list), [`rm`](#boxlite-rm), [`start`](#boxlite-start), [`stop`](#boxlite-stop), [`restart`](#boxlite-restart) |
+| Images and files | [`pull`](#boxlite-pull), [`images`](#boxlite-images), [`cp`](#boxlite-cp), [`mount`](#boxlite-mount), [`volume`](#boxlite-volume) |
+| Inspect | [`inspect`](#boxlite-inspect), [`info`](#boxlite-info), [`logs`](#boxlite-logs), [`stats`](#boxlite-stats) |
+| Network and access | [`network tunnel`](#boxlite-network-tunnel), [`network inbound / outbound`](#boxlite-network-inbound--outbound), [`ssh`](#boxlite-ssh), [`domain`](#boxlite-domain) |
+| Agents, server and shell | [`agent`](#boxlite-agent), [`serve`](#boxlite-serve), [`completion`](#boxlite-completion) |
 
 ---
 
@@ -934,26 +908,6 @@ System-wide runtime information: version, home dir, virtualization status, OS/ar
 Output fields: `version`, `homeDir`, `virtualization` (`available` or `unavailable: <reason>`), `os`, `arch`, `boxesTotal`, `boxesRunning`, `boxesStopped`, `boxesConfigured`, `imagesCount`.
 
 ---
-
-### `boxlite telemetry`
-
-Manage [local usage reporting](../../concepts/telemetry.md) without starting a runtime or
-contacting a server. Reporting is enabled by default.
-
-The user preference covers CLI and SDK calls across homes and backends.
-Runtime options `--home`, `BOXLITE_HOME` and `--config` have no effect on these commands.
-
-| Command | Effect |
-| --- | --- |
-| `boxlite telemetry status` | Show effective status, disable reason, user telemetry directory, receiver URL and source, and interval. |
-| `boxlite telemetry disable` | Disable reporting for this user and clear pending data while keeping the UUID. |
-| `boxlite telemetry enable` | Enable the user preference. Environment and process opt-outs still apply. |
-
-To [choose the receiver](../../concepts/telemetry.md#choose-the-receiver), set
-`BOXLITE_TELEMETRY_URL` or save an `endpoint` in the user telemetry directory’s `config.json`. Supply a full URL with its
-path. The default uses HTTPS. Use HTTP only for trusted local debugging because it sends
-events in cleartext. The environment takes precedence. An unreadable file or an invalid
-effective URL pauses reporting and makes `status` return an error.
 
 ### `boxlite logs`
 

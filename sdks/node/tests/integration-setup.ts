@@ -8,14 +8,14 @@
 
 import { mkdtempSync, rmSync } from "node:fs";
 import { afterAll } from "vitest";
-import { getJsBoxlite, getNativeModule } from "../lib/native.js";
+import { getJsBoxlite } from "../lib/native.js";
 import { testRegistries } from "./test-registries.js";
 
 // Use /tmp/ (not os.tmpdir()) to keep Unix socket paths under macOS
 // 104-char SUN_LEN limit. Same pattern as test-utils/PerTestBoxHome.
 const testHome = mkdtempSync("/tmp/boxlite-test-node-");
 
-getNativeModule().setTelemetryEnabled(false);
+process.env.BOXLITE_TELEMETRY = "off";
 const Boxlite = getJsBoxlite();
 Boxlite.initDefault({ homeDir: testHome, imageRegistries: testRegistries() });
 

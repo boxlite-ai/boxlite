@@ -1169,11 +1169,7 @@ test\:e2e\:runner-logs: _ensure-infra-deps
 		./apps/infra/node_modules/.bin/tsx --test apps/infra/mdeploy/tests/runner-logs.test.ts
 
 PHONY_TARGETS += test\:telemetry
-test\:telemetry: test\:telemetry\:client test\:telemetry\:cli
-
-PHONY_TARGETS += test\:telemetry\:cli
-test\:telemetry\:cli:
-	@cargo test -p boxlite-cli --test telemetry
+test\:telemetry: test\:telemetry\:client
 
 PHONY_TARGETS += test\:telemetry\:client
 test\:telemetry\:client:

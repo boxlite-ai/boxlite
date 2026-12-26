@@ -18,7 +18,7 @@ use super::{
     spool::{Active, Counts, Spool, Target},
     state, upload,
 };
-use crate::telemetry::{GENERATION, config, event::Event};
+use crate::telemetry::{config, event::Event};
 
 const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 /// The longest a closing client or an exiting process waits for the thread.
@@ -32,8 +32,6 @@ struct Memory {
     trace_bytes: usize,
     // Set when an event did not fit, so the thread flushes at once.
     full: bool,
-    // Data recorded before an in-process opt-out is never flushed.
-    generation: u64,
     running: bool,
     // Drains asked for, and the newest one a finished flush has answered.
     drains_requested: u64,
@@ -43,14 +41,6 @@ struct Memory {
 impl Memory {
     fn is_empty(&self) -> bool {
         self.counts.is_empty() && self.traces.is_empty()
-    }
-
-    fn discard_if_disabled(&mut self) {
-        let generation = GENERATION.load(Ordering::Relaxed);
-        if self.generation != generation {
-            self.take();
-            self.generation = generation;
-        }
     }
 
     fn take(&mut self) -> (Counts, Vec<Trace>) {
@@ -158,7 +148,6 @@ impl Recorder {
         let Ok(mut memory) = self.memory.lock() else {
             return;
         };
-        memory.discard_if_disabled();
         let day = now.date_naive();
         for key in slots.keys() {
             memory.counts.add(day, context.backend, key, 1);
@@ -219,7 +208,6 @@ impl Recorder {
                 else {
                     return;
                 };
-                memory.discard_if_disabled();
                 let (counts, traces) = memory.take();
                 // Only drains asked for before this take are answered by it.
                 (counts, traces, memory.drains_requested)
@@ -245,6 +233,10 @@ impl Recorder {
 
     fn flush(&self, counts: Counts, mut traces: Vec<Trace>) -> io::Result<()> {
         let Some(settings) = config::allowed(&self.root)? else {
+            // An opt-out also deletes what earlier flushes stored.
+            if self.root.join("spool").exists() {
+                Spool::clear(&self.root)?;
+            }
             return Ok(());
         };
         if !counts.is_empty() || !traces.is_empty() {

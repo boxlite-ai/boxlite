@@ -24,16 +24,6 @@ pytestmark = pytest.mark.skipif(
 class TestExports:
     """Test that key types are importable from boxlite."""
 
-    def test_telemetry_switch_is_process_only(self, monkeypatch, tmp_path):
-        home = tmp_path / "unused"
-        monkeypatch.setenv("BOXLITE_HOME", str(home))
-        try:
-            assert boxlite.set_telemetry_enabled(True) is None
-            assert not home.exists()
-        finally:
-            boxlite.set_telemetry_enabled(False)
-        assert not home.exists()
-
     def test_boxlite_importable(self):
         from boxlite import Boxlite
 

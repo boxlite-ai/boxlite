@@ -79,7 +79,6 @@ pub fn initialize(cli: &mut Cli) -> Result<()> {
             | Commands::Pull(_)
             | Commands::Images(_)
             | Commands::Info(_)
-            | Commands::Telemetry(_)
             | Commands::Logs(_)
             | Commands::Agent(_)
             | Commands::Completion(_)

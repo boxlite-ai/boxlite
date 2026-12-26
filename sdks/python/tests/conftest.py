@@ -15,8 +15,7 @@ import pytest
 
 import boxlite
 
-if hasattr(boxlite, "set_telemetry_enabled"):
-    boxlite.set_telemetry_enabled(False)
+os.environ["BOXLITE_TELEMETRY"] = "off"
 
 # BOXLITE_REQUIRE_NATIVE=1 (set by scripts/test/coverage-bindings.sh after
 # it builds the extension): importing the module proves it loads, and the

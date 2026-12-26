@@ -2,7 +2,12 @@
 
 package boxlite
 
-// Hosted workloads must never enter local installation statistics.
+import "os"
+
+// Hosted workloads must never enter local installation statistics. The
+// client reads this variable when it creates its first runtime.
 func init() {
-	SetTelemetryEnabled(false)
+	if err := os.Setenv("BOXLITE_TELEMETRY", "off"); err != nil {
+		panic(err)
+	}
 }

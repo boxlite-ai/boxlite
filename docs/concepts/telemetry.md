@@ -18,38 +18,31 @@ the CLI and all SDKs. Local, self-hosted and Cloud clients use the same settings
 Runtime options such as `--home`, `--config` and `BOXLITE_HOME` do not select a telemetry directory.
 
 ```text
-CLI preferences ──► config.json ──► client memory ──► local user state ──► receiver
-                        │                 flush              upload
-                        └── checked again at each flush and upload
+environment, config.json ──► client memory ──► local user state ──► receiver
+            │                      flush              upload
+            └── the file is checked again at each flush and upload
 ```
 
-Reporting requires all three controls to allow it.
+Reporting requires both controls to allow it.
 
 | Control | How to disable | Scope |
 | --- | --- | --- |
 | Environment | `BOXLITE_TELEMETRY=off` or `DO_NOT_TRACK=1` | Processes inheriting the variable |
-| User | `boxlite telemetry disable` | All clients sharing this user directory |
-| SDK | The process switch below | Existing and future runtimes in this process |
+| User file | `"enabled": false` in `config.json` | All clients sharing this user directory |
 
 A process reads `BOXLITE_TELEMETRY`, `DO_NOT_TRACK`, `BOXLITE_TELEMETRY_URL` and
-`BOXLITE_TELEMETRY_INTERVAL` once, when it first creates a client or checks its settings.
-Changing them later in the same process has no effect. Use the SDK switch to stop reporting in a running process.
+`BOXLITE_TELEMETRY_INTERVAL` once, when it first creates a client.
+Changing them later in the same process has no effect.
 
-The commands work offline without opening a runtime, reading runtime configuration or taking the runtime lock.
+A program that embeds an SDK opts out by setting `BOXLITE_TELEMETRY=off`
+in its own environment before it creates a client. No SDK function or CLI
+command changes reporting.
 
-```sh
-boxlite telemetry status
-boxlite telemetry disable
-boxlite telemetry enable
-```
+`config.json` is optional and lives in the [telemetry directory](#user-state).
+Create or edit it by hand.
 
-`status` prints the effective state, any disable reason, the user directory, receiver URL and source, and interval.
-
-`disable` deletes data not yet uploaded and keeps the user UUID. `enable` changes only the saved user preference.
-Neither command saves environment overrides.
-
-The CLI updates `config.json` atomically. Missing fields and a missing file use the defaults below.
-An unreadable or malformed configuration pauses reporting, and `status` returns an error.
+Missing fields and a missing file use the defaults below.
+An unreadable or malformed file pauses reporting.
 
 Use only these three fields.
 
@@ -61,27 +54,12 @@ Use only these three fields.
 }
 ```
 
+With `"enabled": false`, a client discards its calls at the next flush.
+That flush also deletes the data earlier flushes stored. The user UUID is kept.
+
 `BOXLITE_TELEMETRY_INTERVAL` overrides `interval`. Use whole hours from `1h` to `24h`.
 
 An invalid environment interval falls back to `24h`. An invalid saved interval pauses reporting.
-
-Each SDK also has a synchronous switch for the current process. It applies to existing and future
-runtimes, including the default runtime used by `SimpleBox`.
-
-| SDK | Disable | Enable |
-| --- | --- | --- |
-| Python | `boxlite.set_telemetry_enabled(False)` | `boxlite.set_telemetry_enabled(True)` |
-| Node.js | `setTelemetryEnabled(false)` | `setTelemetryEnabled(true)` |
-| Go | `boxlite.SetTelemetryEnabled(false)` | `boxlite.SetTelemetryEnabled(true)` |
-| Rust | `boxlite::set_telemetry_enabled(false)` | `boxlite::set_telemetry_enabled(true)` |
-| C | `boxlite_set_telemetry_enabled(0)` | `boxlite_set_telemetry_enabled(1)` |
-
-The SDK switch defaults to enabled and never writes a preference.
-Disabling it stops new records in this process and discards calls not yet flushed.
-
-An upload already started can finish. Other processes continue to use the
-shared files. Re-enabling records from the next call and skips activities
-during the pause.
 
 ## Choose the receiver
 
@@ -98,12 +76,9 @@ one shell session, run the following before creating a runtime.
 
 ```sh
 export BOXLITE_TELEMETRY_URL=https://reports.example.org/v1/sdk-usage
-boxlite telemetry status
 ```
 
-The output includes `Endpoint: https://reports.example.org/v1/sdk-usage (BOXLITE_TELEMETRY_URL)`.
-
-For a persistent setting, edit `config.json` in the directory printed by `boxlite telemetry status`.
+For a persistent setting, edit `config.json` in the [telemetry directory](#user-state).
 
 ```json
 {
@@ -120,18 +95,17 @@ The default receiver uses HTTPS. Use HTTP only for trusted local debugging. Anyo
 network path can read the event data and identifiers or change the response. A saved HTTP
 URL takes effect when reporting is enabled and there is no environment override.
 
-This example selects a local HTTP receiver and checks the setting offline.
+This example selects a local HTTP receiver.
 
 ```sh
 export BOXLITE_TELEMETRY_URL=http://127.0.0.1:4318/v1/sdk-usage
-boxlite telemetry status
 ```
 
 Run `unset BOXLITE_TELEMETRY_URL` to use the saved user setting. Remove the
 `endpoint` field to restore the default receiver for the user.
 
-An endpoint alone leaves reporting enabled by default. `enable` and `disable` preserve the saved
-URL. Both reporting switches still apply. `BOXLITE_REST_URL` only selects a REST server.
+An endpoint alone leaves reporting enabled by default. Both reporting
+controls still apply. `BOXLITE_REST_URL` only selects a REST server.
 
 Pending data is partitioned by a digest of the receiver URL. Switching
 receivers leaves existing data queued for the original destination.
@@ -346,7 +320,7 @@ The directory holds these files.
 
 | File | Content | Written by |
 | --- | --- | --- |
-| `config.json` | The saved preference, receiver and interval | The CLI |
+| `config.json` | The optional saved switch, receiver and interval | The user, by hand |
 | `identity.json` | `installation_id`, the user UUID that is sent, and `salt`, the private seed for Box references that is never sent | The first flush or upload |
 | `spool/<receiver>/pending/counts.json` | One JSON object: summed counts per UTC day and backend, and that day's active clients | Every flush |
 | `spool/<receiver>/pending/trace.jsonl` | One Box event per line, at most 4 MiB | Every flush with events |
@@ -450,15 +424,15 @@ does not wait. A runtime created in the child records normally.
 
 | Lock file | Held by | For how long |
 | --- | --- | --- |
-| `spool.lock` | A flush, an upload's rename, and `boxlite telemetry disable` | One local file update |
+| `spool.lock` | A flush, including one that deletes stored data after an opt-out, and an upload's rename | One local file update |
 | `upload.lock` | The one uploading thread on the machine | One upload, at most 8 seconds |
 
 No recording call takes either lock. A flush waits for `spool.lock`, and
 a thread that finds `upload.lock` taken skips the upload.
 
-`boxlite telemetry disable` saves the preference, then deletes `spool/`
-under `spool.lock`. A flush reads the preference under the same lock, so
-nothing is written afterwards. A request already in flight is not recalled.
+A flush that finds `"enabled": false` deletes `spool/` under `spool.lock`.
+Every flush reads the file under the same lock before it writes. A request
+already in flight is not recalled.
 
 The interactive CLI publishes its notice marker atomically without a lock file.
 

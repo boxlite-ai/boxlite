@@ -17,19 +17,6 @@ impl std::fmt::Debug for Usage {
     }
 }
 
-/// Save the user's choice. Disabling also deletes everything not yet uploaded.
-pub fn set_user_preference(enabled: bool) -> std::io::Result<()> {
-    let root = directory()?;
-    state::prepare(&root)?;
-    let preference = config::updated(&root, enabled)?;
-    state::save(&root.join(config::FILE), &preference)?;
-    if !enabled {
-        // A flush checks the saved choice under the lock this takes.
-        spool::Spool::clear(&root)?;
-    }
-    Ok(())
-}
-
 /// Claim a notice only for an interactive, enabled CLI invocation.
 pub fn claim_notice() -> std::io::Result<bool> {
     let root = directory()?;

@@ -59,17 +59,6 @@ pub(super) fn replace(path: &Path, record: &impl Serialize) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn save(path: &Path, record: &impl Serialize) -> io::Result<()> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::other("missing parent"))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(&serde_json::to_vec(record)?)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)?;
-    File::open(dir)?.sync_all()
-}
-
 /// Create the directory for this user only, or refuse one that others can use.
 pub(super) fn prepare(root: &Path) -> io::Result<()> {
     let open = || {

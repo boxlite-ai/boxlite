@@ -33,14 +33,6 @@ fn main() {
         process::exit(0);
     }
 
-    if let cli::Commands::Telemetry(action) = cli.command {
-        if let Err(error) = commands::telemetry::execute(action) {
-            eprintln!("Error: {error:#}");
-            process::exit(1);
-        }
-        return;
-    }
-
     if !matches!(cli.command, cli::Commands::App(_) | cli::Commands::Api(_)) {
         cli.global.experimental_features = match cli::experimental_features_from_env() {
             Ok(features) => features,
@@ -165,7 +157,6 @@ async fn run_cli(mut cli: Cli) -> i32 {
         cli::Commands::Images(args) => commands::images::execute(args, &global).await.map(|_| 0),
         cli::Commands::Inspect(args) => commands::inspect::execute(args, &global).await.map(|_| 0),
         cli::Commands::Cp(args) => commands::cp::execute(args, &global).await.map(|_| 0),
-        cli::Commands::Telemetry(_) => unreachable!("telemetry commands already dispatched"),
         cli::Commands::Info(args) => commands::info::execute(args, &global).await.map(|_| 0),
         cli::Commands::Logs(args) => commands::logs::execute(args, &global).await.map(|_| 0),
         cli::Commands::Stats(args) => commands::stats::execute(args, &global).await.map(|_| 0),
@@ -339,12 +330,19 @@ where
     )
 }
 
+const USAGE_NOTICE: &str = concat!(
+    "BoxLite reports daily usage and sampled Box operations by default to telemetry.boxlite.ai ",
+    "or your configured receiver. The same random user UUID covers local and Cloud clients. ",
+    "Daily activity includes client OS, architecture, available time zone and detected WSL2. ",
+    "The service stores full exit IP, country, subdivision, city and city coordinates without a fixed expiry. ",
+    "Guest command text, arguments and output stay local. Set BOXLITE_TELEMETRY=off or DO_NOT_TRACK=1 ",
+    "to opt out."
+);
+
 fn show_usage_notice(cli: &Cli) {
     use std::io::IsTerminal;
-    if matches!(
-        cli.command,
-        cli::Commands::Telemetry(_) | cli::Commands::Completion(_)
-    ) || !std::io::stderr().is_terminal()
+    if matches!(cli.command, cli::Commands::Completion(_))
+        || !std::io::stderr().is_terminal()
         || !std::io::stdout().is_terminal()
         || std::env::var_os("CI").is_some()
         || std::env::args_os().any(|s| {
@@ -357,7 +355,7 @@ fn show_usage_notice(cli: &Cli) {
         return;
     }
     if boxlite::telemetry::usage::claim_notice().unwrap_or(false) {
-        eprintln!("{}", commands::telemetry::NOTICE);
+        eprintln!("{USAGE_NOTICE}");
     }
 }
 

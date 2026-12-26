@@ -294,7 +294,8 @@ fn a_user_opt_out_discards_unflushed_calls_and_stored_data() {
         let usage = Usage::new(Sdk::Python, None);
         usage.count(&["box.create"]);
         if env::var_os("BOXLITE_OPTOUT_NOW").is_some() {
-            boxlite::telemetry::usage::set_user_preference(false).unwrap();
+            let state = boxlite::telemetry::usage::directory().unwrap();
+            fs::write(state.join("config.json"), r#"{"enabled":false}"#).unwrap();
         }
         return;
     }

@@ -35,8 +35,7 @@ async fn list_server() -> String {
 }
 
 #[tokio::test]
-async fn user_config_controls_existing_and_future_runtimes_and_uploads() {
-    use boxlite::set_telemetry_enabled;
+async fn user_config_controls_runtimes_and_uploads() {
     const CHILD: &str = "BOXLITE_TEST_USER_SETTINGS";
     if env::var_os(CHILD).is_some() {
         let root = boxlite::telemetry::usage::directory().unwrap();
@@ -44,16 +43,11 @@ async fn user_config_controls_existing_and_future_runtimes_and_uploads() {
         let original = fs::read(&config).unwrap();
         let url = list_server().await;
         let runtime = || BoxliteRuntime::rest(BoxliteRestOptions::new(&url)).unwrap();
-        let existing = runtime();
-        set_telemetry_enabled(false);
-        let future = runtime();
-        existing.list_info().await.unwrap();
-        future.list_info().await.unwrap();
-        set_telemetry_enabled(true);
-        existing.list_info().await.unwrap();
-        future.list_info().await.unwrap();
-        drop((existing, future));
-        // Closing the last runtime flushed, or discarded, the two enabled calls.
+        let (first, second) = (runtime(), runtime());
+        first.list_info().await.unwrap();
+        second.list_info().await.unwrap();
+        drop((first, second));
+        // Closing the last runtime flushed, or discarded, the two calls.
         assert_eq!(fs::read(&config).unwrap(), original);
         if env::var_os("EXPECT_PAUSE").is_some() {
             assert_eq!(fs::read_dir(root).unwrap().count(), 1);
@@ -71,7 +65,7 @@ async fn user_config_controls_existing_and_future_runtimes_and_uploads() {
         let mut cmd = child(
             &root,
             &listener,
-            "user_config_controls_existing_and_future_runtimes_and_uploads",
+            "user_config_controls_runtimes_and_uploads",
         );
         cmd.env_remove("BOXLITE_TELEMETRY_URL")
             .env_remove("BOXLITE_TELEMETRY_INTERVAL")
@@ -145,32 +139,5 @@ async fn many_runtimes_share_one_daily_marker_and_one_upload() {
     assert!(proc.wait().unwrap().success());
     assert_eq!(only(&bodies, "active_today")["backend"], "self_hosted");
     assert_eq!(only(&bodies, "usage_counts")[0]["counts"]["box.list"], 32);
-    assert!(listener.accept().is_err());
-}
-
-#[tokio::test]
-async fn a_process_opt_out_discards_the_calls_made_before_it() {
-    const NAME: &str = "a_process_opt_out_discards_the_calls_made_before_it";
-    if env::var_os("BOXLITE_OPTOUT_CHILD").is_some() {
-        let url = list_server().await;
-        let rt = BoxliteRuntime::rest(BoxliteRestOptions::new(&url)).unwrap();
-        rt.list_info().await.unwrap();
-        std::thread::spawn(|| boxlite::set_telemetry_enabled(false))
-            .join()
-            .unwrap();
-        rt.list_info().await.unwrap();
-        boxlite::set_telemetry_enabled(true);
-        rt.list_info().await.unwrap();
-        return;
-    }
-    let (_tmp, root, listener, _state) = isolated_client();
-    let mut proc = child(&root, &listener, NAME)
-        .env("BOXLITE_OPTOUT_CHILD", "1")
-        .spawn()
-        .unwrap();
-    let bodies = receive_all(&listener, 2, "204 No Content");
-    assert!(proc.wait().unwrap().success());
-    // Only the call made after reporting was enabled again is sent.
-    assert_eq!(only(&bodies, "usage_counts")[0]["counts"]["box.list"], 1);
     assert!(listener.accept().is_err());
 }

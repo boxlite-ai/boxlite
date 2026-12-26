@@ -20,12 +20,6 @@ import (
 	"unsafe"
 )
 
-// SetTelemetryEnabled controls client usage reporting for this process.
-// Enabling the process respects user and environment opt-outs.
-func SetTelemetryEnabled(enabled bool) {
-	C.boxlite_set_telemetry_enabled(boolToCInt(enabled))
-}
-
 // Version returns the BoxLite library version string.
 func Version() string {
 	return C.GoString(C.boxlite_version())

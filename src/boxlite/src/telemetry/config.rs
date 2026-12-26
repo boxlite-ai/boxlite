@@ -1,12 +1,12 @@
-//! The CLI and every client process read the same private user file.
+//! Every client process reads the same environment controls and private user file.
 use std::{env, ffi::OsString, fs, io, os::unix::fs::OpenOptionsExt, path::Path, sync::OnceLock};
 
 use reqwest::Url;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{ENDPOINT, usage};
+use super::ENDPOINT;
 
-pub(super) const FILE: &str = "config.json";
+const FILE: &str = "config.json";
 const ENV: &str = "BOXLITE_TELEMETRY_URL";
 const INTERVAL: &str = "BOXLITE_TELEMETRY_INTERVAL";
 
@@ -68,17 +68,6 @@ fn load(root: &Path) -> io::Result<Config> {
     Ok(config)
 }
 
-/// Change only the saved switch, even when an environment override is active.
-pub(super) fn updated(root: &Path, enabled: bool) -> io::Result<impl Serialize> {
-    let mut config = match load(root) {
-        Ok(config) => config,
-        Err(e) if !enabled && e.kind() == io::ErrorKind::InvalidData => Config::default(),
-        Err(e) => return Err(e),
-    };
-    config.enabled = Some(enabled);
-    Ok(config)
-}
-
 /// The environment controls as first read. A host program may change its
 /// environment from another thread, and reading it then is unsound, so no
 /// recording call reads it again.
@@ -99,70 +88,51 @@ pub(super) fn environment() -> &'static Environment {
     })
 }
 
-fn process_disabled_by() -> Option<&'static str> {
-    if environment().do_not_track {
-        Some("DO_NOT_TRACK")
-    } else if environment().telemetry_off {
-        Some("BOXLITE_TELEMETRY")
-    } else if !super::PROCESS.load(std::sync::atomic::Ordering::Relaxed) {
-        Some("process setting")
-    } else {
-        None
-    }
+fn process_disabled() -> bool {
+    environment().do_not_track || environment().telemetry_off
 }
 
-pub struct Settings {
-    pub enabled: Option<bool>,
-    pub disabled_by: Option<&'static str>,
+pub(crate) struct Settings {
     pub interval_hours: u8,
     pub endpoint: Url,
-    pub source: &'static str,
-}
-
-pub fn settings() -> io::Result<Settings> {
-    resolve(&usage::directory()?, process_disabled_by())
 }
 
 /// Whether a call may record at all. Reads memory only.
 pub(super) fn process_allowed() -> bool {
-    process_disabled_by().is_none()
+    !process_disabled()
 }
 
+/// The effective settings, or `None` when the environment or the saved file opts out.
 pub(super) fn allowed(root: &Path) -> io::Result<Option<Settings>> {
-    if process_disabled_by().is_some() {
+    if process_disabled() {
         return Ok(None);
     }
-    let settings = resolve(root, None)?;
-    Ok(settings.disabled_by.is_none().then_some(settings))
-}
-
-fn resolve(root: &Path, disabled_by: Option<&'static str>) -> io::Result<Settings> {
     let config = load(root)?;
+    // The saved switch is honored before the receiver is validated.
+    if config.enabled == Some(false) {
+        return Ok(None);
+    }
     let saved = config
         .endpoint
         .as_deref()
         .map(|url| parse_endpoint(Some(url), FILE))
         .transpose()?;
-    let (endpoint, source) = match (&environment().endpoint, saved) {
-        (Some(value), _) => (parse_endpoint(value.to_str(), ENV)?, ENV),
-        (None, Some(value)) => (value, FILE),
-        (None, None) => (parse_endpoint(Some(ENDPOINT), "default")?, "default"),
+    let endpoint = match (&environment().endpoint, saved) {
+        (Some(value), _) => parse_endpoint(value.to_str(), ENV)?,
+        (None, Some(value)) => value,
+        (None, None) => parse_endpoint(Some(ENDPOINT), "default")?,
     };
     let hours = match &environment().interval {
         Some(value) => value.to_str(),
         None => config.interval.as_deref(),
     };
-    Ok(Settings {
-        disabled_by: disabled_by.or((config.enabled == Some(false)).then_some("user setting")),
+    Ok(Some(Settings {
         interval_hours: hours.and_then(interval_hours).unwrap_or(24),
-        enabled: config.enabled,
         endpoint,
-        source,
-    })
+    }))
 }
 
 // Reqwest converts URL credentials into an Authorization header.
-// Only accept destinations that can also be shown by status.
 fn parse_endpoint(raw: Option<&str>, source: &str) -> io::Result<Url> {
     raw.filter(|s| {
         s.split_once(':')

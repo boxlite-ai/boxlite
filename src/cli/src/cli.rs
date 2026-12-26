@@ -69,7 +69,7 @@ where
     author,
     version,
     about = "BoxLite CLI",
-    after_help = "Usage reporting is on by default. Run 'boxlite telemetry --help' for details or 'boxlite telemetry disable' to opt out."
+    after_help = "Usage reporting is on by default. Set BOXLITE_TELEMETRY=off or DO_NOT_TRACK=1 to opt out."
 )]
 pub struct Cli {
     #[command(flatten, next_help_heading = "Global options")]
@@ -451,27 +451,6 @@ const COMMAND_SCOPES: &[CommandScope] = &[
         children: &[],
     },
     CommandScope {
-        name: "telemetry",
-        globals: LOCAL_GLOBALS,
-        children: &[
-            CommandScope {
-                name: "enable",
-                globals: LOCAL_GLOBALS,
-                children: &[],
-            },
-            CommandScope {
-                name: "disable",
-                globals: LOCAL_GLOBALS,
-                children: &[],
-            },
-            CommandScope {
-                name: "status",
-                globals: LOCAL_GLOBALS,
-                children: &[],
-            },
-        ],
-    },
-    CommandScope {
         name: "logs",
         globals: LOCAL_GLOBALS,
         children: &[],
@@ -690,12 +669,6 @@ where
             && matches.value_source(option.id()) == Some(ValueSource::CommandLine)
     }) {
         return Err(irrelevant_global_error(&mut parser, &command_path, option));
-    }
-
-    // Accept global runtime flags in scripts, but never resolve or validate
-    // a runtime for user-level telemetry controls.
-    if command_path.first() == Some(&"telemetry") {
-        return Cli::from_arg_matches_mut(&mut matches);
     }
 
     if let Some(home) = matches.get_one::<PathBuf>("home")
@@ -937,10 +910,6 @@ pub enum Commands {
 
     /// Display system-wide runtime information
     Info(crate::commands::info::InfoArgs),
-
-    /// Manage client usage reporting (enabled by default)
-    #[command(subcommand, after_help = crate::commands::telemetry::NOTICE)]
-    Telemetry(crate::commands::telemetry::Action),
 
     /// Show logs from a box
     Logs(crate::commands::logs::LogsArgs),
@@ -2173,11 +2142,6 @@ mod tests {
         ),
         (&["boxlite", "images"], 1, LOCAL_WITHOUT_REGISTRY),
         (&["boxlite", "info"], 1, LOCAL_WITHOUT_REGISTRY),
-        (
-            &["boxlite", "telemetry", "status"],
-            2,
-            LOCAL_WITHOUT_REGISTRY,
-        ),
         (&["boxlite", "logs", "box"], 1, LOCAL_WITHOUT_REGISTRY),
         (&["boxlite", "pull", "alpine"], 1, LOCAL_WITH_REGISTRY),
         (&["boxlite", "serve"], 1, LOCAL_WITH_REGISTRY),

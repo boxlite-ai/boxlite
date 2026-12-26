@@ -134,7 +134,7 @@ static void copy_in(CBoxliteRuntime *rt, CBoxHandle *box, const char *src,
 }
 
 int main(int argc, char **argv) {
-  boxlite_set_telemetry_enabled(0);
+  setenv("BOXLITE_TELEMETRY", "off", 1);
   assert(argc ==
          5); /* binary, provider configuration, runtime home, registry */
   BoxliteImageRegistry registry = {
