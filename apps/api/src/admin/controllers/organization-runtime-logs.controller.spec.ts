@@ -12,6 +12,7 @@ describe('Admin organization runtime logs HTTP boundary', () => {
   const organization = { id, runtimeLogsEnabled: false }
   const service = {
     findOne: jest.fn(async (value) => (value === id ? organization : null)),
+    readRuntimeLogsEnabled: jest.fn(async (value) => (value === id ? organization.runtimeLogsEnabled : false)),
     setRuntimeLogsEnabled: jest.fn(async (_id, enabled: boolean) => {
       const before = { runtimeLogsEnabled: organization.runtimeLogsEnabled }
       organization.runtimeLogsEnabled = enabled
@@ -75,9 +76,9 @@ describe('Admin organization runtime logs HTTP boundary', () => {
     'denies %s read and write without changing runtime logs flag',
     async (role) => {
       for (const method of ['GET', 'PUT']) {
-        expect(
-          (await request(method, method === 'PUT' ? { runtimeLogsEnabled: true } : undefined, role)).status,
-        ).toBe(403)
+        expect((await request(method, method === 'PUT' ? { runtimeLogsEnabled: true } : undefined, role)).status).toBe(
+          403,
+        )
       }
       expect(service.setRuntimeLogsEnabled).not.toHaveBeenCalled()
     },

@@ -42,7 +42,7 @@ export class AdminOrganizationRuntimeLogsController {
   async get(@Param('organizationId', ParseUUIDPipe) id: string): Promise<AdminOrganizationRuntimeLogsDto> {
     const organization = await this.organizations.findOne(id)
     if (!organization) throw new NotFoundException('Organization not found')
-    return { runtimeLogsEnabled: organization.runtimeLogsEnabled === true }
+    return { runtimeLogsEnabled: await this.organizations.readRuntimeLogsEnabled(id) }
   }
 
   @Put()

@@ -126,6 +126,19 @@ type AdminAPI interface {
 	AdminGetOrganizationOverviewExecute(r AdminAPIAdminGetOrganizationOverviewRequest) (*AdminOrganizationDetail, *http.Response, error)
 
 	/*
+	AdminGetOrganizationRuntimeLogs Read organization runtime logs allowlist
+
+	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+	@param organizationId
+	@return AdminAPIAdminGetOrganizationRuntimeLogsRequest
+	*/
+	AdminGetOrganizationRuntimeLogs(ctx context.Context, organizationId string) AdminAPIAdminGetOrganizationRuntimeLogsRequest
+
+	// AdminGetOrganizationRuntimeLogsExecute executes the request
+	//  @return AdminOrganizationRuntimeLogs
+	AdminGetOrganizationRuntimeLogsExecute(r AdminAPIAdminGetOrganizationRuntimeLogsRequest) (*AdminOrganizationRuntimeLogs, *http.Response, error)
+
+	/*
 	AdminGetRegion Get region capacity and health
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
@@ -298,6 +311,19 @@ type AdminAPI interface {
 	// AdminSetOrganizationNestedVirtualizationExecute executes the request
 	//  @return AdminOrganizationNestedVirtualization
 	AdminSetOrganizationNestedVirtualizationExecute(r AdminAPIAdminSetOrganizationNestedVirtualizationRequest) (*AdminOrganizationNestedVirtualization, *http.Response, error)
+
+	/*
+	AdminSetOrganizationRuntimeLogs Set organization runtime logs allowlist
+
+	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+	@param organizationId
+	@return AdminAPIAdminSetOrganizationRuntimeLogsRequest
+	*/
+	AdminSetOrganizationRuntimeLogs(ctx context.Context, organizationId string) AdminAPIAdminSetOrganizationRuntimeLogsRequest
+
+	// AdminSetOrganizationRuntimeLogsExecute executes the request
+	//  @return AdminOrganizationRuntimeLogs
+	AdminSetOrganizationRuntimeLogsExecute(r AdminAPIAdminSetOrganizationRuntimeLogsRequest) (*AdminOrganizationRuntimeLogs, *http.Response, error)
 
 	/*
 	AdminUpdateRunnerDrain Start or cancel a runner drain
@@ -1131,6 +1157,107 @@ func (a *AdminAPIService) AdminGetOrganizationOverviewExecute(r AdminAPIAdminGet
 	if r.include != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "include", r.include, "form", "")
 	}
+	// to determine the Content-Type header
+	localVarHTTPContentTypes := []string{}
+
+	// set Content-Type header
+	localVarHTTPContentType := selectHeaderContentType(localVarHTTPContentTypes)
+	if localVarHTTPContentType != "" {
+		localVarHeaderParams["Content-Type"] = localVarHTTPContentType
+	}
+
+	// to determine the Accept header
+	localVarHTTPHeaderAccepts := []string{"application/json"}
+
+	// set Accept header
+	localVarHTTPHeaderAccept := selectHeaderAccept(localVarHTTPHeaderAccepts)
+	if localVarHTTPHeaderAccept != "" {
+		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
+	}
+	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
+
+	localVarHTTPResponse, err := a.client.callAPI(req)
+	if err != nil || localVarHTTPResponse == nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
+	localVarHTTPResponse.Body.Close()
+	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
+	if err != nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	if localVarHTTPResponse.StatusCode >= 300 {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: localVarHTTPResponse.Status,
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	err = a.client.decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+	if err != nil {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: err.Error(),
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	return localVarReturnValue, localVarHTTPResponse, nil
+}
+
+type AdminAPIAdminGetOrganizationRuntimeLogsRequest struct {
+	ctx context.Context
+	ApiService AdminAPI
+	organizationId string
+}
+
+func (r AdminAPIAdminGetOrganizationRuntimeLogsRequest) Execute() (*AdminOrganizationRuntimeLogs, *http.Response, error) {
+	return r.ApiService.AdminGetOrganizationRuntimeLogsExecute(r)
+}
+
+/*
+AdminGetOrganizationRuntimeLogs Read organization runtime logs allowlist
+
+ @param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+ @param organizationId
+ @return AdminAPIAdminGetOrganizationRuntimeLogsRequest
+*/
+func (a *AdminAPIService) AdminGetOrganizationRuntimeLogs(ctx context.Context, organizationId string) AdminAPIAdminGetOrganizationRuntimeLogsRequest {
+	return AdminAPIAdminGetOrganizationRuntimeLogsRequest{
+		ApiService: a,
+		ctx: ctx,
+		organizationId: organizationId,
+	}
+}
+
+// Execute executes the request
+//  @return AdminOrganizationRuntimeLogs
+func (a *AdminAPIService) AdminGetOrganizationRuntimeLogsExecute(r AdminAPIAdminGetOrganizationRuntimeLogsRequest) (*AdminOrganizationRuntimeLogs, *http.Response, error) {
+	var (
+		localVarHTTPMethod   = http.MethodGet
+		localVarPostBody     interface{}
+		formFiles            []formFile
+		localVarReturnValue  *AdminOrganizationRuntimeLogs
+	)
+
+	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "AdminAPIService.AdminGetOrganizationRuntimeLogs")
+	if err != nil {
+		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
+	}
+
+	localVarPath := localBasePath + "/admin/organizations/{organizationId}/runtime-logs"
+	localVarPath = strings.Replace(localVarPath, "{"+"organizationId"+"}", url.PathEscape(parameterValueToString(r.organizationId, "organizationId")), -1)
+
+	localVarHeaderParams := make(map[string]string)
+	localVarQueryParams := url.Values{}
+	localVarFormParams := url.Values{}
+
 	// to determine the Content-Type header
 	localVarHTTPContentTypes := []string{}
 
@@ -2937,6 +3064,118 @@ func (a *AdminAPIService) AdminSetOrganizationNestedVirtualizationExecute(r Admi
 	}
 	// body params
 	localVarPostBody = r.adminSetOrganizationNestedVirtualizationRequest
+	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
+
+	localVarHTTPResponse, err := a.client.callAPI(req)
+	if err != nil || localVarHTTPResponse == nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
+	localVarHTTPResponse.Body.Close()
+	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
+	if err != nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	if localVarHTTPResponse.StatusCode >= 300 {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: localVarHTTPResponse.Status,
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	err = a.client.decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+	if err != nil {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: err.Error(),
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	return localVarReturnValue, localVarHTTPResponse, nil
+}
+
+type AdminAPIAdminSetOrganizationRuntimeLogsRequest struct {
+	ctx context.Context
+	ApiService AdminAPI
+	organizationId string
+	adminSetOrganizationRuntimeLogsRequest *AdminSetOrganizationRuntimeLogsRequest
+}
+
+func (r AdminAPIAdminSetOrganizationRuntimeLogsRequest) AdminSetOrganizationRuntimeLogsRequest(adminSetOrganizationRuntimeLogsRequest AdminSetOrganizationRuntimeLogsRequest) AdminAPIAdminSetOrganizationRuntimeLogsRequest {
+	r.adminSetOrganizationRuntimeLogsRequest = &adminSetOrganizationRuntimeLogsRequest
+	return r
+}
+
+func (r AdminAPIAdminSetOrganizationRuntimeLogsRequest) Execute() (*AdminOrganizationRuntimeLogs, *http.Response, error) {
+	return r.ApiService.AdminSetOrganizationRuntimeLogsExecute(r)
+}
+
+/*
+AdminSetOrganizationRuntimeLogs Set organization runtime logs allowlist
+
+ @param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+ @param organizationId
+ @return AdminAPIAdminSetOrganizationRuntimeLogsRequest
+*/
+func (a *AdminAPIService) AdminSetOrganizationRuntimeLogs(ctx context.Context, organizationId string) AdminAPIAdminSetOrganizationRuntimeLogsRequest {
+	return AdminAPIAdminSetOrganizationRuntimeLogsRequest{
+		ApiService: a,
+		ctx: ctx,
+		organizationId: organizationId,
+	}
+}
+
+// Execute executes the request
+//  @return AdminOrganizationRuntimeLogs
+func (a *AdminAPIService) AdminSetOrganizationRuntimeLogsExecute(r AdminAPIAdminSetOrganizationRuntimeLogsRequest) (*AdminOrganizationRuntimeLogs, *http.Response, error) {
+	var (
+		localVarHTTPMethod   = http.MethodPut
+		localVarPostBody     interface{}
+		formFiles            []formFile
+		localVarReturnValue  *AdminOrganizationRuntimeLogs
+	)
+
+	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "AdminAPIService.AdminSetOrganizationRuntimeLogs")
+	if err != nil {
+		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
+	}
+
+	localVarPath := localBasePath + "/admin/organizations/{organizationId}/runtime-logs"
+	localVarPath = strings.Replace(localVarPath, "{"+"organizationId"+"}", url.PathEscape(parameterValueToString(r.organizationId, "organizationId")), -1)
+
+	localVarHeaderParams := make(map[string]string)
+	localVarQueryParams := url.Values{}
+	localVarFormParams := url.Values{}
+	if r.adminSetOrganizationRuntimeLogsRequest == nil {
+		return localVarReturnValue, nil, reportError("adminSetOrganizationRuntimeLogsRequest is required and must be specified")
+	}
+
+	// to determine the Content-Type header
+	localVarHTTPContentTypes := []string{"application/json"}
+
+	// set Content-Type header
+	localVarHTTPContentType := selectHeaderContentType(localVarHTTPContentTypes)
+	if localVarHTTPContentType != "" {
+		localVarHeaderParams["Content-Type"] = localVarHTTPContentType
+	}
+
+	// to determine the Accept header
+	localVarHTTPHeaderAccepts := []string{"application/json"}
+
+	// set Accept header
+	localVarHTTPHeaderAccept := selectHeaderAccept(localVarHTTPHeaderAccepts)
+	if localVarHTTPHeaderAccept != "" {
+		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
+	}
+	// body params
+	localVarPostBody = r.adminSetOrganizationRuntimeLogsRequest
 	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
 	if err != nil {
 		return localVarReturnValue, nil, err

@@ -4098,6 +4098,59 @@ paths:
       summary: Replace organization App Hosting permissions
       tags:
       - admin
+  /admin/organizations/{organizationId}/runtime-logs:
+    get:
+      operationId: adminGetOrganizationRuntimeLogs
+      parameters:
+      - explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          format: uuid
+          type: string
+        style: simple
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminOrganizationRuntimeLogs"
+          description: ""
+      security:
+      - bearer: []
+      summary: Read organization runtime logs allowlist
+      tags:
+      - admin
+    put:
+      operationId: adminSetOrganizationRuntimeLogs
+      parameters:
+      - explode: false
+        in: path
+        name: organizationId
+        required: true
+        schema:
+          format: uuid
+          type: string
+        style: simple
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/adminSetOrganizationRuntimeLogs_request"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminOrganizationRuntimeLogs"
+          description: ""
+      security:
+      - bearer: []
+      summary: Set organization runtime logs allowlist
+      tags:
+      - admin
   /webhooks/organizations/{organizationId}/app-portal-access:
     post:
       operationId: WebhookController_getAppPortalAccess
@@ -9742,6 +9795,16 @@ components:
       required:
       - appHostingPermissions
       type: object
+    AdminOrganizationRuntimeLogs:
+      example:
+        runtimeLogsEnabled: true
+      properties:
+        runtimeLogsEnabled:
+          description: Collect non-TTY runtime logs for new boots in this organization.
+          type: boolean
+      required:
+      - runtimeLogsEnabled
+      type: object
     WebhookAppPortalAccess:
       example:
         token: appsk_...
@@ -9926,6 +9989,15 @@ components:
           type: boolean
       required:
       - enabled
+      type: object
+    adminSetOrganizationRuntimeLogs_request:
+      additionalProperties: false
+      properties:
+        runtimeLogsEnabled:
+          description: Collect non-TTY runtime logs for new boots in this organization.
+          type: boolean
+      required:
+      - runtimeLogsEnabled
       type: object
     WebhookController_getStatus_200_response:
       example:

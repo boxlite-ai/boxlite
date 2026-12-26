@@ -12,6 +12,7 @@ All URIs are relative to *http://localhost:3000*
 |[**adminGetOrganizationAppHostingPermissions**](#admingetorganizationapphostingpermissions) | **GET** /admin/organizations/{organizationId}/app-hosting-permissions | Read organization App Hosting permissions|
 |[**adminGetOrganizationNestedVirtualization**](#admingetorganizationnestedvirtualization) | **GET** /admin/organizations/{organizationId}/nested-virtualization | Read organization nesting allowlist|
 |[**adminGetOrganizationOverview**](#admingetorganizationoverview) | **GET** /admin/organizations/{organizationId} | Get organization operational detail|
+|[**adminGetOrganizationRuntimeLogs**](#admingetorganizationruntimelogs) | **GET** /admin/organizations/{organizationId}/runtime-logs | Read organization runtime logs allowlist|
 |[**adminGetRegion**](#admingetregion) | **GET** /admin/regions/{id} | Get region capacity and health|
 |[**adminGetRunnerById**](#admingetrunnerbyid) | **GET** /admin/runners/{id} | Get runner by ID|
 |[**adminGetRunnerDrain**](#admingetrunnerdrain) | **GET** /admin/runners/{id}/draining | Get drain progress and blocked boxes|
@@ -26,6 +27,7 @@ All URIs are relative to *http://localhost:3000*
 |[**adminRecoverBox**](#adminrecoverbox) | **POST** /admin/box/{boxId}/recover | Recover box from error state as an admin|
 |[**adminSetOrganizationAppHostingPermissions**](#adminsetorganizationapphostingpermissions) | **PUT** /admin/organizations/{organizationId}/app-hosting-permissions | Replace organization App Hosting permissions|
 |[**adminSetOrganizationNestedVirtualization**](#adminsetorganizationnestedvirtualization) | **PUT** /admin/organizations/{organizationId}/nested-virtualization | Set organization nesting allowlist|
+|[**adminSetOrganizationRuntimeLogs**](#adminsetorganizationruntimelogs) | **PUT** /admin/organizations/{organizationId}/runtime-logs | Set organization runtime logs allowlist|
 |[**adminUpdateRunnerDrain**](#adminupdaterunnerdrain) | **PATCH** /admin/runners/{id}/draining | Start or cancel a runner drain|
 |[**adminUpdateRunnerScheduling**](#adminupdaterunnerscheduling) | **PATCH** /admin/runners/{id}/scheduling | Update runner scheduling status|
 
@@ -443,6 +445,56 @@ const { status, data } = await apiInstance.adminGetOrganizationOverview(
 |**200** |  |  -  |
 |**400** | Invalid cursor or section limit |  -  |
 |**404** | Organization not found |  -  |
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+# **adminGetOrganizationRuntimeLogs**
+> AdminOrganizationRuntimeLogs adminGetOrganizationRuntimeLogs()
+
+
+### Example
+
+```typescript
+import {
+    AdminApi,
+    Configuration
+} from './api';
+
+const configuration = new Configuration();
+const apiInstance = new AdminApi(configuration);
+
+let organizationId: string; //
+
+const { status, data } = await apiInstance.adminGetOrganizationRuntimeLogs(
+    organizationId
+);
+```
+
+### Parameters
+
+|Name | Type | Description  | Notes|
+|------------- | ------------- | ------------- | -------------|
+| **organizationId** | [**string**] |  | |
+
+
+### Return type
+
+**AdminOrganizationRuntimeLogs**
+
+### Authorization
+
+[bearer](../README.md#bearer)
+
+### HTTP request headers
+
+ - **Content-Type**: Not defined
+ - **Accept**: application/json
+
+
+### HTTP response details
+| Status code | Description | Response headers |
+|-------------|-------------|------------------|
+|**200** |  |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
 
@@ -1223,6 +1275,60 @@ const { status, data } = await apiInstance.adminSetOrganizationNestedVirtualizat
 ### Return type
 
 **AdminOrganizationNestedVirtualization**
+
+### Authorization
+
+[bearer](../README.md#bearer)
+
+### HTTP request headers
+
+ - **Content-Type**: application/json
+ - **Accept**: application/json
+
+
+### HTTP response details
+| Status code | Description | Response headers |
+|-------------|-------------|------------------|
+|**200** |  |  -  |
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+# **adminSetOrganizationRuntimeLogs**
+> AdminOrganizationRuntimeLogs adminSetOrganizationRuntimeLogs(adminSetOrganizationRuntimeLogsRequest)
+
+
+### Example
+
+```typescript
+import {
+    AdminApi,
+    Configuration,
+    AdminSetOrganizationRuntimeLogsRequest
+} from './api';
+
+const configuration = new Configuration();
+const apiInstance = new AdminApi(configuration);
+
+let organizationId: string; //
+let adminSetOrganizationRuntimeLogsRequest: AdminSetOrganizationRuntimeLogsRequest; //
+
+const { status, data } = await apiInstance.adminSetOrganizationRuntimeLogs(
+    organizationId,
+    adminSetOrganizationRuntimeLogsRequest
+);
+```
+
+### Parameters
+
+|Name | Type | Description  | Notes|
+|------------- | ------------- | ------------- | -------------|
+| **adminSetOrganizationRuntimeLogsRequest** | **AdminSetOrganizationRuntimeLogsRequest**|  | |
+| **organizationId** | [**string**] |  | |
+
+
+### Return type
+
+**AdminOrganizationRuntimeLogs**
 
 ### Authorization
 
