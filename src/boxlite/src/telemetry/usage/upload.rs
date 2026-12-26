@@ -219,18 +219,24 @@ fn send(root: &Path, endpoint: &str, claim: Claim) -> io::Result<()> {
         return Ok(());
     }
     let client = http::client_builder().build().map_err(io::Error::other)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     let requests = bodies
         .into_iter()
         .map(|body| deliver(&client, endpoint, body));
-    let all = futures::future::join_all(requests);
-    runtime
-        .block_on(async { tokio::time::timeout(BUDGET, all).await })
-        .map_err(|_| io::Error::other("usage upload ran out of time"))?
+    within(BUDGET, futures::future::join_all(requests))?
         .into_iter()
         .collect()
+}
+
+/// Run `work` for at most `budget`. A name lookup can stay blocked in the
+/// resolver after its request timed out, and dropping the runtime would wait
+/// for it. The runtime is shut down in the background instead.
+fn within<T>(budget: Duration, work: impl Future<Output = T>) -> io::Result<T> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let done = runtime.block_on(async { tokio::time::timeout(budget, work).await });
+    runtime.shutdown_background();
+    done.map_err(|_| io::Error::other("usage upload ran out of time"))
 }
 
 async fn deliver(client: &reqwest::Client, endpoint: &str, body: Vec<u8>) -> io::Result<()> {
@@ -440,6 +446,19 @@ mod tests {
         });
         assert!(started.elapsed() < BUDGET);
         assert!(spool_dirs(root).is_empty());
+    }
+
+    #[test]
+    fn the_budget_holds_while_a_blocking_task_still_runs() {
+        let started = std::time::Instant::now();
+        let stuck = within(Duration::from_millis(50), async {
+            // Stands for a name lookup blocked in the resolver.
+            tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(3)));
+            std::future::pending::<()>().await
+        });
+        assert!(stuck.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(within(Duration::from_secs(1), async { 7 }).unwrap(), 7);
     }
 
     #[test]

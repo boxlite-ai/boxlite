@@ -21,7 +21,17 @@ fn environment_controls_override_saved_settings_before_storage() {
         assert_eq!(std::fs::read_dir(state).unwrap().count(), 1);
         return;
     }
-    for (name, value) in [("DO_NOT_TRACK", "1"), ("BOXLITE_TELEMETRY", "off")] {
+    for (name, value) in [
+        ("DO_NOT_TRACK", "1"),
+        ("DO_NOT_TRACK", "true"),
+        ("DO_NOT_TRACK", "Yes"),
+        ("DO_NOT_TRACK", "on"),
+        ("BOXLITE_TELEMETRY", "off"),
+        ("BOXLITE_TELEMETRY", "0"),
+        ("BOXLITE_TELEMETRY", "False"),
+        ("BOXLITE_TELEMETRY", "no"),
+        ("BOXLITE_TELEMETRY", "disabled"),
+    ] {
         let user = tempdir().unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([

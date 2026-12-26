@@ -536,6 +536,9 @@ unsafe fn runtime_free(runtime: *mut RuntimeHandle) {
             handle.queue.mark_closed();
             drop(handle);
         }
+        // A C or Go host may exit without running exit hooks, so this explicit
+        // close waits for recorded usage to be flushed.
+        boxlite::telemetry::usage::flush();
     }
 }
 

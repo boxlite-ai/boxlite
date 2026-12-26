@@ -2,7 +2,7 @@
 //! flush thread and the CLI touch it, never a recording call.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -59,7 +59,9 @@ pub(super) fn replace(path: &Path, record: &impl Serialize) -> io::Result<()> {
     Ok(())
 }
 
-/// Create the directory for this user only, or refuse one that others can use.
+/// Create the directory for this user only. A directory the user made by hand
+/// is closed to others. One that others can write is refused: its files, such
+/// as a `config.json` naming another receiver, may not be the user's.
 pub(super) fn prepare(root: &Path) -> io::Result<()> {
     let open = || {
         OpenOptions::new()
@@ -79,8 +81,11 @@ pub(super) fn prepare(root: &Path) -> io::Result<()> {
     };
     let meta = dir.metadata()?;
     // SAFETY: geteuid has no arguments or memory preconditions.
-    if meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+    if meta.mode() & 0o022 != 0 || meta.uid() != unsafe { libc::geteuid() } {
         return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if meta.mode() & 0o077 != 0 {
+        dir.set_permissions(fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
@@ -160,6 +165,26 @@ mod tests {
         let alias = tmp.path().join("alias");
         std::os::unix::fs::symlink(&root, &alias).unwrap();
         assert!(prepare(&alias).is_err());
+    }
+
+    #[test]
+    fn a_hand_made_directory_is_closed_and_a_shared_one_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+        // What `mkdir` gives a user who adds `config.json` before first use.
+        let own = tmp.path().join("own");
+        fs::create_dir(&own).unwrap();
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o755)).unwrap();
+        prepare(&own).unwrap();
+        assert_eq!(mode(&own), 0o700);
+        for open in [0o775, 0o757, 0o777] {
+            let shared = tmp.path().join(format!("shared-{open:o}"));
+            fs::create_dir(&shared).unwrap();
+            fs::set_permissions(&shared, fs::Permissions::from_mode(open)).unwrap();
+            let err = prepare(&shared).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(mode(&shared), open);
+        }
     }
 
     #[test]

@@ -17,6 +17,12 @@ impl std::fmt::Debug for Usage {
     }
 }
 
+/// Flush what this process recorded and wait for it, for at most 10 seconds.
+/// For a host that may exit without running exit hooks, such as a Go program.
+pub fn flush() {
+    recorder::drain_all();
+}
+
 /// Claim a notice only for an interactive, enabled CLI invocation.
 pub fn claim_notice() -> std::io::Result<bool> {
     let root = directory()?;

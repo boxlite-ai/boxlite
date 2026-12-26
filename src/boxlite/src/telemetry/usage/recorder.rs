@@ -82,10 +82,20 @@ fn registry() -> Option<MutexGuard<'static, Vec<Arc<Recorder>>>> {
 }
 
 extern "C" fn drain_at_exit() {
+    if let Ok(recorders) = RECORDERS.try_lock().map(|list| list.clone()) {
+        drain_each(recorders);
+    }
+}
+
+/// Flush what this process recorded and wait for it, within `SHUTDOWN_WAIT`.
+pub(super) fn drain_all() {
+    if let Some(recorders) = registry().map(|list| list.clone()) {
+        drain_each(recorders);
+    }
+}
+
+fn drain_each(recorders: Vec<Arc<Recorder>>) {
     let deadline = Instant::now() + SHUTDOWN_WAIT;
-    let Some(recorders) = RECORDERS.try_lock().ok().map(|list| list.clone()) else {
-        return;
-    };
     for recorder in recorders {
         recorder.drain(deadline);
     }
@@ -123,12 +133,34 @@ impl Recorder {
         Some(recorder)
     }
 
-    /// A client closed. The last one flushes, since a host such as Go exits
-    /// without running exit hooks.
+    /// A client closed. The last one asks for a flush and does not wait: a
+    /// drop may run on an async worker or an event loop.
     pub fn leave(&self) {
         if self.clients.fetch_sub(1, Ordering::Relaxed) == 1 {
-            self.drain(Instant::now() + SHUTDOWN_WAIT);
+            self.request();
         }
+    }
+
+    /// Whether this process created the recorder. A forked child must not
+    /// touch a lock that a thread of its parent may have held at the fork.
+    pub fn owned(&self) -> bool {
+        self.owner == std::process::id()
+    }
+
+    /// Ask the running thread to flush now. Gives the memory and the number
+    /// of this request, for a caller that waits.
+    fn request(&self) -> Option<(MutexGuard<'_, Memory>, u64)> {
+        if !self.owned() {
+            return None;
+        }
+        let mut memory = self.memory.lock().ok()?;
+        if !memory.running {
+            return None;
+        }
+        memory.drains_requested += 1;
+        let mine = memory.drains_requested;
+        self.wake.notify_one();
+        Some((memory, mine))
     }
 
     pub fn record(
@@ -139,7 +171,7 @@ impl Recorder {
         events: Vec<Event>,
         now: DateTime<Utc>,
     ) {
-        if self.owner != std::process::id() {
+        if !self.owned() {
             return;
         }
         let Ok(mut memory) = self.memory.lock() else {
@@ -251,18 +283,9 @@ impl Recorder {
 
     /// Ask the thread to flush now and wait until it has, or until `deadline`.
     pub fn drain(&self, deadline: Instant) {
-        if self.owner != std::process::id() {
-            return;
-        }
-        let Ok(mut memory) = self.memory.lock() else {
+        let Some((mut memory, mine)) = self.request() else {
             return;
         };
-        if !memory.running {
-            return;
-        }
-        memory.drains_requested += 1;
-        let mine = memory.drains_requested;
-        self.wake.notify_one();
         while memory.drains_served < mine {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 return;
@@ -277,6 +300,16 @@ impl Recorder {
     #[cfg(test)]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// A recorder as a forked child sees the one it inherited.
+    #[cfg(test)]
+    pub fn inherited(root: &Path) -> Arc<Self> {
+        let mut recorder = Self::new(root, FLUSH_INTERVAL);
+        let own = Arc::get_mut(&mut recorder).unwrap();
+        own.owner = std::process::id().wrapping_add(1);
+        *own.clients.get_mut() = 1;
+        recorder
     }
 }
 
@@ -446,6 +479,33 @@ mod tests {
         assert_eq!(
             spool(&recorder).flushed().counts.counts[0].counts["box.create"],
             2
+        );
+    }
+
+    #[test]
+    fn a_closing_client_asks_for_a_flush_without_waiting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("state");
+        let recorder = Recorder::new(&root, FLUSH_INTERVAL);
+        recorder.clients.store(1, Ordering::Relaxed);
+        state::prepare(&root).unwrap();
+        // Stall the flush inside its file work, as a slow disk or upload would.
+        let holder = state::open_private(&root.join("spool.lock")).unwrap();
+        holder.lock().unwrap();
+        record(&recorder, &["box.create"], 0);
+        let started = Instant::now();
+        recorder.leave();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // The flush it asked for is under way: memory was taken.
+        while !recorder.memory.lock().unwrap().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        holder.unlock().unwrap();
+        drain(&recorder);
+        assert_eq!(
+            spool(&recorder).flushed().counts.counts[0].counts["box.create"],
+            1
         );
     }
 

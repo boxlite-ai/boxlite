@@ -77,11 +77,38 @@ pub(super) struct Environment {
     interval: Option<OsString>,
 }
 
+/// The values of `BOXLITE_TELEMETRY` that opt out. A user who writes any of
+/// them means the same thing, and reporting them anyway would be silent.
+const TELEMETRY_OFF: &[&str] = &["off", "0", "false", "no", "disabled"];
+/// The values of `DO_NOT_TRACK` that opt out.
+const DO_NOT_TRACK: &[&str] = &["1", "true", "yes", "on"];
+
+fn names(value: &str, accepted: &[&str]) -> bool {
+    accepted.iter().any(|item| value.eq_ignore_ascii_case(item))
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_listed_spellings_opt_out() {
+    for value in ["off", "OFF", "0", "false", "False", "no", "disabled"] {
+        assert!(names(value, TELEMETRY_OFF), "{value}");
+    }
+    for value in ["", "on", "1", "true", "of", "off ", "enabled"] {
+        assert!(!names(value, TELEMETRY_OFF), "{value}");
+    }
+    for value in ["1", "true", "TRUE", "yes", "on"] {
+        assert!(names(value, DO_NOT_TRACK), "{value}");
+    }
+    for value in ["", "0", "false", "no", "off", "2"] {
+        assert!(!names(value, DO_NOT_TRACK), "{value}");
+    }
+}
+
 pub(super) fn environment() -> &'static Environment {
     static ENVIRONMENT: OnceLock<Environment> = OnceLock::new();
     ENVIRONMENT.get_or_init(|| Environment {
-        do_not_track: env::var("DO_NOT_TRACK").as_deref() == Ok("1"),
-        telemetry_off: env::var("BOXLITE_TELEMETRY").is_ok_and(|s| s.eq_ignore_ascii_case("off")),
+        do_not_track: env::var("DO_NOT_TRACK").is_ok_and(|s| names(&s, DO_NOT_TRACK)),
+        telemetry_off: env::var("BOXLITE_TELEMETRY").is_ok_and(|s| names(&s, TELEMETRY_OFF)),
         endpoint: env::var_os(ENV),
         interval: env::var_os(INTERVAL),
     })

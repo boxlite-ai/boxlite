@@ -96,6 +96,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # CI runs of the built clients stay out of usage reports.
+  BOXLITE_TELEMETRY: 'off'
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
   CARGO_NET_RETRY: '3'

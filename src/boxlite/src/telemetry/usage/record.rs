@@ -68,6 +68,10 @@ impl Usage {
         let Some(producer) = &self.0 else {
             return;
         };
+        // Before any lock: a forked child may have inherited one that is held.
+        if !producer.recorder.owned() {
+            return;
+        }
         if keys.is_empty() || !config::process_allowed() {
             return;
         }
@@ -239,6 +243,32 @@ mod tests {
         );
         assert!(spool.flushed().counts.is_empty());
         drop(handle);
+        crate::telemetry::usage::flush();
         assert_eq!(spool.flushed().counts.counts[0].counts["box.list"], 1);
+    }
+
+    #[test]
+    fn a_forked_child_does_not_wait_for_a_client_lock() {
+        use crate::telemetry::usage::{counts, recorder::Recorder, spool::Target};
+        let tmp = tempfile::tempdir().unwrap();
+        let usage = Usage(Some(std::sync::Arc::new(TelemetryProducer {
+            recorder: Recorder::inherited(tmp.path()),
+            context: counts::Context::new(Sdk::Rust, counts::Backend::Local).unwrap(),
+            target: Target::current(),
+            namespace: String::new(),
+            recent: Default::default(),
+        })));
+        // A parent thread that does not exist in the child held this at the fork.
+        let held = usage.0.as_ref().unwrap().recent.lock().unwrap();
+        let (done, returned) = std::sync::mpsc::channel();
+        let handle = usage.clone();
+        std::thread::spawn(move || {
+            let id = crate::BoxIDMint::mint();
+            handle.operation(Operation::Create(&id, &["box.create"]));
+            done.send(()).ok();
+        });
+        let waited = returned.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        assert!(waited.is_ok(), "the call waited for the inherited lock");
     }
 }

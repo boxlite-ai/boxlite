@@ -26,6 +26,13 @@ environment ──► client memory ──► local user state ──► receive
 The environment is the only opt-out. Set `BOXLITE_TELEMETRY=off` or
 `DO_NOT_TRACK=1`, and every process that inherits the variable records nothing.
 
+| Variable | Values that opt out, in any letter case |
+| --- | --- |
+| `BOXLITE_TELEMETRY` | `off`, `0`, `false`, `no`, `disabled` |
+| `DO_NOT_TRACK` | `1`, `true`, `yes`, `on` |
+
+Any other value leaves reporting on.
+
 The opt-out is checked when a call records. Calls that a process recorded
 are flushed and uploaded without another check.
 
@@ -311,6 +318,11 @@ Linux uses `$XDG_STATE_HOME/boxlite/telemetry` (default
 `~/Library/Application Support/BoxLite/telemetry`. Use a private directory
 on a local filesystem with working locks.
 
+BoxLite creates the directory with mode `0700`. A directory you created by
+hand, for example to add `config.json`, is closed to mode `0700` at first use.
+A directory that the group or others can write is refused, and nothing is
+reported: another user could have placed a `config.json` there.
+
 Keep this directory across SDK upgrades. Exclude it from machine images
 to avoid copying one user's UUID to other machines.
 
@@ -363,7 +375,7 @@ no file lock and makes no network request.
  ┌───────────┐                     ┌───────────┐
  │ recorder  │                     │ recorder  │
  └─────┬─────┘                     └─────┬─────┘
-       │ flush thread: 60 s, close, exit
+       │ flush thread: 60 s, close, exit, runtime free
        ▼                                 ▼
    spool.lock ─► merge counts.json, append trace.jsonl
                               │
@@ -385,7 +397,8 @@ The thread flushes memory to the spool when one of these happens.
 | --- | --- |
 | Timer | Every 60 seconds |
 | Close | The last runtime or handle of the process using this recorder is dropped |
-| Exit | A process exit hook runs. Go programs skip such hooks, so close the runtime |
+| Exit | A process exit hook runs |
+| Runtime free | A C or Go program frees or closes a runtime |
 
 A flush merges its counts into `counts.json` with a temporary file and a
 rename, so the file is always one complete JSON object. An unreadable
@@ -411,13 +424,24 @@ with the next upload, carrying its own UTC day. Its counts carry
 `has_activity` for that day. A batch with `has_activity` can recover activity
 for the UUID, UTC day and backend only.
 
-A closing client and an exiting process wait for the thread, for at most 10
-seconds. The wait is a few milliseconds unless an upload is due. With an
-unreachable receiver it is about 3 seconds, once per interval.
+Dropping a runtime or handle never waits; it only asks the thread for a flush.
+A drop can run on an async worker, the Node.js event loop or under the Python
+interpreter lock.
+
+Two callers wait for the thread, for at most 10 seconds.
+
+| Caller | Why it waits |
+| --- | --- |
+| An exiting process | Its exit hook flushes what the last minute recorded |
+| `boxlite_runtime_free` in the C SDK, `Runtime.Close` in the Go SDK | A Go program can exit without running exit hooks |
+
+The wait is a few milliseconds unless an upload is due. With an unreachable
+receiver it is about 3 seconds, once per interval. A name lookup that hangs
+cannot extend the 8-second upload limit.
 
 A forked child inherits the parent's memory but not its thread. Handles
-inherited from the parent record nothing in the child, and the child's exit
-does not wait. A runtime created in the child records normally.
+inherited from the parent record nothing in the child and take no lock there,
+and the child's exit does not wait. A runtime created in the child records normally.
 
 ### Sharing between processes
 
@@ -456,7 +480,9 @@ Repeated mounts of the same kind increment a single counter per create.
 ## Test isolation
 
 Make test and coverage targets export `BOXLITE_TELEMETRY=off`. CLI fixtures
-that clear the environment restore this opt-out.
+that clear the environment restore this opt-out. The `test.yml` and
+`e2e-cloud.yml` workflows set it for every job, since some of their steps run
+built clients without make.
 
 Rust library unit tests
 compile out normal producers and uploads, and use explicit temporary directories. Telemetry
