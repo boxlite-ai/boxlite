@@ -26,9 +26,9 @@ use crate::experimental::ExperimentalFeature;
 use crate::experimental::custom_kernel::KernelFormat;
 use crate::experimental::custom_kernel::KernelOptions;
 use crate::images::ContainerImageConfig;
-use crate::litebox::init::tasks::snapshot_template::AppTemplateKeyParts;
-#[cfg(not(test))]
-use crate::litebox::init::tasks::snapshot_template::compute_app_template_key_and_kernel_digests;
+use crate::litebox::init::tasks::snapshot_template::{
+    AppTemplateKeyParts, compute_app_template_key_and_kernel_digests,
+};
 #[cfg(test)]
 use crate::litebox::init::tasks::snapshot_template::{
     compute_app_template_key_from_parts_with_shim, fake_shim_override_for_test,
@@ -190,39 +190,6 @@ pub(crate) fn build_builder_box_options(
     }
 }
 
-/// Compute the deterministic template key expected for `profile` using the exact
-/// same inputs and helpers as business restore (`vmm_spawn`).
-#[cfg_attr(
-    not(all(feature = "native", target_os = "linux", target_arch = "x86_64")),
-    allow(dead_code)
-)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn compute_expected_template_key(
-    profile: &AppSnapshotProfile,
-    options: &BoxOptions,
-    kernel: Option<PreparedKernel>,
-    guest_rootfs: Option<&crate::rootfs::guest::GuestRootfs>,
-    image_manifest_digest: String,
-    base_disk_path: std::path::PathBuf,
-    base_disk_size: u64,
-    image_config: ContainerImageConfig,
-) -> BoxliteResult<String> {
-    compute_expected_template_key_inner(
-        profile,
-        options,
-        kernel,
-        guest_rootfs,
-        image_manifest_digest,
-        base_disk_path,
-        base_disk_size,
-        image_config,
-        #[cfg(test)]
-        None,
-    )
-    .await
-    .map(|(key, _)| key)
-}
-
 #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 async fn compute_expected_template_key_with_kernel_digests(
@@ -344,16 +311,12 @@ async fn compute_expected_template_key_inner(
         auto_start: true,
         warmup_cmd: profile.warmup_cmd.clone(),
     };
-    #[cfg(test)]
-    {
-        compute_app_template_key_from_parts_with_shim(parts, shim_path_override)
-            .await
-            .map(|key| (key, None))
-    }
-    #[cfg(not(test))]
-    {
-        compute_app_template_key_and_kernel_digests(parts).await
-    }
+    compute_app_template_key_and_kernel_digests(
+        parts,
+        #[cfg(test)]
+        shim_path_override,
+    )
+    .await
 }
 
 /// Bounded retry policy for removing a temporary builder box when a concurrent
