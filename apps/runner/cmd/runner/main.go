@@ -22,6 +22,7 @@ import (
 	"github.com/boxlite-ai/common-go/pkg/telemetry"
 	"github.com/boxlite-ai/runner/cmd/runner/config"
 	"github.com/boxlite-ai/runner/internal"
+	"github.com/boxlite-ai/runner/internal/boxmetrics"
 	"github.com/boxlite-ai/runner/internal/cpumonitor"
 	"github.com/boxlite-ai/runner/internal/diskresize"
 	"github.com/boxlite-ai/runner/internal/memorymonitor"
@@ -112,6 +113,8 @@ func run() int {
 		return 2
 	}
 	defer boxliteClient.Close()
+	stopMetrics := boxmetrics.Start(ctx, boxliteClient, cfg.BoxMetricsEndpoint, cfg.ApiToken)
+	defer stopMetrics()
 
 	logger.Info("BoxLite runtime initialized")
 
@@ -355,6 +358,7 @@ func run() int {
 		return 1
 	case <-interruptChannel:
 		stopIntake()
+		stopMetrics()
 		// The default poll takes up to 30s. Overlap its drain with VM and HTTP
 		// shutdown and leave headroom inside the unit's 60s stop deadline.
 		pollDeadline, cancelDrain := context.WithTimeout(ctx, 45*time.Second)

@@ -52,6 +52,7 @@ on:
       - 'apps/libs/ci-listener/**'
       - 'apps/github-ci-runner/**'
       - 'apps/image-service/**'
+      - 'apps/otel-collector/**'
       - 'apps/secret-server/**'
       - 'apps/dashboard/**'
       - 'assets/logo/**'
@@ -284,6 +285,7 @@ jobs:
               - 'sdks/go/**/!(*.md)'
               - 'src/deps/libgvproxy-sys/**/!(*.md)'
               - 'apps/image-service/**/!(*.md)'
+              - 'apps/otel-collector/**/!(*.md)'
               - 'apps/secret-server/**/!(*.md)'
               - 'apps/runner/**/!(*.md)'
               - 'apps/go.work'
@@ -1042,7 +1044,7 @@ jobs:
       - &fetch-go-deps
         name: Fetch Go test dependencies
         run: |
-          for module in sdks/go src/deps/libgvproxy-sys/gvproxy-bridge apps/runner apps/image-service apps/secret-server; do
+          for module in sdks/go src/deps/libgvproxy-sys/gvproxy-bridge apps/runner apps/image-service apps/otel-collector/exporter apps/secret-server; do
             if [[ "$module" == apps/secret-server ]]; then
               GOWORK=off sh scripts/build/retry-fetch.sh go -C "$module" mod download
             else
@@ -1057,6 +1059,10 @@ jobs:
           GO_SDK_COVERAGE_TAGS: ${{ matrix.platform.target == 'linux-x64-gnu' && 'boxlite_runner,boxlite_ssh_usage_test' || 'boxlite_runner' }}
           GO_COVERAGE_DEFER_KVM: ${{ matrix.platform.target == 'linux-x64-gnu' && '1' || '' }}
         run: make coverage:go
+
+      - &run-box-metric-collector-tests
+        name: Run box-metric OTel collector tests
+        run: make test:apps:box-metric-collector
 
       - name: Run native metadata, SSH usage and runner shutdown tests with KVM
         if: matrix.platform.target == 'linux-x64-gnu'
@@ -1116,6 +1122,7 @@ jobs:
         run: printf 'BOXLITE_RUNTIME_DIR=%s\nSETUP_DONE=1\n' "$GITHUB_WORKSPACE/target/debug/runtime" >> "$GITHUB_ENV"
       - *fetch-go-deps
       - *run-go-coverage
+      - *run-box-metric-collector-tests
       - *upload-go-coverage
 
   go-darwin-arm64:

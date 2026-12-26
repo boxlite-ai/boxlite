@@ -130,7 +130,8 @@ Supply these three values together in the encrypted stage store:
 
 The historical `_ARN` suffix remains part of the shared input contract. The selected cloud’s guide
 defines its credential-address format and rotation behavior. Keep passwords out of the URL.
-Provision the [bundled schema](../clickhouse/otel-schema-v0.144.0.sql) and appropriate reader/writer
+Provision the [telemetry schema](../clickhouse/otel-schema-v0.144.0.sql), the
+[Box history table](../clickhouse/box-metric.sql) and appropriate reader/writer
 grants before deploying; the collector does not create tables automatically.
 
 ## Retained data
@@ -149,3 +150,49 @@ A healthy VM does not prove tables exist or that the collector can insert into t
 Inspect platform logs and application telemetry independently.
 
 Sources: [shared contract](../mdeploy/stack/clickhouse.ts), [schema renderer](../mdeploy/stack/clickhouse-host.ts), [collector](../../otel-collector/config.yaml).
+
+## Box metric history contract
+
+Runners sample running Boxes every 30 seconds and write seven-day resource
+history to `otel.box_metric`. The live Box metrics endpoint still works
+without a history backend.
+
+```text
+Runner (running Boxes every 30 s)
+  → Collector /v1/metrics → API verifies Runner and resolves Box ownership
+  → otel.box_metric
+```
+
+ClickHouse-enabled stacks set `BOX_METRICS_ENDPOINT` on the Runner to the
+trusted Collector base URL. For manual deployments apply the
+[schema](../clickhouse/box-metric.sql), configure the Collector writer and
+API ownership endpoint, then enable the Runner. The Collector needs
+`BOXLITE_API_URL` including the API prefix. Use TLS or an isolated, trusted
+network for the Collector. The Runner sends its bearer credential to this
+endpoint. Never point it at a customer exporter. Unset the variable to
+disable collection.
+
+Each round reads up to 16 Boxes concurrently. The Runner batches up to 128
+samples per OTLP/HTTP Protobuf request with no extra compression. It queues
+eight batches in memory and retries transient errors twice. Full queues,
+shutdown and prolonged outages can leave gaps. The Collector handles requests
+marked `X-BoxLite-Metrics: v1` separately from customer telemetry. It writes
+only Boxes assigned to the authenticated Runner, using the organization's
+ID from the control plane. The ClickHouse insert waits for async flush.
+
+The table uses the existing `otel` reader and writer grants. Each row contains
+organization, Box, UTC sample time, host CPU budget utilization, Guest memory
+used and total, Guest root disk used and total, and two cumulative network
+byte counters. The Runner writes unavailable readings as `0`. A live CPU query can shorten
+the next sample's window. Treat these measurements as monitoring data.
+
+### Verification
+
+Run `make test:apps:box-metric` with ClickHouse Local on PATH and
+`make test:apps:box-metric-collector`. For the transport test, build with
+`make build:box-metric-collector`, apply the schema to a disposable local
+ClickHouse with the default user and empty password, and run
+`BOX_METRIC_TEST_CLICKHOUSE_PORT=8123 make test:apps:runner FILTER=TestBoxMetric`.
+It sends a synthetic reading through the built Collector, mocks ownership
+resolution and checks all seven stored values. The test leaves a row in
+that disposable database.

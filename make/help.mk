@@ -127,6 +127,7 @@ help:
 	@echo "    make test:apps:api          - Run API unit tests (FILTER=<pattern>)"
 	@echo "    make test:apps:infra:auth0  - Typecheck infra and test Auth0 configuration and login policies locally"
 	@echo "    make test:apps:infra-local  - Test local-stack startup without VMs"
+	@echo "    make test:apps:box-metric   - Test Box history SQL with ClickHouse Local"
 	@echo "    make test:apps:dashboard    - Run Dashboard tests (FILTER=<pattern>)"
 	@echo "    make test:apps:dashboard:auth0 - Check Auth0 Forms and sign-in flows in a local browser"
 	@echo "    make test:apps:dashboard:live - Check the live Console (DEVICE=mobile or desktop, default both)"

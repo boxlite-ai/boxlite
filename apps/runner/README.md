@@ -997,6 +997,11 @@ durations, and network counters. Unavailable readings are reported as `0`.
 A Box that is not running returns `409`. All values come from
 `r.Boxlite.BoxMetrics(ctx, boxId)` and are not aggregated by the runner.
 
+With `BOX_METRICS_ENDPOINT` set, the Runner also samples running Boxes every
+30 seconds and sends resource readings to the trusted Collector. See the
+[history contract](../infra/docs/clickhouse.md#box-metric-history-contract)
+for credentials, retries, storage and verification.
+
 ### 6. Runner info + Prometheus
 
 | Method | Path       | Controller    | Purpose                                 |

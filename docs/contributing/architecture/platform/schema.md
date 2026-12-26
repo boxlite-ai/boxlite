@@ -1380,6 +1380,9 @@ boundary.
 | Rauthy's embedded SQLite (local stacks only) | [`rauthy`](../../../../apps/rauthy/config.toml) | Rauthy's own OIDC state — users, clients, auth codes, refresh tokens, signing keys. The control plane knows a person only by the subject Rauthy issues, stored as `user.id`. |
 | Redis | `apps/api` | Advisory locks, rate-limit counters, and caches. Not a table store, and not a source of truth: because the locks expire, the invariants that matter live in the partial unique indexes listed above. |
 
+The [Box metric history contract](../../../../apps/infra/docs/clickhouse.md#box-metric-history-contract)
+uses `otel.box_metric` for 30-second samples with an independent seven-day TTL.
+
 ## Known gaps
 
 ### Type drift on four reference columns

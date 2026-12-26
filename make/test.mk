@@ -837,6 +837,10 @@ _ensure-infra-deps:
 test\:apps\:infra-local:
 	@$(MAKE) -C apps/infra-local test
 
+PHONY_TARGETS += test\:apps\:box-metric
+test\:apps\:box-metric:
+	@node --test apps/infra/clickhouse/tests/box-metric.test.mjs
+
 test\:apps\:infra: _ensure-infra-deps
 	@echo "🧪 Type-checking infrastructure scripts..."
 	@cd apps/infra && npm run --silent typecheck:tooling
@@ -1178,3 +1182,11 @@ test\:telemetry\:client:
 PHONY_TARGETS += test\:telemetry\:latency
 test\:telemetry\:latency:
 	@BOXLITE_DEPS_STUB=1 cargo test --release -p boxlite --no-default-features --features rest --test telemetry_usage -- --ignored --exact latency_budget --nocapture
+
+PHONY_TARGETS += test\:apps\:box-metric-collector build\:box-metric-collector
+test\:apps\:box-metric-collector:
+	@cd apps/otel-collector/exporter && go test ./boxmetric
+
+build\:box-metric-collector:
+	@mkdir -p apps/dist/apps/otel-collector
+	@cd apps && GOWORK=off go run -mod=mod go.opentelemetry.io/collector/cmd/builder@v0.144.0 --config otel-collector/builder-config.yaml
