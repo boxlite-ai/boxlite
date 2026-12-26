@@ -1,16 +1,29 @@
 -- The acknowledgement is the contiguous committed prefix. Replaying any
 -- prefix after a lost reply cannot charge the same event twice.
-local reg, ledger, known = unpack(KEYS)
+local reg, ledger, known, uncovered = unpack(KEYS)
 local process, stream, epoch, events = unpack(ARGV)
 local function get(k,f) return redis.call('hget',k,f) end
 local function number(k,f) return tonumber(get(k,f) or 0) end
 local function inc(k,f,n) redis.call('hincrby',k,f,n) end
-if get(reg,'process_id') ~= process or get(ledger,'stream_epoch') ~= stream
-    or get(ledger,'ledger_epoch') ~= epoch then return {-1,0} end
+if get(reg,'runner_process_id') ~= process or get(ledger,'runner_process_id') ~= process
+    or get(reg,'stream_epoch') ~= stream or get(ledger,'stream_epoch') ~= stream
+    or get(ledger,'ledger_epoch') ~= epoch
+    or redis.call('hlen',uncovered) ~= tonumber(get(ledger,'uncovered_count')) then return {-1,0} end
+local cut = tonumber(get(ledger,'sampled_through') or get(ledger,'previous_cut') or '0')
+local sampled = get(ledger,'applied_snapshot_seq')
+local function estimate(cpu,mem)
+    if sampled then
+        inc(ledger,'held_estimate_cpu_milli',cpu)
+        inc(ledger,'held_estimate_mem_mib',mem)
+    end
+end
+local function vector(cpu,mem)
+    return string.format('%.0f:%.0f:0',cpu,mem)
+end
 local ack = number(ledger,'applied_through')
 local first = ack
 for i,e in ipairs(cjson.decode(events)) do
-    local a, box = KEYS[2*i+2], KEYS[2*i+3]
+    local a, box = KEYS[2*i+3], KEYS[2*i+4]
     if e.seq > ack + 1 then break end
     if e.seq == ack + 1 then
         if get(a,'state') ~= 'bound' or get(a,'box') ~= e.box or get(a,'org') ~= e.org or get(a,'op') ~= e.op
@@ -27,13 +40,22 @@ for i,e in ipairs(cjson.decode(events)) do
                 or (kind == 'Create' and (disk ~= 0 or e.disk ~= number(a,'disk')))
                 or (kind == 'Start' and (e.disk ~= 0 or get(box,'owner') ~= owner
                     or number(box,'run')+1 ~= tonumber(run))) then break end
+            -- Create transfers its estimate from the hold. Start has no hold.
+            local origin = string.format('%.0f',e.seq)
+            if get(uncovered,origin) then break end
+            redis.call('hset',uncovered,origin,vector(e.cpu,e.mem))
+            inc(ledger,'uncovered_count',1)
+            inc(ledger,'uncovered_cpu_milli',e.cpu)
+            inc(ledger,'uncovered_mem_mib',e.mem)
             if kind == 'Create' then
                 inc(ledger,'held_cpu_milli',-e.cpu)
                 inc(ledger,'held_mem_mib',-e.mem)
                 inc(ledger,'holds',-1)
+            else
+                estimate(e.cpu,e.mem)
             end
-            redis.call('hset',a,'occupy_seq',e.seq)
-            redis.call('hset',box,'owner',owner,'run',run,'launch',a)
+            redis.call('hset',a,'occupy_seq',origin)
+            redis.call('hset',box,'owner',owner,'run',run,'launch',a,'accepted_seq',origin)
             redis.call('hdel',box,'released_launch')
         else
             -- A late release of a retained disk or previous run must never
@@ -49,6 +71,18 @@ for i,e in ipairs(cjson.decode(events)) do
                 or (kind == 'Stop' and e.disk > 0)
                 or (kind == 'Delete' and e.cpu == 0
                     and (cpu ~= 0 or mem ~= 0 or get(box,'released_launch') ~= launch)) then break end
+            if e.cpu > 0 then
+                local origin = get(box,'accepted_seq')
+                if not tonumber(origin) then break end
+                if tonumber(origin) > cut then
+                    if get(uncovered,origin) ~= vector(e.cpu,e.mem) then break end
+                    redis.call('hdel',uncovered,origin)
+                    inc(ledger,'uncovered_count',-1)
+                    inc(ledger,'uncovered_cpu_milli',-e.cpu)
+                    inc(ledger,'uncovered_mem_mib',-e.mem)
+                    estimate(-e.cpu,-e.mem)
+                end
+            end
             redis.call('hset',a,'release_seq',e.seq)
             -- Keep the matched release with the retained disk. A disk-only
             -- Destroy must carry this proof forward before the Box key goes away.

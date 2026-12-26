@@ -5,7 +5,7 @@ use crate::{
 };
 use cp_contracts::dispatch::{
     CloseAttemptRequest, CloseOutcome, ConfirmOutcome, ConfirmResultRequest, OperationSubmission,
-    QueryOperationProgressRequest, QueryOperationProgressResponse, RunnerRequest,
+    QueryOperationProgressRequest, QueryOperationProgressResponse, RunnerRequest, SubmitRequest,
     runner_request::Msg as Request, runner_response::Msg as Reply,
 };
 use cp_rpc::DispatchClient;
@@ -91,6 +91,7 @@ impl RunnerClient {
                 item,
                 reply,
                 position: host.position,
+                control: host.control,
             })
             .map_err(|_| UNAVAILABLE)?;
         rx.await.map_err(|_| UNKNOWN)?
@@ -107,6 +108,24 @@ impl RunnerClient {
             .map_err(|_| UNKNOWN)?
             .msg
             .ok_or(UNKNOWN)
+    }
+
+    /// An idle session needs the same control update as one carrying work.
+    /// Polling here would consume receipts owned by the session's poll loop.
+    pub async fn deliver_control(&self, host: &Host) -> ResultOf<()> {
+        let request = Request::Submit(SubmitRequest {
+            target_runner_process_id: host.process.clone(),
+            control: Some(host.control),
+            ..Default::default()
+        });
+        match self.call(host, request).await? {
+            Reply::Submit(reply)
+                if reply.runner_process_id == host.process && reply.outcomes.is_empty() =>
+            {
+                Ok(())
+            }
+            _ => Err(UNKNOWN),
+        }
     }
 
     pub async fn query(
@@ -133,7 +152,7 @@ impl RunnerClient {
             operation_id: op.id.clone(),
             attempt_no: op.attempt,
             box_version: op.version,
-            control: None,
+            control: Some(host.control),
         });
         match self.call(host, req).await? {
             Reply::CloseAttempt(c) => Ok(c.outcome()),

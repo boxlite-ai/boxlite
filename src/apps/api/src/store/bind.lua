@@ -4,8 +4,19 @@ local reg, hb, ledger, attempt = unpack(KEYS)
 local command, process, stream, epoch, rev, heartbeat, now, org, box, kind, hold, token, cpu, mem, disk, id, owner, run = unpack(ARGV)
 local cpu_bps, mem_bps = tonumber(ARGV[19]), tonumber(ARGV[20])
 local ack = ARGV[25]
+local policy, control = ARGV[26], ARGV[27]
 local function get(k,f) return redis.call('hget',k,f) end
 local function inc(k,f,n) redis.call('hincrby',k,f,n) end
+local function hold_compute(cpu, mem, count)
+    inc(ledger,'held_cpu_milli',cpu)
+    inc(ledger,'held_mem_mib',mem)
+    inc(ledger,'holds',count)
+    if get(ledger,'applied_snapshot_seq') then
+        inc(ledger,'held_estimate_cpu_milli',cpu)
+        inc(ledger,'held_estimate_mem_mib',mem)
+    end
+    inc(ledger,'revision',1)
+end
 if get(ledger,'stream_epoch') ~= stream or get(ledger,'ledger_epoch') ~= epoch then return {-1,0} end
 local state = get(attempt,'state')
 if state == 'closed' then return {command == 'close' and 1 or 0,0} end
@@ -16,17 +27,14 @@ if state and (get(attempt,'token') ~= token or get(attempt,'hold') ~= hold
 if command == 'close' then
     if state and (get(attempt,'terminal') or get(attempt,'occupy_seq') or get(attempt,'release_seq')) then return {-1,0} end
     if state and kind == 'Create' then
-        inc(ledger,'held_cpu_milli',-tonumber(get(attempt,'cpu')))
-        inc(ledger,'held_mem_mib',-tonumber(get(attempt,'mem')))
-        inc(ledger,'holds',-1)
-        inc(ledger,'revision',1)
+        hold_compute(-tonumber(get(attempt,'cpu')),-tonumber(get(attempt,'mem')),-1)
     end
     redis.call('hset',attempt,'state','closed')
     redis.call('expire',attempt,86400)
     return {1,0}
 end
 if state then return {1,ack} end
-if get(reg,'process_id') ~= process then return {0,0} end
+if get(reg,'runner_process_id') ~= process or get(ledger,'runner_process_id') ~= process then return {0,0} end
 if kind == 'Create' or kind == 'Start' then
     local minimum, required, runner, region = unpack(ARGV,21)
     local function uint(k,f)
@@ -38,22 +46,18 @@ if kind == 'Create' or kind == 'Start' then
     end
     local revision, current = uint(ledger,'revision'), uint(hb,'heartbeat_seq')
     local through, seen = uint(ledger,'applied_through'), uint(hb,'acked_seq')
-    local ts = uint(hb,'heartbeat_ts')
     if not revision or revision < tonumber(rev) or not current or current < tonumber(heartbeat)
         or not through or through < tonumber(ack) or not seen or seen > through
-        or not ts or ts > tonumber(now) or tonumber(now) - ts > 60000
-        or get(reg,'tag') ~= 'default' or get(reg,'stream_epoch') ~= stream
-        or get(hb,'runner_process_id') ~= process or get(hb,'stream_epoch') ~= stream
+        or get(reg,'tag') ~= 'default'
+        or get(reg,'draining') ~= '0' or get(reg,'retiring') ~= '0'
+        or get(reg,'control_rev') ~= control or control == '0'
+        or policy == '0' or (get(ledger,'policy_version') and
+            (not uint(ledger,'policy_version') or uint(ledger,'policy_version') > tonumber(policy)))
         or get(hb,'draining') ~= '0' or get(hb,'retiring') ~= '0'
         or get(hb,'accepting_'..string.lower(kind)) ~= '1'
     then return {0,0} end
-    for _,key in ipairs({reg, hb, ledger}) do
-        if get(key,'runner_id') ~= runner or get(key,'region_id') ~= region then return {0,0} end
-    end
-    if get(reg,'last_process') == process then
-        local last = uint(reg,'last_heartbeat')
-        if not last or current < last then return {0,0} end
-    end
+    if get(ledger,'runner_id') ~= runner or get(ledger,'region_id') ~= region
+        or route(reg,hb,process,stream,runner,region,tonumber(now)) == 0 then return {0,0} end
 
     local function array(encoded)
         local ok, items = pcall(cjson.decode,encoded)
@@ -97,14 +101,15 @@ if kind == 'Create' or kind == 'Start' then
     end
     -- This prefix predates the reservation even if ranking lagged behind.
     ack = through
-    redis.call('hset',reg,'last_process',process,'last_heartbeat',get(hb,'heartbeat_seq'))
+    redis.call('hset',attempt,'policy_version',policy,'control_rev',control)
+    if get(ledger,'policy_version') ~= policy then
+        redis.call('hset',ledger,'policy_version',policy)
+        inc(ledger,'revision',1)
+    end
 end
 redis.call('hset',attempt,'state','bound','op',id,'org',org,'box',box,'process',process,
     'kind',kind,'hold',hold,'token',token,'cpu',cpu,'mem',mem,'disk',disk,'owner',owner,'run',run)
 if kind == 'Create' then
-    inc(ledger,'held_cpu_milli',cpu)
-    inc(ledger,'held_mem_mib',mem)
-    inc(ledger,'holds',1)
-    inc(ledger,'revision',1)
+    hold_compute(cpu,mem,1)
 end
 return {1,ack}

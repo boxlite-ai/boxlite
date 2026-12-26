@@ -1,12 +1,12 @@
 mod runner;
-use cp_api::{Access, Action, ApiError, Boxes, HttpServer, Identity, Settings};
+use cp_api::{Access, Action, ApiError, Boxes, HttpServer, Identity, Settings, VerifiedRunner};
 use cp_contracts::{
-    dispatch::{ControlPlaneRequest, RegisterRunnerRequest, Resources},
+    dispatch::{ControlPlaneRequest, ControlState, RegisterRunnerRequest, Resources},
     redis::{Fields, Key},
 };
 use cp_database::Database;
 use cp_rpc::{DispatchClient, Server};
-use cp_runner::next::{BacklogLimit, InstanceRuntime, RedisHeartbeat, Runner};
+use cp_runner::next::{BacklogLimit, HeartbeatSink, InstanceRuntime, RedisHeartbeat, Runner};
 use cp_valkey::Valkey;
 use redis::AsyncCommands;
 use reqwest::{Client, RequestBuilder};
@@ -27,6 +27,7 @@ pub struct Inventory {
     pub org: String,
     pub other: String,
     pub runner: RegisterRunnerRequest,
+    pub verified: VerifiedRunner,
 }
 
 impl Access for Inventory {
@@ -47,14 +48,23 @@ impl Access for Inventory {
         }
         Ok(())
     }
-    fn trust_runner(&self, r: &RegisterRunnerRequest) -> bool {
+    fn verify_runner(&self, r: &RegisterRunnerRequest) -> Result<VerifiedRunner, ApiError> {
         let known = &self.runner;
-        r.runner_id == known.runner_id
+        (r.runner_id == known.runner_id
             && r.rpc_addr == known.rpc_addr
             && r.disk_identity == known.disk_identity
             && r.identity_proof == known.identity_proof
             && r.capabilities == known.capabilities
-            && r.physical == known.physical
+            && r.physical == known.physical)
+            .then(|| self.verified.clone())
+            .ok_or(ApiError::new(403, "runner_forbidden"))
+    }
+    fn authorize_drain(&self, change: &cp_api::DrainChange) -> Result<(), ApiError> {
+        if change.runner_id != self.runner.runner_id || change.plan_id == "unauthorized" {
+            Err(ApiError::new(403, "plan_forbidden"))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -65,6 +75,7 @@ pub struct Rig {
     pub server: Option<Server>,
     pub runner: Runner,
     runner_settings: cp_runner::next::Settings,
+    sink: Arc<dyn HeartbeatSink>,
     pub runtime: Arc<MockRuntime>,
     pub cfg: Settings,
     pub inventory: Arc<Inventory>,
@@ -102,6 +113,19 @@ impl Rig {
         environment: String,
         org: String,
     ) -> Test<Self> {
+        Self::with_sink(physical, timeout, environment, org, |conn| {
+            Arc::new(RedisHeartbeat(conn))
+        })
+        .await
+    }
+
+    pub async fn with_sink(
+        physical: Resources,
+        timeout: Duration,
+        environment: String,
+        org: String,
+        sink: impl FnOnce(redis::aio::ConnectionManager) -> Arc<dyn HeartbeatSink>,
+    ) -> Test<Self> {
         let db = Database::connect(
             &endpoint("CP_DATABASE_URL", "postgres")?,
             &Default::default(),
@@ -109,13 +133,33 @@ impl Rig {
         .await?;
         let url = endpoint("CP_VALKEY_URL", "redis")?;
         let cache = Arc::new(Valkey::connect(&url, &Default::default()).await?);
-        let redis = redis::Client::open(url)?.get_connection_manager().await?;
+        let mut redis = redis::Client::open(url)?.get_connection_manager().await?;
+        let mut pool = cp_contracts::samples::pool();
+        pool.regions[0].region_id = "local".into();
+        pool.regions[0].zones = vec!["local-a".into()];
+        pool.regions[0].policy_version = 4;
+        redis::cmd("HSET")
+            .arg(Key::Regions.name(&environment)?)
+            .arg(pool.fields()?)
+            .query_async::<()>(&mut redis)
+            .await?;
         let addr = TcpListener::bind(LOCAL).await?.local_addr()?;
+        let verified = VerifiedRunner {
+            project_id: "test-project".into(),
+            zone: "local-a".into(),
+            vm_instance_id: (Uuid::new_v4().as_u64_pair().0).to_string(),
+            data_disk_ref: format!("disks/{}", Uuid::new_v4()),
+            drain_plan_id: None,
+            control: ControlState {
+                control_version: 1,
+                ..Default::default()
+            },
+        };
         let inventory = Arc::new(Inventory {
             org,
             other: Uuid::new_v4().to_string(),
             runner: RegisterRunnerRequest {
-                runner_id: Uuid::new_v4().to_string(),
+                runner_id: verified.runner_id(&environment),
                 disk_identity: Uuid::new_v4().to_string(),
                 identity_proof: Uuid::new_v4().as_bytes().to_vec(),
                 rpc_addr: addr.to_string(),
@@ -125,6 +169,7 @@ impl Rig {
                 runtime_version: env!("CARGO_PKG_VERSION").into(),
                 ..Default::default()
             },
+            verified,
         });
         let cfg = Settings {
             environment,
@@ -157,7 +202,8 @@ impl Rig {
         settings.resend = Duration::from_millis(100);
         settings.drain_wait = Duration::from_secs(2);
         let runtime = MockRuntime::new();
-        let runner = register(&settings, &runtime, &control, &redis, &cfg).await?;
+        let sink = sink(redis.clone());
+        let runner = register(&settings, &runtime, &control, sink.clone(), &cfg).await?;
         let server = Some(runner.listen(addr).await?);
         runner.recover().await?;
         let client = Client::builder()
@@ -171,6 +217,7 @@ impl Rig {
             server,
             runner,
             runner_settings: settings,
+            sink,
             runtime,
             cfg,
             inventory,
@@ -203,7 +250,7 @@ impl Rig {
             &self.runner_settings,
             &self.runtime,
             &self.control,
-            &self.redis,
+            self.sink.clone(),
             &self.cfg,
         )
         .await?;
@@ -277,7 +324,7 @@ async fn register(
     settings: &cp_runner::next::Settings,
     runtime: &Arc<MockRuntime>,
     control: &Server,
-    redis: &redis::aio::ConnectionManager,
+    sink: Arc<dyn HeartbeatSink>,
     cfg: &Settings,
 ) -> Test<Runner> {
     let register = Runner::register(
@@ -287,7 +334,7 @@ async fn register(
             control.addr(),
             cfg.rpc.clone(),
         )?),
-        Arc::new(RedisHeartbeat(redis.clone())),
+        sink,
         Arc::new(Sample),
     );
     Ok(tokio::time::timeout(Duration::from_secs(8), register).await??)

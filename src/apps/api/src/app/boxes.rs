@@ -14,8 +14,9 @@ use crate::{
     worker::reconcile::Reconciler,
 };
 use cp_contracts::dispatch::{
-    ControlPlaneRequest, ControlPlaneResponse, RegisterRunnerRequest, ReportImageDigestResponse,
-    control_plane_request::Msg as Request, control_plane_response::Msg as Reply,
+    ControlPlaneRequest, ControlPlaneResponse, ControlState, RegisterRunnerRequest,
+    ReportImageDigestResponse, control_plane_request::Msg as Request,
+    control_plane_response::Msg as Reply,
 };
 use cp_contracts::scheduling::queue_deadline;
 use cp_database::Database;
@@ -28,13 +29,51 @@ use tokio_util::{
 };
 use uuid::Uuid;
 
+/// Cloud identity and current plan decision established by the API's verifier.
+/// The disk reference identifies the attachment. It must not contain credentials.
+#[derive(Clone, Debug)]
+pub struct VerifiedRunner {
+    pub project_id: String,
+    pub zone: String,
+    pub vm_instance_id: String,
+    pub data_disk_ref: String,
+    pub control: ControlState,
+    /// Plan that owns an existing drain, when known from verified inventory.
+    pub drain_plan_id: Option<String>,
+}
+
+/// The current owner must approve a resume after cancelling its deletion plan.
+#[derive(Clone, Debug)]
+pub struct DrainChange {
+    pub runner_id: String,
+    pub runner_process_id: String,
+    pub plan_id: String,
+    pub control_rev: u64,
+    pub draining: bool,
+}
+
+impl VerifiedRunner {
+    pub fn runner_id(&self, environment: &str) -> String {
+        crate::backend::registration::runner_id(
+            environment,
+            &self.project_id,
+            &self.zone,
+            &self.vm_instance_id,
+        )
+    }
+}
+
 /// The embedding API supplies its credential verifier and provisioning inventory.
 /// Trust must bind the proof to this runner ID, address, capabilities, physical
 /// limits and disk. A caller-provided address alone never grants access.
 pub trait Access: Send + Sync + 'static {
     fn authenticate(&self, bearer: &str) -> ResultOf<Identity>;
     fn authorize(&self, who: &Identity, action: Action) -> ResultOf<()>;
-    fn trust_runner(&self, registration: &RegisterRunnerRequest) -> bool;
+    /// Verify the VM proof, GCE inventory, approved pool and outstanding plans.
+    fn verify_runner(&self, registration: &RegisterRunnerRequest) -> ResultOf<VerifiedRunner>;
+    /// Check the plan, VM and authority to stop or resume. A resume requires a
+    /// cancelled plan, no unresolved deletion and no other stop in force.
+    fn authorize_drain(&self, change: &DrainChange) -> ResultOf<()>;
 }
 
 /// Commitment multipliers for the default Runner tag, in basis points (10,000 = 1×).
@@ -127,6 +166,7 @@ impl Boxes {
         )?;
         let lifecycle = LifecycleStore::new(db, cfg.region.clone(), cfg.rpc.pending_items)?;
         let runners = RunnerStore {
+            catalog: crate::store::catalog::Catalog::new(),
             cache: cache.clone(),
             overcommit: cfg.overcommit,
             minimum_score: cfg.minimum_score,
@@ -178,6 +218,22 @@ impl Boxes {
         .await
     }
 
+    /// The returned revision identifies the decision. Only a matching heartbeat
+    /// confirms execution. Retry the same change if delivery was interrupted.
+    pub async fn set_draining(&self, change: &DrainChange) -> ResultOf<u64> {
+        if self.core.stop.is_cancelled() {
+            return Err(UNAVAILABLE);
+        }
+        self.core.access.authorize_drain(change)?;
+        let rev = self.core.runners.set_draining(change).await?;
+        let host = self.core.runners.host(&change.runner_id).await?;
+        if host.process != change.runner_process_id || host.control.control_version != rev {
+            return Err(ApiError::new(409, "runner_control_changed"));
+        }
+        self.core.client.deliver_control(&host).await?;
+        Ok(rev)
+    }
+
     /// Stop HTTP and control RPC listeners before draining the shared backend.
     pub async fn shutdown(&self) {
         self.core.stop.cancel();
@@ -194,10 +250,10 @@ impl Core {
         }
         match r.msg.ok_or(INVALID)? {
             Request::RegisterRunner(req) => {
-                if !self.access.trust_runner(&req) {
-                    return Err(ApiError::new(403, "runner_forbidden"));
-                }
-                Ok(Reply::RegisterRunner(self.runners.register(req).await?))
+                let verified = self.access.verify_runner(&req)?;
+                Ok(Reply::RegisterRunner(
+                    self.runners.register(req, verified).await?,
+                ))
             }
             Request::ReportCapacityEvents(r) => {
                 Ok(Reply::ReportCapacityEvents(self.capacity.report(r).await?))

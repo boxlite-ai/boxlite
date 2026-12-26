@@ -30,12 +30,21 @@ impl Replica {
         let (refresh, mut rx) = mpsc::channel::<Refresh>(REFRESH_BATCH);
         tasks.spawn(async move {
             let mut progress = Progress::default();
+            store.catalog.refresh(&store.cache).await;
+            let period = Duration::from_secs(10);
+            let offset = Duration::from_millis(uuid::Uuid::new_v4().as_u64_pair().0 % 10_000);
+            let mut policy = tokio::time::interval_at(tokio::time::Instant::now() + offset, period);
+            policy.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut interval = tokio::time::interval(Duration::from_millis(100));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut requests = Vec::with_capacity(REFRESH_BATCH);
             loop {
                 tokio::select! {
                     _ = stop.cancelled() => break,
+                    _ = policy.tick() => {
+                        store.catalog.refresh(&store.cache).await;
+                        continue;
+                    }
                     n = rx.recv_many(&mut requests, REFRESH_BATCH) => if n == 0 { break },
                     _ = interval.tick() => {}
                 }
@@ -150,7 +159,8 @@ impl Progress {
             self.versions.insert(id.clone(), HostVersion::default());
             updates.insert(id, None);
         }
-        for snapshot in snapshots {
+        for mut snapshot in snapshots {
+            store.reconcile_sample(&mut snapshot).await?;
             let id = snapshot.host.id.clone();
             self.versions.insert(id.clone(), snapshot.version());
             let candidate = Candidate::sample(snapshot, store.overcommit).map(Arc::new);

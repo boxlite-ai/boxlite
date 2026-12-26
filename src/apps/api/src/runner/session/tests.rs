@@ -53,6 +53,7 @@ async fn submit_batch(ids: &[&str], frame_bytes: usize) -> Vec<bool> {
         addr: listener.addr(),
         position: Default::default(),
         ledger: 1,
+        control: Default::default(),
     };
     let client = DispatchClient::new(host.addr, cfg.clone()).unwrap();
     let session = RunnerSession::new(host, Arc::new(client));
@@ -71,6 +72,7 @@ async fn submit_batch(ids: &[&str], frame_bytes: usize) -> Vec<bool> {
             },
             reply,
             position: Default::default(),
+            control: Default::default(),
         })
         .await
         .unwrap();

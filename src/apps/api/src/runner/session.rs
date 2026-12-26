@@ -1,9 +1,9 @@
 //! One inbox and one poll loop per connected Runner process.
 use crate::{ApiError, ResultOf, UNKNOWN, store::runner::Host};
 use cp_contracts::dispatch::{
-    AdmissionOutcome, CapacityEvent, CapacityPosition, OperationProgress, OperationSubmission,
-    PollRunnerRequest, PollRunnerResponse, RunnerRequest, SubmitOutcome, SubmitRequest,
-    runner_request::Msg as Request, runner_response::Msg as Reply,
+    AdmissionOutcome, CapacityEvent, CapacityPosition, ControlState, OperationProgress,
+    OperationSubmission, PollRunnerRequest, PollRunnerResponse, RunnerRequest, SubmitOutcome,
+    SubmitRequest, runner_request::Msg as Request, runner_response::Msg as Reply,
 };
 use cp_rpc::DispatchClient;
 use prost::Message;
@@ -31,6 +31,7 @@ pub(super) struct Submission {
     pub item: OperationSubmission,
     pub reply: Answer,
     pub position: CapacityPosition,
+    pub control: ControlState,
 }
 
 pub(super) struct RunnerSession {
@@ -108,6 +109,9 @@ impl RunnerSession {
                 continue;
             }
             self.host.position.acked_seq = self.host.position.acked_seq.max(job.position.acked_seq);
+            if job.control.control_version > self.host.control.control_version {
+                self.host.control = job.control;
+            }
             bytes += size;
             keys.push(key.clone());
             self.pending.insert(
@@ -130,7 +134,7 @@ impl RunnerSession {
             target_runner_process_id: self.host.process.clone(),
             items,
             position: Some(self.host.position),
-            control: None,
+            control: Some(self.host.control),
         });
         let Some(Reply::Submit(response)) = self
             .client
@@ -163,7 +167,7 @@ impl RunnerSession {
             wait_ms: 25,
             position: Some(self.host.position),
             ledger_epoch: self.host.ledger,
-            control: None,
+            control: Some(self.host.control),
         });
         let Some(Reply::PollRunner(response)) = self
             .client
