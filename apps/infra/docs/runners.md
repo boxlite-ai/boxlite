@@ -231,13 +231,17 @@ Runner environment convergence retains the target stage settings once their rewr
 is verified. A restart failure reports failure and requires service-log diagnosis;
 it does not restore previous endpoints that may no longer serve the stage.
 
-New Boxes inherit this kernel, including ordinary unprivileged Boxes. Docker still
-requires the separate guest privilege option. Each Box retains its prepared kernel
-across stop/start; changing the runner setting affects subsequently created Boxes.
-Runtime construction validates that the configured kernel is an absolute readable file.
+New Boxes using the Runner default inherit this kernel, including unprivileged
+Boxes. [Organization-selected Native Boxes](../../runner/README.md#native-vmm-selection)
+boot the kernel and initramfs embedded in the shim. Docker requires the separate
+guest privilege option.
+
+Each Box retains its prepared kernel across stops and starts. Changing the runner
+setting affects subsequent creations using the Runner default. Runtime
+construction validates that the configured kernel is an absolute readable file.
 
 For a self-hosted runner, set `BOXLITE_KERNEL_PATH` to an installed compatible kernel
-before starting the service. Leaving it unset keeps the bundled firmware default.
+before starting the service. Leaving it unset keeps the bundled libkrun firmware default.
 Keep it configured while managing existing custom-kernel Boxes so their runtime
 retains the feature opt-in required to restart them.
 Custom-kernel selection is a local runtime capability; REST clients cannot supply

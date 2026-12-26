@@ -163,7 +163,9 @@ describeIfDatabase('Registry credential mutations (integration, real Postgres)',
       getValidatedOrDefaultClass: jest.fn().mockReturnValue('small'),
       organizationService: {
         assertOrganizationIsNotSuspended: jest.fn(),
-        isNestedVirtualizationEnabled: jest.fn().mockResolvedValue(false),
+        readBoxCreationPolicy: jest
+          .fn()
+          .mockResolvedValue({ nestedVirtualizationEnabled: false, nativeVmmEnabled: false }),
       },
       organizationBoxLimits: { resolve: jest.fn(async (organization) => organization) },
       redis: { exists: jest.fn().mockResolvedValue(1) },

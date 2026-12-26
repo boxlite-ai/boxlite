@@ -4,6 +4,7 @@
  */
 
 import { boxApiFailure } from '../../../test/http-failure'
+import { makeOrganizationService } from '../../../test/organization-service'
 import * as networkPolicy from '../runner-adapter/network-policy'
 import { ForbiddenException, NotFoundException } from '@nestjs/common'
 import { plainToInstance } from 'class-transformer'
@@ -31,8 +32,6 @@ import { RegistryCredentialService } from '../../registry/services/registry-cred
 import { CreateBoxDto as RestCreateBoxDto } from '../../boxlite-rest/dto/create-box.dto'
 import { createBoxToCreateBox } from '../../boxlite-rest/mappers/box-to-box.mapper'
 import { Context } from '../../common/context/context'
-import { OrganizationService } from '../../organization/services/organization.service'
-import { Singleflight } from '../../common/utils/singleflight.util'
 import { CreateBoxDto } from '../dto/create-box.dto'
 import { Organization } from '../../organization/entities/organization.entity'
 import { SecretServerClient } from './secret-server-client'
@@ -600,7 +599,9 @@ describe('BoxService inbound defaults', () => {
       getValidatedOrDefaultClass: jest.fn().mockReturnValue('small'),
       organizationService: {
         assertOrganizationIsNotSuspended: jest.fn(),
-        isNestedVirtualizationEnabled: jest.fn().mockResolvedValue(false),
+        readBoxCreationPolicy: jest
+          .fn()
+          .mockResolvedValue({ nestedVirtualizationEnabled: false, nativeVmmEnabled: false }),
       },
       organizationBoxLimits: { resolve: jest.fn(async (organization) => organization) },
       redis: { exists: jest.fn().mockResolvedValue(1) },
@@ -902,13 +903,14 @@ describe('BoxService inbound defaults', () => {
     expect(workSpec.persistedAdmission).toBe(BoxCreationAdmission.ADMITTED)
   })
 
-  it('starts nested-policy, region and per-box-limit reads together', async () => {
-    let resolveNested!: (value: boolean) => void
+  it('starts creation policy, region and per-box limit reads together', async () => {
+    const disabledPolicy = { nestedVirtualizationEnabled: false, nativeVmmEnabled: false }
+    let resolvePolicy!: (value: typeof disabledPolicy) => void
     const organizationService = {
       assertOrganizationIsNotSuspended: jest.fn(),
-      isNestedVirtualizationEnabled: jest.fn().mockReturnValue(
-        new Promise<boolean>((resolve) => {
-          resolveNested = resolve
+      readBoxCreationPolicy: jest.fn().mockReturnValue(
+        new Promise<typeof disabledPolicy>((resolve) => {
+          resolvePolicy = resolve
         }),
       ),
     }
@@ -927,7 +929,7 @@ describe('BoxService inbound defaults', () => {
     await new Promise(setImmediate)
     const regionStarted = regionService.findOne.mock.calls.length > 0
     const limitsStarted = organizationBoxLimits.resolve.mock.calls.length > 0
-    resolveNested(false)
+    resolvePolicy(disabledPolicy)
     await expect(creating).rejects.toThrow('stop after parallel reads')
 
     expect(regionStarted).toBe(true)
@@ -938,9 +940,9 @@ describe('BoxService inbound defaults', () => {
     for (const expected of ['admission', 'nested', 'region', 'limits']) {
       const organizationService = {
         assertOrganizationIsNotSuspended: jest.fn(),
-        isNestedVirtualizationEnabled: jest.fn().mockImplementation(async () => {
+        readBoxCreationPolicy: jest.fn().mockImplementation(async () => {
           if (expected === 'nested') throw new Error('nested')
-          return false
+          return { nestedVirtualizationEnabled: false, nativeVmmEnabled: false }
         }),
       }
       const organizationBoxLimits = {
@@ -1404,20 +1406,15 @@ describe('BoxService inbound defaults', () => {
    * asked, and the box records the resolver's answer rather than what the
    * caller typed. Which ref the resolver picks is its own specification's job.
    */
-  describe('organization nesting default', () => {
+  describe('organization Box creation policy', () => {
     it.each([null, new Error('policy database unavailable')])(
       'rejects creation when policy lookup returns %p',
       async (failure) => {
         const organizationRepository = {
           findOne: failure instanceof Error ? jest.fn().mockRejectedValue(failure) : jest.fn().mockResolvedValue(null),
         }
-        const organizationService = Object.create(OrganizationService.prototype)
-        Object.assign(organizationService, {
-          organizationRepository,
-          assertOrganizationIsNotSuspended: jest.fn(),
-          configService: { get: () => undefined },
-          nestedVirtualizationSingleflight: new Singleflight(),
-        })
+        const organizationService = makeOrganizationService(organizationRepository)
+        organizationService.assertOrganizationIsNotSuspended = jest.fn()
         const { service, boxRepository } = makeCreateService({ organizationService })
         const creating = service.create(
           { name: 'missing-policy', image: 'alpine' },
@@ -1430,56 +1427,56 @@ describe('BoxService inbound defaults', () => {
       },
     )
 
-    it.each([true, false])(
-      'ignores stale organization policy when creating with current policy=%s',
-      async (enabled) => {
-        const organization = { id: 'org-1', nestedVirtualizationEnabled: !enabled }
-        const organizationRepository = {
-          findOne: jest.fn().mockResolvedValue({ id: organization.id, nestedVirtualizationEnabled: enabled }),
-        }
-        const organizationService = Object.create(OrganizationService.prototype)
-        Object.assign(organizationService, {
-          organizationRepository,
-          assertOrganizationIsNotSuspended: jest.fn(),
-          configService: { get: () => undefined },
-          nestedVirtualizationSingleflight: new Singleflight(),
-        })
-        const { service, boxRepository, warmPoolService } = makeCreateService({
-          organizationService,
-          runnerService: { getRandomAvailableRunner: jest.fn().mockResolvedValue({ id: 'runner-1', apiVersion: '0' }) },
-          runnerAdapterFactory: {
-            create: jest
-              .fn()
-              .mockResolvedValue({ runnerInfo: jest.fn().mockResolvedValue({ nestedVirtualizationEnabled: true }) }),
-          },
-          configService: { getOrThrow: () => 1 },
-        })
-        ;(service as any).imageResolverService.resolve.mockResolvedValue({ ref: 'curated', isOrgOwned: false })
-        ;(service as any).redis.exists.mockResolvedValue(0)
+    it.each([
+      ['nativeVmmEnabled', true],
+      ['nativeVmmEnabled', false],
+      ['nestedVirtualizationEnabled', true],
+      ['nestedVirtualizationEnabled', false],
+    ] as const)('ignores stale organization policy when creating with current %s=%s', async (flag, enabled) => {
+      const organization = { id: 'org-1', [flag]: !enabled }
+      const organizationRepository = {
+        findOne: jest.fn().mockResolvedValue({ id: organization.id, [flag]: enabled }),
+      }
+      const organizationService = makeOrganizationService(organizationRepository)
+      organizationService.assertOrganizationIsNotSuspended = jest.fn()
+      const { service, boxRepository, warmPoolService } = makeCreateService({
+        organizationService,
+        runnerService: { getRandomAvailableRunner: jest.fn().mockResolvedValue({ id: 'runner-1', apiVersion: '0' }) },
+        runnerAdapterFactory: {
+          create: jest
+            .fn()
+            .mockResolvedValue({ runnerInfo: jest.fn().mockResolvedValue({ nestedVirtualizationEnabled: true }) }),
+        },
+        configService: { getOrThrow: () => 1 },
+      })
+      ;(service as any).imageResolverService.resolve.mockResolvedValue({ ref: 'curated', isOrgOwned: false })
+      ;(service as any).redis.exists.mockResolvedValue(0)
 
-        const box = await service.create(
-          { name: 'fresh-policy', image: 'curated' } as any,
-          organization as any,
-          Context.user(),
-        )
+      const box = await service.create(
+        { name: 'fresh-policy', image: 'curated' } as any,
+        organization as any,
+        Context.user(),
+      )
 
-        expect(box).not.toHaveProperty('nestedVirtualization')
-        expect(boxRepository.insert.mock.calls[0][0]).not.toHaveProperty('nestedVirtualization')
-        expect(warmPoolService.fetchWarmPoolBox).toHaveBeenCalledTimes(enabled ? 0 : 1)
-        expect(organization.nestedVirtualizationEnabled).toBe(!enabled)
-        expect(organizationRepository.findOne).toHaveBeenCalledWith({
-          where: { id: organization.id },
-          select: { id: true, nestedVirtualizationEnabled: true },
-          cache: false,
-        })
-      },
-    )
+      expect(box).not.toHaveProperty('nativeVmm')
+      expect(box).not.toHaveProperty('nestedVirtualization')
+      expect(boxRepository.insert.mock.calls[0][0]).not.toHaveProperty('nestedVirtualization')
+      expect(warmPoolService.fetchWarmPoolBox).toHaveBeenCalledTimes(enabled ? 0 : 1)
+      expect(organization[flag]).toBe(!enabled)
+      expect(organizationRepository.findOne).toHaveBeenCalledWith({
+        where: { id: organization.id },
+        select: { id: true, nestedVirtualizationEnabled: true, nativeVmmEnabled: true },
+        cache: false,
+      })
+    })
 
     function fixture() {
       return makeCreateService({
         organizationService: {
           assertOrganizationIsNotSuspended: jest.fn(),
-          isNestedVirtualizationEnabled: jest.fn().mockResolvedValue(true),
+          readBoxCreationPolicy: jest
+            .fn()
+            .mockResolvedValue({ nestedVirtualizationEnabled: true, nativeVmmEnabled: false }),
         },
       })
     }
@@ -2613,7 +2610,9 @@ describe('BoxService volume reference resolution', () => {
       getValidatedOrDefaultClass: jest.fn().mockReturnValue('small'),
       organizationService: {
         assertOrganizationIsNotSuspended: jest.fn(),
-        isNestedVirtualizationEnabled: jest.fn().mockResolvedValue(false),
+        readBoxCreationPolicy: jest
+          .fn()
+          .mockResolvedValue({ nestedVirtualizationEnabled: false, nativeVmmEnabled: false }),
       },
       organizationBoxLimits: { resolve: jest.fn(async (organization) => organization) },
       redis: { exists: jest.fn().mockResolvedValue(1) },

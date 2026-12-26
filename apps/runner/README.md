@@ -181,12 +181,42 @@ tunnel to port 47098. Never publish this port. Keep `CODEX_HOME` private
 to the Box, including conversation history and provider credentials.
 See [the SDK contract](../../docs/reference/agents.md#codex-on-a-provisioned-runner).
 
+## Native VMM selection
+
+The [organization rollout](../../docs/contributing/architecture/platform/api.md#native-vmm-rollout-by-organization)
+sets the internal create field `nativeVmm` for a new Native Box. This selects
+the kernel and initramfs embedded in the Linux x86_64 shim, even when the
+Runner has a configured `BOXLITE_KERNEL_PATH`.
+
+Without that request, new Boxes use the Runner's `BOXLITE_VMM` setting
+(default `libkrun`) and configured kernel path. Keep the Runner default at
+`libkrun` for an organization rollout.
+
+Nested virtualization and guest privilege remain independent of engine selection.
+
+Under the target lease the Runner checks for an existing Box before choosing
+the engine for `GetOrCreate`. A previous allocation keeps its saved engine
+even when the organization policy or Runner default changes.
+
+Lookup errors other than confirmed absence stop creation. If a public name
+matches another Box by runtime ID or prefix, the Runner rejects the ambiguous
+lookup. A replay requiring an existing Box cannot create a replacement.
+
+For a checkpoint replacement, the Runner verifies the recorded identity first.
+A new allocation through `RunnerCreate` uses the requested engine and saves
+the replacement key. Redelivery can recover the same Box and engine even if
+the Runner stopped before publishing the replacement ID.
+
+After a successful start during creation, the `started box` log records
+`boxId` and the observed `vmm` from the runtime when Box information is
+available. Failure to read this information does not fail the operation.
+
 ## Nested virtualization capability
 
 Cloud requests nesting when creating a Box. Runner captures its process
 `BOXLITE_EXPERIMENTAL` at startup and combines authorization with current Linux
-Intel/AMD KVM nested settings. Missing permission or unsupported hosts select an
-ordinary new Box. Guest privilege remains independent.
+Intel/AMD KVM nested settings. Missing permission or unsupported hosts select a
+Box without nesting. Guest privilege remains independent.
 
 V0 `/info` reports `nestedVirtualizationEnabled`; Cloud carries the report through
 its authenticated V2 heartbeat. Actual creation uses the standard Go
@@ -1482,9 +1512,8 @@ support enabled by `BOXLITE_KERNEL_PATH`. Non-`linux/amd64` hosts, hosts with
 missing CPU identity, or runners without `BOXLITE_KERNEL_PATH` keep the
 capability list equal to `CompiledCapabilities()`.
 
-Select the VMM backend for newly created boxes with `BOXLITE_VMM`: empty
-(default) or `libkrun` uses `libkrun`, and `native` selects the native BoxLite
-VMM. Creating a new native source box for full checkpoint capture uses
+Select the [default VMM for new Boxes](#native-vmm-selection) with `BOXLITE_VMM`.
+Creating a new native source box for full checkpoint capture uses
 `BOXLITE_VMM=native` with a readable absolute `BOXLITE_KERNEL_PATH` at startup.
 Invalid `BOXLITE_VMM` values, and missing kernel paths when
 `BOXLITE_VMM=native`, fail fast before runtime startup.

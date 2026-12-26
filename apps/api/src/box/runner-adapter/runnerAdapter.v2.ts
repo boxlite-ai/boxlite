@@ -10,7 +10,7 @@ import { TypedConfigService } from '../../config/typed-config.service'
 import { SecretCredentialService } from '../services/secret-credential.service'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, IsNull, EntityManager } from 'typeorm'
-import { RunnerAdapter, RunnerInfo, RunnerBoxInfo, StartBoxResponse } from './runnerAdapter'
+import { RunnerAdapter, RunnerCreateOptions, RunnerInfo, RunnerBoxInfo, StartBoxResponse } from './runnerAdapter'
 import { Runner } from '../entities/runner.entity'
 import { Box } from '../entities/box.entity'
 import { memoryGiBOf } from '../utils/memory-allocation'
@@ -481,8 +481,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     box: Box,
     image: string,
     metadata?: { [key: string]: string },
-    nestedVirtualization = false,
-    fenceCommittedSnapshot = false,
+    { nestedVirtualization, nativeVmm, fenceCommittedSnapshot = false }: RunnerCreateOptions = {},
   ): Promise<StartBoxResponse | undefined> {
     if (!image) {
       throw new Error(`Box ${box.id} has no image; cannot create on runner`)
@@ -507,6 +506,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     }
     const payload = {
       id: box.id,
+      ...(nativeVmm ? { nativeVmm: true } : {}),
       ...(nestedVirtualization ? { nestedVirtualization: true } : {}),
       image,
       osUser: box.osUser,

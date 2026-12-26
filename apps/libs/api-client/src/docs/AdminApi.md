@@ -10,6 +10,7 @@ All URIs are relative to *http://localhost:3000*
 |[**adminGetComponentIdentities**](#admingetcomponentidentities) | **GET** /admin/component-identities | Get API and runner version identities|
 |[**adminGetJobOverview**](#admingetjoboverview) | **GET** /admin/jobs/{id} | Get a job with sanitized failure category|
 |[**adminGetOrganizationAppHostingPermissions**](#admingetorganizationapphostingpermissions) | **GET** /admin/organizations/{organizationId}/app-hosting-permissions | Read organization App Hosting permissions|
+|[**adminGetOrganizationNativeVmm**](#admingetorganizationnativevmm) | **GET** /admin/organizations/{organizationId}/native-vmm | Read the Native VMM setting for new Boxes|
 |[**adminGetOrganizationNestedVirtualization**](#admingetorganizationnestedvirtualization) | **GET** /admin/organizations/{organizationId}/nested-virtualization | Read organization nesting allowlist|
 |[**adminGetOrganizationOverview**](#admingetorganizationoverview) | **GET** /admin/organizations/{organizationId} | Get organization operational detail|
 |[**adminGetRegion**](#admingetregion) | **GET** /admin/regions/{id} | Get region capacity and health|
@@ -25,6 +26,7 @@ All URIs are relative to *http://localhost:3000*
 |[**adminQueryUsage**](#adminqueryusage) | **GET** /admin/usage | Query recorded resource usage with fixed snapshot pagination|
 |[**adminRecoverBox**](#adminrecoverbox) | **POST** /admin/box/{boxId}/recover | Recover box from error state as an admin|
 |[**adminSetOrganizationAppHostingPermissions**](#adminsetorganizationapphostingpermissions) | **PUT** /admin/organizations/{organizationId}/app-hosting-permissions | Replace organization App Hosting permissions|
+|[**adminSetOrganizationNativeVmm**](#adminsetorganizationnativevmm) | **PUT** /admin/organizations/{organizationId}/native-vmm | Set the Native VMM policy for new Boxes|
 |[**adminSetOrganizationNestedVirtualization**](#adminsetorganizationnestedvirtualization) | **PUT** /admin/organizations/{organizationId}/nested-virtualization | Set organization nesting allowlist|
 |[**adminUpdateRunnerDrain**](#adminupdaterunnerdrain) | **PATCH** /admin/runners/{id}/draining | Start or cancel a runner drain|
 |[**adminUpdateRunnerScheduling**](#adminupdaterunnerscheduling) | **PATCH** /admin/runners/{id}/scheduling | Update runner scheduling status|
@@ -331,6 +333,30 @@ const { status, data } = await apiInstance.adminGetOrganizationAppHostingPermiss
 |**200** |  |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+# **adminGetOrganizationNativeVmm**
+
+`adminGetOrganizationNativeVmm(organizationId: string)`
+
+Read whether new Boxes in the organization use Native.
+
+Set `BOXLITE_API_URL` to the API base URL and `BOXLITE_ORGANIZATION_ID` to the organization UUID.
+Supply an Admin API key or system administrator JWT in `BOXLITE_ADMIN_API_KEY` without the Bearer prefix.
+
+```typescript
+import { AdminApi, Configuration } from '@boxlite-ai/api-client';
+
+const basePath = process.env.BOXLITE_API_URL;
+const accessToken = process.env.BOXLITE_ADMIN_API_KEY;
+const organizationId = process.env.BOXLITE_ORGANIZATION_ID;
+if (!basePath || !accessToken || !organizationId) throw new Error('Missing admin settings');
+
+const admin = new AdminApi(new Configuration({ basePath, accessToken }));
+const { data } = await admin.adminGetOrganizationNativeVmm(organizationId);
+console.log(data.enabled);
+```
+
+The response contains the [organization setting](AdminOrganizationNativeVmm.md).
 
 # **adminGetOrganizationNestedVirtualization**
 > AdminOrganizationNestedVirtualization adminGetOrganizationNestedVirtualization()
@@ -1186,6 +1212,30 @@ const { status, data } = await apiInstance.adminSetOrganizationAppHostingPermiss
 |**200** |  |  -  |
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+# **adminSetOrganizationNativeVmm**
+
+`adminSetOrganizationNativeVmm(organizationId: string, request: AdminSetOrganizationNativeVmmRequest)`
+
+Enable Native for new Boxes. To disable it, send [a request](AdminSetOrganizationNativeVmmRequest.md) with `enabled: false`.
+
+Set `BOXLITE_API_URL` to the API base URL and `BOXLITE_ORGANIZATION_ID` to the organization UUID.
+Supply an Admin API key or system administrator JWT in `BOXLITE_ADMIN_API_KEY` without the Bearer prefix.
+
+```typescript
+import { AdminApi, Configuration } from '@boxlite-ai/api-client';
+
+const basePath = process.env.BOXLITE_API_URL;
+const accessToken = process.env.BOXLITE_ADMIN_API_KEY;
+const organizationId = process.env.BOXLITE_ORGANIZATION_ID;
+if (!basePath || !accessToken || !organizationId) throw new Error('Missing admin settings');
+
+const admin = new AdminApi(new Configuration({ basePath, accessToken }));
+const { data } = await admin.adminSetOrganizationNativeVmm(organizationId, { enabled: true });
+console.log(data.enabled);
+```
+
+The response contains the [organization setting](AdminOrganizationNativeVmm.md).
 
 # **adminSetOrganizationNestedVirtualization**
 > AdminOrganizationNestedVirtualization adminSetOrganizationNestedVirtualization(adminSetOrganizationNestedVirtualizationRequest)

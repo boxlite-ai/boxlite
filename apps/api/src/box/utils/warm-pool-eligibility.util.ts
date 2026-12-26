@@ -38,11 +38,15 @@ export function requiresFreshBox(
     | 'secrets'
     | 'privileged'
   >,
-  organization: { boxLimitedNetworkEgress?: boolean; nestedVirtualizationEnabled?: boolean },
+  organization: {
+    boxLimitedNetworkEgress?: boolean
+    nestedVirtualizationEnabled?: boolean
+    nativeVmmEnabled?: boolean
+  },
   resolvedImage: Pick<ResolvedImage, 'isOrgOwned'>,
 ): boolean {
-  // A pre-created ordinary VM cannot receive the organization's nesting default.
-  if (organization.nestedVirtualizationEnabled === true) return true
+  // Both the VMM and nesting are fixed when the Runner creates the Box.
+  if (organization.nestedVirtualizationEnabled === true || organization.nativeVmmEnabled === true) return true
 
   // The pool is curated-only, and this is the near side of that: a warm box is
   // created without an organization and handed to whichever one claims it, so a
