@@ -22,6 +22,7 @@ const HTTP_LIMIT: usize = 256;
 struct Echo(Arc<AtomicUsize>);
 
 impl Backend for Echo {
+    const SYNC_EXEC: bool = true;
     async fn authenticate(&self, token: String) -> Result<Identity, ApiError> {
         if token != "loopback-probe" {
             return Err(ApiError::new(401, "unauthorized"));
@@ -54,7 +55,12 @@ impl Backend for Echo {
     async fn exec(&self, _: Identity, _: String, _: Exec) -> Result<Value, ApiError> {
         Err(ApiError::new(404, "unsupported"))
     }
-    async fn stop(&self, _: Identity, _: String) -> Result<Value, ApiError> {
+    async fn lifecycle(
+        &self,
+        _: Identity,
+        _: String,
+        _: cp_api::Lifecycle,
+    ) -> Result<Value, ApiError> {
         Err(ApiError::new(404, "unsupported"))
     }
 }

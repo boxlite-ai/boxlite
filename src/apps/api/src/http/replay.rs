@@ -2,6 +2,25 @@ use super::{ApiError, BAD_REQUEST};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+pub(super) fn operation_id(
+    who: &crate::Identity,
+    name: &str,
+    key: Option<&str>,
+) -> Result<String, ApiError> {
+    if who.org_id.is_empty() || who.caller_id.is_empty() {
+        return Err(BAD_REQUEST);
+    }
+    let Some(key) = key else {
+        return Ok(uuid::Uuid::new_v4().to_string());
+    };
+    let mut hash = Sha256::new();
+    for field in [who.org_id.as_str(), &who.caller_id, name, key] {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 // Match the existing JS replay policy's UTF-16 key order and JSON number spelling.
 fn stable(value: &Value, output: &mut String) -> Result<(), ApiError> {
     match value {

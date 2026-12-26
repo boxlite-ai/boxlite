@@ -1,7 +1,13 @@
-//! HTTP DTOs and service boundary for the control-plane prototype.
+//! Synchronous box lifecycle and the control-plane HTTP boundary.
+mod app;
 pub mod http;
 pub mod middleware;
+mod runner;
+mod scheduler;
+mod store;
+mod worker;
 
+pub use app::boxes::{Access, Boxes, Overcommit, Settings};
 pub use http::HttpServer;
 use serde_json::Value;
 use std::{future::Future, time::Duration};
@@ -49,6 +55,23 @@ pub struct Exec {
     pub traceparent: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Action {
+    Create,
+    Get,
+    Start,
+    Stop,
+    Delete,
+}
+
+pub struct Lifecycle {
+    pub action: Action,
+    pub operation_id: String,
+    pub request_hash: String,
+    pub traceparent: String,
+    pub force: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ApiError {
     pub status: u16,
@@ -72,6 +95,8 @@ impl std::error::Error for ApiError {}
 /// Authentication binds the caller and organisation. Implementations also check
 /// per-operation permissions and the current box owner before opening a session.
 pub trait Backend: Clone + Send + Sync + 'static {
+    const SYNC_EXEC: bool;
+
     fn authenticate(
         &self,
         token: String,
@@ -87,10 +112,11 @@ pub trait Backend: Clone + Send + Sync + 'static {
         box_id: String,
         request: Exec,
     ) -> impl Future<Output = Result<Value, ApiError>> + Send;
-    fn stop(
+    fn lifecycle(
         &self,
         who: Identity,
         box_id: String,
+        request: Lifecycle,
     ) -> impl Future<Output = Result<Value, ApiError>> + Send;
     /// Return the upstream socket after a successful WebSocket upgrade.
     fn attach(
@@ -105,3 +131,14 @@ pub trait Backend: Clone + Send + Sync + 'static {
 pub mod audit;
 pub mod backend;
 pub mod commerce;
+
+type ResultOf<T> = Result<T, ApiError>;
+const UNKNOWN: ApiError = ApiError::new(422, "idempotency_outcome_unknown");
+const UNAVAILABLE: ApiError = ApiError::new(503, "scheduler_unavailable");
+const CONFLICT: ApiError = ApiError::new(409, "idempotency_in_progress");
+const NOT_FOUND: ApiError = ApiError::new(404, "not_found");
+const INVALID: ApiError = ApiError::new(400, "invalid_argument");
+
+fn now() -> u64 {
+    chrono::Utc::now().timestamp_millis() as u64
+}

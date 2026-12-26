@@ -8,6 +8,7 @@ service-to-service imports out of production code.
 | --- | --- |
 | [clickhouse](tests/clickhouse.rs) | Disposable tables from the pinned exporter schema, trace filters and metric units |
 | [collector](tests/collector.rs) | OTLP export, log and span correlation, gauges and redaction |
+| [box_lifecycle](tests/box_lifecycle.rs) | Rust SDK and HTTP through the typed Runner, host ledger, SQLite admission and PostgreSQL. Includes lost poll and commit replies |
 | [sdk_runner_flow](tests/sdk_runner_flow.rs) | REST SDK, API admission, RPC, simulated Runner, PostgreSQL commit and correlated telemetry |
 
 Run `make cp-test CRATE=cp-integration-tests` from the repository root for
