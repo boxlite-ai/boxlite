@@ -648,6 +648,16 @@ state <> 'destroyed'`, created concurrently and unconditionally.
 `(runnerId, state)` · `(organizationId)` · `(region)` ·
 `(cpu, mem, disk, gpu)` · `(authToken)` · `(image)`.
 
+### `agent_model_key`
+
+The key with which an agent in a Box reaches the [model relay](../../../../apps/api/README.md#agent-model-relay).
+
+| Column | Type | Notes |
+| ------ | ---- | ----- |
+| `box_id` | `character varying` | primary key; references `box`, cascades |
+| `key_hash` | `text` | unique; SHA-256 of the key, which is stored nowhere else |
+| `provider` | `text` | which of the owner's accounts the relay uses |
+
 ### `runner`
 
 A host machine. Roughly half the columns are live telemetry the scheduler

@@ -377,6 +377,33 @@ To replace the encryption key without asking anyone to connect again:
 
 To try it with a local model, set `OPENAI_API_URL=http://127.0.0.1:11434/v1` for Ollama and connect any key.
 
+## Agent model relay
+
+An agent in a private Box calls its model through `/api/agent-model/v1`. The Box holds a random key, and only the
+relay ever sees the owner's real credential.
+
+```
+agent in the Box --Box key--> relay --owner's credential--> OpenAI
+```
+
+For example, Codex posts to `/api/agent-model/v1/responses` with `Authorization: Bearer blm_…`. The relay finds the Box
+and its owner, swaps the header and streams the reply back unchanged.
+
+| Condition                                                                                      | Answer                       |
+| ---------------------------------------------------------------------------------------------- | ---------------------------- |
+| Unknown key, stopped or deleted Box, owner left the organization, or the organization is suspended | `401`                        |
+| The account is not connected or needs a new sign-in                                            | `401`, asking to connect it  |
+| More than eight requests at once from one Box, counted across API instances                    | `429`                        |
+| A body over 32 MiB                                                                             | `413`                        |
+| Any route other than `responses` and `models`                                                  | `404`                        |
+
+- When OpenAI answers `401`, the relay asks OpenAI itself whether the credential still works. Only that answer renews or expires
+  the account, so nothing an agent sends can disconnect its owner's other agents.
+- Headers that choose an organization or project are not passed on.
+- `AgentModelService.issueKey` replaces the key of a Box. The database stores its hash only.
+- A streaming reply counts as Box activity every 50 seconds, so a working Box is not auto-stopped.
+- Logs name the Box, route, status, size and time, never the content or a credential.
+
 ## Box lookup cache and exec admission snapshots
 
 Box lookups by ID, name and auth token are served through TypeORM query-result
