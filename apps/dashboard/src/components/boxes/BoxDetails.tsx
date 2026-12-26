@@ -380,12 +380,7 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
           />
 
           {page === 'terminal' ? (
-            <div
-              className={cn(
-                'flex min-w-0 flex-col',
-                isStoppable(box) && 'min-h-[360px] flex-1 overflow-hidden border border-border/60',
-              )}
-            >
+            <div className={cn('flex min-w-0 flex-col', isStoppable(box) && 'min-h-[360px] flex-1')}>
               <BoxTerminalSession
                 box={box}
                 onStart={handleStart}

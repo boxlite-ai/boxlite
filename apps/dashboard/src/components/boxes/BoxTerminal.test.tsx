@@ -115,12 +115,12 @@ describe('BoxTerminal', () => {
 
   beforeAll(() => {
     ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
-    vi.stubGlobal('WebSocket', Object.assign(FakeSocket, { OPEN: 1 }))
     Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
   })
 
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.stubGlobal('WebSocket', Object.assign(FakeSocket, { OPEN: 1 }))
     Object.defineProperty(document, 'fonts', { configurable: true, value: { ready: Promise.resolve() } })
     frames = new Map()
     let nextFrame = 0
@@ -160,6 +160,7 @@ describe('BoxTerminal', () => {
     act(() => root.unmount())
     container.remove()
     vi.useRealTimers()
+    vi.unstubAllGlobals()
     vi.restoreAllMocks()
     document.documentElement.style.removeProperty('--font-mono')
     document.body.style.overflow = ''
@@ -589,6 +590,39 @@ describe('BoxTerminal', () => {
     expect(mocks.api.killTerminalExec).not.toHaveBeenCalled()
     expect(mocks.clear).not.toHaveBeenCalled()
     expect(mocks.dispose).not.toHaveBeenCalled()
+  })
+
+  it('fits the maximized shell above the mobile keyboard and releases the viewport on restore', async () => {
+    const viewport = Object.assign(new EventTarget(), { height: 370, offsetTop: 0, scale: 1 })
+    vi.stubGlobal('visualViewport', viewport)
+    render()
+    await settle()
+    open()
+    const region = container.querySelector<HTMLElement>('[aria-label="Box terminal"]')
+    if (!region) throw new Error('Missing terminal region')
+    const screen = region.querySelector('[data-testid="terminal-screen"]')
+    await act(async () => region.querySelector<HTMLButtonElement>('[aria-label="Maximize terminal"]')?.click())
+    expect(region.style.height).toBe('370px')
+    expect(region.querySelector('[role="status"]')?.textContent).toBe('Connected')
+    viewport.offsetTop = 24
+    viewport.dispatchEvent(new Event('scroll'))
+    expect(region.style.top).toBe('24px')
+    viewport.scale = 2
+    viewport.dispatchEvent(new Event('resize'))
+    expect(region.style.height).toBe('')
+    expect(region.style.top).toBe('')
+    viewport.scale = 1
+    viewport.height = 210
+    viewport.dispatchEvent(new Event('resize'))
+    expect(region.style.height).toBe('210px')
+    await act(async () => region.querySelector<HTMLButtonElement>('[aria-label="Restore terminal"]')?.click())
+    viewport.dispatchEvent(new Event('resize'))
+    viewport.dispatchEvent(new Event('scroll'))
+    expect(region.style.height).toBe('')
+    expect(region.style.top).toBe('')
+    expect(region.querySelector('[data-testid="terminal-screen"]')).toBe(screen)
+    expect(FakeSocket.instances).toHaveLength(1)
+    expect(mocks.api.startTerminalExec).toHaveBeenCalledTimes(1)
   })
 
   it('returns keyboard focus from maximized xterm to Restore without consuming Escape or Tab', async () => {

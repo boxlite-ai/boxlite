@@ -555,7 +555,6 @@
 }
 .box-inline-terminal:not([data-maximized]) {
   height: max(320px, 50svh);
-  border-radius: 7px;
 }
 .box-id {
   font: 11.5px var(--font-mono);

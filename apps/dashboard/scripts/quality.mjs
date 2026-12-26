@@ -10,6 +10,7 @@ import { auditDevice, fleetUrl } from './lighthouse.mjs'
 import { checkInspectorFocus } from './tests/box-focus.mjs'
 import { checkPanelRetry } from './tests/box-retry.mjs'
 import { checkSettings } from './tests/settings.mjs'
+import { checkTerminal } from './tests/terminal.mjs'
 
 const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('../../dist/dashboard-quality/', import.meta.url))
@@ -495,6 +496,7 @@ try {
   try {
     await checkCallbackBootstrap(browser)
     await checkAccountEntry(browser)
+    await checkTerminal(browser, fleetUrl)
     await checkSidebar(browser)
     await checkMobileRoutes(browser)
     await checkSettings(browser, fleetUrl)
