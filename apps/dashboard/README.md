@@ -2320,35 +2320,42 @@ Owners can cancel from Billing Overview or the Plans current-plan card using one
 
 ## Organization secrets
 
-Open **Infrastructure → Secrets** to manage credentials for the selected organization.
-Members with `read:secrets` can see names, allowed hosts and request header names.
+Open **Resources → Secrets** for the selected organization.
+
+Members with `read:secrets` can inspect routing details. Members with `write:secrets`
+can create secrets and delete those they can see. System administrators have both permissions.
+
+### Create a secret
+
+Choose **Create secret** and search by provider or host. When the organization
+has no secrets, members with both permissions can choose a template directly on the page.
+
+- **OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter or GitHub** — Check the allowed
+  host and request header shown in the form. Paste the API key or token into **Secret value**.
+- **Custom secret** — Enter the value and at least one trusted host, one per line.
+  You can edit the first header, which defaults to `Authorization` and `Bearer {value}`.
+  **Add header** opens a blank row.
+
+Use a distinct name for each header and
+exactly one literal `{value}` per template, with no other braces.
+
+Use 1–64 ASCII letters, digits, hyphens or underscores for the name. Names
+like `registry-pull` and `registry_pull` conflict in the same organization.
+
+Choose **Create secret** to save. The value stays hidden after saving.
+The dashboard clears your draft when you choose **Back**, close the form,
+save or switch organizations.
+
+### Inspect or delete a secret
+
 Press **/** to search the current page by name or any allowed host. The search
-stays active when you change pages. A provider icon identifies a single matching
-host. Select a row to see all hosts, the immutable ID, request header templates
-and guest placeholder. System
-administrators can manage organization secrets with the same access as the API.
+stays active across pages. A provider icon identifies a single matching host.
 
-With `write:secrets`, choose **Create secret** and select OpenAI, Anthropic,
-Gemini, DeepSeek, OpenRouter or GitHub. Check the destination, paste your key
-or token and save.
+Select a row to see all hosts, request header templates, the guest placeholder
+and the immutable ID.
 
-**Advanced settings** shows the header template.
-Use **Back** to discard the draft and choose another template.
-
-Keep the suggested name or give it a name of 1–64 ASCII
-letters, digits, hyphens or underscores, such as `registry-pull_2`. The Dashboard
-asks you to correct spaces anywhere in the name before submitting. Names such
-as `registry-pull` and `registry_pull` conflict within the same organization.
-
-For other endpoints, choose **Custom secret**. Enter the value in the masked field
-and supply at least one trusted host and one header.
-
-For example, a template of
-`Bearer {value}` on the `Authorization` header applies the credential on matching hosts.
-Each template takes one literal `{value}`.
-
-Closing the form, creating the secret or
-switching organizations clears the draft. Saved records show routing metadata.
+**Copy variable name** copies only the environment variable
+name, such as `BOXLITE_SECRET_OPENAI`.
 
 To remove a secret, open the row menu, choose **Delete** and confirm the name.
 A Box that references the secret prevents removal, even while stopped. Destroy the
@@ -2363,24 +2370,28 @@ mock stores routing metadata and discards the entered credential value.
 
 ### Use saved secrets in New Box
 
-Choose **Add secret** to search the loaded names and hosts. Use **Load more secrets**
-for later pages. Check the secrets this Box needs and choose **Done**.
+With `read:secrets` and `write:boxes`, choose **New Box** on a secret’s row.
+The form shows that secret and its hosts above **Size**.
 
-Use **Remove** to undo a selection. With nothing selected, the request omits `secrets`.
+Choose **Remove** to undo the selection. With nothing selected, the request
+omits `secrets`.
 
-Readers with write access can choose **Create new secret** without leaving New Box.
+Choose **Add secret** in New Box to search loaded names and hosts.
+Use **Load more secrets** for later pages. Check the secrets you need and choose **Done**.
+
+Readers with `write:secrets` can also choose **Create new secret**.
 Saving selects the new secret and stores it in the organization even if you cancel
 the Box or creation fails. Switching organizations clears the selection.
 
-The API resolves names when creating the Box. Any process in that Box can use
-the credential on its allowed hosts.
+The API resolves names when creating the Box. A reused name can select a
+different credential or different hosts. Any process in the Box can use the
+credential on its allowed hosts.
 
-For example, with `openai`, set
-`OPENAI_API_KEY="$BOXLITE_SECRET_OPENAI"` for a client that requires an API key.
-This variable holds a placeholder.
+The guest variable holds a placeholder. For example, with the `openai` preset,
+set `OPENAI_API_KEY="$BOXLITE_SECRET_OPENAI"` for a client that requires an API key.
 
-The proxy replaces an existing Authorization
-header on HTTPS requests to `api.openai.com`. See the
+The client must send the configured `Authorization` header. The proxy replaces its
+value only on HTTPS requests to `api.openai.com`. See the
 [injection rules](../../docs/reference/configuration.md#secrets).
 
 Provider icons come from @lobehub/icons-static-svg 1.107.0 under the

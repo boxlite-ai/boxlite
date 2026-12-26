@@ -3,7 +3,9 @@ import { useState, type FormEvent } from 'react'
 import { BoxliteError } from '@/api/errors'
 import type { SecretSpec } from '@/api/secret-types'
 import { AsciiButton } from './ascii'
-import { secretPresets } from './secretPresets'
+import { bearerHeader, type SecretTemplate } from './secretPresets'
+import { SecretIcon, SecretTemplates } from './SecretTemplates'
+import { ArrowLeft, Plus } from './ui/icon'
 import { Dialog, DialogDescription, DialogTitle } from './ui/dialog'
 import { FormDialogBody, FormDialogContent, FormDialogFooter, FormDialogHeader } from './ui/form-dialog'
 import { Input } from './ui/input'
@@ -24,18 +26,20 @@ export function creationError(error: unknown) {
 interface Props {
   onClose: () => void
   onCreate: (spec: SecretSpec) => Promise<void>
+  initialTemplate?: SecretTemplate
+  restoreFocus?: () => void
   fromBox?: boolean
   busy: boolean
   error: string
 }
 
-export function CreateSecretDialog({ onClose, onCreate, fromBox, busy, error }: Props) {
-  const [provider, setProvider] = useState('')
+export function CreateSecretDialog({ onClose, onCreate, initialTemplate, restoreFocus, fromBox, busy, error }: Props) {
+  const [choice, setChoice] = useState(initialTemplate)
   const [search, setSearch] = useState('')
   const [submitted, setSubmitted] = useState(false)
-  const matches = secretPresets.filter((item) => item.name.includes(search.trim().toLowerCase()))
-  const preset = secretPresets.find((item) => item.provider === provider)
+  const preset = choice === 'custom' ? undefined : choice
   const [headerRows, setHeaderRows] = useState([0])
+  const addHeader = () => setHeaderRows([...headerRows, Math.max(...headerRows) + 1])
   const [validation, setValidation] = useState('')
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -69,92 +73,100 @@ export function CreateSecretDialog({ onClose, onCreate, fromBox, busy, error }: 
   }
   return (
     <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
-      <FormDialogContent showCloseButton={!busy}>
-        <FormDialogHeader>
-          <DialogTitle>{provider || 'Create secret'}</DialogTitle>
+      <FormDialogContent showCloseButton={!busy} className="sm:max-w-[640px]" onCloseAutoFocus={restoreFocus}>
+        <FormDialogHeader className="pr-12">
+          <DialogTitle className="flex items-center gap-2.5">
+            {choice && <SecretIcon template={choice} />}
+            {choice ? (preset?.provider ?? 'Custom secret') : 'Create secret'}
+          </DialogTitle>
           <DialogDescription>
             {fromBox
               ? 'This secret stays in your organization even if you cancel Box creation.'
-              : 'Choose a provider or configure a custom host and request headers.'}
+              : choice
+                ? 'BoxLite replaces existing headers on HTTPS requests to trusted hosts.'
+                : 'Choose a provider or set your own hosts and headers.'}
           </DialogDescription>
         </FormDialogHeader>
         <FormDialogBody>
-          {!provider ? (
-            <div className="grid gap-4">
+          {!choice ? (
+            <div className="grid min-w-0 gap-4">
               <Input
+                autoFocus
                 type="search"
                 aria-label="Search templates"
-                placeholder="Search templates"
+                placeholder="Search by provider or host"
+                className="h-10"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                {matches.map((item) => (
-                  <AsciiButton
-                    key={item.name}
-                    className="h-20 flex-col gap-2"
-                    onClick={() => setProvider(item.provider)}
-                  >
-                    <img className="size-6 dark:invert" src={'/providers/' + item.name + '.svg'} alt="" />
-                    {item.provider}
-                  </AsciiButton>
-                ))}
-              </div>
-              {!matches.length && <p role="status">No matching providers.</p>}
-              <AsciiButton onClick={() => setProvider('Custom secret')}>Custom secret</AsciiButton>
+              <SecretTemplates search={search} onSelect={setChoice} />
             </div>
           ) : (
-            <form key={provider} id="create-secret" className="grid gap-4" onSubmit={submit} autoComplete="off">
-              {preset && (
-                <div className="grid gap-1 break-all border-l-2 border-brand pl-3 text-meta">
-                  <strong>
-                    Only used for <span>{preset.host}</span>
-                  </strong>
-                  <a href={preset.url} target="_blank" rel="noreferrer" className="w-fit underline">
-                    Get {preset.provider === 'GitHub' ? 'token' : 'API key'} ↗
-                  </a>
-                  <details>
-                    <summary className="cursor-pointer py-1">Advanced settings</summary>
-                    <code>
-                      {preset.header}: {preset.template}
-                    </code>
-                  </details>
-                </div>
-              )}
-              <label>
-                Name
-                <Input
-                  name="name"
-                  defaultValue={preset?.name}
-                  required
-                  pattern="[A-Za-z0-9_\-]{1,64}"
-                  aria-describedby="secret-name-hint"
-                />
-              </label>
-              <small id="secret-name-hint" className="-mt-3 text-muted-foreground">
-                Use 1–64 characters (A–Z, a–z, 0–9, - or _).
-              </small>
-              <label>
-                Secret value
-                <Input type="password" name="value" autoComplete="new-password" required />
-              </label>
-              {!preset && (
-                <>
+            <form
+              id="create-secret"
+              className="grid grid-cols-1 gap-5 text-body [&_input]:font-mono"
+              onSubmit={submit}
+              autoComplete="off"
+            >
+              <div className="grid min-w-0 gap-4 sm:grid-cols-2 [&_input]:h-10">
+                <div>
                   <label>
-                    Hosts (one per line)
-                    <Textarea name="hosts" placeholder="api.example.com" required />
+                    <span className="form-field-label">Name</span>
+                    <Input
+                      autoFocus
+                      name="name"
+                      defaultValue={preset?.name}
+                      placeholder="registry-pull"
+                      required
+                      pattern="[A-Za-z0-9_\-]{1,64}"
+                      aria-describedby="secret-name-hint"
+                    />
                   </label>
-                  <fieldset className="grid gap-2">
-                    <legend>Request headers</legend>
+                  <p id="secret-name-hint" className="mt-1.5 text-meta text-muted-foreground">
+                    Use 1–64 characters (A–Z, a–z, 0–9, - or _).
+                  </p>
+                </div>
+                <div>
+                  <label>
+                    <span className="form-field-label">Secret value</span>
+                    <Input type="password" name="value" autoComplete="new-password" required />
+                  </label>
+                  <div className="mt-1.5 flex flex-wrap justify-between gap-2 text-meta text-muted-foreground">
+                    Hidden after saving.
+                    {preset && (
+                      <a href={preset.url} target="_blank" rel="noreferrer" className="resource-guide-link min-h-6">
+                        Get {preset.provider === 'GitHub' ? 'token' : 'API key'} ↗
+                      </a>
+                    )}
+                  </div>
+                </div>
+              </div>
+              {preset ? (
+                <dl className="grid grid-cols-1 gap-3 rounded-control border bg-muted/40 p-4 text-meta sm:grid-cols-[auto_1fr] sm:gap-x-6">
+                  <dt className="text-muted-foreground">Allowed host</dt>
+                  <dd className="font-mono [overflow-wrap:anywhere]">{preset.host}</dd>
+                  <dt className="text-muted-foreground">Request header</dt>
+                  <dd className="font-mono [overflow-wrap:anywhere]">
+                    {preset.header}: {preset.template}
+                  </dd>
+                </dl>
+              ) : (
+                <div className="grid min-w-0 grid-cols-1 gap-4 border-t pt-5">
+                  <label>
+                    <span className="form-field-label">Hosts (one per line)</span>
+                    <Textarea name="hosts" className="font-mono" placeholder="api.example.com" required />
+                  </label>
+                  <fieldset className="grid min-w-0 gap-3 rounded-control border bg-muted/30 p-4">
+                    <legend className="px-1 font-semibold">Request headers</legend>
                     {headerRows.map((row) => (
-                      <div key={row} className="flex flex-wrap items-end gap-2">
+                      <div key={row} className="flex flex-wrap items-end gap-3">
                         <label className="min-w-32 flex-1">
-                          Header name
-                          <Input name="header" placeholder="Authorization" required />
+                          <span className="form-field-label">Header name</span>
+                          <Input name="header" defaultValue={row === 0 ? bearerHeader.header : ''} required />
                         </label>
                         <label className="min-w-36 flex-1">
-                          Template
-                          <Input name="template" placeholder="Bearer {value}" required />
+                          <span className="form-field-label">Template</span>
+                          <Input name="template" defaultValue={row === 0 ? bearerHeader.template : ''} required />
                         </label>
                         {headerRows.length > 1 && (
                           <AsciiButton onClick={() => setHeaderRows(headerRows.filter((id) => id !== row))}>
@@ -163,45 +175,51 @@ export function CreateSecretDialog({ onClose, onCreate, fromBox, busy, error }: 
                         )}
                       </div>
                     ))}
-                    <AsciiButton
-                      className="justify-self-start"
-                      onClick={() => setHeaderRows([...headerRows, Math.max(...headerRows) + 1])}
-                    >
-                      Add header
-                    </AsciiButton>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-meta text-muted-foreground">
+                        Use <code className="text-foreground">{'{value}'}</code> once per template.
+                      </p>
+                      <AsciiButton size="sm" onClick={addHeader}>
+                        <Plus aria-hidden className="size-3.5" /> Add header
+                      </AsciiButton>
+                    </div>
                   </fieldset>
                   <label>
-                    Guest placeholder (optional)
-                    <Input name="placeholder" />
+                    <span className="form-field-label">Guest placeholder (optional)</span>
+                    <Input name="placeholder" placeholder="Generated from the name" />
                   </label>
-                </>
+                </div>
               )}
-              {(validation || (submitted && error)) && <p role="alert">{validation || error}</p>}
             </form>
           )}
         </FormDialogBody>
-        <FormDialogFooter className="flex-wrap gap-2">
-          {provider && (
+        {(validation || (submitted && error)) && (
+          <p role="alert" className="shrink-0 px-6 pb-3 text-body text-destructive-foreground">
+            {validation || error}
+          </p>
+        )}
+        <FormDialogFooter className="flex-wrap gap-2 max-sm:px-3">
+          {choice && (
             <AsciiButton
               variant="quiet"
-              className="mr-auto"
+              className="mr-auto px-2"
               disabled={busy}
               onClick={() => {
-                setProvider('')
+                setChoice(undefined)
                 setValidation('')
                 setSubmitted(false)
                 setHeaderRows([0])
                 setSearch('')
               }}
             >
-              Back
+              <ArrowLeft aria-hidden className="size-4 max-sm:hidden" /> Back
             </AsciiButton>
           )}
-          <AsciiButton disabled={busy} onClick={onClose}>
+          <AsciiButton disabled={busy} onClick={onClose} className="max-sm:px-2">
             Cancel
           </AsciiButton>
-          {provider && (
-            <AsciiButton type="submit" form="create-secret" variant="primary" disabled={busy}>
+          {choice && (
+            <AsciiButton type="submit" form="create-secret" variant="primary" disabled={busy} className="max-sm:px-2">
               Create secret
             </AsciiButton>
           )}
