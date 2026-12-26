@@ -270,10 +270,11 @@ export function BoxInspector({
               <Metrics boxId={box.id} compact />
             </Suspense>
             <a
-              className="mt-4 inline-block text-primary hover:underline"
+              className="mt-3 inline-flex min-h-8 items-center gap-1 rounded-inset font-semibold text-primary hover:underline [@media(pointer:coarse)]:min-h-11"
               href={generatePath(RoutePath.BOX_METRICS, { boxId: encodeURIComponent(getBoxRouteId(box)) })}
             >
               View full metrics
+              <ArrowUpRight aria-hidden="true" className="size-4" />
             </a>
           </>
         ) : current === 'Audit' ? (

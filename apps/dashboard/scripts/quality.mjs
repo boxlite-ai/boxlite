@@ -59,6 +59,7 @@ const mobileRoutes = [
   ['settings?tab=member', 'jordan@'],
   ['user/invitations', 'jordan@'],
   ['audit', 'Succeeded', 320],
+  ['boxes/mock-box-running/metrics', '30s samples', 320],
   ['boxes/mock-box-running/audit', 'Succeeded', 320],
   ['apps/demo-shop', 'Deploy the storefront', 320],
   ['apps/demo-shop?tab=deployments', 'Live', 320],
@@ -231,6 +232,23 @@ async function checkMobileRoutes(browser) {
       if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth))
         failures.push(route + ' overflow')
       await checkAccessibility(page, route.replace(/[^a-z-]/g, '-')).catch((error) => failures.push(error.message))
+      if (route === 'boxes/mock-box-running/metrics') {
+        await page.setViewportSize({ width: 640, height: 320 })
+        const plot = page.locator('[data-chart]').last()
+        await plot.locator('.recharts-area-curve').first().waitFor()
+        await plot.evaluate((node) => node.scrollIntoView({ block: 'center' }))
+        const visible = await plot.evaluate((node) => {
+          const rect = node.getBoundingClientRect()
+          return node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
+        })
+        if (!visible) failures.push('Box metrics chart unreachable on a short screen')
+        const units = page.getByRole('radio', { name: '%', exact: true })
+        assert.equal(await units.count(), 2)
+        for (const control of await units.all()) {
+          const bounds = await control.boundingBox()
+          if (!bounds || bounds.width < 24 || bounds.height < 24) failures.push('Undersized Box unit control')
+        }
+      }
       if (route === 'apps/demo-shop?tab=database') {
         const bounds = await page.getByRole('heading', { name: 'No tables yet' }).boundingBox()
         if (!bounds || bounds.x < 0 || bounds.x + bounds.width > width)

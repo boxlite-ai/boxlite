@@ -78,6 +78,25 @@ Compare the [original inventory](review-assets/box-filters/before.png) with [car
 To check keyboard focus, tab to **Next Box** and wait for a refresh.
 Compare the [missing focus ring](review-assets/inspector-focus/before.png) with the [restored focus ring](review-assets/inspector-focus/after.png).
 
+### Reading Box metrics
+
+Select **Metrics** in the details panel to inspect one chart. Choose **View full metrics** to compare CPU, Memory, Network and Disk at the same time.
+On short screens, scroll the page to reach each chart. When only one metric has readings, the panel shows its name and skips the chart selector.
+
+The default range covers the last hour. Select a range from **15m** to **7d**, or choose **Refresh metrics** to advance it immediately.
+
+| Chart | How to read it |
+| --- | --- |
+| CPU | The latest percentage appears beside the average and peak. The dashed peak trace appears for **24h** and **7d**. |
+| Memory and Disk | Switch each chart between **%** and **GiB** independently. In GiB, the dashed line shows the memory limit or total disk space. |
+| Network | The solid line shows downloads to the Box. The dashed line shows uploads from the Box. |
+
+When only peaks are available for a resource, both views show **CPU peak** in percent or **Memory peak** in GiB.
+The headline is the highest peak in the selected range. Hover to read each sample. A dot marks an isolated peak, and gaps stay open.
+If the response contains only capacity limits, both views show **No metrics available**.
+
+See [Box metric history](../infra/docs/clickhouse.md#box-metric-history-contract) for sampling intervals, aggregation and gaps.
+
 ## Production dashboard checks
 
 With Google Chrome installed, run the [live checks](../../.github/workflows/README.md#production-dashboard-checks) from the repository root.

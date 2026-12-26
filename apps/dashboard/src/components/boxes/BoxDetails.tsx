@@ -235,7 +235,7 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
         'page-container flex min-w-0 flex-col gap-3 pb-6 pt-4 font-sans text-body',
         page === 'terminal' && box && isStoppable(box)
           ? 'h-[var(--app-content-height,calc(100svh_-_60px))] min-h-[640px]'
-          : page === 'audit' || page === 'metrics'
+          : page === 'audit'
             ? 'h-[var(--app-content-height,calc(100svh_-_60px))]'
             : 'min-h-[var(--app-content-height,calc(100svh_-_60px))]',
       )}
@@ -395,9 +395,7 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
               />
             </div>
           ) : page === 'metrics' ? (
-            <div className="min-h-0 flex-1">
-              <BoxMetricsTab boxId={box.id} />
-            </div>
+            <BoxMetricsTab boxId={box.id} />
           ) : page === 'audit' ? (
             <AuditLogsView target={auditTarget} refreshSignal={refreshSignal} />
           ) : (
