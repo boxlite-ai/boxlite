@@ -309,6 +309,7 @@ async fn another_api_recovers_after_losing_the_poll_session() -> Test {
     .await?;
     let peer = cp_api::Boxes::new(
         rig.cfg.clone(),
+        Uuid::new_v4(),
         rig.db.clone(),
         rig.cache.clone(),
         rig.inventory.clone(),
@@ -424,6 +425,7 @@ async fn recover_create_after_stop(early: bool) -> Test {
     let db = cp_database::Database::connect(url.as_str(), &Default::default()).await?;
     let api = cp_api::Boxes::new(
         rig.cfg.clone(),
+        Uuid::new_v4(),
         db.clone(),
         rig.cache.clone(),
         rig.inventory.clone(),
