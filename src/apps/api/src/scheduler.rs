@@ -30,8 +30,12 @@ pub(crate) struct Scheduler {
 }
 
 impl Scheduler {
-    pub fn new(runners: RunnerStore, tasks: &TaskTracker, stop: CancellationToken) -> Self {
-        let operations = OperationStore(runners.cache.clone());
+    pub fn new(
+        runners: RunnerStore,
+        operations: OperationStore,
+        tasks: &TaskTracker,
+        stop: CancellationToken,
+    ) -> Self {
         Self {
             queue: queue::QueueReader::new(operations.clone(), tasks, stop.clone()),
             replica: replica::Replica::new(runners.clone(), tasks, stop),

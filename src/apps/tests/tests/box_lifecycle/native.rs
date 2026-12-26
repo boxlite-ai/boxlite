@@ -279,15 +279,24 @@ async fn autoscaler_counts_a_live_api_waiter_once_and_observes_its_departure() -
             rig.db.clone(),
             rig.cache.clone(),
             rig.inventory.clone(),
+            rig.commerce.clone(),
         )
         .is_err()
     );
     let spec = json!({"image":"alpine","cpus":1,"memory_mib":1024,"disk_size_gb":10});
-    let first = response(rig.post("").json(&spec), 201).await?;
     let org = &rig.inventory.org;
     let key = Uuid::new_v4().to_string();
     let id = operation_id(org, "owner", Some(&key))?;
     let slice = &operation_slice(&id);
+    super::commerce::plan(&rig, slice, 2).await?;
+    let seed = super::commerce::keys(&rig, slice)
+        .find(|k| k != &key)
+        .unwrap();
+    let first = response(
+        rig.post("").header("Idempotency-Key", seed).json(&spec),
+        201,
+    )
+    .await?;
     let limit = queue::grant(&rig, slice, 0).await?;
     let request = || rig.post("").header("Idempotency-Key", &key).json(&spec);
     let waiting = tokio::spawn(response(request(), 201));
@@ -299,9 +308,14 @@ async fn autoscaler_counts_a_live_api_waiter_once_and_observes_its_departure() -
     assert_eq!(record["pod"], pods[0]);
     let slices = queue_slices();
     let source = source(&rig);
-    // Only the external entitlement and slice grant are supplied by this test.
+    // An unverified slice cannot establish demand, even with a valid waiter.
+    let quota = Key::Quota(slice, org).name(&rig.cfg.environment)?;
+    let version: u64 = db.hget(&quota, "quota_version").await?;
+    assert_eq!(db.hget::<_, _, u64>(&quota, "used").await?, 1);
+    db.hdel::<_, _, ()>(&quota, "quota_version").await?;
     assert!(source.sample(&pods, &slices, now()).await.is_err());
-    let quota = grant_one_remaining_box(&rig, slice).await?;
+    db.hset::<_, _, _, ()>(&quota, "quota_version", version)
+        .await?;
     let at = now();
     let reading = source
         .sample(&pods, &slices, at)
@@ -376,36 +390,6 @@ async fn wait_for_queued(rig: &Rig, limit: &str) -> Test {
     .await?
 }
 
-async fn grant_one_remaining_box(rig: &Rig, slice: &str) -> Test<String> {
-    use redis::AsyncCommands;
-
-    let org = &rig.inventory.org;
-    let mut db = rig.redis.clone();
-    let entitlements = Key::Entitlements(org).name(&rig.cfg.environment)?;
-    let quota = Key::Quota(slice, org).name(&rig.cfg.environment)?;
-    db.hset_multiple::<_, _, _, ()>(
-        &entitlements,
-        &[
-            ("quota_version", 9),
-            ("unlimited", 0),
-            ("org_limit", 2),
-            ("expires_at_ms", now() + 30_000),
-        ],
-    )
-    .await?;
-    db.hset_multiple::<_, _, _, ()>(
-        &quota,
-        &[
-            ("quota_version", 9),
-            ("granted", 2),
-            ("held", 0),
-            ("used", 1),
-        ],
-    )
-    .await?;
-    Ok(quota)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn autoscaler_counts_a_requeued_create_after_a_lost_reservation() -> Test {
@@ -426,7 +410,7 @@ async fn autoscaler_counts_a_requeued_create_after_a_lost_reservation() -> Test 
     let id = operation_id(&rig.inventory.org, "owner", Some(&key))?;
     let slice = &operation_slice(&id);
     let limit = queue::grant(&rig, slice, 0).await?;
-    grant_one_remaining_box(&rig, slice).await?;
+    super::commerce::plan(&rig, slice, 2).await?;
     let listener = TcpListener::bind(support::LOCAL).await?;
     let proxy = format!("redis://{}", listener.local_addr()?);
     let (ranked, selected) = oneshot::channel();
@@ -459,7 +443,14 @@ async fn autoscaler_counts_a_requeued_create_after_a_lost_reservation() -> Test 
     let original = tokio::spawn(response(request, 201));
     let (pod, deadline) = tokio::time::timeout(Duration::from_secs(3), selected).await??;
     // The other API consumes the last slot after ranking, before reservation.
-    let winner = response(rig.post("").json(&spec), 201).await?;
+    let seed = super::commerce::keys(&rig, slice)
+        .find(|k| k != &key)
+        .unwrap();
+    let winner = response(
+        rig.post("").header("Idempotency-Key", seed).json(&spec),
+        201,
+    )
+    .await?;
     resume.send(()).unwrap();
     let mut db = rig.redis.clone();
     wait_for_queued(&rig, &limit).await?;
@@ -480,6 +471,8 @@ async fn autoscaler_counts_a_requeued_create_after_a_lost_reservation() -> Test 
     assert!(op.attempt_no > 0);
     assert!(op.target_region_id.is_none() && op.runner_id.is_none());
     assert!(op.hold_id.is_none() && op.quota_hold_id.is_none());
+    let quota = rig.fields(Key::Quota(slice, &rig.inventory.org)).await?;
+    assert_eq!((&*quota["used"], &*quota["held"]), ("1", "0"));
     assert_eq!(
         effective(at, &rig.cfg.region, &reading.waiting, &reading.grants)
             .unwrap()

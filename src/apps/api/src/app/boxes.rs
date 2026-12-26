@@ -1,7 +1,9 @@
 use super::spec::Spec;
 use crate::{
     Action, ApiError, Backend, CONFLICT, Create, Exec, INVALID, Identity, Lifecycle, NOT_FOUND,
-    ResultOf, UNAVAILABLE, UNKNOWN, now,
+    ResultOf, UNAVAILABLE, UNKNOWN,
+    commerce::{Commerce, PerBoxLimits},
+    now,
     runner::RunnerClient,
     scheduler::Scheduler,
     store::{
@@ -9,7 +11,9 @@ use crate::{
         capacity::CapacityStore,
         lifecycle::{LifecycleStore, Owner},
         operation::{Operation, OperationStore, Phase},
+        quota::Quota,
         runner::RunnerStore,
+        usage::UsageStore,
     },
     worker::reconcile::Reconciler,
 };
@@ -74,6 +78,8 @@ impl VerifiedRunner {
 pub trait Access: Send + Sync + 'static {
     fn authenticate(&self, bearer: &str) -> ResultOf<Identity>;
     fn authorize(&self, who: &Identity, action: Action) -> ResultOf<()>;
+    /// Verified administrator overrides from this organization's record.
+    fn box_limits(&self, org_id: &str) -> ResultOf<PerBoxLimits>;
     /// Verify the VM proof, GCE inventory, approved pool and outstanding plans.
     fn verify_runner(&self, registration: &RegisterRunnerRequest) -> ResultOf<VerifiedRunner>;
     /// Check the plan, VM and authority to stop or resume. A resume requires a
@@ -149,6 +155,7 @@ pub(crate) struct Core {
     pub runners: RunnerStore,
     pub capacity: CapacityStore,
     pub lifecycle: LifecycleStore,
+
     pub client: RunnerClient,
     stop: CancellationToken,
     tasks: TaskTracker,
@@ -162,6 +169,7 @@ impl Boxes {
         db: Database,
         valkey: Arc<Valkey>,
         access: Arc<dyn Access>,
+        commerce: Commerce,
     ) -> ResultOf<Self> {
         if pod_uid.is_nil()
             || cfg.minimum_score > 100
@@ -176,13 +184,16 @@ impl Boxes {
         }
         cfg.required_capabilities.sort_unstable();
         cfg.required_capabilities.dedup();
+        let commerce = commerce
+            .with_shared_cache(valkey.clone(), &cfg.environment)
+            .map_err(|_| INVALID)?;
         let cache = Cache::new(
             valkey,
             cfg.environment.clone(),
             cfg.region.clone(),
             cfg.ledger_epoch,
         )?;
-        let lifecycle = LifecycleStore::new(db, cfg.region.clone(), cfg.rpc.pending_items)?;
+        let lifecycle = LifecycleStore::new(db.clone(), cfg.region.clone(), cfg.rpc.pending_items)?;
         let runners = RunnerStore {
             catalog: crate::store::catalog::Catalog::new(),
             cache: cache.clone(),
@@ -191,15 +202,30 @@ impl Boxes {
         };
         let tasks = TaskTracker::new();
         let stop = CancellationToken::new();
+        let usage = UsageStore(db.clone());
+        let negative = crate::worker::commerce::Worker::start(
+            usage.clone(),
+            commerce.client.clone(),
+            &tasks,
+            stop.clone(),
+        );
+        let quota = Arc::new(Quota::new(
+            cache.clone(),
+            db,
+            commerce,
+            access.clone(),
+            negative,
+        ));
+        let ops = OperationStore::new(cache, quota);
         let core = Arc::new(Core {
-            scheduler: Scheduler::new(runners.clone(), &tasks, stop.clone()),
+            scheduler: Scheduler::new(runners.clone(), ops.clone(), &tasks, stop.clone()),
             client: RunnerClient::new(cfg.rpc.clone(), &tasks, stop.clone()),
             cfg,
             pod: pod_uid.to_string(),
             access,
             tasks,
             stop: stop.clone(),
-            ops: OperationStore(cache),
+            ops,
             capacity: CapacityStore {
                 runners: runners.clone(),
             },
@@ -345,6 +371,8 @@ impl Core {
             status: 0,
             result_version: 0,
             keyed: false,
+            quota_hold_id: None,
+            denial: None,
             recovery: None,
         })
     }
@@ -456,10 +484,14 @@ impl Backend for Boxes {
     const SYNC_EXEC: bool = false;
 
     async fn authenticate(&self, token: String) -> ResultOf<Identity> {
-        let who = self.core.access.authenticate(&token)?;
-        if Uuid::parse_str(&who.org_id).is_err() || who.caller_id.is_empty() {
-            return Err(ApiError::new(401, "unauthorized"));
+        let mut who = self.core.access.authenticate(&token)?;
+        let unauthorized = ApiError::new(401, "unauthorized");
+        let org = Uuid::parse_str(&who.org_id).map_err(|_| unauthorized)?;
+        if who.caller_id.is_empty() {
+            return Err(unauthorized);
         }
+        // Operation IDs, grants and balance decisions must use the same UUID.
+        who.org_id = org.to_string();
         Ok(who)
     }
 

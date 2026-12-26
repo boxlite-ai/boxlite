@@ -16,7 +16,7 @@ make cp-local-check               # Both Valkey and Redis through Envoy
 The [lifecycle tests](../tests/tests/box_lifecycle.rs) run the REST SDK,
 HTTP service, typed TCP sessions, real Runner and its SQLite journal.
 The harness uses an [in-memory runtime and fixed host samples](../tests/tests/support/runner.rs)
-and [test identities and Runner inventory](../tests/tests/support/mod.rs).
+and [test identities, Runner inventory and loopback Commerce](../tests/tests/support/mod.rs).
 
 | Request | Success | Effect |
 | --- | --- | --- |
@@ -35,8 +35,11 @@ resource values for Create.
 
 CPU accepts multiples of 0.001 in the range 0.125 to 255.
 The [image mapper](src/app/spec.rs) rejects host paths, mounts, secrets,
-guest privilege and unsupported network options. This backend omits
-Commerce quotas, execution and attachment.
+guest privilege and unsupported network options.
+
+[Commerce admission](COMMERCE.md#admission)
+checks the effective per-Box limits and organisation grant. Execution and
+attachment are outside this backend.
 
 For keyed writes, reuse the same UUID in `Idempotency-Key` and the same
 payload on retry. A successful Create replays the original 201 and body
@@ -44,12 +47,15 @@ even after Stop or Delete. Distinct unkeyed calls create separate Boxes.
 
 | Response | Meaning |
 | --- | --- |
+| 403 `insufficient_balance` | A negative billing state prevents new compute. Stop and Delete remain available |
 | 409 `idempotency_request_mismatch` | Same operation key, different parameters |
 | 409 `idempotency_in_progress` | The first request is still in progress |
 | 409 `stale_box_version` | Another request claimed the target version. The same key replays this terminal conflict |
 | 422 `idempotency_outcome_unknown` | A write or a dispatched result is unconfirmed. Keep the key while recovery checks the original operation |
+| 429 `resource_exhausted` | The Box exceeds its effective specification or consumes more than the available organisation grant |
 | 429 `queue_full` | No candidate accepted the request and the organisation's queue grant for this slice is full |
 | 503 `scheduler_unavailable` | The API could not reach a scheduling dependency or finish an unbound lifecycle change |
+| 503 `commerce_unavailable` | The API could not verify a new grant |
 | 503 `no_capacity` | Waiting is unavailable, its budget ran out, or the Runner durably closed the attempt |
 | 503 `startup_failed` | Launch failed. Actual RELEASE events determine the refund |
 
@@ -97,22 +103,24 @@ compute while that state still says `running`.
 1. Apply the [control-plane migrations](../migrations) in order. Create one
    `cp_database::Database` and one shared `Arc<cp_valkey::Valkey>` per process.
 2. Implement [`Access`](src/app/boxes.rs) for authentication, permissions
-   and inventory. In `verify_runner`, validate the VM proof, approved plan,
-   image digest, disk, address, hardware and capabilities. Return the verified
-   project, zone, instance ID, disk reference, expected executable digest
-   (`binary_digest`) and control decision. Keep the local
-   control listener and cache private.
-3. Construct `Boxes::new(settings, pod_uid, db, cache, access)`. Pass the
+   and inventory. Read administrator limits from the verified organisation
+   in `box_limits`. Keep the local control listener and cache private.
+3. In `verify_runner`, validate the VM proof, approved plan, image digest,
+   disk, address, hardware and capabilities. Return the verified project,
+   zone, instance ID, disk reference, expected executable digest
+   (`binary_digest`) and control decision.
+4. Configure [Commerce](COMMERCE.md#embed-the-api) and construct
+   `Boxes::new(settings, pod_uid, db, cache, access, commerce)`. Pass the
    Pod's `metadata.uid` as a nonzero UUID. The [Autoscaler](../autoscaler/src/valkey_source.rs)
    lists queues by this UID.
-4. Use a distinct environment for the typed pool. Match the region,
+5. Use a distinct environment for the typed pool. Match the region,
    required capabilities, commitment multipliers and ledger epoch across
    Pods. Populate [`Key::Regions`](../crates/contracts/src/config/mod.rs)
    with the region publisher's `PoolConfig::fields()`.
-5. Call `Boxes::listen` on loopback for Runner registration and reports.
+6. Call `Boxes::listen` on loopback for Runner registration and reports.
    Bind `HttpServer::bind` with a backend clone and the OTLP endpoint.
    Give the HTTP timeout room for the operation budget and response delivery.
-6. Stop both listeners, call `Boxes::shutdown` and then close the shared
+7. Stop both listeners, call `Boxes::shutdown` and then close the shared
    clients. See the [isolated setup](../tests/tests/support/mod.rs).
 
 ### Runner records in the typed pool
@@ -208,7 +216,7 @@ sequenceDiagram
     participant P as PostgreSQL
     S->>A: Create
     A->>A: Rank up to three candidates
-    A->>V: Check replay and try each candidate
+    A->>V: Check replay and hold a grant for the selected candidate
     opt No available candidate and no pending hold
         A->>A: Refresh and rank again
         opt Still no capacity
@@ -217,7 +225,7 @@ sequenceDiagram
                 A-->>S: 429
             end
             V-->>A: Capacity change
-            A->>V: Recheck and leave the queue
+            A->>V: Recheck eligibility and take a grant on promotion
         end
     end
     V-->>A: One attempt bound and compute reserved
@@ -239,8 +247,9 @@ sequenceDiagram
         R->>A: ReportCapacityEvents
         A-->>R: ACK through applied sequence
     and Successful creation
-        A->>P: Commit owner and result
+        A->>P: Commit owner, result and allocation start
         P-->>A: Committed
+        A->>V: Convert this creation's grant from held to used
         A-->>S: 201 if still current and connected
         A->>R: ConfirmResult asynchronously
     end
@@ -255,9 +264,15 @@ sequenceDiagram
   once and replies to the waiting requests. Other requests wake on a
   changed view or after at most 500 ms.
 - The [operation bucket](src/store/operation.lua) checks replay before
-  admitting either a candidate or a waiter. The [host slot](src/store/bind.lua)
-  rechecks the snapshot and holds CPU and memory for Create. Start uses
-  the original Runner without a hold or a Create queue position.
+  admitting either a candidate or a waiter. Waiting takes only a queue
+  position. A candidate keeps one [organisation grant](COMMERCE.md#admission)
+  across host attempts.
+- The [host slot](src/store/bind.lua) rechecks the snapshot and holds CPU
+  and memory for Create. Start uses the original Runner without a hold or
+  a Create queue position.
+
+#### From Runner acceptance to settlement
+
 - [RunnerSession](src/runner/session.rs) bounds batches by item count and
   encoded size. A malformed item leaves queued neighbours intact. The API
   matches receipts and results by organisation, operation and attempt.
@@ -268,6 +283,9 @@ sequenceDiagram
   a unique target version to each change. A higher Stop or Delete intent
   blocks delivery of a delayed creation. Cancellation releases the version
   and retains the operation ID to reject late inserts.
+- [Usage delivery](COMMERCE.md#usage-and-recovery) runs in the background.
+  Stop retains the organisation grant and starts a disk-only period.
+  Confirmed Delete closes the last period and returns the grant.
 - The [reconciler](src/worker/reconcile.rs) checks the primary and original
   journal after lost replies. A timeout or missing journal entry cannot release
   a hold. Capacity ACKs progress separately from post-commit result confirmation.
@@ -339,8 +357,8 @@ through Envoy and [checks the remaining quota](../autoscaler/src/lib.rs).
 | Lose a reservation and requeue | Clears the host and hold, advances the round and retains the deadline | One request until the original deadline |
 | Bind or cancel | Clears waiting fields, removes the index entry and decrements the count | Zero |
 
-The [reader tests](../tests/tests/box_lifecycle/native.rs) supply Pod UIDs,
-entitlements and quota grants. Missing quota data or conflicting queue
+The [reader tests](../tests/tests/box_lifecycle/native.rs) supply Pod UIDs
+and exercise the API's published entitlements and grants. Missing quota data or conflicting queue
 owners make the reading incomplete.
 
 For a fresh pool, configure [Autoscaler slices](../autoscaler/src/service.rs)

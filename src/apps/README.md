@@ -65,7 +65,11 @@ for a Runner. Keep lifecycle SQL and admission Lua in the API.
 
 See the [check matrix](ci/README.md) and [benchmark instructions](bench/README.md).
 The integration suite covers the public boundaries. A production scheduler,
-inventory reconciliation, real identity checks, background usage reporting and native VM qualification require separate work.
+inventory reconciliation, real identity checks and native VM qualification
+require separate work.
+
+The [typed Box API](api/COMMERCE.md) owns organisation
+grants, allocation snapshots and delivery of closed usage periods.
 
 ## Source layout
 
@@ -88,7 +92,7 @@ single-file directories specified by the control-plane contracts and in
 | --- | --- | --- |
 | API server | [HttpServer::bind and Backend](api/README.md) | [Rust REST client and WebSocket](api/tests/http.rs) |
 | API and Runner | [Pool::connection and Server::bind](crates/rpc/README.md) | [Two versions in separate processes](ci/peers/README.md) |
-| API | [Commerce::new and shared cache](api/COMMERCE.md) | [Cached entitlements and quota versions](api/tests/commerce.rs) |
+| API | [Commerce admission and recovery](api/COMMERCE.md) | [Plan cache](api/tests/commerce.rs), [quota](tests/tests/box_lifecycle/commerce.rs) and [usage delivery](api/src/worker/commerce/tests/) |
 | API | [Lifecycle writer](api/src/backend/lifecycle/writer.rs) | [Late acknowledgement and partial conflicts](api/tests/lifecycle_batch.rs) |
 | API | [OTLP request audit](api/AUDIT.md) | [Request correlation, denial and timeout](api/tests/http.rs) |
 | Runner | [Heartbeat, storage and usage publication](runner/README.md) | [Real adapters on local endpoints](runner/tests/clients.rs) |

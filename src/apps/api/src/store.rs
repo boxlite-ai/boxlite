@@ -4,7 +4,9 @@ pub(crate) mod capacity;
 pub(crate) mod catalog;
 pub(crate) mod lifecycle;
 pub(crate) mod operation;
+pub(crate) mod quota;
 pub(crate) mod runner;
+pub(crate) mod usage;
 
 use crate::{INVALID, ResultOf, UNAVAILABLE, UNKNOWN};
 use cp_contracts::redis::Key;

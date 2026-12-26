@@ -41,7 +41,11 @@ async fn cancelling_before_or_after_intent_insert_releases_only_that_version()
             hold: "hold".into(),
             token: "token".into(),
         }),
-        amount: Resources::default(),
+        amount: Resources {
+            cpu_milli: 1000,
+            memory_mib: 1024,
+            disk_bytes: 10 << 30,
+        },
         required_caps: vec![],
         creation: String::new(),
         owner: 1,
@@ -53,6 +57,8 @@ async fn cancelling_before_or_after_intent_insert_releases_only_that_version()
         status: 0,
         result_version: 0,
         keyed: true,
+        quota_hold_id: None,
+        denial: None,
         recovery: None,
     };
     let started = ExecutionResult {

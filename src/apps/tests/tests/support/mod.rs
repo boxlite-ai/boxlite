@@ -1,4 +1,8 @@
+#[path = "../../../crates/clients/http/tests/support/mod.rs"]
+#[allow(dead_code)]
+mod recorder;
 mod runner;
+use cp_api::commerce::{Commerce, PerBoxLimits};
 use cp_api::{Access, Action, ApiError, Boxes, HttpServer, Identity, Settings, VerifiedRunner};
 use cp_contracts::{
     dispatch::{ControlPlaneRequest, ControlState, RegisterRunnerRequest, Resources},
@@ -35,6 +39,12 @@ impl Access for Inventory {
         let org = match token {
             "owner" | "reader" => &self.org,
             "other" => &self.other,
+            "compact-owner" => {
+                return Ok(Identity {
+                    org_id: self.org.replace('-', "").to_ascii_uppercase(),
+                    caller_id: "owner".into(),
+                });
+            }
             _ => return Err(ApiError::new(401, "unauthorized")),
         };
         Ok(Identity {
@@ -47,6 +57,9 @@ impl Access for Inventory {
             return Err(ApiError::new(403, "forbidden"));
         }
         Ok(())
+    }
+    fn box_limits(&self, _: &str) -> Result<PerBoxLimits, ApiError> {
+        Ok(PerBoxLimits::default())
     }
     fn verify_runner(&self, r: &RegisterRunnerRequest) -> Result<VerifiedRunner, ApiError> {
         let known = &self.runner;
@@ -96,6 +109,8 @@ impl Access for Inventory {
 pub struct Rig {
     pub pod_uid: Uuid,
     pub api: Boxes,
+    pub commerce: Commerce,
+    pub plans: recorder::Server,
     pub http: HttpServer,
     pub control: Server,
     pub server: Option<Server>,
@@ -211,6 +226,22 @@ impl Rig {
             required_capabilities: vec!["image".into()],
             ..Default::default()
         };
+        let plans = recorder::Server::start(|request| {
+            match request.uri().path() {
+                "/api/plan" => recorder::reply(200, r#"[{"id":"pro","concurrencyLimit":1000}]"#),
+                path if path.starts_with("/api/organization/") => recorder::reply(200,
+                    r#"{"plan":{"planId":"pro","entitlements":"active","perBoxLimits":{"maxCpuPerBox":255,"maxMemoryPerBox":1024,"maxDiskPerBox":1024}}}"#),
+                "/internal/billing-states" => recorder::reply(200, "[]"),
+                "/internal/usage-events" | "/internal/allocation-snapshot" => recorder::reply(200, "{}"),
+                _ => recorder::reply(404, "{}"),
+            }
+        }).await;
+        let commerce = Commerce::new(
+            &format!("{}/api", plans.url),
+            &plans.url,
+            Arc::new(|| Ok("local-test".into())),
+            Default::default(),
+        )?;
         let pod_uid = Uuid::new_v4();
         let api = Boxes::new(
             cfg.clone(),
@@ -218,6 +249,7 @@ impl Rig {
             db.clone(),
             cache.clone(),
             inventory.clone(),
+            commerce.clone(),
         )?;
         let http =
             HttpServer::bind_with_audit(LOCAL, Default::default(), api.clone(), io::sink()).await?;
@@ -253,6 +285,8 @@ impl Rig {
         let rig = Self {
             pod_uid,
             api,
+            commerce,
+            plans,
             http,
             control,
             server,
@@ -309,6 +343,7 @@ impl Rig {
             self.db.clone(),
             self.cache.clone(),
             self.inventory.clone(),
+            self.commerce.clone(),
         )?;
         let http =
             HttpServer::bind_with_audit(LOCAL, Default::default(), api.clone(), io::sink()).await?;
@@ -373,6 +408,7 @@ impl Rig {
         }
         self.control.shutdown().await?;
         self.api.shutdown().await;
+        self.commerce.close().await?;
         self.cache.close().await?;
         self.db.close().await?;
         Ok(())
