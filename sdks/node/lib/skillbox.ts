@@ -462,12 +462,20 @@ export class SkillBox extends SimpleBox {
 
     try {
       while (!done) {
-        const chunk: string | null = await Promise.race([
-          stdout.next(),
-          sleep(120_000).then(() => {
-            throw new TimeoutError("Timeout waiting for Claude response");
-          }),
-        ]);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let chunk: string | null;
+        try {
+          chunk = await Promise.race([
+            stdout.next(),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                reject(new TimeoutError("Timeout waiting for Claude response"));
+              }, 120_000);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
 
         if (chunk === null) break;
         buffer += chunk;
