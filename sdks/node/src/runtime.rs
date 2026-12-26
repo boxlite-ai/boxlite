@@ -11,6 +11,7 @@ use crate::images::JsImageHandle;
 use crate::info::JsBoxInfo;
 use crate::metrics::JsRuntimeMetrics;
 use crate::options::{JsBoxOptions, JsBoxliteRestOptions, JsOptions, js_options_into_core};
+use crate::secrets::JsSecretHandle;
 use crate::util::map_err;
 use crate::volumes::JsVolumeHandle;
 
@@ -323,6 +324,14 @@ impl JsBoxlite {
         let handle = self.runtime.domains().map_err(map_err)?;
         Ok(JsDomainHandle {
             handle: Arc::new(handle),
+        })
+    }
+
+    /// Manage the organization's named secrets on a hosted runtime.
+    #[napi(getter)]
+    pub fn secrets(&self) -> Result<JsSecretHandle> {
+        Ok(JsSecretHandle {
+            handle: self.runtime.secrets().map_err(map_err)?,
         })
     }
 

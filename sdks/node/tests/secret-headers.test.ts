@@ -9,6 +9,91 @@ const nativeBuilt =
   readdirSync(nativeDirectory).some((file) => file.endsWith(".node"));
 
 describe.skipIf(!nativeBuilt)("secret headers native boundary", () => {
+  test("organization secrets use authenticated requests and return metadata", async () => {
+    const { ApiKeyCredential, JsBoxlite, BoxliteRestOptions } =
+      await import("../lib/index.js");
+    const identity = {
+      id: "00000000-0000-4000-8000-000000000001",
+      name: "bot",
+    };
+    const policy = {
+      hosts: ["api.example.com"],
+      headers: { Authorization: "Bearer {value}" },
+      placeholder: "guest-placeholder",
+    };
+    const secret = { ...policy, name: "bot", value: "dummy-value" };
+    const requests: string[] = [];
+    const bodies: unknown[] = [];
+    const server = createServer(async (req, res) => {
+      const route = `${req.method} ${req.url}`;
+      requests.push(route);
+      if (req.headers.authorization !== "Bearer test-token") {
+        res.writeHead(401).end();
+        return;
+      }
+      res.setHeader("Content-Type", "application/json");
+      switch (route) {
+        case "POST /v1/secrets": {
+          const chunks = [];
+          for await (const chunk of req) chunks.push(chunk);
+          bodies.push(JSON.parse(Buffer.concat(chunks).toString()));
+          if (bodies.length === 1) {
+            res.writeHead(201).end(JSON.stringify(identity));
+          } else {
+            res.writeHead(409).end(JSON.stringify({ message: secret.value }));
+          }
+          break;
+        }
+        case "GET /v1/secrets":
+          res.end(JSON.stringify({ secrets: [{ ...identity, ...policy }] }));
+          break;
+        case `DELETE /v1/secrets/${identity.id}`:
+          res.writeHead(204).end();
+          break;
+        default:
+          res.writeHead(404).end();
+      }
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const runtime = JsBoxlite.rest(
+      new BoxliteRestOptions({
+        url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        credential: new ApiKeyCredential("test-token"),
+        pathPrefix: "boxes-only",
+      }),
+    );
+    try {
+      const secrets = runtime.secrets;
+      await expect(secrets.remove("../boxes")).rejects.toThrow(/UUID/);
+      await expect(
+        secrets.create({ ...secret, headers: ["{value}"] as any }),
+      ).rejects.toThrow(/headers/);
+      const mixed = { ...secret, secret: "bot" };
+      await expect(secrets.create(mixed)).rejects.toThrow(/inline/);
+      expect(requests).toEqual([]);
+
+      const saved = await secrets.create(secret);
+      expect(saved).toEqual(identity);
+      expect(bodies).toEqual([secret]);
+      expect(await secrets.list()).toEqual([{ ...identity, ...policy }]);
+      await secrets.remove(saved.id);
+      expect(requests).toEqual([
+        "POST /v1/secrets",
+        "GET /v1/secrets",
+        `DELETE /v1/secrets/${identity.id}`,
+      ]);
+      const conflict = secrets.create(secret);
+      await expect(conflict).rejects.toThrow(/409/);
+      await expect(conflict).rejects.not.toThrow(secret.value);
+    } finally {
+      runtime.close();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   test("secret headers survive the REST request", async () => {
     const { JsBoxlite, BoxliteRestOptions } = await import("../lib/index.js");
     const requests: Record<string, any>[] = [];
