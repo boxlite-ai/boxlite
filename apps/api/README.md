@@ -1501,6 +1501,11 @@ reading history. The round ends after 20 resize requests. Runners beyond that
 limit miss a sample, so their next evaluation starts a new sequence. A fresh
 critical reading can still trigger immediately.
 
+Before a real resize, the API reads the disk size from GCP, even during a
+performance cooldown. If the read fails, takes over five seconds or returns
+an unusable size, the API skips that disk for this round. It also skips any
+target at or below the device size. Skipped disks consume no request slots.
+
 ### Preview resize requests
 
 Set `RUNNER_DISK_EXPANSION_DRY_RUN=true` on every API instance that can run
@@ -1512,6 +1517,9 @@ and read-only performance planning. Even a critical decision only logs the
 request. It creates no pending row, sends no resize and consumes no budget or
 cooldown. Repeated previews can fill all 20 slots each minute, leaving later
 runners unevaluated.
+
+Dry runs show the policy target even when the live device size check would
+block the request. During a performance cooldown they skip the GCP read.
 
 The same `requested` log carries `[DRYRUN]`, `disk.dry_run=true` and
 `disk.operation=DRYRUN` in place of a cloud operation name. Exclude

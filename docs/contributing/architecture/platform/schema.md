@@ -811,8 +811,8 @@ Expansion is enabled by default; setting `RUNNER_DISK_EXPANSION_ENABLED=false`
 stops that cron and its sampling. Existing `disk_expand_exhausted` marks are
 not lifted while it is off.
 
-The disk identity the controller expands is the runner's own report
-(`dataDiskRef`, refreshed on each heartbeat that carries it). The API records
+The runner reports `dataDiskRef` when the data device backs its BoxLite home.
+A heartbeat without that field clears the stored identity. The API records
 no independent binding between a runner and its disk: a runner's ref sits in
 the same trust tier as its other heartbeat telemetry (sizes, usage, health),
 and the write's reach is bounded by the service account's IAM scope, the

@@ -30,10 +30,21 @@ describe('RunnerController privilege heartbeat', () => {
         'dev',
         supportsPrivileged,
         { nestedVirtualizationEnabled: undefined, cpuModel: undefined, cpuFingerprint: undefined },
-        undefined,
+        null,
       )
     },
   )
+
+  it('forwards a reported data disk identity unchanged', async () => {
+    const updateRunnerHealth = jest.fn().mockResolvedValue(undefined)
+    const controller = new RunnerController({ updateRunnerHealth } as any)
+    const identity = { provider: 'gcp', project: 'p', zone: 'z', diskName: 'disk-1' }
+    const report = Object.assign(new RunnerHealthcheckDto(), { appVersion: 'dev', dataDiskRef: identity })
+
+    await controller.runnerHealthcheck({ runnerId: 'runner-1' } as any, report)
+
+    expect(updateRunnerHealth.mock.calls[0][9]).toEqual(identity)
+  })
 
   it('forwards reported capabilities to health persistence', async () => {
     const updateRunnerHealth = jest.fn().mockResolvedValue(undefined)
@@ -57,7 +68,7 @@ describe('RunnerController privilege heartbeat', () => {
         cpuModel: undefined,
         cpuFingerprint: undefined,
       },
-      undefined,
+      null,
     )
   })
 })

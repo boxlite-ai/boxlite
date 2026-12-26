@@ -70,8 +70,8 @@ type Config struct {
 	RegistryProxyUsername              string        `envconfig:"REGISTRY_PROXY_USERNAME"`
 	RegistryProxyPassword              string        `envconfig:"REGISTRY_PROXY_PASSWORD"`
 	// Data disk identity injected by infra on GCP hosts (hyperdisk LLD §4.2).
-	// When all three are set, the healthcheck reports them as a dataDiskRef;
-	// if any is missing, the ref is omitted entirely.
+	// The healthcheck reports dataDiskRef only when all three values are set
+	// and the data device backs the BoxLite home directory.
 	GCPProjectID string `envconfig:"GCP_PROJECT_ID"`
 	GCPZone      string `envconfig:"GCP_ZONE"`
 	// RunnerDataDiskName is the GCP disk resource name (the name part of
@@ -84,8 +84,9 @@ type Config struct {
 	// everything infra provisions today.
 	RunnerDataDiskType string `envconfig:"RUNNER_DATA_DISK_TYPE"`
 	// DataDiskDevice overrides the block device path the resize ticker reads
-	// (default /dev/disk/by-id/google-boxlite-data). Test/local-only: prod
-	// never sets it.
+	// (default /dev/disk/by-id/google-boxlite-data). The resolved path also
+	// feeds the healthcheck's identity gate, so both readers share one device.
+	// Test/local-only: prod never sets it.
 	DataDiskDevice string `envconfig:"RUNNER_DATA_DISK_DEVICE"`
 }
 

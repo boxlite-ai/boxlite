@@ -170,6 +170,9 @@ The attachment is fixed at creation too: a host that existed before its disk doe
 and that disk stays unattached, and billed, until the host is destroyed and recreated; a `--replace`
 would carry the ignored attachment over.
 
+The runner reports the disk identity only while the device actually carries the BoxLite home.
+A host without the attached disk is therefore never treated as expandable.
+
 Runner-only and combined deployments check each retained VM before writing stack configuration and again under the Pulumi stack lock. Pulumi records the requested attachments in `inputs.attachedDisks` and the provider's last observation in `outputs.attachedDisks`. Each populated list must contain exactly one `boxlite-data` entry pointing to the expected project, VM zone and slot disk.
 
 If either list is absent or empty, mdeploy warns and keeps that VM's startup script and any artifact read grant it uses. OS Config still updates the running service, and VMs with verified disks receive the candidate script. A conflicting or unreadable record on either side blocks deployment even if the other list is missing.

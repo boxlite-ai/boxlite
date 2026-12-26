@@ -146,7 +146,10 @@ export class RunnerController {
         cpuModel: healthcheck.cpuModel,
         cpuFingerprint: healthcheck.cpuFingerprint,
       },
-      healthcheck.dataDiskRef,
+      // Field absent = the runner verified it has no disk to advertise; a
+      // null clears the stored identity (the poller caller passes undefined
+      // and keeps whatever is stored).
+      healthcheck.dataDiskRef ?? null,
     )
 
     // The effective curated set rides every answer, so a runner starting up
