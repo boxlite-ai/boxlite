@@ -152,7 +152,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   const [signingIn, setSigningIn] = useState(false)
   const awake = agent.box_state === 'started'
   const task = cache.getQueryData<string>(agentKeys.task(org, agentId))
-  const { history, turn, live, setSentAfter, refresh } = useConversation(boxId, agentId, awake, !!task)
+  const { history, turn, live, expectReply, expectNoReply, refresh } = useConversation(boxId, agentId, awake, !!task)
   const accounts = useAgentAccounts()
 
   const refreshAll = () =>
@@ -163,6 +163,8 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     ])
   const wake = useMutation({ mutationFn: () => api.wake(boxId), onSettled: refreshAll })
   const act = useMutation({ mutationFn: (work: () => Promise<unknown>) => work(), onSettled: refreshAll })
+  /** The person has signed in again, so only the Box still needs the new sign-in. */
+  const renew = useMutation({ mutationFn: () => api.renew(boxId, agent.account ?? ''), onSettled: refreshAll })
   // Shown until the saved history has it.
   const [sent, setSending] = useState<Sending>()
 
@@ -185,12 +187,12 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   // The mutation shows the error; the composer takes the text back.
   const deliver = async (text: string, as: Sending['as'], work: () => Promise<unknown>) => {
     setSending({ text, as, before: saidIds(messages, saved), turn: current })
-    if (as === 'message') setSentAfter(current)
+    if (as === 'message') expectReply()
     try {
       await act.mutateAsync(work)
     } catch (error) {
       setSending(undefined)
-      setSentAfter(undefined)
+      if (as === 'message') expectNoReply()
       throw error
     }
   }
@@ -215,7 +217,11 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   const account = accounts.data?.find((item) => item.provider === agent.account)
   const accountName = agent.account ? provider(agent.account, account?.name).short : null
   const expired = account?.status === 'expired'
-  const failure = act.error ?? wake.error ?? (history.data ? null : history.error)
+  // The newest one says why the last click did nothing.
+  const failed = [renew, act, wake].filter(({ isError }) => isError).sort((a, b) => b.submittedAt - a.submittedAt)[0]
+  const failure = failed?.error ?? (history.data ? null : history.error)
+  // The history is not read forever: that read can start the agent's service, which counts as using the Box.
+  const again = failed === renew ? renew.mutate : awake && failure === history.error ? history.refetch : undefined
   const queue =
     sending && sending.as !== 'message'
       ? [...saved, { id: 'sending', text: sending.text, steering: sending.as === 'steering' }]
@@ -320,13 +326,12 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
                 {failure && (
                   <div role="alert" className="mb-2 flex flex-wrap items-center gap-3 text-body">
                     <p className="min-w-0 flex-1 basis-56 text-destructive-foreground">{problem(failure)}</p>
-                    {/* Not read forever: this read can start the agent's service, which counts as using the Box. */}
-                    {awake && failure === history.error && (
+                    {again && (
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={history.isFetching}
-                        onClick={() => history.refetch()}
+                        disabled={failed !== renew && history.isFetching}
+                        onClick={() => again()}
                       >
                         Try again
                       </Button>
@@ -352,7 +357,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
           <ConnectAccountDialog
             account={signingIn && agent.account ? agent.account : null}
             close={() => setSigningIn(false)}
-            connected={() => act.mutate(() => api.renew(boxId, agent.account ?? ''))}
+            connected={() => renew.mutate()}
           />
         </Responding.Provider>
       </Pane>

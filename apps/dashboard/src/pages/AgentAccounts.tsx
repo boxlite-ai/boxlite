@@ -38,6 +38,12 @@ function AccountRow({ account, used, connect }: { account: AgentAccount; used: n
     mutationFn: () => api.disconnect(account.provider),
     onSuccess: () => cache.invalidateQueries({ queryKey: agentKeys.accounts(org) }),
   })
+  /** What a test or a removal said is about the sign-in this one replaces. */
+  const signIn = () => {
+    test.reset()
+    remove.reset()
+    connect()
+  }
   const saved = account.status === 'connected' || account.status === 'expired'
   const failure = test.error ?? remove.error
   return (
@@ -63,7 +69,7 @@ function AccountRow({ account, used, connect }: { account: AgentAccount; used: n
             </span>
           )}
           {account.status === 'expired' ? (
-            <Button size="sm" aria-label={'Sign in to ' + short} onClick={connect}>
+            <Button size="sm" aria-label={'Sign in to ' + short} onClick={signIn}>
               Sign in
             </Button>
           ) : (
@@ -83,7 +89,7 @@ function AccountRow({ account, used, connect }: { account: AgentAccount; used: n
         </div>
       ) : (
         account.status === 'none' && (
-          <Button size="sm" aria-label={'Connect ' + name} onClick={connect}>
+          <Button size="sm" aria-label={'Connect ' + name} onClick={signIn}>
             Connect
           </Button>
         )

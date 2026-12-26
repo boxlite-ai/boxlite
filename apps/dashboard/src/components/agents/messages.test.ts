@@ -183,6 +183,27 @@ it('keeps an unsaved reply above the note that its turn was stopped', () => {
   expect(reply?.content).toMatchObject([{ type: 'text', text: 'Half a rep' }, { toolName: 'stopped' }])
 })
 
+it('draws live text that repeats what the person wrote', () => {
+  const asked = { id: 'turn_1', status: 'running', items: [{ type: 'user', text: 'Say exactly Hello' }] }
+  expect(withLive(toMessages([{ items: [asked] }]), [{ id: 'm', text: 'Hello' }]).at(-1)).toMatchObject({
+    role: 'assistant',
+    content: [{ type: 'text', text: 'Hello' }],
+  })
+})
+
+it('draws a reply once when the same run goes on to a queued message', () => {
+  const first = { ...turn('completed', [{ type: 'text', text: 'About a heron' }]), id: 'turn_1' }
+  const queued = { ...turn('running', []), id: 'turn_2' }
+  const messages = toMessages([{ items: [queued, first] }])
+  const live = [
+    { id: 'm1', text: 'About a heron' },
+    { id: 'm2', text: 'About the' },
+  ]
+  const drawn = JSON.stringify(withLive(messages, live))
+  expect(drawn.split('About a heron')).toHaveLength(2)
+  expect(drawn).toContain('About the')
+})
+
 it('draws live text only until a saved message has it', () => {
   const live = [{ id: 'm', text: '… and done' }]
   const working = toMessages([{ items: [turn('running', [{ type: 'text', text: 'Looking' }])] }])

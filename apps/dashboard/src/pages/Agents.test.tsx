@@ -103,7 +103,10 @@ const nameOf = (element: Element) => element.getAttribute('aria-label') ?? eleme
 const button = (name: string) =>
   [...document.querySelectorAll<HTMLElement>('button, a')].find((element) => nameOf(element) === name)
 async function click(name: string) {
-  await until(() => expect(button(name), name).toBeTruthy())
+  await until(() => {
+    expect(button(name), name).toBeTruthy()
+    expect(button(name), name).not.toHaveProperty('disabled', true)
+  })
   await act(async () => button(name)?.click())
 }
 async function type(label: string, text: string) {
@@ -193,6 +196,28 @@ it('sends and stores nothing but the choices when it starts an agent', async () 
   server.events.removeAllListeners()
   expect(sent).toEqual([{ task: 'Add docs', agent: 'opencode', account: 'chatgpt', model: expect.any(String) }])
   expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toMatch(/token|secret|password/i)
+})
+
+it('keeps the choices as they are while a start is on its way', async () => {
+  server.use(http.post(url('/agent-starts'), () => delay('infinite')))
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Account: ChatGPT')).toBeTruthy())
+  await type('Task', 'Fix the tests')
+  await click('Start')
+  await until(() => expect(button('Starting…')).toBeTruthy())
+  const pickers = [...document.querySelectorAll<HTMLElement>('form [aria-haspopup]')]
+  expect(pickers.map(nameOf)).toEqual([
+    'Agent: OpenCode',
+    'Account: ChatGPT',
+    expect.stringMatching(/^Model: /),
+    'Repository: No repository',
+  ])
+  // A menu opens as soon as the pointer is down, before any click.
+  const down = () => new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0 })
+  for (const picker of pickers) {
+    await act(async () => void (picker.dispatchEvent(down()), picker.click()))
+    expect(document.querySelector('[role="menu"], [role="dialog"]')).toBeNull()
+  }
 })
 
 it('keeps the task when a start fails', async () => {
@@ -754,6 +779,75 @@ it('loads earlier messages above the ones already shown', async () => {
   expect(button('Show earlier messages')).toBeUndefined()
 })
 
+it('does not show the text of a stopped turn as the reply to the next message', async () => {
+  serveAgent({ provider: 'codex' })
+  let status = 'running'
+  let connections = 0
+  server.use(
+    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json({ id: 't', status })),
+    http.get(url('/boxes/b/agents/a/events'), async () => {
+      if (connections++) await delay('infinite')
+      const data = JSON.stringify({ kind: 'item/agentMessage/delta', data: { itemId: 'm', delta: 'Half a reply' } })
+      return new HttpResponse(
+        new ReadableStream({ start: (out) => out.enqueue(new TextEncoder().encode(`data: ${data}\n\n`)) }),
+      )
+    }),
+  )
+  await open(AGENT)
+  await sees('Half a reply')
+  status = 'cancelled'
+  await act(async () => void client.invalidateQueries())
+  await until(() => expect(button('Send')).toBeTruthy())
+  expect(page()).toContain('Half a reply')
+  await type('Message', 'Then add docs')
+  await click('Send')
+  await until(() => expect(connections).toBe(2))
+  expect(page()).toContain('Then add docs')
+  expect(page()).not.toContain('Half a reply')
+})
+
+it.each([
+  ['shows the stopped turn again', 'Half a reply', 'New text'],
+  ['shows the new reply that began all the same', 'New text', 'Half a reply'],
+])('%s when the next message could not be sent', async (_, shown, hidden) => {
+  serveAgent({ provider: 'codex' })
+  let turn = { id: 't', status: 'running' }
+  let connections = 0
+  const answer = Promise.withResolvers<void>()
+  server.use(
+    http.get(url('/boxes/b/agents/a/status'), () => HttpResponse.json(turn)),
+    http.get(url('/boxes/b/agents/a/events'), async () => {
+      const delta = connections++ ? 'New text' : 'Half a reply'
+      if (connections > 1 && delta === hidden) await delay('infinite')
+      const data = JSON.stringify({ kind: 'item/agentMessage/delta', data: { itemId: delta, delta } })
+      return new HttpResponse(
+        new ReadableStream({ start: (out) => out.enqueue(new TextEncoder().encode(`data: ${data}\n\n`)) }),
+      )
+    }),
+    http.post(url('/boxes/b/agents/a/turns'), async () => {
+      await answer.promise
+      return HttpResponse.json({}, { status: 503 })
+    }),
+  )
+  await open(AGENT)
+  await sees('Half a reply')
+  turn = { id: 't', status: 'cancelled' }
+  await act(async () => void client.invalidateQueries())
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Then add docs')
+  await click('Send')
+  await until(() => expect(connections).toBe(2))
+  expect(page()).not.toContain('Half a reply')
+  if (shown === 'New text') {
+    turn = { id: 't2', status: 'running' }
+    await sees(shown)
+  }
+  answer.resolve()
+  await until(() => expect(field('Message')).toBe('Then add docs'))
+  await sees(shown)
+  expect(page()).not.toContain(hidden)
+})
+
 it('gives a message back when it could not be sent', async () => {
   server.use(http.post(url('/boxes/:box/agents/:agent/turns'), () => HttpResponse.json({}, { status: 503 })))
   await open(OPENCODE)
@@ -813,6 +907,47 @@ it('gives a running agent the renewed sign-in', async () => {
   await act(() => delay(1200))
   await until(() => expect(asked).toEqual([['/agent-account', { provider: 'chatgpt' }]]))
 })
+
+it('shows what went wrong last, and still offers to give the Box the renewed sign-in', async () => {
+  serveAgent({ account: 'chatgpt' })
+  expireAccount()
+  let answer = () => new HttpResponse(null, { status: 409 })
+  server.use(
+    http.post(url('/boxes/b/agent-account'), () => new HttpResponse(null, { status: 503 })),
+    http.post(url('/boxes/b/agents/a/turns/t/interrupt'), () => answer()),
+  )
+  await open(AGENT)
+  await click('Sign in')
+  await sees('Connected.')
+  await act(() => delay(1200))
+  await sees('status code 503')
+  await click('Stop')
+  await sees('status code 409')
+  expect(button('Try again')).toBeUndefined()
+  answer = () => new HttpResponse(null, { status: 204 })
+  await click('Stop')
+  await sees('status code 503')
+  expect(button('Try again')).toBeTruthy()
+}, 10_000)
+
+it('offers to give the renewed sign-in to the Box again when that failed', async () => {
+  const asked = serveAgent({ account: 'chatgpt' })
+  expireAccount()
+  server.use(
+    http.post(url('/boxes/b/agent-account'), () => HttpResponse.json({}, { status: 503 }), {
+      once: true,
+    }),
+  )
+  await open(AGENT)
+  await click('Sign in')
+  await sees('Connected.')
+  await act(() => delay(1200))
+  await sees('Request failed')
+  expect(button('Sign in')).toBeUndefined()
+  await click('Try again')
+  await until(() => expect(asked).toEqual([['/agent-account', { provider: 'chatgpt' }]]))
+  await until(() => expect(page()).not.toContain('Request failed'))
+}, 10_000)
 
 it('asks for no sign-in when the server does not name the account, as for an agent of a teammate', async () => {
   serveAgent({})
@@ -900,6 +1035,19 @@ it('tests and removes an account, and says which are not available', async () =>
   await until(() => expect(button('Connect ChatGPT subscription')).toBeTruthy())
 })
 
+it('does not say that a new sign-in works because the last one did', async () => {
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Test ChatGPT subscription')
+  await sees('Works')
+  await click('Remove ChatGPT subscription')
+  await click('Remove')
+  await click('Connect ChatGPT subscription')
+  await sees('Connected.')
+  await act(() => delay(1200))
+  await until(() => expect(button('Test ChatGPT subscription')).toBeTruthy())
+  expect(page()).not.toContain('Works')
+})
+
 it('asks only for approval when the provider needs no code', async () => {
   server.use(
     http.get(url('/agent-accounts'), () =>
@@ -922,10 +1070,16 @@ it('says so when the server has no agent accounts', async () => {
   await until(() => expect(button('Try again')).toBeTruthy())
 })
 
+const inbound = (mode: string) => ({ data: { network: { inbound: { mode } } } })
+/** Something in the Box listens on port 8000. */
+const serveApp = () =>
+  server.use(
+    http.post(url('/boxes/:box/exec'), () => HttpResponse.json({ stdout: '   0: 00000000:1F40 00000000:0000 0A' })),
+  )
+
 it('says that turning on inbound access opens earlier links again', async () => {
-  const stdout = '   0: 00000000:1F40 00000000:0000 0A'
-  server.use(http.post(url('/boxes/:box/exec'), () => HttpResponse.json({ stdout })))
-  mocks.getBox.mockResolvedValue({ data: { network: { inbound: { mode: 'disabled' } } } })
+  serveApp()
+  mocks.getBox.mockResolvedValue(inbound('disabled'))
   await open(OPENCODE)
   await click('Preview')
   await sees('Public links made earlier for its other ports open again.')
@@ -933,25 +1087,129 @@ it('says that turning on inbound access opens earlier links again', async () => 
   expect(mocks.setBoxInboundMode).not.toHaveBeenCalled()
 })
 
-it('makes no public link before it knows whether that turns on inbound access', async () => {
-  const stdout = '   0: 00000000:1F40 00000000:0000 0A'
+it('asks first when inbound access was turned off since the page read it', async () => {
+  serveApp()
+  mocks.getBox.mockResolvedValue(inbound('enabled'))
+  await open(OPENCODE)
+  await click('Preview')
+  await sees('A link made in another browser may still be open.')
+  mocks.getBox.mockResolvedValue(inbound('disabled'))
+  await click('Make a public link')
+  await sees('This also turns on inbound access for the Box.')
+  expect(mocks.setBoxInboundMode).not.toHaveBeenCalled()
+  expect(mocks.prepareBoxTunnel).not.toHaveBeenCalled()
+  await click('Make a public link')
+  await until(() => expect(mocks.setBoxInboundMode).toHaveBeenCalledOnce())
+  await until(() => expect(mocks.prepareBoxTunnel).toHaveBeenCalledOnce())
+})
+
+it('does not show a remembered link while inbound access is off, but can still revoke it', async () => {
+  serveApp()
+  await open(OPENCODE)
+  await click('Preview')
+  await click('Make a public link')
+  await until(() => expect(document.querySelector('iframe')).toBeTruthy())
+  act(() => root.unmount())
+  mocks.getBox.mockResolvedValue(inbound('disabled'))
+  await open(OPENCODE)
+  await click('Preview')
+  await sees('This also turns on inbound access for the Box.')
+  expect(document.querySelector('iframe')).toBeNull()
+  expect(page()).not.toContain('Open in a new tab')
+  await click('Stop sharing')
+  await until(() => expect(mocks.revokeBoxTunnel).toHaveBeenCalledOnce())
+})
+
+it('makes or closes one public link at a time, so it remembers every link that is open', async () => {
+  const stdout = ['1F40', '0BB8'].map((port, i) => `   ${i}: 00000000:${port} 00000000:0000 0A`).join('\n')
   server.use(http.post(url('/boxes/:box/exec'), () => HttpResponse.json({ stdout })))
+  await open(OPENCODE)
+  await click('Preview')
+  await click('Port 8000')
+  const making = Promise.withResolvers<{ uri: string }>()
+  mocks.prepareBoxTunnel.mockReturnValueOnce(making.promise)
+  await click('Make a public link')
+  await until(() => expect(mocks.prepareBoxTunnel).toHaveBeenCalledOnce())
+  await click('Port 3000')
+  expect(button('Turn it off')?.matches(':disabled')).toBe(true)
+  making.resolve({ uri: 'https://8000-box.proxy.test/' })
+  await click('Port 8000')
+  await until(() => expect(button('Stop sharing')).toBeTruthy())
+
+  const closing = Promise.withResolvers<void>()
+  mocks.revokeBoxTunnel.mockReturnValueOnce(closing.promise)
+  await click('Stop sharing')
+  await click('Port 3000')
+  expect(button('Make a public link')?.matches(':disabled')).toBe(true)
+  closing.resolve()
+  await until(() => expect(button('Make a public link')?.matches(':disabled')).toBe(false))
+})
+
+it('can close a new public link while the settings of the Box are still being read', async () => {
+  serveApp()
+  mocks.getBox.mockResolvedValue(inbound('disabled'))
+  await open(OPENCODE)
+  await click('Preview')
+  await sees('This also turns on inbound access for the Box.')
+  const settings = Promise.withResolvers<unknown>()
+  mocks.prepareBoxTunnel.mockImplementationOnce(async () => {
+    mocks.getBox.mockReturnValue(settings.promise)
+    return { uri: 'https://8000-box.proxy.test/' }
+  })
+  await click('Make a public link')
+  await until(() => expect(button('Stop sharing')).toBeTruthy())
+  expect(button('Opening…')).toHaveProperty('disabled', true)
+  await click('Stop sharing')
+  await until(() => expect(mocks.revokeBoxTunnel).toHaveBeenCalledOnce())
+})
+
+it('does not say it is opening a link when inbound access is turned off later', async () => {
+  serveApp()
+  await open(OPENCODE)
+  await click('Preview')
+  await click('Make a public link')
+  await until(() => expect(button('Stop sharing')).toBeTruthy())
+  mocks.getBox.mockResolvedValue(inbound('disabled'))
+  await act(async () => void client.invalidateQueries())
+  await sees('This also turns on inbound access for the Box.')
+  mocks.getBox.mockReturnValue(new Promise(() => undefined))
+  await act(async () => void client.invalidateQueries())
+  expect(button('Opening…')).toBeFalsy()
+  expect(button('Make a public link')).toHaveProperty('disabled', false)
+})
+
+it('does not say that no link is open after a later one failed', async () => {
+  serveApp()
+  await open(OPENCODE)
+  await click('Preview')
+  await click('Turn it off')
+  await sees('No public link is open for this port.')
+  mocks.prepareBoxTunnel.mockRejectedValue(new Error('The port may be exposed'))
+  await click('Make a public link')
+  await sees('The port may be exposed')
+  expect(page()).not.toContain('No public link is open for this port.')
+  await click('Turn it off')
+  await sees('No public link is open for this port.')
+  expect(page()).not.toContain('The port may be exposed')
+})
+
+it('makes no public link before it knows whether that turns on inbound access', async () => {
+  serveApp()
   const settings = Promise.withResolvers<unknown>()
   mocks.getBox.mockReturnValue(settings.promise)
   await open(OPENCODE)
   await click('Preview')
-  await click('Make a public link')
+  await until(() => expect(button('Make a public link')).toHaveProperty('disabled', true))
+  await act(async () => button('Make a public link')?.click())
   expect(mocks.setBoxInboundMode).not.toHaveBeenCalled()
-  settings.resolve({ data: { network: { inbound: { mode: 'disabled' } } } })
+  settings.resolve(inbound('disabled'))
   await sees('This also turns on inbound access for the Box.')
   await click('Make a public link')
   await until(() => expect(mocks.setBoxInboundMode).toHaveBeenCalledOnce())
 })
 
 it('says that inbound access is on when only the public link could not be made', async () => {
-  const stdout = '   0: 00000000:1F40 00000000:0000 0A'
-  server.use(http.post(url('/boxes/:box/exec'), () => HttpResponse.json({ stdout })))
-  const inbound = (mode: string) => ({ data: { network: { inbound: { mode } } } })
+  serveApp()
   mocks.getBox.mockResolvedValue(inbound('disabled'))
   mocks.setBoxInboundMode.mockImplementationOnce(async () => void mocks.getBox.mockResolvedValue(inbound('enabled')))
   mocks.prepareBoxTunnel.mockRejectedValue(new Error('No tunnel for you'))
@@ -965,8 +1223,7 @@ it('says that inbound access is on when only the public link could not be made',
 })
 
 it('opens a public link only when asked, and remembers it so it can be closed', async () => {
-  const stdout = '   0: 00000000:1F40 00000000:0000 0A'
-  server.use(http.post(url('/boxes/:box/exec'), () => HttpResponse.json({ stdout })))
+  serveApp()
   await open(OPENCODE)
   await click('Preview')
   await sees('A link made in another browser may still be open.')

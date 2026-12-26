@@ -32,6 +32,13 @@ it('starts over with the next turn', () => {
   expect(texts('codex_1', codex('a', 'Old'), { kind: 'turn/started' }, codex('b', 'New'))).toEqual(['New'])
 })
 
+it('keeps the reply when a subagent starts', () => {
+  const start = (sessionID: string) => ({ kind: 'session.execution.started', data: { data: { sessionID } } })
+  const reply = openCode('delta', { delta: 'Hello' })
+  expect(texts('ses_1', start('ses_1'), reply, start('ses_child'))).toEqual(['Hello'])
+  expect(texts('ses_1', reply, start('ses_1'))).toEqual([])
+})
+
 it('leaves out the text of a subagent', () => {
   expect(texts('ses_1', openCode('delta', { sessionID: 'ses_child', delta: 'Hidden' }))).toEqual([])
 })

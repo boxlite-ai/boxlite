@@ -172,9 +172,10 @@ export function toMessages(pages: HistoryPage[], turn?: AgentTurn): ThreadMessag
   return shown
 }
 
-/** Adds the text still being written, until the saved messages have it. */
+/** Adds the text still being written, until a saved reply has it. One OpenCode run can answer several turns. */
 export function withLive(messages: ThreadMessageLike[], live: LiveText[]): ThreadMessageLike[] {
   const saved = messages
+    .filter(({ role }) => role === 'assistant')
     .flatMap(({ content }) => (typeof content === 'string' ? [] : content))
     .flatMap((part) => (part.type === 'text' ? [part.text] : []))
   const parts = live.flatMap(({ text }): Part[] => {

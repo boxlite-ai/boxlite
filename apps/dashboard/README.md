@@ -2499,7 +2499,9 @@ Codex threads over 64 MiB and OpenCode pages over 16 MiB are refused.
 
 - **Make a public link** turns on inbound access for the Box and creates a public tunnel. Anyone with the link can open the app.
 - Turning on inbound access also opens the Box's earlier public links again, so the page says so first.
+  It reads the setting again on each click, and asks once more if someone turned inbound access off meanwhile.
+- While inbound access is off, a remembered link is not shown, but **Stop sharing** still revokes it.
 - If only the link fails, inbound access stays on, and the page then shows it as on.
-- **Stop sharing** revokes the tunnel; inbound access stays on.
+- **Stop sharing** revokes the port's current tunnel, even one made elsewhere since; inbound access stays on.
 - The API cannot list tunnels, so each browser remembers the links it made.
 - **Turn it off** revokes the port's tunnel when it was made elsewhere, including a private one.

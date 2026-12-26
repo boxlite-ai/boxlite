@@ -102,9 +102,24 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
   const [sentAfter, setTurnBefore] = useState(isNew ? '' : undefined)
   /** Only the first connection after a message is open before its reply begins. */
   const opensBeforeReply = useRef(isNew)
-  const setSentAfter = (turnId: string | undefined) => {
-    opensBeforeReply.current = turnId !== undefined
-    setTurnBefore(turnId)
+  const [live, setLive] = useState(NOTHING_LIVE)
+  /** What a turn wrote before a message that failed. Codex does not save a stopped reply, so this can be its only copy. */
+  const [kept, setKept] = useState({ turn: '', texts: NOTHING_LIVE.texts })
+  const texts = live.texts.length || kept.turn !== current ? live.texts : kept.texts
+  /** Call before a message is sent to an agent that is not working. */
+  const expectReply = () => {
+    setKept({ turn: '', texts: [] })
+    opensBeforeReply.current = true
+    setTurnBefore(current)
+  }
+  /**
+   * Call when that message could not be sent, from the render that sent it: its text is the text of
+   * the turn before. The agent can have begun a reply all the same, and then that reply shows.
+   */
+  const expectNoReply = () => {
+    opensBeforeReply.current = false
+    setTurnBefore(undefined)
+    setKept({ turn: current, texts })
   }
   const listening = enabled && (active || sentAfter === current)
   const history = useInfiniteQuery({
@@ -120,9 +135,10 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
   useEffect(() => {
     if (enabled) void cache.invalidateQueries({ queryKey: [...key, 'history'] })
   }, [active, enabled, cache, key])
-  const [live, setLive] = useState(NOTHING_LIVE)
   useEffect(() => {
     if (!listening) return
+    // Text of the turn before must not look like the reply to a new message.
+    setLive(NOTHING_LIVE)
     const stop = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     let reading = false
@@ -168,5 +184,6 @@ export function useConversation(boxId: string, agentId: string, awake: boolean, 
       setTimeout(() => void cache.invalidateQueries({ queryKey: key }), 1500)
     }
   }, [api, boxId, agentId, listening, cache, key])
-  return { history, turn, live: live.texts, setSentAfter, refresh: () => cache.invalidateQueries({ queryKey: key }) }
+  const refresh = () => cache.invalidateQueries({ queryKey: key })
+  return { history, turn, live: texts, expectReply, expectNoReply, refresh }
 }
