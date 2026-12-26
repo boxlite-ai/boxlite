@@ -717,6 +717,10 @@ impl<'a> ShimSpawner<'a> {
         // without putting the full InstanceSpec back into /proc/<pid>/cmdline.
         cmd.env("BOXLITE_BOX_ID", self.box_id);
 
+        // Always-on startup timing instrumentation (benchmark branch): emit
+        // `[shim] T+…ms` milestones to shim.stderr for boot-phase breakdown.
+        cmd.env("BOXLITE_SHIM_TIMING", "1");
+
         // Pass debugging environment variables to subprocess
         if let Ok(rust_log) = std::env::var("RUST_LOG") {
             cmd.env("RUST_LOG", rust_log);
