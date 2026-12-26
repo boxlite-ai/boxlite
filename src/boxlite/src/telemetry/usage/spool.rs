@@ -1,7 +1,7 @@
 //! Flushed data waiting for an upload, shared by every process of one user.
 //! `pending/counts.json` is one JSON object of summed counts and daily activity.
 //! `pending/trace.jsonl` holds one Box event per line. Writers hold `spool.lock`
-//! for one flush. An uploader claims the directory with a rename.
+//! for one flush. An upload claims the directory with a rename.
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::{

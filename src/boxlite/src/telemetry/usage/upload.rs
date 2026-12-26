@@ -474,7 +474,7 @@ mod tests {
         let (url, received) = receiver(Some("204 No Content"));
         let settings = client(root, &url);
         flush(root, &settings, &[Sdk::Python]);
-        // An uploader that was killed after its claim.
+        // A process that was killed after its claim.
         Spool::new(root, &url).claim().unwrap();
         assert_eq!(spool_dirs(root), ["sending"]);
         run(root, &settings).unwrap();

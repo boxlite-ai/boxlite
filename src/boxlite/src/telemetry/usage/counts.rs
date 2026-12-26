@@ -36,7 +36,7 @@ pub(super) struct Context {
 }
 
 impl Context {
-    // Recheck flushed data in the uploader. Another version may have written it.
+    // Recheck flushed data at upload. Another version may have written it.
     pub(super) fn valid(&self) -> bool {
         let version = |s: &str| {
             let digits =

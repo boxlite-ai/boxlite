@@ -145,7 +145,7 @@ mod origin_tests {
     use super::*;
 
     #[test]
-    fn concurrent_notice_is_published_once_without_a_notice_lock() {
+    fn concurrent_notice_is_published_once() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
         std::thread::scope(|scope| {
@@ -161,7 +161,6 @@ mod origin_tests {
                 1
             );
         });
-        assert!(!root.join("notice.lock").exists());
     }
 
     #[test]

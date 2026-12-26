@@ -1,5 +1,5 @@
 //! The private per-user directory and its small immutable files. Only the
-//! flush thread, an uploader and the CLI touch it, never a recording call.
+//! flush thread and the CLI touch it, never a recording call.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
