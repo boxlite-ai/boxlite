@@ -848,6 +848,9 @@ boxlite inspect -l --format yaml
 **Synopsis:** `boxlite cp [OPTIONS] SRC DST`
 
 Copy files/folders between host and box. Exactly one of `SRC` or `DST` must be a `BOX:PATH` reference.
+A path that is absolute or starts with `.` is always a host path, so a host file name may contain
+`:`; spell a relative one `./name:with-colon`. A local box whose name starts with `.` cannot be
+addressed by `cp`, since its `BOX:PATH` reads as a host path.
 A directory `SRC` lands as `docker cp` lands it: it becomes a `DST` that does not exist, and
 lands under its own name in one that does. End `SRC` with `/.` to copy its contents either way.
 A file `SRC`, or a symlink copied without `--follow-symlinks`, becomes `DST`, or lands inside it

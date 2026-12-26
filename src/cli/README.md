@@ -828,6 +828,9 @@ Copy files or directories between host and box.
 - **SRC / DST:** host path or `BOX:PATH` (e.g. `mybox:/app/data`). A directory `SRC` lands as
   `docker cp` lands it: it becomes a `DST` that does not exist, and lands under its own name in
   one that does. End `SRC` with `/.` to copy its contents either way.
+  A path that is absolute or starts with `.` is always a host path, so a host file name may
+  contain `:` (`./report:v2.txt`). A local box whose name starts with `.` cannot be addressed by
+  `cp`, since its `BOX:PATH` reads as a host path.
 
 | Option | Description |
 |--------|-------------|
