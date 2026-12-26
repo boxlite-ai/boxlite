@@ -1,0 +1,317 @@
+// @vitest-environment jsdom
+/*
+ * Copyright (c) 2026 BoxLite AI
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import React, { act, createContext, useContext } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { BoxMetricsTab } from './BoxMetricsTab'
+import type { HistoryRow } from '@/hooks/boxMetricSeries'
+
+const mocks = vi.hoisted(() => ({
+  get: vi.fn(),
+  selectedOrganization: { id: 'org-1', name: 'Acme' } as { id: string; name: string } | null,
+}))
+
+vi.mock('@/hooks/useApi', () => ({
+  useApi: () => ({
+    axiosInstance: {
+      get: mocks.get,
+    },
+  }),
+}))
+
+vi.mock('@/hooks/useSelectedOrganization', () => ({
+  useSelectedOrganization: () => ({
+    selectedOrganization: mocks.selectedOrganization,
+  }),
+}))
+
+const ChartDataContext = createContext<Array<Record<string, unknown>>>([])
+
+vi.mock('@/components/ui/chart', () => ({
+  ChartContainer: ({ children }: { children?: React.ReactNode }) => <div data-testid="chart-container">{children}</div>,
+  ChartTooltip: ({
+    content,
+  }: {
+    content?: (props: {
+      active?: boolean
+      label?: unknown
+      payload?: Array<{ payload?: Record<string, unknown> }>
+    }) => React.ReactNode
+  }) => {
+    const data = useContext(ChartDataContext)
+    const first = data[0]
+    const last = data[data.length - 1]
+    if (!content) return null
+    return (
+      <div data-testid="chart-tooltip">
+        {content({ active: false, label: last?.timestamp, payload: [] })}
+        {first ? content({ active: true, label: first.timestamp, payload: [{ payload: first }] }) : null}
+        {last ? content({ active: true, label: last.timestamp, payload: [{ payload: last }] }) : null}
+        {last ? content({ active: true, label: 'not-a-date', payload: [{ payload: last }] }) : null}
+      </div>
+    )
+  },
+}))
+
+vi.mock('recharts', () => ({
+  AreaChart: ({ data = [], children }: { data?: Array<Record<string, unknown>>; children?: React.ReactNode }) => (
+    <ChartDataContext.Provider value={data}>
+      <div data-testid="area-chart">{children}</div>
+    </ChartDataContext.Provider>
+  ),
+  Area: ({ dataKey }: { dataKey?: string }) => <div data-testid={`area-${dataKey}`} />,
+  CartesianGrid: () => <div data-testid="cartesian-grid" />,
+  ReferenceLine: ({ y }: { y?: number }) => <div data-testid={`ref-line-${y}`} />,
+  XAxis: ({ tickFormatter }: { tickFormatter?: (v: string) => string }) => {
+    const data = useContext(ChartDataContext)
+    const formatted = [
+      ...data.map((pt) => (tickFormatter ? tickFormatter(String(pt.timestamp)) : String(pt.timestamp))),
+      tickFormatter ? tickFormatter('invalid-ts') : '',
+    ]
+    return <div data-testid="x-axis">{formatted.join('|')}</div>
+  },
+  YAxis: ({ tickFormatter }: { tickFormatter?: (v: number) => string }) => {
+    const samples = [0, 500, 2048, 2 * 1024 * 1024, 2 * 1024 * 1024 * 1024]
+    const formatted = tickFormatter ? samples.map((v) => tickFormatter(v)).join('|') : ''
+    return <div data-testid="y-axis">{formatted}</div>
+  },
+}))
+
+const GIB = 1024 * 1024 * 1024
+
+const SAMPLE_ROWS: HistoryRow[] = [
+  {
+    timestamp_ms: Date.parse('2026-12-23T10:00:00.000Z'),
+    cpu_percent: null,
+    peak_cpu_percent: null,
+    memory_bytes: null,
+    peak_memory_bytes: null,
+    memory_total_bytes: null,
+    disk_used_bytes: null,
+    disk_total_bytes: null,
+    rx_bytes_per_second: 3 * 1024 * 1024,
+    tx_bytes_per_second: 2048,
+  },
+  {
+    timestamp_ms: Date.parse('2026-12-23T10:05:00.000Z'),
+    cpu_percent: 82.4,
+    peak_cpu_percent: 96.5,
+    memory_bytes: Math.round(1.5 * GIB),
+    peak_memory_bytes: Math.round(1.7 * GIB),
+    memory_total_bytes: 2 * GIB,
+    disk_used_bytes: Math.round(12.5 * GIB),
+    disk_total_bytes: 20 * GIB,
+    rx_bytes_per_second: 3 * 1024 * 1024,
+    tx_bytes_per_second: 2 * GIB,
+  },
+  {
+    timestamp_ms: Date.parse('2026-12-23T10:10:00.000Z'),
+    cpu_percent: 100,
+    peak_cpu_percent: 100,
+    memory_bytes: Math.round(1.9 * GIB),
+    peak_memory_bytes: Math.round(1.95 * GIB),
+    memory_total_bytes: 2 * GIB,
+    disk_used_bytes: Math.round(16.5 * GIB),
+    disk_total_bytes: 20 * GIB,
+    rx_bytes_per_second: 2 * GIB,
+    tx_bytes_per_second: 256,
+  },
+]
+
+async function flush() {
+  await act(async () => {
+    await Promise.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  })
+}
+
+describe('BoxMetricsTab', () => {
+  let container: HTMLDivElement
+  let root: Root
+
+  beforeEach(() => {
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+    mocks.get.mockReset()
+    mocks.selectedOrganization = { id: 'org-1', name: 'Acme' }
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+  })
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount()
+    })
+    container.remove()
+    vi.useRealTimers()
+  })
+
+  function renderTab(boxId = 'box-1', compact = false) {
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, gcTime: 0 },
+      },
+    })
+    return act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <BoxMetricsTab boxId={boxId} compact={compact} />
+        </QueryClientProvider>,
+      )
+    })
+  }
+
+  it('shows loading skeletons while the history request is pending', async () => {
+    mocks.get.mockImplementation(() => new Promise(() => {}))
+    await renderTab()
+    expect(container.querySelectorAll('.grid > div').length).toBe(4)
+  })
+
+  it('shows error state and retries when clicking Retry', async () => {
+    mocks.get.mockRejectedValueOnce(new Error('network failure')).mockResolvedValueOnce({ data: SAMPLE_ROWS })
+    await renderTab()
+    await flush()
+
+    expect(container.textContent).toContain('Failed to load metrics')
+    const retryButton = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('Retry'))
+    expect(retryButton).toBeTruthy()
+    await act(async () => {
+      retryButton?.click()
+    })
+    await flush()
+
+    expect(mocks.get).toHaveBeenCalledTimes(2)
+    expect(container.textContent).toContain('CPU')
+  })
+
+  it('shows empty state when ClickHouse returns no samples', async () => {
+    mocks.get.mockResolvedValue({ data: [] })
+    await renderTab()
+    await flush()
+
+    expect(container.textContent).toContain('No metrics available')
+  })
+
+  it('does not fetch when no organization is selected', async () => {
+    mocks.selectedOrganization = null
+    mocks.get.mockResolvedValue({ data: SAMPLE_ROWS })
+    await renderTab()
+    await flush()
+
+    expect(mocks.get).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('No metrics available')
+  })
+
+  it('renders all 4 synced panels, switches presets, toggles GiB units, and refreshes', async () => {
+    mocks.get.mockResolvedValue({ data: SAMPLE_ROWS })
+    await renderTab('box/special')
+    await flush()
+
+    expect(mocks.get).toHaveBeenCalledWith(
+      '/box/box%2Fspecial/metrics/history',
+      expect.objectContaining({
+        headers: { 'X-BoxLite-Organization-ID': 'org-1' },
+        params: expect.objectContaining({ from: expect.any(Number), to: expect.any(Number) }),
+      }),
+    )
+
+    expect(container.textContent).toContain('Live · 30s samples')
+    expect(container.textContent).toContain('CPU')
+    expect(container.textContent).toContain('Memory')
+    expect(container.textContent).toContain('Network')
+    expect(container.textContent).toContain('Filesystem')
+    expect(container.textContent).toContain('100%')
+    expect(container.textContent).toContain('1.90 GiB / 2.00 GiB')
+    expect(container.textContent).toContain('16.5 GiB / 20.0 GiB')
+    expect(container.textContent).toContain('2.0 GB/s')
+    expect(container.textContent).toContain('256 B/s')
+    expect(container.querySelector('[data-testid="area-cpuPeak"]')).toBeNull()
+
+    // Switch to 24h preset -> 5m buckets + CPU Peak overlay
+    const findButton = (text: string) =>
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === text)
+    await act(async () => {
+      findButton('24h')?.click()
+    })
+    await flush()
+    expect(container.textContent).toContain('Live · 5m buckets')
+    expect(container.querySelector('[data-testid="area-cpuPeak"]')).toBeTruthy()
+    expect(container.textContent).toContain('CPU Peak')
+
+    // Switch to 7d preset -> 30m buckets + multi-day X axis
+    await act(async () => {
+      findButton('7d')?.click()
+    })
+    await flush()
+    expect(container.textContent).toContain('Live · 30m buckets')
+
+    // Switch through 15m and 6h presets and trigger manual refresh
+    await act(async () => {
+      findButton('15m')?.click()
+    })
+    await flush()
+    await act(async () => {
+      findButton('6h')?.click()
+    })
+    await flush()
+
+    const refreshButton = container.querySelector('button[aria-label="Refresh metrics"]') as HTMLButtonElement
+    expect(refreshButton).toBeTruthy()
+    await act(async () => {
+      refreshButton.click()
+    })
+    await flush()
+
+    // Toggle both Memory and Filesystem panels from % to GiB and back to %
+    const gibButtons = Array.from(container.querySelectorAll('button')).filter((b) => b.textContent?.trim() === 'GiB')
+    expect(gibButtons.length).toBe(2)
+    await act(async () => {
+      gibButtons[0].click()
+      gibButtons[1].click()
+    })
+    expect(container.querySelector('[data-testid="area-memUsedGiB"]')).toBeTruthy()
+    expect(container.querySelector('[data-testid="area-memTotalGiB"]')).toBeTruthy()
+    expect(container.querySelector('[data-testid="area-diskUsedGiB"]')).toBeTruthy()
+    expect(container.querySelector('[data-testid="area-diskTotalGiB"]')).toBeTruthy()
+
+    const pctButtons = Array.from(container.querySelectorAll('button')).filter((b) => b.textContent?.trim() === '%')
+    await act(async () => {
+      pctButtons[0].click()
+      pctButtons[1].click()
+    })
+    expect(container.querySelector('[data-testid="area-memPct"]')).toBeTruthy()
+    expect(container.querySelector('[data-testid="area-diskPct"]')).toBeTruthy()
+  })
+
+  it('switches single chart in compact inspector mode without scrolling', async () => {
+    mocks.get.mockImplementation(() => new Promise(() => {}))
+    await renderTab('box-compact-load', true)
+    expect(container.querySelector('.rounded-surface')).toBeTruthy()
+
+    mocks.get.mockResolvedValue({ data: SAMPLE_ROWS })
+    await renderTab('box-compact', true)
+    await flush()
+
+    const group = container.querySelector('[role="group"][aria-label="Metric chart"]')
+    expect(group).toBeTruthy()
+    expect(container.querySelector('[data-testid="area-cpu"]')).toBeTruthy()
+    expect(container.querySelector('[data-testid="area-memPct"]')).toBeNull()
+
+    const pick = (label: string) =>
+      Array.from(group?.querySelectorAll('button') ?? []).find((b) => b.textContent?.includes(label))
+
+    await act(async () => pick('Memory')?.click())
+    expect(container.querySelector('[data-testid="area-memPct"]')).toBeTruthy()
+
+    await act(async () => pick('Network')?.click())
+    expect(container.querySelector('[data-testid="area-rx"]')).toBeTruthy()
+
+    await act(async () => pick('Disk')?.click())
+    expect(container.querySelector('[data-testid="area-diskPct"]')).toBeTruthy()
+  })
+})

@@ -845,6 +845,7 @@ describe('Boxes page, empty account', () => {
     expect([...panel.querySelectorAll('button')].map((button) => button.textContent).filter(Boolean)).toEqual([
       'Terminal',
       'Overview',
+      'Metrics',
     ])
   })
 

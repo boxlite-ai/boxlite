@@ -13,7 +13,10 @@ const memory = 'boxlite.box.memory.utilization'
 
 function Metric({ label, series }: { label: string; series: MetricSeries }) {
   const gradient = useId()
-  const points = [...series.dataPoints].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
+  const points = series.dataPoints
+    .filter((p): p is { timestamp: string; value: number } => p.value != null)
+    .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))
+  if (!points.length) return null
   const last = points[points.length - 1]
   const start = Date.parse(last.timestamp) - 3600000
   const path = points
@@ -54,7 +57,7 @@ function Metric({ label, series }: { label: string; series: MetricSeries }) {
   )
 }
 
-export function BoxUsage({ box }: { box: Box }) {
+export function BoxUsage({ box, onOpenMetrics }: { box: Box; onOpenMetrics?: () => void }) {
   const running = box.state === BoxState.STARTED
   const metrics = useBoxMetrics(
     running ? box.id : undefined,
@@ -71,7 +74,11 @@ export function BoxUsage({ box }: { box: Box }) {
         <h3 className="text-body font-semibold">Usage</h3>
         <span className="text-meta text-muted-foreground">Last hour</span>
       </div>
-      <div className="box-metrics grid grid-cols-2 gap-5" data-chart="box-usage">
+      <div
+        className={`box-metrics grid grid-cols-2 gap-5${onOpenMetrics ? ' cursor-pointer' : ''}`}
+        data-chart="box-usage"
+        onClick={onOpenMetrics}
+      >
         <Metric label="CPU" series={cores} />
         <Metric label="Memory" series={ram} />
       </div>

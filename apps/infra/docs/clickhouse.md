@@ -153,24 +153,23 @@ Sources: [shared contract](../mdeploy/stack/clickhouse.ts), [schema renderer](..
 
 ## Box metric history contract
 
-Runners sample running Boxes every 30 seconds and write seven-day resource
-history to `otel.box_metric`. The live Box metrics endpoint still works
-without a history backend.
+Open **Metrics** on the Box details page to inspect the last hour or select
+a range up to seven days. The default range advances every 30 seconds.
+The live Box metrics endpoint still works without a history backend.
 
 ```text
 Runner (running Boxes every 30 s)
   → Collector /v1/metrics → API verifies Runner and resolves Box ownership
-  → otel.box_metric
+  → otel.box_metric ← organization-scoped API query ← Dashboard
 ```
 
 ClickHouse-enabled stacks set `BOX_METRICS_ENDPOINT` on the Runner to the
 trusted Collector base URL. For manual deployments apply the
-[schema](../clickhouse/box-metric.sql), configure the Collector writer and
-API ownership endpoint, then enable the Runner. The Collector needs
-`BOXLITE_API_URL` including the API prefix. Use TLS or an isolated, trusted
-network for the Collector. The Runner sends its bearer credential to this
-endpoint. Never point it at a customer exporter. Unset the variable to
-disable collection.
+[schema](../clickhouse/box-metric.sql), configure the API reader and Collector
+writer, then enable the Runner. The Collector needs `BOXLITE_API_URL` including
+the API prefix. Use TLS or an isolated, trusted network for the Collector.
+The Runner sends its bearer credential to this endpoint. Never point it at
+a customer exporter. Unset the variable to disable collection.
 
 Each round reads up to 16 Boxes concurrently. The Runner batches up to 128
 samples per OTLP/HTTP Protobuf request with no extra compression. It queues
@@ -185,6 +184,16 @@ organization, Box, UTC sample time, host CPU budget utilization, Guest memory
 used and total, Guest root disk used and total, and two cumulative network
 byte counters. The Runner writes unavailable readings as `0`. A live CPU query can shorten
 the next sample's window. Treat these measurements as monitoring data.
+
+The [history query](../../api/src/assets/box-metric-history.sql) excludes
+expired rows even before TTL merges. It collapses identical retries and
+derives rates before grouping. A 60-byte increase in host `network_bytes_sent`
+over 30 seconds means 2 bytes/s received by the Box. A missing counter,
+rollback or gap over 60 seconds breaks that direction's rate. A quick
+restart with higher counters can go undetected. Windows up to six hours
+return individual samples. Longer windows use five-minute buckets up to
+one day and 30-minute buckets beyond that. The API returns CPU and memory
+means and peaks, last known capacities and disk use, and mean network rates.
 
 ### Verification
 
