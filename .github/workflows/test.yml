@@ -71,6 +71,8 @@ on:
       - '.github/workflows/auth0-branding.yml'
       - '.github/workflows/dashboard-production.yml'
       - '.github/workflows/mdeploy-all.yml'
+      - '.github/workflows/perf-cloud.yml'
+      - 'apps/e2e/computesdk/**'
       - '.github/workflows/lint.yml'
       - '.pre-commit-config.yaml'
       - '.github/workflows/config.yml'
@@ -370,6 +372,7 @@ jobs:
               - '.github/workflows/test.yml'
             infra:
               - 'apps/infra/**/!(*.md)'
+              - 'apps/e2e/computesdk/**'
               - 'apps/dashboard/public/auth0/**'
               - 'apps/dashboard/{console-theme.json,src/index.css}'
               - '.github/**/!(*.md)'

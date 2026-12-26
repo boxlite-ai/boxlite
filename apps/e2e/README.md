@@ -667,7 +667,7 @@ organization through `/v1/me` and reads its stored permission names through
 | dev | `BOXLITE_DEV_API_KEY` | `p1` | Existing main suite and sweep; foreign identity for p2 boxes |
 | dev | `BOXLITE_DEV_P2_API_KEY` | `p2` | Owns identity and catalog boxes in a different organization from p1 |
 | dev | `BOXLITE_DEV_P2_READONLY_API_KEY` | `p2_readonly` | Reads p2's private previews; cannot manage their network |
-| prod | `BOXLITE_PROD_API_KEY` | `p1` | Smoke suite only |
+| prod | `BOXLITE_PROD_API_KEY` | `p1` | Smoke suite; also the [startup benchmark](#computesdk-startup-benchmark) |
 
 Both dev owner keys need `write:boxes` and `delete:boxes`; p2 also needs
 `read:images` and `delete:images` for catalog inspection and cleanup. The readonly key
@@ -992,6 +992,7 @@ apps/e2e/
 ├── fixture_setup.py         # Register snapshots / quota / profile (local stack only)
 ├── run.sh                   # bootstrap + fixture_setup + pytest
 ├── sweep.py                 # Reclaim boxes earlier runs stranded (cloud)
+├── computesdk/tti.mjs       # ComputeSDK's startup case for perf-cloud.yml, without its packages
 ├── two_sided.sh             # Validates that test catches bug + PR fixes it
 ├── pytest.ini
 ├── lib/
@@ -1062,6 +1063,63 @@ The existing profile helper checks HTTPS, organization membership and key permis
 before writing the test profiles. Stage runs the main suite, identity lane and
 isolated catalog lane, without dev's automatic sweep or
 shared-subdomain fixture. Production still runs the single-profile smoke suite.
+
+### ComputeSDK startup benchmark
+
+`.github/workflows/perf-cloud.yml` runs ComputeSDK's sandbox TTI case against `dev`,
+`stage` or `prod`. It creates 100 boxes at once and times each from the create request until
+`node -v` succeeds. The run fails unless all 100 succeed.
+
+```bash
+gh workflow run perf-cloud.yml --ref main -f stage=stage -f deployed_sha=<full-sha>
+```
+
+`stage` defaults to `dev`. `deployed_sha` is optional and only labels the report.
+
+The summary shows the ready count, median, p95, p99 and slowest box. The raw JSON is
+kept as an artifact.
+**Logs and results are public**, because this repository is public.
+
+`computesdk/tti.mjs` reproduces the
+[ComputeSDK case](https://github.com/computesdk/benchmarks/blob/f011b92f914a71e3c7b048484b92b164d6fcc434/benchmarks/sandbox/tti.bench.ts)
+with Node alone, so no third-party package runs with the stage's key. It keeps:
+
+- the box: `node:22-alpine`, 1 vCPU and 128 MiB
+- the timing: from the create request until `node -v` succeeds, without the delete
+- the limits: 120 seconds to create, 30 for the command and 15 to delete
+- the statistics: successful boxes only, with 5% dropped from each end
+
+If ComputeSDK changes its case, update the script and the commit linked here and in it by hand.
+
+Each run gets only the key and URL of its stage, under the names cloud E2E uses:
+
+| `stage` | Repository secret | Default API |
+| --- | --- | --- |
+| `dev` | `BOXLITE_DEV_API_KEY` | `api.dev.boxlite.ai` |
+| `stage` | `BOXLITE_STAGE_API_KEY` | `api.stage.boxlite.ai` |
+| `prod` | `BOXLITE_PROD_API_KEY` | `api.boxlite.ai` |
+
+A missing key stops the run before it creates a box. The key's organization must
+allow 100 more boxes. Runs queue with cloud E2E for the same stage.
+
+A `prod` run is a deliberate exception to the rule that prod gets one box at a time
+and no sweep. Its burst competes with customers for capacity.
+Prefer a prod key from an organization that holds only benchmark boxes, because the sweep
+deletes every box there whose name starts with `perf-cloud-`.
+
+Boxes are named `perf-cloud-<uuid>`. The workflow sweeps that prefix before each run,
+and afterwards until two passes in a row succeed, with four attempts at most.
+
+**A leftover box keeps running and may cost money**, because these boxes have no idle
+shutdown. The next run on that stage removes it.
+
+If the last step failed or the job was killed, do not wait for a next run. Check that no
+benchmark is active, then remove them by hand:
+
+```bash
+BOXLITE_E2E_API_URL=<selected-api-url> BOXLITE_E2E_API_KEY=<selected-api-key> \
+  python3 apps/e2e/sweep.py --name-prefix perf-cloud- --idle-minutes 1 --apply
+```
 
 ### Cross-Runner checkpoint restore
 

@@ -115,7 +115,8 @@
 # scoping it down to a short-lived, narrowly-permissioned key (CreateApiKeyDto takes
 # `permissions` and `expiresAt`) instead of the standing one remains the available follow-up
 # if that trade-off ever needs revisiting. The prod key is held to the same bargain, with a
-# smaller blast radius: only `-m smoke` ever runs with it.
+# smaller blast radius here: this workflow runs only `-m smoke` with it.
+# perf-cloud.yml also uses it, for a 100-box burst and a sweep of its own boxes.
 
 name: E2E cloud
 run-name: E2E cloud against ${{ inputs.stage || 'dev' }}${{ inputs.tag && format(' using {0}', inputs.tag) || '' }}

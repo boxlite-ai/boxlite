@@ -128,6 +128,7 @@ CONFIG                                  ci-config action ◀── lint, test, c
 | `deploy-infra.yml` | dispatch | — | Builds and deploys one commit to a stage. Retained legacy AWS path |
 | `deploy-release.yml` | dispatch | — | Deploys already-published artifacts for one `X.Y.Z`. Compiles nothing. Retained legacy AWS path |
 | `e2e-cloud.yml` | dispatch, `workflow_call` | yes | End-to-end against a deployed stage: main suite, identity and isolated catalog lanes on `dev`/`stage`, `-m smoke` on `prod`. Run by `deploy-infra` after it applies, or dispatched with a `stage` |
+| [`perf-cloud.yml`](perf-cloud.yml) | dispatch | — | [ComputeSDK's 100-box startup test](../../apps/e2e/README.md#computesdk-startup-benchmark) against `dev`, `stage` or `prod`. Queues with cloud E2E for the same stage. Logs and results are public |
 | [`auth0-branding.yml`](auth0-branding.yml) | main branding changes, dispatch, published main release | — | [Compares production Auth0 with main](../../apps/infra/docs/identity-and-mail.md#independent-branding-updates). Only changes need a dev browser preview and production approval. |
 | [`dashboard-production.yml`](dashboard-production.yml) | Production API deployment, daily, dispatch | yes | [Checks Console sign-in and reports live mobile and desktop measurements](#production-dashboard-checks). |
 | `mdeploy-all.yml` | dispatch, `workflow_call` | yes | Dev/stage accept SHA/PR and custom workflow branches. All stages import stable releases by digest. Prod requires main. |

@@ -1,0 +1,120 @@
+# Runs ComputeSDK's sandbox TTI case against a deployed stage: 100 boxes created
+# at once, each timed until `node -v` succeeds. See apps/e2e/README.md.
+#
+# A prod run is a deliberate exception to e2e-cloud.yml's rule of one box at a
+# time and no sweep there: it uses customer capacity for one short burst.
+#
+# Logs, summary and artifact are public, like every run in this repository.
+name: Perf cloud
+run-name: ComputeSDK TTI against ${{ inputs.stage }}${{ inputs.deployed_sha && format(' at {0}', inputs.deployed_sha) || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Stage to benchmark. Prod uses customer capacity.
+        required: true
+        default: dev
+        type: choice
+        options:
+          - dev
+          - stage
+          - prod
+      deployed_sha:
+        description: Full commit SHA deployed on that stage. Labels the report; not verified.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+# The group e2e-cloud.yml uses for the same stage. Both create boxes there, so
+# they wait for each other. `queue: max` keeps every waiting run.
+concurrency:
+  group: e2e-cloud-${{ inputs.stage }}
+  cancel-in-progress: false
+  queue: max
+
+env:
+  BOXES: '100'
+  STAGE: ${{ inputs.stage }}
+  API_URL: >-
+    ${{ (inputs.stage == 'dev' && (vars.BOXLITE_DEV_API_URL || 'https://api.dev.boxlite.ai'))
+        || (inputs.stage == 'stage' && (vars.BOXLITE_STAGE_API_URL || 'https://api.stage.boxlite.ai'))
+        || (inputs.stage == 'prod' && (vars.BOXLITE_PROD_API_URL || 'https://api.boxlite.ai')) }}
+
+jobs:
+  tti:
+    name: ComputeSDK TTI (${{ inputs.stage }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check the deployed commit label
+        env:
+          DEPLOYED_SHA: ${{ inputs.deployed_sha }}
+        run: |
+          [[ -z "$DEPLOYED_SHA" || "$DEPLOYED_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+            { echo '::error::deployed_sha must be a full lowercase commit SHA'; exit 1; }
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Probe API health
+        run: curl -fsS --retry 6 --retry-delay 5 --retry-all-errors --max-time 10 -o /dev/null "$API_URL/health"
+
+      # A killed job leaves its boxes for this step. One minute is safe because
+      # the concurrency group allows no other benchmark run.
+      - name: Remove boxes an earlier run left
+        env: &sweep-env
+          BOXLITE_E2E_API_URL: ${{ env.API_URL }}
+          # Only the selected stage's key reaches the run.
+          BOXLITE_E2E_API_KEY: &stage-key >-
+            ${{ (inputs.stage == 'dev' && secrets.BOXLITE_DEV_API_KEY)
+                || (inputs.stage == 'stage' && secrets.BOXLITE_STAGE_API_KEY)
+                || (inputs.stage == 'prod' && secrets.BOXLITE_PROD_API_KEY)
+                || '' }}
+        run: |
+          [[ -n "$BOXLITE_E2E_API_KEY" ]] ||
+            { echo "::error::Repository secret BOXLITE_${STAGE^^}_API_KEY is not set"; exit 1; }
+          python3 apps/e2e/sweep.py --name-prefix perf-cloud- --idle-minutes 1 --apply
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Run the TTI case
+        id: benchmark
+        env:
+          BOXLITE_API_URL: ${{ env.API_URL }}
+          BOXLITE_API_KEY: *stage-key
+          DEPLOYED_SHA: ${{ inputs.deployed_sha }}
+        run: node apps/e2e/computesdk/tti.mjs "$BOXES" "$RUNNER_TEMP/tti.json"
+
+      - name: Keep the raw result
+        if: always() && steps.benchmark.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: computesdk-tti-${{ inputs.stage }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tti.json
+          if-no-files-found: warn
+
+      # Boxes have no idle shutdown, so a leftover runs until something deletes it.
+      # Each wait lets the newest one pass the sweep's one-minute threshold. The
+      # second clean pass removes a box that was missing or too new in the first.
+      - name: Remove boxes this run left
+        if: always() && steps.benchmark.outcome != 'skipped'
+        env: *sweep-env
+        run: |
+          clean=0
+          for _ in 1 2 3 4; do
+            sleep 65
+            if python3 apps/e2e/sweep.py --name-prefix perf-cloud- --idle-minutes 1 --apply; then
+              clean=$((clean + 1))
+            else
+              clean=0
+            fi
+            [[ $clean -lt 2 ]] || exit 0
+          done
+          echo "::error::perf-cloud- boxes may still be running on $STAGE. Remove them by hand: see apps/e2e/README.md"
+          exit 1
