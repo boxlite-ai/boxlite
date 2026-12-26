@@ -1,4 +1,4 @@
-"""Install a read-only Mac command from one committed, scanned ops bundle."""
+"""Install a scoped Mac command from one committed, scanned ops bundle."""
 import json
 import os
 from pathlib import Path
@@ -24,7 +24,7 @@ import hashlib, json, os, sys
 from pathlib import Path
 os.umask(0o077)
 os.chdir({str(ROOT)!r})
-os.environ['PATH'] = {str(Path(sys.executable).parent)!r} + ':/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'
+os.environ['PATH'] = {str(Path(sys.executable).parent)!r} + ':/opt/homebrew/bin:/opt/homebrew/share/google-cloud-sdk/bin:/usr/local/bin:/usr/bin:/bin'
 try:
     data = (Path.home() / '.boxlite-cpctrl/operator.json').read_bytes()
     if hashlib.sha256(data).hexdigest() != {binding_hash!r}:
@@ -33,6 +33,8 @@ try:
     if os.environ.get('CP_ULTRA_PROJECT', project) != project:
         sys.exit('cpctrl: unexpected project')
     os.environ.update(CP_ULTRA_PROJECT=project, CP_OPS_SHA256={pin!r})
+    os.environ["CP_LOCAL_SCALER"] = {str(APPS / "target/debug/cp-scaler")!r}
+    os.environ["CP_LOCAL_SCALER_HASH"] = {bundle.sha256((APPS / "target/debug/cp-scaler").read_bytes()) if (APPS / "target/debug/cp-scaler").is_file() else ""!r}
     sys.argv[1:1] = ['run', '--local-ultra']
     exec(compile({loader!r}, 'cpctrl-loader', 'exec'))
 except Exception:
@@ -78,11 +80,12 @@ def install():
             or MARKER not in command.read_text().splitlines()[:2])):
         raise ValueError("refusing to overwrite another command")
     tool = dict(commit=manifest["commit"], sha256=pin, python=manifest["python"])
-    config = (json.dumps(mac.binding(email, tool), sort_keys=True) + "\n").encode()
+    mode = os.getenv("CP_LOCAL_MODE", "read-only")
+    config = (json.dumps(mac.binding(email, tool, mode), sort_keys=True) + "\n").encode()
     script = launcher(bundle.sha256(config), pin, files["src/apps/ci/ops_bundle.py"])
     write(path, config, 0o600)
     write(command, script.encode(), 0o700)
-    print("Installed read-only ultra command", manifest["commit"])
+    print("Installed ultra command", mode, manifest["commit"])
 
 
 if __name__ == "__main__":

@@ -2,9 +2,10 @@
 import pulumi
 import pulumi_gcp as gcp
 import pulumi_kubernetes as k8s
+from infra.isolation import ULTRA_MASTER
 from infra.shared import (
     cfg, cluster_provider, endpoint, member, namespace, options, prerequisite,
-    project, protected, publish, region, shared_project, workload_account,
+    project, protected, publish, retain, region, shared_project, workload_account,
 )
 
 net = prerequisite("network")
@@ -21,12 +22,12 @@ cluster = gcp.container.Cluster(
     "cluster", name=namespace, location=region, network=net["network_id"],
     subnetwork=net["subnet_id"], remove_default_node_pool=True, initial_node_count=1,
     private_cluster_config={"enable_private_nodes": True, "enable_private_endpoint": True,
-                            "master_ipv4_cidr_block": "172.16.1.0/28" if shared_project else "172.16.0.0/28"},
+                            "master_ipv4_cidr_block": ULTRA_MASTER if shared_project else "172.16.0.0/28"},
     node_config={"service_account": node_email},
     workload_identity_config={"workload_pool": f"{project}.svc.id.goog"},
     ip_allocation_policy={"cluster_secondary_range_name": "pods",
                           "services_secondary_range_name": "services"},
-    datapath_provider="ADVANCED_DATAPATH", deletion_protection=True, opts=protected)
+    datapath_provider="ADVANCED_DATAPATH", deletion_protection=retain, opts=protected)
 node_type = cfg.get("machineType") if shared_project else None
 pool = gcp.container.NodePool(
     "nodes", name=namespace, location=region, cluster=cluster.name,
@@ -38,7 +39,7 @@ pool = gcp.container.NodePool(
 credentials = {"endpoint": cluster.endpoint, "certificate": cluster.master_auth.cluster_ca_certificate}
 provider = cluster_provider(credentials)
 ns = k8s.core.v1.Namespace(namespace, metadata={"name": namespace},
-                          opts=pulumi.ResourceOptions(provider=provider, depends_on=[pool], protect=True))
+                          opts=pulumi.ResourceOptions(provider=provider, depends_on=[pool], protect=retain))
 scaler = "autoscaler-next"
 scoped = pulumi.ResourceOptions(provider=provider, depends_on=[ns])
 meta = {"name": scaler, "namespace": namespace}
@@ -56,7 +57,7 @@ k8s.rbac.v1.RoleBinding("scaler", metadata=meta,
                         opts=pulumi.ResourceOptions(provider=provider, depends_on=[role, accounts[scaler]]))
 k8s.coordination.v1.Lease("scaler", metadata=meta,
                           opts=pulumi.ResourceOptions(provider=provider, depends_on=[ns],
-                                                      ignore_changes=["spec"], protect=True))
+                                                      ignore_changes=["spec"], protect=retain))
 if not shared_project:
     member("api-db", "roles/alloydb.client", workload_account("api"))
     member("scaler-db", "roles/alloydb.client", workload_account(scaler))

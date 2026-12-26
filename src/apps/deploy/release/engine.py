@@ -117,11 +117,12 @@ def preflight(ctx):
                        and type(instances.get("limit")) in (float, int)
                        and math.isfinite(instances["usage"]) and math.isfinite(instances["limit"])
                        and 0 <= instances["usage"] <= instances["limit"] - 4)
-    for module in sorted(infra.DEPENDENCIES):
+    personal = ctx.audit()["entry"] == "mac-iam"
+    for module in (["nodes", "runner"] if personal else sorted(infra.DEPENDENCIES)):
         identity = f"ultra-{module}@{client.project}.iam.gserviceaccount.com"
         row = read("provider-" + module, f"https://iam.googleapis.com/v1/{root}/serviceAccounts/{identity}",
                    "email,disabled")
-        checks["provider-" + module] = bool(row and row.get("email") == identity and not row.get("disabled"))
+        checks[("workload-" if personal else "provider-") + module] = bool(row and row.get("email") == identity and not row.get("disabled"))
     missing = [k for k, ok in checks.items() if not ok]
     return dict(status="BLOCKED" if missing else "VERIFIED", project=client.project, region=client.region,
                 environment=client.env, checks=checks, missing=missing, denied=denied, instances=instances if checks["quota"] else None,

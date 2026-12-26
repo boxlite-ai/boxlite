@@ -7,6 +7,24 @@ ENV = "ultra"
 PROJECT = os.getenv("CP_ULTRA_PROJECT", "")
 DOMAIN = f"@{PROJECT}.iam.gserviceaccount.com"
 workstation = ContextVar("ultra_workstation", default=None)
+writer = ContextVar("ultra_writer", default=None)
+
+
+ULTRA_MASTER = "172.16.1.0/28"
+
+
+def personal():
+    if writer.get() is None:
+        return False
+    import hashlib
+    email = workstation.get()
+    if (not email or os.getenv("CLOUDSDK_CORE_ACCOUNT") != email
+            or "operator-" + hashlib.sha256(email.encode()).hexdigest() != writer.get()
+            or os.getenv("CP_ENVIRONMENT") != ENV or os.getenv("CP_REGION") != "us-east5"
+            or os.getenv("CP_OPS_ISOLATED") != "1"):
+        raise ValueError("unbound personal IAM identity")
+    require_project()
+    return True
 
 
 def namespace(env):
@@ -20,7 +38,7 @@ def require_project():
 
 def require_infra_identity():
     require_project()
-    if os.getenv("CP_INFRA_IDENTITY") != "ultra-infra" + DOMAIN:
+    if not personal() and os.getenv("CP_INFRA_IDENTITY") != "ultra-infra" + DOMAIN:
         raise ValueError("ultra infrastructure requires its dedicated identity")
 
 
@@ -100,7 +118,10 @@ def check_step(step):
             raise ValueError("foreign project in ultra plan")
         if kind == "pulumi:providers:gcp":
             identity = values.get("impersonateServiceAccount")
-            if identity != f"ultra-{module}{DOMAIN}":
+            if personal():
+                if identity or values.get("project") != PROJECT or values.get("region") != os.environ["CP_REGION"]:
+                    raise ValueError("unexpected personal provider")
+            elif identity != f"ultra-{module}{DOMAIN}":
                 raise ValueError("unexpected ultra provider identity")
         for field in ("name", "secretId", "clusterId", "instanceId"):
             name = values.get(field)

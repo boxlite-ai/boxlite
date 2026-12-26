@@ -1,5 +1,6 @@
 """Explicitly scoped Pulumi invocation. The release entry point owns the environment lock."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from graphlib import TopologicalSorter
 import hashlib
 import json
@@ -70,7 +71,11 @@ def cli(env, module, args):
     local = isolation.workstation.get() is not None
     if not local and env == isolation.ENV and args[:2] != ["stack", "output"]:
         isolation.require_infra_identity()
-    if local and (env != "ultra" or module != "network" or os.getenv("CP_REGION") != "us-east5" or
+    personal = isolation.personal()
+    if personal:
+        from release.lifecycle import check_backend
+        check_backend(env, module, args)
+    if local and not personal and (env != "ultra" or module != "network" or os.getenv("CP_REGION") != "us-east5" or
                   os.getenv("CLOUDSDK_CORE_ACCOUNT") != isolation.workstation.get() or
                   not os.environ.get("PULUMI_BACKEND_URL", "").startswith("file:///") or
                   not (args == ["stack", "init", "--no-select"] or args[:1] == ["preview"])):
@@ -82,9 +87,13 @@ def cli(env, module, args):
         command += ["--stack", stack]
     process = dict(os.environ, PYTHONPATH=str(ROOT.parent), PULUMI_EXPERIMENTAL="true")
     process.pop("PULUMI_ENABLE_STREAMING_JSON_PREVIEW", None)
+    process.pop("CP_PERSONAL_RUN", None)
+    if personal:
+        process["CP_PERSONAL_RUN"] = os.environ["CP_LOCAL_RUN"]
+
     result = subprocess.run(command, cwd=ROOT / module, check=True,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE if local else None,
-                            text=True, timeout=180 if local else 3600, env=process)
+                            text=True, timeout=180 if local and not personal else 3600, env=process)
     return result.stdout
 
 
@@ -348,7 +357,7 @@ def run(request: dict, manifest: dict, stacks: dict) -> dict:
             jobs = {}
             for key in ready:
                 args = dict(approved=approved["completed"][key], request_id=request["request_id"]) if approved else {}
-                jobs[executor.submit(execute, env, key, action, **args)] = key
+                jobs[executor.submit(copy_context().run, execute, env, key, action, **args)] = key
             for job in as_completed(jobs):
                 key = jobs[job]
                 try:

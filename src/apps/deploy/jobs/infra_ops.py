@@ -101,10 +101,15 @@ def preview(request, client):
 
 
 def _record(request):
-    root = Path(os.environ["CP_STATE_ROOT"])
+    if isolation.personal():
+        root = Path.home().resolve() / ".boxlite-cpctrl/ultra"
+        scope = "iam"
+    else:
+        root = Path(os.environ["CP_STATE_ROOT"])
+        scope = request["environment"]
     if not root.is_absolute() or not root.is_dir():
         raise ValueError("missing shared state volume")
-    directory = root / request["environment"] / state.identifier(request["release_id"])
+    directory = root / scope / state.identifier(request["release_id"])
     if directory.is_symlink():
         raise ValueError("invalid release directory")
     if not directory.is_dir():

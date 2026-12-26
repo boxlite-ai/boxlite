@@ -1,20 +1,20 @@
 import pulumi
 import pulumi_gcp as gcp
 import pulumi_random as random
-from infra.shared import cfg, env, namespace, prerequisite, protected, publish, region
+from infra.shared import cfg, env, namespace, prerequisite, protected, publish, retain, region
 
 network = prerequisite("network")
 # Only the bootstrap database administrator can retrieve this credential.
 # Runtime and migration roles receive their own credentials out of band.
 admin = random.RandomPassword("postgres", length=40, special=False,
-                              opts=pulumi.ResourceOptions(protect=True))
+                              opts=pulumi.ResourceOptions(protect=retain))
 secret = gcp.secretmanager.Secret("postgres", secret_id=f"{namespace}-postgres",
-                                  replication={"auto": {}}, deletion_protection=True,
+                                  replication={"auto": {}}, deletion_protection=retain,
                                   opts=protected)
 version = gcp.secretmanager.SecretVersion("postgres", secret=secret.id,
                                           secret_data=admin.result, opts=protected)
 cluster = gcp.alloydb.Cluster(
-    "cluster", cluster_id=namespace, location=region, deletion_protection=True,
+    "cluster", cluster_id=namespace, location=region, deletion_protection=retain,
     initial_user={"user": "postgres", "password": admin.result},
     network_config={"network": network["network_id"]},
     automated_backup_policy={

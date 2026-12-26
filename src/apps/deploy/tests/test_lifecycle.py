@@ -1,0 +1,218 @@
+"""Mac command to shared engine with injected GCP HTTP and Pulumi subprocesses."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from unittest import TestCase
+from unittest.mock import patch
+
+import test_workstation as fixture
+from test_cpctrl import Pool
+from infra import isolation, run
+from release import engine, mac_cloud
+
+
+class Lifecycle(TestCase):
+    invoke = fixture.Mac.invoke
+
+    def setUp(self):
+        fixture.Mac.setUp(self)
+        self.path.write_text(json.dumps(fixture.mac.binding(fixture.EMAIL, fixture.TOOL, "iam")))
+        os.environ["CP_OPS_ISOLATED"] = "1"
+        root = self.path.parent / "programs"
+        shutil.copytree(run.ROOT, root, ignore=shutil.ignore_patterns("tests", ".pulumi", "__pycache__"))
+        self.enterContext(patch.object(run, "ROOT", root))
+        self.enterContext(patch.object(subprocess, "run", side_effect=self.pulumi))
+        self.enterContext(patch.object(run, "read", side_effect=lambda *a: dict(
+            project=fixture.PROJECT, region=fixture.mac.REGION, cluster="ultra",
+            endpoint="127.0.0.1", certificate="test")))
+        self.enterContext(patch.object(shutil, "which", return_value="installed"))
+        os.environ.update(CP_RELEASE_BUCKET="ultra-mock-test", CP_CLICKHOUSE_IMAGE="example.invalid/db@sha256:"+"a"*64,
+                          CP_SYSTEM_IMAGE=f"projects/{fixture.PROJECT}/global/images/ultra-mock-linux",
+                          CP_DATA_IMAGE=f"projects/{fixture.PROJECT}/global/images/ultra-mock-data")
+        self.data, self.history, self.commands = {}, {}, []
+        self.foreign = self.ambiguous = self.bad_preview = self.deny = self.bad_delete = False
+        self.timeout = None
+        self.vpc = None
+        self.writes = []
+        self.volume = self.path.parent / "ultra/iam"
+
+    def google(self, url, token, *, method="GET", **kwargs):
+        if method == "POST":
+            return {"permissions": [] if self.deny else kwargs["body"]["permissions"]}
+        if "serviceAccounts/" in url:
+            return dict(email=url.split("/")[-1])
+        if "/images/" in url or "/storage/" in url:
+            return dict(id="sample", status="READY")
+        if url.endswith("/managedZones"):
+            return dict(managedZones=[dict(name="ultra", id="dns")] if self.vpc else [])
+        if "nextPageToken" in kwargs.get("fields", ""):
+            return {}
+        if url.endswith("/networks/ultra"):
+            return dict(id="vpc", description=self.vpc) if self.vpc else None
+        return dict(id="mock") if self.vpc or self.foreign else None
+
+    def pulumi(self, command, cwd, env, **kwargs):
+        module = cwd.name
+        self.assertEqual(env["CP_PERSONAL_RUN"], env["CP_LOCAL_RUN"])
+        self.assertTrue(env["PULUMI_BACKEND_URL"].startswith(self.volume.as_uri() + "/"))
+        self.assertNotIn("ephemeral", command)
+        self.assertIn("organization/cp-" + module + "/ultra", command)
+        op = command[1]
+        self.commands.append(op)
+        kind = "gcp:compute/network:Network"
+        urn = f"urn:pulumi:ultra::cp-{module}::{kind}::network"
+        resource = dict(urn=urn, type=kind, inputs=dict(project=fixture.PROJECT, name="ultra"))
+        output = {}
+        if op == "stack":
+            if command[2] == "init":
+                self.assertNotIn(module, self.data)
+                self.data[module] = []
+            elif command[2] == "export":
+                output = dict(deployment=dict(manifest={"version": "test"}, resources=self.data[module],
+                                              pending_operations=["busy"] if self.ambiguous else []))
+            elif command[2] == "history":
+                output = [self.history[module]]
+            else:
+                self.fail(command[2])
+        elif op == "preview":
+            output = dict(steps=[dict(urn=urn, op="create", newState=dict(resource, protect=self.bad_preview))],
+                          changeSummary={"create": 1})
+        elif op == "destroy" and "--preview-only" in command:
+            output = dict(steps=[dict(urn=urn, op="delete", oldState=dict(id="other" if self.bad_delete else module))])
+        elif op in ("destroy", "up"):
+            self.writes.append((op, module))
+            self.data[module] = [dict(resource, id=module)] if op == "up" else []
+            if module == "network":
+                self.vpc = "cpctrl/" + env["CP_LOCAL_RUN"] if op == "up" else None
+            self.history[module] = dict(kind="update" if op == "up" else "destroy",
+                                        result="succeeded", message=command[command.index("--message")+1])
+            if self.timeout == op:
+                raise subprocess.TimeoutExpired(command, 60)
+        else:
+            self.assertEqual(op, "refresh")
+            self.assertIn("--expect-no-changes", command)
+        return subprocess.CompletedProcess(command, 0, json.dumps(output))
+
+    def run_env(self, verb, *args, code=0):
+        actual, result = self.invoke("env", verb, "ultra", *args)
+        self.assertEqual(actual, code, result)
+        self.assertIsNone(isolation.writer.get())
+        self.assertNotIn("GOOGLE_OAUTH_ACCESS_TOKEN", os.environ)
+        return result
+
+    def test_preview_and_creation_order_then_reverse_cleanup(self):
+        self.assertFalse(self.run_env("preview")["executable"])
+        self.assertFalse(self.writes)
+        self.data.clear()  # disposable preview backend
+        self.assertEqual(self.run_env("status")["phase"], "absent")
+        order = self.run_env("create")["changed"]
+        self.assertEqual(set(order), set(run.DEPENDENCIES))
+        for module in order:
+            for dep in run.DEPENDENCIES[module]:
+                self.assertLess(order.index(dep), order.index(module))
+        self.assertEqual(self.run_env("create")["changed"], [])
+        self.assertEqual(self.run_env("status")["phase"], "ready")
+        self.assertEqual(self.run_env("destroy")["changed"], order[::-1])
+        self.assertEqual(self.run_env("destroy")["changed"], [])
+        self.assertEqual(len(self.writes), 2 * len(order))
+
+    def test_iam_operator_plan_and_write_once(self):
+        self.run_env("create", "--module", "gke")
+        pool = Pool()
+        pool.env, pool.region = "ultra", fixture.mac.REGION
+        def client(ctx, release_id):
+            pool.release_id = release_id
+            return pool
+        with patch.object(engine, "new_client", side_effect=client):
+            code, doc = self.invoke("plan", "runner", "reserve", "--count", "3", "--ttl", "30m")
+            self.assertEqual(code, 0, doc)
+            args = ("apply", doc["plan_id"], "--reason", "capacity", "--digest")
+            self.assertEqual(self.invoke(*args, "0"*64)[0], 3)
+            self.deny = True
+            self.assertEqual(self.invoke(*args, doc["digest"])[0], 3)
+            self.assertFalse(pool.writes)
+            self.deny = False
+            code, result = self.invoke(*args, doc["digest"])
+            self.assertEqual((code, result["status"]), (6, "ACCEPTED"))
+            self.run_env("destroy", code=3)
+            pool.data.update(instances=3, ready=3, inflight=0, compatible_inflight=0)
+            code, final = self.invoke("operation", "get", result["request_id"])
+            self.assertEqual((code, final["status"]), (0, "VERIFIED"))
+            self.assertEqual(self.invoke(*args, doc["digest"])[1]["digest"], doc["digest"])
+            self.assertEqual(len(pool.writes), 1)
+
+    def test_read_only_or_denied_or_preexisting(self):
+        self.deny = True
+        self.run_env("create", code=3)
+        self.deny, self.foreign = False, True
+        self.run_env("create", code=3)
+        self.run_env("destroy", code=3)
+        self.foreign = False
+        del os.environ["CP_RELEASE_BUCKET"]
+        self.run_env("create", code=3)
+        self.path.write_text(json.dumps(fixture.mac.binding(fixture.EMAIL, fixture.TOOL)))
+        self.run_env("destroy", code=3)
+        self.assertFalse(self.commands)
+
+    def test_timeout_requires_exact_history_before_reconciliation(self):
+        self.timeout = "up"
+        self.run_env("create", "--module", "network", code=5)
+        item = self.history["network"]
+        original, item["message"] = item["message"], "different"
+        self.run_env("create", "--module", "network", code=3)
+        item["message"] = original
+        self.assertEqual(self.run_env("create", "--module", "network")["changed"], [])
+        self.timeout = "destroy"
+        self.run_env("destroy", code=5)
+        self.assertEqual(self.run_env("destroy")["phase"], "absent")
+        self.assertEqual(self.writes, [("up", "network"), ("destroy", "network")])
+
+    def test_protected_preview_is_not_applied_and_empty_stack_can_be_retired(self):
+        self.bad_preview = True
+        self.run_env("create", "--module", "network", code=3)
+        self.run_env("destroy")
+        self.assertFalse(self.writes)
+
+    def test_refuse_changed_identity_pending_provider_and_foreign_delete(self):
+        self.run_env("create", "--module", "network")
+        self.ambiguous = True
+        self.run_env("destroy", code=3)
+        self.ambiguous = False
+        self.data["network"][0]["id"] = "other"
+        self.run_env("destroy", code=3)
+        self.data["network"][0]["id"] = "network"
+        self.bad_delete = True
+        self.run_env("destroy", code=3)
+        self.bad_delete = False
+        self.vpc = "other"
+        self.run_env("destroy", code=3)
+        self.assertEqual(self.writes, [("up", "network")])
+
+    def test_confirmed_partial_creation_can_only_be_cleaned_up(self):
+        self.timeout = "up"
+        self.run_env("create", "--module", "network", code=5)
+        self.history["network"]["result"] = "failed"
+        self.run_env("create", "--module", "network", code=3)
+        self.assertEqual(self.run_env("destroy")["changed"], ["network"])
+        self.assertEqual(self.writes, [("up", "network"), ("destroy", "network")])
+
+    def test_unbound_or_wrong_scope_never_calls_pulumi(self):
+        for key, value in (("CP_OPS_ISOLATED", "0"), ("CP_REGION", "foreign"),
+                           ("CP_ENVIRONMENT", "dev"), ("CP_ENVIRONMENT", "stage"),
+                           ("CP_ENVIRONMENT", "prod"), ("GOOGLE_APPLICATION_CREDENTIALS", "external")):
+            with patch.dict(os.environ, {key: value}):
+                self.run_env("create", "--module", "network", code=3)
+        self.assertFalse(self.commands)
+
+    def test_network_overlap_and_incomplete_pagination(self):
+        with patch.dict(os.environ, CP_REGION=fixture.mac.REGION):
+            cloud = mac_cloud.Cloud("token")
+            with patch.object(cloud, "pages", return_value=[{"zone": {"subnetworks": [
+                    {"ipCidrRange": "10.0.0.0/8"}]}}]):
+                with self.assertRaisesRegex(ValueError, "conflict"):
+                    cloud.ranges(110)
+            with patch("release.runner_clients.request", return_value=dict(nextPageToken="stuck")):
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    list(cloud.pages("/global/routes", "items"))

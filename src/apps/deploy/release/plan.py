@@ -15,7 +15,7 @@ PRINCIPAL = r"[a-zA-Z0-9][a-zA-Z0-9_.@+-]{0,127}"
 SECRET = re.compile(r"password|passwd|token|secret|authorization|credential|private.key|connection.string", re.I)
 PRIVATE = re.compile(r"(?i)://[^/\s]*@|bearer\s+|-----BEGIN |(?:token|password|secret|api[_-]?key)\s*[=:]"
                      r"|[\w.+-]+@[\w.-]+\.[a-z]{2,}|\b(?:gh[pousr]_|github_pat_|ya29\.|AIza|GOCSPX-)[\w.-]{10,}"
-                     r"|\beyJ[\w-]+\.[\w-]+\.[\w-]+")
+                     r"|\b(?:\d{1,3}\.){3}\d{1,3}\b|\beyJ[\w-]+\.[\w-]+\.[\w-]+")
 
 
 def sanitize(data):

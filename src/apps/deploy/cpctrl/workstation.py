@@ -50,11 +50,13 @@ def operator(email):
     return "operator-" + hashlib.sha256(email.encode()).hexdigest()
 
 
-def binding(email, tool):
-    return dict(operator=operator(email), project=isolation.PROJECT, region=REGION, tool=tool, mode="read-only")
+def binding(email, tool, mode="read-only"):
+    if mode not in ("read-only", "iam"):
+        raise ValueError("unknown local operator mode")
+    return dict(operator=operator(email), project=isolation.PROJECT, region=REGION, tool=tool, mode=mode)
 
 
-def verify_local(base, tool):
+def verify_local(base, tool, *, with_mode=False):
     path = base / "operator.json"
     if not path.exists():
         raise ValueError("no local operator binding")
@@ -62,9 +64,10 @@ def verify_local(base, tool):
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
         raise ValueError("unsafe local operator binding")
     email = account()
-    if state.read(path) != binding(email, tool):
+    data = state.read(path)
+    if data != binding(email, tool, data["mode"]):
         raise ValueError("local operator, project or tool changed")
-    return email
+    return (email, data["mode"]) if with_mode else email
 
 
 def check_host(environment, region):
@@ -104,9 +107,21 @@ class Workstation(plan.Context):
         tool = dict(commit=candidate.match(r"[a-f0-9]{40}", os.environ["CP_OPS_COMMIT"]),
                     sha256=candidate.match(candidate.HASH, os.environ["CP_OPS_SHA256"]),
                     python=os.environ["CP_OPS_PYTHON"])
-        email = verify_local(base, tool)
+        email, mode = verify_local(base, tool, with_mode=True)
         directory = private(base / "ultra")
         os.environ.update(**scope, CLOUDSDK_CORE_ACCOUNT=email, CP_PULUMI_ORG="organization")
+        if mode == "iam":
+            if os.getenv("CP_OPS_ISOLATED") != "1":
+                raise ValueError("verified launcher required")
+            writes = private(directory / "iam")
+            marker = writes / ".state-id"
+            if not marker.exists():
+                with marker.open("x") as file:
+                    file.write(str(uuid.uuid4()))
+            if marker.is_symlink():
+                raise ValueError("unexpected state link")
+            return Operator(writes, REGION, operator(email), str(uuid.uuid4()), None, tool, "20",
+                            state.identifier(marker.read_text().strip()))
         return cls(directory, REGION, operator(email), str(uuid.uuid4()), None, tool, "0", "read-only")
 
     def audit(self):
@@ -120,6 +135,36 @@ class Workstation(plan.Context):
 
     def approve(self, *args, **kwargs):
         raise ValueError("read-only local binding")
+
+
+class Operator(plan.Context):
+    """Personal IAM only. Managed hosts retain their signed-approval policy."""
+
+    def audit(self):
+        return dict(super().audit(), entry="mac-iam")
+
+    def scope(self, req):
+        from release.lifecycle import current
+        run_id = current(self)["id"]
+        if req["environment"] != "ultra" or req["component"] == "all":
+            raise ValueError("one ultra component required")
+        if req["component"] in state.INFRA and req["action"] == "apply":
+            raise ValueError("use env create for provisioning")
+        return dict(environment="ultra", project=isolation.PROJECT, region=REGION, tool=self.tool,
+                    role=plan.role(req["component"], req["action"]), mount=self.mount,
+                    account=self.actor, generation=run_id)
+
+    def approve(self, doc, checksum, phase, reason):
+        import time
+        from release.lifecycle import authorize
+        self.check_mount()
+        if (doc["created_by"]["actor"] != self.actor or plan.digest(doc) != checksum
+                or not reason.strip() or len(reason.encode()) > 512 or not reason.isprintable()
+                or plan.sanitize(reason) != reason or phase not in ("apply", "resume")
+                or (phase == "apply" and not doc["created"] <= time.time() < doc["expires"])):
+            raise ValueError("invalid local intent")
+        authorize(self, doc["request"]["component"])
+        return dict(approver=self.actor)
 
 
 def preview_network(ctx, client, req):

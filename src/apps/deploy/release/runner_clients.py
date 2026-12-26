@@ -44,11 +44,13 @@ def access_token():
 class Clients:
     def __init__(self, env, project, region, release_id):
         if env == "ultra":
+            from infra import isolation
             from release.candidate import ULTRA_PROJECT
             require(ULTRA_PROJECT and project == ULTRA_PROJECT and os.environ.get("CP_ENVIRONMENT") == env
-                    and os.environ.get("CP_RELEASE_IDENTITY", os.environ.get("CP_INFRA_IDENTITY"))
+                    and ((isolation.personal() and region == os.getenv("CP_REGION"))
+                         or os.environ.get("CP_RELEASE_IDENTITY", os.environ.get("CP_INFRA_IDENTITY"))
                     in {f"ultra-release@{project}.iam.gserviceaccount.com",
-                        f"ultra-infra@{project}.iam.gserviceaccount.com"},
+                        f"ultra-infra@{project}.iam.gserviceaccount.com"}),
                     "Unexpected ultra identity or project")
         self.env, self.project, self.region = env, project, region
         self.release_id = release_id
@@ -93,7 +95,18 @@ class Clients:
         return result
 
     def scaler(self, action, **fields):
-        args = ["cp-scaler", action, "--env", self.env, "--region", self.region]
+        from infra import isolation
+        command = "cp-scaler"
+        if isolation.personal():
+            from pathlib import Path
+            from release.candidate import digest
+            endpoint = urlsplit(os.environ["CP_SCALER_URL"])
+            require(endpoint.hostname in {"autoscaler.ultra.svc", "autoscaler.ultra.svc.cluster.local",
+                                          "autoscaler.ultra.internal", "localhost", "127.0.0.1"},
+                    "unexpected ultra scaler endpoint")
+            command = os.environ["CP_LOCAL_SCALER"]
+            require(digest(Path(command)) == os.environ["CP_LOCAL_SCALER_HASH"], "unverified scaler executable")
+        args = [command, action, "--env", self.env, "--region", self.region]
         for key, value in fields.items():
             args.extend(["--" + key.replace("_", "-"), str(value)])
         return json.loads(subprocess.check_output(args, timeout=65))

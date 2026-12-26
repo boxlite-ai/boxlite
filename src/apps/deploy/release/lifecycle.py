@@ -1,0 +1,359 @@
+"""Single-Mac ultra lifecycle. A generation never attaches to an existing stack."""
+from graphlib import TopologicalSorter
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import shutil
+import uuid
+
+from infra import isolation, run
+from release import state
+from release.mac_cloud import Cloud, verify_permissions
+from release.rollout import write_record
+
+
+def current(ctx):
+    ctx.check_mount()
+    record = state.read(ctx.directory / "environment.json")
+    if (record["project"] != isolation.PROJECT or record["region"] != ctx.region
+            or record["owner"] != ctx.actor or record["mount"] != ctx.mount
+            or record["environment"] != "ultra" or not set(record["stacks"]) <= run.DEPENDENCIES.keys()):
+        raise ValueError("foreign lifecycle state")
+    state.identifier(record["id"])
+    return record
+
+
+def check_backend(env, module, args):
+    generation = state.identifier(os.environ["CP_LOCAL_RUN"])
+    root = Path.home().resolve() / ".boxlite-cpctrl/ultra/iam" / generation / "state"
+    if (env != "ultra" or module not in run.DEPENDENCIES or root.resolve() != root
+            or os.getenv("PULUMI_BACKEND_URL") != root.as_uri() or not root.is_dir()
+            or os.environ.get("CP_PULUMI_ORG") != "organization"
+            or not args or args[0] not in ("stack", "preview", "up", "destroy", "refresh", "config")
+            or (args[0] == "config" and args != ["config", "--json"])
+            or (args[0] == "stack" and args[1] not in ("init", "output", "export", "history", "ls"))
+            or any(flag in args for flag in ("--target", "--replace", "--exclude-protected",
+                                              "--target-dependents", "--stack", "--remove"))):
+        raise ValueError("invalid local Pulumi operation or backend")
+
+
+def setup(ctx, record, fresh=False):
+    from cpctrl.workstation import private, ReadOnly
+    if not isolation.personal() or isolation.writer.get() != ctx.actor or run.ROOT.is_relative_to(Path.cwd()):
+        raise ValueError("verified personal launcher required")
+    directory = ctx.directory / record["id"]
+    if fresh:
+        directory.mkdir(mode=0o700)
+        (directory / "state").mkdir(mode=0o700)
+        write_record(directory / "key.json", dict(passphrase=secrets.token_hex(32)))
+    if not directory.is_dir() or not (directory / "state").is_dir():
+        raise ValueError("lifecycle backend missing")
+    base = private(directory)
+    backend = private(base / "state")
+    token = ReadOnly.token()
+    os.environ.update(PULUMI_BACKEND_URL=backend.as_uri(), CP_LOCAL_RUN=record["id"],
+                      PULUMI_CONFIG_PASSPHRASE=state.read(base / "key.json")["passphrase"],
+                      PULUMI_SKIP_UPDATE_CHECK="true", PULUMI_DISABLE_AUTOMATIC_PLUGIN_ACQUISITION="true",
+                      GOOGLE_OAUTH_ACCESS_TOKEN=token)
+    for module, entry in record["stacks"].items():
+        if "config" in entry:
+            (run.ROOT / module / "Pulumi.ultra.yaml").write_text(entry["config"])
+    return Cloud(token)
+
+
+def authorize(ctx, component):
+    record = current(ctx)
+    if (not isolation.personal() or isolation.writer.get() != ctx.actor
+            or record["id"] != os.getenv("CP_LOCAL_RUN") or record["phase"] != "ready"):
+        raise ValueError("environment changed")
+    key = "observability" if component == "clickhouse" else component
+    modules = [key] if key in run.DEPENDENCIES else []
+    if not modules and "gke" not in record["stacks"]:
+        raise ValueError("service operations require this generation's GKE cluster")
+    if modules and key not in record["stacks"]:
+        raise ValueError("component outside this generation")
+    verify_permissions(os.environ["GOOGLE_OAUTH_ACCESS_TOKEN"], modules)
+
+
+def connect(ctx):
+    record = current(ctx)
+    if record["phase"] != "ready":
+        raise ValueError("complete the environment operation first")
+    cloud = setup(ctx, record)
+    cloud.check_network(record["id"], record["network"])
+    # Never execute kubectl against the user's existing kubeconfig, even if
+    # a context with the expected name already exists on the laptop.
+    config = run.ROOT / "ultra.json"
+    os.environ["KUBECONFIG"] = str(config)
+    if "gke" in record["stacks"]:
+        gke = run.read("ultra", "gke")
+        name = "gke_{project}_{region}_{cluster}".format(**gke)
+        from ipaddress import ip_address
+        endpoint = ip_address(gke["endpoint"])
+        if not endpoint.is_private or not gke["certificate"]:
+            raise ValueError("expected a private GKE endpoint")
+        config.write_text(json.dumps({
+            "apiVersion": "v1", "kind": "Config", "current-context": name,
+            "clusters": [{"name": name, "cluster": {"server": f"https://{endpoint}",
+                          "certificate-authority-data": gke["certificate"]}}],
+            "contexts": [{"name": name, "context": {"cluster": name, "user": name}}],
+            "users": [{"name": name, "user": {"exec": {
+                "apiVersion": "client.authentication.k8s.io/v1beta1",
+                "command": "gke-gcloud-auth-plugin"}}}],
+        }))
+    for module, entry in record["stacks"].items():
+        if inventory(module) != entry["inventory"]:
+            raise ValueError("stack ownership changed")
+
+
+def cli(module, *args):
+    return run.cli("ultra", module, list(args))
+
+
+def inventory(module):
+    deployment = json.loads(cli(module, "stack", "export"))["deployment"]
+    if not deployment.get("manifest") or deployment.get("pending_operations"):
+        raise ValueError("unresolved provider operations")
+    found = {}
+    for resource in deployment.get("resources", []):
+        urn, kind = resource["urn"], resource["type"]
+        if (not urn.startswith(f"urn:pulumi:ultra::cp-{module}::") or resource.get("protect")
+                or resource.get("delete") or resource.get("retainOnDelete") or urn in found):
+            raise ValueError("unowned, protected or pending resource")
+        isolation.check_step(dict(urn=urn, newState=resource))
+        if kind != urn.split("::")[2].split("$")[-1]:
+            raise ValueError("resource type mismatch")
+        if kind in ("pulumi:pulumi:Stack", "pulumi:pulumi:StackReference"):
+            continue
+        if not resource.get("id") or resource.get("external"):
+            raise ValueError("unverified resource ID")
+        outputs = resource.get("outputs", {})
+        # Provider IDs can be reusable names. Bind immutable IDs where exposed.
+        found[urn] = [resource["id"], outputs.get("uid"), outputs.get("creationTimestamp"),
+                      outputs.get("createTime"), (outputs.get("metadata") or {}).get("uid")
+                      if kind.startswith("kubernetes:") else None]
+    return found
+
+
+def check_create(steps):
+    if not steps or not any(s["urn"].split("::")[2].startswith("gcp:") for s in steps):
+        raise ValueError("empty resource plan")
+    for step in steps:
+        kind = step["urn"].split("::")[2]
+        if step["op"] == "read" and kind == "pulumi:pulumi:StackReference":
+            continue
+        if (step["op"] != "create" or step.get("oldState") or step["newState"].get("protect")
+                or step["newState"].get("retainOnDelete")):
+            raise ValueError("only fresh unprotected resources may be created")
+
+
+def destroy_preview(module, expected):
+    if inventory(module) != expected:
+        raise ValueError("resource inventory changed")
+    cli(module, "refresh", "--preview-only", "--expect-no-changes")
+    preview = json.loads(cli(module, "destroy", "--preview-only", "--json"))
+    seen = set()
+    for step in preview["steps"]:
+        urn = step["urn"]
+        if not urn.startswith(f"urn:pulumi:ultra::cp-{module}::"):
+            raise ValueError("foreign stack deletion")
+        kind = urn.split("::")[2]
+        if kind in ("pulumi:pulumi:Stack", "pulumi:pulumi:StackReference"):
+            continue
+        if (step["op"] != "delete" or urn not in expected or urn in seen
+                or step["oldState"]["id"] != expected[urn][0]):
+            raise ValueError("unverified deletion")
+        seen.add(urn)
+    required = {urn for urn in expected if not urn.split("::")[2].startswith("pulumi:providers:")}
+    if not expected or not required <= seen or inventory(module) != expected:
+        raise ValueError("incomplete destruction preview")
+
+
+def reconcile(module, entry):
+    # Never repeat an interrupted provider call based on local intent alone.
+    history = json.loads(cli(module, "stack", "history", "--json", "--page-size", "1"))
+    if (not history or history[0].get("message") != "cpctrl/" + entry["request"]
+            or history[0]["kind"] != entry["operation"] or history[0]["result"] not in ("succeeded", "failed")):
+        raise ValueError("unknown Pulumi outcome, inspect original operation")
+    found = inventory(module)
+    if entry["operation"] == "destroy" and any(
+            entry["inventory"].get(k) != v for k, v in found.items()):
+        raise ValueError("unexpected remaining resources")
+    entry["inventory"] = found
+    if history[0]["result"] == "failed":
+        entry["phase"] = "partial" if found else "empty"
+    elif entry["operation"] == "destroy":
+        if found:
+            raise ValueError("incomplete removal")
+        entry["phase"] = "empty"
+    else:
+        if not found:
+            raise ValueError("missing provisioned resources")
+        run.read("ultra", module)
+        entry["phase"] = "ready"
+
+
+def manage(ctx, verb, modules=None):
+    with state.locked(ctx.directory) as fence:
+        if not isolation.personal() or (ctx.directory / "active.json").exists():
+            raise ValueError("release in progress or missing identity")
+        ctx.check_mount()
+        path = ctx.directory / "environment.json"
+        record = current(ctx) if path.exists() else None
+        if verb == "status":
+            phase = record["phase"] if record else "absent"
+            if phase == "absent":
+                from cpctrl.workstation import ReadOnly
+                if Cloud(ReadOnly.token()).inventory():
+                    raise ValueError("unowned ultra network resources")
+            elif phase == "ready":
+                connect(ctx)
+            return dict(status="VERIFIED" if phase in ("ready", "absent") else "UNKNOWN",
+                        phase=phase, modules={m: e["phase"] for m, e in record["stacks"].items()} if record else {})
+        if verb not in ("create", "destroy", "preview"):
+            raise ValueError("unsupported environment operation")
+        fresh = not record or record["phase"] == "absent"
+        if verb == "destroy" and fresh:
+            from cpctrl.workstation import ReadOnly
+            if Cloud(ReadOnly.token()).inventory():
+                raise ValueError("no local proof of ownership")
+            return dict(status="VERIFIED", phase="absent", changed=[])
+        if fresh:
+            record = dict(id=str(uuid.uuid4()), environment="ultra", project=isolation.PROJECT,
+                          region=ctx.region, owner=ctx.actor, mount=ctx.mount, stacks={}, phase="creating")
+        if verb == "preview":
+            if not fresh:
+                raise ValueError("fresh network preview requires an absent environment")
+            from cpctrl.workstation import ReadOnly
+            Cloud(ReadOnly.token()).ready({"network"}, True)
+            setup(ctx, record, fresh=True)
+            try:
+                cli("network", "stack", "init", "--no-select")
+                result = run.execute("ultra", "network", "preview", check=check_create)
+                return dict(status="PLANNED", executable=False, **result)
+            finally:
+                shutil.rmtree(ctx.directory / record["id"])
+        stacks = record["stacks"]
+        order = tuple(TopologicalSorter(run.DEPENDENCIES).static_order())
+        selected = set(stacks)
+        if verb == "create":
+            if record["phase"] == "destroying":
+                raise ValueError("finish previous destruction first")
+            requested = set(modules or [k for env, k in run.discover() if env == "ultra"])
+            for key in requested:
+                selected.update({key} | run.prerequisites(key))
+            # No backend or ticket is created if IAM or a prerequisite is missing.
+            from cpctrl.workstation import ReadOnly
+            Cloud(ReadOnly.token()).ready(selected - stacks.keys(), fresh)
+        cloud = setup(ctx, record, fresh)
+
+        def save():
+            fence()
+            ctx.check_mount()
+            write_record(path, record)
+
+        def observe(module, entry):
+            reconcile(module, entry)
+            if module == "network":
+                if entry["phase"] == "ready":
+                    record["network"] = cloud.check_network(record["id"], record.get("network"))
+                elif entry["phase"] == "partial":
+                    live = cloud.inventory()
+                    if (live and live.get("vpc", [None, None])[1] != "cpctrl/" + record["id"]
+                            or any(record.get("network", live).get(k) != v for k, v in live.items())):
+                        raise ValueError("partial network does not belong to this run")
+                    record["network"] = live
+            save()
+
+        for key, entry in stacks.items():
+            if entry["phase"] == "pending":
+                observe(key, entry)
+            if entry["phase"] == "initializing":
+                rows = json.loads(cli(key, "stack", "ls", "--json", "--fully-qualify-stack-names"))
+                if run.scope("ultra", key) not in {row["name"] for row in rows}:
+                    cli(key, "stack", "init", "--no-select")
+                if inventory(key):
+                    raise ValueError("unexpected nonempty stack")
+                entry["phase"] = "initialized"
+                save()
+            if entry["phase"] in ("ready", "partial") and inventory(key) != entry["inventory"]:
+                raise ValueError("unexpected stack drift")
+        if stacks.get("network", {}).get("phase") == "ready":
+            cloud.check_network(record["id"], record["network"])
+        if (stacks.get("network", {}).get("phase") == "partial"
+                and cloud.inventory() != record["network"]):
+            raise ValueError("partial network identity changed")
+        changed = []
+        if verb == "destroy":
+            verify_permissions(cloud.token, stacks)
+            record["phase"] = "destroying"
+            save()
+            for module in reversed(order):
+                entry = stacks.get(module)
+                if not entry or entry["phase"] == "empty":
+                    continue
+                if entry["phase"] == "initialized":
+                    if inventory(module):
+                        raise ValueError("unexpected resources before first apply")
+                    entry["phase"] = "empty"
+                    save()
+                    continue
+                destroy_preview(module, entry["inventory"])
+                if module == "network" and cloud.inventory() != record["network"]:
+                    raise ValueError("network changed during deletion preview")
+                entry.update(phase="pending", operation="destroy", request=str(uuid.uuid4()))
+                save()
+                try:
+                    cli(module, "destroy", "--yes", "--skip-preview", "--message", "cpctrl/" + entry["request"])
+                except (OSError, subprocess.SubprocessError):
+                    return dict(status="UNKNOWN", module=module, changed=changed)
+                observe(module, entry)
+                if entry["phase"] != "empty":
+                    return dict(status="FAILED", module=module, changed=changed)
+                changed.append(module)
+            if cloud.inventory():
+                raise ValueError("residual network resources")
+            record["phase"] = "absent"
+            save()
+        else:
+            record["phase"] = "creating"
+            save()
+            for module in order:
+                if module not in selected:
+                    continue
+                entry = stacks.get(module)
+                if entry and entry["phase"] == "ready":
+                    continue
+                if entry and entry["phase"] != "initialized":
+                    raise ValueError("interrupted update requires reconciliation and cleanup")
+                for dep in run.DEPENDENCIES[module]:
+                    run.read("ultra", dep)
+                if not entry:
+                    entry = stacks[module] = dict(phase="initializing", inventory={})
+                    save()
+                    cli(module, "stack", "init", "--no-select")
+                    config = run.ROOT / module / "Pulumi.ultra.yaml"
+                    if inventory(module):
+                        raise ValueError("unexpected nonempty stack")
+                    entry.update(phase="initialized", config=config.read_text())
+                    save()
+                request_id = str(uuid.uuid4())
+                def intent(steps):
+                    check_create(steps)
+                    if module == "network" and cloud.inventory():
+                        raise ValueError("network collision during preview")
+                    entry.update(phase="pending", operation="update", request=request_id)
+                    save()
+                try:
+                    run.execute("ultra", module, "apply", check=intent, request_id=request_id)
+                except run.UnconfirmedApply:
+                    return dict(status="UNKNOWN", module=module, changed=changed)
+                observe(module, entry)
+                if entry["phase"] != "ready":
+                    return dict(status="FAILED", module=module, changed=changed)
+                changed.append(module)
+            record["phase"] = "ready"
+            save()
+        return dict(status="VERIFIED", phase=record["phase"], changed=changed)

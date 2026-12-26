@@ -5,7 +5,7 @@ import pulumi
 import pulumi_gcp as gcp
 import pulumi_kubernetes as k8s
 import pulumi_random as random
-from infra.shared import cfg, cluster_provider, endpoint, env, namespace, prerequisite, protected, publish, region
+from infra.shared import cfg, cluster_provider, endpoint, env, namespace, prerequisite, protected, publish, retain, region
 
 net = prerequisite("network")
 cluster = prerequisite("gke")
@@ -27,7 +27,7 @@ schedule = gcp.compute.ResourcePolicy(
     }, opts=protected)
 gcp.compute.DiskResourcePolicyAttachment("telemetry", disk=disk.name,
                                          name=schedule.name, zone=zone, opts=protected)
-k = pulumi.ResourceOptions(provider=provider, protect=True)
+k = pulumi.ResourceOptions(provider=provider, protect=retain)
 pv = k8s.core.v1.PersistentVolume("telemetry", metadata={"name": f"{namespace}-telemetry"}, spec={
     "capacity": {"storage": f"{capacity}Gi"}, "accessModes": ["ReadWriteOnce"],
     "persistentVolumeReclaimPolicy": "Retain", "storageClassName": "",

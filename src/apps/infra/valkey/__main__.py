@@ -1,6 +1,6 @@
 import pulumi
 import pulumi_gcp as gcp
-from infra.shared import cfg, namespace, prerequisite, project, protected, publish, region, shared_project
+from infra.shared import cfg, namespace, prerequisite, project, protected, publish, retain, region, shared_project
 
 net = prerequisite("network")
 policy = gcp.networkconnectivity.ServiceConnectionPolicy(
@@ -9,7 +9,7 @@ policy = gcp.networkconnectivity.ServiceConnectionPolicy(
 cluster = gcp.memorystore.Instance(
     "valkey", instance_id=f"{namespace}-valkey", location=region, engine_version="VALKEY_7_2",
     shard_count=cfg.require_int("shards"), replica_count=cfg.require_int("replicas"),
-    node_type="STANDARD_SMALL", deletion_protection_enabled=True,
+    node_type="STANDARD_SMALL", deletion_protection_enabled=retain,
     desired_auto_created_endpoints=[{"network": net["network_id"], "project_id": project}],
     opts=pulumi.ResourceOptions.merge(protected, pulumi.ResourceOptions(depends_on=[policy])))
 

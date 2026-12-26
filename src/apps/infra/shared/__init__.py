@@ -21,12 +21,24 @@ if pulumi.get_stack() != env or pulumi.get_project() != f"cp-{module}" or region
 scope(env, module)
 if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project):
     raise ValueError("invalid GCP project")
-identity = f"{namespace}-{module}@{project}.iam.gserviceaccount.com"
+# Only the Mac lifecycle engine sets this in the isolated Pulumi subprocess.
+generation = os.environ.get("CP_PERSONAL_RUN")
+if generation:
+    from pathlib import Path
+    backend = (Path.home().resolve() / ".boxlite-cpctrl/ultra/iam" / generation / "state")
+    if (not shared_project or not re.fullmatch(r"[0-9a-f-]{36}", generation)
+            or os.environ.get("PULUMI_BACKEND_URL") != backend.as_uri()
+            or backend.resolve() != backend or not backend.is_dir()
+            or not os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN") or not os.getenv("CLOUDSDK_CORE_ACCOUNT")
+            or os.getenv("CP_INFRA_IDENTITY") or os.getenv("GITHUB_ACTIONS")):
+        raise ValueError("temporary resources require a private Mac backend")
+retain = not generation
+identity = None if generation else f"{namespace}-{module}@{project}.iam.gserviceaccount.com"
 provider = gcp.Provider(module, project=project, region=region,
                         impersonate_service_account=identity,
                         **({"default_labels": {"boxlite-stage": env}} if shared_project else {}))
 options = pulumi.ResourceOptions(provider=provider)
-protected = pulumi.ResourceOptions(provider=provider, protect=True)
+protected = pulumi.ResourceOptions(provider=provider, protect=retain)
 
 
 def prerequisite(key):
@@ -55,7 +67,7 @@ def cluster_provider(cluster):
             "users": [{"name": namespace, "user": {"exec": {
                 "apiVersion": "client.authentication.k8s.io/v1beta1",
                 "command": "gke-gcloud-auth-plugin",
-                "env": [{"name": "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT",
+                "env": [] if generation else [{"name": "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT",
                          "value": identity}]}}}],
         })
     return k8s.Provider("private-cluster", kubeconfig=pulumi.Output.all(

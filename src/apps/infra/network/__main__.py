@@ -1,12 +1,13 @@
 """Dedicated VPC and private DNS. No shared ingress or existing VPC adoption."""
 import pulumi_gcp as gcp
-from infra.shared import cfg, env, namespace, region, protected, options, publish
+from infra.shared import cfg, env, generation, namespace, region, protected, options, publish
 
 base = cfg.require_int("octet")
 cidr = f"10.{base}.0.0/16"
 pods = f"10.{base+1}.0.0/16"
 network = gcp.compute.Network("network", name=namespace,
-                              auto_create_subnetworks=False, routing_mode="REGIONAL", opts=protected)
+                              auto_create_subnetworks=False, routing_mode="REGIONAL", opts=protected,
+                              **({"description": f"cpctrl/{generation}"} if generation else {}))
 subnet = gcp.compute.Subnetwork("subnet", name=namespace, network=network.id,
                                region=region, ip_cidr_range=cidr, private_ip_google_access=True,
                                secondary_ip_ranges=[

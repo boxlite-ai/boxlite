@@ -30,6 +30,12 @@ def parser():
     command.add_argument("--region")
     command.add_argument("--output", choices=["json", "text"], default="text")
     commands = command.add_subparsers(dest="command", required=True)
+    lifecycle = commands.add_parser("env").add_subparsers(dest="verb", required=True)
+    for verb in ("create", "destroy", "status", "preview"):
+        env = lifecycle.add_parser(verb, allow_abbrev=False)
+        env.add_argument("environment", choices=["ultra"])
+        if verb == "create":
+            env.add_argument("--module", action="append", choices=sorted(state.INFRA - {"all"}))
     commands.add_parser("status")
     commands.add_parser("preflight", help="check the ultra project without changing resources")
     for name in ("health", "capabilities"):
@@ -131,12 +137,16 @@ def inspect_release(ctx, release_id):
 
 def invoke(args):
     if args.local_ultra:
-        from cpctrl.workstation import REGION, Workstation
+        from cpctrl.workstation import REGION, Operator, Workstation
         from infra import isolation
         args.env, args.region = args.env or "ultra", args.region or REGION
-        if args.command == "plan" and (args.component != "network" or args.action != "apply" or args.spec):
+        writable = Path.home() / ".boxlite-cpctrl/operator.json"
+        if writable.is_symlink():
+            raise ValueError("unsafe binding")
+        iam = writable.exists() and state.read(writable).get("mode") == "iam"
+        if not iam and args.command == "plan" and (args.component != "network" or args.action != "apply" or args.spec):
             raise ValueError("local binding only previews the ultra network")
-        if args.command not in ("preflight", "capabilities", "plan"):
+        if not iam and args.command not in ("preflight", "capabilities", "plan"):
             raise ValueError("local binding is read-only")
         with contextlib.ExitStack() as stack:
             before = os.environ.copy()
@@ -146,7 +156,20 @@ def invoke(args):
             stack.callback(restore)
             ctx = Workstation.open(args.env, args.region)
             stack.callback(isolation.workstation.reset, isolation.workstation.set(os.environ["CLOUDSDK_CORE_ACCOUNT"]))
+            if isinstance(ctx, Operator):
+                from release import lifecycle
+                stack.callback(isolation.writer.reset, isolation.writer.set(ctx.actor))
+                if args.command == "env":
+                    return lifecycle.manage(ctx, args.verb, getattr(args, "module", None))
+                if args.command not in ("preflight", "capabilities"):
+                    if args.command in ("apply", "resume") and not args.digest:
+                        raise ValueError("pinned plan digest required")
+                    lifecycle.connect(ctx)
+            elif iam:
+                raise ValueError("binding changed")
             return execute(args, ctx)
+    if args.command == "env":
+        raise ValueError("local IAM binding required")
     if not args.env or not args.region:
         raise ValueError("--env and --region required")
     return execute(args, plan.Context.load(args.env, args.region))
