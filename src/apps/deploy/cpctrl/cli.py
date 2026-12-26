@@ -31,7 +31,7 @@ def parser():
     command.add_argument("--output", choices=["json", "text"], default="text")
     commands = command.add_subparsers(dest="command", required=True)
     lifecycle = commands.add_parser("env").add_subparsers(dest="verb", required=True)
-    for verb in ("create", "destroy", "status", "preview"):
+    for verb in ("create", "destroy", "status", "preview", "recover"):
         env = lifecycle.add_parser(verb, allow_abbrev=False)
         env.add_argument("environment", choices=["ultra"])
         if verb == "destroy":

@@ -2,9 +2,9 @@
 import pulumi
 import pulumi_gcp as gcp
 import pulumi_kubernetes as k8s
-from infra.isolation import ULTRA_MASTER
+from infra.isolation import ULTRA_MASTER, authorized_networks
 from infra.shared import (
-    cfg, cluster_provider, endpoint, member, namespace, options, prerequisite,
+    cfg, cluster_provider, endpoint, generation, member, namespace, options, prerequisite,
     project, protected, publish, retain, region, shared_project, workload_account,
 )
 
@@ -23,6 +23,7 @@ cluster = gcp.container.Cluster(
     subnetwork=net["subnet_id"], remove_default_node_pool=True, initial_node_count=1,
     private_cluster_config={"enable_private_nodes": True, "enable_private_endpoint": True,
                             "master_ipv4_cidr_block": ULTRA_MASTER if shared_project else "172.16.0.0/28"},
+    **({"master_authorized_networks_config": net["cidr"].apply(lambda cidr: authorized_networks(cidr, generation))} if shared_project else {}),
     node_config={"service_account": node_email},
     workload_identity_config={"workload_pool": f"{project}.svc.id.goog"},
     ip_allocation_policy={"cluster_secondary_range_name": "pods",

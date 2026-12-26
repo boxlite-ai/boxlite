@@ -195,6 +195,27 @@ def reconcile(module, entry):
         entry["phase"] = "ready"
 
 
+def recover_failed_stack(record):
+    """Reopen only an empty, explicitly retired failed creation. Never apply here."""
+    stacks = record["stacks"]
+    if (record["phase"] != "destroying" or len(stacks) != 2
+            or stacks.get("network", {}).get("phase") != "ready"):
+        raise ValueError("expected one retired stack and its retained network")
+    module, = stacks.keys() - {"network"}
+    entry = stacks[module]
+    if entry["phase"] != "empty" or entry["inventory"] or inventory(module):
+        raise ValueError("retired stack is not empty")
+    history = json.loads(cli(module, "stack", "history", "--json", "--page-size", "2"))
+    if (len(history) != 2 or history[0]["message"] != "cpctrl/" + entry["request"]
+            or history[0]["kind"] != "destroy" or history[0]["result"] != "succeeded"
+            or history[1]["kind"] != "update" or history[1]["result"] != "failed"
+            or not history[1]["message"].startswith("cpctrl/")):
+        raise ValueError("no verified cleanup of failed creation")
+    state.identifier(history[1]["message"].removeprefix("cpctrl/"))
+    stacks[module] = dict(config=entry["config"], phase="initialized", inventory={})
+    record["phase"] = "creating"
+
+
 def manage(ctx, verb, modules=None, *, keep_network=False):
     if keep_network and verb != "destroy":
         raise ValueError("network retention only applies to destruction")
@@ -214,9 +235,11 @@ def manage(ctx, verb, modules=None, *, keep_network=False):
                 connect(ctx)
             return dict(status="VERIFIED" if phase in ("ready", "absent") else "UNKNOWN",
                         phase=phase, modules={m: e["phase"] for m, e in record["stacks"].items()} if record else {})
-        if verb not in ("create", "destroy", "preview"):
+        if verb not in ("create", "destroy", "preview", "recover") or (verb == "recover" and not record):
             raise ValueError("unsupported environment operation")
         fresh = not record or record["phase"] == "absent"
+        if verb == "recover" and fresh:
+            raise ValueError("no retained environment")
         if verb == "destroy" and fresh:
             from cpctrl.workstation import ReadOnly
             if Cloud(ReadOnly.token()).inventory():
@@ -293,7 +316,10 @@ def manage(ctx, verb, modules=None, *, keep_network=False):
                 and cloud.inventory() != record["network"]):
             raise ValueError("partial network identity changed")
         changed = []
-        if verb == "destroy":
+        if verb == "recover":
+            recover_failed_stack(record)
+            save()
+        elif verb == "destroy":
             if keep_network and stacks.get("network", {}).get("phase") != "ready":
                 raise ValueError("cannot retain an incomplete network")
             verify_permissions(cloud.token, stacks, cleanup=True)

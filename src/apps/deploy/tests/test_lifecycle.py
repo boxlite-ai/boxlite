@@ -76,6 +76,8 @@ class Lifecycle(TestCase):
                                               pending_operations=["busy"] if self.ambiguous else []))
             elif command[2] == "history":
                 output = [self.history[module]]
+                if command[command.index("--page-size")+1] == "2":
+                    output.append(self.previous)
             else:
                 self.fail(command[2])
         elif op == "preview":
@@ -133,6 +135,22 @@ class Lifecycle(TestCase):
         self.assertEqual(self.run_env("destroy")["changed"], ["network"])
         self.assertEqual(self.run_env("status")["phase"], "absent")
         self.assertEqual(len(self.writes), 6)
+
+    def test_recover_only_after_confirmed_failed_update_and_empty_stack(self):
+        self.run_env("recover", code=3)
+        self.run_env("create", "--module", "gke")
+        self.previous = self.history["gke"].copy()
+        self.run_env("recover", code=3)
+        self.run_env("destroy", "--keep-network")
+        self.run_env("recover", code=3)
+        self.previous["result"] = "failed"
+        self.ambiguous = True
+        self.run_env("recover", code=3)
+        self.ambiguous = False
+        self.assertEqual(self.run_env("recover")["changed"], [])
+        self.assertEqual(self.writes, [("up", "network"), ("up", "gke"), ("destroy", "gke")])
+        self.assertEqual(self.run_env("create", "--module", "gke")["changed"], ["gke"])
+        self.assertEqual(self.run_env("destroy")["changed"], ["gke", "network"])
 
     def test_kubernetes_tunnel_accepts_only_loopback_high_ports(self):
         with patch.dict(os.environ, CP_ULTRA_KUBE_PROXY_PORT="12456"):

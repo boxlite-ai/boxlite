@@ -27,6 +27,17 @@ def personal():
     return True
 
 
+def authorized_networks(cidr, generation):
+    from ipaddress import IPv4Address, IPv4Network
+    if generation:
+        host = IPv4Address(os.environ["CP_ULTRA_MANAGEMENT_IP"])
+        if not host.is_private or host not in IPv4Network(cidr):
+            raise ValueError("expected the private management host in the ultra subnet")
+        cidr = f"{host}/32"
+    return {"cidr_blocks": [{"cidr_block": cidr, "display_name": "ultra-admin"}],
+            "gcp_public_cidrs_access_enabled": False, "private_endpoint_enforcement_enabled": True}
+
+
 def private_proxy():
     """Optional loopback SSH tunnel for the private Kubernetes API only."""
     port = os.getenv("CP_ULTRA_KUBE_PROXY_PORT")

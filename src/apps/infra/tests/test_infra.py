@@ -7,7 +7,7 @@ import sys
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
-from infra import run
+from infra import isolation, run
 
 ENV = {"CP_ENVIRONMENT": "dev", "CP_REGION": "us-east5", "CP_GCP_PROJECT": "example-next", "CP_PULUMI_ORG": "test",
        "CP_RELEASE_BUCKET": "test-next", "CP_BILLING_ACCOUNT": "limited",
@@ -51,6 +51,15 @@ def request(module="all", **options):
 
 @patch.dict(os.environ, ENV)
 class Infra(TestCase):
+    def test_private_control_plane_only_accepts_management_host(self):
+        with patch.dict(os.environ, CP_ULTRA_MANAGEMENT_IP="10.110.0.5"):
+            config = isolation.authorized_networks("10.110.0.0/16", "generation")
+            self.assertFalse(config["gcp_public_cidrs_access_enabled"])
+            self.assertTrue(config["private_endpoint_enforcement_enabled"])
+            self.assertEqual(config["cidr_blocks"][0]["cidr_block"], "10.110.0.5/32")
+            with self.assertRaises(ValueError):
+                isolation.authorized_networks("10.111.0.0/16", "generation")
+
     def test_declared_stacks_have_scoped_resources(self):
         for env, module in run.discover():
             with self.subTest(env=env, module=module), patch.dict(os.environ, environment(env)):
@@ -95,6 +104,14 @@ class Infra(TestCase):
             self.assertEqual(gcp.compute.Network.call_args.kwargs["name"], prefix)
             self.assertEqual(gcp.compute.Subnetwork.call_args_list[0].kwargs["name"], prefix)
         if module == "gke":
+            cluster = gcp.container.Cluster.call_args.kwargs
+            if env == "ultra":
+                self.assertIn("master_authorized_networks_config", cluster)
+                authorize = cluster["master_authorized_networks_config"]
+                self.assertTrue(cluster["private_cluster_config"]["enable_private_endpoint"])
+                self.assertIsNotNone(authorize)
+            else:
+                self.assertNotIn("master_authorized_networks_config", cluster)
             lease = k.coordination.v1.Lease.call_args.kwargs
             self.assertNotIn("spec", lease)
             self.assertEqual(lease["metadata"], {"name": "autoscaler-next", "namespace": prefix})
