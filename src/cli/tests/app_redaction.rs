@@ -42,6 +42,7 @@ async fn command(url: &str, args: &[&str]) -> std::process::Output {
     let dir = tempfile::tempdir().unwrap();
     tokio::process::Command::new(assert_cmd::cargo::cargo_bin!("boxlite"))
         .env_clear()
+        .env("BOXLITE_TELEMETRY", "off")
         .env("HOME", dir.path())
         .env("BOXLITE_API_KEY", "test-key")
         .current_dir(dir.path())

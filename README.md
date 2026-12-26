@@ -37,6 +37,16 @@ A **Box** is a hardware-isolated micro-VM that runs any OCI image — and it per
 
 One engine. Embed it, run it, deploy it, distribute it.
 
+**Usage reporting is on by default across local and remote clients.**
+Set `BOXLITE_TELEMETRY=off` before use to opt out. The service receives
+a persistent user UUID, counts and sampled Box operations.
+Daily activity includes client OS, architecture, the system time zone
+when available and a flag when BoxLite detects WSL2.
+
+The default receiver at `telemetry.boxlite.ai` can retain the full exit
+IP and city-level location without automatic expiry.
+[Reporting controls and fields](docs/concepts/telemetry.md).
+
 ### 1 · Embed it — a library in your app
 
 Import BoxLite and give your agent an isolated VM to run code — no daemon, no binary. *(Python 3.10+)*

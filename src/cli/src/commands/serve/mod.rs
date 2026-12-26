@@ -2214,7 +2214,10 @@ pub async fn execute(args: ServeArgs, global: &GlobalFlags) -> anyhow::Result<()
     // turn it into a proxy merely because a credential profile or REST URL is
     // present in the environment.
     let options = global.resolve_runtime_options()?;
-    let runtime = global.create_runtime_with_options(options)?;
+    let runtime = global
+        .runtime_builder(options)
+        .with_sdk(boxlite::telemetry::Sdk::Serve)
+        .build()?;
 
     let state = Arc::new(AppState {
         runtime,

@@ -18,6 +18,7 @@ use tempfile::TempDir;
 fn cli(dir: &TempDir, url: Option<&str>, args: &[&str]) -> Command {
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("boxlite"));
     cmd.env_clear()
+        .env("BOXLITE_TELEMETRY", "off")
         .env("HOME", dir.path())
         .current_dir(dir.path());
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {

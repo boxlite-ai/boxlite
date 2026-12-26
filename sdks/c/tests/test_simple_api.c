@@ -215,6 +215,7 @@ void test_simple_auto_cleanup() {
 }
 
 int main() {
+  setenv("BOXLITE_TELEMETRY", "off", 1);
   printf("═══════════════════════════════════════\n");
   printf("  BoxLite C SDK - Simple API Tests\n");
   printf("═══════════════════════════════════════\n");

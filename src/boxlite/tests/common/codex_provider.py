@@ -22,13 +22,16 @@ class Provider(BaseHTTPRequestHandler):
         if self.path != "/v1/responses" or self.headers.get("Authorization") != "Bearer synthetic":
             self.send_error(400)
             return
+        request = json.loads(body)
+        latest = json.dumps(request["input"][-1])
+        if "refuse-turn" in latest:
+            self.send_error(400)
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         response = {"id": "resp_" + uuid4().hex, "status": "in_progress", "output": []}
         self.emit("response.created", response=response)
-        request = json.loads(body)
-        latest = json.dumps(request["input"][-1])
         for prompt, command in COMMANDS.items():
             if prompt in latest:
                 self.call_shell(request, response, command)

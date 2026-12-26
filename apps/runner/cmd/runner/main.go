@@ -118,6 +118,12 @@ func run() int {
 
 	logger.Info("BoxLite runtime initialized")
 
+	// Repair mount-record state a killed runner left behind, before anything
+	// can dispatch a Box: with no create in flight, a record naming no local
+	// Box is provably stale, and it would otherwise wedge orphan reclaim
+	// forever. See blclient.(*Client).RecoverVolumeMounts.
+	boxliteClient.RecoverVolumeMounts(ctx)
+
 	observeSSHInventory, stopSSHUsage := startSSHUsage(ctx, cfg, boxliteClient, logger)
 	defer stopSSHUsage()
 

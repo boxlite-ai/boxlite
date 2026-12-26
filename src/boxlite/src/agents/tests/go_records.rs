@@ -260,6 +260,20 @@ fn go_json_fixture_matches_core_records() {
     );
     let items = AgentItemPage {
         items: vec![call, message],
+        turns: vec![
+            AgentTurnSummary {
+                id: "next".into(),
+                status: AgentTurnStatus::Queued,
+                text: Some("then this".into()),
+                error: None,
+            },
+            AgentTurnSummary {
+                id: "turn".into(),
+                status: AgentTurnStatus::Failed,
+                text: None,
+                error: Some("quota".into()),
+            },
+        ],
         next_page_token: Some("next".into()),
     };
     let agents = AgentPage {

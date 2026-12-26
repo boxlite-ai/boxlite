@@ -64,7 +64,13 @@ where
 // ============================================================================
 
 #[derive(Parser, Debug)]
-#[command(name = "boxlite", author, version, about = "BoxLite CLI")]
+#[command(
+    name = "boxlite",
+    author,
+    version,
+    about = "BoxLite CLI",
+    after_help = "Usage reporting is on by default. Set BOXLITE_TELEMETRY=off or DO_NOT_TRACK=1 to opt out."
+)]
 pub struct Cli {
     #[command(flatten, next_help_heading = "Global options")]
     pub global: GlobalFlags,
@@ -308,6 +314,27 @@ const VOLUME_SCOPES: &[CommandScope] = &[
     },
 ];
 const COMMAND_SCOPES: &[CommandScope] = &[
+    CommandScope {
+        name: "secret",
+        globals: VOLUME_GLOBALS,
+        children: &[
+            CommandScope {
+                name: "create",
+                globals: VOLUME_GLOBALS,
+                children: &[],
+            },
+            CommandScope {
+                name: "ls",
+                globals: VOLUME_GLOBALS,
+                children: &[],
+            },
+            CommandScope {
+                name: "rm",
+                globals: VOLUME_GLOBALS,
+                children: &[],
+            },
+        ],
+    },
     CommandScope {
         name: "api",
         globals: VOLUME_GLOBALS,
@@ -570,16 +597,31 @@ pub fn parse() -> Cli {
     let args: Vec<_> = std::env::args_os().collect();
     try_parse_from(&args).unwrap_or_else(|error| {
         if error.use_stderr()
-            && command()
-                .ignore_errors(true)
-                .try_get_matches_from(&args)
-                .is_ok_and(|m| m.subcommand_name() == Some("app"))
+            && let Ok(matches) = command().ignore_errors(true).try_get_matches_from(&args)
         {
-            crate::commands::app::report_usage(
-                &error.to_string(),
-                args.iter().any(|arg| arg == "--json"),
-            );
-            std::process::exit(1);
+            match (matches.subcommand_name(), error.kind()) {
+                (Some("app"), _) => {
+                    crate::commands::app::report_usage(
+                        &error.to_string(),
+                        args.iter().any(|arg| arg == "--json"),
+                    );
+                    std::process::exit(1);
+                }
+                // Clap quotes unexpected positional and option values.
+                (
+                    Some("secret"),
+                    ErrorKind::UnknownArgument
+                    | ErrorKind::InvalidSubcommand
+                    | ErrorKind::TooManyValues,
+                ) => {
+                    eprintln!(
+                        "Unexpected secret argument. Pipe values on stdin or use --from-env VAR. \
+                         See boxlite secret --help."
+                    );
+                    std::process::exit(2);
+                }
+                _ => {}
+            }
         }
         error.exit()
     })
@@ -904,6 +946,8 @@ pub enum Commands {
 
     /// Bind, list or unbind the organization's domains on a REST server
     Domain(crate::commands::domain::DomainArgs),
+    /// Manage named secrets in the authenticated organization.
+    Secret(crate::commands::secret::SecretArgs),
 
     /// Generate shell completion script (hidden from help)
     #[command(hide = true)]
@@ -1170,10 +1214,14 @@ impl GlobalFlags {
         &self,
         options: BoxliteOptions,
     ) -> anyhow::Result<BoxliteRuntime> {
-        RuntimeBuilder::new(options)
-            .with_features(self.experimental_features.clone())
+        self.runtime_builder(options)
+            .with_sdk(boxlite::telemetry::Sdk::Cli)
             .build()
             .map_err(Into::into)
+    }
+
+    pub(crate) fn runtime_builder(&self, options: BoxliteOptions) -> RuntimeBuilder {
+        RuntimeBuilder::new(options).with_features(self.experimental_features.clone())
     }
 
     /// Whether this invocation talks to a server rather than the embedded
@@ -1195,7 +1243,9 @@ impl GlobalFlags {
 
     pub fn create_runtime(&self) -> anyhow::Result<BoxliteRuntime> {
         match self.rest_options()? {
-            Some(opts) => BoxliteRuntime::rest(opts).map_err(Into::into),
+            Some(opts) => {
+                BoxliteRuntime::rest_for(opts, boxlite::telemetry::Sdk::Cli).map_err(Into::into)
+            }
             None => {
                 // No URL anywhere → local runtime, unchanged behavior.
                 let options = self.resolve_runtime_options()?;
@@ -2115,6 +2165,8 @@ mod tests {
         ),
         (&["boxlite", "domain", "ls"], 2, VOLUME),
         (&["boxlite", "domain", "unbind", "demo"], 2, VOLUME),
+        (&["boxlite", "secret", "ls"], 2, VOLUME),
+        (&["boxlite", "secret", "rm", "id"], 2, VOLUME),
         (&["boxlite", "completion", "bash"], 1, ALL_GLOBALS),
     ];
 

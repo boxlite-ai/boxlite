@@ -1,3 +1,12 @@
+# Disable reporting for test tools and all their children, including nested make.
+export BOXLITE_TELEMETRY
+test coverage codecov: override BOXLITE_TELEMETRY := off
+test\:% coverage\:%: override BOXLITE_TELEMETRY := off
+
+# The boxlite --lib harness compiles out real producers. Its explicit test
+# writers use temporary directories and exercise the environment controls.
+RUST_UNIT_ENV = env -u BOXLITE_TELEMETRY -u BOXLITE_TELEMETRY_URL -u BOXLITE_TELEMETRY_INTERVAL -u DO_NOT_TRACK
+
 PHONY_TARGETS += test test\:unit\:cli test\:unit\:vmm test\:unit\:guest test\:guest-perms test\:guest-artifacts test\:perf\:import-export _ensure-infra-deps test\:apps\:infra test\:apps\:infra-config test\:skill\:boxlite-diagrams
 PHONY_TARGETS += test\:integration\:vmm\:kvm test\:integration\:vmm\:elf test\:integration\:vmm\:linux _ensure-kvm _ensure-vmm-kernel test\:vmm\:boot
 PHONY_TARGETS += test\:integration\:vmm\:hvf _ensure-hvf
@@ -268,15 +277,15 @@ test\:unit\:rust:
 	@echo "🧪 Running Rust unit tests..."
 	@rc=0; \
 	if command -v cargo-nextest >/dev/null 2>&1; then \
-		cargo nextest run --no-tests=warn $(NEXTEST_PROFILE_FLAG) $(RUST_UNIT_CORE_ARGS) $(NEXTEST_FILTER) || rc=$$?; \
+		$(RUST_UNIT_ENV) cargo nextest run --no-tests=warn $(NEXTEST_PROFILE_FLAG) $(RUST_UNIT_CORE_ARGS) $(NEXTEST_FILTER) || rc=$$?; \
 		cargo nextest run --no-tests=warn $(NEXTEST_PROFILE_FLAG) $(RUST_UNIT_SHARED_ARGS) $(NEXTEST_FILTER) || rc=$$?; \
 		cargo nextest run --no-tests=warn $(NEXTEST_PROFILE_FLAG) $(RUST_UNIT_VMM_ARGS) $(NEXTEST_FILTER) || rc=$$?; \
 	else \
-		cargo test $(RUST_UNIT_CORE_ARGS) -- --test-threads=1 $(CARGOTEST_FILTER) || rc=$$?; \
+		$(RUST_UNIT_ENV) cargo test $(RUST_UNIT_CORE_ARGS) -- --test-threads=1 $(CARGOTEST_FILTER) || rc=$$?; \
 		cargo test $(RUST_UNIT_SHARED_ARGS) -- --test-threads=1 $(CARGOTEST_FILTER) || rc=$$?; \
 		cargo test $(RUST_UNIT_VMM_ARGS) -- --test-threads=1 $(CARGOTEST_FILTER) || rc=$$?; \
 	fi; \
-	cargo test $(RUST_UNIT_REST_ARGS) -- --test-threads=1 $(REST_CARGOTEST_FILTER) || rc=$$?; \
+	$(RUST_UNIT_ENV) cargo test $(RUST_UNIT_REST_ARGS) -- --test-threads=1 $(REST_CARGOTEST_FILTER) || rc=$$?; \
 	exit $$rc
 
 # Inline tests also execute installed proxies through the actual CLI binary.
@@ -1162,6 +1171,17 @@ test\:e2e\:runner-logs: _ensure-infra-deps
 	@systemd-run --user --wait --collect --pipe --same-dir --property=RuntimeMaxSec=180 \
 		--setenv=PATH --setenv=RUNNER_LOG_IMAGE --setenv=INSECURE_REGISTRIES \
 		./apps/infra/node_modules/.bin/tsx --test apps/infra/mdeploy/tests/runner-logs.test.ts
+
+PHONY_TARGETS += test\:telemetry
+test\:telemetry: test\:telemetry\:client
+
+PHONY_TARGETS += test\:telemetry\:client
+test\:telemetry\:client:
+	@cargo test -p boxlite --no-default-features --features rest --test telemetry_usage --test telemetry_runtime
+
+PHONY_TARGETS += test\:telemetry\:latency
+test\:telemetry\:latency:
+	@BOXLITE_DEPS_STUB=1 cargo test --release -p boxlite --no-default-features --features rest --test telemetry_usage -- --ignored --exact latency_budget --nocapture
 
 PHONY_TARGETS += test\:apps\:box-metric-collector build\:box-metric-collector
 test\:apps\:box-metric-collector:

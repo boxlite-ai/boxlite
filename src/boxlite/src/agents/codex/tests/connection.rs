@@ -24,7 +24,7 @@ fn guest(token: String) -> (Agents, mpsc::UnboundedReceiver<UnixStream>) {
         token,
         sockets,
     });
-    (Agents::new(guest.clone(), guest), rx)
+    (Agents::new(guest.clone(), guest, &Default::default()), rx)
 }
 
 #[async_trait]

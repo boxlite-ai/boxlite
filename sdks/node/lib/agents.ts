@@ -141,9 +141,25 @@ export interface AgentItem {
   /** Some content was cut to keep the item within its bounds. */
   truncated: boolean;
 }
+/** Whether one turn waits, runs, or how it ended. */
+export interface AgentTurnSummary {
+  /** The `turnId` of its items. */
+  id: string;
+  /** `unknown` when the page cannot tell. */
+  status: AgentTurnStatus;
+  /** The message of a queued turn, which is not an item yet. */
+  text?: string;
+  /** Why a failed turn failed. */
+  error?: string;
+}
 /** Items newest first. A page may be empty and still have a next page. */
 export interface AgentItemPage {
   items: AgentItem[];
+  /**
+   * The turns of `items`, newest first, without one that an earlier page
+   * listed. The newest page starts with the turns that still wait.
+   */
+  turns: AgentTurnSummary[];
   nextPageToken?: string;
 }
 export interface AgentSummary {
@@ -324,6 +340,9 @@ function itemPage(record: RecordValue): AgentItemPage {
     "next_page_token",
   ]);
   mapped.items = (mapped.items as RecordValue[]).map(item);
+  mapped.turns = (mapped.turns as RecordValue[]).map((turn) =>
+    fields(turn, {}, ["text", "error"]),
+  );
   return mapped as unknown as AgentItemPage;
 }
 function agentPage(record: RecordValue): AgentPage {

@@ -11,6 +11,9 @@ use std::io::{self, IsTerminal};
 #[derive(Args, Debug)]
 pub struct RunArgs {
     #[command(flatten)]
+    pub secrets: super::secret::Bindings,
+
+    #[command(flatten)]
     pub process: ProcessFlags,
 
     #[command(flatten)]
@@ -137,7 +140,7 @@ fn build_options(
 
 impl BoxRunner {
     fn new(args: RunArgs, global: &GlobalFlags) -> anyhow::Result<Self> {
-        let rt = global.create_runtime()?;
+        let rt = args.secrets.runtime(global)?;
         let home = global.home.clone();
 
         Ok(Self { args, rt, home })
@@ -197,6 +200,7 @@ impl BoxRunner {
         command_args: &[String],
     ) -> anyhow::Result<LiteBox> {
         let options = build_options(&self.args, self.home.as_deref(), rootfs, command_args)?;
+        let options = self.args.secrets.bind(options);
 
         let litebox = self
             .rt

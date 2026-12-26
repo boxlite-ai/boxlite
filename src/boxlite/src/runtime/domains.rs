@@ -74,6 +74,7 @@ pub(crate) trait DomainBackend: Send + Sync {
 /// Request new names in Dashboard > Domains before binding.
 #[derive(Clone)]
 pub struct DomainHandle {
+    usage: crate::telemetry::usage::Usage,
     backend: Arc<dyn DomainBackend>,
 }
 
@@ -85,15 +86,24 @@ impl std::fmt::Debug for DomainHandle {
 
 impl DomainHandle {
     /// Internal constructor used by `BoxliteRuntime`.
-    pub(crate) fn new(backend: Arc<dyn DomainBackend>) -> Self {
-        Self { backend }
+    pub(crate) fn new(
+        backend: Arc<dyn DomainBackend>,
+        usage: &crate::telemetry::usage::Usage,
+    ) -> Self {
+        Self {
+            usage: usage.clone(),
+            backend,
+        }
     }
 
     /// Every domain the organization holds, unbound ones included, with its
     /// allowance. An unbound domain still counts, so this is how a caller
     /// finds one to bind again.
     pub async fn list(&self) -> BoxliteResult<DomainList> {
-        self.backend.list_domains().await
+        self.backend
+            .list_domains()
+            .await
+            .inspect(|_| self.usage.count(&["domain.list"]))
     }
 
     /// Route an owned full hostname to `target`. Request new names in
@@ -124,14 +134,23 @@ impl DomainHandle {
                 }
             }
         }
-        self.backend.bind_domain(&domain, target).await
+        self.backend
+            .bind_domain(&domain, target)
+            .await
+            .inspect(|_| {
+                self.usage
+                    .count(crate::telemetry::usage::options::domain(target))
+            })
     }
 
     /// Stop routing a full hostname, keeping it for the organization. Safe to repeat
     /// on a held domain; one the organization does not hold is `NotFound`.
     pub async fn unbind(&self, domain: &str) -> BoxliteResult<()> {
         let hostname = full_hostname(domain, "unbind")?;
-        self.backend.unbind_domain(&hostname).await
+        self.backend
+            .unbind_domain(&hostname)
+            .await
+            .inspect(|_| self.usage.count(&["domain.unbind"]))
     }
 }
 
@@ -208,7 +227,7 @@ mod tests {
     #[tokio::test]
     async fn unbind_requires_a_full_hostname_before_calling_the_backend() {
         let backend = Arc::new(RecordingBackend(std::sync::Mutex::new(Vec::new())));
-        let handle = DomainHandle::new(backend.clone());
+        let handle = DomainHandle::new(backend.clone(), &Default::default());
         for invalid in [
             "demo",
             "demo.",
@@ -232,7 +251,7 @@ mod tests {
     #[tokio::test]
     async fn bind_requires_a_full_hostname_before_calling_the_backend() {
         let backend = Arc::new(RecordingBackend(std::sync::Mutex::new(Vec::new())));
-        let handle = DomainHandle::new(backend.clone());
+        let handle = DomainHandle::new(backend.clone(), &Default::default());
         let target = DomainTarget::Box {
             box_ref: "web-a".into(),
             port: 3000,

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::AgentTurnStatus;
 use crate::{BoxliteError, BoxliteResult};
 
 /// Longest item, turn, parent or record ID. A longer one is replaced by its hash, because
@@ -30,14 +31,31 @@ const MAX_FIELD_BYTES: usize = 64 * 1024;
 const MAX_ENTRIES: usize = 100;
 /// Largest serialized item.
 pub(super) const MAX_ITEM_BYTES: usize = 512 * 1024;
-/// A page takes another item only while it stays within this size.
+/// Largest serialized page. The limits below add up to less: items, then up to
+/// 100 turns, whose IDs can grow sixfold when escaped, then waiting messages.
 pub(super) const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+/// A page takes another item only while its items stay within this size.
+const MAX_ITEMS_BYTES: usize = 1024 * 1024;
+/// Longest error of a turn, as JSON.
+const MAX_TURN_ERROR_BYTES: usize = 1024;
+/// Waiting messages on one page, and their size together, as JSON.
+const MAX_QUEUED: usize = 100;
+const MAX_QUEUED_BYTES: usize = 256 * 1024;
+const _: () = assert!(
+    MAX_ITEMS_BYTES
+        + MAX_PAGE_SIZE as usize * (6 * MAX_ID_BYTES + MAX_TURN_ERROR_BYTES + 128)
+        + MAX_QUEUED_BYTES
+        + 4 * MAX_CURSOR_BYTES
+        <= MAX_PAGE_BYTES
+);
 /// Room kept for a turn ID filled in after an item was measured.
 const TURN_ID_RESERVE: usize = 128;
 const DEFAULT_PAGE_SIZE: usize = 50;
 const MAX_PAGE_SIZE: u32 = 100;
 /// Longest native cursor carried in a page token, which travels in a URL.
 const MAX_CURSOR_BYTES: usize = 4096;
+/// Longest page token: a cursor, a record of two IDs and a turn, in base64.
+const MAX_TOKEN_BYTES: usize = 3 * MAX_CURSOR_BYTES;
 /// Longest agent title in a list entry.
 const MAX_TITLE_BYTES: usize = 1024;
 
@@ -163,7 +181,26 @@ pub struct AgentPageOptions {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentItemPage {
     pub items: Vec<AgentItem>,
+    /// The turns of `items`, newest first, without one that an earlier page
+    /// listed. The newest page starts with the turns that still wait. Servers
+    /// from before this field send none.
+    #[serde(default)]
+    pub turns: Vec<AgentTurnSummary>,
     pub next_page_token: Option<String>,
+}
+
+/// How one turn stands: whether it waits, runs, or how it ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentTurnSummary {
+    /// The `turn_id` of its items.
+    pub id: String,
+    /// `Unknown` when this page cannot tell. A turn that waits for a person
+    /// is `Running`; read the agent's state for its requests.
+    pub status: AgentTurnStatus,
+    /// The message of a queued turn, which is not an item yet.
+    pub text: Option<String>,
+    /// Why a failed turn failed.
+    pub error: Option<String>,
 }
 
 /// One conversation in a Box; pass `id` to [`super::Agents::get`].
@@ -209,6 +246,31 @@ impl AgentSummary {
             agent: agent.to_owned(),
             title,
         }
+    }
+}
+
+impl AgentTurnSummary {
+    fn new(id: String, status: AgentTurnStatus) -> Self {
+        Self {
+            id,
+            status,
+            text: None,
+            error: None,
+        }
+    }
+
+    /// Record how the turn stands. Only a failed turn keeps its error.
+    pub(super) fn settle(&mut self, status: AgentTurnStatus, error: Option<&str>) {
+        self.status = status;
+        self.error = error
+            .filter(|_| status == AgentTurnStatus::Failed)
+            .map(|error| {
+                let mut error = error.to_owned();
+                // Two bytes are for the quotes, so plain text is cut only here.
+                cut(&mut error, MAX_TURN_ERROR_BYTES - 2);
+                cut_json(&mut error, MAX_TURN_ERROR_BYTES);
+                error
+            });
     }
 }
 
@@ -373,6 +435,13 @@ fn cut(text: &mut String, max: usize) -> bool {
     true
 }
 
+/// Halve until the text fits as JSON, where an escape takes up to six bytes.
+fn cut_json(text: &mut String, max: usize) {
+    while json_size(text) > max {
+        cut(text, text.len() / 2);
+    }
+}
+
 fn json_size(value: &impl Serialize) -> usize {
     struct Counter(usize);
     impl std::io::Write for Counter {
@@ -402,6 +471,10 @@ pub(super) struct Position {
     pub(super) record: String,
     #[serde(rename = "n")]
     pub(super) remaining: usize,
+    /// The oldest turn listed so far. Its items can go on over later pages,
+    /// which know less about how it ended and leave it out.
+    #[serde(rename = "t", default, skip_serializing_if = "Option::is_none")]
+    pub(super) listed_turn: Option<String>,
 }
 
 impl Position {
@@ -410,7 +483,7 @@ impl Position {
     }
 
     fn decode(token: &str) -> BoxliteResult<Self> {
-        let decoded = (token.len() <= 2 * MAX_CURSOR_BYTES)
+        let decoded = (token.len() <= MAX_TOKEN_BYTES)
             .then(|| URL_SAFE_NO_PAD.decode(token).ok())
             .flatten()
             .and_then(|json| serde_json::from_slice::<Self>(&json).ok());
@@ -441,14 +514,17 @@ pub(super) struct PageBuilder {
     items: Vec<AgentItem>,
     bytes: usize,
     last: Option<Position>,
+    listed_turn: Option<String>,
     full: bool,
 }
 
 impl PageBuilder {
     pub(super) fn new(options: &AgentPageOptions) -> BoxliteResult<Self> {
+        let resume = options.position()?;
         Ok(Self {
             limit: options.size()?,
-            resume: options.position()?,
+            listed_turn: resume.as_ref().and_then(|at| at.listed_turn.clone()),
+            resume,
             items: Vec::new(),
             bytes: 0,
             last: None,
@@ -485,10 +561,11 @@ impl PageBuilder {
             cursor: cursor.map(str::to_owned),
             record: record.clone().into_owned(),
             remaining,
+            listed_turn: None,
         };
         while let Some(mut item) = parts.pop() {
             let bytes = item.fit();
-            let fits = self.items.is_empty() || self.bytes + bytes <= MAX_PAGE_BYTES;
+            let fits = self.items.is_empty() || self.bytes + bytes <= MAX_ITEMS_BYTES;
             if self.items.len() == self.limit || !fits {
                 self.full = true;
                 self.last = Some(position(parts.len() + 1));
@@ -501,25 +578,63 @@ impl PageBuilder {
         self.full = self.items.len() == self.limit;
     }
 
-    /// Close the page. `more` tells whether older records may exist.
+    /// Close the page. `more` tells whether older records may exist. Its turns
+    /// are `Unknown` until the adapter settles them.
     pub(super) fn finish(self, more: bool) -> BoxliteResult<AgentItemPage> {
         // The resume record never appeared: history changed or the token is foreign.
         if self.resume.is_some() {
             return Err(invalid_page_token());
         }
+        let mut turns: Vec<AgentTurnSummary> = Vec::new();
+        for id in self.items.iter().filter_map(|item| item.turn_id.as_ref()) {
+            let is_listed =
+                self.listed_turn.as_ref() == Some(id) || turns.iter().any(|turn| turn.id == *id);
+            if !is_listed {
+                turns.push(AgentTurnSummary::new(id.clone(), AgentTurnStatus::Unknown));
+            }
+        }
+        let oldest = turns.last().map(|turn| turn.id.clone());
+        let listed_turn = oldest.or(self.listed_turn);
         let split = self.last.as_ref().is_some_and(|last| last.remaining > 0);
-        let next_page_token = self
-            .last
-            .filter(|_| more || split)
-            .map(|position| position.encode());
+        let next_page_token = self.last.filter(|_| more || split).map(|position| {
+            let position = Position {
+                listed_turn,
+                ..position
+            };
+            position.encode()
+        });
         Ok(AgentItemPage {
             items: self.items,
+            turns,
             next_page_token,
         })
     }
 }
 
 impl AgentItemPage {
+    /// List the messages that still wait, given next to run first. A message
+    /// over the bound is cut; those behind it are left out.
+    pub(super) fn list_queued<'a>(&mut self, inputs: impl Iterator<Item = (&'a str, &'a str)>) {
+        let mut queued = Vec::new();
+        let mut room = MAX_QUEUED_BYTES;
+        for (id, text) in inputs.take(MAX_QUEUED) {
+            let mut text = text.to_owned();
+            cut(&mut text, MAX_FIELD_BYTES);
+            cut_json(&mut text, MAX_QUEUED_BYTES / 2);
+            let turn = AgentTurnSummary {
+                text: Some(text),
+                ..AgentTurnSummary::new(bounded_id(id).into_owned(), AgentTurnStatus::Queued)
+            };
+            let bytes = json_size(&turn);
+            if bytes > room {
+                break;
+            }
+            room -= bytes;
+            queued.push(turn);
+        }
+        self.turns.splice(0..0, queued.into_iter().rev());
+    }
+
     /// Known turns that hold an unfinished item on this page.
     pub(super) fn unfinished_turns(&self) -> HashSet<String> {
         self.items

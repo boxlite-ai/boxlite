@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { EventEmitter2 } from '@nestjs/event-emitter'
 import { LinkedIdentityService } from './linked-identity.service'
 import { RESEED_MOVED_KEY_VALIDATION, SET_API_KEY_VALIDATION_IF_ORGANIZATION_ACTIVE } from '../common/utils/api-key'
 
@@ -29,7 +30,7 @@ describe('LinkedIdentityService access cache invalidation', () => {
       transaction: async (operation: (manager: typeof entityManager) => Promise<unknown>) => operation(entityManager),
     }
     const redis = { eval: jest.fn().mockResolvedValue(1), del: jest.fn() }
-    const service = new LinkedIdentityService(dataSource as any, redis as any)
+    const service = new LinkedIdentityService(dataSource as any, redis as any, new EventEmitter2())
     return { service, redis }
   }
 
@@ -117,7 +118,7 @@ describe('LinkedIdentityService access cache invalidation', () => {
         return 1
       }),
     }
-    const service = new LinkedIdentityService(dataSource as any, redis as any)
+    const service = new LinkedIdentityService(dataSource as any, redis as any, new EventEmitter2())
 
     await service.adopt('primary', 'secondary')
 
@@ -187,7 +188,7 @@ describe('LinkedIdentityService access cache invalidation', () => {
       del: jest.fn().mockResolvedValue(1),
       eval: jest.fn().mockResolvedValue(1),
     }
-    const service = new LinkedIdentityService(dataSource as any, redis as any)
+    const service = new LinkedIdentityService(dataSource as any, redis as any, new EventEmitter2())
 
     await service.adopt('primary', 'secondary')
 
@@ -270,7 +271,7 @@ describe('LinkedIdentityService access cache invalidation', () => {
     const dataSource = {
       transaction: async (operation: (manager: typeof entityManager) => Promise<unknown>) => operation(entityManager),
     }
-    const service = new LinkedIdentityService(dataSource as any, redis as any)
+    const service = new LinkedIdentityService(dataSource as any, redis as any, new EventEmitter2())
 
     await service.adopt('primary', 'secondary')
 
