@@ -29,6 +29,7 @@ const schema = `agent_starts_${process.pid}_${randomUUID().replaceAll('-', '')}`
 const KEY = 'blm_the-key-of-the-box'
 
 type Call = { user: Record<string, unknown>; method: string; path: string; body: any }
+const scriptOf = (call: Call): string => call.body?.args?.join('\n') ?? ''
 
 describeIfDatabase('agent starts (real PostgreSQL)', () => {
   const org = randomUUID()
@@ -255,7 +256,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
   it.each([
     ['box', (c: Call) => c.path === '/boxes', 'You reached your Box limit.', 0],
     ['install', (c: Call) => c.path.includes('/files'), 'You reached your Box limit.', 1],
-    ['repository', (c: Call) => c.body?.args?.[1]?.includes('git clone'), 'You reached your Box limit.', 1],
+    ['repository', (c: Call) => scriptOf(c).includes('git clone'), 'You reached your Box limit.', 1],
     ['agent', (c: Call) => c.path.endsWith('/turns'), 'You reached your Box limit.', 1],
   ])('says why it failed in %s, and leaves no Box', async (phase, step, message, deleted) => {
     on = async (call) => (step(call) ? { status: 403, json: { error: { message } } } : undefined)
@@ -265,11 +266,20 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     expect(await boxes()).toBe(0)
   })
 
+  it.each([
+    ['goes on after one', 1, undefined],
+    ['says what failed after two', 2, 'Could not install Claude Code. Try again later.'],
+  ])('installs on a slow connection: %s command ran out of time', async (_, slow, error) => {
+    types = ['claude']
+    let late = 0
+    on = async (call) =>
+      scriptOf(call).includes('sha256sum') && late++ < slow ? { status: 200, json: { exit_code: 124 } } : undefined
+    expect((await ended((await service.open(ana, 'claude')).id)).error).toBe(error)
+  })
+
   it('names the repository that could not be read, and hides a server fault', async () => {
     on = async (call) =>
-      call.body?.args?.[1]?.includes('git clone')
-        ? { status: 200, json: { exit_code: 128, stderr: 'fatal' } }
-        : undefined
+      scriptOf(call).includes('git clone') ? { status: 200, json: { exit_code: 128, stderr: 'fatal' } } : undefined
     expect((await ended((await service.start(ana, task)).id)).error).toContain('Could not get octocat/Hello-World')
     await db.query('TRUNCATE box CASCADE')
     on = async (call) => (call.path.endsWith('/agents') ? { status: 502, json: { message: 'at 10.0.0.7' } } : undefined)
@@ -343,7 +353,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
 
   it.each([
     ['install', (c: Call) => c.path.includes('/files')],
-    ['repository', (c: Call) => c.body?.args?.[1]?.includes('git clone')],
+    ['repository', (c: Call) => scriptOf(c).includes('git clone')],
     ['agent', (c: Call) => c.path.endsWith('/agents')],
   ])('ends a start that went silent in %s, and the old job can no longer change it', async (phase, step) => {
     const { paused, go } = pauseAt(step)

@@ -552,6 +552,7 @@ the Box stops         -> Claude Code and its sign-in are gone, the files stay
 BoxLite never sees the sign-in. These rules keep it with the one person it belongs to:
 
 - **Memory only:** the program's settings folder is in `/dev/shm`, so no disk, disk checkpoint or Runner move holds the sign-in. Full checkpoints answer `400`, because they hold memory.
+- **Conversations:** Claude Code's conversations stay on the Box's disk, without the sign-in, because `/dev/shm` is too small for them. Whoever opens a disk checkpoint of the Box can read them.
 - **One member:** an [`agent_terminal`](../../docs/contributing/architecture/platform/schema.md#agent_terminal) row marks the Box. It starts, wakes and recovers only while its organization has one member, and otherwise answers `409`.
 - **Joining:** accepting an invitation first stops every running marked Box and answers `409` until they have stopped. The invitation stays open.
 - **Waking:** `auto_resume` is off, so only the person wakes the Box.

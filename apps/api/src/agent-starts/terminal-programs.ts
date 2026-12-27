@@ -35,17 +35,32 @@ export const TERMINAL_AGENTS = Object.keys(TERMINAL_PROGRAMS) as TerminalAgent[]
 
 const FOLDER = '.boxlite-agent'
 
+/**
+ * Ends the script and everything it started before the Runner's own limit of 280 seconds. The Runner
+ * ends only the shell, and a download that runs on would write into the file of the next attempt.
+ */
+export const boxCommand = (script: string, args: string[], seconds = 270) => ({
+  command: 'timeout',
+  args: ['-k', '5', String(seconds), 'sh', '-ec', script, 'sh', ...args],
+})
+
 /** Both run as root. The program runs in tmux, which keeps it when nobody looks. */
 export const INSTALL_TMUX = `
-echo 'Acquire::Retries "3";' > /etc/apt/apt.conf.d/80-retries
+echo 'Acquire::Retries "3"; Acquire::http::Timeout "15";' > /etc/apt/apt.conf.d/80-retries
 { apt-get update -qq && apt-get install -y -qq --no-install-recommends tmux; } >/dev/null`
-/** Takes the file to write, its name in the archive, and the address and checksum of each build. */
+/**
+ * Takes the file to write, its name in the archive, and the address and checksum of each build.
+ * A connection that hangs is given up after 15 seconds. Run again, it goes on with what it has.
+ */
 export const INSTALL_PROGRAM = `
 case "$(uname -m)" in x86_64) url=$3 sum=$4 ;; aarch64) url=$5 sum=$6 ;; *) echo "no build for $(uname -m)" >&2; exit 1 ;; esac
 mkdir -p "$(dirname "$1")"
-curl -fsSL --retry 3 --retry-all-errors -o "$1.tgz" "$url"
+if [ ! -e "$1.tgz" ]; then
+  curl -fsSL -C - --retry 3 --retry-all-errors --connect-timeout 10 --speed-limit 100000 --speed-time 15 -o "$1.tgz.part" "$url"
+  mv "$1.tgz.part" "$1.tgz"
+fi
 tar -xzOf "$1.tgz" "$2" > "$1.part"
-echo "$sum  $1.part" | sha256sum -c --status || { echo "wrong checksum" >&2; exit 1; }
+[ "$(sha256sum < "$1.part" | cut -c1-64)" = "$sum" ] || { rm "$1.tgz"; echo "wrong checksum" >&2; exit 1; }
 chmod 755 "$1.part"
 mv "$1.part" "$1"
 rm "$1.tgz"`

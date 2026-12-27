@@ -19,6 +19,7 @@ import { agentModels, openCodeProvider } from '../agent-accounts/key-providers'
 import { type AgentKind, BOX_ENV, PROGRAMS, settingsFiles } from './agent-settings'
 import { AgentTerminalsService } from './agent-terminals.service'
 import {
+  boxCommand,
   INSTALL_PROGRAM,
   INSTALL_TMUX,
   programArgs,
@@ -105,10 +106,12 @@ export class AgentStartsService {
       })
       await save({ phase: 'install' })
       const failure = `Could not install ${name}. Try again later.`
-      await Promise.all([
-        exec(failure, INSTALL_TMUX, [], 'root'),
-        exec(failure, INSTALL_PROGRAM, programArgs(agent), 'root'),
-      ])
+      // The program is large, and on a slow connection it takes more time than one command has.
+      const install = (script: string, args: string[]) => {
+        const attempt = () => exec(failure, script, args, 'root')
+        return attempt().catch(attempt)
+      }
+      await Promise.all([install(INSTALL_TMUX, []), install(INSTALL_PROGRAM, programArgs(agent))])
       await call('PUT', `/files?path=${encodeURIComponent(HOME)}`, await pack(terminalFiles(agent)))
       return TERMINAL_ID
     })
@@ -200,8 +203,7 @@ export class AgentStartsService {
       const call: Job['call'] = (method, path, body) => this.call(who, method, `/boxes/${boxId}${path}`, body)
       const exec: Job['exec'] = async (failure, script, args, user) => {
         const out = await call<{ exit_code: number; stderr?: string }>('POST', '/exec', {
-          command: 'sh',
-          args: ['-ec', script, 'sh', ...args],
+          ...boxCommand(script, args),
           ...(user && { user }),
           sync: true,
           timeout_seconds: 280,
