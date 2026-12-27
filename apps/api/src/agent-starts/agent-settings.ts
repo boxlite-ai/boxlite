@@ -1,7 +1,7 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
-import { keyProvider, openCodeProvider } from '../agent-accounts/key-providers'
+import { type Fields, type Format, keyProvider, openCodeProvider } from '../agent-accounts/key-providers'
 import { OPENAI_API } from '../agent-accounts/openai.client'
 
 export const AGENTS = ['opencode', 'codex'] as const
@@ -21,6 +21,13 @@ To start an app or a server, run it in the foreground in a persistent session an
 Check that it answers before you say it is running.
 `
 
+/** How OpenCode talks to a provider it does not know. */
+const PACKAGES: Record<Format, string> = {
+  responses: '@opencode/ai/providers/openai-compatible/responses',
+  messages: '@opencode/ai/providers/anthropic-compatible',
+  chat: '@opencode/ai/providers/openai-compatible',
+}
+
 /**
  * A cloned repository may bring its own OpenCode settings and plugins. They could send the Box's key
  * to another server, so OpenCode ignores them. Codex ignores a repository's settings by itself.
@@ -34,10 +41,11 @@ export function settingsFiles(
     key,
     url,
     account,
+    fields = {},
     model,
     api,
     cwd,
-  }: { key: string; url: string; account: string; model: string; api: string; cwd: string },
+  }: { key: string; url: string; account: string; fields?: Fields; model: string; api: string; cwd: string },
 ): Record<string, string> {
   const text = JSON.stringify
   if (agent === 'codex')
@@ -62,15 +70,16 @@ command = "cat"
 args = ["/home/boxlite/${KEY_FILE}"]
 `,
     }
-  // OpenCode knows OpenAI's models. One from another server has to be described.
-  const local = { package: undefined, limit: { context: 65536, output: 8192 } }
-  const describe = keyProvider(account)?.describe ?? (account === 'openai' && api !== OPENAI_API ? local : undefined)
+  const format = keyProvider(account)?.speaks?.(model, fields)
+  const local = account === 'openai' && api !== OPENAI_API
+  // OpenCode looks up what a model can do. It has to be told for a server it does not know.
+  const limit = (format && { context: 131_072, output: 32_000 }) || (local && { context: 65536, output: 8192 })
   const provider = {
-    package: describe?.package,
+    ...(format && { package: PACKAGES[format] }),
     settings: { baseURL: url, apiKey: `{file:/home/boxlite/${KEY_FILE}}` },
-    // OpenCode refuses a model it has not heard of, such as one that came out today, unless it is named here.
-    ...((describe || keyProvider(account)) && {
-      models: { [model]: { name: model, ...(describe && { capabilities: { tools: true }, limit: describe.limit }) } },
+    // Naming the model lets OpenCode use one it has not heard of, such as one that came out today.
+    ...((limit || keyProvider(account)) && {
+      models: { [model]: { name: model, ...(limit && { capabilities: { tools: true }, limit }) } },
     }),
   }
   return {

@@ -14,18 +14,19 @@ import { OnEvent } from '@nestjs/event-emitter'
 import type { Request, Response } from 'express'
 import type { Redis } from 'ioredis'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { type IncomingMessage, type OutgoingHttpHeaders, request as httpRequest } from 'node:http'
-import { request as httpsRequest } from 'node:https'
+import type { IncomingMessage, OutgoingHttpHeaders } from 'node:http'
 import { pipeline } from 'node:stream/promises'
 import { DataSource } from 'typeorm'
 import {
   AccountNotConnected,
   AgentAccountsService,
+  type Credential,
   type Person,
   PlanNotShared,
   type Provider,
 } from '../agent-accounts/agent-accounts.service'
-import { type Format, FORMATS, keyProvider } from '../agent-accounts/key-providers'
+import { fill, type Format, FORMATS, keyProvider } from '../agent-accounts/key-providers'
+import { type ProviderRequest, sendToProvider } from '../agent-accounts/provider-request'
 import { BoxEvents } from '../box/constants/box-events.constants'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import type { BoxDesiredStateUpdatedEvent } from '../box/events/box-desired-state-updated.event'
@@ -37,8 +38,7 @@ import type { OrganizationResourcePermissionsUnassignedEvent } from '../organiza
 import type { OrganizationUserRemovedEvent } from '../organization/events/organization-user-removed.event'
 
 type Caller = Person & { boxId: string; provider: Provider }
-type Credential = { api: string; token: string }
-type Route = (used: Credential) => { url: string; headers: Record<string, string> }
+type Route = (used: Credential, body: Buffer[]) => Pick<ProviderRequest, 'url' | 'headers' | 'guarded'>
 export type RelayPath = '/models' | (typeof FORMATS)[Format]
 
 const MiB = 1024 * 1024
@@ -254,21 +254,23 @@ export class AgentModelService {
   }
 
   /**
-   * A 401 may be about the credential or about what the Box wrote, and a Box must not be able to cost
-   * the person the account. So the accounts service asks the provider itself, and only that answer
-   * renews or expires the account. After a renewal the request is sent once more.
+   * A 401, or what the provider answers instead, may be about the credential or about what the Box wrote,
+   * and a Box must not be able to cost the person the account. So the accounts service asks the provider
+   * itself, and only that answer renews or expires the account. After a renewal the request is sent once more.
    */
   private async ask(caller: Caller, req: Request, to: Route, body: Buffer[], signal: AbortSignal) {
     const send = (used: Credential) => {
-      const { url, headers } = to(used)
+      const { headers, ...target } = to(used, body)
       // The agent may name a newer version of its format. The allowlist has no header that carries a key.
-      return exchange(new URL(url), req.method, { ...headers, ...pick(req.headers, REQUEST_HEADERS) }, body, signal)
+      const all = { ...headers, ...pick(req.headers, REQUEST_HEADERS) }
+      return sendToProvider({ ...target, method: req.method, headers: all, body, signal })
     }
     const { provider } = caller
     try {
       const used = await this.accounts.credential(caller, provider)
       const answer = await send(used)
-      if (answer.statusCode !== 401) return answer
+      const refused = keyProvider(provider)?.check?.refused ?? [401]
+      if (!refused.includes(answer.statusCode ?? 0)) return answer
       await this.accounts.test(caller, provider).catch((error) => {
         if (error instanceof AccountNotConnected) throw error
         this.logger.warn(`Could not check a ${provider} account: ${error.message}`)
@@ -296,12 +298,16 @@ function route(provider: Provider, path: RelayPath): Route {
   const unknown = () => new NotFoundException('This account does not serve this request.')
   if (!keyed) {
     if (path !== '/responses' && path !== '/models') throw unknown()
-    return ({ api, token }) => ({ url: api + path, headers: { authorization: `Bearer ${token}` } })
+    return ({ api, token }) => ({ url: api + path, headers: { authorization: `Bearer ${token}` }, guarded: false })
   }
   const format = (Object.keys(FORMATS) as Format[]).find((format) => FORMATS[format] === path)
   const base = format && keyed.api[format]
   if (!base) throw unknown()
-  return ({ token }) => ({ url: base + path, headers: keyed.headers(token) })
+  return ({ token, fields }, body) => {
+    const url = fill(base, fields) + path
+    const headers = keyed.sign({ key: token, fields }, { url, method: 'POST', format, body })
+    return { url, headers, guarded: !!keyed.fields }
+  }
 }
 
 const slots = (boxId: string) => `agent-model:slots:${boxId}`
@@ -328,32 +334,4 @@ async function readBody(req: Request, hold: (bytes: number) => void): Promise<Bu
   }
   // The last block is rarely full.
   return blocks.map((block, i) => block.subarray(0, size - i * BLOCK))
-}
-
-/** Node's own client: it follows no redirect, and neither times out a long thought nor unpacks the answer. */
-function exchange(
-  url: URL,
-  method: string,
-  headers: OutgoingHttpHeaders,
-  body: Buffer[],
-  signal: AbortSignal,
-): Promise<IncomingMessage> {
-  const unreachable = () => new HttpException('Could not reach the model provider. Try again.', 502)
-  const size = body.reduce((sum, chunk) => sum + chunk.length, 0)
-  return new Promise((resolve, reject) => {
-    const send = url.protocol === 'https:' ? httpsRequest : httpRequest
-    const request = send(
-      url,
-      { method, headers: { ...headers, ...(size && { 'content-length': size }) }, signal },
-      (answer) => {
-        const status = answer.statusCode ?? 0
-        if (status < 300 || status >= 400) return resolve(answer)
-        answer.destroy()
-        reject(unreachable())
-      },
-    )
-    request.on('error', () => reject(unreachable()))
-    for (const chunk of body) request.write(chunk)
-    request.end()
-  })
 }

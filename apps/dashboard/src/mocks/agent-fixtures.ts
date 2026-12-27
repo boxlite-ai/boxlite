@@ -41,6 +41,10 @@ export const mockAccounts = (): AgentAccount[] => [
   { provider: 'grok', status: 'none', models: {} },
   { provider: 'muse', status: 'none', models: {} },
   { provider: 'aster', status: 'unavailable', models: {} },
+  { provider: 'foundry', status: 'none', models: {} },
+  { provider: 'bedrock', status: 'none', models: {} },
+  { provider: 'openai-compatible', status: 'none', models: {} },
+  { provider: 'anthropic-compatible', status: 'none', models: {} },
   { provider: 'claude', status: 'none', models: {} },
   { provider: 'copilot', status: 'unavailable', models: {} },
 ]

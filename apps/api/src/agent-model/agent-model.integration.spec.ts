@@ -5,13 +5,14 @@ import type { INestApplication } from '@nestjs/common'
 import { EventEmitter2, EventEmitterModule } from '@nestjs/event-emitter'
 import { Test } from '@nestjs/testing'
 import Redis from 'ioredis'
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { createServer, type IncomingHttpHeaders, type Server, type ServerResponse } from 'node:http'
 import { type AddressInfo, connect } from 'node:net'
 import { DataSource } from 'typeorm'
 import { AccountNotConnected, AgentAccountsService, type Person } from '../agent-accounts/agent-accounts.service'
 import { KEY_PROVIDERS } from '../agent-accounts/key-providers'
 import { OpenAiClient } from '../agent-accounts/openai.client'
+import * as sending from '../agent-accounts/provider-request'
 import { BoxEvents } from '../box/constants/box-events.constants'
 import type { Box } from '../box/entities/box.entity'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
@@ -304,7 +305,7 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
 
   describe('for a key of another provider', () => {
     /** A Box of its own, on an account of this type. The provider's addresses lead to the one on localhost. */
-    const boxOn = async (type: 'anthropic' | 'openrouter') => {
+    const boxOn = async (type: 'anthropic' | 'openrouter' | 'grok') => {
       const { api } = KEY_PROVIDERS[type]
       const here = Object.fromEntries(Object.keys(api).map((format) => [format, `${providerUrl}/${type}`]))
       jest.replaceProperty(KEY_PROVIDERS[type], 'api', here as typeof api)
@@ -339,6 +340,46 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
       expect(two.headers).toMatchObject({ authorization: 'Bearer key-of-openrouter', 'x-opencode-session': 'ses_1' })
       expect(two.headers).not.toHaveProperty('x-api-key')
       expect(JSON.stringify(received)).not.toMatch(/blm_/)
+    })
+
+    it('signs the whole body with an AWS access key, and holds the address to a public server', async () => {
+      const fields = { region: 'eu-west-1', accessKeyId: 'AKIAIOSFODNN7EXAMPLE' }
+      credential.mockImplementation(async () => ({ api: 'unused', token: 'the-secret', fields }))
+      await db.query(
+        `INSERT INTO agent_account (org_id, user_id, provider, credential, status) VALUES ($1, 'ana', 'bedrock', 'sealed', 'connected')`,
+        [org],
+      )
+      const real = sending.sendToProvider
+      const send = jest
+        .spyOn(sending, 'sendToProvider')
+        .mockImplementation((request) => real({ ...request, url: `${providerUrl}/aws`, guarded: false }))
+      const headers = { authorization: `Bearer ${await service.issueKey(ana, box, 'bedrock')}` }
+      // Longer than one of the blocks in which the relay holds a body.
+      const body = 'x'.repeat(300_000)
+      expect((await ask({ headers, body }, bases[0], '/messages')).status).toBe(200)
+      expect(send.mock.calls[0][0]).toMatchObject({
+        url: 'https://bedrock-runtime.eu-west-1.amazonaws.com/anthropic/v1/messages',
+        guarded: true,
+      })
+      expect(received[0].headers).toMatchObject({
+        'x-amz-content-sha256': createHash('sha256').update(body).digest('hex'),
+        'anthropic-version': '2023-06-01',
+        authorization: expect.stringContaining('/eu-west-1/bedrock/aws4_request'),
+      })
+      expect(received[0].body.toString()).toBe(body)
+      expect(JSON.stringify(received[0].headers)).not.toContain('the-secret')
+    })
+
+    it.each([
+      ['grok', '/responses', 400, 1],
+      ['anthropic', '/messages', 400, 0],
+      ['anthropic', '/messages', 401, 1],
+    ] as const)('has %s checked after %s answers %i: %i times', async (provider, path, status, times) => {
+      const headers = { authorization: `Bearer ${await boxOn(provider)}` }
+      reply = (res) => res.writeHead(status).end('refused')
+      const response = await ask({ headers }, bases[0], path)
+      expect([response.status, await response.text()]).toEqual([status, 'refused'])
+      expect(check).toHaveBeenCalledTimes(times)
     })
 
     it('refuses a format the provider does not have, before anything reaches it', async () => {

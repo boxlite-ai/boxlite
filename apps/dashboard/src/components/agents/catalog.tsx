@@ -3,14 +3,16 @@ import type { ComponentType } from 'react'
 import type { AgentStatus } from '@/api/agents'
 import {
   AnthropicMark,
+  BedrockMark,
   ClaudeMark,
   CodexMark,
+  FoundryMark,
   GrokMark,
   MetaMark,
   OllamaMark,
   OpenRouterMark,
 } from '@/assets/AgentLogos'
-import { Cpu, Github } from '@/components/ui/icon'
+import { Cpu, Github, Globe } from '@/components/ui/icon'
 
 type Mark = ComponentType<{ className?: string }>
 const OpenCodeMark: Mark = ({ className }) => (
@@ -24,16 +26,43 @@ type Provider = {
   short: string
   Mark: Mark
   use: string
-  /** Where the person makes a key. Set only for an account that is a key instead of a sign-in. */
-  keys?: string
+  /** Set only for an account that is a key instead of a sign-in. */
+  key?: KeyForm
+}
+export type KeyForm = {
+  /** Where the person makes a key. */
+  page?: string
+  /** What the provider calls the key, when not "API key". */
+  label?: string
+  /** What the provider needs besides the key. The API checks it. */
+  fields?: { name: string; label: string; placeholder: string; note?: string; optional?: true }[]
 }
 /** Keys for a provider that only OpenCode speaks to. */
-const key = (short: string, Mark: Mark, keys: string): Provider => ({
+const key = (short: string, Mark: Mark, page: string): Provider => ({
   name: `${short} API key`,
   short,
   Mark,
   use: 'OpenCode',
-  keys,
+  key: { page },
+})
+/** A server of the person's own choice. */
+const compatible = (format: string, address: string, model: string): Provider => ({
+  name: `${format}-compatible server`,
+  short: `${format}-compatible`,
+  Mark: Globe,
+  use: 'OpenCode',
+  key: {
+    fields: [
+      { name: 'address', label: 'Address', placeholder: 'https://example.com/v1', note: address },
+      {
+        name: 'models',
+        label: 'Models',
+        placeholder: model,
+        note: 'Only if the server does not list them. Separate names with commas.',
+        optional: true,
+      },
+    ],
+  },
 })
 const KEYS: Record<string, Provider> = {
   openrouter: key('OpenRouter', OpenRouterMark, 'https://openrouter.ai/settings/keys'),
@@ -43,6 +72,48 @@ const KEYS: Record<string, Provider> = {
   grok: key('Grok', GrokMark, 'https://console.x.ai'),
   muse: key('Muse', MetaMark, 'https://dev.meta.ai/api-keys'),
   aster: key('Aster', Cpu, 'https://www.asterlab.ai/inference/console'),
+  foundry: {
+    name: 'Microsoft Foundry key',
+    short: 'Foundry',
+    Mark: FoundryMark,
+    use: 'OpenCode',
+    key: {
+      page: 'https://ai.azure.com',
+      fields: [
+        { name: 'resource', label: 'Resource name', placeholder: 'my-resource' },
+        { name: 'deployments', label: 'OpenAI deployments', placeholder: 'gpt-6.3-astra', optional: true },
+        {
+          name: 'claude',
+          label: 'Claude deployments',
+          placeholder: 'claude-sonnet-5-6',
+          note: 'Name at least one deployment. Separate names with commas.',
+          optional: true,
+        },
+      ],
+    },
+  },
+  bedrock: {
+    name: 'AWS Bedrock key',
+    short: 'Bedrock',
+    Mark: BedrockMark,
+    use: 'OpenCode',
+    key: {
+      page: 'https://console.aws.amazon.com/bedrock/home#/api-keys',
+      label: 'Bedrock API key or secret access key',
+      fields: [
+        { name: 'region', label: 'Region', placeholder: 'us-east-1' },
+        {
+          name: 'accessKeyId',
+          label: 'Access key ID',
+          placeholder: 'AKIA…',
+          note: 'Only with a secret access key.',
+          optional: true,
+        },
+      ],
+    },
+  },
+  'openai-compatible': compatible('OpenAI', 'The part before /chat/completions.', 'qwen3-coder, glm-5.4'),
+  'anthropic-compatible': compatible('Anthropic', 'The part before /messages.', 'claude-sonnet-5-6'),
 }
 const PROVIDERS: Record<string, Provider> = {
   chatgpt: { name: 'ChatGPT subscription', short: 'ChatGPT', Mark: CodexMark, use: 'OpenCode and Codex' },
@@ -51,7 +122,7 @@ const PROVIDERS: Record<string, Provider> = {
     short: 'OpenAI key',
     Mark: CodexMark,
     use: 'OpenCode and Codex',
-    keys: 'https://platform.openai.com/api-keys',
+    key: { page: 'https://platform.openai.com/api-keys' },
   },
   ...KEYS,
   claude: { name: 'Claude subscription', short: 'Claude', Mark: ClaudeMark, use: 'Claude Code' },

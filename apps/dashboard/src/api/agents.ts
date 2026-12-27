@@ -163,7 +163,9 @@ export function agentsApi(http: AxiosInstance, org: string) {
       (await get<{ items: AgentAccount[] }>(base + '/agent-accounts', signal)).items,
     connect: (provider: string) =>
       post<{ url: string; code?: string }>(`${base}/agent-accounts/${segment(provider)}/connect`),
-    connectKey: (provider: string, key: string) => post(`${base}/agent-accounts/${segment(provider)}/connect`, { key }),
+    /** `fields` is what the provider needs besides the key, such as a region. */
+    connectKey: (provider: string, key: string, fields?: Record<string, string>) =>
+      post(`${base}/agent-accounts/${segment(provider)}/connect`, { key, fields }),
     /** The state starts with the organization the sign-in began in, which this tab may not have selected. */
     finishSignIn: (provider: string, answer: SignInAnswer) =>
       post(`/v1/${segment(answer.state.split('.')[0])}/agent-accounts/${segment(provider)}/complete`, answer),

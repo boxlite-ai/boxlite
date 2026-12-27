@@ -365,7 +365,7 @@ The routes exist while `AGENTS_CONSOLE_ENABLED=true`.
 | `GET /agent-accounts` | The caller's accounts, their state and the models each agent can run |
 | `POST /agent-accounts/chatgpt/connect` | `{url}`, where the person signs in |
 | `POST /agent-accounts/chatgpt/complete` | Takes `code`, `state` and `client_id` from the caller's own browser |
-| `POST /agent-accounts/{provider}/connect` | Takes `{key}`, tries it, then saves it. For every provider but `chatgpt` |
+| `POST /agent-accounts/{provider}/connect`                                   | Takes `{key}`, and `fields` where [the provider needs them](#keys-for-other-providers). Tries the key, then saves it. For every provider but `chatgpt` |
 | `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | Test, and remove. `{revoked: false}` means OpenAI did not confirm the end of the session |
 
 Connecting and removing need a person who is signed in to the Dashboard: an API key gets `403`.
@@ -396,15 +396,37 @@ A new provider is one entry there, one value in the database's check and one lin
 | `grok` | Responses, Chat | `GET /api-key`; `400` means a wrong key |
 | `muse` | Responses, Chat | The list of models |
 | `aster` | Chat | An empty Chat request |
+| `foundry`              | Responses, Messages       | The list of base models                               |
+| `bedrock`              | Responses, Chat, Messages | The lists of inference profiles and foundation models |
+| `openai-compatible`    | Chat                      | An empty Chat request                                 |
+| `anthropic-compatible` | Messages                  | An empty Messages request                             |
 
 An empty request costs nothing: the provider refuses it for its content, but only after it accepted the key.
 
 For example, Ana saves an OpenRouter key and picks `openai/gpt-6.3-astra`. OpenCode in her Box then runs
 `openrouter/openai/gpt-6.3-astra`, and the relay adds her key to each request.
 
+Four of them need `fields` besides the key:
+
+| Type                                        | Fields                                                                                             |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `foundry`                                   | `resource`, and the deployments in `deployments` or `claude`, because Azure does not list them     |
+| `bedrock`                                   | `region`, and `accessKeyId` when the key is a secret access key. The relay then signs each request |
+| `openai-compatible`, `anthropic-compatible` | `address`, and `models` when the server does not list them                                         |
+
+Their addresses go through [`sendToProvider`](src/agent-accounts/provider-request.ts), for the key check, the list and the relay alike:
+
+1. Only HTTPS is allowed.
+2. The name is resolved once, and refused if any result is not public.
+3. The connection goes to that result, so a later DNS change has no effect.
+4. A redirect is an error.
+
+For example, `https://models.example.com/v1` that resolves to `169.254.169.254` answers `400`, and nothing is sent.
+
 - **Turn a type on** in `AGENT_ACCOUNT_TYPES` once an agent has done several turns with a real key.
 - **Turning one off** keeps the saved accounts, but nothing can use them until it is on again.
 - **OpenCode only:** Codex runs on OpenAI's own two accounts.
+- **Bedrock keys that expire:** AWS answers `403` both to those and to missing permissions, so the account stays connected and the agent shows AWS's message.
 - **Rolling back:** an earlier API cannot decrypt these accounts, so it never sends their keys anywhere. Agents that use them get no replies until the next update.
 
 ### How an account is kept
@@ -479,7 +501,13 @@ How a request is passed on:
 `id`. `GET /v1/{org}/agent-starts/{id}` reports progress, and only the person who started it can read it.
 
 ```json
-{ "task": "Fix the build", "agent": "codex", "account": "openai", "model": "gpt-6", "repository": "octocat/Hello-World" }
+{
+  "task": "Fix the build",
+  "agent": "codex",
+  "account": "openai",
+  "model": "gpt-6",
+  "repository": "octocat/Hello-World"
+}
 ```
 
 The job moves through `box`, `install`, `repository`, `agent` and `done`. It calls the public Box and agent routes as that

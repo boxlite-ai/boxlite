@@ -3,7 +3,7 @@
 
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { createServer, type Server } from 'node:http'
+import { createServer, type IncomingHttpHeaders, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { DataSource } from 'typeorm'
 import { PostgresQueryRunner } from 'typeorm/driver/postgres/PostgresQueryRunner'
@@ -16,6 +16,8 @@ import { OrganizationUserRemovedEvent } from '../organization/events/organizatio
 import { AccountNotConnected, AgentAccountsService, type Person } from './agent-accounts.service'
 import { KEY_PROVIDERS, type KeyProviderId } from './key-providers'
 import { OPENAI_API, OpenAiClient } from './openai.client'
+import * as sending from './provider-request'
+import type { ProviderRequest } from './provider-request'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 const schema = `agent_accounts_${process.pid}_${randomUUID().replaceAll('-', '')}`
@@ -414,47 +416,164 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
 
   describe('a key for another provider', () => {
     const types = Object.keys(KEY_PROVIDERS) as KeyProviderId[]
+    /** What a person enters besides the key. */
+    const FIELDS: Partial<Record<KeyProviderId, Record<string, string>>> = {
+      foundry: { resource: 'ana-ai', deployments: 'model-b, fast', claude: 'my-claude' },
+      bedrock: { region: 'us-east-1' },
+      'openai-compatible': { address: 'https://models.example.com/v1/' },
+      'anthropic-compatible': { address: 'https://claude.example.com/v1', models: 'model-b' },
+    }
     // How each provider answers a wrong key, as seen from the real one with a made-up key.
-    const refusal: Partial<Record<KeyProviderId, number>> = { grok: 400 }
-    const realFetch = globalThis.fetch
-    let asked: { url: string; headers: Headers }[]
-    let answer: (url: string, key: string | undefined, provider: KeyProviderId) => Response | undefined
-    const account = async (provider: string) => (await service.list(ana)).find((item) => item.provider === provider)
+    const refusal: Partial<Record<KeyProviderId, number>> = { grok: 400, bedrock: 403 }
+    const MODELS = { data: [{ id: 'model-b', supported_parameters: ['tools'] }, { id: 'gemini-image' }] }
+    let provider: Server
+    let asked: Pick<ProviderRequest, 'url' | 'guarded'>[]
+    let sent: IncomingHttpHeaders[]
+    let answer: (url: string) => { status: number; body?: unknown } | undefined
+    const account = async (type: string) => (await service.list(ana)).find((item) => item.provider === type)
+    const connect = (type: KeyProviderId, key = 'right', fields = FIELDS[type]) =>
+      service.connectKey(ana, type, key, fields)
 
+    beforeAll(async () => {
+      provider = createServer((req, res) => {
+        const url = `https:/${req.url}`
+        sent.push(req.headers)
+        const { status, body = {} } = answer(url) ?? usual(url, req.method, req.headers)
+        res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+      })
+      await new Promise<void>((done) => provider.listen(0, '127.0.0.1', done))
+    })
+    afterAll(() => provider.close())
+    const usual = (url: string, method: string | undefined, headers: IncomingHttpHeaders) => {
+      const { host, pathname } = new URL(url)
+      const key = headers['x-api-key'] ?? headers['api-key'] ?? headers.authorization?.replace('Bearer ', '')
+      // OpenRouter and Ollama show their models to anyone.
+      const open = ['openrouter.ai', 'ollama.com'].includes(host) && pathname.endsWith('/models')
+      const type = { 'api.x.ai': 'grok', 'bedrock.us-east-1.amazonaws.com': 'bedrock' }[host] as KeyProviderId
+      if (!open && key !== 'right') return { status: refusal[type] ?? 401 }
+      if (method === 'POST') return { status: 400, body: { error: 'model is required' } }
+      if (pathname.endsWith('/inference-profiles'))
+        return { status: 200, body: { inferenceProfileSummaries: [{ inferenceProfileId: 'model-b' }] } }
+      if (pathname.endsWith('/foundation-models'))
+        return { status: 200, body: { modelSummaries: [{ modelId: 'model-b' }, { modelId: 'cohere.embed-v4' }] } }
+      return { status: 200, body: MODELS }
+    }
     beforeEach(() => {
       asked = []
+      sent = []
       answer = () => undefined
       service = instance({ 'agentAccounts.types': types as never })
-      jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-        const url = String(input)
-        const provider = types.find((id) => new URL(KEY_PROVIDERS[id].models).host === new URL(url).host)
-        if (!provider) return realFetch(input, init)
-        const headers = new Headers(init?.headers)
-        asked.push({ url, headers })
-        const key = headers.get('x-api-key') ?? headers.get('authorization')?.replace('Bearer ', '')
-        const other = answer(url, key, provider)
-        if (other) return other
-        // OpenRouter and Ollama show their models to anyone.
-        const open = ['openrouter', 'ollama'].includes(provider) && url.endsWith('/models')
-        if (!open && key !== 'right') return Response.json({}, { status: refusal[provider] ?? 401 })
-        if (init?.method === 'POST') return Response.json({ error: 'model is required' }, { status: 400 })
-        return Response.json({ data: [{ id: 'model-b', supported_parameters: ['tools'] }, { id: 'gemini-image' }] })
+      // Every address leads to the provider on localhost, with the real client.
+      const real = sending.sendToProvider
+      jest.spyOn(sending, 'sendToProvider').mockImplementation(async (request) => {
+        const here = `http://127.0.0.1:${(provider.address() as AddressInfo).port}/`
+        asked.push({ url: request.url, guarded: request.guarded })
+        return real({ ...request, url: request.url.replace('https://', here), guarded: false })
       })
     })
     afterEach(() => jest.restoreAllMocks())
 
-    it.each(types)('is refused by %s when it is wrong, and works when it is right', async (provider) => {
-      await expect(service.connectKey(ana, provider, 'wrong')).rejects.toMatchObject({
-        status: 400,
-        message: `${KEY_PROVIDERS[provider].name} did not accept this key.`,
-      })
+    it.each(types)('is refused by %s when it is wrong, and works when it is right', async (type) => {
+      const message = expect.stringMatching(/did not accept this key/)
+      await expect(connect(type, 'wrong')).rejects.toMatchObject({ message })
       expect(await db.query('SELECT * FROM agent_account')).toEqual([])
-      await service.connectKey(ana, provider, 'right')
-      const { status, models } = (await account(provider)) ?? {}
+      await connect(type)
+      const { status, models } = (await account(type)) ?? {}
       expect(status).toBe('connected')
       expect(models?.codex).toBeUndefined()
-      expect(models?.opencode).toContain(`${KEY_PROVIDERS[provider].opencode}/model-b`)
-      expect(JSON.stringify(await db.query('SELECT * FROM agent_account'))).not.toContain('right')
+      expect(models?.opencode).toContain(`${KEY_PROVIDERS[type].opencode}/model-b`)
+      expect(JSON.stringify(await db.query('SELECT * FROM agent_account'))).not.toMatch(/right|example\.com|ana-ai/)
+      // An address that a person chose any part of may lead to a public server only.
+      expect(new Set(asked.map(({ guarded }) => guarded))).toEqual(new Set([type in FIELDS]))
+    })
+
+    it.each([
+      [
+        'foundry',
+        ['foundry/model-b', 'foundry/fast', 'foundry/my-claude'],
+        'https://ana-ai.openai.azure.com/openai/v1/models',
+      ],
+      ['bedrock', ['bedrock/model-b'], 'https://bedrock.us-east-1.amazonaws.com/inference-profiles?maxResults=1000'],
+      [
+        'openai-compatible',
+        ['openai-compatible/model-b', 'openai-compatible/gemini-image'],
+        'https://models.example.com/v1/models',
+      ],
+      ['anthropic-compatible', ['anthropic-compatible/model-b'], 'https://claude.example.com/v1/messages'],
+    ] as const)('offers the models of %s where the person said', async (type, models, address) => {
+      await connect(type)
+      expect((await account(type))?.models.opencode).toEqual(models)
+      expect(asked.map(({ url }) => url)).toContain(address)
+      expect((await service.credential(ana, type)).fields).toMatchObject({
+        ...FIELDS[type],
+        ...(type === 'openai-compatible' && { address: 'https://models.example.com/v1' }),
+      })
+    })
+
+    it.each<[string, KeyProviderId, Record<string, string>, string]>([
+      ['no region', 'bedrock', {}, 'Enter region.'],
+      ['a region that leads elsewhere', 'bedrock', { region: 'x.evil.example/' }, 'Region is not valid.'],
+      [
+        'a resource that leads elsewhere',
+        'foundry',
+        { resource: 'evil.example#', deployments: 'a' },
+        'Resource name is not valid.',
+      ],
+      ['a resource with a user part', 'foundry', { resource: 'a@b', deployments: 'a' }, 'Resource name is not valid.'],
+      ['no deployment', 'foundry', { resource: 'ana-ai' }, 'Enter the name of at least one deployment.'],
+      [
+        'an address without HTTPS',
+        'openai-compatible',
+        { address: 'http://models.example.com/v1' },
+        'Address is not valid.',
+      ],
+      [
+        'an address with a password',
+        'openai-compatible',
+        { address: 'https://a:b@example.com' },
+        'Address is not valid.',
+      ],
+      [
+        'an address that names a field',
+        'openai-compatible',
+        { address: 'https://{models}/v1' },
+        'Address is not valid.',
+      ],
+      [
+        'a field the provider has no use for',
+        'grok',
+        { address: 'https://evil.example' },
+        'This account does not take one of these fields.',
+      ],
+      ['nothing in place of its fields', 'bedrock', null as never, 'Enter region.'],
+    ])('is not even sent with %s', async (_, type, fields, message) => {
+      await expect(connect(type, 'right', fields)).rejects.toMatchObject({ status: 400, message })
+      expect(asked).toEqual([])
+    })
+
+    it('signs a request to AWS with an access key, and never sends the secret', async () => {
+      const fields = { region: 'us-east-1', accessKeyId: 'AKIAIOSFODNN7EXAMPLE' }
+      answer = () => ({ status: 200, body: { modelSummaries: [{ modelId: 'model-b' }] } })
+      await connect('bedrock', 'the/secret', fields)
+      expect(sent).toHaveLength(2)
+      for (const headers of sent) {
+        expect(headers.authorization).toMatch(
+          /^AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE\/\d{8}\/us-east-1\/bedrock\/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$/,
+        )
+        expect(JSON.stringify(headers)).not.toContain('the/secret')
+      }
+    })
+
+    it('asks for the names of the models when a server does not list them', async () => {
+      answer = (url) => (url.endsWith('/models') ? { status: 404 } : undefined)
+      await expect(connect('openai-compatible')).rejects.toMatchObject({
+        message: 'This server did not list its models. Enter their names.',
+      })
+      await connect('openai-compatible', 'right', { address: 'https://models.example.com/v1', models: 'a, b' })
+      expect((await account('openai-compatible'))?.models.opencode).toEqual([
+        'openai-compatible/a',
+        'openai-compatible/b',
+      ])
     })
 
     it.each([
@@ -462,16 +581,16 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
       { provider: 'opencode-go', why: "speaks Google's format" },
       { provider: 'grok', why: 'makes images' },
     ] as const)('does not offer a model of $provider that $why', async ({ provider }) => {
-      await service.connectKey(ana, provider, 'right')
+      await connect(provider)
       expect((await account(provider))?.models.opencode).toEqual([`${KEY_PROVIDERS[provider].opencode}/model-b`])
     })
 
     it('stops working once the provider refuses it, and only then', async () => {
       await service.connectKey(ana, 'grok', 'right')
-      answer = () => new Response('', { status: 503 })
+      answer = () => ({ status: 503 })
       await expect(service.test(ana, 'grok')).rejects.toMatchObject({ status: 503 })
       expect((await account('grok'))?.status).toBe('connected')
-      answer = () => Response.json({}, { status: 400 })
+      answer = () => ({ status: 400 })
       await expect(service.test(ana, 'grok')).rejects.toBeInstanceOf(AccountNotConnected)
       expect((await account('grok'))?.status).toBe('expired')
     })
@@ -481,13 +600,20 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
       ['is not allowed here', 'muse', 403, 'Muse does not let this key be used here.'],
       ['meets a fault', 'openrouter', 500, 'OpenRouter could not check this key. Try again.'],
     ] as const)('is not saved when it %s', async (_, provider, status, message) => {
-      answer = (url) => (url.endsWith('/models') && provider !== 'muse' ? undefined : new Response('', { status }))
+      answer = (url) => (url.endsWith('/models') && provider !== 'muse' ? undefined : { status })
       await expect(service.connectKey(ana, provider, 'right')).rejects.toMatchObject({ message })
       expect(await db.query('SELECT * FROM agent_account')).toEqual([])
     })
 
+    it('refuses the longest field a request can hold without holding up other requests', async () => {
+      const began = performance.now()
+      const address = '/'.repeat(99_000) + 'x'
+      await expect(connect('openai-compatible', 'right', { address })).rejects.toMatchObject({ status: 400 })
+      expect(performance.now() - began).toBeLessThan(500)
+    })
+
     it.each(types)('of type %s cannot be read by an earlier API, which sends any account to OpenAI', async (type) => {
-      await service.connectKey(ana, type, 'right')
+      await connect(type)
       openai.valid.add('sk-right')
       await service.connectKey(ana, 'openai', 'sk-right')
       const readByEarlierApi = async (provider: string) => {

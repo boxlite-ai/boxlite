@@ -73,7 +73,11 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
       } as unknown as TypedConfigService,
       {
         models: async () => ['gpt-6'],
-        credential: async () => ({ api: 'https://api.openai.com/v1', token: 'the-real-credential' }),
+        credential: async (_: unknown, account: string) => ({
+          api: 'https://api.openai.com/v1',
+          token: 'the-real-credential',
+          fields: account === 'foundry' ? { resource: 'ana-ai', claude: 'gpt-6' } : undefined,
+        }),
       } as unknown as AgentAccountsService,
       { issueKey } as unknown as AgentModelService,
       { destroy } as unknown as BoxService,
@@ -214,6 +218,11 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
       'aster',
       'aster/gpt-6',
       { aster: { package: '@opencode/ai/providers/openai-compatible', models: { 'gpt-6': { name: 'gpt-6' } } } },
+    ],
+    [
+      'foundry',
+      'foundry/gpt-6',
+      { foundry: { package: '@opencode/ai/providers/anthropic-compatible', models: { 'gpt-6': { name: 'gpt-6' } } } },
     ],
     ['openai', 'openai/gpt-6', { openai: { settings: { baseURL: 'https://api.example.com/api/agent-model/v1' } } }],
   ] as const)('points OpenCode at the relay for a %s account', async (account, model, providers) => {

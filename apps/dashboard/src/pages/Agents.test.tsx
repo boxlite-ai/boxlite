@@ -1526,3 +1526,29 @@ it('lists subscriptions and API keys apart', async () => {
   expect(button('Replace Ollama API key')).toBeTruthy()
   expect(button('Connect Aster API key')).toBeUndefined()
 })
+
+it('asks for what a provider needs besides the key, and sends only what was filled in', async () => {
+  const sent: unknown[] = []
+  server.use(
+    http.post(url('/agent-accounts/bedrock/connect'), async ({ request }) => {
+      sent.push(await request.json())
+      return HttpResponse.json({})
+    }),
+  )
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await click('Connect AWS Bedrock key')
+  const enter = (label: string, text: string) =>
+    act(async () => {
+      const name = [...document.querySelectorAll('label')].find((item) => item.textContent?.startsWith(label))
+      const input = name?.control as HTMLInputElement
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, text)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  await enter('Bedrock API key', 'secret')
+  expect(button('Connect')).toHaveProperty('disabled', true)
+  await enter('Region', ' us-east-1 ')
+  await enter('Access key ID', ' ')
+  await click('Connect')
+  await sees('Connected.')
+  expect(sent).toEqual([{ key: 'secret', fields: { region: 'us-east-1' } }])
+})

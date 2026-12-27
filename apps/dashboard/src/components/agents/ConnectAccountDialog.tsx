@@ -6,7 +6,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/compone
 import { Check, Copy } from '@/components/ui/icon'
 import { Input } from '@/components/ui/input'
 import { agentKeys, useAgentAccounts, useAgentsApi } from '@/hooks/useAgents'
-import { problem, provider } from './catalog'
+import { type KeyForm, problem, provider } from './catalog'
 
 function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
   const { api, org } = useAgentsApi()
@@ -90,33 +90,68 @@ function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
   )
 }
 
-function KeyForm({ id, keys, connected }: { id: string; keys: string; connected: () => void }) {
+function KeyFields({ id, form, connected }: { id: string; form: KeyForm; connected: () => void }) {
   const { api, org } = useAgentsApi()
   const cache = useQueryClient()
+  const { page, label = 'API key', fields = [] } = form
   const [key, setKey] = useState('')
+  const [entered, setEntered] = useState<Record<string, string>>({})
+  const filled = Object.entries(entered).flatMap(([name, value]) => (value.trim() ? [[name, value.trim()]] : []))
   const save = useMutation({
-    mutationFn: () => api.connectKey(id, key.trim()),
+    mutationFn: () => api.connectKey(id, key.trim(), fields.length ? Object.fromEntries(filled) : undefined),
     onSuccess: async () => {
       await cache.invalidateQueries({ queryKey: agentKeys.accounts(org) })
       connected()
     },
   })
+  const complete = !!key.trim() && fields.every(({ name, optional }) => optional || entered[name]?.trim())
+  const problemId = save.isError ? 'agent-key-problem' : undefined
   return (
     <form
       className="grid gap-4 text-body"
       onSubmit={(event) => {
         event.preventDefault()
-        if (key.trim() && !save.isPending) save.mutate()
+        if (complete && !save.isPending) save.mutate()
       }}
     >
+      {fields.map(({ name, label, placeholder, note, optional }) => (
+        <div key={name} className="grid gap-1.5">
+          <label htmlFor={'agent-key-' + name}>
+            {label}
+            {optional && <span className="text-muted-foreground"> (optional)</span>}
+          </label>
+          <Input
+            id={'agent-key-' + name}
+            autoComplete="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            // Password managers would offer a saved user name here.
+            data-1p-ignore
+            data-bwignore
+            data-lpignore="true"
+            value={entered[name] ?? ''}
+            placeholder={placeholder}
+            aria-describedby={[note && `agent-key-${name}-note`, problemId].filter(Boolean).join(' ') || undefined}
+            onChange={(event) => {
+              save.reset()
+              setEntered({ ...entered, [name]: event.target.value })
+            }}
+          />
+          {note && (
+            <p id={`agent-key-${name}-note`} className="text-meta text-muted-foreground">
+              {note}
+            </p>
+          )}
+        </div>
+      ))}
       <label className="grid gap-1.5">
-        API key
+        {label}
         <Input
           type="password"
           autoComplete="off"
           value={key}
           aria-invalid={save.isError}
-          aria-describedby={save.isError ? 'agent-key-problem' : undefined}
+          aria-describedby={problemId}
           onChange={(event) => {
             save.reset()
             setKey(event.target.value)
@@ -129,14 +164,16 @@ function KeyForm({ id, keys, connected }: { id: string; keys: string; connected:
         </p>
       )}
       <div className="flex flex-wrap items-center gap-3">
-        <Button type="submit" disabled={!key.trim() || save.isPending}>
+        <Button type="submit" disabled={!complete || save.isPending}>
           {save.isPending ? 'Checking…' : 'Connect'}
         </Button>
-        <Button asChild variant="quiet">
-          <a href={keys} target="_blank" rel="noreferrer">
-            Get a key
-          </a>
-        </Button>
+        {page && (
+          <Button asChild variant="quiet">
+            <a href={page} target="_blank" rel="noreferrer">
+              Get a key
+            </a>
+          </Button>
+        )}
       </div>
     </form>
   )
@@ -157,7 +194,7 @@ export function ConnectAccountDialog({
   // Keeps the name in the dialog while it fades out.
   const last = useRef(account)
   if (account) last.current = account
-  const { name, Mark, keys } = provider(last.current ?? '')
+  const { name, Mark, key } = provider(last.current ?? '')
   const finish = useRef(() => {})
   finish.current = () => {
     setDone(false)
@@ -178,7 +215,7 @@ export function ConnectAccountDialog({
         </DialogTitle>
         <DialogDescription>
           You do this once, for every agent you start.
-          {keys && ' Teammates cannot see the key, but their messages to your agents spend on it.'}
+          {key && ' Teammates cannot see the key, but their messages to your agents spend on it.'}
         </DialogDescription>
         {done ? (
           <p role="status" className="flex items-center gap-2 py-6 text-body text-success-foreground">
@@ -187,8 +224,8 @@ export function ConnectAccountDialog({
           </p>
         ) : (
           account &&
-          (keys ? (
-            <KeyForm id={account} keys={keys} connected={() => setDone(true)} />
+          (key ? (
+            <KeyFields key={account} id={account} form={key} connected={() => setDone(true)} />
           ) : (
             <DeviceCode id={account} connected={() => setDone(true)} />
           ))

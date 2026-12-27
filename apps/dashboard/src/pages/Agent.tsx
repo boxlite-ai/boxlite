@@ -238,7 +238,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   }
 
   const account = accounts.data?.find((item) => item.provider === agent.account)
-  const { short, keys } = provider(agent.account ?? '', account?.name)
+  const { short, key } = provider(agent.account ?? '', account?.name)
   const accountName = agent.account ? short : null
   // The agent itself may only say that it could not finish.
   const expired = account?.status === 'expired'
@@ -386,11 +386,11 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
                       className="mb-3 flex flex-wrap items-center gap-3 rounded-control border border-warning-separator bg-warning-background p-3 text-body"
                     >
                       <p className="min-w-0 flex-1 basis-56 text-warning-foreground">
-                        Your {accountName} {keys ? 'stopped working. Enter a new one' : 'sign-in expired. Sign in'} to
+                        Your {accountName} {key ? 'stopped working. Enter a new one' : 'sign-in expired. Sign in'} to
                         carry on with this agent.
                       </p>
                       <Button size="sm" onClick={() => setSigningIn(true)}>
-                        {keys ? 'Enter a key' : 'Sign in'}
+                        {key ? 'Enter a key' : 'Sign in'}
                       </Button>
                     </section>
                   )

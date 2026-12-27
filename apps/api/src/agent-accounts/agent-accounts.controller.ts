@@ -16,7 +16,7 @@ import {
   UseGuards,
 } from '@nestjs/common'
 import { ApiExcludeController } from '@nestjs/swagger'
-import { IsOptional, IsString, Matches, MaxLength } from 'class-validator'
+import { IsObject, IsOptional, IsString, Matches, MaxLength } from 'class-validator'
 import type { Response } from 'express'
 import { RoutePath } from '../../../shared/console-routes'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
@@ -38,9 +38,15 @@ const TOKEN = /^[\x21-\x7e]+$/
 
 export class ConnectKeyInput {
   @IsString({ message: 'Enter an API key.' })
-  @MaxLength(500)
+  // A short-lived AWS key is much longer than the others.
+  @MaxLength(5000)
   @Matches(TOKEN, { message: 'This does not look like an API key.' })
   key: string
+
+  /** What this provider needs besides the key, such as a region. Checked against the provider's own rules. */
+  @IsOptional()
+  @IsObject()
+  fields?: Record<string, string>
 }
 export class CompleteSignInInput {
   @IsString()
@@ -114,10 +120,10 @@ export class AgentAccountsController {
   async connectKey(
     @AuthContext() who: OrganizationAuthContext,
     @Param('provider') provider: string,
-    @Body() { key }: ConnectKeyInput,
+    @Body() { key, fields }: ConnectKeyInput,
   ) {
     requireSignedIn(who)
-    await this.accounts.connectKey(who, takesKey(provider), key)
+    await this.accounts.connectKey(who, takesKey(provider), key, fields)
     return {}
   }
 

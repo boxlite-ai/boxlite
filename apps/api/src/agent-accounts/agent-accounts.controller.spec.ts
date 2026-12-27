@@ -89,9 +89,10 @@ describe('agent account routes', () => {
     expect(await call('POST', '/chatgpt/complete', answer)).toMatchObject({ status: 204 })
     expect(accounts.completeSignIn).toHaveBeenCalledWith(who, { code: 'c', state: 's', clientId: 'oaiapp_1' })
     expect(await call('POST', '/openai/connect', { key: 'sk-1' })).toEqual({ status: 200, body: {} })
-    expect(accounts.connectKey).toHaveBeenCalledWith(who, 'openai', 'sk-1')
-    expect(await call('POST', '/grok/connect', { key: 'xai-1' })).toEqual({ status: 200, body: {} })
-    expect(accounts.connectKey).toHaveBeenCalledWith(who, 'grok', 'xai-1')
+    expect(accounts.connectKey).toHaveBeenCalledWith(who, 'openai', 'sk-1', undefined)
+    const fields = { region: 'us-east-1' }
+    expect(await call('POST', '/bedrock/connect', { key: 'k', fields })).toEqual({ status: 200, body: {} })
+    expect(accounts.connectKey).toHaveBeenCalledWith(who, 'bedrock', 'k', fields)
     expect(await call('POST', '/openai/test')).toMatchObject({ status: 204 })
     expect(await call('DELETE', '/openai')).toEqual({ status: 200, body: { revoked: false } })
     expect(accounts.remove).toHaveBeenCalledWith(who, 'openai')
@@ -117,6 +118,7 @@ describe('agent account routes', () => {
 
   it.each([
     ['no key', '/openai/connect', {}],
+    ['fields that are not a list of names', '/bedrock/connect', { key: 'k', fields: 'us-east-1' }],
     ['a key with a line break', '/openai/connect', { key: 'sk-1\nx: y' }],
     ['no state', '/chatgpt/complete', { code: 'c' }],
     ['a client ID that is not one', '/chatgpt/complete', { code: 'c', state: 's', client_id: 'a b' }],

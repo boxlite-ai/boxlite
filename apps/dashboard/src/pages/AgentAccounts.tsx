@@ -32,7 +32,7 @@ function describe(account: AgentAccount, use: string, used?: number) {
 function AccountRow({ account, used, connect }: { account: AgentAccount; used?: number; connect: () => void }) {
   const { api, org } = useAgentsApi()
   const cache = useQueryClient()
-  const { Mark, name, short, use, keys } = provider(account.provider, account.name)
+  const { Mark, name, short, use, key } = provider(account.provider, account.name)
   const [removing, setRemoving] = useState(false)
   const test = useMutation({ mutationFn: () => api.test(account.provider) })
   const remove = useMutation({
@@ -55,7 +55,7 @@ function AccountRow({ account, used, connect }: { account: AgentAccount; used?: 
         <h3 className="text-body font-semibold">{name}</h3>
         <p className="text-meta text-muted-foreground">
           {account.status === 'expired' && (
-            <span className="text-warning-foreground">{keys ? 'Key stopped working' : 'Sign-in expired'} · </span>
+            <span className="text-warning-foreground">{key ? 'Key stopped working' : 'Sign-in expired'} · </span>
           )}
           {describe(account, use, used)}
         </p>
@@ -78,8 +78,8 @@ function AccountRow({ account, used, connect }: { account: AgentAccount; used?: 
             </span>
           )}
           {account.status === 'expired' ? (
-            <Button size="sm" aria-label={keys ? 'Replace ' + name : 'Sign in to ' + short} onClick={signIn}>
-              {keys ? 'Replace' : 'Sign in'}
+            <Button size="sm" aria-label={key ? 'Replace ' + name : 'Sign in to ' + short} onClick={signIn}>
+              {key ? 'Replace' : 'Sign in'}
             </Button>
           ) : (
             usable && (
@@ -176,8 +176,8 @@ export default function AgentAccounts() {
   // An account the server supplies needs no sign-in, so there is nothing to manage.
   const managed = accounts.data?.filter((account) => !account.name)
   const groups = [
-    { title: 'Subscriptions', items: managed?.filter((account) => !provider(account.provider).keys) },
-    { title: 'API keys', items: managed?.filter((account) => provider(account.provider).keys) },
+    { title: 'Subscriptions', items: managed?.filter((account) => !provider(account.provider).key) },
+    { title: 'API keys', items: managed?.filter((account) => provider(account.provider).key) },
   ]
   return (
     <main className="mx-auto w-full max-w-3xl px-4 py-10">

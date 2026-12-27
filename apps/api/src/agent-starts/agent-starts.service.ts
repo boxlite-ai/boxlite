@@ -156,11 +156,12 @@ export class AgentStartsService {
       await save({ phase: 'install', box_id: boxId })
       await run('This Box did not get the agent program. Try again later.', 'test -x "$1"', PROGRAMS[input.agent])
       const cwd = input.repository ? `/workspace/${input.repository.split('/')[1]}` : '/workspace'
-      const { api } = await this.accounts.credential(who, input.account)
+      const { api, fields } = await this.accounts.credential(who, input.account)
       const files = settingsFiles(input.agent, {
         key: await this.models.issueKey(who, boxId, input.account),
         url: this.config.getOrThrow('agentAccounts.modelUrl'),
         account: input.account,
+        fields,
         model: modelId(input),
         api,
         cwd,
