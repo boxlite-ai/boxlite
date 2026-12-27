@@ -115,6 +115,10 @@ def check_channel(manifest, environment, bucket):
 
 
 def download(tag, expected, directory, *, environment=None, bucket=None):
+    from infra import isolation
+    managed = isolation.managed()
+    if managed and (environment != "ultra" or tag.startswith("mock-") or not os.getenv("CP_RELEASE_BUCKET")):
+        raise ValueError("management host requires private native artifacts")
     folder = Path(directory)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "release-candidate.json"
@@ -143,7 +147,25 @@ def download(tag, expected, directory, *, environment=None, bucket=None):
         if not bucket or not manifest["runner_next"]["package_uri"].startswith(f"gs://{bucket}/releases/"):
             raise ValueError("native release requires its private artifact bucket")
     check_channel(manifest, environment, bucket)
+    if managed:
+        validate_managed(manifest, bucket)
     return path, manifest
+
+
+def validate_managed(manifest, bucket):
+    """Require immutable application images from the same dedicated ultra repository."""
+    validate(manifest)
+    runner = manifest["runner_next"]
+    if (bucket != os.environ["CP_RELEASE_BUCKET"] or check_channel(manifest, "ultra", bucket)
+            or "native_sha256" not in runner):
+        raise ValueError("native candidate required for management host")
+    prefix = rf"[a-z0-9-]+-docker\.pkg\.dev/{re.escape(ULTRA_PROJECT)}/ultra-(?!mock-)[a-z0-9-]+"
+    repos = set()
+    for app in ("api", "autoscaler"):
+        image = match(prefix + f"/{app}@sha256:" + HASH, manifest["images"][app])
+        repos.add(image.rsplit("/", 1)[0])
+    if len(repos) != 1:
+        raise ValueError("mixed application repositories")
 
 
 def snapshots():

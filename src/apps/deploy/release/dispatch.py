@@ -49,7 +49,7 @@ def runner(request, work, path, client, manifest):
     from infra import isolation
     if "interrupt_after_withdrawal" in request and not isolation.personal():
         raise ValueError("mock interruption requires the Mac rehearsal")
-    if isolation.personal():
+    if isolation.personal() or isolation.managed():
         from release import rollout
         path = work / "rollout.json"
         config = rollout.rollout_options(json.loads(MSTAGE.read_bytes()), "ultra") if not path.exists() else {}
@@ -77,6 +77,13 @@ def runner(request, work, path, client, manifest):
 
 
 def source():
+    from infra import isolation
+    if isolation.managed():
+        # The standalone launcher verifies these against the pinned build.
+        if os.environ.get("CP_OPS_ISOLATED") != "1":
+            raise ValueError("isolated management bundle required")
+        return (candidate.match("[0-9a-f]{40}", os.environ["CP_INFRA_TREE"]),
+                candidate.match(candidate.HASH, os.environ["CP_INFRA_SHA256"]))
     tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
     archive = subprocess.check_output(["git", "archive", "HEAD", "src/apps/infra"])
     if subprocess.run(["git", "diff", "--quiet", "HEAD", "--", "src/apps/infra"]).returncode:
@@ -85,6 +92,7 @@ def source():
 
 
 def perform(request, work, client):
+    from infra import isolation
     component = request["component"]
     if component in INFRA:
         if source() != (request["tag"], request["sha256"]):
@@ -100,6 +108,8 @@ def perform(request, work, client):
     path, manifest = candidate.download(request["tag"], request["sha256"], work / "candidate" / request["tag"],
                                         environment=request["environment"])
     candidate.validate(manifest)
+    if isolation.managed() and (request["options"].get("bootstrap") or request["action"] == "bind"):
+        verify_initial_images(client, manifest["runner_next"])
     if component == "runner":
         return runner(request, work, path, client, manifest)
     from jobs.components import run
@@ -110,3 +120,19 @@ def perform(request, work, client):
     if request["environment"] == "ultra" and request["action"] != "preview" and not request.get("preview_only"):
         request = dict(request, evidence_dir=work)
     return run(request, manifest, stacks)
+
+
+def verify_initial_images(client, runner):
+    """An image path can be reused. Match both GCE IDs before the first component write."""
+    stack = infra.read("ultra", "runner-infra")
+    if (stack["bucket"] != os.environ["CP_RELEASE_BUCKET"]
+            or stack["template_version"] != runner["template_version"]
+            or stack["project"] != client.project or stack["region"] != client.region):
+        raise ValueError("bootstrap template scope mismatch")
+    for key, setting in (("system_image", "CP_SYSTEM_IMAGE"), ("data_image", "CP_DATA_IMAGE")):
+        image = runner[key]
+        if image["path"] != os.environ[setting]:
+            raise ValueError("initial image differs from the provisioned template")
+        actual = client.gce("compute/v1/" + image["path"], fields="id,status")
+        if actual["id"] != image["id"] or actual["status"] != "READY":
+            raise ValueError("unexpected initial disk image identity")

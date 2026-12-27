@@ -74,12 +74,13 @@ def sized(module, raw, options):
 
 @contextmanager
 def preview_config(module, options):
-    if not enabled.get():
+    from infra import isolation
+    managed = isolation.managed()
+    if not enabled.get() and not managed:
         yield
         return
-    from infra import isolation
-    if not isolation.personal() or run.ROOT.is_relative_to(Path.cwd()):
-        raise ValueError("isolated personal stack required")
+    if not (isolation.personal() or managed) or run.ROOT.is_relative_to(Path.cwd()):
+        raise ValueError("isolated stack required")
     path = run.ROOT / module / "Pulumi.ultra.yaml"
     original = path.read_text()
     try:

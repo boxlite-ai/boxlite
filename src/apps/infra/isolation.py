@@ -2,12 +2,32 @@
 import os
 import re
 from contextvars import ContextVar
+from pathlib import Path
 
 ENV = "ultra"
 PROJECT = os.getenv("CP_ULTRA_PROJECT", "")
 DOMAIN = f"@{PROJECT}.iam.gserviceaccount.com"
 workstation = ContextVar("ultra_workstation", default=None)
 writer = ContextVar("ultra_writer", default=None)
+management = ContextVar("ultra_management", default=None)
+MANAGEMENT_ROOT = Path("/var/lib/boxlite-management")
+
+
+def managed():
+    """A VM invocation must never inherit a workstation, CI or alternate credential."""
+    actor = management.get()
+    if actor is None:
+        return False
+    require_project()
+    if (writer.get() or workstation.get() or os.getenv("GITHUB_ACTIONS")
+            or os.getenv("CP_ENVIRONMENT") != ENV or os.getenv("CP_REGION") != "us-east5"
+            or os.getenv("CP_OPS_ISOLATED") != "1"
+            or os.getenv("CP_STATE_ROOT") != str(MANAGEMENT_ROOT)
+            or os.getenv("CLOUDSDK_CORE_ACCOUNT") != "ultra-management" + DOMAIN
+            or os.getenv("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT") not in
+            ("ultra-infra" + DOMAIN, "ultra-release" + DOMAIN)):
+        raise ValueError("unbound management session")
+    return True
 
 
 ULTRA_MASTER = "172.16.1.0/28"
@@ -139,9 +159,9 @@ def check_step(step):
             raise ValueError("foreign project in ultra plan")
         if kind == "pulumi:providers:gcp":
             identity = values.get("impersonateServiceAccount")
-            if personal():
+            if personal() or managed():
                 if identity or values.get("project") != PROJECT or values.get("region") != os.environ["CP_REGION"]:
-                    raise ValueError("unexpected personal provider")
+                    raise ValueError("unexpected generation provider")
             elif identity != f"ultra-{module}{DOMAIN}":
                 raise ValueError("unexpected ultra provider identity")
         for field in ("name", "secretId", "clusterId", "instanceId"):

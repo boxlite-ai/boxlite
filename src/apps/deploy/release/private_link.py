@@ -11,6 +11,46 @@ from infra import isolation, rehearsal
 SERVICES = {("envoy.ultra.internal", 6379), ("api.ultra.internal", 8443), ("otel.ultra.internal", 4318)}
 
 
+@contextmanager
+def cluster_port(service):
+    """Connect from the VM through the authenticated Kubernetes API, never a public listener."""
+    import json
+    import re
+    import subprocess
+    if not isolation.managed():
+        raise ValueError("management identity required")
+    app, port = {"autoscaler-next": ("autoscaler", 8081), "envoy": ("envoy", 6379)}[service]
+    args = ["kubectl", "--context", f"gke_{isolation.PROJECT}_us-east5_ultra", "--namespace", "ultra"]
+    obj = json.loads(subprocess.check_output(
+        [*args, "get", "service", service, "-o", "json"], stderr=subprocess.PIPE, timeout=15))
+    meta, spec = obj["metadata"], obj["spec"]
+    labels = {"app": app, "boxlite-stage": "ultra", "boxlite-pool": "next"}
+    if app == "autoscaler":
+        labels["boxlite-channel"] = "release"
+    if (meta["name"] != service or meta["namespace"] != "ultra" or meta.get("deletionTimestamp")
+            or not labels.items() <= meta["labels"].items() or spec["selector"] != labels
+            or [(x["port"], x["targetPort"]) for x in spec["ports"]] != [(port, port)]):
+        raise ValueError("wrong private service identity")
+    # Let kubectl bind a free port. Wait for its own acknowledgement instead
+    # of probing a fixed port which could belong to another local process.
+    with subprocess.Popen([*args, "port-forward", "--address=127.0.0.1", "service/" + service, f":{port}"],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            if not select([proc.stdout], [], [], 20)[0]:
+                raise TimeoutError("private service tunnel not ready")
+            line = proc.stdout.readline(128).decode("ascii").strip()
+            match = re.fullmatch(r"Forwarding from 127\.0\.0\.1:([0-9]+) -> " + str(port), line)
+            if not match or not 1024 <= int(match[1]) <= 65535 or proc.poll() is not None:
+                raise RuntimeError("unconfirmed private service tunnel")
+            yield "127.0.0.1", int(match[1])
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
 def probe_image():
     from release import candidate
     return candidate.match("us-east5-docker[.]pkg[.]dev/" + isolation.PROJECT
@@ -130,7 +170,7 @@ def api(url, path, token, body):
     import ssl
     from http.client import HTTPSConnection
 
-    if not active() or not token or (url.hostname, url.port) != ("api.ultra.internal", 8443):
+    if not (active() or isolation.managed()) or not token or (url.hostname, url.port) != ("api.ultra.internal", 8443):
         raise ValueError("invalid private API")
     tls = ssl.create_default_context(cafile=os.environ["CP_API_CA_FILE"])
     conn = HTTPSConnection(url.hostname, url.port, timeout=20, context=tls)

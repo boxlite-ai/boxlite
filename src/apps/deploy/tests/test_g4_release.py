@@ -1,0 +1,130 @@
+"""Native management access never uses workstation tokens, mock images or a checkout."""
+from contextlib import nullcontext
+from copy import deepcopy
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import MagicMock, patch
+
+from infra import isolation
+from kubernetes import manifests
+from release import candidate, dispatch, engine, private_link, runner_clients
+from release.discovery import Blocked
+
+
+class ManagedRelease(TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(isolation, "managed", return_value=True))
+        self.project = candidate.ULTRA_PROJECT
+        self.bucket = "ultra-artifacts"
+        self.data = json.loads((candidate.APPS / "autoscaler/tests/fixtures/release-candidate.json").read_text())
+        configs, migrations = candidate.snapshots()
+        self.data.update(tag="r2", configs=configs, migrations=migrations,
+                         images={k: f"example.invalid/{k}@sha256:" + "1"*64 for k in configs},
+                         compatibility={"minimum": "v1"}, evidence="local",
+                         dependencies={"cargo_lock": "4"*64})
+        self.runner = self.data["runner_next"]
+        self.runner.update(native_sha256="a"*64, build_sha256="b"*64, image_digest="sha256:" + "c"*64,
+                           package_uri=f"gs://{self.bucket}/releases/r2/runner-next.tar.gz")
+        for key in ("system_image", "data_image"):
+            self.runner[key]["path"] = f"projects/{self.project}/global/images/ultra-{key.split('_')[0]}"
+        for app in ("api", "autoscaler"):
+            self.data["images"][app] = (f"us-east5-docker.pkg.dev/{self.project}/ultra-images/{app}"
+                                        + "@sha256:" + "3"*64)
+        self.enterContext(patch.dict(os.environ, dict(
+            CP_OPS_ISOLATED="1", CP_ENVIRONMENT="ultra", CP_RELEASE_BUCKET=self.bucket,
+            CP_INFRA_TREE="a"*40, CP_INFRA_SHA256="b"*64, CP_REGION="us-east5",
+            CP_RELEASE_IDENTITY="ultra-release" + isolation.DOMAIN,
+            CP_SYSTEM_IMAGE=self.runner["system_image"]["path"], CP_DATA_IMAGE=self.runner["data_image"]["path"])))
+        self.client = runner_clients.Clients("ultra", self.project, "us-east5", "test")
+
+    def test_pinned_no_checkout_and_private_candidate(self):
+        with patch("subprocess.check_output", side_effect=AssertionError):
+            self.assertEqual(dispatch.source(), ("a"*40, "b"*64))
+            os.environ["CP_OPS_ISOLATED"] = "0"
+            with self.assertRaises(ValueError):
+                dispatch.source()
+        for fault in ("", "legacy", "foreign", "mixed"):
+            manifest = deepcopy(self.data)
+            if fault == "legacy":
+                for key in ("build_sha256", "native_sha256", "image_digest"):
+                    del manifest["runner_next"][key]
+            if fault in ("foreign", "mixed"):
+                bad = "other" if fault == "foreign" else "ultra-other"
+                manifest["images"]["api"] = manifest["images"]["api"].replace("ultra-images", bad)
+            raw = json.dumps(manifest).encode()
+            (self.tmp / "release-candidate.json").write_bytes(raw)
+            with self.subTest(fault=fault), self.assertRaises(ValueError) if fault else nullcontext():
+                candidate.download("r2", hashlib.sha256(raw).hexdigest(), self.tmp, environment="ultra")
+
+    def test_initial_boot_images_checked_for_replacement(self):
+        stack = dict(project=self.project, region="us-east5", template_version=self.runner["template_version"],
+                     bucket=self.bucket)
+        reads = [dict(id=self.runner[k]["id"], status="READY") for k in ("system_image", "data_image")]
+        with patch.object(dispatch.infra, "read", return_value=stack), patch.object(
+                self.client, "gce", side_effect=reads + [dict(id="other", status="READY")]):
+            dispatch.verify_initial_images(self.client, self.runner)
+            with self.assertRaisesRegex(ValueError, "disk image"):
+                dispatch.verify_initial_images(self.client, self.runner)
+
+    def test_native_ca_and_direct_execution(self):
+        req = dict(component="autoscaler", environment="ultra", action="deploy", options={})
+        docs = manifests.resources(req, self.data, {"gke": dict(namespace="ultra", project=self.project)})
+        pod = docs[-1]["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "autoscaler-next")
+        values = {v["name"]: v.get("value") for v in pod["containers"][0]["env"]}
+        self.assertEqual(values["CP_RELEASE_CHANNEL"], "release")
+        self.assertNotIn("CP_ULTRA_MAC_DELIVERY", values)
+        self.assertEqual(values["CP_API_CA_FILE"], "/etc/boxlite/ultra/ca.crt")
+        self.assertIn("ultra-api-ca", [v["secret"]["secretName"] for v in pod["volumes"] if "secret" in v])
+
+    def test_private_service_rejects_foreign_selector_and_closes_on_failure(self):
+        labels = {"app": "autoscaler", "boxlite-pool": "next", "boxlite-stage": "ultra",
+                  "boxlite-channel": "release"}
+        svc = dict(metadata=dict(name="autoscaler-next", namespace="ultra", labels=labels),
+                   spec=dict(selector=dict(labels), ports=[dict(port=8081, targetPort=8081)]))
+        with patch("subprocess.check_output") as read, patch("subprocess.Popen") as start, \
+                patch.object(private_link, "select", return_value=([1], [], [])):
+            proc = start.return_value.__enter__.return_value
+            proc.stdout = io.BytesIO(b"Forwarding from 127.0.0.1:32000 -> 8081\n")
+            proc.poll.return_value = None
+            read.return_value = json.dumps(svc)
+            with self.assertRaises(TimeoutError), private_link.cluster_port("autoscaler-next") as (_, port):
+                self.assertEqual(port, 32000)
+                raise TimeoutError
+            proc.terminate.assert_called_once()
+            svc["spec"]["selector"]["boxlite-channel"] = "mock"
+            read.return_value = json.dumps(svc)
+            with self.assertRaises(ValueError), private_link.cluster_port("autoscaler-next"):
+                self.fail()
+            start.assert_called_once()
+
+    def test_scaler_uses_only_the_required_role_and_verified_client(self):
+        path = self.tmp / "cp-scaler"
+        path.write_bytes(b"tested")
+        os.environ.update(CP_LOCAL_SCALER=str(path), CP_LOCAL_SCALER_HASH=candidate.digest(path))
+        with patch.object(private_link, "cluster_port", side_effect=lambda _: nullcontext(("127.0.0.1", 32001))), \
+                patch("subprocess.check_output", return_value=b"{}") as execute:
+            for command, role in (("status", "READ"), ("set-stable", "RELEASE"), ("scale", "OPS")):
+                secret = role * 10
+                os.environ[f"CP_SCALER_{role}_TOKEN"] = secret
+                self.client.scaler(command)
+                self.assertEqual(execute.call_args.kwargs["env"],
+                                 dict(CP_SCALER_TOKEN=secret, CP_SCALER_URL="http://127.0.0.1:32001"))
+                self.assertNotIn(secret, str(execute.call_args.args))
+            path.write_bytes(b"changed")
+            with self.assertRaises(Blocked):
+                self.client.scaler("status")
+            self.assertEqual(execute.call_count, 3)
+
+    def test_bind_is_not_exempt_from_bootstrap_identity_check(self):
+        ctx = MagicMock()
+        req = dict(component="runner", action="bind", options={})
+        with patch("release.lifecycle.managed_ticket", side_effect=ValueError("wrong candidate")):
+            with self.assertRaisesRegex(ValueError, "wrong candidate"):
+                engine._ticket(ctx, req)

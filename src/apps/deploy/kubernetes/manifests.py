@@ -232,6 +232,13 @@ Promise.all(checks)
             {"name": "CP_WORKLOAD_ACCOUNT", "valueFrom": {"fieldRef": {"fieldPath": "spec.serviceAccountName"}}},
             {"name": "CP_RELEASE_CHANNEL", "value": "mock" if mock else "release"},
         ]
+        if not mock:
+            # The same private CA verifies the authenticated API from the
+            # controller and the management host. Mount only the public CA.
+            pod["volumes"].append({"name": "api-ca", "secret": {"secretName": "ultra-api-ca",
+                                     "items": [{"key": "ca.crt", "path": "ca.crt"}]}})
+            container["volumeMounts"].append({"name": "api-ca", "mountPath": "/etc/boxlite/ultra", "readOnly": True})
+            container["env"].append({"name": "CP_API_CA_FILE", "value": "/etc/boxlite/ultra/ca.crt"})
     if mock and component == "autoscaler":
         from infra import rehearsal
         if rehearsal.enabled.get():

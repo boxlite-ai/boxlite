@@ -25,21 +25,26 @@ class Parser(argparse.ArgumentParser):
 
 def parser():
     command = Parser(prog="cpctrl", allow_abbrev=False)
-    command.add_argument("--local-ultra", action="store_true", help="Mac-only ultra rehearsal")
+    mode = command.add_mutually_exclusive_group()
+    mode.add_argument("--local-ultra", action="store_true", help="Mac-only ultra rehearsal")
+    mode.add_argument("--managed-ultra", action="store_true", help="dedicated ultra Linux management VM")
     command.add_argument("--env", choices=["ultra"])
     command.add_argument("--region")
     command.add_argument("--output", choices=["json", "text"], default="text")
     commands = command.add_subparsers(dest="command", required=True)
     lifecycle = commands.add_parser("env").add_subparsers(dest="verb", required=True)
-    for verb in ("create", "destroy", "test", "status", "preview", "recover", "deliver", "retire-mock"):
+    for verb in ("create", "destroy", "test", "status", "preview", "recover", "deliver", "retire-mock",
+                 "export-network", "import-network", "reclaim-network"):
         env = lifecycle.add_parser(verb, allow_abbrev=False)
         env.add_argument("environment", choices=["ultra"])
+        if verb == "export-network":
+            env.add_argument("--zone", required=True)
         if verb in ("create", "destroy", "test"):
-            env.add_argument("--jobs", type=int, choices=range(1, 9), default=4)
+            env.add_argument("--jobs", type=int, choices=range(1, 9))
         if verb == "test":
             from release.checks import CHECKS
             mode = env.add_mutually_exclusive_group()
-            mode.add_argument("--check", action="append", choices=sorted(CHECKS))
+            mode.add_argument("--check", action="append", choices=sorted(set(CHECKS) | {"scaler-iam"}))
             mode.add_argument("--plan-sizing", choices=("step", "restore"),
                               help="only prepare four individual rehearsal plans, never apply")
         if verb in ("deliver", "retire-mock"):
@@ -161,6 +166,9 @@ def inspect_release(ctx, release_id):
 
 
 def invoke(args):
+    if args.managed_ultra:
+        from cpctrl import management
+        return management.invoke(args)
     if args.local_ultra:
         from cpctrl.workstation import REGION, Operator, Workstation
         from infra import isolation
@@ -185,14 +193,17 @@ def invoke(args):
                 from release import lifecycle
                 stack.callback(isolation.writer.reset, isolation.writer.set(ctx.actor))
                 if args.command == "env":
+                    if args.verb in ("export-network", "reclaim-network"):
+                        from release import managed_network
+                        return managed_network.transfer(ctx, getattr(args, "zone", None))
                     if args.verb == "test":
                         from release import checks
-                        return checks.execute(ctx, args.check, args.jobs, args.plan_sizing)
+                        return checks.execute(ctx, args.check, args.jobs or 4, args.plan_sizing)
                     if args.verb in ("deliver", "retire-mock"):
                         from release import delivery
                         return delivery.execute(ctx, args.plan_id, args.request_id, retire=args.verb == "retire-mock")
                     return lifecycle.manage(ctx, args.verb, getattr(args, "module", None),
-                                            workers=getattr(args, "jobs", 4),
+                                            workers=getattr(args, "jobs", None) or 4,
                                             rehearsal_release=getattr(args, "rehearsal_release", None),
                                             keep_network=getattr(args, "keep_network", False),
                                             complete_rbac=getattr(args, "complete_rbac", False),

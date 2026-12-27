@@ -88,7 +88,10 @@ class Cluster:
             return json.loads(self.kube("exec", "deployment/envoy", "-c", "cache-probe", "--",
                                         "redis-cli", "--json", "-2", "-h", u.hostname, "-p",
                                         str(u.port), *args, timeout=12))
-        with private_link.forward(u.hostname, u.port) as (host, port):
+        from infra import isolation
+        via_cluster = isolation.managed() and (u.hostname, u.port) == ("envoy.ultra.svc", 6379)
+        link = private_link.cluster_port("envoy") if via_cluster else private_link.forward(u.hostname, u.port)
+        with link as (host, port):
             return json.loads(command(["redis-cli", "--json", "-2", "-h", host, "-p",
                                        str(port), *args], timeout=10))
 

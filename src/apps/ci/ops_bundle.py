@@ -5,7 +5,7 @@ from importlib import metadata
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import re
 import runpy
@@ -104,6 +104,56 @@ def verify(output, files, pin):
         raise ValueError("untrusted ops bundle, checkout or dependency version")
 
 
+def managed(output, pin):
+    """Start without Git on a trusted Linux host from independently pinned release bytes."""
+    def read(name):
+        path = output / name
+        if path.resolve() != path or not path.is_file():
+            raise ValueError("unexpected management file path")
+        return path.read_bytes()
+
+    raw = read("management.json")
+    if not re.fullmatch("[0-9a-f]{64}", pin) or sha256(raw) != pin:
+        raise ValueError("untrusted management manifest")
+    release = json.loads(raw)
+    if (release["format"] != 1 or release["platform"] != "linux-x86_64"
+            or platform.system() != "Linux" or platform.machine() != "x86_64"
+            or release["python"] != platform.python_version()
+            or not re.fullmatch("[0-9a-f]{40}", release["commit"])
+            or not re.fullmatch("[0-9a-f]{40}", release["infra_tree"])
+            or not re.fullmatch("[0-9a-f]{64}", release["infra_sha256"])):
+        raise ValueError("incompatible management host or source")
+    content = read(ARCHIVE)
+    scaler = output / "cp-scaler"
+    scaler_hash = sha256(read("cp-scaler"))
+    if (release["files"] != {ARCHIVE: sha256(content), "cp-scaler": scaler_hash}
+            or os.environ["CP_OPS_SHA256"] != release["files"][ARCHIVE]
+            or not os.access(scaler, os.X_OK)):
+        raise ValueError("management artifact mismatch")
+
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(content), mode="r:gz") as tar:
+        for item in tar:
+            path = PurePosixPath(item.name)
+            if (not item.isfile() or path.is_absolute() or ".." in path.parts
+                    or str(path) != item.name or item.name in files):
+                raise ValueError("invalid management archive")
+            files[item.name] = tar.extractfile(item).read()
+    manifest = json.loads(files["ops.json"])
+    if (manifest["format"] != 1 or manifest["commit"] != release["commit"]
+            or manifest["python"] != release["python"]
+            or manifest["dependencies"] != requirements(files["src/apps/infra/requirements.txt"])
+            or manifest["files"] != {k: sha256(v) for k, v in files.items() if k != "ops.json"}
+            or files["cpctrl"] != LAUNCHER or read("cpctrl") != LAUNCHER
+            or files["ops.json"] != read("ops.json")
+            or files["src/apps/ci/ops_bundle.py"] != Path(__file__).read_bytes()):
+        raise ValueError("management launcher or dependencies differ from the approved build")
+    os.environ.update(CP_INFRA_TREE=release["infra_tree"], CP_INFRA_SHA256=release["infra_sha256"],
+                      CP_LOCAL_SCALER=str(scaler), CP_LOCAL_SCALER_HASH=scaler_hash,
+                      PATH=str(output) + os.pathsep + os.environ["PATH"])
+    return files, manifest
+
+
 def run(root, files, manifest):
     stage = root / "apps/infra/.mstage.config.json"
     if stage.resolve() != stage:
@@ -125,11 +175,14 @@ def run(root, files, manifest):
 
 def main():
     root = Path.cwd()
-    files, manifest = snapshot(root)
-    if sys.argv[1:] == ["build"]:
-        print(build(OUTPUT, files))
-        return
-    verify(OUTPUT, files, os.environ.get("CP_OPS_SHA256", ""))
+    if "CP_MANAGEMENT_SHA256" in os.environ:
+        files, manifest = managed(root / OUTPUT, os.environ["CP_MANAGEMENT_SHA256"])
+    else:
+        files, manifest = snapshot(root)
+        if sys.argv[1:] == ["build"]:
+            print(build(OUTPUT, files))
+            return
+        verify(OUTPUT, files, os.environ.get("CP_OPS_SHA256", ""))
     if sys.argv[1:] == ["verify"]:
         print("Verified", manifest["commit"], os.environ["CP_OPS_SHA256"])
     elif sys.argv[1:2] == ["run"]:

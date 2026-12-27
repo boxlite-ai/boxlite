@@ -91,7 +91,8 @@ class Clients:
         from release import private_link
         body = dict(env=self.env, region=self.region, project=self.project, release_id=self.release_id, **payload)
         path = "/internal/runner/release/" + action
-        if private_link.active():
+        from infra import isolation
+        if private_link.active() or isolation.managed():
             result = private_link.api(url, path, os.environ["CP_API_TOKEN"], body)
         else:
             result = request(endpoint + path, os.environ["CP_API_TOKEN"], method="POST", body=body)
@@ -102,18 +103,29 @@ class Clients:
     def scaler(self, action, **fields):
         from infra import isolation
         command = "cp-scaler"
+        managed = isolation.managed()
         if isolation.personal():
-            from pathlib import Path
-            from release.candidate import digest
             require(os.getenv("CP_SCALER_URL"), "ultra Autoscaler endpoint is not configured (CP_SCALER_URL)")
             endpoint = urlsplit(os.environ["CP_SCALER_URL"])
             require(endpoint.hostname in {"autoscaler.ultra.svc", "autoscaler.ultra.svc.cluster.local",
                                           "autoscaler.ultra.internal", "localhost", "127.0.0.1"},
                     "unexpected ultra scaler endpoint")
             require(os.getenv("CP_SCALER_TOKEN"), "ultra Autoscaler authentication is not configured")
+        if isolation.personal() or managed:
+            from pathlib import Path
+            from release.candidate import digest
             command = os.environ["CP_LOCAL_SCALER"]
             require(digest(Path(command)) == os.environ["CP_LOCAL_SCALER_HASH"], "unverified scaler executable")
         args = [command, action, "--env", self.env, "--region", self.region]
         for key, value in fields.items():
             args.extend(["--" + key.replace("_", "-"), str(value)])
+        if managed:
+            from jobs.runner_ops import OPTIONS
+            from release.private_link import cluster_port
+            key = ("READ" if action == "status" else "OPS" if action in OPTIONS else "RELEASE")
+            token = os.environ[f"CP_SCALER_{key}_TOKEN"]
+            require(len(token) >= 24 and token.strip() == token, "invalid scaler credential")
+            with cluster_port("autoscaler-next") as (host, port):
+                env = dict(CP_SCALER_TOKEN=token, CP_SCALER_URL=f"http://{host}:{port}")
+                return json.loads(subprocess.check_output(args, env=env, timeout=65, stderr=subprocess.PIPE))
         return json.loads(subprocess.check_output(args, timeout=65))

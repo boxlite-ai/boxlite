@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 from release import candidate, images, native_image
@@ -82,6 +83,21 @@ def git(*args):
     return subprocess.check_output(["git", *args], text=True).strip()
 
 
+def ultra_native(spec):
+    """Constrain all write destinations before building or pushing the first image."""
+    project = candidate.match(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", candidate.ULTRA_PROJECT)
+    bucket = candidate.match(r"ultra-(?!mock-)[a-z0-9](?:[a-z0-9-]{0,55}[a-z0-9])?",
+                             os.environ.get("CP_ULTRA_RELEASE_BUCKET"))
+    if spec["bucket"] != bucket or spec["image_project"] != project:
+        raise ValueError("unexpected ultra release destination")
+    candidate.match(rf"[a-z0-9-]+-docker\.pkg\.dev/{re.escape(project)}/ultra-(?!mock-)[a-z0-9-]+",
+                    spec["registry"])
+    if spec.get("data_image"):
+        candidate.match(rf"projects/{re.escape(project)}/global/images/ultra-(?!mock-)[a-z0-9-]+",
+                        spec["data_image"]["path"])
+    native_image.manifest(spec)
+
+
 def build(args):
     tag = candidate.match(candidate.TAG, args.tag)
     sha = git("rev-parse", "HEAD")
@@ -91,6 +107,9 @@ def build(args):
     mock = os.environ.get("CP_BUILD_CHANNEL") == "ultra-mock"
     if mock != tag.startswith("mock-") or "mock_tag" in spec:
         raise ValueError("mock tag and builder must agree")
+    native = os.environ.get("CP_BUILD_CHANNEL") == "ultra-native"
+    if native:
+        ultra_native(spec)
     if mock:
         candidate.match(candidate.MOCK_BUCKET, spec["bucket"])
         candidate.match(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", candidate.ULTRA_PROJECT)
@@ -113,6 +132,9 @@ def build(args):
                                          bucket=spec["bucket"],
                                          environment="ultra" if spec["bucket"].startswith("ultra-") else None)
         candidate.validate(previous)
+        if native and any(not previous["images"][k].startswith(spec["registry"] + "/" + k + "@")
+                          for k in ("api", "autoscaler")):
+            raise ValueError("unexpected previous ultra registry")
         git("merge-base", "--is-ancestor", previous["sha"], sha)
         targets = affected(git("diff", "--name-only", previous["sha"], sha).splitlines())
         if "runner" not in targets and not reusable_runner(previous, spec):

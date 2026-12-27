@@ -72,7 +72,8 @@ def cli(env, module, args):
     if not local and env == isolation.ENV and args[:2] != ["stack", "output"]:
         isolation.require_infra_identity()
     personal = isolation.personal()
-    if personal:
+    managed = isolation.managed()
+    if managed or personal:
         from release.lifecycle import check_backend
         check_backend(env, module, args)
     if local and not personal and (env != "ultra" or module != "network" or os.getenv("CP_REGION") != "us-east5" or
@@ -88,17 +89,29 @@ def cli(env, module, args):
     process = dict(os.environ, PYTHONPATH=str(ROOT.parent), PULUMI_EXPERIMENTAL="true")
     process.pop("PULUMI_ENABLE_STREAMING_JSON_PREVIEW", None)
     process.pop("CP_PERSONAL_RUN", None)
+    process.pop("CP_MANAGED_RUN", None)
     if personal:
         process["CP_PERSONAL_RUN"] = os.environ["CP_LOCAL_RUN"]
+    if managed:
+        process["CP_MANAGED_RUN"] = os.environ["CP_LOCAL_RUN"]
 
     result = subprocess.run(command, cwd=ROOT / module, check=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE if local else None,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE if local or managed else None,
                             text=True, timeout=180 if local and not personal else 3600, env=process)
     return result.stdout
 
 
 def read(env, module):
+    if module == "network" and isolation.managed():
+        return managed_network(env)
     return validate(env, module, json.loads(cli(env, module, ["stack", "output", "--json"])))
+
+
+def managed_network(env):
+    """Read the Mac's verified network outputs, never a mutable network checkpoint."""
+    if env != "ultra":
+        raise ValueError("invalid management network")
+    return validate(env, "network", json.loads(os.environ["CP_BOUND_NETWORK"]))
 
 
 def outputs(environment: str, modules=None) -> dict:
@@ -207,7 +220,7 @@ def execute(env, module, action, *, approved=None, check=None, request_id=None, 
         ]))
         steps = preview.get("steps", [])
         safe = {"same", "create", "update", "read"}
-        if refresh and check and module in {"gke", "observability"} and isolation.personal():
+        if refresh and check and module in {"gke", "observability"} and (isolation.personal() or isolation.managed()):
             safe.add("refresh")
         summary = preview.get("changeSummary", {})
         if env == isolation.ENV and checkpoint is not None and any(s["op"] == "refresh" for s in steps):

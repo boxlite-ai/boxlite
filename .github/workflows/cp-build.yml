@@ -3,6 +3,7 @@ on:
   workflow_call:
     inputs:
       ultra_mock: {default: false, type: boolean}
+      ultra_native: {default: false, type: boolean}
       tag: {required: true, type: string}
       previous: {required: false, type: string}
       previous_sha256: {required: false, type: string}
@@ -17,7 +18,7 @@ jobs:
     environment: ${{ inputs.ultra_mock && 'ultra-build' || 'cp-build' }}
     runs-on: [self-hosted, linux, x64, "${{ inputs.ultra_mock && 'ultra-build' || 'cp-build' }}"]
     env:
-      CP_ULTRA_PROJECT: ${{ vars.CP_ULTRA_PROJECT }}
+      CP_ULTRA_PROJECT: ${{ inputs.ultra_native && (secrets.CP_ULTRA_PROJECT || 'UNSET') || vars.CP_ULTRA_PROJECT }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
@@ -26,25 +27,38 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify isolated builder
-        if: inputs.ultra_mock
+        if: inputs.ultra_mock || inputs.ultra_native
         env:
-          IDENTITY: ${{ vars.CP_BUILDER }}
+          IDENTITY: ${{ inputs.ultra_native && (secrets.CP_ULTRA_BUILDER || 'UNSET') || vars.CP_BUILDER }}
+          NATIVE: ${{ inputs.ultra_native }}
+          MOCK: ${{ inputs.ultra_mock }}
+          NATIVE_WIF: ${{ inputs.ultra_native && secrets.CP_ULTRA_WIF || '' }}
+          NATIVE_SPEC: ${{ inputs.ultra_native && secrets.CP_ULTRA_BUILD_SPEC || '' }}
+          NATIVE_BUCKET: ${{ inputs.ultra_native && secrets.CP_ULTRA_RELEASE_BUCKET || '' }}
+          NATIVE_BASE: ${{ inputs.ultra_native && secrets.CP_BASE_RAW || '' }}
+          NATIVE_RUNTIME: ${{ inputs.ultra_native && secrets.CP_NATIVE_RUNTIME_DIR || '' }}
         run: |
-          [[ "$CP_ULTRA_PROJECT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]
+          set -eu
+          if [[ "$NATIVE" == true ]]; then
+            [[ "$MOCK" == false && -n "$NATIVE_WIF" && -n "$NATIVE_SPEC" && -n "$NATIVE_BUCKET" ]] || exit 1
+            [[ -n "$NATIVE_BASE" && -n "$NATIVE_RUNTIME" ]] || exit 1
+          fi
+          [[ "$CP_ULTRA_PROJECT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || exit 1
           test "$IDENTITY" = "ultra-build@${CP_ULTRA_PROJECT}.iam.gserviceaccount.com"
       - uses: google-github-actions/auth@v3
         with:
-          workload_identity_provider: ${{ vars.CP_WIF }}
-          service_account: ${{ vars.CP_BUILDER }}
+          workload_identity_provider: ${{ inputs.ultra_native && (secrets.CP_ULTRA_WIF || 'UNSET') || vars.CP_WIF }}
+          service_account: ${{ inputs.ultra_native && (secrets.CP_ULTRA_BUILDER || 'UNSET') || vars.CP_BUILDER }}
       - name: Build immutable artifacts for the tested commit
         env:
-          CP_BUILD_CHANNEL: ${{ inputs.ultra_mock && 'ultra-mock' || 'release' }}
+          CP_BUILD_CHANNEL: ${{ inputs.ultra_mock && 'ultra-mock' || inputs.ultra_native && 'ultra-native' || 'release' }}
+          CP_ULTRA_RELEASE_BUCKET: ${{ inputs.ultra_native && secrets.CP_ULTRA_RELEASE_BUCKET || '' }}
           TAG: ${{ inputs.tag }}
           PREVIOUS: ${{ inputs.previous }}
           PREVIOUS_HASH: ${{ inputs.previous_sha256 }}
-          CP_BUILD_SPEC: ${{ vars.CP_BUILD_SPEC }}
-          CP_BASE_RAW: ${{ vars.CP_BASE_RAW }}
-          CP_NATIVE_RUNTIME_DIR: ${{ vars.CP_NATIVE_RUNTIME_DIR }}
+          CP_BUILD_SPEC: ${{ inputs.ultra_native && (secrets.CP_ULTRA_BUILD_SPEC || 'UNSET') || vars.CP_BUILD_SPEC }}
+          CP_BASE_RAW: ${{ inputs.ultra_native && (secrets.CP_BASE_RAW || 'UNSET') || vars.CP_BASE_RAW }}
+          CP_NATIVE_RUNTIME_DIR: ${{ inputs.ultra_native && (secrets.CP_NATIVE_RUNTIME_DIR || 'UNSET') || vars.CP_NATIVE_RUNTIME_DIR }}
           PYTHONPATH: src/apps/deploy
         run: |
           set -eu

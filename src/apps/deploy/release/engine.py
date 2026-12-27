@@ -7,7 +7,7 @@ import subprocess
 import time
 import uuid
 
-from infra import rehearsal, run as infra
+from infra import isolation, rehearsal, run as infra
 from jobs import runner_ops
 from release import candidate, dispatch, plan, region_transfer, smoke, state, targets
 from release.rollout import write_record
@@ -111,6 +111,11 @@ def preflight(ctx):
     permissions = sorted(f"compute.{kind}.{verb}" for kind in (
         "networks", "subnetworks", "instances", "disks") for verb in ("get", "create", "delete"))
     personal = ctx.audit()["entry"] == "mac-iam"
+    managed = ctx.audit()["entry"] == "managed-iam"
+    if managed:
+        # Cloud writes are scoped per stack. The management host does not
+        # need the Autoscaler's project-level permission to create VMs.
+        permissions = ["compute.regions.get", "compute.networks.get", "compute.subnetworks.get"]
     if personal and not checks["network"]:
         from release.mac_cloud import PEERING
         permissions.append(PEERING)
@@ -122,11 +127,12 @@ def preflight(ctx):
                        and type(instances.get("limit")) in (float, int)
                        and math.isfinite(instances["usage"]) and math.isfinite(instances["limit"])
                        and 0 <= instances["usage"] <= instances["limit"] - 4)
-    for module in (["nodes", "runner"] if personal else sorted(infra.DEPENDENCIES)):
+    for module in (["nodes", "runner"] if personal or managed else sorted(infra.DEPENDENCIES)):
         identity = f"ultra-{module}@{client.project}.iam.gserviceaccount.com"
         row = read("provider-" + module, f"https://iam.googleapis.com/v1/{root}/serviceAccounts/{identity}",
                    "email,disabled")
-        checks[("workload-" if personal else "provider-") + module] = bool(row and row.get("email") == identity and not row.get("disabled"))
+        checks[("workload-" if personal or managed else "provider-") + module] = bool(
+            row and row.get("email") == identity and not row.get("disabled"))
     missing = [k for k, ok in checks.items() if not ok]
     return dict(status="BLOCKED" if missing else "VERIFIED", project=client.project, region=client.region,
                 environment=client.env, checks=checks, missing=missing, denied=denied, instances=instances if checks["quota"] else None,
@@ -141,7 +147,7 @@ def preview(ctx, req):
     if ctx.audit()["entry"] == "local-ultra":
         from cpctrl.workstation import preview_network
         return preview_network(ctx, client, req)
-    if rehearsal.enabled.get():
+    if rehearsal.enabled.get() or isolation.managed():
         _ticket(ctx, req)
     before = targets.inspect(req, client, ctx.directory)
     now = int(time.time())
@@ -161,6 +167,13 @@ def _paths(ctx, req):
 
 
 def _ticket(ctx, req, *, reserve=False):
+    if isolation.managed():
+        from release import lifecycle
+        if req["options"].get("bootstrap") or (req["component"], req["action"]) == ("runner", "bind"):
+            lifecycle.managed_ticket(ctx, req, reserve=reserve)
+        elif not (ctx.directory / lifecycle.current(ctx)["id"] / "initialized").is_file():
+            raise ValueError("bind the verified initial release before online changes")
+        return
     if not req["options"].get("bootstrap"):
         return
     if rehearsal.enabled.get():
@@ -241,6 +254,10 @@ def _finish(ctx, receipt, result, owner, fence):
         from release.lifecycle import finish_rehearsal
         req = state.read(ctx.directory / ("intent-" + owner["request_id"] + ".json"))["request"]
         finish_rehearsal(ctx, req)
+    if isolation.managed() and result["status"] == "VERIFIED":
+        from release.lifecycle import finish_managed
+        req = state.read(ctx.directory / ("intent-" + owner["request_id"] + ".json"))["request"]
+        finish_managed(ctx, req)
     write_record(receipt, result)
     if result["status"] in ("VERIFIED", "FAILED"):
         active.unlink()
@@ -309,12 +326,12 @@ def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None, dri
         write_record(active, owner)
         if not prior:
             state.publish(intent, dict(event, request=req))
-        if rehearsal.enabled.get():
-            _ticket(ctx, req, reserve=True)
         event.update(lock_us=(acquired - started) // 1000, recheck_us=(time.monotonic_ns() - acquired) // 1000)
         try:
             ctx.check_mount()
             fence()
+            if rehearsal.enabled.get() or isolation.managed():
+                _ticket(ctx, req, reserve=True)
             operation = dict(req, reason=reason) if req["action"] in targets.adapter(
                 req["component"]).ACTIONS.get(req["component"], ()) else req
             if drill:
@@ -337,7 +354,7 @@ def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None, dri
                 state.check_pause(req, after)
                 if after["pause_state"] != "active":
                     raise RuntimeError("release remains paused")
-                if not rehearsal.enabled.get():
+                if not rehearsal.enabled.get() and not isolation.managed():
                     write_record(ctx.directory / "initialized", {"release_id": req["release_id"]})
         except (RuntimeError, ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             status, evidence = "UNKNOWN", {"error": type(exc).__name__}
@@ -390,7 +407,7 @@ def operation(ctx, request_id):
                 state.check_pause(req, after)
                 if after["pause_state"] != "active":
                     return dict(result, status="UNKNOWN")
-                if not rehearsal.enabled.get():
+                if not rehearsal.enabled.get() and not isolation.managed():
                     write_record(ctx.directory / "initialized", {"release_id": req["release_id"]})
             final = dict(result, status=evidence["status"], evidence=plan.sanitize(evidence),
                          checked=int(time.time()))

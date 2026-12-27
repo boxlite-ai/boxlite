@@ -181,3 +181,20 @@ class Cloud:
                 or (expected is not None and found != expected)):
             raise ValueError("live network identities changed")
         return found
+
+    def require_no_runner_vms(self, *, final=False):
+        """Destroying the control plane cannot strand active native Runner VMs."""
+        fields = "items/*(warning/code,instances(name,labels,networkInterfaces(network)))"
+        for groups in self.pages("/aggregated/instances", fields):
+            for group in groups.values():
+                if "warning" in group and group["warning"].get("code") != "NO_RESULTS_ON_PAGE":
+                    raise ValueError("incomplete ultra VM inventory")
+                for vm in group.get("instances", []):
+                    if (vm["name"].startswith("ultra-next-")
+                            or ((final or vm["name"] != "ultra-management") and any(
+                                nic["network"].endswith(f"/{self.project}/global/networks/ultra")
+                                for nic in vm["networkInterfaces"]))):
+                        if (not final and vm.get("labels", {}).get("goog-k8s-cluster-name") == "ultra"
+                                and vm["name"].startswith("gke-ultra-")):
+                            continue
+                        raise ValueError("retire Runner instances before destroying managed stacks")

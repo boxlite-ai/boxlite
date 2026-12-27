@@ -21,9 +21,21 @@ if pulumi.get_stack() != env or pulumi.get_project() != f"cp-{module}" or region
 scope(env, module)
 if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project):
     raise ValueError("invalid GCP project")
-# Only the Mac lifecycle engine sets this in the isolated Pulumi subprocess.
+# Only the generation lifecycle sets these in its isolated Pulumi subprocess.
 generation = os.environ.get("CP_PERSONAL_RUN")
-if generation:
+managed = os.environ.get("CP_MANAGED_RUN")
+if managed:
+    backend = isolation.MANAGEMENT_ROOT / "ultra" / managed / "state"
+    if (generation or module == "network" or not shared_project or not re.fullmatch(r"[0-9a-f-]{36}", managed)
+            or backend.resolve() != backend or not backend.is_dir()
+            or os.environ.get("PULUMI_BACKEND_URL") != backend.as_uri()
+            or not os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN") or os.getenv("GITHUB_ACTIONS")
+            or os.getenv("CLOUDSDK_CORE_ACCOUNT") != "ultra-management" + isolation.DOMAIN
+            or os.getenv("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT") != "ultra-infra" + isolation.DOMAIN
+            or os.getenv("CP_INFRA_IDENTITY") != "ultra-infra" + isolation.DOMAIN):
+        raise ValueError("verified management provider required")
+    generation = managed
+elif generation:
     from pathlib import Path
     backend = (Path.home().resolve() / ".boxlite-cpctrl/ultra/iam" / generation / "state")
     if (not shared_project or not re.fullmatch(r"[0-9a-f-]{36}", generation)
@@ -44,6 +56,9 @@ protected = pulumi.ResourceOptions(provider=provider, protect=retain)
 def prerequisite(key):
     if key not in DEPENDENCIES[module]:
         raise ValueError("unexpected upstream Stack")
+    if managed and key == "network":
+        from infra.run import managed_network
+        return pulumi.Output.from_input(managed_network(env))
     stack = pulumi.StackReference(scope(env, key))
 
     def verify(data):

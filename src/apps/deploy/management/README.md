@@ -1,0 +1,211 @@
+# Private ultra management VM
+
+This procedure uses one Ubuntu 24.04 x86_64 machine with an attached
+`ultra-management` service account. The VM has a 20 GB boot disk, no
+public address and no Rust toolchain. It is outside the six Pulumi stacks.
+The original workstation owns the network until the VM returns a teardown
+receipt. Keep the original workstation's private state and credentials
+there throughout the operation.
+
+Use only the approved deployment checkout and a private, interactive
+terminal with shell tracing disabled. Never put private values in CI logs,
+the repository or VM startup metadata. Both Python scripts preview by
+default. Adding `--apply` authorizes a real operation.
+
+## Prepare the VM
+
+1. Use the IAM launcher on the Mac to create a new network-only generation
+   with `cpctrl env create ultra --module network`. Use a native release
+   bucket and omit the mock rehearsal ticket. Verify NAT, Private Google
+   Access, available address space, tool download access, and ownership of
+   the generation. Keep the generation UUID as `GENERATION`.
+2. Configure `CP_ULTRA_PROJECT`, `ZONE` in the supported region, and
+   `CP_MANAGEMENT_OPERATOR` with a single authorized OS Login administrator
+   email. Use a pinned Ubuntu public image name and numeric ID from an
+   independently approved image inventory. Ensure the host Python patch
+   matches the CI build. Reserve the name `ultra-management`.
+3. Verify that the preexisting ultra infra and release accounts have only
+   the intended permissions. The optional delegate step grants the new VM
+   identity token creation on these two accounts. Treat the OS Login
+   administrator and anyone able to change VM metadata as having those same
+   rights. Do not run this step unless that access is authorized. Check
+   inherited IAM and firewall policies separately.
+
+Run each step separately after approval. The access step grants instance
+OS Admin Login and [IAP SSH](https://cloud.google.com/iap/docs/using-tcp-forwarding)
+for this VM IP and TCP port 22. The operator step grants service-account use
+on this one identity before instance attachment. The scripts do not edit
+project IAM. The operator still needs their own GCE inventory permissions.
+
+```bash
+manager() {
+    python3 -IB src/apps/deploy/management/host.py "$@" --zone "$ZONE" --generation "$GENERATION"
+}
+manager identity --apply
+manager operator --apply
+manager create --image "$UBUNTU_IMAGE" --image-id "$UBUNTU_ID" --apply
+manager verify --apply
+manager access --apply
+manager delegate --apply
+```
+
+Requests and resource identities are recorded in
+`~/.boxlite-cpctrl/management`. On an error or timeout, stop. Reconcile
+the private receipt against provider operations, individual resource IDs,
+IAM bindings and the network generation before any further changes.
+An ambiguous insert or delete is blocked on a second invocation. Partial
+provisioning, lost receipts or partial teardown need operator reconciliation.
+Do not reset state or retry by resource name.
+
+If installation fails on a verified, fully provisioned VM **before**
+`export-network`, obtain teardown approval, remove delegation if granted,
+then run `manager abort-before-handoff --apply` and
+`manager remove-identity --apply`. The abort command shares the Mac's
+environment lock and checks the original idle, network-only generation.
+It refuses every exported network, even if the import failed.
+
+## Install the approved build
+
+Obtain the management artifact for the tested commit through the protected
+workflow or from private storage on the workstation. Use an independently
+verified `CP_MANAGEMENT_SHA256`, never just the checksum inside the artifact.
+Check the asset directory contains only the approved `management.json`,
+`cpctrl.tar.gz`, `cp-scaler` and optional checksum. Get the Linux x64
+Pulumi CLI SHA-256 for the exact SDK version in `ops.json` from an independent
+[Pulumi release](https://www.pulumi.com/docs/install/versions/).
+The example uses a freshly downloaded directory called `cp-management`.
+
+```bash
+gcloud compute scp --project="$CP_ULTRA_PROJECT" --zone="$ZONE" --tunnel-through-iap \
+  --recurse cp-management src/apps/deploy/management/install.py ultra-management:~/
+gcloud compute ssh ultra-management --project="$CP_ULTRA_PROJECT" --zone="$ZONE" --tunnel-through-iap
+```
+
+On the VM, verify the installer's SHA-256 against your trusted checkout.
+Set the four variables below within the private session. Use the full
+commit SHA. Allow outbound HTTPS to Ubuntu, the Google Cloud SDK repository,
+PyPI and Pulumi's CLI and provider downloads. The installer runs after
+`cloud-init`, installs the signed packages and exact SDK versions, and
+verifies the isolated launch before publishing the symlink. Keep the same
+tools while a generation is active.
+
+```bash
+cloud-init status --wait
+sudo /usr/bin/python3 -IB install.py --source "$HOME/cp-management" \
+  --commit "$COMMIT" --sha256 "$CP_MANAGEMENT_SHA256" \
+  --pulumi-sha256 "$PULUMI_SHA256" --bucket "$CP_RELEASE_BUCKET" --apply
+sudo -n -u cpctrl -H /usr/local/bin/cpctrl --help
+```
+
+Before deploying components, provision private configuration files with
+owner `root:cpctrl` and mode `0640`. The region config belongs at
+`/opt/boxlite-management/<manifest-sha256>/apps/infra/.mstage.config.json`.
+The optional `/etc/boxlite-management.json` accepts only a JSON mapping
+of the names in `install.py`'s `ALLOWED` to strings, including independent
+read, operations and release tokens. Provide only the required values.
+No personal cloud credentials belong on the machine.
+
+## Transfer and return the network
+
+On the Mac, preserve both receipt files in a private directory. Do not
+forward a partial or unknown command result. The wrapper supplies
+`--managed-ultra` automatically. Start with two workers on this small VM
+and monitor memory before increasing concurrency.
+
+```bash
+umask 077
+remote_cpctrl() {
+    gcloud compute ssh ultra-management --project="$CP_ULTRA_PROJECT" --zone="$ZONE" \
+      --tunnel-through-iap --command="sudo -n -u cpctrl -H /usr/local/bin/cpctrl --output json $1" -- -T
+}
+cpctrl --output json env export-network ultra --zone "$ZONE" > attached.json
+remote_cpctrl 'env import-network ultra' < attached.json
+remote_cpctrl 'env create ultra --jobs 2'
+```
+
+After **explicit teardown approval** and removal of all Runner VMs, save
+the audit evidence and backup any required data before deleting the boot
+disk. The command checks the retained handoff against the original network
+owner's receipt. Remove delegation if previously granted. Deleting the
+instance and dedicated identity also retires their resource-scoped grants.
+Verify no residual grants, instances, disks or firewall rules remain.
+
+```bash
+remote_cpctrl 'env destroy ultra --keep-network --jobs 2' > retained.json
+manager undelegate --apply
+manager delete --apply < retained.json
+manager remove-identity --apply
+cpctrl env reclaim-network ultra < retained.json
+cpctrl env destroy ultra
+```
+
+## Native release on the management VM
+
+Push builds of the development branch run the control-plane checks first.
+The management job has read-only repository access and needs no cloud
+credentials. A native candidate is a separate, manual build. Use the
+protected private Linux builder, set `ultra_native=true`, leave
+`ultra_mock=false`, and select an existing tag at the tested commit.
+Provide `CP_ULTRA_PROJECT`, `CP_ULTRA_BUILDER`, `CP_ULTRA_WIF`,
+`CP_ULTRA_BUILD_SPEC`, `CP_ULTRA_RELEASE_BUCKET`, `CP_BASE_RAW` and
+`CP_NATIVE_RUNTIME_DIR` as protected environment secrets in `cp-build`.
+See [native build inputs](../README.md#native-runner-inputs). If the API
+has no executable target yet, the private spec must point to a qualified
+Linux API executable from the same commit. Do not substitute the mock API.
+
+Supply the pinned system and data image paths in `CP_SYSTEM_IMAGE` and
+`CP_DATA_IMAGE` before provisioning runner-infra. Match the template version,
+private artifact bucket and API dispatch port to the candidate. Check both
+numeric image IDs against GCE. Start the region in observe mode with
+`testScaleIn` disabled. Keep API dispatch disabled until authenticated
+transport is available. Provide the private API CA under key `ca.crt` of
+Secret `ultra-api-ca` and at `CP_API_CA_FILE` on the management host.
+Provision the dedicated API and Autoscaler secrets, the API TLS certificate,
+database and telemetry credentials separately. The management host uses
+`CP_SCALER_READ_TOKEN`, `CP_SCALER_OPS_TOKEN` and
+`CP_SCALER_RELEASE_TOKEN` over ephemeral Kubernetes port forwards. No
+external listener or persistent tunnel is needed.
+
+Use the following pattern in the VM's private terminal. Retain one release
+UUID and one tag and manifest digest for all first installs. Each plan
+receives its own request ID. Inspect the plan before applying it.
+
+```bash
+operate() { sudo -n -u cpctrl -H /usr/local/bin/cpctrl --output json "$@"; }
+operate plan migrate deploy --tag "$TAG" --sha256 "$MANIFEST_SHA256" \
+  --release-id "$RELEASE_ID" --options '{"bootstrap":true}'
+operate apply "$PLAN_ID" --digest "$PLAN_SHA256" --reason "initial ultra migration"
+```
+
+1. Apply migrations, then deploy Envoy and the telemetry components.
+2. Deploy `regions` with `bootstrap`, `expected_version` set to zero and a
+   positive `config_version`. Deploy API and Autoscaler with the same pins.
+3. Verify both consumers and an empty observe-mode pool. Plan and apply
+   `runner bind` using the same artifact pins without the bootstrap option.
+4. Use individual plans for later deploy, scale, resize or rollback actions.
+   Roll back a finalized Runner version by deploying the previous verified
+   binary through a new rollout. Never roll back database schema automatically.
+   An interrupted operation retains its request ID, plan and digest. Inspect
+   it with `operation get` before using `resume`.
+
+### Check workload access before enabling capacity changes
+
+Run `operate env test ultra --check scaler-iam` separately. It checks
+effective permissions from a live Autoscaler Pod via a fixed read-only
+diagnostic, using the management operator's narrowly scoped Kubernetes
+exec access. No bearer token is returned. The selected service account
+must be `ultra/autoscaler-next` with GKE Workload Identity. Inspect the
+service account UID and grant only reviewed IAM bindings to that UID.
+The management identity and the node identity are separate.
+
+The diagnostic lists missing project, subnet, image, template, artifact
+and Runner identity permissions. It also flags project-wide delete,
+disk resize, act-as and policy write access. In an empty pool the live
+instance check stays blocked. Once a controlled first host exists, rerun
+the check to sample label and delete access on that host. A positive
+response does not establish that every host is authorized or that other
+environments are protected. Validate IAM conditions independently. Keep
+the pool in observe mode whenever shared-project isolation is uncertain.
+Neither this command nor the installer grants project-level permissions.
+Real retirement still requires the controller's complete API, heartbeat,
+ledger, stop ownership and VM evidence.

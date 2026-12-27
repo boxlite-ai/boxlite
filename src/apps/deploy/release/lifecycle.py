@@ -1,4 +1,4 @@
-"""Single-Mac ultra lifecycle. A generation never attaches to an existing stack."""
+"""Generation-scoped ultra lifecycle. Never import an existing Pulumi checkpoint."""
 from copy import deepcopy
 from threading import Lock
 import json
@@ -10,7 +10,7 @@ import shutil
 import uuid
 
 from infra import isolation, rehearsal, run
-from release import batch, state
+from release import batch, candidate, state
 from release.mac_cloud import Cloud, verify_permissions
 from release.rollout import write_record
 
@@ -23,6 +23,12 @@ def current(ctx):
             or record["environment"] != "ultra" or not set(record["stacks"]) <= run.DEPENDENCIES.keys()):
         raise ValueError("foreign lifecycle state")
     state.identifier(record["id"])
+    if isolation.managed():
+        if ("rehearsal" in record or record["handoff"]["host"] != ctx.actor.removeprefix("management-")
+                or record["handoff"]["network"] != run.digest(record["network"])
+                or record["handoff"]["generation"] != record["id"] or record["handoff"]["stage"] != "attached"
+                or record["bucket"] != os.getenv("CP_RELEASE_BUCKET") or record["bucket"].startswith("ultra-mock-")):
+            raise ValueError("management binding changed")
     return record
 
 
@@ -54,9 +60,46 @@ def rehearsal_ticket(ctx, req, *, reserve=False):
             state.publish(path, value)
 
 
+def managed_ticket(ctx, req, *, reserve=False):
+    """Bind every initial service to a single native candidate and release."""
+    record = current(ctx)
+    base = ctx.directory / record["id"]
+    bind = (req["component"], req["action"]) == ("runner", "bind")
+    if (not isolation.managed() or record["phase"] != "ready" or set(record["stacks"]) != set(run.DEPENDENCIES)
+            or any(s["phase"] != "ready" for s in record["stacks"].values())
+            or (not bind and (req["component"] not in state.SERVICES - {"runner"} or req["action"] != "deploy"
+                              or req["options"].get("bootstrap") is not True)) or req["tag"].startswith("mock-")
+            or (base / "initialized").exists()):
+        raise ValueError("initial service deployment requires a fresh native generation")
+    pin = dict(tag=candidate.match(candidate.TAG, req["tag"]), sha256=candidate.match(candidate.HASH, req["sha256"]),
+               release_id=state.identifier(req["release_id"]))
+    if bind:
+        previous = state.read(base / "bootstrap-candidate.json")
+        if (req["options"] or pin["tag"] != previous["tag"] or pin["sha256"] != previous["sha256"]):
+            raise ValueError("initial stable pointer must match the deployed candidate")
+        return
+    for name, value in (("candidate", pin), (req["component"], state.identifier(req["request_id"]))):
+        path = base / ("bootstrap-" + name + ".json")
+        if path.exists():
+            if state.read(path) != value:
+                raise ValueError("native bootstrap candidate or request changed")
+        elif reserve:
+            state.publish(path, value)
+
+
 def finish_rehearsal(ctx, req):
     record = current(ctx)
     check_channel(record)
+    finish_generation(ctx, req, record)
+
+
+def finish_managed(ctx, req):
+    if not isolation.managed():
+        raise ValueError("management generation required")
+    finish_generation(ctx, req, current(ctx))
+
+
+def finish_generation(ctx, req, record):
     if req["options"].get("bootstrap"):
         return
     if req["action"] in ("resize", "scale") and req["component"] in state.INFRA | {"clickhouse"}:
@@ -72,6 +115,11 @@ def finish_rehearsal(ctx, req):
 def check_backend(env, module, args):
     generation = state.identifier(os.environ["CP_LOCAL_RUN"])
     root = Path.home().resolve() / ".boxlite-cpctrl/ultra/iam" / generation / "state"
+    if isolation.managed():
+        root = isolation.MANAGEMENT_ROOT / "ultra" / generation / "state"
+        if module == "network" or (args[:1] != ["stack"] and
+                os.environ["CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT"] != "ultra-infra" + isolation.DOMAIN):
+            raise ValueError("network is read-only and stack changes require the infra identity")
     if (env != "ultra" or module not in run.DEPENDENCIES or root.resolve() != root
             or os.getenv("PULUMI_BACKEND_URL") != root.as_uri() or not root.is_dir()
             or os.environ.get("CP_PULUMI_ORG") != "organization"
@@ -83,10 +131,24 @@ def check_backend(env, module, args):
         raise ValueError("invalid local Pulumi operation or backend")
 
 
+def token():
+    if isolation.managed():
+        from release.runner_clients import access_token
+        return access_token()
+    from cpctrl.workstation import ReadOnly
+    return ReadOnly.token()
+
+
+def bound(ctx):
+    return ((isolation.personal() and isolation.writer.get() == ctx.actor)
+            or (isolation.managed() and isolation.management.get() == ctx.actor))
+
+
 def setup(ctx, record, fresh=False):
-    from cpctrl.workstation import private, ReadOnly
-    if not isolation.personal() or isolation.writer.get() != ctx.actor or run.ROOT.is_relative_to(Path.cwd()):
-        raise ValueError("verified personal launcher required")
+    from cpctrl.workstation import private
+    if not bound(ctx) or run.ROOT.is_relative_to(Path.cwd()):
+        raise ValueError("verified generation launcher required")
+    auth = token()
     directory = ctx.directory / record["id"]
     if fresh:
         directory.mkdir(mode=0o700)
@@ -96,21 +158,22 @@ def setup(ctx, record, fresh=False):
         raise ValueError("lifecycle backend missing")
     base = private(directory)
     backend = private(base / "state")
-    token = ReadOnly.token()
     os.environ.update(PULUMI_BACKEND_URL=backend.as_uri(), CP_LOCAL_RUN=record["id"],
                       PULUMI_CONFIG_PASSPHRASE=state.read(base / "key.json")["passphrase"],
                       PULUMI_SKIP_UPDATE_CHECK="true", PULUMI_DISABLE_AUTOMATIC_PLUGIN_ACQUISITION="true",
-                      GOOGLE_OAUTH_ACCESS_TOKEN=token)
+                      GOOGLE_OAUTH_ACCESS_TOKEN=auth)
+    if isolation.managed():
+        os.environ["CP_BOUND_NETWORK"] = json.dumps(record["outputs"])
+        run.managed_network("ultra")
     for module, entry in record["stacks"].items():
         if "config" in entry:
             (run.ROOT / module / "Pulumi.ultra.yaml").write_text(entry["config"])
-    return Cloud(token)
+    return Cloud(auth)
 
 
 def authorize(ctx, component):
     record = current(ctx)
-    if (not isolation.personal() or isolation.writer.get() != ctx.actor
-            or record["id"] != os.getenv("CP_LOCAL_RUN") or record["phase"] != "ready"):
+    if (not bound(ctx) or "delegated" in record or record["id"] != os.getenv("CP_LOCAL_RUN") or record["phase"] != "ready"):
         raise ValueError("environment changed")
     key = "observability" if component == "clickhouse" else component
     modules = [key] if key in run.DEPENDENCIES else []
@@ -118,12 +181,16 @@ def authorize(ctx, component):
         raise ValueError("service operations require this generation's GKE cluster")
     if modules and key not in record["stacks"]:
         raise ValueError("component outside this generation")
+    if isolation.managed():
+        expected = "ultra-infra" if modules else "ultra-release"
+        if os.environ["CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT"] != expected + isolation.DOMAIN:
+            raise ValueError("unexpected active management identity")
     verify_permissions(os.environ["GOOGLE_OAUTH_ACCESS_TOKEN"], modules)
 
 
 def connect(ctx):
     record = current(ctx)
-    if record["phase"] != "ready":
+    if record["phase"] != "ready" or "delegated" in record:
         raise ValueError("complete the environment operation first")
     cloud = setup(ctx, record)
     cloud.check_network(record["id"], record["network"])
@@ -146,6 +213,10 @@ def connect(ctx):
             certificate = json.loads(cli("gke", "stack", "output", "certificate", "--json", "--show-secrets"))
             if not base64.b64decode(certificate, validate=True).startswith(b"-----BEGIN CERTIFICATE-----"):
                 raise ValueError("invalid cluster CA")
+        plugin_env = []
+        if isolation.managed():
+            key = "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT"
+            plugin_env.append({"name": key, "value": os.environ[key]})
         config.write_text(json.dumps({
             "apiVersion": "v1", "kind": "Config", "current-context": name,
             "clusters": [{"name": name, "cluster": {"server": f"https://{endpoint}",
@@ -153,7 +224,7 @@ def connect(ctx):
             "contexts": [{"name": name, "context": {"cluster": name, "user": name}}],
             "users": [{"name": name, "user": {"exec": {
                 "apiVersion": "client.authentication.k8s.io/v1beta1",
-                "command": "gke-gcloud-auth-plugin"}}}],
+                "command": "gke-gcloud-auth-plugin", "env": plugin_env}}}],
         }))
     for module, entry in record["stacks"].items():
         if inventory(module) != entry["inventory"]:
@@ -165,6 +236,9 @@ def cli(module, *args):
 
 
 def inventory(module):
+    if module == "network" and isolation.managed():
+        # Managed VM consumes verified outputs, never the network checkpoint.
+        return {}
     deployment = json.loads(cli(module, "stack", "export"))["deployment"]
     if not deployment.get("manifest") or deployment.get("pending_operations"):
         raise ValueError("unresolved provider operations")
@@ -358,16 +432,23 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
     if keep_network and verb != "destroy":
         raise ValueError("network retention only applies to destruction")
     with state.locked(ctx.directory) as fence:
-        if not isolation.personal() or (ctx.directory / "active.json").exists():
+        if not bound(ctx) or (ctx.directory / "active.json").exists():
             raise ValueError("release in progress or missing identity")
         ctx.check_mount()
         path = ctx.directory / "environment.json"
         record = current(ctx) if path.exists() else None
+        managed = isolation.managed()
+        if managed and (not record or rehearsal_release or "network" in (modules or ())
+                        or verb == "preview" or verb == "destroy" and not keep_network):
+            raise ValueError("import the private network first and retain it during managed teardown")
+        if record and "delegated" in record:
+            if verb == "status":
+                return dict(status="VERIFIED", phase="delegated")
+            raise ValueError("network in use by management VM")
         if verb == "status":
             phase = record["phase"] if record else "absent"
             if phase == "absent":
-                from cpctrl.workstation import ReadOnly
-                if Cloud(ReadOnly.token()).inventory():
+                if Cloud(token()).inventory():
                     raise ValueError("unowned ultra network resources")
             elif phase == "ready":
                 connect(ctx)
@@ -395,8 +476,7 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
         if verb == "recover" and fresh:
             raise ValueError("no retained environment")
         if verb == "destroy" and fresh:
-            from cpctrl.workstation import ReadOnly
-            if Cloud(ReadOnly.token()).inventory():
+            if Cloud(token()).inventory():
                 raise ValueError("no local proof of ownership")
             return dict(status="VERIFIED", phase="absent", changed=[])
         if fresh:
@@ -409,8 +489,7 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
         if verb == "preview":
             if not fresh:
                 raise ValueError("fresh network preview requires an absent environment")
-            from cpctrl.workstation import ReadOnly
-            Cloud(ReadOnly.token()).ready({"network"}, True, preview=True)
+            Cloud(token()).ready({"network"}, True, preview=True)
             setup(ctx, record, fresh=True)
             try:
                 cli("network", "stack", "init", "--no-select")
@@ -427,13 +506,12 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
             for key in requested:
                 selected.update({key} | run.prerequisites(key))
             # No backend or ticket is created if IAM or a prerequisite is missing.
-            from cpctrl.workstation import ReadOnly
             pending = {key for key in selected if key not in stacks
                        or stacks[key]["phase"] in ("initializing", "initialized")}
             if pending.intersection({"gke", "observability"}):
                 isolation.private_proxy()
             if pending:
-                Cloud(ReadOnly.token()).ready(pending, fresh)
+                Cloud(token()).ready(pending, fresh)
         cloud = setup(ctx, record, fresh)
 
         def save(snapshot=record):
@@ -528,9 +606,12 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
             if destroying:
                 if keep_network and stacks.get("network", {}).get("phase") != "ready":
                     raise ValueError("cannot retain an incomplete network")
-                verify_permissions(cloud.token, stacks, cleanup=True)
                 if keep_network:
                     selected.remove("network")
+                if managed:
+                    cloud.require_no_runner_vms()
+                if selected:
+                    verify_permissions(cloud.token, selected, cleanup=True)
             elif any(s["phase"] not in ("initialized", "ready") for s in stacks.values()):
                 raise ValueError("interrupted update requires reconciliation and cleanup")
             graph = batch.dependencies(run.DEPENDENCIES, selected, reverse=destroying)
@@ -565,6 +646,11 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
                             config = run.ROOT / module / "Pulumi.ultra.yaml"
                             if "rehearsal" in record:
                                 config.write_text(rehearsal.initial(module, config.read_text()))
+                            elif managed and module == "gke" and os.getenv("CP_NATIVE_DISPATCH_PORT"):
+                                port = int(os.environ["CP_NATIVE_DISPATCH_PORT"])
+                                if not 1024 <= port <= 65535 or port in (8080, 8443):
+                                    raise ValueError("invalid native dispatch port")
+                                config.write_text(rehearsal._render(config.read_text(), {"nativeDispatchPort": port}))
                             entry.update(phase="initializing", inventory={}, config=config.read_text())
                             commit(module, entry)
                             cli(module, "stack", "init", "--no-select")
@@ -597,6 +683,9 @@ def manage(ctx, verb, modules=None, *, keep_network=False, complete_rbac=False, 
                 return dict(result, phase=record["phase"])
             if keep_network:
                 cloud.check_network(record["id"], record["network"])
+                if managed:
+                    cloud.require_no_runner_vms()
+                    result["handoff"] = dict(record["handoff"], stage="retained")
                 return dict(result, phase="destroying", retained=["network"])
             if destroying and cloud.inventory():
                 raise ValueError("residual network resources")

@@ -75,7 +75,8 @@ def plan_size(ctx, name, direction, source):
 
 def execute(ctx, selected, workers, sizing=None):
     with state.locked(ctx.directory) as fence:
-        if not isolation.personal() or (ctx.directory / "active.json").exists():
+        managed = isolation.managed()
+        if not (isolation.personal() or managed) or (ctx.directory / "active.json").exists():
             raise ValueError("release in progress or missing identity")
         lifecycle.connect(ctx)
         record = lifecycle.current(ctx)
@@ -83,19 +84,23 @@ def execute(ctx, selected, workers, sizing=None):
             lifecycle.check_channel(record)
         stacks = {k for k, v in record["stacks"].items() if v["phase"] == "ready"}
         if sizing:
-            if (sizing not in ("step", "restore") or selected or "rehearsal" not in record
+            if (sizing not in ("step", "restore") or selected or (not managed and "rehearsal" not in record)
                     or not (ctx.directory / record["id"] / "initialized").is_file()):
-                raise ValueError("sizing requires an initialized mock generation")
+                raise ValueError("sizing requires an initialized generation")
             selected = SIZING
             source = dispatch.source()
 
         def check(name):
-            if not CHECKS[name] <= stacks:
+            needed = {"gke", "runner-infra"} if name == "scaler-iam" else CHECKS[name]
+            if not needed <= stacks:
                 return dict(status="BLOCKED", reason="MISSING_STACK")
             try:
                 if sizing:
                     return plan_size(ctx, name, sizing, source)
                 client = engine.new_client(ctx, str(uuid.uuid4()))
+                if name == "scaler-iam":
+                    from release import scaler_iam
+                    return scaler_iam.inspect(client)
                 return dict(status="VERIFIED" if probe(name, client) else "FAILED")
             except (ValueError, RuntimeError, OSError, LookupError, TypeError, AttributeError,
                     subprocess.SubprocessError) as exc:
