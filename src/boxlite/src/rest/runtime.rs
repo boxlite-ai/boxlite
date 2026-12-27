@@ -396,31 +396,16 @@ fn litebox_from_rest(rest_box: Arc<RestBox>) -> LiteBox {
 
 impl<S> crate::CreateBoxOptions<S> {
     fn verify_outbound_reuse(&self, name: &str, response: &BoxResponse) -> BoxliteResult<()> {
-        fn same_rules(a: &[String], b: &[String]) -> bool {
-            a.iter().map(|r| r.trim()).eq(b.iter().map(|r| r.trim()))
-        }
         let requested = self.outbound_config();
-        if requested.deny_net.is_none()
-            && !requested.needs_extended_storage()
-            && requested.allow_net.len() <= 10
-        {
+        if !requested.requires_reuse_check() {
             return Ok(());
         }
-        let expected = requested.for_storage();
         let matches = response.network.as_ref().is_some_and(|network| {
             // Compatibility defaults do not prove which mode the server saved.
             if !network.has_outbound_mode() {
                 return false;
             }
-            let saved = crate::NetworkInfo::from(network.clone()).outbound;
-            // An unmarked historical port rule can have different semantics.
-            saved.mode == expected.mode
-                && same_rules(&saved.allow_net, &expected.allow_net)
-                && match (saved.deny_net.as_deref(), expected.deny_net.as_deref()) {
-                    (Some(saved), Some(expected)) => same_rules(saved, expected),
-                    (None | Some([]), None) => true,
-                    _ => false,
-                }
+            requested.matches_saved_policy(&crate::NetworkInfo::from(network.clone()).outbound)
         });
         if !matches
             || response.name.as_deref() != Some(name)
@@ -2866,11 +2851,12 @@ mod tests {
 
     #[tokio::test]
     async fn named_reuse_checks_explicit_denials_without_mutating() {
-        for (reported, name, allowed) in [
-            (None, "named", false),
-            (Some(vec![]), "named", false),
-            (Some(vec!["example.com:443"]), "other", false),
-            (Some(vec!["example.com:443"]), "named", true),
+        let denied = vec!["example.com:443"];
+        for (reported, name, matches_denial, matches_clear) in [
+            (None, "named", false, false),
+            (Some(vec![]), "named", false, true),
+            (Some(denied.clone()), "other", false, false),
+            (Some(denied), "named", true, false),
         ] {
             let mut body: serde_json::Value = serde_json::from_str(BOX_RESPONSE).unwrap();
             body["name"] = name.into();
@@ -2880,23 +2866,15 @@ mod tests {
                     "outbound": {"mode": "enabled", "deny_net": deny}
                 });
             }
-            let response = Box::leak(body.to_string().into_boxed_str());
-            let (port, server) = json_server(vec![response]).await;
-            let runtime =
-                RestRuntime::new(&BoxliteRestOptions::new(format!("http://127.0.0.1:{port}")))
-                    .unwrap();
-            let opts = BoxOptions {
-                deny_net: Some(vec!["example.com:443".into()]),
-                ..Default::default()
-            };
-            let result =
-                RuntimeBackend::get_or_create(&runtime, opts.into_entries(), Some("named".into()))
-                    .await;
-            assert_eq!(server.await.unwrap(), ["GET /v1/boxes/named HTTP/1.1"]);
-            if allowed {
-                assert!(matches!(result, Ok((_, false))));
-            } else {
-                assert!(matches!(result, Err(BoxliteError::Unsupported(_))));
+            for (requested, expected) in [
+                (vec!["example.com:443".into()], matches_denial),
+                (vec![], matches_clear),
+            ] {
+                let opts = BoxOptions {
+                    deny_net: Some(requested),
+                    ..Default::default()
+                };
+                assert_eq!(named_reuse_matches(opts, body.clone()).await, expected);
             }
         }
     }

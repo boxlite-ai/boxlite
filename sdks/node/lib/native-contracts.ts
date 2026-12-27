@@ -876,6 +876,9 @@ export interface JsGetOrCreateResult {
 export interface JsBoxlite {
   importBox(archivePath: string, name?: string | null): Promise<JsBox>;
   create(options: JsBoxOptions, name?: string | null): Promise<JsBox>;
+  /** Reuse keeps saved settings. Explicit denyNet, ports, IPv6 or more than
+   * ten allow rules require a matching reported outbound policy.
+   * Cloud can return cached details for up to 10 seconds. */
   getOrCreate(
     options: JsBoxOptions,
     name?: string | null,

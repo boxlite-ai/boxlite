@@ -1614,6 +1614,29 @@ unaffected.
 On local Boxes, `BoxOptions.network` selects the outbound mode and allow list.
 Set `BoxOptions.deny_net` separately to exclude destinations.
 
+**Migrating Rust struct literals**. Adding `deny_net` breaks exhaustive literals for `CreateBoxOptions` (including
+`BoxOptions`), `OutboundNetworkConfig` and `OutboundNetworkInfo`. Add
+`deny_net: None` to omit the field or use struct update syntax where the
+remaining defaults are appropriate. Use `..` in patterns that ignore extra fields.
+
+```rust
+use boxlite::{NetworkMode, OutboundNetworkConfig, OutboundNetworkInfo};
+
+let policy = OutboundNetworkConfig {
+    mode: NetworkMode::Enabled,
+    allow_net: vec!["example.org".into()],
+    ..Default::default()
+};
+let saved = OutboundNetworkInfo {
+    mode: policy.mode,
+    allow_net: policy.allow_net,
+    deny_net: None,
+};
+```
+
+During replacement, `None` omits denials and fails if active denials could
+be lost. Send `Some(vec![])` only to request an explicit clear.
+
 ```rust
 pub enum NetworkSpec {
     Enabled {

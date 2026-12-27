@@ -205,12 +205,17 @@ The reference server rejects extended rules.
 
 ### Reusing a named Box
 
-Rust, Python and Node share a REST client. It checks a named Box before
-reuse for `deny_net`, ports, IPv6 rules or more than ten allows.
+The local runtime and REST client check a named Box before reuse for
+explicit `deny_net` (including `[]`), ports, IPv6 rules or more than ten allows.
+The local runtime checks the saved policy. REST checks the policy returned
+in Box details and verifies the name and Box ID.
 
-The name, Box ID,
-mode and ordered rules must identify a matching policy. For example, an
-unrestricted Box cannot satisfy a request for only `api.example.com:443`.
+The reported mode and ordered rules must match. For example, a response
+showing unrestricted access fails a request for only `api.example.com:443`.
+
+Cloud caches Box details for 10 seconds. If eviction fails after a denial
+is cleared, the SDK can accept a Box that lacks the requested denial or
+reject a request for an empty list. Reuse never changes the running policy.
 
 An empty denial list can be omitted for plain rules. A saved port or IPv6
 rule needs the explicit marker to distinguish it from historical rules.

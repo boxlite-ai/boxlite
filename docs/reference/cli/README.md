@@ -469,6 +469,10 @@ boxlite secret rm "$id"
 | `secret ls --format json` | `read:secrets` | Array of records with `id`, `name`, `hosts`, `headers` and `placeholder` |
 | `secret rm UUID` or `secret delete UUID` | `write:secrets` | UUID after confirmed removal |
 
+If the server confirms creation or removal but the CLI cannot write the UUID,
+the CLI reports the completed operation on stderr and exits with status 1.
+Check `boxlite secret ls` before retrying.
+
 Pipe the value to `secret create` or supply `--from-env VAR` with the
 name of an environment variable. Piped input loses one final LF or CRLF.
 With `--from-env`, the CLI ignores stdin and preserves the environment text.
@@ -842,7 +846,9 @@ format, or `null` if the start time has not been recorded or is unavailable
 over REST. `State.LastActivityAt` is when the box was last active in RFC 3339
 format — the clock AutoStop measures idleness against — or `null` for a local
 box, which records no activity. `Network.Outbound` and `Network.Inbound` each
-carry `Mode` (`enabled` or `disabled`) and `AllowNet`; `Network` is `null` when
+carry `Mode` (`enabled` or `disabled`) and `AllowNet`. When present,
+`Network.Outbound.DenyNet` lists exclusions that override allows.
+`Network` is `null` when
 the runtime does not know the policy, such as a REST server that predates it.
 `Vmm` reports the box's VMM (`libkrun` or `native`) for local boxes, or `null`
 for REST boxes.

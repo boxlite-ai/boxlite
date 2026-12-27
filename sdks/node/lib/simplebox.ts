@@ -189,6 +189,11 @@ function assertNetworkSpecShape(value: unknown): void {
   // outbound direction. Still accepted; mixing it with `outbound` is not,
   // because there would be no single answer for what outbound should be.
   const hasLegacyFields = "mode" in value || "allowNet" in value;
+  if ("denyNet" in value || "deny_net" in value || "allow_net" in value) {
+    throw new TypeError(
+      "Use network.outbound.allowNet and network.outbound.denyNet.",
+    );
+  }
   if (hasLegacyFields && "outbound" in value) {
     throw new TypeError(
       "SimpleBoxOptions.network cannot mix outbound with the deprecated mode/allowNet. Use network: { outbound: { mode, allowNet }, inbound }.",
@@ -221,7 +226,7 @@ function assertNetworkSpecShape(value: unknown): void {
         `SimpleBoxOptions.network.${direction} must be an object.`,
       );
     }
-    if (direction === "outbound") validateDenials(policy.denyNet);
+    validatePolicyFields(policy, direction);
     if (typeof policy.mode !== "string") {
       throw new TypeError(
         `SimpleBoxOptions.network.${direction}.mode is required and must be "enabled" or "disabled".`,
@@ -458,16 +463,10 @@ function validateDenials(value: unknown): void {
   }
 }
 
-function validateNetworkReplacement(
-  spec: unknown,
+function validatePolicyFields(
+  spec: Record<string, unknown>,
   direction: "inbound" | "outbound",
 ): void {
-  if (
-    !isRecord(spec) ||
-    (spec.mode !== "enabled" && spec.mode !== "disabled")
-  ) {
-    throw new TypeError(`${direction}.mode must be "enabled" or "disabled"`);
-  }
   if (direction === "outbound") validateDenials(spec.denyNet);
   if (
     Object.keys(spec).some(
@@ -479,6 +478,19 @@ function validateNetworkReplacement(
   ) {
     throw new TypeError(`unknown ${direction} policy field`);
   }
+}
+
+function validateNetworkReplacement(
+  spec: unknown,
+  direction: "inbound" | "outbound",
+): void {
+  if (
+    !isRecord(spec) ||
+    (spec.mode !== "enabled" && spec.mode !== "disabled")
+  ) {
+    throw new TypeError(`${direction}.mode must be "enabled" or "disabled"`);
+  }
+  validatePolicyFields(spec, direction);
   const rules = spec.allowNet ?? [];
   if (
     !Array.isArray(rules) ||

@@ -97,6 +97,23 @@ describe('outbound policy persistence', () => {
     expect(apply.mock.calls[1][1]).toEqual({ mode: 'enabled', allow_net: ['old.example'], deny_net: [] })
   })
 
+  it.each([false, true])('only replays a port grant with an explicit denial marker (marked=%s)', async (marked) => {
+    const { repository, box, execute } = fixture()
+    box.outboundAllowNet = ['api.example.com:8443']
+    if (marked) Object.assign(box, { outboundDenyNet: [] })
+    execute.mockRejectedValueOnce(new Error('write failed'))
+    const apply = jest.fn()
+    const policy = { mode: 'enabled' as const, allow_net: [], deny_net: ['example.org:443'] }
+    await expect(repository.replaceOutbound('box1', 'org1', policy, apply)).rejects.toThrow(
+      marked ? 'write failed' : 'uncertain',
+    )
+    expect(apply).toHaveBeenCalledTimes(marked ? 2 : 1)
+    expect(apply.mock.calls[0][1]).toEqual(policy)
+    if (marked) {
+      expect(apply.mock.calls[1][1]).toEqual({ mode: 'enabled', allow_net: ['api.example.com:8443'], deny_net: [] })
+    }
+  })
+
   it('applies before persistence and clears an old list', async () => {
     const { repository, manager, setValues, builder } = fixture()
     const apply = jest.fn().mockResolvedValue(undefined)

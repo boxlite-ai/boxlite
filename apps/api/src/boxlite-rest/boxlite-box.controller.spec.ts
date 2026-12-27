@@ -22,43 +22,31 @@ import { BoxliteBoxController } from './boxlite-box.controller'
 import { Context } from '../common/context/context'
 import { CreateBoxDto } from './dto/create-box.dto'
 import { Box } from '../box/entities/box.entity'
-import { NetworkInfoResponseDto } from '../box/dto/network-info.dto'
 import { BoxState } from '../box/enums/box-state.enum'
 import { Organization } from '../organization/entities/organization.entity'
 
 describe('BoxliteBoxController existing box lookup', () => {
-  it('reads fresh denials on name reuse even when the detail cache still has the old policy', async () => {
-    const box = new Box('region-1', 'saved-box')
-    const boxService = {
-      findOneByIdOrName: jest.fn(async (_name, _org, _destroyed, _timeout, cache = true) => ({
-        ...box,
-        outboundDenyNet: cache ? ['stale.example'] : [],
-      })),
-      toBoxDtoWithExitCode: jest.fn(async (row) => ({
-        ...row,
-        state: 'started',
-        network: NetworkInfoResponseDto.fromBox(row),
-      })),
-    }
-    const controller = new BoxliteBoxController(boxService as any, {} as any, {} as any, {} as any, {} as any)
-    const response = await controller.getBox({ organizationId: 'org' } as any, box.name)
-    expect(response.network?.outbound?.deny_net).toEqual([])
-  })
-
-  it.each([false, true])('reads the existing box for current policy=%s', async (enabled) => {
-    const box = new Box('region-1', 'saved-box')
+  it.each([
+    ['name', 'saved-box', false],
+    ['ID-shaped name', 'abcdefghijkl', true],
+    ['ID', 'saved-box', true],
+  ] as const)('uses one default lookup by %s', async (kind, name, enabled) => {
+    const box = new Box('region-1', name)
+    const key = kind === 'ID' ? box.id : box.name
     const organization = new Organization()
+    organization.id = 'org'
     organization.nestedVirtualizationEnabled = enabled
     const boxService = {
       findOneByIdOrName: jest.fn().mockResolvedValue(box),
       toBoxDtoWithExitCode: jest.fn().mockResolvedValue({ id: box.id, name: box.name, state: 'started' }),
     }
     const controller = new BoxliteBoxController(boxService as any, {} as any, {} as any, {} as any, {} as any)
-    const response = await controller.getBox({ organizationId: organization.id, organization } as any, box.name)
+    const response = await controller.getBox({ organizationId: organization.id, organization } as any, key)
     expect(response.box_id).toBe(box.id)
     expect(response).not.toHaveProperty('reuse_error')
     expect(box).not.toHaveProperty('nestedVirtualization')
-    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith(box.name, organization.id, undefined, undefined, false)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledTimes(1)
+    expect(boxService.findOneByIdOrName).toHaveBeenCalledWith(key, organization.id)
     expect(boxService.toBoxDtoWithExitCode).toHaveBeenCalledWith(box)
   })
 })

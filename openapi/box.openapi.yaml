@@ -4585,6 +4585,7 @@ components:
         allow_net:
           deprecated: true
           type: array
+          maxItems: 64
           items:
             type: string
           description: |

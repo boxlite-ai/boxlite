@@ -10,14 +10,8 @@ use url::Url;
 
 use crate::cli::GlobalFlags;
 
-#[derive(Args, Debug)]
-pub struct SecretArgs {
-    #[command(subcommand)]
-    command: SecretCommand,
-}
-
 #[derive(Subcommand, Debug)]
-enum SecretCommand {
+pub enum SecretCommand {
     /// Save a secret from piped stdin or a named environment variable and print its UUID.
     Create(CreateArgs),
     /// List UUIDs and names without values.
@@ -33,7 +27,7 @@ enum SecretCommand {
 }
 
 #[derive(Args, Debug)]
-struct CreateArgs {
+pub struct CreateArgs {
     /// Secret name in this organization. Names like api-key and API_KEY share one key.
     name: String,
     /// Read the value from this environment variable instead of stdin.
@@ -136,11 +130,18 @@ impl CreateArgs {
     }
 }
 
-pub async fn execute(args: SecretArgs, global: &GlobalFlags) -> Result<()> {
+fn write_uuid(id: &str) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{id}")?;
+    out.flush()
+}
+
+pub async fn execute(command: SecretCommand, global: &GlobalFlags) -> Result<()> {
     let secrets = hosted_runtime(global)?.secrets()?;
-    match args.command {
+    match command {
         SecretCommand::Create(args) => {
-            println!("{}", secrets.create(&args.into_secret()?).await?.id)
+            let saved = secrets.create(&args.into_secret()?).await?;
+            write_uuid(&saved.id).context("secret created but could not write its UUID")?;
         }
         SecretCommand::Ls { format } => {
             let metadata = secrets.list().await?;
@@ -156,7 +157,7 @@ pub async fn execute(args: SecretArgs, global: &GlobalFlags) -> Result<()> {
         }
         SecretCommand::Rm { id } => {
             secrets.remove(&id).await?;
-            println!("{id}");
+            write_uuid(&id).context("secret removed but could not write its UUID")?;
         }
     }
     Ok(())

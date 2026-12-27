@@ -306,6 +306,16 @@ Cloud invalidates lookup keys after success or an unknown commit. Only confirmed
 rows supply timestamps for admission cache updates. A failed cache delete can
 leave old details visible until the 10-second cache entry expires.
 
+Named reuse checks the policy in the response. Both ID and name lookups
+use the same cache settings as other detail requests. The check does not
+lock the Box against a concurrent edit.
+
+```text
+Stale entry   cache denial → clear commits → eviction fails → GET reports denial → reuse accepts denial
+After expiry  GET reports empty list → reuse rejects denial and accepts an empty list
+Racing edit   GET reports denial → clear commits → eviction succeeds → reuse checks the earlier response
+```
+
 ### Checkpoint and migration
 
 Cloud takes the expected mode and rules from the checkpoint environment or
@@ -313,8 +323,8 @@ the locked migration source. Ordinary allows travel separately from the
 extended payload. The target journal freezes those values across retries.
 
 Disk import validates the archive and the stopped candidate. A full checkpoint
-requires ordinary rules and a memory-capable Runner. Its saved outbound block
-overrides the network device retained for memory restoration.
+requires a memory-capable Runner. Version 1 stores ordinary or extended rules
+in the existing `BoxOptions` and applies saved outbound overrides on restore.
 
 Before publication, the Runner verifies the restore key, native ID, absence
 of a live PID and effective policy. A configured candidate is eligible only for

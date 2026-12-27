@@ -1054,9 +1054,6 @@ impl TryFrom<CreateBoxOptions> for BoxOptions {
 
     fn try_from(request: CreateBoxOptions) -> BoxliteResult<Self> {
         let (mut options, entries) = request.split_secrets();
-        // Preserve explicit clears on the wire. Only local storage uses an
-        // empty array as a marker for extended allow rules.
-        options.deny_net = options.outbound_config().for_storage().deny_net;
         options.secrets = entries
             .entries
             .into_iter()
@@ -1730,6 +1727,26 @@ impl OutboundNetworkConfig {
 
     pub(crate) fn needs_extended_storage(&self) -> bool {
         self.has_denies() || has_extended_allow(&self.allow_net)
+    }
+
+    pub(crate) fn requires_reuse_check(&self) -> bool {
+        self.deny_net.is_some() || self.needs_extended_storage() || self.allow_net.len() > 10
+    }
+
+    pub(crate) fn matches_saved_policy(self, saved: &crate::OutboundNetworkInfo) -> bool {
+        fn same_rules(a: &[String], b: &[String]) -> bool {
+            a.iter().map(|r| r.trim()).eq(b.iter().map(|r| r.trim()))
+        }
+        let expected = self.for_storage();
+        // A historical port or IPv6 rule without the empty-list marker can
+        // have different semantics even when the rule text matches.
+        saved.mode == expected.mode
+            && same_rules(&saved.allow_net, &expected.allow_net)
+            && match (saved.deny_net.as_deref(), expected.deny_net.as_deref()) {
+                (Some(saved), Some(expected)) => same_rules(saved, expected),
+                (None | Some([]), None) => true,
+                _ => false,
+            }
     }
 
     pub(crate) fn installed_denies(&self) -> Option<&[String]> {

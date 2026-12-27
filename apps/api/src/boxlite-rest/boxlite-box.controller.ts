@@ -47,7 +47,6 @@ import { BoxStateWaiterService } from '../box/services/box-state-waiter.service'
 import { CheckpointRecoverService } from '../box/services/checkpoint-recover.service'
 import { recordBoxRequested } from '../box/utils/box-business-event.util'
 import { Box } from '../box/entities/box.entity'
-import { isBoxId } from '../box/utils/box-id.util'
 import { BoxState } from '../box/enums/box-state.enum'
 import { BoxCreationAdmission } from '../box/enums/box-creation-admission.enum'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
@@ -555,12 +554,7 @@ export class BoxliteBoxController {
     @AuthContext() authContext: OrganizationAuthContext,
     @Param('boxId') boxId: string,
   ): Promise<BoxResponseDto> {
-    // A twelve-character name can also look like an ID. Only cache a true ID hit.
-    const byId = isBoxId(boxId) ? await this.boxService.findOneByIdOrName(boxId, authContext.organizationId) : undefined
-    const box =
-      byId?.id === boxId
-        ? byId
-        : await this.boxService.findOneByIdOrName(boxId, authContext.organizationId, undefined, undefined, false)
+    const box = await this.boxService.findOneByIdOrName(boxId, authContext.organizationId)
     const dto = await this.boxService.toBoxDtoWithExitCode(box)
     return boxToBoxResponse(dto)
   }

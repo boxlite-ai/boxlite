@@ -445,7 +445,7 @@ pub(crate) fn inline_secret(entry: serde_json::Value) -> boxlite::BoxliteResult<
 }
 
 /// Structured network configuration.
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Clone, Debug)]
 pub struct JsNetworkSpec {
     /// Outbound guest network policy.
@@ -465,6 +465,55 @@ pub struct JsNetworkSpec {
     /// @deprecated Use `outbound.allowNet`.
     #[napi(js_name = "allowNet")]
     pub allow_net: Option<Vec<String>>,
+}
+
+impl ValidateNapiValue for JsNetworkSpec {}
+
+impl FromNapiValue for JsNetworkSpec {
+    unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> napi::Result<Self> {
+        // SAFETY: N-API supplies the value and environment for this call.
+        let object = network_object(unsafe { Unknown::from_napi_value(env, value)? })?;
+        for key in Object::keys(&object)? {
+            if matches!(key.as_str(), "denyNet" | "deny_net" | "allow_net") {
+                return Err(Error::from_reason(
+                    "Use network.outbound.allowNet and network.outbound.denyNet.",
+                ));
+            }
+        }
+        Ok(Self {
+            outbound: object
+                .get::<Option<JsOutboundNetworkSpec>>("outbound")?
+                .flatten(),
+            inbound: object
+                .get::<Option<JsInboundNetworkSpec>>("inbound")?
+                .flatten(),
+            mode: object.get::<Option<String>>("mode")?.flatten(),
+            allow_net: object.get::<Option<Vec<String>>>("allowNet")?.flatten(),
+        })
+    }
+}
+
+fn network_object(raw: Unknown<'_>) -> napi::Result<Object<'_>> {
+    if raw.get_type()? != ValueType::Object || raw.is_array()? {
+        return Err(Error::from_reason("network policy must be an object"));
+    }
+    // SAFETY: the input has been checked to be an object.
+    unsafe { raw.cast() }
+}
+
+fn validate_policy_fields(
+    object: &Object<'_>,
+    direction: &str,
+    allowed: &[&str],
+) -> napi::Result<()> {
+    for key in Object::keys(object)? {
+        if !allowed.contains(&key.as_str()) {
+            return Err(Error::from_reason(format!(
+                "unknown {direction} policy field"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[napi(object, object_from_js = false)]
@@ -493,12 +542,8 @@ impl ValidateNapiValue for JsOutboundNetworkSpec {}
 impl FromNapiValue for JsOutboundNetworkSpec {
     unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> napi::Result<Self> {
         // SAFETY: N-API supplies the value and environment for this call.
-        let raw = unsafe { Unknown::from_napi_value(env, value)? };
-        if raw.get_type()? != ValueType::Object || raw.is_array()? {
-            return Err(Error::from_reason("outbound must be an object"));
-        }
-        // SAFETY: the input is an object. Object::get treats only undefined as absent.
-        let object: Object = unsafe { raw.cast()? };
+        let object = network_object(unsafe { Unknown::from_napi_value(env, value)? })?;
+        validate_policy_fields(&object, "outbound", &["mode", "allowNet", "denyNet"])?;
         Ok(Self {
             mode: object
                 .get("mode")?
@@ -516,7 +561,7 @@ impl FromNapiValue for JsOutboundNetworkSpec {
 /// `mode="disabled"` means unreachable from outside. `allowNet` exists for
 /// shape symmetry only — no layer enforces an inbound allowlist yet, so a
 /// non-empty value is rejected.
-#[napi(object)]
+#[napi(object, object_from_js = false)]
 #[derive(Clone, Debug)]
 pub struct JsInboundNetworkSpec {
     /// Inbound mode: "enabled" or "disabled".
@@ -526,6 +571,22 @@ pub struct JsInboundNetworkSpec {
     /// symmetry with the outbound spec; inbound access follows `mode` alone.
     #[napi(js_name = "allowNet")]
     pub allow_net: Option<Vec<String>>,
+}
+
+impl ValidateNapiValue for JsInboundNetworkSpec {}
+
+impl FromNapiValue for JsInboundNetworkSpec {
+    unsafe fn from_napi_value(env: sys::napi_env, value: sys::napi_value) -> napi::Result<Self> {
+        // SAFETY: N-API supplies the value and environment for this call.
+        let object = network_object(unsafe { Unknown::from_napi_value(env, value)? })?;
+        validate_policy_fields(&object, "inbound", &["mode", "allowNet"])?;
+        Ok(Self {
+            mode: object
+                .get("mode")?
+                .ok_or_else(|| Error::from_reason("inbound.mode is required"))?,
+            allow_net: object.get::<Option<Vec<String>>>("allowNet")?.flatten(),
+        })
+    }
 }
 
 impl From<JsPortSpec> for PortSpec {

@@ -170,6 +170,58 @@ test("outbound REST requests", async () => {
     expect((await simple.getInfo()).network?.outbound.denyNet).toEqual(denied);
     await simple.network.updateOutbound({ ...spec, denyNet: [] });
     expect(writes.at(-1)).toEqual(["PUT", path, { ...plain, deny_net: [] }]);
+    const legacy = { image: "alpine:latest", network: spec };
+    await runtime.create(legacy);
+    expect(writes.at(-1)).toEqual([
+      "POST",
+      "/v1/boxes",
+      expect.objectContaining({ network: plain }),
+    ]);
+    await box.network.updateInbound({ mode: "enabled", allowNet: [] });
+    expect(writes.at(-1)).toEqual([
+      "PUT",
+      "/v1/boxes/demo/network/inbound",
+      { mode: "enabled", allow_net: [] },
+    ]);
+    const before = requests.length;
+    for (const field of ["denyNet", "allow_net", "deny_net"]) {
+      const inbound = { mode: spec.mode, [field]: ["blocked.example"] };
+      const invalid = { image: "alpine:latest", network: { inbound } };
+      await expect
+        .soft(async () => runtime.create(invalid))
+        .rejects.toThrow(/unknown inbound policy field/);
+      await expect
+        .soft(async () => box.network.updateInbound(inbound))
+        .rejects.toThrow(/unknown inbound policy field/);
+      expect
+        .soft(() => new SimpleBox({ ...invalid, runtime }))
+        .toThrow(/unknown inbound policy field/);
+    }
+    expect.soft(requests).toHaveLength(before);
+    for (const field of ["denyNet", "allow_net", "deny_net"]) {
+      const network = { mode: spec.mode, [field]: ["blocked.example"] };
+      const invalid = { ...legacy, network };
+      await expect
+        .soft(async () => runtime.create(invalid))
+        .rejects.toThrow(/network\.outbound/);
+      expect
+        .soft(() => new SimpleBox({ ...invalid, runtime }))
+        .toThrow(/network\.outbound/);
+    }
+    for (const field of ["allow_net", "deny_net"]) {
+      const outbound = { ...spec, [field]: ["blocked.example"] };
+      const invalid = { image: "alpine:latest", network: { outbound } };
+      expect(() => new SimpleBox({ ...invalid, runtime })).toThrow(
+        /unknown outbound policy field/,
+      );
+      await expect(async () => runtime.create(invalid)).rejects.toThrow(
+        /unknown outbound policy field/,
+      );
+      await expect(async () =>
+        first.box.network.updateOutbound(outbound),
+      ).rejects.toThrow(/unknown outbound policy field/);
+    }
+    expect(requests).toHaveLength(before);
   } finally {
     server.close();
   }
