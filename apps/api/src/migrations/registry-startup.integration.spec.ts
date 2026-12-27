@@ -14,6 +14,7 @@ databaseSuite('Registry migration at API startup (PostgreSQL)', () => {
   let startups: Promise<DataSource>[]
 
   function source(migrationsRun = true) {
+    if (baseDataSourceOptions.type !== 'postgres') throw new Error('Requires PostgreSQL migration options')
     const startup = createAdvisoryLockedDataSource({
       ...baseDataSourceOptions,
       database: indexDb.name,
