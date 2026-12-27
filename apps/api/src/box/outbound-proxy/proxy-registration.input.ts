@@ -11,7 +11,6 @@ export type ProxyPatch = {
   url?: string
   credential?: ProxyCredential | null
   registration_id?: string
-  revision?: number
 }
 
 const PROXY_NAME = /^[a-z0-9][a-z0-9-]{0,62}(?![\s\S])/
@@ -77,21 +76,19 @@ export function proxyCreate(value: unknown): { name: string; url: string; creden
 
 export function validateReplacement(patch: ProxyPatch): void {
   if (patch.credential) {
-    if (!isUUID(patch.registration_id ?? '') || !Number.isSafeInteger(patch.revision) || (patch.revision ?? 0) < 1)
-      throw new BadRequestException('Credential replacement requires registration_id and revision')
-  } else if (patch.registration_id !== undefined || patch.revision !== undefined) {
-    throw new BadRequestException('Version fields require a replacement credential')
+    if (!isUUID(patch.registration_id ?? '') || !patch.url)
+      throw new BadRequestException('Credential replacement requires registration_id and url')
+  } else if (patch.registration_id !== undefined) {
+    throw new BadRequestException('Registration ID requires a replacement credential')
   }
 }
 
 export function proxyPatch(value: unknown): ProxyPatch {
-  const body = bodyFields(value, ['url', 'credential', 'registration_id', 'revision'])
+  const body = bodyFields(value, ['url', 'credential', 'registration_id'])
   const patch = fields(body)
-  if (Object.hasOwn(body, 'registration_id') || Object.hasOwn(body, 'revision')) {
-    if (typeof body.registration_id !== 'string' || typeof body.revision !== 'number')
-      throw new BadRequestException('Invalid proxy version')
+  if (Object.hasOwn(body, 'registration_id')) {
+    if (typeof body.registration_id !== 'string') throw new BadRequestException('Invalid registration ID')
     patch.registration_id = body.registration_id
-    patch.revision = body.revision
   }
   validateReplacement(patch)
   return patch

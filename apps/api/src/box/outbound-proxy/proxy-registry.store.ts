@@ -15,12 +15,11 @@ import { DataSource, QueryRunner } from 'typeorm'
 import { CredentialEnvelope, CredentialIdentity, ProxyCredentialCipher } from './proxy-credential-cipher'
 import { ProxyCredential, ProxyPatch, validateProxyCredential, validateReplacement } from './proxy-registration.input'
 
-type RegistryVersion = CredentialIdentity & { name: string; envelope: CredentialEnvelope | null }
+type Registration = CredentialIdentity & { name: string; envelope: CredentialEnvelope | null }
 type PublicProxy = {
   registration_id: string
   name: string
   url: string
-  revision: number
   credential_configured: boolean
 }
 type ReferenceOwner = {
@@ -30,23 +29,21 @@ type ReferenceOwner = {
   runtimeEpoch: string
   attemptId: string
 }
-export type ProxyReservation = ReferenceOwner & { registrationId: string; revision: number }
+export type ProxyReservation = ReferenceOwner & { registrationId: string }
 
-const publicColumns =
-  'r.id AS registration_id, r.name, v.url, v.revision, v.envelope IS NOT NULL AS credential_configured'
-const currentVersion = `FROM outbound_proxy_registration r JOIN outbound_proxy_revision v
+const publicColumns = 'r.id AS registration_id, r.name, v.url, v.envelope IS NOT NULL AS credential_configured'
+const currentRegistration = `FROM outbound_proxy_registration r JOIN outbound_proxy_revision v
   ON (v.organization_id, v.registration_id, v.revision) = (r.organization_id, r.id, r.current_revision)`
 const referenceColumns = `p.organization_id AS "organizationId", p.box_id AS "boxId", p.runner_id AS "runnerId",
-  p.runtime_epoch AS "runtimeEpoch", p.attempt_id AS "attemptId", p.registration_id AS "registrationId", p.revision`
+  p.runtime_epoch AS "runtimeEpoch", p.attempt_id AS "attemptId", p.registration_id AS "registrationId"`
 
 const notFound = () => new NotFoundException('Proxy registration not found')
 const unavailable = () => new ServiceUnavailableException('Proxy registry unavailable')
 const conflict = () => new ConflictException('Proxy registration has an active reference or conflicting update')
-const asPublic = ({ id, name, url, revision, envelope }: RegistryVersion): PublicProxy => ({
+const asPublic = ({ id, name, url, envelope }: Registration): PublicProxy => ({
   registration_id: id,
   name,
   url,
-  revision,
   credential_configured: envelope !== null,
 })
 
@@ -113,7 +110,7 @@ export class ProxyRegistryStore implements OnModuleInit {
 
   async list(organizationId: string): Promise<PublicProxy[]> {
     return this.transaction((tx) =>
-      tx.query(`SELECT ${publicColumns} ${currentVersion} WHERE r.organization_id = $1 ORDER BY r.name`, [
+      tx.query(`SELECT ${publicColumns} ${currentRegistration} WHERE r.organization_id = $1 ORDER BY r.name`, [
         organizationId,
       ]),
     )
@@ -122,7 +119,7 @@ export class ProxyRegistryStore implements OnModuleInit {
   async get(organizationId: string, name: string): Promise<PublicProxy> {
     return this.transaction(async (tx) => {
       const [row] = await tx.query(
-        `SELECT ${publicColumns} ${currentVersion} WHERE r.organization_id = $1 AND r.name = $2`,
+        `SELECT ${publicColumns} ${currentRegistration} WHERE r.organization_id = $1 AND r.name = $2`,
         [organizationId, name],
       )
       if (!row) throw notFound()
@@ -138,7 +135,7 @@ export class ProxyRegistryStore implements OnModuleInit {
     validateProxyCredential(input.url, credential)
     const keyId = credential ? await this.reserveSeal() : null
     return this.transaction(async (tx) => {
-      const version: RegistryVersion = {
+      const version: Registration = {
         organizationId,
         id: randomUUID(),
         name: input.name,
@@ -151,7 +148,7 @@ export class ProxyRegistryStore implements OnModuleInit {
         'INSERT INTO outbound_proxy_registration (organization_id, id, name, current_revision) VALUES ($1, $2, $3, 1)',
         [organizationId, version.id, input.name],
       )
-      await this.insertVersion(tx, version)
+      await this.insertRegistrationValue(tx, version)
       return asPublic(version)
     })
   }
@@ -162,8 +159,7 @@ export class ProxyRegistryStore implements OnModuleInit {
     const keyId = patch.credential !== null ? await this.reserveSeal() : null
     return this.transaction(async (tx) => {
       const previous = await this.lockRegistration(tx, organizationId, name)
-      if (patch.credential && (patch.registration_id !== previous.id || patch.revision !== previous.revision))
-        throw conflict()
+      if (patch.credential && patch.registration_id !== previous.id) throw conflict()
       const url = patch.url ?? previous.url
       let credential = patch.credential ?? null
       if (patch.credential === undefined && previous.envelope) {
@@ -172,16 +168,26 @@ export class ProxyRegistryStore implements OnModuleInit {
         credential = this.cipher.open(previous.envelope, previous)
       }
       validateProxyCredential(url, credential)
-      const version: RegistryVersion = { ...previous, revision: previous.revision + 1, url, envelope: null }
-      if (credential) version.envelope = await this.seal(tx, keyId, version, credential)
-      await this.insertVersion(tx, version)
-      await tx.query(
-        `UPDATE outbound_proxy_registration SET current_revision = $3, rollout_pending = true
-        WHERE organization_id = $1 AND id = $2`,
-        [organizationId, previous.id, version.revision],
-      )
-      return asPublic(version)
+      await this.checkArchivePins(tx, organizationId, previous.id, true)
+      const current: Registration = { ...previous, url, envelope: null }
+      if (credential) current.envelope = await this.seal(tx, keyId, current, credential)
+      await this.replaceValue(tx, current)
+      return asPublic(current)
     })
+  }
+
+  // Preview databases use the physical row key in both foreign keys and
+  // authenticated data. Keep that key stable across edits and key rotation.
+  private async replaceValue(tx: QueryRunner, current: Registration) {
+    const rows = await tx.query(
+      `WITH updated AS (
+         UPDATE outbound_proxy_revision SET url = $4, envelope = $5
+         WHERE organization_id = $1 AND registration_id = $2 AND revision = $3
+         RETURNING registration_id
+       ) SELECT registration_id FROM updated`,
+      [current.organizationId, current.id, current.revision, current.url, current.envelope],
+    )
+    if (rows.length !== 1) throw unavailable()
   }
 
   async remove(organizationId: string, name: string): Promise<void> {
@@ -195,30 +201,13 @@ export class ProxyRegistryStore implements OnModuleInit {
     })
   }
 
-  async retireRevision(organizationId: string, name: string, revision: number): Promise<void> {
-    await this.transaction(async (tx) => {
-      const current = await this.lockRegistration(tx, organizationId, name)
-      if (revision === current.revision) throw conflict()
-      await this.checkArchivePins(tx, organizationId, current.id, revision)
-      const [removed] = await tx.query(
-        `WITH removed AS (
-        DELETE FROM outbound_proxy_revision WHERE organization_id = $1 AND registration_id = $2 AND revision = $3
-        RETURNING revision
-      ) SELECT revision FROM removed`,
-        [organizationId, current.id, revision],
-      )
-      if (!removed) throw notFound()
-    })
-  }
-
-  // Capture holds the same registration lock until the checkpoint is durable.
-  // Unlike a Box reference, the archive survives deletion of its source.
-  private async checkArchivePins(tx: QueryRunner, org: string, id: string, revision?: number) {
+  // Checkpoints can survive deletion of their source Box.
+  private async checkArchivePins(tx: QueryRunner, org: string, id: string, historicalOnly = false) {
     const [pin] = await tx.query(
       `SELECT 1 FROM checkpoint WHERE "organizationId" = $1
         AND environment #>> '{outboundProxy,registrationId}' = $2
-        AND ($3::text IS NULL OR environment #>> '{outboundProxy,revision}' = $3) LIMIT 1`,
-      [org, id, revision ?? null],
+        AND (NOT $3::boolean OR environment #> '{outboundProxy,revision}' IS NOT NULL) LIMIT 1`,
+      [org, id, historicalOnly],
     )
     if (pin) throw conflict()
   }
@@ -249,7 +238,7 @@ export class ProxyRegistryStore implements OnModuleInit {
               owner.attemptId,
             ],
           )
-          prepared = { ...owner, registrationId: version.id, revision: version.revision }
+          prepared = { ...owner, registrationId: version.id }
           return prepared
         },
         () => prepared,
@@ -260,12 +249,7 @@ export class ProxyRegistryStore implements OnModuleInit {
       return this.transaction(async (tx) => {
         await this.lockBox(tx, owner)
         const pending = await this.pending(tx, owner)
-        if (
-          !pending ||
-          !this.sameOwner(pending, candidate) ||
-          pending.registrationId !== candidate.registrationId ||
-          pending.revision !== candidate.revision
-        )
+        if (!pending || !this.sameOwner(pending, candidate) || pending.registrationId !== candidate.registrationId)
           throw conflict()
         await this.lockRegistration(tx, owner.organizationId, name)
         return candidate
@@ -297,38 +281,31 @@ export class ProxyRegistryStore implements OnModuleInit {
     })
   }
 
-  async resealRevision(organizationId: string, name: string, revision: number): Promise<void> {
+  async reseal(organizationId: string, name: string): Promise<void> {
     const keyId = await this.reserveSeal()
     await this.transaction(async (tx) => {
-      const { id } = await this.lockRegistration(tx, organizationId, name)
-      const [row] = await tx.query(
-        `SELECT url, envelope FROM outbound_proxy_revision
-        WHERE organization_id = $1 AND registration_id = $2 AND revision = $3 FOR UPDATE`,
-        [organizationId, id, revision],
-      )
-      if (!row) throw notFound()
-      if (!row.envelope || row.envelope.keyId === keyId) return
-      const identity = { organizationId, id, revision, url: row.url }
-      const envelope = await this.seal(tx, keyId, identity, this.cipher.open(row.envelope, identity))
-      await tx.query(
-        `UPDATE outbound_proxy_revision SET envelope = $4
-        WHERE organization_id = $1 AND registration_id = $2 AND revision = $3`,
-        [organizationId, id, revision, envelope],
-      )
+      const current = await this.lockRegistration(tx, organizationId, name)
+      if (!current.envelope || current.envelope.keyId === keyId) return
+      const credential = this.cipher.open(current.envelope, current)
+      current.envelope = await this.seal(tx, keyId, current, credential)
+      await this.replaceValue(tx, current)
     })
   }
 
-  private async lockRegistration(tx: QueryRunner, organizationId: string, name: string): Promise<RegistryVersion> {
-    // Take the lock in its own statement so the subsequent join sees the revision committed by a prior writer.
+  private async lockRegistration(tx: QueryRunner, organizationId: string, name: string): Promise<Registration> {
+    // Read the value in a fresh statement after any competing writer commits.
     const [registration] = await tx.query(
-      `SELECT id FROM outbound_proxy_registration
+      `SELECT id, rollout_pending FROM outbound_proxy_registration
       WHERE organization_id = $1 AND name = $2 FOR UPDATE`,
       [organizationId, name],
     )
     if (!registration) throw notFound()
+    if (registration.rollout_pending) throw conflict()
     const [version] = await tx.query(
       `SELECT r.organization_id AS "organizationId", r.id, r.name, v.url, v.revision, v.envelope
-      ${currentVersion} WHERE r.organization_id = $1 AND r.id = $2`,
+      ${currentRegistration} WHERE r.organization_id = $1 AND r.id = $2
+        AND NOT EXISTS (SELECT 1 FROM outbound_proxy_revision old
+          WHERE old.organization_id = r.organization_id AND old.registration_id = r.id AND old.revision <> r.current_revision)`,
       [organizationId, registration.id],
     )
     if (!version) throw unavailable()
@@ -360,7 +337,7 @@ export class ProxyRegistryStore implements OnModuleInit {
     )
   }
 
-  private insertVersion(tx: QueryRunner, version: RegistryVersion): Promise<unknown> {
+  private insertRegistrationValue(tx: QueryRunner, version: Registration): Promise<unknown> {
     return tx.query(
       `INSERT INTO outbound_proxy_revision (organization_id, registration_id, revision, url, envelope)
       VALUES ($1, $2, $3, $4, $5)`,

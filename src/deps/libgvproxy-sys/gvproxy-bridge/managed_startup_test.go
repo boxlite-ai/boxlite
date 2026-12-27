@@ -48,7 +48,7 @@ func TestManagedStartupBindsAndUpdatesThroughHostSocket(t *testing.T) {
 	managed := &managedNetworkStartup{route: &managedRouteConfig{
 		Scheme: "https", Host: "8.8.8.8", Port: 443,
 		DoHURL: "https://cloudflare-dns.com/dns-query", DoHAddress: netip.MustParseAddrPort("1.1.1.1:443"),
-		Binding: &managedProxyBinding{"registration-a", "registration-revision-a", "epoch-a"},
+		Binding: &managedProxyBinding{RegistrationID: "registration-a", Epoch: "epoch-a"},
 		Credential: &struct {
 			Username string `json:"username"`
 			Password string `json:"password"`
@@ -233,7 +233,7 @@ func TestManagedStartupRejectsInvalidRoute(t *testing.T) {
 	managed := &managedNetworkStartup{route: &managedRouteConfig{
 		Scheme: "https", Host: "127.0.0.1", Port: 443,
 		DoHURL: "https://cloudflare-dns.com/dns-query", DoHAddress: netip.MustParseAddrPort("1.1.1.1:443"),
-		Binding: &managedProxyBinding{"registration-a", "registration-revision-a", "epoch-a"},
+		Binding: &managedProxyBinding{RegistrationID: "registration-a", Epoch: "epoch-a"},
 	}}
 	if _, err := startGvproxy(cfg, managed); err == nil || !strings.Contains(err.Error(), "invalid registered proxy address") {
 		t.Fatalf("expected the managed startup to reject the proxy address, got %v", err)

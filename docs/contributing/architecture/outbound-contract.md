@@ -82,7 +82,7 @@ The proxy endpoint is not the business destination and cannot substitute for it 
 | Approved candidate | Literal IP that passed candidate checks; a connector must not resolve the business hostname again. |
 | Connection address | Literal socket destination after the applicable NAT mapping; distinct from the policy address. |
 | Port and protocol | Actual business destination port and transport protocol, independent of an upstream proxy's listening port. |
-| Registration revision | Separate identity of the selected proxy registration, when proxy routing is supported; never a credential. |
+| Registration ID | Stable organization proxy identity, independent of installed credentials and boot identity. |
 
 Ordinary TCP, hostname-inspected TCP, and secrets MITM must use the same selected transport after their applicable checks.
 Reuse the existing `resolveFunc`, `dialFunc`, `upstreamDial`, and `egressDialer` seams.
@@ -487,21 +487,32 @@ sequenceDiagram
 
 ## Organization proxy storage
 
-A registration belongs to one organization. Its name resolves to a registration ID and a current revision.
-A credential replacement must match both values so reusing a name cannot redirect a stale write.
-Public records report whether a credential exists and omit the credential and its encrypted envelope.
+Each organization proxy has a stable registration ID and one current endpoint.
+Replacing credentials requires both the ID and the intended URL.
+Recreating a name gives it a different ID, so a stale credential write fails.
 
-A Box reference pins a specific revision. The database checks that the Box and revision belong to the same organization.
-Keep pending and retained pins until the operation has a verified outcome and the old route has retired.
-A pinned revision prevents deletion of that revision and its registration.
+Changing an authenticated endpoint requires a new credential or explicit clearing.
+Public records expose only a credential presence flag.
+A running Box keeps its installed configuration until rebind or restart.
+
+The database enforces ownership of the Box and registration by the same organization.
+Pending and committed references block deletion, as do checkpoints retained after Box deletion.
+The bridge compares the registration ID and boot identity independently of password changes.
 
 ### Database upgrades
 
 The registration migration needs a unique index on the Box organization and ID.
 The repair migration checks the index even when the first migration is recorded because a concurrent build can leave an invalid index.
-The permission migrations add separate read, write and delete labels without assigning them to any role or API key.
+Historical permission labels do not grant access by themselves.
+The service uses read for listing and write for changes including deletion.
+An old delete-only grant cannot authorize a write.
 
-On preview databases inspect the migration history, owners and pins before upgrading.
+Preview databases can have recorded migration names, foreign keys and encrypted credentials.
+Keep the physical revision key stable for those constraints and authenticated data.
+Updating a registration replaces one row without scheduling a rollout.
+
+Check previous deployments for multiple revisions, unfinished rollouts and archive pins before upgrading.
+Back up affected data and reconcile it with a compatible reader before accepting writes.
 Keep existing attempt IDs and runtime epochs. Treat old references as legacy with UDP blocked.
 Stop on ambiguous ownership and keep the pins for investigation.
 
@@ -511,7 +522,9 @@ Use a compatible application version while any of those records remain.
 
 ### Credential rotation
 
-Provision one new key for an empty registry. Distribute a new reader key under a fresh ID to all replicas before switching writers.
+Provision one new key only on first initialization.
+Deleting every registration preserves the selected writer and usage counters.
+Keep that writer available on restart. Distribute a new reader key under a fresh ID to all replicas before switching writers.
 The switch checks the expected current writer under lock, and each write checks its reservation again before sealing.
 
 Retain older keys while records or rollback candidates require them. Never reuse retired key material under a new ID.

@@ -24,12 +24,34 @@ describe('outbound proxy input', () => {
     expect(() => proxyCreate({ name: 'test', url })).toThrow('Invalid proxy URL')
   })
 
+  it('requires an explicit destination and stable identity for secrets', () => {
+    const registration_id = '4b54e7ba-87e0-474f-b9a5-2a53d9b1b65f'
+    const credential = { username: 'user', password: 'password' }
+    const url = 'https://proxy.example.com'
+    expect(proxyPatch({ credential, registration_id, url })).toEqual({ credential, registration_id, url })
+    for (const body of [
+      { credential, registration_id },
+      { credential, url },
+      { credential, registration_id: 1, url },
+      { registration_id, credential: null },
+      { credential, registration_id, url, revision: 1 },
+      { credential: { ...credential, username: '' }, registration_id, url },
+      null,
+      [],
+    ])
+      expect(() => proxyPatch(body)).toThrow()
+    expect(() => proxyCreate({ name: 'test' })).toThrow('Invalid proxy URL')
+  })
+
   it('checks ASCII bytes, final newline, and Basic username colons', () => {
     expect(() => proxyName('test\n')).toThrow('Invalid proxy name')
     const bounded = { username: 'u'.repeat(255), password: 'p'.repeat(255) }
     expect(
-      proxyPatch({ credential: bounded, registration_id: '4b54e7ba-87e0-474f-b9a5-2a53d9b1b65f', revision: 1 })
-        .credential,
+      proxyPatch({
+        credential: bounded,
+        registration_id: '4b54e7ba-87e0-474f-b9a5-2a53d9b1b65f',
+        url: 'https://proxy.example.com',
+      }).credential,
     ).toEqual(bounded)
     for (const password of ['', 'p'.repeat(256), 'é', 'password\n']) {
       expect(() => proxyPatch({ credential: { username: 'u', password } })).toThrow('Invalid credential.password')

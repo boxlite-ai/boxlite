@@ -5,6 +5,7 @@ import { createAdvisoryLockedDataSource } from '../database/advisory-locked-migr
 import { DataSource } from 'typeorm'
 import { baseDataSourceOptions } from './data-source'
 import { IndexBoxOrganizationForProxy1795000000000 } from './pre-deploy/1795000000000-index-box-organization-for-proxy-migration'
+import { RepairBoxOrganizationProxyIndex1795000000500 } from './pre-deploy/1795000000500-repair-box-organization-proxy-index-migration'
 
 const databaseSuite = process.env.DB_HOST ? describe : describe.skip
 const indexDb = new IndexDatabase({
@@ -62,6 +63,43 @@ databaseSuite('Registry migration at API startup (PostgreSQL)', () => {
         AND confrelid = 'box'::regclass
     `)
   }
+
+  it('refuses to adopt or drop an unrelated same-name index', async () => {
+    const runner = fixture.createQueryRunner()
+    const index = new IndexBoxOrganizationForProxy1795000000000()
+    try {
+      await runner.query('CREATE INDEX box_organization_id_proxy_idx ON box (id)')
+      await expect(index.up(runner)).rejects.toThrow('Unexpected definition')
+      await expect(index.down(runner)).rejects.toThrow('Unexpected definition')
+      expect(
+        await runner.query(
+          "SELECT indisunique FROM pg_index WHERE indexrelid = 'box_organization_id_proxy_idx'::regclass",
+        ),
+      ).toEqual([{ indisunique: false }])
+    } finally {
+      await runner.release()
+    }
+  })
+
+  it('keeps the repaired index until the owning migration reverts', async () => {
+    const runner = fixture.createQueryRunner()
+    const index = new IndexBoxOrganizationForProxy1795000000000()
+    const repair = new RepairBoxOrganizationProxyIndex1795000000500()
+    try {
+      await index.up(runner)
+      await repair.up(runner)
+      await repair.down()
+      const read = () => runner.query("SELECT to_regclass('box_organization_id_proxy_idx') AS name")
+      expect(await read()).toEqual([{ name: 'box_organization_id_proxy_idx' }])
+      await index.down(runner)
+      await index.down(runner)
+      expect(await read()).toEqual([{ name: null }])
+      await runner.query('ALTER TABLE box DROP COLUMN "organizationId"')
+      await expect(index.up(runner)).rejects.toThrow('Could not find the Box table columns')
+    } finally {
+      await runner.release()
+    }
+  })
 
   it.each(['missing', 'invalid'])('restores a %s index whose migration is recorded', async (indexState) => {
     const initial = await source([IndexBoxOrganizationForProxy1795000000000], true)
