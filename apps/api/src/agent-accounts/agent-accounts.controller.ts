@@ -31,7 +31,7 @@ import { TypedConfigService } from '../config/typed-config.service'
 import { RequiredOrganizationResourcePermissions } from '../organization/decorators/required-organization-resource-permissions.decorator'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
-import { AgentAccountsService, isProvider, type Provider } from './agent-accounts.service'
+import { AgentAccountsService, isProvider, type KeyAccount, type Provider } from './agent-accounts.service'
 
 // Codes, states and keys are printable ASCII without spaces.
 const TOKEN = /^[\x21-\x7e]+$/
@@ -62,6 +62,11 @@ function known(provider: string): Provider {
   requireConsole()
   if (!isProvider(provider)) throw new NotFoundException('Unknown account')
   return provider
+}
+function takesKey(provider: string): KeyAccount {
+  const account = known(provider)
+  if (account === 'chatgpt') throw new NotFoundException('This account needs a sign-in')
+  return account
 }
 
 /** An API key may sit in a Box or a script. With it, nobody may point a person's agents at another account. */
@@ -99,12 +104,20 @@ export class AgentAccountsController {
     return this.accounts.completeSignIn(who, { code, state, clientId: client_id })
   }
 
-  @Post('openai/connect')
+  @Post(':provider/connect')
   @HttpCode(200)
-  @Audit({ action: AuditAction.CREATE, targetType: AuditTarget.AGENT_ACCOUNT, targetIdFromRequest: () => 'openai' })
-  async connectKey(@AuthContext() who: OrganizationAuthContext, @Body() { key }: ConnectKeyInput) {
+  @Audit({
+    action: AuditAction.CREATE,
+    targetType: AuditTarget.AGENT_ACCOUNT,
+    targetIdFromRequest: (req) => req.params.provider,
+  })
+  async connectKey(
+    @AuthContext() who: OrganizationAuthContext,
+    @Param('provider') provider: string,
+    @Body() { key }: ConnectKeyInput,
+  ) {
     requireSignedIn(who)
-    await this.accounts.connectKey(who, key)
+    await this.accounts.connectKey(who, takesKey(provider), key)
     return {}
   }
 

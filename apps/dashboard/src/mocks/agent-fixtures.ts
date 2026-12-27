@@ -24,6 +24,23 @@ export const mockAccounts = (): AgentAccount[] => [
     expires_at: '2027-03-01T09:00:00Z',
     models,
   },
+  { provider: 'openai', status: 'none', models: {} },
+  {
+    provider: 'openrouter',
+    status: 'connected',
+    connected_at: '2026-12-20T09:00:00Z',
+    models: {
+      opencode: ['moonshotai/kimi-k3.2-flash', 'anthropic/claude-sonnet-5.6', 'openai/gpt-6.3-astra']
+        .concat(Array.from({ length: 60 }, (_, i) => `example/model-${i + 1}`))
+        .map((model) => `openrouter/${model}`),
+    },
+  },
+  { provider: 'anthropic', status: 'none', models: {} },
+  { provider: 'ollama', status: 'expired', connected_at: '2026-12-10T09:00:00Z', models: {} },
+  { provider: 'opencode-go', status: 'none', models: {} },
+  { provider: 'grok', status: 'none', models: {} },
+  { provider: 'muse', status: 'none', models: {} },
+  { provider: 'aster', status: 'unavailable', models: {} },
   { provider: 'claude', status: 'none', models: {} },
   { provider: 'copilot', status: 'unavailable', models: {} },
 ]

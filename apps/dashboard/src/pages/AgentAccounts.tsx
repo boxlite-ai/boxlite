@@ -52,7 +52,7 @@ function AccountRow({ account, used, connect }: { account: AgentAccount; used?: 
     <li className="flex flex-wrap items-center gap-x-4 gap-y-3 p-4">
       <Mark className="size-6 shrink-0" />
       <div className="min-w-52 flex-1">
-        <h2 className="text-body font-semibold">{name}</h2>
+        <h3 className="text-body font-semibold">{name}</h3>
         <p className="text-meta text-muted-foreground">
           {account.status === 'expired' && (
             <span className="text-warning-foreground">{keys ? 'Key stopped working' : 'Sign-in expired'} · </span>
@@ -175,6 +175,10 @@ export default function AgentAccounts() {
   const [answer] = useState(() => answerIn(query))
   // An account the server supplies needs no sign-in, so there is nothing to manage.
   const managed = accounts.data?.filter((account) => !account.name)
+  const groups = [
+    { title: 'Subscriptions', items: managed?.filter((account) => !provider(account.provider).keys) },
+    { title: 'API keys', items: managed?.filter((account) => provider(account.provider).keys) },
+  ]
   return (
     <main className="mx-auto w-full max-w-3xl px-4 py-10">
       <h1 className="font-display text-page font-semibold">Agent accounts</h1>
@@ -192,16 +196,28 @@ export default function AgentAccounts() {
       ) : !managed ? (
         <Skeleton role="status" aria-label="Loading accounts" className="h-48" />
       ) : (
-        <ul className="divide-y divide-border rounded-surface border border-border">
-          {managed.map((account) => (
-            <AccountRow
-              key={account.provider}
-              account={account}
-              used={agents?.filter((agent) => agent.account === account.provider && !agent.key_revoked).length}
-              connect={() => setConnecting(account.provider)}
-            />
-          ))}
-        </ul>
+        <div className="grid gap-8">
+          {groups.map(
+            ({ title, items }) =>
+              !!items?.length && (
+                <section key={title} aria-label={title}>
+                  <h2 className="mb-2 text-body font-semibold">{title}</h2>
+                  <ul className="divide-y divide-border rounded-surface border border-border">
+                    {items.map((account) => (
+                      <AccountRow
+                        key={account.provider}
+                        account={account}
+                        used={
+                          agents?.filter((agent) => agent.account === account.provider && !agent.key_revoked).length
+                        }
+                        connect={() => setConnecting(account.provider)}
+                      />
+                    ))}
+                  </ul>
+                </section>
+              ),
+          )}
+        </div>
       )}
       <ConnectAccountDialog account={connecting} close={() => setConnecting(null)} />
     </main>

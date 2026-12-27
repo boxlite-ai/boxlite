@@ -2,7 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import { InjectRedis } from '@nestjs-modules/ioredis'
-import { ForbiddenException, HttpException, Injectable, Logger, UnauthorizedException } from '@nestjs/common'
+import {
+  ForbiddenException,
+  HttpException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common'
 import { OnEvent } from '@nestjs/event-emitter'
 import type { Request, Response } from 'express'
 import type { Redis } from 'ioredis'
@@ -18,6 +25,7 @@ import {
   PlanNotShared,
   type Provider,
 } from '../agent-accounts/agent-accounts.service'
+import { type Format, FORMATS, keyProvider } from '../agent-accounts/key-providers'
 import { BoxEvents } from '../box/constants/box-events.constants'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import type { BoxDesiredStateUpdatedEvent } from '../box/events/box-desired-state-updated.event'
@@ -29,6 +37,9 @@ import type { OrganizationResourcePermissionsUnassignedEvent } from '../organiza
 import type { OrganizationUserRemovedEvent } from '../organization/events/organization-user-removed.event'
 
 type Caller = Person & { boxId: string; provider: Provider }
+type Credential = { api: string; token: string }
+type Route = (used: Credential) => { url: string; headers: Record<string, string> }
+export type RelayPath = '/models' | (typeof FORMATS)[Format]
 
 const MiB = 1024 * 1024
 const MAX_BODY = 32 * MiB
@@ -41,9 +52,9 @@ const SLOT_MS = 2 * HEARTBEAT_MS + 20_000
 // The rest is about this connection, was added on the way here, such as the address of the Box, or
 // chooses whom the request counts for, such as `openai-organization`. The account decides that.
 const REQUEST_HEADERS =
-  /^(content-type|content-encoding|accept|user-agent|originator|session[_-]id|conversation_id|openai-beta|x-openai-subagent|x-codex-.+|x-client-request-id)$/
+  /^(content-type|content-encoding|accept|user-agent|originator|session[_-]id|conversation_id|openai-beta|x-openai-subagent|x-codex-.+|x-client-request-id|anthropic-(version|beta)|x-opencode-session)$/
 const RESPONSE_HEADERS =
-  /^(content-type|content-encoding|cache-control|retry-after(-ms)?|x-request-id|openai-(model|processing-ms|version)|x-ratelimit-.+|x-codex-.+)$/
+  /^(content-type|content-encoding|cache-control|retry-after(-ms)?|x-request-id|openai-(model|processing-ms|version)|x-ratelimit-.+|x-codex-.+|request-id|anthropic-ratelimit-.+)$/
 
 // Counts a Box's requests on every API instance. A slot that is not renewed runs out by itself.
 const TAKE_SLOT = `
@@ -141,11 +152,13 @@ export class AgentModelService {
   }
 
   /** Answers one request of the agent in a Box with the provider's own answer, byte for byte. */
-  async relay(req: Request, res: Response, path: '/responses' | '/models'): Promise<void> {
+  async relay(req: Request, res: Response, path: RelayPath): Promise<void> {
     const started = Date.now()
-    const caller = await this.caller(req.headers.authorization)
+    const caller = await this.caller(boxKey(req.headers))
     if (!caller)
       throw new UnauthorizedException('This key does not work, or its Box, person or organization is not active.')
+    // Known before the body is read, and before the account is touched.
+    const send = route(caller.provider, path)
     const slot = randomUUID()
     if (!(await this.takeSlot(caller.boxId, slot)))
       throw new HttpException('Too many model requests at once from this Box.', 429)
@@ -163,7 +176,7 @@ export class AgentModelService {
     res.once('close', () => gone.abort())
     let size = 0
     try {
-      const answer = await this.withBody(caller, req, res, (body) => this.ask(caller, req, path, body, gone.signal))
+      const answer = await this.withBody(caller, req, res, (body) => this.ask(caller, req, send, body, gone.signal))
       res.writeHead(answer.statusCode ?? 502, {
         ...pick(answer.headers, RESPONSE_HEADERS),
         'x-accel-buffering': 'no',
@@ -190,9 +203,8 @@ export class AgentModelService {
     )
   }
 
-  private async caller(authorization = ''): Promise<Caller | undefined> {
-    const [, key] = /^Bearer (blm_[\w-]{43})$/.exec(authorization) ?? []
-    if (!key) return undefined
+  private async caller(key: string): Promise<Caller | undefined> {
+    if (!/^blm_[\w-]{43}$/.test(key)) return undefined
     const [row] = await this.db.query(
       `SELECT a.provider, k.box_id AS "boxId", a.org_id AS "organizationId", a.user_id AS "userId"
        FROM agent_model_key k
@@ -246,10 +258,11 @@ export class AgentModelService {
    * the person the account. So the accounts service asks the provider itself, and only that answer
    * renews or expires the account. After a renewal the request is sent once more.
    */
-  private async ask(caller: Caller, req: Request, path: string, body: Buffer[], signal: AbortSignal) {
-    const send = ({ api, token }: { api: string; token: string }) => {
-      const headers = { ...pick(req.headers, REQUEST_HEADERS), authorization: `Bearer ${token}` }
-      return exchange(new URL(api + path), req.method, headers, body, signal)
+  private async ask(caller: Caller, req: Request, to: Route, body: Buffer[], signal: AbortSignal) {
+    const send = (used: Credential) => {
+      const { url, headers } = to(used)
+      // The agent may name a newer version of its format. The allowlist has no header that carries a key.
+      return exchange(new URL(url), req.method, { ...headers, ...pick(req.headers, REQUEST_HEADERS) }, body, signal)
     }
     const { provider } = caller
     try {
@@ -271,6 +284,24 @@ export class AgentModelService {
       throw error
     }
   }
+}
+
+/** Agents send their key the way the provider they think they talk to expects it. */
+const boxKey = ({ authorization, 'x-api-key': plain }: IncomingMessage['headers']): string =>
+  /^Bearer (.+)$/.exec(authorization ?? '')?.[1] ?? String(plain ?? '')
+
+/** Where a request goes with which credential, or `404` when this account does not serve the path. */
+function route(provider: Provider, path: RelayPath): Route {
+  const keyed = keyProvider(provider)
+  const unknown = () => new NotFoundException('This account does not serve this request.')
+  if (!keyed) {
+    if (path !== '/responses' && path !== '/models') throw unknown()
+    return ({ api, token }) => ({ url: api + path, headers: { authorization: `Bearer ${token}` } })
+  }
+  const format = (Object.keys(FORMATS) as Format[]).find((format) => FORMATS[format] === path)
+  const base = format && keyed.api[format]
+  if (!base) throw unknown()
+  return ({ token }) => ({ url: base + path, headers: keyed.headers(token) })
 }
 
 const slots = (boxId: string) => `agent-model:slots:${boxId}`

@@ -15,6 +15,7 @@ import { PlatformReason } from '../common/context/platform-reason.enum'
 import type { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
 import { TypedConfigService } from '../config/typed-config.service'
 import { McpDispatcher } from '../mcp/mcp-dispatcher'
+import { agentModels, openCodeProvider } from '../agent-accounts/key-providers'
 import { type AgentKind, BOX_ENV, PROGRAMS, settingsFiles } from './agent-settings'
 
 export type StartInput = { task: string; agent: AgentKind; account: Provider; model: string; repository?: string }
@@ -59,8 +60,8 @@ export class AgentStartsService {
   async start(who: OrganizationAuthContext, input: StartInput): Promise<{ id: string }> {
     if (!this.config.get('agentAccounts.modelUrl'))
       throw new ServiceUnavailableException('Agents are not set up on this server yet.')
-    const offered = await this.accounts.models(who, input.account)
-    if (!offered.includes(modelId(input)))
+    const offered = agentModels(input.account, await this.accounts.models(who, input.account))
+    if (!offered[input.agent]?.includes(input.model))
       throw new ConflictException('This model is no longer offered. Pick another one.')
     const id = randomUUID()
     const worker = randomUUID()
@@ -159,6 +160,7 @@ export class AgentStartsService {
       const files = settingsFiles(input.agent, {
         key: await this.models.issueKey(who, boxId, input.account),
         url: this.config.getOrThrow('agentAccounts.modelUrl'),
+        account: input.account,
         model: modelId(input),
         api,
         cwd,
@@ -177,10 +179,9 @@ export class AgentStartsService {
       }
 
       await save({ phase: 'agent' })
-      const model = input.agent === 'opencode' ? `openai/${modelId(input)}` : modelId(input)
       const agent = await call<{ id: string }>('POST', `${at}/agents`, {
         agent: input.agent,
-        options: { cwd, config: { model } },
+        options: { cwd, config: { model: input.model } },
       })
       // The route that made the agent may add this row too, and either can be first.
       await this.db.query(
@@ -223,8 +224,9 @@ export class AgentStartsService {
   }
 }
 
-/** Agents name the same model differently: OpenCode puts the provider first. */
-const modelId = ({ agent, model }: StartInput) => (agent === 'opencode' ? model.replace(/^openai\//, '') : model)
+/** The provider's own name for the model. OpenCode puts the provider first. */
+const modelId = ({ agent, account, model }: StartInput) =>
+  agent === 'opencode' ? model.slice(openCodeProvider(account).length + 1) : model
 
 function titleOf(task: string): string {
   const [line] = task.trim().split('\n')

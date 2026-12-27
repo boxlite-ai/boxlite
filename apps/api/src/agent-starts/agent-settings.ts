@@ -1,6 +1,7 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
+import { keyProvider, openCodeProvider } from '../agent-accounts/key-providers'
 import { OPENAI_API } from '../agent-accounts/openai.client'
 
 export const AGENTS = ['opencode', 'codex'] as const
@@ -29,7 +30,14 @@ export const BOX_ENV = { OPENCODE_DISABLE_PROJECT_CONFIG: '1' }
 /** The files, relative to the home folder, that point an agent at the relay. Only `KEY_FILE` holds a secret. */
 export function settingsFiles(
   agent: AgentKind,
-  { key, url, model, api, cwd }: { key: string; url: string; model: string; api: string; cwd: string },
+  {
+    key,
+    url,
+    account,
+    model,
+    api,
+    cwd,
+  }: { key: string; url: string; account: string; model: string; api: string; cwd: string },
 ): Record<string, string> {
   const text = JSON.stringify
   if (agent === 'codex')
@@ -55,8 +63,15 @@ args = ["/home/boxlite/${KEY_FILE}"]
 `,
     }
   // OpenCode knows OpenAI's models. One from another server has to be described.
-  const models = api !== OPENAI_API && {
-    models: { [model]: { name: model, capabilities: { tools: true }, limit: { context: 65536, output: 8192 } } },
+  const local = { package: undefined, limit: { context: 65536, output: 8192 } }
+  const describe = keyProvider(account)?.describe ?? (account === 'openai' && api !== OPENAI_API ? local : undefined)
+  const provider = {
+    package: describe?.package,
+    settings: { baseURL: url, apiKey: `{file:/home/boxlite/${KEY_FILE}}` },
+    // OpenCode refuses a model it has not heard of, such as one that came out today, unless it is named here.
+    ...((describe || keyProvider(account)) && {
+      models: { [model]: { name: model, ...(describe && { capabilities: { tools: true }, limit: describe.limit }) } },
+    }),
   }
   return {
     [KEY_FILE]: key,
@@ -68,7 +83,7 @@ args = ["/home/boxlite/${KEY_FILE}"]
         { action: 'shell', resource: 'git push *', effect: 'ask' },
         { action: 'shell', resource: 'rm *', effect: 'ask' },
       ],
-      providers: { openai: { settings: { baseURL: url, apiKey: `{file:/home/boxlite/${KEY_FILE}}` }, ...models } },
+      providers: { [openCodeProvider(account)]: provider },
     }),
   }
 }

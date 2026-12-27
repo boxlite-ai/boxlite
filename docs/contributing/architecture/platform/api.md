@@ -1073,8 +1073,8 @@ scopes are `box:delete` and `volume:delete`, corresponding to `delete:boxes` and
 person manages only their own accounts, and the routes require `write:boxes`.
 They are left out of the OpenAPI document and answer 404 unless `AGENTS_CONSOLE_ENABLED=true`.
 
-The [agent model relay](../../../../apps/api/README.md#agent-model-relay) serves `POST /agent-model/v1/responses` and
-`GET /agent-model/v1/models` to agents inside Boxes. It accepts only the key of a running
+The [agent model relay](../../../../apps/api/README.md#agent-model-relay) serves `POST /agent-model/v1/responses`,
+`/messages` and `/chat/completions`, and `GET /agent-model/v1/models`, to agents inside Boxes. It accepts only the key of a running
 Box, never a user's token or API key.
 
 [Agent starts](../../../../apps/api/README.md#agent-starts) add `POST /v1/{prefix}/agent-starts` and

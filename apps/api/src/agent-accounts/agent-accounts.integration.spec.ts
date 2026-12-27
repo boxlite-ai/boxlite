@@ -11,8 +11,10 @@ import { SealingKeys } from '../common/utils/sealed'
 import type { TypedConfigService } from '../config/typed-config.service'
 import { AgentConsole1798000000000 } from '../migrations/pre-deploy/1798000000000-agent-console-migration'
 import { AddAgentAccountsAndStarts1798210800000 } from '../migrations/pre-deploy/1798210800000-add-agent-accounts-and-starts-migration'
+import { AddAgentAccountTypes1798416000000 } from '../migrations/pre-deploy/1798416000000-add-agent-account-types-migration'
 import { OrganizationUserRemovedEvent } from '../organization/events/organization-user-removed.event'
 import { AccountNotConnected, AgentAccountsService, type Person } from './agent-accounts.service'
+import { KEY_PROVIDERS, type KeyProviderId } from './key-providers'
 import { OPENAI_API, OpenAiClient } from './openai.client'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
@@ -171,6 +173,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
     const runner = db.createQueryRunner()
     await new AgentConsole1798000000000().up(runner)
     await new AddAgentAccountsAndStarts1798210800000().up(runner)
+    await new AddAgentAccountTypes1798416000000().up(runner)
     await runner.release()
   })
   afterAll(async () => {
@@ -361,7 +364,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
   it.each(['chatgpt', 'openai'] as const)('keeps a %s account that a policy or a region blocks', async (provider) => {
     await signIn()
     openai.valid.add('sk-right')
-    await service.connectKey(ana, 'sk-right')
+    await service.connectKey(ana, 'openai', 'sk-right')
     openai.refusal = 403
     for (let i = 0; i < 3; i++)
       await expect(service.test(ana, provider)).rejects.toMatchObject({
@@ -398,15 +401,126 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
   })
 
   it('takes an API key that works, and drops it once it is refused', async () => {
-    await expect(service.connectKey(ana, 'sk-wrong')).rejects.toMatchObject({ status: 400 })
+    await expect(service.connectKey(ana, 'openai', 'sk-wrong')).rejects.toMatchObject({ status: 400 })
     openai.valid.add('sk-right')
-    await service.connectKey(ana, 'sk-right')
+    await service.connectKey(ana, 'openai', 'sk-right')
     const account = async () => (await service.list(ana)).find(({ provider }) => provider === 'openai')
     expect(await account()).toMatchObject({ status: 'connected', models: { opencode: ['openai/gpt-6'] } })
     expect(JSON.stringify(await db.query('SELECT * FROM agent_account'))).not.toContain('sk-right')
     openai.valid.clear()
     await expect(service.test(ana, 'openai')).rejects.toBeInstanceOf(AccountNotConnected)
     expect(await account()).toMatchObject({ status: 'expired', models: { opencode: [] } })
+  })
+
+  describe('a key for another provider', () => {
+    const types = Object.keys(KEY_PROVIDERS) as KeyProviderId[]
+    // How each provider answers a wrong key, as seen from the real one with a made-up key.
+    const refusal: Partial<Record<KeyProviderId, number>> = { grok: 400 }
+    const realFetch = globalThis.fetch
+    let asked: { url: string; headers: Headers }[]
+    let answer: (url: string, key: string | undefined, provider: KeyProviderId) => Response | undefined
+    const account = async (provider: string) => (await service.list(ana)).find((item) => item.provider === provider)
+
+    beforeEach(() => {
+      asked = []
+      answer = () => undefined
+      service = instance({ 'agentAccounts.types': types as never })
+      jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input)
+        const provider = types.find((id) => new URL(KEY_PROVIDERS[id].models).host === new URL(url).host)
+        if (!provider) return realFetch(input, init)
+        const headers = new Headers(init?.headers)
+        asked.push({ url, headers })
+        const key = headers.get('x-api-key') ?? headers.get('authorization')?.replace('Bearer ', '')
+        const other = answer(url, key, provider)
+        if (other) return other
+        // OpenRouter and Ollama show their models to anyone.
+        const open = ['openrouter', 'ollama'].includes(provider) && url.endsWith('/models')
+        if (!open && key !== 'right') return Response.json({}, { status: refusal[provider] ?? 401 })
+        if (init?.method === 'POST') return Response.json({ error: 'model is required' }, { status: 400 })
+        return Response.json({ data: [{ id: 'model-b', supported_parameters: ['tools'] }, { id: 'gemini-image' }] })
+      })
+    })
+    afterEach(() => jest.restoreAllMocks())
+
+    it.each(types)('is refused by %s when it is wrong, and works when it is right', async (provider) => {
+      await expect(service.connectKey(ana, provider, 'wrong')).rejects.toMatchObject({
+        status: 400,
+        message: `${KEY_PROVIDERS[provider].name} did not accept this key.`,
+      })
+      expect(await db.query('SELECT * FROM agent_account')).toEqual([])
+      await service.connectKey(ana, provider, 'right')
+      const { status, models } = (await account(provider)) ?? {}
+      expect(status).toBe('connected')
+      expect(models?.codex).toBeUndefined()
+      expect(models?.opencode).toContain(`${KEY_PROVIDERS[provider].opencode}/model-b`)
+      expect(JSON.stringify(await db.query('SELECT * FROM agent_account'))).not.toContain('right')
+    })
+
+    it.each([
+      { provider: 'openrouter', why: 'cannot use tools' },
+      { provider: 'opencode-go', why: "speaks Google's format" },
+      { provider: 'grok', why: 'makes images' },
+    ] as const)('does not offer a model of $provider that $why', async ({ provider }) => {
+      await service.connectKey(ana, provider, 'right')
+      expect((await account(provider))?.models.opencode).toEqual([`${KEY_PROVIDERS[provider].opencode}/model-b`])
+    })
+
+    it('stops working once the provider refuses it, and only then', async () => {
+      await service.connectKey(ana, 'grok', 'right')
+      answer = () => new Response('', { status: 503 })
+      await expect(service.test(ana, 'grok')).rejects.toMatchObject({ status: 503 })
+      expect((await account('grok'))?.status).toBe('connected')
+      answer = () => Response.json({}, { status: 400 })
+      await expect(service.test(ana, 'grok')).rejects.toBeInstanceOf(AccountNotConnected)
+      expect((await account('grok'))?.status).toBe('expired')
+    })
+
+    it.each([
+      ['has no plan', 'opencode-go', 403, 'This key has no OpenCode Go subscription.'],
+      ['is not allowed here', 'muse', 403, 'Muse does not let this key be used here.'],
+      ['meets a fault', 'openrouter', 500, 'OpenRouter could not check this key. Try again.'],
+    ] as const)('is not saved when it %s', async (_, provider, status, message) => {
+      answer = (url) => (url.endsWith('/models') && provider !== 'muse' ? undefined : new Response('', { status }))
+      await expect(service.connectKey(ana, provider, 'right')).rejects.toMatchObject({ message })
+      expect(await db.query('SELECT * FROM agent_account')).toEqual([])
+    })
+
+    it.each(types)('of type %s cannot be read by an earlier API, which sends any account to OpenAI', async (type) => {
+      await service.connectKey(ana, type, 'right')
+      openai.valid.add('sk-right')
+      await service.connectKey(ana, 'openai', 'sk-right')
+      const readByEarlierApi = async (provider: string) => {
+        const [{ credential }] = await db.query('SELECT credential FROM agent_account WHERE provider = $1', [provider])
+        const boundTo = JSON.stringify([ana.organizationId, ana.userId, provider])
+        return new SealingKeys(key, 'KEYS').unseal(credential, boundTo)
+      }
+      expect(await readByEarlierApi('openai')).toContain('sk-right')
+      await expect(readByEarlierApi(type)).rejects.toThrow()
+    })
+
+    it('is offered only for the types this server turned on, and kept when one is turned off', async () => {
+      await service.connectKey(ana, 'grok', 'right')
+      service = instance({ 'agentAccounts.types': ['muse'] as never })
+      expect((await account('grok'))?.status).toBe('unavailable')
+      expect((await account('muse'))?.status).toBe('none')
+      await expect(service.credential(ana, 'grok')).rejects.toMatchObject({ status: 409 })
+      service = instance({ 'agentAccounts.types': ['grok'] as never })
+      expect((await account('grok'))?.status).toBe('connected')
+    })
+
+    it('stays in the database when the migration is taken back', async () => {
+      await service.connectKey(ana, 'grok', 'right')
+      const runner = db.createQueryRunner()
+      await runner.startTransaction()
+      try {
+        await new AddAgentAccountTypes1798416000000().down(runner)
+        expect(await runner.query('SELECT provider FROM agent_account')).toEqual([{ provider: 'grok' }])
+      } finally {
+        await runner.rollbackTransaction()
+        await runner.release()
+      }
+    })
   })
 
   it('cannot be used by copying the row to another person', async () => {
@@ -453,7 +567,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
       await signIn()
       await join()
       openai.valid.add('sk-right')
-      await service.connectKey(ana, 'sk-right')
+      await service.connectKey(ana, 'openai', 'sk-right')
       expect((await service.credential(ana, 'openai')).token).toBe('sk-right')
       expect(await service.remove(ana, 'chatgpt')).toBe(true)
       expect(openai.sent('/revoke', 'token')).toHaveLength(1)
@@ -469,7 +583,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
     it('keeps every account while the key changes, and then needs the old key no more', async () => {
       await signIn()
       openai.valid.add('sk-right')
-      await service.connectKey(ana, 'sk-right')
+      await service.connectKey(ana, 'openai', 'sk-right')
       const { token } = await service.credential(ana, 'chatgpt')
 
       const both = using(next, key)
@@ -539,7 +653,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
         () => 'saved',
         (error) => error.message,
       )
-    const attempts = [service.completeSignIn(ana, answer), service.connectKey(ana, 'sk-right')].map(outcome)
+    const attempts = [service.completeSignIn(ana, answer), service.connectKey(ana, 'openai', 'sk-right')].map(outcome)
     // Both saves have to wait until the removal ends.
     const waiting = () =>
       db.query(`SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%INTO agent_account %'`)
@@ -558,7 +672,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
     let attempt: Promise<string> | undefined
     await db.transaction(async (tx) => {
       await service.handleUserRemoved(new OrganizationUserRemovedEvent(tx, org, 'ana'))
-      attempt = service.connectKey(ana, 'sk-right').then(
+      attempt = service.connectKey(ana, 'openai', 'sk-right').then(
         () => 'saved',
         (error) => error.message,
       )
@@ -621,6 +735,7 @@ describe('which accounts are offered', () => {
     expect(await offered(settings as Record<string, string>)).toEqual({
       chatgpt,
       openai,
+      ...Object.fromEntries(Object.keys(KEY_PROVIDERS).map((provider) => [provider, 'unavailable'])),
       claude: 'unavailable',
       copilot: 'unavailable',
     })

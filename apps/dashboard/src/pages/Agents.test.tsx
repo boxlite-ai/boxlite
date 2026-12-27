@@ -1478,3 +1478,51 @@ it('opens a public link only when asked, and remembers it so it can be closed', 
   await sees('No public link is open for this port.')
   expect(document.querySelector('iframe')).toBeNull()
 })
+
+it('finds a model by a part of its name when an account has many', async () => {
+  const models = Array.from({ length: 40 }, (_, i) => `openrouter/vendor/model-${i}`)
+  const items = [
+    { provider: 'chatgpt', status: 'none', models: {} },
+    { provider: 'openrouter', status: 'connected', models: { opencode: [...models, 'openrouter/other/tiny:free'] } },
+    { provider: 'muse', status: 'unavailable', models: {} },
+  ]
+  const started: unknown[] = []
+  server.use(
+    http.get(url('/agent-accounts'), () => HttpResponse.json({ items })),
+    http.post(url('/agent-starts'), async ({ request }) => {
+      started.push(await request.json())
+      return HttpResponse.json({ id: 'start_1' }, { status: 201 })
+    }),
+  )
+  await open(RoutePath.AGENTS)
+  await until(() => expect(button('Account: OpenRouter')).toBeTruthy())
+  await click('Model: vendor/model-0')
+  const search = document.querySelector<HTMLInputElement>('input[aria-label="Search models"]')
+  if (!search) throw Error('No search')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(search, 'tiny')
+    search.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const options = () => [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+  await until(() => expect(options().map((option) => option.textContent)).toEqual(['other/tiny:free']))
+  await act(async () => options()[0].click())
+  await until(() => expect(button('Model: other/tiny:free')).toBeTruthy())
+  await type('Task', 'Add docs')
+  await click('Start')
+  await until(() =>
+    expect(started).toEqual([
+      expect.objectContaining({ agent: 'opencode', account: 'openrouter', model: 'openrouter/other/tiny:free' }),
+    ]),
+  )
+})
+
+it('lists subscriptions and API keys apart', async () => {
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await sees('OpenRouter API key')
+  const names = (group: string) =>
+    [...document.querySelectorAll(`section[aria-label="${group}"] h3`)].map((heading) => heading.textContent)
+  expect(names('Subscriptions')).toEqual(['ChatGPT subscription', 'Claude subscription', 'GitHub Copilot subscription'])
+  expect(names('API keys')).toContain('Grok API key')
+  expect(button('Replace Ollama API key')).toBeTruthy()
+  expect(button('Connect Aster API key')).toBeUndefined()
+})

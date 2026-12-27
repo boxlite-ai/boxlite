@@ -488,7 +488,7 @@ A model account that one person connected for their own agents in one organizati
 | `id` | `uuid` | primary key, default `gen_random_uuid()`; stays when the person connects the account again |
 | `org_id` | `uuid` | references `organization`, cascades |
 | `user_id` | `character varying` | the person; (`org_id`, `user_id`, `provider`) is unique. Linking this sign-in into another deletes the row |
-| `provider` | `text` | `chatgpt` \| `openai` |
+| `provider` | `text` | `chatgpt`, `openai` or a [key provider](../../../../apps/api/README.md#keys-for-other-providers); a check lists them |
 | `credential` | `text` | encrypted; starts with the ID of the key that encrypted it |
 | `status` | `text` | `connected` \| `expired` |
 | `connected_at` | `timestamptz` | default `now()` |

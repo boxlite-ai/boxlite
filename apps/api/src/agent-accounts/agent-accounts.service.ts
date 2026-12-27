@@ -13,11 +13,15 @@ import { OrganizationEvents } from '../organization/constants/organization-event
 import type { OrganizationUserRemovedEvent } from '../organization/events/organization-user-removed.event'
 import { UserEvents } from '../user/constants/user-events.constant'
 import type { UserLinkedEvent } from '../user/events/user-linked.event'
+import { keyModels } from './key-provider.client'
+import { agentModels, isKeyProvider, KEY_PROVIDERS, keyProvider, type KeyProviderId } from './key-providers'
 import { CredentialRefused, FIRST_CLIENT_ID, OPENAI_API, OpenAiClient, type SignInAttempt } from './openai.client'
 
 export type Person = { organizationId: string; userId: string }
-export const PROVIDERS = ['chatgpt', 'openai'] as const
-export type Provider = (typeof PROVIDERS)[number]
+/** Accounts that are a key, and not a sign-in. */
+export type KeyAccount = 'openai' | KeyProviderId
+export type Provider = 'chatgpt' | KeyAccount
+export const PROVIDERS: Provider[] = ['chatgpt', 'openai', ...(Object.keys(KEY_PROVIDERS) as KeyProviderId[])]
 /** Listed so the page can say that they come later. */
 const PLANNED = ['claude', 'copilot']
 export const isProvider = (value: string): value is Provider => PROVIDERS.includes(value as Provider)
@@ -101,20 +105,20 @@ export class AgentAccountsService {
           status,
           connected_at: row.connected_at.toISOString(),
           ...(row.expires_at && { expires_at: row.expires_at.toISOString() }),
-          models: { codex: models, opencode: models.map((model) => `openai/${model}`) },
+          models: agentModels(provider, models),
         }
       }),
     )
     return [...accounts, ...PLANNED.map((provider) => ({ provider, status: 'unavailable' as const, models: {} }))]
   }
 
-  async connectKey(who: Person, key: string): Promise<void> {
-    this.requireAvailable('openai')
-    await this.openai.models(this.api('openai'), key).catch((error) => {
-      if (error instanceof CredentialRefused) throw new BadRequestException('OpenAI did not accept this key.')
-      throw error
+  async connectKey(who: Person, provider: KeyAccount, key: string): Promise<void> {
+    this.requireAvailable(provider)
+    await this.askModels(provider, key).catch((error) => {
+      if (!(error instanceof CredentialRefused)) throw error
+      throw new BadRequestException(`${keyProvider(provider)?.name ?? 'OpenAI'} did not accept this key.`)
     })
-    await this.save(who, 'openai', { key }, null, null)
+    await this.save(who, provider, { key }, null, null)
   }
 
   /** Where the person signs in. The answer comes back to {@link completeSignIn}. */
@@ -282,14 +286,14 @@ export class AgentAccountsService {
 
   async models(who: Person, provider: Provider, fresh = false): Promise<string[]> {
     const id = this.binding(who, provider)
-    const { api, token } = await this.credential(who, provider)
+    const { token } = await this.credential(who, provider)
     const kept = this.listed.get(id)
     if (!fresh && kept && kept.until > Date.now()) return kept.models
-    const models = await this.openai.models(api, token).catch(async (error) => {
+    const models = await this.askModels(provider, token).catch(async (error) => {
       if (!(error instanceof CredentialRefused)) throw error
       this.listed.delete(id)
       const renewed = await this.credential(who, provider, token)
-      return this.openai.models(renewed.api, renewed.token).catch(async (again) => {
+      return this.askModels(provider, renewed.token).catch(async (again) => {
         if (!(again instanceof CredentialRefused)) throw again
         await this.giveUp(who, provider, renewed.token)
         throw new AccountNotConnected()
@@ -427,6 +431,12 @@ export class AgentAccountsService {
     return this.openai.revoke(held.clientId, held.refresh)
   }
 
+  private askModels(provider: Provider, credential: string): Promise<string[]> {
+    const keyed = keyProvider(provider)
+    return keyed ? keyModels(keyed, credential) : this.openai.models(this.api(provider), credential)
+  }
+
+  /** Where OpenAI's own accounts are used. {@link KEY_PROVIDERS} names the address of any other. */
   private api(provider: Provider): string {
     // A ChatGPT token goes to OpenAI only, whatever server the operator chose for API keys.
     return provider === 'chatgpt' ? OPENAI_API : (this.config.get('agentAccounts.openaiApiUrl') ?? OPENAI_API)
@@ -434,6 +444,7 @@ export class AgentAccountsService {
 
   private available(provider: Provider): boolean {
     if (!this.config.get('agentAccounts.encryptionKeys')) return false
+    if (isKeyProvider(provider)) return this.config.get('agentAccounts.types')?.includes(provider) ?? false
     if (provider === 'openai') return true
     const redirect = this.config.get('agentAccounts.openaiRedirectUri')
     if (!redirect) return false
@@ -462,8 +473,13 @@ export class AgentAccountsService {
   private keys(): SealingKeys {
     return new SealingKeys(this.config.get('agentAccounts.encryptionKeys'), 'AGENT_ACCOUNT_ENCRYPTION_KEYS')
   }
+  /**
+   * What an account's encryption is tied to. An API from before {@link KEY_PROVIDERS} sends every account it can
+   * decrypt to OpenAI, so after a rollback the extra word keeps it from reading another provider's key.
+   */
   private binding(who: Person, provider: Provider): string {
-    return JSON.stringify([who.organizationId, who.userId, provider])
+    const own = provider in KEY_PROVIDERS ? ['own provider'] : []
+    return JSON.stringify([who.organizationId, who.userId, provider, ...own])
   }
   private close(who: Person, provider: Provider, value: ChatGpt | ApiKey): string {
     return this.keys().seal(JSON.stringify(value), this.binding(who, provider))

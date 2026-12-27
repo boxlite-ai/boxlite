@@ -10,6 +10,7 @@ import { createServer, type IncomingHttpHeaders, type Server, type ServerRespons
 import { type AddressInfo, connect } from 'node:net'
 import { DataSource } from 'typeorm'
 import { AccountNotConnected, AgentAccountsService, type Person } from '../agent-accounts/agent-accounts.service'
+import { KEY_PROVIDERS } from '../agent-accounts/key-providers'
 import { OpenAiClient } from '../agent-accounts/openai.client'
 import { BoxEvents } from '../box/constants/box-events.constants'
 import type { Box } from '../box/entities/box.entity'
@@ -21,6 +22,7 @@ import type { TypedConfigService } from '../config/typed-config.service'
 import { useApiBodyParsers } from '../mcp/mcp-body'
 import { AgentConsole1798000000000 } from '../migrations/pre-deploy/1798000000000-agent-console-migration'
 import { AddAgentAccountsAndStarts1798210800000 } from '../migrations/pre-deploy/1798210800000-add-agent-accounts-and-starts-migration'
+import { AddAgentAccountTypes1798416000000 } from '../migrations/pre-deploy/1798416000000-add-agent-account-types-migration'
 import { OrganizationEvents } from '../organization/constants/organization-events.constant'
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { OrganizationResourcePermissionsUnassignedEvent } from '../organization/events/organization-resource-permissions-unassigned.event'
@@ -80,6 +82,7 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     const runner = db.createQueryRunner()
     await new AgentConsole1798000000000().up(runner)
     await new AddAgentAccountsAndStarts1798210800000().up(runner)
+    await new AddAgentAccountTypes1798416000000().up(runner)
     await runner.release()
     await db.query('CREATE UNIQUE INDEX ON organization_user ("organizationId", "userId")')
     redis = new Redis({ host: process.env.REDIS_HOST, port: Number(process.env.REDIS_PORT || 6379) })
@@ -297,6 +300,58 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     } finally {
       process.env.AGENTS_CONSOLE_ENABLED = 'true'
     }
+  })
+
+  describe('for a key of another provider', () => {
+    /** A Box of its own, on an account of this type. The provider's addresses lead to the one on localhost. */
+    const boxOn = async (type: 'anthropic' | 'openrouter') => {
+      const { api } = KEY_PROVIDERS[type]
+      const here = Object.fromEntries(Object.keys(api).map((format) => [format, `${providerUrl}/${type}`]))
+      jest.replaceProperty(KEY_PROVIDERS[type], 'api', here as typeof api)
+      const id = `box-${randomUUID()}`
+      await db.query(`INSERT INTO box VALUES ($1, $2, 'started')`, [id, org])
+      await db.query(
+        `INSERT INTO agent_account (org_id, user_id, provider, credential, status) VALUES ($1, 'ana', $2, 'sealed', 'connected')`,
+        [org, type],
+      )
+      return service.issueKey(ana, id, type)
+    }
+    beforeEach(() => credential.mockImplementation(async (_, type) => ({ api: 'unused', token: `key-of-${type}` })))
+    afterEach(() => jest.restoreAllMocks())
+
+    it('sends each provider its own key, in the header it expects', async () => {
+      const [anthropic, openrouter] = [await boxOn('anthropic'), await boxOn('openrouter')]
+      const beta = { 'anthropic-beta': 'thinking-1', cookie: 'a=b' }
+      // OpenCode sends the key of the Box the way Anthropic expects a key.
+      const headers = { 'content-type': 'application/json', 'x-api-key': anthropic, ...beta }
+      await fetch(`${bases[0]}/messages?beta=true`, { method: 'POST', body: '{"model":"m"}', headers })
+      const session = { authorization: `Bearer ${openrouter}`, 'x-opencode-session': 'ses_1' }
+      await ask({ headers: session }, bases[0], '/chat/completions')
+      const [one, two] = received
+      expect([one.url, two.url]).toEqual(['/v1/anthropic/messages', '/v1/openrouter/chat/completions'])
+      expect(one.headers).toMatchObject({
+        'x-api-key': 'key-of-anthropic',
+        'anthropic-version': '2023-06-01',
+        'anthropic-beta': 'thinking-1',
+      })
+      expect(one.headers).not.toHaveProperty('authorization')
+      expect(one.headers).not.toHaveProperty('cookie')
+      expect(two.headers).toMatchObject({ authorization: 'Bearer key-of-openrouter', 'x-opencode-session': 'ses_1' })
+      expect(two.headers).not.toHaveProperty('x-api-key')
+      expect(JSON.stringify(received)).not.toMatch(/blm_/)
+    })
+
+    it('refuses a format the provider does not have, before anything reaches it', async () => {
+      const headers = { authorization: `Bearer ${await boxOn('anthropic')}` }
+      for (const path of ['/responses', '/chat/completions'])
+        expect((await ask({ headers }, bases[0], path)).status).toBe(404)
+      expect((await ask({ method: 'GET', body: undefined, headers }, bases[0], '/models')).status).toBe(404)
+      // OpenAI's own accounts keep the two routes they had.
+      expect((await ask({}, bases[0], '/messages')).status).toBe(404)
+      expect((await ask({}, bases[0], '/chat/completions')).status).toBe(404)
+      expect(credential).not.toHaveBeenCalled()
+      expect(received).toEqual([])
+    })
   })
 
   it('repeats once after a 401 when the check renewed the token', async () => {
@@ -568,7 +623,7 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
       credential.mockImplementation((...args: Parameters<typeof accounts.credential>) => accounts.credential(...args))
       check.mockImplementation((...args: Parameters<typeof accounts.test>) => accounts.test(...args))
       reply = (res) => res.writeHead(200).end('{"data":[{"id":"gpt-6"}]}')
-      await accounts.connectKey(ana, real)
+      await accounts.connectKey(ana, 'openai', real)
       received = []
     })
 
@@ -596,13 +651,13 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
 
       // A new sign-in is enough: the same agent carries on.
       reply = (res) => res.writeHead(200).end('{"data":[]}')
-      await accounts.connectKey(ana, real)
+      await accounts.connectKey(ana, 'openai', real)
       expect((await ask()).status).toBe(200)
     })
 
     it('never accepts a key from before the account was removed', async () => {
       await accounts.remove(ana, 'openai')
-      await accounts.connectKey(ana, real)
+      await accounts.connectKey(ana, 'openai', real)
       received = []
       expect((await ask()).status).toBe(401)
       expect(received).toEqual([])

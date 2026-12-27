@@ -4,6 +4,7 @@ import { useMutation } from '@tanstack/react-query'
 import { generatePath, Link, useLocation, useNavigate } from 'react-router-dom'
 import { isUnanswered, type AgentAccount, type StartInput } from '@/api/agents'
 import { Button } from '@/components/ui/button'
+import { Command, CommandEmpty, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -66,6 +67,56 @@ function Option({
       {note && <span className="pl-4 text-meta text-muted-foreground">{note}</span>}
       <Check aria-label={on ? 'Selected' : undefined} className={on ? 'size-4' : 'size-4 opacity-0'} />
     </DropdownMenuItem>
+  )
+}
+/** For a provider with hundreds of models. */
+function ModelSearch({
+  model,
+  models,
+  disabled,
+  onOpen,
+  pick,
+}: {
+  model: string
+  models: string[]
+  disabled: boolean
+  onOpen: () => void
+  pick: (model: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        if (next) onOpen()
+        setOpen(next)
+      }}
+    >
+      <PopoverTrigger asChild>
+        <PickerButton label="Model" disabled={disabled} value={modelName(model)} />
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-96 max-w-[calc(100vw-2rem)] p-0">
+        <Command defaultValue={model}>
+          <CommandInput placeholder="Search models" aria-label="Search models" />
+          <CommandList>
+            <CommandEmpty>No model has this name.</CommandEmpty>
+            {models.map((item) => (
+              <CommandItem
+                key={item}
+                value={item}
+                onSelect={() => {
+                  pick(item)
+                  setOpen(false)
+                }}
+              >
+                <span className="flex-1 break-all">{modelName(item)}</span>
+                {item === model && <Check aria-label="Selected" className="size-4" />}
+              </CommandItem>
+            ))}
+          </CommandList>
+        </Command>
+      </PopoverContent>
+    </Popover>
   )
 }
 function RepositoryPicker({
@@ -142,6 +193,8 @@ const accountNote: Record<AgentAccount['status'], string> = {
   none: 'Not connected',
   unavailable: 'Not available yet',
 }
+/** From here on, finding a model by reading the list takes longer than typing a part of its name. */
+const SEARCHABLE = 12
 const modelName = (model: string) => model.slice(model.indexOf('/') + 1)
 
 /** A start that failed comes back here with what the person asked for. */
@@ -160,7 +213,12 @@ export function AgentPrompt() {
   const [connecting, setConnecting] = useState(false)
 
   const { Mark, name, accounts: allowed } = harness(agent)
-  const choices = (accounts ?? []).filter((account) => allowed.includes(account.provider))
+  const known = (accounts ?? []).filter((account) => allowed.includes(account.provider))
+  // One that this server does not offer at all is only in the way here. Agent accounts lists it.
+  const offered = known.filter((account) => account.status !== 'unavailable' || account.message)
+  const choices = (offered.length ? offered : known).sort(
+    (a, b) => Number(b.status === 'connected') - Number(a.status === 'connected'),
+  )
   const account =
     choices.find((choice) => choice.provider === picked) ??
     choices.find((choice) => choice.status === 'connected') ??
@@ -271,7 +329,16 @@ export function AgentPrompt() {
               </DropdownMenuItem>
             </Picker>
           )}
-          {model && (
+          {model && models.length > SEARCHABLE && (
+            <ModelSearch
+              model={model}
+              models={models}
+              disabled={disabled}
+              onOpen={() => void refetch()}
+              pick={(item) => choose(() => setModel(item))()}
+            />
+          )}
+          {model && models.length <= SEARCHABLE && (
             <Picker disabled={disabled} label="Model" value={modelName(model)} onOpen={() => void refetch()}>
               {models.map((item) => (
                 <Option key={item} on={item === model} onSelect={choose(() => setModel(item))}>

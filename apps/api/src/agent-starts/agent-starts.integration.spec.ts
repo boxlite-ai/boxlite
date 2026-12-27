@@ -16,6 +16,7 @@ import type { TypedConfigService } from '../config/typed-config.service'
 import type { McpDispatcher } from '../mcp/mcp-dispatcher'
 import { AgentConsole1798000000000 } from '../migrations/pre-deploy/1798000000000-agent-console-migration'
 import { AddAgentAccountsAndStarts1798210800000 } from '../migrations/pre-deploy/1798210800000-add-agent-accounts-and-starts-migration'
+import { AddAgentAccountTypes1798416000000 } from '../migrations/pre-deploy/1798416000000-add-agent-account-types-migration'
 import { AgentStartsController, StartAgentInput } from './agent-starts.controller'
 import { AgentStartsService, type StartInput } from './agent-starts.service'
 
@@ -119,6 +120,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     const runner = db.createQueryRunner()
     await new AgentConsole1798000000000().up(runner)
     await new AddAgentAccountsAndStarts1798210800000().up(runner)
+    await new AddAgentAccountTypes1798416000000().up(runner)
     await runner.release()
   })
   afterAll(async () => {
@@ -194,9 +196,8 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     expect(others + JSON.stringify(files)).not.toContain('the-real-credential')
   })
 
-  it("gives OpenCode the repository's guide, but not its settings", async () => {
-    await ended((await service.start(ana, { ...task, agent: 'opencode' })).id)
-    expect(calls[0].body.env).toEqual({ OPENCODE_DISABLE_PROJECT_CONFIG: '1' })
+  /** What OpenCode reads in the Box. */
+  const openCodeSettings = async () => {
     const extract = tar.extract()
     Readable.from(calls[2].body).pipe(extract)
     let settings = ''
@@ -204,7 +205,35 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
       const content = await text(entry)
       if (entry.header.name === '.config/opencode/opencode.jsonc') settings = content
     }
-    expect(JSON.parse(settings).instructions).toEqual(['/workspace/Hello-World/AGENTS.md'])
+    return JSON.parse(settings)
+  }
+
+  it.each([
+    ['grok', 'xai/gpt-6', { xai: { models: { 'gpt-6': { name: 'gpt-6' } } } }],
+    [
+      'aster',
+      'aster/gpt-6',
+      { aster: { package: '@opencode/ai/providers/openai-compatible', models: { 'gpt-6': { name: 'gpt-6' } } } },
+    ],
+    ['openai', 'openai/gpt-6', { openai: { settings: { baseURL: 'https://api.example.com/api/agent-model/v1' } } }],
+  ] as const)('points OpenCode at the relay for a %s account', async (account, model, providers) => {
+    await ended((await service.start(ana, { ...task, agent: 'opencode', account, model })).id)
+    const settings = await openCodeSettings()
+    expect(settings.providers).toMatchObject(providers)
+    expect(Object.keys(settings.providers)).toEqual(Object.keys(providers))
+    expect(calls[4].body.options.config).toEqual({ model })
+    expect(issueKey.mock.calls).toEqual([[ana, 'box-1', account]])
+  })
+
+  it('does not start Codex on an account it cannot use', async () => {
+    await expect(service.start(ana, { ...task, account: 'grok' })).rejects.toMatchObject({ status: 409 })
+    expect(calls).toEqual([])
+  })
+
+  it("gives OpenCode the repository's guide, but not its settings", async () => {
+    await ended((await service.start(ana, { ...task, agent: 'opencode', model: 'openai/gpt-6' })).id)
+    expect(calls[0].body.env).toEqual({ OPENCODE_DISABLE_PROJECT_CONFIG: '1' })
+    expect((await openCodeSettings()).instructions).toEqual(['/workspace/Hello-World/AGENTS.md'])
     expect(calls[4].body.options.cwd).toBe('/workspace/Hello-World')
   })
 

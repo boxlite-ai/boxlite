@@ -356,7 +356,8 @@ credential-policy enforcement or deployed infrastructure behavior.
 
 ## Agent accounts
 
-A person connects their own ChatGPT subscription or OpenAI API key once, for the agents they start.
+A person connects their own ChatGPT subscription, or an API key for OpenAI or [another provider](#keys-for-other-providers),
+once, for the agents they start.
 The routes exist while `AGENTS_CONSOLE_ENABLED=true`.
 
 | Route under `/v1/{organizationId}` | Result |
@@ -364,7 +365,7 @@ The routes exist while `AGENTS_CONSOLE_ENABLED=true`.
 | `GET /agent-accounts` | The caller's accounts, their state and the models each agent can run |
 | `POST /agent-accounts/chatgpt/connect` | `{url}`, where the person signs in |
 | `POST /agent-accounts/chatgpt/complete` | Takes `code`, `state` and `client_id` from the caller's own browser |
-| `POST /agent-accounts/openai/connect` | Takes `{key}`, tries it, then saves it |
+| `POST /agent-accounts/{provider}/connect` | Takes `{key}`, tries it, then saves it. For every provider but `chatgpt` |
 | `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | Test, and remove. `{revoked: false}` means OpenAI did not confirm the end of the session |
 
 Connecting and removing need a person who is signed in to the Dashboard: an API key gets `403`.
@@ -375,12 +376,38 @@ No response or log contains a credential. For example, Ana's list shows `"status
 | `AGENT_ACCOUNT_ENCRYPTION_KEYS` | Comma-separated keys, each the base64 of 32 random bytes. The first encrypts, and all of them decrypt. Without one no account is available |
 | `OPENAI_SIGN_IN_REDIRECT_URI` | This API's `/api/agent-accounts/chatgpt/callback`. Without it only API keys are available |
 | `OPENAI_SIGN_IN_CLIENT_ID` | The client ID OpenAI approved. Needed unless the redirect address is `http://127.0.0.1` with a port, such as `:3000` |
-| `OPENAI_API_URL` | Where API keys are used, by default `https://api.openai.com/v1`. A ChatGPT token always goes to OpenAI |
+| `AGENT_ACCOUNT_TYPES` | Comma-separated types to offer besides `chatgpt` and `openai`, such as `openrouter,grok`. The rest show "Not available yet" |
+| `OPENAI_API_URL` | Where OpenAI keys are used, by default `https://api.openai.com/v1`. A ChatGPT token always goes to OpenAI |
 
 - **ChatGPT plan:** it works only while the person is the organization's only member. Members share Boxes, and [OpenAI's terms](https://openai.com/policies/sign-in-with-chatgpt-terms/), section 3.1, forbid answering one person's requests with another's plan.
 - **When someone joins:** the next use of the plan gets `409`, and the list shows `unavailable` with a `message`. The account stays, can be removed, and works again once the others have left. API keys are not affected.
 
-How an account is kept:
+### Keys for other providers
+
+[`KEY_PROVIDERS`](src/agent-accounts/key-providers.ts) has one entry per provider, which accounts, relay and agent settings read.
+A new provider is one entry there, one value in the database's check and one line in the Dashboard's catalog.
+
+| Type | Formats | How a key is proven |
+| --- | --- | --- |
+| `openrouter` | Chat, Responses | `GET /key`, because the list of models is public |
+| `ollama` | Chat, Responses | An empty Chat request, for the same reason |
+| `anthropic` | Messages | The list of models |
+| `opencode-go` | Chat, Responses, Messages | `GET /v1/usage`; `403` means no subscription |
+| `grok` | Responses, Chat | `GET /api-key`; `400` means a wrong key |
+| `muse` | Responses, Chat | The list of models |
+| `aster` | Chat | An empty Chat request |
+
+An empty request costs nothing: the provider refuses it for its content, but only after it accepted the key.
+
+For example, Ana saves an OpenRouter key and picks `openai/gpt-6.3-astra`. OpenCode in her Box then runs
+`openrouter/openai/gpt-6.3-astra`, and the relay adds her key to each request.
+
+- **Turn a type on** in `AGENT_ACCOUNT_TYPES` once an agent has done several turns with a real key.
+- **Turning one off** keeps the saved accounts, but nothing can use them until it is on again.
+- **OpenCode only:** Codex runs on OpenAI's own two accounts.
+- **Rolling back:** an earlier API cannot decrypt these accounts, so it never sends their keys anywhere. Agents that use them get no replies until the next update.
+
+### How an account is kept
 
 - **Sign-in:** a sign-in works once, for 15 minutes, and only for the person who started it.
 - **Storage:** each credential is encrypted for one person, organization and provider, so a copied row does not open.
@@ -409,7 +436,14 @@ agent in Ana's Box --Box key--> relay --Ana's credential--> OpenAI
 ```
 
 For example, Codex posts to `/api/agent-model/v1/responses` with `Authorization: Bearer blm_…`. The relay finds the
-account behind the key, swaps the header and streams the reply back unchanged.
+account behind the key, swaps the header and streams the reply back unchanged. An agent that speaks Anthropic's format
+may send its key in `x-api-key` instead.
+
+| Path | Accounts |
+| --- | --- |
+| `responses` | OpenAI's two, and every provider with this format |
+| `models` | OpenAI's two |
+| `messages`, `chat/completions` | Every [provider with this format](#keys-for-other-providers) |
 
 | Condition | Answer |
 | --- | --- |
@@ -420,7 +454,7 @@ account behind the key, swaps the header and streams the reply back unchanged.
 | A body over 32 MiB, or one that takes over 60 seconds to arrive | `413`, or a closed connection |
 | One API instance holds 256 MiB of requests, or 64 MiB for this organization | `503` with `Retry-After` |
 
-Any route other than `responses` and `models` answers `404`.
+Any other path answers `404`, and so does one that the account's provider does not serve.
 
 Teammates can open the Box, so they can use the account through its agent, and could copy the key. These rules limit that:
 
