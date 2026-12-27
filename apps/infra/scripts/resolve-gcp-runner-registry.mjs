@@ -45,7 +45,12 @@ async function currentInstanceId(project, zone, vmName) {
 }
 
 async function registeredId(endpoint, { name, token }) {
-  for (let attempt = 1; attempt <= 6; attempt++) {
+  // The API listens before it seeds its default-runner row, so a 401 right after
+  // /api/health is a window rather than an answer. On a cold, freshly created
+  // stack that window has outlasted a 20-second budget, so the wait is a
+  // deadline of the same length as the one for the API itself.
+  const deadline = performance.now() + 300_000
+  for (;;) {
     let response
     try {
       response = await fetch(endpoint, {
@@ -76,10 +81,11 @@ async function registeredId(endpoint, { name, token }) {
     }
     const status = response?.status
     await response?.body?.cancel()
-    if (attempt === 6 || (status && status !== 401 && status !== 429 && status < 500)) {
+    const remaining = deadline - performance.now()
+    if (remaining <= 0 || (status && status !== 401 && status !== 429 && status < 500)) {
       throw new RegistryError(`Cannot identify Runner ${name} (${status ?? 'connection failed'})`)
     }
-    await sleep(attempt * 1000)
+    await sleep(Math.min(5000, remaining))
   }
 }
 
