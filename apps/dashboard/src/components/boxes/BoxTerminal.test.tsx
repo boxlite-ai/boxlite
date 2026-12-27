@@ -528,6 +528,30 @@ describe('BoxTerminal', () => {
   })
 
   // New UI contracts: these controls had no equivalent in the base component.
+  it.each(['exit', 'disconnect'])('starts with smart keys collapsed after %s and reconnect', async (end) => {
+    const toggle = () => container.querySelector<HTMLButtonElement>('button[aria-label="Smart keys"]')
+    const keys = () => container.querySelector('[role="group"][aria-label="Smart keys"]')
+    render()
+    await settle()
+    expect(toggle()).toBeNull()
+    const socket = open()
+    expect(toggle()?.getAttribute('aria-expanded')).toBe('false')
+    act(() => toggle()?.click())
+    expect(keys()).not.toBeNull()
+    act(() => {
+      if (end === 'exit') socket.onmessage?.({ data: JSON.stringify({ type: 'exit', exit_code: 0 }) })
+      else socket.onclose?.()
+    })
+    await settle()
+    expect(toggle()).toBeNull()
+    expect(keys()).toBeNull()
+    reconnect()
+    await settle()
+    open()
+    expect(toggle()?.getAttribute('aria-expanded')).toBe('false')
+    expect(keys()).toBeNull()
+  })
+
   it('changes text size, clears and scrolls without replacing the shell', async () => {
     render()
     await settle()

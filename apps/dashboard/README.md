@@ -2059,6 +2059,10 @@ The Box page, Boxes inspector and Agent terminal share the same controls.
 On touchscreens, the buttons have 44px targets. At narrow widths the display controls wrap together and connection errors stay readable beside **Reconnect**.
 The eraser clears the display and scrollback while keeping the current line and shell. The down arrow returns to the latest output.
 
+On touchscreens, tap the keyboard icon in a connected terminal to show **Smart keys** below the shell.
+Use **Esc**, **Tab**, **Ctrl+C**, **↑** and **↓** just like their physical keys.
+Tap the icon again to hide the row. It stays open when you rotate or maximize, and starts hidden in each new shell.
+
 On phones, choose **Maximize terminal** to fit the shell above the on-screen keyboard.
 At normal zoom, the maximized terminal follows the browser’s visible viewport as the keyboard opens or closes.
 Pinch zoom stays under browser control.
