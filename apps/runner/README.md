@@ -29,6 +29,10 @@ HTTP 429 or a server error. During reporting the same errors use the existing
 report backoff until the original deadline. Each attempt verifies ownership
 and the saved instance before sending success, without repeating CREATE or START.
 
+The Runner checks live IPv6 readiness before launch. To report an observed
+startup, it reads the assignment with the capabilities used to claim it.
+Losing the route after launch still permits reporting that result.
+
 A local database error permits one more read. A changed assignment, replaced
 instance or expired deadline prevents a stale success report.
 

@@ -134,6 +134,80 @@ enum Resource {
     Checkpoint(String),
 }
 
+async fn remove_checkpoint(rt: &BoxliteRuntime, id: &str) -> boxlite::BoxliteResult<()> {
+    // Cloud can still be finishing the checkpoint or destroying its restore
+    // target. All attempts share the per-resource cleanup deadline.
+    loop {
+        match rt.checkpoints().remove(id, false).await {
+            Err(boxlite::BoxliteError::InvalidState(message))
+                if matches!(
+                    message.as_str(),
+                    "Checkpoint is being created or used by a Box operation"
+                        | "Checkpoint target destruction is still pending; retry deletion"
+                ) =>
+            {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_cleanup_retries_busy_deletes() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let rt = BoxliteRuntime::rest(BoxliteRestOptions::new(url)).unwrap();
+    let server = tokio::spawn(async move {
+        for (status, message) in [
+            (
+                "409 Conflict",
+                "Checkpoint is being created or used by a Box operation",
+            ),
+            (
+                "409 Conflict",
+                "Checkpoint target destruction is still pending; retry deletion",
+            ),
+            ("204 No Content", ""),
+            ("409 Conflict", "Checkpoint deletion ownership changed"),
+        ] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = BufReader::new(&mut stream).lines();
+            assert_eq!(
+                request.next_line().await.unwrap().unwrap(),
+                "DELETE /v1/checkpoints/dual-test HTTP/1.1"
+            );
+            while request
+                .next_line()
+                .await
+                .unwrap()
+                .is_some_and(|s| !s.is_empty())
+            {}
+            let body = if message.is_empty() {
+                String::new()
+            } else {
+                serde_json::json!({"message": message}).to_string()
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    timeout(Duration::from_secs(10), remove_checkpoint(&rt, "dual-test"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        remove_checkpoint(&rt, "dual-test").await,
+        Err(boxlite::BoxliteError::InvalidState(msg)) if msg == "Checkpoint deletion ownership changed"
+    ));
+    server.await.unwrap();
+}
+
 async fn exercise(mode: &str, connect: impl Fn() -> BoxliteRuntime, created: &mut Vec<Resource>) {
     let rt = connect();
     let v4: Ipv4Addr = env::var("BOXLITE_TEST_PEER4").unwrap().parse().unwrap();
@@ -276,7 +350,7 @@ async fn dual_stack_local_peers() {
             let remove = async {
                 match resource {
                     Resource::Box(id) => rt.remove(&id, true).await,
-                    Resource::Checkpoint(id) => rt.checkpoints().remove(&id, false).await,
+                    Resource::Checkpoint(id) => remove_checkpoint(&rt, &id).await,
                 }
             };
             match timeout(Duration::from_secs(30), remove).await {

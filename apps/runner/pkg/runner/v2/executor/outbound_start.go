@@ -24,6 +24,7 @@ type startupEvidence struct {
 	policy    [32]byte
 	nativeID  string
 	startedAt time.Time
+	claimCaps string
 }
 
 func startupPolicy(job *api.Job) *dto.OutboundNetworkPolicy {
@@ -73,13 +74,18 @@ type assignmentUnavailable struct {
 	response *http.Response
 }
 
-func (e *Executor) readAssignment(ctx context.Context, id string, preflight bool) (*api.Job, error) {
+func (e *Executor) readAssignment(ctx context.Context, id string, proof *startupEvidence, preflight bool) (*api.Job, error) {
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		// Recheck the same assignment for reporting. A later route loss affects
+		// new starts, but cannot invalidate an already observed startup.
+		if preflight {
+			proof.claimCaps = strings.Join(dto.LiveCapabilities(dto.CompiledCapabilities()), ",")
+		}
 		requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		job, response, err := e.client.JobsAPI.GetJob(requestCtx, id).Capabilities(strings.Join(dto.LiveCapabilities(dto.CompiledCapabilities()), ",")).Execute()
+		job, response, err := e.client.JobsAPI.GetJob(requestCtx, id).Capabilities(proof.claimCaps).Execute()
 		cancel()
 		if response != nil && response.Body != nil {
 			response.Body.Close()
@@ -110,7 +116,7 @@ func (e *Executor) readAssignment(ctx context.Context, id string, preflight bool
 }
 
 func (e *Executor) currentStartup(ctx context.Context, id string, proof *startupEvidence, preflight bool) (*api.Job, error) {
-	job, err := e.readAssignment(ctx, id, preflight)
+	job, err := e.readAssignment(ctx, id, proof, preflight)
 	if err != nil {
 		return nil, err
 	}

@@ -152,6 +152,69 @@ func TestExtendedStartupClock(t *testing.T) {
 	}
 }
 
+func TestExtendedStartupReportsAfterRouteLoss(t *testing.T) {
+	t.Setenv("GCP_PROJECT_ID", "")
+	t.Setenv("BOXLITE_GCP_NETWORK", "")
+	if err := os.Unsetenv("BOXLITE_GCP_NETWORK"); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []api.JobType{api.JOBTYPE_CREATE_BOX, api.JOBTYPE_START_BOX} {
+		t.Run(string(kind), func(t *testing.T) {
+			h := newHarness(t, nil)
+			e := h.executor
+			b := &policyBackend{fakeBackend: h.backend, saved: sdk.BoxInfo{
+				ID: "native", State: sdk.StateStopped, StartedAt: time.Now(),
+				Network: &sdk.NetworkInfo{Outbound: sdk.OutboundNetworkInfo{
+					Mode: sdk.NetworkModeEnabled, AllowNet: []string{"2001:db8::1"}, DenyNet: []string{"example.org:443"},
+				}},
+			}}
+			e.backend = b
+			job := directCreateJob()
+			job.Type, job.ResourceId = kind, "box-1"
+			job.SetUpdatedAt(time.Now().Format(time.RFC3339Nano))
+			job.SetPayload(`{"id":"box-1","outbound":{"mode":"enabled","allow_net":["2001:db8::1"],"deny_net":["example.org:443"]}}`)
+			var statuses []api.JobStatus
+			var gets int
+			cfg := api.NewConfiguration()
+			cfg.Servers = api.ServerConfigurations{{URL: "http://runner-report.test"}}
+			cfg.HTTPClient = &http.Client{Transport: jobStatusRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet {
+					gets++
+					if !slices.Contains(strings.Split(r.URL.Query().Get("capabilities"), ","), dto.DualStackCapability) {
+						return jobStatusResponse(r, 404, "")
+					}
+				} else {
+					var update api.UpdateJobStatus
+					if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
+						t.Fatal(err)
+					}
+					statuses = append(statuses, update.Status)
+				}
+				data, err := json.Marshal(job)
+				if err != nil {
+					t.Fatal(err)
+				}
+				response, _ := jobStatusResponse(r, 200, "")
+				response.Body = io.NopCloser(strings.NewReader(string(data)))
+				return response, nil
+			})}
+			e.client = api.NewAPIClient(cfg)
+			t.Setenv("BOXLITE_GUEST_DUAL_STACK", "1")
+			result := e.runStartup(t.Context(), job, startupPolicy(job))
+			if result == nil || result.status != api.JOBSTATUS_COMPLETED {
+				t.Fatalf("startup did not complete: %+v", result)
+			}
+			t.Setenv("BOXLITE_GUEST_DUAL_STACK", "")
+			if err := e.updateJobStatus(t.Context(), job, result); err != nil {
+				t.Fatalf("cannot report verified startup after route loss: %v", err)
+			}
+			if gets != 2 || b.calls != 1 || !slices.Equal(statuses, []api.JobStatus{api.JOBSTATUS_IN_PROGRESS, api.JOBSTATUS_COMPLETED}) {
+				t.Fatalf("GETs=%d starts=%d statuses=%v", gets, b.calls, statuses)
+			}
+		})
+	}
+}
+
 func TestExtendedStartupReads(t *testing.T) {
 	for _, tc := range []struct {
 		name                          string

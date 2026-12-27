@@ -306,9 +306,10 @@ Cloud invalidates lookup keys after success or an unknown commit. Only confirmed
 rows supply timestamps for admission cache updates. A failed cache delete can
 leave old details visible until the 10-second cache entry expires.
 
-Named reuse checks the policy in the response. Both ID and name lookups
-use the same cache settings as other detail requests. The check does not
-lock the Box against a concurrent edit.
+On named reuse, REST clients check the returned policy for explicit
+`deny_net` (including `[]`), port or IPv6 rules, or more than ten allows.
+Both ID and name lookups use the same cache settings as other detail requests.
+The check does not lock the Box against a concurrent edit.
 
 ```text
 Stale entry   cache denial → clear commits → eviction fails → GET reports denial → reuse accepts denial
