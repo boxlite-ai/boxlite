@@ -15,8 +15,8 @@
 }
 
 .plan-comparison-table {
-  /* Each step exposes a whole column after the pinned feature label. */
-  --plan-width: max(164px, (100cqw - var(--feature-width)) / var(--visible-plans));
+  /* The scrollport's content width excludes space occupied by a vertical scrollbar. */
+  --plan-width: max(140px, (100% - var(--feature-width)) / var(--visible-plans));
   min-width: calc(var(--feature-width) + var(--plan-count) * var(--plan-width));
   overflow-wrap: anywhere;
 }

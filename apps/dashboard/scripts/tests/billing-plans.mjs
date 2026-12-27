@@ -13,9 +13,12 @@ export async function checkBillingPlans(browser, fleetUrl) {
       const header = region.getByRole('columnheader').filter({ has: page.getByText(name, { exact: true }) })
       const plan = await header.boundingBox()
       const label = await region.getByRole('rowheader', { name: 'Usage funding' }).boundingBox()
-      const viewport = await region.boundingBox()
-      assert.ok(label && plan && viewport, `Missing comparison bounds for ${name}`)
-      assert.ok(label.x >= viewport.x - 1, 'Feature labels must stay pinned')
+      const viewport = await region.evaluate((node) => ({
+        x: node.getBoundingClientRect().left,
+        width: node.clientWidth,
+      }))
+      assert.ok(label && plan, `Missing comparison bounds for ${name}`)
+      assert.ok(Math.abs(label.x - viewport.x) <= 1, 'Feature labels must stay pinned')
       assert.ok(plan.x >= label.x + label.width - 1, `${name} overlaps the feature labels`)
       assert.ok(plan.x + plan.width <= viewport.x + viewport.width + 1, `${name} extends past the comparison`)
     }
@@ -40,10 +43,17 @@ export async function checkBillingPlans(browser, fleetUrl) {
     await page.keyboard.press('ArrowRight')
     await region.getByText('2 of 5', { exact: true }).waitFor()
     await page.waitForFunction(
-      (header) =>
-        header.getBoundingClientRect().right <= header.closest('[role="region"]').getBoundingClientRect().right + 1,
+      (header) => {
+        const frame = header.closest('[role="region"]')
+        return header.getBoundingClientRect().right <= frame.getBoundingClientRect().left + frame.clientWidth + 1
+      },
       await region.getByRole('columnheader', { name: /Current plan/ }).elementHandle(),
     )
+    await checkColumn('Starter')
+    await page.setViewportSize({ width: 715, height: 710 })
+    await page.goto(new URL('billing?preview=subscription-cards&tab=plans', fleetUrl).href)
+    await region.getByText('1–2 of 5', { exact: true }).waitFor()
+    await checkColumn('Pay as you go')
     await checkColumn('Starter')
   } finally {
     await page.close()
