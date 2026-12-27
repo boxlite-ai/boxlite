@@ -469,6 +469,10 @@ boxlite secret rm "$id"
 | `secret ls --format json` | `read:secrets` | Array of records with `id`, `name`, `hosts`, `headers` and `placeholder` |
 | `secret rm UUID` or `secret delete UUID` | `write:secrets` | UUID after confirmed removal |
 
+If the server confirms creation or removal but the CLI cannot write the UUID,
+the CLI reports the completed operation on stderr and exits with status 1.
+Check `boxlite secret ls` before retrying.
+
 Pipe the value to `secret create` or supply `--from-env VAR` with the
 name of an environment variable. Piped input loses one final LF or CRLF.
 With `--from-env`, the CLI ignores stdin and preserves the environment text.
