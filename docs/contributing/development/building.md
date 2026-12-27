@@ -143,10 +143,23 @@ Update these together when preparing a release:
 - `sdks/node/package.json` and `package-lock.json`: package version and lockfile root versions.
 - Root `package.json`: the `@boxlite-ai/boxlite` dependency range.
 
-Select Cargo lock entries by package name: third-party dependencies can share the
-old version number. `boxlite-test-utils` keeps its independent version. The Go release
-workflow derives its `sdks/go/v...` tag from `Cargo.toml`. Version edits prepare source
-metadata; publishing follows the [release workflows](../../../.github/workflows/README.md).
+In `Cargo.lock`, update only local packages whose manifests declare
+`version.workspace = true`. Registry packages can share the old version.
+`boxlite-test-utils` and `boxlite-e2e-rust` each set their own version.
+
+For a PR titled `chore(release): bump version to 0.18.1`, run this check
+from the repository root with Python 3.11 or later.
+
+```sh
+python3 apps/infra/scripts/check-release-version.py 0.18.1 < Cargo.toml
+```
+
+The command prints the matching workspace version or exits with an error.
+Check the SDK manifests and lockfiles separately using the
+[release checklist](../../../apps/infra/docs/release.md#check-release-versions-before-merge).
+
+The [release workflow](../../../.github/workflows/mbuild-release.yml) uses
+the verified release tag for Go. For example, `v0.18.1` gives `sdks/go/v0.18.1`.
 
 ## TLS dependency security updates
 
