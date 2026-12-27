@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
   members: vi.fn(),
 }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
-  useSelectedOrganization: () => ({ selectedOrganization: mocks.organizations[0] }),
+  useSelectedOrganization: () => ({ selectedOrganization: mocks.organizations[0] ?? null }),
 }))
 vi.mock('@/hooks/useOrganizations', () => ({ useOrganizations: () => ({ organizations: mocks.organizations }) }))
 vi.mock('react-oidc-context', () => ({ useAuth: () => ({ user: mocks.user }) }))
@@ -50,6 +50,15 @@ async function render(path = '/dashboard/boxes') {
         <OrganizationGate>
           <h2>Business page</h2>
         </OrganizationGate>
+      </MemoryRouter>,
+    ),
+  )
+}
+async function renderSwitcher(path = '/') {
+  await act(async () =>
+    root.render(
+      <MemoryRouter initialEntries={[path]}>
+        <OrganizationSwitcher />
       </MemoryRouter>,
     ),
   )
@@ -202,27 +211,20 @@ describe('Organization experience', () => {
     await act(async () => buttons[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })))
     expect(document.activeElement).toBe(buttons[1])
   })
+  it('hides the organization switcher when no organization is selected', async () => {
+    mocks.organizations = []
+    await renderSwitcher()
+    expect(host.childElementCount).toBe(0)
+  })
   it('keeps the current organization selected without another request', async () => {
-    await act(async () =>
-      root.render(
-        <MemoryRouter>
-          <OrganizationSwitcher />
-        </MemoryRouter>,
-      ),
-    )
+    await renderSwitcher()
     await act(async () => host.querySelector<HTMLButtonElement>('button')!.click())
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-current="true"]')!.click())
     expect(mocks.members).not.toHaveBeenCalled()
   })
   it('cancels a switch from a terminal without touching membership or session', async () => {
     saveOrganizationSession('user-a', 'a')
-    await act(async () =>
-      root.render(
-        <MemoryRouter initialEntries={['/dashboard/boxes/box-a/terminal']}>
-          <OrganizationSwitcher />
-        </MemoryRouter>,
-      ),
-    )
+    await renderSwitcher('/dashboard/boxes/box-a/terminal')
     await act(async () => host.querySelector<HTMLButtonElement>('button')!.click())
     const choices = document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')
     await act(async () => choices[1].click())
@@ -236,13 +238,7 @@ describe('Organization experience', () => {
   it('keeps the current session when a confirmed terminal switch is denied', async () => {
     saveOrganizationSession('user-a', 'a')
     mocks.members.mockResolvedValue({ data: [] })
-    await act(async () =>
-      root.render(
-        <MemoryRouter initialEntries={['/dashboard/boxes/box-a/terminal']}>
-          <OrganizationSwitcher />
-        </MemoryRouter>,
-      ),
-    )
+    await renderSwitcher('/dashboard/boxes/box-a/terminal')
     await act(async () => host.querySelector<HTMLButtonElement>('button')!.click())
     await act(async () => document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')[1].click())
     const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find(

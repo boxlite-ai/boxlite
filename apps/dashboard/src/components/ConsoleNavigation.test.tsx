@@ -425,6 +425,20 @@ describe('ConsoleNavigation primary navigation', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull()
   })
 
+  it('reveals the single organization name and ID on focus without offering a switch', async () => {
+    renderRoute('/dashboard/boxes')
+    const label = required(document.querySelector<HTMLElement>('.workspace-organization span'))
+    expect(document.querySelector('.workspace-organization button')).toBeNull()
+    expect(label.textContent).toBe(organizationState.personal.name)
+    expect(label.tabIndex).toBe(0)
+    await act(async () => label.focus())
+    await vi.waitFor(() => {
+      const tooltip = required(document.querySelector('[role="tooltip"]'))
+      expect(tooltip.textContent).toContain(organizationState.personal.name)
+      expect(tooltip.textContent).toContain(organizationState.personal.id)
+    })
+  })
+
   it('shows the global switcher with complete IDs and removes the profile organization list', async () => {
     organizationState.organizations = [
       { id: 'org-1', name: 'Default Organization', isDefaultForAuthenticatedUser: true },
@@ -455,6 +469,8 @@ describe('ConsoleNavigation primary navigation', () => {
     )
     await act(async () => switcher.click())
     const dialog = required(document.querySelector('[role="dialog"]'))
+    const title = document.getElementById(dialog.getAttribute('aria-labelledby') ?? '')
+    expect(title?.textContent).toBe('Organizations')
     expect(dialog.textContent).toContain('Default Organizationorg-1')
     expect(dialog.textContent).toContain('Acmeorg-2')
     expect(dialog.querySelector('[aria-current="true"]')?.textContent).toContain('org-1')

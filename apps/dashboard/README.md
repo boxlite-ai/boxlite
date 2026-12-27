@@ -1690,6 +1690,14 @@ The sidebar and drawer share 18px icons, body labels and meta headings. Desktop 
 
 Use **Boxes** to return to the list. When the sidebar is closed, the BoxLite logo opens the list.
 
+The header and loading screen pair the 32px Scout symbol with the [official SVG wordmark](../../assets/logo/README.md#choosing-a-size).
+The organization has its own row below the wordmark, outside the home link.
+
+With one organization, hover over its name or focus it with Tab to see the full name and ID.
+With multiple organizations, open the switcher for full names and IDs. The check marks the current organization.
+**Default** identifies the account default, which can differ from the current selection.
+Use the arrow keys to move between choices and Escape to return to the switcher.
+
 Open the profile menu for [Privacy](#product-analytics-preferences), theme options, the search shortcut,
 Agent accounts when enabled, Quickstart, Docs, Discord, account switching and sign out.
 Use the arrow keys to move through the menu, then press Enter to choose System, Light or Dark.
