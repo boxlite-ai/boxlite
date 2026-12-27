@@ -255,3 +255,30 @@ describe('BoxService.recover volume mount options', () => {
     expect(boxRepository.updateWhere).not.toHaveBeenCalled()
   })
 })
+
+describe('BoxService.recover for a Box with a personal sign-in', () => {
+  it.each([
+    ['refuses while somebody else is in the organization', 2],
+    ['recovers for its only member', 1],
+  ])('%s', async (_, members) => {
+    const recoverBox = jest.fn().mockResolvedValue(undefined)
+    const box = { id: 'box-1', organizationId: 'org-1', state: BoxState.ERROR, runnerId: 'runner-1', volumes: [] }
+    const query = jest.fn(async (sql: string) => {
+      if (sql.includes('FROM agent_terminal')) return [{}]
+      return sql.includes('FROM organization_user') ? Array(members).fill({}) : []
+    })
+    const parts = Array(24).fill({})
+    parts[0] = { updateWhere: jest.fn().mockResolvedValue(box), manager: { query } }
+    parts[2] = { findOneOrFail: jest.fn().mockResolvedValue({ id: 'runner-1', apiVersion: '0' }) }
+    parts[8] = { assertOrganizationIsNotSuspended: jest.fn() }
+    parts[9] = { create: jest.fn().mockResolvedValue({ recoverBox }) }
+    const service = new BoxService(...(parts as ConstructorParameters<typeof BoxService>))
+    jest.spyOn(service, 'findOneByIdOrName').mockResolvedValue(box as any)
+    jest.spyOn(service, 'start').mockResolvedValue(box as any)
+
+    const recovery = service.recover('box-1', { id: 'org-1' } as any, Context.user())
+    if (members > 1) await expect(recovery).rejects.toMatchObject({ status: 409 })
+    else await expect(recovery).resolves.toBeDefined()
+    expect(recoverBox).toHaveBeenCalledTimes(members > 1 ? 0 : 1)
+  })
+})

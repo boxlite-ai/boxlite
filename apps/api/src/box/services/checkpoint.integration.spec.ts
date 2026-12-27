@@ -333,11 +333,12 @@ describeWithDatabase('checkpoint create/export/upload (real PostgreSQL)', () => 
   })
 
   it('never saves the memory of a Box that holds a personal sign-in', async () => {
+    settings.memoryEnabled = true
     const box = await fullSource('personal')
     await dataSource.query('INSERT INTO agent_terminal VALUES ($1)', [box.id])
     await expect(service.create(organizationId, box.id, 'memory', 'full')).rejects.toMatchObject({
       status: 400,
-      response: { code: 'unsupported' },
+      response: { message: expect.stringContaining('personal sign-in'), code: 'unsupported' },
     })
     expect(await checkpoints.count({ where: { name: 'memory' } })).toBe(0)
     await boxes.update(box.id, { state: BoxState.STOPPED, desiredState: BoxDesiredState.STOPPED })
