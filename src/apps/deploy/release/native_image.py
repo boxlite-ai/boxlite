@@ -63,22 +63,50 @@ def fingerprints(spec, raw):
 def check_elf(path):
     # Reject incompatible guests and compressed kernels before publishing any
     # disks. Input provenance comes from the independent pins in CP_BUILD_SPEC.
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("expected a regular ELF file")
     size = path.stat().st_size
     with path.open("rb") as stream:
         header = stream.read(64)
         if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
                 or header[7] not in (0, 3) or header[16:18] not in (b"\x02\0", b"\x03\0")
-                or header[18:20] != b"\x3e\0"):
-            raise ValueError(f"expected x86_64 ELF for {path.name}")
+                or header[18:20] != b"\x3e\0" or struct.unpack_from("<I", header, 20)[0] != 1
+                or struct.unpack_from("<H", header, 52)[0] != 64):
+            raise ValueError("expected x86_64 ELF")
         offset = struct.unpack_from("<Q", header, 32)[0]
         stride, count = struct.unpack_from("<HH", header, 54)
         if offset >= 64 and stride == 56 and offset + stride * count <= size:
             stream.seek(offset)
+            executable = False
             for _ in range(count):
                 kind, flags, start, _, _, length, memory, _ = struct.unpack("<IIQQQQQQ", stream.read(56))
-                if kind == 1 and flags & 1 and 0 < length <= memory and start + length <= size:
-                    return
-    raise ValueError(f"missing executable ELF segment in {path.name}")
+                if kind == 1:
+                    if length > memory or (length and start + length > size):
+                        raise ValueError("invalid loadable ELF segment")
+                    if flags & 1 and length:
+                        executable = True
+            if executable:
+                return
+    raise ValueError("missing executable ELF segment")
+
+
+def preflight(spec):
+    """Check the builder's inputs before any upload. Installation rechecks staged bytes."""
+    try:
+        runtime = Path(os.environ.get("CP_NATIVE_RUNTIME_DIR") or "")
+        if not os.getenv("CP_NATIVE_RUNTIME_DIR") or not runtime.is_dir():
+            raise ValueError("missing Native Runner runtime")
+        for key, dest in INPUTS.items():
+            path = runtime / Path(dest).name
+            check_elf(path)
+            if digest(path) != match(HASH, spec["native"][key]):
+                raise ValueError(f"Native Runner checksum mismatch for {key}")
+        base = Path(os.environ.get("CP_BASE_RAW") or "")
+        if (base.is_symlink() or not base.is_file() or base.stat().st_size == 0
+                or digest(base) != match(HASH, spec["base_raw_sha256"])):
+            raise ValueError("untrusted base image")
+    except OSError:
+        raise ValueError("unreadable Native Runner build input") from None
 
 
 def install(work, raw, execute):

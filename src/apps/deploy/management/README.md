@@ -191,7 +191,7 @@ operate apply "$PLAN_ID" --digest "$PLAN_SHA256" --reason "initial ultra migrati
 ### Check workload access before enabling capacity changes
 
 Run `operate env test ultra --check scaler-iam` separately. It checks
-effective permissions from a live Autoscaler Pod via a fixed read-only
+effective permissions from both live Autoscaler Pods via a fixed read-only
 diagnostic, using the management operator's narrowly scoped Kubernetes
 exec access. No bearer token is returned. The selected service account
 must be `ultra/autoscaler-next` with GKE Workload Identity. Inspect the
@@ -199,12 +199,13 @@ service account UID and grant only reviewed IAM bindings to that UID.
 The management identity and the node identity are separate.
 
 The diagnostic lists missing project, subnet, image, template, artifact
-and Runner identity permissions. It also flags project-wide delete,
-disk resize, act-as and policy write access. In an empty pool the live
-instance check stays blocked. Once a controlled first host exists, rerun
-the check to sample label and delete access on that host. A positive
-response does not establish that every host is authorized or that other
-environments are protected. Validate IAM conditions independently. Keep
+and Runner identity permissions. It flags broad instance control, disk
+resize, act-as and policy write access. The ultra rehearsal checks every
+discovered host and retained data disk up to four hosts. Empty pools,
+larger inventories, replica disagreement and changes to the workload or
+inventory during verification block the check. Rerun after commissioning
+the first controlled host. Check permissions on future hosts separately.
+Validate IAM conditions independently before enabling writes. Keep
 the pool in observe mode whenever shared-project isolation is uncertain.
 Neither this command nor the installer grants project-level permissions.
 Real retirement still requires the controller's complete API, heartbeat,

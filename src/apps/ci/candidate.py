@@ -4,7 +4,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
+import tempfile
 
 from release import candidate, images, native_image
 
@@ -35,28 +38,39 @@ def reusable_runner(previous, spec):
     return bool(runner.get("image_digest")) and all(runner.get(key) == value for key, value in pins.items())
 
 
-def binary(component, sha, spec, *, mock=False):
+def binary(component, sha, spec, *, mock=False, stage=None):
     name = PROGRAMS[component]
+    release = Path(os.getenv("CARGO_TARGET_DIR") or APPS / "target") / "release"
+    expected = None
     if mock and component in ("api", "runner"):
         name = "mock-" + component
         images.execute("make", "cp-build", "CRATE=cp-integration-tests",
                        f"CP_BUILD_ARGS=--release --bin {name}",
                        env=dict(os.environ, CP_MOCK_VERSION=spec["mock_tag"]))
-        program = Path(os.getenv("CARGO_TARGET_DIR", APPS / "target")) / "release" / name
+        program = release / name
     elif (APPS / component / "src/main.rs").exists():
         images.execute("make", "cp-build", "CRATE=cp-" + component,
                        f"CP_BUILD_ARGS=--release --bin {name}")
-        program = Path(os.getenv("CARGO_TARGET_DIR", APPS / "target")) / "release" / name
+        program = release / name
     else:
         # The service owner may publish a previously qualified Linux binary.
-        value = spec["programs"][component]
-        program = Path(value["file"])
-        if value["commit"] != sha or candidate.digest(program) != value["sha256"]:
+        value = spec.get("programs", {}).get(component)
+        if not value or value.get("commit") != sha or not value.get("file"):
             raise ValueError(f"incorrect build provenance for {component}")
-    with program.open("rb") as f:
-        header = f.read(20)
-    if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
-        raise ValueError("expected an x86_64 Linux executable")
+        program = Path(value["file"])
+        expected = candidate.match(candidate.HASH, value.get("sha256"))
+    try:
+        if program.is_symlink() or not program.is_file():
+            raise ValueError(f"missing regular build input for {component}")
+        if stage is not None:
+            # A private builder may replace its qualified binary during a later build.
+            # Pin the exact bytes handed to both image and archive builders.
+            program = Path(shutil.copyfile(program, stage / name))
+        native_image.check_elf(program)
+        if expected and candidate.digest(program) != expected:
+            raise ValueError(f"incorrect build provenance for {component}")
+    except OSError:
+        raise ValueError(f"unreadable build input for {component}") from None
     return program
 
 
@@ -110,6 +124,18 @@ def build(args):
     native = os.environ.get("CP_BUILD_CHANNEL") == "ultra-native"
     if native:
         ultra_native(spec)
+        git("diff", "--exit-code", "--quiet", sha)
+        candidate.match(r"[a-z0-9-]+", spec["template_version"])
+        if spec.get("data_image"):
+            candidate.match(r"[1-9][0-9]*", spec["data_image"].get("id"))
+        for key in ("archive", "manifest"):
+            candidate.match("sha256:" + candidate.HASH, spec["runner"][key])
+        if not spec["compatibility"]["minimum"] or not args.evidence:
+            raise ValueError("missing required checks or compatibility")
+        for ref in spec["upstream_images"].values():
+            candidate.match(candidate.IMAGE, ref)
+            if "/ultra-mock-" in ref:
+                raise ValueError("mock image in native build")
     if mock:
         candidate.match(candidate.MOCK_BUCKET, spec["bucket"])
         candidate.match(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", candidate.ULTRA_PROJECT)
@@ -139,10 +165,16 @@ def build(args):
         targets = affected(git("diff", "--name-only", previous["sha"], sha).splitlines())
         if "runner" not in targets and not reusable_runner(previous, spec):
             targets.add("runner")
-    programs = {name: binary(name, sha, spec, mock=mock) for name in sorted(targets)}
-    configs, migrations = candidate.snapshots()
-    refs = {k: images.oci(v, k, spec["registry"], sha) for k, v in programs.items() if k != "runner"}
-    package = images.build(programs["runner"], folder, spec, tag, sha) if "runner" in programs else None
+    if native and "runner" in targets:
+        native_image.preflight(spec)
+    with tempfile.TemporaryDirectory(dir=folder) as staging:
+        programs = {name: binary(name, sha, spec, mock=mock, stage=Path(staging) if native else None)
+                    for name in sorted(targets)}
+        configs, migrations = candidate.snapshots()
+        if native:
+            git("diff", "--exit-code", "--quiet", sha)
+        refs = {k: images.oci(v, k, spec["registry"], sha) for k, v in programs.items() if k != "runner"}
+        package = images.build(programs["runner"], folder, spec, tag, sha) if "runner" in programs else None
     raw, checksum = compose(tag, sha, spec, previous, refs, package, configs, migrations, args.evidence)
     manifest = folder / "release-candidate.json"
     manifest.write_bytes(raw)
@@ -161,4 +193,7 @@ if __name__ == "__main__":
     parser.add_argument("--previous-sha256")
     parser.add_argument("--spec", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    build(parser.parse_args())
+    try:
+        build(parser.parse_args())
+    except (OSError, LookupError, AttributeError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
+        sys.exit("Candidate build blocked. Check the pinned checkout, private inputs and publication state.")

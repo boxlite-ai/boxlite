@@ -3,6 +3,7 @@
 Only permission names and booleans leave the Pod. The workload metadata
 token never crosses the Kubernetes API or enters the process arguments.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
 from urllib.parse import urlencode
@@ -22,8 +23,11 @@ def probe(checks):
         if response.headers.get("Metadata-Flavor") != "Google":
             raise ValueError("unverified metadata")
         token = json.loads(response.read(16384))["access_token"]
-    result = {}
-    for key, (url, permissions) in checks.items():
+    if not isinstance(token, str) or not token or any(c.isspace() for c in token):
+        raise ValueError("invalid workload token")
+
+    def check(item):
+        key, (url, permissions) = item
         if url.startswith("https://storage.googleapis.com/storage/v1/b/") and url.endswith("/iam/testPermissions"):
             url += "?" + urlencode({"permissions": permissions}, doseq=True)
             body = None
@@ -35,10 +39,17 @@ def probe(checks):
             raise ValueError("unexpected IAM endpoint")
         req = Request(url, data=body,
                       headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-        with client.open(req, timeout=8) as response:
+        with build_opener(NoRedirect(), ProxyHandler({})).open(req, timeout=8) as response:
             granted = json.loads(response.read(65536)).get("permissions", [])
-        result[key] = sorted(set(permissions).intersection(granted))
-    return result
+        if (not isinstance(granted, list) or len(granted) != len(set(granted))
+                or not set(granted) <= set(permissions)):
+            raise ValueError("unexpected IAM permissions")
+        return key, sorted(granted)
+
+    # With four hosts the diagnostic sends up to fifteen read-only requests.
+    # Bound concurrency and keep the full probe within the outer exec timeout.
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        return dict(executor.map(check, checks.items()))
 
 
 if __name__ == "__main__":

@@ -25,3 +25,20 @@ cp-privacy-artifact:
 	python3 -IB src/apps/ci/privacy.py artifact target/cp-ops/cpctrl.tar.gz
 cp-ops-install-local: cp-ops-verify
 	python3 -IB src/apps/ci/install_local.py
+
+.PHONY: cp-native-disk-test cp-native-linux-test cp-native-runtime
+cp-native-disk-test:
+	PYTHONPATH=src/apps/deploy python3 -B src/apps/ci/native_release.py disk
+
+cp-native-linux-test: cp-native-disk-test
+	$(MAKE) cp-build CRATE=cp-runner CP_BUILD_ARGS='--release --bin cp-runner'
+	$(MAKE) cp-build CRATE=cp-autoscaler CP_BUILD_ARGS='--release --bin autoscaler-next'
+	PYTHONPATH=src/apps/deploy python3 -B src/apps/ci/native_release.py services
+
+cp-native-runtime:
+	@test ! -e target/cp-native-runtime
+	@mkdir -p target/release
+	$(MAKE) guest
+	$(MAKE) shim
+	$(MAKE) vmm:boot:host
+	PYTHONPATH=src/apps/deploy python3 -B src/apps/ci/native_release.py runtime

@@ -118,6 +118,59 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  native-services:
+    if: github.repository == 'boxlite-ai/boxlite' && github.ref == 'refs/heads/milion-boxes' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify release binaries, upgrade package, data disk and local Autoscaler image
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler e2fsprogs
+          make cp-native-linux-test
+          git diff --exit-code -- src/apps/Cargo.lock
+
+  native-runtime:
+    if: github.repository == 'boxlite-ai/boxlite' && github.ref == 'refs/heads/milion-boxes' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check for changes to native inputs
+        id: inputs
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -eu
+          if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            git diff --quiet "$BEFORE" HEAD -- Cargo.lock Cargo.toml rust-toolchain.toml .cargo \
+              src/boxlite src/shared src/guest src/shim src/vmm src/deps scripts/build scripts/setup \
+              make/build.mk make/cp-ops.mk src/apps/ci/native_release.py src/apps/deploy/release/native_image.py \
+              .github/workflows/control-plane.yml && exit 0
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/setup-go
+        if: steps.inputs.outputs.build == 'true'
+        with:
+          cache: 'false'
+      - name: Build and verify the five native runtime files without publishing them
+        if: steps.inputs.outputs.build == 'true'
+        run: |
+          make setup:submodules setup:build
+          sudo apt-get install -y bc bison flex libelf-dev gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu gperf
+          make cp-native-runtime
+          git diff --exit-code -- Cargo.lock
+
   management:
     needs: check
     if: github.repository == 'boxlite-ai/boxlite' && github.ref == 'refs/heads/milion-boxes' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')

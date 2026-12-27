@@ -12,6 +12,30 @@ from release import native_image
 from release.candidate import APPS, HASH, ULTRA_PROJECT, digest, match
 
 SOURCE = APPS / "deploy/runner-image"
+DATA_SIZE = 10 << 30
+
+
+def verify_data_disk(raw):
+    """Check the whole filesystem without repairing or mounting the image."""
+    if raw.is_symlink() or not raw.is_file() or raw.stat().st_size != DATA_SIZE:
+        raise ValueError("unexpected data disk size")
+    env = dict(os.environ, LC_ALL="C")
+    info = execute("dumpe2fs", "-h", raw, stdout=subprocess.PIPE, env=env)
+    fields = dict((k, v.strip()) for k, sep, v in
+                  (line.partition(":") for line in info.stdout.splitlines()) if sep)
+    if (fields.get("Filesystem volume name") != "boxlite-data"
+            or fields.get("Filesystem state") != "clean"
+            or not {"extent", "has_journal"} <= set(fields.get("Filesystem features", "").split())
+            or int(fields["Block count"]) * int(fields["Block size"]) != DATA_SIZE):
+        raise ValueError("unexpected data filesystem")
+    execute("e2fsck", "-fn", raw, env=env, stdout=subprocess.PIPE)
+
+
+def prepare_data_disk(raw):
+    with raw.open("xb") as disk:
+        disk.truncate(DATA_SIZE)
+    execute("mkfs.ext4", "-q", "-F", "-L", "boxlite-data", raw)
+    verify_data_disk(raw)
 
 
 def package(binary, archive):
@@ -127,9 +151,7 @@ def build(binary, folder, spec, tag, sha):
     if not data:
         with tempfile.TemporaryDirectory(dir=folder) as work:
             raw = Path(work) / "disk.raw"
-            with raw.open("xb") as disk:
-                disk.truncate(10 << 30)
-            execute("mkfs.ext4", "-F", "-L", "boxlite-data", raw)
+            prepare_data_disk(raw)
             data = publish_disk(raw, project, disk_prefix + "runner-data-" + suffix, prefix)
     package_uri = prefix + "/" + archive.name
     upload(archive, package_uri)
