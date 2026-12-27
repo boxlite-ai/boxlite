@@ -354,6 +354,23 @@ func TestCheckpointJobEnumsSurviveTheGeneratedClientDecoder(t *testing.T) {
 	}
 }
 
+func TestCheckpointImportReportsRouteLossBeforeNativeRestore(t *testing.T) {
+	t.Setenv("BOXLITE_GCP_NETWORK", "")
+	t.Setenv("BOXLITE_GUEST_DUAL_STACK", "")
+	h, backend, _ := checkpointHarness(t)
+	job := apiclient.NewJob(uuid.NewString(), apiclient.JOBTYPE_IMPORT_CHECKPOINT, apiclient.JOBSTATUS_IN_PROGRESS, "BOX", testBoxId, time.Now().UTC().Format(time.RFC3339))
+	job.SetPayload(`{"outbound":{"mode":"enabled","allow_net":[],"deny_net":["[2001:db8::1]:443"]}}`)
+	backend.restore = func(context.Context, checkpoint.RestoreRequest, string, checkpoint.Artifacts, storage.ArchiveStore) (checkpoint.RestoreResult, error) {
+		t.Error("unavailable IPv6 reached native restore")
+		return checkpoint.RestoreResult{}, nil
+	}
+	h.executor.Execute(t.Context(), job)
+	report := h.lastReport(t)
+	if report.body.Status != apiclient.JOBSTATUS_FAILED || !strings.Contains(report.body.GetErrorMessage(), "lacks native IPv6") {
+		t.Fatalf("missing route failure: %#v", report.body)
+	}
+}
+
 func TestCheckpointImportJobReportsItsOwnedNativeResult(t *testing.T) {
 	h, backend, _ := checkpointHarness(t)
 	nativeID := uuid.NewString()

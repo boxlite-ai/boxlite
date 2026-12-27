@@ -6,9 +6,11 @@ use boxlite::{
     CheckpointState, LiteBox, OutboundNetworkConfig, RootfsSpec,
 };
 use boxlite_test_utils::home::PerTestBoxHome;
+use futures::FutureExt;
 use std::{
     env,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    panic::{AssertUnwindSafe, resume_unwind},
     time::Duration,
 };
 use tokio::{
@@ -127,7 +129,12 @@ async fn stop(rt: &BoxliteRuntime, bx: &LiteBox) {
     }
 }
 
-async fn exercise(mode: &str, connect: impl Fn() -> BoxliteRuntime) {
+enum Resource {
+    Box(String),
+    Checkpoint(String),
+}
+
+async fn exercise(mode: &str, connect: impl Fn() -> BoxliteRuntime, created: &mut Vec<Resource>) {
     let rt = connect();
     let v4: Ipv4Addr = env::var("BOXLITE_TEST_PEER4").unwrap().parse().unwrap();
     let v6: Ipv6Addr = env::var("BOXLITE_TEST_PEER6").unwrap().parse().unwrap();
@@ -163,6 +170,7 @@ async fn exercise(mode: &str, connect: impl Fn() -> BoxliteRuntime) {
         .await
         .unwrap();
     let id = bx.id().to_string();
+    created.push(Resource::Box(id.clone()));
     bx.start().await.unwrap();
     let pid = bx.info().await.unwrap().pid;
     check(&bx, &policy(None), &peers, None).await;
@@ -208,6 +216,7 @@ async fn exercise(mode: &str, connect: impl Fn() -> BoxliteRuntime) {
             .create(&id, Some(format!("dual-{id}")))
             .await
             .unwrap();
+        created.push(Resource::Checkpoint(checkpoint.id.clone()));
         loop {
             let state = archives.get(&checkpoint.id).await.unwrap();
             match state.state {
@@ -226,24 +235,22 @@ async fn exercise(mode: &str, connect: impl Fn() -> BoxliteRuntime) {
             )
             .await
             .unwrap();
+        created.push(Resource::Box(copy.id().to_string()));
         assert_ne!(copy.id(), restarted.id());
         copy.start().await.unwrap();
         check(&copy, &policy(Some(1)), &peers, Some(1)).await;
-        rt.remove(copy.id().as_str(), true).await.unwrap();
-        archives.remove(&checkpoint.id, false).await.unwrap();
     }
-    rt.remove(&id, mode != "embedded").await.unwrap();
 }
 
 #[tokio::test]
 #[ignore = "requires dual-stack host and controlled peers"]
 async fn dual_stack_local_peers() {
-    let home = PerTestBoxHome::new();
     let mode = env::var("BOXLITE_TEST_PATH").unwrap();
+    let home = (mode == "embedded").then(PerTestBoxHome::new);
     let connect = || {
         match mode.as_str() {
             "embedded" => BoxliteRuntime::new(BoxliteOptions {
-                home_dir: home.path.clone(),
+                home_dir: home.as_ref().unwrap().path.clone(),
                 ..Default::default()
             }),
             "serve" | "cloud" => BoxliteRuntime::rest(
@@ -254,7 +261,35 @@ async fn dual_stack_local_peers() {
         }
         .unwrap()
     };
-    timeout(Duration::from_secs(300), exercise(&mode, connect))
-        .await
-        .unwrap();
+    let mut created = Vec::new();
+    let run = timeout(
+        Duration::from_secs(300),
+        exercise(&mode, connect, &mut created),
+    );
+    let outcome = AssertUnwindSafe(run).catch_unwind().await;
+    // A detached Guest outlives a cancelled test. Release dependants first,
+    // outside the exercise deadline, even when an earlier removal fails.
+    let mut failed = false;
+    if !created.is_empty() {
+        let rt = connect();
+        for resource in created.into_iter().rev() {
+            let remove = async {
+                match resource {
+                    Resource::Box(id) => rt.remove(&id, true).await,
+                    Resource::Checkpoint(id) => rt.checkpoints().remove(&id, false).await,
+                }
+            };
+            match timeout(Duration::from_secs(30), remove).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(err)) => eprintln!("dual-stack cleanup failed: {err}"),
+                Err(_) => eprintln!("dual-stack cleanup timed out"),
+            }
+            failed = true;
+        }
+    }
+    match outcome {
+        Err(panic) => resume_unwind(panic),
+        Ok(result) => result.expect("dual-stack exercise timed out"),
+    }
+    assert!(!failed, "dual-stack resources remain");
 }

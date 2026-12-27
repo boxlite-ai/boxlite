@@ -81,7 +81,7 @@ export function PlansSection() {
       ) : (
         <PlanComparison
           plans={catalog.data?.filter((plan) => plan.selfServe || isLegacyStarter(plan)) ?? []}
-          organizationPlan={subscription.data}
+          organizationPlan={canManage ? subscription.data : undefined}
           canManage={canManage}
           trialOffers={trialOffers}
           checkingTrials={checkingTrials}

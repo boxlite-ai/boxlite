@@ -49,6 +49,25 @@ describe('JobController runner status updates', () => {
     expect(job.payload).toContain('outbound')
   })
 
+  it('allows recovery reads only for assigned IPv6 checkpoint imports on extended workers', async () => {
+    const job = new Job({
+      id: 'job-1',
+      type: JobType.IMPORT_CHECKPOINT,
+      status: JobStatus.IN_PROGRESS,
+      runnerId: 'runner-1',
+      resourceType: ResourceType.BOX,
+      resourceId: 'box-1',
+    })
+    job.payload = JSON.stringify({ outbound: { mode: 'enabled', allow_net: [], deny_net: ['2001:db8::1'] } })
+    const service = { findOne: jest.fn().mockResolvedValue(job), ownsStartup: jest.fn().mockResolvedValue(true) }
+    const controller = new JobController(service as any)
+    const caller = { runnerId: 'runner-1' } as RunnerContext
+    await expect(controller.getJob(caller, job.id)).rejects.toThrow('not found')
+    await expect(controller.getJob(caller, job.id, 'extended-outbound')).resolves.toMatchObject({ id: job.id })
+    job.status = JobStatus.PENDING
+    await expect(controller.getJob(caller, job.id, 'extended-outbound')).rejects.toThrow('not found')
+  })
+
   it('requires current capabilities for IPv6 and migration detail reads', async () => {
     const job = new Job({
       id: 'job-1',

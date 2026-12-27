@@ -4,9 +4,7 @@ import type { SecretMetadata, SecretSpec } from '@/api/secret-types'
 
 import { secretVariable } from '@/lib/secret-variable'
 
-export function secretHandlers() {
-  const records = new Map<string, SecretMetadata[]>()
-
+export function secretHandlers(records = new Map<string, SecretMetadata[]>()) {
   function organization(request: Request) {
     return request.headers.get('X-BoxLite-Organization-ID')
   }

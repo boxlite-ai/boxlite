@@ -50,7 +50,7 @@ describe('Custom domain HTTP permissions', () => {
         {
           provide: OrganizationUserService,
           useValue: {
-            findOneCached: async (_org: string, user: string) =>
+            findOne: async (_org: string, user: string) =>
               user === 'outsider'
                 ? null
                 : {

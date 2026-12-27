@@ -38,9 +38,13 @@ job cache. Inspect the Box before retrying because a failed job can leave a
 running guest.
 
 On startup the Runner sends its current capabilities with every job page
-and detail read. A stale dual-stack advertisement cannot authorize an IPv6
-restore. Operators can disable outbound after route loss, including when the
-saved deny list contains IPv6 rules.
+and detail read. A Runner with extended outbound support can still read its
+assigned checkpoint imports while the IPv6 route is down. It checks the
+route again before native restore and reports failure if IPv6 is still
+unavailable. New IPv6 imports require a live dual-stack advertisement.
+
+Operators can disable outbound after route loss, including when the saved
+deny list contains IPv6 rules.
 
 The Runner uses its regular shutdown sequence. A policy read holds the Go
 runtime handle until native submission returns and releases it before waiting

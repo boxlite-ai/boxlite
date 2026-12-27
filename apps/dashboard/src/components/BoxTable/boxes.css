@@ -15,6 +15,7 @@
 }
 .box-workspace > .resource-content:has(.box-split) {
   overflow: hidden;
+  min-height: 145px;
 }
 .box-workspace :is(a, button):focus-visible {
   outline: 2px solid var(--ocean);
@@ -47,7 +48,6 @@
 .box-layout-switch,
 .box-panel-bar,
 .box-id,
-.box-detail-tabs,
 .box-actions,
 .box-identity {
   display: flex;
@@ -173,6 +173,7 @@
   container: boxes / inline-size;
 }
 .box-scroll,
+.box-selection,
 .box-inspector {
   overflow: auto;
   overscroll-behavior: contain;
@@ -442,7 +443,7 @@
   }
 }
 
-/* With the inspector open, the sidebar can move the table across the 635px
+/* With the terminal open, the sidebar can move the table across the 635px
    capacity or 799px image breakpoint. Interpolate only while it is moving.
    The thresholds include the inspector (39%, capped at 450px) and sidebar. */
 @media (1041px <= width <= 1467px) and (prefers-reduced-motion: no-preference) {
@@ -519,6 +520,36 @@
   background: var(--paper);
   box-shadow: -5px 0 18px hsl(var(--foreground) / 0.035);
 }
+.box-workspace:has(.box-split.flex-col) {
+  overflow-y: auto;
+}
+.box-workspace > .resource-content:has(.box-split.flex-col),
+.box-split.flex-col,
+.box-split.flex-col .box-collection {
+  min-height: min-content;
+}
+.box-split.flex-col .box-scroll {
+  /* Leave room for the sticky header and two rows even when pagination wraps. */
+  flex: 1 0 0;
+  min-height: 160px;
+}
+.box-selection {
+  @apply max-h-[48%] flex-none gap-6 border-t border-border bg-[var(--nav-surface)] px-2.5 pb-2.5 pt-1;
+  @apply min-[775px]:flex min-[775px]:flex-row-reverse min-[775px]:px-5 min-[775px]:py-3;
+  align-items: safe center;
+}
+.box-selection .box-panel-body {
+  @apply min-w-0 max-w-none flex-1 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3.5 p-0 min-[480px]:grid;
+}
+.box-selection .box-panel-bar {
+  @apply static border-0 bg-transparent p-0 min-[775px]:border-l min-[775px]:pl-3;
+}
+.box-selection :is(.box-id, .box-panel-actions) {
+  margin: 0;
+}
+.box-selection .box-panel-actions button {
+  @apply max-[479px]:flex-1;
+}
 .box-panel-bar {
   position: sticky;
   top: 0;
@@ -582,23 +613,6 @@
   font-size: 12px;
   line-height: 1.55;
 }
-.box-detail-tabs {
-  gap: 19px;
-  border-bottom: 1px solid var(--line);
-  margin-bottom: 17px;
-}
-.box-detail-tabs button {
-  color: var(--quiet);
-  font-weight: 650;
-  font-size: 12.5px;
-  height: 38px;
-  border-bottom: 2px solid transparent;
-}
-.box-detail-tabs button[aria-pressed='true'] {
-  color: var(--ocean);
-  border-color: var(--ocean);
-  font-weight: 750;
-}
 @container boxes-page (max-width:664px) {
   .box-entry-labels {
     display: flex;
@@ -659,6 +673,7 @@
   .box-tools .resource-filter,
   .box-entry-labels .box-filter-toggle,
   .box-toolbar button,
+  .box-selection button,
   .box-inspector button,
   .box-panel-bar a,
   .box-actions > :is(a, button) {
@@ -693,10 +708,6 @@
     padding: 3px 7px;
   }
 }
-.box-workspace > .resource-content:has(.box-split) {
-  min-height: 145px;
-}
-
 .box-bulk,
 .box-bulk-buttons,
 .box-check {

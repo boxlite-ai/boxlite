@@ -828,9 +828,13 @@ func (c *Client) createWithMounts(ctx context.Context, boxDto dto.CreateBoxDTO, 
 		info, lookupErr := dto.ReadStartupInfo(parentCtx, func(readCtx context.Context) (*boxlite.BoxInfo, error) {
 			return c.nativeBoxInfo(readCtx, boxDto.Id)
 		})
-		expected := dto.OutboundNetworkPolicy{Mode: boxlite.NetworkModeEnabled, AllowNet: boxDto.OutboundAllowNet, DenyNet: boxDto.OutboundDenyNet, Unmarked: boxDto.OutboundDenyNet == nil}
-		if boxDto.OutboundEnabled != nil && !*boxDto.OutboundEnabled {
-			expected.Mode = boxlite.NetworkModeDisabled
+		outbound := network.Outbound
+		if boxDto.OutboundDenyNet == nil {
+			outbound = boxlite.OutboundNetworkSpec{Mode: network.Mode, AllowNet: network.AllowNet}
+		}
+		expected := dto.OutboundNetworkPolicy{
+			Mode: outbound.Mode, AllowNet: outbound.AllowNet, DenyNet: outbound.DenyNet,
+			Unmarked: boxDto.OutboundDenyNet == nil,
 		}
 		if lookupErr != nil || info == nil || info.ID != bx.ID() || !expected.Matches(info.Network) {
 			bx.Close()

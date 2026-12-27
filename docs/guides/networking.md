@@ -284,18 +284,14 @@ A successful DNS response
 with no AAAA records leaves the A records usable. A failed lookup is
 distinct from a successful empty answer.
 
-Disabling outbound invalidates queued frames, including frames waiting
-for bandwidth. A write already admitted to the link can finish. Enabling
-outbound again cannot revive discarded frames.
+A write already admitted to the link can finish after outbound is disabled.
+Queued replies check whether outbound is enabled when they reach the link.
 
-| Time | Action | Delivery |
-| --- | --- | --- |
-| 1 | The link admits write A while reply B waits in a queue. | A can finish. |
-| 2 | Outbound is disabled. | B loses permission to reach the Guest. |
-| 3 | Outbound is enabled and reply C arrives. | C can reach the Guest. B stays blocked. |
-
-Changing rules while outbound stays enabled preserves the current
-delivery interval, so B can still reach the Guest.
+| When a UDP reply leaves the queue | Delivery |
+| --- | --- |
+| Outbound is still disabled | The link drops the reply. |
+| Outbound was disabled and enabled again while the reply waited | The reply can reach the Guest. |
+| Rules changed while outbound stayed enabled | The reply can reach the Guest. |
 
 A bare name grants HTTP on 80 and TLS on 443. A name with a port grants either protocol on that destination port.
 

@@ -21,8 +21,12 @@ Choose `BOXLITE_TEST_PATH=embedded`, `serve` or `cloud`. For REST, supply
 `BOXLITE_E2E_URL` and `BOXLITE_E2E_API_KEY` from the local fixture.
 Cloud also requires disk checkpoint storage and admission.
 
-For the detached
-VM in embedded mode, use a delegated cgroup v2 scope on Linux. Run
+On a cold cache, embedded mode pulls test images and starts an Alpine VM
+to warm the root filesystem. Serve and Cloud use the remote runtime and
+skip that local warm-up. The test removes the Boxes and checkpoint it
+created in reverse order, including after assertion failures and timeouts.
+
+For the detached VM in embedded mode, use a delegated cgroup v2 scope on Linux. Run
 `systemd-run --user --scope make test:integration:dual-stack` on hosts
 where the login session cannot join the Box cgroup.
 

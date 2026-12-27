@@ -1,4 +1,5 @@
 import { nativeIPv6Rule } from './network-validation.util'
+import { JobStatus } from '../enums/job-status.enum'
 import { JobType } from '../enums/job-type.enum'
 import type { Job } from '../entities/job.entity'
 import type { Runner } from '../entities/runner.entity'
@@ -76,7 +77,10 @@ export function archiveSource(type: JobType): boolean {
   return type === JobType.EXPORT_BOX || type === JobType.EXPORT_CHECKPOINT || type === JobType.UPLOAD_CHECKPOINT
 }
 
-export function claimableOutbound(job: Pick<Job, 'payload' | 'type'>, capabilities: string[]): boolean {
+export function claimableOutbound(
+  job: Pick<Job, 'payload' | 'type'> & { status?: JobStatus },
+  capabilities: string[],
+): boolean {
   const policy = jobOutbound(job)
   if (policy == null) return true
   if (!capabilities.includes(EXTENDED_OUTBOUND) || typeof policy !== 'object' || Array.isArray(policy)) return false
@@ -85,6 +89,9 @@ export function claimableOutbound(job: Pick<Job, 'payload' | 'type'>, capabiliti
   }
   return (
     archiveSource(job.type) ||
+    // Startup scans assigned imports once. The executor checks connectivity
+    // again before restoring and reports failure if the route is still down.
+    (job.type === JobType.IMPORT_CHECKPOINT && job.status === JobStatus.IN_PROGRESS) ||
     capabilities.includes(DUAL_STACK) ||
     !needsIPv6({ outboundAllowNet: policy.allow_net, outboundDenyNet: policy.deny_net })
   )

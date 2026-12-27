@@ -5,6 +5,8 @@
  */
 
 import { SubscriptionCancellationProvider } from '@/components/billing/SubscriptionCancellation'
+import { ResourceErrorState, ResourceLoadingState } from '@/components/ResourceLayout'
+import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { TabIcon } from '@/components/ui/TabIcon'
 import { BalanceLowBanner } from '@/components/billing/BalanceLowBanner'
 import { BillingAlerts } from '@/components/billing/BillingAlerts'
@@ -17,7 +19,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { billingTab } from '@/lib/billing-tab'
 import { RoutePath } from '@/enums/RoutePath'
 import { useConfig } from '@/hooks/useConfig'
-import { Clock, Cpu, Database, MemoryStick, type LucideIcon } from '@/components/ui/icon'
+import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
+import { Building2, Clock, Cpu, Database, MemoryStick, type LucideIcon } from '@/components/ui/icon'
 import { Link, useSearchParams } from 'react-router-dom'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { readPendingPlanUpgrade } from '@/lib/pending-plan-upgrade'
@@ -90,6 +93,9 @@ function BillingComingSoon() {
 function Billing() {
   usePageTitle('Billing')
   const config = useConfig()
+  const organization = useSelectedOrganization()
+  const { selectedOrganization, organizationMembersStatus } = organization
+  const owner = organization.authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
   const [pendingUpgrade, setPendingUpgrade] = useState(readPendingPlanUpgrade)
   const finishUpgradeReturn = useCallback(() => setPendingUpgrade(null), [])
   // Controlled, so the page-level balance warning can send the user to Wallet.
@@ -108,17 +114,30 @@ function Billing() {
   if (pendingUpgrade) {
     return <PlanUpgradeReturn selection={pendingUpgrade} onFinish={finishUpgradeReturn} />
   }
+  if (organizationMembersStatus === 'error') {
+    const retry = () => void organization.refreshOrganizationMembers().catch(() => undefined)
+    return <ResourceErrorState title="Couldn’t verify your organization role" onRetry={retry} />
+  }
+  if (!selectedOrganization || organizationMembersStatus !== 'ready') {
+    return <ResourceLoadingState title="Loading billing…" />
+  }
 
   return (
     <SubscriptionCancellationProvider>
-      <Tabs value={tab} onValueChange={setTab} className="w-full gap-0">
-        <div className="page-container">
+      <Tabs key={`${selectedOrganization.id}:${owner}`} value={tab} onValueChange={setTab} className="w-full gap-0">
+        <main className="page-container">
           <div className="pt-4 md:pt-[23px]">
             <header className="resource-page-header">
               <h1 className="resource-title">Billing</h1>
+              {selectedOrganization.name && (
+                <p className="flex min-w-0 items-center gap-2 text-body text-muted-foreground">
+                  <Building2 aria-hidden="true" className="size-4 shrink-0" />
+                  <span className="[overflow-wrap:anywhere]">{selectedOrganization.name}</span>
+                </p>
+              )}
             </header>
             <div className="mt-4 w-full empty:hidden">
-              <BalanceLowBanner onGoToWallet={() => setTab('wallet')} />
+              {owner && <BalanceLowBanner onGoToWallet={() => setTab('wallet')} />}
             </div>
             <div className="mt-5 flex items-center gap-3">
               <TabsList
@@ -147,10 +166,8 @@ function Billing() {
           </div>
           <TabsContent value="overview">
             <div className={TAB_PANE}>
-              <div className="mb-8 flex flex-col gap-4 empty:hidden">
-                <BillingAlerts />
-              </div>
-              <PlanSection onViewPlans={() => setTab('plans')} />
+              <div className="mb-8 flex flex-col gap-4 empty:hidden">{owner && <BillingAlerts />}</div>
+              <PlanSection onViewPlans={() => setTab('plans')} onViewWallet={() => setTab('wallet')} />
             </div>
           </TabsContent>
           <TabsContent value="plans" className="focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
@@ -160,7 +177,7 @@ function Billing() {
           </TabsContent>
           <TabsContent value="usage">
             <div className={TAB_PANE}>
-              <UsageSection />
+              <UsageSection isOwner={owner} />
             </div>
           </TabsContent>
           <TabsContent value="wallet">
@@ -181,7 +198,7 @@ function Billing() {
               />
             </div>
           </TabsContent>
-        </div>
+        </main>
       </Tabs>
     </SubscriptionCancellationProvider>
   )

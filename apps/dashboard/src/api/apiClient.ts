@@ -43,7 +43,7 @@ import axios, { AxiosError, AxiosInstance, type AxiosRequestConfig } from 'axios
 import { BoxliteError, isInsufficientBalance } from './errors'
 import { couponClaimReceipt, CouponClaimUnconfirmedError, type CouponClaimReceipt } from './coupon-claim'
 import type { DomainList, HeldDomain, CustomDomain, CustomDomainList } from './domain-types'
-import type { SecretPage, SecretSpec } from './secret-types'
+import { boxSecretBindings, type SecretPage, type SecretSpec } from './secret-types'
 import type { Checkpoint, CheckpointPage } from './checkpoint-types'
 import { readTunnelDescriptor, tunnelOperationError, TunnelRequestError, type TunnelDescriptor } from './tunnel'
 
@@ -577,6 +577,16 @@ export class ApiClient {
     if (!organizationId) throw new Error('Select an organization')
     const config = this.v1Config()
     return { ...config, headers: { ...config.headers, 'X-BoxLite-Organization-ID': organizationId }, timeout: 30_000 }
+  }
+
+  public async getBoxSecretBindings(organizationId: string, boxId: string, signal: AbortSignal) {
+    const { data } = await this.http.get<unknown>(`/box/${encodeURIComponent(boxId)}/secret-bindings`, {
+      ...this.secretRequest(organizationId),
+      signal,
+    })
+    const result = boxSecretBindings.safeParse(data)
+    if (!result.success) throw new BoxliteError('Invalid secret bindings')
+    return result.data
   }
 
   public async listOrganizationSecrets(organizationId: string, pageToken?: string, signal?: AbortSignal) {

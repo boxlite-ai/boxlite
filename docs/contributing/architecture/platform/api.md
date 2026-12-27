@@ -500,13 +500,14 @@ An update or deletion also deletes the API keys of members who
 </details>
 
 <details>
-<summary><b>Boxes and preview access</b> · 14 routes</summary>
+<summary><b>Boxes and preview access</b> · 16 routes</summary>
 
 | Method | Path                                                                    | What it does                                          |
 | ------ | ----------------------------------------------------------------------- | ----------------------------------------------------- |
 | `GET`  | `/box/paginated`                                                    | Lists boxes with pagination.                          |
 | `GET`  | `/box/for-runner`                                                   | Lists boxes assigned to the authenticated runner.     |
 | `GET`  | `/box/{boxIdOrName}`                                                | Gets a box by ID or name.                             |
+| `GET`  | `/box/{boxId}/secret-bindings`                                      | Lists configured secret names, hosts and request header names for the Console. |
 | `POST` | `/box/{boxIdOrName}/recover`                                        | Requests recovery of a box in an error state.         |
 | `PUT`  | `/box/{boxId}/state`                                                | Updates the control plane's recorded box state.       |
 | `POST` | `/box/{boxId}/last-activity`                                        | Records the box's latest activity time.               |
@@ -528,6 +529,21 @@ The API omits each malformed array independently.
 
 Only this detail read includes the arguments. Lists, notifications, mutation responses and runner reads omit them.
 See [Box startup settings](../../../../apps/dashboard/README.md#box-startup-settings) for examples.
+
+The [Console secret bindings route](../../../../apps/api/src/box/controllers/box-secret-bindings.controller.ts) accepts only the Box ID in its owning, active organization.
+Members need `read:secrets`. System administrators must select that organization, and every API key needs the same organization and grant.
+
+The route excludes machine identities and stays outside generated clients.
+Responses use `Cache-Control: private, no-store` and omit values, header templates, placeholders and storage IDs.
+
+For example, a stopped Box can return this array without starting a guest.
+
+```json
+[{"name":"openai","hosts":["api.openai.com"],"headerNames":["Authorization"]}]
+```
+
+Each attachment has its own row, even when names repeat. Empty rule lists preserve missing legacy configuration.
+Only `[]` confirms that no secrets are attached.
 
 </details>
 

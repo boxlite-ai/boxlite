@@ -4,8 +4,9 @@
  */
 
 import { OrganizationPlan, OrganizationWallet, Plan } from '@/billing-api'
-import { AsciiButton, Metric, Panel, PanelNote, SectionTitle, SegmentedBar } from '@/components/ascii'
+import { AsciiButton, Metric, Panel, PanelNote, SegmentedBar } from '@/components/ascii'
 import { ScheduledChange, scheduledChange } from '@/components/billing/planChange'
+import { ArrowRightIcon, Layers } from '@/components/ui/icon'
 import { Spinner } from '@/components/ui/spinner'
 import { useKeepPlanMutation } from '@/hooks/mutations/useKeepPlanMutation'
 import { useUsagePricesQuery } from '@/hooks/queries/useUsagePricesQuery'
@@ -14,6 +15,7 @@ import { handleApiError } from '@/lib/error-handling'
 import { formatAmount, formatWholeDollars } from '@/lib/utils'
 import { differenceInCalendarDays } from 'date-fns'
 import { toast } from 'sonner'
+import { CreditUsage } from './CreditUsage'
 import { SubscriptionCancellationAction } from './SubscriptionCancellation'
 
 /**
@@ -37,7 +39,7 @@ export type BillingMode =
 const TITLE: Record<BillingMode['kind'], string> = {
   plan: 'Active Plan',
   'free-trial': 'Free Credits',
-  payg: 'Billing',
+  payg: 'Payment model',
 }
 
 /**
@@ -67,6 +69,8 @@ export function CycleOverview({
   catalog = [],
   organizationId,
   plansAnchorId,
+  onViewPlans,
+  onViewWallet,
 }: {
   wallet: OrganizationWallet
   organizationPlan?: OrganizationPlan | null
@@ -75,6 +79,8 @@ export function CycleOverview({
   catalog?: Plan[]
   organizationId?: string
   plansAnchorId?: string
+  onViewPlans?: () => void
+  onViewWallet?: () => void
 }) {
   const mode = billingMode(wallet, organizationPlan)
   const scheduled = scheduledChange({ plan: organizationPlan, catalog })
@@ -83,18 +89,16 @@ export function CycleOverview({
   const trialDaysLeft = activeTrial ? Math.max(0, differenceInCalendarDays(activeTrial.endsAt, new Date())) : null
 
   return (
-    <section>
-      <SectionTitle title={TITLE[mode.kind]} />
+    <section className="[overflow-wrap:anywhere]">
       <Panel>
-        <div className="grid lg:grid-cols-[minmax(220px,1fr)_2fr]">
-          <div className="flex flex-wrap items-center gap-4 px-[22px] py-5">
-            <div className="flex items-center gap-3">
-              {/* The section heading above already says this is the active
-                plan, so the row states the plan and what it costs — the two
-                facts the heading does not carry — and the price sits beside
-                the name rather than pushed to the far edge, where at 11px it
-                read as a footnote to the largest figure on the page. */}
-              <span className="font-sans text-section font-semibold tracking-tight text-foreground">
+        <div className="grid lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+          <div className="flex flex-col items-start justify-between gap-2 bg-secondary/60 p-5 max-lg:rounded-t-surface lg:rounded-tl-surface">
+            <h2 className="flex items-center gap-2 text-meta font-medium text-muted-foreground">
+              <Layers aria-hidden="true" className="size-4 text-brand" />
+              {TITLE[mode.kind]}
+            </h2>
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <span className="text-page font-semibold tracking-tight text-foreground">
                 {mode.kind === 'plan'
                   ? mode.plan.planName
                   : mode.kind === 'free-trial'
@@ -102,13 +106,13 @@ export function CycleOverview({
                     : 'Pay as you go'}
               </span>
               {mode.kind === 'plan' && catalogPlan?.priceMonthlyCents != null && (
-                <span className="font-mono text-em text-muted-foreground">
+                <span className="font-mono text-em tabular-nums text-muted-foreground">
                   {formatWholeDollars(catalogPlan.priceMonthlyCents)}/mo
                 </span>
               )}
               {activeTrial && (
-                <span className="font-mono text-em text-muted-foreground">
-                  (FREE TRIAL · {trialDaysLeft} {trialDaysLeft === 1 ? 'day' : 'days'} left)
+                <span className="rounded-inset bg-selection px-2 py-1 text-meta font-medium tabular-nums text-selection-foreground">
+                  FREE TRIAL · {trialDaysLeft} {trialDaysLeft === 1 ? 'day' : 'days'} left
                 </span>
               )}
               {mode.kind === 'plan' && mode.plan.status.toLowerCase() !== 'active' && (
@@ -116,18 +120,42 @@ export function CycleOverview({
                   {mode.plan.status}
                 </span>
               )}
+              {mode.kind !== 'plan' && <span className="text-meta text-muted-foreground">no subscription</span>}
             </div>
-            {mode.kind !== 'plan' ? (
-              <span className="ml-auto font-sans text-meta text-muted-foreground">no subscription</span>
-            ) : null}
+            {onViewPlans && (
+              <AsciiButton size="sm" onClick={onViewPlans}>
+                View plans <ArrowRightIcon aria-hidden="true" />
+              </AsciiButton>
+            )}
           </div>
 
-          {mode.kind === 'plan' ? (
-            <PlanFigures plan={mode.plan} wallet={wallet} />
-          ) : mode.kind === 'free-trial' ? (
-            <FreeTrialFigures mode={mode} wallet={wallet} />
-          ) : (
-            <PaygFigures wallet={wallet} />
+          <div className="grid border-t border-border sm:grid-cols-2 lg:border-l lg:border-t-0">
+            {mode.kind === 'plan' ? (
+              <PlanFigures plan={mode.plan} />
+            ) : mode.kind === 'free-trial' ? (
+              <div className="p-5">
+                <Metric
+                  label="Free credits left"
+                  value={formatAmount(mode.remainingCents)}
+                  sub={`of ${formatAmount(mode.grantedCents)} granted`}
+                />
+              </div>
+            ) : (
+              <PaygFigures wallet={wallet} />
+            )}
+            <div className="flex flex-col items-start justify-between gap-2 border-t border-border p-5 sm:border-l sm:border-t-0">
+              <Metric label="Wallet balance" value={formatAmount(wallet.ongoingBalanceCents)} />
+              {onViewWallet && (
+                <AsciiButton size="sm" onClick={onViewWallet}>
+                  View wallet <ArrowRightIcon aria-hidden="true" />
+                </AsciiButton>
+              )}
+            </div>
+          </div>
+          {mode.kind === 'free-trial' && (
+            <div className="border-t border-border px-5 py-4 lg:col-span-2">
+              <CreditUsage grantedCents={mode.grantedCents} remainingCents={mode.remainingCents} />
+            </div>
           )}
         </div>
         {mode.kind !== 'plan' && <UnsubscribedNote mode={mode} plansAnchorId={plansAnchorId} />}
@@ -197,55 +225,25 @@ function ScheduledChangeNote({
   )
 }
 
-const FIGURES =
-  'grid grid-cols-2 gap-5 border-t border-border px-[22px] py-5 sm:flex sm:flex-row sm:gap-14 lg:border-t-0 lg:border-l'
-
-function PlanFigures({ plan, wallet }: { plan: OrganizationPlan; wallet: OrganizationWallet }) {
+function PlanFigures({ plan }: { plan: OrganizationPlan }) {
+  const limit = plan.includedQuotaCents
   return (
-    <div className={FIGURES}>
-      <Metric label="Wallet balance" value={formatAmount(wallet.ongoingBalanceCents)} />
+    <div className="flex flex-col justify-between gap-2 p-5">
       <Metric
-        label="Quota consumed"
-        value={formatAmount(plan.quotaConsumedCents)}
-        sub={plan.includedQuotaCents == null ? 'unlimited quota' : `/ ${formatAmount(plan.includedQuotaCents)}`}
+        label="Quota remaining"
+        value={plan.quotaRemainingCents === null ? 'Unlimited' : formatAmount(plan.quotaRemainingCents)}
       />
-    </div>
-  )
-}
-
-/** Places grant progress below both summary columns while retaining the post-credit wallet balance. */
-function FreeTrialFigures({
-  mode,
-  wallet,
-}: {
-  mode: Extract<BillingMode, { kind: 'free-trial' }>
-  wallet: OrganizationWallet
-}) {
-  const spentCents = Math.max(0, mode.grantedCents - mode.remainingCents)
-  return (
-    <>
-      <div className={FIGURES}>
-        <Metric
-          label="Free credits left"
-          value={formatAmount(mode.remainingCents)}
-          sub={`of ${formatAmount(mode.grantedCents)} granted`}
-        />
-        <Metric label="Wallet balance" value={formatAmount(wallet.ongoingBalanceCents)} sub="used after credits" />
-      </div>
-      <div className="border-t border-border px-[22px] py-4 lg:col-span-2">
-        <div className="flex items-center gap-4 font-mono text-meta">
-          <span className="w-[100px] shrink-0 font-sans uppercase tracking-[0.5px] text-muted-foreground">
-            Credits used
+      <div className="space-y-2">
+        {limit !== null && limit > 0 && <SegmentedBar used={plan.quotaConsumedCents} limit={limit} segments={24} />}
+        <div className="flex flex-wrap justify-between gap-x-2 text-meta text-muted-foreground">
+          <span>Quota consumed</span>
+          <span className="font-mono tabular-nums">
+            {formatAmount(plan.quotaConsumedCents)}
+            {limit !== null && ` / ${formatAmount(limit)}`}
           </span>
-          <span className="w-[140px] shrink-0 tabular-nums text-foreground">
-            {formatAmount(spentCents)} / {formatAmount(mode.grantedCents)}
-          </span>
-          {/* Fills as the grant is spent — the bar's warning colours only read
-              correctly when the filled part is the part that is gone. */}
-          <SegmentedBar used={spentCents} limit={mode.grantedCents} />
         </div>
       </div>
-    </>
+    </div>
   )
 }
 
@@ -255,11 +253,8 @@ function PaygFigures({ wallet }: { wallet: OrganizationWallet }) {
   // "this month" would be a guess: without a subscription there is no cycle.
   const uninvoicedCents = Math.max(0, wallet.balanceCents - wallet.ongoingBalanceCents)
   return (
-    <div className={FIGURES}>
-      <Metric label="Wallet balance" value={formatAmount(wallet.ongoingBalanceCents)} sub="funds every box" />
-      {uninvoicedCents > 0 && (
-        <Metric label="Uninvoiced usage" value={formatAmount(uninvoicedCents)} sub="drawn, not yet billed" />
-      )}
+    <div className="p-5">
+      <Metric label="Uninvoiced usage" value={formatAmount(uninvoicedCents)} sub="Already deducted from the wallet" />
     </div>
   )
 }
@@ -283,7 +278,7 @@ function UnsubscribedNote({
   return (
     <div className="border-t border-border px-[22px] py-4">
       <PanelNote>
-        {howItIsCharged} A plan adds included quota at a lower effective rate.
+        {howItIsCharged}
         {plansAnchorId && (
           <>
             {' '}

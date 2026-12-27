@@ -325,6 +325,9 @@ extended payload. The target journal freezes those values across retries.
 Disk import validates the archive and the stopped candidate. A full checkpoint
 requires a memory-capable Runner. Version 1 stores ordinary or extended rules
 in the existing `BoxOptions` and applies saved outbound overrides on restore.
+Restore full checkpoints with extended rules only on upgraded Runtimes.
+An older reader can accept version 1 and ignore `deny_net`, allowing traffic
+the saved policy denied.
 
 Before publication, the Runner verifies the restore key, native ID, absence
 of a live PID and effective policy. A configured candidate is eligible only for

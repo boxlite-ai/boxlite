@@ -27,7 +27,7 @@ function Metric({ label, series }: { label: string; series: MetricSeries }) {
     .join(' ')
   const left = (Date.parse(points[0].timestamp) - start) / 36000
   return (
-    <div className="box-metric min-w-0 text-primary" title={new Date(last.timestamp).toLocaleString()}>
+    <div className="box-metric min-w-0 text-primary" title={new Date(last.timestamp).toLocaleString('en-US')}>
       <div className="flex flex-wrap items-baseline justify-between gap-x-1 text-meta text-muted-foreground">
         {label}
         <strong className="font-mono text-em font-medium tabular-nums text-foreground">
@@ -57,7 +57,7 @@ function Metric({ label, series }: { label: string; series: MetricSeries }) {
   )
 }
 
-export function BoxUsage({ box, onOpenMetrics }: { box: Box; onOpenMetrics?: () => void }) {
+export function BoxUsage({ box }: { box: Box }) {
   const running = box.state === BoxState.STARTED
   const metrics = useBoxMetrics(
     running ? box.id : undefined,
@@ -74,11 +74,7 @@ export function BoxUsage({ box, onOpenMetrics }: { box: Box; onOpenMetrics?: () 
         <h3 className="text-body font-semibold">Usage</h3>
         <span className="text-meta text-muted-foreground">Last hour</span>
       </div>
-      <div
-        className={`box-metrics grid grid-cols-2 gap-5${onOpenMetrics ? ' cursor-pointer' : ''}`}
-        data-chart="box-usage"
-        onClick={onOpenMetrics}
-      >
+      <div className="box-metrics grid grid-cols-2 gap-5" data-chart="box-usage">
         <Metric label="CPU" series={cores} />
         <Metric label="Memory" series={ram} />
       </div>

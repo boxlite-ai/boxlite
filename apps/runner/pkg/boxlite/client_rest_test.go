@@ -207,6 +207,32 @@ func TestRunnerClientCopy(t *testing.T) {
 	}
 }
 
+func TestAdoptUsesCreateAllowEntries(t *testing.T) {
+	var starts atomic.Int32
+	c := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/boxes/public", "GET /v1/boxes/native":
+		case "POST /v1/boxes/native/start":
+			starts.Add(1)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+			return
+		}
+		io.WriteString(w, `{"box_id":"native","name":"public","privileged":false,"network":{"outbound":{"mode":"enabled","allow_net":["ok.test"],"deny_net":["example.org:443"]}},"status":"stopped","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z","image":"alpine","cpus":1,"memory_mib":256}`)
+	})
+	enabled := true
+	request := dto.CreateBoxDTO{
+		Id: "public", Image: "alpine", RequireExisting: true, OutboundEnabled: &enabled,
+		OutboundAllowNet: []string{" ok.test ", " "}, OutboundDenyNet: []string{"example.org:443"},
+	}
+	_, _, err := c.Create(t.Context(), request)
+	if err != nil || starts.Load() != 1 {
+		t.Fatalf("starts=%d err=%v", starts.Load(), err)
+	}
+}
+
 func TestStartupReadAdoptedBox(t *testing.T) {
 	for _, changed := range []bool{false, true} {
 		t.Run(fmt.Sprint(changed), func(t *testing.T) {

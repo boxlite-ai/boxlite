@@ -5,10 +5,12 @@
 
 import { OrganizationPlan, OrganizationWallet } from '@/billing-api'
 import { useOwnerPlanQuery, useOwnerWalletQuery } from '@/hooks/queries/billingQueries'
-import { formatAmount } from '@/lib/utils'
-import { cn } from '@/lib/utils'
+import { cn, formatAmount } from '@/lib/utils'
 
-type WalletFacts = Pick<OrganizationWallet, 'ongoingBalanceCents' | 'automaticTopUp'>
+type WalletFacts = Pick<
+  OrganizationWallet,
+  'ongoingBalanceCents' | 'automaticTopUp' | 'creditGrantedCents' | 'creditRemainingCents'
+>
 type PlanFacts = Pick<OrganizationPlan, 'quotaRemainingCents'>
 
 export type BalanceWarning =
@@ -43,7 +45,8 @@ export function balanceWarning(wallet: WalletFacts | undefined, plan?: PlanFacts
   // `null` remaining is an unlimited/negotiated grant, not an exhausted one.
   const quotaRemainingCents = plan?.quotaRemainingCents
   const quotaCovers = quotaRemainingCents === null || (quotaRemainingCents ?? 0) > 0
-  if (balanceCents === 0 && !quotaCovers) return { level: 'empty' }
+  const creditCovers = !plan && (wallet.creditGrantedCents ?? 0) > 0 && (wallet.creditRemainingCents ?? 0) > 0
+  if (balanceCents === 0 && !quotaCovers && !creditCovers) return { level: 'empty' }
 
   const thresholdDollars = wallet.automaticTopUp?.thresholdAmount
   const targetDollars = wallet.automaticTopUp?.targetAmount
@@ -66,7 +69,7 @@ function detail(warning: BalanceWarning): string {
     case 'overdrawn':
       return 'Usage has already drawn past your balance. Top up to settle it.'
     case 'empty':
-      return 'Your included quota is spent, so further usage draws on the wallet. Top up to keep going.'
+      return 'Top up to cover usage billed to your wallet.'
     case 'below-threshold':
       return `Auto-reload brings the balance to $${warning.targetDollars.toFixed(2)} when it drops below $${warning.thresholdDollars.toFixed(2)}.`
   }
@@ -90,37 +93,26 @@ function BalanceWarningBanner({
     <div
       data-balance-warning-level={warning.level}
       className={cn(
-        'flex flex-wrap items-center justify-between gap-4 border px-[22px] py-4',
+        'flex flex-wrap items-center justify-between gap-4 rounded-surface border px-5 py-4',
         contained && 'mt-4 w-full min-w-0 px-4 py-3 sm:px-[18px]',
-        destructive ? 'border-destructive/60 bg-destructive/10' : 'border-warning/60 bg-warning/10',
+        destructive
+          ? 'border-destructive/60 bg-destructive-background text-destructive-foreground'
+          : 'border-warning/60 bg-warning-background text-warning-foreground',
       )}
     >
       <div className={cn('flex flex-col gap-1', contained && 'min-w-0')}>
-        <span
-          className={cn(
-            'flex items-center gap-2 font-sans text-meta font-semibold',
-            contained && 'items-start',
-            destructive ? 'text-destructive' : 'text-warning',
-          )}
-        >
+        <span className={cn('flex items-center gap-2 font-sans text-meta font-semibold', contained && 'items-start')}>
           <span
             className={cn('size-[9px]', contained && 'mt-0.5 shrink-0')}
             style={{ background: `hsl(var(--${tone}))` }}
           />
           {title(formatAmount(balanceCents))}
         </span>
-        <span className={cn('font-sans text-meta text-muted-foreground', contained && 'break-words')}>
-          {detail(warning)}
-        </span>
+        <span className={cn('font-sans text-meta', contained && 'break-words')}>{detail(warning)}</span>
       </div>
       {onAction && (
         <button
-          className={cn(
-            'border px-4 py-2 font-sans text-meta transition-colors',
-            destructive
-              ? 'border-destructive/60 text-destructive hover:bg-destructive/10'
-              : 'border-warning/60 text-warning hover:bg-warning/10',
-          )}
+          className="rounded-control border border-current px-4 py-2 text-meta font-semibold hover:underline"
           onClick={onAction}
         >
           Top up →
@@ -139,6 +131,7 @@ export function BalanceLowBanner({ onGoToWallet }: { onGoToWallet: () => void })
   const { data: plan } = useOwnerPlanQuery()
   const warning = balanceWarning(wallet, plan)
   if (!wallet || !warning || warning.level === 'below-threshold') return null
+  if (warning.level === 'empty' && plan === undefined) return null
 
   return <BalanceWarningBanner balanceCents={wallet.ongoingBalanceCents} onAction={onGoToWallet} warning={warning} />
 }

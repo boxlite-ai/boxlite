@@ -10,7 +10,13 @@ empty `VITE_BASE_API_URL` uses the current origin's `/api` prefix.
 ## Finding and opening Boxes
 
 Boxes opens in List view with the first Box selected at widths of 665px or more.
-On phones, select a Box to fill the workspace and close it to return to the same results.
+On phones, select a Box to show its actions below the list.
+
+The action bar identifies the selected Box and shows its status, any failure reason and available actions.
+It keeps the full table width and leaves pagination within reach. Browsing Boxes skips metrics, audit and secret requests.
+
+Open **Terminal** to move those controls into a side panel with the shell.
+On phones the shell fills the workspace. **Close terminal** ends the session and restores the action bar for the same Box.
 
 | Goal | Action |
 | --- | --- |
@@ -18,13 +24,18 @@ On phones, select a Box to fill the workspace and close it to return to the same
 | Turn off the shortcut | Uncheck **Use / to search Boxes and Secrets** in the profile menu. This browser remembers your choice |
 | Narrow the results | Choose one or more statuses in **Filter**. Starting includes image pulls and restores |
 | Recover from zero matches | Choose **Clear filter** to clear both search and statuses |
-| Inspect another Box | Select a row or card, or use the arrows in the panel to move through the current page |
-| Return to the list | Close details, press Escape outside the terminal or select the same row again |
-| Open the full page | Choose **Open full page** in the panel header or follow the Box name for [startup settings](#box-startup-settings), lifecycle, activity, SSH, network settings and mounted volumes |
-| Work in a running Box | Choose **Terminal** in the panel or use the shortcut in the list |
+| Inspect another Box | Select a row or card, or use the arrows to move through the current page |
+| Clear the selection | Close details, press Escape outside the terminal or select the same row again |
+| Open the full page | Choose **Open full page** or follow the selected Box name for [startup settings](#box-startup-settings), lifecycle, activity, SSH, network settings, [attached secrets](#attached-secrets) and mounted volumes |
+| Work in a running Box | Choose **Terminal** in the action bar or use the shortcut in the list |
 | Resume work | Choose **Start** or **Recover** when available |
 | Stop, checkpoint or delete a Box | Open its actions menu |
 | Get setup help | Choose **Quickstart** beside the Boxes heading or in the profile menu |
+
+Both links open Overview in the same workspace.
+The heading receives focus unless you have moved it elsewhere. Back returns to your filtered list and selection.
+
+Overview slides in slightly from the right over 150 ms. Reduced motion, direct links, Back and Forward skip the animation.
 
 Choose **Copy name** to copy a Box name without opening the Box.
 Each successful copy keeps the check mark visible for 1.3 seconds, even when you copy the same name again.
@@ -32,7 +43,7 @@ Closing the view cancels its pending reset.
 
 Copy the URL to share your view with a teammate in the same organization.
 The link includes the search text, statuses, sort, page, page size and layout.
-It opens the overview without starting a shell.
+It restores the selected Box without starting a shell.
 
 The initial desktop selection stays local until you choose a Box or change the list.
 The `box` parameter identifies the shared selection.
@@ -50,7 +61,7 @@ An offline retry keeps the selection until the request finishes.
 While results are pending or a request has failed, the list and panel actions stay disabled, including **Delete** in an open confirmation dialog.
 
 An open actions menu and the current terminal stay open during a refresh.
-You can still switch panel tabs, copy the Box ID, open the full page or close the panel.
+You can still copy the Box ID, open the full page, close the terminal or close the panel.
 
 After a refresh, keyboard focus returns to the same list or panel control if it’s still available.
 For example, **Next Box** and **Stop** regain focus only if the panel still shows the same Box and the button is enabled.
@@ -63,11 +74,13 @@ A missing UUID still shows any Boxes whose names start with the search text.
 | --- | --- |
 | Name, status and last event | Sort across all matching pages |
 | Allocated CPU and memory | Sort when all matches fit on one page |
-| Usage | Both views show the last hour of CPU and memory utilization for a running Box when both measurements are available |
-| Allocated resources | CPU, memory and disk remain visible even when measurements are missing |
-| Audit | Recent events and full history for members with audit access |
+| Usage | Overview shows the last hour of CPU and memory utilization for a running Box when both measurements are available |
+| Allocated resources | Overview shows provisioned CPU, memory and disk even when measurements are missing |
+| Audit | The full Box page shows event history to members with audit access |
 
-Leaving the terminal closes its shell session. Use **Maximize terminal** for more space in the same session.
+Switching Boxes also ends the shell session.
+
+Use **Maximize terminal** for more space in the same session.
 Use the terminal link’s browser menu to open a dedicated terminal in a separate tab.
 
 A fresh organization count of zero opens Quickstart.
@@ -80,8 +93,8 @@ Compare the [missing focus ring](review-assets/inspector-focus/before.png) with 
 
 ### Reading Box metrics
 
-Select **Metrics** in the details panel to inspect one chart. Choose **View full metrics** to compare CPU, Memory, Network and Disk at the same time.
-On short screens, scroll the page to reach each chart. When only one metric has readings, the panel shows its name and skips the chart selector.
+Choose **Open full page → Metrics** to compare CPU, Memory, Network and Disk.
+Each chart appears when it has readings. On short screens, scroll the page to reach each chart.
 
 The default range covers the last hour. Select a range from **15m** to **7d**, or choose **Refresh metrics** to advance it immediately.
 
@@ -91,9 +104,10 @@ The default range covers the last hour. Select a range from **15m** to **7d**, o
 | Memory and Disk | Switch each chart between **%** and **GiB** independently. In GiB, the dashed line shows the memory limit or total disk space. |
 | Network | The solid line shows downloads to the Box. The dashed line shows uploads from the Box. |
 
-When only peaks are available for a resource, both views show **CPU peak** in percent or **Memory peak** in GiB.
-The headline is the highest peak in the selected range. Hover to read each sample. A dot marks an isolated peak, and gaps stay open.
-If the response contains only capacity limits, both views show **No metrics available**.
+When only peaks are available for a resource, the page shows **CPU peak** in percent or **Memory peak** in GiB.
+The headline is the highest peak in the selected range. Hover to read each sample.
+
+A dot marks an isolated peak, and gaps stay open. If the response contains only capacity limits, the page shows **No metrics available**.
 
 See [Box metric history](../infra/docs/clickhouse.md#box-metric-history-contract) for sampling intervals, aggregation and gaps.
 
@@ -149,7 +163,7 @@ Playwright intercepts configuration and identity provider traffic to verify the 
 Vite builds the mock Console in `apps/dist/dashboard-quality`. The mock worker starts before the first API request.
 
 Playwright checks both themes at 375px and 1280px. It tests search, empty results, recovery, layout switching, status filters, reload, Back and automated accessibility.
-It also checks Box selection, audit history, terminal sizing and returning to the list.
+It checks that selecting Boxes skips detail requests and tests terminal sizing, attached secrets, volume access, metrics and audit history.
 
 The [inspector focus checks](scripts/tests/box-focus.mjs) delay mock replies while the dashboard polls normally.
 They track the original **Start** button because a poll can replace it before Playwright checks whether it disappeared.
@@ -696,15 +710,15 @@ A real CLI, SSH server or cloud handshake requires separate verification.
 
 ## Box overview and terminal
 
-Each Box has three pages, linked by **Overview**, **Terminal** and **Audit**. The existing
-`/dashboard/boxes/:boxId` URL opens Overview; `/terminal` opens the dedicated
-shell page; `/audit` lists the Box's events, described in [Audit](#audit).
-The current destination is marked for assistive technology.
+Open **Overview** at `/dashboard/boxes/:boxId`. Use **Terminal** (`/terminal`) for a shell,
+[**Metrics**](#reading-box-metrics) (`/metrics`) for charts and [**Audit**](#audit) (`/audit`) for Box events.
+Each page keeps the shared identity, lifecycle actions, SSH controls and navigation.
 
-Both routes keep the shared identity, lifecycle actions, SSH controls and navigation stable.
-Overview shows provisioned CPU, memory and disk capacity. Terminal skips the Overview catalog requests.
+Usage tooltips and Box audit events show English dates and times in your local time zone.
+The organization-wide Audit page uses your browser’s language.
 
-The Volumes table lists each mount by name or ID and path. Long values wrap inside their fields.
+The Volumes table shows the source volume and subdirectory, the mount path inside the Box and its access mode.
+For example, `customer-data/acme` mounted at `/data` with **Read-only** access lets the Box read that subdirectory.
 Select **All volumes** in the heading to open the organization’s volume list.
 
 Terminal uses the available content height. Its toolbar includes the themed text-size
@@ -858,7 +872,17 @@ refetch this list.
 
 ## Billing plans
 
-Billing separates account status in Overview from the grouped Plans comparison.
+Billing names the selected organization above its four tabs. Overview puts the
+current plan, remaining quota and wallet balance together. If a plan includes
+$100 and usage consumes $25, the owner sees $75 remaining and a meter filled
+to 25%. **View wallet** opens funding controls. **View plans** opens the public
+comparison, which members can also use.
+
+Overview waits for the subscription and wallet before identifying the funding
+source. An unlimited allowance reads **Unlimited**. With no subscription,
+owners see either a credit grant or pay-as-you-go usage. Overview and Wallet
+both show how much of a grant has been used and how much remains.
+
 See [subscription plans](docs/subscription-cards/README.md) for source facts,
 frontend presentation, catalogue-price checks and the local mock preview.
 
@@ -969,6 +993,11 @@ palette duplicating those controls.
 
 ## Wallet history
 
+Owners can choose a preset or enter a custom amount under **Add funds**.
+Tabbing through the custom field keeps the preset selected until you edit the
+amount. **Auto-reload** separates the balance that triggers a reload from
+the target balance. On narrow screens, funding appears above saved cards.
+
 Invoices and credit activity use separate, paginated tabs.
 Tab into either history and use the arrow keys to scroll through its rows and columns.
 On narrow screens the history scrolls within the page, keeping the payment controls in view.
@@ -983,7 +1012,7 @@ hold, next to **Add payment method**.
 
 ### Managing saved cards
 
-The Wallet's Payment Method panel lists every saved card. The default card is
+The **Payment methods** panel lists every saved card. The default card is
 listed first with a **Default** badge and has no actions; the other cards keep
 the API's order. Each other card has a `⋯` menu with **Set as default** and
 **Remove**; removal asks for confirmation first. The last row of the panel holds
@@ -1018,7 +1047,7 @@ in first, and the sign-in return path keeps the query.
 Wallet submits a reward claim when the signed-in user has a verified email and
 owns their only organization. An owner with multiple organizations can switch
 organizations from Wallet and confirm the claim there. The link keeps its coupon
-code across the switch. If Wallet cannot verify membership, use **Retry verification**.
+code across the switch. If Billing cannot verify membership, select **Retry**.
 Codes entered under **Have a coupon code?** redeem independently.
 
 When Commerce accepts the claim, Wallet clears `code` from the URL and prompts
@@ -1512,16 +1541,23 @@ tab, or a URL with another `preview` value, to switch fixtures.
 
 ## Billing usage and cost
 
-Billing → Usage shows a **Usage & Cost** card under This Cycle, for organization
-owners only. It reads pure resource usage from `GET /organizations/:id/usage/boxes`
+Owners see **Settled cost** on Overview and Usage. Opening Overview requests
+the daily series for the last 30 days. Focus the chart and use the left and
+right arrow keys to inspect a day. **List** requests the last 24 hours and
+shows each hour's quota and wallet amounts. The total follows the selected
+window. Switching organizations clears the previous organization's figures
+while the next request loads.
+
+The owner’s **Usage & Cost** card labels per-Box costs as estimates at list price.
+It reads resource usage from `GET /organizations/:id/usage/boxes`
 (capped at 92 days, paginated and ordered by CPU usage descending) and estimates
 list-price costs client-side using Commerce's published `GET /usage-prices` rates.
 If list prices are unavailable, the card still renders archived resource hours and
 Box totals.
 
 Usage appears once a period is archived: a running Box shows up after it stops
-or its period rolls over at 24 hours. The cost is at list price per Box and can
-differ by a few cents from Cost Over Time, which charts what Commerce settled.
+or its period rolls over at 24 hours. List-price estimates can differ from
+the amount Commerce settled for the same period.
 In mock mode, `src/mocks/usage-handlers.ts` serves the endpoint.
 
 In the local mock preview, use `?preview=balance-subscription` for subscription-only,
@@ -1630,7 +1666,7 @@ The browser remembers your desktop choice across reloads when local storage is a
 The toggle stays in place while the sidebar, top bar and page move together over 190 ms.
 Select it again during the transition to reverse direction. With reduced motion enabled the layout changes immediately.
 
-When the Boxes panel is open, available space determines which columns fit.
+When the Box terminal is open beside the list, available space determines which columns fit.
 The CPU, Memory and Image columns share the sidebar transition as they enter or leave the table.
 
 Below 1024px, **Show sidebar** opens a left drawer over the page.
@@ -2338,6 +2374,17 @@ For local authentication transition review, the mock target accepts
 `/logout?authPreview=slow` or `/logout?switch=1&authPreview=slow` to delay
 mock navigation by 2.5 seconds. Account switching still reports that the real
 sign-in service is required; these fixtures do not simulate an identity provider.
+
+### Attached secrets
+
+Choose **Open full page → Overview → Attached secrets** to inspect the secrets configured for a running or stopped Box.
+Members with `read:secrets` can see each name, allowed hosts and header names.
+Copy the guest variable name, such as `BOXLITE_SECRET_OPENAI`, to reference its placeholder in the Box.
+
+Credentials and header templates stay hidden. The host list describes routing rules and cannot confirm network connectivity.
+
+An empty list means the Box has no configured secrets. If the request fails, choose **Retry**.
+Manage saved secrets under [Secrets](#organization-secrets).
 
 ### Box startup settings
 

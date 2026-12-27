@@ -202,6 +202,22 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     })
   })
 
+  it('recovers an assigned IPv6 checkpoint import without claiming another while offline', async () => {
+    const payload = JSON.stringify({ outbound: { mode: 'enabled', allow_net: [], deny_net: ['[2001:db8::1]:443'] } })
+    const active = await insertJob(JobStatus.IN_PROGRESS, payload, undefined, JobType.IMPORT_CHECKPOINT)
+    const pending = await insertJob(JobStatus.PENDING, payload, undefined, JobType.IMPORT_CHECKPOINT)
+    const caps = ['extended-outbound']
+    const page = await service.findJobsForRunner(runnerId, JobStatus.IN_PROGRESS, 1, 1, undefined, caps)
+    expect(page.items.map((job) => job.id)).toEqual([active.id])
+    expect(await service.findJobsForRunner(runnerId, JobStatus.IN_PROGRESS, 1, 1, undefined, [])).toMatchObject({
+      total: 0,
+    })
+    const ordinary = await insertJob(JobStatus.PENDING)
+    const polled = await service.pollJobs(runnerId, 2, 1, undefined, caps)
+    expect(polled.map((job) => job.id)).toEqual([ordinary.id])
+    expect(await repository.findOneByOrFail({ id: pending.id })).toMatchObject({ status: JobStatus.PENDING })
+  })
+
   it('filters recovery by live capabilities before counting or paging', async () => {
     const native = JSON.stringify({ outbound: { deny_net: ['[2001:db8::1]:443'] } })
     const mapped = JSON.stringify({ outbound: { allow_net: ['::ffff:192.0.2.1'] } })

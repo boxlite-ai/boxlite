@@ -414,7 +414,7 @@ export function SubscriptionCancellationAction({
     >
       {!compact && (
         <p className="text-body text-muted-foreground">
-          {trial ? 'Trial ends' : 'Renews'} {ends}. Manage automatic renewal here.
+          {trial ? 'Trial ends' : 'Renews'} {ends}
         </p>
       )}
       <Button variant="quiet" className={compact ? 'h-auto min-h-7 px-0' : undefined} onClick={() => start(plan)}>
