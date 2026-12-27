@@ -66,12 +66,52 @@ def staged(message):
     scan("git", "--staged")
 
 
+def is_commit_id(value):
+    return isinstance(value, str) and value != "0" * 40 and re.fullmatch("[0-9a-f]{40}", value) is not None
+
+
+def inner_merges(base, head):
+    """Identify temporary first parents of a GitHub stack's checked-out merge."""
+    path = os.getenv("GITHUB_EVENT_PATH")
+    if not path:
+        return set()
+    pr = json.loads(Path(path).read_bytes())["pull_request"]
+    stack = pr.get("stack")
+    if not stack or stack["position"] == 1:
+        return set()
+    position, size = stack["position"], stack["size"]
+    root, tip = stack["base"]["sha"], pr["head"]["sha"]
+    if (type(position) is not int or type(size) is not int or not 2 <= position <= size
+            or type(pr["number"]) is not int
+            or os.environ["GITHUB_REF"] != f"refs/pull/{pr['number']}/merge"
+            or f"refs/heads/{stack['base']['ref']}" != BRANCH or pr["base"]["sha"] != base
+            or not is_commit_id(root) or not is_commit_id(tip) or tip == base):
+        return set()
+
+    # Follow first parents from the checkout, excluding every commit reachable
+    # from a real branch. A contributor can create a merge with the same parents.
+    rows = git("rev-list", "--first-parent", "--parents", f"--max-count={position}",
+               head, "--not", root, base, tip).decode().splitlines()
+    chain = [row.split() for row in rows]
+    if len(chain) != position or any(len(row) != 3 for row in chain):
+        return set()
+    merges, first_parents, tips = zip(*chain)
+    if merges[0] != head or tips[:2] != (tip, base) or first_parents != merges[1:] + (root,):
+        return set()
+    # Below the immediate base, each proposed tip must be in the next one's history.
+    for upper, lower in zip(tips[1:], tips[2:]):
+        if git("merge-base", upper, lower).decode().strip() != lower:
+            return set()
+    return set(merges[1:])
+
+
 def history(base, head, *, pr_merge=None):
-    if not all(re.fullmatch("[0-9a-f]{40}", x) and x != "0" * 40 for x in (base, head)):
+    if not all(is_commit_id(x) for x in (base, head)):
         raise ValueError("invalid commit range")
     # GitHub may refresh the merge ref after the event's base SHA was recorded.
     # Validate the base side of the merge, but scan from the original base.
     git("merge-base", "--is-ancestor", base, head + "^1" if head == pr_merge else head)
+    inner = inner_merges(base, head) if head == pr_merge else set()
     revs = base + ".." + head
     messages = []
     for commit in git("rev-list", revs).splitlines():
@@ -79,8 +119,9 @@ def history(base, head, *, pr_merge=None):
         parent_ids, author, committer, message = fields.split(b"\0", 3)
         parents = parent_ids.split()
         # GitHub chooses the author on refs/pull/<number>/merge.
-        synthetic = (commit.decode() == head == pr_merge and
-                     len(parents) == 2 and parents[1] != base.encode())
+        current = commit.decode()
+        synthetic = current in inner or (
+            current == head == pr_merge and len(parents) == 2 and parents[1] != base.encode())
         metadata(author, committer, message, synthetic_merge=synthetic)
         inspect(git("show", "-s", "--format=%an%n%cn", commit))
         messages.append(message)

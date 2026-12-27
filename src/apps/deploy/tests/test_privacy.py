@@ -1,5 +1,6 @@
 """Exercise the CI privacy check against real Git commit objects."""
 import contextlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -39,6 +40,90 @@ class PullRequestPrivacy(TestCase):
         privacy.git("update-ref", "HEAD", head)
         with patch.dict(os.environ, {"GITHUB_SHA": head, **env}):
             privacy.main(["ci"])
+
+    def stack_event(self, base, tip, position=2):
+        return {"pull_request": {
+            "number": 42, "base": {"sha": base}, "head": {"sha": tip},
+            "stack": {"position": position, "size": position,
+                      "base": {"ref": "milion-boxes", "sha": self.base}},
+        }}
+
+    def check_stack(self, head, event, **env):
+        Path("event.json").write_text(json.dumps(event))
+        base = event["pull_request"]["base"]["sha"]
+        self.check(head, GITHUB_EVENT_PATH="event.json", **{"CP_BASE_SHA": base, **env})
+
+    def test_stack_scans_both_merges_and_the_original_range(self):
+        tip = self.commit(self.tip, message="Upper change")
+        outer = self.commit(self.merge, tip, author=PERSON, message="Upper merge")
+        self.check_stack(outer, self.stack_event(self.tip, tip))
+        messages = self.scan.call_args_list[0].kwargs["data"]
+        for message in (b"Synthetic merge", b"Upper merge", b"Upper change"):
+            self.assertIn(message, messages)
+        self.scan.assert_called_with("git", "--log-opts=-m --full-history " + self.tip + ".." + outer)
+
+    def test_deeper_stack_checks_the_lower_branches(self):
+        middle = self.commit(self.tip, message="Middle change")
+        tip = self.commit(middle)
+        event = self.stack_event(middle, tip, position=3)
+        second = self.commit(self.merge, middle, author=PERSON)
+        self.check_stack(self.commit(second, tip, author=PERSON), event)
+        unrelated = self.commit(self.base, message="Unrelated change")
+        other = self.commit(self.base, unrelated, author=PERSON)
+        with self.assertRaisesRegex(ValueError, "noreply"):
+            self.check_stack(self.commit(self.commit(other, middle), tip), event)
+
+    def test_inner_author_requires_the_matching_event_and_parent_chain(self):
+        tip = self.commit(self.tip)
+        outer = self.commit(self.merge, tip)
+        event = self.stack_event(self.tip, tip)
+        self.check_stack(outer, event)
+        for env in (dict(GITHUB_EVENT_NAME="push"), dict(GITHUB_EVENT_NAME="workflow_dispatch"),
+                    dict(GITHUB_REF="refs/pull/43/merge"), dict(GITHUB_SHA=self.merge),
+                    dict(CP_BASE_SHA=self.base)):
+            with self.subTest(env=env), self.assertRaisesRegex(ValueError, "noreply"):
+                self.check_stack(outer, event, **env)
+        with self.assertRaisesRegex(ValueError, "noreply"):
+            self.check(outer, CP_BASE_SHA=self.tip)
+        pr = event["pull_request"]
+        stack = pr["stack"]
+        for change in ({"stack": None}, {"base": {"sha": self.base}}, {"head": {"sha": self.merge}},
+                       {"head": {"sha": "--all"}}, {"stack": dict(stack, position=1)},
+                       {"stack": dict(stack, position="2")}, {"stack": dict(stack, size=1)},
+                       {"stack": dict(stack, position=3, size=3)},
+                       {"stack": dict(stack, base=dict(stack["base"], ref="other"))},
+                       {"stack": dict(stack, base=dict(stack["base"], sha=self.tip))}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "noreply"):
+                self.check_stack(outer, {"pull_request": {**pr, **change}})
+        side = self.commit(self.tip, message="Other branch")
+        for inner in (self.commit(self.base, side, author=PERSON),
+                      self.commit(self.base, self.tip, side, author=PERSON)):
+            with self.subTest(inner=inner), self.assertRaisesRegex(ValueError, "noreply"):
+                self.check_stack(self.commit(inner, tip), event)
+
+    def test_contributor_merges_never_get_the_inner_author_exception(self):
+        tip = self.commit(self.tip)
+        self.check_stack(self.commit(self.merge, tip), self.stack_event(self.tip, tip))
+        side = self.commit(self.tip, message="Side branch")
+        private = self.commit(self.tip, side, author=PERSON, message="Synthetic merge")
+        for proposed in (private, self.commit(self.tip, self.merge), self.commit(self.tip, author=PERSON)):
+            with self.subTest(proposed=proposed), self.assertRaisesRegex(ValueError, "noreply"):
+                self.check_stack(self.commit(self.merge, proposed), self.stack_event(self.tip, proposed))
+
+    def test_inner_merge_still_checks_committer_message_and_content(self):
+        tip = self.commit(self.tip)
+        event = self.stack_event(self.tip, tip)
+        self.check_stack(self.commit(self.merge, tip), event)
+        for fields in (dict(committer=PERSON), dict(message="Co-authored-by: <" + PERSON + ">")):
+            inner = self.commit(self.base, self.tip, author=PERSON, **fields)
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "noreply"):
+                self.check_stack(self.commit(inner, tip), event)
+        Path("result").write_text("restricted\n")
+        privacy.git("add", "result")
+        inner = self.commit(self.base, self.tip, author=PERSON)
+        privacy.git("read-tree", self.base)
+        with self.assertRaisesRegex(ValueError, "private project or account"):
+            self.check_stack(self.commit(inner, tip), event)
 
     def test_merge_author_exemption_keeps_message_and_full_history_scans(self):
         self.check(self.merge)
