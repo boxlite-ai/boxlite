@@ -19,14 +19,38 @@ The existing API client drift workflow continues to check external schemas.
 
 ## Commit privacy
 
-For `milion-boxes` pull requests, GitHub creates a temporary merge commit
-on `refs/pull/<number>/merge`. Only its author email is exempt from the
-GitHub noreply rule. The checkout must match the event SHA and have exactly
-two parents. The first parent must equal or descend from the event's base
-commit. If the base branch advanced, the scan still starts at the original
-base so it covers the intervening commits. The committer, message, merged
-changes and all contributor commits still undergo the usual checks. Pushes
-and manual checks require noreply addresses even on merge commits.
+For `milion-boxes` pull requests, GitHub chooses the author of each temporary
+merge. Only that author email is exempt from the GitHub noreply rule.
+
+The checkout must match the event SHA on `refs/pull/<number>/merge` and
+have two parents. Its first parent must equal or descend from the event's
+immediate base. The scan starts at that original base even if the branch advances.
+
+In a [native stack](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/optimizing-ci-for-stacked-pull-requests),
+an upper checkout can include lower temporary merges. For example, at
+position two the scan runs from the lower PR tip L through the checkout M2.
+
+```text
+M2 ── second parent ──▶ U  upper PR tip
+ │ first parent
+ ▼
+M1 ── second parent ──▶ L  immediate PR base
+ │ first parent
+ ▼
+ B                         stack base
+```
+
+The check reads the PR number, tips and stack position from `GITHUB_EVENT_PATH`.
+It requires a chain of exactly that many two-parent merges ending at B.
+M2 and M1 must have U and L as their respective second parents.
+
+Each deeper tip must be an ancestor of the tip above it. Commits reachable
+from U, L or B cannot qualify as temporary parents. Missing or inconsistent
+evidence grants no inner exception.
+
+Committers, names, messages, patches and secrets stay in scope on every
+merge. Pushes and manual runs require noreply addresses throughout.
+Run `make cp-release-test` to exercise these checks with local Git histories.
 
 ## Next-pool tests
 
