@@ -44,6 +44,8 @@ vi.mock('react-router-dom', () => ({
   generatePath: (path: string, params: Record<string, string>) =>
     path.replace(/:(\w+)/g, (_match, key: string) => params[key] ?? ''),
   useNavigate: () => mocks.navigate,
+  useLocation: () => ({ state: null }),
+  useNavigationType: () => 'POP',
   useParams: () => ({ boxId: 'box-1' }),
   useSearchParams: () => [new URLSearchParams(), mocks.setSearchParams],
 }))
@@ -453,24 +455,22 @@ describe('BoxDetails overview', () => {
     mocks.box = {
       ...(makeRunningBox() as object),
       volumes: [
-        { volumeId: 'vol-a1b2c3d4', mountPath: '/models' },
+        { volumeId: 'vol-a1b2c3d4', mountPath: '/models', readOnly: true },
         { volumeId: 'vol-deleted', mountPath: '/data', subpath: 'acme' },
       ],
     }
 
     await renderBoxDetails()
 
-    const text = document.body.textContent ?? ''
     const links = document.querySelectorAll('[aria-label="Box volumes"] a[href="/dashboard/volumes"]')
     expect(links).toHaveLength(1)
     expect(links[0].textContent).toBe('All volumes')
-    expect(text).toContain('subtitle-models')
-    expect(text).toContain('/models')
-    // Unresolvable handle degrades to the handle itself, not a blank label.
-    expect(text).toContain('vol-deleted')
-    expect(text).toContain('/data (acme)')
-    const headers = [...document.querySelectorAll('table th')].map((header) => header.textContent)
-    expect(headers).toEqual(['Volume', 'Mount path'])
+    const rows = [...document.querySelectorAll('[aria-label="Box volumes"] tr')]
+    expect(rows.map((row) => [...row.children].map((cell) => cell.textContent))).toEqual([
+      ['Volume', 'Mount path', 'Access'],
+      ['subtitle-models', '/models', 'Read-only'],
+      ['vol-deleted/acme', '/data', 'Read/write'],
+    ])
   })
   // A box stores the reference it was created with. Once a start has put that
   // image in the catalog, the reference is how a reader gets to its versions.

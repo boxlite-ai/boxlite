@@ -47,7 +47,6 @@
 .box-layout-switch,
 .box-panel-bar,
 .box-id,
-.box-detail-tabs,
 .box-actions,
 .box-identity {
   display: flex;
@@ -444,8 +443,8 @@
 
 /* With the inspector open, the sidebar can move the table across the 635px
    capacity or 799px image breakpoint. Interpolate only while it is moving.
-   The thresholds include the inspector (39%, capped at 450px) and sidebar. */
-@media (1041px <= width <= 1467px) and (prefers-reduced-motion: no-preference) {
+   Include the 360px panel or 450px terminal and the 218px sidebar. */
+@media (1024px <= width <= 1467px) and (prefers-reduced-motion: no-preference) {
   @container not style(--sidebar-progress: 1) {
     @container not style(--sidebar-progress: 0) {
       .box-split:has(> .box-inspector) .boxes-table {
@@ -456,6 +455,26 @@
         --capacity-label: clamp(0, 4 * var(--capacity) - 2.8, 1);
         /* Space left after Status, CPU, Memory, Last event and the actions. */
         --box-column: calc(100cqw - 272px - 175px * var(--capacity));
+      }
+      @media (max-width: 1040px) {
+        .box-split:has(> .box-inspector[data-terminal]) .boxes-table {
+          --capacity: 0;
+        }
+      }
+      @media (min-width: 1160px) {
+        .box-split:has(> .box-inspector:not([data-terminal])) .boxes-table {
+          --image-column: calc(1 - var(--sidebar-progress));
+        }
+      }
+      @media (min-width: 1214px) {
+        .box-split:has(> .box-inspector:not([data-terminal])) .boxes-table {
+          --capacity: 1;
+        }
+      }
+      @media (min-width: 1378px) {
+        .box-split:has(> .box-inspector:not([data-terminal])) .boxes-table {
+          --image-column: 1;
+        }
       }
       @media (min-width: 1250px) {
         .box-split:has(> .box-inspector) .boxes-table {
@@ -514,10 +533,13 @@
 .box-inspector {
   flex: none;
   min-width: 0;
-  width: clamp(335px, 39%, 450px);
+  width: clamp(335px, 39%, 360px);
   border-left: 1px solid var(--line);
   background: var(--paper);
   box-shadow: -5px 0 18px hsl(var(--foreground) / 0.035);
+}
+.box-inspector[data-terminal] {
+  width: clamp(335px, 39%, 450px);
 }
 .box-panel-bar {
   position: sticky;
@@ -582,23 +604,6 @@
   font-size: 12px;
   line-height: 1.55;
 }
-.box-detail-tabs {
-  gap: 19px;
-  border-bottom: 1px solid var(--line);
-  margin-bottom: 17px;
-}
-.box-detail-tabs button {
-  color: var(--quiet);
-  font-weight: 650;
-  font-size: 12.5px;
-  height: 38px;
-  border-bottom: 2px solid transparent;
-}
-.box-detail-tabs button[aria-pressed='true'] {
-  color: var(--ocean);
-  border-color: var(--ocean);
-  font-weight: 750;
-}
 @container boxes-page (max-width:664px) {
   .box-entry-labels {
     display: flex;
@@ -626,7 +631,8 @@
   .box-split:has(.box-inspector) .box-collection {
     display: none;
   }
-  .box-inspector {
+  .box-inspector,
+  .box-inspector[data-terminal] {
     width: 100%;
     border: none;
     box-shadow: none;

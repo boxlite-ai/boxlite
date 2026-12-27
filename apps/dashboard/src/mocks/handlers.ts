@@ -18,6 +18,7 @@ import { ciHandlers } from './ci-handlers'
 import { resourceStateHandlers } from './resource-state-handlers'
 import { cloudAppHandlers } from './cloud-app-handlers'
 import { usageHandlers } from './usage-handlers'
+import type { BoxSecretBinding, SecretMetadata } from '@/api/secret-types'
 import {
   OrganizationEmail,
   OrganizationPlan,
@@ -67,6 +68,11 @@ const API_URL = import.meta.env.VITE_API_URL
 const startupByBox = new Map<string, Pick<Box, 'entrypoint' | 'cmd' | 'exitCode'>>([
   ['mock-box-running', { entrypoint: ['python'], cmd: ['server.py', '--port', '3000'] }],
   ['mock-box-stopped', { entrypoint: [], cmd: [], exitCode: 0 }],
+])
+const secretsByOrg = new Map<string, SecretMetadata[]>()
+const bindingsByBox = new Map<string, BoxSecretBinding[]>([
+  ['mock-box-running', [{ name: 'openai', hosts: ['api.openai.com'], headerNames: ['Authorization'] }]],
+  ['mock-box-stopped', [{ name: 'github', hosts: ['api.github.com'], headerNames: ['Authorization'] }]],
 ])
 // Keep the selected billing fixture through client-side navigation and refreshes in this tab;
 // open a URL with another `?preview=` value to switch fixtures.
@@ -171,7 +177,7 @@ function planCatalogHandlers(catalog: () => Plan[]) {
 }
 
 export const handlers = [
-  ...secretHandlers(),
+  ...secretHandlers(secretsByOrg),
   ...agentHandlers,
   ...subscriptionCancellationHandlers(API_URL, BILLING_API_URL),
   ...auditHandlers(API_URL),
@@ -236,6 +242,14 @@ export const handlers = [
   ),
   // Latest-main Members also loads outgoing invitations; keep desktop preview offline.
   http.get(`${API_URL}/organizations/:organizationId/invitations`, () => HttpResponse.json([])),
+  http.get(`${API_URL}/box/:boxId/secret-bindings`, ({ params, request }) => {
+    const headers = { 'Cache-Control': 'private, no-store' }
+    const org = request.headers.get('X-BoxLite-Organization-ID')
+    const box = MOCK_BOXES.find((item) => item.id === params.boxId) ?? quickstartHandoffDemoBox()
+    if (!box || box.id !== params.boxId || box.organizationId !== org)
+      return new HttpResponse(null, { status: 404, headers })
+    return HttpResponse.json(bindingsByBox.get(box.id) ?? [], { headers })
+  }),
   http.get(`${API_URL}/box/:boxId/metrics/history`, ({ request }) => {
     const params = new URL(request.url).searchParams
     const start = Number(params.get('from'))
@@ -299,16 +313,25 @@ export const handlers = [
       memory_mib?: number
       entrypoint?: string[]
       cmd?: string[]
+      secrets?: { secret: string }[]
     }
     if (body.checkpoint_id !== undefined) {
       if (!body.checkpoint_id || Object.keys(body).some((key) => key !== 'checkpoint_id' && key !== 'name'))
         return HttpResponse.json({ message: 'Expected a checkpoint selector and optional name' }, { status: 400 })
       return createMockCheckpointBox(String(params.organizationId), body.checkpoint_id, body.name)
     }
+    const organizationId = String(params.organizationId)
+    const bindings: BoxSecretBinding[] = []
+    for (const { secret } of body.secrets ?? []) {
+      const record = secretsByOrg.get(organizationId)?.find(({ name }) => name === secret)
+      if (!record) return HttpResponse.json({ message: 'Secret not found' }, { status: 404 })
+      bindings.push({ name: record.name, hosts: record.hosts, headerNames: Object.keys(record.headers) })
+    }
     const image = body.image || 'ghcr.io/boxlite-ai/boxlite-agent-base:mock'
     const id = `mock-box-${Math.abs(Date.now() % 100000000)}`
     const box = buildBox({
       id,
+      organizationId,
       name: body.name || `box-${id.slice(-5)}`,
       state: BoxState.CREATING,
       image,
@@ -317,6 +340,7 @@ export const handlers = [
       progress: { phase: BoxProgressPhase.PREPARING_IMAGE, retryAfterMs: 5000 },
     })
     startupByBox.set(id, { entrypoint: body.entrypoint ?? [], cmd: body.cmd ?? [] })
+    bindingsByBox.set(id, bindings)
     MOCK_BOXES.unshift(box)
     MOCK_PAGINATED_BOXES.items = MOCK_BOXES
     MOCK_PAGINATED_BOXES.total = MOCK_BOXES.length

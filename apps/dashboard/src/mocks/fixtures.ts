@@ -180,7 +180,7 @@ export const MOCK_BOXES: Box[] = [
     createdAt: hoursAgo(2),
     volumes: [
       { volumeId: 'subtitle-models', mountPath: '/models' },
-      { volumeId: 'customer-data', mountPath: '/data', subpath: 'acme' },
+      { volumeId: 'customer-data', mountPath: '/data', subpath: 'acme', readOnly: true },
     ],
   } as Partial<Box> & Pick<Box, 'id' | 'name' | 'state'>),
   buildBox({

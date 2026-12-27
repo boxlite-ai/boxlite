@@ -12,6 +12,8 @@ empty `VITE_BASE_API_URL` uses the current origin's `/api` prefix.
 Boxes opens in List view with the first Box selected at widths of 665px or more.
 On phones, select a Box to fill the workspace and close it to return to the same results.
 
+The panel shows identity, status, any failure reason and available actions. Browsing Boxes skips metrics, audit and secret requests.
+
 | Goal | Action |
 | --- | --- |
 | Find a Box | Press `/` and enter a name prefix or an exact UUID |
@@ -20,11 +22,16 @@ On phones, select a Box to fill the workspace and close it to return to the same
 | Recover from zero matches | Choose **Clear filter** to clear both search and statuses |
 | Inspect another Box | Select a row or card, or use the arrows in the panel to move through the current page |
 | Return to the list | Close details, press Escape outside the terminal or select the same row again |
-| Open the full page | Choose **Open full page** in the panel header or follow the Box name for [startup settings](#box-startup-settings), lifecycle, activity, SSH, network settings and mounted volumes |
+| Open the full page | Choose **Open full page** in the panel header or follow the Box name for [startup settings](#box-startup-settings), lifecycle, activity, SSH, network settings, [attached secrets](#attached-secrets) and mounted volumes |
 | Work in a running Box | Choose **Terminal** in the panel or use the shortcut in the list |
 | Resume work | Choose **Start** or **Recover** when available |
 | Stop, checkpoint or delete a Box | Open its actions menu |
 | Get setup help | Choose **Quickstart** beside the Boxes heading or in the profile menu |
+
+Choose **Open full page** or the name in the panel to open Overview in the same workspace.
+The heading receives focus unless you have moved it elsewhere. Back returns to your filtered list and selection.
+
+Overview slides in slightly from the right over 150 ms. Reduced motion, direct links, Back and Forward skip the animation.
 
 Choose **Copy name** to copy a Box name without opening the Box.
 Each successful copy keeps the check mark visible for 1.3 seconds, even when you copy the same name again.
@@ -32,7 +39,7 @@ Closing the view cancels its pending reset.
 
 Copy the URL to share your view with a teammate in the same organization.
 The link includes the search text, statuses, sort, page, page size and layout.
-It opens the overview without starting a shell.
+It restores the selected Box without starting a shell.
 
 The initial desktop selection stays local until you choose a Box or change the list.
 The `box` parameter identifies the shared selection.
@@ -50,7 +57,7 @@ An offline retry keeps the selection until the request finishes.
 While results are pending or a request has failed, the list and panel actions stay disabled, including **Delete** in an open confirmation dialog.
 
 An open actions menu and the current terminal stay open during a refresh.
-You can still switch panel tabs, copy the Box ID, open the full page or close the panel.
+You can still copy the Box ID, open the full page, close the terminal or close the panel.
 
 After a refresh, keyboard focus returns to the same list or panel control if it’s still available.
 For example, **Next Box** and **Stop** regain focus only if the panel still shows the same Box and the button is enabled.
@@ -63,11 +70,13 @@ A missing UUID still shows any Boxes whose names start with the search text.
 | --- | --- |
 | Name, status and last event | Sort across all matching pages |
 | Allocated CPU and memory | Sort when all matches fit on one page |
-| Usage | Both views show the last hour of CPU and memory utilization for a running Box when both measurements are available |
-| Allocated resources | CPU, memory and disk remain visible even when measurements are missing |
-| Audit | Recent events and full history for members with audit access |
+| Usage | Overview shows the last hour of CPU and memory utilization for a running Box when both measurements are available |
+| Allocated resources | Overview shows provisioned CPU, memory and disk even when measurements are missing |
+| Audit | The full Box page shows event history to members with audit access |
 
-Leaving the terminal closes its shell session. Use **Maximize terminal** for more space in the same session.
+Choose **Close terminal** to end the shell and keep the selection. Switching Boxes also ends the session.
+
+Use **Maximize terminal** for more space in the same session.
 Use the terminal link’s browser menu to open a dedicated terminal in a separate tab.
 
 A fresh organization count of zero opens Quickstart.
@@ -80,8 +89,8 @@ Compare the [missing focus ring](review-assets/inspector-focus/before.png) with 
 
 ### Reading Box metrics
 
-Select **Metrics** in the details panel to inspect one chart. Choose **View full metrics** to compare CPU, Memory, Network and Disk at the same time.
-On short screens, scroll the page to reach each chart. When only one metric has readings, the panel shows its name and skips the chart selector.
+Choose **Open full page → Metrics** to compare CPU, Memory, Network and Disk.
+Each chart appears when it has readings. On short screens, scroll the page to reach each chart.
 
 The default range covers the last hour. Select a range from **15m** to **7d**, or choose **Refresh metrics** to advance it immediately.
 
@@ -91,9 +100,10 @@ The default range covers the last hour. Select a range from **15m** to **7d**, o
 | Memory and Disk | Switch each chart between **%** and **GiB** independently. In GiB, the dashed line shows the memory limit or total disk space. |
 | Network | The solid line shows downloads to the Box. The dashed line shows uploads from the Box. |
 
-When only peaks are available for a resource, both views show **CPU peak** in percent or **Memory peak** in GiB.
-The headline is the highest peak in the selected range. Hover to read each sample. A dot marks an isolated peak, and gaps stay open.
-If the response contains only capacity limits, both views show **No metrics available**.
+When only peaks are available for a resource, the page shows **CPU peak** in percent or **Memory peak** in GiB.
+The headline is the highest peak in the selected range. Hover to read each sample.
+
+A dot marks an isolated peak, and gaps stay open. If the response contains only capacity limits, the page shows **No metrics available**.
 
 See [Box metric history](../infra/docs/clickhouse.md#box-metric-history-contract) for sampling intervals, aggregation and gaps.
 
@@ -149,7 +159,7 @@ Playwright intercepts configuration and identity provider traffic to verify the 
 Vite builds the mock Console in `apps/dist/dashboard-quality`. The mock worker starts before the first API request.
 
 Playwright checks both themes at 375px and 1280px. It tests search, empty results, recovery, layout switching, status filters, reload, Back and automated accessibility.
-It also checks Box selection, audit history, terminal sizing and returning to the list.
+It checks that selecting Boxes skips detail requests and tests terminal sizing, attached secrets, volume access, metrics and audit history.
 
 The [inspector focus checks](scripts/tests/box-focus.mjs) delay mock replies while the dashboard polls normally.
 They track the original **Start** button because a poll can replace it before Playwright checks whether it disappeared.
@@ -696,15 +706,12 @@ A real CLI, SSH server or cloud handshake requires separate verification.
 
 ## Box overview and terminal
 
-Each Box has three pages, linked by **Overview**, **Terminal** and **Audit**. The existing
-`/dashboard/boxes/:boxId` URL opens Overview; `/terminal` opens the dedicated
-shell page; `/audit` lists the Box's events, described in [Audit](#audit).
-The current destination is marked for assistive technology.
+Open **Overview** at `/dashboard/boxes/:boxId`. Use **Terminal** (`/terminal`) for a shell,
+[**Metrics**](#reading-box-metrics) (`/metrics`) for charts and [**Audit**](#audit) (`/audit`) for Box events.
+Each page keeps the shared identity, lifecycle actions, SSH controls and navigation.
 
-Both routes keep the shared identity, lifecycle actions, SSH controls and navigation stable.
-Overview shows provisioned CPU, memory and disk capacity. Terminal skips the Overview catalog requests.
-
-The Volumes table lists each mount by name or ID and path. Long values wrap inside their fields.
+The Volumes table shows the source volume and subdirectory, the mount path inside the Box and its access mode.
+For example, `customer-data/acme` mounted at `/data` with **Read-only** access lets the Box read that subdirectory.
 Select **All volumes** in the heading to open the organization’s volume list.
 
 Terminal uses the available content height. Its toolbar includes the themed text-size
@@ -2338,6 +2345,17 @@ For local authentication transition review, the mock target accepts
 `/logout?authPreview=slow` or `/logout?switch=1&authPreview=slow` to delay
 mock navigation by 2.5 seconds. Account switching still reports that the real
 sign-in service is required; these fixtures do not simulate an identity provider.
+
+### Attached secrets
+
+Choose **Open full page → Overview → Attached secrets** to inspect the secrets configured for a running or stopped Box.
+Members with `read:secrets` can see each name, allowed hosts and header names.
+Copy the guest variable name, such as `BOXLITE_SECRET_OPENAI`, to reference its placeholder in the Box.
+
+Credentials and header templates stay hidden. The host list describes routing rules and cannot confirm network connectivity.
+
+An empty list means the Box has no configured secrets. If the request fails, choose **Retry**.
+Manage saved secrets under [Secrets](#organization-secrets).
 
 ### Box startup settings
 

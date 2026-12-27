@@ -3,9 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { lazy, Suspense, useRef, useLayoutEffect } from 'react'
-import { generatePath } from 'react-router-dom'
-import { type Box, BoxState, NetworkMode, OrganizationRolePermissionsEnum as Permission } from '@boxlite-ai/api-client'
+import { lazy, startTransition, Suspense, type MouseEvent, useRef, useLayoutEffect } from 'react'
+import { generatePath, useLinkClickHandler } from 'react-router-dom'
+import { type Box, BoxState, OrganizationRolePermissionsEnum as Permission } from '@boxlite-ai/api-client'
 import {
   AlertCircle,
   ArrowUpRight,
@@ -21,113 +21,28 @@ import {
 } from '@/components/ui/icon'
 import { BoxStatusIndicator } from '@/components/boxes/box-presentation'
 import { BoxResourceIcon } from '@/components/ResourceStateIcon'
-import { BoxDetailField } from '@/components/boxes/BoxDetailFields'
-import { BoxResourceSummary } from '@/components/boxes/BoxResourceSummary'
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
-import { useRegions } from '@/hooks/useRegions'
-import { useAuditLogsQuery } from '@/hooks/queries/useAuditLogsQuery'
 import { RoutePath } from '@/enums/RoutePath'
 import { getBoxDisplayName, getBoxPublicIdLabel, getBoxRouteId } from '@/lib/box-identity'
-import { getRelativeTimeString } from '@/lib/utils'
 import { isRecoverable, isStartable, isStoppable } from '@/lib/utils/box'
 import type { BoxTableProps } from './types'
-import { BoxUsage } from './BoxUsage'
 import { useRefreshFocus } from './useRefreshFocus'
 
 const Terminal = lazy(() =>
   import('@/components/boxes/BoxTerminal').then((module) => ({ default: module.BoxTerminal })),
 )
-const Metrics = lazy(() =>
-  import('@/components/boxes/BoxMetricsTab').then((module) => ({ default: module.BoxMetricsTab })),
-)
-type Tab = 'Overview' | 'Metrics' | 'Audit' | 'Terminal'
 
 interface InspectorProps extends Pick<BoxTableProps, 'handleStart' | 'handleStop' | 'handleRecover'> {
   box: Box
   index: number
   total: number
-  tab: Tab
-  setTab: (tab: Tab) => void
+  terminalOpen: boolean
+  onToggleTerminal: () => void
   isPageLocked: boolean
   busy: boolean
   onMove: (delta: number) => void
   onClose: () => void
-}
-
-function outboundPolicy(box: Box) {
-  const policy = box.network?.outbound
-  if (policy?.mode === NetworkMode.DISABLED) return 'Outbound disabled'
-  if (policy?.mode !== NetworkMode.ENABLED) return 'Not available'
-  return policy.allow_net.length ? 'Restricted outbound' : 'Unrestricted outbound'
-}
-
-function Overview({ box, onOpenMetrics }: { box: Box; onOpenMetrics: () => void }) {
-  const { getRegionName } = useRegions()
-  return (
-    <div className="space-y-3">
-      <div>
-        <h3 className="mb-2 text-body font-semibold">Allocated resources</h3>
-        <BoxResourceSummary box={box} />
-      </div>
-      <BoxUsage box={box} onOpenMetrics={onOpenMetrics} />
-      <section className="rounded-surface border border-border bg-card px-4 py-3">
-        <h3 className="mb-1 text-body font-semibold">Configuration</h3>
-        <dl>
-          <BoxDetailField label="Image">{box.image || '—'}</BoxDetailField>
-          <BoxDetailField label="Region">
-            {(getRegionName(box.target) ?? box.target ?? '—').toUpperCase()}
-          </BoxDetailField>
-          <BoxDetailField label="Network" className="font-sans">
-            {outboundPolicy(box)}
-          </BoxDetailField>
-        </dl>
-      </section>
-    </div>
-  )
-}
-
-function RecentAudit({ box }: { box: Box }) {
-  const { data, isLoading, error, refetch } = useAuditLogsQuery({
-    page: 1,
-    pageSize: 10,
-    target: { type: 'box', id: box.id },
-  })
-  if (isLoading) return <p role="status">Loading audit events…</p>
-  if (error)
-    return (
-      <p role="alert">
-        Could not load audit events.{' '}
-        <button className="underline" onClick={() => void refetch()}>
-          Retry
-        </button>
-      </p>
-    )
-  return (
-    <>
-      {data?.items.length ? (
-        <ol className="grid gap-4">
-          {data.items.map((event) => (
-            <li key={event.id} className="text-meta">
-              <strong>{event.action}</strong>
-              <div className="mt-1 text-muted-foreground">
-                {event.actorEmail} · {getRelativeTimeString(event.createdAt).relativeTimeString}
-              </div>
-              {event.errorMessage && <p className="text-destructive">{event.errorMessage}</p>}
-            </li>
-          ))}
-        </ol>
-      ) : (
-        <p>No audit events for this Box.</p>
-      )}
-      <a
-        className="mt-4 inline-block text-primary hover:underline"
-        href={generatePath(RoutePath.BOX_AUDIT, { boxId: encodeURIComponent(getBoxRouteId(box)) })}
-      >
-        View full audit log
-      </a>
-    </>
-  )
 }
 
 export function BoxInspector({
@@ -138,17 +53,23 @@ export function BoxInspector({
   onClose,
   isPageLocked,
   busy: operationBusy,
-  tab,
-  setTab,
+  terminalOpen,
+  onToggleTerminal,
   handleStart,
   handleStop,
   handleRecover,
 }: InspectorProps) {
   const { authenticatedUserHasPermission: can } = useSelectedOrganization()
   const write = can(Permission.WRITE_BOXES)
-  const audit = can(Permission.READ_AUDIT_LOGS)
   const name = getBoxDisplayName(box)
   const detailPath = generatePath(RoutePath.BOX_DETAILS, { boxId: encodeURIComponent(getBoxRouteId(box)) })
+  const open = useLinkClickHandler(detailPath, { state: { fromInspector: true } })
+  const detailsLink = {
+    href: detailPath,
+    onClick(event: MouseEvent<HTMLAnchorElement>) {
+      if (!event.defaultPrevented) startTransition(() => open(event))
+    },
+  }
   const id = getBoxPublicIdLabel(box)
   const [copied, copy] = useCopyToClipboard({ timeout: 1300 })
   const refreshFocus = useRefreshFocus(isPageLocked, box.id)
@@ -157,14 +78,8 @@ export function BoxInspector({
   useLayoutEffect(() => {
     if (scroll.current) scroll.current.scrollTop = 0
   }, [box.id])
-  const terminal = tab === 'Terminal' && isStoppable(box)
-  const tabs: Tab[] = ['Overview']
-  if (terminal) tabs.push('Terminal')
-  tabs.push('Metrics')
-  if (audit) tabs.push('Audit')
-  const current = tabs.includes(tab) ? tab : 'Overview'
   return (
-    <aside ref={scroll} className="box-inspector" aria-label="Box details">
+    <aside ref={scroll} className="box-inspector" data-terminal={terminalOpen || undefined} aria-label="Box details">
       <div className="box-panel-bar">
         <button
           type="button"
@@ -190,7 +105,7 @@ export function BoxInspector({
           {index + 1} of {total}
         </span>
         <a
-          href={detailPath}
+          {...detailsLink}
           className="mr-1 inline-flex min-h-8 items-center gap-1 whitespace-nowrap rounded-inset px-2 text-meta font-semibold text-primary hover:bg-muted"
         >
           <span>Open full page</span>
@@ -204,14 +119,14 @@ export function BoxInspector({
         <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2">
           <h2 tabIndex={-1} className="flex min-w-0 items-center gap-2 font-mono text-section font-semibold">
             <BoxResourceIcon box={box} className="size-6 shrink-0" />
-            <a title="Open full Box details" className="min-w-0 hover:underline" href={detailPath}>
+            <a {...detailsLink} title="Open full Box details" className="min-w-0 hover:underline">
               {name}
             </a>
           </h2>
           <BoxStatusIndicator box={box} />
         </div>
         <div className="box-id">
-          <span>{id}</span>
+          <span>{name === id ? 'Box ID' : id}</span>
           {box.id && (
             <button
               type="button"
@@ -231,9 +146,14 @@ export function BoxInspector({
         )}
         <div className="box-panel-actions" {...refreshFocus}>
           {isStoppable(box) && (
-            <button type="button" disabled={busy} onClick={() => setTab('Terminal')}>
+            <button
+              type="button"
+              aria-expanded={terminalOpen}
+              disabled={busy && !terminalOpen}
+              onClick={onToggleTerminal}
+            >
               <SquareTerminal />
-              Terminal
+              {terminalOpen ? 'Close terminal' : 'Terminal'}
             </button>
           )}
           {write && isStoppable(box) && (
@@ -255,31 +175,7 @@ export function BoxInspector({
             </button>
           )}
         </div>
-        <div className="box-detail-tabs" role="group" aria-label="Detail view">
-          {tabs.map((value) => (
-            <button key={value} type="button" aria-pressed={value === current} onClick={() => setTab(value)}>
-              {value}
-            </button>
-          ))}
-        </div>
-        {current === 'Overview' ? (
-          <Overview box={box} onOpenMetrics={() => setTab('Metrics')} />
-        ) : current === 'Metrics' ? (
-          <>
-            <Suspense fallback={<p role="status">Loading metrics…</p>}>
-              <Metrics boxId={box.id} compact />
-            </Suspense>
-            <a
-              className="mt-3 inline-flex min-h-8 items-center gap-1 rounded-inset font-semibold text-primary hover:underline [@media(pointer:coarse)]:min-h-11"
-              href={generatePath(RoutePath.BOX_METRICS, { boxId: encodeURIComponent(getBoxRouteId(box)) })}
-            >
-              View full metrics
-              <ArrowUpRight aria-hidden="true" className="size-4" />
-            </a>
-          </>
-        ) : current === 'Audit' ? (
-          <RecentAudit box={box} />
-        ) : (
+        {terminalOpen && (
           <Suspense fallback={<p role="status">Connecting to terminal…</p>}>
             <Terminal key={box.id} boxId={box.id} boxName={name} className="box-inline-terminal" />
           </Suspense>

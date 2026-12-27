@@ -5,6 +5,7 @@
 
 import { useEffect, useRef, useState, useMemo, type ReactNode } from 'react'
 import type { Box } from '@boxlite-ai/api-client'
+import { isStoppable } from '@/lib/utils/box'
 import { BoxTable } from './index'
 import { BoxInspector } from './BoxInspector'
 import type { BoxTableProps } from './types'
@@ -13,8 +14,6 @@ interface BrowserProps extends BoxTableProps {
   listFallback: ReactNode
   onSelectionChange: (id?: string, replace?: boolean) => void
 }
-
-type Tab = 'Overview' | 'Metrics' | 'Audit' | 'Terminal'
 
 /** Selection belongs to one organization. Only the initial desktop visit selects automatically. */
 export function BoxBrowser({ listFallback, onSelectionChange, ...props }: BrowserProps) {
@@ -36,13 +35,14 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
   const selection = selectedId ?? (window.innerWidth >= 665 ? inspectorRows[0]?.id : undefined)
   const index = inspectorRows.findIndex((box) => box.id === selection)
   const box = inspectorRows[index]
-  const [detail, setDetail] = useState<{ tab: Tab; id?: string }>({ tab: 'Overview' })
-  // History navigation must never start a shell on a different Box.
-  const tab = detail.tab === 'Terminal' && detail.id !== box?.id ? 'Overview' : detail.tab
+  const [terminalId, setTerminalId] = useState<string>()
+  // Never reconnect a shell after history navigation or a confirmed stop.
+  const terminalOpen = !!box && terminalId === box.id && isStoppable(box)
+  if (terminalId !== undefined && !terminalOpen) setTerminalId(undefined)
 
   function select(next?: Box, terminal = false) {
     onSelectionChange(next?.id)
-    setDetail({ id: next?.id, tab: terminal ? 'Terminal' : 'Overview' })
+    setTerminalId(terminal ? next?.id : undefined)
   }
   function move(delta: number) {
     const next = data[index + delta]
@@ -66,11 +66,6 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
       root.current?.closest('main')?.querySelector<HTMLInputElement>('.box-tools input')?.focus({ preventScroll: true })
     }
   }, [selectedId, box, confirmed, isPageLocked, onSelectionChange])
-  useEffect(() => {
-    if (detail.tab === 'Terminal' && (detail.id !== box?.id || box?.state !== 'started')) {
-      setDetail({ tab: 'Overview' })
-    }
-  }, [detail, box])
   useEffect(() => {
     if (!box?.id) return
     const trigger = root.current?.querySelector<HTMLElement>('[aria-current="true"]')
@@ -125,8 +120,8 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
           busy={!!(props.boxIsLoading[box.id] || props.boxStateIsTransitioning[box.id])}
           onMove={move}
           onClose={close}
-          tab={tab}
-          setTab={(tab) => setDetail({ tab, id: box.id })}
+          terminalOpen={terminalOpen}
+          onToggleTerminal={() => setTerminalId(terminalOpen ? undefined : box.id)}
           handleStart={props.handleStart}
           handleStop={props.handleStop}
           handleRecover={props.handleRecover}

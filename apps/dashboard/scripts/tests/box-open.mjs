@@ -1,0 +1,68 @@
+/* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import assert from 'node:assert/strict'
+
+export async function checkBoxOverview(page) {
+  const secrets = page.getByRole('region', { name: 'Attached secrets' })
+  await secrets.getByText('api.openai.com').waitFor()
+  await secrets.getByText('Authorization').waitFor()
+  await page.getByText('Read-only', { exact: true }).waitFor()
+  await page.getByText('Usage', { exact: true }).waitFor()
+  assert.equal(await page.locator('.box-metric svg').count(), 2)
+}
+
+export async function checkBoxOpening(browser, fleetUrl) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 830 } })
+  page.setDefaultTimeout(10000)
+  const documents = []
+  const detailRequests = []
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname
+    if (request.resourceType() === 'document') documents.push(path)
+    if (
+      path.endsWith('/metrics/history') ||
+      path.endsWith('/secret-bindings') ||
+      path.includes('/audit/organizations/')
+    )
+      detailRequests.push(path)
+  })
+  try {
+    const url = new URL(fleetUrl)
+    url.searchParams.set('q', 'web')
+    url.searchParams.set('box', 'mock-box-running')
+    const panel = page.getByRole('complementary', { name: 'Box details' })
+    const heading = page.getByRole('heading', { name: 'web-api', level: 1 })
+    const selected = panel.getByRole('link', { name: 'web-api' })
+    for (const reduced of [false, true]) {
+      await page.emulateMedia({ reducedMotion: reduced ? 'reduce' : 'no-preference' })
+      documents.length = detailRequests.length = 0
+      await page.goto(url.href)
+      await selected.waitFor()
+      await page.evaluate(() => {
+        window.boxEntrances = []
+        document.addEventListener('animationstart', (event) => {
+          if (event.target.matches('.page-container')) window.boxEntrances.push(event.animationName)
+        })
+      })
+      assert.deepEqual(detailRequests, [])
+      const link = reduced ? selected : panel.getByRole('link', { name: 'Open full page' })
+      await link.press('Enter')
+      await heading.waitFor()
+      assert.deepEqual(documents, ['/dashboard/boxes'])
+      assert.ok(await heading.evaluate((node) => node === document.activeElement))
+      await checkBoxOverview(page)
+      if (!reduced) await page.waitForFunction(() => window.boxEntrances.length)
+      const expected = reduced ? 0 : 1
+      assert.equal(await page.evaluate(() => window.boxEntrances.length), expected)
+      await page.goBack()
+      await selected.waitFor()
+      assert.equal(await page.getByLabel('Search by name or ID').inputValue(), 'web')
+      await page.goForward()
+      await heading.waitFor()
+      await checkBoxOverview(page)
+      assert.equal(await page.evaluate(() => window.boxEntrances.length), expected)
+      assert.deepEqual(documents, ['/dashboard/boxes'])
+    }
+  } finally {
+    await page.close()
+  }
+}
