@@ -22,6 +22,11 @@ real SQLite journals and disposable PostgreSQL and cache services. The
 test provides an in-memory runtime, fixed host samples, credentials and
 provisioning inventory.
 
+The [test harness](tests/support/mod.rs) binds the RPC port before registration
+and keeps it open so other tests cannot claim it. Each connection
+gets its own session once the Runner registers. Restart tests control when
+the replacement listener starts.
+
 - [Control](tests/box_lifecycle/control.rs) reads the Runner's SQLite
   decision after a retry and checks the policy on the bound attempt.
 - [Refresh](tests/box_lifecycle/refresh.rs) changes the host between

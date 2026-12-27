@@ -17,7 +17,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::net::TcpListener;
 use uuid::Uuid;
 
 pub type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -169,7 +168,8 @@ impl Rig {
             .arg(pool.fields()?)
             .query_async::<()>(&mut redis)
             .await?;
-        let addr = TcpListener::bind(LOCAL).await?.local_addr()?;
+        let (server, ready) = runner_endpoint().await?;
+        let addr = server.addr();
         // The test inventory and the Runner share a process. Pin its startup
         // digest even if a concurrent build replaces the executable on disk.
         let mut executable = Default::default();
@@ -244,7 +244,9 @@ impl Rig {
         let runtime = MockRuntime::new();
         let sink = sink(redis.clone());
         let runner = register(&settings, &runtime, &control, sink.clone(), &cfg).await?;
-        let server = Some(runner.listen(addr).await?);
+        ready
+            .send(runner.clone())
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         runner.recover().await?;
         let client = Client::builder()
             .no_proxy()
@@ -255,7 +257,7 @@ impl Rig {
             api,
             http,
             control,
-            server,
+            server: Some(server),
             runner,
             runner_settings: settings,
             sink,
@@ -379,6 +381,29 @@ impl Rig {
     }
 }
 
+// Bind before advertising the endpoint. Give each socket its own session
+// once the real Runner has registered.
+async fn runner_endpoint() -> Test<(Server, tokio::sync::oneshot::Sender<Runner>)> {
+    use futures::FutureExt;
+    let (ready, pending) = tokio::sync::oneshot::channel::<Runner>();
+    let pending = pending.shared();
+    let server = Server::dispatch(LOCAL, Default::default(), move || {
+        let session = pending
+            .clone()
+            .map(|r| r.map(|runner| runner.session()))
+            .shared();
+        move |request| {
+            let session = session.clone();
+            async move {
+                let session = session.await.map_err(|_| io::ErrorKind::NotConnected)?;
+                Ok(session.call(request).await)
+            }
+        }
+    })
+    .await?;
+    Ok((server, ready))
+}
+
 async fn register(
     settings: &cp_runner::next::Settings,
     runtime: &Arc<MockRuntime>,
@@ -397,4 +422,13 @@ async fn register(
         Arc::new(Sample(settings.registration.physical.unwrap())),
     );
     Ok(tokio::time::timeout(Duration::from_secs(8), register).await??)
+}
+
+#[tokio::test]
+async fn runner_owns_its_rpc_port_before_registration() -> Test {
+    let (server, _ready) = runner_endpoint().await?;
+    let competing = tokio::net::TcpListener::bind(server.addr()).await;
+    assert_eq!(competing.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+    server.shutdown().await?;
+    Ok(())
 }
