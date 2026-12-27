@@ -10,6 +10,8 @@ mod intent;
 mod ledger;
 #[path = "box_lifecycle/native.rs"]
 mod native;
+#[path = "box_lifecycle/observation.rs"]
+mod observation;
 #[path = "box_lifecycle/overcommit.rs"]
 mod overcommit;
 #[path = "box_lifecycle/queue.rs"]
@@ -1021,11 +1023,6 @@ async fn guest_exit(rig: &Rig, id: &str, seq: u64) -> Test {
     assert_eq!(state, "EXITED");
     assert_eq!(rig.ledger().await?["allocated_cpu_milli"], "0");
     assert_eq!(rig.ledger().await?["allocated_mem_mib"], "0");
-    let url = format!("{}/{id}", rig.url());
-    assert_eq!(
-        response(rig.client.get(url).bearer_auth("owner"), 200).await?["status"],
-        "running"
-    );
     Ok(())
 }
 
@@ -1110,7 +1107,7 @@ async fn force_delete_after_guest_exit_releases_only_the_disk() -> Test {
 async fn stop_waits_for_exit_evidence_from_its_own_run() -> Test {
     use cp_contracts::redis::Key;
     use redis::AsyncCommands;
-    let rig = Rig::start(
+    let mut rig = Rig::start(
         Resources {
             cpu_milli: 2500,
             mem_mib: 4096,
@@ -1119,9 +1116,15 @@ async fn stop_waits_for_exit_evidence_from_its_own_run() -> Test {
         Duration::from_secs(2),
     )
     .await?;
+    observation::withhold_inventory(&mut rig).await?;
     let created = response(rig.post("").json(&json!({"image":"alpine"})), 201).await?;
     let id = created["box_id"].as_str().unwrap();
     guest_exit(&rig, id, 2).await?;
+    let url = format!("{}/{id}", rig.url());
+    assert_eq!(
+        response(rig.client.get(url).bearer_auth("owner"), 200).await?["status"],
+        "running"
+    );
     let ledger = Key::Ledger(&rig.inventory.runner.runner_id).name(&rig.cfg.environment)?;
     let binding = format!("{ledger}:box:{}:{id}", rig.inventory.org);
     let mut redis = rig.redis.clone();

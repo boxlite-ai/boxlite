@@ -86,17 +86,31 @@ absent at admission. An early Stop or forced Delete still blocks a delayed
 success after version 2 commits, even after reply loss or cache expiry.
 A later Stop keeps the original 201.
 
-### Stop or delete after a guest exits
+### Recover a guest exit or a failed Start or Stop
 
-GET reads committed lifecycle state. A Runner can observe an exit and return
-compute while that state still says `running`.
+When the guest shuts down on its own, Runner releases CPU and memory against
+the launch. GET reads the last committed state and can lag this report.
 
-1. The [ledger](src/store/events.lua) records which launch released CPU and
-   memory. Starting a new run clears that evidence.
-2. [Stop](src/store/terminal.lua) can complete without a new RELEASE only
-   when the evidence matches the same owner, launch and run epoch.
-3. A forced Delete still waits for the disk release. Neither path returns
-   compute twice. Missing or conflicting evidence keeps the request pending.
+1. The [ledger](src/store/events.lua) records the release and its pending
+   check in the same host slot. The capacity acknowledgement can advance
+   immediately. A peer discovers unfinished checks during replica refresh.
+2. The [API](src/app/observation.rs) asks the original Runner for one Box.
+   It checks the journal, instance, run, last accepted attempt and resource
+   balance. An empty page, a conflicting run or pending cleanup leaves the
+   check open.
+3. A [conditional update](src/store/lifecycle/observation.rs) marks that run
+   stopped and preserves the disk and original reply. A late observation
+   cannot overwrite a newer command. Only Start advances the run epoch.
+
+| Request | Recovery |
+| --- | --- |
+| Start while the primary still says running | Check the Box's compute balance before returning success. If released, verify the exit and start the retained instance on its original Runner. Conflicting inventory returns 503 before dispatch. |
+| [Stop](src/store/terminal.lua) during verification | Accept a prior release only for the same owner, launch and run. |
+| Forced Delete | Wait for disk release even if compute was already returned. |
+| Start or Stop fails with an uncertain instance state | Preserve the 502 for replay. After result confirmation, keep checking that attempt until the Runner and ledger agree on the live state. |
+
+Ordinary Create, Stop and Start of a stopped Box do not query the inventory.
+The API releases its database connection before the Runner call.
 
 ### Recover a failed forced Delete
 

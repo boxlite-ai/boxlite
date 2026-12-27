@@ -15,6 +15,9 @@ use prost::Message;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+mod exits;
+pub(crate) use exits::Run;
+
 #[derive(Clone)]
 pub(crate) struct CapacityStore {
     pub runners: RunnerStore,
@@ -56,7 +59,13 @@ impl CapacityStore {
              end
              return 1",
                 &keys,
-                &[if op.cleaning() { "cleaned" } else { "terminal" }],
+                &[
+                    if op.cleaning() || (op.action == Action::Stop && op.status == 502) {
+                        "cleaned"
+                    } else {
+                        "terminal"
+                    },
+                ],
             )
             .await?;
         Ok(())
@@ -314,6 +323,7 @@ impl CapacityStore {
             db.key(Key::Uncovered(id))?,
         ];
         let mut batch = Vec::with_capacity(events.len());
+        let mut may_exit = false;
         for e in events {
             let r = e.resources.ok_or(INVALID)?;
             if e.runner_id != id
@@ -330,6 +340,8 @@ impl CapacityStore {
             {
                 return Err(INVALID);
             }
+            may_exit |=
+                e.kind() == CapacityEventKind::Release && r.cpu_milli > 0 && r.disk_bytes == 0;
             keys.push(db.key(Key::Hold(
                 id,
                 if e.hold_id.is_empty() {
@@ -345,6 +357,9 @@ impl CapacityStore {
                 "process":e.runner_process_id,"occupy":e.kind()==CapacityEventKind::Occupy,
                 "cpu":r.cpu_milli,"mem":r.mem_mib,"disk":r.disk_bytes,
             }));
+        }
+        if may_exit {
+            keys.push(format!("{ledger}:exits"));
         }
         let (seq, advanced): (i64, u64) = db
             .eval(

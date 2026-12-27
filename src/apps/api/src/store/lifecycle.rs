@@ -18,6 +18,7 @@ mod cleanup;
 pub(crate) use cleanup::{CleanupProgress, VerifiedRemoval};
 mod creation;
 pub(crate) use creation::Creation;
+mod observation;
 #[cfg(test)]
 mod tests;
 
@@ -277,8 +278,6 @@ impl LifecycleStore {
             desired(op.action)?
         } else if op.action == Action::Start && result.residual.is_none() {
             "STOPPED"
-        } else if op.action == Action::Stop && result.error_code == "STOP_FAILED" {
-            "STARTED"
         } else {
             "PENDING_VERIFY"
         };

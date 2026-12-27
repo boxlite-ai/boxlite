@@ -162,6 +162,11 @@ impl Progress {
         for mut snapshot in snapshots {
             store.reconcile_sample(&mut snapshot).await?;
             let id = snapshot.host.id.clone();
+            // Redis retains the checks across API restarts. A full local
+            // channel can wait for the next refresh of this host.
+            if snapshot.ledger.contains_key("pending_exits") {
+                let _ = store.exits.try_send(id.clone());
+            }
             self.versions.insert(id.clone(), snapshot.version());
             let candidate = Candidate::sample(snapshot, store.overcommit).map(Arc::new);
             updates.insert(id, candidate);

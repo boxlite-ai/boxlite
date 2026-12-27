@@ -183,7 +183,9 @@ impl Boxes {
             cfg.ledger_epoch,
         )?;
         let lifecycle = LifecycleStore::new(db, cfg.region.clone(), cfg.rpc.pending_items)?;
+        let (exits, pending_exits) = tokio::sync::mpsc::channel(cfg.rpc.pending_items);
         let runners = RunnerStore {
+            exits,
             catalog: crate::store::catalog::Catalog::new(),
             cache: cache.clone(),
             overcommit: cfg.overcommit,
@@ -206,7 +208,7 @@ impl Boxes {
             runners,
             lifecycle,
         });
-        Reconciler::start(&core, &core.tasks, stop.clone());
+        Reconciler::start(&core, &core.tasks, stop.clone(), pending_exits);
         Ok(Self {
             core,
             _guard: Arc::new(stop.drop_guard()),
@@ -379,6 +381,9 @@ impl Core {
         }
         let owner = match self.lifecycle.lookup(&op).await? {
             Lookup::Replay(value) => return Ok(value),
+            Lookup::Current(Some(owner)) if op.action == Action::Start => {
+                Some(self.start_owner(&op, owner).await?)
+            }
             Lookup::Current(owner) => owner,
         };
         if let Some(owner) = owner {
@@ -439,7 +444,12 @@ impl Core {
         while now() < op.deadline {
             tokio::time::sleep(Duration::from_millis(40)).await;
             let current = self.ops.find(&op.id).await?.ok_or(UNKNOWN)?;
-            if current.cleaning() || matches!(current.phase, Phase::Done | Phase::Confirming) {
+            if current.cleaning()
+                || matches!(
+                    current.phase,
+                    Phase::Done | Phase::Confirming | Phase::VerifyingState
+                )
+            {
                 return current.replay(&op.org, &op.hash);
             }
         }

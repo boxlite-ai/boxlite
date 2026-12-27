@@ -89,6 +89,13 @@ for i,e in ipairs(cjson.decode(events)) do
             -- Keep the matched release with the retained disk. A disk-only
             -- Destroy must carry this proof forward before the Box key goes away.
             if e.cpu > 0 then redis.call('hset',box,'released_launch',launch) end
+            -- Runner journals a spontaneous exit against the launch itself.
+            -- Persist the check in this host slot before advancing the prefix.
+            if e.cpu > 0 and e.disk == 0 and a == launch then
+                local run_id = table.concat({e.org,e.box,owner,run,stream,epoch},':')
+                redis.call('zadd',KEYS[#KEYS],0,run_id..'|'..a)
+                redis.call('hset',ledger,'pending_exits','1')
+            end
             if e.cpu > 0 or kind == 'Delete' then redis.call('hset',a,'released_launch',launch) end
             inc(a,'released_cpu',e.cpu)
             inc(a,'released_mem',e.mem)

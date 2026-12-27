@@ -17,6 +17,7 @@ async fn registered_host() -> Test<(RunnerStore, Arc<Valkey>, String, String)> {
     let db = Arc::new(Valkey::connect(&url, &Default::default()).await?);
     let env = Uuid::new_v4().simple().to_string();
     let store = RunnerStore {
+        exits: mpsc::channel(1).0,
         catalog: crate::store::catalog::Catalog::new(),
         cache: Cache::new(db.clone(), env.clone(), "local".into(), 1)?,
         overcommit: crate::Overcommit::default(),

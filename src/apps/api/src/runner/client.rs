@@ -4,10 +4,10 @@ use crate::{
     store::{operation::Operation, runner::Host},
 };
 use cp_contracts::dispatch::{
-    CloseAttemptRequest, CloseOutcome, ConfirmOutcome, ConfirmResultRequest, ListInstancesRequest,
-    ListUnconfirmedResultsRequest, OperationSubmission, QueryOperationProgressRequest,
-    QueryOperationProgressResponse, RunnerRequest, SubmitRequest, runner_request::Msg as Request,
-    runner_response::Msg as Reply,
+    CloseAttemptRequest, CloseOutcome, ConfirmOutcome, ConfirmResultRequest, InstanceEntry,
+    ListInstancesRequest, ListUnconfirmedResultsRequest, OperationSubmission,
+    QueryOperationProgressRequest, QueryOperationProgressResponse, RunnerRequest, SubmitRequest,
+    runner_request::Msg as Request, runner_response::Msg as Reply,
 };
 use cp_rpc::DispatchClient;
 use std::{
@@ -140,34 +140,47 @@ impl RunnerClient {
             .ok_or(UNKNOWN)
     }
 
-    /// A live instance, a new run, and disk-only cleanup all occupy the
-    /// same key. A different Box on the host must not block this deletion.
-    pub async fn verify_absent(&self, host: &Host, op: &Operation) -> ResultOf<()> {
+    /// A strict cursor and a one-entry page cover exactly one Box, even
+    /// when a missing instance would otherwise return the next Box.
+    pub async fn instance(&self, host: &Host, id: &str) -> ResultOf<Option<InstanceEntry>> {
         let request = Request::ListInstances(ListInstancesRequest {
             runner_process_id: host.process.clone(),
-            cursor: preceding_box(&op.box_id)?,
+            cursor: preceding_box(id)?,
             limit: 1,
         });
         let Reply::ListInstances(page) = self.call(host, request).await? else {
             return Err(UNKNOWN);
         };
-        if page.runner_process_id != host.process || page.stream_epoch != op.target()?.stream {
+        if page.runner_process_id != host.process || page.stream_epoch != host.position.stream_epoch
+        {
             return Err(UNKNOWN);
         }
         match page.entries.as_slice() {
-            [] if page.next_cursor.is_empty() => Ok(()),
+            [] if page.next_cursor.is_empty() => Ok(None),
             [entry]
-                if entry.box_id > op.box_id
+                if entry.box_id.as_str() >= id
                     && entry.box_id.len() == 12
                     && entry.box_id.bytes().all(|c| c.is_ascii_alphanumeric())
                     && !entry.instance_id.is_empty()
-                    && entry.instance_id != op.instance
                     && (page.next_cursor.is_empty() || page.next_cursor == entry.box_id) =>
             {
-                Ok(())
+                Ok(page.entries.into_iter().next())
             }
             _ => Err(UNKNOWN),
         }
+    }
+
+    /// A live instance, a new run and disk-only cleanup all block deletion.
+    pub async fn verify_absent(&self, host: &Host, op: &Operation) -> ResultOf<()> {
+        if host.position.stream_epoch != op.target()?.stream
+            || self
+                .instance(host, &op.box_id)
+                .await?
+                .is_some_and(|entry| entry.box_id == op.box_id || entry.instance_id == op.instance)
+        {
+            return Err(UNKNOWN);
+        }
+        Ok(())
     }
 
     /// Any first entry (including cleanup without a live instance) rules

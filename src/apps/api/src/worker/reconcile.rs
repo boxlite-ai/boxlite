@@ -13,12 +13,19 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 pub(crate) struct Reconciler(Arc<Core>);
 
 impl Reconciler {
-    pub fn start(core: &Arc<Core>, tasks: &TaskTracker, stop: CancellationToken) {
+    pub fn start(
+        core: &Arc<Core>,
+        tasks: &TaskTracker,
+        stop: CancellationToken,
+        exits: tokio::sync::mpsc::Receiver<String>,
+    ) {
         let worker = Self(core.clone());
+        let observer = core.clone();
         tasks.spawn(async move {
             tokio::select! {
                 _ = stop.cancelled() => {},
                 _ = worker.run() => {},
+                _ = observer.watch_exits(exits) => {},
             }
         });
     }
@@ -66,6 +73,11 @@ impl Reconciler {
         }
         match op.phase {
             Phase::Done => return Ok(()),
+            Phase::VerifyingState => {
+                core.check_failed_change(&op).await?;
+                core.capacity.retire(&op).await?;
+                return core.ops.save(&mut op, Phase::Done).await;
+            }
             Phase::Waiting | Phase::Cancelling => {
                 if op.phase == Phase::Cancelling || op.waiting_until() <= now() {
                     if op.phase == Phase::Waiting

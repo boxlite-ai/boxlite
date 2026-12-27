@@ -25,6 +25,7 @@ struct MockInstance {
     epoch: Arc<AtomicU64>,
     starts: Arc<AtomicUsize>,
     blocked: watch::Receiver<bool>,
+    lose_stop_observation: Arc<AtomicBool>,
 }
 
 impl Instance for MockInstance {
@@ -34,6 +35,11 @@ impl Instance for MockInstance {
 
     fn info(&self) -> Reply<'_, Observation> {
         Box::pin(async {
+            if self.state.load(Ordering::Acquire) == 2
+                && self.lose_stop_observation.swap(false, Ordering::Relaxed)
+            {
+                return Err(RuntimeError::Unknown);
+            }
             Ok(match self.state.load(Ordering::Acquire) {
                 0 => Observation::Configured,
                 1 => Observation::Running(format!("sha256:{}", "a".repeat(64))),
@@ -92,6 +98,8 @@ pub struct MockRuntime {
     pub blocked: watch::Sender<bool>,
     pub reject: AtomicBool,
     pub fail_remove_once: AtomicBool,
+    pub miss_handle_once: AtomicBool,
+    pub lose_stop_observation: Arc<AtomicBool>,
     pub starts: Arc<AtomicUsize>,
 }
 
@@ -101,6 +109,8 @@ impl MockRuntime {
         let (blocked, gate) = watch::channel(false);
         let starts = Arc::new(AtomicUsize::new(0));
         let count = starts.clone();
+        let lose_stop_observation = Arc::new(AtomicBool::new(false));
+        let loss = lose_stop_observation.clone();
         tokio::spawn(async move {
             let mut guests = HashMap::new();
             while let Some((request, id, reply)) = rx.recv().await {
@@ -115,6 +125,7 @@ impl MockRuntime {
                                 epoch: Arc::new(AtomicU64::new(0)),
                                 starts: count.clone(),
                                 blocked: gate.clone(),
+                                lose_stop_observation: loss.clone(),
                             })
                             .clone(),
                     ),
@@ -130,6 +141,8 @@ impl MockRuntime {
             starts,
             reject: AtomicBool::new(false),
             fail_remove_once: AtomicBool::new(false),
+            miss_handle_once: AtomicBool::new(false),
+            lose_stop_observation,
         })
     }
 
@@ -178,6 +191,9 @@ impl InstanceRuntime for MockRuntime {
     }
     fn get(&self, id: String, by_name: bool) -> Reply<'_, Box<dyn Instance>> {
         Box::pin(async move {
+            if !by_name && self.miss_handle_once.swap(false, Ordering::Relaxed) {
+                return Err(RuntimeError::Missing);
+            }
             let key = if by_name { self.mint_id(&id) } else { id };
             let guest = self
                 .send(Request::Get, key)

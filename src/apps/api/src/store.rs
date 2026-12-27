@@ -54,6 +54,24 @@ impl Cache {
             .collect()
     }
 
+    /// Share the same bounded rescheduling rule for operation and exit checks.
+    /// A lost worker leaves its items discoverable on the next pass.
+    async fn due(&self, key: &str, limit: usize) -> ResultOf<Vec<String>> {
+        let now = crate::now();
+        self.eval(
+            "local ids=redis.call('zrangebyscore',KEYS[1],'-inf',ARGV[1],'LIMIT',0,ARGV[3])
+             for _,id in ipairs(ids) do redis.call('zadd',KEYS[1],ARGV[2],id) end
+             return ids",
+            &[key.into()],
+            &[
+                &now.to_string(),
+                &(now + 1500).to_string(),
+                &limit.min(32).to_string(),
+            ],
+        )
+        .await
+    }
+
     async fn eval<T: FromRedisValue>(
         &self,
         script: &str,

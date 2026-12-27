@@ -191,6 +191,9 @@ impl Core {
             self.capacity.retire(&destroy).await?;
         }
         self.client.confirm(host, op).await?;
+        if matches!(op.action, Action::Start | Action::Stop) && op.status == 502 {
+            return self.ops.save(op, Phase::VerifyingState).await;
+        }
         self.capacity.retire(op).await?;
         self.ops.save(op, Phase::Done).await
     }

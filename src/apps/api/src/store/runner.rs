@@ -47,6 +47,7 @@ impl Snapshot {
 
 #[derive(Clone)]
 pub(crate) struct RunnerStore {
+    pub exits: tokio::sync::mpsc::Sender<String>,
     pub cache: Cache,
     pub catalog: super::catalog::Catalog,
     pub overcommit: Overcommit,

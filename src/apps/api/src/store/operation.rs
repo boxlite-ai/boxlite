@@ -24,6 +24,7 @@ pub(crate) enum Phase {
     Cancelling,
     Quarantined,
     Confirming,
+    VerifyingState,
     Cleaning,
     VerifyingRemoval,
     Done,
@@ -111,7 +112,10 @@ impl Operation {
             Phase::Quarantined => "quarantined",
             Phase::Confirming => "confirming",
             Phase::Done => "done",
-            Phase::Following | Phase::Cleaning | Phase::VerifyingRemoval => return Err(INVALID),
+            Phase::Following
+            | Phase::Cleaning
+            | Phase::VerifyingRemoval
+            | Phase::VerifyingState => return Err(INVALID),
         };
         let create = CreateOperation {
             operation_id: self.id.clone(),
@@ -196,6 +200,7 @@ impl Operation {
         match self.phase {
             Phase::Quarantined
             | Phase::Confirming
+            | Phase::VerifyingState
             | Phase::Cleaning
             | Phase::VerifyingRemoval
             | Phase::Done => match original.map_or(self.status, |r| r.status) {
@@ -438,21 +443,7 @@ impl OperationStore {
         }
     }
 
-    /// Moving the next check forward bounds competing workers after a Pod
-    /// disappears. A worker crash leaves the item discoverable on the next pass.
     pub async fn due(&self, bucket: &str, limit: usize) -> ResultOf<Vec<String>> {
-        self.0
-            .eval(
-                "local ids=redis.call('zrangebyscore',KEYS[1],'-inf',ARGV[1],'LIMIT',0,ARGV[3])
-             for _,id in ipairs(ids) do redis.call('zadd',KEYS[1],ARGV[2],id) end
-             return ids",
-                &[self.checks(bucket)?],
-                &[
-                    &now().to_string(),
-                    &(now() + 1500).to_string(),
-                    &limit.min(32).to_string(),
-                ],
-            )
-            .await
+        self.0.due(&self.checks(bucket)?, limit).await
     }
 }

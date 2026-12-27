@@ -34,6 +34,9 @@ the replacement listener starts.
 - [Ledger](tests/box_lifecycle/ledger.rs) pauses periodic heartbeats and
   injects physical samples at known journal positions. It checks both
   arrival orders, invalid samples, release and process restart.
+- [Observation](tests/box_lifecycle/observation.rs) stops the guest directly
+  or loses a runtime lookup. It checks takeover, conflicting inventory,
+  replay after cache expiry and the actual number of launches.
 - [Queue](tests/box_lifecycle/queue.rs) waits for the owning shard's
   clock to pass the deadline before delivering a delayed command.
 
