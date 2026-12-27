@@ -1,5 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import assert from 'node:assert/strict'
+import { checkBoxSelection } from './box-open.mjs'
 
 export async function checkTerminal(browser, fleetUrl) {
   const page = await browser.newPage({ viewport: { width: 320, height: 740 }, hasTouch: true, reducedMotion: 'reduce' })
@@ -41,8 +42,16 @@ export async function checkTerminal(browser, fleetUrl) {
     await page.goto(fleetUrl)
     await page.getByRole('link', { name: 'web-api', exact: true }).click()
     const panel = page.getByRole('complementary', { name: 'Box details' })
+    await page.setViewportSize({ width: 320, height: 350 })
+    await checkBoxSelection(page)
+    await page.setViewportSize({ width: 320, height: 740 })
     await panel.getByRole('button', { name: 'Terminal', exact: true }).tap()
     await checkLayout('Inspector')
+    const screen = await terminal.locator('.xterm-screen').elementHandle()
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await checkLayout('Side panel')
+    assert.ok(await screen.evaluate((node) => node.isConnected), 'Resizing must keep the original shell mounted')
+    await page.setViewportSize({ width: 320, height: 740 })
     await terminal.getByRole('button', { name: 'Maximize terminal' }).tap()
     await checkLayout('Maximized')
     await page.setViewportSize({ width: 740, height: 320 })

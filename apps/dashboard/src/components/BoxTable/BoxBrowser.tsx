@@ -99,7 +99,7 @@ export function BoxBrowser({ listFallback, onSelectionChange, ...props }: Browse
     return () => document.removeEventListener('keydown', onKey)
   })
   return (
-    <div ref={root} className="box-split">
+    <div ref={root} className={terminalOpen ? 'box-split' : 'box-split flex-col'}>
       {listFallback || (
         <BoxTable
           {...props}

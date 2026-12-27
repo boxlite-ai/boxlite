@@ -10,9 +10,13 @@ empty `VITE_BASE_API_URL` uses the current origin's `/api` prefix.
 ## Finding and opening Boxes
 
 Boxes opens in List view with the first Box selected at widths of 665px or more.
-On phones, select a Box to fill the workspace and close it to return to the same results.
+On phones, select a Box to show its actions below the list.
 
-The panel shows identity, status, any failure reason and available actions. Browsing Boxes skips metrics, audit and secret requests.
+The action bar identifies the selected Box and shows its status, any failure reason and available actions.
+It keeps the full table width and leaves pagination within reach. Browsing Boxes skips metrics, audit and secret requests.
+
+Open **Terminal** to move those controls into a side panel with the shell.
+On phones the shell fills the workspace. **Close terminal** ends the session and restores the action bar for the same Box.
 
 | Goal | Action |
 | --- | --- |
@@ -20,15 +24,15 @@ The panel shows identity, status, any failure reason and available actions. Brow
 | Turn off the shortcut | Uncheck **Use / to search Boxes and Secrets** in the profile menu. This browser remembers your choice |
 | Narrow the results | Choose one or more statuses in **Filter**. Starting includes image pulls and restores |
 | Recover from zero matches | Choose **Clear filter** to clear both search and statuses |
-| Inspect another Box | Select a row or card, or use the arrows in the panel to move through the current page |
-| Return to the list | Close details, press Escape outside the terminal or select the same row again |
-| Open the full page | Choose **Open full page** in the panel header or follow the Box name for [startup settings](#box-startup-settings), lifecycle, activity, SSH, network settings, [attached secrets](#attached-secrets) and mounted volumes |
-| Work in a running Box | Choose **Terminal** in the panel or use the shortcut in the list |
+| Inspect another Box | Select a row or card, or use the arrows to move through the current page |
+| Clear the selection | Close details, press Escape outside the terminal or select the same row again |
+| Open the full page | Choose **Open full page** or follow the selected Box name for [startup settings](#box-startup-settings), lifecycle, activity, SSH, network settings, [attached secrets](#attached-secrets) and mounted volumes |
+| Work in a running Box | Choose **Terminal** in the action bar or use the shortcut in the list |
 | Resume work | Choose **Start** or **Recover** when available |
 | Stop, checkpoint or delete a Box | Open its actions menu |
 | Get setup help | Choose **Quickstart** beside the Boxes heading or in the profile menu |
 
-Choose **Open full page** or the name in the panel to open Overview in the same workspace.
+Both links open Overview in the same workspace.
 The heading receives focus unless you have moved it elsewhere. Back returns to your filtered list and selection.
 
 Overview slides in slightly from the right over 150 ms. Reduced motion, direct links, Back and Forward skip the animation.
@@ -74,7 +78,7 @@ A missing UUID still shows any Boxes whose names start with the search text.
 | Allocated resources | Overview shows provisioned CPU, memory and disk even when measurements are missing |
 | Audit | The full Box page shows event history to members with audit access |
 
-Choose **Close terminal** to end the shell and keep the selection. Switching Boxes also ends the session.
+Switching Boxes also ends the shell session.
 
 Use **Maximize terminal** for more space in the same session.
 Use the terminal link’s browser menu to open a dedicated terminal in a separate tab.
@@ -1637,7 +1641,7 @@ The browser remembers your desktop choice across reloads when local storage is a
 The toggle stays in place while the sidebar, top bar and page move together over 190 ms.
 Select it again during the transition to reverse direction. With reduced motion enabled the layout changes immediately.
 
-When the Boxes panel is open, available space determines which columns fit.
+When the Box terminal is open beside the list, available space determines which columns fit.
 The CPU, Memory and Image columns share the sidebar transition as they enter or leave the table.
 
 Below 1024px, **Show sidebar** opens a left drawer over the page.

@@ -42,6 +42,7 @@ import {
   type UsageConcurrencySeriesDto,
 } from '@boxlite-ai/api-client'
 import { catalogNameOf } from '@/lib/image-ref'
+import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { http, HttpResponse } from 'msw'
 import {
   MOCK_BOXES,
@@ -299,7 +300,11 @@ export const handlers = [
     if (field === 'name' || field === 'state' || field === 'updatedAt') {
       items.sort((a, b) => order * (a[field] ?? '').localeCompare(b[field] ?? ''))
     }
-    return HttpResponse.json({ ...MOCK_PAGINATED_BOXES, items, total: items.length })
+    const page = Math.max(1, Number(searchParams.get('page')) || 1)
+    const limit = Math.max(1, Number(searchParams.get('limit')) || DEFAULT_PAGE_SIZE)
+    const total = items.length
+    const totalPages = Math.ceil(total / limit)
+    return HttpResponse.json({ page, total, totalPages, items: items.slice((page - 1) * limit, page * limit) })
   }),
   // The Box API's create, which the New Box dialog calls on the page's own
   // origin. The box pulls for a moment, then starts; reaching STARTED is what

@@ -79,7 +79,7 @@ export function BoxInspector({
     if (scroll.current) scroll.current.scrollTop = 0
   }, [box.id])
   return (
-    <aside ref={scroll} className="box-inspector" data-terminal={terminalOpen || undefined} aria-label="Box details">
+    <aside ref={scroll} className={terminalOpen ? 'box-inspector' : 'box-selection'} aria-label="Box details">
       <div className="box-panel-bar">
         <button
           type="button"
@@ -101,7 +101,7 @@ export function BoxInspector({
         >
           <ChevronDown />
         </button>
-        <span className="ml-1 mr-auto tabular-nums" aria-live="polite">
+        <span className="ml-1 mr-auto whitespace-nowrap tabular-nums min-[775px]:min-w-14" aria-live="polite">
           {index + 1} of {total}
         </span>
         <a
@@ -139,12 +139,12 @@ export function BoxInspector({
           )}
         </div>
         {box.state === BoxState.ERROR && box.errorReason && (
-          <div className="box-fault">
+          <div className="box-fault col-span-full">
             <AlertCircle className="mt-0.5 size-4 shrink-0" />
             <span>{box.errorReason}</span>
           </div>
         )}
-        <div className="box-panel-actions" {...refreshFocus}>
+        <div className="box-panel-actions col-start-2 row-start-1 row-end-3" {...refreshFocus}>
           {isStoppable(box) && (
             <button
               type="button"

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
 import { auditDevice, fleetUrl } from './lighthouse.mjs'
-import { checkBoxOpening, checkBoxOverview } from './tests/box-open.mjs'
+import { checkBoxOpening, checkBoxOverview, checkBoxSelection, checkInlineTerminal } from './tests/box-open.mjs'
 import { checkInspectorFocus } from './tests/box-focus.mjs'
 import { checkPanelRetry } from './tests/box-retry.mjs'
 import { checkSettings } from './tests/settings.mjs'
@@ -404,24 +404,14 @@ async function checkView(browser, width, theme) {
     if (width < 665) {
       assert.equal(await panel.count(), 0)
       await table.getByRole('link', { name: 'web-api', exact: true }).click()
-      await table.waitFor({ state: 'hidden' })
     }
-    await panel.getByRole('heading', { name: 'web-api' }).waitFor()
-    assert.equal(await panel.locator('[data-chart]').count(), 0)
-    assert.doesNotMatch(await panel.innerText(), /Overview|Metrics|Usage|Audit|Attached secrets|Configuration/)
+    await checkBoxSelection(page)
     await checkAccessibility(page, name + '-details')
     await page.screenshot({ path: join(output, name + '-details.png') })
     const fullPage = panel.getByRole('link', { name: 'Open full page' })
     assert.ok(await fullPage.isVisible())
     assert.equal(await fullPage.getAttribute('href'), '/dashboard/boxes/mock-box-running')
-    assert.equal(await table.isVisible(), width >= 665)
-    await panel.getByRole('button', { name: 'Terminal', exact: true }).click()
-    const terminal = panel.getByRole('region', { name: 'Box terminal' })
-    await terminal.getByRole('button', { name: 'Maximize terminal' }).click()
-    assert.deepEqual(await terminal.boundingBox(), { x: 0, y: 0, width, height: 900 })
-    await terminal.getByRole('button', { name: 'Restore terminal' }).click()
-    await panel.getByRole('button', { name: 'Close terminal' }).click()
-    assert.equal(await terminal.count(), 0)
+    const terminal = await checkInlineTerminal(page)
     await panel.getByRole('button', { name: 'Next Box' }).click()
     await panel.getByRole('heading', { name: 'batch-worker' }).waitFor()
     assert.equal(await fullPage.getAttribute('href'), '/dashboard/boxes/mock-box-stopped')
