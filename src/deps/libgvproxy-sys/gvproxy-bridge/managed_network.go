@@ -32,10 +32,11 @@ func (p *outboundPolicyController) installManagedNetwork(ctx context.Context, wo
 			}
 		}
 	}
-	gateway, err := p.installGatewayDNS(ctx, work)
-	if err != nil {
-		return nil, err
+	dns := p.config.ManagedDNS
+	if dns == nil || dns.UDP == nil || dns.TCP == nil || dns.LocalAnswer == nil {
+		return nil, fmt.Errorf("managed network requires gateway DNS listeners")
 	}
+	p.dnsWork = work
 	nat := natTable(p.config)
 	var natLock sync.Mutex
 	p.newUDPRelay = func(snapshot *outboundSnapshot) *managedUDP {
@@ -61,25 +62,21 @@ func (p *outboundPolicyController) installManagedNetwork(ctx context.Context, wo
 	}
 	p.managedContext = ctx
 	snapshot := *p.active.Load()
-	snapshot.managed = true
 	snapshot.attempt = initial.Generation
 	snapshot.recoveryGate = initial
-	if route != nil {
-		snapshot.proxyDNS = route
-		snapshot.configureResolution(work)
-	}
+	snapshot.proxyDNS = route
+	snapshot.configureResolution(work)
 	if err := snapshot.prepareProxyUDP(); err != nil {
-		gateway.server.close()
 		return nil, err
 	}
-	snapshot.udpRelay = p.newUDPRelay(&snapshot)
-	if !p.publish(&snapshot, snapshot.state) {
-		if snapshot.udpRelay != nil {
-			snapshot.udpRelay.seal()
-		}
-		gateway.server.close()
+	if !p.confirmManaged(&snapshot) {
 		return nil, fmt.Errorf("managed network startup canceled")
 	}
+	gateway := &gatewayDNS{
+		snapshot: p.active.Load, resolver: hostResolver, work: work,
+		link: p.transport.link, localAnswer: dns.LocalAnswer,
+	}
+	gateway.server = serveGatewayDNS(ctx, dns.UDP, dns.TCP, gateway.respond, gatewayDNSMessageLimit)
 	context.AfterFunc(ctx, p.stopManagedNetwork)
 	return gateway, nil
 }
@@ -116,7 +113,7 @@ func (p *outboundPolicyController) waitManagedNetwork(gateway *gatewayDNS) {
 // replaceManagedRoute applies a complete trusted configuration under p.mu.
 func (p *outboundPolicyController) replaceManagedRoute(ctx context.Context, policy outboundPolicy, attempt string, route *proxyDNSResolver) error {
 	previous := p.active.Load()
-	if !previous.managed {
+	if previous.recoveryGate == nil {
 		return fmt.Errorf("managed proxy network is unavailable")
 	}
 	if !validProxyID(attempt) || attempt == previous.attempt {
@@ -128,7 +125,7 @@ func (p *outboundPolicyController) replaceManagedRoute(ctx context.Context, poli
 	if route != nil && route.work != p.dnsWork {
 		return fmt.Errorf("proxy route must use the instance's DNS lookup capacity")
 	}
-	candidate, err := p.compileRoute(ctx, policy, attempt, route)
+	candidate, err := p.compile(ctx, policy, attempt, route)
 	if err != nil {
 		return err
 	}
@@ -146,19 +143,8 @@ func (p *outboundPolicyController) applyManaged(ctx context.Context, previous, c
 		p.publish(&pending, "uncertain")
 		return err
 	}
-	drain, cancel := context.WithTimeout(ctx, udpCutoverTimeout)
-	defer cancel()
-	if previous.udpRelay != nil {
-		previous.udpRelay.seal()
-	}
-	if err := previous.retire(drain, candidate.proxyDNS); err != nil {
+	if err := previous.retire(ctx, candidate.proxyDNS); err != nil {
 		return fail(fmt.Errorf("retire previous route: %w", err))
-	}
-	if previous.udpRelay != nil {
-		err := previous.udpRelay.generation.wait(drain)
-		if err != nil {
-			return fail(fmt.Errorf("drain old UDP generation: %w", err))
-		}
 	}
 	if err := ctx.Err(); err != nil {
 		return fail(err)
@@ -187,12 +173,21 @@ func (p *outboundPolicyController) applyManaged(ctx context.Context, previous, c
 	if err := ctx.Err(); err != nil {
 		return fail(err)
 	}
-	candidate.udpRelay = p.newUDPRelay(candidate)
-	if !p.publish(candidate, "confirmed") {
-		if candidate.udpRelay != nil {
-			candidate.udpRelay.seal()
-		}
+	if !p.confirmManaged(candidate) {
 		return fmt.Errorf("managed network stopped before confirmation")
 	}
 	return nil
+}
+
+// The candidate is private until publication. Shutdown can win the race
+// after a relay starts, in which case it cannot take ownership of that relay.
+func (p *outboundPolicyController) confirmManaged(candidate *outboundSnapshot) bool {
+	candidate.udpRelay = p.newUDPRelay(candidate)
+	if p.publish(candidate, "confirmed") {
+		return true
+	}
+	if candidate.udpRelay != nil {
+		candidate.udpRelay.seal()
+	}
+	return false
 }

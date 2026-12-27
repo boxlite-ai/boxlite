@@ -95,44 +95,11 @@ func (p *outboundPolicyController) serveRecoveryGate(w http.ResponseWriter, r *h
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	var status int
-	if request.Action == "release_udp" {
-		status = p.releaseProxyUDP(r.Context(), request)
-	} else {
-		status = p.changeRecoveryGate(r.Context(), request)
-	}
-	if status != http.StatusNoContent {
+	if status := p.changeRecoveryGate(r.Context(), request); status != http.StatusNoContent {
 		http.Error(w, "recovery gate change was not confirmed", status)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func (p *outboundPolicyController) releaseProxyUDP(ctx context.Context, request recoveryGateRequest) int {
-	if ctx.Err() != nil {
-		return http.StatusServiceUnavailable
-	}
-	active := p.active.Load()
-	if active.proxyUDP == nil || active.proxyUDP.recoveryGateID != request.recoveryGateID ||
-		active.attempt != request.Attempt || !recoveryBindingMatches(active, request.Binding) {
-		return http.StatusPreconditionFailed
-	}
-	if active.state != "confirmed" || active.ingressClosed() {
-		return http.StatusConflict
-	}
-	if active.proxyUDP.Phase == "open" {
-		return http.StatusNoContent
-	}
-	next := *active
-	udp := *active.proxyUDP
-	udp.Phase = "open"
-	next.proxyUDP = &udp
-	next.udpRelay = p.newUDPRelay(&next)
-	if !p.publish(&next, next.state) {
-		next.udpRelay.seal()
-		return http.StatusServiceUnavailable
-	}
-	return http.StatusNoContent
 }
 
 func (p *outboundPolicyController) changeRecoveryGate(ctx context.Context, request recoveryGateRequest) int {
@@ -140,50 +107,69 @@ func (p *outboundPolicyController) changeRecoveryGate(ctx context.Context, reque
 		return http.StatusServiceUnavailable
 	}
 	active := p.active.Load()
-	if active.recoveryGate == nil || active.recoveryGate.recoveryGateID != request.recoveryGateID ||
-		active.attempt != request.Attempt || !recoveryBindingMatches(active, request.Binding) {
+	if active.recoveryGate == nil || active.attempt != request.Attempt || !recoveryBindingMatches(active, request.Binding) {
 		return http.StatusPreconditionFailed
+	}
+	gate := *active.recoveryGate
+	if request.Action == "release_udp" {
+		if active.proxyUDP == nil || active.proxyUDP.recoveryGateID != request.recoveryGateID {
+			return http.StatusPreconditionFailed
+		}
+	} else if gate.recoveryGateID != request.recoveryGateID {
+		return http.StatusPreconditionFailed
+	}
+	if request.Action == "seal" {
+		return p.sealRoute(ctx, active, gate)
+	}
+	if gate.Sealed || active.state != "confirmed" {
+		return http.StatusConflict
 	}
 
 	next := *active
-	gate := *active.recoveryGate
 	next.recoveryGate = &gate
-	if request.Action == "release" || request.Action == "settle_unbind" {
-		if gate.Sealed || active.state != "confirmed" {
+	switch request.Action {
+	case "release_udp":
+		if active.ingressClosed() {
 			return http.StatusConflict
 		}
-		if request.Action == "settle_unbind" {
-			// Settlement and boot recovery are independent. A closed boot
-			// continues to block ingress until its own release.
-			if next.proxyDNS != nil {
-				return http.StatusConflict
-			}
-			if !gate.UnbindPending {
-				return http.StatusNoContent
-			}
-			gate.UnbindPending = false
-		} else {
-			if gate.UnbindPending {
-				return http.StatusConflict
-			}
-			if !gate.Closed {
-				return http.StatusNoContent
-			}
-			gate.Closed = false
+		if active.proxyUDP.Phase == "open" {
+			return http.StatusNoContent
 		}
-		next.udpRelay = p.newUDPRelay(&next)
-		if !p.publish(&next, next.state) {
-			if next.udpRelay != nil {
-				next.udpRelay.seal()
-			}
-			return http.StatusServiceUnavailable
+		udp := *active.proxyUDP
+		udp.Phase = "open"
+		next.proxyUDP = &udp
+	case "settle_unbind":
+		// Settlement leaves a recovering boot closed until its own release.
+		if active.proxyDNS != nil {
+			return http.StatusConflict
 		}
-		return http.StatusNoContent
+		if !gate.UnbindPending {
+			return http.StatusNoContent
+		}
+		gate.UnbindPending = false
+	case "release":
+		if gate.UnbindPending {
+			return http.StatusConflict
+		}
+		if !gate.Closed {
+			return http.StatusNoContent
+		}
+		gate.Closed = false
+	default:
+		return http.StatusBadRequest
 	}
+	if !p.confirmManaged(&next) {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusNoContent
+}
 
+func (p *outboundPolicyController) sealRoute(ctx context.Context, active *outboundSnapshot, gate recoveryGate) int {
 	if gate.Sealed {
 		return http.StatusNoContent
 	}
+	next := *active
+	next.recoveryGate = &gate
 	gate.Closed = true
 	if gate.stateBeforeSeal == "" {
 		gate.stateBeforeSeal = active.state
@@ -191,14 +177,7 @@ func (p *outboundPolicyController) changeRecoveryGate(ctx context.Context, reque
 	if !p.publish(&next, "pending") {
 		return http.StatusServiceUnavailable
 	}
-	// Stop new replies before any cancellable wait, including the DNS drain.
-	if active.udpRelay != nil {
-		active.udpRelay.seal()
-	}
-	drain, cancel := context.WithTimeout(ctx, udpCutoverTimeout)
-	defer cancel()
-	if active.retire(drain, nil) != nil ||
-		(active.udpRelay != nil && active.udpRelay.generation.wait(drain) != nil) {
+	if active.retire(ctx, nil) != nil {
 		p.publish(&next, "uncertain")
 		return http.StatusServiceUnavailable
 	}

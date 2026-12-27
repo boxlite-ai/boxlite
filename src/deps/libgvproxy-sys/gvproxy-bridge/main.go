@@ -343,9 +343,12 @@ func startGvproxy(config GvproxyConfig, managed *managedNetworkStartup) (int64, 
 // the final handoff while exercising the same owner on both host platforms.
 func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartup, protocol types.Protocol, prepareGuestSocket func(net.Conn) net.Conn) (int64, error) {
 	switch config.OutboundUDP {
-	case "", "blocked":
-	case "proxy":
-		if managed == nil || managed.route == nil || managed.route.Binding == nil || config.ControlSocketPath == "" {
+	case "":
+	case "blocked", "proxy":
+		if managed == nil || managed.route == nil || managed.route.Binding == nil {
+			return -1, fmt.Errorf("explicit UDP mode requires a managed binding")
+		}
+		if config.OutboundUDP == "proxy" && config.ControlSocketPath == "" {
 			return -1, fmt.Errorf("proxied UDP requires a managed binding and host control")
 		}
 	default:
@@ -383,6 +386,9 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 
 	// Create gvisor-tap-vsock configuration from provided config
 	tapConfig := buildTapConfig(config, protocol)
+	if managed != nil {
+		tapConfig.ManagedDNS = new(types.ManagedDNS)
+	}
 
 	// Set CaptureFile if provided
 	if config.CaptureFile != nil && *config.CaptureFile != "" {
@@ -586,8 +592,6 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 				mux.Handle("/network/guest-link", egress.link)
 				if gateway != nil {
 					mux.Handle(outboundRecoveryGatePath, policy)
-					mux.Handle("/services/dns/all", gateway)
-					mux.Handle("/services/dns/add", gateway)
 				}
 				controlServer = &http.Server{
 					Handler:           mux,

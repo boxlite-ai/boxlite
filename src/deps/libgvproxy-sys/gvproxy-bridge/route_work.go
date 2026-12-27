@@ -39,6 +39,27 @@ func (w *routeWork) begin(parent context.Context) (context.Context, func(), erro
 	}, nil
 }
 
+func (w *routeWork) resolve(ctx context.Context, work *dnsLookupWork, host string, resolve resolveFunc) ([]net.IP, error) {
+	ctx, done, err := w.begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	if work != nil {
+		lookup, release, err := work.begin(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		ctx = lookup
+	}
+	ips, err := resolve(ctx, host)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return ips, err
+}
+
 // The guest handshake must finish before retirement wins this lock.
 // An established stream no longer participates in the setup drain.
 func (w *routeWork) acceptStream() bool {
@@ -74,6 +95,11 @@ func (r *proxyDNSResolver) open(ctx context.Context, target egressTarget) (net.C
 }
 
 func (s *outboundSnapshot) retire(ctx context.Context, next *proxyDNSResolver) error {
+	ctx, cancel := context.WithTimeout(ctx, udpCutoverTimeout)
+	defer cancel()
+	if s.udpRelay != nil {
+		s.udpRelay.seal()
+	}
 	lookups := s.lookups.seal()
 	s.dnsReplies.seal()
 	if s.proxyDNS != nil && s.proxyDNS != next {
@@ -85,7 +111,13 @@ func (s *outboundSnapshot) retire(ctx context.Context, next *proxyDNSResolver) e
 	}
 	select {
 	case <-lookups:
-		return s.dnsReplies.wait(ctx)
+		if err := s.dnsReplies.wait(ctx); err != nil {
+			return err
+		}
+		if s.udpRelay != nil {
+			return s.udpRelay.generation.wait(ctx)
+		}
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}

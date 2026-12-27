@@ -49,3 +49,10 @@
 +}
 +
  // Accept implements net.Conn.Accept.
+@@ -700,1 +709,6 @@
++// SetOwner tags subsequent datagrams after the previous writers drain.
++func (c *UDPConn) SetOwner(owner tcpip.PacketOwner) {
++	c.ep.SetOwner(owner)
++}
++
+ // Close implements net.PacketConn.Close.

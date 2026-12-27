@@ -22,7 +22,6 @@ type outboundSnapshot struct {
 	lookups      *routeWork
 	udpRelay     *managedUDP
 	proxyUDP     *managedProxyUDP
-	managed      bool
 	blockAll     bool
 	recoveryGate *recoveryGate
 	state        string
@@ -30,15 +29,7 @@ type outboundSnapshot struct {
 
 type snapshotSource func() *outboundSnapshot
 
-func (p *outboundPolicyController) compile(ctx context.Context, policy outboundPolicy, previous *outboundSnapshot) (*outboundSnapshot, error) {
-	var attempt string
-	if previous != nil {
-		attempt = previous.attempt
-	}
-	return p.compileRoute(ctx, policy, attempt, nil)
-}
-
-func (p *outboundPolicyController) compileRoute(ctx context.Context, policy outboundPolicy, attempt string, route *proxyDNSResolver) (*outboundSnapshot, error) {
+func (p *outboundPolicyController) compile(ctx context.Context, policy outboundPolicy, attempt string, route *proxyDNSResolver) (*outboundSnapshot, error) {
 	previous := p.active.Load()
 	policy.AllowNet = append([]string{}, policy.AllowNet...)
 	// A binding-only change must not reinterpret an unmarked historical
@@ -61,9 +52,9 @@ func (p *outboundPolicyController) compileRoute(ctx context.Context, policy outb
 	}
 	next := &outboundSnapshot{
 		policy: policy, attempt: attempt, filter: filter, dialer: dialer,
-		proxyDNS: route, managed: p.newUDPRelay != nil,
+		proxyDNS: route,
 	}
-	if previous := p.active.Load(); previous != nil {
+	if previous != nil {
 		if previous.recoveryGate != nil {
 			gate := *previous.recoveryGate
 			// A direct candidate cannot carry traffic until the Cloud binding
@@ -81,7 +72,7 @@ func (p *outboundPolicyController) compileRoute(ctx context.Context, policy outb
 
 func (s *outboundSnapshot) ingressClosed() bool {
 	gate := s.recoveryGate
-	return s.blockAll || s.policy.Mode == "disabled" || (gate != nil && (gate.Closed || gate.UnbindPending))
+	return s.blockAll || s.policy.Mode == "disabled" || (gate != nil && (s.state == "uncertain" || gate.Closed || gate.UnbindPending))
 }
 
 func (s *outboundSnapshot) configureResolution(work *dnsLookupWork) {
@@ -98,29 +89,19 @@ func (s *outboundSnapshot) configureResolution(work *dnsLookupWork) {
 		dialer.connect = s.proxyDNS.connect
 		dialer.tunneled = true
 		dialer.diagnostic = new(atomic.Pointer[proxyFailure])
-	} else {
-		resolve := dialer.resolve
-		dialer.resolve = func(ctx context.Context, name string) ([]net.IP, error) {
-			ctx, release, err := work.begin(ctx)
-			if err != nil {
-				return nil, err
-			}
-			defer release()
-			return resolve(ctx, name)
-		}
+		// DoH charges instance capacity inside the proxy resolver.
+		work = nil
 	}
-	resolve, lookups := dialer.resolve, s.lookups
-	dialer.resolve = func(ctx context.Context, name string) ([]net.IP, error) {
-		lookup, done, err := lookups.begin(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer done()
-		ips, err := resolve(lookup, name)
-		if lookup.Err() != nil {
-			return nil, lookup.Err()
-		}
-		return ips, err
+	// Each worker owns admission through its return. A family can outlive
+	// the caller that already got a usable answer from its sibling.
+	resolve, family, lookups := dialer.resolve, dialer.resolveFamily, s.lookups
+	dialer.resolve = func(ctx context.Context, host string) ([]net.IP, error) {
+		return lookups.resolve(ctx, work, host, resolve)
+	}
+	dialer.resolveFamily = func(ctx context.Context, network, host string) ([]net.IP, error) {
+		return lookups.resolve(ctx, work, host, func(ctx context.Context, host string) ([]net.IP, error) {
+			return family(ctx, network, host)
+		})
 	}
 	s.dialer = &dialer
 }
@@ -135,14 +116,14 @@ func (p *outboundPolicyController) publish(snapshot *outboundSnapshot, state str
 	next.state = state
 	// A managed route gates new flows itself. Keep the established TCP
 	// streams and local DNS replies alive while setup work drains.
-	enabled := (state == "confirmed" || (snapshot.lookups != nil && state == "pending")) && !snapshot.ingressClosed()
+	enabled := (state == "confirmed" || (snapshot.lookups != nil && state == "pending")) && !next.ingressClosed()
 	if p.transport.link != nil {
 		p.transport.link.enabled.Store(enabled)
 	}
 	// After retirement no old lookup can write to the shared UDP socket.
 	// Publish its new owner before admitting lookups on the next route.
-	if state == "confirmed" && p.dnsEndpoint != nil && next.dnsReplies != nil {
-		p.dnsEndpoint.SetOwner(next.dnsReplies)
+	if state == "confirmed" && next.dnsReplies != nil {
+		p.config.ManagedDNS.UDP.SetOwner(next.dnsReplies)
 	}
 	p.active.Store(&next)
 	return true

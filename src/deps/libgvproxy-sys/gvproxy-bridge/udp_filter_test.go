@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -45,9 +46,10 @@ const (
 // guestTap is the test's end of the virtual link: write frames to inject
 // guest traffic, read frames the gateway sends back.
 type guestTap struct {
-	conn   net.Conn
-	frames chan []byte
-	policy *outboundPolicyController
+	conn     net.Conn
+	frames   chan []byte
+	services http.Handler
+	policy   *outboundPolicyController
 }
 
 // startNetwork builds the same virtual network gvproxy_create builds
@@ -113,6 +115,9 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 	}
 
 	tapConfig := buildTapConfig(cfg, types.QemuProtocol)
+	if seams.beforeAttach != nil {
+		tapConfig.ManagedDNS = new(types.ManagedDNS)
+	}
 	// Route the unlisted TEST-NET destination to a test-owned loopback
 	// listener. The forwarders dial the NAT-translated address; the allowlist
 	// still sees 198.51.100.9.
@@ -161,7 +166,7 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 		policy.stack.Wait()
 	})
 
-	tap := &guestTap{conn: guestSide, frames: make(chan []byte, 64), policy: policy}
+	tap := &guestTap{conn: guestSide, frames: make(chan []byte, 64), policy: policy, services: vn.ServicesMux()}
 	// Drain the gateway→guest direction: the switch writes ARP requests and
 	// replies synchronously over net.Pipe and would block without a reader.
 	go tap.readLoop()

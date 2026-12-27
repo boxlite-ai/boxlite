@@ -219,7 +219,7 @@ func checkManagedTargets(t *testing.T, policy outboundPolicy, denied string) {
 	}
 	installed := tap.policy.active.Load()
 	release := recoveryGateRequest{recoveryGateID: installed.proxyUDP.recoveryGateID, Action: "release_udp", Attempt: installed.attempt, Binding: route.binding}
-	if got := tap.policy.releaseProxyUDP(t.Context(), release); got != http.StatusNoContent {
+	if got := tap.policy.changeRecoveryGate(t.Context(), release); got != http.StatusNoContent {
 		t.Fatalf("UDP release returned %d", got)
 	}
 	tap.send(t, tcpSynFrame(t, denied, 8080))

@@ -2,43 +2,18 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"net"
-	"net/http"
-	"strings"
-	"sync"
 
-	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"github.com/miekg/dns"
 )
 
 type gatewayDNS struct {
-	link     *guestLink
-	snapshot snapshotSource
-	work     *dnsLookupWork
-	resolver hostDNSResolver
-	server   *gatewayDNSServer
-	zonesMu  sync.RWMutex
-	zones    []types.Zone
-}
-
-func (p *outboundPolicyController) installGatewayDNS(ctx context.Context, work *dnsLookupWork) (*gatewayDNS, error) {
-	service := &gatewayDNS{
-		snapshot: p.active.Load, work: work, resolver: hostResolver, link: p.transport.link,
-		zones: append([]types.Zone(nil), p.config.DNS...),
-	}
-	server, err := p.replaceGatewayDNS(ctx, service.respond)
-	if err != nil {
-		return nil, err
-	}
-	service.server = server
-	// Install before Guest attachment and control requests. Subsequent
-	// snapshots reuse the same instance-owned lookup capacity.
-	p.dnsWork = work
-	snapshot := *p.active.Load()
-	snapshot.configureResolution(work)
-	p.publish(&snapshot, snapshot.state)
-	return service, nil
+	link        *guestLink
+	snapshot    snapshotSource
+	work        *dnsLookupWork
+	resolver    hostDNSResolver
+	server      *gatewayDNSServer
+	localAnswer func(*dns.Msg, dns.Question, bool) bool
 }
 
 func (g *gatewayDNS) respond(ctx context.Context, query *dns.Msg, send sendDNSReply) error {
@@ -110,68 +85,6 @@ func (g *gatewayDNS) resolve(ctx context.Context, snapshot *outboundSnapshot, qu
 		}
 	}
 	return reply
-}
-
-func (g *gatewayDNS) localAnswer(reply *dns.Msg, question dns.Question, bound bool) bool {
-	g.zonesMu.RLock()
-	defer g.zonesMu.RUnlock()
-	name := dns.CanonicalName(question.Name)
-	for _, zone := range g.zones {
-		suffix := dns.CanonicalName(zone.Name)
-		if zone.Name == "" || !dns.IsSubDomain(suffix, name) {
-			continue
-		}
-		if question.Qtype != dns.TypeA && question.Qtype != dns.TypeAAAA {
-			return bound
-		}
-		recordName := strings.TrimSuffix(strings.TrimSuffix(name, suffix), ".")
-		ip := zone.DefaultIP.To4()
-		for _, record := range zone.Records {
-			if (record.Name != "" && strings.EqualFold(record.Name, recordName)) || (record.Regexp != nil && record.Regexp.MatchString(recordName)) {
-				ip = record.IP.To4()
-				break
-			}
-		}
-		if ip == nil {
-			reply.Rcode = dns.RcodeNameError
-		} else if question.Qtype == dns.TypeA {
-			reply.Answer = []dns.RR{&dns.A{Hdr: gatewayRR(question), A: ip}}
-		}
-		return true
-	}
-	return false
-}
-
-func (g *gatewayDNS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	switch r.URL.Path {
-	case "/services/dns/all":
-		g.zonesMu.RLock()
-		defer g.zonesMu.RUnlock()
-		_ = json.NewEncoder(w).Encode(g.zones)
-	case "/services/dns/add":
-		if r.Method != http.MethodPost {
-			w.Header().Set("Allow", http.MethodPost)
-			http.Error(w, "post only", http.StatusBadRequest)
-			return
-		}
-		var zone types.Zone
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&zone); err != nil {
-			http.Error(w, "invalid DNS zone", http.StatusBadRequest)
-			return
-		}
-		g.zonesMu.Lock()
-		defer g.zonesMu.Unlock()
-		for index, existing := range g.zones {
-			if existing.Name == zone.Name {
-				zone.Records = append(zone.Records, existing.Records...)
-				g.zones[index] = zone
-				return
-			}
-		}
-		g.zones = append(g.zones, zone)
-	default:
-		http.NotFound(w, r)
-	}
 }
 
 type hostDNSResolver interface {

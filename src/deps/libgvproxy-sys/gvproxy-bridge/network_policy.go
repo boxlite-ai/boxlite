@@ -109,7 +109,6 @@ type outboundPolicyController struct {
 	stack          *stack.Stack
 	nic            tcpip.NICID
 	nicOps         nicOperations
-	dnsEndpoint    tcpip.Endpoint
 	dnsWork        *dnsLookupWork
 	newUDPRelay    func(*outboundSnapshot) *managedUDP
 	managedContext context.Context
@@ -139,7 +138,7 @@ func newOutboundPolicyController(vn *virtualnetwork.VirtualNetwork, config *type
 	for id := range nics {
 		p.nic = id
 	}
-	snapshot, err := p.compile(context.Background(), initial, nil)
+	snapshot, err := p.compile(context.Background(), initial, "", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +162,7 @@ func (p *outboundPolicyController) newDialer(filter *AllowNetFilter) (*egressDia
 func (p *outboundPolicyController) apply(ctx context.Context, candidate *outboundSnapshot) error {
 	policy := candidate.policy
 	previous := p.active.Load()
-	if previous.managed {
+	if previous.recoveryGate != nil {
 		return p.applyManaged(ctx, previous, candidate)
 	}
 	transition := previous
@@ -188,7 +187,7 @@ func (p *outboundPolicyController) apply(ctx context.Context, candidate *outboun
 }
 
 func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == outboundRecoveryGatePath && p.active.Load().managed {
+	if r.URL.Path == outboundRecoveryGatePath && p.active.Load().recoveryGate != nil {
 		p.serveRecoveryGate(w, r)
 		return
 	}
@@ -257,12 +256,12 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 			http.Error(w, "udp requires an explicit proxy route", http.StatusBadRequest)
 			return
 		}
-		if previous.proxyDNS != nil || (previous.managed && ((previous.state != "confirmed" && !retryingNIC) ||
+		if previous.proxyDNS != nil || (previous.recoveryGate != nil && ((previous.state != "confirmed" && !retryingNIC) ||
 			previous.recoveryGate.UnbindPending || previous.recoveryGate.Closed)) {
 			http.Error(w, "managed binding requires an explicit proxy route", http.StatusConflict)
 			return
 		}
-		candidate, err := p.compile(r.Context(), policy, previous)
+		candidate, err := p.compile(r.Context(), policy, previous.attempt, nil)
 		if err != nil {
 			if errors.Is(err, errNativeUnavailable) && r.Context().Err() == nil {
 				http.Error(w, err.Error(), http.StatusPreconditionFailed)

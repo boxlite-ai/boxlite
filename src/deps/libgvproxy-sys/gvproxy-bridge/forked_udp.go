@@ -37,7 +37,7 @@ func UDPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 			return true
 		}
 		filter := current.filter
-		if current.managed {
+		if current.recoveryGate != nil {
 			if current.udpRelay == nil || current.state != "confirmed" ||
 				linkLocalSubnet.Contains(id.LocalAddress) || id.LocalAddress == header.IPv4Broadcast {
 				return true

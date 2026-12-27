@@ -29,6 +29,19 @@ func managedSocketConfig(t *testing.T) GvproxyConfig {
 	return cfg
 }
 
+func TestStartupRejectsExplicitUDPWithoutBinding(t *testing.T) {
+	for _, managed := range []*managedNetworkStartup{nil, {}} {
+		for _, mode := range []string{"blocked", "proxy"} {
+			cfg := managedSocketConfig(t)
+			cfg.OutboundUDP = mode
+			if id, err := startGvproxy(cfg, managed); err == nil {
+				destroyGvproxy(id)
+				t.Errorf("accepted %s without a binding (managed=%t)", mode, managed != nil)
+			}
+		}
+	}
+}
+
 func TestManagedStartupBindsAndUpdatesThroughHostSocket(t *testing.T) {
 	cfg := managedSocketConfig(t)
 	cfg.AllowNet = []string{"93.184.216.34"}

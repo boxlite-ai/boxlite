@@ -10,13 +10,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
-	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
-	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
-	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
-	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 const (
@@ -38,57 +32,6 @@ type gatewayDNSServer struct {
 	closeOnce sync.Once
 	mu        sync.Mutex
 	sessions  map[net.Conn]struct{}
-}
-
-// replaceGatewayDNS takes ownership of both port 53 sockets before Guest attach.
-// Resolve both old endpoints first, so a missing service cannot leave a partial
-// replacement behind.
-func (p *outboundPolicyController) replaceGatewayDNS(ctx context.Context, answer gatewayDNSAnswer) (*gatewayDNSServer, error) {
-	s, nic, ip := p.stack, p.nic, net.ParseIP(p.config.GatewayIP)
-	if ip.To4() == nil {
-		return nil, fmt.Errorf("gateway DNS requires an IPv4 gateway address")
-	}
-	local := tcpip.FullAddress{NIC: nic, Addr: tcpip.AddrFrom4Slice(ip.To4()), Port: 53}
-	id := stack.TransportEndpointID{LocalAddress: local.Addr, LocalPort: local.Port}
-	find := func(protocol tcpip.TransportProtocolNumber) (tcpip.Endpoint, error) {
-		endpoint, ok := s.FindTransportEndpoint(ipv4.ProtocolNumber, protocol, id, nic).(tcpip.Endpoint)
-		if !ok {
-			return nil, fmt.Errorf("missing gateway DNS endpoint for protocol %d", protocol)
-		}
-		address, err := endpoint.GetLocalAddress()
-		if err != nil || address.Addr != local.Addr || address.Port != local.Port {
-			return nil, fmt.Errorf("unexpected gateway DNS endpoint for protocol %d", protocol)
-		}
-		return endpoint, nil
-	}
-	oldUDP, err := find(udp.ProtocolNumber)
-	if err != nil {
-		return nil, err
-	}
-	oldTCP, err := find(tcp.ProtocolNumber)
-	if err != nil {
-		return nil, err
-	}
-	oldUDP.Close()
-	oldTCP.Close()
-	// Keep the endpoint so each confirmed route can tag outgoing DNS packets.
-	var queue waiter.Queue
-	endpoint, createErr := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &queue)
-	if createErr != nil {
-		return nil, fmt.Errorf("create gateway DNS UDP: %s", createErr)
-	}
-	if bindErr := endpoint.Bind(local); bindErr != nil {
-		endpoint.Close()
-		return nil, fmt.Errorf("bind gateway DNS UDP: %s", bindErr)
-	}
-	packet := gonet.NewUDPConn(&queue, endpoint)
-	listener, err := gonet.ListenTCP(s, local, ipv4.ProtocolNumber)
-	if err != nil {
-		_ = packet.Close()
-		return nil, fmt.Errorf("bind gateway DNS TCP: %w", err)
-	}
-	p.dnsEndpoint = endpoint
-	return serveGatewayDNS(ctx, packet, listener, answer, gatewayDNSMessageLimit), nil
 }
 
 func serveGatewayDNS(ctx context.Context, packet net.PacketConn, listener net.Listener, answer gatewayDNSAnswer, ioLimit time.Duration) *gatewayDNSServer {

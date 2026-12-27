@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 func startManagedTap(t *testing.T, route *proxyDNSResolver, gate *recoveryGateID) (*guestTap, *gatewayDNS) {
@@ -33,6 +36,38 @@ func requireUnavailablePolicy(t *testing.T, tap *guestTap, state string) {
 	tap.policy.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/network/outbound", nil))
 	if get.Code != http.StatusServiceUnavailable || get.Body.String() != "outbound policy application is "+state+"\n" {
 		t.Fatalf("readback: %d %q", get.Code, get.Body)
+	}
+}
+
+type ignoredEnable struct{ nicOperations }
+
+func (ignoredEnable) EnableNIC(tcpip.NICID) tcpip.Error { return nil }
+
+func TestManagedEnabledRetry(t *testing.T) {
+	for _, failure := range []string{"enable", "state"} {
+		t.Run(failure, func(t *testing.T) {
+			tap, _ := startManagedTap(t, nil, nil)
+			p := tap.policy
+			nic, ops := p.nic, p.nicOps
+			p.nic += 1000
+			if failure == "state" {
+				p.nicOps = ignoredEnable{ops}
+			}
+			const enable = `{"mode":"enabled"}`
+			replacePolicy(t, tap, enable, http.StatusInternalServerError)
+			requireUnavailablePolicy(t, tap, "uncertain")
+			target := outboundModeTarget{snapshot: p.active.Load}
+			for _, hook := range []stack.Hook{stack.Input, stack.Forward} {
+				if verdict, _ := target.Action(nil, hook, nil, nil); verdict != stack.RuleDrop {
+					t.Errorf("hook %v admitted traffic after %s failure", hook, failure)
+				}
+			}
+			p.nic, p.nicOps = nic, ops
+			replacePolicy(t, tap, enable, http.StatusOK)
+			upstream, port := listenUDP(t)
+			tap.send(t, udpFrame(t, unlistedIP, port, []byte(probePayload)))
+			receivePolicyProbe(t, upstream, []byte(probePayload))
+		})
 	}
 }
 
@@ -127,6 +162,51 @@ func TestManagedFailedDrainRejectsOrdinaryRetry(t *testing.T) {
 	requireUnavailablePolicy(t, tap, "uncertain")
 	if tap.policy.active.Load().dnsReplies != old.dnsReplies {
 		t.Fatal("failed drain changed reply owner")
+	}
+}
+
+func TestManagedSealRetryPreservesUncertainty(t *testing.T) {
+	tap, _ := startManagedTap(t, nil, nil)
+	p := tap.policy
+	old := p.active.Load()
+	if !old.dnsReplies.admit() {
+		t.Fatal("could not hold DNS writer")
+	}
+	// Interrupt a replacement, then interrupt sealing while the same write
+	// is outstanding. Neither attempt establishes a confirmed policy.
+	ctx, cancel := context.WithTimeout(t.Context(), forwardWindow)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- replaceManagedRouteForTest(p, ctx, outboundPolicy{Mode: "enabled"}, "next", nil)
+	}()
+	select {
+	case <-old.dnsReplies.sealed:
+		cancel()
+	case <-ctx.Done():
+		old.dnsReplies.finish(false)
+		t.Fatal("replacement did not retire the old route")
+	}
+	if err := <-done; err == nil {
+		t.Fatal("interrupted replacement succeeded")
+	}
+	requireUnavailablePolicy(t, tap, "uncertain")
+	request := recoveryGateRequest{recoveryGateID: old.recoveryGate.recoveryGateID, Attempt: old.attempt, Action: "seal"}
+	short, stop := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer stop()
+	status := p.changeRecoveryGate(short, request)
+	old.dnsReplies.finish(false)
+	if status != http.StatusServiceUnavailable || p.active.Load().recoveryGate.Sealed {
+		t.Fatalf("interrupted seal returned %d", status)
+	}
+	for range 2 {
+		if status := p.changeRecoveryGate(t.Context(), request); status != http.StatusNoContent {
+			t.Fatalf("seal retry returned %d", status)
+		}
+		requireUnavailablePolicy(t, tap, "uncertain")
+	}
+	if s := p.active.Load(); !s.recoveryGate.Sealed || !s.ingressClosed() || s.udpRelay != nil {
+		t.Fatal("seal retry reopened traffic")
 	}
 }
 

@@ -66,6 +66,199 @@ func TestManagedDialerCachesOnlySuccessfulFamilies(t *testing.T) {
 	}
 }
 
+func TestDirectLookupCapacity(t *testing.T) {
+	work := newDNSLookupWork(t.Context())
+	for range dnsConcurrentLookups {
+		_, done, err := work.begin(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer done()
+	}
+	var calls atomic.Int32
+	resolve := func(context.Context, string) ([]net.IP, error) {
+		calls.Add(1)
+		return nil, nil
+	}
+	for _, ready := range []bool{false, true} {
+		s := outboundSnapshot{dialer: &egressDialer{
+			nativeReady: func() bool { return ready },
+			resolve:     resolve,
+			resolveFamily: func(ctx context.Context, _, host string) ([]net.IP, error) {
+				return resolve(ctx, host)
+			},
+		}}
+		s.configureResolution(work)
+		if _, err := s.dialer.lookup(t.Context(), "service.example"); !errors.Is(err, errDNSLookupCapacity) || calls.Load() != 0 {
+			t.Errorf("ready=%v saturated lookup started %d calls, err=%v", ready, calls.Load(), err)
+		}
+	}
+}
+
+func TestDirectLookupRetirement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	work := newDNSLookupWork(ctx)
+	started := make(chan struct{}, 2)
+	var dials atomic.Int32
+	d, err := (egressTransport{
+		resolveFamily: func(query context.Context, _, _ string) ([]net.IP, error) {
+			started <- struct{}{}
+			<-query.Done()
+			return []net.IP{net.ParseIP("93.184.216.34")}, nil
+		},
+		dial: func(context.Context, string, string) (net.Conn, error) {
+			dials.Add(1)
+			return nil, errors.New("unexpected dial")
+		},
+	}).newDialer(nil, "192.168.127.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.nativeReady = func() bool { return true }
+	s := outboundSnapshot{dialer: d}
+	s.configureResolution(work)
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.dialer.DialHost(ctx, egressTarget{Hostname: "service.example", Port: 443})
+		done <- err
+	}()
+	for range 2 {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("both family resolvers must start")
+		}
+	}
+	if err := s.retire(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || dials.Load() != 0 || len(work.slots) != 0 {
+			t.Fatalf("after retirement: %v, dials=%d, slots=%d", err, dials.Load(), len(work.slots))
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("route retirement did not cancel both family lookups")
+	}
+}
+
+func TestDirectLookupPartialAnswer(t *testing.T) {
+	for _, slow := range []string{"ip4", "ip6"} {
+		t.Run(slow, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			work := newDNSLookupWork(ctx)
+			release := make(chan struct{})
+			want := net.ParseIP("93.184.216.34")
+			if slow == "ip4" {
+				want = net.ParseIP("2606:4700::8")
+			}
+			s := outboundSnapshot{dialer: &egressDialer{
+				nativeReady: func() bool { return true },
+				resolveFamily: func(query context.Context, family, _ string) ([]net.IP, error) {
+					if family != slow {
+						return []net.IP{want}, nil
+					}
+					<-query.Done()
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+					return nil, query.Err()
+				},
+			}}
+			s.configureResolution(work)
+			parent, stop := context.WithTimeout(ctx, 600*time.Millisecond)
+			defer stop()
+			ips, err := s.dialer.lookup(parent, "service.example")
+			if err != nil || len(ips) != 1 || !ips[0].Equal(want) {
+				t.Fatalf("partial answer: %v %v", ips, err)
+			}
+			if n := len(work.slots); n != 1 {
+				t.Errorf("canceled worker holds %d slots, want 1", n)
+			}
+			done := make(chan error, 1)
+			go func() { done <- s.retire(ctx, nil) }()
+			<-s.dnsReplies.sealed
+			select {
+			case err := <-done:
+				close(release)
+				t.Fatalf("retired before resolver returned: %v", err)
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(release)
+			if err := <-done; err != nil || len(work.slots) != 0 {
+				t.Fatalf("retirement: %v, slots=%d", err, len(work.slots))
+			}
+		})
+	}
+}
+
+type countingResolver struct{ calls atomic.Int32 }
+
+func (r *countingResolver) ResolveDNS(context.Context, dns.Question) ([]dns.RR, int) {
+	r.calls.Add(1)
+	return nil, dns.RcodeServerFailure
+}
+
+func TestOrdinaryLocalAAAA(t *testing.T) {
+	ip := net.IPv4(192, 0, 2, 4)
+	for name, ready := range map[string]func() bool{"absent": nil, "disabled": func() bool { return false }, "ready": func() bool { return true }} {
+		t.Run(name, func(t *testing.T) {
+			for _, root := range []bool{false, true} {
+				zones := []types.Zone{
+					{Name: "internal.", Records: []types.Record{{Name: "host", IP: ip}}},
+					{Name: "default.test.", DefaultIP: ip},
+				}
+				if root {
+					zones = append(zones, types.Zone{Name: ".", DefaultIP: ip})
+				}
+				upstream := new(countingResolver)
+				udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer udp.Close()
+				server, err := tapdns.NewWithResolver(t.Context(), udp, nil, zones, upstream, ready)
+				if err != nil {
+					t.Fatal(err)
+				}
+				go func() { _ = server.Serve() }()
+				check := func(host string, code int) {
+					t.Helper()
+					reply, err := dns.Exchange(new(dns.Msg).SetQuestion(host, dns.TypeAAAA), udp.LocalAddr().String())
+					if err != nil || reply.Rcode != code || len(reply.Answer) != 0 {
+						t.Errorf("%s root=%v want rcode %d, got %v %v", host, root, code, reply, err)
+					}
+				}
+				check("HoSt.INTERNAL.", dns.RcodeSuccess)
+				check("missing.internal.", dns.RcodeNameError)
+				check("internal.", dns.RcodeNameError)
+				check("default.test.", dns.RcodeSuccess)
+				local, err := dns.Exchange(new(dns.Msg).SetQuestion("default.test.", dns.TypeA), udp.LocalAddr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireGatewayDNSAddress(t, local, ip.String())
+				if root {
+					check(".", dns.RcodeSuccess)
+					check("notinternal.", dns.RcodeSuccess)
+				}
+				if upstream.calls.Load() != 0 {
+					t.Errorf("forwarded %d local queries", upstream.calls.Load())
+				}
+				if !root && name == "ready" {
+					check("notinternal.", dns.RcodeServerFailure)
+					if upstream.calls.Load() != 1 {
+						t.Error("expected one external query")
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestGuestAAAA(t *testing.T) {
 	endpoint := startTestCloudResolver(t, func(_ string, q *dns.Msg) *dns.Msg {
 		answer := new(dns.Msg).SetReply(q)

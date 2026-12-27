@@ -124,11 +124,8 @@ func TestGatewayDNSUsesCapturedProxyOnBothPort53Listeners(t *testing.T) {
 	cfg := testGvproxyConfig()
 	var gateway *gatewayDNS
 	tap := startNetworkWithSeams(t, cfg, networkSeams{beforeAttach: func(ctx context.Context, policy *outboundPolicyController) {
-		snapshot := *policy.active.Load()
-		snapshot.proxyDNS = resolver
-		policy.publish(&snapshot, "confirmed")
 		var err error
-		gateway, err = policy.installGatewayDNS(ctx, resolver.work)
+		gateway, err = policy.installManagedNetwork(ctx, resolver.work, resolver, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -138,7 +135,7 @@ func TestGatewayDNSUsesCapturedProxyOnBothPort53Listeners(t *testing.T) {
 	requireGatewayDNSAddress(t, gatewayUDPQuery(t, tap, cfg.GatewayIP, query, forwardWindow), "93.184.216.34")
 
 	update := httptest.NewRecorder()
-	gateway.ServeHTTP(update, httptest.NewRequest(http.MethodPost, "/services/dns/add", strings.NewReader(`{"name":"local.example.net.","defaultIP":"192.0.2.5"}`)))
+	tap.services.ServeHTTP(update, httptest.NewRequest(http.MethodPost, "/services/dns/add", strings.NewReader(`{"name":"local.example.net.","defaultIP":"192.0.2.5"}`)))
 	if update.Code != http.StatusOK {
 		t.Fatalf("add DNS zone: %s", update.Body.String())
 	}
@@ -337,7 +334,7 @@ func TestGatewayDNSUnboundUsesSystemResolverOnBothListeners(t *testing.T) {
 	cfg := testGvproxyConfig()
 	resolver := new(gatewayTestSystemResolver)
 	tap := startNetworkWithSeams(t, cfg, networkSeams{beforeAttach: func(ctx context.Context, policy *outboundPolicyController) {
-		gateway, err := policy.installGatewayDNS(ctx, newDNSLookupWork(ctx))
+		gateway, err := policy.installManagedNetwork(ctx, newDNSLookupWork(ctx), nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -416,7 +413,7 @@ func TestGatewayDNSUnboundCloudRequiresConfiguredResolver(t *testing.T) {
 	host := new(gatewayTestSystemResolver)
 	tap := startNetworkWithSeams(t, cfg, networkSeams{beforeAttach: func(ctx context.Context, p *outboundPolicyController) {
 		p.transport.link.guard.cloud = true
-		gateway, err := p.installGatewayDNS(ctx, newDNSLookupWork(ctx))
+		gateway, err := p.installManagedNetwork(ctx, newDNSLookupWork(ctx), nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -441,7 +438,7 @@ func TestGatewayDNSUnboundCloudUsesRunnerForA(t *testing.T) {
 	tap := startNetworkWithSeams(t, cfg, networkSeams{beforeAttach: func(ctx context.Context, p *outboundPolicyController) {
 		p.transport.link.guard.cloud = true
 		p.transport.link.dns = &cloudDNSResolver{endpoint: endpoint}
-		gateway, err := p.installGatewayDNS(ctx, newDNSLookupWork(ctx))
+		gateway, err := p.installManagedNetwork(ctx, newDNSLookupWork(ctx), nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

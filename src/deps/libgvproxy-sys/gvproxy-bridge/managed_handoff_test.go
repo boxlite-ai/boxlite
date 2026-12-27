@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	tapdns "github.com/containers/gvisor-tap-vsock/pkg/services/dns"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	"github.com/miekg/dns"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -46,10 +47,10 @@ func TestManagedTCPDelayedGuestHandshake(t *testing.T) {
 				if err := replaceManagedRouteForTest(p, ctx, outboundPolicy{Mode: "enabled"}, "B", &proxyDNSResolver{work: p.dnsWork}); err != nil {
 					t.Fatal(err)
 				}
-				guest.frames <- frame
 				if err := oldPeer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 					t.Fatal(err)
 				}
+				guest.frames <- frame
 				var data [5]byte
 				if n, err := oldPeer.Read(data[:]); n != 0 || err != io.EOF {
 					t.Fatalf("expected closure without data, got %q, %v", data[:n], err)
@@ -80,17 +81,21 @@ func isGuestSynAck(frame []byte) bool {
 
 func TestManagedDNSLocalZones(t *testing.T) {
 	ip := net.IPv4(192, 0, 2, 31)
-	g := &gatewayDNS{zones: []types.Zone{
+	zones := []types.Zone{
 		{Name: "example.net.", Records: []types.Record{{Name: "host", IP: ip}}},
 		{Name: "default.test.", DefaultIP: ip},
-	}}
+	}
+	g, err := tapdns.New(nil, nil, zones)
+	if err != nil {
+		t.Fatal(err)
+	}
 	check := func(name string, local bool, code int, addr net.IP) {
 		t.Helper()
 		for _, bound := range []bool{false, true} {
 			for _, kind := range []uint16{dns.TypeA, dns.TypeAAAA} {
 				q := new(dns.Msg).SetQuestion(name, kind)
 				reply := new(dns.Msg).SetReply(q)
-				got := g.localAnswer(reply, q.Question[0], bound)
+				got := g.LocalAnswer(reply, q.Question[0], bound)
 				if got != local || reply.Rcode != code {
 					t.Errorf("%s %s bound=%v: local=%v, rcode=%d", name, dns.TypeToString[kind], bound, got, reply.Rcode)
 					continue
@@ -109,11 +114,24 @@ func TestManagedDNSLocalZones(t *testing.T) {
 	check("default.test.", true, dns.RcodeSuccess, ip)
 	check("notexample.net.", false, dns.RcodeSuccess, nil)
 	fallback := net.IPv4(192, 0, 2, 32)
-	g.zones = append(g.zones, types.Zone{Name: ".", DefaultIP: fallback})
+	g, err = tapdns.New(nil, nil, append(zones, types.Zone{Name: ".", DefaultIP: fallback}))
+	if err != nil {
+		t.Fatal(err)
+	}
 	check("host.example.net.", true, dns.RcodeSuccess, ip)
 	check("missing.example.net.", true, dns.RcodeNameError, nil)
 	check("notexample.net.", true, dns.RcodeSuccess, fallback)
 	check(".", true, dns.RcodeSuccess, fallback)
+}
+
+func requireSwitchWaiting(t *testing.T, switched chan error) {
+	t.Helper()
+	select {
+	case err := <-switched:
+		switched <- err
+		t.Errorf("route change completed while DNS work was admitted: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
 }
 
 func TestManagedDNSPendingReplyAfterConfirmation(t *testing.T) {
@@ -131,6 +149,7 @@ func TestManagedDNSPendingReplyAfterConfirmation(t *testing.T) {
 	}()
 	<-draining.Done()
 	pending := p.active.Load()
+	requireSwitchWaiting(t, switched)
 	finish()
 	if err := <-switched; err != nil {
 		t.Fatal(err)
@@ -139,7 +158,7 @@ func TestManagedDNSPendingReplyAfterConfirmation(t *testing.T) {
 		t.Fatal("did not straddle route confirmation")
 	}
 	// A worker captured the pending route but has not joined its lookup work.
-	stale := &gatewayDNS{snapshot: func() *outboundSnapshot { return pending }, zones: gateway.zones}
+	stale := &gatewayDNS{snapshot: func() *outboundSnapshot { return pending }, localAnswer: gateway.localAnswer}
 	for _, host := range []string{"host.boxlite.internal.", "external.test."} {
 		query := new(dns.Msg).SetQuestion(host, dns.TypeA)
 		err := stale.respond(ctx, query, func(*dns.Msg, *udpLinkGeneration) error {
@@ -173,10 +192,12 @@ func TestManagedDNSPendingWriteDelaysConfirmation(t *testing.T) {
 			return ctx.Err()
 		}
 		old.lookups.mu.Lock()
-		defer old.lookups.mu.Unlock()
-		if len(old.lookups.active) == 0 || p.active.Load().state != "pending" {
+		active := len(old.lookups.active)
+		old.lookups.mu.Unlock()
+		if active == 0 || p.active.Load().state != "pending" {
 			t.Error("retiring route did not account for its DNS write")
 		}
+		requireSwitchWaiting(t, switched)
 		return nil
 	})
 	if err != nil {

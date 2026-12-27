@@ -42,7 +42,7 @@ func validProxyID(id string) bool {
 // predecessor can retire the installed route.
 func (p *outboundPolicyController) applyProxyChange(w http.ResponseWriter, r *http.Request, policy outboundPolicy, change proxyChange, current *outboundSnapshot) {
 	gate := current.recoveryGate
-	if !current.managed || gate == nil {
+	if gate == nil {
 		http.Error(w, "managed proxy network is unavailable", http.StatusConflict)
 		return
 	}
