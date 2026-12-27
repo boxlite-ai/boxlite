@@ -2,14 +2,18 @@
 mod app;
 pub mod http;
 pub mod middleware;
+#[cfg(test)]
+#[path = "../../crates/clients/http/tests/support/mod.rs"]
+mod recorder;
 mod runner;
 mod scheduler;
+pub mod service;
 mod store;
 mod worker;
 
 pub use app::boxes::{
-    Access, Boxes, DrainChange, Overcommit, RetirementChecks, RetirementReceipt, Settings,
-    VerifiedRunner,
+    Access, Boxes, DrainChange, Overcommit, RetirementChecks, RetirementReceipt, RunnerLinks,
+    Settings, VerifiedRunner,
 };
 pub use http::HttpServer;
 use serde_json::Value;
@@ -37,10 +41,17 @@ impl Default for Limits {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Identity {
     pub org_id: String,
     pub caller_id: String,
+    pub permissions: BoxPermissions,
+}
+
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct BoxPermissions {
+    pub write: bool,
+    pub delete: bool,
 }
 
 #[derive(Clone)]

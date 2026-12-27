@@ -32,6 +32,7 @@ pub type Fields = BTreeMap<String, String>;
 type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Kind {
+    String,
     Hash,
     Set,
     SortedSet,
@@ -53,6 +54,8 @@ pub enum Key<'a> {
     Route(&'a str, &'a str),
     Plans,
     Entitlements(&'a str),
+    Credential(&'a str),
+    BoxLimits(&'a str),
 }
 fn part(s: &str) -> Result<&str> {
     if s.is_empty()
@@ -67,6 +70,7 @@ fn part(s: &str) -> Result<&str> {
 impl Key<'_> {
     pub fn kind(self) -> Kind {
         match self {
+            Self::Credential(_) | Self::BoxLimits(_) => Kind::String,
             Self::Directory(_) => Kind::Set,
             Self::AutoStop(_) | Self::Queue(..) => Kind::SortedSet,
             _ => Kind::Hash,
@@ -76,7 +80,9 @@ impl Key<'_> {
     pub fn ttl_ms(self, resolved: bool) -> Option<u64> {
         match self {
             Self::Operation(..) if resolved => Some(86_400_000),
-            Self::Plans | Self::Entitlements(_) => Some(30_000),
+            Self::Plans | Self::Entitlements(_) | Self::Credential(_) | Self::BoxLimits(_) => {
+                Some(30_000)
+            }
             Self::Route(..) => Some(300_000),
             _ => None,
         }
@@ -102,6 +108,8 @@ impl Key<'_> {
             Route(o, b) => format!("{{b:{}:{}}}:route", part(o)?, part(b)?),
             Plans => "commerce:plans".into(),
             Entitlements(o) => format!("commerce:entitlements:{}", part(o)?),
+            Credential(digest) => format!("access:key:{}", part(digest)?),
+            BoxLimits(org) => format!("access:limits:{}", part(org)?),
         };
         Ok(format!("bl:v1:{}:{suffix}", part(env)?))
     }

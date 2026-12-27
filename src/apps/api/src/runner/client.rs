@@ -50,7 +50,10 @@ fn preceding_box(id: &str) -> ResultOf<String> {
 }
 
 impl RunnerClient {
-    pub fn new(cfg: cp_rpc::Config, tasks: &TaskTracker, stop: CancellationToken) -> Self {
+    pub fn new(settings: &crate::Settings, tasks: &TaskTracker, stop: CancellationToken) -> Self {
+        let env = settings.environment.clone();
+        let links = settings.links.clone();
+        let cfg = settings.rpc.clone();
         let (tx, mut rx) = mpsc::channel::<Connect>(cfg.pending_items);
         let workers = tasks.clone();
         tasks.spawn(async move {
@@ -78,7 +81,7 @@ impl RunnerClient {
                     let _ = reply.send(Err(UNAVAILABLE));
                     continue;
                 }
-                let Ok(client) = DispatchClient::new(host.addr, cfg.clone()) else {
+                let Ok(client) = links.client(&env, &host, cfg.clone()) else {
                     let _ = reply.send(Err(UNAVAILABLE));
                     continue;
                 };

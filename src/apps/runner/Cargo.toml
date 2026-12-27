@@ -17,6 +17,7 @@ cp-common.workspace = true
 cp-rpc.workspace = true
 cp-valkey.workspace = true
 redis.workspace = true
+reqwest.workspace = true
 prost.workspace = true
 rusqlite = { workspace = true, features = ["fallible_uint"] }
 sha2.workspace = true
@@ -30,7 +31,6 @@ uuid.workspace = true
 tempfile.workspace = true
 cp-storage.workspace = true
 cp-http.workspace = true
-reqwest.workspace = true
 bytes.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

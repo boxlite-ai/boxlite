@@ -1,14 +1,27 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from ci.candidate import affected, compose
+from ci.candidate import affected, binary, compose
 from release import candidate, images
+from test_native_image import executable
 
 
 class Artifacts(unittest.TestCase):
+    def test_native_api_is_built_from_source(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CARGO_TARGET_DIR=tmp):
+            program = Path(tmp) / "release/cp-api"
+            program.parent.mkdir()
+            program.write_bytes(executable(b"api"))
+            with patch.object(images, "execute") as build:
+                self.assertEqual(binary("api", "a" * 40, {}), program)
+            build.assert_called_once_with("make", "cp-build", "CRATE=cp-api",
+                                          "CP_BUILD_ARGS=--release --bin cp-api")
+
     def test_scoped_build(self):
         for name in ("src/shared/src/lib.rs", "src/deps/build.rs", "Cargo.toml", "Cargo.lock"):
             self.assertEqual(affected([name]), {"api", "runner", "autoscaler"})

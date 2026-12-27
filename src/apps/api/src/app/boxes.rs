@@ -33,7 +33,9 @@ use tokio_util::{
 };
 use uuid::Uuid;
 
+mod links;
 mod retirement;
+pub use links::RunnerLinks;
 pub use retirement::{RetirementChecks, RetirementReceipt};
 
 /// Cloud identity and current plan decision established by the API's verifier.
@@ -75,13 +77,15 @@ impl VerifiedRunner {
 /// The embedding API supplies its credential verifier and provisioning inventory.
 /// Trust must bind the proof to this runner ID, address, capabilities, physical
 /// limits and disk. A caller-provided address alone never grants access.
+#[async_trait::async_trait]
 pub trait Access: Send + Sync + 'static {
-    fn authenticate(&self, bearer: &str) -> ResultOf<Identity>;
+    async fn authenticate(&self, bearer: &str) -> ResultOf<Identity>;
     fn authorize(&self, who: &Identity, action: Action) -> ResultOf<()>;
     /// Verified administrator overrides from this organization's record.
-    fn box_limits(&self, org_id: &str) -> ResultOf<PerBoxLimits>;
+    async fn box_limits(&self, org_id: &str) -> ResultOf<PerBoxLimits>;
     /// Verify the VM proof, GCE inventory, approved pool and outstanding plans.
-    fn verify_runner(&self, registration: &RegisterRunnerRequest) -> ResultOf<VerifiedRunner>;
+    async fn verify_runner(&self, registration: &RegisterRunnerRequest)
+    -> ResultOf<VerifiedRunner>;
     /// Check the plan, VM and authority to stop or resume. A resume requires a
     /// cancelled plan, no unresolved deletion and no other stop in force.
     fn authorize_drain(&self, change: &DrainChange) -> ResultOf<()>;
@@ -122,6 +126,7 @@ pub struct Settings {
     pub operation_timeout: Duration,
     pub execution_reserve: Duration,
     pub rpc: cp_rpc::Config,
+    pub links: RunnerLinks,
 }
 
 impl Default for Settings {
@@ -136,6 +141,7 @@ impl Default for Settings {
             operation_timeout: Duration::from_secs(25),
             execution_reserve: Duration::from_secs(5),
             rpc: cp_rpc::Config::default(),
+            links: RunnerLinks::Loopback,
         }
     }
 }
@@ -196,6 +202,7 @@ impl Boxes {
         let lifecycle = LifecycleStore::new(db.clone(), cfg.region.clone(), cfg.rpc.pending_items)?;
         let (exits, pending_exits) = tokio::sync::mpsc::channel(cfg.rpc.pending_items);
         let runners = RunnerStore {
+            private_port: cfg.links.port(),
             exits,
             catalog: crate::store::catalog::Catalog::new(),
             cache: cache.clone(),
@@ -221,7 +228,7 @@ impl Boxes {
         let ops = OperationStore::new(cache, quota);
         let core = Arc::new(Core {
             scheduler: Scheduler::new(runners.clone(), ops.clone(), &tasks, stop.clone()),
-            client: RunnerClient::new(cfg.rpc.clone(), &tasks, stop.clone()),
+            client: RunnerClient::new(&cfg, &tasks, stop.clone()),
             cfg,
             pod: pod_uid.to_string(),
             access,
@@ -241,27 +248,8 @@ impl Boxes {
         })
     }
 
-    /// Local typed control RPC for registration and independent journal reports.
-    pub async fn listen(&self, addr: SocketAddr) -> io::Result<cp_rpc::Server> {
-        if !addr.ip().is_loopback() {
-            return Err(io::Error::other("control RPC requires loopback"));
-        }
-        let boxes = self.clone();
-        cp_rpc::Server::dispatch(addr, self.core.cfg.rpc.clone(), move || {
-            let boxes = boxes.clone();
-            move |r: ControlPlaneRequest| {
-                let boxes = boxes.clone();
-                async move {
-                    let msg = boxes
-                        .core
-                        .control(r)
-                        .await
-                        .unwrap_or_else(|e| Reply::Error(e.code.into()));
-                    Ok(ControlPlaneResponse { msg: Some(msg) })
-                }
-            }
-        })
-        .await
+    pub fn config_version(&self) -> Option<u64> {
+        self.core.runners.catalog.config_version()
     }
 
     /// The returned revision identifies the decision. Only a matching heartbeat
@@ -296,7 +284,7 @@ impl Core {
         }
         match r.msg.ok_or(INVALID)? {
             Request::RegisterRunner(req) => {
-                let verified = self.access.verify_runner(&req)?;
+                let verified = self.access.verify_runner(&req).await?;
                 Ok(Reply::RegisterRunner(
                     self.runners.register(req, verified).await?,
                 ))
@@ -489,7 +477,7 @@ impl Backend for Boxes {
     const SYNC_EXEC: bool = false;
 
     async fn authenticate(&self, token: String) -> ResultOf<Identity> {
-        let mut who = self.core.access.authenticate(&token)?;
+        let mut who = self.core.access.authenticate(&token).await?;
         let unauthorized = ApiError::new(401, "unauthorized");
         let org = Uuid::parse_str(&who.org_id).map_err(|_| unauthorized)?;
         if who.caller_id.is_empty() {

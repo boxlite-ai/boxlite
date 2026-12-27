@@ -1,5 +1,30 @@
 # Control-plane RPC
 
+## Native dispatch
+
+Reuse one `DispatchClient::authenticated` per destination. Supply the
+registered private address and the expected DNS identity independently.
+The [TLS layer](src/tls.rs) checks the chain and the single exact DNS
+name. A Runner accepts `api.{env}.internal`. The API pins each outgoing
+connection to `{runner_id}.runner.{env}.internal`. On incoming connections
+the API checks that every registration, capacity event and image digest
+belongs to the authenticated Runner.
+
+Load the [deployment credentials](../../deploy/README.md#native-dispatch)
+once with `MutualTls::load`. `Server::dispatch_on` authenticates each
+connection before invoking its session factory. Handshakes share the RPC
+timeout. A failed handshake closes only that connection. A session ends
+when either credential expires. On the next call the client reconnects
+and verifies both identities again. The caller reconciles interrupted
+writes. The plaintext typed constructors accept only loopback addresses.
+
+```text
+API Pod ─── mTLS to Runner ID ───▶ Runner VM
+        ◀── mTLS to API name ─────
+```
+
+## Prototype protocol
+
 Use `Pool::new(Config::default())` once per caller and reuse the connection
 returned by `pool.connection(addr).await`. The address must already belong
 to the intended Runner and support the prototype protobuf format. The listener

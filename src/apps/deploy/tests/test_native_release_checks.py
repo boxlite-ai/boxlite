@@ -59,6 +59,21 @@ Block size:               4096
                                              for k, v in native_image.INPUTS.items()})
         self.assertEqual(len(manifest["files"]), 5)
 
+    def test_api_image_checks_the_release_binary_without_network_or_credentials(self):
+        binary = self.root / "cp-api"
+        binary.write_bytes(executable(b"native-api"))
+        with patch.object(native_release.subprocess, "run") as run:
+            run.return_value = SimpleNamespace(returncode=1, stderr=b"CP_ENV required")
+            native_release.service_image(self.root, binary, "api")
+        self.assertEqual((self.root / "api" / "program").read_bytes(), binary.read_bytes())
+        build, start, uid, remove = [call.args[0] for call in run.call_args_list]
+        self.assertIn("COMPONENT=api", build)
+        self.assertNotIn("--push", build)
+        for command in (start, uid):
+            self.assertIn("--network=none", command)
+            self.assertIn("--read-only", command)
+        self.assertEqual(remove[-1], start[-1])
+
     def test_hosted_checks_cannot_publish_or_request_cloud_credentials(self):
         workflow = (candidate.APPS.parents[1] / ".github/workflows/control-plane.yml").read_text()
         for job, target in (("native-services", "cp-native-linux-test"), ("native-runtime", "cp-native-runtime")):

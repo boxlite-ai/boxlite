@@ -1,0 +1,136 @@
+use super::*;
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn runner_certificate_proof_plan_and_reports_must_all_agree() -> crate::service::tests::Test {
+    use crate::service::{
+        Clients, Listeners,
+        tests::{self, API, Issuer},
+    };
+    use cp_contracts::dispatch::{
+        CapacityEvent, CapacityEventKind, ControlPlaneRequest, ReportCapacityEventsRequest,
+        ReportImageDigestRequest, control_plane_request::Msg as Q,
+        control_plane_response::Msg as R,
+    };
+    use cp_rpc::DispatchClient;
+    use std::sync::Arc;
+    let ca = Issuer::new()?;
+    let dir = ca.api(120, 120)?;
+    let config = tests::local(dir.path())?;
+    let id = Uuid::new_v4().as_u64_pair().0.to_string();
+    let (mut google, cloud, key, claims) = google(&id).await;
+    let mut r = registration();
+    r.runner_id = runner_id(&config.pool.env, PROJECT, ZONE, &id);
+    r.identity_proof = sign(&key, &claims);
+    let mut clients = Clients::connect(&config).await?;
+    clients.cloud = Arc::new(cloud);
+    // Only this private test's randomly named plan is visible to the API.
+    let job = Uuid::new_v4().to_string();
+    let scoped_db = cp_database::Database::connect(
+        &config.db,
+        &cp_database::Config {
+            max_connections: 1,
+            ..Default::default()
+        },
+    )
+    .await?;
+    clients.db.close().await?;
+    clients.db = scoped_db;
+    let db = clients.db.pool();
+    sqlx::query("CREATE TEMP TABLE scaling_plan (LIKE public.scaling_plan INCLUDING DEFAULTS)")
+        .execute(db)
+        .await?;
+    let mut spec = batch(&r);
+    spec["request_id"] = json!(job);
+    sqlx::query("INSERT INTO scaling_plan(plan_id,request_id,region_id,target_count,status,revision,env,pool_id,action,config_version,request_spec)
+        VALUES('job',$1,$2,1,'submitting',1,'ultra',$3,'create',7,$4::text::jsonb)")
+        .bind(job).bind(REGION).bind(pool().id()).bind(spec.to_string()).execute(db).await?;
+    let (boxes, ingress) = config.boxes(&clients)?;
+    let servers = Listeners::bind(&boxes, ingress).await?;
+    let connect = |name: &str| -> tests::Test<DispatchClient<ControlPlaneRequest>> {
+        Ok(DispatchClient::authenticated(
+            servers.reports_addr(),
+            Default::default(),
+            ca.client(name)?,
+            API.into(),
+        )?)
+    };
+    let call = |msg| ControlPlaneRequest { msg: Some(msg) };
+    let register = || call(Q::RegisterRunner(r.clone()));
+    let other = runner_id("ultra", PROJECT, ZONE, "991");
+    for wrong in [
+        API.into(),
+        format!("{}.runner.stage.internal", r.runner_id),
+        format!("{other}.runner.ultra.internal"),
+    ] {
+        assert!(connect(&wrong)?.call(register()).await.is_err());
+    }
+    let name = format!("{}.runner.ultra.internal", r.runner_id);
+    let client = connect(&name)?;
+    // The certificate and envelope match, but the valid signed proof is for another VM.
+    let mut another = claims.clone();
+    another["google"]["compute_engine"]["instance_id"] = json!("991");
+    let mut mixed = r.clone();
+    mixed.identity_proof = sign(&key, &another);
+    let result = client.call(call(Q::RegisterRunner(mixed))).await?.msg;
+    assert!(matches!(result,Some(R::Error(ref code)) if code=="runner_forbidden"));
+    assert_eq!(google.next().await.1.uri().path(), "/keys");
+    let result = client.call(register()).await?.msg;
+    assert!(
+        matches!(result,Some(R::RegisterRunner(ref response)) if response.runner_id==r.runner_id),
+        "{result:?}"
+    );
+    assert_eq!(google.next().await.1.uri().path(), "/keys");
+    assert_eq!(google.next().await.1.uri().path(), "/token");
+    assert_eq!(
+        google.next().await.1.uri().path(),
+        "/projects/example-ultra/zones/us-east5-a/instances/ultra-next-job-0001"
+    );
+    // Even the first message after reconnect must match the certificate.
+    // A gap can be reported but cannot advance the durable cursor.
+    let report = |outer: &str, inner: &str| {
+        call(Q::ReportCapacityEvents(ReportCapacityEventsRequest {
+            runner_id: outer.into(),
+            runner_process_id: r.runner_process_id.clone(),
+            stream_epoch: 1,
+            from_seq: 2,
+            events: vec![CapacityEvent {
+                event_seq: 2,
+                runner_id: inner.into(),
+                runner_process_id: r.runner_process_id.clone(),
+                stream_epoch: 1,
+                ledger_epoch: 1,
+                org_id: Uuid::new_v4().to_string(),
+                box_id: "0123456789ab".into(),
+                operation_id: Uuid::new_v4().to_string(),
+                attempt_no: 1,
+                kind: CapacityEventKind::Occupy as i32,
+                resources: r.physical,
+                ..Default::default()
+            }],
+        }))
+    };
+    let renewed = connect(&name)?;
+    assert!(renewed.call(report(&other, &other)).await.is_err());
+    assert!(renewed.call(report(&r.runner_id, &other)).await.is_err());
+    let result = renewed.call(report(&r.runner_id, &r.runner_id)).await?.msg;
+    assert!(matches!(result,Some(R::ReportCapacityEvents(response))
+        if response.ok && response.position.unwrap().acked_seq==0));
+    let digest = |runner_id: String| {
+        call(Q::ReportImageDigest(ReportImageDigestRequest {
+            runner_id,
+            runner_process_id: r.runner_process_id.clone(),
+            image_digest: r.image_digest.clone(),
+            ..Default::default()
+        }))
+    };
+    assert!(renewed.call(digest(other)).await.is_err());
+    // A matching peer reaches the service, which requires a current route.
+    assert!(
+        matches!(renewed.call(digest(r.runner_id.clone())).await?.msg,Some(R::Error(ref code)) if code=="scheduler_unavailable")
+    );
+    drop(servers);
+    boxes.shutdown().await;
+    clients.shutdown().await?;
+    Ok(())
+}

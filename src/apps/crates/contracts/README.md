@@ -11,6 +11,8 @@ healthy and unavailable hosts, a queue and its quota grant.
 | RunnerLedger | API capacity hash with contiguous event progress |
 | CreateOperation | API operation hash in the quota slice |
 | OrganizationQuota | API combines Commerce entitlement, slice and queue counters |
+| `Key::Credential` | API string scoped by environment and key digest. Stores organisation, caller and permissions until key expiry or 30 seconds, whichever comes first |
+| `Key::BoxLimits` | API string scoped by environment and organisation. Caches administrator limits for up to 30 seconds |
 | ResourceReservation | API hold hash in the selected host slot |
 | BoxLifecycle | API PostgreSQL row keyed by Box with unique (org_id, operation_id) |
 | RunnerResult | Runner SQLite receipt with original encoded business bytes |

@@ -72,6 +72,26 @@ class ManagedRelease(TestCase):
             with self.assertRaisesRegex(ValueError, "disk image"):
                 dispatch.verify_initial_images(self.client, self.runner)
 
+    def test_api_uses_the_pod_uid_private_endpoint_and_separate_secret_mount(self):
+        req = dict(component="api", environment="ultra", action="deploy", options={})
+        gke = dict(namespace="ultra", project=self.project, region="us-east5", native_dispatch_port=50052)
+        docs = manifests.resources(req, self.data, {"gke": gke})
+        pod = docs[-1]["spec"]["template"]["spec"]
+        [api] = pod["containers"]
+        values = {v["name"]: v for v in api["env"]}
+        self.assertEqual(values["POD_UID"]["valueFrom"]["fieldRef"]["fieldPath"], "metadata.uid")
+        self.assertEqual(values["CP_REGION"]["value"], "us-east5")
+        self.assertEqual(values["CP_GCP_PROJECT"]["value"], self.project)
+        self.assertEqual(values["CP_NATIVE_DISPATCH_PORT"]["value"], "50052")
+        self.assertEqual([v["containerPort"] for v in api["ports"]], [8443, 50052])
+        self.assertEqual(api["envFrom"], [{"secretRef": {"name": "ultra-api"}}])
+        self.assertEqual(pod["volumes"][0]["secret"]["secretName"], "ultra-api-tls")
+        self.assertTrue(api["volumeMounts"][0]["readOnly"])
+        self.assertEqual(api["readinessProbe"]["httpGet"], {"port": 8080, "path": "/ready"})
+        for port in (None, 0, 8080, 8443, 65536, True):
+            with self.subTest(port=port), self.assertRaisesRegex(ValueError, "private dispatch port"):
+                manifests.resources(req, self.data, {"gke": dict(gke, native_dispatch_port=port)})
+
     def test_native_ca_and_direct_execution(self):
         req = dict(component="autoscaler", environment="ultra", action="deploy", options={})
         docs = manifests.resources(req, self.data, {"gke": dict(namespace="ultra", project=self.project)})

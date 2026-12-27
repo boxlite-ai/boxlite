@@ -86,6 +86,7 @@ impl Backend for Local {
             return Err(ApiError::new(403, "access_revoked"));
         }
         Ok(Identity {
+            permissions: Default::default(),
             org_id: self.org.clone(),
             caller_id: "example".into(),
         })

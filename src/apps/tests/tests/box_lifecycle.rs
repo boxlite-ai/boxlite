@@ -6,6 +6,8 @@ mod commerce;
 mod control;
 #[path = "box_lifecycle/expiry.rs"]
 mod expiry;
+#[path = "box_lifecycle/ingress.rs"]
+mod ingress;
 #[path = "box_lifecycle/intent.rs"]
 mod intent;
 #[path = "box_lifecycle/ledger.rs"]

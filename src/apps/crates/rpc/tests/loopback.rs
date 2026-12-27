@@ -13,6 +13,32 @@ use cp_rpc::{Config, Pool, Server};
 
 const LOCAL: &str = "127.0.0.1:0";
 
+#[test]
+fn plaintext_dispatch_rejects_remote_destinations_before_connect() {
+    use cp_contracts::dispatch::RunnerRequest;
+    for ip in [[10, 0, 1, 8], [192, 0, 2, 1]] {
+        let client =
+            cp_rpc::DispatchClient::<RunnerRequest>::new((ip, 50051).into(), Config::default());
+        assert!(
+            client.is_err(),
+            "accepted a non-loopback plaintext dispatch target"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plaintext_dispatch_cannot_listen_on_all_interfaces() {
+    use cp_contracts::dispatch::{RunnerRequest, RunnerResponse};
+    let result = Server::dispatch(([0, 0, 0, 0], 0).into(), Config::default(), || {
+        |_: RunnerRequest| async { Ok(RunnerResponse::default()) }
+    })
+    .await;
+    assert!(
+        matches!(result, Err(e) if e.kind() == io::ErrorKind::PermissionDenied),
+        "plaintext dispatch was allowed to listen outside loopback"
+    );
+}
+
 fn item(id: &str) -> Item {
     Item {
         reservation: Some(ReservationRef {

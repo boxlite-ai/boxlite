@@ -1,4 +1,8 @@
-use super::{Config, transport};
+use super::{
+    Config,
+    tls::{self, MutualTls},
+    transport,
+};
 use cp_contracts::dispatch::Dispatch;
 use std::{io, net::SocketAddr, time::Duration};
 use tarpc::{client, context};
@@ -21,6 +25,7 @@ struct Socket<D: Dispatch> {
 pub struct DispatchClient<D: Dispatch> {
     addr: SocketAddr,
     cfg: Config,
+    target: Option<(MutualTls, String)>,
     socket: Mutex<Socket<D>>,
     submit: Semaphore,
     query: Semaphore,
@@ -28,9 +33,28 @@ pub struct DispatchClient<D: Dispatch> {
 }
 impl<D: Dispatch> DispatchClient<D> {
     pub fn new(addr: SocketAddr, cfg: Config) -> io::Result<Self> {
+        tls::require_loopback(addr)?;
+        Self::build(addr, cfg, None)
+    }
+
+    pub fn authenticated(
+        addr: SocketAddr,
+        cfg: Config,
+        tls: MutualTls,
+        peer: String,
+    ) -> io::Result<Self> {
+        Self::build(addr, cfg, Some((tls, peer)))
+    }
+
+    fn build(
+        addr: SocketAddr,
+        cfg: Config,
+        target: Option<(MutualTls, String)>,
+    ) -> io::Result<Self> {
         cfg.validate()?;
         Ok(Self {
             addr,
+            target,
             submit: Semaphore::new(cfg.in_flight - 2),
             query: Semaphore::new(1),
             poll: Semaphore::new(1),
@@ -54,18 +78,23 @@ impl<D: Dispatch> DispatchClient<D> {
         s.retry = Instant::now() + self.cfg.reconnect;
         let tcp = TcpStream::connect(self.addr).await?;
         tcp.set_nodelay(true)?;
+        let link = match &self.target {
+            Some((tls, name)) => tls.connect(tcp, name).await?,
+            None => tcp.into(),
+        };
         let mut limits = client::Config::default();
         limits.max_in_flight_requests = self.cfg.in_flight;
         limits.pending_request_buffer = self.cfg.in_flight;
         let client::NewClient { client, dispatch } = client::new(
             limits,
-            Framed::new(tcp, transport::dispatch_client::<D>(self.cfg.frame_bytes)),
+            Framed::new(
+                link.stream,
+                transport::dispatch_client::<D>(self.cfg.frame_bytes),
+            ),
         );
         s.link = Some((
             client.clone(),
-            tokio::spawn(async move {
-                let _ = dispatch.await;
-            }),
+            tokio::spawn(tls::until_expiry(link.end, dispatch)),
         ));
         Ok(client)
     }

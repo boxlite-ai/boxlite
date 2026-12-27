@@ -1,0 +1,216 @@
+use super::*;
+use cp_rpc::tls::MutualTls;
+use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyPair};
+use std::{collections::BTreeMap, env, fs, net::SocketAddr};
+use tempfile::TempDir;
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+pub(super) type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub(super) const API: &str = "api.ultra.internal";
+
+pub(super) struct Issuer(Certificate, KeyPair);
+
+impl Issuer {
+    pub fn new() -> Test<Self> {
+        let mut ca = CertificateParams::default();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let key = KeyPair::generate()?;
+        Ok(Self(ca.self_signed(&key)?, key))
+    }
+    fn leaf(&self, dir: &Path, stem: &str, name: &str, seconds: i64) -> Test {
+        let mut params = CertificateParams::new(vec![name.into()])?;
+        params.not_after = OffsetDateTime::now_utc() + Duration::seconds(seconds);
+        let key = KeyPair::generate()?;
+        let cert = params.signed_by(&key, &self.0, &self.1)?;
+        fs::write(dir.join(format!("{stem}.crt")), cert.pem())?;
+        fs::write(dir.join(format!("{stem}.key")), key.serialize_pem())?;
+        Ok(())
+    }
+    pub fn api(&self, https: i64, rpc: i64) -> Test<TempDir> {
+        let dir = tempfile::tempdir()?;
+        self.leaf(dir.path(), "tls", API, https)?;
+        self.leaf(dir.path(), "rpc", API, rpc)?;
+        fs::write(dir.path().join("rpc-ca.crt"), self.0.pem())?;
+        Ok(dir)
+    }
+    pub fn client(&self, name: &str) -> Test<MutualTls> {
+        let dir = tempfile::tempdir()?;
+        self.leaf(dir.path(), "rpc", name, 120)?;
+        fs::write(dir.path().join("rpc-ca.crt"), self.0.pem())?;
+        Ok(MutualTls::load(dir.path(), name)?)
+    }
+    pub fn http(&self, addr: SocketAddr) -> Test<reqwest::Client> {
+        Ok(reqwest::Client::builder()
+            .no_proxy()
+            .add_root_certificate(reqwest::Certificate::from_der(self.0.der())?)
+            .resolve(API, addr)
+            .timeout(std::time::Duration::from_secs(3))
+            .build()?)
+    }
+}
+
+fn settings() -> BTreeMap<&'static str, String> {
+    BTreeMap::from([
+        ("CP_ENV", "ultra".into()),
+        ("CP_REGION", "us-east5".into()),
+        ("CP_GCP_PROJECT", "example-ultra".into()),
+        ("POD_UID", Uuid::new_v4().to_string()),
+        ("CP_NATIVE_DISPATCH_PORT", "50052".into()),
+        ("CP_RUNNER_RPC_PORT", "50051".into()),
+        ("CP_LEDGER_EPOCH", "1".into()),
+        ("CP_CPU_BPS", "10000".into()),
+        ("CP_MEMORY_BPS", "10000".into()),
+        ("CP_REQUIRED_CAPABILITIES", r#"["image"]"#.into()),
+        ("CP_DATABASE_URL", "postgres://localhost/api".into()),
+        ("CP_VALKEY_URL", "redis://127.0.0.1".into()),
+        ("CP_COMMERCE_PUBLIC_URL", "http://127.0.0.1:9/api".into()),
+        ("CP_COMMERCE_INTERNAL_URL", "http://127.0.0.1:9".into()),
+        ("CP_COMMERCE_TOKEN", "fixture-only".into()),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9".into()),
+    ])
+}
+
+pub(super) fn local(dir: &Path) -> Test<Config> {
+    let mut values = settings();
+    for key in ["CP_DATABASE_URL", "CP_VALKEY_URL"] {
+        let url = env::var(key)?;
+        assert_eq!(url::Url::parse(&url)?.host_str(), Some("127.0.0.1"));
+        values.insert(key, url);
+    }
+    let mut cfg = Config::read(dir, |key| values.get(key).cloned())?;
+    let local = SocketAddr::from(([127, 0, 0, 1], 0));
+    cfg.ingress.https = local;
+    cfg.ingress.probes = local;
+    cfg.ingress.reports = local;
+    Ok(cfg)
+}
+
+#[tokio::test]
+async fn startup_validates_every_binding_and_never_prints_a_value_on_error() -> Test {
+    let ca = Issuer::new()?;
+    let dir = ca.api(120, 120)?;
+    let values = settings();
+    let read = |cfg: &BTreeMap<&str, String>| Config::read(dir.path(), |key| cfg.get(key).cloned());
+    let cfg = read(&values)?;
+    assert_eq!(cfg.ingress.https.port(), 8443);
+    assert_eq!(cfg.ingress.reports.port(), 50052);
+    assert_eq!(cfg.ingress.probes.port(), 8080);
+    assert_eq!(cfg.pod.to_string(), values["POD_UID"]);
+    assert_eq!(cfg.settings.required_capabilities, ["image"]);
+    assert!(matches!(
+        cfg.settings.links,
+        crate::RunnerLinks::Private { .. }
+    ));
+    for key in values.keys() {
+        let mut missing = values.clone();
+        missing.remove(key);
+        let err = read(&missing).err().expect("required input");
+        assert!(err.to_string().contains(key), "{key}");
+        assert!(!format!("{err:?}").contains("fixture-only"));
+    }
+    for (k, v) in [
+        ("POD_UID", "00000000-0000-0000-0000-000000000000"),
+        ("CP_ENV", "other"),
+        ("CP_GCP_PROJECT", "../path"),
+        ("CP_REGION", "x/../region"),
+        ("CP_CPU_BPS", "0"),
+        ("CP_COMMERCE_TOKEN", "private\nvalue"),
+        ("CP_NATIVE_DISPATCH_PORT", "8443"),
+        ("CP_NATIVE_DISPATCH_PORT", "8080"),
+        ("CP_NATIVE_DISPATCH_PORT", "0"),
+        ("CP_REQUIRED_CAPABILITIES", "null"),
+        ("CP_MEMORY_BPS", "0"),
+        ("CP_RUNNER_RPC_PORT", "65536"),
+    ] {
+        let mut invalid = values.clone();
+        invalid.insert(k, v.into());
+        let err = read(&invalid).err().expect("invalid input accepted");
+        assert!(!format!("{err:?}").contains("private"));
+    }
+    fs::remove_file(dir.path().join("rpc.key"))?;
+    assert!(read(&values).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn https_or_rpc_expiry_withdraws_readiness_and_requires_new_files_on_restart() -> Test {
+    use cp_contracts::redis::Key;
+    use cp_valkey::Effect;
+    use tokio::time::{Duration as Wait, sleep, timeout};
+    // Use a named test region only in this isolated stack. Refuse to
+    // overwrite any directory that does not belong to this run.
+    let ca = Issuer::new()?;
+    let dir = ca.api(120, 120)?;
+    let bootstrap = local(dir.path())?;
+    let clients = Clients::connect(&bootstrap).await?;
+    let mut pool = cp_contracts::samples::pool();
+    pool.config_version = 9;
+    pool.regions[0].policy_version = 4;
+    let key = Key::Regions.name(&bootstrap.pool.env)?;
+    let exists = redis::cmd("EXISTS").arg(&key).clone();
+    let rows = clients.cache.pipeline(vec![exists], Effect::Read).await?;
+    assert_eq!(redis::from_redis_value::<i64>(&rows[0])?, 0);
+    for (index, stem) in ["tls", "rpc"].into_iter().enumerate() {
+        let long = if stem == "tls" { "rpc" } else { "tls" };
+        ca.leaf(dir.path(), long, API, 120)?;
+        ca.leaf(dir.path(), stem, API, 4)?;
+        let config = local(dir.path())?;
+        let (boxes, ingress) = config.boxes(&clients)?;
+        let servers = Listeners::bind(&boxes, ingress).await?;
+        let probe = format!("http://{}", servers.probe_addr());
+        let client = ca.http(servers.https_addr())?;
+        let url = format!("https://{API}:{}/v1/config", servers.https_addr().port());
+        let (finished, gate) = tokio::sync::oneshot::channel();
+        let (exiting, drain) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(servers.run(async move {
+            boxes.shutdown().await;
+            exiting.send(()).unwrap();
+            gate.await.unwrap();
+            Ok(())
+        }));
+        let get = |path: &str| client.get(format!("{probe}{path}")).send();
+        if index == 0 {
+            assert_eq!(get("/ready").await?.status(), 503);
+            assert_eq!(get("/live").await?.status(), 200);
+            let publish = redis::cmd("HSET").arg(&key).arg(pool.fields()?).clone();
+            clients
+                .cache
+                .pipeline(vec![publish], Effect::Write)
+                .await?
+                .pop()
+                .unwrap()
+                .extract_error()?;
+        }
+        // A real TLS connection can reach the HTTP authentication boundary.
+        assert_eq!(client.get(&url).send().await?.status(), 401);
+        if index != 0 {
+            timeout(Wait::from_secs(2), async {
+                while get("/ready").await?.status() != 200 {
+                    sleep(Wait::from_millis(10)).await;
+                }
+                Test::Ok(())
+            })
+            .await??;
+            assert_eq!(get("/config-version").await?.text().await?, "9");
+        }
+        timeout(Wait::from_secs(7), drain).await??;
+        assert_eq!(get("/ready").await?.status(), 503);
+        assert!(client.get(&url).send().await.is_err());
+        assert!(local(dir.path()).is_err());
+        finished.send(()).unwrap();
+        assert!(handle.await?.unwrap_err().to_string().contains("expired"));
+        ca.leaf(dir.path(), stem, API, 120)?;
+        assert!(local(dir.path()).is_ok());
+    }
+    clients
+        .cache
+        .pipeline(vec![redis::cmd("DEL").arg(&key).clone()], Effect::Write)
+        .await?
+        .pop()
+        .unwrap()
+        .extract_error()?;
+    clients.shutdown().await?;
+    Ok(())
+}

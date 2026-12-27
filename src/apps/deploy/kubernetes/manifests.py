@@ -114,7 +114,7 @@ def resources(request, manifest, stacks):
             {"name": "CP_VALKEY_URL", "value": f"redis://envoy.{ns}.svc:6379"},
             {"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": f"http://otel-collector.{ns}.svc:4318"},
         ]
-        if env == "ultra" and (component == "autoscaler" or mock):
+        if env == "ultra":
             from release.candidate import ULTRA_PROJECT
             if not ULTRA_PROJECT or stacks["gke"]["project"] != ULTRA_PROJECT:
                 raise ValueError("unexpected ultra project")
@@ -129,6 +129,18 @@ def resources(request, manifest, stacks):
             ]
             mount = "ultra-pool" if env == "ultra" else "cp-pool"
         else:
+            if not mock:
+                cluster = stacks["gke"]
+                container["env"] += [
+                    {"name": "CP_GCP_PROJECT", "value": cluster["project"]},
+                    {"name": "CP_REGION", "value": cluster["region"]},
+                ]
+                if env == "ultra":
+                    dispatch = cluster.get("native_dispatch_port")
+                    if type(dispatch) is not int or not 1024 <= dispatch <= 65535 or dispatch in (8080, port):
+                        raise ValueError("native API needs the GKE private dispatch port")
+                    container["ports"].append({"name": "dispatch", "containerPort": dispatch})
+                    container["env"].append({"name": "CP_NATIVE_DISPATCH_PORT", "value": str(dispatch)})
             policy = opts.get("hpa")
             if policy is not None:
                 low, high = replicas(policy["min"]), replicas(policy["max"])

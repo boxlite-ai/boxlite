@@ -116,6 +116,9 @@ class Infra(TestCase):
             ports = [{"name": "api", "port": 8443, "targetPort": 8443}]
             if dispatch is not None:
                 ports.append({"name": "dispatch", "port": dispatch, "targetPort": dispatch})
+                self.assertEqual(records["native_dispatch_port"], dispatch)
+            else:
+                self.assertNotIn("native_dispatch_port", records)
             self.assertEqual(services["api"]["spec"]["ports"], ports)
             self.assertEqual(services["api"]["metadata"]["annotations"]["networking.gke.io/load-balancer-type"],
                              "Internal")

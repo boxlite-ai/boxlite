@@ -154,16 +154,16 @@ to build a native candidate from the tested branch tip. The workflow fixes
 Provide `CP_ULTRA_PROJECT`, `CP_ULTRA_BUILDER`, `CP_ULTRA_WIF`,
 `CP_ULTRA_BUILD_SPEC`, `CP_ULTRA_RELEASE_BUCKET`, `CP_BASE_RAW` and
 `CP_NATIVE_RUNTIME_DIR` as protected environment secrets in `cp-build`.
-See [native build inputs](../README.md#native-runner-inputs). If the API
-has no executable target yet, the private spec must point to a qualified
-Linux API executable from the same commit. Do not substitute the mock API.
+See [native build inputs](../README.md#native-runner-inputs). Omit
+`programs.api` to build the Linux API from the same checkout as Runner.
 
 Supply the pinned system and data image paths in `CP_SYSTEM_IMAGE` and
 `CP_DATA_IMAGE` before provisioning runner-infra. Match the template version,
 private artifact bucket and API dispatch port to the candidate. Check both
 numeric image IDs against GCE. Start the region in observe mode with
-`testScaleIn` disabled. Keep API dispatch disabled until authenticated
-transport is available. Provide the private API CA under key `ca.crt` of
+`testScaleIn` disabled. Check both [dispatch ports and mutual TLS
+identities](../README.md#native-dispatch) before enabling traffic.
+Provide the private HTTPS CA under key `ca.crt` of
 Secret `ultra-api-ca` and at `CP_API_CA_FILE` on the management host.
 Provision the dedicated API and Autoscaler secrets, the API TLS certificate,
 database and telemetry credentials separately. The management host uses

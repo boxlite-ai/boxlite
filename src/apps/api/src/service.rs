@@ -1,0 +1,150 @@
+//! Native API bootstrap. Each process owns one set of outbound pools.
+mod config;
+pub(crate) mod gce;
+mod listeners;
+mod probes;
+#[cfg(test)]
+mod tests;
+
+use config::Config;
+pub use config::Ingress;
+pub use listeners::Listeners;
+use std::{io, path::Path, sync::Arc};
+
+use crate::{
+    Access, Action, ApiError, DrainChange, Identity, ResultOf, RetirementChecks, VerifiedRunner,
+    commerce::{Commerce, PerBoxLimits},
+    store::accounts::Accounts,
+};
+use cp_contracts::{
+    dispatch::RegisterRunnerRequest,
+    redis::native::{RunnerInfo, RunnerSnapshot},
+};
+use cp_database::Database;
+use cp_valkey::Valkey;
+
+struct Clients {
+    db: Database,
+    cache: Arc<Valkey>,
+    commerce: Commerce,
+    cloud: Arc<gce::Cloud>,
+}
+
+impl Clients {
+    async fn connect(cfg: &Config) -> io::Result<Self> {
+        let cloud = Arc::new(gce::Cloud::new(cfg.settings.rpc.timeout)?);
+        let token = cfg.token.clone();
+        let commerce = Commerce::new(
+            &cfg.public,
+            &cfg.internal,
+            Arc::new(move || Ok(token.clone())),
+            Default::default(),
+        )
+        .map_err(|_| io::Error::other("invalid Commerce configuration"))?;
+        let db = Database::connect(&cfg.db, &Default::default())
+            .await
+            .map_err(|_| io::Error::other("database unavailable"))?;
+        let cache = match Valkey::connect(&cfg.cache, &Default::default()).await {
+            Ok(cache) => Arc::new(cache),
+            Err(_) => {
+                let _ = db.close().await;
+                return Err(io::Error::other("Valkey unavailable"));
+            }
+        };
+        Ok(Self {
+            db,
+            cache,
+            commerce,
+            cloud,
+        })
+    }
+
+    async fn shutdown(self) -> io::Result<()> {
+        let (billing, cache, database) =
+            tokio::join!(self.commerce.close(), self.cache.close(), self.db.close());
+        billing.map_err(|_| io::Error::other("Commerce shutdown failed"))?;
+        cache.map_err(|_| io::Error::other("Valkey shutdown failed"))?;
+        database.map_err(io::Error::other)
+    }
+}
+
+pub async fn run() -> io::Result<()> {
+    let cfg = Config::read(Path::new("/etc/boxlite/tls"), |name| {
+        std::env::var(name).ok()
+    })?;
+    let clients = Clients::connect(&cfg).await?;
+    let (boxes, ingress) = match cfg.boxes(&clients) {
+        Ok(ready) => ready,
+        Err(error) => {
+            clients.shutdown().await?;
+            return Err(error);
+        }
+    };
+    let finish = async {
+        boxes.shutdown().await;
+        clients.shutdown().await
+    };
+    match Listeners::bind(&boxes, ingress).await {
+        Ok(listeners) => listeners.run(finish).await,
+        Err(error) => {
+            finish.await?;
+            Err(error)
+        }
+    }
+}
+
+struct Authority {
+    accounts: Accounts,
+    pool: gce::Pool,
+    cloud: Arc<gce::Cloud>,
+}
+
+#[async_trait::async_trait]
+impl Access for Authority {
+    async fn authenticate(&self, bearer: &str) -> ResultOf<Identity> {
+        self.accounts.authenticate(bearer).await
+    }
+
+    fn authorize(&self, who: &Identity, action: Action) -> ResultOf<()> {
+        Accounts::authorize(who, action)
+    }
+
+    async fn box_limits(&self, org_id: &str) -> ResultOf<PerBoxLimits> {
+        self.accounts.limits(org_id).await
+    }
+
+    async fn verify_runner(
+        &self,
+        registration: &RegisterRunnerRequest,
+    ) -> ResultOf<VerifiedRunner> {
+        let result = async {
+            let vm = self.cloud.inspect(&self.pool, registration).await?;
+            self.accounts
+                .cache
+                .verify(&self.accounts.db, &self.pool, vm, registration)
+                .await
+        }
+        .await;
+        if let Err(error) = &result {
+            tracing::warn!(
+                code = error.code,
+                "Runner registration could not be verified"
+            );
+        }
+        result
+    }
+
+    // This entry has no administrative drain or deletion authority.
+    fn authorize_drain(&self, _: &DrainChange) -> ResultOf<()> {
+        Err(ApiError::new(403, "plan_forbidden"))
+    }
+
+    fn verify_retirement(
+        &self,
+        _: &DrainChange,
+        _: &RunnerInfo,
+        _: &RunnerSnapshot,
+    ) -> ResultOf<RetirementChecks> {
+        Err(ApiError::new(403, "plan_forbidden"))
+    }
+}

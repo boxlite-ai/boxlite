@@ -30,6 +30,7 @@ impl Backend for TestApi {
             return Err(ApiError::new(401, "unauthorized"));
         }
         Ok(Identity {
+            permissions: Default::default(),
             org_id: "org".into(),
             caller_id: "caller".into(),
         })

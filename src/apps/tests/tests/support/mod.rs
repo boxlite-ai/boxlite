@@ -1,6 +1,6 @@
 #[path = "../../../crates/clients/http/tests/support/mod.rs"]
 #[allow(dead_code)]
-mod recorder;
+pub(crate) mod recorder;
 mod runner;
 use cp_api::commerce::{Commerce, PerBoxLimits};
 use cp_api::{Access, Action, ApiError, Boxes, HttpServer, Identity, Settings, VerifiedRunner};
@@ -33,13 +33,15 @@ pub struct Inventory {
     pub verified: VerifiedRunner,
 }
 
+#[async_trait::async_trait]
 impl Access for Inventory {
-    fn authenticate(&self, token: &str) -> Result<Identity, ApiError> {
+    async fn authenticate(&self, token: &str) -> Result<Identity, ApiError> {
         let org = match token {
             "owner" | "reader" => &self.org,
             "other" => &self.other,
             "compact-owner" => {
                 return Ok(Identity {
+                    permissions: Default::default(),
                     org_id: self.org.replace('-', "").to_ascii_uppercase(),
                     caller_id: "owner".into(),
                 });
@@ -47,6 +49,7 @@ impl Access for Inventory {
             _ => return Err(ApiError::new(401, "unauthorized")),
         };
         Ok(Identity {
+            permissions: Default::default(),
             org_id: org.clone(),
             caller_id: token.into(),
         })
@@ -57,10 +60,10 @@ impl Access for Inventory {
         }
         Ok(())
     }
-    fn box_limits(&self, _: &str) -> Result<PerBoxLimits, ApiError> {
+    async fn box_limits(&self, _: &str) -> Result<PerBoxLimits, ApiError> {
         Ok(PerBoxLimits::default())
     }
-    fn verify_runner(&self, r: &RegisterRunnerRequest) -> Result<VerifiedRunner, ApiError> {
+    async fn verify_runner(&self, r: &RegisterRunnerRequest) -> Result<VerifiedRunner, ApiError> {
         let known = &self.runner;
         (r.runner_id == known.runner_id
             && r.rpc_addr == known.rpc_addr

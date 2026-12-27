@@ -1,4 +1,7 @@
 //! Native Runner. The launch configuration and kernel belong to the host.
+mod native;
+#[cfg(test)]
+mod native_tests;
 use cp_runner::next::{
     BacklogLimit, HostInfo, InstanceRuntime, LinuxSampler, LocalRuntime, RedisHeartbeat, Runner,
     Settings,
@@ -75,6 +78,25 @@ async fn main() -> io::Result<()> {
         ));
     }
     let kernel = PathBuf::from(required("VMM_KERNEL")?);
+    for addr in [c.listen, c.api] {
+        if !matches!(addr, SocketAddr::V4(v4) if v4.ip().is_private() && v4.port() != 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a private dispatch address",
+            ));
+        }
+    }
+    let tls = cp_rpc::tls::MutualTls::load(
+        std::path::Path::new("/etc/boxlite/tls"),
+        &format!("{}.runner.{}.internal", c.runner_id, c.environment),
+    )?;
+    let expires = tokio::time::sleep(
+        tls.expires_at()
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or_default(),
+    );
+    tokio::pin!(expires);
+    let expired = || io::Error::other("Runner RPC credentials expired");
     let r = RegisterRunnerRequest {
         runner_id: c.runner_id,
         disk_identity: c.disk_identity,
@@ -100,7 +122,17 @@ async fn main() -> io::Result<()> {
         c.queue,
     );
     settings.host = c.host;
-    let api = Arc::new(cp_rpc::DispatchClient::new(c.api, settings.rpc.clone())?);
+    let transport = cp_rpc::DispatchClient::authenticated(
+        c.api,
+        settings.rpc.clone(),
+        tls.clone(),
+        format!("api.{}.internal", settings.environment),
+    )?;
+    let api = Arc::new(native::NativeControl::new(
+        transport,
+        &settings.environment,
+        native::IDENTITY.into(),
+    )?);
     let redis = redis::Client::open(required("RUNNER_REDIS_URL")?).map_err(io::Error::other)?;
     let heartbeat = Arc::new(RedisHeartbeat(
         redis
@@ -126,9 +158,26 @@ async fn main() -> io::Result<()> {
     let runner = tokio::select! {
         result=Runner::register(settings,runtime,api,heartbeat,sampler)=>result?,
         _=term.recv()=>return Ok(()),
+        _=&mut expires=>return Err(expired()),
     };
-    let server = runner.listen(c.listen).await?;
-    let result = runner.run_until_termination(term).await;
+    let server = match runner.listen_tls(c.listen, tls).await {
+        Ok(server) => server,
+        Err(error) => {
+            runner.shutdown().await;
+            return Err(error);
+        }
+    };
+    let result = tokio::select! {
+        result = runner.run_until_termination(term) => result,
+        _ = server.closed() => {
+            runner.shutdown().await;
+            Err(io::Error::other("Runner RPC listener stopped"))
+        }
+        _ = expires => {
+            runner.shutdown().await;
+            Err(expired())
+        }
+    };
     server.shutdown().await?;
     result.map(|_| ())
 }

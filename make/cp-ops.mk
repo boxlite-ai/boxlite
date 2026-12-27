@@ -31,6 +31,7 @@ cp-native-disk-test:
 	PYTHONPATH=src/apps/deploy python3 -B src/apps/ci/native_release.py disk
 
 cp-native-linux-test: cp-native-disk-test
+	$(MAKE) cp-build CRATE=cp-api CP_BUILD_ARGS='--release --bin cp-api'
 	$(MAKE) cp-build CRATE=cp-runner CP_BUILD_ARGS='--release --bin cp-runner'
 	$(MAKE) cp-build CRATE=cp-autoscaler CP_BUILD_ARGS='--release --bin autoscaler-next'
 	PYTHONPATH=src/apps/deploy python3 -B src/apps/ci/native_release.py services

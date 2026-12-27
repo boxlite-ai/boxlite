@@ -143,6 +143,97 @@ After a lost reply a peer [reads both operations](src/store/lifecycle/cleanup.rs
 before retrying. The [recovery tests](../tests/tests/box_lifecycle/cleanup.rs)
 cover both orders and the original key's 502 after cache expiry.
 
+## Run the native API
+
+Build with `make cp-build CRATE=cp-api CP_BUILD_ARGS='--release --bin cp-api'`.
+The [entry point](src/service.rs) starts one scheduler per Pod. HTTPS
+requests and Runner reports share the same `Boxes`, database pool, cache
+client and Commerce client. The Pod UID owns waiting requests. A retry on
+another Pod still looks up the same organisation, caller and operation key.
+
+```mermaid
+flowchart LR
+    Client -->|HTTPS| H
+    R[Native Runner] -->|mTLS reports| T
+    subgraph Pod
+        H[8443] --> B[Boxes]
+        T[RPC] --> B
+        B --> C[Shared clients]
+        P[8080 probes] --> D[Regional directory]
+        B --> D
+    end
+    B -->|mTLS dispatch| R
+    C --> DB[PostgreSQL]
+    C --> KV[Envoy to Valkey]
+    C --> Commerce
+```
+
+| Listener | Traffic |
+| --- | --- |
+| 8080 | `GET /live` checks the process. `/ready` and `/config-version` return 503 until the scheduler has the regional directory and during shutdown. Both return its decimal `config_version` when ready. Probes read memory. |
+| 8443 | HTTPS Box lifecycle routes with bearer authentication |
+| `CP_NATIVE_DISPATCH_PORT` | [Mutually authenticated Runner registration and reports](../crates/rpc/README.md#native-dispatch) |
+
+### Prepare the pool
+
+1. Apply the [control-plane migrations](../migrations/) to the API primary.
+   The [account reader](src/store/accounts.rs) also needs the existing
+   `api_key`, `user`, `organization_user` and `organization` tables.
+   Publish the regional directory and allocation settings for this pool.
+2. Set up the [private dispatch ports and certificates](../deploy/README.md#native-dispatch).
+   The API workload needs access to Google signing keys, the GKE metadata
+   server and Compute Engine `instances.get` for the Runner project.
+3. Supply the [startup inputs](src/service/config.rs). The native ultra
+   manifest sets `CP_ENV`, `CP_GCP_PROJECT`, `CP_REGION`, `POD_UID`
+   from Pod metadata, `CP_NATIVE_DISPATCH_PORT`, `CP_VALKEY_URL` and
+   `OTEL_EXPORTER_OTLP_ENDPOINT`. Provide the remaining values in `ultra-api`.
+
+| Secret keys | Value |
+| --- | --- |
+| `CP_DATABASE_URL` | PostgreSQL URL for the shared API primary |
+| `CP_COMMERCE_PUBLIC_URL`, `CP_COMMERCE_INTERNAL_URL`, `CP_COMMERCE_TOKEN` | [Commerce bases](../crates/clients/commerce/README.md) and bearer credential |
+| `CP_RUNNER_RPC_PORT` | Private Runner listen port |
+| `CP_LEDGER_EPOCH` | Positive ledger epoch shared by all Pods |
+| `CP_CPU_BPS`, `CP_MEMORY_BPS` | Positive commitment multipliers in basis points. 10000 means 1× |
+| `CP_REQUIRED_CAPABILITIES` | JSON list of required Runner capabilities, for example `["kvm"]` |
+
+### Authenticate callers and Runners
+
+The API hashes the bearer with SHA-256. The primary must confirm an
+unexpired key, membership and an active organisation. Members may read
+their organisation's Boxes. Create, Start and Stop require `write:boxes`.
+Delete requires `delete:boxes`. Administrators retain both permissions.
+Credential and per-Box limit entries live for at most 30 seconds. A key's
+expiry shortens that interval. Revocation and limit changes can take one
+cache lifetime to take effect. An unavailable primary on a miss fails closed.
+
+At registration the API matches the certificate identity to the Runner ID
+and [verifies the signed GCE identity](src/service/gce.rs). It checks the
+live VM, disk, network and resources against the [creation plan](src/store/inventory.rs).
+Re-registration preserves the accepted binary digest and drain decision.
+Subsequent requests use the registered private address and pooled RPC
+connection. They do not query Compute Engine.
+
+On SIGTERM or local certificate expiry, the API withdraws readiness and
+stops accepting HTTPS. It allows the HTTP timeout of 30 seconds for
+in-flight work, with reports still enabled while credentials remain valid.
+It then closes RPC, stops workers, closes shared clients and stops probes.
+An interrupted dispatch follows [normal recovery](#retrying-create-after-the-response-expires).
+
+```mermaid
+sequenceDiagram
+    participant K as Kubernetes
+    participant A as API Pod
+    participant R as Runner
+    A->>R: Submit Create
+    K->>A: SIGTERM
+    A-->>K: Readiness returns 503
+    A->>A: Stop HTTPS admission
+    R-->>A: Return result and capacity evidence
+    A->>A: Persist the result and finish the request
+    A->>A: Close RPC, workers, shared clients and probes
+```
+
 ## Embed the service
 
 1. Apply the [control-plane migrations](../migrations) in order. Create one
@@ -162,8 +253,10 @@ cover both orders and the original key's 502 after cache expiry.
    required capabilities, commitment multipliers and ledger epoch across
    Pods. Populate [`Key::Regions`](../crates/contracts/src/config/mod.rs)
    with the region publisher's `PoolConfig::fields()`.
-6. Call `Boxes::listen` on loopback for Runner registration and reports.
-   Bind `HttpServer::bind` with a backend clone and the OTLP endpoint.
+6. Set `RunnerLinks::Private` for authenticated dispatch, then pass
+   the shared backend and HTTPS configuration to `service::Listeners::bind`.
+   Isolated tests can use `Boxes::listen` with `RunnerLinks::Loopback`
+   and `HttpServer::bind_with_otlp` on local addresses.
    Give the HTTP timeout room for the operation budget and response delivery.
 7. Stop both listeners, call `Boxes::shutdown` and then close the shared
    clients. See the [isolated setup](../tests/tests/support/mod.rs).

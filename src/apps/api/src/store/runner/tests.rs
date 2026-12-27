@@ -79,6 +79,7 @@ async fn isolated_store() -> RunnerStore {
         .await
         .unwrap();
     RunnerStore {
+        private_port: None,
         exits: tokio::sync::mpsc::channel(1).0,
         catalog: crate::store::catalog::Catalog::new(),
         overcommit: Overcommit::default(),

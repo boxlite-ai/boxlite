@@ -6,6 +6,11 @@ The API admits each new Box against one organisation grant and reports closed us
 
 ## Embed the API
 
+The [native API](README.md#run-the-native-api) owns this setup. It reads
+administrator limits from the organisation on the same primary and reuses
+the Pod's Commerce client for admission, reconciliation and usage delivery.
+Follow these steps when embedding the library in another host.
+
 1. Apply [the migrations](../migrations/) in order. All regions of a pool share
    the primary, the cache namespace and the same organisation limit.
 2. Create one [Commerce client](../crates/clients/commerce/README.md) with

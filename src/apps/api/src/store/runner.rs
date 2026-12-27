@@ -47,6 +47,7 @@ impl Snapshot {
 
 #[derive(Clone)]
 pub(crate) struct RunnerStore {
+    pub private_port: Option<u16>,
     pub exits: tokio::sync::mpsc::Sender<String>,
     pub cache: Cache,
     pub catalog: super::catalog::Catalog,
@@ -55,6 +56,15 @@ pub(crate) struct RunnerStore {
 }
 
 impl RunnerStore {
+    fn accepts(&self, addr: SocketAddr) -> bool {
+        match self.private_port {
+            Some(port) => {
+                matches!(addr, SocketAddr::V4(v4) if v4.ip().is_private() && v4.port() == port)
+            }
+            None => addr.ip().is_loopback() && addr.port() != 0,
+        }
+    }
+
     pub async fn directory(&self) -> ResultOf<Vec<String>> {
         self.cache
             .read(redis::cmd("SMEMBERS").arg(self.cache.key(Key::Directory(&self.cache.region))?))
@@ -231,8 +241,7 @@ impl RunnerStore {
             return None;
         }
         let addr: SocketAddr = reg.get("rpc_addr")?.parse().ok()?;
-        if !addr.ip().is_loopback()
-            || addr.port() == 0
+        if !self.accepts(addr)
             || ledger.get("ledger_epoch")?.parse::<u64>().ok()? != self.cache.epoch
         {
             return None;
