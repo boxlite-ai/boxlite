@@ -47,7 +47,9 @@ struct Peer {
     release: Notify,
     ack: AtomicU64,
     wrong_echo: AtomicBool,
-    commit: Mutex<HashMap<String, String>>,
+    commit: Mutex<HashMap<Key, String>>,
+    drop_reports: AtomicBool,
+    drop_replies: AtomicBool,
 }
 #[derive(Default)]
 struct Vm {
@@ -266,16 +268,20 @@ impl Peer {
         {
             return None;
         }
-        let mut pg = self.commit.lock().unwrap();
         let old = self.ack.load(Ordering::SeqCst);
         if event.event_seq > old + 1 {
             return None;
         }
         self.ack.fetch_max(event.event_seq, Ordering::SeqCst);
+        self.store_result(result).then_some(201)
+    }
+
+    fn store_result(&self, result: &ExecutionResult) -> bool {
+        let mut pg = self.commit.lock().unwrap();
         let stored = pg
-            .entry(result.operation_id.clone())
+            .entry((result.org_id.clone(), result.operation_id.clone()))
             .or_insert_with(|| result.instance_id.clone());
-        (*stored == result.instance_id).then_some(201)
+        *stored == result.instance_id
     }
 }
 impl ControlPlane for Peer {
@@ -308,8 +314,14 @@ impl ControlPlane for Peer {
         r: ReportCapacityEventsRequest,
     ) -> BoxFuture<'_, io::Result<ReportCapacityEventsResponse>> {
         Box::pin(async move {
+            if self.drop_reports.load(Ordering::SeqCst) {
+                return Err(invalid("report lost before delivery"));
+            }
             self.reports.lock().unwrap().push(r.clone());
             self.reported.notify_one();
+            if self.drop_replies.load(Ordering::SeqCst) {
+                return Err(invalid("capacity reply lost"));
+            }
             let last = r.events.last().unwrap().event_seq;
             let ledger_epoch = self.report_epoch.unwrap_or(REGISTERED_LEDGER);
             let id = if self.wrong_echo.load(Ordering::SeqCst) {
@@ -1065,24 +1077,26 @@ async fn capacity_prefix_trigger_retry_and_paging() {
     r.shutdown().await;
 }
 
+async fn with_frozen_time(work: impl Future<Output = ()>) {
+    // SQLite runs on its own thread. A blocking task keeps paused Tokio time
+    // from jumping to the next timer while we wait for the journal.
+    let (done, wait) = std::sync::mpsc::channel();
+    let mut guard = tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(3)));
+    tokio::time::pause();
+    tokio::select! {
+        () = work => {}
+        _ = &mut guard => panic!("frozen time checkpoint timed out"),
+    }
+    tokio::time::resume();
+    let _ = done.send(());
+    guard
+        .await
+        .unwrap()
+        .expect("frozen time checkpoint timed out");
+}
+
 #[tokio::test]
 async fn cooldown_reports_new_unattached_event_and_release_bypasses_window() {
-    async fn with_frozen_time(work: impl Future<Output = ()>) {
-        // SQLite runs on its own thread. A blocking task keeps paused Tokio time
-        // from jumping to the next timer while we wait for the journal.
-        let (done, wait) = std::sync::mpsc::channel();
-        let mut guard =
-            tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(3)));
-        tokio::time::pause();
-        tokio::select! {
-            () = work => {}
-            _ = &mut guard => panic!("cooldown setup timed out"),
-        }
-        tokio::time::resume();
-        let _ = done.send(());
-        guard.await.unwrap().expect("cooldown setup timed out");
-    }
-
     let dir = TempDir::new().unwrap();
     let peer = Arc::new(Peer::default());
     let mut c = cfg(&dir);

@@ -1,6 +1,6 @@
 use super::*;
 
-async fn prewrite(r: &Runner, op: OperationSubmission) -> Work {
+pub(super) async fn prewrite(r: &Runner, op: OperationSubmission) -> Work {
     let settings = r.0.cfg.clone();
     let runtime = r.0.runtime.clone();
     r.0.db

@@ -3,6 +3,8 @@
 use super::*;
 use cp_rpc::DispatchClient;
 
+mod scenarios;
+
 struct ApiMock {
     client: DispatchClient<RunnerRequest>,
     peer: Arc<Peer>,

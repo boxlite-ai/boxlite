@@ -109,6 +109,33 @@ After a disconnect, a new connection starts with an empty queue. Query
 each result after committing it. The [TCP reconnect test](src/next/tests/api.rs)
 exercises both paths with one client and one VM launch.
 
+### Testing client loss and recovery
+
+Run the [failure scenarios](src/next/tests/api/scenarios.rs) from the repository root:
+
+```sh
+make cp-test CRATE=cp-runner CP_TEST_ARGS='--lib api::scenarios'
+```
+
+Each API client has its own loopback connection. To interrupt a Create,
+hold the Box claim before admission or block the simulated VM after admission.
+Before admission, `CloseAttempt` can persist a fence against a late submission.
+After admission it returns `Accepted` and the original work continues.
+Use a fresh client to query the journal; polling a new connection cannot
+recover the previous connection's receipts.
+
+Keep capacity and result confirmation separate. For example, after event 1
+has been acknowledged, a client can disconnect before storing the result.
+The next client must still find that result in `ListUnconfirmedResults`.
+Conversely, `ConfirmResult` alone leaves the capacity event available for replay.
+
+The [journal tests](src/next/tests/api/scenarios/journal.rs) reopen disposable
+SQLite files with the same simulated VM evidence. The [report tests](src/next/tests/api/scenarios/reports.rs)
+check the original producer, contiguous replay, snapshot boundaries and retry
+timing. They use a controlled clock for retries and a real-time guard for
+the SQLite worker. They do not exercise host power loss or API database
+transactions. For real API storage, see the [lifecycle integration tests](../api/README.md#synchronous-lifecycle).
+
 ### Recovering a launch
 
 Create and Start record the run epoch with the reservation. After preparing
