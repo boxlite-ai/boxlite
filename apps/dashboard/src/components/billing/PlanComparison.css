@@ -41,6 +41,8 @@
 
 .plan-comparison-table thead th:first-child button {
   @apply size-10;
+  /* Pinned controls already occupy the space reserved by scroll-padding. */
+  scroll-margin-inline-start: calc(-1 * var(--feature-width));
 }
 
 @media (pointer: coarse) {

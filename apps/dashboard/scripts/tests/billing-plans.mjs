@@ -21,7 +21,12 @@ export async function checkBillingPlans(browser, fleetUrl) {
     }
     await checkColumn('Starter')
     const previous = region.getByRole('button', { name: 'Previous plan' })
+    await region.press('Tab')
+    assert.ok(await previous.evaluate((button) => button === document.activeElement))
+    await checkColumn('Starter')
     await region.getByRole('button', { name: 'Next plan' }).click()
+    await checkColumn('Team')
+    await page.keyboard.press('Shift+Tab')
     await checkColumn('Team')
     await previous.click()
     await checkColumn('Starter')
