@@ -185,6 +185,11 @@ async function checkSidebar(browser) {
     }
     const show = page.getByRole('button', { name: 'Show sidebar' })
     const hide = page.getByRole('button', { name: 'Hide sidebar' })
+    const checkIdentity = async () => {
+      const home = await page.getByRole('link', { name: 'BoxLite home' }).boundingBox()
+      const organization = await page.getByText('Mock Org', { exact: true }).boundingBox()
+      assert.ok(home && organization && home.y + home.height <= organization.y, 'Home overlaps the organization row')
+    }
     assert.ok(await navigation.isVisible(), 'Short desktop windows must keep the sidebar')
     await checkManagement()
     const failures = []
@@ -193,6 +198,7 @@ async function checkSidebar(browser) {
     const last = navigation.getByRole('link').last()
     await last.scrollIntoViewIfNeeded()
     await hide.click()
+    await checkIdentity()
     await show.click()
     const visible = await last.evaluate((link) => {
       const bounds = link.closest('nav').getBoundingClientRect()
@@ -209,6 +215,7 @@ async function checkSidebar(browser) {
     const drawer = page.getByRole('dialog', { name: 'Navigation' })
     for (const width of [1023, 375]) {
       await page.setViewportSize({ width, height: 360 })
+      await checkIdentity()
       await show.click()
       await checkManagement()
       await page.keyboard.press('Tab')

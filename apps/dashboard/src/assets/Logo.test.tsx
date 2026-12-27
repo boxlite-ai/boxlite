@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { Logo, LogoText } from './Logo'
+import { ConsoleBrand, Logo, LogoText } from './Logo'
 import { TemplateIcon } from '@/components/first-run/TemplateIcon'
 
 const dashboard = join(__dirname, '../..')
@@ -16,6 +16,20 @@ function readSvg(file: string) {
 }
 
 describe('BoxLite artwork', () => {
+  it('uses the official wordmark in the Console header in both themes', () => {
+    const html = renderToStaticMarkup(<ConsoleBrand />)
+    const header = new DOMParser().parseFromString(html, 'text/html')
+    const names = header.querySelectorAll('img[alt="BoxLite"]')
+    expect(names).toHaveLength(2)
+    expect(header.body.textContent).toBe('')
+    for (const [index, mode] of ['light', 'dark'].entries()) {
+      const file = `./boxlite-word-on-${mode}.svg`
+      expect(names[index].getAttribute('src')).toBe(artwork[file])
+      const original = mode === 'light' ? 'boxlite-word.svg' : 'boxlite-word-dark.svg'
+      expect(readFileSync(join(__dirname, file), 'utf8')).toBe(readFileSync(join(kit, original), 'utf8'))
+    }
+  })
+
   it('keeps both eyes at least 1.5 px wide on a 24 px symbol canvas', () => {
     const icons = Object.keys(artwork).filter((path) => path.includes('boxlite-icon-'))
     expect(icons).toHaveLength(2)

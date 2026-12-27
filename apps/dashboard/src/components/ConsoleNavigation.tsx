@@ -236,13 +236,11 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
           </Sheet>
         )}
         <div className="workspace-identity">
-          <div className="min-w-0 flex-1">
+          <div className="console-identity">
             {!compact && sidebarOpen ? (
-              <span className="inline-flex align-top">
-                <ConsoleBrand />
-              </span>
+              <ConsoleBrand />
             ) : (
-              <Link to={RoutePath.BOXES} aria-label="BoxLite home" className="inline-flex align-top">
+              <Link to={RoutePath.BOXES} aria-label="BoxLite home" className="w-fit focus-visible:outline-none">
                 <ConsoleBrand />
               </Link>
             )}

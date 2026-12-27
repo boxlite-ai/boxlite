@@ -1,6 +1,6 @@
 /* Copyright BoxLite AI, 2026 · SPDX-License-Identifier: AGPL-3.0 */
 import LoadingFallback from './LoadingFallback'
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { matchPath, useLocation } from 'react-router-dom'
 import { useAuth } from 'react-oidc-context'
 import { AccountEntryLayout } from '@/components/SetupLayout'
@@ -9,6 +9,7 @@ import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { Building2, Check, ChevronDown, Loader2 } from '@/components/ui/icon'
 import { useApi } from '@/hooks/useApi'
 import {
@@ -118,21 +119,21 @@ function OrganizationChoices({
             }}
             aria-current={currentId === org.id ? 'true' : undefined}
             disabled={Boolean(pending)}
-            className="flex min-h-11 w-full items-center gap-2 px-2 py-1.5 text-left hover:bg-control-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-60"
+            className="grid min-h-11 w-full grid-cols-[1rem_minmax(0,1fr)_auto] items-center gap-x-2 rounded-control px-2 py-2 text-left hover:bg-control-hover focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring aria-[current=true]:bg-selection disabled:opacity-60"
           >
-            <Building2 className="size-4 shrink-0 text-muted-foreground" />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-body font-normal">{org.name}</span>
-              <span className="block break-all font-mono text-meta leading-4 text-muted-foreground">{org.id}</span>
+            <Building2 className="size-4 text-muted-foreground" />
+            <span className="text-body font-medium [overflow-wrap:anywhere]">{org.name}</span>
+            <span className="col-span-2 col-start-2 row-start-2 break-all font-mono text-meta leading-4 text-muted-foreground">
+              {org.id}
             </span>
-            {org.isDefaultForAuthenticatedUser && <span className="text-meta text-muted-foreground">Default</span>}
-            {pending === org.id ? (
-              <Loader2 className="size-4 animate-spin" />
-            ) : !choosing && currentId === org.id ? (
-              <Check className="size-4" />
-            ) : (
-              <span className="size-4" />
-            )}
+            <span className="col-start-3 row-start-1 flex items-center gap-2">
+              {org.isDefaultForAuthenticatedUser && <span className="text-meta text-muted-foreground">Default</span>}
+              {pending === org.id ? (
+                <Loader2 className="size-4 animate-spin" />
+              ) : currentId === org.id ? (
+                <Check className="size-4 text-primary" />
+              ) : null}
+            </span>
           </button>
         ))}
       </div>
@@ -257,13 +258,26 @@ export function OrganizationSwitcher() {
   const destination = organizationSwitchPath(pathname, search)
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
-  const identity = <span className="min-w-0 truncate text-meta font-medium">{selectedOrganization?.name}</span>
+  const titleId = useId()
+  if (!selectedOrganization) return null
   return (
     <div className="workspace-organization">
       {organizations.length < 2 ? (
-        <div className="flex h-6 items-center" title={selectedOrganization?.id}>
-          {identity}
-        </div>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span tabIndex={0} className="truncate rounded-control text-meta font-medium">
+              {selectedOrganization.name}
+            </span>
+          </TooltipTrigger>
+          <TooltipContent
+            align="start"
+            collisionPadding={8}
+            className="max-w-[min(20rem,90vw)] [overflow-wrap:anywhere]"
+          >
+            {selectedOrganization.name}
+            <span className="block font-mono text-muted-foreground">{selectedOrganization.id}</span>
+          </TooltipContent>
+        </Tooltip>
       ) : (
         <Popover
           modal
@@ -275,18 +289,26 @@ export function OrganizationSwitcher() {
           <PopoverTrigger asChild>
             <Button
               variant="ghost"
-              className="h-6 w-full justify-start gap-1 border-0 px-0 text-muted-foreground"
-              aria-label={`Switch organization: ${selectedOrganization?.name}`}
+              className="group -ml-1 h-6 max-w-full gap-1 border-0 px-1 text-muted-foreground focus-visible:-outline-offset-2"
+              aria-label={`Switch organization: ${selectedOrganization.name}`}
             >
-              {identity}
-              <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="truncate text-meta font-medium">{selectedOrganization.name}</span>
+              <ChevronDown className="size-3.5 group-aria-expanded:rotate-180" />
             </Button>
           </PopoverTrigger>
-          <PopoverContent align="start" sideOffset={6} className="w-[280px] max-w-[calc(100vw-32px)] p-1">
-            <p className="px-2 py-1.5 text-meta text-muted-foreground">Organizations</p>
+          <PopoverContent
+            aria-labelledby={titleId}
+            align="start"
+            collisionPadding={8}
+            sideOffset={6}
+            className="max-h-[var(--radix-popover-content-available-height)] w-80 max-w-[calc(100vw-1rem)] overflow-y-auto p-1"
+          >
+            <h2 id={titleId} className="px-2 py-1.5 text-meta font-medium text-muted-foreground">
+              Organizations
+            </h2>
             <OrganizationChoices
               onBusyChange={setBusy}
-              currentId={selectedOrganization?.id}
+              currentId={selectedOrganization.id}
               leavesPage={destination.split('?')[0] !== pathname}
               onComplete={() => window.location.assign(destination)}
             />

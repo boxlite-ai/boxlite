@@ -547,26 +547,30 @@ body {
     border-color: var(--nav-line);
   }
   .workspace-identity {
-    --mark: 32px;
     @apply relative mr-auto flex h-full min-w-0 items-center;
     width: min(280px, 60%);
   }
-  .console-brand {
-    @apply inline-flex items-center gap-2.5 text-foreground;
-    font: 800 16px/1.25 var(--font-sans);
-    letter-spacing: -0.04em;
+  .console-identity {
+    --mark: 32px;
+    --brand-gap: 10px;
+    @apply flex h-12 min-w-0 flex-1 flex-col;
   }
+  .console-brand {
+    @apply flex h-6 items-center;
+    gap: var(--brand-gap);
+  }
+  /* Center Scout across both rows while keeping the home link in the first. */
   .console-brand > :first-child {
+    @apply translate-y-3 shrink-0;
     width: var(--mark);
     height: var(--mark);
   }
-  .console-brand > :last-child {
-    margin-top: -18px;
+  .console-identity a:focus-visible .console-brand > :first-child {
+    @apply rounded-control outline outline-2 outline-offset-2 outline-ring;
   }
   .workspace-organization {
-    @apply absolute top-1/2 min-w-0 text-muted-foreground;
-    left: calc(var(--mark) + 10px);
-    right: 0;
+    @apply mr-1 flex h-6 min-w-0 items-center text-muted-foreground;
+    margin-left: calc(var(--mark) + var(--brand-gap));
   }
   .workspace-collapse,
   .workspace-menu,
@@ -667,10 +671,6 @@ body {
       content: '';
       @apply absolute inset-x-0 top-full;
       border-bottom: 1px solid var(--nav-line);
-    }
-    .workspace-organization {
-      left: 58px;
-      right: 53px;
     }
     .workspace-links {
       @apply pointer-events-auto block;
