@@ -6,9 +6,10 @@ use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{io, net::SocketAddr, sync::Arc};
 use tokio::{
-    net::TcpListener,
-    sync::Semaphore,
-    task::{JoinHandle, JoinSet},
+    net::{TcpListener, TcpSocket, TcpStream},
+    runtime::{Builder, Handle},
+    sync::{Semaphore, oneshot},
+    task::JoinSet,
     time::timeout,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -18,7 +19,7 @@ pub struct HttpServer {
     addr: SocketAddr,
     stop: CancellationToken,
     pub audit_stats: Arc<crate::audit::AuditStats>,
-    task: JoinHandle<io::Result<()>>,
+    task: oneshot::Receiver<io::Result<()>>,
 }
 
 impl HttpServer {
@@ -58,7 +59,7 @@ impl HttpServer {
         addr: SocketAddr,
         limits: Limits,
         backend: B,
-        start: impl FnOnce() -> io::Result<(crate::audit::Audit, tokio::sync::oneshot::Receiver<()>)>,
+        start: impl FnOnce() -> io::Result<(crate::audit::Audit, oneshot::Receiver<()>)>,
     ) -> io::Result<Self> {
         if limits.connections == 0
             || !(1..=Semaphore::MAX_PERMITS).contains(&limits.requests)
@@ -68,8 +69,17 @@ impl HttpServer {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let listener = TcpListener::bind(addr).await?;
-        let addr = listener.local_addr()?;
+        let socket = match addr {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        #[cfg(not(windows))]
+        socket.set_reuseaddr(true)?;
+        socket.bind(addr)?;
+        let addr = socket.local_addr()?;
+        // Request room for one wave of connections. listen(2) takes a signed
+        // integer and the kernel can impose a smaller limit.
+        let backlog = limits.connections.min(i32::MAX as usize) as u32;
         let stop = CancellationToken::new();
         let (audit, drained) = start()?;
         let audit_stats = audit.stats.clone();
@@ -82,53 +92,36 @@ impl HttpServer {
             tunnels: TaskTracker::new(),
             upgrades: Arc::new(Semaphore::new(limits.requests)),
         };
-        let task = tokio::spawn(async move {
-            let mut connections = JoinSet::new();
-            loop {
-                tokio::select! {
-                    biased;
-                    _=state.stop.cancelled()=>break,
-                    Some(done)=connections.join_next()=>done?,
-                    accepted=listener.accept(), if connections.len()<limits.connections=>{
-                        let (stream,_)=accepted?;
-                        let state=state.clone();
-                        connections.spawn(async move {
-                            let token=state.stop.clone();
-                            let mut builder=http1::Builder::new();
-                            builder.timer(TokioTimer::new()).header_read_timeout(state.limits.timeout);
-                            let service=service_fn(move |request|serve(state.clone(),request));
-                            let conn=builder.serve_connection(TokioIo::new(stream),service).with_upgrades();
-                            tokio::pin!(conn);
-                            tokio::select! {
-                                _=token.cancelled()=>{
-                                    conn.as_mut().graceful_shutdown();
-                                    let _=conn.await;
-                                },
-                                _=&mut conn=>{},
-                            }
-                        });
-                    }
-                }
-            }
-            drop(listener);
-            state.tunnels.close();
-            timeout(limits.drain, async {
-                while let Some(result) = connections.join_next().await {
-                    result?;
-                }
-                state.tunnels.wait().await;
-                drop(state);
-                drained.await.map_err(io::Error::other)?;
-                Ok::<_, io::Error>(())
-            })
-            .await?
-        });
-        Ok(Self {
+        // Poll the listener independently so a burst of requests cannot starve
+        // accept(). HTTP, upgrades and the backend stay on the caller's runtime.
+        let workers = Handle::current();
+        let (started, ready) = oneshot::channel();
+        let (finished, task) = oneshot::channel();
+        let run = async move {
+            let listener = socket.listen(backlog)?;
+            let _ = started.send(());
+            accept(listener, state, workers, drained).await
+        };
+        std::thread::Builder::new()
+            .name("api-accept".into())
+            .spawn(move || {
+                let result = Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .and_then(|runtime| runtime.block_on(run));
+                let _ = finished.send(result);
+            })?;
+        let server = Self {
             addr,
             stop,
             task,
             audit_stats,
-        })
+        };
+        if let Err(error) = ready.await {
+            server.shutdown().await?;
+            return Err(io::Error::other(error));
+        }
+        Ok(server)
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -136,11 +129,63 @@ impl HttpServer {
     }
     pub async fn shutdown(mut self) -> io::Result<()> {
         self.stop.cancel();
-        (&mut self.task).await?
+        (&mut self.task).await.map_err(io::Error::other)?
     }
 }
 impl Drop for HttpServer {
     fn drop(&mut self) {
         self.stop.cancel();
+    }
+}
+
+async fn accept<B: Backend>(
+    listener: TcpListener,
+    state: State<B>,
+    workers: Handle,
+    drained: oneshot::Receiver<()>,
+) -> io::Result<()> {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = state.stop.cancelled() => break,
+            Some(done) = connections.join_next() => done?,
+            accepted = listener.accept(), if connections.len() < state.limits.connections => {
+                let (stream, _) = accepted?;
+                connections.spawn_on(connection(stream, state.clone()), &workers);
+            }
+        }
+    }
+    drop(listener);
+    state.tunnels.close();
+    timeout(state.limits.drain, async {
+        while let Some(result) = connections.join_next().await {
+            result?;
+        }
+        state.tunnels.wait().await;
+        drop(state);
+        drained.await.map_err(io::Error::other)?;
+        Ok::<_, io::Error>(())
+    })
+    .await?
+}
+
+async fn connection<B: Backend>(stream: TcpStream, state: State<B>) {
+    let token = state.stop.clone();
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(state.limits.timeout);
+    let service = service_fn(move |request| serve(state.clone(), request));
+    let conn = builder
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades();
+    tokio::pin!(conn);
+    tokio::select! {
+        _ = token.cancelled() => {
+            conn.as_mut().graceful_shutdown();
+            let _ = conn.await;
+        },
+        _ = &mut conn => {},
     }
 }

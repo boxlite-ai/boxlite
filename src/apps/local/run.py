@@ -261,7 +261,8 @@ class Project:
             print("Business scripts through Envoy → Redis", flush=True)
             for test in ("admission", "alignment", "commerce"):
                 integration_test("api", test, {"CP_VALKEY_URL": env["CP_REDIS_URL"]})
-            integration_test("integration-tests", "sdk_runner_flow", {"CP_VALKEY_URL": env["CP_REDIS_URL"]})
+            for test in ("sdk_runner_flow", "box_lifecycle"):
+                integration_test("integration-tests", test, {"CP_VALKEY_URL": env["CP_REDIS_URL"]})
         # The API and full groups already execute this target through cp-api.
         if GROUP == "autoscaler":
             integration_test("integration-tests", "mocks")
