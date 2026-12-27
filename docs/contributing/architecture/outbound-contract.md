@@ -539,7 +539,18 @@ The migration grants neither permission to existing principals.
 Initialize an empty registry with one writer. Keep it configured even after deleting every registration.
 Distribute one fresh key and ID to every replica before switching writers.
 
-The switch verifies the previous writer and waits for in-flight saves.
+The switch verifies the previous writer and waits for saves holding its row lock.
+If a save waits for the switch and finds no active row, it repeats the lookup once in the same transaction before encrypting.
+A second empty result fails the save without writing credentials.
+
+| Step | Key rotation | Credential save |
+| --- | --- | --- |
+| 1 | Deactivate A and insert B in one transaction. | |
+| 2 | Hold the uncommitted change. | Request a shared lock on A and wait. |
+| 3 | Commit B as the active writer. | Skip inactive A. The first lookup cannot see B. |
+| 4 | | Repeat the lookup in the same transaction and lock B. |
+| 5 | | Encrypt once with B, save and commit. |
+
 Keep both keys available until re-encryption and the rollback window are complete.
 Retire only inactive, unreferenced keys.
 

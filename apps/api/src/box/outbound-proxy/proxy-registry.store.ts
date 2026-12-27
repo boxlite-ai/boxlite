@@ -204,9 +204,13 @@ export class ProxyRegistryStore implements OnModuleInit {
 
   // Hold the selected writer through commit so rotation waits for in-flight saves.
   private async writer(tx: QueryRunner): Promise<string> {
-    const [key] = await tx.query('SELECT id FROM outbound_proxy_key WHERE active FOR SHARE')
-    if (!key) throw unavailable()
-    return key.id
+    // A lock wait can skip the deactivated row before this statement sees its successor.
+    // Read once more with a fresh READ COMMITTED snapshot, before any encryption.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const [key] = await tx.query('SELECT id FROM outbound_proxy_key WHERE active FOR SHARE')
+      if (key) return key.id
+    }
+    throw unavailable()
   }
 
   private async transaction<T>(operation: (tx: QueryRunner) => Promise<T>): Promise<T> {

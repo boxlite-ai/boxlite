@@ -304,12 +304,12 @@ An empty installation can revert before key initialization.
 Rollback refuses to discard registrations, key metadata, Box bindings, retained checkpoint references or granted proxy permissions.
 Keep compatible readers available and follow the [rotation procedure](../../../../docs/contributing/architecture/outbound-contract.md#credential-rotation).
 
-Run `make test:apps:api TEST_FILES=registry-startup.integration.spec.ts` on a loopback PostgreSQL server.
+Run `NX_SKIP_NX_CACHE=true make test:apps:api TEST_FILES=registry-startup.integration.spec.ts` on a loopback PostgreSQL server.
 This checks competing API starts, preview detection and rollback protection.
 
 ### Concurrent index tests
 
-Run `make test:apps:api TEST_FILES=1795737600000-add-api-hot-path-indexes-migration.integration.spec.ts`
+Run `NX_SKIP_NX_CACHE=true make test:apps:api TEST_FILES=1795737600000-add-api-hot-path-indexes-migration.integration.spec.ts`
 with the PostgreSQL settings above to exercise concurrent index creation and reversal.
 The quota and Admin usage suites also require a test Redis server.
 

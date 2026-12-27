@@ -274,6 +274,30 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
     await expect(store.retireKey('a')).rejects.toMatchObject({ status: 409 })
   })
 
+  it('uses the new writer once when a save waits for the switch to commit', async () => {
+    const seal = jest.spyOn(cipher, 'seal')
+    await overlap(() => store.activateKey('b', 'a'), create)
+    expect(seal).toHaveBeenCalledTimes(1)
+    expect(await db.query('SELECT key_id FROM outbound_proxy_registration')).toEqual([{ key_id: 'b' }])
+  })
+
+  it('stops after one fresh lookup if the writer stays absent', async () => {
+    await db.query('UPDATE outbound_proxy_key SET active = false')
+    const sql = jest.spyOn(db.logger, 'logQuery')
+    const seal = jest.spyOn(cipher, 'seal')
+    try {
+      await expect(create()).rejects.toMatchObject({ status: 503 })
+      const readCount = sql.mock.calls.filter(([query]) =>
+        query.includes('FROM outbound_proxy_key WHERE active'),
+      ).length
+      expect(readCount).toBe(2)
+      expect(seal).not.toHaveBeenCalled()
+      expect(await db.query('SELECT id FROM outbound_proxy_registration')).toEqual([])
+    } finally {
+      sql.mockRestore()
+    }
+  })
+
   it('does not consult the writer for passwordless edits or credential removal', async () => {
     await create()
     const sql = jest.spyOn(db.logger, 'logQuery')
