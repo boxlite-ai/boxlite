@@ -78,6 +78,23 @@ type nicOperations interface {
 	DisableNIC(tcpip.NICID) tcpip.Error
 }
 
+// An uncertain snapshot alone cannot distinguish a failed NIC operation
+// from a failed route change, or tell whether the attempt supplied deny_net.
+type nicRetryMode uint8
+
+const (
+	noNICRetry nicRetryMode = iota
+	requireDenyNet
+	allowLegacyRetry
+)
+
+func nicFailureRetry(previous, attempted outboundPolicy) nicRetryMode {
+	if previous.DenyNet == nil && attempted.DenyNet == nil {
+		return allowLegacyRetry
+	}
+	return requireDenyNet
+}
+
 // One controller owns policy replacement for both transports and the NIC.
 // Forwarders capture immutable snapshots. Managed updates also retire the previous UDP relay.
 type outboundPolicyController struct {
@@ -96,7 +113,7 @@ type outboundPolicyController struct {
 	dnsWork        *dnsLookupWork
 	newUDPRelay    func(*outboundSnapshot) *managedUDP
 	managedContext context.Context
-	legacyNICRetry bool
+	nicRetry       nicRetryMode
 }
 
 func (p *outboundPolicyController) beginPut() bool {
@@ -161,11 +178,11 @@ func (p *outboundPolicyController) apply(ctx context.Context, candidate *outboun
 		nicErr = p.nicOps.EnableNIC(p.nic)
 	}
 	if nicErr != nil {
-		p.legacyNICRetry = previous.policy.DenyNet == nil && policy.DenyNet == nil
+		p.nicRetry = nicFailureRetry(previous.policy, policy)
 		p.publish(transition, "uncertain")
 		return fmt.Errorf("change guest NIC state: %s", nicErr)
 	}
-	p.legacyNICRetry = false
+	p.nicRetry = noNICRetry
 	p.publish(candidate, "confirmed")
 	return nil
 }
@@ -226,8 +243,9 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 			http.Error(w, "recovery epoch is sealed", http.StatusConflict)
 			return
 		}
-		canReplace := previous.state == "confirmed" || (previous.state == "uncertain" && p.legacyNICRetry)
-		if policy.DenyNet == nil && (len(previous.policy.DenyNet) != 0 || (!canReplace && body.ProxyChange == nil)) {
+		retryingNIC := previous.state == "uncertain" && p.nicRetry != noNICRetry
+		canOmitDenyNet := previous.state == "confirmed" || (retryingNIC && p.nicRetry == allowLegacyRetry)
+		if policy.DenyNet == nil && (len(previous.policy.DenyNet) != 0 || (!canOmitDenyNet && body.ProxyChange == nil)) {
 			http.Error(w, "specify deny_net to replace this policy", http.StatusBadRequest)
 			return
 		}
@@ -239,7 +257,8 @@ func (p *outboundPolicyController) ServeHTTP(w http.ResponseWriter, r *http.Requ
 			http.Error(w, "udp requires an explicit proxy route", http.StatusBadRequest)
 			return
 		}
-		if previous.proxyDNS != nil || (previous.managed && (previous.state != "confirmed" || previous.recoveryGate.UnbindPending || previous.recoveryGate.Closed)) {
+		if previous.proxyDNS != nil || (previous.managed && ((previous.state != "confirmed" && !retryingNIC) ||
+			previous.recoveryGate.UnbindPending || previous.recoveryGate.Closed)) {
 			http.Error(w, "managed binding requires an explicit proxy route", http.StatusConflict)
 			return
 		}

@@ -48,15 +48,13 @@ func (g *gatewayDNS) respond(ctx context.Context, query *dns.Msg, send sendDNSRe
 	if snapshot.ingressClosed() {
 		return context.Canceled
 	}
-	// A cutover cancels pending answers and waits for an admitted write.
-	if snapshot.state == "confirmed" {
-		lookup, done, err := snapshot.lookups.begin(ctx)
-		if err != nil {
-			return err
-		}
-		defer done()
-		ctx = lookup
+	// Local answers and SERVFAIL during a switch use the shared socket too.
+	// Keep its owner stable until the writer returns.
+	ctx, done, err := snapshot.lookups.begin(ctx)
+	if err != nil {
+		return err
 	}
+	defer done()
 	reply := g.resolve(ctx, snapshot, query)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -119,13 +117,14 @@ func (g *gatewayDNS) localAnswer(reply *dns.Msg, question dns.Question, bound bo
 	defer g.zonesMu.RUnlock()
 	name := dns.CanonicalName(question.Name)
 	for _, zone := range g.zones {
-		recordName, matched := strings.CutSuffix(name, "."+dns.CanonicalName(zone.Name))
-		if !matched {
+		suffix := dns.CanonicalName(zone.Name)
+		if zone.Name == "" || !dns.IsSubDomain(suffix, name) {
 			continue
 		}
-		if question.Qtype != dns.TypeA {
+		if question.Qtype != dns.TypeA && question.Qtype != dns.TypeAAAA {
 			return bound
 		}
+		recordName := strings.TrimSuffix(strings.TrimSuffix(name, suffix), ".")
 		ip := zone.DefaultIP.To4()
 		for _, record := range zone.Records {
 			if (record.Name != "" && strings.EqualFold(record.Name, recordName)) || (record.Regexp != nil && record.Regexp.MatchString(recordName)) {
@@ -135,7 +134,7 @@ func (g *gatewayDNS) localAnswer(reply *dns.Msg, question dns.Question, bound bo
 		}
 		if ip == nil {
 			reply.Rcode = dns.RcodeNameError
-		} else {
+		} else if question.Qtype == dns.TypeA {
 			reply.Answer = []dns.RR{&dns.A{Hdr: gatewayRR(question), A: ip}}
 		}
 		return true

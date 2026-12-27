@@ -153,7 +153,9 @@ func (p *outboundPolicyController) changeRecoveryGate(ctx context.Context, reque
 			return http.StatusConflict
 		}
 		if request.Action == "settle_unbind" {
-			if gate.Closed || next.proxyDNS != nil {
+			// Settlement and boot recovery are independent. A closed boot
+			// continues to block ingress until its own release.
+			if next.proxyDNS != nil {
 				return http.StatusConflict
 			}
 			if !gate.UnbindPending {

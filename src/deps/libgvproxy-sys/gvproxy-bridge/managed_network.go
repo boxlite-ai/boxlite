@@ -136,6 +136,7 @@ func (p *outboundPolicyController) replaceManagedRoute(ctx context.Context, poli
 }
 
 func (p *outboundPolicyController) applyManaged(ctx context.Context, previous, candidate *outboundSnapshot) error {
+	p.nicRetry = noNICRetry
 	pending := *previous
 	pending.blockAll = previous.ingressClosed() || candidate.ingressClosed()
 	if !p.publish(&pending, "pending") {
@@ -162,18 +163,26 @@ func (p *outboundPolicyController) applyManaged(ctx context.Context, previous, c
 	if err := ctx.Err(); err != nil {
 		return fail(err)
 	}
+	// Only ordinary PUT preserves the attempt. A failed bind can still
+	// have an unbound predecessor, but it needs explicit reconciliation.
+	failNIC := func(err error) error {
+		if ctx.Err() == nil && previous.proxyDNS == nil && candidate.proxyDNS == nil && previous.attempt == candidate.attempt {
+			p.nicRetry = nicFailureRetry(previous.policy, candidate.policy)
+		}
+		return fail(err)
+	}
 	enabled := candidate.policy.Mode != "disabled"
 	if !enabled {
 		if err := p.nicOps.DisableNIC(p.nic); err != nil {
-			return fail(fmt.Errorf("suspend guest NIC: %s", err))
+			return failNIC(fmt.Errorf("suspend guest NIC: %s", err))
 		}
 	} else if pending.blockAll || !p.stack.CheckNIC(p.nic) {
 		if err := p.nicOps.EnableNIC(p.nic); err != nil {
-			return fail(fmt.Errorf("enable guest NIC: %s", err))
+			return failNIC(fmt.Errorf("enable guest NIC: %s", err))
 		}
 	}
 	if p.stack.CheckNIC(p.nic) != enabled {
-		return fail(fmt.Errorf("guest NIC did not reach requested state"))
+		return failNIC(fmt.Errorf("guest NIC did not reach requested state"))
 	}
 	if err := ctx.Err(); err != nil {
 		return fail(err)

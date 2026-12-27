@@ -199,6 +199,9 @@ It includes the boot identity, previous proxy attempt, fresh attempt and explici
 An omitted route is invalid. A null route stages an unbind.
 
 The bridge cancels unfinished lookups and dials when the route changes.
+An upstream tunnel alone does not establish a guest TCP stream.
+The bridge checks the route after the guest handshake and closes both endpoints if the old route has retired.
+
 Established TCP streams keep their original transport. A new flow uses the replacement.
 An application can retry an interrupted connection, but the bridge never retries directly after a proxy failure.
 
@@ -218,7 +221,14 @@ The host returns only route identity, policy, gate state and bounded diagnostics
 
 ### DNS and UDP
 
-Local names stay local. An unbound Cloud Box uses the Runner’s configured resolver.
+The first matching local zone handles A and AAAA queries for the zone itself and its descendants.
+The root zone matches every name.
+An IPv4 record or default address yields an empty successful AAAA answer, while a missing name without a default yields NXDOMAIN.
+
+Each DNS message keeps its route through the reply write, including local answers and temporary failures during a switch.
+Retirement cancels unfinished lookups and waits for admitted writes before transferring the shared socket to the next route.
+
+For external names, an unbound Cloud Box uses the Runner’s configured resolver.
 Bound external DNS uses DNS over HTTPS through the selected proxy.
 Failure never falls back to a direct query.
 
@@ -230,8 +240,12 @@ The relay marks replies with their original route before fragmentation.
 The guest writer rejects sealed routes even when a queued datagram has the same addresses and ports as the new route.
 
 Direct access after unbind also requires explicit confirmation.
+A matching `settle_unbind` clears only the unbind requirement.
+If boot recovery is still active, traffic stays blocked until a matching `release`.
+
 A stale release cannot open a successor's gate.
-During replacement the bridge discards old replies through the final guest socket write, including fragments.
+The bridge discards queued old replies, including fragments, up to the guest socket write.
+The guest may read a frame already handed to the socket before the switch.
 
 The Go build, tests and vet share the same pinned packet ownership patches.
 Run `make test:unit:gvproxy` after changing either dependency.
@@ -365,6 +379,10 @@ closed until a successful enable.
 
 An older Runtime can retry a failed NIC change without sending `deny_net` only when both the previous and attempted policies omitted it.
 If either supplied a list, even `[]`, the bridge requires an explicit list on retry.
+
+An unbound managed Box follows the same retry rule after an ordinary NIC failure.
+A cancelled application, failed drain or failed proxy change cannot grant this retry.
+An ordinary PUT cannot bypass an active binding, a pending unbind or a closed recovery gate.
 
 ## Backend migration
 

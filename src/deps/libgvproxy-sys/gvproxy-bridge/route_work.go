@@ -39,6 +39,14 @@ func (w *routeWork) begin(parent context.Context) (context.Context, func(), erro
 	}, nil
 }
 
+// The guest handshake must finish before retirement wins this lock.
+// An established stream no longer participates in the setup drain.
+func (w *routeWork) acceptStream() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.drained == nil
+}
+
 func (w *routeWork) seal() <-chan struct{} {
 	w.mu.Lock()
 	defer w.mu.Unlock()

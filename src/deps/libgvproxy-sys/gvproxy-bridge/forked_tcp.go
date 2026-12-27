@@ -230,7 +230,7 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 		}
 		switch decideTCPRoute(destIP, destPort, filter, secretMatcher) {
 		case tcpRouteStandardForward:
-			standardForward(r, dialer.byAddress(target), dialSem)
+			standardForward(r, dialer.byAddress(target), dialer.setup, dialSem)
 			return
 		case tcpRouteInspect:
 			inspectAndForward(r, target, filter, dialer, ca, secretMatcher, dialSem)
@@ -250,7 +250,7 @@ func TCPWithFilter(s *stack.Stack, nat map[tcpip.Address]tcpip.Address,
 // failures return a real RST (ECONNREFUSED) to the guest. The dialSem slot is
 // acquired non-blockingly before dialing and released immediately once dial
 // returns, before endpoint creation or relay begins.
-func standardForward(r *tcp.ForwarderRequest, dial upstreamDial, dialSem chan struct{}) {
+func standardForward(r *tcp.ForwarderRequest, dial upstreamDial, setup *routeWork, dialSem chan struct{}) {
 	releaseDialSlot, ok := acquireDialSlot(dialSem, r.ID().LocalAddress, r.ID().LocalPort, "")
 	if !ok {
 		r.Complete(true)
@@ -281,6 +281,14 @@ func standardForward(r *tcp.ForwarderRequest, dial upstreamDial, dialSem chan st
 		return
 	}
 	r.Complete(false)
+
+	// CreateEndpoint waits for the guest ACK. Never hold up a switch on
+	// that ACK, or hand a retired tunnel to a newly connected guest.
+	if setup != nil && !setup.acceptStream() {
+		ep.Abort()
+		outbound.Close()
+		return
+	}
 
 	remote := tcpproxy.DialProxy{
 		DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
