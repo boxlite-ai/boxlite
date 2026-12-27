@@ -3,11 +3,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { IndexDatabase } from '../../../test/index-database'
 import { randomUUID } from 'node:crypto'
 import { DataSource, QueryRunner } from 'typeorm'
 import { AddApiHotPathIndexes1795737600000 } from './1795737600000-add-api-hot-path-indexes-migration'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
+const indexDb = new IndexDatabase()
 const migration = new AddApiHotPathIndexes1795737600000()
 const connectionOptions = {
   type: 'postgres' as const,
@@ -15,7 +17,7 @@ const connectionOptions = {
   port: Number(process.env.DB_PORT || 5432),
   username: process.env.DB_USERNAME,
   password: process.env.DB_PASSWORD,
-  database: process.env.DB_DATABASE,
+  database: indexDb.name,
 }
 
 // Definitions mirror the entity decorators on Runner.apiKey and the Job
@@ -42,6 +44,8 @@ const expectedIndexes: Array<{ name: string; contains: string[]; predicate?: str
 const replacedIndexes = ['job_runnerId_status_index', 'job_resourceType_resourceId_index']
 
 describeIfDatabase('API hot-path indexes (integration, real Postgres)', () => {
+  beforeAll(() => indexDb.create())
+
   let db: DataSource
   let schema: string
   let shadow: string
@@ -162,4 +166,6 @@ describeIfDatabase('API hot-path indexes (integration, real Postgres)', () => {
       expect(await index(name)).toBeUndefined()
     }
   })
+
+  afterAll(() => indexDb.drop())
 })

@@ -290,6 +290,21 @@ suite needs permission to create temporary databases. Run
 `make coverage:api FILTER='AddTenantScopes1792497600000|Admin organization storage'`.
 The suites clean their temporary databases or schemas and run in API CI.
 
+### Concurrent index tests
+
+Run `make test:apps:api TEST_FILES=registry-startup.integration.spec.ts` against a
+local PostgreSQL test server with the settings above. The registry suites require
+a loopback host. The quota and Admin usage suites also require a test Redis server.
+
+An older snapshot in another schema can delay a concurrent index build. Each
+affected suite creates a temporary database and runs its migrations, intentional
+blockers and competing connections there. The admission test checks the database
+and backend PID so another suite's lock cannot satisfy its wait.
+
+The suite closes its pools before dropping the database it created. If teardown
+fails, check the reported database and its sessions before manual cleanup.
+Do not increase the test timeout to mask a shared snapshot.
+
 ## Reverting Migrations
 
 CLI and application startup run pending migrations in `each` mode: each ordinary

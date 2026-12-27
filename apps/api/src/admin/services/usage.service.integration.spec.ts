@@ -1,3 +1,4 @@
+import { IndexDatabase } from '../../../test/index-database'
 import { randomUUID } from 'crypto'
 import { Redis } from 'ioredis'
 import { DataSource } from 'typeorm'
@@ -8,6 +9,7 @@ import { parseUsageRequest, usageCursor } from '../utils/usage-query'
 import { AdminUsageService } from './usage.service'
 
 const describeIfServices = process.env.DB_HOST && process.env.REDIS_HOST ? describe : describe.skip
+const indexDb = new IndexDatabase()
 const schema = `usage_read_${process.pid}_${randomUUID().replaceAll('-', '')}`
 const org = '11111111-1111-4111-8111-111111111111'
 const otherOrg = '22222222-2222-4222-8222-222222222222'
@@ -57,13 +59,14 @@ describeIfServices('AdminUsageService (real PostgreSQL and Redis)', () => {
   }
 
   beforeAll(async () => {
+    await indexDb.create()
     db = await new DataSource({
       type: 'postgres',
       host: process.env.DB_HOST,
       port: Number(process.env.DB_PORT || 5432),
       username: process.env.DB_USERNAME,
       password: process.env.DB_PASSWORD,
-      database: process.env.DB_DATABASE,
+      database: indexDb.name,
       schema,
       logging: ['error'],
       extra: { options: `-c search_path=${schema},public` },
@@ -83,13 +86,12 @@ describeIfServices('AdminUsageService (real PostgreSQL and Redis)', () => {
   })
 
   afterAll(async () => {
-    if (redis) {
-      if (cacheKeys.size) await redis.del(...cacheKeys)
-      await redis.quit()
-    }
-    if (db?.isInitialized) {
-      await db.query(`DROP SCHEMA "${schema}" CASCADE`)
-      await db.destroy()
+    try {
+      if (redis && cacheKeys.size) await redis.del(...cacheKeys)
+      if (db?.isInitialized) await db.query(`DROP SCHEMA "${schema}" CASCADE`)
+    } finally {
+      redis?.disconnect()
+      if (db?.isInitialized) await db.destroy()
     }
   })
 
@@ -272,4 +274,6 @@ describeIfServices('AdminUsageService (real PostgreSQL and Redis)', () => {
     }
     expect((await query()).items).toEqual([])
   }, 15_000)
+
+  afterAll(() => indexDb.drop())
 })

@@ -1,29 +1,44 @@
+import { IndexDatabase, testPostgres } from '../../../test/index-database'
 import { randomUUID } from 'node:crypto'
 import { DataSource } from 'typeorm'
 import { AddBoxCreationAdmission1796083200000 } from './1796083200000-add-box-creation-admission-migration'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
+const indexDb = new IndexDatabase()
 const connectionOptions = {
   type: 'postgres' as const,
   host: process.env.DB_HOST,
   port: Number(process.env.DB_PORT || 5432),
   username: process.env.DB_USERNAME,
   password: process.env.DB_PASSWORD,
-  database: process.env.DB_DATABASE,
+  database: indexDb.name,
 }
+
+async function waitingForReversion(observer: DataSource, pid: number) {
+  const [waiter] = await observer.query(
+    `SELECT 1 FROM pg_stat_activity
+     WHERE datname = current_database() AND pid = $1 AND wait_event_type = 'Lock'
+       AND (query LIKE '%LOCK TABLE "box" IN ACCESS EXCLUSIVE MODE%'
+         OR query LIKE '%DROP INDEX CONCURRENTLY IF EXISTS "box_creation_admission_cleanup_idx"%')`,
+    [pid],
+  )
+  return Boolean(waiter)
+}
+
 const schema = `admission_migration_${process.pid}_${randomUUID().replaceAll('-', '')}`
 
 describeIfDatabase('AddBoxCreationAdmission1796083200000 real PostgreSQL', () => {
   let dataSource: DataSource
 
   beforeAll(async () => {
+    await indexDb.create()
     dataSource = await new DataSource({
       type: 'postgres',
       host: process.env.DB_HOST,
       port: Number(process.env.DB_PORT || 5432),
       username: process.env.DB_USERNAME,
       password: process.env.DB_PASSWORD,
-      database: process.env.DB_DATABASE,
+      database: indexDb.name,
       schema,
       extra: { options: `-c search_path=${schema},public` },
     }).initialize()
@@ -41,8 +56,11 @@ describeIfDatabase('AddBoxCreationAdmission1796083200000 real PostgreSQL', () =>
 
   afterAll(async () => {
     if (!dataSource?.isInitialized) return
-    await dataSource.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
-    await dataSource.destroy()
+    try {
+      await dataSource.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
+    } finally {
+      await dataSource.destroy()
+    }
   })
 
   it('adds compatible state, validates the constraint, creates the index, and supports retry', async () => {
@@ -192,15 +210,18 @@ describeIfDatabase('AddBoxCreationAdmission1796083200000 real PostgreSQL', () =>
 
     const competing = await new DataSource({ ...connectionOptions, extra: {} }).initialize()
     const competingRunner = competing.createQueryRunner()
+    let reverting: Promise<void> | undefined
     try {
       // One pooled connection carries the whole competing transaction: its
       // uncommitted RowExclusive lock is what the reversion queues behind.
-      await competingRunner.query('BEGIN')
+      await competingRunner.startTransaction()
       await competingRunner.query(
         `INSERT INTO "${schema}"."box" (id, "creationAdmission") VALUES ('box-race', 'pending')`,
       )
 
-      const reverting = migration.down(runner)
+      const [{ pid }] = await runner.query('SELECT pg_backend_pid() AS pid')
+      const [{ pid: competingPid }] = await competingRunner.query('SELECT pg_backend_pid() AS pid')
+      reverting = migration.down(runner)
       void reverting.catch(() => undefined)
 
       // The reversion first counts committed rows (none); the competing
@@ -213,12 +234,7 @@ describeIfDatabase('AddBoxCreationAdmission1796083200000 real PostgreSQL', () =>
       const deadline = Date.now() + 10_000
       let blocked = false
       while (Date.now() < deadline) {
-        const [waiter] = await dataSource.query(
-          `SELECT 1 FROM pg_stat_activity
-          WHERE wait_event_type = 'Lock'
-            AND (query LIKE '%LOCK TABLE "box" IN ACCESS EXCLUSIVE MODE%'
-              OR query LIKE '%DROP INDEX CONCURRENTLY IF EXISTS "box_creation_admission_cleanup_idx"%')`,
-        )
+        const waiter = await waitingForReversion(dataSource, pid)
         if (waiter) {
           blocked = true
           break
@@ -227,9 +243,17 @@ describeIfDatabase('AddBoxCreationAdmission1796083200000 real PostgreSQL', () =>
       }
       expect(blocked).toBe(true)
 
-      await competingRunner.query('COMMIT')
+      const unrelated = await waitingForReversion(dataSource, competingPid)
+      const outside = await new DataSource(testPostgres()).initialize()
+      try {
+        expect(await waitingForReversion(outside, pid)).toBe(false)
+      } finally {
+        await outside.destroy()
+      }
+      await competingRunner.commitTransaction()
 
       await expect(reverting).rejects.toThrow(/still pending or rejected/)
+      expect(unrelated).toBe(false)
       const surviving = await runner.query(
         `SELECT column_name FROM information_schema.columns
         WHERE table_schema = '${schema}' AND table_name = 'box' AND column_name = 'creationAdmission'`,
@@ -243,9 +267,16 @@ describeIfDatabase('AddBoxCreationAdmission1796083200000 real PostgreSQL', () =>
       )
       expect(columns.map((row) => row.column_name)).toEqual(['id', 'state'])
     } finally {
-      await competingRunner.release()
-      await competing.destroy()
-      await runner.release()
+      try {
+        if (competingRunner.isTransactionActive) await competingRunner.rollbackTransaction()
+      } finally {
+        await competingRunner.release()
+        await competing.destroy()
+        await reverting?.catch(() => undefined)
+        await runner.release()
+      }
     }
   }, 30_000)
+
+  afterAll(() => indexDb.drop())
 })

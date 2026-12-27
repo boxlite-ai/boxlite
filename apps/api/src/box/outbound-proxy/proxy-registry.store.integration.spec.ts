@@ -1,3 +1,4 @@
+import { IndexDatabase } from '../../../test/index-database'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { DataSource } from 'typeorm'
 import { IndexBoxOrganizationForProxy1795000000000 } from '../../migrations/pre-deploy/1795000000000-index-box-organization-for-proxy-migration'
@@ -7,6 +8,7 @@ import { proxyCreate, proxyPatch } from './proxy-registration.input'
 import { ProxyRegistryStore } from './proxy-registry.store'
 
 const describeWithDb = process.env.DB_HOST ? describe : describe.skip
+const indexDb = new IndexDatabase()
 const schema = `proxy_registry_${process.pid}_${randomUUID().replaceAll('-', '')}`
 const org = randomUUID()
 const otherOrg = randomUUID()
@@ -28,16 +30,14 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
   let cipher: ProxyCredentialCipher
 
   beforeAll(async () => {
-    if (process.env.DB_HOST !== '127.0.0.1' && process.env.DB_HOST !== 'localhost') {
-      throw new Error('Requires loopback PostgreSQL')
-    }
+    await indexDb.create(['127.0.0.1', 'localhost'])
     db = await new DataSource({
       type: 'postgres',
       host: process.env.DB_HOST,
       port: Number(process.env.DB_PORT ?? 5432),
       username: process.env.DB_USERNAME,
       password: process.env.DB_PASSWORD,
-      database: process.env.DB_DATABASE,
+      database: indexDb.name,
       extra: { options: `-c search_path=${schema}` },
     }).initialize()
     await db.query(`CREATE SCHEMA "${schema}"`)
@@ -57,8 +57,11 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
 
   afterAll(async () => {
     if (!db?.isInitialized) return
-    await db.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
-    await db.destroy()
+    try {
+      await db.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
+    } finally {
+      await db.destroy()
+    }
   })
 
   beforeEach(async () => {
@@ -464,4 +467,6 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
       credential_configured: true,
     })
   })
+
+  afterAll(() => indexDb.drop())
 })

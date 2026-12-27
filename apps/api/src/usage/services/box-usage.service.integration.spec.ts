@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { IndexDatabase } from '../../../test/index-database'
 import { NotFoundException } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
 import { DataSource, Repository } from 'typeorm'
@@ -15,6 +16,7 @@ import { BoxUsagePeriodArchive } from '../entities/box-usage-period-archive.enti
 import { ARCHIVED_PERIODS_SQL, BoxUsageService, ORGANIZATION_BOX_USAGE_SQL } from './box-usage.service'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
+const indexDb = new IndexDatabase()
 
 const boxId = 'aB3cD4eF5gH6'
 const organizationId = randomUUID()
@@ -28,6 +30,7 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
   let service: BoxUsageService
 
   beforeAll(async () => {
+    await indexDb.create()
     schema = `box_usage_${randomUUID().replaceAll('-', '')}`
     db = await new DataSource({
       type: 'postgres',
@@ -35,7 +38,7 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
       port: Number(process.env.DB_PORT || 5432),
       username: process.env.DB_USERNAME,
       password: process.env.DB_PASSWORD,
-      database: process.env.DB_DATABASE,
+      database: indexDb.name,
       schema,
       entities: [BoxUsagePeriod, BoxUsagePeriodArchive],
       extra: { options: `-c search_path=${schema},public` },
@@ -56,8 +59,11 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
 
   afterAll(async () => {
     if (!db?.isInitialized) return
-    await db.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
-    await db.destroy()
+    try {
+      await db.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
+    } finally {
+      await db.destroy()
+    }
   })
 
   beforeEach(async () => {
@@ -226,4 +232,6 @@ describeIfDatabase('BoxUsageService (integration, real Postgres)', () => {
       await db.query('SET enable_seqscan = on')
     }
   })
+
+  afterAll(() => indexDb.drop())
 })

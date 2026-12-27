@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { IndexDatabase } from '../../../test/index-database'
 import crypto, { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { DataSource, EntityManager, Repository } from 'typeorm'
@@ -18,6 +19,7 @@ import { BoxCreationAdmissionUnavailableError, BoxCreationLimitExceededError } f
 import { BoxRepository, CREATION_ADMISSION_LOCK_NAMESPACE } from './box.repository'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
+const indexDb = new IndexDatabase()
 const schemaName = `box_creation_limit_${process.pid}_${randomUUID().replaceAll('-', '')}`
 // Advisory locks are scoped to the database, not the test schema.
 const organizationId = randomUUID()
@@ -159,13 +161,14 @@ describeIfDatabase('BoxRepository creation admission (integration, real Postgres
   const invalidateOrgId = jest.fn()
 
   beforeAll(async () => {
+    await indexDb.create()
     dataSource = await new DataSource({
       type: 'postgres',
       host: process.env.DB_HOST,
       port: Number(process.env.DB_PORT || 5432),
       username: process.env.DB_USERNAME,
       password: process.env.DB_PASSWORD,
-      database: process.env.DB_DATABASE,
+      database: indexDb.name,
       schema: schemaName,
       entities: [Box, BoxLastActivity],
       namingStrategy: new CustomNamingStrategy(),
@@ -670,4 +673,6 @@ describeIfDatabase('BoxRepository creation admission (integration, real Postgres
       afterWrite.mockRestore()
     }
   })
+
+  afterAll(() => indexDb.drop())
 })

@@ -3,11 +3,13 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { IndexDatabase } from '../../../test/index-database'
 import { randomUUID } from 'node:crypto'
 import { DataSource, QueryRunner } from 'typeorm'
 import { AddCheckpointReconcileIndexes1796836400000 } from './1796836400000-add-checkpoint-reconcile-indexes-migration'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
+const indexDb = new IndexDatabase()
 const migration = new AddCheckpointReconcileIndexes1796836400000()
 const connectionOptions = {
   type: 'postgres' as const,
@@ -15,11 +17,13 @@ const connectionOptions = {
   port: Number(process.env.DB_PORT || 5432),
   username: process.env.DB_USERNAME,
   password: process.env.DB_PASSWORD,
-  database: process.env.DB_DATABASE,
+  database: indexDb.name,
 }
 const INDEXES = ['checkpoint_creating_job_idx', 'checkpoint_operation_pending_job_idx']
 
 describeIfDatabase('Checkpoint reconcile indexes (integration, real Postgres)', () => {
+  beforeAll(() => indexDb.create())
+
   let db: DataSource
   let schema: string
   let shadow: string
@@ -154,4 +158,6 @@ describeIfDatabase('Checkpoint reconcile indexes (integration, real Postgres)', 
       expect((await index(name)).valid).toBe(true)
     }
   }, 20000)
+
+  afterAll(() => indexDb.drop())
 })

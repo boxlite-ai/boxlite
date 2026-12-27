@@ -1,3 +1,4 @@
+import { closeStartupSources, IndexDatabase, settleAll, testPostgres } from '../../test/index-database'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { createAdvisoryLockedDataSource } from '../database/advisory-locked-migrations'
@@ -6,36 +7,40 @@ import { baseDataSourceOptions } from './data-source'
 import { IndexBoxOrganizationForProxy1795000000000 } from './pre-deploy/1795000000000-index-box-organization-for-proxy-migration'
 
 const databaseSuite = process.env.DB_HOST ? describe : describe.skip
+const indexDb = new IndexDatabase({
+  ...testPostgres(),
+  ssl: baseDataSourceOptions.type === 'postgres' ? baseDataSourceOptions.ssl : false,
+})
 const registryMigrations = join(__dirname, 'pre-deploy/179500000[01]*-migration.{ts,js}')
 
 databaseSuite('Registry migration at API startup (PostgreSQL)', () => {
+  beforeAll(() => indexDb.create(['127.0.0.1', 'localhost', '::1']))
+
   let schema: string
   let fixture: DataSource
-  let sources: DataSource[]
+  let startups: Promise<DataSource>[] = []
 
   async function source(
     migrations: Array<string | typeof IndexBoxOrganizationForProxy1795000000000>,
     migrationsRun: boolean,
   ) {
     if (baseDataSourceOptions.type !== 'postgres') throw new Error('Requires PostgreSQL migration options')
-    const database = await createAdvisoryLockedDataSource({
+    const startup = createAdvisoryLockedDataSource({
       ...baseDataSourceOptions,
+      database: indexDb.name,
       schema,
       entities: [],
       extra: { options: `-c search_path=${schema},public`, max: 1 },
       migrations,
       migrationsRun,
     })
-    sources.push(database)
-    return database
+    startups.push(startup)
+    return startup
   }
 
   beforeEach(async () => {
-    if (!['127.0.0.1', 'localhost', '::1'].includes(process.env.DB_HOST ?? '')) {
-      throw new Error('Requires loopback PostgreSQL')
-    }
     schema = `registry_startup_${randomUUID().replaceAll('-', '')}`
-    sources = []
+    startups = []
     fixture = await source([], false)
     await fixture.query(`CREATE SCHEMA "${schema}"`)
     await fixture.query('CREATE TABLE organization (id uuid PRIMARY KEY)')
@@ -43,10 +48,9 @@ databaseSuite('Registry migration at API startup (PostgreSQL)', () => {
   })
 
   afterEach(async () => {
-    if (fixture?.isInitialized) {
-      await fixture.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
-    }
-    await Promise.all(sources.filter((database) => database.isInitialized).map((database) => database.destroy()))
+    await closeStartupSources(startups, async () => {
+      if (fixture?.isInitialized) await fixture.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
+    })
   })
 
   function validatedReference() {
@@ -98,7 +102,7 @@ databaseSuite('Registry migration at API startup (PostgreSQL)', () => {
   })
 
   it('serializes two startup migrations before they read the same pending history', async () => {
-    await Promise.all([source([registryMigrations], true), source([registryMigrations], true)])
+    await settleAll([source([registryMigrations], true), source([registryMigrations], true)])
     expect(await fixture.query('SELECT name FROM migrations')).toHaveLength(3)
     expect(await validatedReference()).toEqual([{ validated: true }])
     expect(await fixture.query('SELECT name FROM migrations GROUP BY name HAVING count(*) <> 1')).toEqual([])
@@ -197,4 +201,6 @@ databaseSuite('Registry migration at API startup (PostgreSQL)', () => {
     ])
     expect(await fixture.query('SELECT name FROM migrations ORDER BY id')).toEqual(history)
   })
+
+  afterAll(() => indexDb.drop())
 })
