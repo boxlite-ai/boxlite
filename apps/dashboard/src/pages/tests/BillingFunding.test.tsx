@@ -1,0 +1,279 @@
+// @vitest-environment jsdom
+/* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
+import { keepPreviousData, QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { act, type ReactNode } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { MemoryRouter } from 'react-router-dom'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { CostOverTime } from '@/components/billing/CostOverTime'
+import { PlansSection } from '@/components/billing/PlansSection'
+import { ThisCycleCard } from '@/components/billing/ThisCycleCard'
+import { WalletSection } from '@/components/billing/WalletSection'
+import { queryKeys } from '@/hooks/queries/queryKeys'
+import Billing from '../Billing'
+
+const api = vi.hoisted(() => ({
+  getOrganizationPlan: vi.fn(),
+  getOrganizationWallet: vi.fn(),
+  getOrganizationBillingPortalUrl: vi.fn(),
+  listInvoices: vi.fn(),
+  listWalletTransactions: vi.fn(),
+  listAllPaymentMethods: vi.fn(),
+  getUsageFundingSeries: vi.fn(),
+  getUsagePrices: vi.fn(),
+  listPlans: vi.fn(),
+}))
+const viewer = vi.hoisted(() => ({ id: 'alpha', role: 'owner', status: 'ready' }))
+vi.mock('@/hooks/useApi', () => ({ useApi: () => ({ billingApi: api }) }))
+vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ billingApiUrl: '/billing' }) }))
+vi.mock('@/hooks/useSelectedOrganization', () => ({
+  useSelectedOrganization: () => ({
+    selectedOrganization: { id: viewer.id },
+    authenticatedUserOrganizationMember: { role: viewer.role },
+    organizationMembersStatus: viewer.status,
+  }),
+}))
+vi.mock('@/hooks/useOrganizations', () => ({ useOrganizations: () => ({ organizations: [] }) }))
+vi.mock('react-oidc-context', () => ({ useAuth: () => ({ user: { profile: { sub: 'user', email_verified: true } } }) }))
+vi.mock('@/components/ui/chart', () => ({
+  ChartContainer: () => null,
+  ChartTooltip: () => null,
+  ChartTooltipContent: () => null,
+}))
+
+describe('Billing funding', () => {
+  let client: QueryClient
+  let root: Root
+  const buckets = [{ from: new Date(), to: new Date(), quotaCoveredCents: 528, fromWalletCents: 172 }]
+  const render = (page: ReactNode) =>
+    act(async () =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter>{page}</MemoryRouter>
+        </QueryClientProvider>,
+      ),
+    )
+  const control = (element: HTMLElement | null | undefined) => {
+    if (!element) throw new Error('Missing billing control')
+    return element
+  }
+  const button = (label: string) =>
+    [...document.querySelectorAll('button')].find((node) => node.textContent?.startsWith(label))
+  const waitForText = async (text: string) =>
+    vi.waitFor(async () => {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      })
+      expect(document.body.textContent).toContain(text)
+    })
+
+  beforeEach(() => {
+    globalThis.IS_REACT_ACT_ENVIRONMENT = true
+    client = new QueryClient({ defaultOptions: { queries: { retry: false, placeholderData: keepPreviousData } } })
+    root = createRoot(document.body.appendChild(document.createElement('div')))
+    viewer.id = 'alpha'
+    viewer.role = 'owner'
+    viewer.status = 'ready'
+    vi.resetAllMocks()
+    api.getOrganizationWallet.mockResolvedValue({ ongoingBalanceCents: 1000, balanceCents: 1000 })
+    api.getOrganizationBillingPortalUrl.mockResolvedValue(null)
+    api.listInvoices.mockResolvedValue({ items: [] })
+    api.listWalletTransactions.mockResolvedValue({ items: [] })
+    api.listAllPaymentMethods.mockResolvedValue([])
+    api.getOrganizationPlan.mockResolvedValue(null)
+    api.listPlans.mockResolvedValue([])
+    api.getUsagePrices.mockResolvedValue({ prices: [] })
+    api.getUsageFundingSeries.mockResolvedValue(buckets)
+  })
+  afterEach(() => {
+    act(() => root.unmount())
+    client.clear()
+    document.body.innerHTML = ''
+  })
+
+  it('withholds the funding mode while the subscription is unresolved', async () => {
+    client.setQueryData(queryKeys.organization.wallet('alpha'), { ongoingBalanceCents: 0, balanceCents: 0 })
+    api.getOrganizationWallet.mockReturnValue(new Promise(() => {}))
+    api.getOrganizationPlan.mockReturnValue(new Promise(() => {}))
+    await render(<Billing />)
+    expect(document.body.textContent).not.toContain('Wallet empty')
+    expect(document.body.textContent).not.toContain('Pay as you go')
+    expect(document.body.textContent).toContain('Loading billing')
+    expect(api.getUsageFundingSeries).not.toHaveBeenCalled()
+  })
+
+  it.each(['loading', 'error', 'member'])('hides cached owner warnings and actions for %s', async (state) => {
+    client.setQueryData(queryKeys.organization.wallet('alpha'), { ongoingBalanceCents: -12345, balanceCents: -12345 })
+    if (state === 'member') viewer.role = 'member'
+    else viewer.status = state
+    await render(<Billing />)
+    expect(document.body.textContent).not.toContain('$123.45')
+    expect(button('Top up')).toBeUndefined()
+    if (state === 'error') expect(button('Retry')).toBeDefined()
+    if (state === 'loading') expect(document.body.textContent).toContain('Loading billing')
+  })
+
+  it('shows the owner’s settlement window and opens Wallet from the summary', async () => {
+    await render(<Billing />)
+    await waitForText('Pay as you go')
+    await waitForText('$7.00')
+    expect(document.body.textContent).toContain('Last 30 days')
+    expect(api.getUsageFundingSeries).toHaveBeenCalledExactlyOnceWith(
+      'alpha',
+      'day',
+      expect.any(Date),
+      expect.any(Date),
+    )
+    await act(async () => control(button('View wallet')).click())
+    await waitForText('Add funds')
+  })
+
+  it('keeps public plan comparison available to members without wallet or funding reads', async () => {
+    viewer.role = 'member'
+    await render(<Billing />)
+    expect(button('View plans')).toBeDefined()
+    expect(api.getOrganizationWallet).not.toHaveBeenCalled()
+    expect(api.getUsageFundingSeries).not.toHaveBeenCalled()
+  })
+
+  it('does not highlight a cached subscription in a member’s public comparison', async () => {
+    viewer.role = 'member'
+    api.listPlans.mockResolvedValue([{ id: 'starter', name: 'Starter', selfServe: true, priceMonthlyCents: 1000 }])
+    client.setQueryData(queryKeys.organization.plan('alpha'), { planId: 'starter', status: 'active' })
+    await render(<PlansSection />)
+    await waitForText('Starter')
+    expect(document.querySelector('colgroup col:nth-child(2)')?.className).toBe('')
+  })
+
+  it('distinguishes unlimited quota from an exhausted allowance on Usage', async () => {
+    const plan = {
+      planId: 'custom',
+      planName: 'Custom',
+      status: 'active',
+      cycleFrom: new Date('2026-08-01'),
+      cycleTo: new Date('2026-09-01'),
+      includedQuotaCents: null,
+      quotaRemainingCents: null,
+      quotaConsumedCents: 1000,
+    }
+    api.getOrganizationPlan.mockResolvedValue(plan)
+    await render(<ThisCycleCard />)
+    await waitForText('Quota Remaining')
+    expect(document.body.textContent).toContain('Unlimited')
+    expect(document.body.textContent).not.toContain('$0.00')
+    expect(document.body.textContent).not.toContain('Quota used')
+    await act(async () => {
+      client.setQueryData(queryKeys.organization.plan(viewer.id), {
+        ...plan,
+        includedQuotaCents: 1000,
+        quotaRemainingCents: 0,
+      })
+    })
+    await waitForText('$0.00')
+    expect(document.body.textContent).toContain('Quota used')
+  })
+
+  it('names the funding fields and announces changes in selected amount', async () => {
+    await render(<WalletSection />)
+    await waitForText('Add funds')
+    act(() => control(document.querySelector<HTMLButtonElement>('[aria-controls="auto-reload-settings"]')).click())
+    act(() => control(button('Have a coupon code?')).click())
+    const labels = [...document.querySelectorAll('input')].map((input) => input.labels?.[0]?.textContent)
+    expect(labels).toEqual(['Custom amount', 'When balance falls below', 'Reload to', 'Coupon code'])
+    expect(button('$100')?.getAttribute('aria-pressed')).toBe('true')
+    act(() => control(button('$25')).click())
+    expect(button('$25')?.getAttribute('aria-pressed')).toBe('true')
+    expect(button('$100')?.getAttribute('aria-pressed')).toBe('false')
+  })
+
+  it('keeps a selected preset usable when tabbing through the custom amount', async () => {
+    await render(<WalletSection />)
+    await waitForText('Add funds')
+    act(() => control(button('$25')).click())
+    await act(async () => {
+      control(document.getElementById('customTopUpAmount')).focus()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(button('Top up')?.disabled).toBe(false)
+    expect(button('$25')?.getAttribute('aria-pressed')).toBe('true')
+  })
+
+  it('does not ask for an immediate top-up while free credits remain', async () => {
+    api.getOrganizationWallet.mockResolvedValue({
+      ongoingBalanceCents: 0,
+      balanceCents: 0,
+      creditGrantedCents: 10000,
+      creditRemainingCents: 6000,
+    })
+    await render(<Billing />)
+    await waitForText('Free credits left')
+    expect(document.body.textContent).not.toContain('Wallet empty')
+  })
+
+  it('keeps used and remaining credits distinct when moving from Overview to Wallet', async () => {
+    api.getOrganizationWallet.mockResolvedValue({
+      ongoingBalanceCents: 0,
+      balanceCents: 0,
+      creditGrantedCents: 10000,
+      creditRemainingCents: 6000,
+    })
+    await render(<Billing />)
+    await waitForText('Free credits left')
+    expect(document.body.textContent).toContain('Credits used$40.00 / $100.00')
+    await act(async () =>
+      control(document.querySelector<HTMLButtonElement>('[data-console-action="view_billing_wallet"]')).focus(),
+    )
+    await waitForText('Add funds')
+    expect(document.body.textContent).toContain('Credits used$40.00 / $100.00')
+    expect(document.body.textContent).toContain('$60.00 remaining')
+  })
+
+  it('retries a wallet read without starting checkout', async () => {
+    api.getOrganizationWallet.mockRejectedValueOnce(new Error('Unavailable'))
+    await render(<WalletSection />)
+    await vi.waitFor(() => expect(client.isFetching()).toBe(0))
+    await render(<WalletSection />)
+    expect(document.querySelector('[role="alert"]')?.textContent ?? '').toContain('Could not load wallet')
+    await act(async () => control(button('Retry')).click())
+    await waitForText('Add funds')
+    expect(api.getOrganizationWallet).toHaveBeenCalledTimes(2)
+    expect(client.isMutating()).toBe(0)
+  })
+
+  it.each(['member', 'placeholder'])('withholds wallet details and funding actions for %s data', async (state) => {
+    api.getOrganizationWallet.mockResolvedValueOnce({ ongoingBalanceCents: 12345, balanceCents: 12345 })
+    await render(<WalletSection />)
+    await waitForText('$123.45')
+    if (state === 'member') viewer.role = 'member'
+    else viewer.id = 'beta'
+    api.getOrganizationWallet.mockReturnValue(new Promise(() => {}))
+    await render(<WalletSection />)
+    expect(document.body.textContent).not.toContain('$123.45')
+    expect(document.body.textContent).toContain(state === 'member' ? 'organization owner' : 'Loading wallet')
+    expect(button('Top up')).toBeUndefined()
+  })
+
+  it.each(['day', 'hour'])('isolates %s totals during a switch and late resolution', async (period) => {
+    await render(<CostOverTime />)
+    await waitForText('$7.00')
+    if (period === 'hour') {
+      await act(async () => control(button('List')).click())
+      await waitForText('$1.720')
+    }
+    let finish!: (value: typeof buckets) => void
+    const refreshing = new Promise<typeof buckets>((resolve) => {
+      finish = resolve
+    })
+    api.getUsageFundingSeries.mockImplementation((org) => (org === 'alpha' ? refreshing : new Promise(() => {})))
+    const pending = client.invalidateQueries()
+    viewer.id = 'beta'
+    await render(<CostOverTime />)
+    expect(document.body.textContent).not.toContain('$7.00')
+    await act(async () => {
+      finish([{ ...buckets[0], fromWalletCents: 272 }])
+      await pending
+    })
+    expect(document.body.textContent).not.toContain('$8.00')
+    expect(document.body.textContent).toContain('Loading cost history')
+  })
+})

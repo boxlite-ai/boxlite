@@ -7,7 +7,7 @@ import { ResourceErrorState, ResourceErrorNotice, ResourceLoadingState } from '@
  */
 
 import { AutomaticTopUp, OrganizationWallet } from '@/billing-api/types/OrganizationWallet'
-import { AsciiButton, AsciiChip, BRAND, Panel, PanelNote, SectionTitle, SegmentedBar } from '@/components/ascii'
+import { AsciiButton, AsciiChip, Panel, PanelNote, SectionTitle } from '@/components/ascii'
 import { BalanceThresholdBanner } from '@/components/billing/BalanceLowBanner'
 import { DEFAULT_PAGE_SIZE } from '@/constants/Pagination'
 import { InvoicesTable } from '@/components/Invoices'
@@ -32,13 +32,14 @@ import {
 import { useOrganizations } from '@/hooks/useOrganizations'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { cn, formatAmount } from '@/lib/utils'
-import { ArrowUpRight } from '@/components/ui/icon'
+import { ArrowUpRight, ChevronDown } from '@/components/ui/icon'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { NumericFormat } from 'react-number-format'
 import { useAuth } from 'react-oidc-context'
 import { toast } from 'sonner'
 import { PaymentMethodsPanel } from './PaymentMethodsPanel'
+import { CreditUsage } from './CreditUsage'
 import { WalletCouponClaim } from './WalletCouponClaim'
 
 /** Commerce rejects anything smaller, so the form says so before the round trip. */
@@ -175,7 +176,7 @@ function MoneyHistorySection() {
   useClampPage(creditPage, creditTotalPages, setCreditPage)
 
   return (
-    <section>
+    <section className="col-span-full min-w-0">
       <Tabs value={tab} onValueChange={setTab} className="w-full gap-0">
         <TabsList
           variant="underline"
@@ -240,9 +241,7 @@ function MoneyHistorySection() {
             </>
           )}
           <Pager page={creditPage} totalPages={creditTotalPages} onPage={setCreditPage} />
-          {/* Says what these are, which is the job the fold used to do badly:
-              quota granted, not money taken. */}
-          <PanelNote>Credit grants and expiries. These are quota, not charges against your card.</PanelNote>
+          <PanelNote>Wallet credits and debits include top-ups, grants, usage and expirations.</PanelNote>
         </TabsContent>
       </Tabs>
     </section>
@@ -293,7 +292,10 @@ export function WalletSection({
   const planQuery = useOwnerPlanQuery()
 
   const { connectCard, isPending: isCheckoutUrlLoading } = useConnectCard()
-  const wallet = walletQuery.data
+  const owner =
+    organizationMembersStatus === 'ready' &&
+    authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER
+  const wallet = owner && !walletQuery.isPlaceholderData ? walletQuery.data : undefined
   const billingPortalUrl = billingPortalUrlQuery.data
   const setAutomaticTopUpMutation = useSetAutomaticTopUpMutation()
   const redeemCouponMutation = useRedeemCouponMutation()
@@ -449,7 +451,7 @@ export function WalletSection({
       {linkCouponCode && !user?.profile.email_verified && (
         <Panel className="px-[22px] py-4">Verify your email to claim coupon code {linkCouponCode}.</Panel>
       )}
-      {linkCouponCode && user?.profile.email_verified && organizationMembersStatus === 'error' && (
+      {organizationMembersStatus === 'error' && (
         <Panel className="flex flex-wrap items-center justify-between gap-3 px-[22px] py-4">
           <p role="alert">Couldn’t verify your organization role.</p>
           <AsciiButton onClick={() => void refreshOrganizationMembers().catch(() => undefined)}>
@@ -459,9 +461,7 @@ export function WalletSection({
       )}
       {user?.profile.email_verified &&
         organizationMembersStatus === 'ready' &&
-        (selectedOrganization &&
-        user.profile.sub &&
-        authenticatedUserOrganizationMember?.role === OrganizationUserRoleEnum.OWNER ? (
+        (selectedOrganization && user.profile.sub && owner ? (
           <WalletCouponClaim
             key={JSON.stringify([user.profile.sub, selectedOrganization.id])}
             accountId={user.profile.sub}
@@ -469,7 +469,7 @@ export function WalletSection({
             organizationName={selectedOrganization.name}
             code={linkCouponCode}
             automatic={organizations.length === 1 && organizations[0].id === selectedOrganization.id}
-            cardConnected={walletQuery.isPlaceholderData ? undefined : wallet?.creditCardConnected}
+            cardConnected={wallet?.creditCardConnected}
             connectCard={connectCard}
             connectingCard={isCheckoutUrlLoading}
             onAccepted={onCouponClaimAccepted}
@@ -477,51 +477,31 @@ export function WalletSection({
         ) : (
           linkCouponCode && <Panel className="px-[22px] py-4">Only an organization owner can claim this reward.</Panel>
         ))}
-      {walletQuery.isLoading && <ResourceLoadingState title="Loading wallet…" />}
+      {!linkCouponCode && organizationMembersStatus === 'ready' && !owner && (
+        <p className="text-body text-muted-foreground">Only an organization owner can view the wallet.</p>
+      )}
+      {(organizationMembersStatus === 'loading' ||
+        (owner && (walletQuery.isLoading || walletQuery.isPlaceholderData))) && (
+        <ResourceLoadingState title="Loading wallet…" />
+      )}
+      {owner && walletQuery.isError && (
+        <ResourceErrorState
+          title="Could not load wallet"
+          retrying={walletQuery.isFetching}
+          onRetry={() => void walletQuery.refetch()}
+        />
+      )}
 
-      {wallet && (
-        <div className="flex flex-col gap-8">
-          <PaymentMethodsPanel
-            paymentMethods={paymentMethodsQuery.data ?? []}
-            isLoading={paymentMethodsQuery.isLoading}
-            isError={paymentMethodsQuery.isError}
-            isAddLoading={isCheckoutUrlLoading}
-            onAdd={connectCard}
-            onSetDefault={handleSetDefaultPaymentMethod}
-            onRemove={handleRemovePaymentMethod}
-          />
-
-          <section>
-            <SectionTitle title="Wallet Balance" />
-            <Panel className="px-[22px] py-5">
-              <div className="flex items-baseline gap-3">
+      {wallet && !walletQuery.isError && (
+        <div className="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
+          <section className="flex min-w-0 flex-col">
+            <SectionTitle title="Wallet balance" />
+            <Panel className="flex-1 p-4 sm:p-5">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                 <span className="font-mono text-page font-semibold leading-none tracking-tight tabular-nums text-foreground">
                   {formatAmount(wallet.ongoingBalanceCents)}
                 </span>
                 <span className="font-sans text-meta text-muted-foreground">available</span>
-              </div>
-
-              <div className="mt-4">
-                {/* Only when a grant exists. A $0.00 / $0.00 row is not a fact
-                    about promotional credit, it is the absence of one. */}
-                {(wallet.creditGrantedCents ?? 0) > 0 && (
-                  <>
-                    <div className="mb-1.5 flex items-center justify-between font-sans text-label uppercase tracking-[1px] text-muted-foreground">
-                      <span>Promotional credit remaining</span>
-                      <span className="font-mono tabular-nums">
-                        {formatAmount(wallet.creditRemainingCents ?? 0)} /{' '}
-                        {formatAmount(wallet.creditGrantedCents ?? 0)}
-                      </span>
-                    </div>
-                    {/* Fill the spent part, not the remaining one: SegmentedBar
-                        turns amber past 80% and red past 90%, so passing the
-                        remainder painted a freshly granted, untouched credit red. */}
-                    <SegmentedBar
-                      used={Math.max(0, (wallet.creditGrantedCents ?? 0) - (wallet.creditRemainingCents ?? 0))}
-                      limit={wallet.creditGrantedCents ?? 0}
-                    />
-                  </>
-                )}
                 {billingPortalUrlQuery.isLoading ? (
                   <ResourceLoadingState title="Loading billing portal…" />
                 ) : billingPortalUrl ? (
@@ -529,24 +509,32 @@ export function WalletSection({
                     href={`${billingPortalUrl}/customer-edit-information`}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="mt-2 inline-flex items-center gap-1.5 font-sans text-meta text-muted-foreground transition-colors hover:text-foreground"
+                    className="inline-flex min-h-7 items-center gap-1 text-meta font-medium text-primary hover:underline sm:ml-auto"
                   >
-                    Payment history &amp; billing info
+                    Billing information
                     <ArrowUpRight className="size-3.5" />
                   </a>
                 ) : null}
               </div>
+              {wallet.creditGrantedCents != null && wallet.creditGrantedCents > 0 && (
+                <div className="mt-4 space-y-1 text-meta">
+                  <p>Promotional credit · {formatAmount(wallet.creditRemainingCents ?? 0)} remaining</p>
+                  <CreditUsage
+                    grantedCents={wallet.creditGrantedCents}
+                    remainingCents={wallet.creditRemainingCents ?? 0}
+                  />
+                </div>
+              )}
 
-              <div className="my-5 h-px bg-border" />
-
-              {/* Add funds — presets, custom amount and the action all on one row */}
-              <span className="font-sans text-label uppercase tracking-[1.5px] text-muted-foreground">Add funds</span>
-              <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
-                <div className="grid grid-cols-2 gap-2 sm:contents">
+              <h3 className="mb-2 mt-4 border-t border-border pt-4 text-body font-semibold">Add funds</h3>
+              <div className="grid grid-cols-[minmax(0,1fr)_auto] items-end gap-2">
+                <div className="col-span-full grid grid-cols-4 gap-2">
                   {[25, 100, 500, 1000].map((amount) => (
                     <AsciiChip
                       key={amount}
                       selected={selectedPreset === amount}
+                      aria-pressed={selectedPreset === amount}
+                      className="h-11 rounded-control px-1 py-0 aria-pressed:border-primary sm:h-9"
                       onClick={() => {
                         setSelectedPreset(amount)
                         setOneTimeTopUpAmount(undefined)
@@ -556,24 +544,26 @@ export function WalletSection({
                     </AsciiChip>
                   ))}
                 </div>
-                <span className="inline-flex items-center border border-border px-3 py-2 font-mono text-body transition-colors focus-within:border-brand hover:border-brand">
+                <label htmlFor="customTopUpAmount" className="col-span-full text-meta font-medium">
+                  Custom amount
+                </label>
+                <span className="inline-flex h-11 min-w-0 items-center rounded-control border border-border px-3 font-mono text-body focus-within:ring-2 focus-within:ring-ring sm:h-9">
                   <span className="text-muted-foreground">$</span>
                   <NumericFormat
                     id="customTopUpAmount"
-                    placeholder="custom"
+                    placeholder="0.00"
+                    aria-describedby="top-up-guidance"
+                    aria-invalid={!!topUp.reason}
                     inputMode="decimal"
                     thousandSeparator
                     decimalScale={2}
                     value={oneTimeTopUpAmount ?? ''}
-                    onValueChange={({ floatValue }) => {
-                      const value = floatValue ?? undefined
-                      setOneTimeTopUpAmount(value)
+                    onValueChange={({ floatValue }, { source }) => {
+                      if (source !== 'event') return
+                      setOneTimeTopUpAmount(floatValue)
                       setSelectedPreset(null)
                     }}
-                    onFocus={() => {
-                      setSelectedPreset(null)
-                    }}
-                    className="w-full bg-transparent pl-1 tabular-nums text-foreground outline-none placeholder:text-muted-foreground sm:w-[86px]"
+                    className="w-full min-w-0 bg-transparent pl-1 tabular-nums text-foreground outline-none placeholder:text-muted-foreground"
                   />
                 </span>
                 <div className="relative w-full sm:ml-auto sm:w-auto">
@@ -582,29 +572,18 @@ export function WalletSection({
                     data-console-action="top_up_wallet"
                     onClick={handleTopUpWallet}
                     disabled={!topUp.enabled || topUpWalletMutation.isPending}
-                    className={cn('inline-flex w-full items-center justify-center gap-2', topUpDiscount && 'pr-14')}
+                    className={cn('h-11 w-full sm:h-9', topUpDiscount && 'pr-14')}
                   >
                     {topUpWalletMutation.isPending && <Spinner />}
                     Top up →
                   </AsciiButton>
-                  {/* A sash across the button's right end. Its own box clips
-                      it to the button, so the wrapper clips nothing and the
-                      button's focus outline stays whole. It sits beside the
-                      button rather than inside it, so the button's name stays
-                      "Top up →", and clicks pass through it. At 35° the
-                      longest label, "99% OFF" (~42px), stands ~32px tall,
-                      inside the 33px button; at 45° it would stand 37px and
-                      lose its ends. pr-14 keeps the button's label clear of
-                      the band. The ink is the light theme's foreground in both
-                      themes: white brand-foreground measures 2.49:1 on the
-                      brand fill, which does not change with the theme, where
-                      this ink measures 7.30:1. */}
+                  {/* Clip only the ribbon so the button keeps its focus outline and accessible name. */}
                   {topUpDiscount && (
-                    <span className="pointer-events-none absolute inset-0 overflow-hidden">
+                    <span className="pointer-events-none absolute inset-0 overflow-hidden rounded-control">
                       <span
                         role="img"
                         aria-label={`${topUpDiscount} off`}
-                        className="absolute right-[-12px] top-1/2 w-[80px] -translate-y-1/2 rotate-[35deg] whitespace-nowrap bg-brand py-[2px] text-center font-sans text-label font-bold leading-none tracking-normal text-[hsl(218_17%_9%)]"
+                        className="absolute right-[-12px] top-1/2 w-[80px] -translate-y-1/2 rotate-[35deg] whitespace-nowrap bg-selection py-[2px] text-center font-sans text-label font-bold leading-none tracking-normal text-selection-foreground"
                       >
                         {topUpDiscount} OFF
                       </span>
@@ -612,33 +591,29 @@ export function WalletSection({
                   )}
                 </div>
               </div>
-              {topUp.reason && <p className="mt-3 font-sans text-meta leading-relaxed text-warning">{topUp.reason}</p>}
-              <PanelNote>
-                Minimum ${MIN_TOP_UP_DOLLARS} · you will be redirected to Stripe to complete the payment.
-              </PanelNote>
+              <p
+                id="top-up-guidance"
+                className={cn('mt-2 text-meta', topUp.reason ? 'text-warning-foreground' : 'text-muted-foreground')}
+              >
+                {topUp.reason ?? `Minimum $${MIN_TOP_UP_DOLLARS}.`} Complete payment in Stripe.
+              </p>
 
               {/* Auto-reload stays on the page without a card, disabled and
                   labelled: hiding it is why nobody knew it existed, and it is
                   also the only thing that arms the low-balance warning. */}
               <>
-                <div className="my-5 h-px bg-border" />
+                <div className="mt-4 h-px bg-border" />
 
                 <button
                   type="button"
                   aria-expanded={autoReloadOpen}
                   aria-controls="auto-reload-settings"
                   onClick={() => setAutoReloadOpen((wasOpen) => !wasOpen)}
-                  className="flex w-full items-center gap-2 font-sans text-label uppercase tracking-[1.5px] text-muted-foreground transition-colors hover:text-foreground"
+                  className="flex min-h-11 w-full flex-wrap items-center gap-2 py-2 text-body font-medium hover:text-primary"
                 >
-                  <span style={{ color: BRAND }}>{autoReloadOpen ? '▾' : '▸'}</span>
+                  <ChevronDown aria-hidden="true" className={cn('size-4', autoReloadOpen && 'rotate-180')} />
                   Auto-reload
-                  <span
-                    className="size-[6px] rounded-full"
-                    style={{ background: autoReloadActive ? BRAND : 'hsl(var(--muted-foreground))' }}
-                  />
-                  {/* Folded, the row still answers the only question it is asked:
-                      is it on, and at what numbers. */}
-                  <span className="ml-auto normal-case tracking-normal">
+                  <span className="ml-auto text-meta tabular-nums text-muted-foreground">
                     {autoReloadActive && wallet.automaticTopUp
                       ? `Below $${wallet.automaticTopUp.thresholdAmount.toFixed(2)} → $${wallet.automaticTopUp.targetAmount.toFixed(2)}`
                       : 'Off'}
@@ -648,9 +623,11 @@ export function WalletSection({
                 {autoReloadOpen && (
                   <div id="auto-reload-settings" className="mt-3 flex flex-wrap items-center justify-between gap-3">
                     <div className="flex flex-col gap-1.5">
-                      <div className="flex flex-wrap items-center gap-2 font-mono text-body text-foreground">
-                        <span className="font-sans">when balance &lt;</span>
-                        <span className="inline-flex items-center border border-border px-2 py-1 transition-colors focus-within:border-brand">
+                      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 font-mono text-body text-foreground">
+                        <label htmlFor="thresholdAmount" className="font-sans text-meta">
+                          When balance falls below
+                        </label>
+                        <span className="inline-flex h-9 items-center rounded-control border border-border px-2 focus-within:ring-2 focus-within:ring-ring">
                           <span className="text-muted-foreground">$</span>
                           <NumericFormat
                             id="thresholdAmount"
@@ -676,8 +653,10 @@ export function WalletSection({
                             className="w-[72px] bg-transparent pl-1 text-right tabular-nums text-foreground outline-none"
                           />
                         </span>
-                        <span className="font-sans text-muted-foreground">→ bring to</span>
-                        <span className="inline-flex items-center border border-border px-2 py-1 transition-colors focus-within:border-brand">
+                        <label htmlFor="targetAmount" className="font-sans text-meta">
+                          Reload to
+                        </label>
+                        <span className="inline-flex h-9 items-center rounded-control border border-border px-2 focus-within:ring-2 focus-within:ring-ring">
                           <span className="text-muted-foreground">$</span>
                           <NumericFormat
                             id="targetAmount"
@@ -724,9 +703,8 @@ export function WalletSection({
                   (cardConnected ? (
                     <PanelNote>Target must be at least $10 above the threshold · set both to 0 to disable</PanelNote>
                   ) : (
-                    <p className="mt-3 font-sans text-meta leading-relaxed text-warning">
-                      Connect a payment method above to turn auto-reload on. Until it is set, nothing warns you before
-                      the balance runs out.
+                    <p className="mt-3 text-meta text-warning-foreground">
+                      Add a payment method to enable auto-reload and low-balance warnings.
                     </p>
                   ))}
               </>
@@ -735,7 +713,7 @@ export function WalletSection({
 
               {user?.profile.email_verified && (
                 <>
-                  <div className="my-5 h-px bg-border" />
+                  <div className={cn('mb-2 h-px bg-border', autoReloadOpen && 'mt-4')} />
 
                   {/* A one-shot action with no state to summarise, so it gets a
                       link rather than a settings row — the checkout convention. */}
@@ -743,20 +721,24 @@ export function WalletSection({
                     <button
                       type="button"
                       onClick={() => setCouponOpen(true)}
-                      className="font-sans text-meta text-muted-foreground underline underline-offset-2 transition-colors hover:text-foreground"
+                      className="min-h-8 text-meta font-medium text-primary hover:underline"
                     >
                       Have a coupon code?
                     </button>
                   ) : (
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="flex flex-col gap-1.5">
-                        <span className="font-sans text-label uppercase tracking-[1.5px] text-muted-foreground">
-                          Redeem coupon
-                        </span>
+                        <label htmlFor="walletCoupon" className="text-body font-medium">
+                          Coupon code
+                        </label>
                         {redeemCouponError ? (
-                          <span className="font-sans text-meta text-destructive">{redeemCouponError}</span>
+                          <span role="alert" className="text-meta text-destructive-foreground">
+                            {redeemCouponError}
+                          </span>
                         ) : redeemCouponSuccess ? (
-                          <span className="font-sans text-meta text-success">{redeemCouponSuccess}</span>
+                          <span role="status" className="text-meta text-success-foreground">
+                            {redeemCouponSuccess}
+                          </span>
                         ) : (
                           <span className="font-sans text-meta text-muted-foreground">
                             Credits go to {selectedOrganization?.name ?? 'this organization'}.
@@ -765,6 +747,7 @@ export function WalletSection({
                       </div>
                       <div className="flex w-full items-center gap-2 sm:w-auto">
                         <Input
+                          id="walletCoupon"
                           placeholder="Enter coupon code"
                           value={couponCode}
                           onChange={(e) => setCouponCode(e.target.value)}
@@ -786,6 +769,15 @@ export function WalletSection({
             </Panel>
           </section>
 
+          <PaymentMethodsPanel
+            paymentMethods={paymentMethodsQuery.data ?? []}
+            isLoading={paymentMethodsQuery.isLoading}
+            isError={paymentMethodsQuery.isError}
+            isAddLoading={isCheckoutUrlLoading}
+            onAdd={connectCard}
+            onSetDefault={handleSetDefaultPaymentMethod}
+            onRemove={handleRemovePaymentMethod}
+          />
           <MoneyHistorySection key={`history-${selectedOrganization?.id ?? 'no-organization'}`} />
         </div>
       )}

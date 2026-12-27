@@ -144,8 +144,8 @@ export function UsageCostCard() {
           </div>
         ) : (
           <>
-            <div className="flex flex-col gap-6 px-[22px] py-5 sm:flex-row sm:gap-14">
-              <Metric label="Total Cost" value={totalCost ? dollars(totalCost.total) : '—'} />
+            <div className="grid gap-5 p-5 sm:grid-cols-2 lg:grid-cols-3">
+              <Metric label="Estimated cost at list price" value={totalCost ? dollars(totalCost.total) : '—'} />
               <Metric label="Boxes" value={boxCount} />
             </div>
             <Separator />

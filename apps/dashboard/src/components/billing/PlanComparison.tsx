@@ -90,7 +90,7 @@ export function PlanComparison({
           href={BOXLITE_CONTACT_URL}
           target="_blank"
           rel="noopener noreferrer"
-          className="inline-flex h-8 items-center justify-center border border-border px-3 text-meta hover:border-border-selected focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="inline-flex h-8 items-center justify-center rounded-control border border-border px-3 text-meta font-semibold hover:bg-control-hover"
         >
           Book a call ↗
         </a>
@@ -152,7 +152,7 @@ export function PlanComparison({
               !plan ? (
                 <col key="custom" />
               ) : (
-                <col key={plan.id} className={plan.id === currentId ? 'bg-muted/40' : undefined} />
+                <col key={plan.id} className={plan.id === currentId ? 'bg-selection/40' : undefined} />
               ),
             )}
           </colgroup>
@@ -176,14 +176,14 @@ export function PlanComparison({
                   <th
                     scope="col"
                     key={plan.id}
-                    className={`${CELL} ${plan.id === currentId ? 'bg-secondary' : 'bg-background'}`}
+                    className={`${CELL} ${plan.id === currentId ? 'bg-selection shadow-[inset_0_2px_hsl(var(--primary))]' : 'bg-background'}`}
                   >
                     <div className="flex flex-col items-start gap-3">
-                      <div className="flex w-full items-baseline justify-between gap-3 whitespace-nowrap text-em font-medium text-foreground">
+                      <div className="flex w-full flex-wrap items-baseline justify-between gap-x-2 gap-y-1 text-em font-semibold [overflow-wrap:anywhere]">
                         <span>{legacy ? 'Starter (legacy)' : (presentation?.name ?? plan.name)}</span>
                         {index !== 0 && (
-                          <span className="font-mono text-em font-normal text-foreground">
-                            {plan.priceMonthlyCents == null ? 'Custom' : currency(plan.priceMonthlyCents)}
+                          <span className="font-mono text-body font-normal tabular-nums text-muted-foreground">
+                            {plan.priceMonthlyCents == null ? 'Custom' : `${currency(plan.priceMonthlyCents)}/mo`}
                           </span>
                         )}
                       </div>
@@ -193,13 +193,17 @@ export function PlanComparison({
                             href={BOXLITE_CONTACT_URL}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex h-8 shrink-0 items-center justify-center whitespace-nowrap border border-border px-3 text-meta hover:border-border-selected focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            className="inline-flex h-8 shrink-0 items-center justify-center rounded-control border border-border px-3 text-meta font-semibold hover:bg-control-hover"
                           >
                             Contact us ↗
                           </a>
                         ) : (
                           <AsciiButton
-                            className="h-8 w-auto px-2"
+                            className={
+                              cta.kind === 'current'
+                                ? 'h-8 px-0 disabled:opacity-100 disabled:text-primary'
+                                : 'h-8 px-2'
+                            }
                             variant={cta.disabled ? 'quiet' : 'secondary'}
                             disabled={!canManage || cta.disabled}
                             data-console-action="select_plan"

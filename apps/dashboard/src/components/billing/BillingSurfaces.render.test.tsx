@@ -282,7 +282,7 @@ describe('billing surface contracts', () => {
     const headers = host.querySelectorAll('thead th')
     expect(headers[2].textContent).toContain('Starter$10')
     expect(headers[4].textContent).toContain('Custom')
-    expect(headers[5].textContent).toBe('Starter (legacy)$5')
+    expect(headers[5].textContent).toBe('Starter (legacy)$5/mo')
     expect(headers[5].querySelector('button, a')).toBeNull()
     const row = (label: string) => {
       const found = [...host.querySelectorAll('tr')].find((r) => r.cells[0].textContent === label)
@@ -347,7 +347,7 @@ describe('billing surface contracts', () => {
     const host = render(<CycleOverview wallet={wallet} organizationPlan={plan} catalogPlan={catalog[1]} />)
     expect(host.textContent).toContain('Pro$149/mo')
     expect(host.textContent).toContain('Wallet balance$10.00')
-    expect(host.textContent).toContain('Quota consumed$62.50/ $250.00')
+    expect(host.textContent).toContain('Quota consumed$62.50 / $250.00')
     expect(host.textContent).not.toContain('no subscription')
     expect(host.textContent).not.toContain('FREE TRIAL')
   })
