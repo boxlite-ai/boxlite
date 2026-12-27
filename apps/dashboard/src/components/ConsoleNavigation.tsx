@@ -187,6 +187,16 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
 
   return (
     <div className="workspace" data-sidebar={!compact && sidebarOpen ? 'open' : 'closed'}>
+      <a
+        href="#workspace-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-50 focus:rounded-control focus:bg-card focus:px-4 focus:py-2 focus:ring-2 focus:ring-ring"
+        onClick={(event) => {
+          event.preventDefault()
+          document.getElementById('workspace-content')?.focus()
+        }}
+      >
+        Skip to content
+      </a>
       <AlertDialog open={switchAccountOpen} onOpenChange={setSwitchAccountOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -353,7 +363,11 @@ export function ConsoleNavigation({ isBannerVisible, children }: { isBannerVisib
           </DropdownMenuContent>
         </DropdownMenu>
       </header>
-      <div className="workspace-content flex min-h-0 min-w-0 flex-1 flex-col">
+      <div
+        id="workspace-content"
+        tabIndex={-1}
+        className="workspace-content flex min-h-0 min-w-0 flex-1 flex-col focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+      >
         <BoxSearchShortcut.Provider value={searchShortcut}>{children}</BoxSearchShortcut.Provider>
       </div>
     </div>

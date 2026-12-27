@@ -12,7 +12,7 @@ import { invoiceLabel, invoiceStatus, type InvoiceStatus } from './columns'
 
 // The credit ledger's grid, so the two lists line up column for column when
 // they sit on the same page.
-const ROW = 'grid min-w-[620px] grid-cols-[100px_110px_1fr_90px_80px] items-center gap-x-4'
+const ROW = 'grid grid-cols-[100px_110px_1fr_90px_80px] items-center gap-x-4'
 
 const MUTED = 'hsl(var(--muted-foreground))'
 
@@ -98,7 +98,7 @@ export function InvoicesTable({ data, loading }: InvoicesTableProps) {
       tabIndex={0}
       className="scrollbar-elevated max-h-[420px] overflow-auto focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
     >
-      <div className={`${ROW} sticky top-0 z-10 resource-list-head bg-background`}>
+      <div className={`${ROW} sticky top-0 z-10 resource-list-head record-head bg-background`}>
         <span data-invoice-header>Date</span>
         <span data-invoice-header>Type</span>
         <span data-invoice-header>Number</span>
@@ -112,23 +112,25 @@ export function InvoicesTable({ data, loading }: InvoicesTableProps) {
       {data.map((invoice) => {
         const status = statusMark(invoiceStatus(invoice))
         return (
-          <div key={invoice.id} className={`${ROW} resource-list-row font-sans`}>
+          <div key={invoice.id} className={`${ROW} resource-list-row record-row font-sans`}>
             <span data-invoice-date className="font-mono text-foreground">
               {invoiceDate(invoice)}
             </span>
-            <span data-invoice-type className="text-muted-foreground">
+            <span data-field="Type" data-invoice-type className="text-muted-foreground">
               {invoiceLabel(invoice)}
             </span>
-            <span data-invoice-number className="truncate font-mono text-muted-foreground">
+            <span data-field="Number" data-invoice-number className="truncate font-mono text-muted-foreground">
               {invoice.number}
             </span>
-            <span
-              data-invoice-amount
-              className={`text-right font-mono tabular-nums ${invoice.voided ? 'text-muted-foreground line-through' : 'text-foreground'}`}
-            >
-              {invoiceAmount(invoice)}
+            <span data-field="Amount" className="text-right font-mono tabular-nums">
+              <span
+                data-invoice-amount
+                className={invoice.voided ? 'text-muted-foreground line-through' : 'text-foreground'}
+              >
+                {invoiceAmount(invoice)}
+              </span>
             </span>
-            <span className="text-right">
+            <span data-field="Status" className="text-right">
               <StatusIndicator data-invoice-status {...status} />
             </span>
           </div>

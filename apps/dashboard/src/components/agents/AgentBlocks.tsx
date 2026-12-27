@@ -116,7 +116,7 @@ function Patch({ kind, path, oldPath, patch }: Extract<Block, { type: 'patch' }>
       open={added + removed <= OPEN_LINES}
       className="group min-w-0 overflow-hidden rounded-control border border-border text-meta"
     >
-      <summary className="flex cursor-pointer gap-3 px-3 py-2 font-mono focus-visible:outline-ring">
+      <summary className="flex cursor-pointer gap-3 px-3 py-2 font-mono focus-visible:-outline-offset-4">
         <span className="min-w-0 flex-1 truncate">{oldPath ? `${oldPath} → ${path}` : path}</span>
         {added > 0 && <span className="shrink-0 text-success-foreground">+{added}</span>}
         {removed > 0 && <span className="shrink-0 text-destructive-foreground">−{removed}</span>}
