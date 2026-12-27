@@ -30,6 +30,7 @@ interface Props {
   onPaginationChange: (pagination: { pageIndex: number; pageSize: number }) => void
   /** Hide the Target column when every row belongs to one resource. */
   showTarget?: boolean
+  timestampLocale?: string
   /** Scroll the table back to its first row whenever this changes, such as on a new page or filter. */
   resetScrollKey?: string
   /** Clear any open event details whenever the filter scope changes. */
@@ -47,12 +48,13 @@ export function AuditLogTable({
   onPaginationChange,
   totalItems,
   showTarget = true,
+  timestampLocale,
   resetScrollKey,
   filterScopeKey,
   canGoLast,
 }: Props) {
   const [selectedLog, setSelectedLog] = useState<AuditLog | null>(null)
-  const columns = getColumns(showTarget, setSelectedLog)
+  const columns = getColumns(showTarget, setSelectedLog, timestampLocale)
   useEffect(() => {
     setSelectedLog(null)
   }, [filterScopeKey])
@@ -157,7 +159,11 @@ export function AuditLogTable({
         showPageSizeSelector={false}
         canGoLast={canGoLast}
       />
-      <AuditLogDetailsSheet log={selectedLog} onOpenChange={(open) => !open && setSelectedLog(null)} />
+      <AuditLogDetailsSheet
+        log={selectedLog}
+        timestampLocale={timestampLocale}
+        onOpenChange={(open) => !open && setSelectedLog(null)}
+      />
     </div>
   )
 }
@@ -174,14 +180,18 @@ function TargetCell({ log }: { log: AuditLog }) {
   )
 }
 
-const getColumns = (showTarget: boolean, onViewDetails: (log: AuditLog) => void): ColumnDef<AuditLog>[] => {
+const getColumns = (
+  showTarget: boolean,
+  onViewDetails: (log: AuditLog) => void,
+  timestampLocale?: string,
+): ColumnDef<AuditLog>[] => {
   const columns: ColumnDef<AuditLog>[] = [
     {
       header: 'Time',
       size: 180,
       cell: ({ row }) => {
         const createdAt = new Date(row.original.createdAt)
-        const localeString = createdAt.toLocaleString()
+        const localeString = createdAt.toLocaleString(timestampLocale)
         const relativeTimeString = getRelativeTimeString(row.original.createdAt).relativeTimeString
 
         return (

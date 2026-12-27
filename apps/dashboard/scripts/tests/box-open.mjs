@@ -79,7 +79,40 @@ async function checkShortList(browser, fleetUrl) {
   }
 }
 
+async function checkBoxTimestamps(browser, fleetUrl) {
+  const page = await browser.newPage({ locale: 'zh-TW', timezoneId: 'Asia/Taipei' })
+  page.setDefaultTimeout(10000)
+  try {
+    // The local date is one day ahead of UTC. The first audit event is three minutes old.
+    await page.clock.setFixedTime(new Date('2026-12-14T23:45:12Z'))
+    await page.goto(new URL('boxes/mock-box-running?preview=fleet', fleetUrl).href)
+    const metrics = page.locator('.box-metric')
+    await metrics.last().waitFor()
+    const titles = await metrics.evaluateAll((nodes) => nodes.map((node) => node.title))
+
+    await page.goto(new URL('boxes/mock-box-running/audit?preview=fleet', fleetUrl).href)
+    const viewDetails = page.getByRole('button', { name: 'View details' }).first()
+    const rowTime = page.getByRole('cell').first()
+    await viewDetails.waitFor()
+    const event = '12/15/2026, 7:42:12 AM'
+    const row = await rowTime.innerText()
+    await viewDetails.click()
+    const details = await page.getByRole('dialog').innerText()
+    assert.deepEqual(titles, ['12/15/2026, 7:45:12 AM', '12/15/2026, 7:45:12 AM'])
+    assert.ok(row.includes(event), row)
+    assert.ok(details.includes(event), details)
+
+    await page.goto(new URL('audit?preview=fleet', fleetUrl).href)
+    await viewDetails.waitFor()
+    const local = await page.evaluate(() => new Date(Date.now() - 3 * 60_000).toLocaleString())
+    assert.ok((await rowTime.innerText()).includes(local), 'Organization Audit keeps the browser locale')
+  } finally {
+    await page.close()
+  }
+}
+
 export async function checkBoxOpening(browser, fleetUrl) {
+  await checkBoxTimestamps(browser, fleetUrl)
   await checkShortList(browser, fleetUrl)
   const page = await browser.newPage({ viewport: { width: 1280, height: 830 } })
   page.setDefaultTimeout(10000)

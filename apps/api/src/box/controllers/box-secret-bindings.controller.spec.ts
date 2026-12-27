@@ -21,6 +21,7 @@ describe('GET /box/:boxId/secret-bindings', () => {
   const delegation = new McpDelegation()
   const findOneByIdOrName = jest.fn()
   const findOne = jest.fn()
+  const findMembership = jest.fn()
   const findOneCached = jest.fn()
   const inline = {
     name: 'service',
@@ -51,7 +52,7 @@ describe('GET /box/:boxId/secret-bindings', () => {
             assertOrganizationIsNotSuspended: OrganizationService.prototype.assertOrganizationIsNotSuspended,
           },
         },
-        { provide: OrganizationUserService, useValue: { findOneCached } },
+        { provide: OrganizationUserService, useValue: { findOne: findMembership, findOneCached } },
         { provide: getRedisConnectionToken(), useValue: {} },
       ],
     })
@@ -67,7 +68,9 @@ describe('GET /box/:boxId/secret-bindings', () => {
   beforeEach(() => {
     jest.clearAllMocks()
     findOne.mockResolvedValue({ id: organizationId })
-    findOneCached.mockResolvedValue({ role: 'member', assignedRoles: [{ permissions: [Permission.READ_SECRETS] }] })
+    const reader = { role: 'member', assignedRoles: [{ permissions: [Permission.READ_SECRETS] }] }
+    findMembership.mockResolvedValue(reader)
+    findOneCached.mockResolvedValue(reader)
     findOneByIdOrName.mockResolvedValue(box)
   })
 
@@ -121,12 +124,14 @@ describe('GET /box/:boxId/secret-bindings', () => {
     expect(JSON.stringify(result.body)).not.toContain('one.example')
   })
 
-  it('checks read permission again after revocation and denies write-only members', async () => {
+  it.each([
+    ['read permission is revoked', { role: 'member', assignedRoles: [{ permissions: [Permission.WRITE_SECRETS] }] }],
+    ['the member is removed', null],
+  ] as const)('denies stale cached access when %s', async (_, membership) => {
     expect((await read()).status).toBe(200)
-    findOneCached.mockResolvedValue({ role: 'member', assignedRoles: [{ permissions: [Permission.WRITE_SECRETS] }] })
+    findMembership.mockResolvedValue(membership)
     expect((await read()).status).toBe(403)
-    findOneCached.mockResolvedValue(null)
-    expect((await read()).status).toBe(403)
+    expect(findMembership).toHaveBeenLastCalledWith(organizationId, caller.userId)
     expect(findOneByIdOrName).toHaveBeenCalledTimes(1)
   })
 
@@ -144,7 +149,7 @@ describe('GET /box/:boxId/secret-bindings', () => {
   it.each([SystemRole.USER, SystemRole.ADMIN])(
     'scopes %s API keys to the organization and read grant',
     async (role) => {
-      findOneCached.mockResolvedValue({ role: 'owner' })
+      findMembership.mockResolvedValue({ role: 'owner' })
       const apiKey = Object.assign(new ApiKey(), {
         organizationId,
         userId: caller.userId,
@@ -159,7 +164,7 @@ describe('GET /box/:boxId/secret-bindings', () => {
 
   it('allows an administrator only for the selected organization and exact Box ID', async () => {
     const admin = { ...caller, role: SystemRole.ADMIN }
-    findOneCached.mockResolvedValue(null)
+    findMembership.mockResolvedValue(null)
     expect((await read(admin)).status).toBe(200)
     findOneByIdOrName.mockResolvedValueOnce({ ...box, organizationId: 'org-b' })
     expect((await read(admin)).status).toBe(404)

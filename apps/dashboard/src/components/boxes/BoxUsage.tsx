@@ -27,7 +27,7 @@ function Metric({ label, series }: { label: string; series: MetricSeries }) {
     .join(' ')
   const left = (Date.parse(points[0].timestamp) - start) / 36000
   return (
-    <div className="box-metric min-w-0 text-primary" title={new Date(last.timestamp).toLocaleString()}>
+    <div className="box-metric min-w-0 text-primary" title={new Date(last.timestamp).toLocaleString('en-US')}>
       <div className="flex flex-wrap items-baseline justify-between gap-x-1 text-meta text-muted-foreground">
         {label}
         <strong className="font-mono text-em font-medium tabular-nums text-foreground">

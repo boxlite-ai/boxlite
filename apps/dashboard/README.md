@@ -714,6 +714,9 @@ Open **Overview** at `/dashboard/boxes/:boxId`. Use **Terminal** (`/terminal`) f
 [**Metrics**](#reading-box-metrics) (`/metrics`) for charts and [**Audit**](#audit) (`/audit`) for Box events.
 Each page keeps the shared identity, lifecycle actions, SSH controls and navigation.
 
+Usage tooltips and Box audit events show English dates and times in your local time zone.
+The organization-wide Audit page uses your browser’s language.
+
 The Volumes table shows the source volume and subdirectory, the mount path inside the Box and its access mode.
 For example, `customer-data/acme` mounted at `/data` with **Read-only** access lets the Box read that subdirectory.
 Select **All volumes** in the heading to open the organization’s volume list.
