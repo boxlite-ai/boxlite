@@ -63,8 +63,7 @@ class TestSecretConstruction:
             value="key-123",
             hosts=["api.openai.com", "api.anthropic.com", "api.google.com"],
         )
-        assert len(s.hosts) == 3
-        assert "api.anthropic.com" in s.hosts
+        assert s.hosts == ["api.openai.com", "api.anthropic.com", "api.google.com"]
 
     def test_wildcard_host(self):
         """Secret with wildcard hostname pattern."""
@@ -116,10 +115,13 @@ class TestSecretConstruction:
             hosts=["api.openai.com"],
         )
         r = repr(s)
-        assert "sk-super-secret-key-DO-NOT-LEAK" not in r
-        assert "REDACTED" in r
-        assert "openai" in r
-        assert "api.openai.com" in r
+        if s.value in r:
+            pytest.fail("Secret repr exposed the value", pytrace=False)
+        if r != (
+            'Secret(name="openai", hosts=["api.openai.com"], '
+            'placeholder="<BOXLITE_SECRET:openai>", value=[REDACTED])'
+        ):
+            pytest.fail("Unexpected redacted Secret repr", pytrace=False)
 
 
 class TestBoxOptionsWithSecrets:

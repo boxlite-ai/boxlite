@@ -81,13 +81,18 @@ impl Recorder {
         }
     }
 
-    fn cli(&self, args: &[&str]) -> Command {
-        let mut cmd = super::cli();
+    fn process(&self, args: &[&str]) -> std::process::Command {
+        let mut cmd = super::cli_process();
         cmd.env("BOXLITE_HOME", self.home.path())
             .env("BOXLITE_API_KEY", "test-key")
-            .timeout(Duration::from_secs(10))
             .args(["--url", &self.url, "--path-prefix", "team"])
             .args(args);
+        cmd
+    }
+
+    fn cli(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::from_std(self.process(args));
+        cmd.timeout(Duration::from_secs(10));
         cmd
     }
 
@@ -264,6 +269,39 @@ async fn secrets_create_list_and_delete_use_root_routes_and_print_only_identitie
         .stderr("");
     api.body(&format!("DELETE /v1/secrets/{ID}"));
     assert!(api.requests.try_recv().is_err());
+}
+
+#[rstest::rstest]
+#[case::create([CREATE, &["--from-env", "API_TOKEN"]].concat(), "POST /v1/secrets".into(), "created")]
+#[case::remove(vec!["secret", "delete", ID], format!("DELETE /v1/secrets/{ID}"), "removed")]
+#[tokio::test]
+async fn secrets_closed_pipe_reports_confirmed_write(
+    #[case] args: Vec<&str>,
+    #[case] route: String,
+    #[case] action: &str,
+) {
+    let api = Recorder::start().await;
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = tokio::process::Command::from(api.process(&args))
+        .env("API_TOKEN", "input-canary")
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    api.body(&route);
+    assert!(api.requests.try_recv().is_err());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("input-canary"));
+    assert!(!stderr.contains("test-key"));
+    assert!(!stderr.contains("panicked"));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr.contains(&format!("secret {action} but could not write its UUID")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -955,8 +955,10 @@ pub enum Commands {
 
     /// Bind, list or unbind the organization's domains on a REST server
     Domain(crate::commands::domain::DomainArgs),
+
     /// Manage named secrets in the authenticated organization.
-    Secret(crate::commands::secret::SecretArgs),
+    #[command(subcommand, name = "secret")]
+    OrganizationStore(crate::commands::secret::SecretCommand),
 
     /// Generate shell completion script (hidden from help)
     #[command(hide = true)]
