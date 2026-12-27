@@ -69,6 +69,15 @@ async function checkSmartKeys(browser, url, hasTouch) {
       input,
       ['\x1b', '\t', '\x03', '\x1b[A', '\x1b[B', '\x1bOA', '\x1bOB'].map((s) => Buffer.from(s)),
     )
+    await terminal.getByRole('button', { name: 'Maximize terminal' }).tap()
+    await toggle.tap()
+    // A landscape keyboard can leave only a narrow strip for the maximized shell.
+    await page.setViewportSize({ width: 740, height: 130 })
+    await waitForFit(page)
+    const grid = await terminal.locator('.xterm-screen').boundingBox()
+    const row = await keys.boundingBox()
+    assert.ok(grid.height > 0 && grid.y + grid.height <= row.y, 'Shell output overlaps smart keys')
+    assert.ok(row.y + row.height <= 130, 'Smart keys extend below the visible viewport')
   } finally {
     await page.close()
   }

@@ -305,6 +305,8 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
     }
   }, [maximized])
 
+  const showSmartKeys = status === 'open' && smartKeysOpen
+
   return (
     <div
       ref={regionRef}
@@ -322,9 +324,10 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
         'flex min-h-0 min-w-0 flex-col overflow-hidden bg-card tracking-normal',
         className,
         maximized ? 'fixed inset-0 z-[55]' : 'rounded-surface border border-border',
+        maximized && showSmartKeys && '[container-type:size]',
       )}
     >
-      <div className="flex max-h-[70%] shrink-0 flex-wrap items-center gap-x-2 gap-y-1 overflow-y-auto border-b border-border px-2 py-1.5 font-sans text-meta text-foreground [container-type:inline-size] sm:pl-3">
+      <div className="flex max-h-[70%] shrink-0 flex-wrap items-center gap-x-2 gap-y-1 overflow-y-auto border-b border-border px-2 py-1.5 font-sans text-meta text-foreground [container-type:inline-size] sm:pl-3 [@container(max-height:180px)]:flex-nowrap [@container(max-height:180px)]:py-0">
         {maximized && (
           <span className="max-w-[40vw] truncate font-mono font-semibold" title={boxName ?? boxId}>
             {boxName ?? boxId}
@@ -355,7 +358,7 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
           )}
         </div>
         {maximized && (
-          <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+          <span className="inline-flex items-center gap-1.5 text-muted-foreground [@container(max-height:180px)]:hidden">
             Toolbar
             <Kbd className="normal-case tracking-normal">Ctrl+Shift+F6</Kbd>
           </span>
@@ -459,11 +462,11 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
         </div>
       </div>
       {/* Keep the keys before xterm in tab order because the shell consumes Tab. */}
-      {status === 'open' && smartKeysOpen && (
+      {showSmartKeys && (
         <div
           role="group"
           aria-label="Smart keys"
-          className="order-last hidden shrink-0 grid-cols-5 gap-1 border-t border-border p-1 [@media(pointer:coarse)]:grid"
+          className="order-last hidden shrink-0 grid-cols-5 gap-1 border-t border-border p-1 [@media(pointer:coarse)]:grid [@container(max-height:180px)]:py-0"
           onPointerDown={(event) => event.preventDefault()}
         >
           {SMART_KEYS.map((key) => (
@@ -484,7 +487,7 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
         {/* FitAddon measures the host's full box, so keep the gutters outside it. */}
         <div
           ref={containerRef}
-          className="absolute inset-2 sm:inset-3 [@media(pointer:coarse)]:[&_.xterm-helper-textarea]:[font-size:1rem]"
+          className="absolute inset-2 sm:inset-3 [@container(max-height:180px)]:inset-y-0 [@media(pointer:coarse)]:[&_.xterm-helper-textarea]:[font-size:1rem]"
         />
       </div>
     </div>

@@ -2071,7 +2071,9 @@ Keep the display gutters outside the element measured by xterm. Padding that ele
 
 Terminal text size uses the shared themed selector. Changing size refits the existing xterm instance without reconnecting or replacing its buffer. The terminal loads the configured monospace font before applying it; a failed font request keeps a usable fallback and the active shell.
 
-Maximize expands the current terminal in place; Restore returns to its prior layout. Both actions return keyboard focus to the existing terminal so typing continues without an extra click. Covered application controls become inert, and page scrolling is restored when leaving maximized mode or unmounting. Press Ctrl+Shift+F6 inside the terminal to focus the Maximize/Restore button, then Enter to activate it. This shortcut is displayed while maximized; ordinary Escape, Tab and F6 remain available to terminal applications. These viewport controls do not change shell authentication, permission checks, reconnection, or runner lifecycle.
+Maximize expands the current terminal in place. Restore returns to its prior layout. Both actions return keyboard focus to the existing terminal so typing continues without an extra click. Covered application controls become inert, and page scrolling is restored when leaving maximized mode or unmounting.
+
+Press Ctrl+Shift+F6 inside the terminal to focus the Maximize/Restore button, then Enter to activate it. The maximized toolbar shows this shortcut. When space above the keyboard is tight, opening Smart keys hides the hint to leave room for the prompt. The shortcut still works. Ordinary Escape, Tab and F6 remain available to terminal applications. These viewport controls do not change shell authentication, permission checks, reconnection, or runner lifecycle.
 
 ### Stable Box detail views
 
