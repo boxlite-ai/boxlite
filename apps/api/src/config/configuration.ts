@@ -1030,6 +1030,9 @@ const configuration = {
   boxOtel: {
     endpointUrl: process.env.BOX_OTEL_ENDPOINT_URL,
   },
+  otel: {
+    spanCiListenerEnabled: process.env.OTEL_SPAN_CI_LISTENER_ENABLE === 'true',
+  },
   otelCollector: {
     apiKey: process.env.OTEL_COLLECTOR_API_KEY,
   },
