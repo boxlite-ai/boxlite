@@ -31,7 +31,9 @@ vi.mock('@/hooks/useSelectedOrganization', () => ({
 }))
 vi.mock('@/hooks/usePageTitle', () => ({ usePageTitle: () => undefined }))
 vi.mock('@/contexts/ThemeContext', () => ({ useTheme: () => ({ resolvedTheme: 'light' }) }))
-vi.mock('@/components/boxes/BoxTerminal', () => ({ BoxTerminal: () => <p>Terminal</p> }))
+vi.mock('@/components/boxes/BoxTerminal', () => ({
+  BoxTerminal: ({ command }: { command?: string }) => <p>{command ? 'Runs ' + command : 'Terminal'}</p>,
+}))
 vi.mock('@pierre/diffs/react', () => ({
   PatchDiff: ({ patch }: { patch: string }) => {
     mocks.drawPatch()
@@ -1516,12 +1518,98 @@ it('finds a model by a part of its name when an account has many', async () => {
   )
 })
 
+const TERMINAL_ENTRY = {
+  box_id: 'box-claude',
+  box_name: 'agent-claude',
+  box_state: 'started',
+  agent_id: 'terminal',
+  provider: 'claude',
+  title: null,
+  turn_id: null,
+  updated_at: '2026-12-20T09:00:00Z',
+}
+
+it('opens Claude Code without a task, an account or a model', async () => {
+  const sent: unknown[] = []
+  server.use(
+    http.post(url('/agent-starts/terminal'), async ({ request }) => {
+      sent.push([await request.json(), !!request.headers.get('Idempotency-Key')])
+      return HttpResponse.json({ id: 'start-1' }, { status: 202 })
+    }),
+    http.get(url('/agent-starts/:id'), () =>
+      HttpResponse.json({
+        id: 'start-1',
+        task: 'Claude Code',
+        agent: 'claude',
+        phase: 'done',
+        box_id: 'box-claude',
+        agent_id: 'terminal',
+      }),
+    ),
+    http.get(url('/agents'), () => HttpResponse.json({ items: [TERMINAL_ENTRY] })),
+  )
+  await open(RoutePath.AGENTS)
+  await type('Task', 'Fix the build')
+  await pick('Agent: OpenCode', 'Claude Code')
+  await sees('opens in its own terminal')
+  expect(field('Task')).toBeUndefined()
+  for (const name of ['Account', 'Model', 'Repository'])
+    expect([...document.querySelectorAll('button')].some((item) => nameOf(item).startsWith(name + ':'))).toBe(false)
+  await click('Open')
+  await sees('Runs exec sh /home/boxlite/.boxlite-agent/open')
+  expect(sent).toEqual([[{ agent: 'claude' }, true]])
+  expect(where()).toBe('/dashboard/agents/box-claude/terminal')
+  expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull()
+})
+
+it('says why Claude Code did not open', async () => {
+  server.use(
+    http.post(url('/agent-starts/terminal'), () =>
+      HttpResponse.json({ message: 'You are not the only member' }, { status: 409 }),
+    ),
+  )
+  await open(RoutePath.AGENTS)
+  await pick('Agent: OpenCode', 'Claude Code')
+  await click('Open')
+  await until(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain('409'))
+  expect(where()).toBe(RoutePath.AGENTS)
+})
+
+it('tells the person to sign in again when the Box of Claude Code sleeps', async () => {
+  let state = 'stopped'
+  server.use(
+    http.get(url('/agents'), () => HttpResponse.json({ items: [{ ...TERMINAL_ENTRY, box_state: state }] })),
+    http.post(url('/boxes/box-claude/start'), () => {
+      state = 'started'
+      return HttpResponse.json({})
+    }),
+  )
+  await open('/dashboard/agents/box-claude/terminal')
+  await sees('You sign in again after it wakes')
+  expect(page()).not.toContain('Runs exec')
+  await click('Wake')
+  await sees('Runs exec')
+})
+
+it('has nothing to connect for a plan that the person signs in to inside the agent', async () => {
+  await open(RoutePath.AGENT_ACCOUNTS)
+  await sees('You sign in inside each Claude Code agent')
+  expect(button('Connect Claude subscription')).toBeUndefined()
+  expect(button('Remove Claude subscription')).toBeUndefined()
+})
+
 it('lists subscriptions and API keys apart', async () => {
   await open(RoutePath.AGENT_ACCOUNTS)
   await sees('OpenRouter API key')
   const names = (group: string) =>
     [...document.querySelectorAll(`section[aria-label="${group}"] h3`)].map((heading) => heading.textContent)
-  expect(names('Subscriptions')).toEqual(['ChatGPT subscription', 'Claude subscription', 'GitHub Copilot subscription'])
+  expect(names('Subscriptions')).toEqual([
+    'ChatGPT subscription',
+    'Claude subscription',
+    'Google subscription',
+    'Muse subscription',
+    'GitHub Copilot subscription',
+  ])
   expect(names('API keys')).toContain('Grok API key')
   expect(button('Replace Ollama API key')).toBeTruthy()
   expect(button('Connect Aster API key')).toBeUndefined()

@@ -9,10 +9,11 @@ import { McpModule } from '../mcp/mcp.module'
 import { OrganizationModule } from '../organization/organization.module'
 import { AgentStartsController } from './agent-starts.controller'
 import { AgentStartsService } from './agent-starts.service'
+import { AgentTerminalsService } from './agent-terminals.service'
 
 @Module({
   imports: [AuthModule, BoxModule, BoxliteRestModule, McpModule, OrganizationModule],
   controllers: [AgentStartsController],
-  providers: [AgentStartsService],
+  providers: [AgentStartsService, AgentTerminalsService],
 })
 export class AgentStartsModule {}

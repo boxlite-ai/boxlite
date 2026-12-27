@@ -31,7 +31,9 @@ export type KeyAccount = 'openai' | KeyProviderId
 export type Provider = 'chatgpt' | KeyAccount
 export const PROVIDERS: Provider[] = ['chatgpt', 'openai', ...(Object.keys(KEY_PROVIDERS) as KeyProviderId[])]
 /** Listed so the page can say that they come later. */
-const PLANNED = ['claude', 'copilot']
+const PLANNED = ['google', 'muse-plan', 'copilot']
+/** Plans that a person signs in to inside each agent. BoxLite never sees the sign-in. */
+const IN_THE_BOX = ['claude']
 export const isProvider = (value: string): value is Provider => PROVIDERS.includes(value as Provider)
 
 /** What a request to the provider needs. `api` is OpenAI's address, which its two accounts use. */
@@ -39,7 +41,8 @@ export type Credential = { api: string; token: string; fields?: Fields }
 
 export type AgentAccount = {
   provider: string
-  status: 'connected' | 'expired' | 'none' | 'unavailable'
+  /** `in_box` is a plan that the person signs in to inside each agent, so there is nothing to connect. */
+  status: 'connected' | 'expired' | 'none' | 'in_box' | 'unavailable'
   /** Why an account that BoxLite offers cannot be used here. */
   message?: string
   connected_at?: string
@@ -119,7 +122,15 @@ export class AgentAccountsService {
         }
       }),
     )
-    return [...accounts, ...PLANNED.map((provider) => ({ provider, status: 'unavailable' as const, models: {} }))]
+    const plans = IN_THE_BOX.map((provider): AgentAccount => {
+      const offered = this.config.get('agentAccounts.types')?.includes(provider)
+      return { provider, status: offered ? 'in_box' : 'unavailable', models: {} }
+    })
+    return [
+      ...accounts,
+      ...plans,
+      ...PLANNED.map((provider): AgentAccount => ({ provider, status: 'unavailable', models: {} })),
+    ]
   }
 
   async connectKey(who: Person, provider: KeyAccount, key: string, entered?: Fields): Promise<void> {

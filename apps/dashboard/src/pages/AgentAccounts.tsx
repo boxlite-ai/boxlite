@@ -23,6 +23,7 @@ import { usePageTitle } from '@/hooks/usePageTitle'
 function describe(account: AgentAccount, use: string, used?: number) {
   if (account.status === 'unavailable') return account.message ?? 'Not available yet'
   if (account.status === 'none') return 'For ' + use
+  if (account.status === 'in_box') return `You sign in inside each ${use} agent`
   const agents = used ? `Used by ${used} agent${used > 1 ? 's' : ''}` : used === 0 && 'No agents yet'
   const since = account.status === 'connected' && account.connected_at && 'Connected ' + day(account.connected_at)
   const until = account.status === 'connected' && account.expires_at && 'Sign in again by ' + day(account.expires_at)
@@ -50,7 +51,7 @@ function AccountRow({ account, used, connect }: { account: AgentAccount; used?: 
   const failure = test.error ?? remove.error
   return (
     <li className="flex flex-wrap items-center gap-x-4 gap-y-3 p-4">
-      <Mark className="size-6 shrink-0" />
+      <Mark aria-hidden className="size-6 shrink-0" />
       <div className="min-w-52 flex-1">
         <h3 className="text-body font-semibold">{name}</h3>
         <p className="text-meta text-muted-foreground">

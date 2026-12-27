@@ -33,6 +33,7 @@ describe('BoxService.recover volume mount options', () => {
         volumes: [{ volumeId: 'volume-1', mountPath: '/data', readOnly: true }],
       }),
       updateWhere: jest.fn(),
+      manager: { query: jest.fn().mockResolvedValue([]) },
     } as any
     const noop = {} as any
     const service = new BoxService(
@@ -97,6 +98,7 @@ describe('BoxService.recover volume mount options', () => {
         volumes: [{ volumeId: 'volume-1', mountPath: '/data', readOnly: true }],
       }),
       updateWhere: jest.fn().mockResolvedValue({ id: 'box-1' }),
+      manager: { query: jest.fn().mockResolvedValue([]) },
     } as any
     const noop = {} as any
     const service = new BoxService(
@@ -160,6 +162,7 @@ describe('BoxService.recover volume mount options', () => {
         volumes: [{ volumeId: 'volume-1', mountPath: '/data', readOnly: true }],
       }),
       updateWhere: jest.fn(),
+      manager: { query: jest.fn().mockResolvedValue([]) },
     } as any
     const noop = {} as any
     const service = new BoxService(
@@ -214,6 +217,7 @@ describe('BoxService.recover volume mount options', () => {
         volumes: [{ volumeId: 'volume-1', mountPath: '/data', readOnly: true }],
       }),
       updateWhere: jest.fn(),
+      manager: { query: jest.fn().mockResolvedValue([]) },
     } as any
     const noop = {} as any
     const service = new BoxService(

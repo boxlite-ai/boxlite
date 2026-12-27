@@ -150,7 +150,8 @@ function KeyFields({ id, form, connected }: { id: string; form: KeyForm; connect
           type="password"
           autoComplete="off"
           value={key}
-          aria-invalid={save.isError}
+          // With more fields, any of them can be the wrong one.
+          aria-invalid={save.isError && !fields.length}
           aria-describedby={problemId}
           onChange={(event) => {
             save.reset()
@@ -210,7 +211,7 @@ export function ConnectAccountDialog({
     <Dialog open={!!account} onOpenChange={(open) => !open && !done && close()}>
       <DialogContent className="sm:max-w-md">
         <DialogTitle className="flex items-center gap-2">
-          <Mark className="size-5" />
+          <Mark aria-hidden className="size-5" />
           Connect your {name}
         </DialogTitle>
         <DialogDescription>

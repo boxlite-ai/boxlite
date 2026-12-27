@@ -98,7 +98,7 @@ function StartingAgent({ id }: { id: string }) {
   const navigate = useNavigate()
   useEffect(() => {
     if (data?.phase !== 'done' || !data.box_id || !data.agent_id) return
-    cache.setQueryData(agentKeys.task(org, data.agent_id), data.task)
+    if (!harness(data.agent).terminal) cache.setQueryData(agentKeys.task(org, data.agent_id), data.task)
     navigate(generatePath(RoutePath.AGENT_DETAILS, { boxId: data.box_id, agentId: data.agent_id }), { replace: true })
   }, [data, cache, navigate, org])
   const failure = data?.error ?? (error && problem(error))
@@ -110,7 +110,7 @@ function StartingAgent({ id }: { id: string }) {
     >
       <AgentChat
         messages={[
-          ...(data ? [userMessage('task', data.task)] : []),
+          ...(data && !harness(data.agent).terminal ? [userMessage('task', data.task)] : []),
           ...(failure ? [errorMessage('failure', failure)] : []),
         ]}
         queue={[]}
@@ -145,6 +145,94 @@ const unendedId = (turn?: AgentTurn) => (turn && ['running', 'unknown'].includes
 
 function Pane({ open, children }: { open: boolean; children: ReactNode }) {
   return <div className={open ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>{children}</div>
+}
+
+/** Switches between the views of an agent, and links to its Box. */
+function Views({
+  agent,
+  views,
+  view,
+  show,
+}: {
+  agent: ListedAgent
+  views: readonly View[]
+  view: View
+  show: (view: View) => void
+}) {
+  return (
+    <>
+      <div role="group" aria-label="View" className="flex gap-1">
+        {views.map((item) => (
+          <Button
+            key={item}
+            size="sm"
+            variant={item === view ? 'secondary' : 'quiet'}
+            aria-pressed={item === view}
+            onClick={() => show(item)}
+          >
+            {item}
+          </Button>
+        ))}
+      </div>
+      <Button asChild size="sm" variant="quiet">
+        <Link
+          to={generatePath(RoutePath.BOX_DETAILS, { boxId: agent.box_id })}
+          aria-label={`Open Box ${agent.box_name}`}
+          className="max-w-48"
+        >
+          <Container />
+          <span className="truncate">{agent.box_name}</span>
+        </Link>
+      </Button>
+    </>
+  )
+}
+
+/** Shows the program, and starts it when it does not run. The program runs on when nobody looks. */
+const OPEN_PROGRAM = 'exec sh /home/boxlite/.boxlite-agent/open'
+
+function TerminalAgent({ agent }: { agent: ListedAgent }) {
+  const { api, org } = useAgentsApi()
+  const cache = useQueryClient()
+  const { name } = harness(agent.provider)
+  const [view, setView] = useState<View>('Terminal')
+  const wake = useMutation({
+    mutationFn: () => api.wake(agent.box_id),
+    onSettled: () => cache.invalidateQueries({ queryKey: agentKeys.list(org) }),
+  })
+  return (
+    <Frame title={name} right={<Views agent={agent} views={['Terminal', 'Preview']} view={view} show={setView} />}>
+      {agent.box_state === 'started' ? (
+        <>
+          <Pane open={view === 'Terminal'}>
+            <BoxTerminal
+              boxId={agent.box_id}
+              boxName={agent.box_name}
+              command={OPEN_PROGRAM}
+              className="min-h-0 flex-1"
+            />
+          </Pane>
+          {view === 'Preview' && (
+            <Pane open>
+              <AgentPreview boxId={agent.box_id} active working={false} />
+            </Pane>
+          )}
+        </>
+      ) : (
+        <div className="m-auto grid max-w-md justify-items-center gap-3 p-8 text-center text-body">
+          <p>This Box is asleep, so {name} ended. Your files are still there. You sign in again after it wakes.</p>
+          <Button size="sm" disabled={wake.isPending} onClick={() => wake.mutate()}>
+            {wake.isPending ? 'Waking…' : 'Wake'}
+          </Button>
+          {wake.isError && (
+            <p role="alert" className="text-destructive-foreground">
+              {problem(wake.error)}
+            </p>
+          )}
+        </div>
+      )}
+    </Frame>
+  )
 }
 
 function OpenAgent({ agent }: { agent: ListedAgent }) {
@@ -270,34 +358,15 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
       status={working ? 'working' : status}
       about={[harness(agent.provider).name, accountName, agent.repository]}
       right={
-        <>
-          <div role="group" aria-label="View" className="flex gap-1">
-            {VIEWS.map((item) => (
-              <Button
-                key={item}
-                size="sm"
-                variant={item === view ? 'secondary' : 'quiet'}
-                aria-pressed={item === view}
-                onClick={() => {
-                  setView(item)
-                  setOpened((items) => (items.includes(item) ? items : [...items, item]))
-                }}
-              >
-                {item}
-              </Button>
-            ))}
-          </div>
-          <Button asChild size="sm" variant="quiet">
-            <Link
-              to={generatePath(RoutePath.BOX_DETAILS, { boxId })}
-              aria-label={`Open Box ${agent.box_name}`}
-              className="max-w-48"
-            >
-              <Container />
-              <span className="truncate">{agent.box_name}</span>
-            </Link>
-          </Button>
-        </>
+        <Views
+          agent={agent}
+          views={VIEWS}
+          view={view}
+          show={(item) => {
+            setView(item)
+            setOpened((items) => (items.includes(item) ? items : [...items, item]))
+          }}
+        />
       }
     >
       {!awake && (
@@ -433,7 +502,10 @@ function FindAgent({ boxId, agentId }: { boxId: string; agentId: string }) {
   // A list read before this page opened may be older than the agent.
   const [opened] = useState(() => Date.now())
   const agent = agents?.find((item) => item.box_id === boxId && item.agent_id === agentId)
-  if (agent) return <OpenAgent key={agentId} agent={agent} />
+  if (agent) {
+    const Shown = harness(agent.provider).terminal ? TerminalAgent : OpenAgent
+    return <Shown key={boxId + agentId} agent={agent} />
+  }
   if (!error && (!agents || readAt < opened))
     return (
       <Frame title={task?.split('\n')[0] ?? 'Agent'} status={task ? 'working' : undefined}>

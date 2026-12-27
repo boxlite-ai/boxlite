@@ -546,6 +546,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
         'This account does not take one of these fields.',
       ],
       ['nothing in place of its fields', 'bedrock', null as never, 'Enter region.'],
+      ['a field that is no text', 'bedrock', { region: { toString: 1 } } as never, 'Region is not valid.'],
     ])('is not even sent with %s', async (_, type, fields, message) => {
       await expect(connect(type, 'right', fields)).rejects.toMatchObject({ status: 400, message })
       expect(asked).toEqual([])
@@ -863,8 +864,14 @@ describe('which accounts are offered', () => {
       openai,
       ...Object.fromEntries(Object.keys(KEY_PROVIDERS).map((provider) => [provider, 'unavailable'])),
       claude: 'unavailable',
+      google: 'unavailable',
+      'muse-plan': 'unavailable',
       copilot: 'unavailable',
     })
+  })
+
+  it('lets a person sign in to Claude inside the Box once the operator allows it', async () => {
+    expect((await offered({ types: ['claude'] } as never)).claude).toBe('in_box')
   })
 
   it('sends a ChatGPT token to OpenAI only, and a key to the server the operator chose', () => {

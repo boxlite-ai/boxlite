@@ -7,6 +7,7 @@ import {
   ClaudeMark,
   CodexMark,
   FoundryMark,
+  GoogleMark,
   GrokMark,
   MetaMark,
   OllamaMark,
@@ -14,7 +15,7 @@ import {
 } from '@/assets/AgentLogos'
 import { Cpu, Github, Globe } from '@/components/ui/icon'
 
-type Mark = ComponentType<{ className?: string }>
+export type Mark = ComponentType<{ className?: string; 'aria-hidden'?: true }>
 const OpenCodeMark: Mark = ({ className }) => (
   <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
     <path fill="currentColor" fillRule="evenodd" d="M4 2h16v20H4V2Zm4 4v12h8V6H8Z" />
@@ -126,6 +127,8 @@ const PROVIDERS: Record<string, Provider> = {
   },
   ...KEYS,
   claude: { name: 'Claude subscription', short: 'Claude', Mark: ClaudeMark, use: 'Claude Code' },
+  google: { name: 'Google subscription', short: 'Google', Mark: GoogleMark, use: 'Antigravity' },
+  'muse-plan': { name: 'Muse subscription', short: 'Muse', Mark: MetaMark, use: 'Muse Code' },
   copilot: { name: 'GitHub Copilot subscription', short: 'GitHub Copilot', Mark: Github, use: 'OpenCode' },
 }
 export const provider = (id: string, name = id): Provider =>
@@ -137,6 +140,8 @@ type Harness = {
   accounts: string[]
   /** Keeps a message for after the current turn. Without this, a message can only join the turn. */
   queues: boolean
+  /** Its own screen in the Box, where the person also signs in, takes the place of the chat. */
+  terminal?: true
 }
 export const HARNESSES: Record<string, Harness> = {
   opencode: {
@@ -146,6 +151,7 @@ export const HARNESSES: Record<string, Harness> = {
     queues: true,
   },
   codex: { name: 'Codex', Mark: CodexMark, accounts: ['chatgpt', 'openai'], queues: false },
+  claude: { name: 'Claude Code', Mark: ClaudeMark, accounts: ['claude'], queues: false, terminal: true },
 }
 export const harness = (id: string): Harness => HARNESSES[id] ?? { name: id, Mark: Cpu, accounts: [], queues: false }
 

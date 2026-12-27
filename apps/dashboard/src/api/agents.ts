@@ -64,7 +64,8 @@ export type AgentItemPage = { items: AgentItem[]; turns: AgentTurn[]; next_page_
 export type AgentAccount = {
   provider: string
   name?: string
-  status: 'connected' | 'expired' | 'none' | 'unavailable'
+  /** `in_box`: the person signs in inside each agent, so there is nothing to connect. */
+  status: 'connected' | 'expired' | 'none' | 'in_box' | 'unavailable'
   /** Why a connected account cannot be used here. Without it, `unavailable` means not offered yet. */
   message?: string
   connected_at?: string
@@ -177,6 +178,9 @@ export function agentsApi(http: AxiosInstance, org: string) {
     /** The server answers a repeated `key` with the start it already made. */
     start: (input: StartInput, key: string) =>
       post<{ id: string }>(base + '/agent-starts', input, { 'Idempotency-Key': key }),
+    /** Opens an agent that has its own screen and sign-in. */
+    open: (agent: string, key: string) =>
+      post<{ id: string }>(base + '/agent-starts/terminal', { agent }, { 'Idempotency-Key': key }),
     starting: (id: string, signal?: AbortSignal) => get<AgentStart>(`${base}/agent-starts/${segment(id)}`, signal),
 
     wake: (boxId: string) => post(box(boxId) + '/start'),

@@ -15,4 +15,5 @@ export enum PlatformReason {
   BOOTSTRAP = 'bootstrap',
   CI_RUNNER = 'ci_runner',
   AGENT_START = 'agent_start',
+  MEMBER_JOINING = 'member_joining',
 }

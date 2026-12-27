@@ -25,6 +25,7 @@ import { OrganizationResourcePermission } from '../organization/enums/organizati
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { type AgentKind, AGENTS } from './agent-settings'
 import { AgentStartsService } from './agent-starts.service'
+import { TERMINAL_AGENTS, type TerminalAgent } from './terminal-programs'
 
 export class StartAgentInput {
   @IsString()
@@ -45,6 +46,11 @@ export class StartAgentInput {
   repository?: string
 }
 
+export class OpenTerminalInput {
+  @IsIn(TERMINAL_AGENTS, { message: 'This agent is not available yet.' })
+  agent: TerminalAgent
+}
+
 @ApiExcludeController()
 @Controller('v1/:prefix/agent-starts')
 @UseGuards(CombinedAuthGuard, AuthenticatedRateLimitGuard, OrganizationResourceActionGuard)
@@ -59,6 +65,14 @@ export class AgentStartsController {
     // An API key may sit in a Box or a script. With it, nobody may spend a person's connected account.
     if (who.apiKey) throw new ForbiddenException('Sign in to the Dashboard to start an agent.')
     return this.starts.start(who, input)
+  }
+
+  @Post('terminal')
+  @HttpCode(202)
+  open(@AuthContext() who: OrganizationAuthContext, @Body() { agent }: OpenTerminalInput) {
+    requireConsole()
+    if (who.apiKey) throw new ForbiddenException('Sign in to the Dashboard to open an agent.')
+    return this.starts.open(who, agent)
   }
 
   @Get(':id')

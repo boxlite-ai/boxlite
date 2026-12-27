@@ -17,6 +17,15 @@ import { TypedConfigService } from '../config/typed-config.service'
 import { McpDispatcher } from '../mcp/mcp-dispatcher'
 import { agentModels, openCodeProvider } from '../agent-accounts/key-providers'
 import { type AgentKind, BOX_ENV, PROGRAMS, settingsFiles } from './agent-settings'
+import { AgentTerminalsService } from './agent-terminals.service'
+import {
+  INSTALL_PROGRAM,
+  INSTALL_TMUX,
+  programArgs,
+  TERMINAL_PROGRAMS,
+  type TerminalAgent,
+  terminalFiles,
+} from './terminal-programs'
 
 export type StartInput = { task: string; agent: AgentKind; account: Provider; model: string; repository?: string }
 export type AgentStart = {
@@ -34,9 +43,23 @@ const HOME = '/home/boxlite'
 const HEARTBEAT_MS = 15_000
 const SILENT = '2 minutes'
 const IDLE_SECONDS = 30 * 60
+/** Counted from when the person closes the last terminal, so that long work can end unseen. */
+const TERMINAL_IDLE_SECONDS = 8 * 60 * 60
+/** Stands where other agents have their own ID. A Box has one terminal agent. */
+export const TERMINAL_ID = 'terminal'
 /** Box `b` is what failed start `s` left. Once its ID is known, a Box that got the freed name does not count. */
 const LEFT_BEHIND = `s.error IS NOT NULL AND b."organizationId" = s.org_id AND b."desiredState" <> 'destroyed'
   AND CASE WHEN s.box_id IS NULL THEN b.name = s.box_name ELSE b.id = s.box_id END`
+
+type Sleep = { auto_stop: number; auto_resume?: boolean }
+/** A start whose Box exists. Paths begin at that Box. */
+type Job = {
+  boxId: string
+  call: <T>(method: string, path: string, body?: object | Buffer) => Promise<T>
+  /** Runs a script, and ends the start with `failure` when it does not work. */
+  exec: (failure: string, script: string, args: string[], user?: string) => Promise<void>
+  save: (changes: Partial<AgentStart>) => Promise<void>
+}
 
 /** What the person reads when a step fails. Anything else is logged, and they get a general sentence. */
 class StartFailed extends Error {}
@@ -55,6 +78,7 @@ export class AgentStartsService {
     private readonly models: AgentModelService,
     private readonly boxes: BoxService,
     private readonly dispatcher: McpDispatcher,
+    private readonly terminals: AgentTerminalsService,
   ) {}
 
   async start(who: OrganizationAuthContext, input: StartInput): Promise<{ id: string }> {
@@ -63,15 +87,48 @@ export class AgentStartsService {
     const offered = agentModels(input.account, await this.accounts.models(who, input.account))
     if (!offered[input.agent]?.includes(input.model))
       throw new ConflictException('This model is no longer offered. Pick another one.')
+    return this.begin(who, input, { auto_stop: IDLE_SECONDS }, (job) => this.setUp(who, input, job))
+  }
+
+  /** Opens a program that the person signs in to by themselves, in its own terminal. */
+  async open(who: OrganizationAuthContext, agent: TerminalAgent): Promise<{ id: string }> {
+    if (!this.config.get('agentAccounts.types')?.includes(agent))
+      throw new ServiceUnavailableException('This agent is not available yet.')
+    await this.terminals.requireOnlyMember(who)
+    const { name } = TERMINAL_PROGRAMS[agent]
+    // Waking ends in a new sign-in, so only the person does it.
+    const sleep = { auto_stop: TERMINAL_IDLE_SECONDS, auto_resume: false }
+    return this.begin(who, { task: name, agent }, sleep, async ({ boxId, call, exec, save }) => {
+      // Somebody may have joined while the Box was made.
+      await this.terminals.mark(who, boxId, agent).catch((error) => {
+        throw error instanceof ConflictException ? new StartFailed(error.message) : error
+      })
+      await save({ phase: 'install' })
+      const failure = `Could not install ${name}. Try again later.`
+      await Promise.all([
+        exec(failure, INSTALL_TMUX, [], 'root'),
+        exec(failure, INSTALL_PROGRAM, programArgs(agent), 'root'),
+      ])
+      await call('PUT', `/files?path=${encodeURIComponent(HOME)}`, await pack(terminalFiles(agent)))
+      return TERMINAL_ID
+    })
+  }
+
+  private async begin(
+    who: OrganizationAuthContext,
+    { task, agent }: { task: string; agent: string },
+    sleep: Sleep,
+    work: (job: Job) => Promise<string>,
+  ): Promise<{ id: string }> {
     const id = randomUUID()
     const worker = randomUUID()
     // The name is saved before the Box exists, so whoever cleans up can find it.
     const boxName = `agent-${id.replaceAll('-', '').slice(0, 12)}`
     await this.db.query(
       `INSERT INTO agent_start (id, org_id, user_id, task, agent, box_name, worker) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [id, who.organizationId, who.userId, input.task, input.agent, boxName, worker],
+      [id, who.organizationId, who.userId, task, agent, boxName, worker],
     )
-    void this.run(who, input, { id, worker, boxName })
+    void this.run(who, { id, worker, boxName, sleep }, work)
     return { id }
   }
 
@@ -108,8 +165,8 @@ export class AgentStartsService {
 
   private async run(
     who: OrganizationAuthContext,
-    input: StartInput,
-    job: { id: string; worker: string; boxName: string },
+    job: { id: string; worker: string; boxName: string; sleep: Sleep },
+    work: (job: Job) => Promise<string>,
   ) {
     let boxId: string | undefined
     let phase: AgentStart['phase'] = 'box'
@@ -128,23 +185,24 @@ export class AgentStartsService {
         .catch(() => this.logger.warn(`Could not refresh start ${job.id}`))
     }, HEARTBEAT_MS)
     try {
-      const call = <T>(method: string, path: string, body?: object | Buffer) => this.call<T>(who, method, path, body)
-      const box = await call<{ box_id: string }>('POST', '/boxes', {
+      const box = await this.call<{ box_id: string }>(who, 'POST', '/boxes', {
         name: job.boxName,
         image: IMAGE,
         cpus: 1,
         memory_mib: 2048,
         disk_size_gb: 8,
-        auto_stop: IDLE_SECONDS,
+        ...job.sleep,
         env: BOX_ENV,
         network: { outbound: { mode: 'enabled' } },
       })
       boxId = box.box_id
-      const at = `/boxes/${boxId}`
-      const run = async (failure: string, script: string, ...args: string[]) => {
-        const out = await call<{ exit_code: number; stderr?: string }>('POST', `${at}/exec`, {
+      await save({ box_id: boxId })
+      const call: Job['call'] = (method, path, body) => this.call(who, method, `/boxes/${boxId}${path}`, body)
+      const exec: Job['exec'] = async (failure, script, args, user) => {
+        const out = await call<{ exit_code: number; stderr?: string }>('POST', '/exec', {
           command: 'sh',
           args: ['-ec', script, 'sh', ...args],
+          ...(user && { user }),
           sync: true,
           timeout_seconds: 280,
         })
@@ -152,49 +210,8 @@ export class AgentStartsService {
         this.logger.warn(`Start ${job.id}: ${failure} ${String(out.stderr).slice(-300)}`)
         throw new StartFailed(failure)
       }
-
-      await save({ phase: 'install', box_id: boxId })
-      await run('This Box did not get the agent program. Try again later.', 'test -x "$1"', PROGRAMS[input.agent])
-      const cwd = input.repository ? `/workspace/${input.repository.split('/')[1]}` : '/workspace'
-      const { api, fields } = await this.accounts.credential(who, input.account)
-      const files = settingsFiles(input.agent, {
-        key: await this.models.issueKey(who, boxId, input.account),
-        url: this.config.getOrThrow('agentAccounts.modelUrl'),
-        account: input.account,
-        fields,
-        model: modelId(input),
-        api,
-        cwd,
-      })
-      // Files, because command arguments end up in logs.
-      await call('PUT', `${at}/files?path=${encodeURIComponent(HOME)}`, await pack(files))
-
-      if (input.repository) {
-        await save({ phase: 'repository' })
-        await run(
-          `Could not get ${input.repository}. Only public GitHub repositories work.`,
-          'GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 -- "$1" "$2"',
-          `https://github.com/${input.repository}.git`,
-          cwd,
-        )
-      }
-
-      await save({ phase: 'agent' })
-      const agent = await call<{ id: string }>('POST', `${at}/agents`, {
-        agent: input.agent,
-        options: { cwd, config: { model: input.model } },
-      })
-      // The route that made the agent may add this row too, and either can be first.
-      await this.db.query(
-        `INSERT INTO console_agent (org_id, box_id, agent_id, provider, created_by, account_provider, repository)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (org_id, box_id, agent_id)
-         DO UPDATE SET account_provider = EXCLUDED.account_provider, repository = EXCLUDED.repository`,
-        [who.organizationId, boxId, agent.id, input.agent, who.userId, input.account, input.repository ?? null],
-      )
-      const path = `${at}/agents/${encodeURIComponent(agent.id)}`
-      await call('PATCH', path, { title: titleOf(input.task) }).catch(() => undefined)
-      await call('POST', `${path}/turns`, { text: input.task })
-      await save({ phase: 'done', agent_id: agent.id })
+      const agentId = await work({ boxId, call, exec, save })
+      await save({ phase: 'done', agent_id: agentId })
     } catch (error) {
       const known = error instanceof StartFailed
       this.logger.warn(`Start ${job.id} failed in ${phase}: ${error instanceof Error ? error.message : 'unknown'}`)
@@ -205,6 +222,51 @@ export class AgentStartsService {
     } finally {
       clearInterval(heartbeat)
     }
+  }
+
+  /** Gives OpenCode or Codex a key for the relay, the repository and the task. */
+  private async setUp(who: OrganizationAuthContext, input: StartInput, { boxId, call, exec, save }: Job) {
+    await save({ phase: 'install' })
+    await exec('This Box did not get the agent program. Try again later.', 'test -x "$1"', [PROGRAMS[input.agent]])
+    const cwd = input.repository ? `/workspace/${input.repository.split('/')[1]}` : '/workspace'
+    const { api, fields } = await this.accounts.credential(who, input.account)
+    const files = settingsFiles(input.agent, {
+      key: await this.models.issueKey(who, boxId, input.account),
+      url: this.config.getOrThrow('agentAccounts.modelUrl'),
+      account: input.account,
+      fields,
+      model: modelId(input),
+      api,
+      cwd,
+    })
+    // Files, because command arguments end up in logs.
+    await call('PUT', `/files?path=${encodeURIComponent(HOME)}`, await pack(files))
+
+    if (input.repository) {
+      await save({ phase: 'repository' })
+      await exec(
+        `Could not get ${input.repository}. Only public GitHub repositories work.`,
+        'GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 -- "$1" "$2"',
+        [`https://github.com/${input.repository}.git`, cwd],
+      )
+    }
+
+    await save({ phase: 'agent' })
+    const agent = await call<{ id: string }>('POST', '/agents', {
+      agent: input.agent,
+      options: { cwd, config: { model: input.model } },
+    })
+    // The route that made the agent may add this row too, and either can be first.
+    await this.db.query(
+      `INSERT INTO console_agent (org_id, box_id, agent_id, provider, created_by, account_provider, repository)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (org_id, box_id, agent_id)
+       DO UPDATE SET account_provider = EXCLUDED.account_provider, repository = EXCLUDED.repository`,
+      [who.organizationId, boxId, agent.id, input.agent, who.userId, input.account, input.repository ?? null],
+    )
+    const path = `/agents/${encodeURIComponent(agent.id)}`
+    await call('PATCH', path, { title: titleOf(input.task) }).catch(() => undefined)
+    await call('POST', `${path}/turns`, { text: input.task })
+    return agent.id
   }
 
   /** The API's own route, as this person, so quotas, billing, permissions and audit apply as they do to them. */

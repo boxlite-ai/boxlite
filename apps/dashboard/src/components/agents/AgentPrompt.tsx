@@ -1,5 +1,5 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
-import { useRef, useState, type ComponentType, type ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { generatePath, Link, useLocation, useNavigate } from 'react-router-dom'
 import { isUnanswered, type AgentAccount, type StartInput } from '@/api/agents'
@@ -18,16 +18,15 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { RoutePath } from '@/enums/RoutePath'
 import { useAgentAccounts, useAgentsApi } from '@/hooks/useAgents'
 import { ConnectAccountDialog } from './ConnectAccountDialog'
-import { harness, HARNESSES, problem, provider } from './catalog'
+import { harness, HARNESSES, type Mark, problem, provider } from './catalog'
 
-type Mark = ComponentType<{ className?: string }>
 const NO_REPOSITORY = 'No repository'
 
 type Trigger = { label: string; value: string; disabled: boolean; Icon?: Mark }
 function PickerButton({ label, value, Icon, ...props }: Trigger) {
   return (
     <Button {...props} type="button" variant="quiet" size="sm" aria-label={`${label}: ${value}`}>
-      {Icon && <Icon className="size-4" />}
+      {Icon && <Icon aria-hidden className="size-4" />}
       <span className="max-w-52 truncate">{value}</span>
       <ChevronDown className="!size-3" />
     </Button>
@@ -62,7 +61,7 @@ function Option({
 }) {
   return (
     <DropdownMenuItem {...props}>
-      {Icon && <Icon className="size-4" />}
+      {Icon && <Icon aria-hidden className="size-4" />}
       <span className="flex-1">{children}</span>
       {note && <span className="pl-4 text-meta text-muted-foreground">{note}</span>}
       <Check aria-label={on ? 'Selected' : undefined} className={on ? 'size-4' : 'size-4 opacity-0'} />
@@ -191,6 +190,7 @@ const accountNote: Record<AgentAccount['status'], string> = {
   connected: '',
   expired: 'Sign in again',
   none: 'Not connected',
+  in_box: '',
   unavailable: 'Not available yet',
 }
 /** From here on, finding a model by reading the list takes longer than typing a part of its name. */
@@ -212,7 +212,7 @@ export function AgentPrompt() {
   const [repository, setRepository] = useState(draft?.repository ?? '')
   const [connecting, setConnecting] = useState(false)
 
-  const { Mark, name, accounts: allowed } = harness(agent)
+  const { Mark: AgentMark, name, accounts: allowed, terminal } = harness(agent)
   const known = (accounts ?? []).filter((account) => allowed.includes(account.provider))
   // One that this server does not offer at all is only in the way here. Agent accounts lists it.
   const offered = known.filter((account) => account.status !== 'unavailable' || account.message)
@@ -236,7 +236,8 @@ export function AgentPrompt() {
     mutationFn: (choices: StartInput) => {
       const input = JSON.stringify(choices)
       if (unanswered.current?.input !== input) unanswered.current = { input, key: crypto.randomUUID() }
-      return api.start(choices, unanswered.current.key)
+      const { key } = unanswered.current
+      return terminal ? api.open(choices.agent, key) : api.start(choices, key)
     },
     onSuccess: ({ id }, draft) =>
       navigate(generatePath(RoutePath.AGENT_START, { startId: id }), { state: { draft } satisfies StartDraft }),
@@ -246,12 +247,13 @@ export function AgentPrompt() {
       void refetch()
     },
   })
-  const blocked = !task.trim() || !account || account.status === 'unavailable' || unlisted || start.isPending
+  const blocked =
+    !(terminal || task.trim()) || !account || account.status === 'unavailable' || unlisted || start.isPending
   const begin = () =>
     start.mutate({ task: task.trim(), agent, account: account.provider, model, repository: repository || undefined })
   function submit() {
     if (blocked) return
-    if (ready) begin()
+    if (ready || terminal) begin()
     else setConnecting(true)
   }
   /** A choice made while a start is on its way could send a second one. */
@@ -272,33 +274,42 @@ export function AgentPrompt() {
         }}
         className="rounded-surface border border-border bg-card p-3 focus-within:border-border-selected"
       >
-        <textarea
-          rows={3}
-          aria-label="Task"
-          value={task}
-          placeholder="Fix the failing tests in my repo"
-          className="block max-h-80 w-full resize-none bg-transparent p-1.5 text-em [field-sizing:content] placeholder:text-muted-foreground focus:outline-none"
-          onChange={(event) => setTask(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
-            event.preventDefault()
-            submit()
-          }}
-        />
+        {terminal ? (
+          <p className="p-1.5 text-body text-muted-foreground">
+            {name} opens in its own terminal, where you sign in to your plan. When its Box stops, {name} ends and you
+            sign in again. It runs only while you are the only member here, so push your work before anyone joins.
+          </p>
+        ) : (
+          <textarea
+            rows={3}
+            aria-label="Task"
+            value={task}
+            placeholder="Fix the failing tests in my repo"
+            className="block max-h-80 w-full resize-none bg-transparent p-1.5 text-em [field-sizing:content] placeholder:text-muted-foreground focus:outline-none"
+            onChange={(event) => setTask(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
+              event.preventDefault()
+              submit()
+            }}
+          />
+        )}
         <div className="mt-2 flex flex-wrap items-center gap-1">
-          <Picker disabled={disabled} label="Agent" value={name} Icon={Mark}>
+          <Picker disabled={disabled} label="Agent" value={name} Icon={AgentMark}>
             {Object.entries(HARNESSES).map(([id, item]) => (
               <Option key={id} on={id === agent} Icon={item.Mark} onSelect={choose(() => setAgent(id))}>
                 {item.name}
               </Option>
             ))}
           </Picker>
-          {shown && (
+          {shown && account.status !== 'in_box' && (
             <Picker
               disabled={disabled}
               label="Account"
               value={
-                { connected: '', expired: 'Sign in to ', none: 'Connect ', unavailable: '' }[account.status] +
+                { connected: '', expired: 'Sign in to ', none: 'Connect ', in_box: '', unavailable: '' }[
+                  account.status
+                ] +
                 shown.short +
                 (account.status === 'unavailable'
                   ? account.message
@@ -347,15 +358,17 @@ export function AgentPrompt() {
               ))}
             </Picker>
           )}
-          <RepositoryPicker disabled={disabled} value={repository} pick={setRepository} />
+          {!terminal && <RepositoryPicker disabled={disabled} value={repository} pick={setRepository} />}
           <Button type="submit" className="ml-auto" disabled={blocked}>
-            {start.isPending ? 'Starting…' : 'Start'}
+            {terminal ? (start.isPending ? 'Opening…' : 'Open') : start.isPending ? 'Starting…' : 'Start'}
           </Button>
         </div>
       </form>
       {start.isError && (
         <p role="alert" className="mt-2 text-body text-destructive-foreground">
-          {isUnanswered(start.error) ? 'No answer from the server. Press Start again.' : problem(start.error)}
+          {isUnanswered(start.error)
+            ? `No answer from the server. Press ${terminal ? 'Open' : 'Start'} again.`
+            : problem(start.error)}
         </p>
       )}
       {(isError || unlisted) && (

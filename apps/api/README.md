@@ -538,6 +538,36 @@ When something goes wrong:
 
 Without `AGENT_MODEL_URL`, starts answer `503`. The Box image must hold the agent programs under `/opt/boxlite/agents`.
 
+### Agents with their own sign-in
+
+Anthropic lets a Claude plan sign in only to Anthropic's own programs, so Claude Code runs unchanged in a terminal.
+`POST /v1/{org}/agent-starts/terminal` with `{"agent": "claude"}` makes its Box, and progress reads like any other start.
+
+```text
+Ana opens Claude Code -> Box + tmux + Claude Code -> Ana signs in inside the terminal
+Ana closes the page   -> Claude Code keeps working -> Ana comes back to the same screen
+the Box stops         -> Claude Code and its sign-in are gone, the files stay
+```
+
+BoxLite never sees the sign-in. These rules keep it with the one person it belongs to:
+
+- **Memory only:** the program's settings folder is in `/dev/shm`, so no disk, disk checkpoint or Runner move holds the sign-in. Full checkpoints answer `400`, because they hold memory.
+- **One member:** an [`agent_terminal`](../../docs/contributing/architecture/platform/schema.md#agent_terminal) row marks the Box. It starts, wakes and recovers only while its organization has one member, and otherwise answers `409`.
+- **Joining:** accepting an invitation first stops every running marked Box and answers `409` until they have stopped. The invitation stays open.
+- **Waking:** `auto_resume` is off, so only the person wakes the Box.
+- **Idle stop:** the Box stops 8 hours after its last terminal closes. An open terminal counts as activity.
+- **Rolling back:** an earlier API does not apply these rules. First remove `claude` from `AGENT_ACCOUNT_TYPES`, then stop every Box that `SELECT box_id FROM agent_terminal` lists, which ends the sign-ins.
+
+[`TERMINAL_PROGRAMS`](src/agent-starts/terminal-programs.ts) pins each program's version, address and SHA-256, and the Box refuses any other file.
+To update Claude Code, copy the checksums from `https://downloads.claude.ai/claude-code-releases/{version}/manifest.json`.
+
+Before adding `claude` to `AGENT_ACCOUNT_TYPES`:
+
+1. Accept Anthropic's Commercial Terms for the installation.
+2. Sign in with a real plan, then search the Box's disk for the sign-in, and expect nothing.
+
+Google and Muse plans need the same treatment, but neither program publishes a checksum to pin. They show "Not available yet".
+
 ## Box lookup cache and exec admission snapshots
 
 Box lookups by ID, name and auth token are served through TypeORM query-result

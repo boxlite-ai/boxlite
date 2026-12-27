@@ -71,7 +71,11 @@ export class AgentIndex {
       a.account_provider IS NOT NULL AND NOT EXISTS (SELECT 1 FROM agent_model_key k WHERE k.box_id=a.box_id) AS key_revoked,
       b.name AS box_name, b.state AS box_state FROM console_agent a JOIN box b
       ON b.id=a.box_id AND b."organizationId"=a.org_id WHERE a.org_id=$1
-      AND b.state NOT IN ('destroyed','destroying') ORDER BY a.updated_at DESC, a.box_id, a.agent_id`,
+      AND b.state NOT IN ('destroyed','destroying')
+      UNION ALL SELECT t.box_id, 'terminal', NULL, t.program, NULL, t.created_at, NULL, NULL, false, b.name, b.state
+      FROM agent_terminal t JOIN box b ON b.id=t.box_id AND b."organizationId"=t.org_id WHERE t.org_id=$1
+      AND b.state NOT IN ('destroyed','destroying')
+      AND NOT EXISTS (SELECT 1 FROM agent_start s WHERE s.box_id=t.box_id AND s.phase<>'done') ORDER BY updated_at DESC, box_id, agent_id`,
       [org, userId],
     )
     return { items }

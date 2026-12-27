@@ -17,8 +17,9 @@ import type { McpDispatcher } from '../mcp/mcp-dispatcher'
 import { AgentConsole1798000000000 } from '../migrations/pre-deploy/1798000000000-agent-console-migration'
 import { AddAgentAccountsAndStarts1798210800000 } from '../migrations/pre-deploy/1798210800000-add-agent-accounts-and-starts-migration'
 import { AddAgentAccountTypes1798416000000 } from '../migrations/pre-deploy/1798416000000-add-agent-account-types-migration'
-import { AgentStartsController, StartAgentInput } from './agent-starts.controller'
+import { AgentStartsController, OpenTerminalInput, StartAgentInput } from './agent-starts.controller'
 import { AgentStartsService, type StartInput } from './agent-starts.service'
+import { AgentTerminalsService } from './agent-terminals.service'
 
 // Reached through `McpDispatcher`; it ships ESM that Jest does not transform.
 jest.mock('http-proxy-middleware', () => ({ createProxyMiddleware: jest.fn() }))
@@ -64,11 +65,12 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     return { status: 200, json: {} }
   }
   const issueKey = jest.fn()
+  let types: string[]
   const instance = (url: string | undefined = 'https://api.example.com/api/agent-model/v1') =>
     new AgentStartsService(
       db,
       {
-        get: () => url,
+        get: (name: string) => (name === 'agentAccounts.types' ? types : url),
         getOrThrow: () => url,
       } as unknown as TypedConfigService,
       {
@@ -82,6 +84,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
       { issueKey } as unknown as AgentModelService,
       { destroy } as unknown as BoxService,
       { request } as unknown as McpDispatcher,
+      new AgentTerminalsService(db, {} as BoxService),
     )
   const ended = async (id: string) => {
     for (;;) {
@@ -121,6 +124,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     await db.query(`CREATE TABLE box (id varchar PRIMARY KEY, "organizationId" uuid, name text,
       state text DEFAULT 'started', "desiredState" text DEFAULT 'started')`)
     await db.query('INSERT INTO organization VALUES ($1)', [org])
+    await db.query('CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar)')
     const runner = db.createQueryRunner()
     await new AgentConsole1798000000000().up(runner)
     await new AddAgentAccountsAndStarts1798210800000().up(runner)
@@ -137,7 +141,9 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     made = 0
     issueKey.mockReset().mockResolvedValue(KEY)
     on = () => undefined
-    await db.query('TRUNCATE box, agent_start, console_agent, agent_account CASCADE')
+    types = ['claude']
+    await db.query('TRUNCATE box, agent_start, console_agent, agent_account, organization_user CASCADE')
+    await db.query('INSERT INTO organization_user VALUES ($1, $2)', [org, 'ana'])
     destroy.mockReset().mockImplementation(async (id: string) => {
       const [, deleted] = await db.query(`UPDATE box SET "desiredState" = 'destroyed' WHERE id = $1`, [id])
       if (!deleted) throw new NotFoundException()
@@ -387,6 +393,58 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     expect([await boxes(), (await db.query('SELECT 1 FROM agent_start')).length]).toEqual([0, 0])
   })
 
+  it('opens Claude Code in a Box marked for one person before anything is installed', async () => {
+    on = async (call) => {
+      if (call.path.endsWith('/exec')) expect(await db.query('SELECT 1 FROM agent_terminal')).toHaveLength(1)
+    }
+    const { id } = await service.open(ana, 'claude')
+    expect(await ended(id)).toEqual({
+      id,
+      task: 'Claude Code',
+      agent: 'claude',
+      phase: 'done',
+      box_id: 'box-1',
+      agent_id: 'terminal',
+    })
+    expect(calls.map(({ method, path }) => `${method} ${path}`)).toEqual([
+      'POST /boxes',
+      'POST /boxes/box-1/exec',
+      'POST /boxes/box-1/exec',
+      'PUT /boxes/box-1/files?path=%2Fhome%2Fboxlite',
+    ])
+    expect(calls[0].body).toMatchObject({ auto_stop: 8 * 60 * 60, auto_resume: false })
+    expect(calls.slice(1, 3).map(({ body }) => body.user)).toEqual(['root', 'root'])
+    expect(issueKey).not.toHaveBeenCalled()
+    expect(await db.query('SELECT box_id, org_id, user_id, program FROM agent_terminal')).toEqual([
+      { box_id: 'box-1', org_id: org, user_id: 'ana', program: 'claude' },
+    ])
+    const { items } = await new AgentIndex(db).list(org, 'ana')
+    expect(items).toEqual([expect.objectContaining({ box_id: 'box-1', agent_id: 'terminal', provider: 'claude' })])
+    const files: Record<string, string> = {}
+    const extract = tar.extract()
+    Readable.from(calls[3].body).pipe(extract)
+    for await (const entry of extract) files[entry.header.name] = await text(entry)
+    expect(files['.boxlite-agent/open']).toContain('export CLAUDE_CONFIG_DIR=/dev/shm/')
+  })
+
+  it('leaves no Box when somebody joined while it was made', async () => {
+    on = async (call) => {
+      if (call.path === '/boxes') await db.query('INSERT INTO organization_user VALUES ($1, $2)', [org, 'ben'])
+    }
+    const { error } = await ended((await service.open(ana, 'claude')).id)
+    expect(error).toContain('only member')
+    expect(calls).toHaveLength(1)
+    expect(await boxes()).toBe(0)
+    await expect(service.open(ana, 'claude')).rejects.toMatchObject({ status: 409 })
+    expect(calls).toHaveLength(1)
+  })
+
+  it('does not open a program that is switched off', async () => {
+    types = []
+    await expect(service.open(ana, 'claude')).rejects.toMatchObject({ status: 503 })
+    expect(calls).toEqual([])
+  })
+
   it('cleans up nothing else', async () => {
     await ended((await service.start(ana, task)).id)
     const failAt = async (step: (call: Call) => boolean) => {
@@ -409,6 +467,16 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     await db.query(`UPDATE agent_start SET created_at = now() - interval '25 hours'`)
     await service.cleanUp()
     expect(await db.query('SELECT 1 FROM agent_start')).toEqual([])
+  })
+})
+
+describe('which program a person can open', () => {
+  const check = (agent: unknown) =>
+    new ValidationPipe({ transform: true }).transform({ agent }, { type: 'body', metatype: OpenTerminalInput })
+  it('takes Claude Code and no other name', async () => {
+    await expect(check('claude')).resolves.toEqual({ agent: 'claude' })
+    for (const agent of ['codex', 'constructor', undefined])
+      await expect(check(agent)).rejects.toMatchObject({ status: 400 })
   })
 })
 

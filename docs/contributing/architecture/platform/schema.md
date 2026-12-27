@@ -245,6 +245,8 @@ then point at an id that no longer resolves.
 | `agent_model_key`                        | `box_id`                     | `box.id`                       | foreign key | `CASCADE` |
 | `agent_model_key`                        | `account_id`                 | `agent_account.id`             | foreign key | `CASCADE` |
 | `agent_start`                            | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
+| `agent_terminal`                         | `box_id`                     | `box.id`                       | foreign key | `CASCADE` |
+| `agent_terminal`                         | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
 | `box_last_activity`                      | `boxId`                      | `box.id`                       | foreign key | `CASCADE` |
 | `box_migration`                          | `boxId`                      | `box.id`                       | foreign key | `CASCADE` |
 | `tunnel`                                 | `box_id`                     | `box.id`                       | foreign key | `CASCADE` |
@@ -693,6 +695,21 @@ deleted after a day, or once the Box of a failed start is deleted, if that takes
 
 A start also fills `account_provider` and `repository` of `console_agent`, the Dashboard's list of agents.
 Both are null for agents made another way.
+
+### `agent_terminal`
+
+Marks a Box whose agent holds one person's [own sign-in](../../../../apps/api/README.md#agents-with-their-own-sign-in).
+Such a Box runs only while its organization has one member.
+
+| Column | Type | Notes |
+| ------ | ---- | ----- |
+| `box_id` | `character varying` | primary key; references `box`, cascades |
+| `org_id` | `uuid` | references `organization`, cascades |
+| `user_id` | `character varying` | who opened the agent |
+| `program` | `text` | the agent, such as `claude` |
+| `created_at` | `timestamptz` | default `now()` |
+
+**Index:** `agent_terminal_org_idx (org_id)`.
 
 ### `runner`
 

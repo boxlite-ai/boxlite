@@ -16,9 +16,9 @@ export function checkedFields(provider: KeyProvider, entered?: Fields | null): F
     throw new BadRequestException('This account does not take one of these fields.')
   const fields: Fields = {}
   for (const [name, { label, rule, optional }] of Object.entries(rules)) {
-    const raw = String(entered?.[name] ?? '')
+    const raw = entered?.[name] ?? ''
     // Before the patterns, whose time grows with the square of the length.
-    if (raw.length > 2000) throw new BadRequestException(`${label} is not valid.`)
+    if (typeof raw !== 'string' || raw.length > 2000) throw new BadRequestException(`${label} is not valid.`)
     const value = raw.trim().replace(/\/+$/, '')
     if (value ? !rule.test(value) : !optional)
       throw new BadRequestException(value ? `${label} is not valid.` : `Enter ${label.toLowerCase()}.`)

@@ -168,6 +168,7 @@ describe('BoxliteWsProxyService', () => {
     const boxService = {
       findOneByIdOrName: jest.fn().mockResolvedValue({ id: 'box-uuid', runnerId: 'runner-1' }),
       updateLastActivityAt: jest.fn().mockResolvedValue(undefined),
+      isTerminalAgent: jest.fn().mockResolvedValue(false),
     }
     const runnerService = {
       findOne: jest.fn().mockResolvedValue({ apiUrl: 'http://runner.local', apiKey: 'runner-key' }),
@@ -897,6 +898,33 @@ describe('BoxliteWsProxyService', () => {
         } finally {
           jest.useRealTimers()
         }
+      })
+
+      it.each([
+        ['keeps a Box with a personal sign-in awake for as long as its terminal is open', true, 3],
+        ['lets any other Box stop however long its terminal is open', false, 0],
+      ])('%s', async (_, personal, expected) => {
+        jest.useFakeTimers()
+        try {
+          const h = buildAuthHarness()
+          h.boxService.isTerminalAgent.mockResolvedValue(personal)
+          const { socket } = await startHandshake(h)
+          h.boxService.updateLastActivityAt.mockClear()
+          await jest.advanceTimersByTimeAsync(150_000)
+          expect(h.boxService.updateLastActivityAt).toHaveBeenCalledTimes(expected)
+          socket.emit('close')
+          h.boxService.updateLastActivityAt.mockClear()
+          await jest.advanceTimersByTimeAsync(150_000)
+          expect(h.boxService.updateLastActivityAt).not.toHaveBeenCalled()
+        } finally {
+          jest.useRealTimers()
+        }
+      })
+
+      it('opens the terminal even when it cannot tell whether the Box holds a terminal agent', async () => {
+        const h = buildAuthHarness()
+        h.boxService.isTerminalAgent.mockRejectedValue(new Error('database down'))
+        await handOff(h)
       })
 
       it('destroys a reused runner socket that has not upgraded after 10 seconds', async () => {

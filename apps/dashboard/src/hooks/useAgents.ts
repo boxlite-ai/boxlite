@@ -21,6 +21,7 @@ import {
   type AgentsApi,
 } from '@/api/agents'
 import { BoxliteError } from '@/api/errors'
+import { harness } from '@/components/agents/catalog'
 import { useApi } from './useApi'
 import { useSelectedOrganization } from './useSelectedOrganization'
 
@@ -43,7 +44,7 @@ type Statuses = Record<string, AgentNow>
 /** Reads each running agent's status, four at a time. An agent whose read fails keeps its last known status. */
 async function readStatuses(api: AgentsApi, entries: AgentEntry[], signal: AbortSignal, last: Statuses = {}) {
   const found: Statuses = {}
-  const todo = entries.filter((entry) => entry.box_state === 'started')
+  const todo = entries.filter((entry) => entry.box_state === 'started' && !harness(entry.provider).terminal)
   await Promise.all(
     Array.from({ length: 4 }, async () => {
       for (let entry = todo.shift(); entry && !signal.aborted; entry = todo.shift()) {

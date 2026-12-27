@@ -1079,7 +1079,8 @@ Box, never a user's token or API key.
 
 [Agent starts](../../../../apps/api/README.md#agent-starts) add `POST /v1/{prefix}/agent-starts` and
 `GET /v1/{prefix}/agent-starts/{id}` for the Dashboard. They require `write:boxes`, and only the
-person who started one can read it.
+person who started one can read it. `POST /v1/{prefix}/agent-starts/terminal` opens an agent with
+[its own sign-in](../../../../apps/api/README.md#agents-with-their-own-sign-in).
 
 The twelve [hosted Agent operations](../../../reference/agents.md#hosted-api)
 use the same Box lookup and runner credentials. Each requires `write:boxes`.

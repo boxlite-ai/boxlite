@@ -8,6 +8,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BoxliteError } from '@/api/errors'
+import type { ILink, ILinkProvider } from '@xterm/xterm'
 import { BoxTerminal } from './BoxTerminal'
 
 const mocks = vi.hoisted(() => ({
@@ -25,6 +26,9 @@ const mocks = vi.hoisted(() => ({
   options: { fontSize: 13, disableStdin: false, fontFamily: '' },
   input: undefined as ((data: string) => void) | undefined,
   resized: undefined as (() => void) | undefined,
+  line: '',
+  osc: undefined as ((data: string) => boolean) | undefined,
+  links: undefined as ILinkProvider | undefined,
 }))
 
 vi.mock('@/hooks/useApi', () => ({ useApi: () => mocks.api }))
@@ -70,6 +74,15 @@ vi.mock('@xterm/xterm', () => ({
     dispose() {
       mocks.dispose()
     }
+    parser = {
+      registerOscHandler(id: number, handler: (data: string) => boolean) {
+        if (id === 52) mocks.osc = handler
+      },
+    }
+    registerLinkProvider(provider: ILinkProvider) {
+      mocks.links = provider
+    }
+    buffer = { active: { getLine: () => ({ translateToString: () => mocks.line }) } }
     onResize(callback: () => void) {
       mocks.resized = callback
       return { dispose() {} }
@@ -187,6 +200,54 @@ describe('BoxTerminal', () => {
   function reconnect() {
     act(() => [...container.querySelectorAll('button')].find((button) => button.textContent === 'Reconnect')!.click())
   }
+
+  describe('running a program in place of a shell', () => {
+    beforeEach(async () => {
+      Object.assign(mocks, { osc: undefined, links: undefined, line: '' })
+      act(() => root.render(<BoxTerminal boxId="box-1" command="exec sh open" />))
+      await settle()
+    })
+
+    it('runs the program, and offers to open it again once it ends', async () => {
+      expect(mocks.api.startTerminalExec).toHaveBeenCalledWith('org-1', 'box-1', 'exec sh open')
+      const socket = open()
+      act(() => socket.onmessage?.({ data: JSON.stringify({ type: 'exit', exit_code: 0 }) }))
+      const again = [...container.querySelectorAll('button')].find((button) => button.textContent === 'Open again')
+      act(() => again?.click())
+      await settle()
+      expect(mocks.api.startTerminalExec).toHaveBeenCalledTimes(2)
+      expect(mocks.api.startTerminalExec).toHaveBeenLastCalledWith('org-1', 'box-1', 'exec sh open')
+    })
+
+    it('copies what the program asks to, and never tells it what the clipboard holds', () => {
+      const clipboard = { writeText: vi.fn().mockResolvedValue(undefined), readText: vi.fn() }
+      vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { clipboard }))
+      expect(mocks.osc?.('c;aHR0cHM6Ly9leGFtcGxlLmNvbS/DqQ==')).toBe(true)
+      expect(clipboard.writeText.mock.calls).toEqual([['https://example.com/é']])
+      expect(mocks.osc?.('c;?')).toBe(true)
+      expect(clipboard.writeText).toHaveBeenCalledTimes(1)
+      expect(clipboard.readText).not.toHaveBeenCalled()
+    })
+
+    it('opens an address in a new tab that cannot reach this page', () => {
+      const openTab = vi.spyOn(window, 'open').mockReturnValue(null)
+      mocks.line = 'Go to https://example.com/a?b=c now'
+      let links: ILink[] | undefined
+      mocks.links?.provideLinks(3, (found) => (links = found))
+      expect(links).toMatchObject([
+        { text: 'https://example.com/a?b=c', range: { start: { x: 7, y: 3 }, end: { x: 31, y: 3 } } },
+      ])
+      links?.[0].activate({} as MouseEvent, links[0].text)
+      expect(openTab).toHaveBeenCalledWith('https://example.com/a?b=c', '_blank', 'noopener,noreferrer')
+    })
+  })
+
+  it('leaves the clipboard to the person in a shell', async () => {
+    Object.assign(mocks, { osc: undefined, links: undefined })
+    render()
+    await settle()
+    expect([mocks.osc, mocks.links]).toEqual([undefined, undefined])
+  })
 
   it('loads the configured font without replacing the active shell', async () => {
     let loaded!: (faces: FontFace[]) => void
