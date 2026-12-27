@@ -2,13 +2,16 @@ diff --git a/pkg/services/dns/dns.go b/pkg/services/dns/dns.go
 index 92b00da..4ba38be 100644
 --- a/pkg/services/dns/dns.go
 +++ b/pkg/services/dns/dns.go
-@@ -9,4 +9,5 @@ import (
+@@ -6,2 +6,1 @@ import (
+-	"fmt"
+ 	"net"
+@@ -9,4 +8,5 @@ import (
  	"strings"
  	"sync"
 +	"time"
 
  	"github.com/containers/gvisor-tap-vsock/pkg/types"
-@@ -15,5 +16,13 @@ import (
+@@ -15,5 +15,13 @@ import (
  )
 
 +// Resolver provides upstream answers for a registered DNS service.
@@ -22,23 +25,100 @@ index 92b00da..4ba38be 100644
 +	allowAAAA func() bool
  	zones     []types.Zone
  	zonesLock sync.RWMutex
-@@ -93,4 +102,28 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
+@@ -44,53 +52,57 @@
+
+-func (h *dnsHandler) addLocalAnswers(m *dns.Msg, q dns.Question) bool {
+-	h.zonesLock.RLock()
+-	defer h.zonesLock.RUnlock()
+-
+-	for _, zone := range h.zones {
+-		zoneSuffix := fmt.Sprintf(".%s", zone.Name)
+-		if strings.HasSuffix(q.Name, zoneSuffix) {
+-			if q.Qtype != dns.TypeA {
+-				return false
+-			}
+-			for _, record := range zone.Records {
+-				withoutZone := strings.TrimSuffix(q.Name, zoneSuffix)
+-				if (record.Name != "" && record.Name == withoutZone) ||
+-					(record.Regexp != nil && record.Regexp.MatchString(withoutZone)) {
+-					m.Answer = append(m.Answer, &dns.A{
+-						Hdr: dns.RR_Header{
+-							Name:   q.Name,
+-							Rrtype: dns.TypeA,
+-							Class:  dns.ClassINET,
+-							Ttl:    0,
+-						},
+-						A: record.IP,
+-					})
+-					return true
+-				}
+-			}
+-			if !zone.DefaultIP.Equal(net.IP("")) {
+-				m.Answer = append(m.Answer, &dns.A{
+-					Hdr: dns.RR_Header{
+-						Name:   q.Name,
+-						Rrtype: dns.TypeA,
+-						Class:  dns.ClassINET,
+-						Ttl:    0,
+-					},
+-					A: zone.DefaultIP,
+-				})
+-				return true
+-			}
+-			m.Rcode = dns.RcodeNameError
+-			return true
+-		}
+-	}
+-	return false
+-}
+-
+-func (h *dnsHandler) addAnswers(m *dns.Msg) {
+-	for _, q := range m.Question {
+-		if done := h.addLocalAnswers(m, q); done {
++func (s *Server) LocalAnswer(m *dns.Msg, q dns.Question, bound bool) bool {
++	return s.handler.addLocalAnswers(m, q, bound)
++}
++
++func (h *dnsHandler) addLocalAnswers(m *dns.Msg, q dns.Question, bound bool) bool {
++	h.zonesLock.RLock()
++	defer h.zonesLock.RUnlock()
++
++	name := dns.CanonicalName(q.Name)
++	for _, zone := range h.zones {
++		suffix := dns.CanonicalName(zone.Name)
++		if zone.Name == "" || !dns.IsSubDomain(suffix, name) {
++			continue
++		}
++		if q.Qtype != dns.TypeA && q.Qtype != dns.TypeAAAA {
++			return bound
++		}
++		label := strings.TrimSuffix(strings.TrimSuffix(name, suffix), ".")
++		ip := zone.DefaultIP.To4()
++		for _, record := range zone.Records {
++			if (record.Name != "" && strings.EqualFold(record.Name, label)) ||
++				(record.Regexp != nil && record.Regexp.MatchString(label)) {
++				ip = record.IP.To4()
++				break
++			}
++		}
++		if ip == nil {
++			m.Rcode = dns.RcodeNameError
++		} else if q.Qtype == dns.TypeA {
++			header := dns.RR_Header{Name: q.Name, Rrtype: q.Qtype, Class: dns.ClassINET}
++			m.Answer = append(m.Answer, &dns.A{Hdr: header, A: ip})
++		}
++		return true
++	}
++	return false
++}
++
++func (h *dnsHandler) addAnswers(m *dns.Msg) {
++	for _, q := range m.Question {
++		if done := h.addLocalAnswers(m, q, false); done {
  			return
  		}
 +		if q.Qtype == dns.TypeAAAA && (h.allowAAAA == nil || !h.allowAAAA()) {
 +			continue
-+		}
-+
-+		if q.Qtype == dns.TypeAAAA {
-+			// Local zones contain IPv4 records only. Preserve their negative
-+			// answers without asking another resolver about a local name.
-+			a := q
-+			a.Qtype = dns.TypeA
-+			var local dns.Msg
-+			if h.addLocalAnswers(&local, a) {
-+				m.Rcode = local.Rcode
-+				return
-+			}
 +		}
 +		if h.resolver != nil && q.Qtype == dns.TypeAAAA {
 +			answers, rcode := h.resolver.ResolveDNS(h.ctx, q)
@@ -51,7 +131,7 @@ index 92b00da..4ba38be 100644
 +		}
 
  		resolver := net.Resolver{
-@@ -118,4 +151,33 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
+@@ -118,4 +130,33 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
  				})
  			}
 +		case dns.TypeAAAA:
@@ -85,7 +165,7 @@ index 92b00da..4ba38be 100644
 +			}
  		case dns.TypeCNAME:
  			cname, err := resolver.LookupCNAME(context.TODO(), q.Name)
-@@ -214,5 +276,9 @@ type Server struct {
+@@ -214,5 +255,9 @@ type Server struct {
 
  func New(udpConn net.PacketConn, tcpLn net.Listener, zones []types.Zone) (*Server, error) {
 -	handler := &dnsHandler{zones: zones}
@@ -194,7 +274,7 @@ index 3b02fd7..8f5a9d3 100644
 +	ipv6 := e.allowIPv6 != nil && eth.Type() == header.IPv6ProtocolNumber
 
  	size := pkt.Size()
-@@ -133,60 +170,135 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
+@@ -133,60 +170,138 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
  		return fmt.Errorf("packet size out of range")
  	}
 -	if dst == header.EthernetBroadcastAddress {
@@ -223,7 +303,7 @@ index 3b02fd7..8f5a9d3 100644
 +		}
 +		e.connLock.Unlock()
 +		for _, id := range ids {
-+			if err := e.txBuf(id, buf, ipv6); err != nil {
++			if err := e.txBuf(id, buf, ipv6, pkt.Owner); err != nil {
  				return err
  			}
 -
@@ -243,10 +323,10 @@ index 3b02fd7..8f5a9d3 100644
 +	if !ok {
 +		return nil
 +	}
-+	return e.txBuf(id, buf, ipv6)
++	return e.txBuf(id, buf, ipv6, pkt.Owner)
 +}
 +
-+func (e *Switch) txBuf(id int, buf []byte, ipv6 bool) error {
++func (e *Switch) txBuf(id int, buf []byte, ipv6 bool, owner tcpip.PacketOwner) error {
 +	var bootstrap bool
 +	if ipv6 && e.allowIPv6Data != nil {
 +		ip := header.IPv6(buf[header.EthernetMinimumSize:])
@@ -278,7 +358,7 @@ index 3b02fd7..8f5a9d3 100644
 +			(!ipv6 || (e.allowIPv6() && (bootstrap || e.allowIPv6Data == nil || e.allowIPv6Data())))
 +	}
 +	for admit() {
-+		retry, err := e.writeAttempt(id, buf, admit, probe)
++		retry, err := e.writeAttempt(id, buf, admit, probe, owner)
 +		if !retry {
  			return err
  		}
@@ -292,9 +372,10 @@ index 3b02fd7..8f5a9d3 100644
 +type pacedPeer interface {
 +	Paced() bool
 +	WriteChecked([]byte, func() bool, func(context.Context) bool) (int, error)
++	WriteOwned([]byte, tcpip.PacketOwner, func() bool, func(context.Context) bool) (int, error)
 +}
 +
-+func (e *Switch) writeAttempt(id int, buf []byte, admit func() bool, probe func(context.Context) bool) (bool, error) {
++func (e *Switch) writeAttempt(id int, buf []byte, admit func() bool, probe func(context.Context) bool, owner tcpip.PacketOwner) (bool, error) {
 +	e.connLock.Lock()
 +	conn, ok := e.conns[id]
 +	e.connLock.Unlock()
@@ -349,7 +430,9 @@ index 3b02fd7..8f5a9d3 100644
 +	}
 +	var n int
 +	var err error
-+	if paced {
++	if shaped && owner != nil {
++		n, err = pacer.WriteOwned(buf, owner, admit, probe)
++	} else if paced {
 +		n, err = pacer.WriteChecked(buf, admit, probe)
 +	} else {
 +		n, err = conn.Write(buf)
@@ -369,7 +452,7 @@ index 3b02fd7..8f5a9d3 100644
 +	return false, nil
  }
 
-@@ -259,4 +371,8 @@ loop:
+@@ -259,4 +374,8 @@ loop:
 
  func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
 +	if len(buf) < header.EthernetMinimumSize {
@@ -378,7 +461,7 @@ index 3b02fd7..8f5a9d3 100644
 +
  	if e.debug {
  		packet := gopacket.NewPacket(buf, layers.LayerTypeEthernet, gopacket.Default)
-@@ -265,8 +381,18 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
+@@ -265,8 +384,18 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
 
  	eth := header.Ethernet(buf)
 +	if eth.Type() == header.IPv6ProtocolNumber {
@@ -400,7 +483,7 @@ index 3b02fd7..8f5a9d3 100644
 +	e.learnSource(eth.SourceAddress(), id)
 
  	if eth.DestinationAddress() != e.gateway.LinkAddress() {
-@@ -280,11 +406,5 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
+@@ -280,11 +409,5 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
  	}
  	if eth.DestinationAddress() == e.gateway.LinkAddress() || eth.DestinationAddress() == header.EthernetBroadcastAddress {
 -		data := buffer.MakeWithData(buf)
@@ -413,7 +496,7 @@ index 3b02fd7..8f5a9d3 100644
 +		e.deliver(eth.Type(), buf)
  	}
 
-@@ -292,4 +412,122 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
+@@ -292,4 +415,122 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
  }
 
 +func (e *Switch) learnSource(source tcpip.LinkAddress, id int) {
@@ -540,15 +623,25 @@ diff --git a/pkg/types/configuration.go b/pkg/types/configuration.go
 index 8535a94..350e0d9 100644
 --- a/pkg/types/configuration.go
 +++ b/pkg/types/configuration.go
-@@ -2,9 +2,22 @@ package types
+@@ -2,9 +2,32 @@ package types
 
  import (
 +	"context"
  	"net"
 +	"net/netip"
  	"regexp"
++
++	"github.com/miekg/dns"
++	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
  )
 
++// ManagedDNS transfers both listeners to the caller before any readers start.
++type ManagedDNS struct {
++	UDP         *gonet.UDPConn
++	TCP         net.Listener
++	LocalAnswer func(*dns.Msg, dns.Question, bool) bool
++}
++
 +type IPv6Link struct {
 +	Gateway      netip.Prefix
 +	AllowTraffic func() bool
@@ -563,10 +656,11 @@ index 8535a94..350e0d9 100644
 +
  	// Print packets on stderr
  	Debug bool
-@@ -26,4 +39,6 @@ type Configuration struct {
+@@ -26,4 +49,7 @@ type Configuration struct {
  	GatewayMacAddress string
 
-+	IPv6Link *IPv6Link `json:"-"`
++	IPv6Link   *IPv6Link   `json:"-"`
++	ManagedDNS *ManagedDNS `json:"-"`
 +
  	// Built-in DNS records that will be served by the DNS server embedded in the gateway
  	DNS []Zone
@@ -601,7 +695,10 @@ index 6c4155e..a2d5676 100644
 +func dnsServer(ctx context.Context, configuration *types.Configuration, s *stack.Stack, resolver dns.Resolver) (http.Handler, error) {
  	udpConn, err := gonet.DialUDP(s, &tcpip.FullAddress{
  		NIC:  1,
-@@ -78,5 +79,9 @@ func dnsServer(configuration *types.Configuration, s *stack.Stack) (http.Handler
+@@ -76,10 +77,22 @@
+ 	if err != nil {
++		_ = udpConn.Close()
+ 		return nil, err
  	}
 
 -	server, err := dns.New(udpConn, tcpLn, configuration.DNS)
@@ -611,7 +708,17 @@ index 6c4155e..a2d5676 100644
 +	}
 +	server, err := dns.NewWithResolver(ctx, udpConn, tcpLn, configuration.DNS, resolver, allowAAAA)
  	if err != nil {
++		_ = udpConn.Close()
++		_ = tcpLn.Close()
  		return nil, err
+ 	}
++	if managed := configuration.ManagedDNS; managed != nil {
++		managed.UDP, managed.TCP = udpConn, tcpLn
++		managed.LocalAnswer = server.LocalAnswer
++		return http.MaxBytesHandler(server.Mux(), 64<<10), nil
++	}
+
+ 	go func() {
 diff --git a/pkg/virtualnetwork/virtualnetwork.go b/pkg/virtualnetwork/virtualnetwork.go
 index 5d35445..efdb9a3 100644
 --- a/pkg/virtualnetwork/virtualnetwork.go
@@ -667,7 +774,7 @@ index 5d35445..efdb9a3 100644
 +	}
  	tapEndpoint.Connect(networkSwitch)
  	networkSwitch.Connect(tapEndpoint)
-@@ -68,10 +92,10 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
+@@ -68,10 +92,11 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
  	}
 
 -	stack, err := createStack(configuration, endpoint)
@@ -679,8 +786,9 @@ index 5d35445..efdb9a3 100644
 -	mux, err := addServices(configuration, stack, ipPool)
 +	mux, err := addServices(ctx, configuration, stack, ipPool, resolver)
  	if err != nil {
++		stack.Close()
  		return nil, errors.Wrap(err, "cannot add network services")
-@@ -101,6 +125,36 @@ func (n *VirtualNetwork) BytesReceived() uint64 {
+@@ -101,6 +126,36 @@ func (n *VirtualNetwork) BytesReceived() uint64 {
  }
 
 -func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint) (*stack.Stack, error) {
@@ -719,7 +827,7 @@ index 5d35445..efdb9a3 100644
 +	options := stack.Options{
  		NetworkProtocols: []stack.NetworkProtocolFactory{
  			ipv4.NewProtocol,
-@@ -112,5 +166,10 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
+@@ -112,5 +167,10 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
  			icmp.NewProtocol4,
  		},
 -	})
@@ -731,14 +839,14 @@ index 5d35445..efdb9a3 100644
 +	s := stack.New(options)
 
  	if err := s.CreateNIC(1, endpoint); err != nil {
-@@ -137,5 +196,5 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
+@@ -137,5 +197,5 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
  		return nil, errors.Wrap(err, "cannot parse subnet")
  	}
 -	s.SetRouteTable([]tcpip.Route{
 +	routes := []tcpip.Route{
  		{
  			Destination: subnet,
-@@ -143,5 +202,16 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
+@@ -143,5 +203,16 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
  			NIC:         1,
  		},
 -	})
@@ -757,3 +865,36 @@ index 5d35445..efdb9a3 100644
 
  	return s, nil
 
+diff --git a/pkg/services/forwarder/udp_proxy.go b/pkg/services/forwarder/udp_proxy.go
+--- a/pkg/services/forwarder/udp_proxy.go
++++ b/pkg/services/forwarder/udp_proxy.go
+@@ -91,10 +91,7 @@
+ 			return
+ 		}
+-		for i := 0; i != read; {
+-			written, err := proxy.listener.WriteTo(readBuf[i:read], clientAddr)
+-			if err != nil {
+-				return
+-			}
+-			i += written
++		// A zero-length UDP payload still represents one datagram.
++		if _, err := proxy.listener.WriteTo(readBuf[:read], clientAddr); err != nil {
++			return
+ 		}
+ 	}
+@@ -130,12 +127,7 @@
+ 		}
+ 		proxy.connTrackLock.Unlock()
+-		for i := 0; i != read; {
+-			_ = proxyConn.SetReadDeadline(time.Now().Add(UDPConnTrackTimeout))
+-			written, err := proxyConn.Write(readBuf[i:read])
+-			if err != nil {
+-				log.Errorf("Can't proxy a datagram to udp: %s\n", err)
+-				break
+-			}
+-			i += written
++		_ = proxyConn.SetReadDeadline(time.Now().Add(UDPConnTrackTimeout))
++		if _, err := proxyConn.Write(readBuf[:read]); err != nil {
++			log.Errorf("Can't proxy a datagram to udp: %s\n", err)
+ 		}
+ 	}

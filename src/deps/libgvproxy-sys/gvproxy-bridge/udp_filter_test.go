@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -45,9 +46,10 @@ const (
 // guestTap is the test's end of the virtual link: write frames to inject
 // guest traffic, read frames the gateway sends back.
 type guestTap struct {
-	conn   net.Conn
-	frames chan []byte
-	policy *outboundPolicyController
+	conn     net.Conn
+	frames   chan []byte
+	services http.Handler
+	policy   *outboundPolicyController
 }
 
 // startNetwork builds the same virtual network gvproxy_create builds
@@ -76,6 +78,8 @@ func startNetworkWith(t *testing.T, cfg GvproxyConfig) *guestTap {
 // the host resolver, socket dialer, and selected transport. DNS defaults to
 // refusing; unscripted sockets may reach only literal loopback addresses.
 type networkSeams struct {
+	beforeAttach  func(context.Context, *outboundPolicyController)
+	wrapGuestLink func(net.Conn) net.Conn
 	ca            *BoxCA
 	secretMatcher *SecretHostMatcher
 	resolve       resolveFunc
@@ -111,6 +115,9 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 	}
 
 	tapConfig := buildTapConfig(cfg, types.QemuProtocol)
+	if seams.beforeAttach != nil {
+		tapConfig.ManagedDNS = new(types.ManagedDNS)
+	}
 	// Route the unlisted TEST-NET destination to a test-owned loopback
 	// listener. The forwarders dial the NAT-translated address; the allowlist
 	// still sees 198.51.100.9.
@@ -128,10 +135,20 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 
 	guestSide, stackSide := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if seams.beforeAttach != nil {
+		seams.beforeAttach(ctx, policy)
+	}
 	accepted := make(chan struct{})
+	link := stackSide
+	if seams.wrapGuestLink == nil {
+		link = wrapConn(stackSide, 4, cfg.RateLimit)
+	} else {
+		link = seams.wrapGuestLink(stackSide)
+	}
 	go func() {
 		defer close(accepted)
-		_ = vn.AcceptQemu(ctx, wrapConn(stackSide, 4, cfg.RateLimit))
+		_ = vn.AcceptQemu(ctx, link)
 	}()
 	nic := policy.nic
 	t.Cleanup(func() {
@@ -149,7 +166,7 @@ func startNetworkWithSeams(t *testing.T, cfg GvproxyConfig, seams networkSeams) 
 		policy.stack.Wait()
 	})
 
-	tap := &guestTap{conn: guestSide, frames: make(chan []byte, 64), policy: policy}
+	tap := &guestTap{conn: guestSide, frames: make(chan []byte, 64), policy: policy, services: vn.ServicesMux()}
 	// Drain the gateway→guest direction: the switch writes ARP requests and
 	// replies synchronously over net.Pipe and would block without a reader.
 	go tap.readLoop()
@@ -218,6 +235,7 @@ func (g *guestTap) answerARP(frame []byte) bool {
 	var size [4]byte
 	binary.BigEndian.PutUint32(size[:], uint32(len(reply)))
 	_ = g.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	defer g.conn.SetWriteDeadline(time.Time{})
 	_, _ = g.conn.Write(append(size[:], reply...))
 	return true
 }
@@ -241,6 +259,8 @@ func (g *guestTap) send(t *testing.T, frame []byte) {
 	if err := g.conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatalf("SetWriteDeadline: %v", err)
 	}
+	// A later guest stack write uses the same framed connection.
+	defer g.conn.SetWriteDeadline(time.Time{})
 	if _, err := g.conn.Write(append(size[:], frame...)); err != nil {
 		t.Fatalf("write frame: %v", err)
 	}
@@ -296,6 +316,10 @@ func ipv4Frame(t *testing.T, src, dst tcpip.Address, proto tcpip.TransportProtoc
 }
 
 func udpFrame(t *testing.T, dstIP string, dstPort uint16, payload []byte) []byte {
+	return udpFrameFrom(t, dstIP, guestSrcPort, dstPort, payload)
+}
+
+func udpFrameFrom(t *testing.T, dstIP string, srcPort, dstPort uint16, payload []byte) []byte {
 	t.Helper()
 	cfg := testGvproxyConfig()
 	src, dst := addr(t, cfg.GuestIP), addr(t, dstIP)
@@ -303,7 +327,7 @@ func udpFrame(t *testing.T, dstIP string, dstPort uint16, payload []byte) []byte
 	length := header.UDPMinimumSize + len(payload)
 	segment := header.UDP(make([]byte, length))
 	segment.Encode(&header.UDPFields{
-		SrcPort: guestSrcPort,
+		SrcPort: srcPort,
 		DstPort: dstPort,
 		Length:  uint16(length),
 	})

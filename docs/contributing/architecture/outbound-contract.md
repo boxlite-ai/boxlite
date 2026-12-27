@@ -90,8 +90,9 @@ Retries check candidates individually and share one bounded setup deadline; canc
 
 Transport failure does not select a different route implicitly.
 
-The local host alias keeps its existing direct NAT behavior.
-A future remote transport must reject that alias unless it defines an explicit safe mapping; translated loopback is not the proxy server's equivalent destination.
+An unbound Box keeps the local host alias and its direct NAT mapping.
+A bound Box rejects TCP and UDP to that alias before forwarding.
+Loopback on a remote proxy would reach a different host.
 
 ### TCP transport implementation
 
@@ -186,6 +187,118 @@ saved policy remains unchanged.
 An unavailable IPv6 route can leave an IPv4-only Guest usable. The host
 probe alone cannot authorize policy placement. Check the Runner's advertised
 capabilities and the Guest link separately.
+
+## Managed proxy routes
+
+The host can start a proxy-capable bridge with a separate private route.
+Install DNS handlers and packet ownership checks before attaching the guest.
+An unbound bridge uses the ordinary policy and direct transport.
+
+A proxy change uses the host control socket's outbound PUT.
+It includes the boot identity, previous proxy attempt, fresh attempt and explicit route.
+An omitted route is invalid. A null route stages an unbind.
+
+The bridge cancels unfinished lookups and dials when the route changes.
+An upstream tunnel alone does not establish a guest TCP stream.
+The bridge checks the route after the guest handshake and closes both endpoints if the old route has retired.
+
+Established TCP streams keep their original transport. A new flow uses the replacement.
+An application can retry an interrupted connection, but the bridge never retries directly after a proxy failure.
+
+Each upstream dial needs fresh permission, even through a callback retained by an established stream.
+If a managed interface change fails, the bridge blocks input and forwarding until recovery succeeds.
+This also applies when both the requested and previous policies enabled networking.
+
+### Destinations and authentication
+
+Check the business address and port against the active rules before opening a tunnel.
+Only a confirmed dual-stack link can forward native IPv6 destinations.
+Validate the Runner's actual socket against the selected proxy or relay address.
+
+Resolve proxy hostnames separately on each new connection.
+Filter every result and dial a permitted public literal while retaining the registered TLS name.
+The [address examples](../../../tests/fixtures/outbound/proxy-contract-v1.json) cover special ranges and protected networks.
+
+Use HTTPS when sending credentials.
+HTTP CONNECT and SOCKS5 username/password authentication expose recoverable credentials on the connection from the host to the proxy.
+The host returns only route identity, policy, gate state and bounded diagnostics in its receipt.
+
+### DNS and UDP
+
+The tap service binds the gateway's UDP and TCP port 53 sockets once.
+On managed launches it hands both sockets to the bridge before starting any readers.
+The tap service owns the local zone table and serves its add and list endpoints in both modes.
+
+```mermaid
+flowchart LR
+    Tap[Tap DNS service] -->|Bind once| Sockets[UDP and TCP port 53]
+    Sockets -->|Ordinary launch| Ordinary[Tap readers]
+    Sockets -->|Managed launch| Managed[Bridge readers]
+    Ordinary --> Matcher[Tap zone matcher]
+    Managed --> Matcher
+    Matcher -->|Read| Zones[Tap zone table]
+    Control[Tap add and list handlers] -->|Update or read| Zones
+```
+
+The first matching local zone handles A and AAAA queries for the zone itself and its descendants.
+The root zone matches every name.
+An IPv4 record or default address yields an empty successful AAAA answer, while a missing name without a default yields NXDOMAIN.
+
+Direct IPv4 and IPv6 queries each hold a slot in the instance's lookup limit.
+One answer can reach the caller while the other query is still stopping.
+Retirement waits for both workers to return and discards canceled answers.
+
+Each DNS message keeps its route through the reply write, including local answers and temporary failures during a switch.
+Retirement cancels unfinished lookups and waits for admitted writes before transferring the shared socket to the next route.
+
+For example, a direct lookup can return IPv4 while its IPv6 worker is stopping.
+
+```mermaid
+sequenceDiagram
+    participant Caller as Direct lookup
+    participant A as IPv4 worker
+    participant B as IPv6 worker
+    participant Route as Route controller
+    Caller->>A: Start with one slot
+    Caller->>B: Start with one slot
+    A-->>Caller: Release slot and return address
+    Caller->>B: Cancel at family deadline
+    Note over Caller,B: Caller returns IPv4 while IPv6 still holds its slot
+    Route->>Route: Stop admitting old work and cancel unfinished lookups
+    alt Workers and writers drain in time
+        B-->>Route: Discard late result, release slot and leave old route
+        Route->>Route: Finish other checks, transfer UDP ownership and confirm
+    else Drain fails
+        Route->>Route: Keep old owner and block traffic
+    end
+```
+
+For external names, an unbound Cloud Box uses the Runner’s configured resolver.
+Bound external DNS uses DNS over HTTPS through the selected proxy.
+Failure never falls back to a direct query.
+
+Omit `outbound_udp` for an unbound launch to keep UDP direct.
+An explicit mode requires a proxy binding.
+A bound bridge blocks external UDP by default.
+
+Explicit proxy UDP uses SOCKS5 UDP ASSOCIATE or CONNECT-UDP.
+A matching host release opens the relay after persistence.
+
+Managed traffic shares the ordinary UDP forwarder and its 90-second idle timeout.
+The relay marks replies with their original route before fragmentation.
+The guest writer rejects sealed routes even when a queued datagram has the same addresses and ports as the new route.
+
+Direct access after unbind also requires explicit confirmation.
+A matching `settle_unbind` clears only the unbind requirement.
+If boot recovery is still active, traffic stays blocked until a matching `release`.
+
+A stale release cannot open a successor's gate.
+The bridge discards queued old replies, including fragments, up to the guest socket write.
+The guest may read a frame already handed to the socket before the switch.
+
+The Go build, tests and vet share the same pinned packet ownership patches.
+Run `make test:unit:gvproxy` after changing either dependency.
+Check that both IP families preserve ownership through fragmentation and that queued frames cannot cross a switch.
 
 ## Configuration boundary
 
@@ -315,6 +428,10 @@ closed until a successful enable.
 
 An older Runtime can retry a failed NIC change without sending `deny_net` only when both the previous and attempted policies omitted it.
 If either supplied a list, even `[]`, the bridge requires an explicit list on retry.
+
+An unbound managed Box follows the same retry rule after an ordinary NIC failure.
+A cancelled application, failed drain or failed proxy change cannot grant this retry.
+An ordinary PUT cannot bypass an active binding, a pending unbind or a closed recovery gate.
 
 ## Backend migration
 
