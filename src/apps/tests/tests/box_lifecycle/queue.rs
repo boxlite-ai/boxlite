@@ -20,12 +20,12 @@ pub(super) async fn intercept_writes(
     listener: TcpListener,
     forward_write: impl AsyncFnMut(Value) -> Test<bool>,
 ) -> Test {
-    intercept_commands(listener, |_| {}, forward_write).await
+    intercept_commands(listener, async |_| Ok(()), forward_write).await
 }
 
-async fn intercept_commands(
+pub(super) async fn intercept_commands(
     listener: TcpListener,
-    mut observe: impl FnMut(&[Vec<u8>]),
+    mut observe: impl AsyncFnMut(&[Vec<u8>]) -> Test,
     mut forward_write: impl AsyncFnMut(Value) -> Test<bool>,
 ) -> Test {
     let url = url::Url::parse(&std::env::var("CP_VALKEY_URL")?)?;
@@ -41,7 +41,7 @@ async fn intercept_commands(
             loop {
                 let frame = redis::parse_redis_value_async(&mut decoder, &mut requests).await?;
                 let args: Vec<Vec<u8>> = redis::from_redis_value(&frame)?;
-                observe(&args);
+                observe(&args).await?;
                 for arg in args.iter().filter(|v| v.starts_with(b"{")) {
                     let Ok(op) = serde_json::from_slice::<Value>(arg) else {
                         continue;
@@ -487,7 +487,7 @@ async fn two_api_pods_share_one_queue_grant_and_only_the_waiter_dispatches() -> 
     let watched = record.clone();
     let task = tokio::spawn(intercept_commands(
         listener,
-        move |cmd| {
+        async move |cmd: &[Vec<u8>]| {
             if cmd.len() == 3
                 && cmd[0] == b"HGET"
                 && cmd[1] == watched.as_bytes()
@@ -495,6 +495,7 @@ async fn two_api_pods_share_one_queue_grant_and_only_the_waiter_dispatches() -> 
             {
                 let _ = reads.send(());
             }
+            Ok(())
         },
         async |_| Ok(true),
     ));

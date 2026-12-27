@@ -4,6 +4,8 @@ mod authorization;
 mod cleanup;
 #[path = "commerce/observation.rs"]
 mod observation;
+#[path = "commerce/queue_repair.rs"]
+mod queue_repair;
 #[path = "commerce/recovery.rs"]
 mod recovery;
 #[path = "commerce/settlement.rs"]

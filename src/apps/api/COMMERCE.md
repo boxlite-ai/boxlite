@@ -118,6 +118,40 @@ still consumes the grant, so a competing Create gets 429.
 This repair requires a surviving operation check index. Loss of the entire
 cache requires fencing dispatch and reconciling Runner state before admission.
 
+### Concurrent queue repair
+
+Two APIs can rebuild the same missing queue count. The pending index, its
+count, the operation records and queue membership are read separately.
+A dequeue between reads can make valid records disagree.
+
+```mermaid
+sequenceDiagram
+    participant A as API A
+    participant V as Redis or Valkey
+    participant B as API B
+    A->>V: Read two pending requests at revision 4
+    opt A peer finishes the repair
+        B->>V: Dequeue and settle one Create
+    end
+    A->>V: Check membership of both requests
+    V-->>A: One waiter remains
+    A->>V: Read the allocation round and revision together
+    alt A peer advanced the round or revision
+        V-->>A: Revision 7
+        A->>V: Retry admission against the current grant and deadline
+    else No evidence of progress
+        A->>A: Keep reservations and reject admission
+    end
+```
+
+Only a mismatch during repair triggers the extra read. The read cannot
+grant a Box or extend the retry budget.
+
+With two free grants, the
+[concurrent waiters](../tests/tests/box_lifecycle/commerce/queue_repair.rs)
+each get one Box. If records are missing and neither the round nor the
+revision advances, the API still returns `503 commerce_unavailable`.
+
 ## Usage and recovery
 
 The [creation writer](src/backend/lifecycle/writer.rs) opens a period for
