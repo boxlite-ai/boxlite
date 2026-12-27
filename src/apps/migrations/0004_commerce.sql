@@ -7,11 +7,11 @@ ALTER TABLE box_lifecycle
     ADD COLUMN spec_mem_mib bigint,
     ADD COLUMN spec_disk_bytes bigint,
     ADD COLUMN usage_closed_ms bigint,
-    -- A failed Delete hides the live state until cleanup confirms destruction.
-    ADD COLUMN usage_before_delete text,
-    ADD CONSTRAINT usage_delete_pending CHECK (usage_before_delete IS NULL OR
-        (state='PENDING_VERIFY' AND delete_requested AND usage_start_ms IS NOT NULL
-         AND usage_before_delete IN ('STARTED','STOPPED'))),
+    -- Keep the open allocation while Runner verifies a failed change.
+    ADD COLUMN usage_before_verify text,
+    ADD CONSTRAINT usage_pending_verify CHECK (usage_before_verify IS NULL OR
+        (state='PENDING_VERIFY' AND usage_start_ms IS NOT NULL
+         AND usage_before_verify IN ('STARTED','STOPPED'))),
     ADD CONSTRAINT usage_open_spec CHECK (usage_start_ms IS NULL OR
         (usage_start_ms > 0 AND usage_epoch > 0 AND spec_cpu_milli > 0 AND
          spec_mem_mib > 0 AND spec_disk_bytes > 0 AND instance_id <> '') IS TRUE);

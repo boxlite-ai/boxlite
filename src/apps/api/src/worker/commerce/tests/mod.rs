@@ -7,6 +7,7 @@ use uuid::Uuid;
 mod bench;
 mod http;
 mod lifecycle;
+mod observation;
 #[path = "../../../../../crates/clients/http/tests/support/mod.rs"]
 mod recorder;
 

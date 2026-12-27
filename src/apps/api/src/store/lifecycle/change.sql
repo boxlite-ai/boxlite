@@ -2,8 +2,7 @@
 -- intent and owner checks fence duplicate results and stale execution epochs.
 WITH current_box AS MATERIALIZED (
     SELECT b.org_id,b.box_id,b.region_id,b.instance_id,b.usage_epoch,b.usage_start_ms,
-           -- A cleanup closes the original allocation, including compute if it was running.
-           CASE WHEN b.delete_requested THEN b.usage_before_delete ELSE b.state END AS state,
+           coalesce(b.usage_before_verify,b.state) AS state,
            b.spec_cpu_milli,b.spec_mem_mib,b.spec_disk_bytes,
            i.operation_id,i.target_version,i.desired_state='DESTROYED' AS deleting,
            CASE WHEN $10=i.desired_state THEN greatest(b.usage_start_ms,
@@ -16,13 +15,13 @@ WITH current_box AS MATERIALIZED (
       AND b.operation_id=$15 AND b.region_id=$16 AND b.delete_requested=$17
       AND b.usage_start_ms IS NOT NULL
       AND ((NOT $17 AND b.state IN ('STARTED','STOPPED'))
-        OR ($17 AND b.state='PENDING_VERIFY' AND b.usage_before_delete IS NOT NULL
+        OR ($17 AND b.state='PENDING_VERIFY' AND b.usage_before_verify IS NOT NULL
             AND i.desired_state='DESTROYED'))
     FOR NO KEY UPDATE OF b
 ), changed AS (
     UPDATE box_lifecycle b SET box_version=c.target_version,state=$10,run_epoch=$11,
         delete_requested=c.deleting,updated_at=clock_timestamp(),
-        usage_before_delete=CASE WHEN c.deleting AND c.end_ms IS NULL THEN c.state END,
+        usage_before_verify=CASE WHEN $10='PENDING_VERIFY' THEN c.state END,
         image_digest=coalesce(nullif($14,''),b.image_digest),
         usage_start_ms=CASE WHEN c.end_ms IS NULL THEN b.usage_start_ms
                             WHEN $10 <> 'DESTROYED' THEN c.end_ms END,

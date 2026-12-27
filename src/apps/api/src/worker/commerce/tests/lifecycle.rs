@@ -9,7 +9,11 @@ use crate::{
 use cp_contracts::dispatch::{ExecutionOutcome, ExecutionResult};
 use std::time::Instant;
 
-async fn transition_at(f: &Fixture, action: Action, id: i64) -> Test<(Operation, ExecutionResult)> {
+pub(super) async fn transition_at(
+    f: &Fixture,
+    action: Action,
+    id: i64,
+) -> Test<(Operation, ExecutionResult)> {
     let box_id = format!("{id:012x}");
     let (org, runner, epoch, version, instance): (String, String, i64, i64, String) =
         sqlx::query_as(
@@ -167,11 +171,9 @@ async fn cleanup(id: i64, region: &str, cpu: i64, mem: i64) -> Test {
     f.finish().await
 }
 
-async fn overlap(action: Action, id: i64, region: &str, state: &str) -> Test {
-    let f = Fixture::start().await?;
-    let lifecycle = LifecycleStore::new(f.db.clone(), region.into(), 8)?;
-    f.boxes(id..=id, 86_500_000).await?;
-    let (op, result) = transition_at(&f, action, id).await?;
+pub(super) async fn daily_in_progress(
+    f: &Fixture,
+) -> Test<tokio::task::JoinHandle<Result<i64, sqlx::Error>>> {
     // Stretch the daily write only. Check pg_stat_activity to prove the
     // UPDATE actually owns this row before admitting the concurrent change.
     sqlx::raw_sql(
@@ -198,6 +200,15 @@ async fn overlap(action: Action, id: i64, region: &str, state: &str) -> Test {
         Test::Ok(())
     })
     .await??;
+    Ok(roll)
+}
+
+async fn overlap(action: Action, id: i64, region: &str, state: &str) -> Test {
+    let f = Fixture::start().await?;
+    let lifecycle = LifecycleStore::new(f.db.clone(), region.into(), 8)?;
+    f.boxes(id..=id, 86_500_000).await?;
+    let (op, result) = transition_at(&f, action, id).await?;
+    let roll = daily_in_progress(&f).await?;
     lifecycle.intend(&op).await?;
     let at = Instant::now();
     let committed = lifecycle.commit_change(&op, &result).await;

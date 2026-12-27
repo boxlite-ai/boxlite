@@ -130,12 +130,29 @@ closes it in the same statement that stores the new state and result.
 | Start | Retained disk | Full specification, next run epoch |
 | Delete | Last live allocation | None |
 | Daily rollover | Current allocation after 24 hours | Same allocation and epoch |
+| Verified guest exit | Running CPU, memory and disk | Retained disk |
+
+### Guest exits and failed state changes
+
+The [observation writer](src/store/lifecycle/observe.sql) uses the same
+[Outbox insert](src/store/usage/close.sql) as Start, Stop and Delete.
+
+1. A failed change keeps the open allocation in `usage_before_verify` while
+   the Box is in `PENDING_VERIFY`. Replaying that request returns its failure.
+2. After [verification](README.md#recover-a-guest-exit-or-a-failed-start-or-stop),
+   one statement records the state and cuts the period only if the allocation
+   changed. The primary's clock sets the boundary at verification.
+3. A changed version or a newer daily boundary prevents the write. If the
+   Outbox insert fails, the state stays unchanged and the check can retry.
+
+A stopped Box retains its disk and grant. A failed launch that leaves it
+stopped keeps the disk period's start and epoch, even if the run number advanced.
 
 ### Delete recovery
 
 When [Delete fails](README.md#recover-a-failed-forced-delete), the API
 keeps the original failure for replay. It saves the open allocation's
-state in `usage_before_delete` as the Box enters `PENDING_VERIFY`.
+state in `usage_before_verify` as the Box enters `PENDING_VERIFY`.
 
 ```mermaid
 sequenceDiagram
