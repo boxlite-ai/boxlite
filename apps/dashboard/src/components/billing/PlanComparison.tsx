@@ -1,8 +1,20 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 
-import { Fragment, type CSSProperties, type ReactNode } from 'react'
+import { Fragment, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import type { OrganizationPlan, Plan, PlanTrialEligibility } from '@/billing-api'
 import { AsciiButton } from '@/components/ascii'
+import { Button } from '@/components/ui/button'
+import {
+  Building2,
+  Check,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Layers,
+  Users,
+  Wallet,
+} from '@/components/ui/icon'
 import { planCardCta } from '@/components/billing/planChange'
 import { isLegacyStarter, PLAN_BENEFITS, PLAN_PRESENTATION, planTierIndex } from '@/components/billing/planBenefits'
 import { BOXLITE_CONTACT_URL, BOXLITE_SUBSCRIPTION_DOCS_URL } from '@/constants/ExternalLinks'
@@ -19,8 +31,100 @@ const currency = (cents: number) =>
     minimumFractionDigits: 0,
     maximumFractionDigits: 2,
   }).format(cents / 100)
-const CELL = 'border-b border-border px-3 py-2.5 text-left align-top font-normal'
-const LABEL = `${CELL} sticky left-0 z-10 bg-background text-muted-foreground`
+const CELL = 'border-b border-border px-3 py-2.5 text-left align-middle'
+const LABEL = `${CELL} sticky left-0 z-10 bg-background font-normal text-muted-foreground`
+const PLAN_ICONS = [Wallet, Layers, Users]
+
+function PlanNavigation({ count, current }: { count: number; current: number }) {
+  const corner = useRef<HTMLTableCellElement>(null)
+  const [range, setRange] = useState({ first: 1, last: count, width: 0 })
+
+  useLayoutEffect(() => {
+    const region = corner.current?.closest<HTMLElement>('.plan-comparison-scroll')
+    const column = corner.current?.nextElementSibling
+    if (!region || !column) return
+
+    const measure = () => {
+      const width = column.getBoundingClientRect().width
+      if (!width) return
+      const hidden = Math.round((region.scrollWidth - region.clientWidth) / width)
+      const offset = Math.max(0, Math.min(hidden, Math.round(region.scrollLeft / width)))
+      const first = offset + 1
+      const last = count - hidden + offset
+      setRange((prev) =>
+        prev.first === first && prev.last === last && prev.width === width ? prev : { first, last, width },
+      )
+    }
+
+    // PlansSection waits for owner data. Reveal the current plan only if it starts offscreen.
+    const width = column.getBoundingClientRect().width
+    region.scrollLeft = Math.max(0, region.scrollWidth - region.clientWidth - (count - current - 1) * width)
+    measure()
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null
+    observer?.observe(region)
+    region.addEventListener('scroll', measure)
+    return () => {
+      observer?.disconnect()
+      region.removeEventListener('scroll', measure)
+    }
+  }, [count, current])
+
+  function step(direction: -1 | 1) {
+    const region = corner.current?.closest<HTMLElement>('.plan-comparison-scroll')
+    const first = range.first + direction
+    const last = range.last + direction
+    if (!region || first < 1 || last > count) return
+    region.scrollLeft = (first - 1) * range.width
+    setRange({ first, last, width: range.width })
+  }
+
+  return (
+    <th scope="col" ref={corner} className={`${LABEL} z-30`}>
+      {range.first === 1 && range.last === count ? (
+        <>
+          <div className="text-em font-semibold text-foreground">Compare plans</div>
+          <div className="mt-1 text-meta">Prices in USD</div>
+        </>
+      ) : (
+        <div className="flex flex-col items-center gap-2">
+          <span aria-live="polite" className="text-meta font-medium tabular-nums">
+            {range.first === range.last ? range.first : `${range.first}–${range.last}`} of {count}
+          </span>
+          <div className="flex gap-1">
+            <Button
+              variant="outline"
+              size="icon"
+              aria-label="Previous plan"
+              aria-disabled={range.first === 1}
+              onClick={() => step(-1)}
+            >
+              <ChevronLeft aria-hidden="true" />
+            </Button>
+            <Button
+              variant="outline"
+              size="icon"
+              aria-label="Next plan"
+              aria-disabled={range.last === count}
+              onClick={() => step(1)}
+            >
+              <ChevronRight aria-hidden="true" />
+            </Button>
+          </div>
+        </div>
+      )}
+    </th>
+  )
+}
+
+function FeatureGroup({ title, count }: { title: string; count: number }) {
+  return (
+    <tr>
+      <th colSpan={count} className="border-b border-border bg-muted px-3 py-2.5 text-left font-semibold">
+        <span className="sticky left-3 inline-block max-w-[calc(100cqw-24px)]">{title}</span>
+      </th>
+    </tr>
+  )
+}
 
 function UnspecifiedValue() {
   return (
@@ -45,7 +149,7 @@ function UsageFunding({ plan }: { plan: Plan }) {
 
 function ComparisonRow({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <tr>
+    <tr className="hover:bg-muted/40">
       <th scope="row" className={LABEL}>
         {label}
       </th>
@@ -81,20 +185,19 @@ export function PlanComparison({
   const currentPriceCents = plans.find((plan) => plan.id === currentId)?.priceMonthlyCents ?? null
   const columns = [...plans.filter((plan) => !isLegacyStarter(plan)), null, ...plans.filter(isLegacyStarter)]
   const columnCount = columns.length + 1
+  const currentColumn = columns.findIndex((plan) => plan && plan.id === currentId)
   const customHeader = (
-    <th key="custom" scope="col" className={`${CELL} bg-background`}>
-      <div className="flex flex-col items-start gap-3">
-        <div className="text-em font-medium">Custom</div>
-
-        <a
-          href={BOXLITE_CONTACT_URL}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex h-8 items-center justify-center rounded-control border border-border px-3 text-meta font-semibold hover:bg-control-hover"
-        >
+    <th key="custom" scope="col" className={`${CELL} bg-background font-normal`}>
+      <div className="plan-name">
+        <Building2 aria-hidden="true" />
+        Custom
+      </div>
+      <div className="plan-price text-em">By agreement</div>
+      <Button asChild variant="outline">
+        <a href={BOXLITE_CONTACT_URL} target="_blank" rel="noopener noreferrer" aria-label="Book a call about Custom">
           Book a call ↗
         </a>
-      </div>
+      </Button>
     </th>
   )
   const custom = (
@@ -139,15 +242,15 @@ export function PlanComparison({
         role="region"
         aria-label="Plan comparison"
         tabIndex={0}
-        className="plan-comparison-scroll border-y border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="plan-comparison-scroll border-t border-border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         <table
-          className="plan-comparison-table w-full table-fixed border-separate border-spacing-0 font-sans text-body"
-          style={{ '--plan-table-width': `${180 + (columnCount - 1) * 188}px` } as CSSProperties}
+          className="plan-comparison-table w-full table-fixed border-separate border-spacing-0 font-sans text-body tabular-nums"
+          style={{ '--plan-count': columns.length } as CSSProperties}
         >
           <caption className="sr-only">Compare plan prices, resource limits and benefits</caption>
           <colgroup>
-            <col className="w-[128px] sm:w-[180px]" />
+            <col className="w-[var(--feature-width)]" />
             {columns.map((plan) =>
               !plan ? (
                 <col key="custom" />
@@ -158,14 +261,14 @@ export function PlanComparison({
           </colgroup>
           <thead className="sticky top-0 z-20 bg-background">
             <tr>
-              <th scope="col" className={`${LABEL} z-30 align-bottom`}>
-                <span className="sr-only">Plan features</span>
-              </th>
+              <PlanNavigation count={columns.length} current={currentColumn} />
               {columns.map((plan) => {
                 if (!plan) return customHeader
                 const legacy = isLegacyStarter(plan)
                 const index = planTierIndex(plan.name)
                 const presentation = PLAN_PRESENTATION[index]
+                const name = legacy ? 'Starter (legacy)' : (presentation?.name ?? plan.name)
+                const Icon = legacy ? Clock : (PLAN_ICONS[index] ?? Layers)
                 const trialDuration = !legacy && durations.get(plan.name)
                 const priceMatches = legacy || !presentation || plan.priceMonthlyCents === presentation.priceCents
                 const cta =
@@ -176,74 +279,79 @@ export function PlanComparison({
                   <th
                     scope="col"
                     key={plan.id}
-                    className={`${CELL} ${plan.id === currentId ? 'bg-selection shadow-[inset_0_2px_hsl(var(--primary))]' : 'bg-background'}`}
+                    className={`${CELL} font-normal ${plan.id === currentId ? 'bg-selection shadow-[inset_0_3px_hsl(var(--primary))]' : 'bg-background'}`}
                   >
-                    <div className="flex flex-col items-start gap-3">
-                      <div className="flex w-full flex-wrap items-baseline justify-between gap-x-2 gap-y-1 text-em font-semibold [overflow-wrap:anywhere]">
-                        <span>{legacy ? 'Starter (legacy)' : (presentation?.name ?? plan.name)}</span>
-                        {index !== 0 && (
-                          <span className="font-mono text-body font-normal tabular-nums text-muted-foreground">
-                            {plan.priceMonthlyCents == null ? 'Custom' : `${currency(plan.priceMonthlyCents)}/mo`}
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex min-h-8 w-full items-center gap-1.5">
-                        {cta.kind === 'retired' ? null : !priceMatches && canManage && !cta.disabled ? (
+                    <div className="plan-name">
+                      <Icon aria-hidden="true" />
+                      <span>{name}</span>
+                    </div>
+                    <div className="plan-price text-em">
+                      {index === 0 ? (
+                        'Metered usage'
+                      ) : plan.priceMonthlyCents == null ? (
+                        'Custom'
+                      ) : (
+                        <>
+                          <span className="text-page font-semibold">{currency(plan.priceMonthlyCents)}</span>
+                          <span className="text-body text-muted-foreground">/mo</span>
+                        </>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {cta.kind === 'retired' ? null : !priceMatches && canManage && !cta.disabled ? (
+                        <Button asChild variant="outline" className="px-2">
                           <a
                             href={BOXLITE_CONTACT_URL}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex h-8 shrink-0 items-center justify-center rounded-control border border-border px-3 text-meta font-semibold hover:bg-control-hover"
+                            aria-label={`Contact us about ${name}`}
                           >
                             Contact us ↗
                           </a>
-                        ) : (
-                          <AsciiButton
-                            className={
-                              cta.kind === 'current'
-                                ? 'h-8 px-0 disabled:opacity-100 disabled:text-primary'
-                                : 'h-8 px-2'
-                            }
-                            variant={cta.disabled ? 'quiet' : 'secondary'}
-                            disabled={!canManage || cta.disabled}
-                            data-console-action="select_plan"
-                            onClick={() => navigate(generatePath(RoutePath.BILLING_PLAN_CHANGE, { planId: plan.id }))}
-                          >
-                            {canManage ? cta.label : 'Owner managed'}
-                          </AsciiButton>
-                        )}
-                        {trialDuration && (
-                          <span className="plan-trial-space">
-                            <span className="plan-trial-ribbon" title={`Free Trial ${trialDuration}`}>
-                              <span className="plan-trial-face">
-                                Free Trial <span>{trialDuration}</span>
-                              </span>
-                            </span>
-                          </span>
-                        )}
-                      </div>
-                      {canManage && plan.id === currentId && subscriptionAction}
+                        </Button>
+                      ) : (
+                        <AsciiButton
+                          aria-label={
+                            canManage && !cta.disabled
+                              ? `${cta.kind === 'upgrade' ? 'Upgrade' : 'Downgrade'} to ${name}`
+                              : undefined
+                          }
+                          className={
+                            cta.kind === 'current'
+                              ? 'px-0 disabled:opacity-100 disabled:text-primary'
+                              : 'px-2 disabled:opacity-100'
+                          }
+                          variant={
+                            !canManage || cta.disabled ? 'quiet' : cta.kind === 'upgrade' ? 'primary' : 'secondary'
+                          }
+                          disabled={!canManage || cta.disabled}
+                          data-console-action="select_plan"
+                          onClick={() => navigate(generatePath(RoutePath.BILLING_PLAN_CHANGE, { planId: plan.id }))}
+                        >
+                          {cta.kind === 'current' && <CheckCircle2 aria-hidden="true" />}
+                          {canManage ? cta.label : 'Owner managed'}
+                        </AsciiButton>
+                      )}
+                      {trialDuration && (
+                        <span className="plan-trial-ribbon">
+                          Free Trial <span>{trialDuration}</span>
+                        </span>
+                      )}
                     </div>
+                    {canManage && plan.id === currentId && subscriptionAction}
                   </th>
                 )
               })}
             </tr>
           </thead>
           <tbody>
-            <tr>
-              <th
-                colSpan={columnCount}
-                className="border-b border-border bg-muted/20 px-4 py-2.5 text-left font-medium"
-              >
-                <span className="sticky left-4">Billing & allowances</span>
-              </th>
-            </tr>
+            <FeatureGroup title="Billing & allowances" count={columnCount} />
             <ComparisonRow label="Usage funding">
               {columns.map((plan) =>
                 !plan ? (
                   custom
                 ) : (
-                  <td key={plan.id} className={`${CELL} text-balance tracking-tight`}>
+                  <td key={plan.id} className={`${CELL} text-balance`}>
                     <UsageFunding plan={plan} />
                   </td>
                 ),
@@ -254,7 +362,7 @@ export function PlanComparison({
                 if (!plan) return custom
                 const includedCents = plan.includedQuotaCents
                 return (
-                  <td key={plan.id} className={CELL}>
+                  <td key={plan.id} className={`${CELL} text-em font-semibold`}>
                     {includedCents === null ? (
                       'Unlimited'
                     ) : includedCents != null ? (
@@ -292,27 +400,22 @@ export function PlanComparison({
             </ComparisonRow>
             {PLAN_BENEFITS.map((group) => (
               <Fragment key={group.title}>
-                <tr>
-                  <th
-                    colSpan={columnCount}
-                    className="border-b border-border bg-muted/20 px-4 py-2.5 text-left font-medium"
-                  >
-                    <div className="sticky left-4 w-[calc(100vw-64px)] sm:w-auto sm:max-w-3xl">{group.title}</div>
-                  </th>
-                </tr>
+                <FeatureGroup title={group.title} count={columnCount} />
                 {group.rows.map((row) => (
                   <ComparisonRow key={row.label} label={row.label}>
-                    {columns.map((plan) =>
-                      !plan ? (
-                        custom
-                      ) : (
+                    {columns.map((plan) => {
+                      if (!plan) return custom
+                      const value =
+                        isLegacyStarter(plan) && row.legacy ? row.legacy : row.values[planTierIndex(plan.name)]
+                      return (
                         <td key={plan.id} className={CELL}>
-                          {(isLegacyStarter(plan) && row.legacy
-                            ? row.legacy
-                            : row.values[planTierIndex(plan.name)]) ?? <UnspecifiedValue />}
+                          {value === 'Included' && (
+                            <Check aria-hidden="true" className="mr-1.5 inline size-4 text-primary" />
+                          )}
+                          {value ?? <UnspecifiedValue />}
                         </td>
-                      ),
-                    )}
+                      )
+                    })}
                   </ComparisonRow>
                 ))}
               </Fragment>
@@ -321,8 +424,8 @@ export function PlanComparison({
         </table>
       </div>
       <p className="mt-4 text-body text-muted-foreground">
-        Monthly fees and included usage come from the current plan catalog. The effective cost assumes the full
-        allowance is used; unused allowance expires. Additional usage is charged at PAYG rates.
+        Usage per dollar assumes you use the full allowance. Unused allowance expires. Extra usage is charged at
+        pay-as-you-go rates.
       </p>
       <a
         href={BOXLITE_SUBSCRIPTION_DOCS_URL}

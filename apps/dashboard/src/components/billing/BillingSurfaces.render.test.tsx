@@ -3,6 +3,7 @@
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, useLocation } from 'react-router-dom'
+import { within } from '@testing-library/dom'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { type OrganizationPlan, type OrganizationWallet, type Plan } from '@/billing-api'
 import { CycleOverview } from './CycleOverview'
@@ -74,6 +75,24 @@ function RouteProbe() {
 }
 
 describe('billing surface contracts', () => {
+  it('distinguishes the destinations of repeated upgrade actions by accessible name', () => {
+    const host = render(
+      <MemoryRouter>
+        <PlanComparison
+          plans={[
+            { ...catalog[0], priceMonthlyCents: 0 },
+            { ...catalog[1], priceMonthlyCents: 1000 },
+            { ...catalog[2], priceMonthlyCents: 10000 },
+          ]}
+        />
+      </MemoryRouter>,
+    )
+    const view = within(host)
+    expect(view.getByRole('button', { name: 'Upgrade to Starter' }).textContent).toContain('Upgrade')
+    expect(view.getByRole('button', { name: 'Upgrade to Team' }).textContent).toContain('Upgrade')
+    expect(view.getByRole('link', { name: 'Book a call about Custom' }).textContent).toContain('Book a call')
+  })
+
   it('uses catalog money for the subscription value comparison', () => {
     const host = render(
       <MemoryRouter>
@@ -248,6 +267,7 @@ describe('billing surface contracts', () => {
     )
     expect(host.querySelector('thead')?.textContent).toContain('Starter$149')
     expect(host.querySelectorAll('thead a[href="https://boxlite.ai/contact"]')).toHaveLength(3)
+    expect(within(host).getByRole('link', { name: 'Contact us about Team' }).textContent).toContain('Contact us')
     expect([...host.querySelectorAll('thead button')].every((button) => button.disabled)).toBe(true)
     expect(host.querySelector('output')?.textContent).toBe('/')
   })
