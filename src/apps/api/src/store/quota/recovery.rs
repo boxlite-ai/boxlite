@@ -51,9 +51,38 @@ impl Evidence {
         }
     }
 
-    // Bound each pipeline while the slice is closed to new holds. The final
-    // revision check also covers changes between these non-atomic reads.
     async fn verify_pending(
+        &mut self,
+        cache: &Cache,
+        org: &str,
+        slice: &str,
+        entries: Fields,
+        witness: Option<i64>,
+    ) -> ResultOf<()> {
+        let count = witness
+            .unwrap_or_default()
+            .checked_neg()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(unavailable)?;
+        if entries.len() > count {
+            return Err(unavailable());
+        }
+        if entries.len() < count {
+            tracing::warn!(%slice, "rebuilding missing receipts from operation checks");
+            self.recover_pending(cache, org, slice).await?;
+            if self.recovered.len() < count
+                || entries
+                    .iter()
+                    .any(|(id, b)| self.recovered.get(id) != Some(b))
+            {
+                return Err(unavailable());
+            }
+        }
+        self.verify_operations(cache, org, slice, entries).await
+    }
+
+    // Bound each pipeline while the slice is closed to new holds.
+    async fn verify_operations(
         &mut self,
         cache: &Cache,
         org: &str,
@@ -206,26 +235,18 @@ impl Quota {
             let key = &keys[i];
             let slice = BUCKETS[i];
             let proof = &mut evidence[i];
-            let count = witness
-                .unwrap_or_default()
-                .checked_neg()
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or_else(unavailable)?;
-            if entries.len() > count {
-                return Err(unavailable());
-            }
-            if entries.len() < count {
-                tracing::warn!(%slice, "rebuilding missing receipts from operation checks");
-                proof.recover_pending(&self.cache, org, slice).await?;
-                if proof.recovered.len() < count
-                    || entries
-                        .iter()
-                        .any(|(id, b)| proof.recovered.get(id) != Some(b))
+            let revision = slots[i].revision;
+            if let Err(error) = proof
+                .verify_pending(&self.cache, org, slice, entries, witness)
+                .await
+            {
+                // A peer can finish repair and dequeue between the index,
+                // operation and queue reads, before the final swap checks them.
+                if error.code == unavailable().code
+                    && self.repair_advanced(key, round, revision).await?
                 {
-                    return Err(unavailable());
+                    return Ok(false);
                 }
-            }
-            if let Err(error) = proof.verify_pending(&self.cache, org, slice, entries).await {
                 tracing::warn!(%slice, "unverified quota operations, retaining reservations");
                 return Err(error);
             }
@@ -235,7 +256,6 @@ impl Quota {
             let proof = std::mem::take(proof);
             let cache = self.cache.clone();
             let key = key.clone();
-            let revision = slots[i].revision;
             let round = round.to_owned();
             writes.spawn(async move {
                 Self::restore(&cache, &key, limit, checks, &round, revision, &proof).await
@@ -247,6 +267,22 @@ impl Quota {
             }
         }
         Ok(true)
+    }
+
+    // A newer snapshot only invalidates this attempt. The operation script
+    // must still validate the grant and deadline on the bounded retry.
+    async fn repair_advanced(&self, key: &str, round: &str, revision: u64) -> ResultOf<bool> {
+        let start = round.parse::<u64>().map_err(|_| unavailable())?;
+        let (Some(epoch), Some(current)) = self
+            .cache
+            .read::<(Option<u64>, Option<u64>)>(
+                redis::cmd("HMGET").arg(key).arg("round").arg("revision"),
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        Ok(epoch > start || current > revision)
     }
 
     // Stage large ownership sets in bounded writes. A lost reply leaves
