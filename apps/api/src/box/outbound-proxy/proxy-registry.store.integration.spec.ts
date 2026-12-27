@@ -1,26 +1,16 @@
 import { IndexDatabase } from '../../../test/index-database'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { DataSource } from 'typeorm'
-import { IndexBoxOrganizationForProxy1795000000000 } from '../../migrations/pre-deploy/1795000000000-index-box-organization-for-proxy-migration'
-import { AddOutboundProxyRegistry1795000001000 } from '../../migrations/pre-deploy/1795000001000-add-outbound-proxy-registry-migration'
-import { ExtendOutboundProxyRuntimeState1795153000000 } from '../../migrations/pre-deploy/1795153000000-extend-outbound-proxy-runtime-state-migration'
-import { AddProxyReferenceIntent1797379200000 } from '../../migrations/pre-deploy/1797379200000-add-proxy-reference-intent-migration'
+import { createProxyPrerequisites } from '../../../test/proxy-schema'
+import { CreateOrganizationProxies1798416000000 } from '../../migrations/pre-deploy/1798416000000-create-organization-proxies-migration'
 import { ProxyCredentialCipher } from './proxy-credential-cipher'
 import { proxyCreate, proxyPatch } from './proxy-registration.input'
 import { ProxyRegistryStore } from './proxy-registry.store'
 
 const describeWithDb = process.env.DB_HOST ? describe : describe.skip
 const indexDb = new IndexDatabase()
-const schema = `proxy_registry_${process.pid}_${randomUUID().replaceAll('-', '')}`
 const org = randomUUID()
 const otherOrg = randomUUID()
-const owner = {
-  organizationId: org,
-  boxId: 'box-one',
-  runnerId: 'runner-one',
-  runtimeEpoch: 'epoch-one',
-  attemptId: 'attempt-one',
-}
 const credential = { username: 'test-user', password: 'test-password-not-a-log-field' }
 const registration = { name: 'build-egress', url: 'HTTPS://PROXY.EXAMPLE.COM:443/', credential }
 const keyA = randomBytes(32).toString('base64')
@@ -40,35 +30,24 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
       username: process.env.DB_USERNAME,
       password: process.env.DB_PASSWORD,
       database: indexDb.name,
-      extra: { options: `-c search_path=${schema}` },
+      migrations: [CreateOrganizationProxies1798416000000],
     }).initialize()
-    await db.query(`CREATE SCHEMA "${schema}"`)
-    await db.query('CREATE TABLE organization (id uuid PRIMARY KEY)')
-    await db.query('CREATE TABLE checkpoint ("organizationId" uuid, environment jsonb)')
-    await db.query('CREATE TABLE box (id varchar PRIMARY KEY, "organizationId" uuid NOT NULL, "runnerId" varchar)')
+    await createProxyPrerequisites(db)
     await db.query('INSERT INTO organization VALUES ($1), ($2)', [org, otherOrg])
-    await db.query('INSERT INTO box VALUES ($1, $2, $3)', [owner.boxId, org, owner.runnerId])
-    const migration = db.createQueryRunner()
-    try {
-      await new IndexBoxOrganizationForProxy1795000000000().up(migration)
-      await new AddOutboundProxyRegistry1795000001000().up(migration)
-    } finally {
-      await migration.release()
-    }
+    await db.runMigrations()
   })
 
   afterAll(async () => {
-    if (!db?.isInitialized) return
     try {
-      await db.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
+      if (db?.isInitialized) await db.destroy()
     } finally {
-      await db.destroy()
+      await indexDb.drop()
     }
   })
 
   beforeEach(async () => {
     await db.query('TRUNCATE checkpoint, outbound_proxy_registration, outbound_proxy_key CASCADE')
-    await db.query('INSERT INTO outbound_proxy_key_selector DEFAULT VALUES')
+    await db.query('INSERT INTO box (id,"organizationId") VALUES ($1,$2)', ['box-one', org])
     cipher = new ProxyCredentialCipher(JSON.stringify({ a: keyA, b: keyB }))
     store = new ProxyRegistryStore(db, cipher)
     await new ProxyRegistryStore(db, new ProxyCredentialCipher(JSON.stringify({ a: keyA }))).onModuleInit()
@@ -76,10 +55,9 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
 
   it('uses one active writer when two replicas initialize a fresh registry', async () => {
     await db.query('TRUNCATE outbound_proxy_registration, outbound_proxy_key CASCADE')
-    await db.query('INSERT INTO outbound_proxy_key_selector DEFAULT VALUES')
     const replica = () => new ProxyRegistryStore(db, new ProxyCredentialCipher(JSON.stringify({ a: keyA })))
     await Promise.all([replica().onModuleInit(), replica().onModuleInit()])
-    expect(await db.query('SELECT key_id FROM outbound_proxy_key_selector')).toEqual([{ key_id: 'a' }])
+    expect(await db.query('SELECT id AS key_id FROM outbound_proxy_key WHERE active')).toEqual([{ key_id: 'a' }])
     await expect(replica().create(org, proxyCreate(registration))).resolves.toMatchObject({
       credential_configured: true,
     })
@@ -91,26 +69,21 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
       await store.create(org, proxyCreate({ name: registration.name, url: registration.url }))
       if (kind === 'checkpoint') {
         const [entry] = await db.query('SELECT id FROM outbound_proxy_registration WHERE organization_id = $1', [org])
-        await db.query('INSERT INTO checkpoint VALUES ($1, $2)', [
-          org,
-          { outboundProxy: { registrationId: entry.id, revision: 1 } },
-        ])
+        await db.query('INSERT INTO checkpoint VALUES ($1, $2)', [org, { outboundProxy: { registrationId: entry.id } }])
         await db.query('TRUNCATE outbound_proxy_registration CASCADE')
       }
-      await db.query('UPDATE outbound_proxy_key_selector SET key_id = NULL')
       await db.query('DELETE FROM outbound_proxy_key')
       const replica = new ProxyRegistryStore(db, new ProxyCredentialCipher(JSON.stringify({ b: keyB })))
       await expect(replica.onModuleInit()).rejects.toMatchObject({ status: 503 })
-      expect(await db.query('SELECT key_id FROM outbound_proxy_key_selector')).toEqual([{ key_id: null }])
+      expect(await db.query('SELECT id AS key_id FROM outbound_proxy_key WHERE active')).toEqual([])
       expect(await db.query('SELECT id FROM outbound_proxy_key')).toEqual([])
     },
   )
 
   it('rejects an ambiguous fresh ring without selecting a key', async () => {
     await db.query('TRUNCATE outbound_proxy_registration, outbound_proxy_key CASCADE')
-    await db.query('INSERT INTO outbound_proxy_key_selector DEFAULT VALUES')
     await expect(store.onModuleInit()).rejects.toMatchObject({ status: 503 })
-    expect(await db.query('SELECT key_id FROM outbound_proxy_key_selector')).toEqual([{ key_id: null }])
+    expect(await db.query('SELECT id AS key_id FROM outbound_proxy_key WHERE active')).toEqual([])
   })
 
   it('does not accept registry requests without keys', async () => {
@@ -132,28 +105,6 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
     return store.create(org, proxyCreate(registration))
   }
 
-  it('allows runtime rollback after an unreferenced replacement but protects the populated registry', async () => {
-    const runtime = new ExtendOutboundProxyRuntimeState1795153000000()
-    const intent = new AddProxyReferenceIntent1797379200000()
-    const tx = db.createQueryRunner()
-    try {
-      await runtime.up(tx)
-      await intent.up(tx)
-      await create()
-      await store.update(org, registration.name, { credential: null })
-      await tx.startTransaction()
-      await intent.down(tx)
-      await runtime.down(tx)
-      await tx.commitTransaction()
-      await expect(store.get(org, registration.name)).resolves.toMatchObject({ credential_configured: false })
-      await tx.startTransaction()
-      await expect(new AddOutboundProxyRegistry1795000001000().down(tx)).rejects.toMatchObject({ code: '55000' })
-    } finally {
-      if (tx.isTransactionActive) await tx.rollbackTransaction()
-      await tx.release()
-    }
-  })
-
   it('returns only redacted metadata and scopes all operations to the organization', async () => {
     const created = await create()
     expect(created).toEqual({
@@ -168,9 +119,6 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
     await expect(store.get(otherOrg, registration.name)).rejects.toMatchObject({ status: 404 })
     await expect(store.update(otherOrg, registration.name, { credential: null })).rejects.toMatchObject({ status: 404 })
     await expect(store.remove(otherOrg, registration.name)).rejects.toMatchObject({ status: 404 })
-    await expect(
-      store.reserveReference({ ...owner, organizationId: otherOrg }, registration.name),
-    ).rejects.toMatchObject({ status: 404 })
     await expect(create()).rejects.toMatchObject({ status: 409, message: 'Proxy name already exists' })
     await store.create(otherOrg, proxyCreate({ ...registration, credential: null }))
     await store.remove(org, registration.name)
@@ -180,10 +128,10 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
 
   it('keeps credential omission, explicit clear and new endpoints distinct', async () => {
     await create()
-    const [original] = await db.query('SELECT envelope FROM outbound_proxy_revision')
+    const [original] = await db.query('SELECT envelope FROM outbound_proxy_registration')
     const second = await store.update(org, registration.name, proxyPatch({ url: 'https://proxy.example.com' }))
     expect(second).toMatchObject({ credential_configured: true })
-    const rows = await db.query('SELECT envelope FROM outbound_proxy_revision')
+    const rows = await db.query('SELECT envelope FROM outbound_proxy_registration')
     expect(rows).toHaveLength(1)
     expect(rows[0].envelope.nonce).not.toEqual(original.envelope.nonce)
     expect(JSON.stringify(rows)).not.toContain(credential.password)
@@ -194,7 +142,7 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
     await expect(
       store.update(org, registration.name, proxyPatch({ url: 'socks5://new.example.com', credential: null })),
     ).resolves.toMatchObject({ credential_configured: false, url: 'socks5://new.example.com' })
-    expect(await db.query('SELECT envelope FROM outbound_proxy_revision')).toEqual([{ envelope: null }])
+    expect(await db.query('SELECT envelope FROM outbound_proxy_registration')).toEqual([{ envelope: null }])
   })
 
   it('refuses tampered or wrong-context envelopes without exposing the credential', async () => {
@@ -204,13 +152,13 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
       status: 503,
       message: 'Proxy credential unavailable',
     })
-    await db.query("UPDATE outbound_proxy_revision SET url = 'https://other.example.com' WHERE revision = 1")
+    await db.query("UPDATE outbound_proxy_registration SET url = 'https://other.example.com'")
     await expect(
       store.update(org, registration.name, proxyPatch({ url: 'https://other.example.com' })),
     ).rejects.toMatchObject({ status: 503, message: 'Proxy credential unavailable' })
     expect(await store.get(org, registration.name)).not.toHaveProperty('revision')
     await db.query(
-      "UPDATE outbound_proxy_revision SET url = 'https://proxy.example.com', envelope = jsonb_set(envelope, '{tag}', to_jsonb($1::text))",
+      "UPDATE outbound_proxy_registration SET url = 'https://proxy.example.com', envelope = jsonb_set(envelope, '{tag}', to_jsonb($1::text))",
       [Buffer.alloc(16).toString('base64')],
     )
     await expect(
@@ -221,27 +169,16 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
     ).resolves.toMatchObject({ credential_configured: true })
   })
 
-  it('keeps the applied reference when an update is accepted and protects both reference kinds', async () => {
-    await create()
-    const pin = await store.reserveReference(owner, registration.name)
-    expect(await store.reserveReference(owner, registration.name)).toEqual(pin)
-    await expect(
-      store.reserveReference({ ...owner, runtimeEpoch: 'changed-epoch' }, registration.name),
-    ).rejects.toMatchObject({ status: 409 })
-    expect(await store.update(org, registration.name, { credential: null })).toMatchObject({
-      credential_configured: false,
-    })
-    expect(await db.query('SELECT revision FROM outbound_proxy_reference')).toEqual([{ revision: 1 }])
-    expect(await db.query('SELECT rollout_pending FROM outbound_proxy_registration')).toEqual([
-      { rollout_pending: false },
-    ])
-    for (const kind of ['pending', 'committed']) {
-      await db.query('UPDATE outbound_proxy_reference SET kind = $1', [kind])
-      await expect(store.remove(org, registration.name)).rejects.toMatchObject({ status: 409 })
-      await expect(db.query('DELETE FROM box WHERE id = $1', [owner.boxId])).rejects.toMatchObject({ code: '23503' })
-    }
-    await db.query('DELETE FROM outbound_proxy_reference')
-    expect(await db.query('SELECT revision FROM outbound_proxy_revision')).toEqual([{ revision: 1 }])
+  it('enforces Box ownership and rejects orphan UDP and deletion while bound', async () => {
+    const local = await create()
+    const foreign = await store.create(otherOrg, proxyCreate(registration))
+    const bind = (id: string | null, udp: boolean) =>
+      db.query('UPDATE box SET "outboundProxyId" = $1, "outboundProxyUdp" = $2', [id, udp])
+    await expect(bind(null, true)).rejects.toMatchObject({ code: '23514' })
+    await expect(bind(foreign.registration_id, false)).rejects.toMatchObject({ code: '23503' })
+    await bind(local.registration_id, true)
+    await expect(store.remove(org, registration.name)).rejects.toMatchObject({ status: 409 })
+    await bind(null, false)
     await store.remove(org, registration.name)
   })
 
@@ -257,16 +194,6 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
     await store.remove(org, registration.name)
   })
 
-  it('does not change the configuration pinned by a historical checkpoint', async () => {
-    const created = await create()
-    await db.query('INSERT INTO checkpoint VALUES ($1, $2)', [
-      org,
-      { outboundProxy: { registrationId: created.registration_id, revision: 1 } },
-    ])
-    await expect(store.update(org, registration.name, { credential: null })).rejects.toMatchObject({ status: 409 })
-    expect(await store.get(org, registration.name)).toEqual(created)
-  })
-
   it('preserves the selected writer after deleting the last registration', async () => {
     await create()
     await store.remove(org, registration.name)
@@ -277,53 +204,87 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
     await expect(next.onModuleInit()).resolves.toBeUndefined()
   })
 
-  it('leaves pending rollout and historical rows untouched', async () => {
-    await create()
-    await db.query('UPDATE outbound_proxy_registration SET rollout_pending = true')
-    await expect(store.update(org, registration.name, { credential: null })).rejects.toMatchObject({ status: 409 })
-    await db.query('UPDATE outbound_proxy_registration SET rollout_pending = false')
-    await db.query(`INSERT INTO outbound_proxy_revision (organization_id, registration_id, revision, url)
-      SELECT organization_id, id, 2, 'https://retained.example' FROM outbound_proxy_registration`)
-    await expect(store.update(org, registration.name, { credential: null })).rejects.toMatchObject({ status: 503 })
-    expect(await db.query('SELECT url FROM outbound_proxy_revision')).toHaveLength(2)
-  })
-
-  it('allows only one of deletion and reservation to succeed on the same registration', async () => {
-    await create()
-    const outcomes = await Promise.allSettled([
-      store.remove(org, registration.name),
-      store.reserveReference(owner, registration.name),
-    ])
-    expect(outcomes.filter(({ status }) => status === 'fulfilled')).toHaveLength(1)
-    if (outcomes[0].status === 'rejected') {
-      expect(outcomes[0].reason).toMatchObject({ status: 409 })
-      expect(await db.query('SELECT revision FROM outbound_proxy_reference')).toEqual([{ revision: 1 }])
-    } else {
-      expect(outcomes[1]).toMatchObject({ status: 'rejected', reason: { status: 404 } })
-      expect(await db.query('SELECT revision FROM outbound_proxy_reference')).toEqual([])
-    }
-  })
-
-  it('re-reads a reservation after an unknown commit reply', async () => {
-    const created = await create()
-    const createQueryRunner = db.createQueryRunner.bind(db)
-    const failure = jest.spyOn(db, 'createQueryRunner').mockImplementationOnce((mode) => {
-      const runner = createQueryRunner(mode)
-      const commit = runner.commitTransaction.bind(runner)
-      runner.commitTransaction = async () => {
+  // Pause a real transaction after its write. Confirm the competing backend
+  // actually waits on this connection before allowing the first commit.
+  async function overlap(first: () => Promise<unknown>, second: () => Promise<unknown>) {
+    const runner = db.createQueryRunner.bind(db)
+    let competing: Promise<PromiseSettledResult<unknown>[]> | undefined
+    let blocked = false
+    const hook = jest.spyOn(db, 'createQueryRunner').mockImplementationOnce((mode) => {
+      const tx = runner(mode)
+      const commit = tx.commitTransaction.bind(tx)
+      tx.commitTransaction = async () => {
+        competing = Promise.allSettled([second()])
+        const until = Date.now() + 2500
+        while (Date.now() < until) {
+          const [waiting] = await tx.query(`
+            SELECT 1 FROM pg_locks WHERE NOT granted
+              AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) LIMIT 1
+          `)
+          if (waiting) {
+            blocked = true
+            break
+          }
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
         await commit()
-        throw new Error('Injected missing commit reply')
       }
-      return runner
+      return tx
     })
     try {
-      await expect(store.reserveReference(owner, registration.name)).resolves.toEqual({
-        ...owner,
-        registrationId: created.registration_id,
-      })
-      expect(await db.query('SELECT revision FROM outbound_proxy_reference')).toEqual([{ revision: 1 }])
+      await first()
     } finally {
-      failure.mockRestore()
+      hook.mockRestore()
+      await competing
+    }
+    expect(blocked).toBe(true)
+    expect(await competing).toEqual([expect.objectContaining({ status: 'fulfilled' })])
+  }
+
+  it.each(['a', 'b'])('commits complete endpoint and login pairs when %s wins the first lock', async (first) => {
+    const { registration_id } = await create()
+    const replace = (label: string) =>
+      store.update(org, registration.name, {
+        registration_id,
+        url: 'https://' + label + '.example.com',
+        credential: { ...credential, password: label },
+      })
+    const last = first === 'a' ? 'b' : 'a'
+    await overlap(
+      () => replace(first),
+      () => replace(last),
+    )
+    const [row] = await db.query('SELECT id, url, envelope FROM outbound_proxy_registration')
+    expect(row.id).toBe(registration_id)
+    expect(row.url).toBe('https://' + last + '.example.com')
+    expect(cipher.open(row.envelope, { organizationId: org, id: row.id, url: row.url })).toEqual({
+      ...credential,
+      password: last,
+    })
+  })
+
+  it('drains an in-flight credential save before switching writers', async () => {
+    await overlap(create, () => store.activateKey('b', 'a'))
+    await store.create(org, proxyCreate({ ...registration, name: 'second' }))
+    expect(await db.query('SELECT key_id FROM outbound_proxy_registration ORDER BY name')).toEqual([
+      { key_id: 'a' },
+      { key_id: 'b' },
+    ])
+    await expect(store.retireKey('b')).rejects.toMatchObject({ status: 409 })
+    await expect(store.retireKey('a')).rejects.toMatchObject({ status: 409 })
+  })
+
+  it('does not consult the writer for passwordless edits or credential removal', async () => {
+    await create()
+    const sql = jest.spyOn(db.logger, 'logQuery')
+    try {
+      await store.update(org, registration.name, { credential: null })
+      await store.update(org, registration.name, { url: 'https://other.example.com' })
+      await store.create(org, proxyCreate({ name: 'second', url: registration.url }))
+      await store.list(org)
+      expect(sql.mock.calls.map(([query]) => query).filter((query) => query.includes('outbound_proxy_key'))).toEqual([])
+    } finally {
+      sql.mockRestore()
     }
   })
 
@@ -338,7 +299,9 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
     ])
     expect(results[0]).toEqual(results[1])
     expect(seal).toHaveBeenCalledTimes(2)
-    expect(await db.query('SELECT registration_id FROM outbound_proxy_revision')).toEqual([{ registration_id }])
+    expect(await db.query('SELECT id AS registration_id FROM outbound_proxy_registration')).toEqual([
+      { registration_id },
+    ])
     await store.remove(org, registration.name)
     await store.create(org, proxyCreate({ name: registration.name, url: registration.url }))
     await expect(store.update(org, registration.name, { ...target, credential })).rejects.toMatchObject({
@@ -348,33 +311,31 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
   })
 
   it('reads retained keys, reseals the current credential and rejects retiring a needed key', async () => {
-    await create()
-    await store.reserveReference(owner, registration.name)
+    const entry = await create()
+    await db.query('UPDATE box SET "outboundProxyId" = $1', [entry.registration_id])
     await store.activateKey('b', 'a')
     await expect(store.retireKey('a')).rejects.toMatchObject({ status: 409 })
     const missingKey = new ProxyRegistryStore(db, new ProxyCredentialCipher(JSON.stringify({ b: keyB })))
     await expect(missingKey.onModuleInit()).rejects.toMatchObject({ status: 503 })
     await store.reseal(org, registration.name)
-    expect(await db.query('SELECT key_id, revision FROM outbound_proxy_revision')).toEqual([
-      { key_id: 'b', revision: 1 },
-    ])
-    expect(await db.query('SELECT revision FROM outbound_proxy_reference')).toEqual([{ revision: 1 }])
+    expect(await db.query('SELECT key_id FROM outbound_proxy_registration')).toEqual([{ key_id: 'b' }])
+    expect(await db.query('SELECT "outboundProxyId" FROM box')).toEqual([{ outboundProxyId: entry.registration_id }])
     await store.retireKey('a')
     await expect(store.activateKey('a', 'b')).rejects.toMatchObject({ status: 409 })
     await expect(missingKey.onModuleInit()).resolves.toBeUndefined()
   })
 
-  it('rejects multiple unseen writer candidates on a running registry without changing the selector', async () => {
+  it('rejects multiple unseen writer candidates on a running registry without changing the writer', async () => {
     const ring = JSON.stringify({ a: keyA, b: keyB, c: randomBytes(32).toString('base64') })
     const ambiguous = new ProxyRegistryStore(db, new ProxyCredentialCipher(ring))
     await expect(ambiguous.onModuleInit()).rejects.toMatchObject({ status: 503 })
-    expect(await db.query('SELECT key_id FROM outbound_proxy_key_selector')).toEqual([{ key_id: 'a' }])
+    expect(await db.query('SELECT id AS key_id FROM outbound_proxy_key WHERE active')).toEqual([{ key_id: 'a' }])
   })
 
   it('does not select a historical key when a stale replica repeats activation', async () => {
     await store.activateKey('b', 'a')
     await expect(store.activateKey('a', 'b')).rejects.toMatchObject({ status: 409 })
-    expect(await db.query('SELECT key_id FROM outbound_proxy_key_selector')).toEqual([{ key_id: 'b' }])
+    expect(await db.query('SELECT id AS key_id FROM outbound_proxy_key WHERE active')).toEqual([{ key_id: 'b' }])
   })
 
   it('checks the predecessor on activation and replays the selected candidate exactly once', async () => {
@@ -396,80 +357,71 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
     await replay.activateKey('b', 'a')
     await expect(prior.activateKey('b', 'a')).rejects.toMatchObject({ status: 503 })
     await replay.create(org, proxyCreate({ ...registration, name: 'after-rotation' }))
-    expect(await db.query('SELECT key_id FROM outbound_proxy_revision ORDER BY key_id')).toEqual([
+    expect(await db.query('SELECT key_id FROM outbound_proxy_registration ORDER BY key_id')).toEqual([
       { key_id: 'a' },
       { key_id: 'b' },
     ])
     expect(await replay.rotation()).toEqual({ writer: 'b', candidate: null })
   })
 
-  it('does not bootstrap an uninitialized selector from a rotation command', async () => {
+  it('does not bootstrap a new key ring from a rotation command', async () => {
     await db.query('TRUNCATE outbound_proxy_registration, outbound_proxy_key CASCADE')
-    await db.query('INSERT INTO outbound_proxy_key_selector DEFAULT VALUES')
     const initial = new ProxyRegistryStore(db, new ProxyCredentialCipher(JSON.stringify({ a: keyA })))
     await expect(initial.activateKey('a', 'missing')).rejects.toMatchObject({ status: 409 })
-    expect(await db.query('SELECT key_id FROM outbound_proxy_key_selector')).toEqual([{ key_id: null }])
+    expect(await db.query('SELECT id AS key_id FROM outbound_proxy_key WHERE active')).toEqual([])
   })
 
-  it('rejects an old reservation when another replica rotates before encryption', async () => {
-    const replica = new ProxyRegistryStore(db, cipher)
-    const createQueryRunner = db.createQueryRunner.bind(db)
-    const pause = jest.spyOn(db, 'createQueryRunner').mockImplementationOnce((mode) => {
-      const tx = createQueryRunner(mode)
-      const commit = tx.commitTransaction.bind(tx)
-      tx.commitTransaction = async () => {
-        await commit()
-        await replica.activateKey('b', 'a')
-      }
-      return tx
-    })
-    try {
-      await expect(create()).rejects.toMatchObject({ status: 409 })
-    } finally {
-      pause.mockRestore()
-    }
-    expect(await db.query('SELECT revision FROM outbound_proxy_revision')).toEqual([])
-    await create()
-    expect(await db.query('SELECT key_id FROM outbound_proxy_revision')).toEqual([{ key_id: 'b' }])
-  })
-
-  it('charges the final use without sealing when the name is recycled after reservation', async () => {
+  it('rejects a stale credential without blocking the next edit of the recycled name', async () => {
     const input = proxyCreate({ name: registration.name, url: registration.url })
     const { registration_id, url } = await store.create(org, input)
-    await db.query('UPDATE outbound_proxy_key SET uses = 4294967295')
+    const keys = () => db.query('SELECT xmin::text AS version, * FROM outbound_proxy_key')
+    const before = await keys()
     const seal = jest.spyOn(cipher, 'seal')
-    const runner = db.createQueryRunner.bind(db)
-    const hook = jest.spyOn(db, 'createQueryRunner').mockImplementationOnce((mode) => {
-      const tx = runner(mode)
-      const commit = tx.commitTransaction.bind(tx)
-      tx.commitTransaction = async () => {
-        await commit()
+    const lock = store['lockRegistration'].bind(store)
+    const hook = jest
+      .spyOn(store as unknown as { lockRegistration: typeof lock }, 'lockRegistration')
+      .mockImplementationOnce(async (...args) => {
         await store.remove(org, registration.name)
         await store.create(org, { ...input, url: 'https://other.example.com' })
-      }
-      return tx
-    })
+        return lock(...args)
+      })
     try {
       await expect(store.update(org, registration.name, { credential, registration_id, url })).rejects.toMatchObject({
         status: 409,
       })
-      expect(await db.query('SELECT uses FROM outbound_proxy_key')).toEqual([{ uses: '4294967296' }])
-      expect(await db.query('SELECT current_revision, rollout_pending FROM outbound_proxy_registration')).toEqual([
-        { current_revision: 1, rollout_pending: false },
-      ])
       const current = await store.get(org, registration.name)
       expect(current.registration_id).not.toBe(registration_id)
-      await expect(store.update(org, registration.name, { ...current, credential })).rejects.toMatchObject({
-        status: 503,
-      })
+      expect(current.url).toBe('https://other.example.com')
       expect(seal).not.toHaveBeenCalled()
-      await store.activateKey('b', 'a')
+      expect(await keys()).toEqual(before)
+      expect(await db.query('SELECT id, envelope FROM outbound_proxy_registration')).toEqual([
+        { id: current.registration_id, envelope: null },
+      ])
       await expect(store.update(org, registration.name, { ...current, credential })).resolves.toMatchObject({
         credential_configured: true,
       })
       expect(seal).toHaveBeenCalledTimes(1)
     } finally {
       hook.mockRestore()
+      seal.mockRestore()
+    }
+  })
+
+  it('retains reads and rejects credential saves from a replica missing the new writer', async () => {
+    const prior = new ProxyRegistryStore(db, new ProxyCredentialCipher(JSON.stringify({ a: keyA })))
+    const existing = await prior.create(org, proxyCreate(registration))
+    await store.activateKey('b', 'a')
+    await expect(prior.update(org, existing.name, { ...existing, credential })).rejects.toMatchObject({ status: 503 })
+    expect(await prior.get(org, existing.name)).toEqual(existing)
+    const [saved] = await db.query('SELECT id, url, envelope FROM outbound_proxy_registration')
+    expect(saved.envelope.keyId).toBe('a')
+    expect(cipher.open(saved.envelope, { organizationId: org, id: saved.id, url: saved.url })).toEqual(credential)
+    const seal = jest.spyOn(cipher, 'seal')
+    try {
+      await store.reseal(org, existing.name)
+      await store.reseal(org, existing.name)
+      expect(seal).toHaveBeenCalledTimes(1)
+    } finally {
       seal.mockRestore()
     }
   })
@@ -493,32 +445,24 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
     expect(await invalidProvisioning.rotation()).toEqual({ writer: 'b', candidate: 'c' })
   })
 
-  it('charges a key use on failed registry writes and refuses encryption at the cap', async () => {
-    await create()
-    await expect(create()).rejects.toMatchObject({ status: 409 })
-    expect(await db.query('SELECT uses::integer FROM outbound_proxy_key')).toEqual([{ uses: 2 }])
-    await db.query('UPDATE outbound_proxy_key SET uses = 4294967296')
-    const restarted = new ProxyRegistryStore(db, new ProxyCredentialCipher(JSON.stringify({ a: keyA, b: keyB })))
-    await restarted.onModuleInit()
-    expect(await restarted.rotation()).toEqual({ writer: 'a', candidate: 'b' })
-    const [saved] = await db.query(
-      'SELECT envelope, organization_id AS "organizationId", registration_id AS id, revision, url FROM outbound_proxy_revision',
-    )
-    expect(cipher.open(saved.envelope, saved)).toEqual(credential)
-    await expect(store.create(org, proxyCreate({ ...registration, name: 'second' }))).rejects.toMatchObject({
-      status: 503,
-    })
-    expect(await store.list(org)).toHaveLength(1)
-    await expect(store.update(org, registration.name, { credential: null })).resolves.toMatchObject({
-      credential_configured: false,
-    })
-    await restarted.activateKey('b', 'a')
-    await expect(
-      restarted.update(org, registration.name, { ...(await restarted.get(org, registration.name)), credential }),
-    ).resolves.toMatchObject({
-      credential_configured: true,
-    })
+  it('saves credentials in one transaction without updating the key row even on an insert conflict', async () => {
+    const seal = jest.spyOn(cipher, 'seal')
+    const sql = jest.spyOn(db.logger, 'logQuery')
+    try {
+      const { registration_id, url } = await create()
+      await expect(create()).rejects.toMatchObject({ status: 409 })
+      await store.update(org, registration.name, { registration_id, url, credential })
+      const statements = sql.mock.calls.map(([query]) => query)
+      expect(statements.filter((query) => query === 'START TRANSACTION')).toHaveLength(3)
+      expect(statements.filter((query) => query === 'COMMIT')).toHaveLength(2)
+      expect(statements.filter((query) => query === 'ROLLBACK')).toHaveLength(1)
+      expect(
+        statements.filter((query) => /\b(INSERT INTO|UPDATE|DELETE FROM) outbound_proxy_key\b/i.test(query)),
+      ).toEqual([])
+      expect(seal).toHaveBeenCalledTimes(3)
+    } finally {
+      seal.mockRestore()
+      sql.mockRestore()
+    }
   })
-
-  afterAll(() => indexDb.drop())
 })

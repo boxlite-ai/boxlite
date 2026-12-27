@@ -5,7 +5,7 @@ const SCOPE_ENUMS = [
   { type: 'organization_role_permissions_enum', table: 'organization_role' },
 ] as const
 
-type ResourceScope = 'write:secrets' | 'read:secrets' | 'read:proxies'
+type ResourceScope = 'write:secrets' | 'read:secrets' | 'read:proxies' | 'write:proxies'
 
 export async function addResourceScope(queryRunner: QueryRunner, scope: ResourceScope) {
   for (const { type } of SCOPE_ENUMS) {

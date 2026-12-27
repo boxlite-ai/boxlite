@@ -8,7 +8,7 @@ import { ServiceUnavailableException } from '@nestjs/common'
 import { hasDuplicateMembers } from '../../common/utils/json-members'
 import { ProxyCredential } from './proxy-registration.input'
 
-export type CredentialIdentity = { organizationId: string; id: string; revision: number; url: string }
+export type CredentialIdentity = { organizationId: string; id: string; url: string }
 export type CredentialEnvelope = { version: 1; keyId: string; nonce: string; tag: string; ciphertext: string }
 
 const unavailable = () => new ServiceUnavailableException('Proxy credential unavailable')
@@ -22,8 +22,8 @@ function base64(value: unknown, length?: number): Buffer {
   return bytes
 }
 
-function associatedData(keyId: string, { organizationId, id, revision, url }: CredentialIdentity): Buffer {
-  return Buffer.from(JSON.stringify([1, keyId, organizationId.toLowerCase(), id.toLowerCase(), revision, url]))
+function associatedData(keyId: string, { organizationId, id, url }: CredentialIdentity): Buffer {
+  return Buffer.from(JSON.stringify([1, keyId, organizationId.toLowerCase(), id.toLowerCase(), url]))
 }
 
 export class ProxyCredentialCipher {

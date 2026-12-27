@@ -608,6 +608,8 @@ create, start, checkpoint restore, stop, destroy — holds the soft delete off).
 | `outboundEnabled` | `boolean` | default `true`; `false` blocks all egress |
 | `outboundAllowNet` | `text[]` | nullable destination allowlist. A null or empty list leaves denials in effect. |
 | `outboundDenyNet` | `text[]` | nullable exclusions. Null preserves historical allow rules. An empty array marks port or IPv6 allows without exclusions. |
+| `outboundProxyId` | `uuid` | nullable. Together with `organizationId`, references the organization proxy and restricts its deletion. |
+| `outboundProxyUdp` | `boolean` | defaults to false. True requires a proxy binding. |
 | `authToken` | `character varying` | `nanoid(32)`, lowercased |
 | `daemonVersion` | `character varying` | nullable |
 | `createdAt` / `updatedAt` | `timestamptz` | |
@@ -656,6 +658,20 @@ state <> 'destroyed'`, created concurrently and unconditionally.
 **Other indexes:** `(state)` · `(desiredState)` · `(runnerId)` ·
 `(runnerId, state)` · `(organizationId)` · `(region)` ·
 `(cpu, mem, disk, gpu)` · `(authToken)` · `(image)`.
+
+### `outbound_proxy_registration` and `outbound_proxy_key`
+
+A registration has primary key `(organization_id, id)` and a unique `name` within its organization.
+The organization foreign key cascades on deletion.
+Each row holds the current `url` and an optional encrypted `envelope`.
+
+The database derives `key_id` from the envelope and references `outbound_proxy_key.id`.
+The API authenticates the organization, registration ID, endpoint and key ID when decrypting.
+Key material stays outside PostgreSQL.
+
+The key table records `id`, `active` and `retired`.
+A partial unique index permits at most one active writer, and a retired key cannot be active.
+See [credential rotation](../outbound-contract.md#credential-rotation) for the operator procedure.
 
 ### `agent_model_key`
 
