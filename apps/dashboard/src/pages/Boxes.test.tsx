@@ -104,7 +104,6 @@ vi.mock('@/components/ui/dropdown-menu', () => {
   }
 })
 
-vi.mock('@/hooks/useRegions', () => ({ useRegions: () => ({ getRegionName: () => 'US West' }) }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
     selectedOrganization: { id: state.orgId },
@@ -826,26 +825,47 @@ describe('Boxes page, empty account', () => {
     expect(document.querySelector('aside')).toBeNull()
   })
 
-  it('keeps restricted actions and audit events out of the inspector for a read-only viewer', () => {
-    state.items = [{ id: 'viewer-box', name: 'read-test', state: 'started', cpu: 2, memory: 4, autoDelete: 3600 }]
+  it('keeps detail queries out of the inspector while cycling Boxes', () => {
+    state.items = [running, other]
+    state.total = 2
+    render()
+    act(() => required(document.querySelector<HTMLButtonElement>('[aria-label="Next Box"]'), 'next').click())
+    expect(document.querySelector('aside h2')?.textContent).toBe('web-worker')
+    const queries = mocks.queryOptions.map(({ queryKey }) => queryKey[0])
+    expect(queries).not.toContain('telemetry')
+    expect(queries).not.toContain('audit')
+    expect(queries).not.toContain('boxSecretBindings')
+  })
+
+  it('can close the inline terminal without losing the selection', async () => {
+    state.items = [running]
+    state.total = 1
+    render('?box=first')
+    const toggle = required(buttonWith('Terminal'), 'terminal')
+    await act(async () => toggle.click())
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(document.querySelector('[aria-label="Box terminal"]')).not.toBeNull()
+    act(() => required(buttonWith('Close terminal'), 'close terminal').click())
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(document.querySelector('[aria-label="Box terminal"]')).toBeNull()
+    expect(document.querySelector('aside h2')?.textContent).toBe('web-api')
+  })
+
+  it('shows a fallback ID once and limits the inspector to quick actions available to the viewer', () => {
+    state.items = [{ ...running, name: running.id, autoDelete: 3600 }]
     state.total = 1
     state.canManage = false
     render()
     const panel = required(document.querySelector('aside'), 'details')
-    expect(panel.textContent).toContain('Allocated resources')
-    expect(panel.textContent).not.toMatch(/Lifecycle|Auto-delete|Created|Last activity|Last event/)
-    expect([...panel.querySelectorAll('dt')].map((field) => field.textContent)).toEqual([
-      'CPU',
-      'Memory',
-      'Disk',
-      'Image',
-      'Region',
-      'Network',
-    ])
+    expect(panel.textContent?.match(/first/g)).toHaveLength(1)
+    expect(panel.querySelector('[aria-label="Copy Box ID"]')).not.toBeNull()
+    expect(panel.textContent).not.toMatch(
+      /Allocated resources|Usage|Configuration|Overview|Metrics|Audit|Lifecycle|Auto-delete|Created/,
+    )
+    expect(panel.querySelector('dl')).toBeNull()
+    expect(panel.textContent).toContain('Open full page')
     expect([...panel.querySelectorAll('button')].map((button) => button.textContent).filter(Boolean)).toEqual([
       'Terminal',
-      'Overview',
-      'Metrics',
     ])
   })
 

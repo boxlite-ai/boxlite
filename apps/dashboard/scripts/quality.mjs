@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright-core'
 import { preview } from 'vite'
 import { auditDevice, fleetUrl } from './lighthouse.mjs'
+import { checkBoxOpening, checkBoxOverview, checkBoxSelection, checkInlineTerminal } from './tests/box-open.mjs'
 import { checkInspectorFocus } from './tests/box-focus.mjs'
 import { checkPanelRetry } from './tests/box-retry.mjs'
 import { checkSettings } from './tests/settings.mjs'
@@ -60,6 +61,7 @@ const mobileRoutes = [
   ['settings?tab=member', 'jordan@'],
   ['user/invitations', 'jordan@'],
   ['audit', 'Succeeded', 320],
+  ['boxes/mock-box-running', 'BOXLITE_SECRET_OPENAI', 320],
   ['boxes/mock-box-running/metrics', '30s samples', 320],
   ['boxes/mock-box-running/audit', 'Succeeded', 320],
   ['apps/demo-shop', 'Deploy the storefront', 320],
@@ -270,6 +272,7 @@ async function checkMobileRoutes(browser) {
       if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth))
         failures.push(route + ' overflow')
       await checkAccessibility(page, route.replace(/[^a-z-]/g, '-')).catch((error) => failures.push(error.message))
+      if (route === 'boxes/mock-box-running') await checkBoxOverview(page)
       if (route === 'boxes/mock-box-running/metrics') {
         await page.setViewportSize({ width: 640, height: 320 })
         const plot = page.locator('[data-chart]').last()
@@ -401,27 +404,14 @@ async function checkView(browser, width, theme) {
     if (width < 665) {
       assert.equal(await panel.count(), 0)
       await table.getByRole('link', { name: 'web-api', exact: true }).click()
-      await table.waitFor({ state: 'hidden' })
     }
-    await panel.getByText('Usage', { exact: true }).waitFor()
-    assert.equal(await panel.locator('.box-metric svg').count(), 2)
+    await checkBoxSelection(page)
     await checkAccessibility(page, name + '-details')
     await page.screenshot({ path: join(output, name + '-details.png') })
     const fullPage = panel.getByRole('link', { name: 'Open full page' })
     assert.ok(await fullPage.isVisible())
     assert.equal(await fullPage.getAttribute('href'), '/dashboard/boxes/mock-box-running')
-    assert.equal(await table.isVisible(), width >= 665)
-    await panel.getByRole('button', { name: 'Audit', exact: true }).click()
-    await panel
-      .getByText(/alice@acme.dev/)
-      .first()
-      .waitFor()
-    await panel.getByRole('button', { name: 'Terminal', exact: true }).click()
-    const terminal = panel.getByRole('region', { name: 'Box terminal' })
-    await terminal.getByRole('button', { name: 'Maximize terminal' }).click()
-    assert.deepEqual(await terminal.boundingBox(), { x: 0, y: 0, width, height: 900 })
-    await terminal.getByRole('button', { name: 'Restore terminal' }).click()
-    await panel.getByRole('button', { name: 'Overview' }).click()
+    const terminal = await checkInlineTerminal(page)
     await panel.getByRole('button', { name: 'Next Box' }).click()
     await panel.getByRole('heading', { name: 'batch-worker' }).waitFor()
     assert.equal(await fullPage.getAttribute('href'), '/dashboard/boxes/mock-box-stopped')
@@ -454,7 +444,7 @@ async function checkView(browser, width, theme) {
     await page.waitForURL((url) => url.searchParams.get('box') === 'mock-fleet-1')
     await page.reload()
     await panel.getByRole('heading', { name: 'worker-1' }).waitFor()
-    assert.equal(await terminal.count(), 0, name + ' reload must open the overview without a shell')
+    assert.equal(await terminal.count(), 0, name + ' reload must restore the selection without a shell')
     assert.equal(await search.inputValue(), 'work')
     assert.equal(await page.locator('.boxes-table tbody tr').count(), 4)
     await panel.getByRole('button', { name: 'Next Box' }).click()
@@ -498,6 +488,7 @@ try {
     await checkAccountEntry(browser)
     await checkTerminal(browser, fleetUrl)
     await checkSidebar(browser)
+    await checkBoxOpening(browser, fleetUrl)
     await checkMobileRoutes(browser)
     await checkSettings(browser, fleetUrl)
     await checkInspectorFocus(browser, fleetUrl)

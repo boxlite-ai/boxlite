@@ -16,7 +16,8 @@ import { getBoxPublicId, getBoxPublicIdLabel } from '@/lib/box-identity'
 import { catalogNameOf, registryHostOf } from '@/lib/image-ref'
 import { copyToClipboard } from '@/lib/copy-text'
 import { getRelativeTimeString } from '@/lib/utils'
-import { BoxUsage } from '../BoxTable/BoxUsage'
+import { BoxUsage } from './BoxUsage'
+import { BoxSecretBindings } from './BoxSecretBindings'
 import { BoxLifecycle } from './BoxLifecycle'
 import { BoxResourceSummary } from './BoxResourceSummary'
 import { BoxNetworkSection } from './BoxNetworkSection'
@@ -56,10 +57,12 @@ function MetadataField({ label, items }: { label: string; items: string[] }) {
 export function BoxOverview({
   box,
   canManage,
+  refreshSignal,
   sshStatusRef,
 }: {
   box: Box
   canManage: boolean
+  refreshSignal: number
   sshStatusRef: RefCallback<HTMLDivElement>
 }) {
   const { getRegionName } = useRegions()
@@ -178,11 +181,6 @@ export function BoxOverview({
               </dl>
             </section>
 
-            {/* Read-only by construction: mounts are fixed when the box is
-                  created and there is no attach/detach endpoint, so this
-                  answers "where is my data" and nothing more. Stored volumeId
-                  may be a name or an id — the API accepts either — so resolve
-                  it back to the readable name when we know it. */}
             {mountedVolumes.length > 0 && (
               <section
                 aria-label="Box volumes"
@@ -199,7 +197,7 @@ export function BoxOverview({
                     </Link>
                   }
                 />
-                <table className="w-full table-fixed text-left text-body">
+                <table className="w-full table-fixed text-left text-meta sm:text-body">
                   <caption className="sr-only">Mounted volumes</caption>
                   <thead>
                     <tr className="border-b border-border/35 text-muted-foreground">
@@ -209,21 +207,22 @@ export function BoxOverview({
                       <th scope="col" className="pb-2 font-normal">
                         Mount path
                       </th>
+                      <th scope="col" className="w-[74px] pb-2 text-right font-normal sm:w-24">
+                        Access
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border/35">
                     {mountedVolumes.map((mount) => (
                       <tr key={`${mount.volumeId}:${mount.mountPath}`}>
-                        <td className="py-2 pr-4 align-top font-mono text-body [overflow-wrap:anywhere]">
+                        <td className="py-2 pr-2 align-top font-mono [overflow-wrap:anywhere] sm:pr-4">
                           {mount.displayName}
+                          {mount.subpath && <span className="text-muted-foreground">/{mount.subpath}</span>}
                         </td>
-                        <td className="py-2 align-top text-body [overflow-wrap:anywhere]">
-                          <code>
-                            {mount.mountPath}
-                            {mount.subpath ? ` (${mount.subpath})` : ''}
-                            {mount.readOnly ? ' · read-only' : ''}
-                          </code>
+                        <td className="py-2 align-top [overflow-wrap:anywhere]">
+                          <code>{mount.mountPath}</code>
                         </td>
+                        <td className="py-2 text-right align-top">{mount.readOnly ? 'Read-only' : 'Read/write'}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -250,6 +249,7 @@ export function BoxOverview({
           </div>
           <div className="min-w-0 space-y-4">
             <BoxUsage box={box} />
+            <BoxSecretBindings key={refreshSignal} box={box} />
             <section aria-label="Box network" className="rounded-surface border border-border bg-card px-4 pb-4 pt-2">
               <BoxNetworkSection box={box} canManage={canManage}>
                 <div ref={sshStatusRef} />

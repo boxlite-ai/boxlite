@@ -123,12 +123,18 @@ visible in role listings and reject update or delete with 403.
 
 For example, an OWNER of A can edit A's custom role, but using B's role ID through
 A's route returns 404. A MEMBER of A receives 403 on all four role routes.
-Updated permissions apply to assigned members when their membership is reloaded;
-OrganizationAccessGuard caches memberships for up to ten seconds. Role update and
-delete invalidate every member holding the role after the write commits, so a
-permission change does not wait out the TTL. The loaded member list only names those
-memberships: update writes the role row alone, and delete removes the role's
-assignments itself, so an assignment changed concurrently is left as it is.
+
+Routes marked `@CurrentOrganizationPermissions()`, including Box secret binding reads,
+load the organization and any required membership with its assigned roles from the
+database on every request.
+
+Other routes can cache memberships for up to ten seconds.
+Role updates and deletions invalidate affected memberships after commit.
+If invalidation fails, cached routes can serve the previous permissions until expiry.
+
+The loaded member list identifies which entries to invalidate. An update writes
+only the role row. A delete removes the role's assignments directly, preserving
+concurrent changes to other assignments.
 
 Run `make test:apps:api TEST_FILES='organization-action.guard.spec|organization-role.authorization'`
 with `DB_HOST=127.0.0.1`, `DB_PORT`, `DB_USERNAME`, `DB_DATABASE`, and any required

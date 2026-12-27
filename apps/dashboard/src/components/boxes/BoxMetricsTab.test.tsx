@@ -151,7 +151,7 @@ describe('BoxMetricsTab', () => {
     vi.useRealTimers()
   })
 
-  function renderTab(boxId = 'box-1', compact = false) {
+  function renderTab(boxId = 'box-1') {
     const queryClient = new QueryClient({
       defaultOptions: {
         queries: { retry: false, gcTime: 0 },
@@ -160,7 +160,7 @@ describe('BoxMetricsTab', () => {
     return act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
-          <BoxMetricsTab boxId={boxId} compact={compact} />
+          <BoxMetricsTab boxId={boxId} />
         </QueryClientProvider>,
       )
     })
@@ -294,14 +294,13 @@ describe('BoxMetricsTab', () => {
     ['CPU', 'cpu_percent', 100, 'cpu', '100%'],
     ['CPU peak', 'peak_cpu_percent', 0, 'cpuPeak', '0.0%'],
     ['Memory peak', 'peak_memory_bytes', 1.5 * GIB, 'memPeakGiB', '1.50 GiB'],
-  ] as const)('identifies a single %s reading without a selector', async (title, field, value, series, formatted) => {
+  ] as const)('identifies a single %s reading by its chart heading', async (title, field, value, series, formatted) => {
     mocks.get.mockResolvedValue({ data: [{ timestamp_ms: 1000, [field]: value }] })
-    await renderTab('single', true)
+    await renderTab('single')
     await flush()
 
     expect(container.querySelector(`[data-testid="area-${series}"]`)).toBeTruthy()
-    expect(container.querySelector('[aria-label="Metric chart"]')).toBeNull()
-    expect(container.querySelector('h3')?.textContent).toBe(title)
+    expect(container.querySelector('h2')?.textContent).toBe(title)
     expect(container.querySelector('section > div')?.textContent).toContain(formatted)
   })
 
@@ -335,33 +334,6 @@ describe('BoxMetricsTab', () => {
     const gib = Array.from(memoryUnits).find((unit) => unit.textContent === 'GiB')
     await act(async () => gib?.click())
     expect(container.querySelector('[data-testid="area-memUsedGiB"]')).toBeTruthy()
-    expect(container.querySelector('[data-testid="area-diskPct"]')).toBeTruthy()
-  })
-
-  it('switches single chart in compact inspector mode without scrolling', async () => {
-    mocks.get.mockImplementation(() => new Promise(() => {}))
-    await renderTab('box-compact-load', true)
-    expect(container.querySelector('.rounded-surface')).toBeTruthy()
-
-    mocks.get.mockResolvedValue({ data: SAMPLE_ROWS })
-    await renderTab('box-compact', true)
-    await flush()
-
-    const group = container.querySelector('[role="group"][aria-label="Metric chart"]')
-    expect(group).toBeTruthy()
-    expect(container.querySelector('[data-testid="area-cpu"]')).toBeTruthy()
-    expect(container.querySelector('[data-testid="area-memPct"]')).toBeNull()
-
-    const pick = (label: string) =>
-      Array.from(group?.querySelectorAll('button') ?? []).find((b) => b.textContent?.includes(label))
-
-    await act(async () => pick('Memory')?.click())
-    expect(container.querySelector('[data-testid="area-memPct"]')).toBeTruthy()
-
-    await act(async () => pick('Network')?.click())
-    expect(container.querySelector('[data-testid="area-rx"]')).toBeTruthy()
-
-    await act(async () => pick('Disk')?.click())
     expect(container.querySelector('[data-testid="area-diskPct"]')).toBeTruthy()
   })
 })

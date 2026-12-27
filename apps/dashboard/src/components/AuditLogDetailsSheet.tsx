@@ -126,9 +126,11 @@ function CopyableValue({ value, label }: { value: string; label: string }) {
 
 export function AuditLogDetailsSheet({
   log,
+  timestampLocale,
   onOpenChange,
 }: {
   log: AuditLog | null
+  timestampLocale?: string
   onOpenChange: (open: boolean) => void
 }) {
   if (!log) return null
@@ -153,7 +155,7 @@ export function AuditLogDetailsSheet({
         <Separator />
         <ScrollArea fade="mask" className="flex-1 min-h-0">
           <div className="flex flex-col px-5 py-4 gap-3">
-            <Field label="Time">{new Date(log.createdAt).toLocaleString()}</Field>
+            <Field label="Time">{new Date(log.createdAt).toLocaleString(timestampLocale)}</Field>
             <Field label="Actor">{log.actorEmail || log.actorId}</Field>
             {log.source && <Field label="Source">{log.source}</Field>}
             {log.ipAddress && <Field label="IP address">{log.ipAddress}</Field>}

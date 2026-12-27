@@ -270,11 +270,11 @@ function UnitToggle({
   )
 }
 
-function MetricsSkeleton({ compact }: { compact: boolean }) {
+function MetricsSkeleton() {
   return (
-    <div className={compact ? PANEL : GRID} role="status" aria-label="Loading metrics">
-      {Array.from({ length: compact ? 1 : 4 }, (_, i) => (
-        <div key={i} className={cn('space-y-3 p-4', !compact && PANEL)}>
+    <div className={GRID} role="status" aria-label="Loading metrics">
+      {Array.from({ length: 4 }, (_, i) => (
+        <div key={i} className={cn('space-y-3 p-4', PANEL)}>
           <Skeleton className="h-5 w-24 rounded-inset" />
           <Skeleton className="h-6 w-40 rounded-inset" />
           <Skeleton className="h-44 rounded-control" />
@@ -380,12 +380,10 @@ function HistoryChart({
   metric,
   points,
   formatTime,
-  compact,
 }: {
   metric: MetricPanel
   points: UnifiedPoint[]
   formatTime: (time: string) => string
-  compact: boolean
 }) {
   const gradient = React.useId()
   const { color, overlay, axis, capacity, series } = metric
@@ -400,10 +398,7 @@ function HistoryChart({
   }
 
   return (
-    <ChartContainer
-      config={EMPTY_CONFIG}
-      className={cn('aspect-auto w-full', compact ? 'h-40' : 'h-44 md:h-[clamp(9rem,50svh_-_14.5rem,14rem)]')}
-    >
+    <ChartContainer config={EMPTY_CONFIG} className="aspect-auto h-44 w-full md:h-[clamp(9rem,50svh_-_14.5rem,14rem)]">
       <AreaChart data={points} syncId={SYNC_ID} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
         <defs>
           <linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
@@ -462,11 +457,10 @@ function HistoryChart({
   )
 }
 
-export function BoxMetricsTab({ boxId, compact = false }: { boxId: string; compact?: boolean }) {
+export function BoxMetricsTab({ boxId }: { boxId: string }) {
   const [preset, setPreset] = useState<PresetKey>('1h')
   const [memUnit, setMemUnit] = useState<UnitMode>('%')
   const [diskUnit, setDiskUnit] = useState<UnitMode>('%')
-  const [selectedMetric, setSelectedMetric] = useState<MetricKey>('cpu')
   const [now, setNow] = useState(() => new Date())
 
   React.useEffect(() => {
@@ -533,10 +527,6 @@ export function BoxMetricsTab({ boxId, compact = false }: { boxId: string; compa
     })
   if (hasDisk) panels.push(capacityPanel('disk', stats, diskUnit, setDiskUnit))
 
-  const active = panels.find((panel) => panel.key === selectedMetric) ?? panels[0]
-  const switcher = compact && panels.length > 1
-  const Heading = compact ? 'h3' : 'h2'
-
   return (
     <div className="min-w-0 space-y-4 pt-1">
       <div className="flex flex-wrap items-center gap-2">
@@ -561,7 +551,7 @@ export function BoxMetricsTab({ boxId, compact = false }: { boxId: string; compa
           ))}
         </ToggleGroup>
         <div className="ml-auto flex items-center gap-3 max-sm:contents">
-          {!compact && !isLoading && !isError && panels.length > 0 && (
+          {!isLoading && !isError && panels.length > 0 && (
             <span className="inline-flex items-center gap-1.5 text-meta text-muted-foreground max-sm:order-last max-sm:w-full">
               <span className="size-1.5 rounded-full bg-success" />
               Live · {granularityLabel}
@@ -581,7 +571,7 @@ export function BoxMetricsTab({ boxId, compact = false }: { boxId: string; compa
       </div>
 
       {isLoading ? (
-        <MetricsSkeleton compact={compact} />
+        <MetricsSkeleton />
       ) : isError ? (
         <Empty role="alert" className="border border-solid border-border">
           <EmptyHeader>
@@ -603,45 +593,19 @@ export function BoxMetricsTab({ boxId, compact = false }: { boxId: string; compa
           </EmptyHeader>
         </Empty>
       ) : (
-        <div className={compact ? PANEL : GRID}>
-          {switcher && (
-            <div className="grid grid-cols-2 gap-1 border-b border-border p-1.5" role="group" aria-label="Metric chart">
-              {panels.map(({ key, title, icon: Icon, percent }) => (
-                <button
-                  key={key}
-                  type="button"
-                  aria-pressed={active.key === key}
-                  onClick={() => setSelectedMetric(key)}
-                  className="flex min-h-9 flex-wrap items-center gap-x-1.5 rounded-control px-2 py-1.5 text-meta font-semibold text-muted-foreground hover:bg-control-hover aria-pressed:bg-selection aria-pressed:text-primary [&:nth-child(odd):last-child]:col-span-2"
-                >
-                  <Icon className="size-4 shrink-0" aria-hidden />
-                  {title}
-                  {percent !== undefined && (
-                    <span className="ml-auto font-mono font-medium tabular-nums">{fmtPct(percent)}</span>
-                  )}
-                </button>
-              ))}
-            </div>
-          )}
-          {(compact && active ? [active] : panels).map((metric) => {
+        <div className={GRID}>
+          {panels.map((metric) => {
             const Icon = metric.icon
             return (
-              <section key={metric.key} aria-label={metric.title} className={cn('min-w-0 pb-2', !compact && PANEL)}>
-                <div className={cn('flex flex-wrap items-center gap-x-3 gap-y-1 px-4 pb-3 pt-3', switcher && 'px-3')}>
-                  <Heading
-                    className={switcher ? 'sr-only' : 'mr-auto flex min-h-9 items-center gap-2 text-em font-semibold'}
-                  >
+              <section key={metric.key} aria-label={metric.title} className={cn('min-w-0 pb-2', PANEL)}>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 pb-3 pt-3">
+                  <h2 className="mr-auto flex min-h-9 items-center gap-2 text-em font-semibold">
                     <Icon aria-hidden className="size-5" style={{ color: metric.color }} />
                     {metric.title}
-                  </Heading>
+                  </h2>
                   {metric.controls}
-                  <div
-                    className={cn(
-                      'flex min-h-7 flex-wrap items-baseline gap-x-3 gap-y-1 text-meta tabular-nums text-muted-foreground',
-                      switcher ? 'order-first mr-auto' : 'w-full',
-                    )}
-                  >
-                    {!switcher && metric.percent !== undefined && (
+                  <div className="flex min-h-7 w-full flex-wrap items-baseline gap-x-3 gap-y-1 text-meta tabular-nums text-muted-foreground">
+                    {metric.percent !== undefined && (
                       <span className={cn('font-mono text-section font-medium', readingColor(metric.percent))}>
                         {fmtPct(metric.percent)}
                       </span>
@@ -650,7 +614,7 @@ export function BoxMetricsTab({ boxId, compact = false }: { boxId: string; compa
                   </div>
                 </div>
                 <div className="px-2">
-                  <HistoryChart metric={metric} points={points} formatTime={xFmt} compact={compact} />
+                  <HistoryChart metric={metric} points={points} formatTime={xFmt} />
                 </div>
               </section>
             )

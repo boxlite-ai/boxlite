@@ -405,6 +405,7 @@ function AuditLogsContent({ target, refreshSignal = 0 }: AuditLogsViewProps) {
           pageSize: pagination.pageSize,
         }}
         showTarget={!target}
+        timestampLocale={target?.type === 'box' ? 'en-US' : undefined}
         resetScrollKey={JSON.stringify(queryParams)}
         filterScopeKey={filterScopeKey}
         canGoLast={canGoLast}
