@@ -11,4 +11,11 @@ cp-contracts.workspace = true
 futures.workspace = true
 tarpc.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-util.workspace = true
+x509-cert.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tempfile.workspace = true
+time = "0.3"

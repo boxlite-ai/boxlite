@@ -12,6 +12,7 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+use tokio_rustls::TlsAcceptor;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 #[derive(Debug)]
@@ -39,7 +40,7 @@ impl HttpServer {
         backend: B,
         endpoint: &str,
     ) -> io::Result<Self> {
-        Self::bind_inner(addr, limits, backend, || {
+        Self::bind_inner(addr, limits, backend, None, || {
             crate::audit::Audit::otlp(endpoint)
         })
         .await
@@ -52,13 +53,30 @@ impl HttpServer {
         backend: B,
         output: impl io::Write + Send + 'static,
     ) -> io::Result<Self> {
-        Self::bind_inner(addr, limits, backend, || crate::audit::Audit::start(output)).await
+        Self::bind_inner(addr, limits, backend, None, || {
+            crate::audit::Audit::start(output)
+        })
+        .await
+    }
+
+    pub(crate) async fn bind_https<B: Backend>(
+        addr: SocketAddr,
+        limits: Limits,
+        backend: B,
+        endpoint: &str,
+        tls: TlsAcceptor,
+    ) -> io::Result<Self> {
+        Self::bind_inner(addr, limits, backend, Some(tls), || {
+            crate::audit::Audit::otlp(endpoint)
+        })
+        .await
     }
 
     async fn bind_inner<B: Backend>(
         addr: SocketAddr,
         limits: Limits,
         backend: B,
+        tls: Option<TlsAcceptor>,
         start: impl FnOnce() -> io::Result<(crate::audit::Audit, oneshot::Receiver<()>)>,
     ) -> io::Result<Self> {
         if limits.connections == 0
@@ -100,7 +118,7 @@ impl HttpServer {
         let run = async move {
             let listener = socket.listen(backlog)?;
             let _ = started.send(());
-            accept(listener, state, workers, drained).await
+            accept(listener, state, workers, drained, tls).await
         };
         std::thread::Builder::new()
             .name("api-accept".into())
@@ -127,6 +145,9 @@ impl HttpServer {
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
+    pub(crate) async fn closed(&self) {
+        self.stop.cancelled().await;
+    }
     pub async fn shutdown(mut self) -> io::Result<()> {
         self.stop.cancel();
         (&mut self.task).await.map_err(io::Error::other)?
@@ -143,7 +164,9 @@ async fn accept<B: Backend>(
     state: State<B>,
     workers: Handle,
     drained: oneshot::Receiver<()>,
+    tls: Option<TlsAcceptor>,
 ) -> io::Result<()> {
+    let _stopped = state.stop.clone().drop_guard();
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -152,7 +175,7 @@ async fn accept<B: Backend>(
             Some(done) = connections.join_next() => done?,
             accepted = listener.accept(), if connections.len() < state.limits.connections => {
                 let (stream, _) = accepted?;
-                connections.spawn_on(connection(stream, state.clone()), &workers);
+                connections.spawn_on(connection(stream, state.clone(), tls.clone()), &workers);
             }
         }
     }
@@ -170,7 +193,24 @@ async fn accept<B: Backend>(
     .await?
 }
 
-async fn connection<B: Backend>(stream: TcpStream, state: State<B>) {
+async fn connection<B: Backend>(stream: TcpStream, state: State<B>, tls: Option<TlsAcceptor>) {
+    if let Some(tls) = tls {
+        let handshake = tokio::select! {
+            _ = state.stop.cancelled() => return,
+            result = timeout(state.limits.timeout, tls.accept(stream)) => result,
+        };
+        if let Ok(Ok(stream)) = handshake {
+            http(stream, state).await;
+        }
+    } else {
+        http(stream, state).await;
+    }
+}
+
+async fn http<B: Backend>(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    state: State<B>,
+) {
     let token = state.stop.clone();
     let mut builder = http1::Builder::new();
     builder

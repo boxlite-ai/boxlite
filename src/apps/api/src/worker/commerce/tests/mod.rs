@@ -1,4 +1,5 @@
 use super::*;
+use crate::recorder;
 use crate::store::usage::CLAIM_BATCH;
 use cp_database::Database;
 use serde_json::Value;
@@ -8,8 +9,6 @@ mod bench;
 mod http;
 mod lifecycle;
 mod observation;
-#[path = "../../../../../crates/clients/http/tests/support/mod.rs"]
-mod recorder;
 
 type Test<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

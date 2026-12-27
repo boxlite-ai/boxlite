@@ -73,19 +73,19 @@ Run this target separately from other builds of the debug mock Runner.
 
 On pushes to `milion-boxes`, the hosted Linux workers use read-only checkout
 access. The service check builds release binaries, exercises the Runner
-archive and starts the Autoscaler container without network access. The
+archive and starts the API and Autoscaler containers without network access. The
 runtime job rebuilds when its inputs change. Neither publishes business
 artifacts or requires a GCP account.
 
 | Command | Inputs and evidence |
 | --- | --- |
 | `make cp-native-disk-test` | Requires e2fsprogs on PATH. Formats a sparse 10 GiB ext4 file, checks its geometry, label and integrity, then verifies rejection of a truncated file. |
-| `make cp-native-linux-test` | Linux x86_64 with Docker Buildx and protoc. Includes the disk test, real Runner package readback and startup guard, tamper rejection and an isolated GLOP solve inside the service image. |
+| `make cp-native-linux-test` | Linux x86_64 with Docker Buildx and protoc. Includes the disk test, real Runner package readback and startup guard, tamper rejection, an unprivileged API startup check with missing configuration and an isolated GLOP solve in the Autoscaler image. |
 | `make cp-native-runtime` | Fresh Linux x86_64 checkout after `make setup:submodules setup:build` with the VMM kernel toolchain. Builds the shim, guest, two filesystem tools and kernel. Writes verified files and a commit-bound inventory to `target/cp-native-runtime`. Use a fresh target for each build. |
 
 Keep trusted runtime pins separate from the files being checked. The
 inventory records what the worker built. A private publisher still needs
-independently approved inputs, a qualified system disk and an API binary.
+independently approved inputs, a qualified system disk and deployment credentials.
 These checks do not boot a VM or exercise OS Config.
 The policy suite runs
 the real scaler reader against their snapshots via Envoy and Valkey. The

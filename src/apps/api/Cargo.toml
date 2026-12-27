@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+jsonwebtoken.workspace = true
 cp-contracts.workspace = true
 cp-common.workspace = true
 cp-commerce.workspace = true
@@ -23,11 +25,13 @@ http.workspace = true
 http-body-util.workspace = true
 tower.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-util.workspace = true
 tokio-tungstenite.workspace = true
 sha2.workspace = true
 chrono.workspace = true
 tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
@@ -36,6 +40,9 @@ base64.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
+rsa = "0.9"
+time = "0.3"
 tempfile.workspace = true
 futures.workspace = true
 boxlite-rest.workspace = true

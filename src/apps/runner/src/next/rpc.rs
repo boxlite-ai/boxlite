@@ -56,13 +56,35 @@ impl ControlPlane for cp_rpc::DispatchClient<ControlPlaneRequest> {
 }
 impl Runner {
     pub async fn listen(&self, addr: std::net::SocketAddr) -> io::Result<cp_rpc::Server> {
+        self.listen_on(addr, None).await
+    }
+
+    pub async fn listen_tls(
+        &self,
+        addr: std::net::SocketAddr,
+        tls: cp_rpc::tls::MutualTls,
+    ) -> io::Result<cp_rpc::Server> {
+        self.listen_on(addr, Some(tls)).await
+    }
+
+    async fn listen_on(
+        &self,
+        addr: std::net::SocketAddr,
+        tls: Option<cp_rpc::tls::MutualTls>,
+    ) -> io::Result<cp_rpc::Server> {
         let runner = self.clone();
-        cp_rpc::Server::dispatch(addr, self.0.cfg.rpc.clone(), move || {
+        let expected = tls
+            .as_ref()
+            .map(|_| format!("api.{}.internal", self.0.cfg.environment));
+        cp_rpc::Server::dispatch_on(addr, self.0.cfg.rpc.clone(), tls, move |peer| {
+            if peer != expected.as_deref() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             let session = runner.session();
-            move |request| {
+            Ok(move |request| {
                 let session = session.clone();
                 async move { Ok(session.call(request).await) }
-            }
+            })
         })
         .await
     }

@@ -39,8 +39,7 @@ impl RunnerStore {
             || req.runtime_version.is_empty()
             || req.disk_identity.is_empty()
             || req.identity_proof.is_empty()
-            || !addr.ip().is_loopback()
-            || addr.port() == 0
+            || !self.accepts(addr)
             || !(1..=MAX_LUA).contains(&req.boot_seq)
             || !(1..=MAX_LUA).contains(&req.stream_epoch)
             || req.acked_seq > req.event_seq

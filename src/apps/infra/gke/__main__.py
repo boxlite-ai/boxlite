@@ -67,12 +67,13 @@ if not shared_project:
         title="Runner instance inventory", permissions=["compute.instances.get", "compute.instances.list"],
         opts=options)
     member("api-inventory", inventory.name, workload_account("api"))
-# The prototype has no dispatch listener. Only opt in once an authenticated
-# dispatch endpoint is available behind the API's existing private address.
+# The native API Pod must bind the exact port published on its private address.
 dispatch = cfg.get_int("nativeDispatchPort") if shared_project else None
 api = endpoint(provider, net, "api", "api", 8443, "https", dependencies=[ns], dispatch=dispatch)
 envoy = endpoint(provider, net, "envoy", "envoy", 6379, "redis", dependencies=[ns])
 publish(cluster=cluster.name, namespace=namespace, api=api, envoy=envoy, **credentials)
+if dispatch is not None:
+    pulumi.export("native_dispatch_port", dispatch)
 
 # Only the two elected peers, the private release jobs and the operations
 # client Pods can reach the administrative listener. Health checks remain

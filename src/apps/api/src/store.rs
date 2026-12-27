@@ -1,7 +1,9 @@
 //! Persistence boundaries. Keys are built by the contracts crate, including
 //! explicit hash tags for the host and operation scripts.
+pub(crate) mod accounts;
 pub(crate) mod capacity;
 pub(crate) mod catalog;
+mod inventory;
 pub(crate) mod lifecycle;
 pub(crate) mod operation;
 pub(crate) mod quota;

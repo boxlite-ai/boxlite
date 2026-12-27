@@ -30,6 +30,7 @@ cp-commerce = { path = "crates/clients/commerce" }
 cp-api = { path = "api" }
 cp-runner = { path = "runner" }
 boxlite-rest = { package = "boxlite", path = "../boxlite", default-features = false, features = ["rest"] }
+async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"
 futures = "0.3"
@@ -42,7 +43,9 @@ libc = "0.2"
 crc32c = "0.6"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
+jsonwebtoken = { version = "9.3.1", default-features = false }
 prost = "0.13.5"
+rcgen = "0.13"
 redis = { version = "0.27.6", default-features = false, features = ["tokio-comp", "connection-manager", "disable-client-setinfo"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "stream", "json"] }
 rusqlite = { version = "0.39", features = ["bundled"] }
@@ -54,12 +57,14 @@ tarpc = { version = "0.38", features = ["tokio1"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full", "test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec", "rt"] }
 tokio-tungstenite = "0.24"
 tower = { version = "0.5", features = ["util", "limit", "timeout"] }
 tracing = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+x509-cert = "0.2.5"
 
 # Cargo's recommended dev profile: keep file:line backtraces, drop full
 # DWARF (and all dependency debuginfo). Full debugger symbols: --profile debugging.

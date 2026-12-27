@@ -4,6 +4,7 @@ mod dispatch;
 pub use dispatch::DispatchClient;
 mod operations;
 mod server;
+pub mod tls;
 mod transport;
 
 pub use connection::{Connection, Pool};

@@ -1,0 +1,153 @@
+use super::*;
+use cp_valkey::Valkey;
+use std::{env, sync::Arc};
+use tokio::time::{Duration, sleep};
+
+type Test = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> Test {
+    let url = env::var("CP_DATABASE_URL")?;
+    let kv = env::var("CP_VALKEY_URL")?;
+    for endpoint in [&url, &kv] {
+        assert_eq!(url::Url::parse(endpoint)?.host_str(), Some("127.0.0.1"));
+    }
+    // Temporary tables are confined to this test's one connection.
+    let db = Database::connect(
+        &url,
+        &cp_database::Config {
+            max_connections: 1,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let valkey = Arc::new(Valkey::connect(&kv, &Default::default()).await?);
+    let accounts = Accounts {
+        db: db.clone(),
+        cache: Cache::new(
+            valkey.clone(),
+            Uuid::new_v4().simple().to_string(),
+            "local".into(),
+            1,
+        )?,
+    };
+    for ddl in [
+        r#"CREATE TEMP TABLE "user"(id text PRIMARY KEY, role text)"#,
+        r#"CREATE TEMP TABLE organization(id uuid PRIMARY KEY, suspended bool,
+           max_cpu_per_box int, max_memory_per_box int, max_disk_per_box int)"#,
+        r#"CREATE TEMP TABLE organization_user("organizationId" uuid, "userId" text)"#,
+        r#"CREATE TEMP TABLE api_key("organizationId" uuid, "userId" text, "keyHash" text UNIQUE,
+           permissions text[], "expiresAt" timestamp)"#,
+        r#"INSERT INTO "user" VALUES('caller','user'), ('outsider','user')"#,
+    ] {
+        sqlx::query(ddl).execute(db.pool()).await?;
+    }
+    let org = Uuid::new_v4().to_string();
+    let suspended = Uuid::new_v4().to_string();
+    for (id, blocked) in [(&org, false), (&suspended, true)] {
+        sqlx::query("INSERT INTO organization VALUES($1::text::uuid,$2,8,12,40)")
+            .bind(id)
+            .bind(blocked)
+            .execute(db.pool())
+            .await?;
+        sqlx::query("INSERT INTO organization_user VALUES($1::text::uuid,'caller')")
+            .bind(id)
+            .execute(db.pool())
+            .await?;
+    }
+    for (key, id, user, permission, life) in [
+        ("mutate", &org, "caller", "write:boxes", None),
+        ("read", &org, "caller", "read:images", None),
+        ("remove", &org, "caller", "delete:boxes", None),
+        ("expired", &org, "caller", "write:boxes", Some(-60_000i32)),
+        ("paused", &suspended, "caller", "write:boxes", None),
+        ("unknown-member", &org, "outsider", "write:boxes", None),
+        ("short", &org, "caller", "write:boxes", Some(1500)),
+    ] {
+        sqlx::query(r#"INSERT INTO api_key VALUES ($1::text::uuid,$2,encode(sha256(convert_to($3,'UTF8')),'hex'),
+              ARRAY[$4::text], (now() AT TIME ZONE 'UTC') + $5::int * interval '1 millisecond')"#)
+            .bind(id).bind(user).bind(key).bind(permission).bind(life)
+            .execute(db.pool()).await?;
+    }
+    let short = accounts.authenticate("short").await?;
+    assert_eq!(short.org_id, org);
+    let hash = format!("{:x}", Sha256::digest(b"short"));
+    let ttl: i64 = accounts
+        .cache
+        .read(redis::cmd("PTTL").arg(accounts.cache.key(Key::Credential(&hash))?))
+        .await?;
+    assert!((1..=1500).contains(&ttl));
+    for key in ["", "missing", "expired", "paused", "unknown-member"] {
+        assert_eq!(accounts.authenticate(key).await.unwrap_err().status, 401);
+    }
+    assert_eq!(accounts.limits(&org).await?.max_cpu_per_box, 8);
+    assert!(accounts.limits(&suspended).await.is_err());
+    let owner = accounts.authenticate("mutate").await?;
+    let reader = accounts.authenticate("read").await?;
+    let remover = accounts.authenticate("remove").await?;
+    assert_eq!(owner.caller_id, reader.caller_id);
+    for action in [Action::Create, Action::Start, Action::Stop] {
+        Accounts::authorize(&owner, action)?;
+        assert_eq!(
+            Accounts::authorize(&reader, action).unwrap_err().status,
+            403
+        );
+        assert_eq!(
+            Accounts::authorize(&remover, action).unwrap_err().status,
+            403
+        );
+    }
+    Accounts::authorize(&reader, Action::Get)?;
+    Accounts::authorize(&remover, Action::Delete)?;
+    assert_eq!(
+        Accounts::authorize(&owner, Action::Delete)
+            .unwrap_err()
+            .status,
+        403
+    );
+    // Same token in another environment must miss. Only expired entries
+    // re-read the primary, and a miss during a primary outage fails closed.
+    sqlx::query("DELETE FROM organization_user")
+        .execute(db.pool())
+        .await?;
+    let other = Accounts {
+        db: db.clone(),
+        cache: Cache::new(
+            valkey.clone(),
+            Uuid::new_v4().simple().to_string(),
+            "local".into(),
+            1,
+        )?,
+    };
+    assert!(other.authenticate("mutate").await.is_err());
+    assert!(accounts.authenticate("mutate").await?.permissions.write);
+    sleep(Duration::from_millis(ttl as u64 + 25)).await;
+    assert_eq!(
+        accounts.authenticate("short").await.unwrap_err().status,
+        401
+    );
+    let key = accounts
+        .cache
+        .key(Key::Credential(&format!("{:x}", Sha256::digest(b"mutate"))))?;
+    let _: i64 = accounts
+        .cache
+        .db
+        .pipeline(vec![redis::cmd("DEL").arg(key).clone()], Effect::Write)
+        .await?
+        .first()
+        .map(redis::from_redis_value)
+        .unwrap()?;
+    assert_eq!(
+        accounts.authenticate("mutate").await.unwrap_err().status,
+        401
+    );
+    db.close().await?;
+    assert_eq!(
+        accounts.authenticate("uncached").await.unwrap_err().status,
+        503
+    );
+    assert!(!accounts.authenticate("read").await?.permissions.write);
+    valkey.close().await?;
+    Ok(())
+}

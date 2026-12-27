@@ -53,16 +53,22 @@ def runner_package(folder, binary):
     raise RuntimeError("accepted a modified installation")
 
 
-def autoscaler_image(folder, binary):
-    context = folder / "image"
+def service_image(folder, binary, component):
+    context = folder / component
     context.mkdir()
     shutil.copyfile(binary, context / "program")
-    tag = "cp-autoscaler-local:" + uuid.uuid4().hex
+    tag = f"cp-{component}-local:" + uuid.uuid4().hex
     subprocess.run(["docker", "buildx", "build", "--load", "--platform=linux/amd64",
-                    "--build-arg", "COMPONENT=autoscaler", "-t", tag, "-f",
+                    "--build-arg", f"COMPONENT={component}", "-t", tag, "-f",
                     images.SOURCE / "Dockerfile", context], timeout=900, check=True)
     try:
         isolated = ["docker", "run", "--rm", "--network=none", "--read-only"]
+        if component == "api":
+            expect_failure([*isolated, tag], b"CP_ENV required")
+            subprocess.run([*isolated, "--entrypoint", "python3", tag, "-IB", "-c",
+                            "import os; assert os.getuid() == 65532"], timeout=60, check=True)
+            print("Verified unprivileged API image and startup guard")
+            return
         expect_failure([*isolated, tag], b"CP_SCALER_CONFIG required")
         test = ("import os; from ortools.linear_solver import pywraplp; "
                 "assert os.getuid() == 65532; s = pywraplp.Solver.CreateSolver('GLOP'); "
@@ -111,11 +117,12 @@ def main():
             runtime(folder, target)
         else:
             release = Path(os.getenv("CARGO_TARGET_DIR", candidate.APPS / "target")) / "release"
-            runner, scaler = release / "cp-runner", release / "autoscaler-next"
-            for program in (runner, scaler):
+            runner, scaler, api = release / "cp-runner", release / "autoscaler-next", release / "cp-api"
+            for program in (runner, scaler, api):
                 native_image.check_elf(program)
             runner_package(folder, runner)
-            autoscaler_image(folder, scaler)
+            service_image(folder, api, "api")
+            service_image(folder, scaler, "autoscaler")
 
 
 if __name__ == "__main__":

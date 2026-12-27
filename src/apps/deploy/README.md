@@ -326,7 +326,7 @@ no stage credentials or service addresses. The build specification uses the foll
 | `data_image` | Optional verified ext4 image with `path` and numeric string `id`. Omit to build it. |
 | `upstream_images` | Digest-pinned references for `envoy`, `otel-collector` and `hyperdx` |
 | `runner` | Existing legacy fields including `archive` and `manifest` SHA-256 digests |
-| `programs` | For services without a binary target, entries keyed by component with `file`, `commit` and `sha256` for qualified Linux executables |
+| `programs` | The tag workflow builds `cp-api` from source. The manual publisher takes Linux binaries separately and verifies each component's `commit` and `sha256`. |
 | `runtime`, `compatibility` | Pinned runtime dependencies and compatibility metadata including `minimum` |
 | `native` | Required for non-mock builds. Supply the five file checksums and the host profile described below. |
 
@@ -365,11 +365,34 @@ ext4 data disk as `data`. Preserve both volumes on restart. If the two
 binding files or the journal disagree, isolate the VM and inspect both
 volumes before recovery. Never regenerate the missing identity by hand.
 
-Enable the optional private API listener in the ultra GKE stack with
-`cp:nativeDispatchPort` matching `api_port` only after the API supports
-authenticated dispatch. Match `listen_port` to the network stack's
-`cp:rpcPort`. The service fetches a fresh instance proof at each start.
-Keep proofs out of the build spec, instance attributes and logs.
+### Native dispatch
+
+Keep the existing six Pulumi projects. Verify the settings for the same
+ultra environment, project and region before making a native candidate live.
+
+| Path | Inputs that must agree |
+| --- | --- |
+| Runner → API registration and reports | GKE stack `cp:nativeDispatchPort`, exported `native_dispatch_port` and profile `api_port`. The API manifest reads the exported port and rejects an unset value. |
+| API → Runner operations | Network stack `cp:rpcPort`, profile `listen_port` and `CP_RUNNER_RPC_PORT` in `ultra-api` |
+| HTTPS → API | Port 8443 and `api.{env}.internal`. Keep probes on 8080. |
+
+Provision PEM files under `/etc/boxlite/tls` before startup. The API
+mounts Secret `ultra-api-tls` read-only. Each Runner needs its own files.
+
+| Files | Issuance |
+| --- | --- |
+| `tls.crt`, `tls.key` | API only. HTTPS certificate for `api.{env}.internal` and matching key |
+| `rpc-ca.crt` | Dedicated RPC trust roots for this environment |
+| `rpc.crt`, `rpc.key` | Certificate chain starting with the leaf and matching key. Allow both client and server use. Use a single DNS SAN of `api.{env}.internal` or `{runner_id}.runner.{env}.internal` for that VM. |
+
+The operator supplies credentials separately from the image. Replace the
+files and roll the processes before expiry. They read files at startup.
+Expired local credentials stop the service. Keep private keys and GCE
+proofs out of build specs, instance attributes and logs. Check the
+[API inputs and workload permissions](../api/README.md#prepare-the-pool)
+before enabling traffic.
+
+### Native rollout
 
 Set `CP_RELEASE_BUCKET` on release clients to the same private bucket as
 the builder. The workflow uploads only the manifest checksum to Actions.

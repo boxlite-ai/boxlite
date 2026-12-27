@@ -231,8 +231,15 @@ make cp-run CRATE=cp-runner CP_RUN_ARGS='--bin cp-runner -- /path/to/runner.json
 - Supply the Runner `image_digest` (`sha256:` followed by 64 lowercase hex
   digits), initial physical capacities, `host` metadata, `identity_proof`
   as a byte array, `capabilities`, `runner_id`, `environment`, and `listen`
-  and `api` socket addresses. Only expose the listener to trusted control
-  plane peers. Deploy transport authentication outside this process.
+  and `api` socket addresses. Both endpoints use private IPv4 addresses.
+- Install the [per-VM RPC credentials](../deploy/README.md#native-dispatch)
+  before starting Runner. The same identity authenticates the control-plane
+  connection and the listener. Runner stops at local certificate expiry.
+- The first registration uses the full GCE token provided by the boot
+  program. Each retry requests a new token for
+  `https://api.{environment}.internal/runner` directly from the metadata
+  server. If retrieval fails, Runner backs off without resending a stale
+  token. The process ID, boot counter and journal positions survive retries.
 - Choose `queue` and independent `results` and `events` budgets, each with
   `items`, `bytes` and `age_seconds`. Hitting a budget pauses creates and
   starts. Confirming a result reclaims the operation input and result
@@ -241,6 +248,18 @@ make cp-run CRATE=cp-runner CP_RUN_ARGS='--bin cp-runner -- /path/to/runner.json
   in the current ledger. For example, after a switch to ledger 8, an
   acknowledgement for ledger 7 cannot delete events. Replayed events retain
   the producer UUID and carry the sending ledger's epoch.
+
+```mermaid
+sequenceDiagram
+    participant R as Runner
+    participant M as GCE metadata
+    participant A as API
+    R->>A: Register with launch proof
+    A-->>R: Reject expired proof
+    R->>M: Request full proof for the same audience
+    M-->>R: Return fresh proof
+    R->>A: Register the same process and journal
+```
 
 ### Native resource snapshots
 

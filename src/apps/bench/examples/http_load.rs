@@ -28,6 +28,7 @@ impl Backend for Echo {
             return Err(ApiError::new(401, "unauthorized"));
         }
         Ok(Identity {
+            permissions: Default::default(),
             org_id: samples::ORG.into(),
             caller_id: "probe".into(),
         })

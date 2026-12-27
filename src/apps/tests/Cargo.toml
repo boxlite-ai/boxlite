@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+async-trait.workspace = true
 clickhouse.workspace = true
 serde.workspace = true
 url.workspace = true
@@ -25,6 +26,7 @@ uuid.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 cp-autoscaler = { path = "../autoscaler" }
 boxlite-rest.workspace = true
 cp-api.workspace = true

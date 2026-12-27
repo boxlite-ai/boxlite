@@ -15,6 +15,10 @@ impl Catalog {
         Self(watch::Sender::new(None))
     }
 
+    pub fn config_version(&self) -> Option<u64> {
+        self.0.borrow().as_ref().map(|pool| pool.config_version)
+    }
+
     pub fn version(&self, action: Action) -> Option<u64> {
         let pool = self.0.borrow();
         let region = pool.as_ref()?.regions.first()?;
@@ -39,7 +43,7 @@ impl Catalog {
 
     async fn read(&self, cache: &Cache) -> ResultOf<()> {
         let key = cache.key(Key::Regions)?;
-        let version = self.0.borrow().as_ref().map(|p| p.config_version);
+        let version = self.config_version();
         if let Some(version) = version {
             let meta: String = cache.read(redis::cmd("HGET").arg(&key).arg("meta")).await?;
             let meta: serde_json::Value = serde_json::from_str(&meta).map_err(|_| UNAVAILABLE)?;
