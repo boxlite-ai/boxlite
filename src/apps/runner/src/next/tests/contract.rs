@@ -2,7 +2,7 @@ use super::*;
 use cp_contracts::redis::native::RunnerSnapshot;
 use cp_contracts::redis::{Fields, HashRecord};
 
-fn snapshot(peer: &Peer) -> Fields {
+pub(super) fn snapshot(peer: &Peer) -> Fields {
     let beats = peer.beats.lock().unwrap();
     let beat = beats.last().unwrap();
     let mut lines = beat.split("\r\n").skip_while(|s| *s != "HSET").skip(3);
