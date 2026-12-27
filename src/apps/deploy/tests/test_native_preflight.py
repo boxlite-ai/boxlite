@@ -96,6 +96,21 @@ class NativePreflight(TestCase):
         for operation in (self.oci, self.disk, self.upload):
             operation.assert_not_called()
 
+    def test_tag_claim_precedes_cloud_images_and_blocks_ambiguous_retries(self):
+        self.args.tag = "ultra-v1.2.3"
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch"):
+            self.blocked("dedicated native tag")
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="push", GITHUB_REF="refs/tags/" + self.args.tag):
+            self.upload.side_effect = TimeoutError("outcome unknown")
+            with self.assertRaises(TimeoutError):
+                self.build()
+            self.oci.assert_not_called()
+            self.disk.assert_not_called()
+            self.assertEqual(self.upload.call_args.args[1], "gs://ultra-builds/releases/ultra-v1.2.3/build-claim.json")
+            self.upload.side_effect = None
+            self.assertEqual(self.build()["tag"], self.args.tag)
+            self.assertTrue(self.upload.call_args.args[1].endswith("/release-candidate.json"))
+
     def test_first_build_checks_disk_and_each_runtime_before_any_upload(self):
         for key, dest in native_image.INPUTS.items():
             with self.subTest(component=key):

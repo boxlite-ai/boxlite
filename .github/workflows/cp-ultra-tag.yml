@@ -1,0 +1,41 @@
+name: Build ultra native tag
+on:
+  push:
+    tags: ['ultra-v*']
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: cp-ultra-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'boxlite-ai/boxlite' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify protected tag, branch tip and completed branch CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IB src/apps/ci/ultra_tag.py
+
+  build:
+    needs: verify
+    if: github.run_attempt == 1 && github.ref_protected
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/cp-build.yml
+    with:
+      ultra_native: true
+      ultra_mock: false
+      tag: ${{ github.ref_name }}

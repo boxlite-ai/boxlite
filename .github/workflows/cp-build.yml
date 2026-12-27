@@ -10,11 +10,20 @@ on:
 
 permissions:
   contents: read
+  actions: read
   id-token: write
 
 jobs:
   candidate:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'boxlite-ai/boxlite' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes')
+    if: >-
+      github.repository == 'boxlite-ai/boxlite' &&
+      ((github.event_name == 'workflow_dispatch' && !startsWith(inputs.tag, 'ultra-v') &&
+        (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/milion-boxes')) ||
+       (github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected &&
+        github.event.created && !github.event.deleted && !github.event.forced && github.run_attempt == 1 &&
+        github.workflow_ref == format('boxlite-ai/boxlite/.github/workflows/cp-ultra-tag.yml@{0}', github.ref) &&
+        startsWith(github.ref_name, 'ultra-v') && inputs.tag == github.ref_name &&
+        inputs.ultra_native && !inputs.ultra_mock && !inputs.previous && !inputs.previous_sha256))
     environment: ${{ inputs.ultra_mock && 'ultra-build' || 'cp-build' }}
     runs-on: [self-hosted, linux, x64, "${{ inputs.ultra_mock && 'ultra-build' || 'cp-build' }}"]
     env:
@@ -26,6 +35,11 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Recheck branch and tag after waiting for the private builder
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IB src/apps/ci/ultra_tag.py
       - name: Verify isolated builder
         if: inputs.ultra_mock || inputs.ultra_native
         env:

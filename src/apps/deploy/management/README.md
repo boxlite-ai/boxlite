@@ -143,9 +143,9 @@ cpctrl env destroy ultra
 
 Push builds of the development branch run the control-plane checks first.
 The management job has read-only repository access and needs no cloud
-credentials. A native candidate is a separate, manual build. Use the
-protected private Linux builder, set `ultra_native=true`, leave
-`ultra_mock=false`, and select an existing tag at the tested commit.
+credentials. Use the [protected ultra tag workflow](../../ci/README.md#native-ultra-tag-builds)
+to build a native candidate from the tested branch tip. The workflow fixes
+`ultra_native=true` and `ultra_mock=false` and uses the private Linux builder.
 Provide `CP_ULTRA_PROJECT`, `CP_ULTRA_BUILDER`, `CP_ULTRA_WIF`,
 `CP_ULTRA_BUILD_SPEC`, `CP_ULTRA_RELEASE_BUCKET`, `CP_BASE_RAW` and
 `CP_NATIVE_RUNTIME_DIR` as protected environment secrets in `cp-build`.

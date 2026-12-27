@@ -96,6 +96,104 @@ Candidate publication requires a manual trusted ref and an existing tag.
 See the [release procedures](../deploy/README.md) and
 [private infrastructure prerequisites](../infra/README.md).
 
+## Native ultra tag builds
+
+Only a new protected `ultra-vMAJOR.MINOR.PATCH` or
+`ultra-vMAJOR.MINOR.PATCH-rc.N` tag selects the native build. This path
+publishes a private candidate. Deployment stays manual through `cpctrl`.
+
+### One-time GitHub setup
+
+An organization administrator with repository admin access runs the following
+with GitHub CLI and jq. Review the script at the tested commit before running it.
+The operator keeps existing Write access. Create a dedicated, non-secret
+team once. If the team exists, review its members, maintainers, child teams and
+grants first. Do not add anyone to a team with unrelated privileges.
+
+```bash
+gh api --method POST orgs/boxlite-ai/teams -f name=ultra-publishers -f privacy=closed --silent
+```
+
+Use Bash and the operator's GitHub login. Confirm organization membership
+and existing push access before adding a new member. Skip the membership
+write for an existing team member or maintainer.
+
+```bash
+set -euo pipefail
+read -r -p 'Existing organization member login: ' login
+[[ "$login" =~ ^[A-Za-z0-9-]+$ ]]
+gh api "orgs/boxlite-ai/members/$login" --silent
+gh api "repos/boxlite-ai/boxlite/collaborators/$login/permission" |
+  jq -e '.permission == "write" or .permission == "admin"' >/dev/null
+team=orgs/boxlite-ai/teams/ultra-publishers
+members=$(gh api "$team/members" --paginate --slurp)
+if ! jq -e --arg who "$login" 'any(.[][]; (.login|ascii_downcase) == ($who|ascii_downcase))' <<<"$members"; then
+  gh api --method PUT "$team/memberships/$login" -f role=member | jq -e '.state == "active"'
+fi
+bash src/apps/ci/ultra_tag_admin.sh plan
+```
+
+Review the complete team list and four proposed requests. Run the following
+only for the initial setup. The script stops on existing tag rules, version
+tags or a pre-existing environment. If a request fails after a write, inspect
+the existing objects and reconcile them before continuing.
+
+```bash
+bash src/apps/ci/ultra_tag_admin.sh apply
+gh api repos/boxlite-ai/boxlite/rulesets --jq '.[] | select(.target=="tag") | [.name,.enforcement]'
+gh api repos/boxlite-ai/boxlite/environments/cp-build/deployment-branch-policies --jq '.branch_policies[] | [.type,.name]'
+```
+
+Verify that only the team can create `ultra-v*` tags. A separate ruleset
+blocks everyone from moving or deleting them. The new `cp-build` environment
+allows only this tag pattern. Existing branch builds of other channels
+must use their own approved environment policy.
+
+### Private builder prerequisites
+
+Use an isolated, ephemeral Linux x64 runner with the
+[build tools](../deploy/README.md#candidate) and label `cp-build`.
+Restrict access to this repository and the reviewed reusable
+`.github/workflows/cp-build.yml` at the approved ref. Never expose the
+private runner to arbitrary workflows or fork code. If the runner group
+cannot enforce this isolation, keep the builder offline.
+
+Limit Google Workload Identity Federation to the numeric repository and
+owner IDs, the push event, the protected release tag, the `cp-build`
+environment and both the caller `cp-ultra-tag.yml` and reusable
+`cp-build.yml` workflow refs for the same tag. Use a dedicated build
+identity with only the required private artifact permissions. Keep deployment
+roles and user keys off the builder. See the
+[private input requirements](../deploy/management/README.md#native-release-on-the-management-vm).
+After validating the trust policy, enter the seven values interactively.
+The build spec, base disk and runtime directory are paths on the private
+runner. Never commit their contents or paths.
+
+```bash
+for key in CP_ULTRA_PROJECT CP_ULTRA_BUILDER CP_ULTRA_WIF CP_ULTRA_BUILD_SPEC \
+           CP_ULTRA_RELEASE_BUCKET CP_BASE_RAW CP_NATIVE_RUNTIME_DIR; do
+  gh secret set "$key" --repo boxlite-ai/boxlite --env cp-build || break
+done
+gh secret list --repo boxlite-ai/boxlite --env cp-build
+```
+
+### Publishing after approval
+
+Wait for the exact tip of `milion-boxes` to pass the branch push jobs
+`check`, `native-services`, `native-runtime` and `management`. Push one
+lightweight tag pointing to that verified SHA. Example for an authorized
+publisher with an unused version and reviewed SHA in shell variables:
+
+```bash
+git push origin "${verified_sha:?}:refs/tags/${version:?}"
+```
+
+Both the hosted job and the private builder check the checkout, tag, branch
+tip and CI evidence. A new tag builds all native components. The builder
+creates an immutable claim before publishing images. A failed or ambiguous
+build requires reconciling the claim and existing artifacts before choosing
+a fresh version. Never move the tag, delete the claim or rerun a publish job.
+
 ## Native Runtime
 
 On Linux x86_64 with read and write access to `/dev/kvm`, follow the

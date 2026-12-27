@@ -114,6 +114,11 @@ def ultra_native(spec):
 
 def build(args):
     tag = candidate.match(candidate.TAG, args.tag)
+    reserved = tag.startswith("ultra-v")
+    if reserved and (os.environ.get("GITHUB_EVENT_NAME") != "push"
+                     or os.environ.get("GITHUB_REF") != f"refs/tags/{tag}"
+                     or os.environ.get("CP_BUILD_CHANNEL") != "ultra-native" or args.previous):
+        raise ValueError("ultra versions require the dedicated native tag workflow")
     sha = git("rev-parse", "HEAD")
     if sha != args.sha or sha != git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"):
         raise ValueError("build checkout or release tag moved")
@@ -173,6 +178,11 @@ def build(args):
         configs, migrations = candidate.snapshots()
         if native:
             git("diff", "--exit-code", "--quiet", sha)
+        if reserved:
+            # Create-only claim before any image push. Never clear it on timeout.
+            claim = folder / "build-claim.json"
+            claim.write_text(json.dumps(dict(tag=tag, sha=sha, evidence=args.evidence)))
+            images.upload(claim, f"gs://{spec['bucket']}/releases/{tag}/{claim.name}")
         refs = {k: images.oci(v, k, spec["registry"], sha) for k, v in programs.items() if k != "runner"}
         package = images.build(programs["runner"], folder, spec, tag, sha) if "runner" in programs else None
     raw, checksum = compose(tag, sha, spec, previous, refs, package, configs, migrations, args.evidence)
