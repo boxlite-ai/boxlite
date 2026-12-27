@@ -37,6 +37,8 @@ describe('withoutSpans', () => {
       tracer.startSpan('ci.reconcile').end()
       await new Promise((resolve) => setImmediate(resolve))
       tracer.startSpan('ci.reconcile.afterAwait').end()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      tracer.startSpan('ci.reconcile.afterTimer').end()
       await tracer.startActiveSpan('ci.reconcile.active', async (span) => {
         tracer.startSpan('ci.reconcile.child').end()
         span.end()
@@ -54,9 +56,13 @@ describe('withoutSpans', () => {
     expect(exportedNames()).toEqual(['http.request'])
   })
 
-  it('drops child spans that carry the postgresql db.system attribute', () => {
+  it('drops postgresql child spans even when a parent span satisfies requireParentSpan', () => {
     withoutSpans(() => {
-      tracer.startSpan('pg.query', { attributes: { 'db.system': 'postgresql' } }).end()
+      tracer.startActiveSpan('db.transaction', (parent) => {
+        expect(trace.getSpan(context.active())).toBe(parent)
+        tracer.startSpan('pg.query', { attributes: { 'db.system': 'postgresql' } }).end()
+        parent.end()
+      })
     })
 
     expect(exportedNames()).toEqual([])
