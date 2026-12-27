@@ -26,6 +26,41 @@ async with boxlite.SimpleBox(
 The third tuple element is `read_only`: `True` makes the mount read-only, `False` makes it
 read-write. Bind mounts are appropriate when the caller chooses the host path directly.
 
+## Volume limit on Linux x86_64
+
+On Linux x86_64, a local box on the default `libkrun` engine fits a limited number of volumes:
+
+| Box networking | Volumes that fit |
+| --- | --- |
+| On | 2 |
+| Off | 3 |
+
+A box with more volumes fails to start, and the shim's stderr contains `IrqsExhausted`.
+
+`libkrun` gives each device its own interrupt line and has 11 of them on x86_64. The box's own
+devices use nine with networking, or eight without, and each volume adds one. On arm64 there are
+128 lines.
+
+To mount more volumes, create the box with the native engine, which puts all volumes on one device:
+
+```python
+options = boxlite.BoxOptions(
+    image="python:slim",
+    volumes=volumes,
+    advanced=boxlite.AdvancedBoxOptions(vmm="native"),
+)
+```
+
+The native engine has its own limits:
+
+- It is experimental.
+- Host paths cannot overlap. The box fails to start if one volume's host directory is the same as,
+  or inside, another's.
+- An existing box cannot change engines. Create a new box instead.
+
+See [Selecting the VMM](./native-vmm.md#selecting-the-vmm) for the CLI and the other SDKs.
+[#3983](https://github.com/boxlite-ai/boxlite/issues/3983) tracks the `libkrun` limit.
+
 ## Named local volumes
 
 A named local volume is managed by BoxLite rather than by a host path in box configuration. Its
