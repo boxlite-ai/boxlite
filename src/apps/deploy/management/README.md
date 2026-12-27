@@ -143,7 +143,12 @@ cpctrl env destroy ultra
 
 Push builds of the development branch run the control-plane checks first.
 The management job has read-only repository access and needs no cloud
-credentials. Use the [protected ultra tag workflow](../../ci/README.md#native-ultra-tag-builds)
+credentials. For manual integration, use the
+[standalone publisher](../README.md#manual-native-publication-for-ultra)
+on a separate build host and pass the verified version and checksum to the
+management host. The following GitHub settings apply only to automated builds.
+
+Use the [protected ultra tag workflow](../../ci/README.md#native-ultra-tag-builds)
 to build a native candidate from the tested branch tip. The workflow fixes
 `ultra_native=true` and `ultra_mock=false` and uses the private Linux builder.
 Provide `CP_ULTRA_PROJECT`, `CP_ULTRA_BUILDER`, `CP_ULTRA_WIF`,

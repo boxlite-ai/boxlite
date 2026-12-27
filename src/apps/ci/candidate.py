@@ -38,11 +38,17 @@ def reusable_runner(previous, spec):
     return bool(runner.get("image_digest")) and all(runner.get(key) == value for key, value in pins.items())
 
 
-def binary(component, sha, spec, *, mock=False, stage=None):
+def binary(component, sha, spec, *, mock=False, stage=None, prebuilt=None):
     name = PROGRAMS[component]
     release = Path(os.getenv("CARGO_TARGET_DIR") or APPS / "target") / "release"
     expected = None
-    if mock and component in ("api", "runner"):
+    if prebuilt is not None:
+        value = spec["programs"][component]
+        if value["commit"] != sha:
+            raise ValueError(f"incorrect build provenance for {component}")
+        expected = candidate.match(candidate.HASH, value["sha256"])
+        program = Path(prebuilt)
+    elif mock and component in ("api", "runner"):
         name = "mock-" + component
         images.execute("make", "cp-build", "CRATE=cp-integration-tests",
                        f"CP_BUILD_ARGS=--release --bin {name}",
@@ -112,8 +118,27 @@ def ultra_native(spec):
     native_image.manifest(spec)
 
 
+def native_inputs(spec, evidence):
+    ultra_native(spec)
+    if "mock_tag" in spec or set(spec["upstream_images"]) != {"envoy", "otel-collector", "hyperdx"}:
+        raise ValueError("unexpected native image inputs")
+    candidate.match(r"[a-z0-9-]+", spec["template_version"])
+    if spec.get("data_image"):
+        candidate.match(r"[1-9][0-9]*", spec["data_image"].get("id"))
+    for key in ("archive", "manifest"):
+        candidate.match("sha256:" + candidate.HASH, spec["runner"][key])
+    if not spec["compatibility"]["minimum"] or not evidence:
+        raise ValueError("missing required checks or compatibility")
+    for ref in spec["upstream_images"].values():
+        candidate.match(candidate.IMAGE, ref)
+        if "/ultra-mock-" in ref:
+            raise ValueError("mock image in native build")
+
+
 def build(args):
     tag = candidate.match(candidate.TAG, args.tag)
+    if tag.startswith("manual-v"):
+        raise ValueError("reserved for manual ultra publication")
     reserved = tag.startswith("ultra-v")
     if reserved and (os.environ.get("GITHUB_EVENT_NAME") != "push"
                      or os.environ.get("GITHUB_REF") != f"refs/tags/{tag}"
@@ -128,19 +153,8 @@ def build(args):
         raise ValueError("mock tag and builder must agree")
     native = os.environ.get("CP_BUILD_CHANNEL") == "ultra-native"
     if native:
-        ultra_native(spec)
+        native_inputs(spec, args.evidence)
         git("diff", "--exit-code", "--quiet", sha)
-        candidate.match(r"[a-z0-9-]+", spec["template_version"])
-        if spec.get("data_image"):
-            candidate.match(r"[1-9][0-9]*", spec["data_image"].get("id"))
-        for key in ("archive", "manifest"):
-            candidate.match("sha256:" + candidate.HASH, spec["runner"][key])
-        if not spec["compatibility"]["minimum"] or not args.evidence:
-            raise ValueError("missing required checks or compatibility")
-        for ref in spec["upstream_images"].values():
-            candidate.match(candidate.IMAGE, ref)
-            if "/ultra-mock-" in ref:
-                raise ValueError("mock image in native build")
     if mock:
         candidate.match(candidate.MOCK_BUCKET, spec["bucket"])
         candidate.match(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", candidate.ULTRA_PROJECT)
@@ -178,21 +192,29 @@ def build(args):
         configs, migrations = candidate.snapshots()
         if native:
             git("diff", "--exit-code", "--quiet", sha)
-        if reserved:
-            # Create-only claim before any image push. Never clear it on timeout.
-            claim = folder / "build-claim.json"
-            claim.write_text(json.dumps(dict(tag=tag, sha=sha, evidence=args.evidence)))
-            images.upload(claim, f"gs://{spec['bucket']}/releases/{tag}/{claim.name}")
-        refs = {k: images.oci(v, k, spec["registry"], sha) for k, v in programs.items() if k != "runner"}
-        package = images.build(programs["runner"], folder, spec, tag, sha) if "runner" in programs else None
-    raw, checksum = compose(tag, sha, spec, previous, refs, package, configs, migrations, args.evidence)
+        checksum = publish(tag, sha, spec, previous, programs, folder, configs, migrations,
+                           args.evidence, reserved=reserved)
+    # Manifests contain project-scoped object and disk references. Distribute
+    # only via the private bucket, including incremental builds reusing disks.
+    print(json.dumps(dict(tag=tag, sha=sha, sha256=checksum, rebuilt=sorted(targets))))
+
+
+def publish(tag, sha, spec, previous, programs, folder, configs, migrations, evidence, *, reserved):
+    if reserved:
+        # Create-only claim before any image push. Never clear it on timeout.
+        claim = folder / "build-claim.json"
+        claim.write_text(json.dumps(dict(tag=tag, sha=sha, evidence=evidence)))
+        images.upload(claim, f"gs://{spec['bucket']}/releases/{tag}/{claim.name}")
+    image_tag = tag if tag.startswith("manual-v") else sha
+    refs = {k: images.oci(v, k, spec["registry"], image_tag)
+            for k, v in programs.items() if k != "runner"}
+    package = images.build(programs["runner"], folder, spec, tag, sha) if "runner" in programs else None
+    raw, checksum = compose(tag, sha, spec, previous, refs, package, configs, migrations, evidence)
     manifest = folder / "release-candidate.json"
     manifest.write_bytes(raw)
     (folder / "release-candidate.sha256").write_text(checksum + "\n")
     images.upload(manifest, f"gs://{candidate.match('[a-z0-9.-]+', spec['bucket'])}/releases/{tag}/{manifest.name}")
-    # Manifests contain project-scoped object and disk references. Distribute
-    # only via the private bucket, including incremental builds reusing disks.
-    print(json.dumps(dict(tag=tag, sha=sha, sha256=checksum, rebuilt=sorted(targets))))
+    return checksum
 
 
 if __name__ == "__main__":

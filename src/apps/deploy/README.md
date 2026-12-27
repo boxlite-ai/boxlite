@@ -17,6 +17,80 @@ current checkout on every invocation. Keep the checkout, launcher, interpreter
 and PATH read-only to operators. Run from the root with `target/cp-ops` and the
 matching `cp-scaler` on PATH. Keep the approved checkout for recovery.
 
+### Manual native publication for ultra
+
+Use this path when the private GitHub builder is unavailable. It requires no
+GitHub tag, GitHub environment, Actions dispatch or GitHub token. Run it from
+a verified checkout on a trusted Linux x86_64 build host. Keep the small
+management VM for deployment. Publishing never provisions the environment,
+changes the stable pointer or starts a rollout.
+
+Use the same [candidate specification](#candidate) and
+[Native Runner inputs](#native-runner-inputs) as CI. For this path supply all
+three entries under `programs` with keys `api`, `runner` and `autoscaler`.
+Each entry requires `commit` (full checkout SHA) and `sha256` (lowercase
+hex) from the trusted build record. CLI paths select the input files.
+Use the `runtime.json` inventory and five files from `make cp-native-runtime`
+at that commit. The base disk must be a clean, qualified raw system disk.
+Do not derive trusted pins from unknown input files.
+
+Use private settings outside the repository. Supply `CP_ULTRA_PROJECT`,
+`CP_ULTRA_RELEASE_BUCKET`, `CP_ULTRA_REGISTRY` (full repository path),
+`CP_BASE_RAW`, `CP_NATIVE_RUNTIME_DIR` and the independently verified
+`CP_OPS_SHA256`. Select a GCP IAM identity with access to this ultra
+bucket, repository and disk images. Enable the corresponding Docker
+credential helper. Read access to project, bucket and repository metadata
+is needed to verify destinations. Keep the bucket private and protect
+release objects against overwrites and deletion. Never grant the management
+host build credentials.
+
+From the repository root, set the shell variables below to the private input
+paths. Choose a fresh `manual-vMAJOR.MINOR.PATCH` or
+`manual-vMAJOR.MINOR.PATCH-rc.N` for every publication. CI refuses this
+namespace. The offline input check also runs on a Mac.
+
+```bash
+set -euo pipefail
+umask 077
+make cp-ops-bundle cp-ops-verify
+cli=(target/cp-ops/cpctrl --env ultra --output json release)
+publish=(publish --version "${VERSION:?}" --spec "${SPEC:?}"
+         --api "${API_BIN:?}" --runner "${RUNNER_BIN:?}" --autoscaler "${SCALER_BIN:?}")
+"${cli[@]}" "${publish[@]}" --check-only
+"${cli[@]}" "${publish[@]}" --preflight
+```
+
+The second command checks Linux tools, Docker, the target project and bucket,
+the Docker repository and the optional existing data disk. It makes read-only
+requests and cannot guarantee write permissions. Only the following command
+writes to GCP. Set `RECEIPT` to a new private directory outside the checkout
+with an existing parent and enough working space for the raw disks.
+
+```bash
+"${cli[@]}" "${publish[@]}" --output-dir "${RECEIPT:?}"
+```
+
+A create-only claim precedes all image writes. The builder publishes both
+OCI images, Runner upgrade package and disk references, then the candidate.
+It reads back the manifest, both image digests, both disk IDs and the Runner
+archive and executable hashes. Only hand off a result with `status=VERIFIED`
+and `published=true`. Use the returned `tag` and `sha256` for the
+[management deployment](management/README.md#native-release-on-the-management-vm).
+Set the management host's `CP_RELEASE_BUCKET` to the same private bucket.
+For rollback retain the previous verified tag and checksum.
+
+If a write returns `UNKNOWN` or the process stops, do not repeat publication.
+If the local manifest checksum exists, reconcile the remote objects without
+writing anything from the same approved checkout.
+
+```bash
+"${cli[@]}" verify --version "$VERSION" --sha256 "$(cat "$RECEIPT/release-candidate.sha256")"
+```
+
+If the checksum is unavailable or verification fails, keep the previous
+stable version. Reconcile the private claim, registry and disk operations
+before deciding whether to publish a fresh version. Never reuse a claim.
+
 ### Read-only Mac rehearsal
 
 Use a trusted checkout of the reviewed commit on the development branch.

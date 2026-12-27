@@ -12,7 +12,7 @@ from release import candidate, images, native_image
 from test_native_image import executable, sha
 
 
-class NativePreflight(TestCase):
+class NativeInputs:
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.root / "Cargo.lock").write_bytes(b"pinned dependencies")
@@ -53,6 +53,11 @@ class NativePreflight(TestCase):
                          runner=dict(archive="sha256:" + "a"*64, manifest="sha256:" + "b"*64),
                          compatibility=dict(minimum="v1"),
                          upstream_images={k: ref for k in ("envoy", "otel-collector", "hyperdx")})
+
+
+class NativePreflight(NativeInputs, TestCase):
+    def setUp(self):
+        super().setUp()
         self.changes = ""
         self.enterContext(patch.object(builder, "git", side_effect=self.git))
         self.execute = self.enterContext(patch.object(images, "execute"))

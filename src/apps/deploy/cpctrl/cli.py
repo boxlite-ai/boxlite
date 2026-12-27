@@ -77,8 +77,20 @@ def parser():
     approval.add_argument("--actor", required=True)
     approval.add_argument("--reason", required=True)
     approval.add_argument("--expires", type=int, required=True)
-    inspect = commands.add_parser("release").add_subparsers(dest="verb", required=True).add_parser("inspect")
-    inspect.add_argument("release_id")
+    releases = commands.add_parser("release").add_subparsers(dest="verb", required=True)
+    releases.add_parser("inspect").add_argument("release_id")
+    publish = releases.add_parser("publish", allow_abbrev=False, help="publish prebuilt native ultra artifacts")
+    publish.add_argument("--version", required=True, help="unused manual-vMAJOR.MINOR.PATCH version")
+    publish.add_argument("--spec", type=Path, required=True)
+    for component in ("api", "runner", "autoscaler"):
+        publish.add_argument("--" + component, type=Path, required=True)
+    publish.add_argument("--output-dir", type=Path, help="new private receipt directory for a live publication")
+    checks = publish.add_mutually_exclusive_group()
+    checks.add_argument("--check-only", action="store_true", help="validate pinned files offline without uploads")
+    checks.add_argument("--preflight", action="store_true", help="also check Linux tools and read cloud destinations")
+    verify = releases.add_parser("verify", allow_abbrev=False, help="read back a manual publication without writing")
+    verify.add_argument("--version", required=True)
+    verify.add_argument("--sha256", required=True)
     query = commands.add_parser("operation").add_subparsers(dest="verb", required=True).add_parser("get")
     query.add_argument("request_id")
     query.add_argument("--watch", action="store_true")
@@ -166,6 +178,9 @@ def inspect_release(ctx, release_id):
 
 
 def invoke(args):
+    if args.command == "release" and args.verb in ("publish", "verify"):
+        from cpctrl import publisher
+        return publisher.run(args)
     if args.managed_ultra:
         from cpctrl import management
         return management.invoke(args)

@@ -47,7 +47,14 @@ def package(binary, archive):
                 tar.addfile(info, src)
 
 
-def verify(archive, installed):
+def archive_digest(archive):
+    try:
+        return _archive_digest(archive)
+    except (tarfile.TarError, EOFError) as error:
+        raise ValueError("invalid upgrade archive") from error
+
+
+def _archive_digest(archive):
     with tarfile.open(archive, "r:gz") as tar:
         members = tar.getmembers()
         if (len(members) != 1 or members[0].name != "runner-next" or not members[0].isfile()
@@ -57,9 +64,14 @@ def verify(archive, installed):
         with tar.extractfile(members[0]) as program:
             for chunk in iter(lambda: program.read(1024 * 1024), b""):
                 binary.update(chunk)
-    if digest(installed) != binary.hexdigest():
-        raise ValueError("installed executable differs from upgrade archive")
     return "sha256:" + binary.hexdigest()
+
+
+def verify(archive, installed):
+    checksum = archive_digest(archive)
+    if "sha256:" + digest(installed) != checksum:
+        raise ValueError("installed executable differs from upgrade archive")
+    return checksum
 
 
 def execute(*args, **kwargs):

@@ -1,0 +1,204 @@
+"""Run the manual native CLI with file-backed guest, registry and bucket substitutes."""
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+from ci import candidate as builder, ops_bundle
+from cpctrl import cli, publisher
+from release import candidate, images, native_image
+import test_native_image
+from test_native_preflight import NativeInputs
+
+
+class Manual(NativeInputs, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, CP_OPS_COMMIT=self.args.sha, CP_OPS_ISOLATED="1",
+                                     CP_OPS_SHA256="e"*64, CP_ULTRA_REGISTRY=self.spec["registry"]))
+        for key in ("GITHUB_ACTIONS", "CP_MANAGEMENT_SHA256"):
+            os.environ.pop(key, None)
+        self.enterContext(patch.object(publisher, "builder_ready"))
+        self.enterContext(patch.object(images, "execute", side_effect=self.execute))
+        self.enterContext(patch.object(builder, "git", side_effect=AssertionError("manual path used Git")))
+        self.disk, self.modes, self.objects, self.writes = {}, {}, {}, []
+        self.corrupt = self.timeout = None
+        self.owner = "123"
+        self.spec["data_image"] = dict(path="projects/example-ultra/global/images/ultra-data", id="12")
+        self.version = "manual-v1.2.3"
+        self.args_cli = ["--env", "ultra", "--output", "json", "release"]
+        self.inputs = ["publish", "--version", self.version, "--spec", str(self.args.spec)]
+        for name, path in dict(api=self.api, runner=self.release / "cp-runner",
+                               autoscaler=self.release / "autoscaler-next").items():
+            self.spec["programs"][name] = dict(commit=self.args.sha, sha256=candidate.digest(path))
+            self.inputs.extend(["--" + name, str(path)])
+        self.inventory = self.root / "runtime.json"
+        files = {name: self.spec["native"][name] for name in native_image.INPUTS}
+        self.inventory.write_text(json.dumps(dict(commit=self.args.sha, files=files)))
+        self.enterContext(patch.object(subprocess, "run", side_effect=self.download))
+
+    def download(self, cmd, **kwargs):
+        self.assertEqual(cmd[:3], ["gcloud", "storage", "cp"])
+        Path(cmd[4]).write_bytes(self.objects[cmd[3]])
+
+    def execute(self, *args, **kwargs):
+        if args[0] == "guestfish":
+            return test_native_image.NativeImage.guestfish(self, *args, **kwargs)
+        if args[0] == "tar":
+            Path(args[2]).write_bytes(b"compressed disk")
+            return
+        if args[0] == "docker":
+            self.assertIn("--push", args)
+            self.assertTrue(args[args.index("-t") + 1].endswith(":" + self.version))
+            self.writes.append("docker")
+            meta = Path(args[args.index("--metadata-file") + 1])
+            meta.write_text(json.dumps({"containerimage.digest": "sha256:" + "b"*64}))
+            return
+        self.assertEqual(args[0], "gcloud")
+        if args[1:3] == ("storage", "cp"):
+            if "--if-generation-match=0" in args:
+                path, uri = args[-2:]
+                if uri in self.objects:
+                    raise RuntimeError("already exists")
+                self.writes.append(path.name)
+                self.objects[uri] = path.read_bytes()
+                if path.name == self.timeout:
+                    raise TimeoutError("lost response")
+            else:
+                Path(args[-1]).write_bytes(self.objects[args[-2]])
+            return
+        if args[1:4] == ("compute", "images", "create"):
+            self.writes.append("image")
+            return SimpleNamespace(stdout="11")
+        if args[1:4] == ("compute", "images", "describe"):
+            return SimpleNamespace(stdout=("12" if args[4] == "ultra-data" else "11") + "\tREADY")
+        if args[1:3] == ("projects", "describe"):
+            return SimpleNamespace(stdout="123")
+        if args[1:4] == ("storage", "buckets", "describe"):
+            return SimpleNamespace(stdout=self.owner)
+        if args[1:4] == ("artifacts", "repositories", "describe"):
+            return SimpleNamespace(stdout="DOCKER")
+        self.assertEqual(args[1:5], ("artifacts", "docker", "images", "describe"))
+        return SimpleNamespace(stdout="sha256:" + "b"*64)
+
+    def invoke(self, arguments, expected=0):
+        self.args.spec.write_text(json.dumps(self.spec))
+        with redirect_stdout(io.StringIO()) as output:
+            code = cli.main(self.args_cli + arguments)
+        text = output.getvalue()
+        self.assertEqual(code, expected, text)
+        for private in (str(self.root), "example-ultra", "ultra-builds", "private-api-file"):
+            self.assertNotIn(private, text)
+        return json.loads(text)
+
+    def publish(self, expected=0, folder="receipt"):
+        return self.invoke(self.inputs + ["--output-dir", str(self.root / folder)], expected)
+
+    def test_publish_then_managed_download_and_duplicate_rejection(self):
+        result = self.publish()
+        self.assertTrue(result["published"])
+        self.assertEqual(self.writes[:3], ["build-claim.json", "docker", "docker"])
+        self.assertEqual(self.writes[-1], "release-candidate.json")
+        raw = (self.root / "receipt/release-candidate.json").read_bytes()
+        manifest = candidate.parse(raw, self.version, result["sha256"])
+        with patch.dict(os.environ, CP_RELEASE_BUCKET="ultra-builds"):
+            candidate.validate_managed(manifest, "ultra-builds")
+        self.assertEqual(manifest["runner_next"]["binary_digest"], "sha256:" + self.spec["programs"]["runner"]["sha256"])
+        before = list(self.writes)
+        self.assertEqual(self.publish(5, "duplicate")["status"], "UNKNOWN")
+        self.assertEqual(before, self.writes)
+
+    def test_losses_after_claim_or_final_write_never_retry(self):
+        self.timeout = "release-candidate.json"
+        self.assertEqual(self.publish(5)["status"], "UNKNOWN")
+        checksum = (self.root / "receipt/release-candidate.sha256").read_text().strip()
+        verify = ["verify", "--version", self.version, "--sha256", checksum]
+        before = list(self.writes)
+        self.assertTrue(self.invoke(verify)["published"])
+        uri = next(k for k in self.objects if k.endswith("runner-next.tar.gz"))
+        self.objects[uri] += b"corrupt"
+        self.invoke(verify, 3)
+        self.assertEqual(before, self.writes)
+
+    def test_claim_timeout_blocks_all_other_writes(self):
+        self.timeout = "build-claim.json"
+        self.publish(5)
+        self.assertEqual(self.writes, ["build-claim.json"])
+
+    def test_readback_rejects_another_disk_or_container_without_resubmitting(self):
+        result = self.publish()
+        before = list(self.writes)
+        verify = ["verify", "--version", self.version, "--sha256", result["sha256"]]
+        for field, changed in (("image_summary.digest", "sha256:" + "c"*64), ("id,status", "19 READY")):
+            actual = publisher.cloud_value
+            def substitute(*args, field):
+                return changed if field == selected else actual(*args, field=field)
+            selected = field
+            with self.subTest(field=field), patch.object(publisher, "cloud_value", side_effect=substitute):
+                self.invoke(verify, 3)
+        self.assertEqual(self.writes, before)
+
+    def test_offline_checks_and_rejection_before_first_write(self):
+        args = self.inputs + ["--check-only"]
+        self.assertFalse(self.invoke(args)["published"])
+        images.execute.assert_not_called()
+        self.assertFalse(self.invoke(self.inputs + ["--preflight"])["published"])
+        self.assertFalse(self.writes)
+        with patch.dict(os.environ, CP_OPS_COMMIT="d"*40):
+            self.invoke(args, 3)
+        for channel in ("mock-1", "ultra-v1.2.3", "manual-v1.2.3/path"):
+            self.invoke(["publish", "--version", channel] + args[3:], 3)
+        with patch.dict(self.spec["programs"]["runner"], sha256="c"*64):
+            self.invoke(args, 3)
+        with patch.dict(self.spec["programs"]["api"], commit="c"*40):
+            self.invoke(args, 3)
+        with patch.dict(self.spec, registry="us-east5-docker.pkg.dev/example-ultra/ultra-other"):
+            self.invoke(args, 3)
+        self.owner = "456"
+        self.publish(3)
+        self.inventory.write_text("{}")
+        self.invoke(args, 3)
+        self.assertFalse(self.writes)
+
+
+class Packaged(NativeInputs, TestCase):
+    def test_actual_isolated_launcher_offline_no_git_tag_or_cloud(self):
+        files, manifest = ops_bundle.snapshot(Path(__file__).resolve().parents[4])
+        root = self.root / "checkout"
+        for name, data in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        stub = root / "git"
+        stub.write_text(f'#!/bin/sh\ntest "$*" = "rev-parse HEAD" || exit 1\necho {manifest["commit"]}\n')
+        stub.chmod(0o755)
+        pin = ops_bundle.build(root / ops_bundle.OUTPUT, files).split()[0]
+        env = dict(PATH=f"{root}:{os.environ['PATH']}", CP_OPS_SHA256=pin, CP_ULTRA_PROJECT="example-ultra",
+                   CP_ULTRA_RELEASE_BUCKET=self.spec["bucket"], CP_ULTRA_REGISTRY=self.spec["registry"],
+                   CP_BASE_RAW=str(self.base), CP_NATIVE_RUNTIME_DIR=str(self.root))
+        command = [root / ops_bundle.OUTPUT / "cpctrl", "--env", "ultra", "--output", "json",
+                   "release", "publish", "--version", "manual-v1.0.0", "--spec", self.args.spec, "--check-only"]
+        for name, path in dict(api=self.api, runner=self.release / "cp-runner",
+                               autoscaler=self.release / "autoscaler-next").items():
+            self.spec["programs"][name] = dict(commit=manifest["commit"], sha256=candidate.digest(path))
+            command.extend(["--" + name, path])
+        self.args.spec.write_text(json.dumps(self.spec))
+        checksums = {name: self.spec["native"][name] for name in native_image.INPUTS}
+        (self.root / "runtime.json").write_text(json.dumps(dict(commit=manifest["commit"], files=checksums)))
+        result = subprocess.run(command, env=env, cwd=root, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertFalse(json.loads(result.stdout)["published"])
+        self.api.write_bytes(b"modified")
+        result = subprocess.run(command, env=env, cwd=root, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 3)
+
+    def test_ops_archive_contains_publisher_dependencies(self):
+        files, _ = ops_bundle.snapshot(Path(__file__).resolve().parents[4])
+        for name in ("ci/candidate.py", "deploy/cpctrl/publisher.py", "Cargo.lock",
+                     "deploy/runner-image/Dockerfile", "runner/src/next/store/schema.sql"):
+            self.assertIn("src/apps/" + name, files)
