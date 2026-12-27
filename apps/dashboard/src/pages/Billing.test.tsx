@@ -18,6 +18,13 @@ vi.mock('@/components/billing/SubscriptionCancellation', () => ({
 vi.mock('@/hooks/useConfig', () => ({
   useConfig: () => ({ billingApiUrl: 'https://billing.example.test' }),
 }))
+vi.mock('@/hooks/useSelectedOrganization', () => ({
+  useSelectedOrganization: () => ({
+    selectedOrganization: { id: 'org', name: 'Acme' },
+    authenticatedUserOrganizationMember: { role: 'owner' },
+    organizationMembersStatus: 'ready',
+  }),
+}))
 
 vi.mock('@/components/billing/BillingAlerts', () => ({
   BillingAlerts: () => null,

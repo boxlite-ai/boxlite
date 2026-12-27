@@ -38,6 +38,8 @@ export const useUsageFundingSeriesQuery = ({
       to: to.toISOString(),
     }),
     queryFn: () => billingApi.getUsageFundingSeries(organizationId, granularity, from, to),
+    // The shared keepPreviousData default would display the previous organization's spending.
+    placeholderData: undefined,
     enabled: Boolean(enabled && organizationId && config.billingApiUrl),
   })
 }

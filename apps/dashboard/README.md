@@ -858,7 +858,17 @@ refetch this list.
 
 ## Billing plans
 
-Billing separates account status in Overview from the grouped Plans comparison.
+Billing names the selected organization above its four tabs. Overview puts the
+current plan, remaining quota and wallet balance together. If a plan includes
+$100 and usage consumes $25, the owner sees $75 remaining and a meter filled
+to 25%. **View wallet** opens funding controls. **View plans** opens the public
+comparison, which members can also use.
+
+Overview waits for the subscription and wallet before identifying the funding
+source. An unlimited allowance reads **Unlimited**. With no subscription,
+owners see either a credit grant or pay-as-you-go usage. Overview and Wallet
+both show how much of a grant has been used and how much remains.
+
 See [subscription plans](docs/subscription-cards/README.md) for source facts,
 frontend presentation, catalogue-price checks and the local mock preview.
 
@@ -969,6 +979,11 @@ palette duplicating those controls.
 
 ## Wallet history
 
+Owners can choose a preset or enter a custom amount under **Add funds**.
+Tabbing through the custom field keeps the preset selected until you edit the
+amount. **Auto-reload** separates the balance that triggers a reload from
+the target balance. On narrow screens, funding appears above saved cards.
+
 Invoices and credit activity use separate, paginated tabs.
 Tab into either history and use the arrow keys to scroll through its rows and columns.
 On narrow screens the history scrolls within the page, keeping the payment controls in view.
@@ -983,7 +998,7 @@ hold, next to **Add payment method**.
 
 ### Managing saved cards
 
-The Wallet's Payment Method panel lists every saved card. The default card is
+The **Payment methods** panel lists every saved card. The default card is
 listed first with a **Default** badge and has no actions; the other cards keep
 the API's order. Each other card has a `⋯` menu with **Set as default** and
 **Remove**; removal asks for confirmation first. The last row of the panel holds
@@ -1018,7 +1033,7 @@ in first, and the sign-in return path keeps the query.
 Wallet submits a reward claim when the signed-in user has a verified email and
 owns their only organization. An owner with multiple organizations can switch
 organizations from Wallet and confirm the claim there. The link keeps its coupon
-code across the switch. If Wallet cannot verify membership, use **Retry verification**.
+code across the switch. If Billing cannot verify membership, select **Retry**.
 Codes entered under **Have a coupon code?** redeem independently.
 
 When Commerce accepts the claim, Wallet clears `code` from the URL and prompts
@@ -1512,16 +1527,23 @@ tab, or a URL with another `preview` value, to switch fixtures.
 
 ## Billing usage and cost
 
-Billing → Usage shows a **Usage & Cost** card under This Cycle, for organization
-owners only. It reads pure resource usage from `GET /organizations/:id/usage/boxes`
+Owners see **Settled cost** on Overview and Usage. Opening Overview requests
+the daily series for the last 30 days. Focus the chart and use the left and
+right arrow keys to inspect a day. **List** requests the last 24 hours and
+shows each hour's quota and wallet amounts. The total follows the selected
+window. Switching organizations clears the previous organization's figures
+while the next request loads.
+
+The owner’s **Usage & Cost** card labels per-Box costs as estimates at list price.
+It reads resource usage from `GET /organizations/:id/usage/boxes`
 (capped at 92 days, paginated and ordered by CPU usage descending) and estimates
 list-price costs client-side using Commerce's published `GET /usage-prices` rates.
 If list prices are unavailable, the card still renders archived resource hours and
 Box totals.
 
 Usage appears once a period is archived: a running Box shows up after it stops
-or its period rolls over at 24 hours. The cost is at list price per Box and can
-differ by a few cents from Cost Over Time, which charts what Commerce settled.
+or its period rolls over at 24 hours. List-price estimates can differ from
+the amount Commerce settled for the same period.
 In mock mode, `src/mocks/usage-handlers.ts` serves the endpoint.
 
 In the local mock preview, use `?preview=balance-subscription` for subscription-only,

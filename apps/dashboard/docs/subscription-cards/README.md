@@ -8,8 +8,9 @@ table, adapted from the Modal Plans page reviewed on 2026-11-17. Plan names,
 prices and actions form the column headers; one shared feature label per row
 replaces repeated card lists. Desktop uses natural page scrolling with the plan header pinned below the app
 header. Narrow layouts use a bounded table viewport with pinned feature labels.
-Plan names and prices share one line, with aligned actions below; the active
-plan column has a subtle background. The subscription documentation link follows the table.
+Monthly prices use `/mo` and wrap below the plan name when space is tight.
+Owners see a tinted column and a top border on their current plan. The
+subscription documentation link follows the table.
 
 The authoritative benefits are from Notion `11·16 新的订阅计划`
 (41a8d8d971798052930bfdcdb28e3877), with the product definitions: Free is

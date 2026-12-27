@@ -64,7 +64,7 @@ function paymentMethodDisplay(details: Record<string, unknown>): PaymentMethodDi
 
 function AddCardButton({ isLoading, onClick }: { isLoading: boolean; onClick: () => void }) {
   return (
-    <AsciiButton variant="primary" className="h-11 shrink-0 sm:h-9" onClick={onClick} disabled={isLoading}>
+    <AsciiButton className="h-11 w-full sm:h-9 sm:w-auto" onClick={onClick} disabled={isLoading}>
       {isLoading ? <Spinner /> : <Plus className="size-3.5" strokeWidth={2.4} />}
       Add payment method
     </AsciiButton>
@@ -91,10 +91,10 @@ export function PaymentMethodsPanel({
   const orderedMethods = [...paymentMethods].sort((a, b) => Number(b.isDefault) - Number(a.isDefault))
 
   return (
-    <section>
-      <SectionTitle title="Payment Method" />
+    <section className="flex min-w-0 flex-col">
+      <SectionTitle title="Payment methods" />
 
-      <Panel className="divide-y divide-border">
+      <Panel className="flex flex-1 flex-col divide-y divide-border">
         {isLoading ? (
           <div className="px-[22px] py-5">
             <ResourceLoadingState title="Loading payment methods…" />
@@ -108,18 +108,16 @@ export function PaymentMethodsPanel({
             {orderedMethods.map((method) => {
               const display = paymentMethodDisplay(method.details)
               return (
-                <li key={method.id} className="flex items-center justify-between gap-4 px-[22px] py-5">
+                <li key={method.id} className="flex items-center justify-between gap-2 px-4 py-4 sm:px-5">
                   <div className="min-w-0">
-                    <div className="flex min-w-0 flex-wrap items-center gap-x-6 gap-y-3">
+                    <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
                       <PaymentBrand brand={display.brand} />
-                      <span className="font-mono text-section tracking-[2px] tabular-nums text-foreground">
-                        {display.cardNumber}
-                      </span>
+                      <span className="font-mono text-em tabular-nums text-foreground">{display.cardNumber}</span>
                       {display.expiry && (
                         <span className="font-mono text-meta tabular-nums text-muted-foreground">{display.expiry}</span>
                       )}
                       {method.isDefault && (
-                        <span className="border border-border px-2 py-0.5 font-mono text-meta uppercase tracking-[1px] text-foreground">
+                        <span className="rounded-inset bg-selection px-2 py-0.5 text-meta font-medium text-selection-foreground">
                           Default
                         </span>
                       )}
@@ -146,7 +144,7 @@ export function PaymentMethodsPanel({
                           Set as default
                         </DropdownMenuItem>
                         <DropdownMenuItem
-                          className="cursor-pointer text-red-600 dark:text-red-400"
+                          className="cursor-pointer text-destructive-foreground"
                           onSelect={() => setPendingRemovalId(method.id)}
                         >
                           Remove
@@ -160,7 +158,7 @@ export function PaymentMethodsPanel({
           </ul>
         ) : null}
 
-        <div className="flex flex-wrap items-center justify-between gap-4 px-[22px] py-5">
+        <div className="mt-auto flex flex-wrap items-center justify-between gap-3 p-4 sm:p-5">
           <div className="min-w-0">
             {!isLoading && !isError && paymentMethods.length === 0 && (
               <p className="mb-1 font-sans text-body text-muted-foreground">No cards on file yet.</p>

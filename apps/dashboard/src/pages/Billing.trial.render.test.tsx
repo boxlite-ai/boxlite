@@ -68,10 +68,12 @@ vi.mock('@/hooks/queries/usePlansQuery', () => ({
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
     selectedOrganization: { id: 'org-1' },
+    organizationMembersStatus: 'ready',
     authenticatedUserOrganizationMember: { role: OrganizationUserRoleEnum.OWNER },
   }),
 }))
 vi.mock('@/components/billing/BillingAlerts', () => ({ BillingAlerts: () => null }))
+vi.mock('@/components/billing/CostOverTime', () => ({ CostOverTime: () => null }))
 vi.mock('@/components/billing/BalanceLowBanner', () => ({ BalanceLowBanner: () => null }))
 vi.mock('@/components/billing/PlansSection', () => ({ PlansSection: () => null }))
 vi.mock('@/components/billing/UsageSection', () => ({ UsageSection: () => <div>Usage section</div> }))
