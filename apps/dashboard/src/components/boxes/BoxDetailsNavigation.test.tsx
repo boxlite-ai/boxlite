@@ -73,6 +73,7 @@ vi.mock('@/hooks/mutations/useDeleteBoxMutation', () => ({
   useDeleteBoxMutation: () => ({ isPending: false, mutateAsync: vi.fn() }),
 }))
 vi.mock('./BoxNetworkSection', () => ({ BoxNetworkSection: () => null }))
+vi.mock('@/pages/AuditLogs', () => ({ AuditLogsView: () => null }))
 vi.mock('./BoxSshTab', async () => {
   const { useState } = await import('react')
   return {
@@ -155,6 +156,8 @@ describe('BoxTerminal page', () => {
         <MemoryRouter initialEntries={[`/dashboard/boxes/box-1${page === 'terminal' ? '/terminal' : ''}`]}>
           <Routes>
             <Route path="/dashboard/boxes/:boxId/terminal" element={<BoxDetails page="terminal" />} />
+            <Route path="/dashboard/boxes/:boxId/metrics" element={<BoxDetails page="metrics" />} />
+            <Route path="/dashboard/boxes/:boxId/audit" element={<BoxDetails page="audit" />} />
             <Route path="/dashboard/boxes/:boxId" element={<BoxDetails />} />
           </Routes>
         </MemoryRouter>,
@@ -177,6 +180,22 @@ describe('BoxTerminal page', () => {
     )
     expect(document.querySelector('[aria-label="Box configuration"]')).not.toBeNull()
     expect(mocks.terminalUnmounts).toHaveBeenCalledWith('box-1')
+  })
+
+  it('lets Metrics grow past the viewport while Audit keeps a fixed height', async () => {
+    const height = 'h-[var(--app-content-height,calc(100svh_-_60px))]'
+    const currentPage = () => document.querySelector('nav[aria-label="Box pages"] [aria-current="page"]')?.textContent
+    await renderPage()
+    await navigateTo('Audit')
+    expect(currentPage()).toBe('Audit')
+    expect(document.querySelector('.page-container')?.classList.contains(height)).toBe(true)
+
+    await navigateTo('Metrics')
+    expect(currentPage()).toBe('Metrics')
+    expect(document.body.textContent).toContain('No metrics available')
+    const classes = document.querySelector('.page-container')?.classList
+    expect(classes?.contains(`min-${height}`)).toBe(true)
+    expect(classes?.contains(height)).toBe(false)
   })
 
   it('keeps the Box identity, status and management actions on Terminal', async () => {

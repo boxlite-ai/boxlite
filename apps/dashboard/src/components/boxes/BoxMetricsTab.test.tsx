@@ -32,6 +32,11 @@ vi.mock('@/hooks/useSelectedOrganization', () => ({
 
 const ChartDataContext = createContext<Array<Record<string, unknown>>>([])
 
+type AreaProps = {
+  dataKey: string
+  dot?: false | ((point: { index: number; cx: number; cy: number | null }) => React.ReactNode)
+}
+
 vi.mock('@/components/ui/chart', () => ({
   ChartContainer: ({ children }: { children?: React.ReactNode }) => <div data-testid="chart-container">{children}</div>,
   ChartTooltip: ({
@@ -64,7 +69,18 @@ vi.mock('recharts', () => ({
       <div data-testid="area-chart">{children}</div>
     </ChartDataContext.Provider>
   ),
-  Area: ({ dataKey }: { dataKey?: string }) => <div data-testid={`area-${dataKey}`} />,
+  Area: ({ dataKey, dot }: AreaProps) => {
+    const data = useContext(ChartDataContext)
+    return (
+      <svg data-testid={`area-${dataKey}`}>
+        {dot &&
+          data.map((row, index) => {
+            const value = row[dataKey]
+            return dot({ index, cx: index, cy: typeof value === 'number' ? value : null })
+          })}
+      </svg>
+    )
+  },
   CartesianGrid: () => <div data-testid="cartesian-grid" />,
   ReferenceLine: ({ y }: { y?: number }) => <div data-testid={`ref-line-${y}`} />,
   XAxis: ({ tickFormatter }: { tickFormatter?: (v: string) => string }) => {
@@ -316,6 +332,42 @@ describe('BoxMetricsTab', () => {
     expect(container.querySelector('[aria-label="Memory unit"]')).toBeNull()
   })
 
+  it('marks isolated peaks including zero, skipping gaps and adjacent readings', async () => {
+    const data = [0, null, 20, 30, null, 40, null].map((peak, index) => ({
+      timestamp_ms: (index + 1) * 30_000,
+      peak_cpu_percent: peak,
+      peak_memory_bytes: index === 1 ? GIB : null,
+    }))
+    mocks.get.mockResolvedValue({ data })
+    await renderTab()
+    await flush()
+
+    const markers = (series: string) =>
+      Array.from(container.querySelectorAll(`[data-testid="area-${series}"] circle`), (dot) => [
+        dot.getAttribute('cx'),
+        dot.getAttribute('cy'),
+      ])
+    expect(markers('cpuPeak')).toEqual([
+      ['0', '0'],
+      ['5', '40'],
+    ])
+    expect(markers('memPeakGiB')).toEqual([['1', '1']])
+  })
+
+  it.each([
+    [79, 'text-foreground'],
+    [80, 'text-warning-foreground'],
+    [90, 'text-destructive-foreground'],
+  ] as const)('uses the %i%% CPU reading to select the headline color', async (percent, color) => {
+    mocks.get.mockResolvedValue({ data: [{ timestamp_ms: 1000, cpu_percent: percent }] })
+    await renderTab()
+    await flush()
+
+    const reading = container.querySelector('section[aria-label="CPU"] span')
+    expect(reading?.textContent).toBe(`${percent}.0%`)
+    expect(reading?.classList.contains(color)).toBe(true)
+  })
+
   it('shows the empty state when history only contains capacity metadata', async () => {
     mocks.get.mockResolvedValue({ data: [{ timestamp_ms: 1000, memory_total_bytes: GIB }] })
     await renderTab()
@@ -334,6 +386,10 @@ describe('BoxMetricsTab', () => {
     const memoryUnits = container.querySelectorAll<HTMLButtonElement>('[aria-label="Memory unit"] [role="radio"]')
     const gib = Array.from(memoryUnits).find((unit) => unit.textContent === 'GiB')
     await act(async () => gib?.click())
+    expect(container.querySelector('[data-testid="area-memUsedGiB"]')).toBeTruthy()
+    await act(async () => gib?.click())
+    const selected = container.querySelector('[aria-label="Memory unit"] [role="radio"][aria-checked="true"]')
+    expect(selected?.textContent).toBe('GiB')
     expect(container.querySelector('[data-testid="area-memUsedGiB"]')).toBeTruthy()
     expect(container.querySelector('[data-testid="area-diskPct"]')).toBeTruthy()
   })
