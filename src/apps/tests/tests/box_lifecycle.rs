@@ -1,5 +1,7 @@
 #[path = "box_lifecycle/cleanup.rs"]
 mod cleanup;
+#[path = "box_lifecycle/commerce.rs"]
+mod commerce;
 #[path = "box_lifecycle/control.rs"]
 mod control;
 #[path = "box_lifecycle/expiry.rs"]
@@ -342,6 +344,7 @@ async fn another_api_recovers_after_losing_the_poll_session() -> Test {
         rig.db.clone(),
         rig.cache.clone(),
         rig.inventory.clone(),
+        rig.commerce.clone(),
     )?;
     let http = cp_api::HttpServer::bind_with_audit(
         support::LOCAL,
@@ -458,6 +461,7 @@ async fn recover_create_after_stop(early: bool) -> Test {
         db.clone(),
         rig.cache.clone(),
         rig.inventory.clone(),
+        rig.commerce.clone(),
     )?;
     let http = cp_api::HttpServer::bind_with_audit(
         support::LOCAL,

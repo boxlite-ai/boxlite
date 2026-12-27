@@ -146,14 +146,11 @@ impl LifecycleStore {
         old: &Observed,
         state: &str,
     ) -> ResultOf<()> {
-        let result = sqlx::query(
-            "UPDATE box_lifecycle b SET state=$10,updated_at=clock_timestamp()
-             WHERE b.org_id=$1::text::uuid AND b.box_id=$2 AND b.runner_id=$3::text::uuid
-               AND b.owner_version=$4 AND b.run_epoch=$5 AND b.operation_id=$6 AND b.instance_id=$7
-               AND b.box_version=$8 AND b.state=$9 AND NOT b.delete_requested AND b.region_id=$11
-               AND NOT EXISTS (SELECT FROM box_lifecycle_intent n WHERE n.org_id=b.org_id
-                               AND n.box_id=b.box_id AND n.target_version>b.box_version)",
-        )
+        let recorded = sqlx::query_scalar::<_, bool>(concat!(
+            include_str!("observe.sql"),
+            include_str!("../usage/close.sql"),
+            " SELECT EXISTS (SELECT FROM changed)"
+        ))
         .bind(run.org)
         .bind(run.id)
         .bind(run.runner)
@@ -165,9 +162,9 @@ impl LifecycleStore {
         .bind(&old.state)
         .bind(state)
         .bind(&self.region)
-        .execute(self.db.pool())
+        .fetch_one(self.db.pool())
         .await
         .map_err(|_| UNKNOWN)?;
-        (result.rows_affected() == 1).then_some(()).ok_or(UNKNOWN)
+        recorded.then_some(()).ok_or(UNKNOWN)
     }
 }

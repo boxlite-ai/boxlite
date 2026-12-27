@@ -88,18 +88,14 @@ impl LifecycleStore {
         self.writer.close().await;
     }
 
-    /// Even a stopped Box can retain its disk and a pending owner transition.
+    /// A pending intent, retained disk, or gap in durable usage prevents
+    /// retirement. Once an interval is in the outbox any Pod can send it.
     pub async fn has_dependents(&self, runner: &str) -> ResultOf<bool> {
-        sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM box_lifecycle b WHERE b.runner_id=$1::text::uuid
-             AND (b.state NOT IN ('DESTROYED','FAILED') OR EXISTS (
-                SELECT FROM box_lifecycle_intent i WHERE i.org_id=b.org_id AND i.box_id=b.box_id
-                  AND i.target_version IS NOT NULL AND i.terminal IS NULL)))",
-        )
-        .bind(runner)
-        .fetch_one(self.db.pool())
-        .await
-        .map_err(|_| UNAVAILABLE)
+        super::usage::UsageStore(self.db.clone())
+            .drained(runner)
+            .await
+            .map(|drained| !drained)
+            .map_err(|_| UNAVAILABLE)
     }
 
     pub async fn read(&self, org: &str, id: &str) -> ResultOf<Option<Owner>> {
@@ -302,25 +298,31 @@ impl LifecycleStore {
         terminal: &[u8],
     ) -> ResultOf<()> {
         let response = serde_json::to_vec(&op.body).map_err(|_| UNKNOWN)?;
-        let changed = sqlx::query(
-            "WITH changed AS (
-              UPDATE box_lifecycle b SET box_version=i.target_version,state=$10,run_epoch=$11,
-                delete_requested=(i.desired_state='DESTROYED'),updated_at=now(),image_digest=coalesce(nullif($14,''),image_digest)
-              FROM box_lifecycle_intent i
-              WHERE i.org_id=$1::text::uuid AND i.box_id=$2 AND i.operation_id=$3 AND i.request_hash=$4
-                AND i.terminal IS NULL AND i.target_version=$5 AND b.box_version=i.target_version-1
-                AND b.org_id=i.org_id AND b.box_id=i.box_id AND b.operation_id=i.creation_operation_id
-                AND b.runner_id=$6::text::uuid AND b.owner_version=$7 AND b.instance_id=$8 AND b.run_epoch=$9
-                AND b.operation_id=$15 AND b.region_id=$16 AND b.delete_requested=$17
-                AND (NOT $17 OR (b.state='PENDING_VERIFY' AND i.desired_state='DESTROYED'))
-              RETURNING i.org_id,i.box_id,i.operation_id)
-             UPDATE box_lifecycle_intent i SET terminal=$12,response=$13 FROM changed c
-             WHERE i.org_id=c.org_id AND i.box_id=c.box_id AND i.operation_id=c.operation_id"
-        ).bind(&op.org).bind(&op.box_id).bind(&op.id).bind(&op.hash).bind(number(op.version)?)
-            .bind(&op.runner).bind(number(op.owner)?).bind(&op.instance).bind(number(op.epoch)?)
-            .bind(state).bind(number(run_epoch)?).bind(terminal)
-            .bind(&response).bind(digest).bind(&op.creation).bind(&self.region).bind(op.cleaning())
-            .execute(self.db.pool()).await;
+        let changed = sqlx::query(concat!(
+            include_str!("lifecycle/change.sql"),
+            include_str!("usage/close.sql"),
+            " UPDATE box_lifecycle_intent i SET terminal=$12,response=$13 FROM changed c
+              WHERE i.org_id=c.org_id AND i.box_id=c.box_id AND i.operation_id=c.operation_id"
+        ))
+        .bind(&op.org)
+        .bind(&op.box_id)
+        .bind(&op.id)
+        .bind(&op.hash)
+        .bind(number(op.version)?)
+        .bind(&op.runner)
+        .bind(number(op.owner)?)
+        .bind(&op.instance)
+        .bind(number(op.epoch)?)
+        .bind(state)
+        .bind(number(run_epoch)?)
+        .bind(terminal)
+        .bind(&response)
+        .bind(digest)
+        .bind(&op.creation)
+        .bind(&self.region)
+        .bind(op.cleaning())
+        .execute(self.db.pool())
+        .await;
         if changed.is_ok_and(|r| r.rows_affected() == 1) {
             return Ok(());
         }

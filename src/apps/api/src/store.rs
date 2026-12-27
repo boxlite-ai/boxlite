@@ -4,7 +4,9 @@ pub(crate) mod capacity;
 pub(crate) mod catalog;
 pub(crate) mod lifecycle;
 pub(crate) mod operation;
+pub(crate) mod quota;
 pub(crate) mod runner;
+pub(crate) mod usage;
 
 use crate::{INVALID, ResultOf, UNAVAILABLE, UNKNOWN};
 use cp_contracts::redis::Key;
@@ -55,11 +57,11 @@ impl Cache {
     }
 
     /// Share the same bounded rescheduling rule for operation and exit checks.
-    /// A lost worker leaves its items discoverable on the next pass.
+    /// Negative scores count active Creates. Only nonnegative scores are due.
     async fn due(&self, key: &str, limit: usize) -> ResultOf<Vec<String>> {
         let now = crate::now();
         self.eval(
-            "local ids=redis.call('zrangebyscore',KEYS[1],'-inf',ARGV[1],'LIMIT',0,ARGV[3])
+            "local ids=redis.call('zrangebyscore',KEYS[1],0,ARGV[1],'LIMIT',0,ARGV[3])
              for _,id in ipairs(ids) do redis.call('zadd',KEYS[1],ARGV[2],id) end
              return ids",
             &[key.into()],

@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::operation::BUCKETS;
 use cp_contracts::redis::Fields;
 use cp_valkey::Effect;
 use redis::{cmd, from_redis_value};
@@ -74,7 +75,7 @@ impl Shared {
         fields: Fields,
         expires: u64,
         version: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         // No cross-slot mutation. The entitlement hash expires independently
         // of the non-expiring slice counters. A late loader cannot downgrade it.
         let script = r#"
@@ -102,10 +103,7 @@ impl Shared {
             .eval(script, &[&name], &args)
             .await
             .map_err(|e| Error::new(Kind::UnknownWrite, "publish Commerce cache").with_source(e))?;
-        if from_redis_value::<i64>(&reply).map_err(|_| invalid())? != 1 {
-            return Err(stale());
-        }
-        Ok(())
+        Ok(from_redis_value::<i64>(&reply).map_err(|_| invalid())? == 1)
     }
 
     pub async fn catalog(&self) -> Result<Option<Catalog>, Error> {
@@ -118,7 +116,7 @@ impl Shared {
         Ok(Some(Catalog { plans, expires }))
     }
 
-    pub async fn put_catalog(&self, catalog: &Catalog) -> Result<(), Error> {
+    pub async fn put_catalog(&self, catalog: &Catalog) -> Result<bool, Error> {
         let plans = serde_json::to_string(&catalog.plans).map_err(|_| invalid())?;
         self.put(
             Key::Plans,
@@ -129,19 +127,51 @@ impl Shared {
         .await
     }
 
+    // Allocate the version before issuing HTTP. Concurrent late replies then
+    // lose both the publication check and the per-slice admission check.
+    fn version_key(&self, org: &str) -> Result<String, Error> {
+        let key = Key::Quota(BUCKETS[0], org)
+            .name(&self.env)
+            .map_err(|_| invalid())?;
+        Ok(format!("{key}:authorization"))
+    }
+
+    pub async fn next_version(&self, org: &str) -> Result<u64, Error> {
+        let key = self.version_key(org)?;
+        let reply = self
+            .cache
+            .eval(
+                "local old = tonumber(redis.call('hget',KEYS[1],'issued') or '0')
+             local t = redis.call('time')
+             local v = math.max(old+1,tonumber(t[1])*1000000+tonumber(t[2]))
+             if v > 9007199254740991 then return 0 end
+             redis.call('hset',KEYS[1],'issued',string.format('%.0f',v))
+             return v",
+                &[&key],
+                &[],
+            )
+            .await
+            .map_err(|_| stale())?;
+        let version: u64 = from_redis_value(&reply).map_err(|_| invalid())?;
+        if version == 0 {
+            return Err(invalid());
+        }
+        Ok(version)
+    }
+
     pub async fn entitlement(
         &self,
         org: &str,
-        requested: u64,
+        requested: Option<u64>,
     ) -> Result<Option<Entitlement>, Error> {
         let Some((fields, expires_at_ms)) = self.get(Key::Entitlements(org)).await? else {
             return Ok(None);
         };
         let quota_version = number(&fields, "quota_version")?;
-        if quota_version > requested {
+        if quota_version == 0 || requested.is_some_and(|v| quota_version > v) {
             return Err(stale());
         }
-        if quota_version < requested {
+        if requested.is_some_and(|v| quota_version < v) {
             return Ok(None);
         }
         let org_limit = match field(&fields, "unlimited")? {
@@ -171,7 +201,7 @@ impl Shared {
         }))
     }
 
-    pub async fn put_entitlement(&self, org: &str, value: &Entitlement) -> Result<(), Error> {
+    pub async fn put_entitlement(&self, org: &str, value: &Entitlement) -> Result<bool, Error> {
         let mut fields = Fields::from([
             ("plan_id".into(), value.plan_id.clone()),
             (
