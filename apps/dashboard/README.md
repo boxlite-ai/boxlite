@@ -2055,6 +2055,9 @@ Boxes, Volumes, Domains, and API Keys use the same request-state distinction. Fi
 
 Boxes filters query the server, so they remain editable after a failed request even when no inventory is cached. Changing a search can recover independently of Retry. Client-side inventory filters still wait for data.
 
+On **Applet**, choose **Retry** if the first request fails. After a failed refresh, you can still use the last loaded list and retry.
+If your search finds nothing, **Clear filter** restores the cached results without another request.
+
 ### Contextual documentation links
 
 Feature guide links lead to the task named by their label, rather than the documentation landing page. Volumes opens the Cloud Volumes guide; image help and the template picker open Use your own image; SSH opens its Cloud connection guide. These destinations live in `constants/ExternalLinks.ts` so changes can be reviewed centrally.

@@ -4,8 +4,10 @@
 import { ApiClient } from '@/api/apiClient'
 import AppDetailsPage from '@/components/apps/AppDetails'
 import { LiveCard } from '@/components/apps/OverviewHero'
+import { queryKeys } from '@/hooks/queries/queryKeys'
 import AppsPage from '@/pages/Apps'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { fireEvent, screen } from '@testing-library/dom'
 import axios, { type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { act, type ComponentProps, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -96,6 +98,7 @@ describe('cloud App URL availability', () => {
   let app: AppDetail
   let requests: InternalAxiosRequestConfig[]
   const adapter = axios.defaults.adapter
+  const listApps = vi.fn(async () => [{ ...app, environments: 1 }])
 
   function render(path = '/dashboard/apps', children?: ReactNode) {
     act(() =>
@@ -136,7 +139,7 @@ describe('cloud App URL availability', () => {
     axios.defaults.adapter = async (request) => {
       requests.push(request)
       let data: unknown
-      if (request.url === '/v1/org-a/apps') data = [{ ...app, environments: 1 }]
+      if (request.url === '/v1/org-a/apps') data = await listApps()
       else if (request.url === '/v1/org-a/apps/deleted') data = []
       else if (request.url?.endsWith('/view')) data = app
       else if (request.url?.endsWith('/envs') && request.params?.view === 'dashboard')
@@ -167,15 +170,68 @@ describe('cloud App URL availability', () => {
     render()
     const filter = host.querySelector<HTMLInputElement>('input[placeholder="Filter apps…"]')
     expect(filter?.parentElement?.textContent).toBe('—')
+    expect(filter?.disabled).toBe(true)
     await settled()
     expect(host.querySelector('header input[aria-label="Filter apps"]')).toBe(filter)
+    expect(filter?.disabled).toBe(false)
     expect(filter?.parentElement?.textContent).toBe('1')
+  })
+
+  it('clears an Applet filter miss without fetching the list again', async () => {
+    render()
+    await settled()
+    const filter = screen.getByRole('textbox', { name: 'Filter apps' })
     act(() => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(filter, 'other')
-      filter?.dispatchEvent(new Event('input', { bubbles: true }))
+      fireEvent.change(filter, { target: { value: 'other' } })
     })
-    expect(filter?.parentElement?.textContent).toBe('0')
+    expect(filter.parentElement?.textContent).toBe('0')
     expect(host.textContent).toContain('No app matches')
+    act(() => screen.getByRole('button', { name: 'Clear filter' }).click())
+    expect(filter.parentElement?.textContent).toBe('1')
+    expect(screen.getByRole('link', { name: 'Open demo' })).toBeTruthy()
+    expect(requests.filter(({ url }) => url === '/v1/org-a/apps')).toHaveLength(1)
+  })
+
+  it('retries a failed first Applet read without showing transport details or a false empty state', async () => {
+    listApps.mockRejectedValueOnce(new Error('transport detail'))
+    render()
+    await settled()
+    expect(host.textContent).not.toContain('transport detail')
+    expect(screen.getByRole('alert').textContent).toContain('Could not load apps')
+    expect(host.textContent).not.toContain('Create your first app')
+    expect(screen.getByRole('textbox', { name: 'Filter apps' }).hasAttribute('disabled')).toBe(true)
+    act(() => screen.getByRole('button', { name: 'Retry' }).click())
+    await settled()
+    expect(screen.getByRole('link', { name: 'Open demo' })).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it.each(['populated', 'filtered', 'empty'])('keeps %s Applet results on refresh failure', async (result) => {
+    if (result === 'empty') listApps.mockResolvedValueOnce([])
+    render()
+    await settled()
+    if (result === 'filtered') {
+      const filter = screen.getByRole('textbox', { name: 'Filter apps' })
+      act(() => {
+        fireEvent.change(filter, { target: { value: 'other' } })
+      })
+    }
+    listApps.mockRejectedValueOnce(new Error('refresh detail'))
+    await act(async () => cache.refetchQueries({ queryKey: queryKeys.apps.list('org-a') }))
+    await settled()
+    expect(screen.getByRole('alert').textContent).toContain('Could not refresh apps')
+    expect(host.textContent).not.toContain('refresh detail')
+    if (result === 'empty') {
+      expect(screen.getByRole('heading', { name: 'Create your first app' })).toBeTruthy()
+      expect(screen.getAllByRole('button', { name: 'New app' })).toHaveLength(1)
+    } else {
+      if (result === 'filtered') act(() => screen.getByRole('button', { name: 'Clear filter' }).click())
+      expect(screen.getByRole('link', { name: 'Open demo' })).toBeTruthy()
+    }
+    act(() => screen.getByRole('button', { name: 'Retry' }).click())
+    await settled()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByRole('link', { name: 'Open demo' })).toBeTruthy()
   })
 
   it.each([
