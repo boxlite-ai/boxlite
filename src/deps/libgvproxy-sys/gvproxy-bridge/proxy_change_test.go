@@ -200,7 +200,7 @@ func checkManagedTargets(t *testing.T, policy outboundPolicy, denied string) {
 	cfg := testGvproxyConfig()
 	calls := make(chan string, 4)
 	route := &proxyDNSResolver{
-		binding: &managedProxyBinding{"registration", "pin", "boot"},
+		binding: &managedProxyBinding{RegistrationID: "registration", Epoch: "boot"},
 		connect: func(_ context.Context, target egressTarget) (net.Conn, error) {
 			calls <- target.Protocol
 			return nil, errors.New("refused")

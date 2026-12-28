@@ -212,7 +212,7 @@ func TestManagedSealRetryPreservesUncertainty(t *testing.T) {
 
 func TestManagedUnbindDuringRecovery(t *testing.T) {
 	id := recoveryGateID{Epoch: "boot", Generation: "recovery"}
-	route := &proxyDNSResolver{binding: &managedProxyBinding{RegistrationID: "proxy", RegistrationRevision: "1", Epoch: id.Epoch}}
+	route := &proxyDNSResolver{binding: &managedProxyBinding{RegistrationID: "proxy", Epoch: id.Epoch}}
 	tap, _ := startManagedTap(t, route, &id)
 	p := tap.policy
 	const ordinary = `{"mode":"enabled","deny_net":[]}`

@@ -9,9 +9,8 @@ import (
 )
 
 type managedProxyBinding struct {
-	RegistrationID       string `json:"registration_id"`
-	RegistrationRevision string `json:"registration_revision"`
-	Epoch                string `json:"epoch"`
+	RegistrationID string `json:"registration_id"`
+	Epoch          string `json:"epoch"`
 }
 
 // The host supplies the verified registration and resolver pin. This input is
@@ -33,8 +32,7 @@ func (c *managedRouteConfig) resolver(subnet string, work *dnsLookupWork, link *
 	if c == nil {
 		return nil, nil
 	}
-	if b := c.Binding; b == nil || !validProxyID(b.RegistrationID) ||
-		!validProxyID(b.RegistrationRevision) || !validProxyID(b.Epoch) {
+	if b := c.Binding; b == nil || !validProxyID(b.RegistrationID) || !validProxyID(b.Epoch) {
 		return nil, errors.New("invalid managed proxy binding identity")
 	}
 	protected, err := netip.ParsePrefix(subnet)

@@ -55,7 +55,7 @@ func TestManagedUDPRequiresExactReleaseThroughGuestLink(t *testing.T) {
 	tap := startNetworkWithSeams(t, testGvproxyConfig(), networkSeams{beforeAttach: func(ctx context.Context, p *outboundPolicyController) {
 		route = &proxyDNSResolver{
 			work:    newDNSLookupWork(ctx),
-			binding: &managedProxyBinding{RegistrationID: "fixture", RegistrationRevision: "1", Epoch: "fixture-epoch"},
+			binding: &managedProxyBinding{RegistrationID: "fixture", Epoch: "fixture-epoch"},
 			connect: func(ctx context.Context, target egressTarget) (net.Conn, error) {
 				dialed <- struct{}{}
 				return connect(ctx, target)
@@ -128,7 +128,7 @@ func TestManagedNetworkReportsBusinessProxyFailureOnInstalledRoute(t *testing.T)
 	tap := startNetworkWithSeams(t, testGvproxyConfig(), networkSeams{beforeAttach: func(ctx context.Context, p *outboundPolicyController) {
 		route = &proxyDNSResolver{
 			work:    newDNSLookupWork(ctx),
-			binding: &managedProxyBinding{RegistrationID: "fixture-proxy", RegistrationRevision: "1", Epoch: "fixture-epoch"},
+			binding: &managedProxyBinding{RegistrationID: "fixture-proxy", Epoch: "fixture-epoch"},
 			connect: mustProxyConnector(t, proxyTestConfig("http"), func(ctx context.Context, network, addr string) (net.Conn, error) {
 				dials++
 				return refuseDial(ctx, network, addr)

@@ -143,7 +143,7 @@ func readDirectGate(t *testing.T, client *http.Client) recoveryGateID {
 
 func bindManagedRoute(t *testing.T, client *http.Client, gate recoveryGateID) (int, string) {
 	t.Helper()
-	route := &managedRouteConfig{Scheme: "https", Host: "8.8.8.8", Port: 443, DoHURL: "https://cloudflare-dns.com/dns-query", DoHAddress: netip.MustParseAddrPort("1.1.1.1:443"), Binding: &managedProxyBinding{"corp", "1", gate.Epoch}}
+	route := &managedRouteConfig{Scheme: "https", Host: "8.8.8.8", Port: 443, DoHURL: "https://cloudflare-dns.com/dns-query", DoHAddress: netip.MustParseAddrPort("1.1.1.1:443"), Binding: &managedProxyBinding{RegistrationID: "corp", Epoch: gate.Epoch}}
 	update := proxyUpdateBody(t, "enabled", gate.Epoch, gate.Generation, "candidate", route)
 	request, err := http.NewRequest(http.MethodPut, "http://localhost/network/outbound", strings.NewReader(update))
 	if err != nil {

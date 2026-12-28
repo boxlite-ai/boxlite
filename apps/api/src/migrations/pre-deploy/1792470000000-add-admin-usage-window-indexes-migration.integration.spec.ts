@@ -1,3 +1,4 @@
+import { IndexDatabase } from '../../../test/index-database'
 import { randomUUID } from 'node:crypto'
 import { DataSource } from 'typeorm'
 import { baseDataSourceOptions } from '../data-source'
@@ -5,10 +6,13 @@ import { AddBoxUsagePeriods1785250000000 } from './1785250000000-add-box-usage-p
 import { AddAdminUsageWindowIndexes1792470000000 } from './1792470000000-add-admin-usage-window-indexes-migration'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
+const indexDb = new IndexDatabase()
 const tables = ['box_usage_periods', 'box_usage_periods_archive'] as const
 const indexNames = ['idx_usage_live_end_start', 'idx_usage_archive_end_start']
 
 describeIfDatabase('Admin usage index migration (real PostgreSQL)', () => {
+  beforeAll(() => indexDb.create())
+
   let db: DataSource
   let schema: string
   const migration = new AddAdminUsageWindowIndexes1792470000000()
@@ -32,7 +36,7 @@ describeIfDatabase('Admin usage index migration (real PostgreSQL)', () => {
       port: Number(process.env.DB_PORT || 5432),
       username: process.env.DB_USERNAME,
       password: process.env.DB_PASSWORD,
-      database: process.env.DB_DATABASE,
+      database: indexDb.name,
       ssl: false,
       schema,
       entities: [],
@@ -53,8 +57,11 @@ describeIfDatabase('Admin usage index migration (real PostgreSQL)', () => {
 
   afterEach(async () => {
     if (db?.isInitialized) {
-      await db.query(`DROP SCHEMA "${schema}" CASCADE`)
-      await db.destroy()
+      try {
+        await db.query(`DROP SCHEMA "${schema}" CASCADE`)
+      } finally {
+        await db.destroy()
+      }
     }
   })
 
@@ -143,4 +150,6 @@ describeIfDatabase('Admin usage index migration (real PostgreSQL)', () => {
       await runner.release()
     }
   })
+
+  afterAll(() => indexDb.drop())
 })
