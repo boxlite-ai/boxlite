@@ -279,14 +279,20 @@ async fn secrets_closed_pipe_reports_confirmed_write(
     #[case] args: Vec<&str>,
     #[case] route: String,
     #[case] action: &str,
+    #[values(false, true)] close_stderr: bool,
 ) {
     let api = Recorder::start().await;
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
+    let stderr = if close_stderr {
+        writer.try_clone().unwrap().into()
+    } else {
+        std::process::Stdio::piped()
+    };
     let child = tokio::process::Command::from(api.process(&args))
         .env("API_TOKEN", "input-canary")
         .stdout(writer)
-        .stderr(std::process::Stdio::piped())
+        .stderr(stderr)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -296,12 +302,16 @@ async fn secrets_closed_pipe_reports_confirmed_write(
         .unwrap();
     api.body(&route);
     assert!(api.requests.try_recv().is_err());
+    assert_eq!(output.status.code(), Some(1));
+    if close_stderr {
+        return;
+    }
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(!stderr.contains("input-canary"));
     assert!(!stderr.contains("test-key"));
     assert!(!stderr.contains("panicked"));
-    assert_eq!(output.status.code(), Some(1));
-    assert!(stderr.contains(&format!("secret {action} but could not write its UUID")));
+    let context = format!("Error: secret {action} but could not write its UUID: ");
+    assert!(stderr.trim_end().starts_with(&context));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
