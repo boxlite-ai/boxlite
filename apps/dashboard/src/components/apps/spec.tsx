@@ -321,7 +321,7 @@ export const DIALOG_FRAME = [
   'gap-4 p-0',
   '[&>[data-slot=dialog-header]]:border-b [&>[data-slot=dialog-header]]:border-border [&>[data-slot=dialog-header]]:px-6 [&>[data-slot=dialog-header]]:py-[18px]',
   '[&>[data-slot=dialog-footer]]:mt-1 [&>[data-slot=dialog-footer]]:border-t [&>[data-slot=dialog-footer]]:border-border [&>[data-slot=dialog-footer]]:px-6 [&>[data-slot=dialog-footer]]:py-4',
-  '[&>*:not([data-slot])]:mx-6 [&>[data-slot=dialog-description]]:mx-6',
+  '[&>*:not([data-slot])]:mx-6',
 ].join(' ')
 
 /** Downloads rows as a CSV file named after what they are. */

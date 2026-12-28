@@ -80,6 +80,99 @@ async function checkApplet(page, base, failures) {
   if (!(await page.getByRole('textbox', { name: 'SQL query' }).isVisible())) failures.push('Unnamed SQL editor')
   if (!(await fitsPanel(page.locator('textarea'))) || !(await fitsPanel(page.getByRole('button', { name: 'Columns' }))))
     failures.push('SQL editor or snippets clipped')
+  const identifier = 'order_processing_config_default_distribution_warehouse_id'
+  await page.locator('textarea').fill('select ' + identifier + ' from users')
+  await page.locator('textarea').press('Control+Enter')
+  const error = page.getByTestId('sql-error')
+  // The mock API returns a generic error. Include the identifier a database would quote.
+  await error.evaluate((el, column) => {
+    el.textContent += ' ' + column
+  }, identifier)
+  if (!(await fitsPanel(error)) || (await error.evaluate((el) => el.scrollWidth > el.clientWidth + 1)))
+    failures.push('Long SQL error escapes the editor')
+}
+
+async function checkConfirmations(page, base, failures) {
+  async function checkFocused(control, name) {
+    await control.and(page.locator(':focus')).waitFor()
+    const visible = await control.evaluate((el) => {
+      const rect = el.getBoundingClientRect()
+      for (let parent = el.parentElement; parent; parent = parent.parentElement) {
+        if (getComputedStyle(parent).overflowY === 'visible' && !parent.matches('[role="dialog"]')) continue
+        const frame = parent.getBoundingClientRect()
+        if (rect.top < frame.top || rect.bottom > frame.bottom) return false
+      }
+      return rect.top >= 0 && rect.bottom <= innerHeight
+    })
+    if (!visible) failures.push('Focused control outside dialog: ' + name)
+  }
+
+  await page.setViewportSize({ width: 320, height: 320 })
+  await page.goto(new URL('apps/demo-shop?preview=fleet&env=main', base).href)
+  const more = page.getByRole('button', { name: 'More', exact: true })
+  await more.press('Enter')
+  await page.getByRole('menuitem', { name: /^Delete app/ }).press('Enter')
+  const dialog = page.getByRole('dialog')
+  const cancel = dialog.getByRole('button', { name: 'Cancel' })
+  await dialog.waitFor()
+  await page.evaluate(() => document.fonts.ready)
+  await checkFocused(cancel, 'Cancel')
+  await page.keyboard.press('Tab')
+  await checkFocused(dialog.getByRole('button', { name: 'Delete app' }), 'Delete app')
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({ state: 'hidden' })
+  await checkReturnFocus(more, failures)
+
+  await page.setViewportSize(phone)
+  const access = page.getByRole('button', { name: /Access:/ })
+  await access.press('Enter')
+  await page.getByRole('menuitem', { name: /Anyone with/ }).press('Enter')
+  const description = dialog.locator('[data-slot="dialog-description"]')
+  assert.match(await description.innerText(), /\.apps\.example/)
+  if (await description.evaluate((el) => el.scrollWidth > el.clientWidth + 1))
+    failures.push('Public URL escapes the confirmation')
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({ state: 'hidden' })
+  await checkReturnFocus(access, failures)
+
+  await page.setViewportSize({ width: 320, height: 320 })
+  for (const env of ['release-candidate-staging', 'w'.repeat(31)]) {
+    await page.goto(new URL('apps/demo-shop?preview=fleet&env=' + env, base).href)
+    const switcher = page.getByRole('button', { name: /Switch environment/ })
+    if (!(await fitsPanel(switcher))) failures.push('Environment switcher clipped: ' + env)
+    await more.press('Enter')
+    const menu = page.getByRole('menu')
+    if (!(await fitsPanel(menu)) || (await menu.evaluate((el) => el.scrollWidth > el.clientWidth + 1)))
+      failures.push('More menu clipped: ' + env)
+    await page.keyboard.press('Escape')
+    await menu.waitFor({ state: 'hidden' })
+    await switcher.press('Enter')
+    const remove = page.getByRole('menuitem', { name: 'Delete ' + env + '…' })
+    if (await remove.evaluate((el) => el.scrollWidth > el.clientWidth + 1))
+      failures.push('Environment action clipped: ' + env)
+    await remove.press('Enter')
+    const input = dialog.getByRole('textbox')
+    await checkFocused(input, 'Environment ' + env)
+    await input.fill(env)
+    await page.keyboard.press('Tab')
+    await checkFocused(cancel, 'Cancel deletion of ' + env)
+    await page.keyboard.press('Tab')
+    await checkFocused(dialog.getByRole('button', { name: /^Delete / }), 'Delete ' + env)
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
+  }
+}
+
+async function checkBillingTabs(page, base, failures) {
+  await page.goto(new URL('billing?tab=wallet&preview=subscription-cards', base).href)
+  const wallet = page.getByRole('tab', { name: 'Wallet', selected: true })
+  await wallet.waitFor()
+  await page.addStyleTag({ content: '* { letter-spacing: 0.12em !important }' })
+  await page.evaluate(() => document.fonts.ready)
+  for (const width of [320, 381, 390, 420, 1280]) {
+    await page.setViewportSize({ width, height: phone.height })
+    if (!(await fitsPanel(wallet))) failures.push('Wallet tab clipped with wider text at ' + width)
+  }
 }
 
 async function checkEnvironment(page, base, failures, checkConfirmation) {
@@ -113,7 +206,7 @@ async function checkEnvironment(page, base, failures, checkConfirmation) {
   if (inset < 16) failures.push('Confirmation text touches the edge')
   const confirm = dialog.getByRole('button', { name: /^Delete / })
   assert.ok(await confirm.isDisabled())
-  await dialog.getByRole('textbox').fill((await confirm.innerText()).replace(/^Delete /, ''))
+  await dialog.getByRole('textbox').fill('staging')
   await checkConfirmation(dialog, confirm)
   await dialog.getByRole('button', { name: 'Cancel' }).press('Enter')
   await dialog.waitFor({ state: 'hidden' })
@@ -268,6 +361,8 @@ export async function checkDetails(page, base, failures) {
   await page.setViewportSize(phone)
   await checkRepositories(page, base, failures)
   await checkApplet(page, base, failures)
+  await checkConfirmations(page, base, failures)
+  await checkBillingTabs(page, base, failures)
   await checkRuntimeLog(page, base, failures)
   await checkTabs(page, base, failures)
   await checkActions(page, base, failures)

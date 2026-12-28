@@ -6,7 +6,7 @@
 
 import { screen } from '@testing-library/dom'
 import userEvent from '@testing-library/user-event'
-import { act } from 'react'
+import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -110,14 +110,14 @@ describe('ConsoleNavigation primary navigation', () => {
     organizationState.permissions = new Set(['read:apps', 'read:audit_logs'])
   })
 
-  function renderRoute(path: string) {
+  function renderRoute(path: string, children?: ReactNode) {
     const host = document.createElement('div')
     document.body.appendChild(host)
     act(() => {
       root = createRoot(host)
       root.render(
         <MemoryRouter initialEntries={[path]}>
-          <ConsoleNavigation isBannerVisible={false} />
+          <ConsoleNavigation isBannerVisible={false}>{children}</ConsoleNavigation>
         </MemoryRouter>,
       )
     })
@@ -353,6 +353,38 @@ describe('ConsoleNavigation primary navigation', () => {
     })
     await vi.waitFor(() => expect(document.activeElement).toBe(trigger))
     expect(document.querySelector('[role="dialog"]')).toBeNull()
+  })
+
+  it('locks background controls around live updates and releases only drawer locks on close or unmount', async () => {
+    compact = true
+    renderRoute(
+      '/dashboard/boxes',
+      <>
+        <button>Refresh</button>
+        <button>Archived</button>
+        <span aria-live="polite">3 Boxes</span>
+      </>,
+    )
+    const trigger = screen.getByRole('button', { name: 'Show sidebar' })
+    const refresh = screen.getByRole('button', { name: 'Refresh' })
+    const archived = screen.getByRole('button', { name: 'Archived' })
+    archived.inert = true
+
+    await act(async () => trigger.click())
+    expect(refresh.inert).toBe(true)
+    const status = screen.getByText('3 Boxes')
+    expect(status.closest('[aria-hidden="true"]')).toBeNull()
+    expect(status.inert).toBeFalsy()
+    await act(async () => userEvent.keyboard('{Escape}'))
+    expect(refresh.inert).toBe(false)
+    expect(archived.inert).toBe(true)
+
+    await act(async () => trigger.click())
+    expect(refresh.inert).toBe(true)
+    act(() => root?.unmount())
+    root = null
+    expect(refresh.inert).toBe(false)
+    expect(archived.inert).toBe(true)
   })
 
   it('respects the saved slash shortcut and lets the user turn it on and off', async () => {

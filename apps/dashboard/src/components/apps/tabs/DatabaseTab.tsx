@@ -440,7 +440,7 @@ function Sql({ app, db, initial }: { app: AppDetail; db: AppDatabaseDetail; init
       </div>
       {error && (
         <p
-          className="whitespace-pre-wrap border border-destructive/40 bg-destructive/[0.04] px-3 py-2 text-body text-destructive"
+          className="whitespace-pre-wrap border border-destructive/40 bg-destructive/[0.04] px-3 py-2 text-body text-destructive-foreground [overflow-wrap:anywhere]"
           data-testid="sql-error"
         >
           {error}

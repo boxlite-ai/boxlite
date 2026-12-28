@@ -2054,10 +2054,16 @@ In **Applet → Deployments → Services**, press Enter or Space on a service na
 
 When a link opens an Applet section, keep its selected tab in view as the strip resizes.
 Leave space for the keyboard focus ring inside each scrollable tab.
+On narrow screens, Billing hides decorative tab icons so the labels and focus rings fit even with increased letter spacing.
 
 Use arrow keys to move through an open action menu and Escape to return to its trigger.
 While a modal menu or dialog hides the workspace, its background controls must also be unavailable to keyboard focus.
-Canceling a deletion returns focus to the menu button.
+Canceling an Applet deletion returns focus to the menu button.
+
+Applet menus and confirmations wrap long names and public URLs. On short screens the warning can scroll between the title
+and the actions, keeping **Cancel** in reach. To enable **Delete environment**, type the exact name shown in the heading.
+
+The SQL console wraps long identifiers in errors and preserves line breaks in the query editor.
 
 In local previews, the Applet view uses the requested `env` for the confirmation name.
 The preview shares sample data across environments.

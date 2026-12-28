@@ -52,7 +52,12 @@ export function EnvironmentSwitcher({
     <>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button type="button" variant="outline" aria-label={`Switch environment, current ${current}`}>
+          <Button
+            type="button"
+            variant="outline"
+            aria-label={`Switch environment, current ${current}`}
+            className="h-auto min-h-9 max-w-full whitespace-normal py-2 leading-snug [overflow-wrap:anywhere]"
+          >
             <GitBranch className="size-3.5 shrink-0" />
             {current}
             <ChevronDown className="size-4" />
@@ -103,7 +108,7 @@ export function EnvironmentSwitcher({
             <DropdownMenuItem
               disabled={!canWrite}
               variant="destructive"
-              className="cursor-pointer gap-3"
+              className="cursor-pointer gap-3 [overflow-wrap:anywhere]"
               onClick={onDelete}
             >
               <span className="w-4">

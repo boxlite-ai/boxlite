@@ -233,7 +233,7 @@ function AppDetails() {
     const ok = await confirm({
       title: `Delete ${app.environment}?`,
       body: <>Its Box, database branch, volumes and URL go now. Other environments are not touched.</>,
-      confirmLabel: `Delete ${app.environment}`,
+      confirmLabel: 'Delete environment',
       danger: true,
       typeToConfirm: app.environment,
     })
@@ -467,7 +467,11 @@ function Header({
               <MoreVertical className="size-4" />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="min-w-[15rem] font-sans">
+          <DropdownMenuContent
+            align="end"
+            collisionPadding={8}
+            className="min-w-[15rem] max-w-[calc(100vw-2rem)] font-sans [overflow-wrap:anywhere]"
+          >
             <div className="px-2 py-1.5 text-meta text-muted-foreground">Environment · {app.environment}</div>
             {/* Nothing runs before the first release, so there is nothing to restart or sleep. */}
             {/* Asleep, there is nothing to restart or put to sleep; the next request wakes it. */}

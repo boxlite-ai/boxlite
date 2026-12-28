@@ -9,12 +9,13 @@ import AppsPage from '@/pages/Apps'
 import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, screen, within } from '@testing-library/dom'
+import userEvent from '@testing-library/user-event'
 import axios, { type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { act, type ComponentProps, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AppDetail, AppEndUser, EnvironmentSummary } from './types'
+import type { AppDetail, AppEndUser, DeploymentDetail, EnvironmentSummary } from './types'
 
 const state = vi.hoisted(() => ({ api: null as ApiClient | null, readOnly: false }))
 vi.mock('@/hooks/useApi', () => ({ useApi: () => state.api }))
@@ -259,6 +260,76 @@ describe('cloud App URL availability', () => {
     await settled()
     expect(screen.getByRole('heading', { name: 'demo' })).toBeTruthy()
     expect(requests.some(({ url }) => url === '/v1/org-a/apps/demo/view')).toBe(true)
+  })
+
+  it('returns focus to the Applet menu when deletion is cancelled', async () => {
+    const user = userEvent.setup()
+    render()
+    await settled()
+    const trigger = within(screen.getByRole('article')).getByRole('button', { name: 'More' })
+    await openMenu(trigger)
+    await act(async () => user.click(screen.getByRole('menuitem', { name: 'Delete' })))
+    const dialog = screen.getByRole('alertdialog', { name: 'Delete demo?' })
+    await act(async () => user.click(within(dialog).getByRole('button', { name: 'Cancel' })))
+    await settled()
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+    expect(requests.every(({ method }) => method === 'get')).toBe(true)
+  })
+
+  it('expands a service with Space and keeps Restart a separate action', async () => {
+    const user = userEvent.setup()
+    app.services = [
+      {
+        name: 'web',
+        command: ['node', 'server.js'],
+        exposed: true,
+        state: 'running',
+        health: 'healthy',
+        restarts: 0,
+        recentErrors: [],
+      },
+    ]
+    render('/dashboard/apps/demo?tab=deployments&section=services')
+    await settled()
+    const toggle = screen.getByRole('button', { name: /web/, expanded: false })
+    await act(async () => {
+      toggle.focus()
+      await user.keyboard(' ')
+    })
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(screen.getByText('node server.js')).toBeTruthy()
+    expect(toggle.contains(screen.getByRole('button', { name: 'Restart' }))).toBe(false)
+  })
+
+  it.each(['failed', 'running'] as const)('labels the compact fields for a %s deployment step', async (status) => {
+    const failed = status === 'failed'
+    const startedAt = app.createdAt
+    const finishedAt = failed ? '2026-11-18T00:00:01.200Z' : null
+    cache.setQueryData([...queryKeys.apps.detail('org-a', app.id, app.environment), 'deployment', 2], {
+      id: '#2',
+      number: 2,
+      createdAt: startedAt,
+      startedAt,
+      finishedAt,
+      by: 'console',
+      status: failed ? 'failed' : 'building',
+      rollback: { possible: false },
+      rollbackTo: null,
+      changeSet: { infrastructure: [], configuration: [], code: null },
+      timeline: [
+        { name: 'build', status, ms: failed ? 1200 : null, detail: failed ? 'Exit 1' : null, startedAt, finishedAt },
+      ],
+      log: [],
+    } satisfies Partial<DeploymentDetail>)
+    render('/dashboard/apps/demo?tab=deployments&deployment=2')
+    await settled()
+    const row = screen.getByTestId('step-build')
+    expect(within(row).getByText(failed ? 'Failed' : 'Running')).toBeTruthy()
+    expect(within(row).getByTitle(startedAt).getAttribute('data-field')).toBe('Started')
+    const duration = row.querySelector('[data-field="Duration"]')?.textContent
+    expect(duration).toEqual(failed ? '1.2 s' : expect.stringMatching(/^\d/))
+    expect(row.querySelector('[data-field="Detail"]')?.textContent).toBe(failed ? 'Exit 1' : undefined)
   })
 
   it('opens the first Applet form without creating anything until submission', async () => {
