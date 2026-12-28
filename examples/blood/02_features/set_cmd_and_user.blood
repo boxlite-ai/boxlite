@@ -1,0 +1,28 @@
+namespace examples.set_cmd_and_user
+
+pub fn main() -> u8 fails { boxlite.Error, std.sys.IoError } {
+    provide { boxlite.Native, std.sys.Host } {
+        let options = boxlite.BoxOptions {
+            entrypoint: ["/bin/sleep"], cmd: ["300"]
+            process: boxlite.ProcessOptions { user: .Some("1000:1000") }
+        }
+        let b = boxlite.SimpleBox.create("alpine:3.19", .Local, options)?
+        defer boxlite.SimpleBox.close(move b)?
+        b.start()?
+
+        let init = b.exec("cat", ["/proc/1/cmdline"])?
+        if init.exit_code != 0 || init.stdout != "/bin/sleep\x00300\x00" {
+            std.sys.Stdio.eprintln("Expected /bin/sleep 300 as the main command")
+            return 1
+        }
+        let uid = b.exec("id", ["-u"])?
+        let guest = boxlite.ProcessOptions { user: .Some("nobody") }
+        let name = b.exec("whoami", [], boxlite.ExecOptions {}, guest)?
+        if uid.exit_code != 0 || uid.stdout != "1000\n" || name.exit_code != 0 || name.stdout != "nobody\n" {
+            std.sys.Stdio.eprintln("Unexpected default or per-command user")
+            return 1
+        }
+        std.sys.Stdio.write_out("Default UID ${uid.stdout.trim()}, command user ${name.stdout}")?
+        0
+    }
+}

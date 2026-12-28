@@ -1,0 +1,30 @@
+namespace examples.run_simplebox
+
+pub fn main() -> u8 fails { boxlite.Error, std.sys.IoError } {
+    provide { boxlite.Native, std.sys.Host } {
+        let defaults = boxlite.ProcessOptions { cwd: .Some("/tmp"), env: [("PROJECT", "data-pipeline")] }
+        let b = boxlite.SimpleBox.create("alpine:3.19", .Local, boxlite.BoxOptions { process: defaults })?
+        defer boxlite.SimpleBox.close(move b)?
+
+        let task = boxlite.ProcessOptions { cwd: .Some("/"), env: [("STAGE", "sort")] }
+        let env = b.exec("env", [], boxlite.ExecOptions {}, task)?
+        if env.exit_code != 0 || !env.stdout.contains("PROJECT=data-pipeline") || !env.stdout.contains("STAGE=sort") {
+            std.sys.Stdio.eprintln("Missing project or task environment")
+            return 1
+        }
+        let root = b.exec("pwd", [], boxlite.ExecOptions {}, task)?
+        let cwd = b.exec("pwd")?
+        if root.exit_code != 0 || root.stdout != "/\n" || cwd.exit_code != 0 || cwd.stdout != "/tmp\n" {
+            std.sys.Stdio.eprintln("Expected a one-command working directory override")
+            return 1
+        }
+
+        let result = b.exec("sh", ["-c", "printf '3\\n1\\n2\\n' | sort -n && echo sorted >&2"])?
+        if result.exit_code != 0 || result.stdout != "1\n2\n3\n" || result.stderr != "sorted\n" {
+            std.sys.Stdio.eprintln("Unexpected sort output")
+            return 1
+        }
+        std.sys.Stdio.write_out("Sorted in ${cwd.stdout.trim()}\n${result.stdout}")?
+        0
+    }
+}

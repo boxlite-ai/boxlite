@@ -1,0 +1,30 @@
+namespace examples.configure_boxes
+
+pub fn main() -> u8 fails { boxlite.Error, std.sys.IoError } {
+    provide { boxlite.Native, std.sys.Host } {
+        let .Some(url) = std.sys.Env.var("BOXLITE_REST_URL") else {
+            std.sys.Stdio.eprintln("Set BOXLITE_REST_URL to your BoxLite server")
+            return 2
+        }
+        let remote = boxlite.RestOptions { url, api_key: std.sys.Env.var("BOXLITE_REST_API_KEY") }
+        let options = boxlite.BoxOptions {
+            cpus: .Some(2.0), memory_mib: .Some(1024)
+            process: boxlite.ProcessOptions { cwd: .Some("/tmp") }
+        }
+        let b = boxlite.SimpleBox.create("alpine:3.19", .Rest(remote), options)?
+        defer boxlite.SimpleBox.close(move b)?
+
+        let info = b.info()?
+        if info.id != b.id() || info.cpus != 2.0 || info.memory_mib != 1024 {
+            std.sys.Stdio.eprintln("Server returned unexpected Box resources")
+            return 1
+        }
+        let cwd = b.exec("pwd")?
+        if cwd.exit_code != 0 || cwd.stdout != "/tmp\n" {
+            std.sys.Stdio.eprintln("Expected /tmp as the working directory")
+            return 1
+        }
+        std.sys.Stdio.write_out("${info.id} has ${info.cpus} CPUs and ${info.memory_mib} MiB\nWorking directory ${cwd.stdout}")?
+        0
+    }
+}

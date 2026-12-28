@@ -1,0 +1,4 @@
+Workspace {
+    members: ["sdks/blood", "sdks/blood/tests/consumer", "examples/blood"]
+    toolchain: "0.0.25"
+}
