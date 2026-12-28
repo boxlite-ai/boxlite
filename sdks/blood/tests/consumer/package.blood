@@ -1,0 +1,4 @@
+Package {
+    name: "consumer"
+    deps: [Dep { name: "boxlite", allow_ffi: true }]
+}

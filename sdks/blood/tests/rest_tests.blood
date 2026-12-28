@@ -1,0 +1,101 @@
+namespace boxlite
+
+priv fn fixture_url(scenario: str) -> str needs { std.sys.Env } {
+    let port = std.sys.Env.var("BOXLITE_TEST_PORT") ?? ""
+    assert !port.is_empty()
+    "http://127.0.0.1:$port/$scenario"
+}
+
+priv fn create_and_close(image: str, move remote: RestOptions) needs { Native } fails { Error } {
+    let b = SimpleBox.create(image, .Rest(remote))?
+    SimpleBox.close(move b)?
+}
+
+@tag("rest")
+test "REST refuses malformed input before creating a Box" {
+    provide { Native, std.sys.Host } {
+        let url = fixture_url("invalid")
+        let empty = RestOptions { url: "" }
+        let bad_key = RestOptions { url: url.clone(), api_key: .Some("key\x00tail") }
+        let bad_prefix = RestOptions { url: url.clone(), path_prefix: .Some("a\x00b") }
+        assert (try create_and_close("alpine", move empty)) is .Err(.InvalidInput(_))
+        assert (try create_and_close("alpine", move bad_key)) is .Err(.InvalidInput(_))
+        assert (try create_and_close("alpine", move bad_prefix)) is .Err(.InvalidInput(_))
+        assert (try create_and_close("alpine\x00tag", RestOptions { url })) is .Err(.InvalidInput(_))
+    }
+}
+
+@tag("rest")
+test "REST preserves arguments and owned results across an execution error" {
+    provide { Native, std.sys.Host } {
+        let remote = RestOptions {
+            url: fixture_url("hosted"),
+            api_key: .Some("fixture-credential"),
+            path_prefix: .Some("region/team"),
+        }
+        let b = SimpleBox.create("alpine:3.19", .Rest(remote))?
+        defer SimpleBox.close(move b)?
+        assert b.id() == "box-42"
+
+        assert (try b.exec("")) is .Err(.InvalidInput(_))
+        assert (try b.exec("echo\x00tail")) is .Err(.InvalidInput(_))
+        assert (try b.exec("echo", ["ok", "bad\x00arg"])) is .Err(.InvalidInput(_))
+        assert (try b.exec("echo", [], timeout_secs: 0.0)) is .Err(.InvalidInput(_))
+        assert (try b.exec("echo", [], max_output_bytes: 0)) is .Err(.InvalidInput(_))
+        let too_long = ExecOptions { timeout_secs: 301.0 }
+        let too_small = ExecOptions { max_output_bytes: 1023 }
+        assert (try b.exec("echo", [], too_long)) is .Err(.Native { code: 5, .. })
+        assert (try b.exec("echo", [], too_small)) is .Err(.Native { code: 5, .. })
+
+        let opts = ExecOptions { timeout_secs: 5.0, max_output_bytes: 1024 }
+        let first = b.exec("echo", ["one two", "", "λ", "; true"], opts)?
+        let .Err(.Native { code: 10, message }) = try b.exec("missing") else {
+            assert false
+            return
+        }
+        assert !message.is_empty()
+        assert !message.contains("fixture-credential")
+        let next = b.exec("pwd")?
+        assert next.exit_code == 0
+        assert next.stdout == "/\n"
+        assert next.stderr == ""
+        assert !next.stdout_truncated && !next.stderr_truncated
+        assert next.error_message is .None
+
+        assert first.exit_code == 7
+        assert first.stdout == "λ\x00ok\n"
+        assert first.stderr == "warning\n"
+        assert first.stdout_truncated && !first.stderr_truncated
+        assert first.error_message == .Some("limited")
+    }
+}
+
+@tag("rest")
+test "REST create failure preserves the image error" {
+    provide { Native, std.sys.Host } {
+        let remote = RestOptions { url: fixture_url("refused") }
+        let result = try create_and_close("alpine:3.19", move remote)
+        let .Err(.Native { code: 8, message }) = result else {
+            assert false
+            return
+        }
+        assert message.contains("image unavailable")
+    }
+}
+
+@tag("rest")
+test "REST checks the sync capability before exec and reports failed stop" {
+    provide { Native, std.sys.Host } {
+        let remote = RestOptions { url: fixture_url("disabled"), path_prefix: .Some("") }
+        let b = SimpleBox.create("alpine:3.19", .Rest(remote))?
+        let denied = try b.exec("pwd")
+        let stopped = try SimpleBox.close(move b)
+        assert denied is .Err(.Native { code: 13, .. })
+        let .Err(.Native { code: 4, message }) = stopped else {
+            assert false
+            return
+        }
+        assert message.contains("stop refused")
+        assert message.contains("box-42")
+    }
+}

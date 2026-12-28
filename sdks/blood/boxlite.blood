@@ -1,0 +1,150 @@
+namespace boxlite
+
+pub struct RestOptions {
+    pub url: str
+    pub api_key: Option<str> = .None
+    pub path_prefix: Option<str> = .None
+}
+
+pub enum Backend { Local, Rest(RestOptions) }
+
+@derive(Copy)
+pub struct ExecOptions {
+    pub timeout_secs: f64 = 30.0
+    pub max_output_bytes: u64 = 1048576
+}
+
+pub struct ExecResult {
+    pub exit_code: i32
+    pub stdout: str
+    pub stderr: str
+    pub stdout_truncated: bool
+    pub stderr_truncated: bool
+    pub error_message: Option<str>
+}
+
+@derive(Show)
+pub enum Error {
+    InvalidInput(str)
+    Native { code: i32, message: str }
+    InvalidOutput
+    AllocationFailed
+}
+
+@repr(transparent)
+@derive(Copy)
+priv struct Session { priv raw: u64 }
+
+@repr(C)
+@derive(Copy)
+priv struct Output {
+    stdout_len: u64 = 0
+    stderr_len: u64 = 0
+    exit_code: i32 = 0
+    stdout_truncated: u8 = 0
+    stderr_truncated: u8 = 0
+}
+
+/// Provide this service at the application boundary to authorize native calls.
+pub extern service Native {
+    priv fn new() -> Option<Session> = "blood_boxlite_new"
+    priv fn create(s: Session, image: std.ffi.CStr, url: Option<std.ffi.CStr>,
+        key: Option<std.ffi.CStr>, prefix: Option<std.ffi.CStr>) -> i32 = "blood_boxlite_create"
+    priv fn id(s: Session) -> Option<std.ffi.CStr> = "blood_boxlite_id"
+    priv fn exec(s: Session, command: std.ffi.CStr, args: [u64], timeout: f64,
+        limit: u64, mut info: Output) -> i32 = "blood_boxlite_exec"
+    priv fn output(s: Session, mut stdout: [u8], mut stderr: [u8]) -> i32 = "blood_boxlite_output"
+    priv fn message(s: Session) -> Option<std.ffi.CStr> = "blood_boxlite_message"
+    priv fn clear(s: Session) = "blood_boxlite_clear"
+    priv fn stop(s: Session) -> i32 = "blood_boxlite_stop"
+    priv fn free(s: Session) = "blood_boxlite_free"
+}
+
+priv fn input(value: str, field: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    if value.is_empty() { fail .InvalidInput("$field is empty") }
+    std.ffi.CStr.from_str(value) catch { std.Malformed { .. } => fail .InvalidInput("$field contains NUL") }
+}
+
+priv fn create_remote(s: Session, source: std.ffi.CStr, rest: RestOptions) -> i32
+    needs { Native, std.mem.Arena } fails { Error } {
+    let url = input(rest.url, "url")?
+    let key: Option<std.ffi.CStr> = if rest.api_key is .Some(k) { .Some(input(k, "api_key")?) } else { .None }
+    let prefix: Option<std.ffi.CStr> = if rest.path_prefix is .Some(p) && !p.is_empty() {
+        .Some(input(p, "path_prefix")?)
+    } else { .None }
+    Native.create(s, source, .Some(url), key, prefix)
+}
+
+priv fn check(s: Session, code: i32, operation: str) needs { Native } fails { Error } {
+    if code == 0 { return }
+    let message = if Native.message(s) is .Some(m) { m.to_str() ?? "invalid native diagnostic" } else { "native call failed" }
+    fail .Native { code, message: "$operation: $message" }
+}
+
+/// Owns an ephemeral Box. Schedule close immediately after creation.
+pub linear struct SimpleBox {
+    priv session: Session
+    priv box_id: str
+}
+
+pub fn SimpleBox.create(image: str, backend: Backend = .Local) -> SimpleBox needs { Native } fails { Error } {
+    let .Some(s) = Native.new() else { fail .AllocationFailed }
+    errdefer Native.free(s)
+    provide { std.mem.Arena } {
+        let source = input(image, "image")?
+        let code = match backend {
+            .Local => Native.create(s, source, .None, .None, .None)
+            .Rest(rest) => create_remote(s, source, rest)?
+        }
+        check(s, code, "create")?
+    }
+    errdefer { let _ = Native.stop(s) }
+    let .Some(id) = Native.id(s) else { fail .InvalidOutput }
+    let box_id = id.to_str() catch { std.Malformed { .. } => fail .InvalidOutput }
+    SimpleBox { session: s, box_id }
+}
+
+pub fn SimpleBox.id(b: SimpleBox) -> str { b.box_id.clone() }
+
+/// Execute argv directly. A nonzero guest exit is a successful SDK call.
+pub fn SimpleBox.exec(mut b: SimpleBox, command: str, args: [str] = [],
+    options: ExecOptions = ExecOptions {}) -> ExecResult needs { Native } fails { Error } {
+    if options.timeout_secs == 0.0 || options.max_output_bytes == 0 {
+        fail .InvalidInput("timeout_secs and max_output_bytes must be positive")
+    }
+    let s = b.session
+    defer Native.clear(s)
+    let info = Output {}
+    provide { std.mem.Arena } {
+        let cmd = input(command, "command")?
+        let argv: Vec<u64> = []
+        for arg in args {
+            let value = std.ffi.CStr.from_str(arg) catch {
+                std.Malformed { .. } => fail .InvalidInput("argument contains NUL")
+            }
+            argv.push(value.as_ptr())
+        }
+        check(s, Native.exec(s, cmd, argv, options.timeout_secs, options.max_output_bytes, mut info), "exec")?
+    }
+    let out = Vec.filled(info.stdout_len, 0u8)
+    let err = Vec.filled(info.stderr_len, 0u8)
+    check(s, Native.output(s, mut out, mut err), "copy output")?
+    try {
+        let detail: Option<str> = if Native.message(s) is .Some(m) { .Some(m.to_str()?) } else { .None }
+        ExecResult {
+            exit_code: info.exit_code
+            stdout: std.text.from_utf8(out)?
+            stderr: std.text.from_utf8(err)?
+            stdout_truncated: info.stdout_truncated != 0
+            stderr_truncated: info.stderr_truncated != 0
+            error_message: detail
+        }
+    } catch { std.Malformed { .. } => fail .InvalidOutput }
+}
+
+/// Stop the Box and release both native handles, including on stop failure.
+pub fn SimpleBox.close(move b: SimpleBox) needs { Native } fails { Error } {
+    let SimpleBox { session, box_id } = move b
+    defer Native.free(session)
+    check(session, Native.stop(session), "stop $box_id")?
+}

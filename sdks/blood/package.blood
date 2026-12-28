@@ -1,0 +1,13 @@
+Package {
+    name: "boxlite"
+    caps: []
+    test_caps: [.Env]
+    ffi: Ffi {
+        symbols: [
+            "blood_boxlite_new", "blood_boxlite_create", "blood_boxlite_id",
+            "blood_boxlite_exec", "blood_boxlite_output", "blood_boxlite_message",
+            "blood_boxlite_clear", "blood_boxlite_stop", "blood_boxlite_free"
+        ]
+        common: Link { libs: ["boxlite_blood", "boxlite"] }
+    }
+}
