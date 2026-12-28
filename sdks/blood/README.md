@@ -77,6 +77,15 @@ blood build hello.main -o hello-app
 ./hello-app
 ```
 
+## Add the SDK to an existing app
+
+Build the native libraries as above. Set `revision` to the full GitHub commit SHA from `git rev-parse HEAD` in that checkout.
+Run this command in your app's package directory and commit the resulting `package.lock`.
+
+```sh
+blood pkg add "github:boxlite-ai/boxlite@$revision" --name boxlite --path sdks/blood --allow-ffi
+```
+
 ## Run commands
 
 Each `SimpleBox` owns one Box and one runtime. A local runtime locks its home, so close it before opening another in the same `BOXLITE_HOME`.
@@ -133,7 +142,9 @@ A lost reply can leave a Box running. Check the backend before retrying. The SDK
 
 ## Check the SDK
 
-Run these targets from the repository root. The unit tests use Python 3 for a loopback REST server and exercise native callback teardown.
+Run these targets from the repository root. The experimental compiler is optional, so `lint:all`, `test:unit:sdk` and `test:integration:sdk` omit Blood.
+
+The unit tests use Python 3 for a loopback REST server and exercise native callback teardown.
 The integration test starts an Alpine VM with an isolated home.
 
 ```sh
