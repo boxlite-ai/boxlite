@@ -37,6 +37,7 @@ module.exports = composePlugins(
     }
     config.entry['bootstrap-check'] = path.join(__dirname, 'src/bootstrap-check.ts')
     config.entry['audit-write.worker'] = path.join(__dirname, 'src/audit/services/audit-write.worker.ts')
+    config.entry['model-request.worker'] = path.join(__dirname, 'src/agent-model/model-request.worker.ts')
 
     config.watchOptions = {
       ignored: /node_modules/,

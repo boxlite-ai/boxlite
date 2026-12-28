@@ -3,10 +3,16 @@
 
 import { BadRequestException, ForbiddenException, HttpException, Logger, UnauthorizedException } from '@nestjs/common'
 import type { IncomingHttpHeaders, IncomingMessage } from 'node:http'
+import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { Worker } from 'node:worker_threads'
 import type { AgentKeysService, NamedGrant } from '../agent-accounts/agent-keys.service'
 import { FORMATS, keyProvider, wireFormat } from '../agent-accounts/key-providers'
 import type { RelayPath } from './agent-model.service'
+import { checkModel, type Checked } from './model-request.worker'
+
+/** Reading a larger body can take over a second, so it happens off the API's thread. */
+const INLINE_BYTES = 1024 * 1024
 
 const number = (value: string | string[] | undefined) =>
   typeof value === 'string' && /^\d{1,15}$/.test(value) ? Number(value) : undefined
@@ -60,7 +66,35 @@ async function refusal(answer: IncomingMessage) {
   }
 }
 
-function checkedRequest(grant: NamedGrant, path: RelayPath, headers: IncomingHttpHeaders, chunks: Buffer[]) {
+function inWorker(chunks: Buffer[], model: string): Promise<Checked> {
+  const typescript = __filename.endsWith('.ts')
+  const worker = new Worker(join(__dirname, `model-request.worker.${typescript ? 'ts' : 'js'}`), {
+    workerData: { modelRequest: { chunks, model } },
+    ...(typescript && {
+      execArgv: ['--require', require.resolve('ts-node/register')],
+      env: {
+        ...process.env,
+        TS_NODE_PROJECT: join(__dirname, '../../tsconfig.spec.json'),
+        TS_NODE_TRANSPILE_ONLY: 'true',
+      },
+    }),
+  })
+  return new Promise((resolve, reject) => {
+    worker.once('message', resolve)
+    worker.once('error', reject)
+    worker.once('exit', () => reject(new Error('The model request check stopped early.')))
+  })
+}
+
+// One large body at a time, so that a burst cannot take every core or a heap for each of them.
+let last: Promise<unknown> = Promise.resolve()
+function inTurn(chunks: Buffer[], model: string): Promise<Checked> {
+  const checked = last.then(() => inWorker(chunks, model))
+  last = checked.catch(() => undefined)
+  return checked
+}
+
+async function checkedRequest(grant: NamedGrant, path: RelayPath, headers: IncomingHttpHeaders, chunks: Buffer[]) {
   const { agent, model, provider, credential } = grant
   // Built-in OpenCode adapters choose among the provider's supported formats.
   if (agent !== 'opencode' || keyProvider(provider)?.speaks) {
@@ -69,22 +103,14 @@ function checkedRequest(grant: NamedGrant, path: RelayPath, headers: IncomingHtt
   }
   if (headers['content-encoding'] || !/^application\/json(?:\s*;|$)/i.test(headers['content-type'] ?? ''))
     throw new BadRequestException('Send an uncompressed JSON model request.')
-  let request
-  try {
-    const decoder = new TextDecoder('utf-8', { fatal: true })
-    const text = chunks.map((chunk) => decoder.decode(chunk, { stream: true })).join('') + decoder.decode()
-    request = JSON.parse(text)
-  } catch {
-    throw new BadRequestException('Send a valid JSON model request.')
-  }
-  if (request?.model !== model || Object.hasOwn(request, 'models'))
-    throw new ForbiddenException('Only the selected model is available to this Box.')
-  // The provider must interpret the same model even if the input contained duplicate JSON names.
-  const checked = JSON.stringify(request)
+  const size = chunks.reduce((bytes, chunk) => bytes + chunk.length, 0)
+  const checked = size > INLINE_BYTES ? await inTurn(chunks, model) : checkModel(chunks, model)
+  if (checked === 'json') throw new BadRequestException('Send a valid JSON model request.')
+  if (checked === 'model') throw new ForbiddenException('Only the selected model is available to this Box.')
   // Large exponents can expand when serialized. Keep the copy inside its reservation.
-  if (Buffer.byteLength(checked) > chunks.reduce((bytes, chunk) => bytes + chunk.buffer.byteLength, 0))
+  if (checked.byteLength > chunks.reduce((bytes, chunk) => bytes + chunk.buffer.byteLength, 0))
     throw new HttpException('The normalized request exceeds the reserved body size.', 413)
-  return [Buffer.from(checked)]
+  return [Buffer.from(checked.buffer, checked.byteOffset, checked.byteLength)]
 }
 
 export async function namedRequest(
@@ -95,7 +121,7 @@ export async function namedRequest(
   chunks: Buffer[],
   send: (grant: NamedGrant, body: Buffer[]) => Promise<IncomingMessage>,
 ) {
-  const body = checkedRequest(caller, path, headers, chunks)
+  const body = await checkedRequest(caller, path, headers, chunks)
   // A membership change or revocation during a slow upload must take effect before dispatch.
   let grant = await keys.resolve(caller.hash)
   if (!grant) throw new UnauthorizedException('Access to this account has ended.')

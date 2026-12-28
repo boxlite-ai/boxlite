@@ -550,6 +550,11 @@ may send its key in `x-api-key` instead.
 
 Any other path answers `404`, and so does one that the account's provider does not serve.
 
+With a named key, the relay reads the whole body to check its model:
+
+- **Up to 1 MiB:** read on the API's own thread, in about 20 ms at most.
+- **Larger:** read one at a time in `model-request.worker.ts`. A 32 MiB body can take over a second.
+
 Teammates can open the Box, so they can use the account through its agent, and could copy the key. These rules limit that:
 
 - `AgentModelService.issueKey` ties a key to one person's account and replaces the Box's earlier key. Only its hash is stored.
