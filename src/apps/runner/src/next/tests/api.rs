@@ -5,6 +5,51 @@ use cp_rpc::DispatchClient;
 
 mod scenarios;
 
+async fn guest_boot(
+    engine: &boxlite::BoxliteRuntime,
+    result: &ExecutionResult,
+    first_boot: Option<uuid::Uuid>,
+) -> uuid::Uuid {
+    let bx = engine.get(&result.instance_id).await.unwrap().unwrap();
+    let (info, launch) = bx.local_launch_info().unwrap();
+    assert_eq!(info.id.as_str(), result.instance_id);
+    assert_eq!(info.status, boxlite::BoxStatus::Running);
+    assert_eq!(
+        launch,
+        Some(boxlite::litebox::RunnerLaunch::Started(result.run_epoch))
+    );
+
+    // Only the first guest writes the marker. The second must read it from disk.
+    let script = if first_boot.is_none() {
+        "cat /proc/sys/kernel/random/boot_id > /root/runner-boot-id && sync && cat /root/runner-boot-id"
+    } else {
+        "cat /root/runner-boot-id /proc/sys/kernel/random/boot_id"
+    };
+    let output = bx
+        .exec_sync(boxlite::BoxCommand::new("sh").args(["-ec", script]))
+        .await
+        .expect("execute boot probe in the running guest");
+    assert_eq!(output.exit_code, 0, "{output:?}");
+    assert!(!output.stdout_truncated);
+    let mut lines = output.stdout.lines();
+    let mut read_id = || uuid::Uuid::try_parse(lines.next().expect("missing boot ID")).unwrap();
+    let saved = read_id();
+    let current = if let Some(first) = first_boot {
+        assert_eq!(saved, first, "guest disk lost the first boot ID");
+        let current = read_id();
+        assert_ne!(current, first, "Start did not boot a new kernel");
+        current
+    } else {
+        saved
+    };
+    assert!(lines.next().is_none());
+    println!(
+        "Guest epoch {}: saved={saved}, current={current}",
+        result.run_epoch
+    );
+    current
+}
+
 struct ApiMock {
     client: DispatchClient<RunnerRequest>,
     peer: Arc<Peer>,
@@ -174,7 +219,7 @@ impl ApiMock {
         }
     }
 
-    async fn lifecycle(&self, native_home: Option<&std::path::Path>) {
+    async fn lifecycle(&self, home: &std::path::Path, engine: Option<&boxlite::BoxliteRuntime>) {
         let mut op = create("lifecycle");
         let mut all = op.reserved.unwrap();
         all.disk_bytes = 10 << 30;
@@ -190,6 +235,10 @@ impl ApiMock {
         assert!(!first.instance_id.is_empty());
         self.check_inventory(&first, Some(InstanceState::Started), all)
             .await;
+        let first_boot = match engine {
+            Some(engine) => Some(guest_boot(engine, &first, None).await),
+            None => None,
+        };
         let compute = Resources {
             disk_bytes: 0,
             ..all
@@ -226,7 +275,7 @@ impl ApiMock {
             assert_eq!(result.instance_id, first.instance_id);
             assert_eq!(result.run_epoch, if kind == Kind::Stop { 1 } else { 2 });
             self.check_inventory(&result, state, allocated).await;
-            if let Some(home) = native_home {
+            if let Some(engine) = engine {
                 let path = home.join("boxes").join(&first.instance_id);
                 if kind == Kind::Stop {
                     use tokio::io::AsyncReadExt;
@@ -239,6 +288,8 @@ impl ApiMock {
                     let mut header = [0; 8];
                     file.read_exact(&mut header).await.unwrap();
                     assert_eq!(&header, b"QFI\xfb\x00\x00\x00\x03");
+                } else if kind == Kind::Start {
+                    guest_boot(engine, &result, first_boot).await;
                 } else if kind == Kind::Destroy {
                     assert!(!tokio::fs::try_exists(path).await.unwrap());
                 }
@@ -265,11 +316,12 @@ async fn exercise(dir: &TempDir, peer: Arc<Peer>, native: Option<(PathBuf, PathB
     config.report_interval = Duration::from_millis(100);
     let home = dir.path().join("runtime");
     let real = native.is_some();
+    let mut engine = None;
     let runtime = async {
         let rt: Arc<dyn InstanceRuntime> = match native {
             None => Arc::new(Runtime(peer.clone())),
-            Some((groups, kernel)) => Arc::new(
-                LocalRuntime::open(
+            Some((groups, kernel)) => {
+                let local = LocalRuntime::open(
                     boxlite::BoxliteOptions {
                         home_dir: home.clone(),
                         ..Default::default()
@@ -277,8 +329,10 @@ async fn exercise(dir: &TempDir, peer: Arc<Peer>, native: Option<(PathBuf, PathB
                     groups,
                     kernel,
                 )
-                .await?,
-            ),
+                .await?;
+                engine = Some(local.test_engine().clone());
+                Arc::new(local)
+            }
         };
         Ok(rt)
     };
@@ -303,7 +357,7 @@ async fn exercise(dir: &TempDir, peer: Arc<Peer>, native: Option<(PathBuf, PathB
     use futures::FutureExt;
     let limit = Duration::from_secs(if real { 600 } else { 10 });
     let result = std::panic::AssertUnwindSafe(async {
-        timeout(limit, mock.lifecycle(real.then_some(&home)))
+        timeout(limit, mock.lifecycle(&home, engine.as_ref()))
             .await
             .expect("lifecycle timed out");
     })
