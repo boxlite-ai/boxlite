@@ -639,6 +639,11 @@ If the bound is unknown or rotation may run late, operators must pause credentia
 
 The Box stores the confirmed registration ID and UDP choice.
 An internal Job reserves one operation on the assigned V2 Runner.
+Ordinary Job listings, callbacks and retries cannot read or settle that work.
+
+When a V2 Runner supports resize, the API resolves the organization's CPU and
+memory limits for each create or restart. Both direct and proxy launches use
+the same limits to reserve capacity without changing the Box allocation.
 
 Lock the Box before checking the Job and registration.
 Keep the previous installation receipt until its replacement or verified teardown.
@@ -664,6 +669,18 @@ sequenceDiagram
     R->>A: Confirm settlement
     A->>D: Release the old reference
 ```
+
+The existing timeout sweep also runs when the Runner stops polling.
+It cancels ungranted reservations and retains granted boots for verified cleanup.
+A failed restart keeps the stopped disk and its registration.
+
+If a restart grant never arrives, the Runner can prove that the previous boot is still stopped.
+For an imported disk, the native ID and restore key must both match.
+Stop deliveries share the Job retry delay so a missing receipt does not monopolize the Runner.
+
+If a caller loses access before live confirmation, the assigned Runner receives only cleanup instructions.
+It proves the original route is unchanged or stops the affected boot and restores the previous binding and rules.
+The stopped disk keeps a nonsecret abort receipt for retries until the next proxy change.
 
 ### Stopped disks
 

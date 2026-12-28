@@ -29,6 +29,7 @@ import { OrganizationRoleService } from '../services/organization-role.service'
 import { OrganizationService } from '../services/organization.service'
 import { OrganizationUserService } from '../services/organization-user.service'
 import { OrganizationRoleController } from './organization-role.controller'
+import { checkProxyAuthority } from '../proxy-authority'
 import { FakeRedis } from '../../../test/fake-redis'
 
 const describeWithDatabase = process.env.DB_HOST ? describe : describe.skip
@@ -70,6 +71,8 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
     }).initialize()
     await db.query(`CREATE SCHEMA "${schema}"`)
     await db.synchronize()
+    await db.query(`CREATE TABLE "${schema}"."user" (id varchar PRIMARY KEY)`)
+    await db.query(`INSERT INTO "${schema}"."user" VALUES ('owner-a'),('member-a')`)
     organizations = db.getRepository(Organization)
     roles = db.getRepository(OrganizationRole)
     memberships = db.getRepository(OrganizationUser)
@@ -443,6 +446,43 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
       ops = await roleService.create(orgA.id, { ...initial, name: 'Ops' })
     })
 
+    it('limits delegated proxy grants to the lifetime of the locked issuer', async () => {
+      const keyHash = 'c'.repeat(64)
+      const expiresAt = new Date(Date.now() + 60000)
+      const permissions = [Permission.WRITE_PROXIES]
+      await db.getRepository(ApiKey).save({
+        organizationId: orgA.id,
+        userId: 'owner-a',
+        name: 'issuer',
+        permissions,
+        keyHash,
+        expiresAt,
+        createdAt: new Date(),
+      })
+      const actor = { organizationId: orgA.id, userId: 'owner-a', apiKey: { keyHash } }
+      const issue = (end?: Date) => db.transaction((tx) => checkProxyAuthority(tx, actor, permissions, 'issue', end))
+      await expect(issue()).rejects.toMatchObject({ status: 403 })
+      await expect(issue(new Date(expiresAt.getTime() + 1))).rejects.toMatchObject({ status: 403 })
+      await expect(issue(expiresAt)).resolves.toBeUndefined()
+      await db.getRepository(ApiKey).delete({ keyHash })
+      await expect(issue(expiresAt)).rejects.toMatchObject({ status: 403 })
+    })
+
+    it('revokes mixed keys on proxy loss and keeps independent Box keys', async () => {
+      const proxyPermissions = [Permission.WRITE_PROXIES]
+      const id = roleA.id
+      expect((await call('put', id, { ...initial, proxyPermissions })).status).toBe(200)
+      await memberships.save({ organizationId: orgA.id, userId: 'member-a', assignedRoles: [{ id }] })
+      await addKey('member-a', 'mixed', [...boxes, ...proxyPermissions])
+      await addKey('member-a', 'boxes', boxes)
+      expect((await call('put', id, initial)).status).toBe(200)
+      expect(await keys()).toEqual(['member-a boxes', 'member-a mixed'])
+      expect((await call('put', id, { ...initial, proxyPermissions: [] })).status).toBe(200)
+      expect(await keys()).toEqual(['member-a boxes'])
+      expect(revoked('member-a', 'mixed')).toBe(true)
+      expect(revoked('member-a', 'boxes')).toBe(false)
+    })
+
     it.each(['put', 'delete'] as const)(
       'deletes only keys with a permission their member lost on %s',
       async (method) => {
@@ -532,6 +572,42 @@ describeWithDatabase('Organization role authorization (HTTP and Postgres)', () =
         expect(await keys()).toEqual([])
       },
     )
+  })
+
+  it('keeps proxy grants on legacy updates and clears them on an explicit empty array', async () => {
+    const proxyPermissions = [Permission.WRITE_PROXIES, Permission.READ_PROXIES]
+    const created = await call('post', undefined, { ...initial, proxyPermissions })
+    expect(created.status).toBe(201)
+    expect(created.data).toMatchObject({ permissions: initial.permissions, proxyPermissions })
+    const roleId = created.data.id
+    await memberships.save({ organizationId: orgA.id, userId: 'member-a', assignedRoles: [{ id: roleId }] })
+
+    const updated = await call('put', roleId, changed)
+    expect(updated.status).toBe(200)
+    expect(updated.data).toMatchObject({ permissions: changed.permissions, proxyPermissions })
+    const member = await userService.findOne(orgA.id, 'member-a')
+    if (!member) throw new Error('Assigned membership must exist after the role update')
+    expect(
+      hasOrganizationResourcePermissions({ role: SystemRole.USER, organizationUser: member }, proxyPermissions),
+    ).toBe(true)
+
+    const cleared = await call('put', roleId, { ...changed, proxyPermissions: [] })
+    expect(cleared.status).toBe(200)
+    expect(cleared.data).not.toHaveProperty('proxyPermissions')
+    expect((await roles.findOneByOrFail({ id: roleId })).permissions).toEqual(changed.permissions)
+  })
+
+  it('allows proxy-only roles and rejects an update that would remove their last grant', async () => {
+    expect((await call('post', undefined, { ...initial, proxyPermissions: ['delete:proxies'] })).status).toBe(400)
+    const input = { ...initial, permissions: [], proxyPermissions: [Permission.WRITE_PROXIES] }
+    const created = await call('post', undefined, input)
+    expect(created.status).toBe(201)
+    expect(created.data).toMatchObject({ permissions: [], proxyPermissions: input.proxyPermissions })
+
+    const roleId = created.data.id
+    expect((await call('put', roleId, { ...input, proxyPermissions: null })).status).toBe(400)
+    expect((await call('put', roleId, { ...input, proxyPermissions: [] })).status).toBe(400)
+    expect((await roles.findOneByOrFail({ id: roleId })).permissions).toEqual(input.proxyPermissions)
   })
 
   describe.each(['update', 'delete'] as const)('%s identifiers', (operation) => {

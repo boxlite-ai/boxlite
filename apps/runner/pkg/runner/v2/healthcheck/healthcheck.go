@@ -141,6 +141,9 @@ func (s *Service) newHealthcheckForHost(nestedVirtualizationEnabled bool, cpu bl
 	if memoryCheckpointEnabled && cpu.Valid() {
 		capabilities = append(capabilities, memoryCheckpointCapability)
 	}
+	if channel, _ := runnerapiclient.ProxyChannel(s.client); channel != nil {
+		capabilities = append(capabilities, dto.OutboundProxyCapability)
+	}
 	healthcheck.SetCapabilities(dto.LiveCapabilities(capabilities))
 	healthcheck.SetNestedVirtualizationEnabled(nestedVirtualizationEnabled)
 	if cpu.Model != "" {

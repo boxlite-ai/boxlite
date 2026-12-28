@@ -43,6 +43,19 @@ enum Request {
     Stop {
         owner: Operation,
     },
+    CheckStopped {
+        owner: Operation,
+        #[serde(deserialize_with = "Option::deserialize")]
+        predecessor: Option<Operation>,
+        disk: Option<RestoredDisk>,
+    },
+    AbortUpdate {
+        owner: Operation,
+        previous: String,
+        #[serde(deserialize_with = "Option::deserialize")]
+        predecessor: Option<Operation>,
+        expected: RoutePolicy,
+    },
     RollbackBoot {
         owner: Operation,
         #[serde(deserialize_with = "Option::deserialize")]
@@ -130,6 +143,76 @@ impl BoxImpl {
                     self.stop_inner_with_guard(None, Some(lock)).await?;
                 }
                 return Ok("{}".into());
+            }
+            Request::CheckStopped {
+                owner,
+                predecessor,
+                disk,
+            } => {
+                let _lock = self.enter_operation().await?;
+                let store = self.runtime.box_manager.store();
+                let state = self.refresh_state()?;
+                if !state.status.can_start() || state.pid.is_some() {
+                    return Err(conflict());
+                }
+                match (store.proxy_pin(self.id().as_str())?, predecessor, disk) {
+                    (Some(Pin::Installed { operation, .. }), Some(old), None)
+                        if operation == old
+                            && old.runner == owner.runner
+                            && old.organization == owner.organization
+                            && old.gate.epoch != owner.gate.epoch
+                            && old.attempt != owner.attempt
+                            && old.binding.is_some() => {}
+                    (None, None, Some(disk))
+                        if disk.native_id == self.id().as_str()
+                            && store.matches_restore(self.id(), &disk.restore_key)? => {}
+                    _ => return Err(conflict()),
+                }
+                return Ok("{}".into());
+            }
+            Request::AbortUpdate {
+                owner,
+                previous,
+                predecessor,
+                expected,
+            } => {
+                let lock = Arc::new(self.enter_operation().await?);
+                let store = self.runtime.box_manager.store();
+                let id = self.id().as_str();
+                let pin = store.proxy_pin(id)?;
+                let current = pin.as_ref().map(Pin::operation);
+                if previous == owner.attempt
+                    || predecessor.as_ref().is_some_and(|p| {
+                        p.attempt != previous
+                            || p.gate != owner.gate
+                            || p.runner != owner.runner
+                            || p.organization != owner.organization
+                            || p.binding.is_none()
+                    })
+                    || expected.udp != predecessor.as_ref().and_then(|p| p.udp)
+                {
+                    return Err(conflict());
+                }
+                if current != Some(&owner) && current != predecessor.as_ref() {
+                    return Err(conflict());
+                }
+                if current != Some(&owner) && self.state.read().status == BoxStatus::Running {
+                    // Authorization raced delivery. Return the normal inspection
+                    // receipt so the API can verify that nothing was installed.
+                    Request::Inspect
+                } else {
+                    if self.state.read().status == BoxStatus::Running {
+                        self.stop_inner_with_guard(None, Some(lock.clone())).await?;
+                    }
+                    let state = self.refresh_state()?;
+                    if state.status != BoxStatus::Stopped || state.pid.is_some() {
+                        return Err(conflict());
+                    }
+                    let policy = expected.ordinary();
+                    store.abort_update(id, &owner, predecessor, &policy)?;
+                    self.state.write().outbound_policy = Some(policy);
+                    return Ok(r#"{"stopped":true}"#.into());
+                }
             }
             Request::RollbackBoot { owner, predecessor } => {
                 let lock = Arc::new(self.enter_operation().await?);
