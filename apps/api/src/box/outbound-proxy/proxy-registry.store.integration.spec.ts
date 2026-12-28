@@ -281,6 +281,68 @@ describeWithDb('outbound proxy registry (PostgreSQL)', () => {
     expect(await db.query('SELECT key_id FROM outbound_proxy_registration')).toEqual([{ key_id: 'b' }])
   })
 
+  async function prepareSecondRotation() {
+    const entry = await create()
+    await store.activateKey('b', 'a')
+    // C can join the ring only once B is known to the database.
+    const ring = JSON.stringify({ a: keyA, b: keyB, c: randomBytes(32).toString('base64') })
+    const currentCipher = new ProxyCredentialCipher(ring)
+    const current = new ProxyRegistryStore(db, currentCipher)
+    await current.onModuleInit()
+    return { entry, current, currentCipher }
+  }
+
+  it.each([
+    ['update', 'save', 'b'],
+    ['update', 'switch', 'c'],
+    ['reseal', 'save', 'b'],
+    ['reseal', 'switch', 'c'],
+  ])('serializes %s with the second rotation when %s locks first (writer %s)', async (operation, first, writer) => {
+    const { entry, current, currentCipher } = await prepareSecondRotation()
+    const { registration_id, url, name } = entry
+    const replacement = { ...credential, password: 'replacement' }
+    const seal = jest.spyOn(currentCipher, 'seal')
+    const rotate = () => current.activateKey('c', 'b')
+    const save = () =>
+      operation === 'update'
+        ? current.update(org, name, { registration_id, url, credential: replacement })
+        : current.reseal(org, name)
+    if (first === 'save') await overlap(save, rotate)
+    else await overlap(rotate, save)
+
+    expect(seal).toHaveBeenCalledTimes(1)
+    expect(await db.query('SELECT id, active FROM outbound_proxy_key ORDER BY id')).toEqual([
+      { id: 'a', active: false },
+      { id: 'b', active: false },
+      { id: 'c', active: true },
+    ])
+    const [row] = await db.query('SELECT id, key_id, envelope FROM outbound_proxy_registration')
+    expect(row.id).toBe(registration_id)
+    expect(row.key_id).toBe(writer)
+    expect(currentCipher.open(row.envelope, { organizationId: org, id: registration_id, url })).toEqual(
+      operation === 'update' ? replacement : credential,
+    )
+  })
+
+  it('leaves the registration untouched on a stale replica and accepts a retry with the current ring', async () => {
+    const { entry, current, currentCipher } = await prepareSecondRotation()
+    const { registration_id, url, name } = entry
+    const patch = { registration_id, url, credential: { ...credential, password: 'replacement' } }
+    await current.activateKey('c', 'b')
+    const read = () => db.query('SELECT xmin::text, id, key_id, envelope FROM outbound_proxy_registration')
+    const before = await read()
+    await expect(store.update(org, name, patch)).rejects.toMatchObject({ status: 503 })
+    expect(await read()).toEqual(before)
+
+    await current.update(org, name, patch)
+    const [row] = await read()
+    expect(row.id).toBe(registration_id)
+    expect(row.key_id).toBe('c')
+    expect(currentCipher.open(row.envelope, { organizationId: org, id: registration_id, url })).toEqual(
+      patch.credential,
+    )
+  })
+
   it('stops after one fresh lookup if the writer stays absent', async () => {
     await db.query('UPDATE outbound_proxy_key SET active = false')
     const sql = jest.spyOn(db.logger, 'logQuery')

@@ -540,8 +540,11 @@ Initialize an empty registry with one writer. Keep it configured even after dele
 Distribute one fresh key and ID to every replica before switching writers.
 
 The switch verifies the previous writer and waits for saves holding its row lock.
-If a save waits for the switch and finds no active row, it repeats the lookup once in the same transaction before encrypting.
-A second empty result fails the save without writing credentials.
+Whenever a save finds no active row, it repeats the lookup once in the same transaction before encrypting.
+This retry also applies when the lookup did not wait for a lock.
+
+A second empty result or a missing active key on the API replica fails the save with HTTP 503.
+The stored credential stays intact. Retry on a replica that has the current key ring.
 
 | Step | Key rotation | Credential save |
 | --- | --- | --- |

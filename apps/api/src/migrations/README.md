@@ -307,6 +307,10 @@ Keep compatible readers available and follow the [rotation procedure](../../../.
 Run `NX_SKIP_NX_CACHE=true make test:apps:api TEST_FILES=registry-startup.integration.spec.ts` on a loopback PostgreSQL server.
 This checks competing API starts, preview detection and rollback protection.
 
+Integration tests that build a Box schema manually must include the proxy columns for full entity reads.
+Finish concurrent index creation outside a transaction and release the setup query runner.
+Run `AddCheckpoints` then `CreateOrganizationProxies` through TypeORM's `runMigrations()` so the proxy checks see checkpoint data and migration history.
+
 ### Concurrent index tests
 
 Run `NX_SKIP_NX_CACHE=true make test:apps:api TEST_FILES=1795737600000-add-api-hot-path-indexes-migration.integration.spec.ts`
