@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import type { IncomingMessage } from 'node:http'
+import { Session } from 'node:inspector/promises'
 import { Readable } from 'node:stream'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import type { AgentKeysService, NamedGrant } from '../agent-accounts/agent-keys.service'
 import { namedRequest } from './named-request'
 
@@ -35,6 +37,7 @@ async function ask(body: string, gone = new AbortController().signal) {
   let turns = 0
   let turnsBeforeKeyCheck = 0
   let sent = ''
+  let storage!: WeakRef<ArrayBufferLike>
   let waiting = setImmediate(function turn() {
     turns++
     waiting = setImmediate(turn)
@@ -55,6 +58,7 @@ async function ask(body: string, gone = new AbortController().signal) {
       [Buffer.from(body)],
       gone,
       async (_, checked) => {
+        storage = new WeakRef(checked[0].buffer)
         sent = Buffer.concat(checked).toString()
         return Object.assign(Readable.from([]), { statusCode: 200, headers: {} }) as unknown as IncomingMessage
       },
@@ -62,7 +66,7 @@ async function ask(body: string, gone = new AbortController().signal) {
   } finally {
     clearImmediate(waiting)
   }
-  return { sent, turnsBeforeKeyCheck }
+  return { sent, turnsBeforeKeyCheck, storage }
 }
 
 const filler = 'a'.repeat(2 * MiB)
@@ -80,6 +84,23 @@ describe('namedRequest with a large body', () => {
   it('sends one model when the body names two', async () => {
     const { sent } = await ask(`{"model":"other","input":"${filler}","model":"gpt-6.2"}`)
     expect(sent === JSON.stringify({ model: 'gpt-6.2', input: filler })).toBe(true)
+  }, 30_000)
+
+  it('releases the last large body without waiting for another request', async () => {
+    const { storage } = await ask(JSON.stringify({ model: 'gpt-6.2', input: filler }))
+    const session = new Session()
+    session.connect()
+    try {
+      // A WeakRef keeps its target alive through the turn that created or read it.
+      for (let i = 0; i < 5; i++) {
+        await nextTurn()
+        await session.post('HeapProfiler.collectGarbage')
+        if (!storage.deref()) return
+      }
+      expect(storage.deref()?.byteLength).toBeUndefined()
+    } finally {
+      session.disconnect()
+    }
   }, 30_000)
 
   it.each([

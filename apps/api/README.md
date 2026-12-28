@@ -550,7 +550,9 @@ may send its key in `x-api-key` instead.
 
 Any other path answers `404`, and so does one that the account's provider does not serve.
 
-With a named key, the relay reads the whole body to check its model:
+For a named key, the relay checks the model in the full request body.
+It reserves space for the upload and a normalized copy until dispatch finishes.
+The queue keeps only the completion state.
 
 - **Up to 1 MiB:** read on the API's own thread, typically in under 20 ms.
 - **Larger:** read one at a time in `model-request.worker.ts`. A 32 MiB body can take over a second. If the agent hangs up while waiting, its body is skipped.

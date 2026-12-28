@@ -87,13 +87,17 @@ function inWorker(chunks: Buffer[], model: string): Promise<Checked> {
 }
 
 // One large body at a time, so that a burst cannot take every core or a heap for each of them.
-let last: Promise<unknown> = Promise.resolve()
+let last: Promise<void> = Promise.resolve()
 function inTurn(chunks: Buffer[], model: string, gone: AbortSignal): Promise<Checked> {
   const checked = last.then(() => {
     gone.throwIfAborted()
     return inWorker(chunks, model)
   })
-  last = checked.catch(() => undefined)
+  // The queue needs only completion. Keeping the result would pin the last body after its reservation ends.
+  last = checked.then(
+    () => undefined,
+    () => undefined,
+  )
   return checked
 }
 
