@@ -15,16 +15,16 @@ operation availability.
 
 ### Hosted API
 
-The hosted API exposes twelve Agent operations. Each operation requires
+The hosted API exposes thirteen Agent operations. Each operation requires
 `write:boxes` and access to the Box in the caller's organization.
 Cloud JSON requests have a 100 KB limit.
 
 Agent requests wait for automatic resume when enabled. A stopped Box with
 automatic resume disabled returns HTTP 409 before the Runner receives the call.
 
-The three [conversation reads](#conversation-reads) are the exception: they
-answer HTTP 409 unless the Box is running, never start one, and do not count
-as activity.
+The three [conversation reads](#conversation-reads) and the
+[models read](#models-and-effort) are the exception. They answer HTTP 409
+unless the Box is running, never start one, and do not count as activity.
 
 Creating an agent, sending or steering a turn, and responding to a request
 require billing admission. A billing block returns HTTP 403 with
@@ -54,6 +54,7 @@ unknown outcome. Check the agent or turn state before submitting more work.
 | Interaction | `turn.steer/interrupt`, `agent.requests/respond` | Same | Same | `Steer/Interrupt`, `Requests/Respond` |
 | Read-only state | `agent.state/config/capabilities()`, `turn.state()` | Properties | Properties | `State/Config/Capabilities()` |
 | Conversation reads | `agent.get_state`, `agent.items`, `agents.list` | Same | `getState`, `items`, `list` | `GetState`, `Items`, `List` |
+| Models | `agent.models` | Same | Same | `Models` |
 
 Rust exposes the session ID through `agent.id()`. The hosted create response
 contains the session ID and a `Location` header.
@@ -61,6 +62,34 @@ contains the session ID and a `Location` header.
 Python exposes both async and synchronous handles, including `SimpleBox`,
 `SyncBox` and `SyncSimpleBox`. Node exposes the namespace on native `JsBox`
 and `SimpleBox`. Each SDK retains its error conventions.
+
+### Models and effort
+
+`agent.models()` lists the models an agent can switch to, and `agent.send`
+switches with it ([design #4038](https://github.com/boxlite-ai/boxlite/issues/4038)):
+
+```python
+models = await agent.models()
+# [{"id": "openai/gpt-6.2-sol", "name": "GPT-6.2 Sol", "reasoning_levels": ["default", "low", "high"]}, …]
+options = AgentSendOptions(model="openai/gpt-6.2-sol", reasoning="high")
+turn = await agent.send("Find the race condition", options)
+```
+
+- **Lasting:** both options apply to this turn and later ones. An agent read afterwards reports them in its `config`.
+- **Omitted:** the agent keeps its model and effort. A different model without `reasoning` starts at its own default. Codex knows no default for a model it does not list, so that one keeps the effort.
+- **Busy:** a different model or effort returns `InvalidState` (HTTP 409) while a turn runs or waits. Naming the current one always works.
+- **Unknown:** OpenCode refuses a model or effort that it does not list with `InvalidArgument`. Codex passes on a model it does not know.
+- **Same provider:** the list holds only the models of the agent's current provider.
+- **Failed send:** the switch comes first, so a send that fails afterwards can leave the new model selected.
+
+The hosted route is `GET …/agents/{agent_id}/models`. In a Box that the
+Dashboard started, its key decides what the list holds:
+
+| The Box runs on | Listed | Another model |
+|---|---|---|
+| A personal account | The models of the account that the agent can run | Refused by the agent or the provider |
+| A [named key](../../apps/api/README.md#named-keys-and-recovery) | The one model of the key | HTTP 409 before the Runner receives it |
+| Neither | What the agent reports | Refused by the agent |
 
 ### Conversation reads
 
@@ -391,7 +420,7 @@ read receives it. Plain `next()` has no per-read cancellation.
 |---|---|
 | `agents.create` | Starts OpenCode's managed service on first use and creates a session. Only `cwd` and `config.model` (`provider/model`) are accepted |
 | `agents.get` | Reads a session by its `ses_…` ID, starting the service again after a Box restart |
-| `agent.send` | Admits the text with `queue` delivery under a BoxLite-chosen `msg_…` ID. A lost response is retried once with that ID; a second failure is a `Network` error naming the ID to read with `get_turn` |
+| `agent.send` | Switches the session's [model or effort](#models-and-effort) first when asked. Admits the text with `queue` delivery under a BoxLite-chosen `msg_…` ID. A lost response is retried once with that ID; a second failure is a `Network` error naming the ID to read with `get_turn` |
 | `agent.get_turn`, `turn.state` | `get_turn` reads the turn now, among the newest 1,000 messages of the session (older turns, and IDs of messages that are not inputs, are `NotFound`); `turn.state` returns the snapshot taken when the handle was obtained. A turn is `queued` in the inbox; `running` or `waiting_input` until its run records an outcome; `completed`, `failed` or `cancelled` from that outcome; `unknown` when its execution was cut off and a later run took the next input. A [declined tool call](#declined-tool-calls) also reads `cancelled` |
 | `turn.wait` | Polls every 500 ms. A timeout, an `unknown` turn, or a completed, cancelled or failed turn without a recorded result returns `InvalidState`; it never interrupts |
 | `agent.get_state` | Reads the session's state now. `queued_turn_ids` are the inputs still in the inbox. `active_turn_id` is the oldest input still running since the last idle marker, so a steered input leaves the turn it joined active. `requests` are the questions and permissions that block any input still running, each under its own `turn_id`. Status is `busy` with an active or queued turn, else `ready`; `cursor` is `None`. It reads at most the newest 1,000 messages and changes nothing. A run with no idle marker and no input in that window reads `ready`. A read that must look up more than 1,000 subagent sessions, parents included, fails with `ResourceExhausted`, as it does for `agent.get_turn`. `agent.state` stays unsupported |
@@ -402,7 +431,8 @@ read receives it. Plain `next()` has no per-read cancellation.
 | `turn.steer` | Submits an input to the session. The receipt confirms admission only |
 | `turn.interrupt` | Cancels a `queued` turn, which then reads as `NotFound`, and stops a `running` or `waiting_input` one. It succeeds without effect for a turn that ended or reads `unknown`. See [session scope](#session-scope) for a turn that ends or starts meanwhile |
 | `agent.respond` | Replies to a pending question or permission request. Permission approval applies once. It looks for the request's turn among the newest 1,000 messages, and fails with `Network` before replying when that takes over 60 s |
-| `agent.config`, `agent.capabilities` | The session model; the operations above, with unknown limits as `None` |
+| `agent.models` | The enabled models of the session's provider, or of every provider while the session has no model. `reasoning_levels` are OpenCode's variants after `default` |
+| `agent.config`, `agent.capabilities` | The session's model, and its variant as `reasoning`; the operations above, with unknown limits as `None` |
 
 BoxLite runs OpenCode's own managed service, the `opencode serve --service`
 process that `opencode service start` launches, so OpenCode's recovery applies:
@@ -519,7 +549,7 @@ In SDK calls, keep identifiers and message text positional; group optional argum
 | Options type | Used by | Fields |
 |---|---|---|
 | `AgentCreateOptions` | `agents.create` | working directory, config, retry key |
-| `AgentSendOptions` | `agent.send` | queue/reject mode, JSON data, retry key |
+| `AgentSendOptions` | `agent.send` | queue/reject mode, JSON data, retry key, model, reasoning |
 | `AgentControlOptions` | close, respond, steer, interrupt | retry key |
 | `AgentWaitOptions` | `turn.wait` | timeout |
 | `AgentEventsOptions` | both `events` methods | cursor |
@@ -534,7 +564,7 @@ Rust types live in `boxlite::agents`; Python types in `boxlite.agents`;
 TypeScript types are exported from the package; Go types use the `Agent` prefix.
 
 - Create selects an agent implementation and accepts a working directory, initial configuration and retry key.
-- Send accepts text, optional JSON data, a retry key, and `queue` (default) or `reject` mode.
+- Send accepts text, optional JSON data, a retry key, `queue` (default) or `reject` mode, and a [model and effort](#models-and-effort).
 - Close, respond, steer and interrupt accept a retry key. Wait accepts an optional timeout.
 - Config includes model, reasoning, instructions, tools/MCP references, permissions, limits and output schema.
 - Requests retain their originating turn and distinguish a question from a permission request. Responses distinguish an answer from explicit permission approval/denial.
@@ -559,7 +589,7 @@ connection without cancelling the turn. Agent writes return redirects as errors
 and make one attempt. A turn result is valid for `wait()` only when its status
 matches a `completed`, `failed`, or `cancelled` turn snapshot. An `unknown`
 turn returns `InvalidState` even when the server includes a result.
-The Runner serves all twelve Agent routes. See the
+The Runner serves all thirteen Agent routes. See the
 [Runner request examples](../../apps/runner/README.md#agent-turns-and-event-streams).
 Standalone `boxlite serve` omits Agent route registration.
 
@@ -584,6 +614,7 @@ Runner preserves field presence according to the Agent wire contract:
 | Creation config `model`, `reasoning`, `instructions` | Use the adapter default | Forward the string, including `""`. OpenCode rejects explicit instructions. |
 | Creation option `cwd` | Omission uses the default. JSON null is invalid. | Forward the supplied directory, including an empty string. |
 | Snapshot `cursor` and `active_turn_id` | Both keys are required. Each can be null. | Preserve each string independently, including `""`. |
+| Send options `model`, `reasoning` | Omission keeps the current one. JSON null is invalid. | Forward the string. An empty string is invalid. |
 | Event `data` | The key is required. JSON null is a valid payload. | Preserve the JSON value, including zero, false and nested nulls. |
 
 Empty record arrays remain non-nil empty slices. Optional `json.RawMessage` data
@@ -706,11 +737,12 @@ returns `InvalidArgument`.
 | Events | `boxlite_agent_events`, `boxlite_agent_turn_events` |
 | Interaction | `boxlite_agent_turn_steer`, `boxlite_agent_turn_interrupt`, `boxlite_agent_requests`, `boxlite_agent_respond` |
 | Conversation reads | `boxlite_agent_get_state`, `boxlite_agent_items` |
+| Models | `boxlite_agent_models` |
 | Getters | `boxlite_agent_state/config/capabilities`, `boxlite_agent_turn_state` |
 
 C option structs group the related arguments. `CAgentCreateOptions` contains
 `cwd`, `config_json` and `idempotency_key`; `CAgentSendOptions` contains
-`mode`, `data_json` and `idempotency_key`. Control options contain
+`mode`, `data_json`, `idempotency_key`, `model` and `reasoning`. Control options contain
 `idempotency_key`; event options contain `after`; wait options contain
 `timeout_seconds`; page options contain `page_size` and `page_token`, where a
 zero size selects the default. Null strings mean omitted. `AgentSendQueue = 0` and
@@ -736,6 +768,7 @@ so both surfaces use the same field names and validation rules.
 | Turn snapshot | `id`, `agent_id`, `status`, nullable `cursor`, nullable `result`, `requests`, `steering` |
 | Item page | `items`, `turns`, nullable `next_page_token`. A turn has `id`, `status`, nullable `text` and `error`. An item has `id`, nullable `turn_id` and `parent_id`, `type`, `status`, nullable `text`, `tool`, `plan` and `error`, and boolean `truncated` |
 | Item tool | `name`, `kind`, nullable `title`, JSON `input`, nullable `output`, `changes`: records of `kind`, `path`, nullable `old_path` and `patch` |
+| Models | `models`: records of `id`, `name` and `reasoning_levels`, a string array that is empty for a model without a choice |
 | Agent page | `agents`: records of `id`, `agent` and nullable `title`; nullable `next_page_token` |
 | Event | nullable `cursor`, `agent_id`, nullable `turn_id`, `kind` string, JSON `data` |
 | Result | `turn_id`, `status`, nullable `outcome` (`answer` or `question`), nullable `text`, JSON `data`, `artifacts` string array, nullable JSON `usage`, nullable `error` string |

@@ -20,6 +20,8 @@ use tokio::net::UnixStream;
 /// empty response closes the connection without replying, as a lost response.
 #[derive(Default)]
 struct ScriptedServer {
+    /// How long each response takes.
+    delay: Duration,
     responses: Mutex<VecDeque<String>>,
     requests: Arc<Mutex<Vec<String>>>,
 }
@@ -34,6 +36,7 @@ impl BoxNetworkBackend for ScriptedServer {
         let response = self.responses.lock().unwrap().pop_front();
         let response = Arc::new(Mutex::new(response));
         let requests = Arc::clone(&self.requests);
+        let delay = self.delay;
         Ok(BoxTunnel::new(None, move || {
             let response = response.lock().unwrap().take();
             let requests = Arc::clone(&requests);
@@ -44,6 +47,13 @@ impl BoxNetworkBackend for ScriptedServer {
                 tokio::spawn(async move {
                     let request = read_request(&mut server).await;
                     requests.lock().unwrap().push(request);
+                    if !delay.is_zero() {
+                        // The clock jumps over the delay only: paused, it would also
+                        // jump while a request is still on its way.
+                        tokio::time::pause();
+                        tokio::time::sleep(delay).await;
+                        tokio::time::resume();
+                    }
                     let _ = server.write_all(response.as_bytes()).await;
                     let _ = server.shutdown().await;
                 });
@@ -93,12 +103,21 @@ fn scripted_session(responses: Vec<String>) -> (Session, Requests) {
 }
 
 fn scripted_session_with_password(responses: Vec<String>, password: &str) -> (Session, Requests) {
+    slow_session(responses, password, Duration::ZERO)
+}
+
+fn slow_session(responses: Vec<String>, password: &str, delay: Duration) -> (Session, Requests) {
     let backend = Arc::new(ScriptedServer {
+        delay,
         responses: Mutex::new(responses.into()),
         requests: Arc::default(),
     });
     let requests = Arc::clone(&backend.requests);
-    let server = Arc::new(Server::new(backend, password));
+    let server = Arc::new(Server::new(
+        &crate::runtime::id::BoxIDMint::mint(),
+        backend,
+        password,
+    ));
     let info = json!({ "id": "ses_test", "model": { "providerID": "fake", "id": "model" } });
     (Session::new(server, &info).unwrap(), requests)
 }
@@ -1053,7 +1072,11 @@ async fn opening_events_times_out_when_an_error_body_stalls() {
         head_sent: Arc::clone(&head_sent),
     };
     let password = uuid::Uuid::new_v4().to_string();
-    let server = Arc::new(Server::new(Arc::new(backend), &password));
+    let server = Arc::new(Server::new(
+        &crate::runtime::id::BoxIDMint::mint(),
+        Arc::new(backend),
+        &password,
+    ));
     let info = json!({ "id": "ses_test", "model": { "providerID": "fake", "id": "model" } });
     let session = Session::new(server, &info).unwrap();
     let options = AgentEventsOptions::default();

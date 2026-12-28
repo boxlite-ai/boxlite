@@ -8,6 +8,8 @@ use crate::{BoxliteError, BoxliteResult};
 
 /// Pages one model list may take; Codex chooses their size.
 const MAX_PAGES: usize = 20;
+/// Bytes of names one model list may hold, over all its pages.
+pub(super) const MAX_LIST_BYTES: usize = 1024 * 1024;
 
 struct Listed {
     model: AgentModel,
@@ -48,6 +50,12 @@ impl Session {
         config: &AgentConfig,
         options: &AgentSendOptions,
     ) -> BoxliteResult<(Option<String>, Option<String>)> {
+        let given = [&options.model, &options.reasoning];
+        if given.iter().any(|value| value.as_deref() == Some("")) {
+            return Err(BoxliteError::InvalidArgument(format!(
+                "{ADAPTER}: model and reasoning cannot be empty"
+            )));
+        }
         let asked = (options.model.clone(), options.reasoning.clone());
         if !changes(config, options) {
             return Ok(asked);
@@ -71,13 +79,22 @@ impl Session {
 
     async fn list_models(&self) -> BoxliteResult<Vec<Listed>> {
         let mut listed = Vec::new();
+        let mut bytes = 0;
         let mut cursor = Value::Null;
         for _ in 0..MAX_PAGES {
             let params = json!({ "cursor": cursor });
             let mut reply = self.client.read("model/list", params).await?;
             let entries = reply["data"].as_array();
             let entries = entries.ok_or_else(|| invalid("model list without data"))?;
-            listed.extend(entries.iter().filter_map(offered));
+            for entry in entries.iter().filter_map(offered) {
+                bytes += size(&entry);
+                if bytes > MAX_LIST_BYTES {
+                    return Err(BoxliteError::ResourceExhausted(format!(
+                        "{ADAPTER}: the model list is over {MAX_LIST_BYTES} bytes"
+                    )));
+                }
+                listed.push(entry);
+            }
             cursor = reply["nextCursor"].take();
             if cursor.is_null() {
                 return Ok(listed);
@@ -85,6 +102,15 @@ impl Session {
         }
         Err(invalid("model list does not end"))
     }
+}
+
+/// What a model takes in memory, names included.
+fn size(entry: &Listed) -> usize {
+    let model = &entry.model;
+    let levels = model.reasoning_levels.iter();
+    let levels = levels.map(|level| size_of::<String>() + level.len());
+    let default = entry.default_reasoning.as_ref().map_or(0, String::len);
+    size_of::<Listed>() + model.id.len() + model.name.len() + default + levels.sum::<usize>()
 }
 
 fn offered(entry: &Value) -> Option<Listed> {

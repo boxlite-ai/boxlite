@@ -1,4 +1,5 @@
 //! Changing a thread's model and effort with a send.
+use super::super::models::MAX_LIST_BYTES;
 use super::history::{answer, serve, thread};
 use super::*;
 
@@ -183,4 +184,78 @@ async fn a_thread_found_again_reports_and_resumes_its_own_settings() {
     let (sent, _) = tokio::join!(agent.send("hi", options), serve(socket, script));
     sent.unwrap();
     assert_eq!(settings(&agent), pair_of("two", "medium"));
+}
+
+#[tokio::test]
+async fn an_empty_model_or_effort_never_reaches_codex() {
+    for options in [asking(Some(""), None), asking(None, Some(""))] {
+        let (client, socket) = pair().await;
+        let agent = on(client, "unlisted", Some("low"));
+
+        let script = vec![("model/list", list())];
+        let sent = tokio::select! {
+            sent = agent.send("hi", options) => sent,
+            _ = serve(socket, script) => panic!("Codex was asked"),
+        };
+
+        let error = sent.err().unwrap();
+        assert!(matches!(error, BoxliteError::InvalidArgument(_)), "{error}");
+    }
+}
+
+/// Every text that is kept counts, whichever field brings it.
+#[tokio::test]
+async fn a_model_list_that_keeps_growing_is_refused() {
+    let long = "m".repeat(MAX_LIST_BYTES / 2);
+    for entry in [
+        json!({ "model": long }),
+        json!({ "model": "m", "displayName": long }),
+        json!({ "model": "m", "defaultReasoningEffort": long }),
+        json!({ "model": "m", "supportedReasoningEfforts": [{ "reasoningEffort": long }] }),
+    ] {
+        let (client, socket) = pair().await;
+        let agent = session(client);
+        let page = || {
+            let page = json!({ "nextCursor": "more", "data": [entry] });
+            ("model/list", Ok(page))
+        };
+
+        let models = tokio::select! {
+            models = agent.models() => models,
+            _ = serve(socket, vec![page(), page(), page()]) => panic!("a third page was read"),
+        };
+
+        let error = models.err().unwrap();
+        assert!(
+            matches!(error, BoxliteError::ResourceExhausted(_)),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_switch_ends_at_the_deadline_when_every_page_is_slow() {
+    let (client, mut socket) = pair().await;
+    let agent = on(client, "one", Some("low"));
+    let started = tokio::time::Instant::now();
+    let slow_pages = async {
+        loop {
+            let page = json!({ "nextCursor": "more", "data": [] });
+            let request = receive(&mut socket, "model/list").await;
+            // The clock jumps over the delay only, never while a message travels.
+            tokio::time::pause();
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            tokio::time::resume();
+            write(&mut socket, json!({ "id": request["id"], "result": page })).await;
+        }
+    };
+
+    let sent = tokio::select! {
+        sent = agent.send("hi", asking(Some("two"), None)) => sent,
+        () = slow_pages => unreachable!(),
+    };
+
+    let error = sent.err().unwrap();
+    assert!(error.to_string().contains("did not finish"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(70));
 }

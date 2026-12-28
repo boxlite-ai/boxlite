@@ -95,6 +95,7 @@ static SETUPS: LazyLock<SharedLocks<BoxID>> = LazyLock::new(Default::default);
 /// The Box's OpenCode server, reachable over a Box tunnel.
 #[derive(Debug)]
 pub(super) struct Server {
+    box_id: BoxID,
     client: Client,
 }
 
@@ -114,7 +115,7 @@ impl Server {
         let _setup = lock.lock().await;
         let shell = Shell { bin_dir };
         let (state, password) = setup(box_backend.as_ref(), &shell).await?;
-        let server = Self::new(network, &password);
+        let server = Self::new(box_backend.id(), network, &password);
         match server.version().await {
             Ok(version) => check_version(&version)?,
             // 401: whatever holds the port does not know the service password.
@@ -134,8 +135,9 @@ impl Server {
         Ok(Arc::new(server))
     }
 
-    pub(super) fn new(network: Arc<dyn BoxNetworkBackend>, password: &str) -> Self {
+    pub(super) fn new(box_id: &BoxID, network: Arc<dyn BoxNetworkBackend>, password: &str) -> Self {
         Self {
+            box_id: box_id.clone(),
             client: Client::new(network, PORT, password),
         }
     }
@@ -359,9 +361,9 @@ impl AgentBackend for Session {
     async fn send(&self, text: &str, options: &AgentSendOptions) -> BoxliteResult<AgentTurnState> {
         let turn_id = mint_id("msg_");
         let body = prompt_body(&turn_id, text, options)?;
-        let lock = models::send_lock(&self.id);
+        let lock = self.send_lock();
         let _send = lock.lock().await;
-        self.select_model(options).await?;
+        super::within_deadline("agent.send", self.select_model(options)).await?;
         self.server
             .client
             .post_idempotent(&format!("/api/session/{}/prompt", self.id), &body)

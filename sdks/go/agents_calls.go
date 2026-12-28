@@ -128,6 +128,14 @@ func (s *Agent) GetState(ctx context.Context) (*AgentState, error) {
 	return state.legacy(), err
 }
 
+// Models reads the models the agent can switch to, for AgentSendOptions.Model.
+func (s *Agent) Models(ctx context.Context) ([]AgentModel, error) {
+	defer runtime.KeepAlive(s)
+	return agentJSONCall(ctx, agentSessionOf(s), func(p *C.struct_CAgent, token C.uintptr_t, e *C.CBoxliteError) C.enum_BoxliteErrorCode {
+		return C.go_agent_models(p, token, e)
+	}, parseAgentModels)
+}
+
 // Items reads one page of the conversation, newest item first.
 func (s *Agent) Items(ctx context.Context, options AgentPageOptions) (*AgentItemPage, error) {
 	defer runtime.KeepAlive(s)
@@ -172,7 +180,7 @@ func (s *Agent) Send(ctx context.Context, text string, options AgentSendOptions)
 	var args agentArguments
 	defer args.free()
 	input := args.string(text, "text", false)
-	opts := C.struct_CAgentSendOptions{mode: mode, data_json: args.string(string(agentRaw(options.Data)), "data", true), idempotency_key: args.string(options.IdempotencyKey, "idempotency_key", true)}
+	opts := C.struct_CAgentSendOptions{mode: mode, data_json: args.string(string(agentRaw(options.Data)), "data", true), idempotency_key: args.string(options.IdempotencyKey, "idempotency_key", true), model: args.string(options.Model, "model", true), reasoning: args.string(options.Reasoning, "reasoning", true)}
 	if args.err != nil {
 		return nil, args.err
 	}

@@ -62,7 +62,8 @@ trait AgentBackend: Send + Sync + std::fmt::Debug {
     /// The native agent ID that `Agents::get` accepts.
     fn id(&self) -> &str;
 
-    /// The configuration the agent reported when this handle was obtained.
+    /// The configuration the agent last reported to this handle. Only a Codex
+    /// thread open in this runtime follows later changes.
     fn config(&self) -> AgentConfig;
 
     fn capabilities(&self) -> AgentCapabilities;
@@ -429,7 +430,8 @@ impl Agent {
         self.backend.models().await
     }
 
-    /// Read the configuration the agent reported when this handle was obtained.
+    /// Read the configuration this handle knows. Get the agent again after
+    /// changing its model: most handles keep what they were obtained with.
     pub fn config(&self) -> BoxliteResult<AgentConfig> {
         self.usage.count(&["agent.config"]);
         Ok(self.backend.config())
@@ -532,7 +534,7 @@ impl AgentTurn {
     }
 }
 
-/// End a state or item read at `READ_DEADLINE`. Each request has its own
+/// End what reads the Box several times at `READ_DEADLINE`. Each request has its own
 /// timeout, and a stalling service in the Box could spend them all.
 async fn within_deadline<T>(
     operation: &str,

@@ -39,11 +39,22 @@ const (
 	AgentSendReject AgentSendMode = "reject"
 )
 
-// AgentSendOptions.Mode defaults to queue when empty.
+// AgentSendOptions.Mode defaults to queue when empty. Model and Reasoning
+// apply to this turn and later ones; an empty string keeps the current value.
 type AgentSendOptions struct {
 	Mode           AgentSendMode
 	Data           json.RawMessage
 	IdempotencyKey string
+	Model          string
+	Reasoning      string
+}
+
+// AgentModel is a model the agent can switch to. ReasoningLevels is empty for
+// a model without a choice of reasoning effort.
+type AgentModel struct {
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	ReasoningLevels []string `json:"reasoning_levels"`
 }
 
 // AgentWaitOptions groups the optional deadline; nil means no deadline.

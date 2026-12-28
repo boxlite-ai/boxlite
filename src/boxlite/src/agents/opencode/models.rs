@@ -8,12 +8,9 @@ use crate::agents::AgentModel;
 const DEFAULT_VARIANT: &str = "default";
 
 /// One send at a time per session, so that a send sees the turn admitted
-/// before it and every turn runs on the model its caller chose.
-static SENDS: LazyLock<SharedLocks<String>> = LazyLock::new(Default::default);
-
-pub(super) fn send_lock(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-    shared_lock(&SENDS, &session_id.to_owned())
-}
+/// before it and every turn runs on the model its caller chose. The service in
+/// a Box chooses its session IDs, so the Box is part of the key.
+static SENDS: LazyLock<SharedLocks<(BoxID, String)>> = LazyLock::new(Default::default);
 
 /// A session's model as OpenCode addresses it.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,6 +41,10 @@ impl Selection {
 }
 
 impl Session {
+    pub(super) fn send_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        shared_lock(&SENDS, &(self.server.box_id.clone(), self.id.clone()))
+    }
+
     /// Models of the session's provider only: the Box holds a key to one
     /// provider, while OpenCode's catalog adds free models of its own. A
     /// session without a model may still choose from the whole catalog.

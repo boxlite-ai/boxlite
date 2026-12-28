@@ -357,7 +357,8 @@ impl AgentBackend for Session {
         // The send this one waited for may have changed the settings.
         let config = self.config();
         self.wait_idle(refusal(&config)).await?;
-        let selection = self.selection(&config, options).await?;
+        let selection = self.selection(&config, options);
+        let selection = super::within_deadline("agent.send", selection).await?;
         let mut params = json!({"threadId":self.thread,"input":input(text)});
         if let Some(model) = &selection.0 {
             params["model"] = json!(model);

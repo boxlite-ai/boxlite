@@ -268,6 +268,47 @@ async fn of_two_sends_with_different_models_the_second_finds_the_first_waiting()
     assert_eq!(posts(&requests), [switch("org/other", "default"), prompt()]);
 }
 
+/// Each read stays within its own timeout; together they would hold the
+/// session's send lock for longer than one read may take.
+#[tokio::test]
+async fn a_switch_ends_at_the_deadline_when_every_read_is_slow() {
+    let script = vec![
+        on("model", "default"),
+        catalog(),
+        empty(),
+        history(vec![idle("succeeded")]),
+        admitted(),
+        admitted(),
+    ];
+    let (session, requests) = slow_session(script, "password", Duration::from_secs(25));
+
+    let sent = session
+        .send("hello", &asking(Some("fake/org/other"), None))
+        .await;
+
+    let error = sent.expect_err("the send outlived the deadline");
+    assert!(error.to_string().contains("did not finish"), "{error}");
+    assert_eq!(posts(&requests), []);
+}
+
+/// The service in a Box chooses its session IDs, so another Box can have the
+/// same one.
+#[tokio::test]
+async fn a_send_does_not_wait_for_the_same_session_id_in_another_box() {
+    let (held, _) = scripted_session(vec![]);
+    let (session, requests) = scripted_session(vec![admitted()]);
+    assert_eq!(held.id, session.id);
+    let lock = held.send_lock();
+    let _send = lock.lock().await;
+
+    let options = AgentSendOptions::default();
+    let sent = session.send("hello", &options);
+    let sent = tokio::time::timeout(Duration::from_secs(5), sent).await;
+
+    sent.expect("waited for the other Box").unwrap();
+    assert_eq!(posts(&requests), [prompt()]);
+}
+
 #[test]
 fn a_handle_reports_the_model_and_effort_of_its_session() {
     let (session, _) = scripted_session(vec![]);
