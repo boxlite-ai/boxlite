@@ -11,7 +11,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vite
 import { BoxliteError } from '@/api/errors'
 import { LocalStorageKey } from '@/enums/LocalStorageKey'
 import { RoutePath } from '@/enums/RoutePath'
-import type { AgentItem, AgentRequest } from '@/api/agents'
+import type { AgentItem, AgentRequest, SendOptions } from '@/api/agents'
 import { mockItem, type MockTurn } from '@/mocks/agent-fixtures'
 import { createAgentHandlers, itemsOf, stateOf } from '@/mocks/agent-handlers'
 import Agent from './Agent'
@@ -277,9 +277,12 @@ it('answers an approval and carries on', async () => {
   await sees('Working')
 })
 
-async function pick(picker: string, option: string) {
+async function openPicker(picker: string) {
   await until(() => expect(button(picker), picker).toBeTruthy())
   await act(async () => button(picker)?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })))
+}
+async function pick(picker: string, option: string) {
+  await openPicker(picker)
   const find = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((e) => nameOf(e) === option)
   await until(() => expect(find(), option).toBeTruthy())
   await act(async () => find()?.click())
@@ -1744,6 +1747,151 @@ it('finds a model by a part of its name when an account has many', async () => {
       expect.objectContaining({ agent: 'opencode', account: 'openrouter', model: 'openrouter/other/tiny:free' }),
     ]),
   )
+})
+
+/** An agent that can switch between two models, of which only the first has effort levels. It answers at once. */
+function serveModels({
+  status = 'completed',
+  models = ['openai/big', 'openai/small'],
+  queue = [] as Saved['queue'],
+} = {}) {
+  let current: SendOptions = { model: models[0], reasoning: 'default' }
+  const turns: MockTurn[] = [{ id: 't', status, items: [said('t', 'Go')] }]
+  const sent: { text: string; options?: SendOptions }[] = []
+  serveAgent({})
+  server.use(
+    ...serveSaved(() => ({ turns, queue }), '/boxes/b/agents/a'),
+    http.get(url('/boxes/b/agents/a'), () => HttpResponse.json({ config: current })),
+    http.get(url('/boxes/b/agents/a/models'), () =>
+      HttpResponse.json({
+        models: models.map((id) => ({
+          id,
+          name: id,
+          reasoning_levels: id.endsWith('big') ? ['default', 'xhigh'] : [],
+        })),
+      }),
+    ),
+    http.post(url('/boxes/b/agents/a/turns'), async ({ request }) => {
+      const message = (await request.json()) as (typeof sent)[number]
+      sent.push(message)
+      if (status === 'running') return HttpResponse.json({ id: 'waits' })
+      const id = `t${sent.length}`
+      turns.push({ id, status, items: [said(id, message.text), wrote(id, 'Done')] })
+      current = message.options ?? current
+      return HttpResponse.json({ id })
+    }),
+  )
+  return sent
+}
+
+it('sends the picked model and effort once, and then shows them as the ones of the agent', async () => {
+  const sent = serveModels()
+  await open(AGENT)
+  await pick('Effort: Default', 'Extra high')
+  await type('Message', 'Think hard')
+  await click('Send')
+  await until(() => expect(button('Effort: Extra high')).toHaveProperty('disabled', false))
+  await pick('Model: big', 'small')
+  expect(button('Effort: Extra high')).toBeUndefined()
+  await type('Message', 'Now quick')
+  await click('Send')
+  await until(() => expect(button('Model: small')).toHaveProperty('disabled', false))
+  await type('Message', 'Thanks')
+  await click('Send')
+  await until(() =>
+    expect(sent).toEqual([
+      { text: 'Think hard', options: { model: 'openai/big', reasoning: 'xhigh' } },
+      { text: 'Now quick', options: { model: 'openai/small' } },
+      { text: 'Thanks' },
+    ]),
+  )
+})
+
+it('does not go back to the old model when a read from before the message ends after it', async () => {
+  serveModels()
+  await open(AGENT)
+  await until(() => expect(button('Model: big')).toBeTruthy())
+  let answer = () => {}
+  const held = new Promise<void>((resolve) => (answer = resolve))
+  server.use(
+    http.get(
+      url('/boxes/b/agents/a'),
+      async () => {
+        await held
+        return HttpResponse.json({ config: { model: 'openai/big', reasoning: 'default' } })
+      },
+      { once: true },
+    ),
+    http.post(url('/boxes/b/agents/a/turns'), async () => void (await delay('infinite'))),
+  )
+  // Opening the picker reads the list again.
+  await pick('Model: big', 'small')
+  await type('Message', 'Go on')
+  await click('Send')
+  answer()
+  await act(() => delay(200))
+  expect(button('Model: small')).toBeTruthy()
+})
+
+it('keeps the picked model when its message was refused, and forgets it when the person goes back', async () => {
+  const sent = serveModels()
+  server.use(http.post(url('/boxes/b/agents/a/turns'), () => new HttpResponse(null, { status: 400 }), { once: true }))
+  await open(AGENT)
+  await pick('Model: big', 'small')
+  await type('Message', 'Go on')
+  await click('Send')
+  await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  await until(() => expect(button('Model: small')).toHaveProperty('disabled', false))
+  expect(field('Message')).toBe('Go on')
+  await pick('Model: small', 'big')
+  await openPicker('Effort: Default')
+  await until(() =>
+    expect(document.querySelector('[aria-label="Selected"]')?.parentElement?.textContent).toBe('Default'),
+  )
+  await act(async () =>
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+  )
+  await click('Send')
+  await until(() => expect(sent).toEqual([{ text: 'Go on' }]))
+})
+
+it('cannot change the model while the agent works, and says why', async () => {
+  const sent = serveModels({ status: 'running' })
+  await open(AGENT)
+  await until(() => expect(button('Model: big')).toHaveProperty('disabled', true))
+  expect(button('Effort: Default')).toHaveProperty('disabled', true)
+  expect(button('Model: big')?.title).toBe('You can change this when the agent is done')
+  await type('Message', 'Then add docs')
+  await click('Queue')
+  await until(() => expect(sent).toEqual([{ text: 'Then add docs' }]))
+})
+
+it('says that waiting messages keep the model as it is', async () => {
+  serveModels({ status: 'cancelled', queue: [{ id: 'm1', text: 'Then add docs' }] })
+  await open(AGENT)
+  await sees('Waiting')
+  await until(() => expect(button('Model: big')?.title).toBe('Send or remove the waiting messages first'))
+  expect(button('Model: big')).toHaveProperty('disabled', true)
+})
+
+it('offers no choice where there is none', async () => {
+  serveModels({ models: ['openai/small'] })
+  await open(AGENT)
+  await until(() => expect(client.getQueryData(['agent-models', 'org-1', 'a'])).toBeTruthy())
+  await until(() => expect(button('Send')).toBeTruthy())
+  expect(document.querySelector('[aria-label^="Model"], [aria-label^="Effort"]')).toBeNull()
+})
+
+it('sends to an agent whose models cannot be listed', async () => {
+  const calls = serveAgent({ status: 'completed' })
+  server.use(http.get(url('/boxes/b/agents/a/models'), () => new HttpResponse(null, { status: 404 })))
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Go on')
+  await click('Send')
+  await until(() => expect(calls).toEqual([['/agents/a/turns', { text: 'Go on' }]]))
+  expect(document.querySelector('[aria-label^="Model"]')).toBeNull()
+  expect(document.querySelector('[role="alert"]')).toBeNull()
 })
 
 const TERMINAL_ENTRY = {

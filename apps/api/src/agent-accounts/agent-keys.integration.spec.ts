@@ -474,7 +474,7 @@ describeIfDatabase('named agent keys', () => {
         await models().check('box', agent, message(own))
         await models().check('box', agent, message())
         await expect(models().check('box', agent, message(other))).rejects.toMatchObject({ status: 409 })
-        await expect(models().check('box', agent)).rejects.toMatchObject({ status: 415 })
+        await expect(models().check('box', agent)).rejects.toMatchObject({ status: 400 })
       }
     })
 

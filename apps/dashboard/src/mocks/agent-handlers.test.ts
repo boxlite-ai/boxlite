@@ -78,6 +78,21 @@ it('records a sent message as the newest turn', async () => {
   expect((await agent.shown()).status).toBe('working')
 })
 
+it('switches the model of an idle agent, and refuses that while it works', async () => {
+  const [entry] = (await api.list()).filter((e) => e.provider === 'codex')
+  const ids = [entry.box_id, entry.agent_id] as const
+  const { models } = await api.models(...ids)
+  const other = models[1].id
+  const state = await api.state(...ids)
+  if (state.active_turn_id) await api.interrupt(...ids, state.active_turn_id)
+  const { id } = await api.send(...ids, 'Use another model', { model: other })
+  expect((await api.models(...ids)).current).toMatchObject({ model: other })
+  await expect(api.send(...ids, 'And back', { model: models[0].id })).rejects.toMatchObject({
+    response: { status: 409 },
+  })
+  await api.interrupt(...ids, id)
+})
+
 it('offers models once an account is connected', async () => {
   const models = async () => (await api.accounts()).items.find(({ provider }) => provider === 'grok')?.models
   expect(await models()).toEqual({})

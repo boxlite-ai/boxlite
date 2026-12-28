@@ -1,7 +1,7 @@
 // Copyright 2026 BoxLite AI
 // SPDX-License-Identifier: AGPL-3.0
 
-import { ConflictException, Injectable, UnsupportedMediaTypeException } from '@nestjs/common'
+import { BadRequestException, ConflictException, Injectable } from '@nestjs/common'
 import { DataSource } from 'typeorm'
 import { AgentAccountsService, type Provider } from '../agent-accounts/agent-accounts.service'
 import { agentModels, openCodeProvider } from '../agent-accounts/key-providers'
@@ -30,7 +30,8 @@ export class BoxModels {
     const model = message?.options?.model
     if (message && typeof model !== 'string') return
     const only = await this.named(boxId, agentId)
-    if (only && !message) throw new UnsupportedMediaTypeException('Send the message as application/json.')
+    if (only && !message)
+      throw new BadRequestException('Send the message as a JSON body with Content-Type application/json.')
     if (only && only !== model) throw new ConflictException(`The key of this agent only allows ${only}.`)
   }
 

@@ -1,7 +1,7 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { http, HttpResponse, type HttpResponseResolver } from 'msw'
-import type { AgentItemPage, AgentState, NamedKey, SessionKey, StartInput } from '@/api/agents'
-import { mockAccounts, mockAgents, mockMessage, mockModels, type MockAgent } from './agent-fixtures'
+import type { AgentItemPage, AgentState, NamedKey, SendOptions, SessionKey, StartInput } from '@/api/agents'
+import { mockAccounts, mockAgentModels, mockAgents, mockMessage, mockModels, type MockAgent } from './agent-fixtures'
 import { MOCK_BOXES } from './fixtures'
 
 const base = '*/v1/:organizationId/boxes/:boxId/agents'
@@ -11,7 +11,7 @@ const START_BOX = 'mock-box-running'
 /** The ID of an agent that has its own screen, and no conversation. */
 const TERMINAL = 'terminal'
 
-type Body = { text?: string }
+type Body = { text?: string; options?: SendOptions }
 type Call = { agent: MockAgent; body: Body; param: (name: string) => string; query: URLSearchParams }
 
 type Conversation = Pick<MockAgent, 'turns' | 'queue' | 'requests'>
@@ -229,6 +229,17 @@ export function createAgentHandlers() {
       })
     }),
     http.get(
+      `${base}/:agentId/models`,
+      forAgent(({ agent }) => HttpResponse.json({ models: mockAgentModels(agent) })),
+    ),
+    http.get(
+      `${base}/:agentId`,
+      forAgent(({ agent }) => {
+        const { model = mockAgentModels(agent)[0]?.id, reasoning = 'default' } = agent
+        return HttpResponse.json({ id: agent.id, config: { model, reasoning } })
+      }),
+    ),
+    http.get(
       `${base}/:agentId/state`,
       forAgent(({ agent }) => HttpResponse.json(stateOf(agent))),
     ),
@@ -246,6 +257,11 @@ export function createAgentHandlers() {
       forAgent(({ agent, body }) => {
         const id = `msg_mock${nextId++}`
         const waits = agent.turns.at(-1)?.status === 'running'
+        const { model, reasoning } = body.options ?? {}
+        if (waits && (model || reasoning))
+          return HttpResponse.json({ message: 'The agent is working.' }, { status: 409 })
+        if (model !== undefined && model !== agent.model) Object.assign(agent, { model, reasoning })
+        else if (reasoning) agent.reasoning = reasoning
         if (waits) agent.queue.push({ id, text: body.text ?? '' })
         else begin(agent, id, body.text)
         return HttpResponse.json({ id, status: waits ? 'queued' : 'running' }, { status: 201 })

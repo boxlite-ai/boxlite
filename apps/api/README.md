@@ -611,7 +611,7 @@ The agent page can switch the model between turns. [`BoxModels`](src/agent-model
 
 - **At the start:** the settings of an OpenCode agent list every model of the account, each with the request format it needs. OpenCode already knows OpenAI's own models. A named key lists its one model.
 - **Reading the list:** the API asks the account and the agent, and offers what both know. Codex also runs models that it does not list; those come without effort levels.
-- **Named keys:** a message that names another model than the key's gets `409`, and the Runner never sees it. Neither does it see a message that is not sent as `application/json`, which gets `415`.
+- **Named keys:** a message that names another model than the key's gets `409`, and the Runner never sees it. Neither does it see a message that is not sent as `application/json`, which gets `400`.
 - **Account unreadable:** the read fails, and the page then shows no picker.
 - **Agents started earlier** know only their first model, so their page shows no picker.
 

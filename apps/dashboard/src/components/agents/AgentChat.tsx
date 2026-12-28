@@ -143,6 +143,7 @@ function Composer({
   attach,
   putBack,
   actions,
+  settings,
 }: {
   working: boolean
   waiting?: boolean
@@ -156,6 +157,7 @@ function Composer({
   attach: () => void
   putBack: (text: string) => void
   actions: ChatActions
+  settings?: ReactNode
 }) {
   const aui = useAui()
   const empty = useAuiState((state) => state.composer.isEmpty) && !files.length
@@ -258,7 +260,7 @@ function Composer({
           placeholder={working ? 'Add a follow-up' : 'Reply to your agent'}
           className="block w-full resize-none bg-transparent p-1 text-body placeholder:text-muted-foreground focus:outline-none"
         />
-        <div className="mt-1 flex items-center gap-2">
+        <div className="mt-1 flex flex-wrap items-center gap-2">
           <input
             ref={picker}
             type="file"
@@ -281,6 +283,7 @@ function Composer({
           >
             <Paperclip />
           </Button>
+          {settings}
           {working && (
             <Button
               type="button"
@@ -349,6 +352,7 @@ export function AgentChat({
   actions,
   before,
   notice,
+  settings,
   readOnly,
 }: {
   messages: ThreadMessageLike[]
@@ -366,6 +370,8 @@ export function AgentChat({
   actions: ChatActions
   before?: ReactNode
   notice?: ReactNode
+  /** Choices for the next message, beside the text field. */
+  settings?: ReactNode
   readOnly?: boolean
 }) {
   const [files, setFiles] = useState<File[]>([])
@@ -448,6 +454,7 @@ export function AgentChat({
           {!readOnly && (
             <Composer
               {...{ queues, working, waiting, reachable, stopping, queue, files, setFiles, attach, putBack, actions }}
+              settings={settings}
             />
           )}
         </div>
