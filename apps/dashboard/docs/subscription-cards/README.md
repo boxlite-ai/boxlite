@@ -2,8 +2,9 @@
 
 ## Design
 
-Overview shows the current account's plan, wallet and quota. A View plans action
-opens the independent, URL-addressable Plans tab.
+Overview shows the current plan, then total credits, then three columns for
+plan, grant and purchase balances. **View plans** opens the independent,
+URL-addressable Plans tab.
 
 Plans uses a grouped comparison table adapted from the Modal Plans page
 reviewed on 2026-11-17. Each column

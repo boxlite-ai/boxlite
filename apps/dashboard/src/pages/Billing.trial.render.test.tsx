@@ -45,6 +45,7 @@ vi.mock('@/hooks/queries/billingQueries', () => ({
       name: 'Test',
       balanceCents: 2_000,
       ongoingBalanceCents: 1_000,
+      creditDetails: [],
       creditCardConnected: true,
     },
     isError: false,
@@ -73,7 +74,6 @@ vi.mock('@/hooks/useSelectedOrganization', () => ({
   }),
 }))
 vi.mock('@/components/billing/BillingAlerts', () => ({ BillingAlerts: () => null }))
-vi.mock('@/components/billing/CostOverTime', () => ({ CostOverTime: () => null }))
 vi.mock('@/components/billing/BalanceLowBanner', () => ({ BalanceLowBanner: () => null }))
 vi.mock('@/components/billing/PlansSection', () => ({ PlansSection: () => null }))
 vi.mock('@/components/billing/UsageSection', () => ({ UsageSection: () => <div>Usage section</div> }))
@@ -108,7 +108,7 @@ describe('Billing trial overview', () => {
       )
     })
 
-    expect(host.textContent).toContain('Active Plan')
+    expect(host.textContent).toContain('Subscribed Plan')
     expect(host.textContent).toContain('Pro$149/mo')
     expect(host.textContent).toMatch(/FREE TRIAL\s*·\s*3\s*days\s*left/)
     expect(host.textContent).not.toContain('Usage section')
