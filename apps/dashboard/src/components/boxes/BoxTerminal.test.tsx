@@ -8,7 +8,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BoxliteError } from '@/api/errors'
-import type { ILink, ILinkProvider } from '@xterm/xterm'
+import type { IBuffer, ILink, ILinkProvider } from '@xterm/xterm'
 import { BoxTerminal } from './BoxTerminal'
 
 const mocks = vi.hoisted(() => ({
@@ -26,7 +26,7 @@ const mocks = vi.hoisted(() => ({
   options: { fontSize: 13, disableStdin: false, fontFamily: '' },
   input: undefined as ((data: string) => void) | undefined,
   resized: undefined as (() => void) | undefined,
-  line: '',
+  buffer: undefined as IBuffer | undefined,
   osc: undefined as ((data: string) => boolean) | undefined,
   links: undefined as ILinkProvider | undefined,
 }))
@@ -82,7 +82,9 @@ vi.mock('@xterm/xterm', () => ({
     registerLinkProvider(provider: ILinkProvider) {
       mocks.links = provider
     }
-    buffer = { active: { getLine: () => ({ translateToString: () => mocks.line }) } }
+    get buffer() {
+      return { active: mocks.buffer }
+    }
     onResize(callback: () => void) {
       mocks.resized = callback
       return { dispose() {} }
@@ -229,9 +231,30 @@ describe('BoxTerminal', () => {
       expect(clipboard.readText).not.toHaveBeenCalled()
     })
 
-    it('opens an address in a new tab that cannot reach this page', () => {
+    // The columns that a real terminal gives each character.
+    const show = async (text: string) => {
+      const { Terminal } = await vi.importActual<typeof import('@xterm/xterm')>('@xterm/xterm')
+      const terminal = new Terminal({ cols: 80, rows: 5 })
+      await new Promise<void>((written) => terminal.write(text, written))
+      mocks.buffer = terminal.buffer.active
+    }
+
+    it.each([
+      ['wide characters', '中'.repeat(12) + ' https://example.com now', 26, 44],
+      ['combining characters', 'e\u0301'.repeat(12) + ' https://example.com now', 14, 32],
+      ['nothing, up to the edge', ' '.repeat(61) + 'https://example.com', 62, 80],
+    ])('finds an address after %s', async (_, text, start, end) => {
+      await show(text)
+      const found = vi.fn()
+      mocks.links?.provideLinks(1, found)
+      expect(found.mock.calls[0][0]).toMatchObject([
+        { text: 'https://example.com', range: { start: { x: start, y: 1 }, end: { x: end, y: 1 } } },
+      ])
+    })
+
+    it('opens an address in a new tab that cannot reach this page', async () => {
       const openTab = vi.spyOn(window, 'open').mockReturnValue(null)
-      mocks.line = 'Go to https://example.com/a?b=c now'
+      await show('\r\n\r\nGo to https://example.com/a?b=c now')
       let links: ILink[] | undefined
       mocks.links?.provideLinks(3, (found) => (links = found))
       expect(links).toMatchObject([

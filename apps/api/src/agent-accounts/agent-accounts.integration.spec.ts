@@ -170,7 +170,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
     await db.query(`CREATE SCHEMA "${schema}"`)
     await db.query('CREATE TABLE organization (id uuid PRIMARY KEY)')
     await db.query('INSERT INTO organization VALUES ($1), ($2)', [org, ben.organizationId])
-    await db.query('CREATE TABLE box (id varchar PRIMARY KEY)')
+    await db.query('CREATE TABLE box (id varchar PRIMARY KEY, state varchar)')
     await db.query('CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar)')
     const runner = db.createQueryRunner()
     await new AgentConsole1798000000000().up(runner)
@@ -444,6 +444,20 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
       await new Promise<void>((done) => provider.listen(0, '127.0.0.1', done))
     })
     afterAll(() => provider.close())
+    // The relay carries Chat, Responses and Messages. AWS offers none of them for all but the first three.
+    const BEDROCK = [
+      'us.anthropic.claude-opus-4-7',
+      'anthropic.claude-haiku-4-5-20251001-v1:0',
+      'mistral.mistral-large-3-675b-instruct',
+      'us.amazon.nova-pro-v1:0',
+      'us.meta.llama4-scout-17b-instruct-v1:0',
+      'us.deepseek.r1-v1:0',
+      'mistral.mistral-large-2402-v1:0',
+      'global.anthropic.claude-sonnet-4-5-20250929-v1:0',
+      'us.anthropic.claude-opus-4-20250514-v1:0',
+      'cohere.embed-v4',
+      'amazon.rerank-v1:0',
+    ]
     const usual = (url: string, method: string | undefined, headers: IncomingHttpHeaders) => {
       const { host, pathname } = new URL(url)
       const key = headers['x-api-key'] ?? headers['api-key'] ?? headers.authorization?.replace('Bearer ', '')
@@ -455,7 +469,7 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
       if (pathname.endsWith('/inference-profiles'))
         return { status: 200, body: { inferenceProfileSummaries: [{ inferenceProfileId: 'model-b' }] } }
       if (pathname.endsWith('/foundation-models'))
-        return { status: 200, body: { modelSummaries: [{ modelId: 'model-b' }, { modelId: 'cohere.embed-v4' }] } }
+        return { status: 200, body: { modelSummaries: ['model-b', ...BEDROCK].map((modelId) => ({ modelId })) } }
       return { status: 200, body: MODELS }
     }
     beforeEach(() => {
@@ -493,7 +507,16 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
         ['foundry/model-b', 'foundry/fast', 'foundry/my-claude'],
         'https://ana-ai.openai.azure.com/openai/v1/models',
       ],
-      ['bedrock', ['bedrock/model-b'], 'https://bedrock.us-east-1.amazonaws.com/inference-profiles?maxResults=1000'],
+      [
+        'bedrock',
+        [
+          'bedrock/model-b',
+          'bedrock/us.anthropic.claude-opus-4-7',
+          'bedrock/anthropic.claude-haiku-4-5-20251001-v1:0',
+          'bedrock/mistral.mistral-large-3-675b-instruct',
+        ],
+        'https://bedrock.us-east-1.amazonaws.com/inference-profiles?maxResults=1000',
+      ],
       [
         'openai-compatible',
         ['openai-compatible/model-b', 'openai-compatible/gemini-image'],
@@ -643,6 +666,28 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
       try {
         await new AddAgentAccountTypes1798416000000().down(runner)
         expect(await runner.query('SELECT provider FROM agent_account')).toEqual([{ provider: 'grok' }])
+      } finally {
+        await runner.rollbackTransaction()
+        await runner.release()
+      }
+    })
+
+    it.each([
+      ['stopped', /Delete the Boxes/],
+      ['destroyed', undefined],
+    ])('undoes the migration only without personal Boxes: %s', async (state, refusal) => {
+      const runner = db.createQueryRunner()
+      await runner.startTransaction()
+      try {
+        await runner.query('INSERT INTO organization VALUES ($1) ON CONFLICT DO NOTHING', [org])
+        await runner.query(`INSERT INTO box VALUES ('personal', $1)`, [state])
+        await runner.query(
+          `INSERT INTO agent_terminal (box_id, org_id, user_id, program) VALUES ('personal', $1, 'ana', 'claude')`,
+          [org],
+        )
+        const undone = new AddAgentAccountTypes1798416000000().down(runner)
+        if (refusal) await expect(undone).rejects.toThrow(refusal)
+        else await expect(undone).resolves.toBeUndefined()
       } finally {
         await runner.rollbackTransaction()
         await runner.release()

@@ -51,8 +51,9 @@ export class AgentTerminalsService {
       [organizationId],
     )
     if (!running.length) return
+    // Nothing waits for these: each needs a connection, and the transaction that ends with the answer below holds one.
     for (const { id } of running)
-      await this.boxes
+      void this.boxes
         .stop(id, organizationId, Context.platform(PlatformReason.MEMBER_JOINING), undefined, 'id')
         // It may be on its way already. One that cannot stop is named below.
         .catch((error) => this.logger.warn(`Box ${id} is not stopped for a new member yet: ${error.message}`))

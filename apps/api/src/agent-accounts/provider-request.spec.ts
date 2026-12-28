@@ -14,8 +14,8 @@ jest.mock('node:https', () => {
 })
 
 const resolve = jest.mocked(lookup) as unknown as jest.Mock
-const send = (url: string, guarded = true) =>
-  sendToProvider({ url, guarded, method: 'GET', headers: {}, signal: AbortSignal.timeout(5000) })
+const send = (url: string, signal = AbortSignal.timeout(5000)) =>
+  sendToProvider({ url, guarded: true, method: 'GET', headers: {}, signal })
 
 describe('a request to an address that a person chose', () => {
   beforeEach(() => {
@@ -46,6 +46,19 @@ describe('a request to an address that a person chose', () => {
   it('says so when the name does not exist', async () => {
     resolve.mockRejectedValue(new Error('ENOTFOUND'))
     await expect(send('https://nowhere.example/v1')).rejects.toMatchObject({ status: 502 })
+    expect(https.request).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['is given up while the name is looked up', 20],
+    ['was given up already', 0],
+  ])('ends when it %s', async (_, wait) => {
+    resolve.mockReturnValue(new Promise(() => undefined))
+    const caller = new AbortController()
+    if (wait) setTimeout(() => caller.abort(), wait)
+    else caller.abort()
+    const ended = send('https://slow.example/v1', caller.signal).catch((error) => error.status)
+    expect(await Promise.race([ended, new Promise((late) => setTimeout(late, 1000, 'still waiting'))])).toBe(502)
     expect(https.request).not.toHaveBeenCalled()
   })
 

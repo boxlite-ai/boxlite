@@ -1625,6 +1625,11 @@ it('asks for what a provider needs besides the key, and sends only what was fill
   )
   await open(RoutePath.AGENT_ACCOUNTS)
   await click('Connect AWS Bedrock key')
+  const required = [...document.querySelectorAll('[aria-required="true"]')] as HTMLInputElement[]
+  expect(required.map(({ labels }) => labels?.[0].textContent)).toEqual([
+    'Region',
+    'Bedrock API key or secret access key',
+  ])
   const enter = (label: string, text: string) =>
     act(async () => {
       const name = [...document.querySelectorAll('label')].find((item) => item.textContent?.startsWith(label))

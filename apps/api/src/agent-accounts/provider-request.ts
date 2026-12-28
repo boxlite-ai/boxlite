@@ -22,7 +22,7 @@ export type ProviderRequest = {
 export async function sendToProvider(request: ProviderRequest): Promise<IncomingMessage> {
   const { method, headers, body = [], signal, guarded } = request
   const url = new URL(request.url)
-  const lookup = guarded ? await publicLookup(url) : undefined
+  const lookup = guarded ? await publicLookup(url, signal) : undefined
   const size = body.reduce((sum, chunk) => sum + chunk.length, 0)
   return new Promise((resolve, reject) => {
     const send = url.protocol === 'https:' ? httpsRequest : httpRequest
@@ -45,9 +45,15 @@ export async function sendToProvider(request: ProviderRequest): Promise<Incoming
 const unreachable = () => new HttpException('Could not reach the model provider. Try again.', 502)
 
 /** Resolves the name once and pins the connection to the result, so a later DNS change has no effect. */
-async function publicLookup({ protocol, hostname }: URL): Promise<LookupFunction> {
+async function publicLookup({ protocol, hostname }: URL, signal: AbortSignal): Promise<LookupFunction> {
+  // A lookup cannot be stopped, but nobody has to wait for it.
+  const givenUp = new Promise<LookupAddress[]>((resolve) => {
+    if (signal.aborted) resolve([])
+    signal.addEventListener('abort', () => resolve([]), { once: true })
+  })
   // A URL writes an IPv6 address in brackets.
-  const addresses = await addressesOf(hostname.replace(/^\[|\]$/g, '')).catch((): LookupAddress[] => [])
+  const found = addressesOf(hostname.replace(/^\[|\]$/g, '')).catch((): LookupAddress[] => [])
+  const addresses = await Promise.race([givenUp, found])
   if (!addresses.length) throw unreachable()
   if (protocol !== 'https:' || addresses.some(isInternal))
     throw new HttpException('This address is not a public HTTPS server.', 400)

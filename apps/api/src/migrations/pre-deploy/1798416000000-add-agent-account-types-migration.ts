@@ -41,7 +41,15 @@ export class AddAgentAccountTypes1798416000000 implements MigrationInterface {
 
   public async down(queryRunner: QueryRunner): Promise<void> {
     await queryRunner.query("SET LOCAL lock_timeout = '5s'")
-    await queryRunner.query('DROP TABLE agent_terminal')
+    await queryRunner.query(`DO $$
+      BEGIN
+        LOCK TABLE agent_terminal IN ACCESS EXCLUSIVE MODE;
+        -- The row of a deleted Box stays for a day.
+        IF EXISTS (SELECT 1 FROM agent_terminal t JOIN box b ON b.id = t.box_id WHERE b.state <> 'destroyed') THEN
+          RAISE EXCEPTION 'Delete the Boxes in agent_terminal first: without their marks they would count as ordinary Boxes';
+        END IF;
+        DROP TABLE agent_terminal;
+      END $$`)
     await queryRunner.query('ALTER TABLE agent_account DROP CONSTRAINT agent_account_provider_check')
     // Keeps the accounts that people connected meanwhile. An earlier API cannot decrypt them.
     await queryRunner.query(`${allow(BEFORE)} NOT VALID`)

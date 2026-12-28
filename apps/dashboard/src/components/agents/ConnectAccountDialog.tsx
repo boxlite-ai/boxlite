@@ -131,6 +131,7 @@ function KeyFields({ id, form, connected }: { id: string; form: KeyForm; connect
             data-lpignore="true"
             value={entered[name] ?? ''}
             placeholder={placeholder}
+            aria-required={!optional}
             aria-describedby={[note && `agent-key-${name}-note`, problemId].filter(Boolean).join(' ') || undefined}
             onChange={(event) => {
               save.reset()
@@ -150,6 +151,7 @@ function KeyFields({ id, form, connected }: { id: string; form: KeyForm; connect
           type="password"
           autoComplete="off"
           value={key}
+          aria-required
           // With more fields, any of them can be the wrong one.
           aria-invalid={save.isError && !fields.length}
           aria-describedby={problemId}

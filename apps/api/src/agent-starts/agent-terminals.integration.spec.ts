@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import { randomUUID } from 'node:crypto'
-import { DataSource, type EntityManager } from 'typeorm'
+import { DataSource, type DataSourceOptions, type EntityManager } from 'typeorm'
 import { BoxLastActivity } from '../box/entities/box-last-activity.entity'
 import { Box } from '../box/entities/box.entity'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
@@ -17,6 +17,7 @@ const schema = `agent_terminals_${process.pid}_${randomUUID().replaceAll('-', ''
 const ONLY_MEMBER = 'only while you are the only member'
 
 describeIfDatabase('terminal agents (real PostgreSQL)', () => {
+  let options: DataSourceOptions
   let db: DataSource
   let boxes: BoxRepository
   let org: string
@@ -24,7 +25,7 @@ describeIfDatabase('terminal agents (real PostgreSQL)', () => {
   let service: AgentTerminalsService
 
   beforeAll(async () => {
-    db = await new DataSource({
+    options = {
       type: 'postgres',
       host: process.env.DB_HOST,
       port: Number(process.env.DB_PORT || 5432),
@@ -36,7 +37,8 @@ describeIfDatabase('terminal agents (real PostgreSQL)', () => {
       namingStrategy: new CustomNamingStrategy(),
       entitySkipConstructor: true,
       extra: { options: `-c search_path=${schema},public` },
-    }).initialize()
+    }
+    db = await new DataSource(options).initialize()
     await db.query(`CREATE SCHEMA "${schema}"`)
     await db.synchronize()
     await db.query('CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar)')
@@ -141,6 +143,26 @@ describeIfDatabase('terminal agents (real PostgreSQL)', () => {
     expect(stop).toHaveBeenCalledTimes(2)
     await expect(start(running)).rejects.toThrow(ONLY_MEMBER)
     expect(await wanted(ordinary)).toBe('started')
+  })
+
+  it('stops them with the only connection there is, once the joining has given it back', async () => {
+    const id = await addBox('personal', BoxState.STARTED, BoxDesiredState.STARTED)
+    await service.mark(ana(), id, 'claude')
+    const single = await new DataSource({
+      ...options,
+      extra: { ...options.extra, max: 1, connectionTimeoutMillis: 500 },
+    } as DataSourceOptions).initialize()
+    try {
+      const stopping = jest.fn(() => single.query('SELECT 1 AS stopped'))
+      const joining = new AgentTerminalsService(single, { stop: stopping } as unknown as BoxService)
+      const accept = single.transaction((entityManager) =>
+        joining.handleMemberJoining({ entityManager, organizationId: org }),
+      )
+      await expect(accept).rejects.toMatchObject({ status: 409 })
+      await expect(stopping.mock.results[0].value).resolves.toEqual([{ stopped: 1 }])
+    } finally {
+      await single.destroy()
+    }
   })
 
   it('does not start a personal Box while somebody is joining', async () => {

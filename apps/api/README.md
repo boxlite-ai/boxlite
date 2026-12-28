@@ -426,6 +426,7 @@ For example, `https://models.example.com/v1` that resolves to `169.254.169.254` 
 - **Turn a type on** in `AGENT_ACCOUNT_TYPES` once an agent has done several turns with a real key.
 - **Turning one off** keeps the saved accounts, but nothing can use them until it is on again.
 - **OpenCode only:** Codex runs on OpenAI's own two accounts.
+- **Bedrock models:** AWS offers some, such as Nova and Llama, only in its own formats. The relay does not carry those, so [`BEDROCK_OWN_FORMAT`](src/agent-accounts/key-providers.ts) hides them.
 - **Bedrock keys that expire:** AWS answers `403` both to those and to missing permissions, so the account stays connected and the agent shows AWS's message.
 - **Rolling back:** an earlier API cannot decrypt these accounts, so it never sends their keys anywhere. Agents that use them get no replies until the next update.
 
@@ -554,10 +555,10 @@ BoxLite never sees the sign-in. These rules keep it with the one person it belon
 - **Memory only:** the program's settings folder is in `/dev/shm`, so no disk, disk checkpoint or Runner move holds the sign-in. Full checkpoints answer `400`, because they hold memory.
 - **Conversations:** Claude Code's conversations stay on the Box's disk, without the sign-in, because `/dev/shm` is too small for them. Whoever opens a disk checkpoint of the Box can read them.
 - **One member:** an [`agent_terminal`](../../docs/contributing/architecture/platform/schema.md#agent_terminal) row marks the Box. It starts, wakes and recovers only while its organization has one member, and otherwise answers `409`.
-- **Joining:** accepting an invitation first stops every running marked Box and answers `409` until they have stopped. The invitation stays open.
+- **Joining:** accepting an invitation first stops every running marked Box and answers `409` until they have stopped. The invitation stays open. A Box that is being recovered meanwhile is stopped again.
 - **Waking:** `auto_resume` is off, so only the person wakes the Box.
 - **Idle stop:** the Box stops 8 hours after its last terminal closes. An open terminal counts as activity.
-- **Rolling back:** an earlier API does not apply these rules. First remove `claude` from `AGENT_ACCOUNT_TYPES`, then stop every Box that `SELECT box_id FROM agent_terminal` lists, which ends the sign-ins.
+- **Rolling back:** an earlier API does not apply these rules, and a stopped Box can be woken and signed in to again. First remove `claude` from `AGENT_ACCOUNT_TYPES` on every replica, then have the owners delete every Box that `SELECT box_id FROM agent_terminal` lists. Undoing the migration fails until they are deleted.
 
 [`TERMINAL_PROGRAMS`](src/agent-starts/terminal-programs.ts) pins each program's version, address and SHA-256, and the Box refuses any other file.
 To update Claude Code, copy the checksums from `https://downloads.claude.ai/claude-code-releases/{version}/manifest.json`.

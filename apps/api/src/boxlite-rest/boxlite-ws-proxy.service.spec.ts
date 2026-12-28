@@ -908,9 +908,11 @@ describe('BoxliteWsProxyService', () => {
         try {
           const h = buildAuthHarness()
           h.boxService.isTerminalAgent.mockResolvedValue(personal)
-          const { socket } = await startHandshake(h)
+          const { socket, proxyReq } = await startHandshake(h)
+          proxyReq.emit('upgrade', { headers: {} }, fakeSocket(), Buffer.alloc(0))
           h.boxService.updateLastActivityAt.mockClear()
           await jest.advanceTimersByTimeAsync(150_000)
+          expect(socket.destroy).not.toHaveBeenCalled()
           expect(h.boxService.updateLastActivityAt).toHaveBeenCalledTimes(expected)
           socket.emit('close')
           h.boxService.updateLastActivityAt.mockClear()
@@ -924,7 +926,10 @@ describe('BoxliteWsProxyService', () => {
       it('opens the terminal even when it cannot tell whether the Box holds a terminal agent', async () => {
         const h = buildAuthHarness()
         h.boxService.isTerminalAgent.mockRejectedValue(new Error('database down'))
-        await handOff(h)
+        const { socket } = await handOff(h)
+        const proxyHandler = jest.mocked(createProxyMiddleware).mock.results.at(-1)?.value
+        expect(proxyHandler.upgrade).toHaveBeenCalledTimes(1)
+        expect(socket.end).not.toHaveBeenCalled()
       })
 
       it('destroys a reused runner socket that has not upgraded after 10 seconds', async () => {

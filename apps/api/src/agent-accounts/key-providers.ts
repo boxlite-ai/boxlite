@@ -75,6 +75,17 @@ const ASTER = 'https://api.asterlab.ai/v1'
 const FOUNDRY = 'https://{resource}.openai.azure.com/openai/v1'
 const BEDROCK = 'https://bedrock-runtime.{region}.amazonaws.com'
 const BEDROCK_LISTS = 'https://bedrock.{region}.amazonaws.com'
+/**
+ * Models that answer only in AWS's own formats, which the relay does not carry. The lists do not tell, so these come from
+ * https://docs.aws.amazon.com/bedrock/latest/userguide/models-api-compatibility.html. A newer model is offered.
+ */
+const BEDROCK_OWN_FORMAT = new RegExp(
+  [
+    'embed|image|rerank|amazon\\.(nova|titan)|(ai21|cohere|luma|meta|stability|twelvelabs)\\.',
+    'claude-(3|instant|v2|(opus|sonnet)-4(?!-[78]))',
+    'deepseek\\.r1|kimi-k2-thinking|palmyra-x|mixtral|pixtral|mistral-(7b|small|large-24)',
+  ].join('|'),
+)
 
 /** Accounts that are a key for another provider than OpenAI. A new one is an entry here and a value in the database's check. */
 export const KEY_PROVIDERS = {
@@ -179,7 +190,7 @@ export const KEY_PROVIDERS = {
       Array.isArray(profiles)
         ? profiles.map((profile) => ({ id: profile?.inferenceProfileId }))
         : Array.isArray(models) && models.map((model) => ({ id: model?.modelId })),
-    usable: ({ id }) => !/embed|rerank|stability|twelvelabs|image|canvas|reel|sonic/.test(String(id)),
+    usable: ({ id }) => !BEDROCK_OWN_FORMAT.test(String(id)),
     forbidden:
       'AWS did not accept this key, or it may not list models. It needs bedrock:ListInferenceProfiles and bedrock:ListFoundationModels.',
   },

@@ -81,11 +81,19 @@ function copyForProgram(terminal: Terminal) {
 function openLinks(terminal: Terminal) {
   terminal.registerLinkProvider({
     provideLinks(y, found) {
-      const line = terminal.buffer.active.getLine(y - 1)?.translateToString(true) ?? ''
+      const line = terminal.buffer.active.getLine(y - 1)
+      if (!line) return found(undefined)
+      // The column of each character: a wide one fills two cells, and one cell can hold several.
+      const columns: number[] = []
+      for (let x = 0; x < line.length; x++) {
+        const cell = line.getCell(x)
+        if (cell?.getWidth()) columns.push(...Array(cell.getChars().length || 1).fill(x + 1))
+      }
+      columns.push(line.length + 1)
       found(
-        [...line.matchAll(/https?:\/\/[^\s"'<>]+/g)].map(({ 0: text, index }) => ({
+        [...line.translateToString(true).matchAll(/https?:\/\/[^\s"'<>]+/g)].map(({ 0: text, index }) => ({
           text,
-          range: { start: { x: index + 1, y }, end: { x: index + text.length, y } },
+          range: { start: { x: columns[index], y }, end: { x: columns[index + text.length] - 1, y } },
           activate: () => void window.open(text, '_blank', 'noopener,noreferrer'),
         })),
       )

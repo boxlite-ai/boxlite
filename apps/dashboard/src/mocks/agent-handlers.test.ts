@@ -66,6 +66,25 @@ it('records a sent message as the newest turn', async () => {
   expect((await agent.shown()).status).toBe('working')
 })
 
+it('offers models once an account is connected', async () => {
+  const models = async () => (await api.accounts()).find(({ provider }) => provider === 'grok')?.models
+  expect(await models()).toEqual({})
+  await api.connectKey('grok', 'sample')
+  expect((await models())?.opencode).toHaveLength(1)
+})
+
+it('opens an agent that has its own screen', async () => {
+  const { id } = await api.open('claude', 'key-1')
+  let start = await api.starting(id)
+  for (let read = 0; read < 5 && start.phase !== 'done'; read++) start = await api.starting(id)
+  expect(start).toMatchObject({ phase: 'done', agent: 'claude', agent_id: 'terminal' })
+  expect((await api.list()).find(({ agent_id }) => agent_id === 'terminal')).toMatchObject({
+    provider: 'claude',
+    box_id: start.box_id,
+    turn_id: null,
+  })
+})
+
 it('pages through a conversation', async () => {
   const agent = await find('codex')
   const read = api.items(...agent.ids)

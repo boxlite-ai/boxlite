@@ -15,6 +15,8 @@ export type MockAgent = {
 }
 
 const models = { opencode: ['openai/gpt-6.2', 'openai/gpt-6.2-mini'], codex: ['gpt-6.2-codex', 'gpt-6.2-mini'] }
+export const mockModels = (provider: string): AgentAccount['models'] =>
+  provider === 'openai' || provider === 'chatgpt' ? models : { opencode: [`${provider}/example-model`] }
 // Sample states only. The mock never asks for a sign-in and stores none.
 export const mockAccounts = (): AgentAccount[] => [
   {

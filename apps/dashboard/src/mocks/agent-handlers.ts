@@ -1,13 +1,15 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { http, HttpResponse, type HttpResponseResolver } from 'msw'
 import type { AgentItemPage, AgentState, StartInput } from '@/api/agents'
-import { mockAccounts, mockAgents, mockMessage, type MockAgent } from './agent-fixtures'
+import { mockAccounts, mockAgents, mockMessage, mockModels, type MockAgent } from './agent-fixtures'
 import { MOCK_BOXES } from './fixtures'
 
 const base = '*/v1/:organizationId/boxes/:boxId/agents'
 const missing = () => HttpResponse.json({ message: 'Not found' }, { status: 404 })
 const PHASES = ['box', 'install', 'repository', 'agent', 'done'] as const
 const START_BOX = 'mock-box-running'
+/** The ID of an agent that has its own screen, and no conversation. */
+const TERMINAL = 'terminal'
 
 type Body = { text?: string }
 type Call = { agent: MockAgent; body: Body; param: (name: string) => string; query: URLSearchParams }
@@ -66,6 +68,11 @@ export function createAgentHandlers() {
     }
   const begin = (agent: MockAgent, id: string, text = '') =>
     agent.turns.push({ id, status: 'running', items: [mockMessage(id, id, text)] })
+  const addStart = (input: StartInput, agentId: string) => {
+    const id = `start_mock${nextId++}`
+    starts.set(id, { ...input, agentId, reads: 0 })
+    return HttpResponse.json({ id }, { status: 201 })
+  }
   /** A message that joins the running turn begins a turn of its own in OpenCode, but not in Codex. */
   const join = (agent: MockAgent, id: string, text = '') => {
     const turn = agent.turns.at(-1)
@@ -102,6 +109,7 @@ export function createAgentHandlers() {
       forAccount((account) => {
         account.status = 'connected'
         account.connected_at = new Date().toISOString()
+        if (!account.models.opencode) account.models = mockModels(account.provider)
         return HttpResponse.json({ url: 'https://example.com/device', code: 'MOCK-CODE' })
       }),
     ),
@@ -118,10 +126,11 @@ export function createAgentHandlers() {
       }),
     ),
     http.post('*/v1/:organizationId/agent-starts', async ({ request }) => {
-      const input = (await request.json()) as StartInput
-      const id = `start_mock${nextId++}`
-      starts.set(id, { ...input, agentId: `ses_mock${nextId++}`, reads: 0 })
-      return HttpResponse.json({ id }, { status: 201 })
+      return addStart((await request.json()) as StartInput, `ses_mock${nextId++}`)
+    }),
+    http.post('*/v1/:organizationId/agent-starts/terminal', async ({ request }) => {
+      const { agent } = (await request.json()) as Pick<StartInput, 'agent'>
+      return addStart({ task: agent, agent, account: '', model: '' }, TERMINAL)
     }),
     // Each read moves the start one phase on, so the progress shows without a timer.
     http.get('*/v1/:organizationId/agent-starts/:startId', ({ params }) => {
@@ -131,7 +140,7 @@ export function createAgentHandlers() {
       const { agentId, agent: provider, account, repository, task } = start
       if (phase === 'done' && !agents.some((agent) => agent.id === agentId)) {
         const id = `msg_mock${nextId++}`
-        const title = task.split('\n')[0]
+        const title = agentId === TERMINAL ? null : task.split('\n')[0]
         const started: MockAgent = {
           id: agentId,
           boxId: START_BOX,
@@ -143,7 +152,7 @@ export function createAgentHandlers() {
           queue: [],
           requests: [],
         }
-        begin(started, id, task)
+        if (agentId !== TERMINAL) begin(started, id, task)
         agents.unshift(started)
       }
       return HttpResponse.json({

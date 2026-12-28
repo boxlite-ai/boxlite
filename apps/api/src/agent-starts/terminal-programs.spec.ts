@@ -11,6 +11,10 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { boxCommand, INSTALL_PROGRAM } from './terminal-programs'
 
+// macOS has it only in newer versions. CI and the Box always do.
+const itWithTimeout = spawnSync('timeout', ['1', 'true']).status === 0 ? it : it.skip
+jest.setTimeout(30_000)
+
 describe('the script that installs a terminal agent', () => {
   const PROGRAM = '#!/bin/sh\necho works\n'
   const right = createHash('sha256').update(PROGRAM).digest('hex')
@@ -26,6 +30,8 @@ describe('the script that installs a terminal agent', () => {
     // The Box is Linux, and this test may run elsewhere.
     mkdirSync(join(dir, 'bin'))
     writeFileSync(join(dir, 'bin', 'uname'), '#!/bin/sh\necho "$MACHINE"\n', { mode: 0o755 })
+    if (spawnSync('sha256sum', ['/dev/null']).status !== 0)
+      writeFileSync(join(dir, 'bin', 'sha256sum'), '#!/bin/sh\nexec shasum -a 256 "$@"\n', { mode: 0o755 })
   })
   afterEach(() => rmSync(dir, { recursive: true, force: true }))
 
@@ -57,7 +63,7 @@ describe('the script that installs a terminal agent', () => {
     expect(readFileSync(target, 'utf8')).toBe(PROGRAM)
   })
 
-  it('leaves nothing running that could spoil the next attempt when its time is up', async () => {
+  itWithTimeout('leaves nothing running that could spoil the next attempt when its time is up', async () => {
     const program = randomBytes(1_000_000)
     writeFileSync(join(dir, 'package', 'program'), program)
     spawnSync('tar', ['-czf', join(dir, 'build.tgz'), '-C', dir, 'package/program'])
@@ -85,12 +91,10 @@ describe('the script that installs a terminal agent', () => {
       const child = spawn(command, args, { env, stdio: 'ignore' })
       // The Runner ends only the process it started.
       const runner = setTimeout(() => child.kill('SIGKILL'), seconds * 1000 + 300)
-      return new Promise((ended) =>
-        child.on('exit', (code) => {
-          clearTimeout(runner)
-          ended(code)
-        }),
-      )
+      return new Promise((ended, failed) => {
+        child.on('error', failed)
+        child.on('exit', ended)
+      }).finally(() => clearTimeout(runner))
     }
     try {
       const first = await attempt(1)
@@ -104,7 +108,7 @@ describe('the script that installs a terminal agent', () => {
       slow.closeAllConnections()
       slow.close()
     }
-  }, 30_000)
+  })
 
   it.each([
     ['another file came', 'x86_64', wrong, right, 'wrong checksum'],
