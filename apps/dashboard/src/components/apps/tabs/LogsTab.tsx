@@ -242,10 +242,9 @@ function RuntimeLogs({
           <span className="text-muted-foreground">· {live ? 'Pause' : 'Resume'}</span>
         </ToolButton>
       }
-      wide={!error && !isLoading && visible.length > 0}
     >
       <div className="flex flex-wrap items-center gap-3 border-b border-border/60 pb-3">
-        <SearchField value={search} onChange={setSearch} placeholder="Search messages…" className="w-[220px]" />
+        <SearchField value={search} onChange={setSearch} placeholder="Search messages…" className="md:w-[220px]" />
         <FilterGroup>
           {(['all', 'warn', 'error'] as const).map((candidate) => (
             <FilterChip key={candidate} selected={level === candidate} onClick={() => setLevel(candidate)}>
@@ -267,7 +266,7 @@ function RuntimeLogs({
             </FilterChip>
           </FilterGroup>
         )}
-        <FilterGroup className="ml-auto">
+        <FilterGroup className="flex-wrap sm:ml-auto">
           {curatedList.map((name) => {
             const count = counts[name] ?? 0
             if (count === 0 && !sources.has(name)) return null
@@ -328,7 +327,7 @@ function RuntimeLogs({
                       type="button"
                       onClick={() => setSelected(selected === line.id ? null : line.id)}
                       className={cn(
-                        `grid ${ROW_GRID} w-full items-center px-2 py-[5px] text-left text-meta transition-colors hover:bg-card/60`,
+                        `grid ${ROW_GRID} w-full items-center px-2 py-[5px] text-left text-meta transition-colors hover:bg-card/60 max-sm:grid-cols-[76px_1fr]`,
                         selected === line.id && 'bg-card',
                         fresh.has(line.id) ? 'bg-brand/10 transition-none' : 'transition-colors duration-700',
                       )}
@@ -339,7 +338,7 @@ function RuntimeLogs({
                       <span className="truncate text-muted-foreground">{line.source}</span>
                       <span
                         className={cn(
-                          'truncate',
+                          'max-sm:col-span-full max-sm:[overflow-wrap:anywhere] sm:truncate',
                           line.level === 'error'
                             ? 'text-destructive'
                             : line.level === 'warn'

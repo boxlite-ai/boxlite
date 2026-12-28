@@ -177,7 +177,7 @@ export default function AgentAccounts() {
   const managed = accounts.data?.filter((account) => !account.name)
   return (
     <main className="mx-auto w-full max-w-3xl px-4 py-10">
-      <h1 className="font-display text-page font-semibold">Agent accounts</h1>
+      <h1 className="resource-title">Agent accounts</h1>
       <p className="mb-6 mt-1 text-body text-muted-foreground">
         Connect an account once and every agent you start can use it. Only you can see these.
       </p>

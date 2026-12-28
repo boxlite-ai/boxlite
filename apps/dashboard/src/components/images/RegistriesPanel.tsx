@@ -147,12 +147,15 @@ export const PROVIDERS: Provider[] = [
 // Match the credential API's bare DNS hostname rule for recovery links.
 const REGISTRY_HOSTNAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 
-const ROW_GRID =
-  'grid min-w-[680px] grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.2fr)_110px] items-center gap-6'
+const ROW_GRID = 'grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.2fr)_110px] items-center gap-6'
 
 /** The same Covers label is used for display and local filtering. */
 function registryCoverage(prefix?: string): string {
   return prefix ? `${prefix}*` : 'every repository'
+}
+
+function credentialScope({ registryHost, repositoryPrefix }: RegistryCredential) {
+  return repositoryPrefix ? `${registryHost}/${repositoryPrefix}*` : registryHost
 }
 
 const EMPTY_FORM = { registryHost: 'ghcr.io', repositoryPrefix: '', username: '', password: '' }
@@ -337,7 +340,7 @@ export function RegistriesPanel() {
           />
         ) : (
           <>
-            <div className={cn(ROW_GRID, 'resource-list-head', rows.length === 0 && 'hidden')}>
+            <div className={cn(ROW_GRID, 'resource-list-head record-head', rows.length === 0 && 'hidden')}>
               <span>Registry</span>
               <span>Covers</span>
               <span>Username</span>
@@ -346,21 +349,23 @@ export function RegistriesPanel() {
             </div>
 
             {rows.map((credential) => (
-              <div key={credential.id} className={cn(ROW_GRID, 'resource-list-row')}>
+              <div key={credential.id} className={cn(ROW_GRID, 'resource-list-row record-row')}>
                 <ResourceIdentity icon={<Server />}>
                   <span className="resource-name">{credential.registryHost}</span>
                 </ResourceIdentity>
-                <span className="truncate font-mono text-meta text-muted-foreground">
+                <span data-field="Covers" className="truncate font-mono text-meta text-muted-foreground">
                   {registryCoverage(credential.repositoryPrefix)}
                 </span>
-                <span className="truncate font-mono text-meta text-muted-foreground">{credential.username}</span>
-                <span className="truncate font-mono text-meta text-muted-foreground">
+                <span data-field="Username" className="truncate font-mono text-meta text-muted-foreground">
+                  {credential.username}
+                </span>
+                <span data-field="Added" className="truncate font-mono text-meta text-muted-foreground">
                   {timeAgo(credential.createdAt)}
                   {credential.createdBy && membersById.get(credential.createdBy)
                     ? ` by ${membersById.get(credential.createdBy)}`
                     : ''}
                 </span>
-                <div className="flex items-center justify-end gap-1">
+                <div className="record-actions flex items-center justify-end gap-1">
                   {canWrite && (
                     <AsciiButton
                       variant="quiet"
@@ -372,6 +377,7 @@ export function RegistriesPanel() {
                         setFormOpen(true)
                       }}
                       disabled={saving || updateRegistry.isPending || deleteRegistry.isPending}
+                      aria-label={`Update the credential for ${credentialScope(credential)}`}
                       title={`Update the credential for ${credential.registryHost}`}
                     >
                       Update
@@ -381,7 +387,7 @@ export function RegistriesPanel() {
                     <AsciiButton
                       variant="quiet-danger"
                       size="icon"
-                      aria-label={`Remove the credential for ${credential.registryHost}`}
+                      aria-label={`Remove the credential for ${credentialScope(credential)}`}
                       type="button"
                       onClick={() => setPendingDelete(credential)}
                       disabled={saving || deleteRegistry.isPending || updateRegistry.isPending}

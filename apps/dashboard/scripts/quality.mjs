@@ -8,6 +8,7 @@ import { chromium } from 'playwright-core'
 import { preview } from 'vite'
 import { auditDevice, fleetUrl } from './lighthouse.mjs'
 import { checkBillingPlans } from './tests/billing-plans.mjs'
+import { checkConsoleLayout } from './tests/console-layout.mjs'
 import { checkBoxOpening, checkBoxOverview, checkBoxSelection, checkInlineTerminal } from './tests/box-open.mjs'
 import { checkInspectorFocus } from './tests/box-focus.mjs'
 import { checkPanelRetry } from './tests/box-retry.mjs'
@@ -320,7 +321,7 @@ async function checkMobileRoutes(browser) {
       }
       if (route === 'billing?tab=wallet') {
         await page.getByRole('tab', { name: /Credit activity/ }).click()
-        await page.locator('[data-transaction-header]').first().waitFor()
+        await page.locator('[data-transaction-amount]').first().waitFor()
         await checkAccessibility(page, 'credit-activity').catch((error) => failures.push(error.message))
       }
     }
@@ -498,6 +499,7 @@ try {
     await checkSidebar(browser)
     await checkBoxOpening(browser, fleetUrl)
     await checkBillingPlans(browser, fleetUrl)
+    await checkConsoleLayout(browser, fleetUrl)
     await checkMobileRoutes(browser)
     await checkSettings(browser, fleetUrl)
     await checkInspectorFocus(browser, fleetUrl)

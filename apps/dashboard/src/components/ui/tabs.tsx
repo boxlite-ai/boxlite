@@ -36,7 +36,7 @@ const UNDERLINE_TRIGGER = [
   TRIGGER_BASE,
   // Reserve the indicator in every state and overlap the baseline without shifting content.
   'choice-trigger [--tab-icon-surface:hsl(var(--background))] relative -mb-px h-full shrink-0 gap-1.5 rounded-none border-b-2 border-transparent bg-transparent px-0 py-2 text-body focus-visible:z-20',
-  'text-muted-foreground hover:text-foreground',
+  'text-muted-foreground hover:text-foreground focus-visible:ring-inset',
   'data-[state=active]:border-foreground data-[state=active]:text-foreground',
 ].join(' ')
 

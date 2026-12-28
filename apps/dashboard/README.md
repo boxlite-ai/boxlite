@@ -2001,6 +2001,9 @@ Desktop mock comparisons: [list before](../../docs/contributing/investigations/a
 
 ## Tabs and selection feedback
 
+Press Tab at the start of the Console and activate **Skip to content** to move focus past the sidebar.
+The current tab, filters and URL stay in place. On narrow screens, Box navigation keeps all permitted labels visible and hides the icons.
+
 Content tabs use a persistent underline. Compact choices, such as theme and chart/list mode, use a selected surface. Hover previews interaction without replacing selected feedback. Navigation links preserve route semantics; in-page tabs retain tab/panel keyboard behavior. Icon effects respect reduced motion. Billing, Organization and Quickstart use the same choice rules.
 
 Desktop mock evidence: [previous tabs](../../docs/contributing/investigations/assets/console-tabs/topic02-tabs-before-light.png), [updated light tabs](../../docs/contributing/investigations/assets/console-tabs/topic02-tabs-light.png), and [updated dark tabs](../../docs/contributing/investigations/assets/console-tabs/topic02-tabs-dark.png). The comparison isolates this change against the sidebar parent; both versions already use Inter and Commit Mono. Billing tabs retain arrow-key navigation and their associated panels.
@@ -2030,6 +2033,19 @@ Open the inspector to see or copy the Box ID.
 Other resource rows start at 48px. API keys, Volumes and Domains group names with icons and use quiet row actions.
 The Members table gives owners separate columns for invitation sender and expiry.
 
+Checkpoints, Images, registries, Volumes, CI, Audit, API Keys and Wallet history adapt to the width available beside the sidebar.
+Applet deployments, users and variables follow the same layout.
+
+Below 980px, each record groups its identity, labeled fields and actions. Fields use two columns from 560px and a single column below that.
+
+Use `record-head` on a grid header or `record-table` on a native table with column headers.
+Place the identity first inside `record-row`. Label secondary cells with `data-field` and group commands in `record-actions`.
+
+Keep one copy of each control so keyboard focus survives resizing.
+
+API Keys names the selected key in both the revoke button and the confirmation.
+Choose **Cancel** to return to the filtered inventory without revoking the key.
+
 Name copying reuses the clipboard hook: success appears after the write completes, failure leaves the name uncopied, and the action does not navigate the row.
 
 Desktop mock evidence: [Boxes before](../../docs/contributing/investigations/assets/console-row-layout/rows-boxes-before.png), [after](../../docs/contributing/investigations/assets/console-row-layout/rows-boxes-after.png), [dark](../../docs/contributing/investigations/assets/console-row-layout/rows-boxes-dark.png); [Members before](../../docs/contributing/investigations/assets/console-row-layout/rows-members-before.png) and [after](../../docs/contributing/investigations/assets/console-row-layout/rows-members-after.png). Both revisions use the same built-in mock records; these screenshots isolate the row layout from the icon parent.
@@ -2047,7 +2063,6 @@ Images and Private registries offer Retry on an initial failure. A failed refres
 
 Keep transport details out of messages and disable local filters until data arrives.
 
-Resource tables retain a minimum readable width in narrow desktop containers.
 The Boxes table keeps the sticky header and records in one scrolling region so horizontal scrolling cannot misalign columns.
 The Members table stacks fields below 768px without replacing the focused row.
 
@@ -2065,9 +2080,13 @@ The source scan catches inline URLs and appended paths; it does not prove a dest
 
 ### Inspecting image versions
 
-Image details presents Tags, Versions, referencing Boxes, and pin history as single-line rows beneath a compact summary. The detail page offers View SDK example instead of duplicate Box creation controls. Curated images retain their short reference in SDK examples; organization images use their existing start reference.
+Image details groups tags, versions, referencing Boxes and pin history below the image name. Choose **View SDK example** to see the image reference.
+Curated images use their short reference and organization images use their start reference.
 
-Select a version digest to inspect and copy its complete digest, original pull reference, first-seen timestamp, and recorded upstream status. A missing upstream digest remains a past observation: only runners that cached the version can still start it; other runners need an available version pinned under a new alias. The Versions table scrolls horizontally in narrow containers, reserving space for the digest and upstream marker. Full provenance remains available in the dialog.
+Select a version digest to inspect and copy its complete digest, original pull reference, first-seen timestamp and recorded upstream status.
+
+A missing upstream digest describes the last check. Only runners that cached the version can still start it.
+Other runners need an available version pinned under a new alias.
 
 Pinning guidance belongs in the Pin a tag dialog. Pin/unpin permissions, OCI tag validation, API error feedback, and running Box behavior are unchanged. Referencing Boxes retain their detail links and status indicators. The page scrolls naturally instead of placing its tables in a second vertical scrolling region.
 
@@ -2075,13 +2094,17 @@ Pinning guidance belongs in the Pin a tag dialog. Pin/unpin permissions, OCI tag
 
 Checkpoint creation and Box restoration use the shared form dialog, field styles and footer actions. Source Box is a themed selector; eligibility filtering, fixed-source rechecks, permissions and organization-switch guards remain unchanged. Invalid names explain their accepted format without discarding the draft. Deletion requires the exact checkpoint name and retains the confirmation after a refusal.
 
-The inventory uses the shared single-line row layout with source links, explicit status markers and a disk-and-clock glyph. A failed source lookup leaves the source identifier visible; only a successful lookup can identify a deleted source. Empty filtered results offer Clear filter.
+Each checkpoint shows source links, explicit status markers and a disk-and-clock glyph. A failed source lookup leaves the source identifier visible; only a successful lookup can identify a deleted source. Empty filtered results offer Clear filter.
 
-Initial capability and inventory failures share one recovery region and Retry retries failed requests. Refresh failures retain cached inventory, including a previously empty result. Recovery buttons are disabled during their own requests. Capability-disabled feedback remains distinct from a request failure, and retains Retry capabilities if refreshing that cached result fails. The inventory scrolls locally below its minimum width so names and actions remain readable. Creating-state motion respects reduced motion; failed-status details remain available to keyboard users.
+If capabilities or inventory fail to load, use **Retry** to repeat the failed requests. Refresh failures retain cached inventory, including a previously empty result. Recovery buttons are disabled during their own requests.
+
+Capability-disabled feedback remains distinct from a request failure, and retains Retry capabilities if refreshing that cached result fails. Creating-state motion respects reduced motion; failed-status details remain available to keyboard users.
 
 ### CI runner capacity and recovery
 
-Runners use single-line resource rows, explicit status text and fixed 25-row pagination. Server-side search stays editable after a failed request. Initial failures show a retry state; refresh failures retain cached rows, including a successful empty inventory. Cached page counts remain available after a refresh failure, allowing navigation to another page. Paging stays locked during active requests; placeholder data does not provide a page count. Polling and socket invalidation remain active.
+Runners show their status and resource allocation in pages of 25 rows. Server-side search stays editable after a failed request. Initial failures show a retry state; refresh failures retain cached rows, including a successful empty inventory.
+
+Cached page counts remain available after a refresh failure, allowing navigation to another page. Paging stays locked during active requests; placeholder data does not provide a page count. Polling and socket invalidation remain active.
 
 Owners edit the concurrency limit in a centered modal. Numeric text stays editable until submission validates it; zero pauses new jobs, and “Use account limit” clears the draft to inherit the account allowance. Cancellation discards the draft. Saving locks dismissal and duplicate submission, while failures keep the draft available for correction. Focus returns to Edit limit when the modal closes.
 

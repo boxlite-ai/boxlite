@@ -114,7 +114,7 @@ function InlineEditor({
     if (e.key === 'Escape') onCancel()
   }
   return (
-    <div className={`grid ${ENV_GRID} items-center bg-card/60 px-4 py-2`}>
+    <div className={`record-row grid ${ENV_GRID} items-center bg-card/60 px-4 py-2`}>
       <span className="flex flex-col gap-1">
         <input
           autoFocus={!lockName && !initialName}
@@ -123,6 +123,7 @@ function InlineEditor({
           onChange={(e) => setName(e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, '_'))}
           onKeyDown={keys}
           placeholder="NAME"
+          aria-label="Variable name"
           className={cn(TEXT_INPUT, 'h-8 disabled:opacity-70')}
         />
         {nameError && <span className="text-meta text-destructive">{nameError}</span>}
@@ -133,9 +134,10 @@ function InlineEditor({
         onChange={(e) => setValue(e.target.value)}
         onKeyDown={keys}
         placeholder="value"
+        aria-label="Variable value"
         className={cn(TEXT_INPUT, 'col-span-2 h-8')}
       />
-      <span className="col-span-2 flex justify-end gap-1">
+      <span className="record-actions col-span-2 flex justify-end gap-1">
         <ToolButton onClick={onCancel}>Cancel</ToolButton>
         <ToolButton
           primary
@@ -469,7 +471,6 @@ export function VariablesTab({ app }: { app: AppDetail }) {
           </>
         ) : undefined
       }
-      wide={configured}
     >
       {!configured ? (
         <AgentEmptyState
@@ -489,7 +490,11 @@ export function VariablesTab({ app }: { app: AppDetail }) {
               {removed.length === 1 ? 'it' : 'them'} until {app.deploying?.id ?? 'the next deployment'} is live.
             </p>
           )}
-          <GridHeader grid={ENV_GRID} columns={['Name', 'Value', 'How it reaches the app', 'Used by', '']} />
+          <GridHeader
+            className="record-head"
+            grid={ENV_GRID}
+            columns={['Name', 'Value', 'How it reaches the app', 'Used by', '']}
+          />
           {adding && (
             <InlineEditor
               initialName={prefill}
@@ -523,7 +528,7 @@ export function VariablesTab({ app }: { app: AppDetail }) {
                   key={row.name}
                   grid={ENV_GRID}
                   onClick={!canWrite || row.secret ? undefined : () => setEditing(row.name)}
-                  className={cn(pending === `remove:${row.name}` && 'opacity-40')}
+                  className={cn('record-row', pending === `remove:${row.name}` && 'opacity-40')}
                 >
                   <span className="flex min-w-0 items-center gap-2">
                     <span className="truncate font-semibold text-foreground">{row.name}</span>
@@ -540,14 +545,23 @@ export function VariablesTab({ app }: { app: AppDetail }) {
                       </span>
                     )}
                   </span>
-                  <span className="truncate text-foreground" title={row.secret ? undefined : 'Click to edit'}>
+                  <span
+                    data-field="Value"
+                    className="truncate text-foreground"
+                    title={row.secret ? undefined : 'Click to edit'}
+                  >
                     {row.value}
                   </span>
-                  <span className={cn('truncate', row.missing ? 'text-destructive' : 'text-muted-foreground')}>
+                  <span
+                    data-field="Source"
+                    className={cn('truncate', row.missing ? 'text-destructive' : 'text-muted-foreground')}
+                  >
                     {row.kind}
                   </span>
-                  <span className="truncate text-muted-foreground">{row.usedBy}</span>
-                  <span onClick={(e) => e.stopPropagation()}>
+                  <span data-field="Used by" className="truncate text-muted-foreground">
+                    {row.usedBy}
+                  </span>
+                  <span className="record-actions" onClick={(e) => e.stopPropagation()}>
                     <HoverActions>
                       {!row.secret && (
                         <ToolButton requiresWrite onClick={() => setEditing(row.name)}>
@@ -556,7 +570,7 @@ export function VariablesTab({ app }: { app: AppDetail }) {
                       )}
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
-                          <MoreButton />
+                          <MoreButton aria-label={`Actions for ${row.name}`} />
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end" className="min-w-[10rem] font-sans">
                           <DropdownMenuItem
@@ -579,14 +593,16 @@ export function VariablesTab({ app }: { app: AppDetail }) {
       <div className="pt-10">
         <SectionTitle title="Set by BoxLite" />
       </div>
-      <GridHeader grid={ENV_GRID} columns={['Name', 'Value', 'Source', '', '']} />
+      <GridHeader className="record-head" grid={ENV_GRID} columns={['Name', 'Value', 'Source', '', '']} />
       {app.platformVariables.map((row) => (
-        <GridRow key={row.name} grid={ENV_GRID}>
+        <GridRow key={row.name} grid={ENV_GRID} className="record-row">
           <span className="truncate font-semibold text-foreground">{row.name}</span>
-          <span className="truncate text-muted-foreground" title={row.value}>
+          <span data-field="Value" className="truncate text-muted-foreground" title={row.value}>
             {row.value}
           </span>
-          <span className="truncate text-muted-foreground">{row.kind}</span>
+          <span data-field="Source" className="truncate text-muted-foreground">
+            {row.kind}
+          </span>
           <span />
           <span />
         </GridRow>

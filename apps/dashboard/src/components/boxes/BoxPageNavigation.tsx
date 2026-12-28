@@ -24,7 +24,13 @@ export function BoxPageNavigation({
   className?: string
 }) {
   return (
-    <TabsNav aria-label="Box pages" className={cn('max-w-full overflow-x-auto overflow-y-hidden', className)}>
+    <TabsNav
+      aria-label="Box pages"
+      className={cn(
+        'max-w-full overflow-x-auto overflow-y-hidden max-[460px]:justify-between max-[460px]:gap-2 max-[460px]:[&_.tab-icon]:hidden',
+        className,
+      )}
+    >
       {(
         [
           { page: 'overview', label: 'Overview', path: RoutePath.BOX_DETAILS, icon: 'overview' },

@@ -98,7 +98,7 @@ function UserActions({ app, user }: { app: AppDetail; user: AppEndUser }) {
   }
   const sessions = `${user.sessions} ${user.sessions === 1 ? 'session' : 'sessions'}`
   return (
-    <HoverActions>
+    <HoverActions className="record-actions">
       {user.blocked ? (
         <ToolButton
           requiresWrite
@@ -188,7 +188,6 @@ function Users({
           <GearButton onClick={onSettings} />
         </>
       }
-      wide={!error && !loading && shown.length > 0}
     >
       <div className="flex items-center gap-2 pb-3">
         <SearchField value={search} onChange={setSearch} placeholder="Filter users…" />
@@ -203,9 +202,13 @@ function Users({
         <EmptyNote title={users.length === 0 ? 'Nobody has signed in yet' : 'No user matches'} />
       ) : (
         <>
-          <GridHeader grid={USER_GRID} columns={['Email', 'Provider', 'First seen', 'Last seen', 'Sessions', '']} />
+          <GridHeader
+            className="record-head"
+            grid={USER_GRID}
+            columns={['Email', 'Provider', 'First seen', 'Last seen', 'Sessions', '']}
+          />
           {shown.map((user) => (
-            <GridRow key={user.id} grid={USER_GRID}>
+            <GridRow key={user.id} grid={USER_GRID} className="record-row">
               <span className="flex min-w-0 items-center gap-3">
                 <span
                   className={cn('truncate', user.blocked ? 'text-muted-foreground line-through' : 'text-foreground')}
@@ -215,13 +218,21 @@ function Users({
                 </span>
                 {user.blocked && <Tag tone="bad">Blocked</Tag>}
               </span>
-              <span className="inline-flex items-center gap-2 text-muted-foreground">
-                <ProviderLogo provider={user.provider} size={13} />
-                {user.provider}
+              <span data-field="Provider" className="text-muted-foreground">
+                <span className="inline-flex items-center gap-2">
+                  <ProviderLogo provider={user.provider} size={13} />
+                  {user.provider}
+                </span>
               </span>
-              <span className="text-muted-foreground">{user.firstSeen ? relTime(user.firstSeen) : '—'}</span>
-              <span className="text-muted-foreground">{user.lastSeen ? relTime(user.lastSeen) : '—'}</span>
-              <span className="tabular-nums text-muted-foreground">{user.sessions}</span>
+              <span data-field="First seen" className="text-muted-foreground">
+                {user.firstSeen ? relTime(user.firstSeen) : '—'}
+              </span>
+              <span data-field="Last seen" className="text-muted-foreground">
+                {user.lastSeen ? relTime(user.lastSeen) : '—'}
+              </span>
+              <span data-field="Sessions" className="tabular-nums text-muted-foreground">
+                {user.sessions}
+              </span>
               <UserActions app={app} user={user} />
             </GridRow>
           ))}

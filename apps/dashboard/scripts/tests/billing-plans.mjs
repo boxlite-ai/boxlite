@@ -50,8 +50,9 @@ export async function checkBillingPlans(browser, fleetUrl) {
       await region.getByRole('columnheader', { name: /Current plan/ }).elementHandle(),
     )
     await checkColumn('Starter')
+    await previous.click()
+    await checkColumn('Pay as you go')
     await page.setViewportSize({ width: 715, height: 710 })
-    await page.goto(new URL('billing?preview=subscription-cards&tab=plans', fleetUrl).href)
     await region.getByText('1–2 of 5', { exact: true }).waitFor()
     await checkColumn('Pay as you go')
     await checkColumn('Starter')

@@ -57,6 +57,7 @@ import { OverviewTab } from './tabs/OverviewTab'
 import { VariablesTab } from './tabs/VariablesTab'
 import { VolumesTab } from './tabs/VolumesTab'
 import { queryKeys } from '@/hooks/queries/queryKeys'
+import { usePageTitle } from '@/hooks/usePageTitle'
 import { useQueryClient } from '@tanstack/react-query'
 
 const TABS: { id: AppTab; label: string; icon: LucideIcon }[] = [
@@ -108,6 +109,7 @@ function AppDetails() {
   const section = sectionParam === 'database' ? 'connection' : sectionParam
 
   const { data: app, isLoading, isError, error, refetch, isFetching } = useAppQuery(appId)
+  usePageTitle(app?.name ?? 'Applet')
   useRefreshOnDeployDone(app)
   const mutation = useAppMutation()
   const restoreApp = useRestoreApp()
