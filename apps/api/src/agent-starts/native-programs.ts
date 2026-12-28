@@ -82,11 +82,17 @@ ln -sfn "$dir/sessions" "$XDG_DATA_HOME/muse/sessions"`,
 // Its interactive --continue skips sessions created in print mode.
 function firstTurn(agent: Launch['agent'], key?: string) {
   if (key && agent === 'muse') return '"$@" exec --prompt-file "$dir/started" || exec "$@"'
-  // A one-word prompt such as "login" must not select a CLI subcommand.
+  // One word must not select a subcommand. Claude looks for one even after `--`, and a leading space hides it.
   const prompt = agent === 'gemini' ? '--prompt-interactive ' : agent === 'pi' ? '' : '-- '
   return `task=$(cat "$dir/started")
-  case "$task" in [-@/!]*) task=" $task" ;; esac
+  case "$task" in [-@/!]*) task=" $task" ;; *[[:space:]]*) ;; *) task=" $task" ;; esac
   exec "$@" ${prompt}"$task"`
+}
+
+/** Where a program keeps the conversation that it can resume. */
+const SAVED = {
+  claude: '"${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/*.jsonl',
+  muse: '"${XDG_DATA_HOME:-$HOME/.local/share}"/muse/sessions/*/*/*/*/session.jsonl',
 }
 
 // tmux runs a fixed argv. Task text is data, never shell syntax or terminal keystrokes.
@@ -108,10 +114,10 @@ function run({ agent, key }: Launch) {
       'set -- "$@" --no-approve --no-context-files --session-dir "$dir/sessions" --provider boxlite --model "$(cat "$dir/model")"',
     )
   if (agent === 'gemini') lines.push('"$@" login --status >/dev/null 2>&1 || "$@" login --no-browser')
-  // Leaving Claude's setup screens ends it before it saves a conversation to continue.
-  if (agent === 'claude')
+  // Leaving the setup screens ends these before they save a conversation to resume.
+  if (agent === 'claude' || agent === 'muse')
     lines.push(
-      'if [ -f "$dir/started" ] && ! ls "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/*.jsonl >/dev/null 2>&1; then',
+      `if [ -f "$dir/started" ] && ! ls ${SAVED[agent]} >/dev/null 2>&1; then`,
       '  mv "$dir/started" "$dir/task"',
       'fi',
     )
