@@ -64,14 +64,61 @@ function followVisibleViewport(region: HTMLElement) {
   }
 }
 
+/** Lets a program put text on the clipboard. It still cannot read what is there. */
+function copyForProgram(terminal: Terminal) {
+  terminal.parser.registerOscHandler(52, (data) => {
+    try {
+      const bytes = Uint8Array.from(atob(data.slice(data.indexOf(';') + 1)), (char) => char.charCodeAt(0))
+      void navigator.clipboard.writeText(new TextDecoder().decode(bytes)).catch(() => {})
+    } catch {
+      // A request to read the clipboard is no Base64 and gets no answer.
+    }
+    return true
+  })
+}
+
+/** Makes an address clickable when it fits on one line. */
+function openLinks(terminal: Terminal) {
+  terminal.registerLinkProvider({
+    provideLinks(y, found) {
+      const line = terminal.buffer.active.getLine(y - 1)
+      if (!line) return found(undefined)
+      // The column of each character: a wide one fills two cells, and one cell can hold several.
+      const columns: number[] = []
+      for (let x = 0; x < line.length; x++) {
+        const cell = line.getCell(x)
+        if (cell?.getWidth()) columns.push(...Array(cell.getChars().length || 1).fill(x + 1))
+      }
+      columns.push(line.length + 1)
+      found(
+        [...line.translateToString(true).matchAll(/https?:\/\/[^\s"'<>]+/g)].map(({ 0: text, index }) => ({
+          text,
+          range: { start: { x: columns[index], y }, end: { x: columns[index + text.length] - 1, y } },
+          activate: () => void window.open(text, '_blank', 'noopener,noreferrer'),
+        })),
+      )
+    },
+  })
+}
+
 /**
  * An interactive shell in the box: a TTY execution over the `/v1` attach
  * WebSocket (stdin as binary frames; stdout as `[channel][bytes]`; resize as
  * a JSON text frame). Unmounting ends the shell; closing the page leaves it
  * to the runner, which ends it once it has had no client for 5 minutes.
- * Connecting again starts a fresh shell.
+ * Connecting again starts a fresh shell. `command` runs in place of the shell.
  */
-export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxName?: string; className?: string }) {
+export function BoxTerminal({
+  boxId,
+  boxName,
+  className,
+  command,
+}: {
+  boxId: string
+  boxName?: string
+  className?: string
+  command?: string
+}) {
   const api = useApi()
   const { selectedOrganization } = useSelectedOrganization()
   const organizationId = selectedOrganization?.id
@@ -113,6 +160,10 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
     const fit = new FitAddon()
     terminal.loadAddon(fit)
     terminal.open(container)
+    if (command) {
+      copyForProgram(terminal)
+      openLinks(terminal)
+    }
     setStatus('connecting')
 
     let sentSize = ''
@@ -181,7 +232,7 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
 
     void (async () => {
       try {
-        execId = await api.startTerminalExec(organizationId, boxId)
+        execId = await api.startTerminalExec(organizationId, boxId, command)
         // A late start still owns a shell, even after timeout or unmount.
         if (stopped) return releaseShell()
         const url = await api.terminalAttachUrl(organizationId, boxId, execId)
@@ -245,7 +296,7 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
       terminalRef.current = null
       refitRef.current = null
     }
-  }, [api, boxId, organizationId, attempt])
+  }, [api, boxId, organizationId, command, attempt])
 
   // Keep xterm in place: only its viewport changes. Covered app controls must not receive focus.
   useEffect(() => {
@@ -315,11 +366,11 @@ export function BoxTerminal({ boxId, boxName, className }: { boxId: string; boxN
               variant="outline"
               size="sm"
               className="[@media(pointer:coarse)]:min-h-11"
-              title="Start a fresh shell session"
+              title={command ? undefined : 'Start a fresh shell session'}
               onClick={() => setAttempt((n) => n + 1)}
             >
               <RefreshCw className="size-4" />
-              Reconnect
+              {command && status === 'exited' ? 'Open again' : 'Reconnect'}
             </Button>
           )}
         </div>

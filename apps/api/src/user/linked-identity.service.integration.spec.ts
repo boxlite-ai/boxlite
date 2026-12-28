@@ -492,8 +492,8 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
       await member(shared.organizationId, SOCIAL, OrganizationMemberRole.MEMBER, false)
       await member(shared.organizationId, PRIMARY, OrganizationMemberRole.OWNER, true)
       await accounts.completeSignIn(own, { code: 'code', state: await accounts.startSignIn(own) })
-      await accounts.connectKey(shared, 'sk-social')
-      await accounts.connectKey({ ...shared, userId: PRIMARY }, 'sk-primary')
+      await accounts.connectKey(shared, 'openai', 'sk-social')
+      await accounts.connectKey({ ...shared, userId: PRIMARY }, 'openai', 'sk-primary')
       await keyFor('box-own', own, 'chatgpt')
       await keyFor('box-shared', shared, 'openai')
       await keyFor('box-primary', { ...shared, userId: PRIMARY }, 'openai')
@@ -541,7 +541,7 @@ describeIfDatabase('LinkedIdentityService.adopt (integration, real Postgres)', (
     it('does not save an account that the folded person connects meanwhile', async () => {
       let attempt: Promise<string> | undefined
       const connect = async () => {
-        attempt = accounts.connectKey(own, 'sk-late').then(
+        attempt = accounts.connectKey(own, 'openai', 'sk-late').then(
           () => 'saved',
           (error) => error.message,
         )

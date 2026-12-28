@@ -1,12 +1,13 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import type { AgentAccount } from '@/api/agents'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Check, Copy } from '@/components/ui/icon'
 import { Input } from '@/components/ui/input'
 import { agentKeys, useAgentAccounts, useAgentsApi } from '@/hooks/useAgents'
-import { problem, provider } from './catalog'
+import { type KeyForm, problem, provider } from './catalog'
 
 function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
   const { api, org } = useAgentsApi()
@@ -22,7 +23,7 @@ function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
     refetchOnWindowFocus: false,
   })
   const accounts = useAgentAccounts(device.isSuccess ? 1500 : undefined)
-  const done = accounts.data?.find((account) => account.provider === id)?.status === 'connected'
+  const done = accounts.data?.items.find((account) => !account.id && account.provider === id)?.status === 'connected'
   const finish = useRef(connected)
   finish.current = connected
   useEffect(() => {
@@ -90,35 +91,204 @@ function DeviceCode({ id, connected }: { id: string; connected: () => void }) {
   )
 }
 
-function KeyForm({ id, keys, connected }: { id: string; keys: string; connected: () => void }) {
+type Named = { account?: AgentAccount; canManage: boolean }
+const selectClass = 'h-9 rounded-control border border-border bg-background px-2 text-body focus-visible:outline-ring'
+
+/** Changing provider mounts a fresh form, so a key cannot be sent to a different provider by accident. */
+export function NamedKeyDialog({
+  providers,
+  account,
+  canManage,
+  close,
+}: Named & { providers: string[]; close: () => void }) {
+  const [id, setId] = useState(account?.provider ?? providers[0])
+  const form = provider(id).key
+  return (
+    <Dialog open onOpenChange={(open) => !open && close()}>
+      <DialogContent className="max-h-[calc(100dvh-2rem)] scroll-py-4 overflow-y-auto sm:max-w-md">
+        <DialogTitle>{account ? 'Replace ' + account.label : 'Add named key'}</DialogTitle>
+        <DialogDescription>
+          {account
+            ? 'Use the same provider settings. Agents using this key will use its replacement.'
+            : 'Choose this key by name when starting an agent. Teammates with Box access can spend on it.'}
+        </DialogDescription>
+        {!account && (
+          <label className="grid gap-1.5 text-body">
+            Provider
+            <select className={selectClass} value={id} onChange={(event) => setId(event.target.value)}>
+              {providers.map((item) => (
+                <option key={item} value={item}>
+                  {provider(item).name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {form && <KeyFields key={id} id={id} form={form} named={{ account, canManage }} connected={close} />}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function KeyFields({
+  id,
+  form,
+  connected,
+  named,
+}: {
+  id: string
+  form: KeyForm
+  connected: () => void
+  named?: Named
+}) {
   const { api, org } = useAgentsApi()
   const cache = useQueryClient()
+  const { page, label = 'API key', fields = [] } = form
   const [key, setKey] = useState('')
+  const [name, setName] = useState(named?.account?.label ?? '')
+  const canShare = named?.canManage && id !== 'opencode-go'
+  const [shared, setShared] = useState(named?.account?.scope === 'organization')
+  const [preferred, setPreferred] = useState(named?.account?.is_default ?? false)
+  const [allowed, setAllowed] = useState(named?.account?.allowed_models?.join(', ') ?? '')
+  const allowedModels = allowed
+    .split(',')
+    .map((model) => model.trim())
+    .filter(Boolean)
+  const [entered, setEntered] = useState<Record<string, string>>({})
+  const filled = Object.entries(entered).flatMap(([name, value]) => (value.trim() ? [[name, value.trim()]] : []))
+  const values = fields.length ? Object.fromEntries(filled) : undefined
   const save = useMutation({
-    mutationFn: () => api.connectKey(id, key.trim()),
+    mutationFn: () =>
+      named
+        ? api.addKey({
+            id: named.account?.id,
+            provider: id,
+            label: name.trim(),
+            scope: shared ? 'organization' : 'personal',
+            key: key.trim(),
+            fields: values,
+            is_default: preferred,
+            allowed_models: allowedModels.length ? allowedModels : undefined,
+          })
+        : api.connectKey(id, key.trim(), values),
     onSuccess: async () => {
       await cache.invalidateQueries({ queryKey: agentKeys.accounts(org) })
       connected()
     },
   })
+  const complete =
+    !!key.trim() &&
+    (!shared || canShare) &&
+    (!named || !!name.trim()) &&
+    (!allowed.trim() || !!allowedModels.length) &&
+    fields.every(({ name, optional }) => optional || entered[name]?.trim())
+  const problemId = save.isError ? 'agent-key-problem' : undefined
   return (
     <form
       className="grid gap-4 text-body"
+      onChange={() => save.isError && save.reset()}
       onSubmit={(event) => {
         event.preventDefault()
-        if (key.trim() && !save.isPending) save.mutate()
+        if (complete && !save.isPending) save.mutate()
       }}
     >
+      {named && (
+        <>
+          <label className="grid gap-1.5">
+            Key name
+            <Input
+              required
+              maxLength={80}
+              readOnly={!!named.account}
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              placeholder="Builds"
+            />
+          </label>
+          {canShare && (
+            <label className="flex min-h-6 items-center gap-2">
+              <input
+                type="checkbox"
+                checked={shared}
+                disabled={!!named.account}
+                onChange={(event) => setShared(event.target.checked)}
+              />
+              Share with the organization
+            </label>
+          )}
+          {id === 'opencode-go' && <p className="text-meta text-muted-foreground">OpenCode Go keys are personal.</p>}
+          <label className="flex min-h-6 items-center gap-2">
+            <input type="checkbox" checked={preferred} onChange={(event) => setPreferred(event.target.checked)} />
+            {shared ? 'Set as organization default' : 'Set as my default'}
+          </label>
+          <label className="grid gap-1.5">
+            Allowed models (optional)
+            <Input
+              readOnly={!!named.account}
+              value={allowed}
+              onChange={(event) => setAllowed(event.target.value)}
+              aria-describedby="allowed-help"
+            />
+            <span id="allowed-help" className="text-meta text-muted-foreground">
+              Separate provider model IDs with commas. Leave blank for all models.
+            </span>
+          </label>
+        </>
+      )}
+      {id === 'openai-compatible' && (
+        <label className="grid gap-1.5">
+          API format
+          <select
+            className={selectClass}
+            value={entered.format ?? ''}
+            onChange={(event) => setEntered({ ...entered, format: event.target.value })}
+          >
+            <option value="">Chat Completions</option>
+            <option value="responses">Responses</option>
+          </select>
+        </label>
+      )}
+      {fields.map(({ name, label, placeholder, note, optional }) => (
+        <div key={name} className="grid gap-1.5">
+          <label htmlFor={'agent-key-' + name}>
+            {label}
+            {optional && <span className="text-muted-foreground"> (optional)</span>}
+          </label>
+          <Input
+            id={'agent-key-' + name}
+            autoComplete="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            // Password managers would offer a saved user name here.
+            data-1p-ignore
+            data-bwignore
+            data-lpignore="true"
+            value={entered[name] ?? ''}
+            placeholder={placeholder}
+            aria-required={!optional}
+            aria-describedby={[note && `agent-key-${name}-note`, problemId].filter(Boolean).join(' ') || undefined}
+            onChange={(event) => {
+              setEntered({ ...entered, [name]: event.target.value })
+            }}
+          />
+          {note && (
+            <p id={`agent-key-${name}-note`} className="text-meta text-muted-foreground">
+              {note}
+            </p>
+          )}
+        </div>
+      ))}
       <label className="grid gap-1.5">
-        API key
+        {label}
         <Input
           type="password"
           autoComplete="off"
           value={key}
-          aria-invalid={save.isError}
-          aria-describedby={save.isError ? 'agent-key-problem' : undefined}
+          aria-required
+          // With more fields, any of them can be the wrong one.
+          aria-invalid={save.isError && !fields.length}
+          aria-describedby={problemId}
           onChange={(event) => {
-            save.reset()
             setKey(event.target.value)
           }}
         />
@@ -129,14 +299,16 @@ function KeyForm({ id, keys, connected }: { id: string; keys: string; connected:
         </p>
       )}
       <div className="flex flex-wrap items-center gap-3">
-        <Button type="submit" disabled={!key.trim() || save.isPending}>
-          {save.isPending ? 'Checking…' : 'Connect'}
+        <Button type="submit" disabled={!complete || save.isPending}>
+          {save.isPending ? 'Checking…' : named?.account ? 'Replace' : 'Connect'}
         </Button>
-        <Button asChild variant="quiet">
-          <a href={keys} target="_blank" rel="noreferrer">
-            Get a key
-          </a>
-        </Button>
+        {page && (
+          <Button asChild variant="quiet">
+            <a href={page} target="_blank" rel="noreferrer">
+              Get a key
+            </a>
+          </Button>
+        )}
       </div>
     </form>
   )
@@ -157,7 +329,7 @@ export function ConnectAccountDialog({
   // Keeps the name in the dialog while it fades out.
   const last = useRef(account)
   if (account) last.current = account
-  const { name, Mark, keys } = provider(last.current ?? '')
+  const { name, Mark, key } = provider(last.current ?? '')
   const finish = useRef(() => {})
   finish.current = () => {
     setDone(false)
@@ -171,14 +343,14 @@ export function ConnectAccountDialog({
   }, [done])
   return (
     <Dialog open={!!account} onOpenChange={(open) => !open && !done && close()}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="overflow-y-auto sm:max-w-md">
         <DialogTitle className="flex items-center gap-2">
-          <Mark className="size-5" />
+          <Mark aria-hidden className="size-5" />
           Connect your {name}
         </DialogTitle>
         <DialogDescription>
           You do this once, for every agent you start.
-          {keys && ' Teammates cannot see the key, but their messages to your agents spend on it.'}
+          {key && ' Teammates cannot see the key, but their messages to your agents spend on it.'}
         </DialogDescription>
         {done ? (
           <p role="status" className="flex items-center gap-2 py-6 text-body text-success-foreground">
@@ -187,8 +359,8 @@ export function ConnectAccountDialog({
           </p>
         ) : (
           account &&
-          (keys ? (
-            <KeyForm id={account} keys={keys} connected={() => setDone(true)} />
+          (key ? (
+            <KeyFields key={account} id={account} form={key} connected={() => setDone(true)} />
           ) : (
             <DeviceCode id={account} connected={() => setDone(true)} />
           ))

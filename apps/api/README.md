@@ -356,15 +356,15 @@ credential-policy enforcement or deployed infrastructure behavior.
 
 ## Agent accounts
 
-A person connects their own ChatGPT subscription or OpenAI API key once, for the agents they start.
+A person connects ChatGPT or an API key, or selects a [named key](#named-keys-and-recovery) shared by an organization owner.
 The routes exist while `AGENTS_CONSOLE_ENABLED=true`.
 
 | Route under `/v1/{organizationId}` | Result |
 | --- | --- |
-| `GET /agent-accounts` | The caller's accounts, their state and the models each agent can run |
+| `GET /agent-accounts` | Available accounts and models by agent. Dashboard sessions also get named keys, `shared` and `can_manage` |
 | `POST /agent-accounts/chatgpt/connect` | `{url}`, where the person signs in |
 | `POST /agent-accounts/chatgpt/complete` | Takes `code`, `state` and `client_id` from the caller's own browser |
-| `POST /agent-accounts/openai/connect` | Takes `{key}`, tries it, then saves it |
+| `POST /agent-accounts/{provider}/connect`                                   | Takes `{key}`, and `fields` where [the provider needs them](#keys-for-other-providers). Tries the key, then saves it. For every provider but `chatgpt` |
 | `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | Test, and remove. `{revoked: false}` means OpenAI did not confirm the end of the session |
 
 Connecting and removing need a person who is signed in to the Dashboard: an API key gets `403`.
@@ -375,15 +375,136 @@ No response or log contains a credential. For example, Ana's list shows `"status
 | `AGENT_ACCOUNT_ENCRYPTION_KEYS` | Comma-separated keys, each the base64 of 32 random bytes. The first encrypts, and all of them decrypt. Without one no account is available |
 | `OPENAI_SIGN_IN_REDIRECT_URI` | This API's `/api/agent-accounts/chatgpt/callback`. Without it only API keys are available |
 | `OPENAI_SIGN_IN_CLIENT_ID` | The client ID OpenAI approved. Needed unless the redirect address is `http://127.0.0.1` with a port, such as `:3000` |
-| `OPENAI_API_URL` | Where API keys are used, by default `https://api.openai.com/v1`. A ChatGPT token always goes to OpenAI |
+| `AGENT_ACCOUNT_TYPES` | Comma-separated types to offer besides `chatgpt` and `openai`, such as `openrouter,grok`. The rest show "Not available yet" |
+| `AGENT_ACCOUNT_PAIRS` | Extra [agent and provider combinations](#agent-rollout), disabled by default |
+| `OPENAI_API_URL` | Where OpenAI keys are used, by default `https://api.openai.com/v1`. A ChatGPT token always goes to OpenAI |
 
 - **ChatGPT plan:** it works only while the person is the organization's only member. Members share Boxes, and [OpenAI's terms](https://openai.com/policies/sign-in-with-chatgpt-terms/), section 3.1, forbid answering one person's requests with another's plan.
 - **When someone joins:** the next use of the plan gets `409`, and the list shows `unavailable` with a `message`. The account stays, can be removed, and works again once the others have left. API keys are not affected.
 
-How an account is kept:
+### Keys for other providers
+
+[`KEY_PROVIDERS`](src/agent-accounts/key-providers.ts) has one entry per provider, which accounts, relay and agent settings read.
+A new provider is one entry there, one value in the database's check and one line in the Dashboard's catalog.
+
+| Type | Formats | How a key is proven |
+| --- | --- | --- |
+| `openrouter` | Chat, Responses | `GET /key`, because the list of models is public |
+| `ollama` | Chat, Responses, Messages | An empty Chat request, for the same reason |
+| `anthropic` | Messages | The list of models |
+| `opencode-go` | Chat, Responses, Messages | `GET /v1/usage`; `403` means no subscription |
+| `grok` | Responses, Chat | `GET /api-key`; `400` means a wrong key |
+| `muse` | Responses, Chat | The list of models |
+| `aster` | Chat | An empty Chat request |
+| `foundry`              | Responses, Messages       | The list of base models                               |
+| `bedrock`              | Responses, Chat, Messages | The lists of inference profiles and foundation models |
+| `openai-compatible`    | Chat or Responses           | An empty request in the selected format               |
+| `anthropic-compatible` | Messages                  | An empty Messages request                             |
+
+An empty request costs nothing: the provider refuses it for its content, but only after it accepted the key.
+
+For example, Ana saves an OpenRouter key and picks `openai/gpt-6.3-astra`. OpenCode in her Box then runs
+`openrouter/openai/gpt-6.3-astra`, and the relay adds her key to each request.
+
+The following providers accept `fields` besides the key.
+
+| Type                                        | Fields                                                                                             |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `foundry`                                   | `resource`, and the deployments in `deployments` or `claude`, because Azure does not list them     |
+| `bedrock`                                   | `region`, and `accessKeyId` when the key is a secret access key. The relay then signs each request |
+| `openai-compatible`, `anthropic-compatible` | `address`, and `models` when the server does not list them                                         |
+| `ollama` | Optional public HTTPS `address` ending in `/v1`, and comma-separated `models`. Omit both for Ollama Cloud |
+
+For `openai-compatible`, set `format` to `responses` for a Responses server. Omitting it selects Chat Completions.
+
+Their addresses go through [`sendToProvider`](src/agent-accounts/provider-request.ts), for the key check, the list and the relay alike:
+
+1. Only HTTPS is allowed.
+2. The name is resolved once, and refused if any result is not public.
+3. The connection goes to that result, so a later DNS change has no effect.
+4. A redirect is an error.
+
+For example, `https://models.example.com/v1` that resolves to `169.254.169.254` answers `400`, and nothing is sent.
+
+- **Turn a type on** in `AGENT_ACCOUNT_TYPES` once an agent has done several turns with a real key.
+- **Turning one off** keeps the saved accounts, but nothing can use them until it is on again.
+- **Bedrock models:** AWS offers some, such as Nova and Llama, only in its own formats. The relay does not carry those, so [`BEDROCK_OWN_FORMAT`](src/agent-accounts/key-providers.ts) hides them.
+- **Bedrock keys that expire:** AWS answers `403` both to those and to missing permissions, so the account stays connected and the agent shows AWS's message.
+- **Rolling back:** an earlier API cannot decrypt these accounts, so it never sends their keys anywhere. Agents that use them get no replies until the next update.
+
+### Agent rollout
+
+Enable the account type and pair only after verifying them in your deployment.
+For example, `AGENT_ACCOUNT_TYPES=foundry,bedrock` and `AGENT_ACCOUNT_PAIRS=codex:foundry,claude:bedrock`
+allow two more combinations. The picker and launch service both use [the model map](src/agent-accounts/key-providers.ts).
+
+| Program | Existing routes | Additional pairs to verify, written as `agent:provider` |
+| --- | --- | --- |
+| Codex | ChatGPT, OpenAI | `codex:foundry` for OpenAI deployments, `codex:openai-compatible` with Responses, `codex:ollama` |
+| Claude Code | Personal sign-in with type `claude` | `claude:anthropic`, `claude:anthropic-compatible`, `claude:bedrock`, `claude:foundry`, `claude:ollama`. Messages models only |
+| OpenCode | Enabled key providers, ChatGPT | `opencode:openai-compatible` with Responses, `opencode:ollama` for custom servers or models |
+| Pi | None | `pi:opencode-go`, `pi:aster`, `pi:openrouter`, `pi:openai-compatible` with Responses, `pi:ollama` |
+| Muse Code | None | `muse:muse` for an API key, or type `muse-plan` for sign-in |
+| Gemini through Antigravity | None | Type `google` for sign-in. Verify personal and Google Cloud accounts separately |
+
+For each pair, install the program in a fresh Box, choose a real model and have it edit a file.
+Reopen the session, ask a follow-up about the edit, and verify the payer in the provider's usage history.
+Repeat for each supported CPU architecture and sign-in mode.
+
+[Grok Build keys](https://docs.grok.com/build/agents-window/security/api-keys) require a separate SDK integration.
+Grok Build remains unavailable. The `grok` account serves inference through OpenCode.
+
+### Named keys and recovery
+
+In **Agent accounts**, save a personal key or, as an owner, an organization key. A selection overrides the
+personal default, which takes precedence over the organization default. Check the payer before starting.
+
+Members with Box access can spend through a running agent, including on a personal key. Keep personal
+sign-ins in single-member organizations. OpenCode Go keys work in teams only as personal keys.
+
+| Dashboard route under `/v1/{organizationId}` | Use |
+| --- | --- |
+| `POST /agent-keys` | Send `label`, `scope` (`personal` or `organization`), `provider`, `key`, optional `fields`, `is_default` and `allowed_models` (provider IDs). Returns `id`. Include the ID to reconnect the same account |
+| `POST /agent-keys/{id}/test` | Refresh the provider's model list |
+| `DELETE /agent-keys/{id}` | End every Box grant containing this key. To change the endpoint or model policy, remove the key and create a new one |
+| `GET /agent-keys/boxes/{boxId}` | Read the current payer, switch status and reported request limits for a Box you started |
+
+Pass the named key's `credential_id` to [agent starts](#agent-starts). Switching is off unless you
+include `fallback_ids`, an ordered list of up to four additional API key IDs.
+
+For each named key, look up `<agent>/<model>` in `fallback_ids_by_model` using the full model name,
+such as `opencode/foundry/my-deployment`. The list shows key IDs and keeps endpoint addresses private.
+
+- Each key must authorize the same agent, provider, model, format and endpoint.
+- A missing entry means no fallback. Sign-ins and OpenCode Go subscriptions cannot participate.
+
+The relay checks the Box, membership, permissions, model and grant after receiving the request and
+again before each retry. Revoking access stops subsequent authorizations. A request already dispatched
+may finish and incur a charge.
+
+A complete JSON `402` or `429` refusal with `error.code` equal to
+`insufficient_quota`, `quota_exhausted` or `credits_exhausted` can advance one step.
+Simultaneous refusals on A each retry their own inference on B after rechecking access.
+Throttles, network errors and partial streams never trigger a switch.
+
+```text
+Request 1   A refuses → advance A to B → authorize B → retry request 1
+Request 2   A refuses → A changed     → authorize B → retry request 2
+Late reply  A accepts earlier request → keep the newer refusal and its reset
+Revocation  remove B  → grant deleted → deny further requests
+```
+
+After a partial reply, check the files and continue in the same conversation. If the last key runs out,
+wait for the reported reset when available, then send a follow-up. A rejected key needs reconnection.
+
+Before rollback, stop new starts, drain Boxes using named keys and verify `agent_key_grant` is empty.
+Keep `agent_key` and the encryption keys for re-upgrade.
+Before rolling back sign-in support, follow the [personal Box procedure](#agents-with-their-own-sign-in).
+
+### How an account is kept
 
 - **Sign-in:** a sign-in works once, for 15 minutes, and only for the person who started it.
-- **Storage:** each credential is encrypted for one person, organization and provider, so a copied row does not open.
+- Personal accounts retain the organization, user and provider encryption binding. Saves, renewals and key rotation add the personal scope and row ID inside the encrypted JSON. Named keys authenticate scope, owner, provider and row ID separately.
 - **Renewal:** `credential()` locks the row, because each refresh token works once. If OpenAI's answer is lost, the account becomes `expired`.
 - **Refusal:** after a `401` the token is renewed once. If the new one is refused too, the account becomes `expired`. A `403` is a policy or region limit, so the account stays.
 - **Leaving:** a person who leaves the organization loses the account in the same transaction. A sign-in that was still running is not saved.
@@ -394,7 +515,7 @@ To replace the encryption key without asking anyone to connect again:
 
 1. Set `AGENT_ACCOUNT_ENCRYPTION_KEYS=OLD,NEW` and deploy, so every API instance can read both.
 2. Set it to `NEW,OLD` and deploy. An hourly job then encrypts the stored accounts with `NEW`.
-3. Wait for its log line `Sealed … accounts with the first key`, then for an hour without one. If the line keeps saying `no key opens 2`, those two accounts were lost earlier and do not hold you up.
+3. Check both rotation jobs for `Sealed … accounts` and `Sealed … named agent keys`. Wait for a full cycle without another rewrite. Resolve any unreadable credentials before dropping a key.
 4. Set it to `NEW` and deploy. An account whose key is gone has to be connected again.
 
 To try it with a local model, set `OPENAI_API_URL=http://127.0.0.1:11434/v1` for Ollama and connect any key.
@@ -409,7 +530,14 @@ agent in Ana's Box --Box key--> relay --Ana's credential--> OpenAI
 ```
 
 For example, Codex posts to `/api/agent-model/v1/responses` with `Authorization: Bearer blm_…`. The relay finds the
-account behind the key, swaps the header and streams the reply back unchanged.
+account behind the key, swaps the header and streams the reply back unchanged. An agent that speaks Anthropic's format
+may send its key in `x-api-key` instead.
+
+| Path | Accounts |
+| --- | --- |
+| `responses` | OpenAI's two, and every provider with this format |
+| `models` | OpenAI's two. A named key returns only the model granted to its Box |
+| `messages`, `chat/completions` | Every [provider with this format](#keys-for-other-providers) |
 
 | Condition | Answer |
 | --- | --- |
@@ -420,7 +548,14 @@ account behind the key, swaps the header and streams the reply back unchanged.
 | A body over 32 MiB, or one that takes over 60 seconds to arrive | `413`, or a closed connection |
 | One API instance holds 256 MiB of requests, or 64 MiB for this organization | `503` with `Retry-After` |
 
-Any route other than `responses` and `models` answers `404`.
+Any other path answers `404`, and so does one that the account's provider does not serve.
+
+For a named key, the relay checks the model in the full request body.
+It reserves space for the upload and a normalized copy until dispatch finishes.
+The queue keeps only the completion state.
+
+- **Up to 1 MiB:** read on the API's own thread, typically in under 20 ms.
+- **Larger:** read one at a time in `model-request.worker.ts`. A 32 MiB body can take over a second. If the agent hangs up while waiting, its body is skipped.
 
 Teammates can open the Box, so they can use the account through its agent, and could copy the key. These rules limit that:
 
@@ -430,7 +565,11 @@ Teammates can open the Box, so they can use the account through its agent, and c
 - When anyone leaves the organization or [loses `write:boxes`](#permissions-a-member-loses), all its keys are deleted. Its agents get no more replies and have to be started again.
 - An API version from before the relay does not delete keys. After rolling back to one, empty `agent_model_key` before updating again.
 
-How a request is passed on:
+Named grants use `bkn_` Box keys and require uncompressed JSON. The body budget reserves space for
+both the uploaded and normalized request. The relay forwards only the approved
+model and records reported request counts and reset times for [recovery](#named-keys-and-recovery).
+
+For provider-level accounts with `blm_` keys, the relay passes the body through unchanged.
 
 - When OpenAI answers `401`, the relay asks OpenAI itself whether the credential still works. Only that answer renews or expires
   the account, so nothing an agent sends can disconnect the person's other agents.
@@ -445,7 +584,13 @@ How a request is passed on:
 `id`. `GET /v1/{org}/agent-starts/{id}` reports progress, and only the person who started it can read it.
 
 ```json
-{ "task": "Fix the build", "agent": "codex", "account": "openai", "model": "gpt-6", "repository": "octocat/Hello-World" }
+{
+  "task": "Fix the build",
+  "agent": "codex",
+  "account": "openai",
+  "model": "gpt-6",
+  "repository": "octocat/Hello-World"
+}
 ```
 
 The job moves through `box`, `install`, `repository`, `agent` and `done`. It calls the public Box and agent routes as that
@@ -457,7 +602,7 @@ Who can do what:
 - **Lost key:** `key_revoked` in that list is `true` once the Box's [key](#agent-model-relay) is deleted. The agent then has to be started again, even if the account is connected again.
 - **API keys:** they cannot start an agent, because that would spend the person's connected account.
 - **Repository settings:** OpenCode ignores a repository's own settings and plugins, which could send the Box's key elsewhere. It still reads its `AGENTS.md`.
-- **Idle stop:** the Box stops after 30 minutes without activity, unlike [other new Boxes](#idle-shutdown-for-new-boxes). A message wakes it.
+- Managed sessions stop after 30 minutes without activity. A message wakes them. Terminal sessions use the eight-hour idle window below.
 - **Analytics:** the job's calls have `client.source` `dashboard`, not `mcp`.
 
 When something goes wrong:
@@ -474,7 +619,48 @@ When something goes wrong:
 | `AGENT_ACCOUNT_ENCRYPTION_KEYS` | Encrypts [agent accounts](#agent-accounts)                                      |
 | `AGENT_MODEL_URL`              | The relay's address as a Box reaches it, ending in `/api/agent-model/v1`         |
 
-Without `AGENT_MODEL_URL`, starts answer `503`. The Box image must hold the agent programs under `/opt/boxlite/agents`.
+Keyed starts need `AGENT_MODEL_URL`. The Box image supplies OpenCode and Codex.
+The API installs pinned native programs, clones the selected public repository and opens a persistent
+terminal with `agent_id` set to `terminal`.
+
+Reopening attaches to the same session without repeating the initial task.
+If you leave Claude Code's setup screens before it receives the task, reopening gives it the task again.
+Claude Code and Muse Code can ask for onboarding or workspace trust when the interactive session opens.
+
+With a key, Claude Code starts the first task in Manual mode. A successful start means the terminal opened.
+Open it to approve edits and check the result of the task.
+
+### Agents with their own sign-in
+
+`POST /v1/{org}/agent-starts/terminal` takes `{"agent":"claude","repository":"octocat/Hello-World","task":"Explain the build"}`.
+The repository and task are optional. You can also sign in through `gemini` or `muse`.
+
+```text
+Ana opens Claude Code -> Box + tmux + Claude Code -> Ana signs in inside the terminal
+Ana closes the page   -> Claude Code keeps working -> Ana comes back to the same screen
+the Box stops         -> Claude Code and its sign-in are gone, the files stay
+```
+
+BoxLite never sees the sign-in. These rules keep it with the one person it belongs to:
+
+- **Memory only:** the program's settings folder is in `/dev/shm`, so no disk, disk checkpoint or Runner move holds the sign-in. Full checkpoints answer `400`, because they hold memory.
+- **Conversations:** Claude Code's conversations stay on the Box's disk, without the sign-in, because `/dev/shm` is too small for them. Whoever opens a disk checkpoint of the Box can read them.
+- **One member:** an [`agent_terminal`](../../docs/contributing/architecture/platform/schema.md#agent_terminal) row marks the Box. It starts, wakes and recovers only while its organization has one member, and otherwise answers `409`.
+- **Joining:** accepting an invitation first stops every running marked Box and answers `409` until they have stopped. The invitation stays open. A Box that is being recovered meanwhile is stopped again.
+- **Waking:** `auto_resume` is off, so only the person wakes the Box.
+- **Idle stop:** the Box stops 8 hours after its last terminal closes. An open terminal counts as activity.
+- Before reverting personal Box protection, remove `claude`, `google` and `muse-plan` from `AGENT_ACCOUNT_TYPES` on every replica. Have owners save their work and delete each Box listed by `SELECT box_id FROM agent_terminal`. The migration refuses rollback until they are deleted.
+
+The [terminal installer](src/agent-starts/terminal-programs.ts) pins each program's version, address and checksum. The Box refuses a mismatch.
+To update Claude Code, verify the extracted executable against the checksums in the release manifest.
+
+Before adding `claude` to `AGENT_ACCOUNT_TYPES`:
+
+1. Accept Anthropic's Commercial Terms for the installation.
+2. Sign in with a real plan, then search the Box's disk for the sign-in, and expect nothing.
+
+Before enabling Google or Muse sign-in, verify where the pinned version stores credentials.
+Stop and wake the Box. Check that files survive and that the program asks for a fresh sign-in.
 
 ## Box lookup cache and exec admission snapshots
 

@@ -93,6 +93,7 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
     await dataSource.query(`CREATE SCHEMA "${schemaName}"`)
     ownsSchema = true
     await dataSource.synchronize()
+    await dataSource.query('CREATE TABLE agent_terminal (box_id varchar PRIMARY KEY)')
     boxes = dataSource.getRepository(Box)
     migrations = dataSource.getRepository(BoxMigration)
     jobs = dataSource.getRepository(Job)

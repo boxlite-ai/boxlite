@@ -60,11 +60,40 @@ export type AgentItem = {
 }
 export type AgentItemPage = { items: AgentItem[]; turns: AgentTurn[]; next_page_token: string | null }
 
-/** A sign-in a person connects once and every agent they start can use. */
+export type KeyScope = 'personal' | 'organization'
+export type KeyUsage = { remaining?: number; limit?: number; reset_at?: string }
+export type NamedKey = {
+  id?: string
+  provider: string
+  key: string
+  fields?: Record<string, string>
+  label: string
+  scope: KeyScope
+  is_default?: boolean
+  allowed_models?: string[]
+}
+export type SessionKey = {
+  label: string
+  scope: KeyScope
+  switched: boolean
+  status: 'active' | 'quota' | 'expired' | 'revoked'
+  reset_at?: string
+  usage?: KeyUsage
+}
 export type AgentAccount = {
   provider: string
+  /** Only named keys have an ID. A provider alone identifies a personal connection. */
+  id?: string
+  label?: string
+  scope?: KeyScope
+  /** Eligible named keys by agent and full model ID, e.g. opencode/foundry/production. */
+  fallback_ids_by_model?: Record<string, string[]>
+  is_default?: boolean
+  allowed_models?: string[]
+  usage?: KeyUsage
   name?: string
-  status: 'connected' | 'expired' | 'none' | 'unavailable'
+  /** `in_box`: the person signs in inside each agent, so there is nothing to connect. */
+  status: 'connected' | 'expired' | 'none' | 'in_box' | 'unavailable'
   /** Why a connected account cannot be used here. Without it, `unavailable` means not offered yet. */
   message?: string
   connected_at?: string
@@ -83,7 +112,15 @@ export type AgentStart = {
 }
 /** What the provider's sign-in page sends back through the browser. */
 export type SignInAnswer = { code: string; state: string; client_id: string }
-export type StartInput = { task: string; agent: string; account: string; model: string; repository?: string }
+export type StartInput = {
+  task: string
+  agent: string
+  account: string
+  model: string
+  repository?: string
+  credential_id?: string
+  fallback_ids?: string[]
+}
 
 export type AgentStatus = 'needs_input' | 'working' | 'idle' | 'failed'
 /** What an agent does now, and the newest turn when that is needed to tell. */
@@ -159,11 +196,19 @@ export function agentsApi(http: AxiosInstance, org: string) {
     respond: (boxId: string, id: string, request: string, response: object) =>
       post(`${agent(boxId, id)}/requests/${segment(request)}/respond`, { response }),
 
-    accounts: async (signal?: AbortSignal) =>
-      (await get<{ items: AgentAccount[] }>(base + '/agent-accounts', signal)).items,
+    accounts: (signal?: AbortSignal) =>
+      get<{ items: AgentAccount[]; can_manage?: boolean; shared?: boolean }>(base + '/agent-accounts', signal),
+    addKey: (input: NamedKey) => post(base + '/agent-keys', input),
+    testKey: (id: string) => post(`${base}/agent-keys/${segment(id)}/test`),
+    removeKey: async (id: string) =>
+      (await http.delete<{ revoked?: boolean }>(`${base}/agent-keys/${segment(id)}`)).data,
+    sessionKey: async (boxId: string, signal?: AbortSignal) =>
+      (await get<SessionKey | null>(`${base}/agent-keys/boxes/${segment(boxId)}`, signal)) || null,
     connect: (provider: string) =>
       post<{ url: string; code?: string }>(`${base}/agent-accounts/${segment(provider)}/connect`),
-    connectKey: (provider: string, key: string) => post(`${base}/agent-accounts/${segment(provider)}/connect`, { key }),
+    /** `fields` is what the provider needs besides the key, such as a region. */
+    connectKey: (provider: string, key: string, fields?: Record<string, string>) =>
+      post(`${base}/agent-accounts/${segment(provider)}/connect`, { key, fields }),
     /** The state starts with the organization the sign-in began in, which this tab may not have selected. */
     finishSignIn: (provider: string, answer: SignInAnswer) =>
       post(`/v1/${segment(answer.state.split('.')[0])}/agent-accounts/${segment(provider)}/complete`, answer),
@@ -175,6 +220,9 @@ export function agentsApi(http: AxiosInstance, org: string) {
     /** The server answers a repeated `key` with the start it already made. */
     start: (input: StartInput, key: string) =>
       post<{ id: string }>(base + '/agent-starts', input, { 'Idempotency-Key': key }),
+    /** Opens an agent that has its own screen and sign-in. */
+    open: (agent: string, key: string, task?: string, repository?: string) =>
+      post<{ id: string }>(base + '/agent-starts/terminal', { agent, task, repository }, { 'Idempotency-Key': key }),
     starting: (id: string, signal?: AbortSignal) => get<AgentStart>(`${base}/agent-starts/${segment(id)}`, signal),
 
     wake: (boxId: string) => post(box(boxId) + '/start'),

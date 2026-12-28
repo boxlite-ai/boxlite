@@ -39,7 +39,7 @@ function makeRepository(
   }),
   configService?: { get: (key: string) => unknown },
 ) {
-  const query = jest.fn().mockResolvedValue(undefined)
+  const query = jest.fn().mockResolvedValue([])
   const findOne = jest.fn()
   const queryBuilder = makeQueryBuilder(execute)
   // create() hydrates the RETURNING * raw row into a Box; the stub echoes the

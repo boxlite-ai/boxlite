@@ -2,22 +2,33 @@
 // SPDX-License-Identifier: AGPL-3.0
 
 import { InjectRedis } from '@nestjs-modules/ioredis'
-import { ForbiddenException, HttpException, Injectable, Logger, UnauthorizedException } from '@nestjs/common'
+import {
+  ForbiddenException,
+  HttpException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common'
 import { OnEvent } from '@nestjs/event-emitter'
 import type { Request, Response } from 'express'
 import type { Redis } from 'ioredis'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { type IncomingMessage, type OutgoingHttpHeaders, request as httpRequest } from 'node:http'
-import { request as httpsRequest } from 'node:https'
+import type { IncomingMessage, OutgoingHttpHeaders } from 'node:http'
 import { pipeline } from 'node:stream/promises'
 import { DataSource } from 'typeorm'
 import {
   AccountNotConnected,
   AgentAccountsService,
+  type Credential,
   type Person,
   PlanNotShared,
   type Provider,
 } from '../agent-accounts/agent-accounts.service'
+import { fill, type Format, FORMATS, keyProvider } from '../agent-accounts/key-providers'
+import { AgentKeysService, type NamedGrant } from '../agent-accounts/agent-keys.service'
+import { namedRequest } from './named-request'
+import { type ProviderRequest, sendToProvider } from '../agent-accounts/provider-request'
 import { BoxEvents } from '../box/constants/box-events.constants'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import type { BoxDesiredStateUpdatedEvent } from '../box/events/box-desired-state-updated.event'
@@ -29,6 +40,8 @@ import type { OrganizationResourcePermissionsUnassignedEvent } from '../organiza
 import type { OrganizationUserRemovedEvent } from '../organization/events/organization-user-removed.event'
 
 type Caller = Person & { boxId: string; provider: Provider }
+type Route = (used: Credential, body: Buffer[]) => Pick<ProviderRequest, 'url' | 'headers' | 'guarded'>
+export type RelayPath = '/models' | (typeof FORMATS)[Format]
 
 const MiB = 1024 * 1024
 const MAX_BODY = 32 * MiB
@@ -41,9 +54,9 @@ const SLOT_MS = 2 * HEARTBEAT_MS + 20_000
 // The rest is about this connection, was added on the way here, such as the address of the Box, or
 // chooses whom the request counts for, such as `openai-organization`. The account decides that.
 const REQUEST_HEADERS =
-  /^(content-type|content-encoding|accept|user-agent|originator|session[_-]id|conversation_id|openai-beta|x-openai-subagent|x-codex-.+|x-client-request-id)$/
+  /^(content-type|content-encoding|accept|user-agent|originator|session[_-]id|conversation_id|openai-beta|x-openai-subagent|x-codex-.+|x-client-request-id|anthropic-(version|beta)|x-opencode-session)$/
 const RESPONSE_HEADERS =
-  /^(content-type|content-encoding|cache-control|retry-after(-ms)?|x-request-id|openai-(model|processing-ms|version)|x-ratelimit-.+|x-codex-.+)$/
+  /^(content-type|content-encoding|cache-control|retry-after(-ms)?|x-request-id|openai-(model|processing-ms|version)|x-ratelimit-.+|x-codex-.+|request-id|anthropic-ratelimit-.+)$/
 
 // Counts a Box's requests on every API instance. A slot that is not renewed runs out by itself.
 const TAKE_SLOT = `
@@ -102,6 +115,7 @@ export class AgentModelService {
     @InjectRedis() private readonly redis: Redis,
     private readonly accounts: AgentAccountsService,
     private readonly boxes: BoxService,
+    private readonly keys: AgentKeysService,
   ) {}
 
   /** Makes the Box's key to a person's account, and replaces an earlier one. Removing the account deletes it. */
@@ -136,16 +150,24 @@ export class AgentModelService {
   async handleBoxDeleted({ box, newDesiredState }: BoxDesiredStateUpdatedEvent): Promise<void> {
     if (newDesiredState !== BoxDesiredState.DESTROYED) return
     await this.db
-      .query('DELETE FROM agent_model_key WHERE box_id = $1', [box.id])
+      .query(
+        'WITH revoked AS (DELETE FROM agent_key_grant WHERE box_id=$1) DELETE FROM agent_model_key WHERE box_id = $1',
+        [box.id],
+      )
       .catch(() => this.logger.warn(`Could not delete the model key of Box ${box.id}`))
   }
 
   /** Answers one request of the agent in a Box with the provider's own answer, byte for byte. */
-  async relay(req: Request, res: Response, path: '/responses' | '/models'): Promise<void> {
+  async relay(req: Request, res: Response, path: RelayPath): Promise<void> {
     const started = Date.now()
-    const caller = await this.caller(req.headers.authorization)
+    const caller = await this.caller(boxKey(req.headers))
     if (!caller)
       throw new UnauthorizedException('This key does not work, or its Box, person or organization is not active.')
+    if ('hash' in caller && path === '/models') {
+      res.json({ object: 'list', data: [{ id: caller.model, object: 'model' }] })
+      return
+    }
+    const send = route(caller.provider, path)
     const slot = randomUUID()
     if (!(await this.takeSlot(caller.boxId, slot)))
       throw new HttpException('Too many model requests at once from this Box.', 429)
@@ -163,7 +185,21 @@ export class AgentModelService {
     res.once('close', () => gone.abort())
     let size = 0
     try {
-      const answer = await this.withBody(caller, req, res, (body) => this.ask(caller, req, path, body, gone.signal))
+      const answer = await this.withBody(caller, req, res, async (body) => {
+        if ('hash' in caller)
+          return namedRequest(this.keys, caller, path, req.headers, body, gone.signal, (grant, checked) => {
+            gone.signal.throwIfAborted()
+            const { headers, ...target } = send(grant.credential, checked)
+            return sendToProvider({
+              ...target,
+              method: req.method,
+              headers: { ...headers, ...pick(req.headers, REQUEST_HEADERS) },
+              body: checked,
+              signal: gone.signal,
+            })
+          })
+        return this.ask(caller, req, send, body, gone.signal)
+      })
       res.writeHead(answer.statusCode ?? 502, {
         ...pick(answer.headers, RESPONSE_HEADERS),
         'x-accel-buffering': 'no',
@@ -185,14 +221,15 @@ export class AgentModelService {
     organizationId,
   }: OrganizationUserRemovedEvent | OrganizationResourcePermissionsUnassignedEvent) {
     await entityManager.query(
-      'DELETE FROM agent_model_key k USING agent_account a WHERE a.id = k.account_id AND a.org_id = $1',
+      `WITH revoked AS (DELETE FROM agent_key_grant WHERE org_id=$1)
+       DELETE FROM agent_model_key k USING agent_account a WHERE a.id = k.account_id AND a.org_id = $1`,
       [organizationId],
     )
   }
 
-  private async caller(authorization = ''): Promise<Caller | undefined> {
-    const [, key] = /^Bearer (blm_[\w-]{43})$/.exec(authorization) ?? []
-    if (!key) return undefined
+  private async caller(key: string): Promise<Caller | NamedGrant | undefined> {
+    if (/^bkn_[\w-]{43}$/.test(key)) return this.keys.resolve(hash(key))
+    if (!/^blm_[\w-]{43}$/.test(key)) return undefined
     const [row] = await this.db.query(
       `SELECT a.provider, k.box_id AS "boxId", a.org_id AS "organizationId", a.user_id AS "userId"
        FROM agent_model_key k
@@ -214,13 +251,17 @@ export class AgentModelService {
 
   /** Holds the whole body only while `use` runs, because the request may have to be sent twice. */
   private async withBody<T>(
-    { organizationId }: Caller,
+    caller: Caller | NamedGrant,
     req: Request,
     res: Response,
     use: (body: Buffer[]) => Promise<T>,
   ): Promise<T> {
+    const { organizationId } = caller
     let held = 0
-    const hold = (bytes: number) => {
+    const hold = (size: number) => {
+      // A named request also needs a canonical copy for model enforcement. Reserve
+      // both before admitting the upload, including when it arrives without a length.
+      const bytes = 'hash' in caller ? 2 * size : size
       if (!this.memory.take(organizationId, bytes)) {
         res.setHeader('retry-after', '1')
         throw new HttpException('Too many large model requests at once. Try again.', 503)
@@ -242,20 +283,23 @@ export class AgentModelService {
   }
 
   /**
-   * A 401 may be about the credential or about what the Box wrote, and a Box must not be able to cost
-   * the person the account. So the accounts service asks the provider itself, and only that answer
-   * renews or expires the account. After a renewal the request is sent once more.
+   * A 401, or what the provider answers instead, may be about the credential or about what the Box wrote,
+   * and a Box must not be able to cost the person the account. So the accounts service asks the provider
+   * itself, and only that answer renews or expires the account. After a renewal the request is sent once more.
    */
-  private async ask(caller: Caller, req: Request, path: string, body: Buffer[], signal: AbortSignal) {
-    const send = ({ api, token }: { api: string; token: string }) => {
-      const headers = { ...pick(req.headers, REQUEST_HEADERS), authorization: `Bearer ${token}` }
-      return exchange(new URL(api + path), req.method, headers, body, signal)
+  private async ask(caller: Caller, req: Request, to: Route, body: Buffer[], signal: AbortSignal) {
+    const send = (used: Credential) => {
+      const { headers, ...target } = to(used, body)
+      // The agent may name a newer version of its format. The allowlist has no header that carries a key.
+      const all = { ...headers, ...pick(req.headers, REQUEST_HEADERS) }
+      return sendToProvider({ ...target, method: req.method, headers: all, body, signal })
     }
     const { provider } = caller
     try {
       const used = await this.accounts.credential(caller, provider)
       const answer = await send(used)
-      if (answer.statusCode !== 401) return answer
+      const refused = keyProvider(provider)?.check?.refused ?? [401]
+      if (!refused.includes(answer.statusCode ?? 0)) return answer
       await this.accounts.test(caller, provider).catch((error) => {
         if (error instanceof AccountNotConnected) throw error
         this.logger.warn(`Could not check a ${provider} account: ${error.message}`)
@@ -270,6 +314,29 @@ export class AgentModelService {
       if (error instanceof PlanNotShared) throw new ForbiddenException(error.message)
       throw error
     }
+  }
+}
+
+/** Agents send their key the way the provider they think they talk to expects it. */
+const boxKey = ({ authorization, 'x-api-key': plain }: IncomingMessage['headers']): string =>
+  /^Bearer (.+)$/.exec(authorization ?? '')?.[1] ?? String(plain ?? '')
+
+/** Where a request goes with which credential, or `404` when this account does not serve the path. */
+function route(provider: Provider, path: RelayPath): Route {
+  const keyed = keyProvider(provider)
+  const unknown = () => new NotFoundException('This account does not serve this request.')
+  if (!keyed) {
+    if (path !== '/responses' && path !== '/models') throw unknown()
+    return ({ api, token }) => ({ url: api + path, headers: { authorization: `Bearer ${token}` }, guarded: false })
+  }
+  const format = (Object.keys(FORMATS) as Format[]).find((format) => FORMATS[format] === path)
+  const base = format && keyed.api[format]
+  if (!base) throw unknown()
+  return ({ token, fields }, body) => {
+    if (provider === 'openai-compatible' && format !== keyed.speaks?.('', fields ?? {})) throw unknown()
+    const url = fill(base, fields) + path
+    const headers = keyed.sign({ key: token, fields }, { url, method: 'POST', format, body })
+    return { url, headers, guarded: !!keyed.fields }
   }
 }
 
@@ -297,32 +364,4 @@ async function readBody(req: Request, hold: (bytes: number) => void): Promise<Bu
   }
   // The last block is rarely full.
   return blocks.map((block, i) => block.subarray(0, size - i * BLOCK))
-}
-
-/** Node's own client: it follows no redirect, and neither times out a long thought nor unpacks the answer. */
-function exchange(
-  url: URL,
-  method: string,
-  headers: OutgoingHttpHeaders,
-  body: Buffer[],
-  signal: AbortSignal,
-): Promise<IncomingMessage> {
-  const unreachable = () => new HttpException('Could not reach the model provider. Try again.', 502)
-  const size = body.reduce((sum, chunk) => sum + chunk.length, 0)
-  return new Promise((resolve, reject) => {
-    const send = url.protocol === 'https:' ? httpsRequest : httpRequest
-    const request = send(
-      url,
-      { method, headers: { ...headers, ...(size && { 'content-length': size }) }, signal },
-      (answer) => {
-        const status = answer.statusCode ?? 0
-        if (status < 300 || status >= 400) return resolve(answer)
-        answer.destroy()
-        reject(unreachable())
-      },
-    )
-    request.on('error', () => reject(unreachable()))
-    for (const chunk of body) request.write(chunk)
-    request.end()
-  })
 }

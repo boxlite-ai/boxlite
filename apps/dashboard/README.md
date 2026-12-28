@@ -2628,8 +2628,42 @@ this check.
 Run the [cloud smoke test](../e2e/README.md#agents-console-rollout) to verify
 the organization list as well.
 
-**Agents** opens on a prompt. Describe a task, pick an account, and select **Start**.
-Each agent runs in its own Box.
+In **Agents**, choose a program, account and model. Check who pays for model usage,
+describe the task, optionally add a public GitHub repository as `owner/name`, then select **Start**.
+The Dashboard follows setup and opens chat or the program's terminal in its own Box.
+
+Where a personal sign-in is available inside the Box, the task is optional. Choose **Open** and sign in
+in the terminal. After a stop, the Box keeps your files but you need to sign in there again.
+
+### Choose who pays
+
+From **Account → Manage agent accounts**, select **Add named key**. Choose a provider, name the key
+and enter the provider's settings. Available programs and models depend on what the server enables for that account.
+
+For an OpenAI-compatible server, choose **Chat Completions** or
+**Responses**. For Ollama, leave the server blank for Ollama Cloud or enter an HTTPS address ending in
+`/v1`.
+
+- To limit access, enter a comma-separated list of provider model IDs without the OpenCode prefix.
+- The organization owner can share API keys and set a default. A compatible personal default takes precedence.
+  OpenCode Go keys stay personal, including in a team.
+- Check the selected account before starting, since anyone with access to the Box can spend on its key.
+- Use **Test** to check access and **Replace** to rotate a key with the same settings. Removing a key
+  ends access for agents that rely on it, including as a fallback. The Box and files stay.
+
+**Fallback** starts off. For a named API key, select up to four other keys in the order to try on quota exhaustion.
+The picker shows only keys approved by the server for the same provider, model, endpoint and API format.
+
+Changing the model clears your selection. Two Foundry keys can match for one deployment and use different APIs for another.
+
+Personal subscriptions and OpenCode Go do not offer fallback. Use **Turn off fallback** to clear the list before launch.
+
+The person who started the agent can see which named key is active, any switch and any usage or reset
+time the provider reports. If quota runs out, return to the same chat or terminal after reset. Check
+what the agent already did and send a follow-up there.
+
+The Dashboard never replays a partial turn.
+If the provider rejects a key, replace it or ask the organization owner to replace it, then continue.
 
 ### Server endpoints
 
@@ -2638,10 +2672,13 @@ The page reads the hosted agent routes above and these. [Agent accounts](../api/
 
 | Route under `/v1/{organizationId}` | Use |
 | --- | --- |
-| `GET /agent-accounts` | The person's own accounts, their state and their models |
+| `GET /agent-accounts` | Personal and shared accounts, available models by program, `fallback_ids_by_model` for each named key and permission to manage shared keys |
 | `POST /agent-accounts/{provider}/connect` | Saves the `key` it is given, or answers with a sign-in address |
 | `POST /agent-accounts/chatgpt/complete` | Finishes the sign-in when ChatGPT sends the person back to **Agent accounts** |
 | `POST /agent-accounts/{provider}/test`, `DELETE /agent-accounts/{provider}` | **Test** and **Remove** |
+| `POST /agent-keys`, `POST /agent-keys/{id}/test`, `DELETE /agent-keys/{id}` | Add, replace, test and remove a named key |
+| `GET /agent-keys/boxes/{boxId}` | Active named key and recovery status for the person who started the agent |
+| `POST /agent-starts/terminal` | Start a program that asks for a personal sign-in inside the Box |
 | `POST /agent-starts`, `GET /agent-starts/{id}` | Start an agent, then follow its phase until `done` or `error` |
 
 The Dashboard never receives an account's token. The person signs in on the provider's own page, or enters a key
@@ -2649,7 +2686,9 @@ that the page sends once and does not keep.
 
 How the page reads `GET /agents`:
 
-- **`account`:** only the person who started the agent gets it. Without it the page never asks for a sign-in.
+- **`account`:** only the person who started the agent gets it. The Dashboard looks up the named key by Box
+  when this field is present. An empty answer means there is no named key.
+- **`agent_id`:** `terminal` opens the native program. Both keyed agents and personal sign-ins can use this view.
 - **After a new sign-in:** a running agent works again without a change to its Box.
 - **`key_revoked`:** when it is `true`, the agent has lost its account for good, so the page offers a new agent.
 

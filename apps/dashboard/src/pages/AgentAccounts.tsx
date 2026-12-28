@@ -3,8 +3,8 @@ import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
 import type { AgentAccount, SignInAnswer } from '@/api/agents'
-import { day, problem, provider } from '@/components/agents/catalog'
-import { ConnectAccountDialog } from '@/components/agents/ConnectAccountDialog'
+import { accountId, day, payer, problem, provider, usageText } from '@/components/agents/catalog'
+import { ConnectAccountDialog, NamedKeyDialog } from '@/components/agents/ConnectAccountDialog'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -23,20 +23,38 @@ import { usePageTitle } from '@/hooks/usePageTitle'
 function describe(account: AgentAccount, use: string, used?: number) {
   if (account.status === 'unavailable') return account.message ?? 'Not available yet'
   if (account.status === 'none') return 'For ' + use
+  if (account.status === 'in_box') return `You sign in inside each ${use} agent`
   const agents = used ? `Used by ${used} agent${used > 1 ? 's' : ''}` : used === 0 && 'No agents yet'
   const since = account.status === 'connected' && account.connected_at && 'Connected ' + day(account.connected_at)
   const until = account.status === 'connected' && account.expires_at && 'Sign in again by ' + day(account.expires_at)
-  return [since, until, agents].filter(Boolean).join(' · ')
+  const details = account.id && (account.allowed_models?.join(', ') || 'All models')
+  return [since, until, account.is_default && 'Default', details, usageText(account.usage), agents]
+    .filter(Boolean)
+    .join(' · ')
 }
 
-function AccountRow({ account, used, connect }: { account: AgentAccount; used?: number; connect: () => void }) {
+function AccountRow({
+  account,
+  used,
+  connect,
+  readOnly,
+}: {
+  account: AgentAccount
+  used?: number
+  connect: () => void
+  readOnly: boolean
+}) {
   const { api, org } = useAgentsApi()
   const cache = useQueryClient()
-  const { Mark, name, short, use, keys } = provider(account.provider, account.name)
+  const { Mark, name: kind, short, use, key } = provider(account.provider, account.name)
+  const name = account.id ? `${payer(account)} · ${short}` : kind
   const [removing, setRemoving] = useState(false)
-  const test = useMutation({ mutationFn: () => api.test(account.provider) })
+  const test = useMutation({
+    mutationFn: () => (account.id ? api.testKey(account.id) : api.test(account.provider)),
+    onSettled: () => (account.id ? cache.invalidateQueries({ queryKey: agentKeys.accounts(org) }) : undefined),
+  })
   const remove = useMutation({
-    mutationFn: () => api.disconnect(account.provider),
+    mutationFn: () => (account.id ? api.removeKey(account.id) : api.disconnect(account.provider)),
     onSuccess: () => cache.invalidateQueries({ queryKey: agentKeys.accounts(org) }),
   })
   /** What a test or a removal said is about the sign-in this one replaces. */
@@ -46,19 +64,24 @@ function AccountRow({ account, used, connect }: { account: AgentAccount; used?: 
     connect()
   }
   const usable = account.status === 'connected' || account.status === 'expired'
-  const saved = usable || (account.status === 'unavailable' && !!account.connected_at)
+  const saved = usable || (account.status === 'unavailable' && !!(account.id || account.connected_at))
   const failure = test.error ?? remove.error
   return (
     <li className="flex flex-wrap items-center gap-x-4 gap-y-3 p-4">
-      <Mark className="size-6 shrink-0" />
-      <div className="min-w-52 flex-1">
-        <h2 className="text-body font-semibold">{name}</h2>
+      <Mark aria-hidden className="size-6 shrink-0" />
+      <div className="min-w-0 flex-1 basis-52 [overflow-wrap:anywhere]">
+        <h3 className="text-body font-semibold">{name}</h3>
         <p className="text-meta text-muted-foreground">
           {account.status === 'expired' && (
-            <span className="text-warning-foreground">{keys ? 'Key stopped working' : 'Sign-in expired'} · </span>
+            <span className="text-warning-foreground">{key ? 'Key stopped working' : 'Sign-in expired'} · </span>
           )}
           {describe(account, use, used)}
         </p>
+        {account.status === 'connected' && !Object.values(account.models).some((models) => models.length) && (
+          <p className="text-meta text-warning-foreground">
+            No models available. Check model access and enabled agents.
+          </p>
+        )}
         {failure && (
           <p role="alert" className="mt-1 text-meta text-destructive-foreground">
             {problem(failure)}
@@ -70,47 +93,55 @@ function AccountRow({ account, used, connect }: { account: AgentAccount; used?: 
           </p>
         )}
       </div>
-      {saved ? (
-        <div className="flex items-center gap-2">
-          {test.isSuccess && (
-            <span role="status" className="text-meta text-success-foreground">
-              Works
-            </span>
-          )}
-          {account.status === 'expired' ? (
-            <Button size="sm" aria-label={keys ? 'Replace ' + name : 'Sign in to ' + short} onClick={signIn}>
-              {keys ? 'Replace' : 'Sign in'}
-            </Button>
-          ) : (
-            usable && (
-              <Button
-                size="sm"
-                variant="outline"
-                aria-label={'Test ' + name}
-                disabled={test.isPending}
-                onClick={() => test.mutate()}
-              >
-                {test.isPending ? 'Testing…' : 'Test'}
+      {!readOnly &&
+        (saved ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {test.isSuccess && (
+              <span role="status" className="text-meta text-success-foreground">
+                Works
+              </span>
+            )}
+            {account.id && usable && (
+              <Button size="sm" variant="outline" aria-label={'Replace ' + name} onClick={signIn}>
+                Replace
               </Button>
-            )
-          )}
-          <Button size="sm" variant="danger" aria-label={'Remove ' + name} onClick={() => setRemoving(true)}>
-            Remove
-          </Button>
-        </div>
-      ) : (
-        account.status === 'none' && (
-          <Button size="sm" aria-label={'Connect ' + name} onClick={signIn}>
-            Connect
-          </Button>
-        )
-      )}
+            )}
+            {account.status === 'expired' && !account.id ? (
+              <Button size="sm" aria-label={key ? 'Replace ' + name : 'Sign in to ' + short} onClick={signIn}>
+                {key ? 'Replace' : 'Sign in'}
+              </Button>
+            ) : (
+              usable && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  aria-label={'Test ' + name}
+                  disabled={test.isPending}
+                  onClick={() => test.mutate()}
+                >
+                  {test.isPending ? 'Testing…' : 'Test'}
+                </Button>
+              )
+            )}
+            <Button size="sm" variant="danger" aria-label={'Remove ' + name} onClick={() => setRemoving(true)}>
+              Remove
+            </Button>
+          </div>
+        ) : (
+          account.status === 'none' && (
+            <Button size="sm" aria-label={'Connect ' + name} onClick={signIn}>
+              Connect
+            </Button>
+          )
+        ))}
       <AlertDialog open={removing} onOpenChange={setRemoving}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Remove your {name}?</AlertDialogTitle>
+            <AlertDialogTitle>Remove {name}?</AlertDialogTitle>
             <AlertDialogDescription>
-              Agents that use it stop for good. Their Boxes and files stay.
+              {account.id
+                ? 'Agents using this key, even as a fallback, lose access. Their Boxes and files stay.'
+                : 'Agents that use it stop for good. Their Boxes and files stay.'}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -171,15 +202,27 @@ export default function AgentAccounts() {
   const accounts = useAgentAccounts()
   const { agents } = useAgentList()
   const [connecting, setConnecting] = useState<string | null>(null)
+  const [editing, setEditing] = useState<AgentAccount | 'new'>()
   const [query, setQuery] = useSearchParams()
   const [answer] = useState(() => answerIn(query))
   // An account the server supplies needs no sign-in, so there is nothing to manage.
-  const managed = accounts.data?.filter((account) => !account.name)
+  const managed = accounts.data?.items.filter((account) => !account.name || account.id)
+  const keys = managed?.filter((account) => !account.id && provider(account.provider).key)
+  const providers = keys?.filter((account) => account.status !== 'unavailable').map((account) => account.provider) ?? []
+  const named = managed?.filter((account) => account.id)
+  const canManage = !!accounts.data?.can_manage
+  const groups = [
+    { title: 'Subscriptions', items: managed?.filter((account) => !provider(account.provider).key) },
+    { title: 'Named keys', items: named },
+    { title: 'API keys', items: keys },
+  ]
   return (
     <main className="mx-auto w-full max-w-3xl px-4 py-10">
       <h1 className="resource-title">Agent accounts</h1>
       <p className="mb-6 mt-1 text-body text-muted-foreground">
-        Connect an account once and every agent you start can use it. Only you can see these.
+        {accounts.data?.shared
+          ? 'Members can use organization keys. Anyone with access to a Box can spend on its key.'
+          : 'Choose which account pays when starting an agent.'}
       </p>
       {answer && <FinishSignIn answer={answer} clear={() => setQuery({}, { replace: true })} />}
       {accounts.isError && !managed ? (
@@ -192,18 +235,46 @@ export default function AgentAccounts() {
       ) : !managed ? (
         <Skeleton role="status" aria-label="Loading accounts" className="h-48" />
       ) : (
-        <ul className="divide-y divide-border rounded-surface border border-border">
-          {managed.map((account) => (
-            <AccountRow
-              key={account.provider}
-              account={account}
-              used={agents?.filter((agent) => agent.account === account.provider && !agent.key_revoked).length}
-              connect={() => setConnecting(account.provider)}
-            />
-          ))}
-        </ul>
+        <div className="grid gap-8">
+          {!!providers.length && accounts.data?.can_manage !== undefined && (
+            <Button className="justify-self-start" size="sm" onClick={() => setEditing('new')}>
+              Add named key
+            </Button>
+          )}
+          {groups.map(
+            ({ title, items }) =>
+              !!items?.length && (
+                <section key={title} aria-label={title}>
+                  <h2 className="mb-2 text-body font-semibold">{title}</h2>
+                  <ul className="divide-y divide-border rounded-surface border border-border">
+                    {items.map((account) => (
+                      <AccountRow
+                        key={accountId(account)}
+                        account={account}
+                        readOnly={account.scope === 'organization' && !canManage}
+                        used={
+                          named?.some((item) => item.provider === account.provider)
+                            ? undefined
+                            : agents?.filter((agent) => agent.account === account.provider && !agent.key_revoked).length
+                        }
+                        connect={() => (account.id ? setEditing(account) : setConnecting(account.provider))}
+                      />
+                    ))}
+                  </ul>
+                </section>
+              ),
+          )}
+        </div>
       )}
       <ConnectAccountDialog account={connecting} close={() => setConnecting(null)} />
+      {editing && (
+        <NamedKeyDialog
+          providers={providers}
+          account={editing === 'new' ? undefined : editing}
+          canManage={canManage}
+          close={() => setEditing(undefined)}
+        />
+      )}
     </main>
   )
 }

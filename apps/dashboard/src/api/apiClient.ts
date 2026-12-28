@@ -749,10 +749,10 @@ export class ApiClient {
   }
 
   /** Starts a login shell on a pseudo-terminal; returns its execution id. */
-  public async startTerminalExec(organizationId: string, boxId: string): Promise<string> {
+  public async startTerminalExec(organizationId: string, boxId: string, command = LOGIN_SHELL): Promise<string> {
     const response = await this.http.post<{ execution_id: string }>(
       this.v1BoxPath(organizationId, boxId, '/exec'),
-      { command: '/bin/sh', args: ['-c', LOGIN_SHELL], tty: true, env: { TERM: 'xterm-256color' } },
+      { command: '/bin/sh', args: ['-c', command], tty: true, env: { TERM: 'xterm-256color' } },
       this.v1Config(),
     )
     return response.data.execution_id

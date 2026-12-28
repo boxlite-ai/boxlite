@@ -242,9 +242,15 @@ then point at an id that no longer resolves.
 | `organization_role_assignment_invitation`| `roleId`                     | `organization_role.id`         | foreign key | `NO ACTION` |
 | `agent_account`                          | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
 | `agent_account_attempt`                  | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
+| `agent_key`                              | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
+| `agent_key`                              | `org_id`, `user_id`          | `organization_user` (PK)       | foreign key | `CASCADE` |
+| `agent_key_grant`                        | `org_id`, `user_id`          | `organization_user` (PK)       | foreign key | `CASCADE` |
+| `agent_key_grant`                        | `box_id`                     | `box.id`                       | foreign key | `CASCADE` |
 | `agent_model_key`                        | `box_id`                     | `box.id`                       | foreign key | `CASCADE` |
 | `agent_model_key`                        | `account_id`                 | `agent_account.id`             | foreign key | `CASCADE` |
 | `agent_start`                            | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
+| `agent_terminal`                         | `box_id`                     | `box.id`                       | foreign key | `CASCADE` |
+| `agent_terminal`                         | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
 | `box_last_activity`                      | `boxId`                      | `box.id`                       | foreign key | `CASCADE` |
 | `box_migration`                          | `boxId`                      | `box.id`                       | foreign key | `CASCADE` |
 | `tunnel`                                 | `box_id`                     | `box.id`                       | foreign key | `CASCADE` |
@@ -488,7 +494,7 @@ A model account that one person connected for their own agents in one organizati
 | `id` | `uuid` | primary key, default `gen_random_uuid()`; stays when the person connects the account again |
 | `org_id` | `uuid` | references `organization`, cascades |
 | `user_id` | `character varying` | the person; (`org_id`, `user_id`, `provider`) is unique. Linking this sign-in into another deletes the row |
-| `provider` | `text` | `chatgpt` \| `openai` |
+| `provider` | `text` | `chatgpt`, `openai` or a [key provider](../../../../apps/api/README.md#keys-for-other-providers); a check lists them |
 | `credential` | `text` | encrypted; starts with the ID of the key that encrypted it |
 | `status` | `text` | `connected` \| `expired` |
 | `connected_at` | `timestamptz` | default `now()` |
@@ -688,6 +694,20 @@ The key with which an agent in a Box reaches the [model relay](../../../../apps/
 
 The row of a deleted Box stays, so the API deletes its key when the deletion is asked for.
 
+### `agent_key` and `agent_key_grant`
+
+[`agent_key`](../../../../apps/api/src/migrations/pre-deploy/1798502400000-add-agent-keys-migration.ts)
+stores a named encrypted credential, provider model list and optional allowlist. Organization keys have
+a null `user_id`, while personal keys reference their owner's membership. Names and the single default
+are unique within each organization, owner and provider.
+
+`agent_key_grant` ties a Box to its launcher's membership, a hashed relay key, an agent, a model and approved key IDs.
+The zero-based position identifies the payer in that list.
+
+Switching or reconnecting advances the generation used to [serialize quota retries](../../../../apps/api/README.md#named-keys-and-recovery).
+Each quota refusal increments `quota_version` so a late success from an earlier request cannot clear the reset time.
+Deleting any selected key through the API revokes the whole grant.
+
 ### `agent_start`
 
 One [agent start](../../../../apps/api/README.md#agent-starts): the job that makes a Box with an agent at work in it. Rows are
@@ -709,6 +729,21 @@ deleted after a day, or once the Box of a failed start is deleted, if that takes
 
 A start also fills `account_provider` and `repository` of `console_agent`, the Dashboard's list of agents.
 Both are null for agents made another way.
+
+### `agent_terminal`
+
+Marks a Box whose agent holds one person's [own sign-in](../../../../apps/api/README.md#agents-with-their-own-sign-in).
+Such a Box runs only while its organization has one member.
+
+| Column | Type | Notes |
+| ------ | ---- | ----- |
+| `box_id` | `character varying` | primary key; references `box`, cascades |
+| `org_id` | `uuid` | references `organization`, cascades |
+| `user_id` | `character varying` | who opened the agent |
+| `program` | `text` | the agent, such as `claude` |
+| `created_at` | `timestamptz` | default `now()` |
+
+**Index:** `agent_terminal_org_idx (org_id)`.
 
 ### `runner`
 

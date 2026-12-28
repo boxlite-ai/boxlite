@@ -43,6 +43,7 @@ import { isFilestoreVolume } from '../entities/volume.entity'
 import { CreateBoxDto } from '../dto/create-box.dto'
 import { appForEnvironment } from './app-environment'
 import { BoxState } from '../enums/box-state.enum'
+import { isTerminalAgent, requireMayRun } from '../utils/terminal-agent'
 import { BoxCreationAdmission } from '../enums/box-creation-admission.enum'
 import { BoxCreationLimitExceededError } from '../errors/box-creation-limit.error'
 import { BoxConflictError } from '../errors/box-conflict.error'
@@ -82,7 +83,7 @@ import { OrganizationSuspendedBoxStoppedEvent } from '../../organization/events/
 import { TypedConfigService } from '../../config/typed-config.service'
 import { WarmPool } from '../entities/warm-pool.entity'
 import { BoxDto, BoxDtoReads, BoxSecret, BoxVolume } from '../dto/box.dto'
-import { RunnerAdapterFactory } from '../runner-adapter/runnerAdapter'
+import { type RunnerAdapter, RunnerAdapterFactory } from '../runner-adapter/runnerAdapter'
 import {
   DISABLED_OUTBOUND_RULES_ERROR,
   hasDisabledOutboundRules,
@@ -1762,6 +1763,8 @@ export class BoxService {
     if (box.state !== BoxState.ERROR) {
       throw new BadRequestError('Box must be in error state to recover')
     }
+    // Recovery starts the Box on its Runner first. Nobody can join while the Box is in error.
+    await requireMayRun(this.boxRepository.manager, box)
 
     if (box.pending) {
       throw new BoxError('Box state change in progress')
@@ -1828,7 +1831,22 @@ export class BoxService {
 
     // Now that box is in STOPPED state, use the normal start flow
     // This handles state validation and event emission.
-    return await this.start(box.id, organization, ctx)
+    try {
+      return await this.start(box.id, organization, ctx)
+    } catch (error) {
+      await this.stopRefusedRecovery(box, runnerAdapter)
+      throw error
+    }
+  }
+
+  /** The Runner has the recovered Box running already, so a refused start would leave it running as a stopped one. */
+  private async stopRefusedRecovery({ id, organizationId }: Box, runnerAdapter: RunnerAdapter): Promise<void> {
+    try {
+      const { desiredState } = await this.findOneByIdOrName(id, organizationId)
+      if (desiredState === BoxDesiredState.STOPPED) await runnerAdapter.stopBox(id)
+    } catch (error) {
+      this.logger.warn(`Recovered box ${id} may still run on its runner: ${error.message}`)
+    }
   }
 
   async updateInboundEnabled(boxIdOrName: string, inboundEnabled: boolean, organizationId?: string): Promise<Box> {
@@ -1843,6 +1861,10 @@ export class BoxService {
       updateData,
       entity: box,
     })
+  }
+
+  isTerminalAgent(boxId: string): Promise<boolean> {
+    return isTerminalAgent(this.boxRepository.manager, boxId)
   }
 
   async updateLastActivityAt(boxId: string, lastActivityAt: Date, previewOpen = false): Promise<void> {

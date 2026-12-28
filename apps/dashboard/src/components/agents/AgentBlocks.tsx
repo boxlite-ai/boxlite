@@ -156,7 +156,7 @@ function Run({ title, detail, state }: Omit<Extract<Block, { type: 'run' }>, 'ty
   if (!detail) return <p className="flex gap-3 rounded-control border border-border px-3 py-2 text-meta">{heading}</p>
   return (
     <details open={state === 'failed'} className="group min-w-0 rounded-control border border-border text-meta">
-      <summary className="flex cursor-pointer gap-3 px-3 py-2 focus-visible:outline-ring">
+      <summary className="flex cursor-pointer gap-3 px-3 py-2 focus-visible:-outline-offset-4">
         {heading}
         <Fold />
       </summary>

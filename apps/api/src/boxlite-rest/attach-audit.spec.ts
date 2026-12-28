@@ -151,6 +151,7 @@ describe('attach audit over real WebSocket connections', () => {
       {
         findOneByIdOrName: async () => ({ id: 'canonical-box', runnerId: 'runner' }),
         updateLastActivityAt: async () => undefined,
+        isTerminalAgent: async () => false,
       } as never,
       { findOne: async () => runnerConfig } as never,
       {} as never,

@@ -7,7 +7,7 @@ import { BoxService } from './box.service'
 import { BoxState } from '../enums/box-state.enum'
 import { VOLUME_MOUNT_OPTIONS_CAPABILITY } from './runner.service'
 import { Context } from '../../common/context/context'
-import { ForbiddenException, ServiceUnavailableException } from '@nestjs/common'
+import { ConflictException, ForbiddenException, ServiceUnavailableException } from '@nestjs/common'
 
 describe('BoxService.recover volume mount options', () => {
   it('recovers a stale-lacking row when the live probe supports the capability', async () => {
@@ -33,6 +33,7 @@ describe('BoxService.recover volume mount options', () => {
         volumes: [{ volumeId: 'volume-1', mountPath: '/data', readOnly: true }],
       }),
       updateWhere: jest.fn(),
+      manager: { query: jest.fn().mockResolvedValue([]) },
     } as any
     const noop = {} as any
     const service = new BoxService(
@@ -97,6 +98,7 @@ describe('BoxService.recover volume mount options', () => {
         volumes: [{ volumeId: 'volume-1', mountPath: '/data', readOnly: true }],
       }),
       updateWhere: jest.fn().mockResolvedValue({ id: 'box-1' }),
+      manager: { query: jest.fn().mockResolvedValue([]) },
     } as any
     const noop = {} as any
     const service = new BoxService(
@@ -160,6 +162,7 @@ describe('BoxService.recover volume mount options', () => {
         volumes: [{ volumeId: 'volume-1', mountPath: '/data', readOnly: true }],
       }),
       updateWhere: jest.fn(),
+      manager: { query: jest.fn().mockResolvedValue([]) },
     } as any
     const noop = {} as any
     const service = new BoxService(
@@ -214,6 +217,7 @@ describe('BoxService.recover volume mount options', () => {
         volumes: [{ volumeId: 'volume-1', mountPath: '/data', readOnly: true }],
       }),
       updateWhere: jest.fn(),
+      manager: { query: jest.fn().mockResolvedValue([]) },
     } as any
     const noop = {} as any
     const service = new BoxService(
@@ -249,5 +253,54 @@ describe('BoxService.recover volume mount options', () => {
     )
     expect(recoverBox).not.toHaveBeenCalled()
     expect(boxRepository.updateWhere).not.toHaveBeenCalled()
+  })
+})
+
+describe('BoxService.recover for a Box with a personal sign-in', () => {
+  const recovering = (members: number) => {
+    const recoverBox = jest.fn().mockResolvedValue(undefined)
+    const stopBox = jest.fn().mockResolvedValue(undefined)
+    const box = { id: 'box-1', organizationId: 'org-1', state: BoxState.ERROR, runnerId: 'runner-1', volumes: [] }
+    const query = jest.fn(async (sql: string) => {
+      if (sql.includes('FROM agent_terminal')) return [{}]
+      return sql.includes('FROM organization_user') ? Array(members).fill({}) : []
+    })
+    const parts = Array(24).fill({})
+    parts[0] = { updateWhere: jest.fn().mockResolvedValue(box), manager: { query } }
+    parts[2] = { findOneOrFail: jest.fn().mockResolvedValue({ id: 'runner-1', apiVersion: '0' }) }
+    parts[8] = { assertOrganizationIsNotSuspended: jest.fn() }
+    parts[9] = { create: jest.fn().mockResolvedValue({ recoverBox, stopBox }) }
+    const service = new BoxService(...(parts as ConstructorParameters<typeof BoxService>))
+    const find = jest.spyOn(service, 'findOneByIdOrName').mockResolvedValue(box as any)
+    const start = jest.spyOn(service, 'start').mockResolvedValue(box as any)
+    const recover = () => service.recover('box-1', { id: 'org-1' } as any, Context.user())
+    return { box, find, start, recover, recoverBox, stopBox }
+  }
+
+  it.each([
+    ['refuses while somebody else is in the organization', 2],
+    ['recovers for its only member', 1],
+  ])('%s', async (_, members) => {
+    const { recover, recoverBox, stopBox } = recovering(members)
+    const recovery = recover()
+    if (members > 1) await expect(recovery).rejects.toMatchObject({ status: 409 })
+    else await expect(recovery).resolves.toBeDefined()
+    expect(recoverBox).toHaveBeenCalledTimes(members > 1 ? 0 : 1)
+    expect(stopBox).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['stops it on the Runner when somebody joined meanwhile', 'stopped', 1],
+    ['leaves it to a start that came first', 'started', 0],
+  ])('%s', async (_, desiredState, stops) => {
+    const { box, find, start, recover, stopBox } = recovering(1)
+    const refused = new ConflictException('refused')
+    start.mockImplementation(async () => {
+      find.mockResolvedValue({ ...box, state: BoxState.STOPPED, desiredState } as any)
+      throw refused
+    })
+    stopBox.mockRejectedValue(new Error('the Runner is away'))
+    await expect(recover()).rejects.toBe(refused)
+    expect(stopBox.mock.calls).toEqual(Array(stops).fill(['box-1']))
   })
 })
