@@ -11,7 +11,6 @@ import { useOwnerPlanQuery, useOwnerWalletQuery } from '@/hooks/queries/billingQ
 import { usePlansQuery } from '@/hooks/queries/usePlansQuery'
 import { useSelectedOrganization } from '@/hooks/useSelectedOrganization'
 import { OrganizationUserRoleEnum } from '@boxlite-ai/api-client'
-import { CostOverTime } from './CostOverTime'
 
 export function PlanSection({ onViewPlans, onViewWallet }: { onViewPlans: () => void; onViewWallet: () => void }) {
   const { selectedOrganization, authenticatedUserOrganizationMember } = useSelectedOrganization()
@@ -61,17 +60,14 @@ export function PlanSection({ onViewPlans, onViewWallet }: { onViewPlans: () => 
   }
 
   return (
-    <div className="flex flex-col gap-8">
-      <CycleOverview
-        wallet={wallet}
-        organizationPlan={organizationPlan}
-        catalogPlan={activeCatalogPlan}
-        catalog={plans}
-        organizationId={selectedOrganization.id}
-        onViewPlans={onViewPlans}
-        onViewWallet={onViewWallet}
-      />
-      <CostOverTime />
-    </div>
+    <CycleOverview
+      wallet={wallet}
+      organizationPlan={organizationPlan}
+      catalogPlan={activeCatalogPlan}
+      catalog={plans}
+      organizationId={selectedOrganization.id}
+      onViewPlans={onViewPlans}
+      onViewWallet={onViewWallet}
+    />
   )
 }

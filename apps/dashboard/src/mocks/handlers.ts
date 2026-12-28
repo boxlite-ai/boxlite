@@ -1,4 +1,4 @@
-import { subscriptionCancellationHandlers } from './subscription-cancellation-handlers'
+import { cancellationScenario, subscriptionCancellationHandlers } from './subscription-cancellation-handlers'
 /*
  * Copyright 2025 Daytona Platforms Inc.
  * Modified by BoxLite AI, 2025-2026
@@ -27,6 +27,7 @@ import {
   PaginatedWalletTransactions,
   PaymentMethod,
   UsagePrices,
+  WalletCreditDetail,
   WalletTransaction,
 } from '@/billing-api'
 import { Invoice, PaginatedInvoices } from '@/billing-api/types/Invoice'
@@ -749,10 +750,41 @@ export const handlers = [
   http.get(`${BILLING_API_URL}/organization/:organizationId/wallet`, async () => {
     const preview = billingPreview
     if (preview === 'balance-error') return new HttpResponse(null, { status: 503 })
+    const empty = newUserPreview || preview === 'balance-empty'
+    const walletOnly =
+      preview === 'balance-wallet' ||
+      preview === 'balance-wallet-fallback' ||
+      preview === 'trial-eligible' ||
+      (preview === 'subscription-cancel' && cancellationScenario === 'none')
+    const grantedAt = Math.floor(Date.now() / 1000) - 7 * 86_400
+    const credit = (
+      type: WalletCreditDetail['type'],
+      includeCreditCents: number,
+      remainingCreditCents: number,
+    ): WalletCreditDetail => ({
+      type,
+      includeCreditCents,
+      remainingCreditCents,
+      consumedCreditCents: includeCreditCents - remainingCreditCents,
+      grantedAt,
+      ...(type !== 'purchased' && { expiresAt: grantedAt + 30 * 86_400 }),
+    })
+    const creditDetails: WalletCreditDetail[] = []
+    if (!empty && !walletOnly) {
+      const included = starterPreview ? 10000 : 25000
+      creditDetails.push(credit('planIncluded', included, included * 0.75))
+      if (preview !== 'balance-subscription') {
+        creditDetails.push(credit('granted', 3000, 2000), credit('granted', 5000, 4000))
+      }
+    }
+    if (!empty && preview !== 'balance-subscription') {
+      creditDetails.push(credit('purchased', 1000, 1000))
+    }
+    const balanceCents = creditDetails.reduce((sum, detail) => sum + detail.remainingCreditCents, 0)
     return HttpResponse.json<OrganizationWallet>({
-      balanceCents: newUserPreview ? 0 : 1000,
-      ongoingBalanceCents:
-        newUserPreview || ['balance-empty', 'balance-subscription'].includes(preview ?? '') ? 0 : 1000,
+      balanceCents,
+      ongoingBalanceCents: preview === 'subscription-cards' ? balanceCents - 100 : balanceCents,
+      creditDetails,
       name: 'Wallet',
       creditCardConnected: !newUserPreview,
       automaticTopUp: undefined,
