@@ -28,6 +28,9 @@ pub struct OutboundArgs {
     /// Explicitly remove all denials.
     #[arg(long, conflicts_with = "deny_net")]
     pub clear_deny_net: bool,
+    /// Replace UDP routing on a proxy-bound Cloud Box. Omit to keep it.
+    #[arg(long, value_name = "proxy|blocked")]
+    pub udp: Option<boxlite::OutboundUdpMode>,
 }
 
 impl OutboundArgs {
@@ -64,7 +67,15 @@ pub async fn set_outbound(args: OutboundArgs, global: &GlobalFlags) -> Result<()
         .get(&args.access.target)
         .await?
         .ok_or_else(|| anyhow!("No such box: {}", args.access.target))?;
-    handle.network().update_outbound(config).await?;
+    match args.udp {
+        Some(udp) => {
+            handle
+                .network()
+                .update_outbound_with_udp(config, udp)
+                .await?
+        }
+        None => handle.network().update_outbound(config).await?,
+    }
     Ok(())
 }
 

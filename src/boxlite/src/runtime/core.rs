@@ -87,6 +87,7 @@ pub struct BoxliteRuntime {
     /// Surfaced via `domains()`.
     domain_backend: Option<Arc<dyn crate::runtime::domains::DomainBackend>>,
     secret_backend: Option<Arc<dyn SecretBackend>>,
+    outbound_proxy_backend: Option<Arc<dyn crate::runtime::outbound_proxy::OutboundProxyBackend>>,
     /// Direct handle to the local `RuntimeImpl` for crate-internal unit tests.
     #[cfg(test)]
     local_impl: Option<Arc<RuntimeImpl>>,
@@ -162,6 +163,7 @@ impl BoxliteRuntime {
             registry_backend: None,
             domain_backend: None,
             secret_backend: None,
+            outbound_proxy_backend: None,
             #[cfg(test)]
             local_impl,
         }
@@ -214,6 +216,7 @@ impl BoxliteRuntime {
             Arc::clone(&rest_runtime) as Arc<dyn crate::runtime::domains::DomainBackend>;
         let checkpoint_backend = Arc::clone(&rest_runtime) as Arc<dyn CheckpointBackend>;
         let secret_backend = Arc::clone(&rest_runtime) as Arc<dyn SecretBackend>;
+        let outbound_proxy_backend = rest_runtime.outbound_proxy_backend();
         Ok(Self {
             usage,
             backend: rest_runtime,
@@ -224,6 +227,7 @@ impl BoxliteRuntime {
             registry_backend: Some(registry_backend),
             domain_backend: Some(domain_backend),
             secret_backend: Some(secret_backend),
+            outbound_proxy_backend: Some(outbound_proxy_backend),
             #[cfg(test)]
             local_impl: None,
         })
@@ -401,6 +405,76 @@ impl BoxliteRuntime {
         let bx = self.backend.create(options, name).await?;
         self.usage.operation(Operation::Create(bx.id(), &keys));
         Ok(bx.with_usage(&self.usage))
+    }
+
+    /// Open the organization outbound-proxy registry.
+    pub fn outbound_proxies(&self) -> BoxliteResult<crate::OutboundProxyHandle> {
+        self.outbound_proxy_backend
+            .clone()
+            .map(crate::OutboundProxyHandle)
+            .ok_or_else(crate::runtime::outbound_proxy::requires_cloud)
+    }
+
+    /// Create with an explicit registered proxy name or an explicit unbound selection.
+    pub async fn create_with_managed_outbound_proxy(
+        &self,
+        options: CreateBoxOptions<impl Into<SecretBindings>>,
+        name: Option<String>,
+        proxy: Option<&str>,
+    ) -> Result<LiteBox, crate::ManagedCreateError> {
+        self.create_with_proxy_preference(options, name, proxy, None)
+            .await
+    }
+
+    /// Create a Cloud Box with a registered proxy and explicit UDP preference.
+    pub async fn create_with_managed_proxy_udp(
+        &self,
+        options: CreateBoxOptions<impl Into<SecretBindings>>,
+        name: Option<String>,
+        proxy: &str,
+        udp: crate::OutboundUdpMode,
+    ) -> Result<LiteBox, crate::ManagedCreateError> {
+        self.create_with_proxy_preference(options, name, Some(proxy), Some(udp))
+            .await
+    }
+
+    /// Create a Cloud Box with independently optional SDK arguments.
+    /// An explicit UDP preference always requires a proxy registration.
+    pub async fn create_with_proxy_preference(
+        &self,
+        options: CreateBoxOptions<impl Into<SecretBindings>>,
+        name: Option<String>,
+        proxy: Option<&str>,
+        udp: Option<crate::OutboundUdpMode>,
+    ) -> Result<LiteBox, crate::ManagedCreateError> {
+        options.sanitize_create()?;
+        let options = options.into_entries();
+        if udp.is_some() && proxy.is_none() {
+            return Err(BoxliteError::InvalidArgument(
+                "UDP selection requires an outbound proxy".into(),
+            )
+            .into());
+        }
+        if udp == Some(crate::OutboundUdpMode::Proxy)
+            && matches!(&options.network, crate::NetworkSpec::Disabled)
+        {
+            return Err(BoxliteError::InvalidArgument(
+                "UDP forwarding requires enabled outbound networking".into(),
+            )
+            .into());
+        }
+        if matches!(&options.rootfs, crate::RootfsSpec::Checkpoint(_)) {
+            return Err(BoxliteError::InvalidArgument(
+                "a checkpoint Box inherits its outbound policy".into(),
+            )
+            .into());
+        }
+        let proxy = proxy
+            .map(crate::runtime::outbound_proxy::proxy_name)
+            .transpose()?;
+        self.backend
+            .create_with_managed_outbound_proxy(options, name, proxy, udp)
+            .await
     }
 
     /// Persist a replacement under a trusted Runner key. Never adopt by name.

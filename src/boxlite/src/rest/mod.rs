@@ -11,6 +11,7 @@ pub(crate) mod error;
 mod exec;
 mod file_upload;
 pub(crate) mod litebox;
+mod managed_proxy;
 pub mod options;
 pub(crate) mod runtime;
 pub(crate) mod types;

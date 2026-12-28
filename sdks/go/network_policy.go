@@ -19,7 +19,7 @@ func (n *Network) UpdateInbound(ctx context.Context, spec InboundNetworkSpec) er
 	if spec.Mode == "" {
 		spec.Mode = NetworkModeDisabled
 	}
-	return n.setPolicy(ctx, spec.Mode, spec.AllowNet, nil, true)
+	return n.setPolicy(ctx, spec.Mode, spec.AllowNet, nil, true, nil)
 }
 
 // UpdateOutbound replaces outbound policy and its entire allowlist.
@@ -29,10 +29,26 @@ func (n *Network) UpdateOutbound(ctx context.Context, spec OutboundNetworkSpec) 
 	if spec.Mode == "" {
 		spec.Mode = NetworkModeEnabled
 	}
-	return n.setPolicy(ctx, spec.Mode, spec.AllowNet, spec.DenyNet, false)
+	return n.setPolicy(ctx, spec.Mode, spec.AllowNet, spec.DenyNet, false, nil)
 }
 
-func (n *Network) setPolicy(ctx context.Context, mode NetworkMode, rules, denies []string, inbound bool) error {
+// OutboundUDPMode controls datagram routing on a proxy-bound Cloud Box.
+type OutboundUDPMode string
+
+const (
+	UDPBlocked OutboundUDPMode = "blocked"
+	UDPProxy   OutboundUDPMode = "proxy"
+)
+
+// UpdateOutboundWithUDP replaces the entire ruleset and sets UDP routing.
+func (n *Network) UpdateOutboundWithUDP(ctx context.Context, spec OutboundNetworkSpec, udp OutboundUDPMode) error {
+	if spec.Mode == "" {
+		spec.Mode = NetworkModeEnabled
+	}
+	return n.setPolicy(ctx, spec.Mode, spec.AllowNet, spec.DenyNet, false, &udp)
+}
+
+func (n *Network) setPolicy(ctx context.Context, mode NetworkMode, rules, denies []string, inbound bool, udp *OutboundUDPMode) error {
 	if n == nil {
 		return ErrRuntimeClosed
 	}
@@ -52,10 +68,11 @@ func (n *Network) setPolicy(ctx context.Context, mode NetworkMode, rules, denies
 		denyNet = &denies
 	}
 	body, err := json.Marshal(struct {
-		Mode     NetworkMode `json:"mode"`
-		AllowNet []string    `json:"allow_net"`
-		DenyNet  *[]string   `json:"deny_net,omitempty"`
-	}{mode, rules, denyNet})
+		Mode     NetworkMode      `json:"mode"`
+		AllowNet []string         `json:"allow_net"`
+		DenyNet  *[]string        `json:"deny_net,omitempty"`
+		UDP      *OutboundUDPMode `json:"udp,omitempty"`
+	}{mode, rules, denyNet, udp})
 	if err != nil {
 		return err
 	}

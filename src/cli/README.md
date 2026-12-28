@@ -372,6 +372,72 @@ boxlite volume create data --backend performance
 
 Flags can be combined in one call (applied in order: memory → CPU → root disk). Disk resize is grow-only.
 
+### Managed outbound proxies
+
+Use a Cloud context with an HTTPS API endpoint. A proxy administrator can register
+an organization endpoint with `write:proxies`.
+
+The optional credential file contains
+a JSON object with `username` and `password`. Redirect it from a private file.
+
+```bash
+REGISTRATION_ID=$(boxlite outbound-proxy create corp https://proxy.example --credential-stdin < login.json)
+boxlite outbound-proxy list
+boxlite outbound-proxy get corp
+```
+
+Save the ID printed by `create` for updates and deletion, including retries.
+If you have read permission, `get` also returns the current `registration_id`.
+If the name points to a different registration, inspect it before proceeding.
+
+When replacing a login, also supply the intended endpoint URL.
+
+```bash
+boxlite outbound-proxy update corp --registration-id "$REGISTRATION_ID" \
+  --endpoint "$ENDPOINT" --credential-stdin < replacement.json
+boxlite outbound-proxy update corp --registration-id "$REGISTRATION_ID" --clear-credential
+boxlite outbound-proxy delete corp --registration-id "$REGISTRATION_ID"
+```
+
+Listing and inspecting endpoints require `read:proxies`. Creating, updating
+and deleting proxies require `write:proxies`.
+
+HTTP and SOCKS5 can expose the login in plaintext between
+the Runner and the proxy. Use HTTPS for that hop when the login is sensitive.
+
+With `write:boxes`, use a name without reading the registry. A running Box needs
+a proxy-capable V2 Runner and a network initialized for live binding. Restart a
+Box created on an older Runner before its first binding.
+
+```bash
+boxlite create --outbound-proxy corp --outbound-udp proxy alpine
+boxlite outbound-proxy bind mybox corp
+boxlite outbound-proxy status mybox
+boxlite outbound-proxy unbind mybox
+```
+
+Binding changes send only the proxy name or an explicit null. They keep the current
+rules. Rule updates keep the binding.
+
+Status reads the saved name and UDP preference from Box details.
+First binding blocks external UDP by default. Use `--outbound-udp proxy` on
+`create` or `run` to enable forwarding through a compatible proxy.
+
+To change UDP routing on a bound Box, include the full policy when replacing rules.
+Include any existing denials you want to retain.
+
+This example allows only `example.org` and forwards UDP through the bound proxy.
+
+```bash
+boxlite network outbound mybox enabled --allow-net example.org --udp proxy
+```
+
+Use `--udp blocked` to block external datagrams or omit the flag to keep the current setting.
+
+If creation times out with a Box ID, inspect that Box before creating another.
+Check the saved binding after an uncertain update. A missing acknowledgement
+does not establish that the request failed.
+
 ### Runtime directory mounts
 
 Manage host directory and local volume mounts on a Linux x86_64 native Box.

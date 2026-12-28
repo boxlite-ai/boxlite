@@ -165,6 +165,36 @@ pub(crate) struct PyBoxConnection {
 
 #[pymethods]
 impl PyNetworkHandle {
+    #[pyo3(signature = (name))]
+    fn set_managed_proxy<'py>(
+        &self,
+        py: Python<'py>,
+        name: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let handle = Arc::clone(&self.handle);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            crate::outbound_proxy::public_value(
+                handle
+                    .network()
+                    .set_managed_proxy(name.as_deref())
+                    .await
+                    .map_err(map_err)?,
+            )
+        })
+    }
+
+    fn managed_proxy_status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let handle = Arc::clone(&self.handle);
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            crate::outbound_proxy::public_value(
+                handle
+                    .network()
+                    .managed_proxy_status()
+                    .await
+                    .map_err(map_err)?,
+            )
+        })
+    }
     fn update_inbound<'py>(
         &self,
         py: Python<'py>,
@@ -184,11 +214,14 @@ impl PyNetworkHandle {
         })
     }
 
+    #[pyo3(signature = (spec, *, udp=None))]
     fn update_outbound<'py>(
         &self,
         py: Python<'py>,
         spec: PyRef<'_, PyOutboundNetworkSpec>,
+        udp: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let udp = udp.map(str::parse).transpose().map_err(map_err)?;
         let config = OutboundNetworkConfig {
             deny_net: spec.deny_net.clone(),
             mode: spec.mode.parse().map_err(map_err)?,
@@ -196,11 +229,12 @@ impl PyNetworkHandle {
         };
         let handle = Arc::clone(&self.handle);
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            handle
-                .network()
-                .update_outbound(config)
-                .await
-                .map_err(map_err)
+            let network = handle.network();
+            match udp {
+                Some(mode) => network.update_outbound_with_udp(config, mode).await,
+                None => network.update_outbound(config).await,
+            }
+            .map_err(map_err)
         })
     }
 

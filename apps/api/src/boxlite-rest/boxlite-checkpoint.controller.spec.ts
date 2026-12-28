@@ -4,6 +4,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   NotFoundException,
   RequestTimeoutException,
   ServiceUnavailableException,
@@ -17,6 +18,8 @@ import { Test } from '@nestjs/testing'
 import type { AddressInfo } from 'node:net'
 import { randomUUID } from 'node:crypto'
 import { ApiKeyStrategy } from '../auth/api-key.strategy'
+import { ProxyRegistryStore } from '../box/outbound-proxy/proxy-registry.store'
+import { BoxliteOutboundProxyController } from './boxlite-outbound-proxy.controller'
 import { JwtStrategy } from '../auth/jwt.strategy'
 import { CheckpointService } from '../box/services/checkpoint.service'
 import { CheckpointRecoverService } from '../box/services/checkpoint-recover.service'
@@ -54,6 +57,7 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
   const organizationId = 'checkpoint-org'
   const secondOrg = 'second-member-org'
   const capture = jest.fn()
+  const proxies = { list: jest.fn(), get: jest.fn(), create: jest.fn(), update: jest.fn(), remove: jest.fn() }
   const checkpoints = { create: jest.fn(), list: jest.fn(), get: jest.fn(), remove: jest.fn() }
   const recovery = { createBox: jest.fn() }
   const boxes = {
@@ -112,29 +116,41 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
             'checkpoint-read-key',
             'checkpoint-write-only-key',
             'checkpoint-expired-key',
+            'proxy-reader',
+            'proxy-writer',
           ].includes(token)
         )
           throw new UnauthorizedException()
-        const permissions =
-          token === 'checkpoint-read-key'
-            ? [Permission.READ_IMAGES]
-            : token === 'checkpoint-write-only-key'
-              ? [Permission.WRITE_BOXES]
-              : [Permission.WRITE_BOXES]
+        const grants: Record<string, Permission[]> = {
+          'checkpoint-read-key': [Permission.READ_IMAGES],
+          'proxy-reader': [Permission.READ_PROXIES],
+          'proxy-writer': [Permission.WRITE_PROXIES],
+        }
         return {
           organizationId: token === 'second-org-write-key' ? secondOrg : organizationId,
           userId: 'owner',
           name: token,
-          permissions,
+          permissions: grants[token] ?? [Permission.WRITE_BOXES],
           expiresAt: token === 'checkpoint-expired-key' ? new Date(0) : undefined,
         }
       },
       updateLastUsedAt: jest.fn().mockResolvedValue(undefined),
     }
+    const membership = async (org: string, userId: string) =>
+      [organizationId, secondOrg].includes(org)
+        ? { organizationId: org, userId, role: OrganizationMemberRole.OWNER }
+        : null
     const module = await Test.createTestingModule({
       imports: [PassportModule.register({ session: false })],
-      controllers: [BoxliteCheckpointController, BoxliteBoxController, BoxliteProxyController, BoxController],
+      controllers: [
+        BoxliteCheckpointController,
+        BoxliteBoxController,
+        BoxliteOutboundProxyController,
+        BoxliteProxyController,
+        BoxController,
+      ],
       providers: [
+        { provide: ProxyRegistryStore, useValue: proxies },
         { provide: CheckpointService, useValue: checkpoints },
         { provide: CheckpointRecoverService, useValue: recovery },
         { provide: BoxService, useValue: boxes },
@@ -151,10 +167,19 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
         {
           provide: OrganizationUserService,
           useValue: {
-            findOneCached: async (org: string, userId: string) =>
-              [organizationId, secondOrg].includes(org)
-                ? { organizationId: org, userId, role: OrganizationMemberRole.OWNER }
-                : null,
+            assertProxyAccess: async (
+              actor: { organizationId: string; userId: string; apiKey?: { permissions: Permission[] } },
+              permissions: Permission[],
+            ) => {
+              if (
+                actor.userId !== 'owner' ||
+                ![organizationId, secondOrg].includes(actor.organizationId) ||
+                !permissions.every((permission) => actor.apiKey?.permissions.includes(permission))
+              )
+                throw new ForbiddenException()
+            },
+            findOne: membership,
+            findOneCached: membership,
           },
         },
         {
@@ -228,6 +253,45 @@ describe('Hosted Box and Checkpoint REST authentication and request admission', 
       body: body === undefined ? undefined : JSON.stringify(body),
     })
   }
+
+  describe.each(['/v1/proxies', '/v1/default/proxies'])('%s', (collection) => {
+    const registration_id = randomUUID()
+    const registration = { name: 'office', url: 'https://proxy.example' }
+    const item = { ...registration, registration_id, credential_configured: false }
+    const edit = { registration_id, credential: null }
+
+    it.each([
+      ['GET', '', undefined, 'list', 200],
+      ['GET', '/office', undefined, 'get', 200],
+      ['POST', '', registration, 'create', 201],
+      ['PATCH', '/office', edit, 'update', 200],
+      ['DELETE', `/office?registration_id=${registration_id}`, undefined, 'remove', 204],
+    ] as const)('checks %s %s permissions before storage', async (method, suffix, body, operation, status) => {
+      const send = (key?: string) => request(collection + suffix, key, body, method)
+      const read = method === 'GET'
+      const storage = proxies[operation]
+      storage.mockResolvedValue(operation === 'list' ? [item] : item)
+      expect((await send()).status).toBe(401)
+      expect((await send('checkpoint-write-only-key')).status).toBe(403)
+      expect((await send(read ? 'proxy-writer' : 'proxy-reader')).status).toBe(403)
+      expect(storage).not.toHaveBeenCalled()
+      expect((await send(read ? 'proxy-reader' : 'proxy-writer')).status).toBe(status)
+      expect(storage).toHaveBeenCalledTimes(1)
+      expect(storage.mock.calls[0][0]).toBe(organizationId)
+    })
+
+    it.each([
+      { kind: 'omitted', credential: undefined },
+      { kind: 'null', credential: null },
+      { kind: 'provided', credential: { username: 'operator', password: 'fixture' } },
+    ])('accepts POST with $kind credential', async ({ credential }) => {
+      proxies.create.mockResolvedValue({ ...item, credential_configured: credential != null })
+      const response = await request(collection, 'proxy-writer', { ...registration, credential })
+      expect(response.status).toBe(201)
+      expect(proxies.create.mock.calls[0]).toStrictEqual([organizationId, { ...registration, credential }])
+      expect(await response.json()).not.toHaveProperty('credential')
+    })
+  })
 
   it.each(['If-Match', 'X-Boxlite-Outbound-Revision'])('rejects outbound %s before replay', async (header) => {
     const put = (headers: Record<string, string>) =>

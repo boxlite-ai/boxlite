@@ -334,6 +334,31 @@ pub struct JsBoxConnection {
 #[napi]
 impl JsNetworkHandle {
     #[napi]
+    pub async fn set_managed_proxy(&self, name: Either<String, Null>) -> Result<serde_json::Value> {
+        let name = match &name {
+            Either::A(name) => Some(name.as_str()),
+            Either::B(Null) => None,
+        };
+        crate::outbound_proxy::public_value(
+            self.handle
+                .network()
+                .set_managed_proxy(name)
+                .await
+                .map_err(map_err)?,
+        )
+    }
+
+    #[napi]
+    pub async fn managed_proxy_status(&self) -> Result<serde_json::Value> {
+        crate::outbound_proxy::public_value(
+            self.handle
+                .network()
+                .managed_proxy_status()
+                .await
+                .map_err(map_err)?,
+        )
+    }
+    #[napi]
     pub async fn update_inbound(&self, spec: JsInboundNetworkSpec) -> Result<()> {
         self.handle
             .network()
@@ -346,16 +371,26 @@ impl JsNetworkHandle {
     }
 
     #[napi]
-    pub async fn update_outbound(&self, spec: JsOutboundNetworkSpec) -> Result<()> {
-        self.handle
-            .network()
-            .update_outbound(OutboundNetworkConfig {
-                deny_net: spec.deny_net,
-                mode: spec.mode.parse().map_err(map_err)?,
-                allow_net: spec.allow_net.unwrap_or_default(),
-            })
-            .await
-            .map_err(map_err)
+    pub async fn update_outbound(
+        &self,
+        spec: JsOutboundNetworkSpec,
+        udp: Option<String>,
+    ) -> Result<()> {
+        let config = OutboundNetworkConfig {
+            deny_net: spec.deny_net,
+            mode: spec.mode.parse().map_err(map_err)?,
+            allow_net: spec.allow_net.unwrap_or_default(),
+        };
+        let network = self.handle.network();
+        match udp {
+            Some(mode) => {
+                network
+                    .update_outbound_with_udp(config, mode.parse().map_err(map_err)?)
+                    .await
+            }
+            None => network.update_outbound(config).await,
+        }
+        .map_err(map_err)
     }
 
     // Reject primitive options before conversion can treat them as an empty object.

@@ -4,6 +4,7 @@
  */
 
 import { replayPolicy } from '../boxlite-rest/request-replay-policy'
+import { isProxyCredentialWrite } from '../box/outbound-proxy/proxy-registry-body'
 
 /** A JSON Schema object, as OpenAPI 3.x and MCP tool inputs carry it. */
 export type JsonSchema = Record<string, unknown>
@@ -103,7 +104,9 @@ export class McpCatalog {
           })
         )
           continue
-        const op = toOperation(operationId, method, toRoute(path), shared, operation, resolve)
+        const route = toRoute(path)
+        if (isProxyCredentialWrite(method, route)) continue
+        const op = toOperation(operationId, method, route, shared, operation, resolve)
         if (this.sources.served(op)) {
           this.operations.set(operationId, op)
         }

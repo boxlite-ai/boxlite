@@ -24,6 +24,14 @@ pub struct CreateArgs {
     #[arg(long = "checkpoint", value_name = "CHECKPOINT")]
     pub checkpoint: Option<String>,
 
+    /// Select an organization outbound proxy for an image-backed Cloud Box.
+    #[arg(long, conflicts_with_all = ["checkpoint", "rootfs"], value_name = "NAME")]
+    pub outbound_proxy: Option<String>,
+
+    /// Route UDP through the proxy or block it (default).
+    #[arg(long, requires = "outbound_proxy", value_name = "proxy|blocked")]
+    pub outbound_udp: Option<boxlite::OutboundUdpMode>,
+
     #[command(flatten)]
     pub management: crate::cli::ManagementFlags,
 
@@ -85,7 +93,17 @@ pub async fn execute(args: CreateArgs, global: &GlobalFlags) -> anyhow::Result<(
     };
 
     let options = args.secrets.bind(box_options);
-    let litebox = rt.create(options, args.management.name).await?;
+    let litebox = if let Some(proxy) = args.outbound_proxy.as_deref() {
+        rt.create_with_proxy_preference(
+            options,
+            args.management.name,
+            Some(proxy),
+            args.outbound_udp,
+        )
+        .await?
+    } else {
+        rt.create(options, args.management.name).await?
+    };
     println!("{}", litebox.id());
 
     Ok(())
