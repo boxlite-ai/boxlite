@@ -249,6 +249,20 @@ async fn create_failed_before_jail_needs_directory_proof_but_no_process_file() {
 }
 
 #[tokio::test]
+async fn unknown_first_launch_without_process_evidence_keeps_reservation() {
+    let dir = TempDir::new().unwrap();
+    let p = Arc::new(Peer::default());
+    let r = open(cfg(&dir), &p).await;
+    p.missing_evidence.store(true, Ordering::SeqCst);
+    p.fail_start.store(true, Ordering::SeqCst);
+    let unknown = run(&r, create("unknown")).await;
+    assert_eq!(unknown.released, None);
+    assert_eq!(r.progress().allocated, create("unknown").reserved.unwrap());
+    balanced(&r);
+    r.shutdown().await;
+}
+
+#[tokio::test]
 async fn unsupported_journals_are_rejected_before_registration() {
     for version in [1, 2, 4] {
         let dir = TempDir::new().unwrap();

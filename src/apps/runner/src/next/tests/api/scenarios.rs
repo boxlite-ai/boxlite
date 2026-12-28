@@ -6,6 +6,9 @@ use std::sync::atomic::Ordering::SeqCst;
 mod failover;
 mod journal;
 mod reports;
+mod revocation;
+
+pub(super) use revocation::revocation;
 
 struct Host {
     runner: Runner,
@@ -16,11 +19,22 @@ struct Host {
 
 impl Host {
     async fn register(settings: Settings, peer: &Arc<Peer>) -> Self {
+        Self::register_with(settings, peer, async {
+            Ok(Arc::new(Runtime(peer.clone())) as Arc<dyn InstanceRuntime>)
+        })
+        .await
+    }
+
+    async fn register_with(
+        settings: Settings,
+        peer: &Arc<Peer>,
+        runtime: impl Future<Output = io::Result<Arc<dyn InstanceRuntime>>>,
+    ) -> Self {
         let reports = serve_api(peer.clone()).await;
         let client = DispatchClient::new(reports.addr(), Default::default()).unwrap();
         let runner = Runner::register(
             settings,
-            async { Ok(Arc::new(Runtime(peer.clone())) as Arc<dyn InstanceRuntime>) },
+            runtime,
             Arc::new(client),
             peer.clone(),
             peer.clone(),
@@ -146,7 +160,7 @@ impl ApiMock {
         page.into_typed().unwrap().results
     }
 
-    async fn confirm_result(&self, result: &ExecutionResult) {
+    pub(super) async fn confirm_result(&self, result: &ExecutionResult) {
         let A::ConfirmResult(reply) = self
             .rpc(Q::ConfirmResult(ConfirmResultRequest {
                 runner_process_id: self.process(),
@@ -162,7 +176,7 @@ impl ApiMock {
         assert_eq!(reply.outcome(), ConfirmOutcome::Confirmed);
     }
 
-    async fn ack(&self, seq: u64) {
+    pub(super) async fn ack(&self, seq: u64) {
         self.poll(Some(CapacityPosition {
             ledger_epoch: REGISTERED_LEDGER,
             stream_epoch: self.registration.stream_epoch,

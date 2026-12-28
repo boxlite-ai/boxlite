@@ -144,16 +144,13 @@ async fn main() -> io::Result<()> {
         c.data_dir.clone(),
         c.cgroup_parent.clone(),
     ));
-    let runtime = async move {
-        let options = boxlite::BoxliteOptions {
-            home_dir: c.data_dir.join("runtime"),
-            ..Default::default()
-        };
-        Ok(
-            Arc::new(LocalRuntime::open(options, c.cgroup_parent, kernel).await?)
-                as Arc<dyn InstanceRuntime>,
-        )
-    };
+    let local = LocalRuntime::open_for_runner(
+        &settings,
+        c.data_dir.join("runtime"),
+        c.cgroup_parent,
+        kernel,
+    );
+    let runtime = async move { Ok(Arc::new(local.await?) as Arc<dyn InstanceRuntime>) };
     let mut term = signal(SignalKind::terminate())?;
     let runner = tokio::select! {
         result=Runner::register(settings,runtime,api,heartbeat,sampler)=>result?,
