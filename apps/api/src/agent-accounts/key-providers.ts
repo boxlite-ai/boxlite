@@ -67,7 +67,7 @@ const ADDRESS = /^https:\/\/[^\s?#@\\{}]+$/i
 
 const GO = 'https://opencode.ai/inference/go'
 const OPENROUTER = 'https://openrouter.ai/api/v1'
-const OLLAMA = 'https://ollama.com/v1'
+const OLLAMA = '{ollama}'
 const META = 'https://api.meta.ai/v1'
 const XAI = 'https://api.x.ai/v1'
 const ANTHROPIC = 'https://api.anthropic.com/v1'
@@ -108,7 +108,12 @@ export const KEY_PROVIDERS = {
   ollama: {
     name: 'Ollama',
     opencode: 'ollama-cloud',
-    api: same(OLLAMA, 'chat', 'responses'),
+    fields: {
+      address: { label: 'Ollama address', rule: /^https:\/\/[^\s?#@\\{}]+\/v1$/i, optional: true },
+      models: { label: 'Models', rule: NAMES, optional: true },
+    },
+    named: ({ models }) => names(models),
+    api: same(OLLAMA, 'chat', 'responses', 'messages'),
     sign: bearer,
     check: { url: `${OLLAMA}/chat/completions`, post: true },
     models: `${OLLAMA}/models`,
@@ -199,12 +204,13 @@ export const KEY_PROVIDERS = {
     opencode: 'openai-compatible',
     fields: {
       address: { label: 'Address', rule: ADDRESS },
+      format: { label: 'Format', rule: /^(responses|chat)$/, optional: true },
       models: { label: 'Models', rule: NAMES, optional: true },
     },
-    speaks: () => 'chat',
-    api: { chat: '{address}' },
+    speaks: (_, fields) => (fields.format === 'responses' ? 'responses' : 'chat'),
+    api: same('{address}', 'chat', 'responses'),
     sign: bearer,
-    check: { url: '{address}/chat/completions', post: true },
+    check: { url: '{address}{completion}', post: true },
     models: '{address}/models',
     named: ({ models }) => names(models),
   },
@@ -229,14 +235,53 @@ export const isKeyProvider = (id: string): id is KeyProviderId => Object.hasOwn(
 export const keyProvider = (id: string): KeyProvider | undefined => (isKeyProvider(id) ? KEY_PROVIDERS[id] : undefined)
 
 export const fill = (address: string, fields: Fields = {}): string =>
-  address.replace(/\{(\w+)\}/g, (_, name) => fields[name] ?? '')
+  address.replace(/\{(\w+)\}/g, (_, name) => {
+    if (name === 'ollama') return fields.address ?? 'https://ollama.com/v1'
+    if (name === 'completion') return fields.format === 'responses' ? FORMATS.responses : FORMATS.chat
+    return fields[name] ?? ''
+  })
 
 /** OpenCode names a model `provider/model`. Both of OpenAI's accounts are its `openai`. */
 export const openCodeProvider = (account: string): string => keyProvider(account)?.opencode ?? 'openai'
-/** What each agent calls the models of an account. Codex runs on OpenAI's own accounts only. */
-export function agentModels(account: string, models: string[]): Record<string, string[]> {
+/** The format for a specific deployment takes precedence over the program's default. */
+export function wireFormat(agent: string, account: string, model: string, fields: Fields = {}): Format {
+  const fixed = keyProvider(account)?.speaks?.(model, fields)
+  if (fixed) return fixed
+  if (agent === 'claude' || account === 'anthropic') return 'messages'
+  if (agent === 'codex' || agent === 'muse' || !isKeyProvider(account)) return 'responses'
+  return 'chat'
+}
+
+const PAIRINGS: Record<string, string[]> = {
+  claude: ['anthropic', 'anthropic-compatible', 'foundry', 'bedrock', 'ollama'],
+  codex: ['openai-compatible', 'foundry', 'ollama'],
+  pi: ['opencode-go', 'aster', 'openrouter', 'openai-compatible', 'ollama'],
+  muse: ['muse'],
+}
+
+/** Listing and launch share this map. A rollout setting can enable only a supported pairing. */
+export function agentModels(
+  account: string,
+  models: string[],
+  fields: Fields = {},
+  pairs: string[] = [],
+): Record<string, string[]> {
   const opencode = models.map((model) => `${openCodeProvider(account)}/${model}`)
-  return isKeyProvider(account) ? { opencode } : { codex: models, opencode }
+  if (!isKeyProvider(account)) return { codex: models, opencode }
+  const result: Record<string, string[]> = {}
+  const custom = (account === 'ollama' && (fields.address || fields.models)) || fields.format === 'responses'
+  if (!custom || pairs.includes(`opencode:${account}`)) result.opencode = opencode
+  for (const [agent, providers] of Object.entries(PAIRINGS)) {
+    if (!providers.includes(account) || !pairs.includes(`${agent}:${account}`)) continue
+    const compatible = models.filter((model) => {
+      const format = wireFormat(agent, account, model, fields)
+      if (agent === 'claude') return format === 'messages'
+      if (agent === 'codex' || account === 'openai-compatible') return format === 'responses'
+      return true
+    })
+    if (compatible.length) result[agent] = compatible
+  }
+  return result
 }
 
 /** An access key signs each request. A Bedrock key is sent as it is. */

@@ -3,7 +3,7 @@
 
 import { BadRequestException, ConflictException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
 import { Cron, CronExpression } from '@nestjs/schedule'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { DataSource, type EntityManager } from 'typeorm'
 import { OnAsyncEvent } from '../common/decorators/on-async-event.decorator'
 import type { TransactionalEvent } from '../common/events/transactional.event'
@@ -31,9 +31,9 @@ export type KeyAccount = 'openai' | KeyProviderId
 export type Provider = 'chatgpt' | KeyAccount
 export const PROVIDERS: Provider[] = ['chatgpt', 'openai', ...(Object.keys(KEY_PROVIDERS) as KeyProviderId[])]
 /** Listed so the page can say that they come later. */
-const PLANNED = ['google', 'muse-plan', 'copilot']
+const PLANNED = ['copilot', 'grok-build']
 /** Plans that a person signs in to inside each agent. BoxLite never sees the sign-in. */
-const IN_THE_BOX = ['claude']
+const IN_THE_BOX = ['claude', 'google', 'muse-plan']
 export const isProvider = (value: string): value is Provider => PROVIDERS.includes(value as Provider)
 
 /** What a request to the provider needs. `api` is OpenAI's address, which its two accounts use. */
@@ -66,6 +66,7 @@ export class PlanNotShared extends ConflictException {
 
 type ChatGpt = { clientId: string; subject: string; idToken: string; access?: string; refresh?: string }
 type Row = {
+  id: string
   credential: string
   status: 'connected' | 'expired'
   connected_at: Date
@@ -90,12 +91,13 @@ export class AgentAccountsService {
     private readonly openai: OpenAiClient,
   ) {}
 
-  async list(who: Person): Promise<AgentAccount[]> {
+  async list(who: Person, shared?: boolean): Promise<AgentAccount[]> {
+    shared ??= await this.shared(who)
     const accounts = await Promise.all(
       PROVIDERS.map(async (provider): Promise<AgentAccount> => {
         if (!this.available(provider)) return { provider, status: 'unavailable', models: {} }
         const row = await this.find(this.db, who, provider)
-        if (!(await this.allowed(who, provider)))
+        if (shared && provider === 'chatgpt')
           return {
             provider,
             status: 'unavailable',
@@ -118,12 +120,25 @@ export class AgentAccountsService {
           status,
           connected_at: row.connected_at.toISOString(),
           ...(row.expires_at && { expires_at: row.expires_at.toISOString() }),
-          models: agentModels(provider, models),
+          models: agentModels(
+            provider,
+            models,
+            isKeyProvider(provider) ? this.open<KeyCredential>(who, provider, row)?.fields : undefined,
+            this.config.get('agentAccounts.pairs'),
+          ),
         }
       }),
     )
     const plans = IN_THE_BOX.map((provider): AgentAccount => {
       const offered = this.config.get('agentAccounts.types')?.includes(provider)
+      if (shared && offered)
+        return {
+          provider,
+          status: 'unavailable',
+          models: {},
+          message:
+            'Members share Boxes. Use an API key here or switch to an organization where you are the only member.',
+        }
       return { provider, status: offered ? 'in_box' : 'unavailable', models: {} }
     })
     return [
@@ -258,7 +273,7 @@ export class AgentAccountsService {
   async reseal(): Promise<void> {
     if (!this.config.get('agentAccounts.encryptionKeys')) return
     const rows = await this.db.query(
-      'SELECT org_id, user_id, provider, credential FROM agent_account WHERE NOT starts_with(credential, $1)',
+      'SELECT id, org_id, user_id, provider, credential FROM agent_account WHERE NOT starts_with(credential, $1)',
       [this.keys().prefix],
     )
     let unreadable = 0
@@ -271,7 +286,7 @@ export class AgentAccountsService {
         await this.db.query(
           `UPDATE agent_account SET credential = $5
            WHERE org_id = $1 AND user_id = $2 AND provider = $3 AND credential = $4`,
-          [row.org_id, row.user_id, row.provider, row.credential, this.close(who, row.provider, held)],
+          [row.org_id, row.user_id, row.provider, row.credential, this.close(who, row.provider, row.id, held)],
         )
     }
     if (rows.length)
@@ -364,7 +379,7 @@ export class AgentAccountsService {
               who.organizationId,
               who.userId,
               provider,
-              this.close(who, provider, next),
+              this.close(who, provider, row.id, next),
               tokens.expiresIn - RENEW_EARLY_SECONDS,
               REFRESH_TOKEN_DAYS,
             ],
@@ -410,23 +425,33 @@ export class AgentAccountsService {
     days: number | null,
   ) {
     this.listed.delete(this.binding(who, provider))
-    const saved = await this.db.query(
-      `INSERT INTO agent_account (org_id, user_id, provider, credential, status, renew_at, expires_at)
-       SELECT "organizationId", "userId", $3, $4, 'connected', now() + $5 * interval '1 second',
+    const id = randomUUID()
+    await this.db.transaction(async (tx) => {
+      const [saved] = await tx.query(
+        `INSERT INTO agent_account (id, org_id, user_id, provider, credential, status, renew_at, expires_at)
+       SELECT $7, "organizationId", "userId", $3, $4, 'connected', now() + $5 * interval '1 second',
          now() + $6 * interval '1 day'
        FROM organization_user WHERE "organizationId" = $1 AND "userId" = $2 FOR KEY SHARE
-       ON CONFLICT (org_id, user_id, provider) DO UPDATE SET credential = EXCLUDED.credential, status = 'connected',
-       connected_at = now(), renew_at = EXCLUDED.renew_at, expires_at = EXCLUDED.expires_at RETURNING provider`,
-      [
-        who.organizationId,
-        who.userId,
-        provider,
-        this.close(who, provider, credential),
-        expiresIn === null ? null : expiresIn - RENEW_EARLY_SECONDS,
-        days,
-      ],
-    )
-    if (!saved.length) throw new ConflictException('You are not a member of this organization any more.')
+       ON CONFLICT (org_id, user_id, provider) DO UPDATE SET status = 'connected',
+       connected_at = now(), renew_at = EXCLUDED.renew_at, expires_at = EXCLUDED.expires_at RETURNING id`,
+        [
+          who.organizationId,
+          who.userId,
+          provider,
+          this.close(who, provider, id, credential),
+          expiresIn === null ? null : expiresIn - RENEW_EARLY_SECONDS,
+          days,
+          id,
+        ],
+      )
+      if (!saved) throw new ConflictException('You are not a member of this organization any more.')
+      // A reconnect keeps the ID that running Boxes reference. The upsert holds its lock until commit.
+      if (saved.id !== id)
+        await tx.query('UPDATE agent_account SET credential = $2 WHERE id = $1', [
+          saved.id,
+          this.close(who, provider, saved.id, credential),
+        ])
+    })
   }
 
   /** Forgets what no longer works, and answers whether it did. A new credential may have replaced it meanwhile. */
@@ -441,7 +466,7 @@ export class AgentAccountsService {
     const [, changed] = await db.query(
       `UPDATE agent_account SET status = 'expired', credential = $5, renew_at = NULL, expires_at = NULL
        WHERE org_id = $1 AND user_id = $2 AND provider = $3 AND credential = $4`,
-      [who.organizationId, who.userId, provider, row.credential, this.close(who, provider, rest)],
+      [who.organizationId, who.userId, provider, row.credential, this.close(who, provider, row.id, rest)],
     )
     return changed > 0
   }
@@ -480,17 +505,16 @@ export class AgentAccountsService {
   }
 
   /** Asked each time, because someone may join after the plan was connected. */
-  private async allowed(who: Person, provider: Provider): Promise<boolean> {
-    if (provider !== 'chatgpt') return true
+  async shared(who: Person): Promise<boolean> {
     const others = await this.db.query(
       'SELECT 1 FROM organization_user WHERE "organizationId" = $1 AND "userId" <> $2 LIMIT 1',
       [who.organizationId, who.userId],
     )
-    return !others.length
+    return !!others.length
   }
 
   private async requireAllowed(who: Person, provider: Provider): Promise<void> {
-    if (!(await this.allowed(who, provider))) throw new PlanNotShared()
+    if (provider === 'chatgpt' && (await this.shared(who))) throw new PlanNotShared()
   }
 
   private keys(): SealingKeys {
@@ -504,13 +528,17 @@ export class AgentAccountsService {
     const own = provider in KEY_PROVIDERS ? ['own provider'] : []
     return JSON.stringify([who.organizationId, who.userId, provider, ...own])
   }
-  private close(who: Person, provider: Provider, value: ChatGpt | KeyCredential): string {
-    return this.keys().seal(JSON.stringify(value), this.binding(who, provider))
+  private close(who: Person, provider: Provider, id: string, value: ChatGpt | KeyCredential): string {
+    // Older readers understand the same credential fields under the same outer binding.
+    return this.keys().seal(JSON.stringify({ ...value, scope: 'personal', accountId: id }), this.binding(who, provider))
   }
   /** Nothing when its key is not in the list, so the person connects again. */
   private open<T extends ChatGpt | KeyCredential>(who: Person, provider: Provider, row: Row): T | null {
     try {
-      return JSON.parse(this.keys().unseal(row.credential, this.binding(who, provider)))
+      const { scope, accountId, ...value } = JSON.parse(this.keys().unseal(row.credential, this.binding(who, provider)))
+      if ((scope !== undefined || accountId !== undefined) && (scope !== 'personal' || accountId !== row.id))
+        return null
+      return value
     } catch {
       return null
     }

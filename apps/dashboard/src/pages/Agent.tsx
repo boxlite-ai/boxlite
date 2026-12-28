@@ -3,11 +3,11 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { replaceEqualDeep, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { generatePath, Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import type { History } from '@/api/agent-history'
-import { agentStatus, type AgentStatus, type AgentTurn } from '@/api/agents'
+import { agentStatus, type AgentStatus, type AgentTurn, type SessionKey } from '@/api/agents'
 import { Responding } from '@/components/agents/AgentBlocks'
 import { AgentChat, type ChatActions } from '@/components/agents/AgentChat'
 import { AgentPreview } from '@/components/agents/AgentPreview'
-import { harness, PHASES, problem, provider, STATUS } from '@/components/agents/catalog'
+import { harness, payer, PHASES, problem, provider, STATUS, usageText } from '@/components/agents/catalog'
 import { ConnectAccountDialog } from '@/components/agents/ConnectAccountDialog'
 import {
   errorMessage,
@@ -30,6 +30,7 @@ import {
   useAgentList,
   useAgentsApi,
   useConversation,
+  useSessionKey,
   type ListedAgent,
 } from '@/hooks/useAgents'
 import { usePageTitle } from '@/hooks/usePageTitle'
@@ -98,7 +99,7 @@ function StartingAgent({ id }: { id: string }) {
   const navigate = useNavigate()
   useEffect(() => {
     if (data?.phase !== 'done' || !data.box_id || !data.agent_id) return
-    if (!harness(data.agent).terminal) cache.setQueryData(agentKeys.task(org, data.agent_id), data.task)
+    if (data.agent_id !== 'terminal') cache.setQueryData(agentKeys.task(org, data.agent_id), data.task)
     navigate(generatePath(RoutePath.AGENT_DETAILS, { boxId: data.box_id, agentId: data.agent_id }), { replace: true })
   }, [data, cache, navigate, org])
   const failure = data?.error ?? (error && problem(error))
@@ -110,7 +111,7 @@ function StartingAgent({ id }: { id: string }) {
     >
       <AgentChat
         messages={[
-          ...(data && !harness(data.agent).terminal ? [userMessage('task', data.task)] : []),
+          ...(data?.task ? [userMessage('task', data.task)] : []),
           ...(failure ? [errorMessage('failure', failure)] : []),
         ]}
         queue={[]}
@@ -191,17 +192,51 @@ function Views({
 /** Shows the program, and starts it when it does not run. The program runs on when nobody looks. */
 const OPEN_PROGRAM = 'exec sh /home/boxlite/.boxlite-agent/open'
 
+function KeyNotice({ info }: { info: SessionKey }) {
+  const reset = info.reset_at ?? info.usage?.reset_at
+  const time = reset && new Date(reset).toLocaleString()
+  return (
+    <div role="status" className="px-3 py-2 text-meta [overflow-wrap:anywhere]">
+      {info.switched ? 'Switched to ' : 'Using '}
+      {payer(info)}. {info.status === 'active' && usageText(info.usage)}
+      {info.status === 'quota' &&
+        (time ? `Quota reached. Continue here after ${time}.` : 'Quota reached. Continue here when the quota resets.')}
+      {info.status === 'expired' && (
+        <>
+          Key rejected. {info.scope === 'organization' && 'The organization owner can '}
+          <Link className="underline focus-visible:outline-ring" to={RoutePath.AGENT_ACCOUNTS}>
+            {info.scope === 'organization' ? 'replace the key' : 'Replace the key'}
+          </Link>{' '}
+          to continue.
+        </>
+      )}
+      {info.status === 'revoked' && 'Key revoked. Start a new agent.'}
+    </div>
+  )
+}
+
 function TerminalAgent({ agent }: { agent: ListedAgent }) {
   const { api, org } = useAgentsApi()
   const cache = useQueryClient()
   const { name } = harness(agent.provider)
+  const session = useSessionKey(agent)
   const [view, setView] = useState<View>('Terminal')
   const wake = useMutation({
     mutationFn: () => api.wake(agent.box_id),
     onSettled: () => cache.invalidateQueries({ queryKey: agentKeys.list(org) }),
   })
   return (
-    <Frame title={name} right={<Views agent={agent} views={['Terminal', 'Preview']} view={view} show={setView} />}>
+    <Frame
+      title={agent.title || name}
+      right={<Views agent={agent} views={['Terminal', 'Preview']} view={view} show={setView} />}
+    >
+      {agent.key_revoked ? (
+        <p role="alert" className="px-3 py-2 text-meta">
+          Key revoked. Start a new agent.
+        </p>
+      ) : (
+        session.data && <KeyNotice info={session.data} />
+      )}
       {agent.box_state === 'started' ? (
         <>
           <Pane open={view === 'Terminal'}>
@@ -220,7 +255,10 @@ function TerminalAgent({ agent }: { agent: ListedAgent }) {
         </>
       ) : (
         <div className="m-auto grid max-w-md justify-items-center gap-3 p-8 text-center text-body">
-          <p>This Box is asleep, so {name} ended. Your files are still there. You sign in again after it wakes.</p>
+          <p>
+            This Box is asleep. Your files are still there.{' '}
+            {!agent.account && !agent.key_revoked && 'If you signed in here, sign in again after it wakes.'}
+          </p>
           <Button size="sm" disabled={wake.isPending} onClick={() => wake.mutate()}>
             {wake.isPending ? 'Waking…' : 'Wake'}
           </Button>
@@ -252,6 +290,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     !!task,
   )
   const accounts = useAgentAccounts()
+  const session = useSessionKey(agent)
 
   const refreshAll = () =>
     Promise.all([
@@ -325,13 +364,14 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     },
   }
 
-  const account = accounts.data?.find((item) => item.provider === agent.account)
+  const account =
+    session.data === null ? accounts.data?.items.find((item) => !item.id && item.provider === agent.account) : undefined
   const { short, key } = provider(agent.account ?? '', account?.name)
-  const accountName = agent.account ? short : null
+  const accountName = session.data ? payer(session.data) : agent.account ? short : null
   // The agent itself may only say that it could not finish.
   const expired = account?.status === 'expired'
   // Removing an account deletes the keys of its agents, and the list of agents can be older than that.
-  const ended = !!agent.key_revoked || account?.status === 'none'
+  const ended = !!agent.key_revoked || session.data?.status === 'revoked' || account?.status === 'none'
   // The newest one says why the last click did nothing.
   const failed = [act, wake, earlier].filter(({ isError }) => isError).sort((a, b) => b.submittedAt - a.submittedAt)[0]
   const failure = failed?.error ?? (history.data ? null : history.error)
@@ -444,6 +484,8 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
                       <Link to={RoutePath.AGENTS}>New agent</Link>
                     </Button>
                   </section>
+                ) : session.data ? (
+                  <KeyNotice info={session.data} />
                 ) : account?.message ? (
                   <p role="alert" className="mb-2 text-body text-destructive-foreground">
                     {account.message}
@@ -503,7 +545,7 @@ function FindAgent({ boxId, agentId }: { boxId: string; agentId: string }) {
   const [opened] = useState(() => Date.now())
   const agent = agents?.find((item) => item.box_id === boxId && item.agent_id === agentId)
   if (agent) {
-    const Shown = harness(agent.provider).terminal ? TerminalAgent : OpenAgent
+    const Shown = agent.agent_id === 'terminal' ? TerminalAgent : OpenAgent
     return <Shown key={boxId + agentId} agent={agent} />
   }
   if (!error && (!agents || readAt < opened))

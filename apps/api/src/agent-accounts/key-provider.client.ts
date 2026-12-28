@@ -76,7 +76,7 @@ async function ask(provider: KeyProvider, credential: KeyCredential, address: st
     ...request,
     headers: { ...provider.sign(credential, request), ...(post && { 'content-type': 'application/json' }) },
     signal: AbortSignal.timeout(15_000),
-    guarded: !!provider.fields,
+    guarded: !!provider.fields && (!address.startsWith('{ollama}') || !!credential.fields?.address),
   }).catch((error) => {
     // The person entered something that cannot be used.
     if (error instanceof HttpException && error.getStatus() === 400) throw error

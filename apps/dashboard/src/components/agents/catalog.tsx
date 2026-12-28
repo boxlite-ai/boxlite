@@ -1,6 +1,6 @@
 // Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0
 import type { ComponentType } from 'react'
-import type { AgentStatus } from '@/api/agents'
+import type { AgentAccount, AgentStatus, KeyScope, KeyUsage } from '@/api/agents'
 import {
   AnthropicMark,
   BedrockMark,
@@ -12,6 +12,7 @@ import {
   MetaMark,
   OllamaMark,
   OpenRouterMark,
+  PiMark,
 } from '@/assets/AgentLogos'
 import { Cpu, Github, Globe } from '@/components/ui/icon'
 
@@ -38,20 +39,19 @@ export type KeyForm = {
   /** What the provider needs besides the key. The API checks it. */
   fields?: { name: string; label: string; placeholder: string; note?: string; optional?: true }[]
 }
-/** Keys for a provider that only OpenCode speaks to. */
-const key = (short: string, Mark: Mark, page: string): Provider => ({
+const key = (short: string, Mark: Mark, page: string, use = 'OpenCode'): Provider => ({
   name: `${short} API key`,
   short,
   Mark,
-  use: 'OpenCode',
+  use,
   key: { page },
 })
 /** A server of the person's own choice. */
-const compatible = (format: string, address: string, model: string): Provider => ({
+const compatible = (format: string, address: string, model: string, use: string): Provider => ({
   name: `${format}-compatible server`,
   short: `${format}-compatible`,
   Mark: Globe,
-  use: 'OpenCode',
+  use,
   key: {
     fields: [
       { name: 'address', label: 'Address', placeholder: 'https://example.com/v1', note: address },
@@ -68,9 +68,34 @@ const compatible = (format: string, address: string, model: string): Provider =>
 const KEYS: Record<string, Provider> = {
   openrouter: key('OpenRouter', OpenRouterMark, 'https://openrouter.ai/settings/keys'),
   anthropic: key('Anthropic', AnthropicMark, 'https://platform.claude.com/settings/keys'),
-  ollama: key('Ollama', OllamaMark, 'https://ollama.com/settings/keys'),
+  ollama: {
+    name: 'Ollama API key',
+    short: 'Ollama',
+    Mark: OllamaMark,
+    use: 'Ollama Cloud or your own server',
+    key: {
+      page: 'https://ollama.com/settings/keys',
+      fields: [
+        {
+          name: 'address',
+          label: 'Server address',
+          placeholder: 'https://ollama.com/v1',
+          optional: true,
+          note: 'Use an HTTPS address ending in /v1. Leave blank for Ollama Cloud.',
+        },
+        {
+          name: 'models',
+          label: 'Models',
+          placeholder: 'qwen3-coder, glm-5.4',
+          optional: true,
+          note: 'Separate names with commas.',
+        },
+      ],
+    },
+  },
   'opencode-go': key('OpenCode Go', OpenCodeMark, 'https://opencode.ai/auth'),
   grok: key('Grok', GrokMark, 'https://console.x.ai'),
+  'grok-build': { name: 'Grok Build API key', short: 'Grok Build', Mark: GrokMark, use: 'Grok Build', key: {} },
   muse: key('Muse', MetaMark, 'https://dev.meta.ai/api-keys'),
   aster: key('Aster', Cpu, 'https://www.asterlab.ai/inference/console'),
   foundry: {
@@ -113,8 +138,13 @@ const KEYS: Record<string, Provider> = {
       ],
     },
   },
-  'openai-compatible': compatible('OpenAI', 'The part before /chat/completions.', 'qwen3-coder, glm-5.4'),
-  'anthropic-compatible': compatible('Anthropic', 'The part before /messages.', 'claude-sonnet-5-6'),
+  'openai-compatible': compatible(
+    'OpenAI',
+    'The part before /chat/completions or /responses.',
+    'qwen3-coder, glm-5.4',
+    'Chat Completions or Responses',
+  ),
+  'anthropic-compatible': compatible('Anthropic', 'The part before /messages.', 'claude-sonnet-5-6', 'OpenCode'),
 }
 const PROVIDERS: Record<string, Provider> = {
   chatgpt: { name: 'ChatGPT subscription', short: 'ChatGPT', Mark: CodexMark, use: 'OpenCode and Codex' },
@@ -137,23 +167,47 @@ export const provider = (id: string, name = id): Provider =>
 type Harness = {
   name: string
   Mark: Mark
+  /** Offer these accounts before connection. Once connected the server lists each agent and model. */
   accounts: string[]
   /** Keeps a message for after the current turn. Without this, a message can only join the turn. */
   queues: boolean
-  /** Its own screen in the Box, where the person also signs in, takes the place of the chat. */
-  terminal?: true
 }
+
 export const HARNESSES: Record<string, Harness> = {
   opencode: {
     name: 'OpenCode',
     Mark: OpenCodeMark,
-    accounts: ['chatgpt', 'openai', ...Object.keys(KEYS), 'copilot', 'local'],
+    accounts: ['chatgpt', 'openai', ...Object.keys(KEYS).filter((id) => id !== 'grok-build'), 'copilot', 'local'],
     queues: true,
   },
-  codex: { name: 'Codex', Mark: CodexMark, accounts: ['chatgpt', 'openai'], queues: false },
-  claude: { name: 'Claude Code', Mark: ClaudeMark, accounts: ['claude'], queues: false, terminal: true },
+  codex: {
+    name: 'Codex',
+    Mark: CodexMark,
+    accounts: ['chatgpt', 'openai'],
+    queues: false,
+  },
+  claude: {
+    name: 'Claude Code',
+    Mark: ClaudeMark,
+    accounts: ['claude'],
+    queues: false,
+  },
+  pi: { name: 'Pi', Mark: PiMark, accounts: [], queues: false },
+  gemini: { name: 'Gemini', Mark: GoogleMark, accounts: ['google'], queues: false },
+  muse: { name: 'Muse Code', Mark: MetaMark, accounts: ['muse-plan'], queues: false },
+  'grok-build': { name: 'Grok Build', Mark: GrokMark, accounts: ['grok-build'], queues: false },
 }
 export const harness = (id: string): Harness => HARNESSES[id] ?? { name: id, Mark: Cpu, accounts: [], queues: false }
+
+export const accountId = (account: AgentAccount) => account.id ?? account.provider
+export const payer = ({ label, scope }: { label?: string; scope?: KeyScope }) =>
+  [label, scope === 'organization' ? 'Organization' : 'Personal'].filter(Boolean).join(' · ')
+export function usageText(usage?: KeyUsage) {
+  if (!usage) return ''
+  const { remaining, limit, reset_at } = usage
+  const left = remaining !== undefined && (limit === undefined ? `${remaining} left` : `${remaining} of ${limit} left`)
+  return [left, reset_at && 'Resets ' + new Date(reset_at).toLocaleString()].filter(Boolean).join(' · ')
+}
 
 export const STATUS: Record<AgentStatus, { name: string; dot: string }> = {
   needs_input: { name: 'Needs input', dot: 'bg-warning' },

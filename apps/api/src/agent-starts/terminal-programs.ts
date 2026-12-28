@@ -4,9 +4,16 @@
 const claudeCode = (cpu: string) =>
   `https://registry.npmjs.org/@anthropic-ai/claude-code-linux-${cpu}/-/claude-code-linux-${cpu}-2.1.352.tgz`
 
-/** Agents that a person signs in to inside the Box, with a plan that only the provider's own program may use. */
+const pi = (cpu: string) => `https://github.com/earendil-works/pi/releases/download/v1.12.0/pi-linux-${cpu}.tar.gz`
+const muse = (cpu: string) =>
+  `https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.5.5-R11585.1&file=muse-${cpu}-linux`
+const antigravity = (cpu: string) =>
+  `https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-${cpu}/cli_linux_${cpu === 'arm' ? 'arm64' : 'x64'}.tar.gz`
+
+/** Each personal plan signs in through its provider's own program in the Box. */
 export const TERMINAL_PROGRAMS = {
   claude: {
+    account: 'claude',
     name: 'Claude Code',
     // The npm package holds the same file as https://downloads.claude.ai/claude-code-releases/2.1.352, at half the size.
     // By `uname -m`: where it is, and the checksum of `claude` in that release's manifest.json.
@@ -15,25 +22,47 @@ export const TERMINAL_PROGRAMS = {
       aarch64: [claudeCode('arm64'), 'c8cb45c2b0d99c8ff8c8d5c82bee3164a367da500de74635afb656278edf8588'],
     },
     file: 'package/claude',
-    env: { CLAUDE_CONFIG_DIR: '/dev/shm/agent', DISABLE_AUTOUPDATER: '1' },
-    kept: ['projects', 'file-history'],
   },
-} satisfies Record<string, TerminalProgram>
+  gemini: {
+    name: 'Gemini',
+    account: 'google',
+    // Google's Antigravity CLI release manifest gives a SHA-512 of each archive.
+    builds: {
+      x86_64: [
+        antigravity('x64'),
+        'ec5844c3130cd78b9ccdb10ec9bf6f6ec960933b4cc3efe7c23c6a80b4635591d2a4b3cc9d8e25c5afe0b60adddca3452cbea67112bade42f09240ad5e1d3272',
+      ],
+      aarch64: [
+        antigravity('arm'),
+        '4ccca64dd7eb8aafcc0513350f4d7f3b46c71c2a71751eca329a0c492b4c59fe627d9e741786dcba0fb02c70143747392eb1380573ce0629690868afee409265',
+      ],
+    },
+    file: 'antigravity',
+  },
+  muse: {
+    name: 'Muse Code',
+    account: 'muse-plan',
+    builds: {
+      x86_64: [muse('x86'), 'cd34211ca3e22a1847108c0ea2631a54f5e682b5c4ccda2312443685cde409af'],
+      aarch64: [muse('aarch64'), 'ca1f71034563d1542d8a0d3a78cf1f2ecc1aa9342fa2976de66de3f04e102a13'],
+    },
+    file: 'raw',
+  },
+} as const
 
-type TerminalProgram = {
-  name: string
-  builds: Record<'x86_64' | 'aarch64', [url: string, sha256: string]>
-  /** The program inside the archive. */
-  file: string
-  /** Has to put the program's files in `/dev/shm/agent`. That is memory, so a sign-in in it ends with the Box. */
-  env: Record<string, string>
-  /** Folders of conversations, which hold no sign-in. They are on disk, because that memory is 64 MB. */
-  kept: string[]
+const PROGRAMS = {
+  ...TERMINAL_PROGRAMS,
+  pi: {
+    builds: {
+      x86_64: [pi('x64'), '993e539ef8b49a0b90e6ea2bf343521af1f340917e4bbeef66c30b71711a0966'],
+      aarch64: [pi('arm64'), '5c3c02ebf6df79153b7dba9642b57f42868e00bc6439f43c258b80bb6ac270b7'],
+    },
+    file: 'pi',
+  },
 }
+
 export type TerminalAgent = keyof typeof TERMINAL_PROGRAMS
 export const TERMINAL_AGENTS = Object.keys(TERMINAL_PROGRAMS) as TerminalAgent[]
-
-const FOLDER = '.boxlite-agent'
 
 /**
  * Ends the script and everything it started before the Runner's own limit of 280 seconds. The Runner
@@ -59,48 +88,29 @@ if [ ! -e "$1.tgz" ]; then
   curl -fsSL -C - --retry 3 --retry-all-errors --connect-timeout 10 --speed-limit 100000 --speed-time 15 -o "$1.tgz.part" "$url"
   mv "$1.tgz.part" "$1.tgz"
 fi
-tar -xzOf "$1.tgz" "$2" > "$1.part"
-[ "$(sha256sum < "$1.part" | cut -c1-64)" = "$sum" ] || { rm "$1.tgz"; echo "wrong checksum" >&2; exit 1; }
+case "$2" in
+  package/*) tar -xzOf "$1.tgz" "$2" > "$1.part"; checksum=$(sha256sum < "$1.part") ;;
+  antigravity) checksum=$(sha512sum < "$1.tgz") ;;
+  raw|pi) checksum=$(sha256sum < "$1.tgz") ;;
+  *) exit 1 ;;
+esac
+[ "\${checksum%% *}" = "$sum" ] || { rm -f "$1.tgz" "$1.part"; echo "wrong checksum" >&2; exit 1; }
+case "$2" in
+  pi)
+    # Pi loads bundled tools and other files next to its executable.
+    mkdir -p "$1"
+    tar --no-same-owner -xzf "$1.tgz" --strip-components=1 -C "$1" pi
+    test -x "$1/pi"
+    rm "$1.tgz"
+    exit 0 ;;
+  antigravity) tar -xzOf "$1.tgz" antigravity > "$1.part" ;;
+  raw) mv "$1.tgz" "$1.part" ;;
+esac
 chmod 755 "$1.part"
 mv "$1.part" "$1"
-rm "$1.tgz"`
+rm -f "$1.tgz"`
 
-const programPath = (agent: TerminalAgent) => `/usr/local/lib/boxlite-agent/${agent}`
-
-export function programArgs(agent: TerminalAgent): string[] {
-  const { file, builds } = TERMINAL_PROGRAMS[agent]
-  return [programPath(agent), file, ...builds.x86_64, ...builds.aarch64]
-}
-
-/** `open` shows the program and starts it if it does not run. It runs on in tmux when nobody looks. */
-export function terminalFiles(agent: TerminalAgent): Record<string, string> {
-  const { env, kept } = TERMINAL_PROGRAMS[agent]
-  const settings = Object.entries(env).map(([name, value]) => `export ${name}=${value}`)
-  const links = kept.flatMap((name) => [
-    `mkdir -p "$HOME/${FOLDER}/${name}"`,
-    `ln -sfn "$HOME/${FOLDER}/${name}" /dev/shm/agent/${name}`,
-  ])
-  return {
-    [`${FOLDER}/tmux.conf`]: `set -g prefix None
-set -g status off
-set -g mouse on
-set -g set-clipboard on
-set -g escape-time 10
-set -g window-size latest
-set -g default-terminal tmux-256color
-set -ga terminal-features ,xterm-256color:RGB
-`,
-    [`${FOLDER}/open`]: [
-      '#!/bin/sh',
-      'umask 077',
-      'mkdir -p /dev/shm/agent',
-      ...settings,
-      ...links,
-      // Starts apart from this terminal, one at a time: closing the page during the start must not end the program.
-      `setsid -w flock -o /dev/shm/agent.lock sh -c 'tmux -L agent has-session -t agent 2>/dev/null || exec "$@"' sh \\`,
-      `  tmux -L agent -f "$HOME/${FOLDER}/tmux.conf" new-session -d -s agent -c /workspace ${programPath(agent)}`,
-      'exec tmux -u -L agent attach-session -t agent',
-      '',
-    ].join('\n'),
-  }
+export function programArgs(agent: keyof typeof PROGRAMS): string[] {
+  const { file, builds } = PROGRAMS[agent]
+  return [`/usr/local/lib/boxlite-agent/${agent}`, file, ...builds.x86_64, ...builds.aarch64]
 }

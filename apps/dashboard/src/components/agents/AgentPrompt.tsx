@@ -18,7 +18,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { RoutePath } from '@/enums/RoutePath'
 import { useAgentAccounts, useAgentsApi } from '@/hooks/useAgents'
 import { ConnectAccountDialog } from './ConnectAccountDialog'
-import { harness, HARNESSES, type Mark, problem, provider } from './catalog'
+import { accountId, harness, HARNESSES, type Mark, payer, problem, provider } from './catalog'
 
 const NO_REPOSITORY = 'No repository'
 
@@ -27,7 +27,7 @@ function PickerButton({ label, value, Icon, ...props }: Trigger) {
   return (
     <Button {...props} type="button" variant="quiet" size="sm" aria-label={`${label}: ${value}`}>
       {Icon && <Icon aria-hidden className="size-4" />}
-      <span className="max-w-52 truncate">{value}</span>
+      <span className="max-w-44 truncate">{value}</span>
       <ChevronDown className="!size-3" />
     </Button>
   )
@@ -38,7 +38,7 @@ function Picker({ children, onOpen, ...button }: Trigger & { onOpen?: () => void
       <DropdownMenuTrigger asChild disabled={button.disabled}>
         <PickerButton {...button} />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="min-w-60">
+      <DropdownMenuContent align="start" className="min-w-60 max-w-[calc(100vw-2rem)]">
         <DropdownMenuLabel>{button.label}</DropdownMenuLabel>
         {children}
       </DropdownMenuContent>
@@ -62,7 +62,7 @@ function Option({
   return (
     <DropdownMenuItem {...props}>
       {Icon && <Icon aria-hidden className="size-4" />}
-      <span className="flex-1">{children}</span>
+      <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{children}</span>
       {note && <span className="pl-4 text-meta text-muted-foreground">{note}</span>}
       <Check aria-label={on ? 'Selected' : undefined} className={on ? 'size-4' : 'size-4 opacity-0'} />
     </DropdownMenuItem>
@@ -70,12 +70,14 @@ function Option({
 }
 /** For a provider with hundreds of models. */
 function ModelSearch({
+  agent,
   model,
   models,
   disabled,
   onOpen,
   pick,
 }: {
+  agent: string
   model: string
   models: string[]
   disabled: boolean
@@ -92,7 +94,7 @@ function ModelSearch({
       }}
     >
       <PopoverTrigger asChild>
-        <PickerButton label="Model" disabled={disabled} value={modelName(model)} />
+        <PickerButton label="Model" disabled={disabled} value={modelName(model, agent)} />
       </PopoverTrigger>
       <PopoverContent align="start" className="w-96 max-w-[calc(100vw-2rem)] p-0">
         <Command defaultValue={model}>
@@ -108,7 +110,7 @@ function ModelSearch({
                   setOpen(false)
                 }}
               >
-                <span className="flex-1 break-all">{modelName(item)}</span>
+                <span className="flex-1 break-all">{modelName(item, agent)}</span>
                 {item === model && <Check aria-label="Selected" className="size-4" />}
               </CommandItem>
             ))}
@@ -133,7 +135,7 @@ function RepositoryPicker({
       <PopoverTrigger asChild>
         <PickerButton label="Repository" disabled={disabled} value={value || NO_REPOSITORY} Icon={Github} />
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-80">
+      <PopoverContent align="start" className="w-80 max-w-[calc(100vw-2rem)]">
         <form
           className="grid gap-2"
           onSubmit={(event) => {
@@ -195,7 +197,69 @@ const accountNote: Record<AgentAccount['status'], string> = {
 }
 /** From here on, finding a model by reading the list takes longer than typing a part of its name. */
 const SEARCHABLE = 12
-const modelName = (model: string) => model.slice(model.indexOf('/') + 1)
+const modelName = (model: string, agent: string) => (agent === 'opencode' ? model.slice(model.indexOf('/') + 1) : model)
+
+function choicesFor(agent: string, accounts: AgentAccount[]) {
+  const known = accounts.filter((account) => {
+    if (account.status === 'connected')
+      return !!account.models[agent] || (agent === 'opencode' && !Object.keys(account.models).length)
+    return !account.id && harness(agent).accounts.includes(account.provider)
+  })
+  const offered = known.filter((account) => account.status !== 'unavailable' || account.message)
+  const rank = (account: AgentAccount) => {
+    if (account.status !== 'connected') return account.status === 'unavailable' ? 0 : 1
+    return 2 + Number(account.scope !== 'organization') + 2 * Number(!!account.is_default)
+  }
+  return (offered.length ? offered : known).sort((a, b) => rank(b) - rank(a))
+}
+
+function FallbackKeys({
+  options,
+  ids,
+  change,
+  disabled,
+}: {
+  options: AgentAccount[]
+  ids: string[]
+  change: (next: string[]) => void
+  disabled: boolean
+}) {
+  if (!options.length && !ids.length) return null
+  return (
+    <details className="mt-2 border-t border-border pt-2 text-meta">
+      <summary className="cursor-pointer rounded-control px-1.5 py-1 focus-visible:outline-ring [overflow-wrap:anywhere]">
+        Fallback ·{' '}
+        {ids.length
+          ? ids.map((id) => options.find((item) => item.id === id)?.label ?? 'Unavailable').join(' → ')
+          : 'Off'}
+      </summary>
+      <fieldset disabled={disabled} className="grid gap-1 px-1.5">
+        <legend className="py-1 text-muted-foreground">On quota, try up to four keys in the order you select.</legend>
+        {options.map((item) => {
+          const id = accountId(item)
+          const position = ids.indexOf(id)
+          return (
+            <label key={id} className="flex min-h-7 items-center gap-2 [overflow-wrap:anywhere]">
+              <input
+                type="checkbox"
+                checked={position !== -1}
+                disabled={position === -1 && ids.length >= 4}
+                onChange={() => change(position === -1 ? [...ids, id] : ids.filter((value) => value !== id))}
+              />
+              {position !== -1 && `${position + 1}. `}
+              {payer(item)}
+            </label>
+          )
+        })}
+        {!!ids.length && (
+          <Button className="justify-self-start" type="button" variant="outline" size="sm" onClick={() => change([])}>
+            Turn off fallback
+          </Button>
+        )}
+      </fieldset>
+    </details>
+  )
+}
 
 /** A start that failed comes back here with what the person asked for. */
 export type StartDraft = { draft?: StartInput }
@@ -207,28 +271,34 @@ export function AgentPrompt() {
   const { data: accounts, isError, error, isFetching, refetch } = useAgentAccounts()
   const [task, setTask] = useState(draft?.task ?? '')
   const [agent, setAgent] = useState(draft?.agent ?? 'opencode')
-  const [picked, setPicked] = useState(draft?.account ?? '')
-  const [chosenModel, setModel] = useState(draft?.model ?? '')
+  const [picked, setPicked] = useState(draft?.credential_id ?? draft?.account ?? '')
+  const [fallback, setFallback] = useState<string[]>(draft?.fallback_ids ?? [])
+  const [chosenModel, setModel] = useState(draft ? modelName(draft.model, draft.agent) : '')
   const [repository, setRepository] = useState(draft?.repository ?? '')
-  const [connecting, setConnecting] = useState(false)
+  const [connecting, setConnecting] = useState<string | null>(null)
 
-  const { Mark: AgentMark, name, accounts: allowed, terminal } = harness(agent)
-  const known = (accounts ?? []).filter((account) => allowed.includes(account.provider))
-  // One that this server does not offer at all is only in the way here. Agent accounts lists it.
-  const offered = known.filter((account) => account.status !== 'unavailable' || account.message)
-  const choices = (offered.length ? offered : known).sort(
-    (a, b) => Number(b.status === 'connected') - Number(a.status === 'connected'),
-  )
-  const account =
-    choices.find((choice) => choice.provider === picked) ??
-    choices.find((choice) => choice.status === 'connected') ??
-    choices.find((choice) => choice.status !== 'unavailable') ??
-    choices[0]
+  const { Mark: AgentMark, name } = harness(agent)
+  const choices = choicesFor(agent, accounts?.items ?? [])
+  const selected = choices.find((choice) => accountId(choice) === picked)
+  const account = selected ?? choices[0]
+  const inBox = account?.status === 'in_box'
   const models = account?.models[agent] ?? []
   // The same model stays chosen when the agent changes, whatever that agent calls it.
-  const model = models.find((item) => modelName(item) === modelName(chosenModel)) ?? models[0] ?? ''
+  const model = models.find((item) => modelName(item, agent) === chosenModel) ?? models[0] ?? ''
   const ready = account?.status === 'connected'
   const unlisted = ready && !models.length
+  const alternatives =
+    account?.id && account.provider !== 'opencode-go'
+      ? choices.filter(
+          (item) =>
+            item.id &&
+            item.id !== account.id &&
+            account.fallback_ids_by_model?.[`${agent}/${model}`]?.includes(item.id) &&
+            item.provider === account.provider &&
+            item.models[agent]?.includes(model),
+        )
+      : []
+  const stale = (!!picked && !selected) || fallback.some((id) => !alternatives.some((item) => item.id === id))
 
   /** The start whose answer got lost. Asking for the same again repeats its key, so there is still one agent. */
   const unanswered = useRef<{ input: string; key: string }>(undefined)
@@ -237,7 +307,9 @@ export function AgentPrompt() {
       const input = JSON.stringify(choices)
       if (unanswered.current?.input !== input) unanswered.current = { input, key: crypto.randomUUID() }
       const { key } = unanswered.current
-      return terminal ? api.open(choices.agent, key) : api.start(choices, key)
+      return inBox
+        ? api.open(choices.agent, key, choices.task || undefined, choices.repository)
+        : api.start(choices, key)
     },
     onSuccess: ({ id }, draft) =>
       navigate(generatePath(RoutePath.AGENT_START, { startId: id }), { state: { draft } satisfies StartDraft }),
@@ -248,22 +320,38 @@ export function AgentPrompt() {
     },
   })
   const blocked =
-    !(terminal || task.trim()) || !account || account.status === 'unavailable' || unlisted || start.isPending
+    !(inBox || task.trim()) || !account || stale || account.status === 'unavailable' || unlisted || start.isPending
   const begin = () =>
-    start.mutate({ task: task.trim(), agent, account: account.provider, model, repository: repository || undefined })
+    start.mutate({
+      task: task.trim(),
+      agent,
+      account: account.provider,
+      model,
+      repository: repository || undefined,
+      credential_id: account.id,
+      fallback_ids: fallback.length ? fallback : undefined,
+    })
   function submit() {
     if (blocked) return
-    if (ready || terminal) begin()
-    else setConnecting(true)
+    if (ready || inBox) begin()
+    else {
+      setPicked(accountId(account))
+      setConnecting(account.provider)
+    }
   }
   /** A choice made while a start is on its way could send a second one. */
   const disabled = start.isPending
   /** A new choice clears what went wrong with the last one. */
   const choose = (pick: () => void) => () => {
     start.reset()
+    setFallback([])
     pick()
   }
   const shown = account && provider(account.provider, account.name)
+  const pickModel = (item: string) => {
+    setPicked(accountId(account))
+    setModel(modelName(item, agent))
+  }
   return (
     <>
       <form
@@ -274,35 +362,48 @@ export function AgentPrompt() {
         }}
         className="rounded-surface border border-border bg-card p-3 focus-within:border-border-selected"
       >
-        {terminal ? (
-          <p className="p-1.5 text-body text-muted-foreground">
-            {name} opens in its own terminal, where you sign in to your plan. When its Box stops, {name} ends and you
-            sign in again. It runs only while you are the only member here, so push your work before anyone joins.
+        {inBox && (
+          <p className="p-1.5 text-meta text-muted-foreground">
+            {name} opens in its own terminal. Sign in there. Stopping the Box clears your sign-in and keeps your files.
+            {agent === 'gemini' && ' Choose a personal or Google Cloud account in Antigravity.'}
           </p>
-        ) : (
-          <textarea
-            rows={3}
-            aria-label="Task"
-            value={task}
-            placeholder="Fix the failing tests in my repo"
-            className="block max-h-80 w-full resize-none bg-transparent p-1.5 text-em [field-sizing:content] placeholder:text-muted-foreground focus:outline-none"
-            onChange={(event) => setTask(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
-              event.preventDefault()
-              submit()
-            }}
-          />
         )}
+        <textarea
+          rows={3}
+          aria-label="Task"
+          value={task}
+          placeholder={inBox ? 'Task (optional)' : 'Fix the failing tests in my repo'}
+          className="block max-h-80 w-full resize-none bg-transparent p-1.5 text-em [field-sizing:content] placeholder:text-muted-foreground focus:outline-none"
+          onChange={(event) => setTask(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
+            event.preventDefault()
+            submit()
+          }}
+        />
         <div className="mt-2 flex flex-wrap items-center gap-1">
           <Picker disabled={disabled} label="Agent" value={name} Icon={AgentMark}>
             {Object.entries(HARNESSES).map(([id, item]) => (
-              <Option key={id} on={id === agent} Icon={item.Mark} onSelect={choose(() => setAgent(id))}>
+              <Option
+                key={id}
+                on={id === agent}
+                Icon={item.Mark}
+                disabled={
+                  !choicesFor(id, accounts?.items ?? []).some(
+                    (entry) => entry.status !== 'unavailable' || entry.message,
+                  )
+                }
+                onSelect={choose(() => {
+                  const options = choicesFor(id, accounts?.items ?? [])
+                  setPicked(options.some((entry) => accountId(entry) === picked) ? picked : '')
+                  setAgent(id)
+                })}
+              >
                 {item.name}
               </Option>
             ))}
           </Picker>
-          {shown && account.status !== 'in_box' && (
+          {shown && (
             <Picker
               disabled={disabled}
               label="Account"
@@ -310,7 +411,7 @@ export function AgentPrompt() {
                 { connected: '', expired: 'Sign in to ', none: 'Connect ', in_box: '', unavailable: '' }[
                   account.status
                 ] +
-                shown.short +
+                (account.label ?? shown.short) +
                 (account.status === 'unavailable'
                   ? account.message
                     ? ' (not available here)'
@@ -323,14 +424,14 @@ export function AgentPrompt() {
                 const item = provider(choice.provider, choice.name)
                 return (
                   <Option
-                    key={choice.provider}
+                    key={accountId(choice)}
                     on={choice === account}
                     Icon={item.Mark}
                     disabled={choice.status === 'unavailable'}
                     note={choice.message ? 'Not available here' : accountNote[choice.status]}
-                    onSelect={choose(() => setPicked(choice.provider))}
+                    onSelect={choose(() => setPicked(accountId(choice)))}
                   >
-                    {item.name}
+                    {choice.id ? payer(choice) + ' · ' + item.short : item.name}
                   </Option>
                 )
               })}
@@ -342,32 +443,58 @@ export function AgentPrompt() {
           )}
           {model && models.length > SEARCHABLE && (
             <ModelSearch
+              agent={agent}
               model={model}
               models={models}
               disabled={disabled}
               onOpen={() => void refetch()}
-              pick={(item) => choose(() => setModel(item))()}
+              pick={(item) => choose(() => pickModel(item))()}
             />
           )}
           {model && models.length <= SEARCHABLE && (
-            <Picker disabled={disabled} label="Model" value={modelName(model)} onOpen={() => void refetch()}>
+            <Picker disabled={disabled} label="Model" value={modelName(model, agent)} onOpen={() => void refetch()}>
               {models.map((item) => (
-                <Option key={item} on={item === model} onSelect={choose(() => setModel(item))}>
-                  {modelName(item)}
+                <Option key={item} on={item === model} onSelect={choose(() => pickModel(item))}>
+                  {modelName(item, agent)}
                 </Option>
               ))}
             </Picker>
           )}
-          {!terminal && <RepositoryPicker disabled={disabled} value={repository} pick={setRepository} />}
+          <RepositoryPicker disabled={disabled} value={repository} pick={setRepository} />
           <Button type="submit" className="ml-auto" disabled={blocked}>
-            {terminal ? (start.isPending ? 'Opening…' : 'Open') : start.isPending ? 'Starting…' : 'Start'}
+            {inBox ? (start.isPending ? 'Opening…' : 'Open') : start.isPending ? 'Starting…' : 'Start'}
           </Button>
         </div>
+        {account?.message && (
+          <p role="alert" className="p-1.5 text-meta text-warning-foreground">
+            {account.message}
+          </p>
+        )}
+        {account && shown && (ready || inBox) && !account.name && (
+          <p className="px-1.5 pt-2 text-meta text-muted-foreground [overflow-wrap:anywhere]">
+            Model usage · {payer(account)} · {shown.short}
+            {accounts?.shared && !inBox && ' Members with Box access can spend on this key.'}
+          </p>
+        )}
+        <FallbackKeys
+          options={alternatives}
+          ids={fallback}
+          change={(ids) => {
+            setPicked(accountId(account))
+            setFallback(ids)
+          }}
+          disabled={disabled}
+        />
+        {stale && (
+          <p role="alert" className="p-1.5 text-meta text-warning-foreground">
+            An account is unavailable. Select an account again.
+          </p>
+        )}
       </form>
       {start.isError && (
         <p role="alert" className="mt-2 text-body text-destructive-foreground">
           {isUnanswered(start.error)
-            ? `No answer from the server. Press ${terminal ? 'Open' : 'Start'} again.`
+            ? `No answer from the server. Press ${inBox ? 'Open' : 'Start'} again.`
             : problem(start.error)}
         </p>
       )}
@@ -380,11 +507,11 @@ export function AgentPrompt() {
         </p>
       )}
       <ConnectAccountDialog
-        account={connecting && account ? account.provider : null}
-        close={() => setConnecting(false)}
+        account={connecting}
+        close={() => setConnecting(null)}
         // An account whose models could not be read cannot start an agent yet; the page then says so.
-        connected={() => !unlisted && begin()}
-        next={unlisted ? undefined : 'Connected. Starting your agent…'}
+        connected={() => ready && !blocked && begin()}
+        next={ready && !blocked ? 'Connected. Starting your agent…' : undefined}
       />
     </>
   )

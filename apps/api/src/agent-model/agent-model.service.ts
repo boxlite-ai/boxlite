@@ -26,6 +26,8 @@ import {
   type Provider,
 } from '../agent-accounts/agent-accounts.service'
 import { fill, type Format, FORMATS, keyProvider } from '../agent-accounts/key-providers'
+import { AgentKeysService, type NamedGrant } from '../agent-accounts/agent-keys.service'
+import { namedRequest } from './named-request'
 import { type ProviderRequest, sendToProvider } from '../agent-accounts/provider-request'
 import { BoxEvents } from '../box/constants/box-events.constants'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
@@ -113,6 +115,7 @@ export class AgentModelService {
     @InjectRedis() private readonly redis: Redis,
     private readonly accounts: AgentAccountsService,
     private readonly boxes: BoxService,
+    private readonly keys: AgentKeysService,
   ) {}
 
   /** Makes the Box's key to a person's account, and replaces an earlier one. Removing the account deletes it. */
@@ -147,7 +150,10 @@ export class AgentModelService {
   async handleBoxDeleted({ box, newDesiredState }: BoxDesiredStateUpdatedEvent): Promise<void> {
     if (newDesiredState !== BoxDesiredState.DESTROYED) return
     await this.db
-      .query('DELETE FROM agent_model_key WHERE box_id = $1', [box.id])
+      .query(
+        'WITH revoked AS (DELETE FROM agent_key_grant WHERE box_id=$1) DELETE FROM agent_model_key WHERE box_id = $1',
+        [box.id],
+      )
       .catch(() => this.logger.warn(`Could not delete the model key of Box ${box.id}`))
   }
 
@@ -157,7 +163,10 @@ export class AgentModelService {
     const caller = await this.caller(boxKey(req.headers))
     if (!caller)
       throw new UnauthorizedException('This key does not work, or its Box, person or organization is not active.')
-    // Known before the body is read, and before the account is touched.
+    if ('hash' in caller && path === '/models') {
+      res.json({ object: 'list', data: [{ id: caller.model, object: 'model' }] })
+      return
+    }
     const send = route(caller.provider, path)
     const slot = randomUUID()
     if (!(await this.takeSlot(caller.boxId, slot)))
@@ -176,7 +185,21 @@ export class AgentModelService {
     res.once('close', () => gone.abort())
     let size = 0
     try {
-      const answer = await this.withBody(caller, req, res, (body) => this.ask(caller, req, send, body, gone.signal))
+      const answer = await this.withBody(caller, req, res, async (body) => {
+        if ('hash' in caller)
+          return namedRequest(this.keys, caller, path, req.headers, body, (grant, checked) => {
+            gone.signal.throwIfAborted()
+            const { headers, ...target } = send(grant.credential, checked)
+            return sendToProvider({
+              ...target,
+              method: req.method,
+              headers: { ...headers, ...pick(req.headers, REQUEST_HEADERS) },
+              body: checked,
+              signal: gone.signal,
+            })
+          })
+        return this.ask(caller, req, send, body, gone.signal)
+      })
       res.writeHead(answer.statusCode ?? 502, {
         ...pick(answer.headers, RESPONSE_HEADERS),
         'x-accel-buffering': 'no',
@@ -198,12 +221,14 @@ export class AgentModelService {
     organizationId,
   }: OrganizationUserRemovedEvent | OrganizationResourcePermissionsUnassignedEvent) {
     await entityManager.query(
-      'DELETE FROM agent_model_key k USING agent_account a WHERE a.id = k.account_id AND a.org_id = $1',
+      `WITH revoked AS (DELETE FROM agent_key_grant WHERE org_id=$1)
+       DELETE FROM agent_model_key k USING agent_account a WHERE a.id = k.account_id AND a.org_id = $1`,
       [organizationId],
     )
   }
 
-  private async caller(key: string): Promise<Caller | undefined> {
+  private async caller(key: string): Promise<Caller | NamedGrant | undefined> {
+    if (/^bkn_[\w-]{43}$/.test(key)) return this.keys.resolve(hash(key))
     if (!/^blm_[\w-]{43}$/.test(key)) return undefined
     const [row] = await this.db.query(
       `SELECT a.provider, k.box_id AS "boxId", a.org_id AS "organizationId", a.user_id AS "userId"
@@ -226,13 +251,17 @@ export class AgentModelService {
 
   /** Holds the whole body only while `use` runs, because the request may have to be sent twice. */
   private async withBody<T>(
-    { organizationId }: Caller,
+    caller: Caller | NamedGrant,
     req: Request,
     res: Response,
     use: (body: Buffer[]) => Promise<T>,
   ): Promise<T> {
+    const { organizationId } = caller
     let held = 0
-    const hold = (bytes: number) => {
+    const hold = (size: number) => {
+      // A named request also needs a canonical copy for model enforcement. Reserve
+      // both before admitting the upload, including when it arrives without a length.
+      const bytes = 'hash' in caller ? 2 * size : size
       if (!this.memory.take(organizationId, bytes)) {
         res.setHeader('retry-after', '1')
         throw new HttpException('Too many large model requests at once. Try again.', 503)
@@ -304,6 +333,7 @@ function route(provider: Provider, path: RelayPath): Route {
   const base = format && keyed.api[format]
   if (!base) throw unknown()
   return ({ token, fields }, body) => {
+    if (provider === 'openai-compatible' && format !== keyed.speaks?.('', fields ?? {})) throw unknown()
     const url = fill(base, fields) + path
     const headers = keyed.sign({ key: token, fields }, { url, method: 'POST', format, body })
     return { url, headers, guarded: !!keyed.fields }

@@ -1070,7 +1070,10 @@ scopes are `box:delete` and `volume:delete`, corresponding to `delete:boxes` and
 </details>
 
 [Agent accounts](../../../../apps/api/README.md#agent-accounts) add `/v1/{prefix}/agent-accounts` for the Dashboard. Each
-person manages only their own accounts, and the routes require `write:boxes`.
+person manages their own accounts. Signed-in owners can also manage [named organization keys](../../../../apps/api/README.md#named-keys-and-recovery)
+and allowed models under `/v1/{prefix}/agent-keys`.
+
+Both sets of routes require `write:boxes`.
 They are left out of the OpenAPI document and answer 404 unless `AGENTS_CONSOLE_ENABLED=true`.
 
 The [agent model relay](../../../../apps/api/README.md#agent-model-relay) serves `POST /agent-model/v1/responses`,

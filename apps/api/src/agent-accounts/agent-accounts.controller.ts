@@ -32,6 +32,7 @@ import { RequiredOrganizationResourcePermissions } from '../organization/decorat
 import { OrganizationResourcePermission } from '../organization/enums/organization-resource-permission.enum'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { AgentAccountsService, isProvider, type KeyAccount, type Provider } from './agent-accounts.service'
+import { AgentKeysService } from './agent-keys.service'
 
 // Codes, states and keys are printable ASCII without spaces.
 const TOKEN = /^[\x21-\x7e]+$/
@@ -86,12 +87,19 @@ function requireSignedIn(who: OrganizationAuthContext) {
 @UseGuards(CombinedAuthGuard, AuthenticatedRateLimitGuard, OrganizationResourceActionGuard)
 @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
 export class AgentAccountsController {
-  constructor(private readonly accounts: AgentAccountsService) {}
+  constructor(
+    private readonly accounts: AgentAccountsService,
+    private readonly keys: AgentKeysService,
+  ) {}
 
   @Get()
   async list(@AuthContext() who: OrganizationAuthContext) {
     requireConsole()
-    return { items: await this.accounts.list(who) }
+    const shared = await this.accounts.shared(who)
+    const items = await this.accounts.list(who, shared)
+    if (who.apiKey) return { items }
+    const named = await this.keys.list(who)
+    return { items: [...items, ...named.items], can_manage: named.can_manage, shared }
   }
 
   /** Changes nothing yet, so the audit log only gets {@link complete}. */

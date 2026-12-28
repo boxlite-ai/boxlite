@@ -67,7 +67,7 @@ it('records a sent message as the newest turn', async () => {
 })
 
 it('offers models once an account is connected', async () => {
-  const models = async () => (await api.accounts()).find(({ provider }) => provider === 'grok')?.models
+  const models = async () => (await api.accounts()).items.find(({ provider }) => provider === 'grok')?.models
   expect(await models()).toEqual({})
   await api.connectKey('grok', 'sample')
   expect((await models())?.opencode).toHaveLength(1)
@@ -112,11 +112,27 @@ it('starts an agent phase by phase, then lists it', async () => {
 })
 
 it('connects, tests and removes an account', async () => {
-  const status = async () => (await api.accounts()).find((account) => account.provider === 'claude')?.status
+  const status = async () => (await api.accounts()).items.find((account) => account.provider === 'claude')?.status
   await expect(api.test('claude')).rejects.toMatchObject({ response: { status: 409 } })
   await api.connect('claude')
   expect(await status()).toBe('connected')
   await api.test('claude')
   await api.disconnect('claude')
   expect(await status()).toBe('none')
+})
+
+it('lists matching named keys without exposing credentials or mismatched endpoints and formats', async () => {
+  const account = { provider: 'openai-compatible', scope: 'personal' as const, key: 'mock-secret' }
+  const fields = { address: 'https://example.test/v1' }
+  await api.addKey({ ...account, label: 'Primary', fields })
+  await api.addKey({ ...account, label: 'Peer', fields })
+  await api.addKey({ ...account, label: 'Other server', fields: { address: 'https://other.test/v1' } })
+  await api.addKey({ ...account, label: 'Other format', fields: { ...fields, format: 'responses' } })
+  const { items } = await api.accounts()
+  const peer = items.find((item) => item.label === 'Peer')
+  expect(peer?.id).toBeTruthy()
+  expect(items.find((item) => item.label === 'Primary')?.fallback_ids_by_model).toEqual({
+    'opencode/openai-compatible/example-model': [peer?.id],
+  })
+  expect(JSON.stringify(items)).not.toContain('mock-secret')
 })
