@@ -75,6 +75,11 @@ impl Runner {
         r.acked_seq = stats.acked_seq;
         r.stream_epoch = stats.stream_epoch;
         let runtime = open_runtime.await?;
+        // Registration establishes the ledger epoch on each boot. The journal
+        // retains the stream and ACK, so a stale API and matching old ledger
+        // could agree on a lower epoch after restart.
+        // TODO(recovery): persist the highest observed ledger epoch and reject
+        // lower registration epochs before applying any confirmation.
         let mut delay = Duration::from_millis(500);
         let response = loop {
             if let Ok(Ok(reply)) = timeout(cfg.rpc.timeout, api.register(r.clone())).await

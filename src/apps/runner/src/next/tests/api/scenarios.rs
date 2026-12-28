@@ -3,6 +3,7 @@ use super::*;
 use cp_contracts::redis::{HashRecord, native::RunnerSnapshot};
 use std::sync::atomic::Ordering::SeqCst;
 
+mod failover;
 mod journal;
 mod reports;
 

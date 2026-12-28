@@ -74,6 +74,9 @@ impl Tx<'_> {
         let mut idle_ms = 0;
         let id;
         let mut before = String::new();
+        // TODO(scheduling): agree on a host safety limit independent of the
+        // Create budget. Start can consume the last slot held for a Create,
+        // and Runner cannot see reservations lost during Redis promotion.
         let oversized =
             |r: Resources| physical.cpu_milli <= r.cpu_milli || physical.mem_mib <= r.mem_mib;
         if kind == Kind::Create {
@@ -105,6 +108,11 @@ impl Tx<'_> {
                 amount = current;
                 match kind {
                     Kind::Start => {
+                        // A newer Box version can still target an earlier run
+                        // of this instance. Check before charging the next run.
+                        if run != t.run_epoch {
+                            return reject(Reject::VersionMismatch);
+                        }
                         if matches!(before.as_str(), "PENDING_VERIFY" | "STOPPING") {
                             return Ok(Decision::Wait);
                         }

@@ -51,6 +51,10 @@ impl Tx<'_> {
     }
     // The journal writer orders epoch changes with prefix deletion. Submit
     // carries only a position and cannot authorize a change of ledger.
+    // TODO(recovery): fence old ACKs before promotion. Until Runner learns
+    // the new epoch, a delayed ACK can prune events the replica never saw.
+    // If applied_through falls below acked_seq, the API must rebuild this
+    // host's ledger; replay starts after the deleted prefix.
     pub fn position(&mut self, epoch: u64, position: Option<CapacityPosition>) -> Result<bool> {
         let s = &mut self.stats;
         if epoch > cp_contracts::types::MAX_LUA || (epoch != 0 && epoch < s.ledger_epoch) {

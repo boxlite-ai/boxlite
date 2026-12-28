@@ -123,7 +123,9 @@ fn valid(i: &OperationSubmission) -> bool {
         (Kind::Start | Kind::Stop | Kind::Destroy, Some(Payload::Target(t))) => {
             number(i.owner_version)
                 && identifier(&t.instance_id)
-                && (i.kind() == Kind::Start || number(t.run_epoch))
+                && number(t.run_epoch)
+                // Start also needs a representable successor.
+                && (i.kind() != Kind::Start || t.run_epoch < cp_contracts::types::MAX_LUA)
                 && i.hold_id.is_empty()
                 && i.dispatch_token.is_empty()
                 && i.reserved.is_none()
@@ -194,6 +196,10 @@ impl Session {
                     response.outcomes = vec![SubmitOutcome::WrongProcess as i32; r.items.len()];
                     return Ok(Reply::Submit(response));
                 }
+                // A piggybacked ACK only describes the capacity ledger.
+                // TODO(dispatch): fence old submissions across hosts before
+                // reassigning work after failover. Local deduplication cannot
+                // see an attempt already accepted by another Runner.
                 s.update(r.control, r.position).await?;
                 let mut items = Vec::new();
                 for item in r.items {
