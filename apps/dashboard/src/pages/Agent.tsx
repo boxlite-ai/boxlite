@@ -2,11 +2,13 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { replaceEqualDeep, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { generatePath, Link, useLocation, useNavigate, useParams } from 'react-router-dom'
-import type { History } from '@/api/agent-history'
-import { agentStatus, type AgentStatus, type AgentTurn, type SessionKey } from '@/api/agents'
+import { readNewest, type History } from '@/api/agent-history'
+import { agentStatus, isUnanswered, type AgentStatus, type AgentTurn, type SessionKey } from '@/api/agents'
+import { BoxliteError } from '@/api/errors'
 import { Responding } from '@/components/agents/AgentBlocks'
 import { AgentChat, type ChatActions } from '@/components/agents/AgentChat'
 import { AgentPreview } from '@/components/agents/AgentPreview'
+import type { Upload } from '@/components/agents/files'
 import { harness, payer, PHASES, problem, provider, STATUS, usageText } from '@/components/agents/catalog'
 import { ConnectAccountDialog } from '@/components/agents/ConnectAccountDialog'
 import {
@@ -81,6 +83,7 @@ const idleActions: ChatActions = {
   send: async () => {},
   steer: async () => {},
   promote: () => {},
+  remove: async () => false,
   stop: async () => {},
 }
 
@@ -330,6 +333,16 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
   const working = status === 'working' || (sent?.as === 'message' && (act.isPending || !!sending)) || opening
 
   const [stopped, setStopped] = useState<string>()
+  /** Messages that wait after a stop. A new one goes behind them. */
+  const parked = !!state.data?.resting && status === 'idle'
+  const upload = async (files: Upload) => {
+    for (const { path, file } of files) await api.upload(boxId, path, file)
+  }
+  /** After a lost answer: a message that neither waits nor started was taken back. */
+  const isGone = async (id: string) => {
+    const { items, turns } = await readNewest(api.items(boxId, agentId))
+    return !turns.some((turn) => turn.id === id) && !items.some((item) => item.turn_id === id)
+  }
   // The mutation shows the error; the composer takes the text back.
   const deliver = async (text: string, as: Sending['as'], work: () => Promise<unknown>) => {
     setSending({ text, as, before: saidIds(messages, saved), turn: current })
@@ -343,20 +356,44 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
     }
   }
   const actions: ChatActions = {
-    send: (text) =>
-      deliver(text, active ? 'queued' : 'message', async () => {
+    send: (text, files) =>
+      deliver(text, active || parked ? 'queued' : 'message', async () => {
         if (!awake) await api.wake(boxId)
+        await upload(files)
         await api.send(boxId, agentId, text)
       }),
-    steer: async (text) => {
+    steer: async (text, files) => {
       if (!running) throw new Error('No turn is running')
-      await deliver(text, 'steering', async () => steer((await api.steer(boxId, agentId, running, text)).id))
+      await deliver(text, 'steering', async () => {
+        await upload(files)
+        steer((await api.steer(boxId, agentId, running, text)).id)
+      })
     },
     promote: (id) =>
       act.mutate(async () => {
         await api.promote(boxId, agentId, id)
         steer(id)
       }),
+    remove: async (id) => {
+      let known = true
+      const work = async () => {
+        try {
+          await api.remove(boxId, agentId, id)
+        } catch (error) {
+          if (error instanceof BoxliteError && error.statusCode === 404)
+            throw new Error('Messages cannot be taken back in this Box yet.')
+          if (!isUnanswered(error)) throw error
+          known = false
+          const gone = await isGone(id)
+          known = true
+          if (!gone) throw error
+        }
+      }
+      return act.mutateAsync(work).then(
+        () => true,
+        () => !known,
+      )
+    },
     stop: async () => {
       if (!running) return
       setStopped(running)
@@ -435,6 +472,7 @@ function OpenAgent({ agent }: { agent: ListedAgent }) {
             queues={harness(agent.provider).queues}
             queue={queue}
             working={active || working}
+            waiting={parked && !sending}
             reachable={!!running}
             stopping={!!running && stopped === running}
             progress={progress}

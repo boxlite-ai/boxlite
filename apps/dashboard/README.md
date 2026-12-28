@@ -2721,18 +2721,36 @@ When a status read fails, the agent stays in its last known group until a read w
 
 | While the agent | Control | Effect |
 | --- | --- | --- |
-| Works | **Queue** (Enter) | Sends the message when the turn ends |
+| Works | **Queue** | Sends the message when the turn ends |
 | Works | **Send now** | The agent reads the message at its next step |
-| Works | **Stop** | Ends the turn; the conversation stays |
+| Works | The menu beside the button | Makes Enter queue (the default) or send now; Alt+Enter does the other one |
+| Works | **Stop** | Ends the turn; the conversation and the queued messages stay |
+| Has queued messages | **Edit**, **Remove**, **Send now** | Moves the text back above your draft, drops it, or hands it over |
 | Waits for you | **Allow once**, **Deny**, or an answer | Carries on from there |
 | Sleeps | A message, or **Wake** | Starts the Box |
 
 - A reply appears while the agent writes it. The saved copy replaces it once the reply is complete.
 - A message that cannot be sent returns to the message field.
-- **Send now** marks a message **At the next step**. After a reload it shows **Next** until the agent reads it.
 - **Terminal** and **Preview** stay open while you switch views.
 - Codex has no queue and never asks for approval, so its commands run without one, with [every right of the Box user](../../docs/reference/agents.md#what-a-codex-agent-can-do-in-its-box).
 - Codex does not save a reply you stop. It stays on the page until the next turn or a reload.
+
+Queued messages:
+
+- **Send now** marks a message **At the next step**. After a reload it shows **Next** until the agent reads it.
+- **Edit** and **Remove** only reach a message that still waits. One that started runs on, and the page says so.
+- **Edit** is offered up to 20 KB, because the agent can list a longer message shortened.
+- After **Stop**, queued messages show **Waiting** and the agent is idle. **Send now** starts one; a new message runs after them.
+- The browser keeps the Enter choice for every agent (`AgentFollowUps`).
+
+### Attach files
+
+Pick, drop or paste up to 10 files of 20 MB each. `src/components/agents/files.ts` holds the limits.
+
+- Each file goes to `/home/boxlite/uploads/<message>/<name>` in the Box, outside the repository.
+- The message lists the paths, and the agent opens the files with its own tools. Whether it can read an image depends on the model.
+- Names lose path separators and control characters. A repeated name gets a number, such as `shot-2.png`.
+- A failed upload keeps the message and its files in the message field.
 
 ### When a Box stops
 

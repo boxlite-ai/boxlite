@@ -2132,8 +2132,9 @@ paths:
       tags: [Agents]
       summary: Interrupt a turn
       description: >-
-        Success means the adapter confirmed the stop. OpenCode removes a turn
-        that is still queued, and a later read of it returns 404.
+        Success means the adapter confirmed the stop, or that the OpenCode turn
+        had already ended and nothing was stopped. OpenCode removes a turn that
+        is still queued, and a later read of it returns 404.
       parameters:
         - $ref: "#/components/parameters/agentIdempotencyKey"
       requestBody:

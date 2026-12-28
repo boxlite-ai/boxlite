@@ -9,6 +9,7 @@ import { setupServer } from 'msw/node'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { BoxliteError } from '@/api/errors'
+import { LocalStorageKey } from '@/enums/LocalStorageKey'
 import { RoutePath } from '@/enums/RoutePath'
 import type { AgentItem, AgentRequest } from '@/api/agents'
 import { mockItem, type MockTurn } from '@/mocks/agent-fixtures'
@@ -504,14 +505,15 @@ it('stops the turn that is running', async () => {
   expect(button('Stopping…')).toHaveProperty('disabled', true)
 })
 
-const press = (key: string) =>
+const press = (key: string, held: KeyboardEventInit = {}) =>
   act(async () =>
     document
       .querySelector('textarea[aria-label="Message"]')
-      ?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })),
+      ?.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...held })),
   )
 
 it.each(['opencode', 'codex'])('sends %s nothing for the turn before the one a message starts', async (provider) => {
+  localStorage.setItem(LocalStorageKey.AgentFollowUps, 'steer')
   const asked = serveAgent({ status: 'completed', provider })
   await open(AGENT)
   await until(() => expect(button('Send')).toBeTruthy())
@@ -553,6 +555,191 @@ it('moves a queued message into the running turn', async () => {
   await sees('Then add docs')
   await click('Send now')
   await until(() => expect(asked).toEqual([['/agents/a/turns/m1/promote', undefined]]))
+})
+
+it.each([
+  ['Edit message', 'Then add docs\n\nAnd tests'],
+  ['Remove message', 'And tests'],
+])('takes a queued message back with %s', async (control, left) => {
+  const queue = [{ id: 'm1', text: 'Then add docs' }]
+  const asked = serveAgent({ queue })
+  server.use(
+    http.post(url('/boxes/b/agents/a/turns/m1/remove'), () => {
+      queue.pop()
+      return HttpResponse.json({ id: 'm1', status: 'removed' })
+    }),
+  )
+  await open(AGENT)
+  await sees('Then add docs')
+  await type('Message', 'And tests')
+  await click(control)
+  await until(() => expect(document.querySelector('[aria-label="Queued messages"]')).toBeNull())
+  await until(() => expect(field('Message')).toBe(left))
+  expect(document.activeElement).toBe(document.querySelector('textarea[aria-label="Message"]'))
+  expect(asked).toEqual([])
+})
+
+it.each([
+  [409, 'status code 409'],
+  [404, 'Messages cannot be taken back in this Box yet.'],
+])('leaves a message with the agent when taking it back answers %s', async (status, says) => {
+  serveAgent({ queue: [{ id: 'm1', text: 'Then add docs' }] })
+  server.use(http.post(url('/boxes/b/agents/a/turns/m1/remove'), () => HttpResponse.json({}, { status })))
+  await open(AGENT)
+  await sees('Then add docs')
+  await click('Edit message')
+  await until(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain(says))
+  expect(field('Message')).toBe('')
+})
+
+it.each([
+  ['neither waits nor started', [], 'Then add docs'],
+  ['still waits', [{ id: 'm1', text: 'Then add docs' }], ''],
+])('after a lost answer, looks for the message: it %s', async (_, after, left) => {
+  let queue = [{ id: 'm1', text: 'Then add docs' }]
+  serveAgent({})
+  server.use(
+    ...serveSaved(
+      () => ({ turns: [{ id: 't', status: 'running', items: [said('t', 'Go')] }], queue }),
+      '/boxes/b/agents/a',
+    ),
+    http.post(url('/boxes/b/agents/a/turns/m1/remove'), () => {
+      queue = after
+      return HttpResponse.json({}, { status: 504 })
+    }),
+  )
+  await open(AGENT)
+  await sees('Then add docs')
+  await click('Edit message')
+  if (left) await until(() => expect(field('Message')).toBe(left))
+  else await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  expect(field('Message')).toBe(left)
+  expect(!!button('Edit message')).toBe(!left)
+})
+
+it('shows an agent that was stopped with messages waiting as idle, and starts it again', async () => {
+  const queue = [{ id: 'm1', text: 'Then add docs' }]
+  const asked = serveAgent({ status: 'cancelled', queue })
+  await open(AGENT)
+  await sees('Waiting')
+  await until(() => expect(button('Send')).toBeTruthy())
+  expect(page()).toContain('Idle')
+  expect(button('Stop')).toBeUndefined()
+  await click('Send now')
+  await until(() => expect(asked).toEqual([['/agents/a/turns/m1/promote', undefined]]))
+})
+
+it('does not take a message that was just sent for one that waits after a stop', async () => {
+  serveAgent({ status: 'cancelled' })
+  let reads = 0
+  const waits = { status: 'busy', active_turn_id: null, queued_turn_ids: ['m1'], requests: [] }
+  server.use(
+    http.get(url('/boxes/b/agents/a/state'), () =>
+      HttpResponse.json(reads++ % 2 ? { ...waits, active_turn_id: 'm1', queued_turn_ids: [] } : waits),
+    ),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Stop')).toBeTruthy())
+  expect(page()).not.toContain('Idle')
+})
+
+it.each([
+  ['queue', {}, 'turns'],
+  ['queue', { altKey: true }, 'steer'],
+  ['steer', {}, 'steer'],
+  ['steer', { altKey: true }, 'turns'],
+])('with Enter set to %s, %o asks for %s', async (choice, held, path) => {
+  localStorage.setItem(LocalStorageKey.AgentFollowUps, choice)
+  const asked = serveAgent({})
+  await open(AGENT)
+  await until(() => expect(button('Stop')).toHaveProperty('disabled', false))
+  await type('Message', 'In English')
+  await press('Enter', held)
+  await until(() => expect(asked).toHaveLength(1))
+  expect(asked[0]).toEqual([path === 'steer' ? '/agents/a/turns/t/steer' : '/agents/a/turns', { text: 'In English' }])
+})
+
+/** Records each upload, and answers it with `status`. */
+function takeUploads(status = 204) {
+  const uploads: { path: string; content: string }[] = []
+  server.use(
+    http.put(url('/boxes/b/files'), async ({ request }) => {
+      const archive = new TextDecoder().decode(await request.arrayBuffer())
+      uploads.push({
+        path: new URL(request.url).searchParams.get('path') ?? '',
+        content: archive.slice(512, 512 + parseInt(archive.slice(124, 135), 8)),
+      })
+      return new HttpResponse(null, { status })
+    }),
+  )
+  return uploads
+}
+const give = (event: 'drop' | 'paste', files: File[]) =>
+  act(async () => {
+    const at = document.querySelector('textarea[aria-label="Message"]')
+    const from = event === 'drop' ? 'dataTransfer' : 'clipboardData'
+    at?.dispatchEvent(Object.assign(new Event(event, { bubbles: true, cancelable: true }), { [from]: { files } }))
+  })
+
+it.each(['drop', 'paste'] as const)('puts files in the Box after a %s, and their paths in the message', async (way) => {
+  const asked = serveAgent({ status: 'completed' })
+  const uploads = takeUploads()
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Match these')
+  await give(way, [new File(['one'], 'shot.png'), new File(['two'], 'shot.png')])
+  await click('Send')
+  await until(() => expect(asked).toHaveLength(1))
+  expect(uploads.map(({ content }) => content)).toEqual(['one', 'two'])
+  const paths = uploads.map(({ path }) => path)
+  expect(paths[0]).toMatch(/^\/home\/boxlite\/uploads\/[0-9a-f]{8}\/shot\.png$/)
+  expect(paths[1]).toBe(paths[0].replace('shot.png', 'shot-2.png'))
+  expect(asked[0]).toEqual([
+    '/agents/a/turns',
+    { text: `Match these\n\nAttached files:\n- ${paths[0]}\n- ${paths[1]}` },
+  ])
+  expect(button('Remove shot.png')).toBeUndefined()
+})
+
+it('sends a file without any text', async () => {
+  const asked = serveAgent({ status: 'completed' })
+  const [uploads] = [takeUploads()]
+  await open(AGENT)
+  await until(() => expect(button('Send')).toHaveProperty('disabled', true))
+  await give('drop', [new File(['one'], 'shot.png')])
+  await press('Enter')
+  await until(() => expect(asked).toEqual([['/agents/a/turns', { text: 'Attached files:\n- ' + uploads[0]?.path }]]))
+})
+
+it('keeps the message and its files when an upload fails', async () => {
+  const asked = serveAgent({ status: 'completed' })
+  takeUploads(500)
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await type('Message', 'Match this')
+  await give('drop', [new File(['one'], 'shot.png')])
+  await click('Send')
+  await until(() => expect(button('Remove shot.png')).toBeTruthy())
+  expect(field('Message')).toBe('Match this')
+  expect(asked).toEqual([])
+})
+
+it('refuses more files than a message takes, and keeps the ones it has', async () => {
+  serveAgent({ status: 'completed' })
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  const files = (count: number) => Array.from({ length: count }, (_, i) => new File(['x'], `${i}.txt`))
+  const attached = () => document.querySelectorAll('[aria-label="Attached files"] li').length
+  await give('drop', files(10))
+  expect(attached()).toBe(10)
+  await give('drop', files(1))
+  await sees('A message takes up to 10 files of 20 MB each.')
+  expect(attached()).toBe(10)
+  await click('Remove 0.txt')
+  const large = Object.defineProperty(new File([], 'large.bin'), 'size', { value: 20 * 1024 * 1024 + 1 })
+  await give('drop', [large])
+  await sees('A message takes up to 10 files of 20 MB each.')
+  expect(attached()).toBe(9)
 })
 
 it.each([

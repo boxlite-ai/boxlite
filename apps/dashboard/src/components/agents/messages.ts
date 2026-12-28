@@ -246,12 +246,24 @@ export function withLive(messages: ThreadMessageLike[], live: LiveText[]): Threa
 }
 
 /** A steering message goes to the agent at its next step; the others wait for the turn to end. */
-export type QueuedMessage = { id: string; text: string; steering?: boolean }
-/** The API does not tell the two apart, so `steered` names the ones this page sent on. */
+export type QueuedMessage = { id: string; text: string; steering?: boolean; editable?: boolean }
+/** The agent can list a longer message shortened, and an edit must not lose the rest. */
+const MAX_EDIT_BYTES = 20 * 1024
+const isEditable = (text: string | null) => !!text && new TextEncoder().encode(text).length <= MAX_EDIT_BYTES
+/**
+ * In the order they run; the API lists the newest first. It does not tell the two kinds apart, so
+ * `steered` names the ones this page sent on.
+ */
 export function toQueue({ turns }: Conversation, steered: ReadonlySet<string> = new Set()): QueuedMessage[] {
   return turns
     .filter(({ status }) => status === 'queued')
-    .map(({ id, text }) => ({ id, text: text || 'Queued message', steering: steered.has(id) }))
+    .reverse()
+    .map(({ id, text }) => ({
+      id,
+      text: text || 'Queued message',
+      steering: steered.has(id),
+      editable: isEditable(text),
+    }))
 }
 
 const said = (messages: ThreadMessageLike[], queue: QueuedMessage[]) => [

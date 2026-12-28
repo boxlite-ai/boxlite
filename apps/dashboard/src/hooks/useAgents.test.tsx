@@ -73,12 +73,14 @@ const text = (delta: string, kind = 'session.text.delta') => ({
 type Stream = { send: (event: AgentEvent) => void; close: () => void }
 /** Answers each connection to the event stream with what `play` sends on it. */
 function events(play: (stream: Stream, connection: number, signal: AbortSignal) => void) {
-  let connections = 0
+  // Keeps each request reachable. Its signal does not report an abort once the request is garbage collected.
+  const requests: Request[] = []
   return http.get(agent('/events'), ({ request }) => {
+    const connection = requests.push(request) - 1
     const body = new ReadableStream<Uint8Array>({
       start(out) {
         const send = (event: AgentEvent) => out.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`))
-        play({ send, close: () => out.close() }, connections++, request.signal)
+        play({ send, close: () => out.close() }, connection, request.signal)
       },
     })
     return new HttpResponse(body, { headers: { 'Content-Type': 'text/event-stream' } })
