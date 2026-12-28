@@ -200,12 +200,14 @@ export function cloudAppHandlers() {
           : { status: 'none' },
       )
     }),
-    http.get(`${base}/:app/:section`, ({ params }) => {
+    http.get(`${base}/:app/:section`, ({ params, request }) => {
       const app = apps.get(String(params.app))
       if (!app) return missing()
       switch (params.section) {
-        case 'view':
-          return HttpResponse.json(app)
+        case 'view': {
+          const environment = new URL(request.url).searchParams.get('env') || app.environment
+          return HttpResponse.json({ ...app, environment })
+        }
         case 'envs':
           return HttpResponse.json([
             {

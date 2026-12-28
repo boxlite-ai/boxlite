@@ -2034,7 +2034,7 @@ Other resource rows start at 48px. API keys, Volumes and Domains group names wit
 The Members table gives owners separate columns for invitation sender and expiry.
 
 Checkpoints, Images, registries, Volumes, CI, Audit, API Keys and Wallet history adapt to the width available beside the sidebar.
-Applet deployments, users and variables follow the same layout.
+Applet deployments, deployment steps, services, users and variables follow the same layout.
 
 Below 980px, each record groups its identity, labeled fields and actions. Fields use two columns from 560px and a single column below that.
 
@@ -2042,6 +2042,25 @@ Use `record-head` on a grid header or `record-table` on a native table with colu
 Place the identity first inside `record-row`. Label secondary cells with `data-field` and group commands in `record-actions`.
 
 Keep one copy of each control so keyboard focus survives resizing.
+
+In **CI → GitHub connections**, expand an account to see its installed repositories. Long names wrap beside the visibility label.
+On compact screens, let both the spanning row and its cell fill the list so **Install app for repos** and the paging controls stay visible.
+
+In **Applet → Logs**, select a message to see its details. Long tokens wrap on screen.
+**Copy** keeps the timestamp, source and original message, including whitespace.
+
+In **Applet → Deployments → Services**, press Enter or Space on a service name to show its process details.
+**Restart** is a separate action for users with write access.
+
+When a link opens an Applet section, keep its selected tab in view as the strip resizes.
+Leave space for the keyboard focus ring inside each scrollable tab.
+
+Use arrow keys to move through an open action menu and Escape to return to its trigger.
+While a modal menu or dialog hides the workspace, its background controls must also be unavailable to keyboard focus.
+Canceling a deletion returns focus to the menu button.
+
+In local previews, the Applet view uses the requested `env` for the confirmation name.
+The preview shares sample data across environments.
 
 API Keys names the selected key in both the revoke button and the confirmation.
 Choose **Cancel** to return to the filtered inventory without revoking the key.

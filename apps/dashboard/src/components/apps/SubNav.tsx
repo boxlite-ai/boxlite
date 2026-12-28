@@ -11,6 +11,29 @@ import { cn } from '@/lib/utils'
 import { useAppsScope } from '@/lib/apps/client'
 import type { ReactNode } from 'react'
 
+/** Keep the selected tab in view on deep links and when the sidebar changes the available width. */
+export function revealActiveTab(tab: HTMLButtonElement | null) {
+  const list = tab?.parentElement
+  if (!tab || !list) return
+  const reveal = () => {
+    const bounds = tab.getBoundingClientRect()
+    const viewport = list.getBoundingClientRect()
+    if (bounds.left < viewport.left || bounds.right > viewport.right) {
+      list.scrollLeft += bounds.left - viewport.left - (viewport.width - bounds.width) / 2
+    }
+  }
+  reveal()
+  // A quick expand and collapse can reset scrollLeft between observations of the same width.
+  window.addEventListener('resize', reveal)
+  const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(reveal)
+  observer?.observe(list)
+  observer?.observe(tab)
+  return () => {
+    window.removeEventListener('resize', reveal)
+    observer?.disconnect()
+  }
+}
+
 // Secondary screens use the shared segmented control and keyboard tab navigation.
 
 export interface SubNavItem<T extends string> {
@@ -46,8 +69,9 @@ export function Workbench<T extends string>({
           <TabsTrigger
             key={item.id}
             value={item.id}
+            ref={item.id === value ? revealActiveTab : undefined}
             disabled={item.disabled}
-            className={cn('gap-2 font-sans', item.danger && 'text-destructive')}
+            className={cn('gap-2 font-sans focus-visible:ring-inset', item.danger && 'text-destructive')}
           >
             {item.label}
             {item.count !== undefined && <span className="tabular-nums text-muted-foreground">{item.count}</span>}

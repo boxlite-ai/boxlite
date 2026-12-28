@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
+import { screen } from '@testing-library/dom'
+import userEvent from '@testing-library/user-event'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
@@ -128,6 +130,16 @@ describe('ConsoleNavigation primary navigation', () => {
   function profileAvatar() {
     return required(document.querySelector('[aria-label^="Open profile menu"] > span'))
   }
+
+  it('moves keyboard focus past navigation when Skip to content is activated', async () => {
+    const user = userEvent.setup()
+    renderRoute('/dashboard/boxes')
+
+    await act(async () => user.tab())
+    expect(document.activeElement).toBe(screen.getByRole('link', { name: 'Skip to content' }))
+    await act(async () => user.keyboard('{Enter}'))
+    expect(document.activeElement).toBe(required(document.getElementById('workspace-content')))
+  })
 
   it('includes the visible account name in the profile button label', () => {
     renderRoute('/dashboard/boxes')

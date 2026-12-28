@@ -574,7 +574,8 @@ export function VariablesTab({ app }: { app: AppDetail }) {
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end" className="min-w-[10rem] font-sans">
                           <DropdownMenuItem
-                            className="cursor-pointer text-destructive focus:text-destructive"
+                            variant="destructive"
+                            className="cursor-pointer"
                             onClick={() => void remove(row)}
                           >
                             Remove

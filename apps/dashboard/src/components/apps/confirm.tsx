@@ -28,18 +28,41 @@ export interface ConfirmOptions {
   typeToConfirm?: string
 }
 
+// A menu item unmounts when its dialog opens. Radix labels the menu with its persistent trigger.
+export function useMenuReturnFocus() {
+  const trigger = useRef<HTMLElement | null>(null)
+  const remember = useCallback(() => {
+    const id = document.activeElement?.closest('[role="menu"]')?.getAttribute('aria-labelledby')
+    trigger.current = id ? document.getElementById(id) : null
+  }, [])
+  const restore = (event: Event) => {
+    const button = trigger.current
+    trigger.current = null
+    if (button?.isConnected) {
+      event.preventDefault()
+      button.focus()
+    }
+  }
+  return { remember, restore }
+}
+
 export function useConfirm(): [(options: ConfirmOptions) => Promise<boolean>, ReactNode] {
+  const { remember, restore } = useMenuReturnFocus()
   const [options, setOptions] = useState<ConfirmOptions | null>(null)
   const [typed, setTyped] = useState('')
   const resolver = useRef<((ok: boolean) => void) | null>(null)
 
-  const confirm = useCallback((next: ConfirmOptions) => {
-    setTyped('')
-    setOptions(next)
-    return new Promise<boolean>((resolve) => {
-      resolver.current = resolve
-    })
-  }, [])
+  const confirm = useCallback(
+    (next: ConfirmOptions) => {
+      remember()
+      setTyped('')
+      setOptions(next)
+      return new Promise<boolean>((resolve) => {
+        resolver.current = resolve
+      })
+    },
+    [remember],
+  )
 
   const close = (ok: boolean) => {
     resolver.current?.(ok)
@@ -52,7 +75,7 @@ export function useConfirm(): [(options: ConfirmOptions) => Promise<boolean>, Re
   const element = (
     <Dialog open={!!options} onOpenChange={(open) => !open && close(false)}>
       {options && (
-        <DialogContent className={cn(DIALOG_FRAME, 'max-w-[480px] font-sans text-body')}>
+        <DialogContent onCloseAutoFocus={restore} className={cn(DIALOG_FRAME, 'max-w-[480px] font-sans text-body')}>
           <DialogHeader>
             <DialogTitle className="font-display text-section font-semibold">{options.title}</DialogTitle>
           </DialogHeader>

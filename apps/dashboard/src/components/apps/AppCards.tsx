@@ -137,7 +137,8 @@ export function AppCards({
                           Open app page
                         </DropdownMenuItem>
                         <DropdownMenuItem
-                          className="cursor-pointer text-destructive focus:text-destructive"
+                          variant="destructive"
+                          className="cursor-pointer"
                           disabled={!onDelete}
                           onClick={() => onDelete?.(app)}
                         >

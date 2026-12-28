@@ -205,8 +205,8 @@ function MetaGrid({ app }: { app: AppDetail }) {
     {
       label: 'App id',
       value: (
-        <span className="inline-flex items-center gap-1.5">
-          {app.appId}
+        <span className="inline-flex max-w-full items-center gap-1.5">
+          <span className="min-w-0">{app.appId}</span>
           <CopyIconButton text={app.appId} title="Copy app id" />
         </span>
       ),
@@ -234,11 +234,11 @@ function MetaGrid({ app }: { app: AppDetail }) {
     ...(app.database ? [{ label: 'Database', value: app.database.engine }] : []),
   ]
   return (
-    <dl className="mt-auto grid grid-cols-2 gap-x-8 gap-y-4 border-t border-border/60 pt-5 font-sans">
+    <dl className="mt-auto grid grid-cols-1 gap-x-8 gap-y-4 border-t border-border/60 pt-5 font-sans sm:grid-cols-2">
       {rows.map((r) => (
         <div key={r.label} className="flex min-w-0 flex-col gap-0.5">
           <dt className="text-label uppercase tracking-[1.5px] text-muted-foreground">{r.label}</dt>
-          <dd className="min-w-0 truncate font-mono text-body text-foreground" title={r.title}>
+          <dd className="min-w-0 font-mono text-body text-foreground [overflow-wrap:anywhere]" title={r.title}>
             {r.value}
           </dd>
         </div>

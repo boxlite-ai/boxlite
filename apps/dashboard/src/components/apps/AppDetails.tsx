@@ -46,6 +46,7 @@ import { EnvironmentSwitcher } from './EnvironmentSwitcher'
 import { useConfirm } from './confirm'
 import { deleteAppBody, toastDeleted } from './deleteCopy'
 import { StatusBadge } from './spec'
+import { revealActiveTab } from './SubNav'
 import { Tag } from './viz'
 import { DatabaseTab } from './tabs/DatabaseTab'
 import { AuthTab } from './tabs/AuthTab'
@@ -74,25 +75,6 @@ const TABS: { id: AppTab; label: string; icon: LucideIcon }[] = [
 
 function isTab(value: string | null): value is AppTab {
   return TABS.some((tab) => tab.id === value)
-}
-
-/** Keep the selected tab in view on deep links and when the sidebar changes the available width. */
-function revealActiveTab(tab: HTMLButtonElement | null) {
-  const list = tab?.parentElement
-  if (!tab || !list) return
-  const reveal = () => {
-    const bounds = tab.getBoundingClientRect()
-    const viewport = list.getBoundingClientRect()
-    if (bounds.left < viewport.left || bounds.right > viewport.right) {
-      list.scrollLeft += bounds.left - viewport.left - (viewport.width - bounds.width) / 2
-    }
-  }
-  reveal()
-  if (typeof ResizeObserver === 'undefined') return
-  const observer = new ResizeObserver(reveal)
-  observer.observe(list)
-  observer.observe(tab)
-  return () => observer.disconnect()
 }
 
 function AppDetails() {
@@ -506,7 +488,8 @@ function Header({
             </DropdownMenuItem>
             {app.environment !== 'main' && (
               <DropdownMenuItem
-                className="cursor-pointer text-destructive focus:text-destructive"
+                variant="destructive"
+                className="cursor-pointer"
                 disabled={!canWrite}
                 onClick={onDeleteEnvironment}
               >
@@ -515,11 +498,7 @@ function Header({
             )}
             <DropdownMenuSeparator />
             <div className="px-2 py-1.5 text-meta text-muted-foreground">App · {app.name}</div>
-            <DropdownMenuItem
-              disabled={!canDelete}
-              className="cursor-pointer text-destructive focus:text-destructive"
-              onClick={onDelete}
-            >
+            <DropdownMenuItem disabled={!canDelete} variant="destructive" className="cursor-pointer" onClick={onDelete}>
               Delete app
             </DropdownMenuItem>
           </DropdownMenuContent>

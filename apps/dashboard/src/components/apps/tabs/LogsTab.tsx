@@ -362,7 +362,7 @@ function RuntimeLogs({
           )}
         </div>
         {detail && (
-          <Panel className="sticky top-2 self-start border-l border-border/60">
+          <Panel className="sticky top-2 min-w-0 self-start border-l border-border/60">
             <div className="flex items-center justify-between px-4 py-2 text-meta text-muted-foreground">
               <span className="font-medium text-foreground">Log line</span>
               <button
@@ -412,7 +412,7 @@ function RuntimeLogs({
                 <span className="flex items-center justify-between text-muted-foreground">
                   Message <CopyIconButton text={detail.raw} />
                 </span>
-                <pre className="whitespace-pre-wrap break-words bg-card/60 p-3 text-meta leading-[1.6] text-foreground">
+                <pre className="whitespace-pre-wrap bg-card/60 p-3 text-meta leading-[1.6] text-foreground [overflow-wrap:anywhere]">
                   {detail.message}
                 </pre>
               </div>

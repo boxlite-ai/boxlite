@@ -179,11 +179,13 @@ describe('an organization image', () => {
 
     expect(text()).toContain('quay.io/acme/app')
     expect(text()).toContain('2 pinned')
-    expect(document.querySelector(`button[aria-label="View version ${DIGEST_NEW}"]`)).not.toBeNull()
-    expect(document.querySelector(`button[aria-label="View version ${DIGEST_OLD}"]`)).not.toBeNull()
-    await act(async () =>
-      document.querySelector<HTMLButtonElement>(`button[aria-label="View version ${DIGEST_OLD}"]`)?.click(),
-    )
+    const version = (digest: string) => document.querySelector<HTMLButtonElement>(`button[title="${digest}"]`)
+    for (const digest of [DIGEST_NEW, DIGEST_OLD]) {
+      const trigger = version(digest)
+      expect(trigger?.textContent).toBe(`${digest.slice(0, 19)}…`)
+      expect(trigger?.getAttribute('aria-label')).toBe(`View version ${trigger?.textContent}`)
+    }
+    await act(async () => version(DIGEST_OLD)?.click())
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain('quay.io/acme/app:v1')
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain(DIGEST_OLD)
   })
