@@ -135,7 +135,8 @@ function UserActions({ app, user }: { app: AppDetail; user: AppEndUser }) {
           ) : (
             <DropdownMenuItem
               disabled={!canWrite}
-              className="cursor-pointer text-destructive focus:text-destructive"
+              variant="destructive"
+              className="cursor-pointer"
               onClick={() =>
                 void run('block', `${who} blocked${user.sessions ? ` · ${sessions} ended` : ''}`, 'unblock')
               }
