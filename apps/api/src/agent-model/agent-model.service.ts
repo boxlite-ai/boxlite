@@ -187,7 +187,7 @@ export class AgentModelService {
     try {
       const answer = await this.withBody(caller, req, res, async (body) => {
         if ('hash' in caller)
-          return namedRequest(this.keys, caller, path, req.headers, body, (grant, checked) => {
+          return namedRequest(this.keys, caller, path, req.headers, body, gone.signal, (grant, checked) => {
             gone.signal.throwIfAborted()
             const { headers, ...target } = send(grant.credential, checked)
             return sendToProvider({

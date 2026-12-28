@@ -552,8 +552,8 @@ Any other path answers `404`, and so does one that the account's provider does n
 
 With a named key, the relay reads the whole body to check its model:
 
-- **Up to 1 MiB:** read on the API's own thread, in about 20 ms at most.
-- **Larger:** read one at a time in `model-request.worker.ts`. A 32 MiB body can take over a second.
+- **Up to 1 MiB:** read on the API's own thread, typically in under 20 ms.
+- **Larger:** read one at a time in `model-request.worker.ts`. A 32 MiB body can take over a second. If the agent hangs up while waiting, its body is skipped.
 
 Teammates can open the Box, so they can use the account through its agent, and could copy the key. These rules limit that:
 

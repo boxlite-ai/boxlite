@@ -6,6 +6,21 @@ import { Readable } from 'node:stream'
 import type { AgentKeysService, NamedGrant } from '../agent-accounts/agent-keys.service'
 import { namedRequest } from './named-request'
 
+// Counts the checks that run at the same time, on the real worker.
+const checks = { running: 0, peak: 0, total: 0 }
+jest.mock('node:worker_threads', () => {
+  const real = jest.requireActual('node:worker_threads')
+  class Worker extends real.Worker {
+    constructor(...args: unknown[]) {
+      super(...args)
+      checks.total++
+      checks.peak = Math.max(checks.peak, ++checks.running)
+      this.once('message', () => checks.running--)
+    }
+  }
+  return { ...real, Worker }
+})
+
 const MiB = 1024 * 1024
 const grant = {
   agent: 'opencode',
@@ -16,7 +31,7 @@ const grant = {
 } as unknown as NamedGrant
 
 /** Sends `body` as an agent would, and counts how often the API could do other work before the key check. */
-async function ask(body: string) {
+async function ask(body: string, gone = new AbortController().signal) {
   let turns = 0
   let turnsBeforeKeyCheck = 0
   let sent = ''
@@ -38,6 +53,7 @@ async function ask(body: string) {
       '/responses',
       { 'content-type': 'application/json' },
       [Buffer.from(body)],
+      gone,
       async (_, checked) => {
         sent = Buffer.concat(checked).toString()
         return Object.assign(Readable.from([]), { statusCode: 200, headers: {} }) as unknown as IncomingMessage
@@ -52,6 +68,8 @@ async function ask(body: string) {
 const filler = 'a'.repeat(2 * MiB)
 
 describe('namedRequest with a large body', () => {
+  beforeEach(() => Object.assign(checks, { running: 0, peak: 0, total: 0 }))
+
   it('lets the API answer others while it checks the body', async () => {
     const body = JSON.stringify({ model: 'gpt-6.2', input: filler })
     const { sent, turnsBeforeKeyCheck } = await ask(body)
@@ -75,4 +93,13 @@ describe('namedRequest with a large body', () => {
     },
     30_000,
   )
+
+  it('checks several one at a time, and skips one whose agent hung up', async () => {
+    const body = JSON.stringify({ model: 'gpt-6.2', input: filler })
+    const left = new AbortController()
+    const answers = Promise.allSettled([ask(body), ask(`${body}!`), ask(body, left.signal), ask(body)])
+    left.abort()
+    expect((await answers).map(({ status }) => status)).toEqual(['fulfilled', 'rejected', 'rejected', 'fulfilled'])
+    expect(checks).toEqual({ running: 0, peak: 1, total: 3 })
+  }, 30_000)
 })

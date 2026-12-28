@@ -88,13 +88,22 @@ function inWorker(chunks: Buffer[], model: string): Promise<Checked> {
 
 // One large body at a time, so that a burst cannot take every core or a heap for each of them.
 let last: Promise<unknown> = Promise.resolve()
-function inTurn(chunks: Buffer[], model: string): Promise<Checked> {
-  const checked = last.then(() => inWorker(chunks, model))
+function inTurn(chunks: Buffer[], model: string, gone: AbortSignal): Promise<Checked> {
+  const checked = last.then(() => {
+    gone.throwIfAborted()
+    return inWorker(chunks, model)
+  })
   last = checked.catch(() => undefined)
   return checked
 }
 
-async function checkedRequest(grant: NamedGrant, path: RelayPath, headers: IncomingHttpHeaders, chunks: Buffer[]) {
+async function checkedRequest(
+  grant: NamedGrant,
+  path: RelayPath,
+  headers: IncomingHttpHeaders,
+  chunks: Buffer[],
+  gone: AbortSignal,
+) {
   const { agent, model, provider, credential } = grant
   // Built-in OpenCode adapters choose among the provider's supported formats.
   if (agent !== 'opencode' || keyProvider(provider)?.speaks) {
@@ -104,7 +113,7 @@ async function checkedRequest(grant: NamedGrant, path: RelayPath, headers: Incom
   if (headers['content-encoding'] || !/^application\/json(?:\s*;|$)/i.test(headers['content-type'] ?? ''))
     throw new BadRequestException('Send an uncompressed JSON model request.')
   const size = chunks.reduce((bytes, chunk) => bytes + chunk.length, 0)
-  const checked = size > INLINE_BYTES ? await inTurn(chunks, model) : checkModel(chunks, model)
+  const checked = size > INLINE_BYTES ? await inTurn(chunks, model, gone) : checkModel(chunks, model)
   if (checked === 'json') throw new BadRequestException('Send a valid JSON model request.')
   if (checked === 'model') throw new ForbiddenException('Only the selected model is available to this Box.')
   // Large exponents can expand when serialized. Keep the copy inside its reservation.
@@ -119,9 +128,10 @@ export async function namedRequest(
   path: RelayPath,
   headers: IncomingHttpHeaders,
   chunks: Buffer[],
+  gone: AbortSignal,
   send: (grant: NamedGrant, body: Buffer[]) => Promise<IncomingMessage>,
 ) {
-  const body = await checkedRequest(caller, path, headers, chunks)
+  const body = await checkedRequest(caller, path, headers, chunks, gone)
   // A membership change or revocation during a slow upload must take effect before dispatch.
   let grant = await keys.resolve(caller.hash)
   if (!grant) throw new UnauthorizedException('Access to this account has ended.')
