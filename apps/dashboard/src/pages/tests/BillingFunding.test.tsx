@@ -141,7 +141,13 @@ describe('Billing funding', () => {
     expect(document.querySelector('colgroup col:nth-child(2)')?.className).toBe('')
   })
 
-  it('distinguishes unlimited quota from an exhausted allowance on Usage', async () => {
+  it('shows the Subscription heading while the plan loads on Usage', async () => {
+    api.getOrganizationPlan.mockReturnValue(new Promise(() => {}))
+    await render(<ThisCycleCard />)
+    expect(getByRole(document.body, 'heading', { name: 'Subscription' })).toBeDefined()
+  })
+
+  it('distinguishes unlimited credit from an exhausted allowance on Usage', async () => {
     const plan = {
       planId: 'custom',
       planName: 'Custom',
@@ -154,10 +160,11 @@ describe('Billing funding', () => {
     }
     api.getOrganizationPlan.mockResolvedValue(plan)
     await render(<ThisCycleCard />)
-    await waitForText('Quota Remaining')
+    await waitForText('Credit Remaining')
+    expect(getByRole(document.body, 'heading', { name: 'Subscription' })).toBeDefined()
     expect(document.body.textContent).toContain('Unlimited')
     expect(document.body.textContent).not.toContain('$0.00')
-    expect(document.body.textContent).not.toContain('Quota used')
+    expect(document.body.textContent).not.toContain('Credit used')
     await act(async () => {
       client.setQueryData(queryKeys.organization.plan(viewer.id), {
         ...plan,
@@ -166,7 +173,7 @@ describe('Billing funding', () => {
       })
     })
     await waitForText('$0.00')
-    expect(document.body.textContent).toContain('Quota used')
+    expect(document.body.textContent).toContain('Credit used')
   })
 
   it('names the funding fields and announces changes in selected amount', async () => {

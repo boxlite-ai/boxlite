@@ -1555,6 +1555,11 @@ tab, or a URL with another `preview` value, to switch fixtures.
 
 ## Billing usage and cost
 
+Owners with a plan see **Subscription** at the top of **Billing → Usage**.
+For a plan with $250 included and $62.50 spent, **Credit Remaining**
+shows $187.50 and **Credit used** shows $62.50. Unused credit expires at the
+end of each cycle. Unlimited plans show **Unlimited** and omit the credit meter.
+
 Owners can open **Usage** to see **Settled cost**. Opening this tab requests
 the daily series for the last 30 days. Focus the chart and use the left and
 right arrow keys to inspect a day. **List** requests the last 24 hours and
