@@ -624,6 +624,9 @@ terminal with `agent_id` set to `terminal`.
 Reopening attaches to the same session without repeating the initial task.
 Claude Code and Muse Code can ask for onboarding or workspace trust when the interactive session opens.
 
+With a key, Claude Code starts the first task in Manual mode. A successful start means the terminal opened.
+Open it to approve edits and check the result of the task.
+
 ### Agents with their own sign-in
 
 `POST /v1/{org}/agent-starts/terminal` takes `{"agent":"claude","repository":"octocat/Hello-World","task":"Explain the build"}`.

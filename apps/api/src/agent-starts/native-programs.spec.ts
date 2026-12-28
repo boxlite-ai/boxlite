@@ -35,8 +35,6 @@ fi
 printf '%s\\0' "$@"
 if [ "\${1:-}" = exec ]; then
   printf '%s\\0' "$(cat "$3")"
-elif [ "\${6:-}" = -p ]; then
-  printf '%s\\0' "$(cat)"
 fi
 `,
       { mode: 0o755 },
@@ -71,6 +69,8 @@ fi
         '--setting-sources',
         'user',
         '--strict-mcp-config',
+        '--permission-mode',
+        'default',
         '--model',
         relay.model,
       ],
@@ -109,8 +109,8 @@ fi
     save(files)
     const options = flags.map((arg: string) => (arg === 'SESSIONS' ? join(folder, 'sessions') : arg))
     const reopen = [...options, ...resume]
-    const submit = agent === 'muse' ? ['exec', '--prompt-file', join(folder, 'started')] : [...options, '-p']
-    expect(run()).toEqual(agent === 'pi' ? [...options, task] : [...submit, task, ...reopen])
+    if (agent === 'muse') expect(run()).toEqual(['exec', '--prompt-file', join(folder, 'started'), task, ...reopen])
+    else expect(run()).toEqual(agent === 'claude' ? [...options, '--', task] : [...options, task])
     expect(run()).toEqual(reopen)
     expect(existsSync(join(home, 'injected'))).toBe(false)
   })

@@ -78,11 +78,10 @@ ln -sfn "$dir/sessions" "$XDG_DATA_HOME/muse/sessions"`,
   gemini: '',
 }
 
-// A fresh keyed Claude or Muse TUI waits for onboarding or project trust. Submit the first
-// turn through its non-interactive command, then let the user resume in the same terminal.
+// Claude must start interactively so an edit can wait for approval in tmux.
+// Its interactive --continue skips sessions created in print mode.
 function firstTurn(agent: Launch['agent'], key?: string) {
   if (key && agent === 'muse') return '"$@" exec --prompt-file "$dir/started" || exec "$@"'
-  if (key && agent === 'claude') return '"$@" -p < "$dir/started" || exec "$@"'
   // A one-word prompt such as "login" must not select a CLI subcommand.
   const prompt = agent === 'gemini' ? '--prompt-interactive ' : agent === 'pi' ? '' : '-- '
   return `task=$(cat "$dir/started")
@@ -100,7 +99,7 @@ function run({ agent, key }: Launch) {
         'ANTHROPIC_AUTH_TOKEN=$(cat "$dir/model-key")',
         'ANTHROPIC_BASE_URL=$(cat "$dir/base")',
         'export ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1',
-        'set -- "$@" --setting-sources user --strict-mcp-config --model "$(cat "$dir/model")"',
+        'set -- "$@" --setting-sources user --strict-mcp-config --permission-mode default --model "$(cat "$dir/model")"',
       )
   }
   if (agent === 'pi')
