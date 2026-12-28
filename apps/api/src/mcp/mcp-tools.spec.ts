@@ -155,6 +155,7 @@ const API_KEY_ONLY = [
   'getAgent',
   'getAgentState',
   'listAgentItems',
+  'listAgentModels',
   'getAgentTurn',
   'closeAgent',
   'sendAgentTurn',

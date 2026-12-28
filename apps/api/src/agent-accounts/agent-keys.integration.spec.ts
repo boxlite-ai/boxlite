@@ -14,6 +14,8 @@ import { AgentConsole1798000000000 } from '../migrations/pre-deploy/179800000000
 import { AddAgentAccountsAndStarts1798210800000 } from '../migrations/pre-deploy/1798210800000-add-agent-accounts-and-starts-migration'
 import { AddAgentKeys1798502400000 } from '../migrations/pre-deploy/1798502400000-add-agent-keys-migration'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
+import { AgentModelService } from '../agent-model/agent-model.service'
+import { BoxModels } from '../agent-model/box-models.service'
 import { AgentAccountsService } from './agent-accounts.service'
 import { AgentKeysController } from './agent-keys.controller'
 import { AgentKeysService } from './agent-keys.service'
@@ -454,6 +456,42 @@ describeIfDatabase('named agent keys', () => {
       await db.query(`INSERT INTO organization_user VALUES ($1,'ben','member')`, [org])
     }
     expect(await service.resolve(key)).toBeUndefined()
+  })
+
+  describe('the models of a Box', () => {
+    const codex = 'codex_1'
+    const message = (model?: string) => ({ options: { model } })
+    const opencode = 'ses_1'
+    const models = () => new BoxModels(db, new AgentAccountsService(db, config, api), config)
+
+    it('allows the agent of a named key its one model, by the name its program uses', async () => {
+      await issue(await add('named'))
+      for (const [agent, own, other] of [
+        [codex, 'gpt-6', 'gpt-5'],
+        [opencode, 'openai/gpt-6', 'openai/gpt-5'],
+      ]) {
+        expect(await models().offered('box', agent)).toEqual([own])
+        await models().check('box', agent, message(own))
+        await models().check('box', agent, message())
+        await expect(models().check('box', agent, message(other))).rejects.toMatchObject({ status: 409 })
+        await expect(models().check('box', agent)).rejects.toMatchObject({ status: 415 })
+      }
+    })
+
+    it('offers the whole personal account that pays for the Box', async () => {
+      const none = {} as never
+      await new AgentModelService(db, none, none, none, none).issueKey(ana, 'box', 'openai')
+      expect(await models().offered('box', codex)).toEqual(['gpt-6', 'gpt-5'])
+      expect(await models().offered('box', opencode)).toEqual(['openai/gpt-6', 'openai/gpt-5'])
+      await models().check('box', codex, message('gpt-5'))
+      await models().check('box', codex)
+    })
+
+    it('leaves a Box alone that has no key of ours', async () => {
+      expect(await models().offered('box', codex)).toBeUndefined()
+      await models().check('box', codex, message('anything'))
+      await models().check('box', codex)
+    })
   })
 
   it('refuses rollback with a live grant and reopens saved credentials after a drained rollback', async () => {
