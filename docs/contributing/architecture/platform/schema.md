@@ -663,20 +663,6 @@ state <> 'destroyed'`, created concurrently and unconditionally.
 `(runnerId, state)` · `(organizationId)` · `(region)` ·
 `(cpu, mem, disk, gpu)` · `(authToken)` · `(image)`.
 
-### `agent_key` and `agent_key_grant`
-
-[`agent_key`](../../../../apps/api/src/migrations/pre-deploy/1798502400000-add-agent-keys-migration.ts)
-stores a named encrypted credential, provider model list and optional allowlist. Organization keys have
-a null `user_id`, while personal keys reference their owner's membership. Names and the single default
-are unique within each organization, owner and provider.
-
-`agent_key_grant` ties a Box to its launcher's membership, a hashed relay key, an agent, a model and approved key IDs.
-The zero-based position identifies the payer in that list.
-
-Switching or reconnecting advances the generation used to [serialize quota retries](../../../../apps/api/README.md#named-keys-and-recovery).
-Each quota refusal increments `quota_version` so a late success from an earlier request cannot clear the reset time.
-Deleting any selected key through the API revokes the whole grant.
-
 ### `agent_model_key`
 
 The key with which an agent in a Box reaches the [model relay](../../../../apps/api/README.md#agent-model-relay).
@@ -691,6 +677,20 @@ The key with which an agent in a Box reaches the [model relay](../../../../apps/
 **Index:** `agent_model_key_account_idx (account_id)`.
 
 The row of a deleted Box stays, so the API deletes its key when the deletion is asked for.
+
+### `agent_key` and `agent_key_grant`
+
+[`agent_key`](../../../../apps/api/src/migrations/pre-deploy/1798502400000-add-agent-keys-migration.ts)
+stores a named encrypted credential, provider model list and optional allowlist. Organization keys have
+a null `user_id`, while personal keys reference their owner's membership. Names and the single default
+are unique within each organization, owner and provider.
+
+`agent_key_grant` ties a Box to its launcher's membership, a hashed relay key, an agent, a model and approved key IDs.
+The zero-based position identifies the payer in that list.
+
+Switching or reconnecting advances the generation used to [serialize quota retries](../../../../apps/api/README.md#named-keys-and-recovery).
+Each quota refusal increments `quota_version` so a late success from an earlier request cannot clear the reset time.
+Deleting any selected key through the API revokes the whole grant.
 
 ### `agent_start`
 
