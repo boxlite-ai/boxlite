@@ -137,7 +137,9 @@ b.copy_in(source, "/workspace/renamed.py")?
 b.copy_out("/workspace/renamed.py", destination)?
 ```
 
-Both methods use the [native copy defaults](../c/src/copy.rs). A new directory destination receives the source directory's contents. An existing directory receives the source under its original name.
+Both methods use the [native copy defaults](../../src/boxlite/src/litebox/copy.rs). They copy directories recursively, preserve symlinks and **overwrite existing files**.
+
+A new directory destination receives the source directory's contents. An existing directory receives the source under its original name. Use a trailing `/.` on the source, as in `b.copy_out("/workspace/.", destination)?`, to copy only the contents into an existing directory.
 
 Use a path on the guest root filesystem such as `/workspace`. The guest mounts `/tmp` separately, so both directions reject it. Empty paths and embedded NUL fail in Blood before submission.
 
