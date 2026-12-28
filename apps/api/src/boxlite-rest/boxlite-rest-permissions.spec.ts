@@ -57,6 +57,7 @@ const EXPECTED: Record<string, OrganizationResourcePermission[] | null> = {
   interruptAgentTurn: [WRITE_BOXES],
   renameAgent: [WRITE_BOXES],
   promoteAgentTurn: [WRITE_BOXES],
+  removeQueuedAgentTurn: [WRITE_BOXES],
   proxyExec: [WRITE_BOXES],
   proxyExecSignal: [WRITE_BOXES],
   proxyExecResize: [WRITE_BOXES],

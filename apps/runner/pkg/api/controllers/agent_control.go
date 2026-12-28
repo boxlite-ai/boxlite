@@ -122,6 +122,7 @@ func registerAgentRoutes(group *gin.RouterGroup, shutdown context.Context, looku
 	reads.GET(agent+"/items", running.items)
 	group.PATCH(agent, renameAgent)
 	group.POST(turn+"/promote", promoteAgentTurn)
+	group.POST(turn+"/remove", removeQueuedAgentTurn)
 	group.POST(agent+"/close", lookup.control(closeAgent))
 	group.POST(agent+"/turns", lookup.send)
 	group.GET(turn, lookup.getTurn)

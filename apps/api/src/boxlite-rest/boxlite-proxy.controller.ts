@@ -541,6 +541,13 @@ export class BoxliteProxyController {
     return this.proxyAgent(req, res, next, { policy: GUEST_WORK })
   }
 
+  /** Takes back a message that still waits. It never stops a turn, so a restricted account can use it too. */
+  @AgentRoute(Post, '/:agentId/turns/:turnId/remove', AuditAction.INTERRUPT_AGENT_TURN)
+  removeQueuedAgentTurn(@Req() req: Request, @Res() res: Response, @Next() next: NextFunction) {
+    requireConsole()
+    return this.proxyAgent(req, res, next)
+  }
+
   private proxyAgent(
     req: Request,
     res: Response,

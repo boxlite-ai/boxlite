@@ -276,9 +276,14 @@ finally:
 
 The stream can include intermediate commentary. Read `result["text"]` for
 the final answer and check `result["status"]` and `result["error"]` for a
-failed turn. A rejected request fails Create or Send directly. A timeout
-while waiting leaves the turn running. Use `turn.steer(text)` to add input
-or `turn.interrupt()` to request cancellation, then wait for the outcome.
+failed turn.
+
+- A rejected request fails Create or Send directly.
+- A timeout while waiting leaves the turn running.
+- Use `turn.steer(text)` to add input or `turn.interrupt()` to request
+  cancellation, then wait for the outcome.
+- An OpenCode turn that was still queued has no outcome: reading it gives `NotFound`.
+
 While the live connection is tracking a running turn, a provisional
 `interrupted` history entry does not end the wait. Once the service reports
 completion, the next history read can confirm cancellation.
@@ -395,7 +400,7 @@ read receives it. Plain `next()` has no per-read cancellation.
 | `agent.events` | Live events of the session and of subagent sessions created while the stream is open; `cursor` is `None` and `after` is rejected. Events of the session itself that name an input in OpenCode's `inboxID` carry it as `turn_id`; subagent events have none. Opening the stream fails with `Network` after 30 s without a response. The stream ends with one error, after any events that arrived before it: `Network` when the native stream ends or fails, `Internal` for an event that is not UTF-8 JSON or a subagent session ID that OpenCode would not mint, `ResourceExhausted` for an event over 1 MiB or a 1,001st subagent session |
 | `agent.close` | Deletes the OpenCode session, its child sessions, and their history |
 | `turn.steer` | Submits an input to the session. The receipt confirms admission only |
-| `turn.interrupt` | Stops the session's current execution. An idle interruption succeeds |
+| `turn.interrupt` | Cancels a `queued` turn, which then reads as `NotFound`, and stops a `running` or `waiting_input` one. It succeeds without effect for a turn that ended or reads `unknown`. See [session scope](#session-scope) for a turn that ends or starts meanwhile |
 | `agent.respond` | Replies to a pending question or permission request. Permission approval applies once. It looks for the request's turn among the newest 1,000 messages, and fails with `Network` before replying when that takes over 60 s |
 | `agent.config`, `agent.capabilities` | The session model; the operations above, with unknown limits as `None` |
 
@@ -442,8 +447,38 @@ Sessions deny reading `.env` and `.env.*` files (`.env.example` stays readable).
 A turn waiting on a question or permission lists it in its snapshot. A subagent's
 request belongs to its creating turn or a later turn waiting on a follow-up.
 
-The OpenCode adapter follows native session scope for steering and interruption.
-If a newer turn has started, either action may affect that turn.
+OpenCode steers and interrupts a session, not a turn. Steering may reach a newer
+turn that has started. Interrupting checks the turn first, so that newer work goes on:
+
+```mermaid
+sequenceDiagram
+    participant C as Caller
+    participant B as BoxLite
+    participant O as OpenCode
+    C->>B: interrupt(T)
+    B->>O: read the queue
+    opt T is queued
+        Note over O: T may start here
+        B->>O: cancel T
+        B->>O: read the newest messages
+        B-->>C: success if T is not among them
+    end
+    B->>O: read the history
+    alt T ended or reads unknown
+        B-->>C: success, nothing stopped
+    else T runs or waits for input
+        Note over O: T may end and T2 start here
+        B->>O: interrupt the session
+        Note over O: then T2 stops instead
+        B-->>C: success
+    end
+```
+
+- **A turn older than the newest 1,000 messages** is `NotFound` through the hosted
+  API and the CLI, which read the turn first. A turn handle on a local Box stops it
+  unless the session has been idle within those messages.
+- **A reply without a message** can start when a cancel lands just as another turn
+  ends, as [OpenCode users reported](https://github.com/anomalyco/opencode/issues/75004).
 
 For a question with one string field, pass the answer as text. For other forms,
 pass an object keyed by the native field keys in the answer's `data`. A pending
