@@ -108,6 +108,13 @@ function run({ agent, key }: Launch) {
       'set -- "$@" --no-approve --no-context-files --session-dir "$dir/sessions" --provider boxlite --model "$(cat "$dir/model")"',
     )
   if (agent === 'gemini') lines.push('"$@" login --status >/dev/null 2>&1 || "$@" login --no-browser')
+  // Leaving Claude's setup screens ends it before it saves a conversation to continue.
+  if (agent === 'claude')
+    lines.push(
+      'if [ -f "$dir/started" ] && ! ls "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/*.jsonl >/dev/null 2>&1; then',
+      '  mv "$dir/started" "$dir/task"',
+      'fi',
+    )
   lines.push(
     'if [ -f "$dir/task" ]; then',
     '  mv "$dir/task" "$dir/started"',

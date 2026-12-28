@@ -36,6 +36,10 @@ printf '%s\\0' "$@"
 if [ "\${1:-}" = exec ]; then
   printf '%s\\0' "$(cat "$3")"
 fi
+if [ ! -f "$HOME/quit" ]; then
+  mkdir -p "$HOME/.claude/projects/-workspace"
+  : > "$HOME/.claude/projects/-workspace/conversation.jsonl"
+fi
 `,
       { mode: 0o755 },
     )
@@ -113,6 +117,15 @@ fi
     else expect(run()).toEqual(agent === 'claude' ? [...options, '--', task] : [...options, task])
     expect(run()).toEqual(reopen)
     expect(existsSync(join(home, 'injected'))).toBe(false)
+  })
+
+  it('gives Claude the task again when the user left before it was saved', async () => {
+    save(await prepareNative({ agent: 'claude', cwd: '/workspace', task: 'Fix it' }, jest.fn()))
+    writeFileSync(join(home, 'quit'), '')
+    expect(run()).toEqual(['--', 'Fix it'])
+    rmSync(join(home, 'quit'))
+    expect(run()).toEqual(['--', 'Fix it'])
+    expect(run()).toEqual(['--continue'])
   })
 
   it.each([

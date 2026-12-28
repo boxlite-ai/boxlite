@@ -624,6 +624,7 @@ The API installs pinned native programs, clones the selected public repository a
 terminal with `agent_id` set to `terminal`.
 
 Reopening attaches to the same session without repeating the initial task.
+If you leave Claude Code's setup screens before it receives the task, reopening gives it the task again.
 Claude Code and Muse Code can ask for onboarding or workspace trust when the interactive session opens.
 
 With a key, Claude Code starts the first task in Manual mode. A successful start means the terminal opened.
