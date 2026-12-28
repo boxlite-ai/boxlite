@@ -461,6 +461,9 @@ impl State {
                 .ignore();
         }
         tokio::time::timeout(self.cfg.rpc.timeout, self.heartbeat.send(pipe)).await??;
+        // TODO(auto-stop): on failover, republish current deadlines in batches
+        // without resetting idle time. A successful ZADD can be lost, and a
+        // continuously idle Box may never dirty its entry again.
         let mut guard = self.activity.0.lock().unwrap();
         for (k, v) in changes {
             if guard.dirty.get(&k) == Some(&v) {

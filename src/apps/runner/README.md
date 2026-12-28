@@ -35,10 +35,21 @@ failed Create. Stop, Start and Destroy must match the binding and advance
 `box_version`. For example, a Stop after the initial Create uses owner
 version 1, Box version 2 and run epoch 1.
 
-Stop and Destroy require a `run_epoch` from 1 through `MAX_LUA` at submission.
-Runner returns `Malformed` for values outside that range. Before accepting a
-new Destroy, Runner compares the target epoch with the local instance or,
-for residual cleanup, the operation that owns the remaining resources.
+Start, Stop and Destroy require a positive `run_epoch`. Stop and Destroy
+accept values through `MAX_LUA`. Start accepts at most `MAX_LUA - 1` so
+the next run fits. Invalid submissions return `Malformed` before duplicate
+lookup. A valid retry of an accepted Start returns the original progress,
+even after the epoch advances.
+
+For a new Start, Runner compares the requested epoch with the stopped or
+exited instance in the admission transaction. For example, if Box version 4
+is stopped at run 2, a Start for version 5 targeting run 1 returns
+`VersionMismatch`. It consumes neither the version nor capacity. A Start
+targeting run 2 can still use version 5 and launch run 3.
+
+Before accepting a new Destroy, Runner compares the target epoch with the
+local instance or, for residual cleanup, the operation that owns the
+remaining resources.
 After Stop and Start, a Destroy at Box version 4 targeting run 1 returns
 `VersionMismatch` if the same instance is running again at epoch 2.
 The rejection leaves the journal, VM and capacity unchanged.
@@ -135,6 +146,26 @@ check the original producer, contiguous replay, snapshot boundaries and retry
 timing. They use a controlled clock for retries and a real-time guard for
 the SQLite worker. They do not exercise host power loss or API database
 transactions. For real API storage, see the [lifecycle integration tests](../api/README.md#synchronous-lifecycle).
+
+### Capacity recovery after Redis promotion
+
+The [failover tests](src/next/tests/api/scenarios/failover.rs) model the
+primary and replica positions behind the API. Promotion can lose a successful
+write without changing the ledger epoch. For example, the replica contains
+occupancy event 1 while only the primary received release event 2.
+
+- If Runner learns the new ledger epoch before receiving the old acknowledgment,
+  it retains event 2 for replay under the new epoch.
+- If Runner already committed that acknowledgment, or receives it before
+  learning the new epoch, its journal can be ahead of the promoted replica.
+  Compare `acked_seq` with the ledger's `applied_through` for the same stream.
+  When the ledger is behind, keep the host out of scheduling until the API
+  reconciles the missing prefix. Retrying a launch cannot recover a deleted event.
+
+`QueryOperationProgress` can still identify a finished operation after
+`ConfirmResult` clears its result bytes. `ListInstances` pages can reflect
+different points in time. They cannot by themselves establish a consistent
+cutoff for applying capacity events.
 
 ### Recovering a launch
 

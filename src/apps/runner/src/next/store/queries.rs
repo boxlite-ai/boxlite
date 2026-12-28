@@ -143,6 +143,10 @@ impl Tx<'_> {
         })
     }
 
+    // TODO(recovery): expose one consistent journal snapshot with the event
+    // and ACK positions, pending Creates, residuals and operation history
+    // (including closed attempts and confirmed outcomes). Pages can straddle
+    // a release, and an instance scan alone misses work without an instance.
     pub fn instances(
         &self,
         cursor: &str,
