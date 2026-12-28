@@ -169,6 +169,8 @@ function Composer({
   const submit = (how = byEnter) => {
     const steer = working && how === 'steer'
     if (empty || (steer && !reachable)) return
+    // A failed upload returns its files beside those attached meanwhile.
+    if (files.length > MAX_FILES) return setRefused(true)
     if (files.length) attach()
     setRefused(false)
     aui.composer().send({ steer })
@@ -243,9 +245,12 @@ function Composer({
           ref={field}
           onKeyDown={onKeyDown}
           onPaste={(event) => {
-            if (!event.clipboardData.files.length) return
+            const clipboard = event.clipboardData
+            // Cells and rich text come with a picture of themselves. A copied file comes with its name, but no HTML.
+            const isText = clipboard.getData('text/plain') && clipboard.getData('text/html')
+            if (!clipboard.files.length || isText) return
             event.preventDefault()
-            add(event.clipboardData.files)
+            add(clipboard.files)
           }}
           rows={2}
           maxRows={12}

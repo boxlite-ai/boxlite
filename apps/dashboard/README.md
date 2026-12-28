@@ -2751,6 +2751,7 @@ Pick, drop or paste up to 10 files of 20 MB each. `src/components/agents/files.t
 - The message lists the paths, and the agent opens the files with its own tools. Whether it can read an image depends on the model.
 - Names lose path separators and control characters. A repeated name gets a number, such as `shot-2.png`.
 - A failed upload keeps the message and its files in the message field.
+- Pasted spreadsheet cells and rich text stay text, although the clipboard also holds a picture of them.
 
 ### When a Box stops
 

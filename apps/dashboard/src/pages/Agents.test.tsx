@@ -674,11 +674,13 @@ function takeUploads(status = 204) {
   )
   return uploads
 }
-const give = (event: 'drop' | 'paste', files: File[]) =>
+/** Drops or pastes files, with what the clipboard holds beside them. Returns whether the page left it to the browser. */
+const give = (event: 'drop' | 'paste', files: File[], beside: Record<string, string> = {}) =>
   act(async () => {
     const at = document.querySelector('textarea[aria-label="Message"]')
     const from = event === 'drop' ? 'dataTransfer' : 'clipboardData'
-    at?.dispatchEvent(Object.assign(new Event(event, { bubbles: true, cancelable: true }), { [from]: { files } }))
+    const data = { files, getData: (type: string) => beside[type] ?? '' }
+    return at?.dispatchEvent(Object.assign(new Event(event, { bubbles: true, cancelable: true }), { [from]: data }))
   })
 
 it.each(['drop', 'paste'] as const)('puts files in the Box after a %s, and their paths in the message', async (way) => {
@@ -699,6 +701,18 @@ it.each(['drop', 'paste'] as const)('puts files in the Box after a %s, and their
     { text: `Match these\n\nAttached files:\n- ${paths[0]}\n- ${paths[1]}` },
   ])
   expect(button('Remove shot.png')).toBeUndefined()
+})
+
+it.each([
+  ['spreadsheet cells as text', { 'text/plain': '1\t2', 'text/html': '<table></table>' }, false],
+  ['a copied file, whose name comes as text', { 'text/plain': 'shot.png' }, true],
+  ['a copied picture, which comes with its tag', { 'text/html': '<img>' }, true],
+])('pastes %s', async (_, beside, attaches) => {
+  serveAgent({ status: 'completed' })
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  expect(await give('paste', [new File(['one'], 'shot.png')], beside)).toBe(!attaches)
+  expect(!!button('Remove shot.png')).toBe(attaches)
 })
 
 it('sends a file without any text', async () => {
@@ -724,12 +738,39 @@ it('keeps the message and its files when an upload fails', async () => {
   expect(asked).toEqual([])
 })
 
+const files = (count: number) => Array.from({ length: count }, (_, i) => new File(['x'], `${i}.txt`))
+const attached = () => document.querySelectorAll('[aria-label="Attached files"] li').length
+
+it('does not send more files than a message takes after a failed upload returned some', async () => {
+  serveAgent({ status: 'completed' })
+  let uploads = 0
+  let fail = () => {}
+  const failed = new Promise<void>((resolve) => (fail = resolve))
+  server.use(
+    http.put(url('/boxes/b/files'), async () => {
+      uploads++
+      await failed
+      return new HttpResponse(null, { status: 500 })
+    }),
+  )
+  await open(AGENT)
+  await until(() => expect(button('Send')).toBeTruthy())
+  await give('drop', files(10))
+  await click('Send')
+  await until(() => expect(uploads).toBe(1))
+  await give('drop', files(1))
+  fail()
+  await until(() => expect(attached()).toBe(11))
+  await click('Send')
+  await sees('A message takes up to 10 files of 20 MB each.')
+  expect(attached()).toBe(11)
+  expect(uploads).toBe(1)
+})
+
 it('refuses more files than a message takes, and keeps the ones it has', async () => {
   serveAgent({ status: 'completed' })
   await open(AGENT)
   await until(() => expect(button('Send')).toBeTruthy())
-  const files = (count: number) => Array.from({ length: count }, (_, i) => new File(['x'], `${i}.txt`))
-  const attached = () => document.querySelectorAll('[aria-label="Attached files"] li').length
   await give('drop', files(10))
   expect(attached()).toBe(10)
   await give('drop', files(1))
