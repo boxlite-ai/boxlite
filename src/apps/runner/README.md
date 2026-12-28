@@ -329,6 +329,20 @@ Every 15 seconds Runner refreshes host capacity, filesystem usage, pressure
 and cgroup overhead, then publishes a full snapshot and idle deadline changes
 in one pipeline. An expanded volume contributes capacity after its filesystem
 grows. A missing reading cannot extend the previous sample's 60-second lifetime.
+
+The native Runner opens one `cp-valkey` connection to `RUNNER_REDIS_URL`
+at startup. It uses the shared client's two connection retries, one-second
+permit timeout and two-second connection and response timeouts. The initial
+connection has a two-second total budget. Runner also limits the entire
+send to five seconds.
+
+Runner raises its own pipeline limit to 259 commands. The first publication
+can clear the idle index (`DEL`), apply up to 256 `ZADD` or `ZREM` changes,
+write the snapshot (`HSET`) and clear a stale draining reason (`HDEL`).
+These writes are ordered but not atomic. If any reply fails or the outcome
+is unknown, Runner keeps pending changes for the next heartbeat. It rebuilds
+the batch from current state, so a newer deadline can replace an older one.
+
 Consumers check process identity, sample time, sequence and ledger progress
 before using a snapshot. A retirement confirmation also requires an applied
 control revision newer than the drain request and separate inventory checks.

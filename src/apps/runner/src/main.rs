@@ -133,13 +133,7 @@ async fn main() -> io::Result<()> {
         &settings.environment,
         native::IDENTITY.into(),
     )?);
-    let redis = redis::Client::open(required("RUNNER_REDIS_URL")?).map_err(io::Error::other)?;
-    let heartbeat = Arc::new(RedisHeartbeat(
-        redis
-            .get_connection_manager()
-            .await
-            .map_err(io::Error::other)?,
-    ));
+    let heartbeat = Arc::new(RedisHeartbeat::connect(&required("RUNNER_REDIS_URL")?).await?);
     let sampler = Arc::new(LinuxSampler::new(
         c.data_dir.clone(),
         c.cgroup_parent.clone(),

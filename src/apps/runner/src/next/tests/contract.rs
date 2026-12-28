@@ -52,6 +52,58 @@ async fn native_snapshot_decodes_without_synthetic_disk_fields() {
 }
 
 #[tokio::test]
+async fn native_heartbeat_sends_one_bounded_pipeline_and_checks_middle_replies() {
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("redis://{}", listener.local_addr().unwrap());
+    let sink = RedisHeartbeat::connect(&url).await.unwrap();
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let batch = |count| {
+        (0..count)
+            .map(|i| {
+                let mut cmd = redis::cmd("ZREM");
+                cmd.arg("index").arg(i);
+                cmd
+            })
+            .collect()
+    };
+    let error = sink.send(batch(260)).await.unwrap_err();
+    assert!(matches!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<cp_valkey::Error>()),
+        Some(cp_valkey::Error::InvalidCommand)
+    ));
+
+    // Withhold every reply until all commands arrive. Splitting the batch would stall.
+    let server = async {
+        let mut decoder = Default::default();
+        for i in 0..259 {
+            let frame = redis::parse_redis_value_async(&mut decoder, &mut stream)
+                .await
+                .unwrap();
+            let args: Vec<String> = redis::from_redis_value(&frame).unwrap();
+            assert_eq!(args, ["ZREM", "index", &i.to_string()]);
+        }
+        let replies = format!(":1\r\n-WRONGTYPE invalid index\r\n{}", ":1\r\n".repeat(257));
+        stream.write_all(replies.as_bytes()).await.unwrap();
+    };
+    let (result, served) = tokio::join!(
+        sink.send(batch(259)),
+        timeout(Duration::from_secs(3), server)
+    );
+    served.unwrap();
+    let error = result.unwrap_err();
+    let cause = error
+        .get_ref()
+        .unwrap()
+        .downcast_ref::<redis::RedisError>()
+        .unwrap();
+    assert_eq!(cause.code(), Some("WRONGTYPE"));
+}
+
+#[tokio::test]
 #[ignore = "requires isolated loopback CP_VALKEY_URL through Envoy"]
 async fn native_pipeline_replaces_process_evidence_in_valkey() {
     use cp_contracts::redis::Key;
@@ -59,7 +111,7 @@ async fn native_pipeline_replaces_process_evidence_in_valkey() {
     let url = std::env::var("CP_VALKEY_URL").unwrap();
     let endpoint: std::net::SocketAddr = url.strip_prefix("redis://").unwrap().parse().unwrap();
     assert!(endpoint.ip().is_loopback() && endpoint.port() > 0);
-    let mut cache = redis::Client::open(url)
+    let mut cache = redis::Client::open(url.as_str())
         .unwrap()
         .get_connection_manager()
         .await
@@ -69,6 +121,9 @@ async fn native_pipeline_replaces_process_evidence_in_valkey() {
     let mut settings = cfg(&dir);
     settings.environment = uuid::Uuid::new_v4().to_string();
     let key = Key::Snapshot(&settings.registration.runner_id)
+        .name(&settings.environment)
+        .unwrap();
+    let index = Key::AutoStop(&settings.registration.runner_id)
         .name(&settings.environment)
         .unwrap();
     cache
@@ -88,7 +143,7 @@ async fn native_pipeline_replaces_process_evidence_in_valkey() {
         settings,
         async { Ok(Arc::new(Runtime(peer.clone())) as Arc<dyn InstanceRuntime>) },
         peer.clone(),
-        Arc::new(RedisHeartbeat(cache.clone())),
+        Arc::new(RedisHeartbeat::connect(&url).await.unwrap()),
         peer.clone(),
     )
     .await
@@ -104,7 +159,38 @@ async fn native_pipeline_replaces_process_evidence_in_valkey() {
     assert_eq!(s.orphan_candidates, None);
     assert_eq!(s.reserved.disk_bytes, 0);
     assert!(!s.accepting_create);
+
+    // Fail ZADD while the snapshot still succeeds. Acknowledging that batch loses box-000.
+    let pending = |i| {
+        runner.activity().running(&Work {
+            item: create(&format!("box-{i:03}")),
+            id: format!("instance-{i}"),
+            epoch: 1,
+            before: String::new(),
+            resources: Resources::default(),
+            idle_ms: 30_000,
+        });
+    };
+    pending(0);
+    cache.set::<_, _, ()>(&index, "wrong type").await.unwrap();
+    assert!(runner.0.publish(2, false).await.is_err());
+    assert_eq!(
+        cache
+            .hget::<_, _, u64>(&key, "heartbeat_seq")
+            .await
+            .unwrap(),
+        2
+    );
+    for i in 1..=256 {
+        pending(i);
+    }
+    // DEL + 256 deadlines + HSET + HDEL. The final deadline belongs to the next batch.
+    runner.0.publish(3, true).await.unwrap();
+    assert_eq!(cache.zcard::<_, usize>(&index).await.unwrap(), 256);
+    runner.0.publish(4, false).await.unwrap();
+    assert_eq!(cache.zcard::<_, usize>(&index).await.unwrap(), 257);
     runner.shutdown().await;
+    cache.del::<_, ()>(&index).await.unwrap();
     cache.del::<_, ()>(&key).await.unwrap();
 }
 

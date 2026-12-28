@@ -15,7 +15,7 @@ impl Valkey {
         if commands.is_empty() || commands.len() > self.config.max_commands {
             return Err(Error::InvalidCommand);
         }
-        let mut pipe = redis::pipe();
+        let mut pipe = redis::Pipeline::with_capacity(commands.len());
         for command in commands {
             validate_command(&command, effect)?;
             pipe.add_command(command);
@@ -57,10 +57,12 @@ fn validate_command(command: &Cmd, effect: Effect) -> Result<(), Error> {
     let Some(Arg::Simple(name)) = command.args_iter().next() else {
         return Err(Error::InvalidCommand);
     };
-    let name = std::str::from_utf8(name)
-        .map_err(|_| Error::InvalidCommand)?
-        .to_ascii_uppercase();
-    match name.as_str() {
+    // Bound normalization by the longest command on the allowlist.
+    let mut buffer = [0; "ZRANGEBYSCORE".len()];
+    let upper = buffer.get_mut(..name.len()).ok_or(Error::InvalidCommand)?;
+    upper.copy_from_slice(name);
+    upper.make_ascii_uppercase();
+    match std::str::from_utf8(upper).map_err(|_| Error::InvalidCommand)? {
         "PING" | "GET" | "HGET" | "HMGET" | "HGETALL" | "HLEN" | "HEXISTS" | "SMEMBERS"
         | "SCARD" | "SISMEMBER" | "ZRANGE" | "ZRANGEBYSCORE" | "ZSCORE" | "ZCARD" | "PTTL"
         | "TTL" | "EXISTS" | "TYPE" => Ok(()),
@@ -89,5 +91,14 @@ mod tests {
         assert!(validate_command(&redis::cmd("set"), Effect::Read).is_err());
         assert!(validate_command(&redis::cmd("EVAL"), Effect::Write).is_err());
         assert!(validate_command(&redis::cmd("hmget"), Effect::Read).is_ok());
+    }
+
+    #[test]
+    fn command_names_are_case_insensitive_and_never_truncated() {
+        assert!(validate_command(&redis::cmd("zRangeByScore"), Effect::Read).is_ok());
+        assert!(validate_command(&redis::cmd("ZRANGEBYSCOREX"), Effect::Read).is_err());
+        assert!(validate_command(&redis::cmd("hSeT"), Effect::Write).is_ok());
+        assert!(validate_command(&redis::cmd("hSeT"), Effect::Read).is_err());
+        assert!(validate_command(redis::Cmd::new().arg(&[0xff_u8][..]), Effect::Write).is_err());
     }
 }

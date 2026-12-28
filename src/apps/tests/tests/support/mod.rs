@@ -156,8 +156,8 @@ impl Rig {
         environment: String,
         org: String,
     ) -> Test<Self> {
-        Self::with_sink(physical, timeout, environment, org, |conn| {
-            Arc::new(RedisHeartbeat(conn))
+        Self::with_sink(physical, timeout, environment, org, |heartbeat| {
+            Arc::new(heartbeat)
         })
         .await
     }
@@ -167,7 +167,7 @@ impl Rig {
         timeout: Duration,
         environment: String,
         org: String,
-        sink: impl FnOnce(redis::aio::ConnectionManager) -> Arc<dyn HeartbeatSink>,
+        sink: impl FnOnce(RedisHeartbeat) -> Arc<dyn HeartbeatSink>,
     ) -> Test<Self> {
         let db = Database::connect(
             &endpoint("CP_DATABASE_URL", "postgres")?,
@@ -176,6 +176,7 @@ impl Rig {
         .await?;
         let url = endpoint("CP_VALKEY_URL", "redis")?;
         let cache = Arc::new(Valkey::connect(&url, &Default::default()).await?);
+        let sink = sink(RedisHeartbeat::connect(&url).await?);
         let mut redis = redis::Client::open(url)?.get_connection_manager().await?;
         let mut pool = cp_contracts::samples::pool();
         pool.regions[0].region_id = "local".into();
@@ -277,7 +278,6 @@ impl Rig {
         settings.resend = Duration::from_millis(100);
         settings.drain_wait = Duration::from_secs(2);
         let runtime = MockRuntime::new();
-        let sink = sink(redis.clone());
         let runner = register(&settings, &runtime, &control, sink.clone(), &cfg).await?;
         ready
             .send(runner.clone())
