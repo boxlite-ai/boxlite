@@ -13,7 +13,13 @@ import {
 } from '@nestjs/common'
 import { DataSource, QueryRunner } from 'typeorm'
 import { CredentialEnvelope, CredentialIdentity, ProxyCredentialCipher } from './proxy-credential-cipher'
-import { ProxyCredential, ProxyPatch, validateProxyCredential, validateReplacement } from './proxy-registration.input'
+import {
+  ProxyCredential,
+  ProxyPatch,
+  registrationId,
+  validateProxyCredential,
+  validateReplacement,
+} from './proxy-registration.input'
 
 type Registration = CredentialIdentity & { name: string; envelope: CredentialEnvelope | null }
 type PublicProxy = {
@@ -117,7 +123,7 @@ export class ProxyRegistryStore implements OnModuleInit {
     if (patch.url === undefined && patch.credential === undefined) return
     return this.transaction(async (tx) => {
       const previous = await this.lockRegistration(tx, organizationId, name)
-      if (patch.credential && patch.registration_id !== previous.id) throw conflict()
+      if (patch.registration_id !== previous.id) throw conflict()
       const url = patch.url ?? previous.url
       let credential = patch.credential ?? null
       if (patch.credential === undefined && previous.envelope) {
@@ -140,12 +146,20 @@ export class ProxyRegistryStore implements OnModuleInit {
     )
   }
 
-  async remove(organizationId: string, name: string): Promise<void> {
+  async remove(organizationId: string, name: string, expectedId: string): Promise<void> {
+    registrationId(expectedId)
     await this.transaction(async (tx) => {
       const { id } = await this.lockRegistration(tx, organizationId, name)
+      if (id !== expectedId) throw conflict()
       const [pin] = await tx.query(
-        `SELECT 1 FROM checkpoint WHERE "organizationId" = $1
-          AND environment #>> '{outboundProxy,registrationId}' = $2 LIMIT 1`,
+        `SELECT 1 WHERE EXISTS (
+           SELECT 1 FROM checkpoint WHERE "organizationId" = $1
+             AND environment #>> '{outboundProxy,registrationId}' = $2
+         ) OR EXISTS (
+           SELECT 1 FROM job j WHERE j.type='OUTBOUND_PROXY' AND j."completedAt" IS NULL
+             AND j.payload::jsonb #>> '{intent,key,organization}' = $1::text
+             AND j.payload::jsonb->>'pin' = $2
+         )`,
         [organizationId, id],
       )
       if (pin) throw conflict()

@@ -48,6 +48,8 @@ mod host_cpu;
 pub(super) mod mounts;
 mod operations;
 mod outbound;
+#[cfg(any(feature = "runner-internal", all(test, feature = "gvproxy")))]
+mod proxy;
 pub(crate) use operations::{BoxEvent, BoxRun};
 use operations::{StopCommit, StopReason};
 
@@ -426,8 +428,16 @@ impl BoxImpl {
         &self,
         limits: Option<super::state::BootLimits>,
     ) -> BoxliteResult<()> {
+        self.start_with_network(limits, None).await
+    }
+
+    async fn start_with_network(
+        &self,
+        limits: Option<super::state::BootLimits>,
+        boot: Option<Box<super::init::ProxyBoot>>,
+    ) -> BoxliteResult<()> {
         let t0 = Instant::now();
-        match self.start_inner(t0, limits).await {
+        match self.start_inner(t0, limits, boot).await {
             Ok(bootstrapped) => {
                 if bootstrapped {
                     for listener in &self.event_listeners {
@@ -456,6 +466,7 @@ impl BoxImpl {
         &self,
         t0: Instant,
         limits: Option<super::state::BootLimits>,
+        boot: Option<Box<super::init::ProxyBoot>>,
     ) -> BoxliteResult<bool> {
         let op_lock = self.enter_operation().await?;
         // Check if already shutdown (via stop() or runtime shutdown)
@@ -478,6 +489,11 @@ impl BoxImpl {
             )));
         }
 
+        if boot.is_some() && (status == BoxStatus::Running || self.live.initialized()) {
+            return Err(BoxliteError::InvalidState(
+                "Managed launch requires a fresh VM run".into(),
+            ));
+        }
         if status != BoxStatus::Running && self.config.engine_kind == crate::vmm::VmmKind::Native {
             let mut state = self.state.write();
             if !state.pending_memory_restore {
@@ -490,8 +506,9 @@ impl BoxImpl {
         // Hold `_op_lock` (returned on success or already-running) until the
         // background start check completes; on build failure or cancellation
         // `CleanupGuard`/`CleanupPayload` retains it until rollback finishes.
-        let (live, started_here, _op_lock) =
-            self.ensure_booted_with_start_locked(true, op_lock).await?;
+        let (live, started_here, _op_lock) = self
+            .ensure_booted_with_start_locked(true, op_lock, boot)
+            .await?;
         if started_here || self.is_started() {
             return Ok(started_here);
         }
@@ -944,7 +961,7 @@ impl BoxImpl {
         }
         self.live
             .get_or_try_init(|| async {
-                let (live, _, _) = self.init_live_state(false, false, None).await?;
+                let (live, _, _) = self.init_live_state(false, false, None, None).await?;
                 Ok(live)
             })
             .await
@@ -1703,7 +1720,9 @@ impl BoxImpl {
         let live = {
             let op_lock = self.enter_implicit_boot(check_exec_token).await?;
             self.ensure_usable_without_rerunning_main("use")?;
-            let (live, _, _op_lock) = self.ensure_booted_with_start_locked(true, op_lock).await?;
+            let (live, _, _op_lock) = self
+                .ensure_booted_with_start_locked(true, op_lock, None)
+                .await?;
             live
         };
         self.ensure_container_started(live).await?;
@@ -1725,7 +1744,9 @@ impl BoxImpl {
     /// longer Running means the VM behind it is dead.
     async fn ensure_booted(&self) -> BoxliteResult<&LiveState> {
         let op_lock = self.enter_implicit_boot(true).await?;
-        let (live, _, _op_lock) = self.ensure_booted_with_start_locked(false, op_lock).await?;
+        let (live, _, _op_lock) = self
+            .ensure_booted_with_start_locked(false, op_lock, None)
+            .await?;
         Ok(live)
     }
 
@@ -1749,6 +1770,7 @@ impl BoxImpl {
         &self,
         start_container: bool,
         op_lock: OwnedLockGuard,
+        boot: Option<Box<super::init::ProxyBoot>>,
     ) -> BoxliteResult<(&LiveState, bool, Option<OwnedLockGuard>)> {
         if self.live.initialized() && self.state.read().status != BoxStatus::Running {
             return Err(BoxliteError::Stopped(format!(
@@ -1766,7 +1788,7 @@ impl BoxImpl {
             .live
             .get_or_try_init(|| async {
                 let (live, container_started, returned_lock) = self
-                    .init_live_state(true, start_container, op_lock.take())
+                    .init_live_state(true, start_container, op_lock.take(), boot)
                     .await?;
                 started_here = container_started;
                 op_lock = returned_lock;
@@ -1948,6 +1970,7 @@ impl BoxImpl {
         allow_start: bool,
         start_container: bool,
         operation_lock: Option<OwnedLockGuard>,
+        boot: Option<Box<super::init::ProxyBoot>>,
     ) -> BoxliteResult<(LiveState, bool, Option<OwnedLockGuard>)> {
         let state = self.state.read().clone();
         if !allow_start && state.status != BoxStatus::Running {
@@ -1958,7 +1981,13 @@ impl BoxImpl {
         }
         let adopting_running = state.status == BoxStatus::Running;
         let result = self
-            .build_live_state(state, adopting_running, start_container, operation_lock)
+            .build_live_state(
+                state,
+                adopting_running,
+                start_container,
+                operation_lock,
+                boot,
+            )
             .await;
         if result.is_err() {
             // Spawn or cleanup may have persisted a newer state (for example,
@@ -1977,6 +2006,7 @@ impl BoxImpl {
         adopting_running: bool,
         start_container: bool,
         operation_lock: Option<OwnedLockGuard>,
+        boot: Option<Box<super::init::ProxyBoot>>,
     ) -> BoxliteResult<(LiveState, bool, Option<OwnedLockGuard>)> {
         use super::BoxBuilder;
         use std::sync::Arc;
@@ -2009,6 +2039,7 @@ impl BoxImpl {
         if let Some(op_lock) = operation_lock {
             builder = builder.with_operation_lock(op_lock);
         }
+        builder.proxy_boot = boot;
         let auto_start = start_container && !self.has_user_main_command();
         let built = builder
             .build(auto_start, self.bootstrap_shutdown_token())
@@ -2375,9 +2406,16 @@ impl BoxImpl {
         let (persisted_state, _) = {
             let store = self.runtime.box_manager.store().clone();
             let id = self.id().to_string();
-            tokio::task::spawn_blocking(move || store.prepare_outbound(&id, false))
-                .await
-                .map_err(|e| BoxliteError::Internal(format!("outbound state read failed: {e}")))??
+            tokio::task::spawn_blocking(move || {
+                if store.proxy_pin(&id)?.is_some() {
+                    return Err(BoxliteError::Unsupported(
+                        "Full memory capture requires a settled direct Box".into(),
+                    ));
+                }
+                store.prepare_outbound(&id, false)
+            })
+            .await
+            .map_err(|e| BoxliteError::Internal(format!("outbound state read failed: {e}")))??
         };
         let outbound_policy = persisted_state.outbound_policy;
         let outbound_disabled = outbound_policy
