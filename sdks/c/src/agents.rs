@@ -72,13 +72,17 @@ pub enum CAgentSendMode {
     AgentSendReject = 1,
 }
 
-/// Optional JSON accompanies positional message text.
+/// Optional JSON accompanies positional message text. model and reasoning
+/// apply to this turn and later ones; null keeps the current value.
+/// Zero-initialize this struct: later versions append fields.
 #[repr(C)]
 #[derive(Debug)]
 pub struct CAgentSendOptions {
     pub mode: i32,
     pub data_json: *const c_char,
     pub idempotency_key: *const c_char,
+    pub model: *const c_char,
+    pub reasoning: *const c_char,
 }
 
 /// Shared retry identity for close, reply, steering and interruption.
@@ -455,6 +459,38 @@ pub unsafe extern "C" fn boxlite_agent_get_state(
     }
 }
 
+/// Read the models the agent can switch to.
+/// The callback receives {"models": [{"id", "name", "reasoning_levels"}]}.
+/// out_error may be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_agent_models(
+    agent_arg: *mut CAgent,
+    callback_arg: CAgentJsonCb,
+    user_data_arg: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    unsafe {
+        if agent_arg.is_null() || callback_arg.is_none() {
+            write_error(out_error, null_pointer_error("agent or callback"));
+            return BoxliteErrorCode::InvalidArgument;
+        }
+        let handle = &*agent_arg;
+        let core = handle.core.clone();
+        let callback = callback_arg.unwrap();
+        let data = user_data_arg as usize;
+        schedule(
+            handle.runtime.clone(),
+            handle.queue.clone(),
+            async move {
+                let models = core.models().await?;
+                Ok(boxlite::agents::records::models(&models))
+            },
+            move |result| deliver_json(result, callback, data),
+        );
+        BoxliteErrorCode::Ok
+    }
+}
+
 /// Read one page of the conversation, newest item first.
 /// The callback receives {"items": [...], "turns": [...], "next_page_token": ...}.
 /// out_error may be null or writable.
@@ -552,6 +588,8 @@ pub unsafe extern "C" fn boxlite_agent_send(
                 optional_string(input.idempotency_key, "idempotency_key"),
                 out_error
             );
+            options.model = checked!(optional_string(input.model, "model"), out_error);
+            options.reasoning = checked!(optional_string(input.reasoning, "reasoning"), out_error);
             if let Some(json) = checked!(optional_string(input.data_json, "data_json"), out_error) {
                 options.data = Some(checked!(
                     serde_json::from_str(&json)

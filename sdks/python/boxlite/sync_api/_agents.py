@@ -9,6 +9,7 @@ from ..agents import (
     AgentCreateOptions,
     AgentEventsOptions,
     AgentItemPage,
+    AgentModel,
     AgentPage,
     AgentPageOptions,
     AgentSendOptions,
@@ -94,6 +95,9 @@ class SyncAgent:
 
     def get_state(self) -> AgentState:
         return self._sync(self._agent.get_state())
+
+    def models(self) -> list[AgentModel]:
+        return self._sync(self._agent.models())
 
     def items(self, options: AgentPageOptions | None = None) -> AgentItemPage:
         return self._sync(self._agent.items(options))

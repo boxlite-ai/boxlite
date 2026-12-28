@@ -2,6 +2,7 @@
 //! Response shapes follow what OpenCode 2.2.2 returned to the same requests.
 
 mod history;
+mod models;
 
 use super::http::EventParser;
 use super::*;
@@ -2089,5 +2090,6 @@ async fn a_failed_state_read_reports_the_native_error() {
 fn get_state_is_advertised_and_the_cached_getter_is_not() {
     let operations = capabilities().operations;
     assert!(operations.iter().any(|name| name == "agent.get_state"));
+    assert!(operations.iter().any(|name| name == "agent.models"));
     assert!(!operations.iter().any(|name| name == "agent.state"));
 }

@@ -1903,6 +1903,37 @@ paths:
         "500": {$ref: "#/components/responses/AgentInternal"}
         "503": {$ref: "#/components/responses/AgentUnavailable"}
 
+  /{prefix}/boxes/{box_id}/agents/{agent_id}/models:
+    parameters:
+      - $ref: "#/components/parameters/prefix"
+      - $ref: "#/components/parameters/boxId"
+      - $ref: "#/components/parameters/agentId"
+    get:
+      operationId: listAgentModels
+      tags: [Agents]
+      summary: List the models an agent can switch to
+      description: |
+        The models that sendAgentTurn accepts for this agent, as the agent
+        reports them. An agent that runs on a connected account lists only the
+        models of that account, and one on a named key only its own model.
+        The Box must be running: this read never starts one and does not count
+        as activity.
+      responses:
+        "200":
+          description: Models of the agent's current provider
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AgentModels"}
+              example: {models: [{id: openai/gpt-6.2-sol, name: GPT-6.2 Sol, reasoning_levels: [default, low, high]}]}
+        "400": {$ref: "#/components/responses/AgentBadRequest"}
+        "401": {$ref: "#/components/responses/AgentUnauthorized"}
+        "404": {$ref: "#/components/responses/AgentNotFound"}
+        "409": {$ref: "#/components/responses/AgentConflict"}
+        "410": {$ref: "#/components/responses/AgentSessionReaped"}
+        "422": {$ref: "#/components/responses/AgentUnprocessable"}
+        "500": {$ref: "#/components/responses/AgentInternal"}
+        "503": {$ref: "#/components/responses/AgentUnavailable"}
+
   /{prefix}/boxes/{box_id}/agents/{agent_id}/items:
     parameters:
       - $ref: "#/components/parameters/prefix"
@@ -3286,6 +3317,19 @@ components:
           properties:
             mode: {type: string, enum: [queue, reject]}
             data: {}
+            model:
+              type: string
+              minLength: 1
+              description: |
+                Model for this turn and later ones, by an id that listAgentModels
+                returns. Omit it to keep the current model. A different model is
+                refused with 409 while a turn runs or waits.
+            reasoning:
+              type: string
+              minLength: 1
+              description: |
+                One of the model's reasoning_levels, with the same rule. A
+                different model without it starts at that model's default.
 
     AgentSteerRequest:
       type: object
@@ -3367,6 +3411,23 @@ components:
         queued_turn_ids: {type: array, items: {type: string}}
         requests: {type: array, items: {$ref: "#/components/schemas/AgentRequest"}}
         steering: {type: array, items: {$ref: "#/components/schemas/AgentSteeringReceipt"}}
+
+    AgentModels:
+      type: object
+      required: [models]
+      properties:
+        models:
+          type: array
+          items:
+            type: object
+            required: [id, name, reasoning_levels]
+            properties:
+              id: {type: string}
+              name: {type: string}
+              reasoning_levels:
+                type: array
+                description: Empty when the model has no choice of reasoning effort.
+                items: {type: string}
 
     AgentPage:
       type: object

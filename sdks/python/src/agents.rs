@@ -154,6 +154,7 @@ impl PyAgent {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send<'py>(
         &self,
         py: Python<'py>,
@@ -161,6 +162,8 @@ impl PyAgent {
         mode: String,
         data: String,
         key: Option<String>,
+        model: Option<String>,
+        reasoning: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let mode = match mode.as_str() {
             "queue" => AgentSendMode::Queue,
@@ -182,6 +185,8 @@ impl PyAgent {
                         mode,
                         data,
                         idempotency_key: key,
+                        model,
+                        reasoning,
                     },
                 )
                 .await
@@ -205,6 +210,14 @@ impl PyAgent {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let state = agent.get_state().await.map_err(map_err)?;
             Ok(records::agent_state(&state).to_string())
+        })
+    }
+
+    fn models<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let agent = self.agent.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let models = agent.models().await.map_err(map_err)?;
+            Ok(records::models(&models).to_string())
         })
     }
 

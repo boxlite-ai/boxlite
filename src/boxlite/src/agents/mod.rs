@@ -63,7 +63,7 @@ trait AgentBackend: Send + Sync + std::fmt::Debug {
     fn id(&self) -> &str;
 
     /// The configuration the agent reported when this handle was obtained.
-    fn config(&self) -> &AgentConfig;
+    fn config(&self) -> AgentConfig;
 
     fn capabilities(&self) -> AgentCapabilities;
 
@@ -102,6 +102,11 @@ trait AgentBackend: Send + Sync + std::fmt::Debug {
     /// Read one page of the conversation from native history, newest first.
     async fn items(&self, _options: &AgentPageOptions) -> BoxliteResult<AgentItemPage> {
         unsupported(self.adapter(), "agent.items")
+    }
+
+    /// Read the models the agent can switch to within its current provider.
+    async fn models(&self) -> BoxliteResult<Vec<AgentModel>> {
+        unsupported(self.adapter(), "agent.models")
     }
 
     async fn turn_events(
@@ -417,10 +422,17 @@ impl Agent {
         self.backend.items(&options).await
     }
 
+    /// Read the models the agent can switch to, for [`AgentSendOptions::model`].
+    /// The agent reports them, so a listed model may still be refused by the
+    /// account that pays for it.
+    pub async fn models(&self) -> BoxliteResult<Vec<AgentModel>> {
+        self.backend.models().await
+    }
+
     /// Read the configuration the agent reported when this handle was obtained.
     pub fn config(&self) -> BoxliteResult<AgentConfig> {
         self.usage.count(&["agent.config"]);
-        Ok(self.backend.config().clone())
+        Ok(self.backend.config())
     }
 
     /// Read adapter guarantees and limits.

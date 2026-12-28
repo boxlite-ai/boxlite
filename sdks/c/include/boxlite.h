@@ -242,11 +242,15 @@ typedef struct CAgentControlOptions {
 // The error pointer is borrowed for callback dispatch only.
 typedef void (*CAgentDoneCb)(const CBoxliteError*, void*);
 
-// Optional JSON accompanies positional message text.
+// Optional JSON accompanies positional message text. model and reasoning
+// apply to this turn and later ones; null keeps the current value.
+// Zero-initialize this struct: later versions append fields.
 typedef struct CAgentSendOptions {
   int32_t mode;
   const char *data_json;
   const char *idempotency_key;
+  const char *model;
+  const char *reasoning;
 } CAgentSendOptions;
 
 // On success, receives an owned turn; release it with boxlite_agent_turn_free.
@@ -1034,6 +1038,14 @@ enum BoxliteErrorCode boxlite_agent_get_state(struct CAgent *agent_arg,
                                               CAgentJsonCb callback_arg,
                                               void *user_data_arg,
                                               CBoxliteError *out_error);
+
+// Read the models the agent can switch to.
+// The callback receives {"models": [{"id", "name", "reasoning_levels"}]}.
+// out_error may be null or writable.
+enum BoxliteErrorCode boxlite_agent_models(struct CAgent *agent_arg,
+                                           CAgentJsonCb callback_arg,
+                                           void *user_data_arg,
+                                           CBoxliteError *out_error);
 
 // Read one page of the conversation, newest item first.
 // The callback receives {"items": [...], "turns": [...], "next_page_token": ...}.

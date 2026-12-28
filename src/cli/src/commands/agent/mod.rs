@@ -184,6 +184,12 @@ pub struct AgentSendOptions {
     /// Additional JSON input
     #[arg(long, value_name = "JSON", value_parser = parse_raw_json)]
     data: Option<Box<serde_json::value::RawValue>>,
+    /// Model for this turn and later ones; `inspect --view models` lists them
+    #[arg(long, value_name = "MODEL")]
+    model: Option<String>,
+    /// Reasoning level of the model, for this turn and later ones
+    #[arg(long, value_name = "LEVEL")]
+    reasoning: Option<String>,
     #[command(flatten)]
     control: AgentControlOptions,
 }
@@ -233,6 +239,8 @@ pub enum AgentView {
     Config,
     Capabilities,
     Requests,
+    /// Models the agent can switch to, read from the agent now
+    Models,
 }
 
 fn parse_raw_json(input: &str) -> serde_json::Result<Box<serde_json::value::RawValue>> {
@@ -314,6 +322,7 @@ pub async fn execute(args: AgentArgs, global: &GlobalFlags) -> Result<()> {
                     records::capabilities(&agent.capabilities()?)
                 }
                 (None, Some(AgentView::Requests)) => records::requests(&agent.requests().await?),
+                (None, Some(AgentView::Models)) => records::models(&agent.models().await?),
             };
             print(&record)
         }
@@ -416,6 +425,8 @@ impl AgentSendOptions {
             },
             data: self.data,
             idempotency_key: self.control.idempotency_key,
+            model: self.model,
+            reasoning: self.reasoning,
         }
     }
 }

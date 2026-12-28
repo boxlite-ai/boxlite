@@ -2,6 +2,7 @@
 //! app-server protocol crosses the Box tunnel.
 
 mod history;
+mod models;
 mod protocol;
 #[cfg(test)]
 mod tests;
@@ -25,6 +26,8 @@ const ADAPTER: &str = "Codex 0.177.4";
 const MAX_CONNECTIONS: usize = 2048;
 const MAX_ADMISSIONS: usize = 32;
 const RETENTION: Duration = Duration::from_secs(600);
+const CHANGE_WHILE_BUSY: &str =
+    "thread is busy; its model and reasoning change only while it is idle";
 /// No sandbox inside the Box: the Box is the boundary. The Codex sandbox would
 /// block the network and leave commands that look denied out of the history.
 const SANDBOX: &str = "danger-full-access";
@@ -53,7 +56,8 @@ pub(super) use history::list;
 struct Session {
     agent: String,
     thread: String,
-    config: AgentConfig,
+    /// The thread's current settings; a send that changes them updates it.
+    config: Mutex<AgentConfig>,
     client: Client,
     live: OnceCell<()>,
     admissions: Semaphore,
@@ -211,9 +215,9 @@ impl Session {
         if protocol::thread_id(&agent).is_none() || expected.is_some_and(|id| id != agent) {
             return Err(invalid("invalid or mismatched thread ID"));
         }
-        if let Some(model) = response["model"].as_str() {
-            config.model = Some(model.into());
-        }
+        let (model, reasoning) = models::reported(&response);
+        config.model = model.or(config.model);
+        config.reasoning = reasoning.or(config.reasoning);
         let live = OnceCell::new();
         client.bind(&thread);
         if expected.is_none() {
@@ -222,7 +226,7 @@ impl Session {
         Ok(Self {
             agent,
             thread,
-            config,
+            config: Mutex::new(config),
             client,
             live,
             admissions: Semaphore::new(MAX_ADMISSIONS),
@@ -243,6 +247,7 @@ impl Session {
                 if result["thread"]["id"] != self.thread {
                     return Err(invalid("resume returned a different thread"));
                 }
+                self.configure(models::reported(&result));
                 let turns = result["thread"]["turns"]
                     .as_array()
                     .ok_or_else(|| invalid("missing turn history"))?;
@@ -255,7 +260,18 @@ impl Session {
             .copied()
     }
 
-    async fn wait_idle(&self, mode: AgentSendMode) -> BoxliteResult<()> {
+    fn configure(&self, (model, reasoning): (Option<String>, Option<String>)) {
+        let mut config = self.config.lock();
+        if model.is_some() {
+            config.model = model;
+        }
+        if reasoning.is_some() {
+            config.reasoning = reasoning;
+        }
+    }
+
+    /// Wait until no turn runs, or fail with `refusal` when one does.
+    async fn wait_idle(&self, refusal: Option<&str>) -> BoxliteResult<()> {
         loop {
             let Some(id) = self.client.active() else {
                 return Ok(());
@@ -264,8 +280,8 @@ impl Session {
             if state.result.is_some() {
                 continue;
             }
-            if mode == AgentSendMode::Reject {
-                return Err(invalid("thread is busy"));
+            if let Some(refusal) = refusal {
+                return Err(invalid(refusal));
             }
             tokio::time::sleep(TURN_POLL_INTERVAL).await;
         }
@@ -287,8 +303,8 @@ impl AgentBackend for Session {
     fn id(&self) -> &str {
         &self.agent
     }
-    fn config(&self) -> &AgentConfig {
-        &self.config
+    fn config(&self) -> AgentConfig {
+        self.config.lock().clone()
     }
     fn capabilities(&self) -> AgentCapabilities {
         AgentCapabilities {
@@ -300,6 +316,7 @@ impl AgentBackend for Session {
                 "agent.get_turn",
                 "agent.get_state",
                 "agent.items",
+                "agent.models",
                 "agent.events",
                 "agent.config",
                 "agent.capabilities",
@@ -325,23 +342,36 @@ impl AgentBackend for Session {
             .admissions
             .try_acquire()
             .map_err(|_| BoxliteError::ResourceExhausted("Codex Send queue full".into()))?;
-        let _guard = match options.mode {
-            AgentSendMode::Queue => self.send_lock.lock().await,
-            AgentSendMode::Reject => self
-                .send_lock
-                .try_lock()
-                .map_err(|_| invalid("thread is busy"))?,
-        };
+        // Learn the thread's settings first: whoever holds the lock may wait long.
         self.resume().await?;
-        self.wait_idle(options.mode).await?;
-        let result = self
-            .client
-            .call(
-                "turn/start",
-                json!({"threadId":self.thread,"input":input(text)}),
-            )
-            .await?;
+        let refusal = |config: &AgentConfig| match options.mode {
+            _ if models::changes(config, options) => Some(CHANGE_WHILE_BUSY),
+            AgentSendMode::Reject => Some("thread is busy"),
+            AgentSendMode::Queue => None,
+        };
+        let _guard = match refusal(&self.config()) {
+            None => self.send_lock.lock().await,
+            // A held lock means that a turn waits or starts.
+            Some(refusal) => self.send_lock.try_lock().map_err(|_| invalid(refusal))?,
+        };
+        // The send this one waited for may have changed the settings.
+        let config = self.config();
+        self.wait_idle(refusal(&config)).await?;
+        let selection = self.selection(&config, options).await?;
+        let mut params = json!({"threadId":self.thread,"input":input(text)});
+        if let Some(model) = &selection.0 {
+            params["model"] = json!(model);
+        }
+        if let Some(effort) = &selection.1 {
+            params["effort"] = json!(effort);
+        }
+        let result = self.client.call("turn/start", params).await?;
+        self.configure(selection);
         protocol::turn_state(&self.agent, &result["turn"])
+    }
+
+    async fn models(&self) -> BoxliteResult<Vec<AgentModel>> {
+        super::within_deadline("agent.models", self.read_models()).await
     }
 
     async fn turn(&self, id: &str) -> BoxliteResult<AgentTurnState> {
