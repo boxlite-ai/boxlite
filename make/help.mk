@@ -120,6 +120,7 @@ help:
 	@echo "    make test:unit:c            - Run C SDK unit tests (no VM required)"
 	@echo "    make test:unit:blood        - Test Blood SDK against loopback REST"
 	@echo "    make test:integration:blood - Test Blood SDK with a local VM"
+	@echo "    make test:examples:blood    - Run Blood examples locally and through boxlite serve"
 	@echo "    make lint:blood / fmt:blood / fmt:check:blood - Check Blood and format its C adapter"
 	@echo "    make test:integration:c     - Run C SDK integration tests (requires VM)"
 	@echo "    make test:all:c             - Run C SDK full suite (unit + integration)"

@@ -9,6 +9,9 @@
 typedef struct {
   CBoxliteRuntime *runtime;
   CBoxHandle *box;
+  CBoxliteOptions *options;
+  CBoxInfo *info;
+  CBoxMetrics metrics;
   char *id;
   CSyncExecResult *result;
   CBoxliteError immediate;
@@ -22,6 +25,8 @@ typedef struct {
 Session *blood_boxlite_new(void) { return calloc(1, sizeof(Session)); }
 
 void blood_boxlite_clear(Session *s) {
+  boxlite_free_box_info(s->info);
+  s->info = NULL;
   boxlite_free_sync_exec_result(s->result);
   s->result = NULL;
   boxlite_error_free(&s->immediate);
@@ -30,6 +35,7 @@ void blood_boxlite_clear(Session *s) {
 }
 
 void blood_boxlite_free(Session *s) {
+  boxlite_options_free(s->options);
   boxlite_free_string(s->id);
   boxlite_box_free(s->box);
   // No other drainer exists. Closing the queue discards late events.
@@ -61,7 +67,9 @@ static void executed(CSyncExecResult *result, CBoxliteError *error,
   completed(error, data);
 }
 
-const char *blood_boxlite_id(Session *s) { return s->id; }
+const char *blood_boxlite_id(Session *s) {
+  return s->info ? s->info->id : s->id;
+}
 
 const char *blood_boxlite_message(Session *s) {
   if (s->stalled)
@@ -95,12 +103,12 @@ static int wait_for(Session *s, BoxliteErrorCode submitted) {
   return Internal;
 }
 
-static int rest_runtime(Session *s, const char *url, const char *key,
-                        const char *prefix) {
+static BoxliteErrorCode rest_runtime(Session *s, const char *url,
+                                     const char *key, const char *prefix) {
   CBoxliteRestOptions *opts = NULL;
   CBoxliteCredential *credential = NULL;
   s->authenticated = key != NULL;
-  int code = boxlite_rest_options_new(url, &opts, &s->immediate);
+  BoxliteErrorCode code = boxlite_rest_options_new(url, &opts, &s->immediate);
   if (code == Ok && key) {
     code = boxlite_api_key_credential_new(key, &credential, &s->immediate);
     if (code == Ok)
@@ -117,22 +125,115 @@ static int rest_runtime(Session *s, const char *url, const char *key,
   return code;
 }
 
-int blood_boxlite_create(Session *s, const char *image, const char *url,
-                         const char *key, const char *prefix) {
-  int code =
+typedef struct {
+  double cpus;
+  int32_t memory_mib;
+} Resources;
+
+static const char **strings(const uint64_t *values, size_t n) {
+  if (!n)
+    return NULL;
+  const char **result = calloc(n, sizeof(*result));
+  if (result)
+    for (size_t i = 0; i < n; ++i)
+      result[i] = (const char *)(uintptr_t)values[i];
+  return result;
+}
+
+int blood_boxlite_setup(Session *s, const char *image, const Resources *r,
+                        const char *cwd, const char *user, const uint64_t *env,
+                        size_t env_len, const uint64_t *entry, size_t entry_len,
+                        const uint64_t *cmd, size_t cmd_len) {
+  if (entry_len > INT_MAX || cmd_len > INT_MAX || env_len % 2)
+    return InvalidArgument;
+  int code = boxlite_options_new(image, &s->options, &s->immediate);
+  if (code != Ok)
+    return code;
+  CBoxliteOptions *opts = s->options;
+  boxlite_options_set_auto_delete_interval(opts, 1);
+  if (r->cpus)
+    boxlite_options_set_cpus(opts, r->cpus);
+  if (r->memory_mib)
+    boxlite_options_set_memory(opts, r->memory_mib);
+  if (cwd)
+    boxlite_options_set_workdir(opts, cwd);
+  if (user)
+    boxlite_options_set_user(opts, user);
+  for (size_t i = 0; i < env_len; i += 2)
+    boxlite_options_add_env(opts, (const char *)(uintptr_t)env[i],
+                            (const char *)(uintptr_t)env[i + 1]);
+  if (entry_len) {
+    const char **args = strings(entry, entry_len);
+    if (!args)
+      return ResourceExhausted;
+    boxlite_options_set_entrypoint(opts, args, (int)entry_len);
+    free(args);
+  }
+  if (cmd_len) {
+    const char **args = strings(cmd, cmd_len);
+    if (!args)
+      return ResourceExhausted;
+    boxlite_options_set_cmd(opts, args, (int)cmd_len);
+    free(args);
+  }
+  return Ok;
+}
+
+int blood_boxlite_create(Session *s, const char *url, const char *key,
+                         const char *prefix) {
+  BoxliteErrorCode code =
       url ? rest_runtime(s, url, key, prefix)
           : boxlite_runtime_new(NULL, NULL, 0, &s->runtime, &s->immediate);
   if (code != Ok)
     return code;
-  CBoxliteOptions *opts = NULL;
-  code = boxlite_options_new(image, &opts, &s->immediate);
-  if (code != Ok)
-    return code;
-  boxlite_options_set_auto_delete_interval(opts, 1);
-  code = boxlite_create_box(s->runtime, opts, created, s, &s->immediate);
-  if (code != Ok)
-    boxlite_options_free(opts);
+  code = boxlite_create_box(s->runtime, s->options, created, s, &s->immediate);
+  if (code == Ok)
+    s->options = NULL; // Submission transfers ownership.
   return wait_for(s, code);
+}
+
+static void received_info(CBoxInfo *info, CBoxliteError *error, void *data) {
+  Session *s = data;
+  s->info = info;
+  completed(error, data);
+}
+
+int blood_boxlite_info(Session *s, Resources *out) {
+  if (s->stalled)
+    return InvalidState;
+  int code =
+      wait_for(s, boxlite_box_info(s->box, received_info, s, &s->immediate));
+  if (code == Ok)
+    *out = (Resources){s->info->cpus, s->info->memory_mib};
+  return code;
+}
+
+const char *blood_boxlite_image(Session *s) { return s->info->image; }
+const char *blood_boxlite_status(Session *s) { return s->info->status; }
+
+static void received_metrics(CBoxMetrics *metrics, CBoxliteError *error,
+                             void *data) {
+  Session *s = data;
+  if (metrics)
+    s->metrics = *metrics; // Borrowed only for the duration of this callback.
+  completed(error, data);
+}
+
+typedef struct {
+  int32_t commands_executed, exec_errors;
+  double cpu_percent;
+  int64_t memory_bytes;
+} Metrics;
+
+int blood_boxlite_metrics(Session *s, Metrics *out) {
+  if (s->stalled)
+    return InvalidState;
+  int code = wait_for(
+      s, boxlite_box_metrics(s->box, received_metrics, s, &s->immediate));
+  if (code == Ok)
+    *out = (Metrics){s->metrics.commands_executed, s->metrics.exec_errors,
+                     s->metrics.cpu_percent, s->metrics.memory_bytes};
+  return code;
 }
 
 typedef struct {
@@ -142,24 +243,32 @@ typedef struct {
 } Output;
 
 int blood_boxlite_exec(Session *s, const char *command, const uint64_t *args,
-                       size_t count, double timeout, uint64_t limit,
-                       Output *out) {
+                       size_t count, const char *cwd, const char *user,
+                       const uint64_t *env, size_t env_len, double timeout,
+                       uint64_t limit, Output *out) {
   if (s->stalled)
     return InvalidState;
-  if (count > INT_MAX)
+  if (count > INT_MAX || env_len > INT_MAX || env_len % 2)
     return InvalidArgument;
-  const char **argv = count ? calloc(count, sizeof(*argv)) : NULL;
-  if (count && !argv)
+  const char **argv = strings(args, count);
+  const char **pairs = strings(env, env_len);
+  if ((count && !argv) || (env_len && !pairs)) {
+    free(argv);
+    free(pairs);
     return ResourceExhausted;
-  for (size_t i = 0; i < count; ++i)
-    argv[i] = (const char *)(uintptr_t)args[i];
+  }
   BoxliteCommand cmd = {.command = command,
                         .args = argv,
                         .argc = (int)count,
+                        .workdir = cwd,
+                        .user = user,
+                        .env_pairs = pairs,
+                        .env_count = (int)env_len,
                         .timeout_secs = timeout};
   int code =
       boxlite_box_exec_sync(s->box, &cmd, limit, executed, s, &s->immediate);
   free(argv);
+  free(pairs);
   code = wait_for(s, code);
   if (code != Ok)
     return code;
@@ -179,6 +288,12 @@ int blood_boxlite_output(Session *s, uint8_t *out, size_t n, uint8_t *err,
   for (size_t i = 0; i < m; ++i)
     err[i] = (uint8_t)r->stderr_text[i];
   return Ok;
+}
+
+int blood_boxlite_start(Session *s) {
+  if (s->stalled)
+    return InvalidState;
+  return wait_for(s, boxlite_start_box(s->box, completed, s, &s->immediate));
 }
 
 int blood_boxlite_stop(Session *s) {

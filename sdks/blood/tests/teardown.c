@@ -29,7 +29,13 @@ static void late_completion(bool dispatch) {
   assert(s->stalled && !s->done);
   blood_boxlite_clear(s);
   Output out;
-  assert(blood_boxlite_exec(s, "pwd", NULL, 0, 1, 1024, &out) == InvalidState);
+  assert(blood_boxlite_exec(s, "pwd", NULL, 0, NULL, NULL, NULL, 0, 1, 1024,
+                            &out) == InvalidState);
+  Resources resources;
+  Metrics metrics;
+  assert(blood_boxlite_info(s, &resources) == InvalidState);
+  assert(blood_boxlite_metrics(s, &metrics) == InvalidState);
+  assert(blood_boxlite_start(s) == InvalidState);
   assert(blood_boxlite_stop(s) == InvalidState);
 
   if (dispatch) {

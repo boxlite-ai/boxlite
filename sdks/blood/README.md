@@ -104,6 +104,30 @@ The owned `stdout` and `stderr` strings preserve NUL and remain valid after clos
 Check `stdout_truncated` and `stderr_truncated` separately. Local capture limits bytes before decoding UTF-8.
 Cutting a code point can add `�`, so the returned text may exceed the byte limit.
 
+## Set process defaults
+
+Use `BoxOptions` for CPU and memory allocation, image entrypoint and arguments, and process defaults. Omitted resources inherit the runtime defaults.
+
+[Fractional CPUs](../../docs/guides/resource-limits.md#cpu-configuration) require Linux with the jailer and cgroup v2 CPU controller on the execution host. Use whole CPUs locally on macOS.
+
+When you supply a nonempty `entrypoint` or `cmd`, call `b.start()?` explicitly to launch it before calling `exec`. An ordinary command cannot implicitly launch your chosen main program. Empty lists leave the image defaults in effect.
+
+```blood
+let defaults = boxlite.ProcessOptions { cwd: .Some("/tmp"), env: [("MODE", "batch")] }
+let options = boxlite.BoxOptions { process: defaults, cpus: .Some(2.0), memory_mib: .Some(512) }
+let b = boxlite.SimpleBox.create("alpine:3.19", .Local, options)?
+defer boxlite.SimpleBox.close(move b)?
+let task = boxlite.ProcessOptions { cwd: .Some("/"), user: .Some("nobody") }
+let once = b.exec("pwd", [], boxlite.ExecOptions {}, task)?
+let next = b.exec("pwd")?
+```
+
+The first command prints `/` and the next prints `/tmp`.
+
+Each command can also override individual environment variables. Keys must be nonempty and exclude `=`. Values may be empty.
+
+`b.info()?` reads the Box ID, image, status, CPUs and memory limit. `b.metrics()?` reads command and error counts, CPU usage and memory usage in bytes. Both return independent snapshots that remain usable after close.
+
 ## Use REST
 
 Pass a trusted HTTPS endpoint and a key from your application's configuration.
@@ -145,10 +169,11 @@ A lost reply can leave a Box running. Check the backend before retrying. The SDK
 Run these targets from the repository root. The experimental compiler is optional, so `lint:all`, `test:unit:sdk` and `test:integration:sdk` omit Blood.
 
 The unit tests use Python 3 for a loopback REST server and exercise native callback teardown.
-The integration test starts an Alpine VM with an isolated home.
+The VM tests run serially in an isolated home. The [Blood examples](../../examples/blood/README.md) also exercise the local REST server.
 
 ```sh
 make fmt:check:blood lint:blood
 make test:unit:blood
 make test:integration:blood
+make test:examples:blood
 ```

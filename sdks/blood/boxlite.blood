@@ -8,6 +8,37 @@ pub struct RestOptions {
 
 pub enum Backend { Local, Rest(RestOptions) }
 
+pub struct ProcessOptions {
+    pub cwd: Option<str> = .None
+    pub user: Option<str> = .None
+    pub env: Vec<(str, str)> = []
+}
+
+pub struct BoxOptions {
+    pub cpus: Option<f64> = .None
+    pub memory_mib: Option<i32> = .None
+    pub process: ProcessOptions = ProcessOptions {}
+    pub entrypoint: Vec<str> = []
+    pub cmd: Vec<str> = []
+}
+
+pub struct BoxInfo {
+    pub id: str
+    pub image: str
+    pub status: str
+    pub cpus: f64
+    pub memory_mib: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BoxMetrics {
+    pub commands_executed_total: i32 = 0
+    pub exec_errors: i32 = 0
+    pub cpu_percent: f64 = 0.0
+    pub memory_bytes: i64 = 0
+}
+
 @derive(Copy)
 pub struct ExecOptions {
     pub timeout_secs: f64 = 30.0
@@ -37,6 +68,13 @@ priv struct Session { priv raw: u64 }
 
 @repr(C)
 @derive(Copy)
+priv struct Resources {
+    cpus: f64 = 0.0
+    memory_mib: i32 = 0
+}
+
+@repr(C)
+@derive(Copy)
 priv struct Output {
     stdout_len: u64 = 0
     stderr_len: u64 = 0
@@ -48,14 +86,23 @@ priv struct Output {
 /// Provide this service at the application boundary to authorize native calls.
 pub extern service Native {
     priv fn new() -> Option<Session> = "blood_boxlite_new"
-    priv fn create(s: Session, image: std.ffi.CStr, url: Option<std.ffi.CStr>,
+    priv fn setup(s: Session, image: std.ffi.CStr, resources: Resources,
+        cwd: Option<std.ffi.CStr>, user: Option<std.ffi.CStr>, env: [u64],
+        entrypoint: [u64], cmd: [u64]) -> i32 = "blood_boxlite_setup"
+    priv fn create(s: Session, url: Option<std.ffi.CStr>,
         key: Option<std.ffi.CStr>, prefix: Option<std.ffi.CStr>) -> i32 = "blood_boxlite_create"
     priv fn id(s: Session) -> Option<std.ffi.CStr> = "blood_boxlite_id"
-    priv fn exec(s: Session, command: std.ffi.CStr, args: [u64], timeout: f64,
+    priv fn info(s: Session, mut resources: Resources) -> i32 = "blood_boxlite_info"
+    priv fn image(s: Session) -> Option<std.ffi.CStr> = "blood_boxlite_image"
+    priv fn status(s: Session) -> Option<std.ffi.CStr> = "blood_boxlite_status"
+    priv fn metrics(s: Session, mut metrics: BoxMetrics) -> i32 = "blood_boxlite_metrics"
+    priv fn exec(s: Session, command: std.ffi.CStr, args: [u64], cwd: Option<std.ffi.CStr>,
+        user: Option<std.ffi.CStr>, env: [u64], timeout: f64,
         limit: u64, mut info: Output) -> i32 = "blood_boxlite_exec"
     priv fn output(s: Session, mut stdout: [u8], mut stderr: [u8]) -> i32 = "blood_boxlite_output"
     priv fn message(s: Session) -> Option<std.ffi.CStr> = "blood_boxlite_message"
     priv fn clear(s: Session) = "blood_boxlite_clear"
+    priv fn start(s: Session) -> i32 = "blood_boxlite_start"
     priv fn stop(s: Session) -> i32 = "blood_boxlite_stop"
     priv fn free(s: Session) = "blood_boxlite_free"
 }
@@ -65,14 +112,40 @@ priv fn input(value: str, field: str) -> std.ffi.CStr needs { std.mem.Arena } fa
     std.ffi.CStr.from_str(value) catch { std.Malformed { .. } => fail .InvalidInput("$field contains NUL") }
 }
 
-priv fn create_remote(s: Session, source: std.ffi.CStr, rest: RestOptions) -> i32
+priv fn optional(value: Option<str>, field: str) -> Option<std.ffi.CStr>
+    needs { std.mem.Arena } fails { Error } {
+    if value is .Some(v) { .Some(input(v, field)?) } else { .None }
+}
+
+priv fn cstring(value: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    std.ffi.CStr.from_str(value) catch { std.Malformed { .. } => fail .InvalidInput("value contains NUL") }
+}
+
+// Pass one address per string. The caller's arena owns the bytes through submission.
+priv fn arguments(args: [str]) -> Vec<u64> needs { std.mem.Arena } fails { Error } {
+    let values: Vec<u64> = []
+    for arg in args { values.push(cstring(arg)?.as_ptr()) }
+    values
+}
+
+priv fn environment(env: [(str, str)]) -> Vec<u64> needs { std.mem.Arena } fails { Error } {
+    let values: Vec<u64> = []
+    for pair in env {
+        if pair.0.contains("=") { fail .InvalidInput("environment key contains =") }
+        values.push(input(pair.0, "environment key")?.as_ptr())
+        values.push(cstring(pair.1)?.as_ptr())
+    }
+    values
+}
+
+priv fn create_remote(s: Session, rest: RestOptions) -> i32
     needs { Native, std.mem.Arena } fails { Error } {
     let url = input(rest.url, "url")?
-    let key: Option<std.ffi.CStr> = if rest.api_key is .Some(k) { .Some(input(k, "api_key")?) } else { .None }
+    let key = optional(rest.api_key, "api_key")?
     let prefix: Option<std.ffi.CStr> = if rest.path_prefix is .Some(p) && !p.is_empty() {
         .Some(input(p, "path_prefix")?)
     } else { .None }
-    Native.create(s, source, .Some(url), key, prefix)
+    Native.create(s, .Some(url), key, prefix)
 }
 
 priv fn check(s: Session, code: i32, operation: str) needs { Native } fails { Error } {
@@ -87,14 +160,24 @@ pub linear struct SimpleBox {
     priv box_id: str
 }
 
-pub fn SimpleBox.create(image: str, backend: Backend = .Local) -> SimpleBox needs { Native } fails { Error } {
+pub fn SimpleBox.create(image: str, backend: Backend = .Local,
+    options: BoxOptions = BoxOptions {}) -> SimpleBox needs { Native } fails { Error } {
+    if options.cpus is .Some(n) && n <= 0.0 { fail .InvalidInput("cpus must be positive") }
+    if options.memory_mib is .Some(m) && m <= 0 { fail .InvalidInput("memory_mib must be positive") }
     let .Some(s) = Native.new() else { fail .AllocationFailed }
     errdefer Native.free(s)
     provide { std.mem.Arena } {
         let source = input(image, "image")?
+        let resources = Resources { cpus: options.cpus ?? 0.0, memory_mib: options.memory_mib ?? 0 }
+        let cwd = optional(options.process.cwd, "cwd")?
+        let user = optional(options.process.user, "user")?
+        let env = environment(options.process.env)?
+        let entry = arguments(options.entrypoint)?
+        let cmd = arguments(options.cmd)?
+        check(s, Native.setup(s, source, resources, cwd, user, env, entry, cmd), "options")?
         let code = match backend {
-            .Local => Native.create(s, source, .None, .None, .None)
-            .Rest(rest) => create_remote(s, source, rest)?
+            .Local => Native.create(s, .None, .None, .None)
+            .Rest(rest) => create_remote(s, rest)?
         }
         check(s, code, "create")?
     }
@@ -106,9 +189,39 @@ pub fn SimpleBox.create(image: str, backend: Backend = .Local) -> SimpleBox need
 
 pub fn SimpleBox.id(b: SimpleBox) -> str { b.box_id.clone() }
 
+/// Explicitly run a configured main command. Exec never starts it implicitly.
+pub fn SimpleBox.start(mut b: SimpleBox) needs { Native } fails { Error } {
+    defer Native.clear(b.session)
+    check(b.session, Native.start(b.session), "start")?
+}
+
+priv fn text(value: Option<std.ffi.CStr>) -> str fails { Error } {
+    let .Some(v) = value else { fail .InvalidOutput }
+    v.to_str() catch { std.Malformed { .. } => fail .InvalidOutput }
+}
+
+pub fn SimpleBox.info(mut b: SimpleBox) -> BoxInfo needs { Native } fails { Error } {
+    let s = b.session
+    defer Native.clear(s)
+    let resources = Resources {}
+    check(s, Native.info(s, mut resources), "info")?
+    BoxInfo {
+        id: text(Native.id(s))?, image: text(Native.image(s))?, status: text(Native.status(s))?
+        cpus: resources.cpus, memory_mib: resources.memory_mib
+    }
+}
+
+pub fn SimpleBox.metrics(mut b: SimpleBox) -> BoxMetrics needs { Native } fails { Error } {
+    defer Native.clear(b.session)
+    let metrics = BoxMetrics {}
+    check(b.session, Native.metrics(b.session, mut metrics), "metrics")?
+    metrics
+}
+
 /// Execute argv directly. A nonzero guest exit is a successful SDK call.
 pub fn SimpleBox.exec(mut b: SimpleBox, command: str, args: [str] = [],
-    options: ExecOptions = ExecOptions {}) -> ExecResult needs { Native } fails { Error } {
+    options: ExecOptions = ExecOptions {}, process: ProcessOptions = ProcessOptions {}) -> ExecResult
+    needs { Native } fails { Error } {
     if options.timeout_secs == 0.0 || options.max_output_bytes == 0 {
         fail .InvalidInput("timeout_secs and max_output_bytes must be positive")
     }
@@ -117,14 +230,12 @@ pub fn SimpleBox.exec(mut b: SimpleBox, command: str, args: [str] = [],
     let info = Output {}
     provide { std.mem.Arena } {
         let cmd = input(command, "command")?
-        let argv: Vec<u64> = []
-        for arg in args {
-            let value = std.ffi.CStr.from_str(arg) catch {
-                std.Malformed { .. } => fail .InvalidInput("argument contains NUL")
-            }
-            argv.push(value.as_ptr())
-        }
-        check(s, Native.exec(s, cmd, argv, options.timeout_secs, options.max_output_bytes, mut info), "exec")?
+        let argv = arguments(args)?
+        let cwd = optional(process.cwd, "cwd")?
+        let user = optional(process.user, "user")?
+        let env = environment(process.env)?
+        check(s, Native.exec(s, cmd, argv, cwd, user, env, options.timeout_secs,
+            options.max_output_bytes, mut info), "exec")?
     }
     let out = Vec.filled(info.stdout_len, 0u8)
     let err = Vec.filled(info.stderr_len, 0u8)

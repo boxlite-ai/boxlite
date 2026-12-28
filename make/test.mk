@@ -802,8 +802,12 @@ test\:unit\:blood: dev\:blood
 
 test\:integration\:blood: dev\:blood
 	@home=$$(mktemp -d /tmp/boxlite-blood-XXXXXX) && trap 'rm -rf "$$home"' EXIT && \
-	 cd sdks/blood && BOXLITE_HOME="$$home" $(BLOOD_TEST_ENV) \
+	 cd sdks/blood && BOXLITE_HOME="$$home" BLOOD_TEST_COHORT=0 $(BLOOD_TEST_ENV) \
 	 blood test --engine native --tag vm --timeout 240
+
+test\:examples\:blood: $(if $(SETUP_DONE),,cli)
+	@$(MAKE) dev:blood SETUP_DONE=1
+	@$(BLOOD_TEST_ENV) bash sdks/blood/tests/examples.sh "$(BLOOD_LIB_DIR)/boxlite"
 
 # C SDK unit tests (no VM required).
 test\:unit\:c:

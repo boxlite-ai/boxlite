@@ -6,8 +6,9 @@ priv fn fixture_url(scenario: str) -> str needs { std.sys.Env } {
     "http://127.0.0.1:$port/$scenario"
 }
 
-priv fn create_and_close(image: str, move remote: RestOptions) needs { Native } fails { Error } {
-    let b = SimpleBox.create(image, .Rest(remote))?
+priv fn create_and_close(image: str, move remote: RestOptions, options: BoxOptions = BoxOptions {})
+    needs { Native } fails { Error } {
+    let b = SimpleBox.create(image, .Rest(remote), options)?
     SimpleBox.close(move b)?
 }
 
@@ -22,6 +23,135 @@ test "REST refuses malformed input before creating a Box" {
         assert (try create_and_close("alpine", move bad_key)) is .Err(.InvalidInput(_))
         assert (try create_and_close("alpine", move bad_prefix)) is .Err(.InvalidInput(_))
         assert (try create_and_close("alpine\x00tag", RestOptions { url })) is .Err(.InvalidInput(_))
+
+        let invalid = RestOptions { url: fixture_url("invalid") }
+        for options in [
+            BoxOptions { cpus: .Some(0.0) },
+            BoxOptions { cpus: .Some(-1.0) },
+            BoxOptions { memory_mib: .Some(0) },
+            BoxOptions { memory_mib: .Some(-1) },
+            BoxOptions { entrypoint: ["sh", "-c\x00tail"] },
+            BoxOptions { cmd: ["ok", "bad\x00arg"] }
+        ] {
+            assert (try create_and_close("alpine", invalid.clone(), options)) is .Err(.InvalidInput(_))
+        }
+        for cpus in [0.124f64, 0.1255, 256.0] {
+            let options = BoxOptions { cpus: .Some(cpus) }
+            assert (try create_and_close("alpine", invalid.clone(), options)) is .Err(.Native { code: 5, .. })
+        }
+    }
+}
+
+// sdks/python/tests/test_fractional_cpus.py checks both the request and the fetched metadata.
+@tag("rest")
+test "REST preserves omitted, whole and fractional CPU allocations" {
+    provide { Native, std.sys.Host } {
+        let allocations: Vec<Option<f64>> = [.None, .Some(2.0), .Some(0.125), .Some(1.5)]
+        for cpus in allocations {
+            let remote = RestOptions { url: fixture_url("cpus") }
+            let options = BoxOptions { cpus, memory_mib: .Some(512) }
+            let b = SimpleBox.create("alpine:3.19", .Rest(remote), options)?
+            defer SimpleBox.close(move b)?
+            let info = b.info()?
+            assert info.id == b.id()
+            assert info.image == "alpine:3.19"
+            assert info.status == "running"
+            assert info.cpus == (cpus ?? 1.0)
+            assert info.memory_mib == 512
+        }
+    }
+}
+
+@tag("rest")
+test "REST refuses invalid process strings before create or exec" {
+    provide { Native, std.sys.Host } {
+        let remote = RestOptions { url: fixture_url("validation") }
+        let b = SimpleBox.create("alpine:3.19", .Rest(remote))?
+        defer SimpleBox.close(move b)?
+        for process in [
+            ProcessOptions { env: [("", "value")] },
+            ProcessOptions { env: [("K=V", "value")] },
+            ProcessOptions { env: [("K\x00tail", "value")] },
+            ProcessOptions { env: [("K", "value\x00tail")] },
+            ProcessOptions { user: .Some("") },
+            ProcessOptions { cwd: .Some("") },
+            ProcessOptions { user: .Some("1000\x00tail") },
+            ProcessOptions { cwd: .Some("/tmp\x00tail") }
+        ] {
+            let invalid = RestOptions { url: fixture_url("invalid") }
+            let options = BoxOptions { process: process.clone() }
+            assert (try create_and_close("alpine", move invalid, options)) is .Err(.InvalidInput(_))
+            assert (try b.exec("true", [], ExecOptions {}, process)) is .Err(.InvalidInput(_))
+        }
+    }
+}
+
+// sdks/python/tests/test_sync_exec.py, TestSyncExecOverRest.
+@tag("rest")
+test "REST sends distinct process options for create and exec and reads metrics" {
+    provide { Native, std.sys.Host } {
+        let remote = RestOptions { url: fixture_url("process") }
+        let options = BoxOptions {
+            process: ProcessOptions {
+                env: [("BASE", "one two"), ("EMPTY", "")]
+                user: .Some("1001")
+                cwd: .Some("/work")
+            }
+            entrypoint: ["/bin/sh", "-c"]
+            cmd: ["echo ready", "two words"]
+        }
+        let b = SimpleBox.create("alpine:3.19", .Rest(remote), options)?
+        defer SimpleBox.close(move b)?
+        let limits = ExecOptions { timeout_secs: 1.5, max_output_bytes: 2048 }
+        let process = ProcessOptions { env: [("K", "V")], user: .Some("1000:1000"), cwd: .Some("/tmp") }
+        let result = b.exec("echo", ["hello"], limits, process)?
+        assert result.exit_code == 0
+        assert result.stdout == "hello\n"
+        assert result.stderr == ""
+        assert !result.stdout_truncated && !result.stderr_truncated
+        assert result.error_message is .None
+        let metrics = b.metrics()?
+        assert metrics.commands_executed_total == 17
+        assert metrics.exec_errors == 3
+        assert metrics.cpu_percent == 12.5
+        assert metrics.memory_bytes == 16_777_216
+        assert (try b.exec("echo", ["hello"], limits, process)) is .Err(.Native { code: 13, .. })
+    }
+}
+
+@tag("rest")
+test "REST distinguishes guest exits from timeout and asynchronous replies" {
+    provide { Native, std.sys.Host } {
+        let remote = RestOptions { url: fixture_url("sync") }
+        let b = SimpleBox.create("alpine:3.19", .Rest(remote))?
+        defer SimpleBox.close(move b)?
+        let result = b.exec("sh", ["-c", "exit 42"])?
+        assert result.exit_code == 42
+        assert result.stdout == "partial" && result.stderr == "err"
+        assert result.stdout_truncated && result.stderr_truncated
+        assert result.error_message == .Some("output truncated")
+
+        let .Err(.Native { code: 1, message: timeout }) = try b.exec("sleep", ["10"]) else {
+            assert false
+            return
+        }
+        assert timeout.contains("execution timed out")
+        let .Err(.Native { code: 1, message: async_reply }) = try b.exec("true") else {
+            assert false
+            return
+        }
+        assert async_reply.contains("201 Created")
+
+        for limits in [
+            ExecOptions { timeout_secs: 0.1, max_output_bytes: 1024 },
+            ExecOptions { timeout_secs: 300.0, max_output_bytes: 10_485_760 }
+        ] {
+            let ok = b.exec("true", [], limits)?
+            assert ok.exit_code == 0
+            assert ok.stdout == "" && ok.stderr == ""
+            assert !ok.stdout_truncated && !ok.stderr_truncated
+            assert ok.error_message is .None
+        }
     }
 }
 
@@ -42,10 +172,14 @@ test "REST preserves arguments and owned results across an execution error" {
         assert (try b.exec("echo", ["ok", "bad\x00arg"])) is .Err(.InvalidInput(_))
         assert (try b.exec("echo", [], timeout_secs: 0.0)) is .Err(.InvalidInput(_))
         assert (try b.exec("echo", [], max_output_bytes: 0)) is .Err(.InvalidInput(_))
-        let too_long = ExecOptions { timeout_secs: 301.0 }
-        let too_small = ExecOptions { max_output_bytes: 1023 }
-        assert (try b.exec("echo", [], too_long)) is .Err(.Native { code: 5, .. })
-        assert (try b.exec("echo", [], too_small)) is .Err(.Native { code: 5, .. })
+        for limits in [
+            ExecOptions { timeout_secs: 0.05 },
+            ExecOptions { timeout_secs: 300.1 },
+            ExecOptions { max_output_bytes: 1023 },
+            ExecOptions { max_output_bytes: 10_485_761 }
+        ] {
+            assert (try b.exec("echo", [], limits)) is .Err(.Native { code: 5, .. })
+        }
 
         let opts = ExecOptions { timeout_secs: 5.0, max_output_bytes: 1024 }
         let first = b.exec("echo", ["one two", "", "λ", "; true"], opts)?

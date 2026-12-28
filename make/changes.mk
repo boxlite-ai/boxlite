@@ -22,7 +22,7 @@ $(shell \
   echo "$$CHANGED" | grep -q '^sdks/node/' && printf 'node '; \
   echo "$$CHANGED" | grep -q '^sdks/c/' && printf 'c '; \
   echo "$$CHANGED" | grep -q '^sdks/go/' && printf 'go '; \
-  echo "$$CHANGED" | grep -q '^sdks/blood/' && printf 'blood '; \
+  echo "$$CHANGED" | grep -Eq '^(sdks/blood/|examples/blood/|workspace\.blood$$)' && printf 'blood '; \
   echo "$$CHANGED" | grep -q '^apps/' && printf 'apps '; \
   echo "$$CHANGED" | grep -q '^openapi/' && printf 'openapi '; \
   echo "$$CHANGED" | grep -q '^Cargo\.toml$$' && printf 'rust '; \
