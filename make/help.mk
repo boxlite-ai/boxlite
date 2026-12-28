@@ -102,6 +102,7 @@ help:
 	@echo "    make test:unit:ffi          - Run BoxLite FFI unit tests"
 	@echo "    make test:unit:gvproxy      - Run gvproxy bridge unit tests"
 	@echo "    make test:integration:gvproxy - Verify managed sockets in Linux network namespaces"
+	@echo "    make test:integration:bwrap - Check the bundled Linux sandbox and mount permissions (no KVM)"
 	@echo "    make test:unit:openapi:server - Run reference-server request mapping tests"
 	@echo "    make test:integration:cli   - Run CLI integration tests (FILTER=<pattern>)"
 	@echo "    make test:unit:python       - Run Python SDK unit tests"
