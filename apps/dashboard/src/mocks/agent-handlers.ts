@@ -1,6 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { http, HttpResponse, type HttpResponseResolver } from 'msw'
-import type { AgentItemPage, AgentState, StartInput } from '@/api/agents'
+import type { AgentItemPage, AgentState, NamedKey, SessionKey, StartInput } from '@/api/agents'
 import { mockAccounts, mockAgents, mockMessage, mockModels, type MockAgent } from './agent-fixtures'
 import { MOCK_BOXES } from './fixtures'
 
@@ -46,6 +46,8 @@ export function itemsOf({ turns, queue }: Conversation, query: URLSearchParams):
 export function createAgentHandlers() {
   const agents = mockAgents()
   const accounts = mockAccounts()
+  const endpoints = new Map<string, string>()
+  const payers = new Map<string, SessionKey>()
   const revoked = new Set<MockAgent>()
   const starts = new Map<string, StartInput & { agentId: string; reads: number }>()
   let nextId = 1
@@ -102,7 +104,65 @@ export function createAgentHandlers() {
         }),
       }),
     ),
-    http.get('*/v1/:organizationId/agent-accounts', () => HttpResponse.json({ items: accounts })),
+    http.get('*/v1/:organizationId/agent-accounts', () => {
+      const items = accounts.map((account) => {
+        if (!account.id) return account
+        const endpoint = endpoints.get(account.id)
+        const fallback_ids_by_model: Record<string, string[]> = {}
+        if (endpoint) {
+          const peers = [...endpoints].flatMap(([id, other]) => (id !== account.id && endpoint === other ? [id] : []))
+          if (peers.length)
+            for (const [agent, models] of Object.entries(account.models))
+              for (const model of models) fallback_ids_by_model[`${agent}/${model}`] = peers
+        }
+        return { ...account, fallback_ids_by_model }
+      })
+      return HttpResponse.json({ items, can_manage: true })
+    }),
+    http.get('*/v1/:organizationId/agent-keys/boxes/:boxId', ({ params }) =>
+      HttpResponse.json(payers.get(String(params.boxId)) ?? null),
+    ),
+    http.post('*/v1/:organizationId/agent-keys', async ({ request }) => {
+      const {
+        id = crypto.randomUUID(),
+        provider,
+        label,
+        scope,
+        fields = {},
+        is_default,
+        allowed_models,
+      } = (await request.json()) as NamedKey
+      if (provider === 'opencode-go' && scope === 'organization') return new HttpResponse(null, { status: 400 })
+      if (provider !== 'opencode-go')
+        endpoints.set(
+          id,
+          JSON.stringify([provider, fields.address, fields.region, fields.resource, fields.format ?? 'chat']),
+        )
+      const account = {
+        id,
+        provider,
+        label,
+        scope,
+        is_default,
+        allowed_models,
+        status: 'connected' as const,
+        models: mockModels(provider),
+      }
+      const row = accounts.findIndex((item) => item.id === id)
+      if (row < 0) accounts.push(account)
+      else accounts[row] = account
+      return HttpResponse.json({ id })
+    }),
+    http.post('*/v1/:organizationId/agent-keys/:id/test', ({ params }) =>
+      accounts.some((item) => item.id === params.id) ? new HttpResponse(null, { status: 204 }) : missing(),
+    ),
+    http.delete('*/v1/:organizationId/agent-keys/:id', ({ params }) => {
+      const row = accounts.findIndex((item) => item.id === params.id)
+      if (row < 0) return missing()
+      endpoints.delete(String(params.id))
+      accounts.splice(row, 1)
+      return new HttpResponse(null, { status: 204 })
+    }),
     // The code is a sample, so the account connects as soon as the dialog asks for one.
     http.post(
       '*/v1/:organizationId/agent-accounts/:provider/connect',
@@ -126,11 +186,12 @@ export function createAgentHandlers() {
       }),
     ),
     http.post('*/v1/:organizationId/agent-starts', async ({ request }) => {
-      return addStart((await request.json()) as StartInput, `ses_mock${nextId++}`)
+      const input = (await request.json()) as StartInput
+      return addStart(input, ['codex', 'opencode'].includes(input.agent) ? `ses_mock${nextId++}` : TERMINAL)
     }),
     http.post('*/v1/:organizationId/agent-starts/terminal', async ({ request }) => {
-      const { agent } = (await request.json()) as Pick<StartInput, 'agent'>
-      return addStart({ task: agent, agent, account: '', model: '' }, TERMINAL)
+      const { agent, task, repository } = (await request.json()) as StartInput
+      return addStart({ task: task || agent, agent, repository, account: '', model: '' }, TERMINAL)
     }),
     // Each read moves the start one phase on, so the progress shows without a timer.
     http.get('*/v1/:organizationId/agent-starts/:startId', ({ params }) => {
@@ -139,6 +200,9 @@ export function createAgentHandlers() {
       const phase = PHASES[Math.min(start.reads++, PHASES.length - 1)]
       const { agentId, agent: provider, account, repository, task } = start
       if (phase === 'done' && !agents.some((agent) => agent.id === agentId)) {
+        const payment = start.credential_id && accounts.find((item) => item.id === start.credential_id)
+        if (payment && payment.label && payment.scope)
+          payers.set(START_BOX, { label: payment.label, scope: payment.scope, status: 'active', switched: false })
         const id = `msg_mock${nextId++}`
         const title = agentId === TERMINAL ? null : task.split('\n')[0]
         const started: MockAgent = {

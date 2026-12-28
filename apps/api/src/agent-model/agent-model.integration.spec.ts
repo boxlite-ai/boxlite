@@ -11,6 +11,9 @@ import { type AddressInfo, connect } from 'node:net'
 import { DataSource } from 'typeorm'
 import { AccountNotConnected, AgentAccountsService, type Person } from '../agent-accounts/agent-accounts.service'
 import { KEY_PROVIDERS } from '../agent-accounts/key-providers'
+import { AgentKeysService } from '../agent-accounts/agent-keys.service'
+import type { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
+import { AddAgentKeys1798502400000 } from '../migrations/pre-deploy/1798502400000-add-agent-keys-migration'
 import { OpenAiClient } from '../agent-accounts/openai.client'
 import * as sending from '../agent-accounts/provider-request'
 import { BoxEvents } from '../box/constants/box-events.constants'
@@ -52,6 +55,7 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
   const services: AgentModelService[] = []
   const ana: Person = { organizationId: org, userId: 'ana' }
   let service: AgentModelService
+  let keys: AgentKeysService
   let key: string
   let box: string
 
@@ -76,7 +80,10 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     }).initialize()
     await db.query(`CREATE SCHEMA "${schema}"`)
     await db.query('CREATE TABLE organization (id uuid PRIMARY KEY, suspended boolean, "suspendedUntil" timestamptz)')
-    await db.query('CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar)')
+    await db.query(`CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar, role text DEFAULT 'owner',
+       UNIQUE("organizationId","userId"));
+       CREATE TABLE organization_role_assignment ("organizationId" uuid,"userId" varchar,"roleId" uuid);
+       CREATE TABLE organization_role (id uuid, permissions text[])`)
     await db.query(
       'CREATE TABLE box (id varchar PRIMARY KEY, "organizationId" uuid, state text, "desiredState" text DEFAULT \'started\')',
     )
@@ -84,13 +91,25 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
     await new AgentConsole1798000000000().up(runner)
     await new AddAgentAccountsAndStarts1798210800000().up(runner)
     await new AddAgentAccountTypes1798416000000().up(runner)
+    await new AddAgentKeys1798502400000().up(runner)
     await runner.release()
-    await db.query('CREATE UNIQUE INDEX ON organization_user ("organizationId", "userId")')
+    const encryption = randomBytes(32).toString('base64')
+    const config = {
+      get: (name: string) =>
+        ({ 'agentAccounts.encryptionKeys': encryption, 'agentAccounts.openaiApiUrl': providerUrl })[name],
+    } as unknown as TypedConfigService
+    keys = new AgentKeysService(db, config, new OpenAiClient())
     redis = new Redis({ host: process.env.REDIS_HOST, port: Number(process.env.REDIS_PORT || 6379) })
     const accounts = { credential, test: check } as unknown as AgentAccountsService
     // Two API instances that share the database and Redis.
     for (let i = 0; i < 2; i++) {
-      service = new AgentModelService(db, redis, accounts, { updateLastActivityAt: active } as unknown as BoxService)
+      service = new AgentModelService(
+        db,
+        redis,
+        accounts,
+        { updateLastActivityAt: active } as unknown as BoxService,
+        keys,
+      )
       services.push(service)
       const module = await Test.createTestingModule({
         imports: [EventEmitterModule.forRoot()],
@@ -143,6 +162,230 @@ describeWithServices('model relay (real PostgreSQL and Redis, a provider on loca
       ...init,
       headers: { 'content-type': 'application/json', authorization: `Bearer ${key}`, ...init.headers },
     })
+
+  describe('named billing and recovery', () => {
+    const json = { 'content-type': 'application/json' }
+    const quota = (res: ServerResponse) =>
+      res
+        .writeHead(429, { ...json, 'x-ratelimit-reset-requests': '1m30s', 'x-ratelimit-remaining-requests': '0' })
+        .end('{"error":{"code":"insufficient_quota"}}')
+    async function setup(fallback = true) {
+      reply = (res) => res.writeHead(200, json).end('{"data":[{"id":"m"},{"id":"other"}]}')
+      const ids = []
+      for (const label of ['one', 'two', 'three']) {
+        const { id } = await keys.create(ana as OrganizationAuthContext, {
+          provider: 'openai',
+          label,
+          key: 'test-' + label,
+          scope: 'personal',
+          allowed_models: ['m'],
+        })
+        ids.push(id)
+      }
+      key = await keys.issue(ana, box, {
+        agent: 'codex',
+        account: 'openai',
+        model: 'm',
+        credential_id: ids[0],
+        fallback_ids: fallback ? ids.slice(1) : [],
+      })
+      received = []
+      return ids
+    }
+
+    it('retries each refused inference on the same next account across API instances', async () => {
+      await setup()
+      const waiting: ServerResponse[] = []
+      reply = (res, count) => {
+        if (count > 2)
+          return res.writeHead(200, { ...json, 'x-ratelimit-remaining-requests': '9' }).end('{"output":"ok"}')
+        waiting.push(res)
+        if (waiting.length === 2) waiting.forEach(quota)
+      }
+      const answers = await Promise.all(
+        bases.map((base, i) => ask({ body: JSON.stringify({ model: 'm', input: 'turn' + i }) }, base)),
+      )
+      expect(await Promise.all(answers.map((r) => r.text()))).toEqual(['{"output":"ok"}', '{"output":"ok"}'])
+      expect(received.map((r) => r.headers.authorization)).toEqual([
+        'Bearer test-one',
+        'Bearer test-one',
+        'Bearer test-two',
+        'Bearer test-two',
+      ])
+      expect(
+        received
+          .slice(0, 2)
+          .map((r) => r.body.toString())
+          .sort(),
+      ).toEqual(
+        received
+          .slice(2)
+          .map((r) => r.body.toString())
+          .sort(),
+      )
+      expect(await keys.get(ana, box)).toMatchObject({
+        switched: true,
+        label: 'two',
+        status: 'active',
+        usage: { remaining: 9 },
+      })
+    })
+
+    it.each([true, false])(
+      'preserves a refusal against a late success on the same payer (fallback %s)',
+      async (fallback) => {
+        await setup(fallback)
+        let finishSuccess: ServerResponse | undefined
+        let refuse: ServerResponse | undefined
+        reply = (res, count) => {
+          if (count === 3) return res.writeHead(200, json).end('{"output":"retried"}')
+          if (JSON.parse(received[count - 1].body.toString()).input === 'late') finishSuccess = res
+          else refuse = res
+          if (finishSuccess && refuse) quota(refuse)
+        }
+        const success = ask({ body: '{"model":"m","input":"late"}' }, bases[1])
+        const advance = keys.advance.bind(keys)
+        const pending = jest.spyOn(keys, 'advance').mockImplementationOnce(async (grant) => {
+          // The successful reply reaches the other API after the quota report and before the CAS.
+          finishSuccess?.writeHead(200, json).end('{"output":"done"}')
+          await success
+          return advance(grant)
+        })
+        try {
+          const result = await ask()
+          expect((await success).status).toBe(200)
+          expect(result.status).toBe(fallback ? 200 : 429)
+          expect(received).toHaveLength(fallback ? 3 : 2)
+          if (fallback) {
+            expect(received[2].headers.authorization).toBe('Bearer test-two')
+            expect(JSON.parse(received[2].body.toString()).input).toBe('hi')
+          } else {
+            expect(await keys.get(ana, box)).toMatchObject({ status: 'quota', reset_at: expect.any(String) })
+          }
+        } finally {
+          pending.mockRestore()
+        }
+      },
+    )
+
+    it('stops after the last approved payer and never cycles back to an earlier key', async () => {
+      await setup()
+      reply = quota
+      expect((await ask()).status).toBe(429)
+      expect(received.map((r) => r.headers.authorization)).toEqual([
+        'Bearer test-one',
+        'Bearer test-two',
+        'Bearer test-three',
+      ])
+      expect(await keys.get(ana, box)).toMatchObject({ label: 'three', switched: true, status: 'quota' })
+    })
+
+    it('reserves both the upload and the checked request across concurrent named calls', async () => {
+      await setup()
+      const block = 64 * 1024
+      const memory = new BodyMemory(4 * block, 4 * block)
+      Object.assign(services[0], { memory })
+      let pending: ServerResponse | undefined
+      try {
+        let ready = () => {}
+        const sent = new Promise<void>((resolve) => {
+          ready = resolve
+        })
+        reply = (res, count) => {
+          if (count === 1) {
+            pending = res
+            ready()
+          } else res.writeHead(200, json).end('{}')
+        }
+        const body = JSON.stringify({ model: 'm', input: 'x'.repeat(block) })
+        const first = ask({ body })
+        await sent
+        const second = await ask()
+        pending?.writeHead(200, json).end('{}')
+        expect((await first).status).toBe(200)
+        expect(second.status).toBe(503)
+        expect(received).toHaveLength(1)
+        expect((await ask({ body })).status).toBe(200)
+      } finally {
+        pending?.destroy()
+        Object.assign(services[0], { memory: new BodyMemory() })
+      }
+    })
+
+    it('reports only the approved model and rejects alternate model lists', async () => {
+      await setup()
+      const list = await fetch(bases[0] + '/models', { headers: { authorization: 'Bearer ' + key } })
+      expect(await list.json()).toEqual({ object: 'list', data: [{ id: 'm', object: 'model' }] })
+      expect((await ask({ body: '{"model":"m","models":["other"]}' })).status).toBe(403)
+      expect(received).toHaveLength(0)
+    })
+
+    it('keeps the payer and reports the reset while fallback is off', async () => {
+      await setup(false)
+      reply = quota
+      const refused = await ask()
+      expect(refused.status).toBe(429)
+      expect(await refused.json()).toEqual({ error: { code: 'insufficient_quota' } })
+      expect(received).toHaveLength(1)
+      expect(await keys.get(ana, box)).toMatchObject({
+        switched: false,
+        label: 'one',
+        status: 'quota',
+        reset_at: expect.any(String),
+        usage: { remaining: 0 },
+      })
+      reply = (res) => res.writeHead(200, json).end('{}')
+      expect((await ask()).status).toBe(200)
+      expect(await keys.get(ana, box)).toMatchObject({ label: 'one', status: 'active' })
+    })
+
+    it.each([401, 429, 502])('does not switch on an ambiguous %i', async (status) => {
+      await setup()
+      reply = (res) => res.writeHead(status, json).end('{"error":{"code":"rate_limit_exceeded"}}')
+      expect((await ask()).status).toBe(status)
+      expect(received).toHaveLength(1)
+      expect(await keys.get(ana, box)).toMatchObject({ switched: false, status: status === 401 ? 'expired' : 'active' })
+    })
+
+    it('does not retry an ambiguous refusal containing output', async () => {
+      await setup()
+      reply = (res) => res.writeHead(429, json).end('{"output":"called tool","error":{"code":"insufficient_quota"}}')
+      expect((await ask()).status).toBe(429)
+      expect(received).toHaveLength(1)
+    })
+
+    it('does not repeat a streamed tool call, even if the stream ends with a quota error', async () => {
+      await setup()
+      reply = (res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' }).write('data: {"tool_call":"write"}\n\n')
+        res.end('data: {"error":{"code":"insufficient_quota"}}\n\n')
+      }
+      expect(await (await ask()).text()).toContain('tool_call')
+      expect(received).toHaveLength(1)
+      expect((await keys.get(ana, box))?.label).toBe('one')
+    })
+
+    it('rejects a different model or format, and refuses to spend after revocation', async () => {
+      const [id] = await setup()
+      expect((await ask({ body: '{"model":"other"}' })).status).toBe(403)
+      expect((await ask({ body: 'not json' })).status).toBe(400)
+      expect((await ask({ headers: { 'content-encoding': 'gzip' } })).status).toBe(400)
+      expect((await ask({}, bases[0], '/messages')).status).toBe(404)
+      await keys.remove(ana as OrganizationAuthContext, id)
+      expect((await ask()).status).toBe(401)
+      expect(received).toHaveLength(0)
+    })
+
+    it('revocation after dispatch prevents any further charge', async () => {
+      const [id] = await setup()
+      reply = (res) => {
+        void keys.remove(ana as OrganizationAuthContext, id).then(() => quota(res))
+      }
+      expect((await ask()).status).toBe(429)
+      expect(received).toHaveLength(1)
+      expect(await keys.get(ana, box)).toBeNull()
+    })
+  })
 
   it('swaps only the key, and passes the rest on byte for byte', async () => {
     // Not valid UTF-8 or JSON: the relay must not read it.

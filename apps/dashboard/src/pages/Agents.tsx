@@ -10,12 +10,13 @@ import { usePageTitle } from '@/hooks/usePageTitle'
 import { cn } from '@/lib/utils'
 
 function AgentRow({ agent }: { agent: ListedAgent }) {
-  const { Mark, name, terminal } = harness(agent.provider)
+  const { Mark, name } = harness(agent.provider)
+  const terminal = agent.agent_id === 'terminal'
   return (
     <li>
       <Link
         to={generatePath(RoutePath.AGENT_DETAILS, { boxId: agent.box_id, agentId: agent.agent_id })}
-        className="flex items-center gap-3 px-4 py-3 hover:bg-control-hover focus-visible:outline-ring"
+        className="flex items-center gap-3 px-4 py-3 hover:bg-control-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
       >
         <Mark aria-hidden className="size-4 shrink-0 text-muted-foreground" />
         <span className="min-w-0 flex-1">

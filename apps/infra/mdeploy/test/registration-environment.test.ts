@@ -104,11 +104,17 @@ for (const home of ['aws', 'gcp'] as const) {
   test(`${home}: agent accounts get their key as a secret reference and their addresses from the API host`, () => {
     const AGENT_ACCOUNT_ENCRYPTION_KEYS = JSON.stringify({ address: references[home] })
     const relay = 'https://api.example.com/api/agent-model/v1'
-    const withKeys = assemble(home, { ...fixture(home), AGENT_ACCOUNT_ENCRYPTION_KEYS, AGENT_ACCOUNT_TYPES: 'grok' })
+    const withKeys = assemble(home, {
+      ...fixture(home),
+      AGENT_ACCOUNT_ENCRYPTION_KEYS,
+      AGENT_ACCOUNT_TYPES: 'grok,bedrock',
+      AGENT_ACCOUNT_PAIRS: 'claude:bedrock',
+    })
     assert.equal(withKeys.secrets.AGENT_ACCOUNT_ENCRYPTION_KEYS, references[home])
     assert.equal(withKeys.environment.AGENT_ACCOUNT_ENCRYPTION_KEYS, undefined)
     assert.equal(withKeys.environment.AGENT_MODEL_URL, relay)
-    assert.equal(withKeys.environment.AGENT_ACCOUNT_TYPES, 'grok')
+    assert.equal(withKeys.environment.AGENT_ACCOUNT_TYPES, 'grok,bedrock')
+    assert.equal(withKeys.environment.AGENT_ACCOUNT_PAIRS, 'claude:bedrock')
     assert.equal(withKeys.environment.OPENAI_SIGN_IN_REDIRECT_URI, undefined)
 
     const withSignIn = assemble(home, {

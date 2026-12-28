@@ -68,7 +68,8 @@ export class AgentIndex {
     const items = await this.db.query(
       `SELECT a.box_id, a.agent_id, a.title, a.provider, a.turn_id, a.updated_at,
       a.repository, CASE WHEN a.created_by=$2 THEN a.account_provider END AS account,
-      a.account_provider IS NOT NULL AND NOT EXISTS (SELECT 1 FROM agent_model_key k WHERE k.box_id=a.box_id) AS key_revoked,
+      a.account_provider IS NOT NULL AND NOT EXISTS (SELECT 1 FROM agent_model_key k WHERE k.box_id=a.box_id)
+      AND NOT EXISTS (SELECT 1 FROM agent_key_grant g WHERE g.box_id=a.box_id) AS key_revoked,
       b.name AS box_name, b.state AS box_state FROM console_agent a JOIN box b
       ON b.id=a.box_id AND b."organizationId"=a.org_id WHERE a.org_id=$1
       AND b.state NOT IN ('destroyed','destroying')

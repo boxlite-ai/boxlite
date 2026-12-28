@@ -13,7 +13,17 @@ import {
   UseGuards,
 } from '@nestjs/common'
 import { ApiExcludeController } from '@nestjs/swagger'
-import { IsIn, IsOptional, IsString, Matches, MaxLength } from 'class-validator'
+import {
+  ArrayMaxSize,
+  ArrayUnique,
+  IsArray,
+  IsIn,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Matches,
+  MaxLength,
+} from 'class-validator'
 import { type Provider, PROVIDERS } from '../agent-accounts/agent-accounts.service'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { requireConsole } from '../boxlite-rest/agent-console'
@@ -25,20 +35,10 @@ import { OrganizationResourcePermission } from '../organization/enums/organizati
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { type AgentKind, AGENTS } from './agent-settings'
 import { AgentStartsService } from './agent-starts.service'
+import { NATIVE_AGENTS, type NativeAgent } from './native-programs'
 import { TERMINAL_AGENTS, type TerminalAgent } from './terminal-programs'
 
-export class StartAgentInput {
-  @IsString()
-  @MaxLength(20_000)
-  @Matches(/\S/, { message: 'Describe the task first.' })
-  task: string
-  @IsIn(AGENTS, { message: 'This agent is not available yet.' })
-  agent: AgentKind
-  @IsIn(PROVIDERS, { message: 'This account is not available yet.' })
-  account: Provider
-  @IsString()
-  @MaxLength(200)
-  model: string
+class RepositoryInput {
   @IsOptional()
   @IsString()
   // Neither part may be `.` or `..`, because the second one names a folder.
@@ -46,9 +46,37 @@ export class StartAgentInput {
   repository?: string
 }
 
-export class OpenTerminalInput {
+export class StartAgentInput extends RepositoryInput {
+  @IsString()
+  @MaxLength(20_000)
+  @Matches(/\S/, { message: 'Describe the task first.' })
+  task: string
+  @IsIn([...AGENTS, ...NATIVE_AGENTS], { message: 'This agent is not available yet.' })
+  agent: AgentKind | NativeAgent
+  @IsIn(PROVIDERS, { message: 'This account is not available yet.' })
+  account: Provider
+  @IsString()
+  @MaxLength(200)
+  model: string
+  @IsOptional()
+  @IsUUID()
+  credential_id?: string
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(4)
+  @ArrayUnique()
+  @IsUUID('all', { each: true })
+  fallback_ids?: string[]
+}
+
+export class OpenTerminalInput extends RepositoryInput {
   @IsIn(TERMINAL_AGENTS, { message: 'This agent is not available yet.' })
   agent: TerminalAgent
+  @IsOptional()
+  @IsString()
+  @MaxLength(20_000)
+  @Matches(/\S/)
+  task?: string
 }
 
 @ApiExcludeController()
@@ -69,10 +97,10 @@ export class AgentStartsController {
 
   @Post('terminal')
   @HttpCode(202)
-  open(@AuthContext() who: OrganizationAuthContext, @Body() { agent }: OpenTerminalInput) {
+  open(@AuthContext() who: OrganizationAuthContext, @Body() { agent, task, repository }: OpenTerminalInput) {
     requireConsole()
     if (who.apiKey) throw new ForbiddenException('Sign in to the Dashboard to open an agent.')
-    return this.starts.open(who, agent)
+    return this.starts.open(who, agent, { task, repository })
   }
 
   @Get(':id')

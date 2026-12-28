@@ -16,7 +16,14 @@ export type MockAgent = {
 
 const models = { opencode: ['openai/gpt-6.2', 'openai/gpt-6.2-mini'], codex: ['gpt-6.2-codex', 'gpt-6.2-mini'] }
 export const mockModels = (provider: string): AgentAccount['models'] =>
-  provider === 'openai' || provider === 'chatgpt' ? models : { opencode: [`${provider}/example-model`] }
+  provider === 'openai' || provider === 'chatgpt'
+    ? models
+    : {
+        opencode: [`${provider}/example-model`],
+        ...(['foundry', 'bedrock', 'anthropic'].includes(provider) && { claude: ['example-model'] }),
+        ...(provider === 'foundry' && { codex: ['gpt-example'] }),
+        ...(provider === 'openrouter' && { pi: ['example-model'] }),
+      }
 // Sample states only. The mock never asks for a sign-in and stores none.
 export const mockAccounts = (): AgentAccount[] => [
   {
@@ -41,6 +48,7 @@ export const mockAccounts = (): AgentAccount[] => [
   { provider: 'ollama', status: 'expired', connected_at: '2026-12-10T09:00:00Z', models: {} },
   { provider: 'opencode-go', status: 'none', models: {} },
   { provider: 'grok', status: 'none', models: {} },
+  { provider: 'grok-build', status: 'unavailable', models: {} },
   { provider: 'muse', status: 'none', models: {} },
   { provider: 'aster', status: 'unavailable', models: {} },
   { provider: 'foundry', status: 'none', models: {} },

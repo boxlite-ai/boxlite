@@ -8,6 +8,8 @@ import { text } from 'node:stream/consumers'
 import tar from 'tar-stream'
 import { DataSource } from 'typeorm'
 import type { AgentAccountsService } from '../agent-accounts/agent-accounts.service'
+import type { AgentKeysService } from '../agent-accounts/agent-keys.service'
+import { AddAgentKeys1798502400000 } from '../migrations/pre-deploy/1798502400000-add-agent-keys-migration'
 import type { AgentModelService } from '../agent-model/agent-model.service'
 import { AgentIndex } from '../boxlite-rest/agent-console'
 import type { BoxService } from '../box/services/box.service'
@@ -67,15 +69,18 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
   }
   const issueKey = jest.fn()
   let types: string[]
+  let pairs: string[]
+  const named = { prepare: jest.fn(), issue: jest.fn() }
   const instance = (url: string | undefined = 'https://api.example.com/api/agent-model/v1') =>
     new AgentStartsService(
       db,
       {
-        get: (name: string) => (name === 'agentAccounts.types' ? types : url),
+        get: (name: string) => (name === 'agentAccounts.pairs' ? pairs : name === 'agentAccounts.types' ? types : url),
         getOrThrow: () => url,
       } as unknown as TypedConfigService,
       {
-        models: async () => ['gpt-6'],
+        models: async (_: unknown, account: string) =>
+          account === 'bedrock' ? ['us.anthropic.claude-sonnet-5', 'openai.gpt-6'] : ['gpt-6', 'azure-gpt'],
         credential: async (_: unknown, account: string) => ({
           api: 'https://api.openai.com/v1',
           token: 'the-real-credential',
@@ -86,6 +91,7 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
       { destroy } as unknown as BoxService,
       { request } as unknown as McpDispatcher,
       new AgentTerminalsService(db, {} as BoxService),
+      named as unknown as AgentKeysService,
     )
   const ended = async (id: string) => {
     for (;;) {
@@ -125,11 +131,14 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     await db.query(`CREATE TABLE box (id varchar PRIMARY KEY, "organizationId" uuid, name text,
       state text DEFAULT 'started', "desiredState" text DEFAULT 'started')`)
     await db.query('INSERT INTO organization VALUES ($1)', [org])
-    await db.query('CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar)')
+    await db.query(
+      'CREATE TABLE organization_user ("organizationId" uuid, "userId" varchar, UNIQUE("organizationId","userId"))',
+    )
     const runner = db.createQueryRunner()
     await new AgentConsole1798000000000().up(runner)
     await new AddAgentAccountsAndStarts1798210800000().up(runner)
     await new AddAgentAccountTypes1798416000000().up(runner)
+    await new AddAgentKeys1798502400000().up(runner)
     await runner.release()
   })
   afterAll(async () => {
@@ -143,6 +152,9 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     issueKey.mockReset().mockResolvedValue(KEY)
     on = () => undefined
     types = ['claude']
+    pairs = []
+    named.prepare.mockReset().mockResolvedValue({ api: 'unused', token: 'provider-secret' })
+    named.issue.mockReset().mockResolvedValue('bkn_box-key')
     await db.query('TRUNCATE box, agent_start, console_agent, agent_account, organization_user CASCADE')
     await db.query('INSERT INTO organization_user VALUES ($1, $2)', [org, 'ana'])
     destroy.mockReset().mockImplementation(async (id: string) => {
@@ -239,6 +251,75 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
     expect(Object.keys(settings.providers)).toEqual(Object.keys(providers))
     expect(calls[4].body.options.config).toEqual({ model })
     expect(issueKey.mock.calls).toEqual([[ana, 'box-1', account]])
+  })
+
+  it('gates new pairings, filters deployments before allocating a Box, and launches a Responses deployment', async () => {
+    const input = { ...task, account: 'foundry' as const, model: 'azure-gpt' }
+    await expect(service.start(ana, input)).rejects.toMatchObject({ status: 409 })
+    pairs = ['codex:foundry', 'claude:bedrock']
+    await expect(service.start(ana, { ...input, model: 'gpt-6' })).rejects.toMatchObject({ status: 409 })
+    await expect(
+      service.start(ana, { ...task, account: 'bedrock', agent: 'claude', model: 'openai.gpt-6' }),
+    ).rejects.toMatchObject({ status: 409 })
+    await expect(service.start(ana, { ...input, fallback_ids: [randomUUID()] })).rejects.toMatchObject({ status: 409 })
+    expect(calls).toHaveLength(0)
+    expect(await ended((await service.start(ana, input)).id)).toMatchObject({ phase: 'done', agent_id: 'codex_1' })
+    expect(calls[4].body.options.config).toEqual({ model: 'azure-gpt' })
+    expect(issueKey).toHaveBeenCalledWith(ana, 'box-1', 'foundry')
+  })
+
+  it('starts the native program once with a repository and a relay key, without a personal login', async () => {
+    pairs = ['claude:bedrock']
+    const input: StartInput = { ...task, agent: 'claude', account: 'bedrock', model: 'us.anthropic.claude-sonnet-5' }
+    expect(await ended((await service.start(ana, input)).id)).toMatchObject({ phase: 'done', agent_id: 'terminal' })
+    expect(calls.some((c) => c.path.endsWith('/agents'))).toBe(false)
+    expect(calls.filter((c) => scriptOf(c).includes('open start'))).toHaveLength(1)
+    expect(scriptOf(calls[calls.length - 2])).toContain('git clone')
+    const files: Record<string, string> = {}
+    const extract = tar.extract()
+    Readable.from(calls.find((c) => c.method === 'PUT')?.body).pipe(extract)
+    for await (const entry of extract) files[entry.header.name] = await text(entry)
+    expect(files).toMatchObject({
+      '.boxlite-agent/task': task.task,
+      '.boxlite-agent/cwd': '/workspace/Hello-World',
+      '.boxlite-agent/model-key': KEY,
+      '.boxlite-agent/model': input.model,
+    })
+    expect(JSON.stringify(files)).not.toContain('the-real-credential')
+    expect(await db.query('SELECT 1 FROM agent_terminal')).toEqual([])
+    expect((await new AgentIndex(db).list(org, 'ana')).items[0]).toMatchObject({
+      agent_id: 'terminal',
+      provider: 'claude',
+      account: 'bedrock',
+      repository: task.repository,
+    })
+  })
+
+  it('uses only the selected named keys and rejects an unauthorized selection before allocation', async () => {
+    const input = { ...task, credential_id: randomUUID(), fallback_ids: [randomUUID()] }
+    named.prepare.mockRejectedValueOnce(new Error('Revoked'))
+    await expect(service.start(ana, input)).rejects.toThrow('Revoked')
+    expect(calls).toHaveLength(0)
+    expect(await ended((await service.start(ana, input)).id)).toMatchObject({ phase: 'done' })
+    expect(named.issue).toHaveBeenCalledWith(ana, 'box-1', input)
+    expect(issueKey).not.toHaveBeenCalled()
+    expect(calls[2].body.toString()).toContain('bkn_box-key')
+    expect(calls[2].body.toString()).not.toContain('provider-secret')
+  })
+
+  it.each([
+    ['gemini', 'google'],
+    ['muse', 'muse-plan'],
+  ] as const)('prepares %s for an in-Box sign-in with the requested repository', async (agent, type) => {
+    await expect(service.open(ana, agent)).rejects.toMatchObject({ status: 503 })
+    types = [type]
+    const { id } = await service.open(ana, agent, task)
+    expect(await ended(id)).toMatchObject({ task: task.task, agent_id: 'terminal', phase: 'done' })
+    expect(scriptOf(calls[calls.length - 1])).toContain('git clone')
+    expect(calls[3].body.toString()).toContain(task.task)
+    expect(issueKey).not.toHaveBeenCalled()
+    await db.query('INSERT INTO organization_user VALUES ($1,$2)', [org, 'ben'])
+    await expect(service.open(ana, agent, task)).rejects.toMatchObject({ status: 409 })
   })
 
   it('does not start Codex on an account it cannot use', async () => {
@@ -483,9 +564,9 @@ describeIfDatabase('agent starts (real PostgreSQL)', () => {
 describe('which program a person can open', () => {
   const check = (agent: unknown) =>
     new ValidationPipe({ transform: true }).transform({ agent }, { type: 'body', metatype: OpenTerminalInput })
-  it('takes Claude Code and no other name', async () => {
-    await expect(check('claude')).resolves.toEqual({ agent: 'claude' })
-    for (const agent of ['codex', 'constructor', undefined])
+  it('takes only personal terminal programs', async () => {
+    for (const agent of ['claude', 'gemini', 'muse']) await expect(check(agent)).resolves.toEqual({ agent })
+    for (const agent of ['codex', 'pi', 'grok-build', 'constructor', undefined])
       await expect(check(agent)).rejects.toMatchObject({ status: 400 })
   })
 })
@@ -506,7 +587,10 @@ describe('what a start accepts', () => {
     { task: ' \n' },
     { task: undefined },
     { task: 'x'.repeat(20_001) },
-    { agent: 'claude' },
+    { agent: 'grok-build' },
+    { credential_id: 'unknown' },
+    { fallback_ids: ['invalid'] },
+    { fallback_ids: Array.from({ length: 5 }, () => randomUUID()) },
     { agent: 'constructor' },
     { account: 'copilot' },
     { model: 1 },

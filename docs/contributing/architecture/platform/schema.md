@@ -242,6 +242,10 @@ then point at an id that no longer resolves.
 | `organization_role_assignment_invitation`| `roleId`                     | `organization_role.id`         | foreign key | `NO ACTION` |
 | `agent_account`                          | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
 | `agent_account_attempt`                  | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
+| `agent_key`                              | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
+| `agent_key`                              | `org_id`, `user_id`          | `organization_user` (PK)       | foreign key | `CASCADE` |
+| `agent_key_grant`                        | `org_id`, `user_id`          | `organization_user` (PK)       | foreign key | `CASCADE` |
+| `agent_key_grant`                        | `box_id`                     | `box.id`                       | foreign key | `CASCADE` |
 | `agent_model_key`                        | `box_id`                     | `box.id`                       | foreign key | `CASCADE` |
 | `agent_model_key`                        | `account_id`                 | `agent_account.id`             | foreign key | `CASCADE` |
 | `agent_start`                            | `org_id`                     | `organization.id`              | foreign key | `CASCADE` |
@@ -658,6 +662,20 @@ state <> 'destroyed'`, created concurrently and unconditionally.
 **Other indexes:** `(state)` · `(desiredState)` · `(runnerId)` ·
 `(runnerId, state)` · `(organizationId)` · `(region)` ·
 `(cpu, mem, disk, gpu)` · `(authToken)` · `(image)`.
+
+### `agent_key` and `agent_key_grant`
+
+[`agent_key`](../../../../apps/api/src/migrations/pre-deploy/1798502400000-add-agent-keys-migration.ts)
+stores a named encrypted credential, provider model list and optional allowlist. Organization keys have
+a null `user_id`, while personal keys reference their owner's membership. Names and the single default
+are unique within each organization, owner and provider.
+
+`agent_key_grant` ties a Box to its launcher's membership, a hashed relay key, an agent, a model and approved key IDs.
+The zero-based position identifies the payer in that list.
+
+Switching or reconnecting advances the generation used to [serialize quota retries](../../../../apps/api/README.md#named-keys-and-recovery).
+Each quota refusal increments `quota_version` so a late success from an earlier request cannot clear the reset time.
+Deleting any selected key through the API revokes the whole grant.
 
 ### `agent_model_key`
 

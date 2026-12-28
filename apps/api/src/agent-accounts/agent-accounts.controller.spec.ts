@@ -13,11 +13,13 @@ import { TypedConfigService } from '../config/typed-config.service'
 import { OrganizationResourceActionGuard } from '../organization/guards/organization-resource-action.guard'
 import { AgentAccountCallbackController, AgentAccountsController } from './agent-accounts.controller'
 import { AgentAccountsService } from './agent-accounts.service'
+import { AgentKeysService } from './agent-keys.service'
 
 describe('agent account routes', () => {
   const before = process.env.AGENTS_CONSOLE_ENABLED
   const who = expect.objectContaining({ organizationId: 'org', userId: 'ana' })
   const accounts = {
+    shared: jest.fn().mockResolvedValue(true),
     list: jest.fn().mockResolvedValue([]),
     startSignIn: jest.fn().mockResolvedValue('https://auth.openai.com/x'),
     completeSignIn: jest.fn(),
@@ -41,6 +43,10 @@ describe('agent account routes', () => {
       controllers: [AgentAccountsController, AgentAccountCallbackController],
       providers: [
         { provide: AgentAccountsService, useValue: accounts },
+        {
+          provide: AgentKeysService,
+          useValue: { list: async () => ({ items: [{ label: 'Research' }], can_manage: false }) },
+        },
         { provide: AuditService, useValue: audit },
         { provide: APP_INTERCEPTOR, useClass: AuditInterceptor },
         { provide: TypedConfigService, useValue: { getOrThrow: () => 'https://console.example.com' } },
@@ -80,7 +86,10 @@ describe('agent account routes', () => {
   }
 
   it('acts for the signed-in person', async () => {
-    expect(await call('GET', '')).toEqual({ status: 200, body: { items: [] } })
+    expect(await call('GET', '')).toEqual({
+      status: 200,
+      body: { items: [{ label: 'Research' }], shared: true, can_manage: false },
+    })
     expect(await call('POST', '/chatgpt/connect', {})).toEqual({
       status: 200,
       body: { url: 'https://auth.openai.com/x' },
@@ -100,7 +109,7 @@ describe('agent account routes', () => {
 
   it('lets an API key see and test the accounts of its owner, but not change them', async () => {
     apiKey = { permissions: ['write:boxes'] }
-    expect(await call('GET', '')).toMatchObject({ status: 200 })
+    expect(await call('GET', '')).toEqual({ status: 200, body: { items: [] } })
     expect(await call('POST', '/openai/test')).toMatchObject({ status: 204 })
     for (const [method, path, body] of [
       ['POST', '/chatgpt/connect', {}],

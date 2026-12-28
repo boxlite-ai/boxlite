@@ -9,7 +9,7 @@ import { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { boxCommand, INSTALL_PROGRAM } from './terminal-programs'
+import { boxCommand, INSTALL_PROGRAM, programArgs } from './terminal-programs'
 
 // macOS has it only in newer versions. CI and the Box always do.
 const itWithTimeout = spawnSync('timeout', ['1', 'true']).status === 0 ? it : it.skip
@@ -32,17 +32,47 @@ describe('the script that installs a terminal agent', () => {
     writeFileSync(join(dir, 'bin', 'uname'), '#!/bin/sh\necho "$MACHINE"\n', { mode: 0o755 })
     if (spawnSync('sha256sum', ['/dev/null']).status !== 0)
       writeFileSync(join(dir, 'bin', 'sha256sum'), '#!/bin/sh\nexec shasum -a 256 "$@"\n', { mode: 0o755 })
+    if (spawnSync('sha512sum', ['/dev/null']).status !== 0)
+      writeFileSync(join(dir, 'bin', 'sha512sum'), '#!/bin/sh\nexec shasum -a 512 "$@"\n', { mode: 0o755 })
   })
   afterEach(() => rmSync(dir, { recursive: true, force: true }))
 
-  const install = (machine: string, x64: string, arm64: string) => {
+  const install = (machine: string, x64: string, arm64: string, file = 'package/program') => {
     const url = pathToFileURL(join(dir, 'build.tgz')).href
-    return spawnSync('sh', ['-ec', INSTALL_PROGRAM, 'sh', target, 'package/program', url, x64, url, arm64], {
+    return spawnSync('sh', ['-ec', INSTALL_PROGRAM, 'sh', target, file, url, x64, url, arm64], {
       env: { PATH: `${join(dir, 'bin')}:${process.env.PATH}`, MACHINE: machine },
       encoding: 'utf8',
     })
   }
   const wrong = '0'.repeat(64)
+
+  it.each(['muse', 'gemini', 'pi'] as const)('checks %s before installing the native distribution', (agent) => {
+    const [, file, x86, x86Sum, arm, armSum] = programArgs(agent)
+    const algorithm = agent === 'gemini' ? 'sha512' : 'sha256'
+    const archive = join(dir, 'build.tgz')
+    if (agent === 'muse') writeFileSync(archive, PROGRAM)
+    else {
+      const entry = agent === 'gemini' ? 'antigravity' : 'pi'
+      if (agent === 'pi') {
+        mkdirSync(join(dir, 'pi'))
+        writeFileSync(join(dir, 'pi', 'helper'), 'bundled')
+      }
+      writeFileSync(join(dir, agent === 'pi' ? 'pi/pi' : entry), PROGRAM, { mode: 0o755 })
+      expect(spawnSync('tar', ['-czf', archive, '-C', dir, entry]).status).toBe(0)
+    }
+    const sum = createHash(algorithm).update(readFileSync(archive)).digest('hex')
+    expect(x86).toMatch(/^https:\/\//)
+    expect(arm).not.toBe(x86)
+    for (const pin of [x86Sum, armSum]) expect(pin).toMatch(new RegExp(`^[a-f0-9]{${sum.length}}$`))
+    expect(install('aarch64', sum, wrong, file)).toMatchObject({ status: 1, stderr: 'wrong checksum\n' })
+    expect(existsSync(target)).toBe(false)
+    const outcome = install('aarch64', wrong, sum, file)
+    expect({ status: outcome.status, stderr: outcome.stderr }).toEqual({ status: 0, stderr: '' })
+    const binary = agent === 'pi' ? join(target, 'pi') : target
+    expect(readFileSync(binary, 'utf8')).toBe(PROGRAM)
+    expect(statSync(binary).mode & 0o777).toBe(0o755)
+    if (agent === 'pi') expect(readFileSync(join(target, 'helper'), 'utf8')).toBe('bundled')
+  })
 
   it.each([
     ['x86_64', right, wrong],

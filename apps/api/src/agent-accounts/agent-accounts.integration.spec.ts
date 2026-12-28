@@ -40,6 +40,7 @@ class FakeOpenAi {
   /** What `/models` answers to every credential, a renewed one too. */
   refusal?: 401 | 403
   hold?: Promise<void>
+  beforeExchange?: () => Promise<void>
 
   async start() {
     this.keys = await generateKeyPair('RS256')
@@ -77,6 +78,7 @@ class FakeOpenAi {
         if (this.onRefresh === 'hang up') return res.destroy()
         return answer(200, await this.tokens(form.get('client_id') ?? '', '', 'ana@openai'))
       }
+      await this.beforeExchange?.()
       const code = this.codes.get(form.get('code') ?? '')
       this.codes.delete(form.get('code') ?? '')
       const challenge = createHash('sha256')
@@ -194,7 +196,13 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
       audience: undefined,
       withoutIdToken: false,
     })
-    Object.assign(openai, { onRefresh: 'answer', onRevoke: 200, hold: undefined, refusal: undefined })
+    Object.assign(openai, {
+      onRefresh: 'answer',
+      onRevoke: 200,
+      hold: undefined,
+      refusal: undefined,
+      beforeExchange: undefined,
+    })
     openai.live.clear()
     openai.valid.clear()
     service = instance()
@@ -588,6 +596,51 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
       }
     })
 
+    it('offers only eligible formats, and verifies custom servers with the same public HTTPS guard as inference', async () => {
+      const address = 'https://models.example.com/v1'
+      const compatible = 'openai-compatible'
+      await connect(compatible, 'right', { address, format: 'responses', models: 'a' })
+      expect(asked[0]).toEqual({ url: address + '/responses', guarded: true })
+      expect((await account(compatible))?.models).toEqual({})
+      service = instance({
+        'agentAccounts.types': types as never,
+        'agentAccounts.pairs': [
+          'codex:openai-compatible',
+          'opencode:openai-compatible',
+          'pi:openai-compatible',
+          'claude:ollama',
+          'codex:ollama',
+        ] as never,
+      })
+      expect((await account(compatible))?.models).toEqual({
+        codex: ['a'],
+        pi: ['a'],
+        opencode: ['openai-compatible/a'],
+      })
+      await connect(compatible, 'right', { address, models: 'b' })
+      expect((await account(compatible))?.models).toEqual({ opencode: ['openai-compatible/b'] })
+      await connect('ollama', 'right', { address, models: 'local' })
+      expect(asked.at(-1)).toEqual({ url: address + '/chat/completions', guarded: true })
+      expect((await account('ollama'))?.models).toEqual({ claude: ['local'], codex: ['local'] })
+      await expect(connect('ollama', 'right', { address: 'http://localhost:11434/v1' })).rejects.toMatchObject({
+        status: 400,
+      })
+      await expect(connect(compatible, 'right', { address, format: 'messages' })).rejects.toMatchObject({ status: 400 })
+    })
+
+    it('offers personal Go keys in teams and explains the sign-in boundary', async () => {
+      service = instance({ 'agentAccounts.types': ['opencode-go', 'claude', 'google', 'muse-plan'] as never })
+      await db.query(`INSERT INTO organization_user VALUES ($1,'ben')`, [org])
+      await connect('opencode-go')
+      const listed = await service.list(ana)
+      for (const type of ['chatgpt', 'claude', 'google', 'muse-plan'])
+        expect(listed.find((a) => a.provider === type)).toMatchObject({
+          status: 'unavailable',
+          message: expect.stringMatching(/only member/),
+        })
+      expect(listed.find((a) => a.provider === 'opencode-go')).toMatchObject({ status: 'connected' })
+    })
+
     it('asks for the names of the models when a server does not list them', async () => {
       answer = (url) => (url.endsWith('/models') ? { status: 404 } : undefined)
       await expect(connect('openai-compatible')).rejects.toMatchObject({
@@ -719,6 +772,17 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
       expect(await chatgpt()).toEqual({ provider: 'chatgpt', status: 'unavailable', message, models: {} })
     })
 
+    it('denies spend when the join commits during the sign-in exchange', async () => {
+      openai.beforeExchange = async () => {
+        await join()
+      }
+      await signIn()
+      await expect(service.credential(ana, 'chatgpt')).rejects.toThrow(message)
+      expect((await chatgpt())?.status).toBe('unavailable')
+      await leave()
+      expect((await chatgpt())?.status).toBe('connected')
+    })
+
     it('stops a connected plan at once, and gives it back when the others are gone', async () => {
       await signIn()
       await service.test(ana, 'chatgpt')
@@ -751,6 +815,25 @@ describeIfDatabase('agent accounts (real PostgreSQL, an OpenAI on localhost)', (
     const next = randomBytes(32).toString('base64')
     const using = (...keys: string[]) => instance({ 'agentAccounts.encryptionKeys': keys.join(',') })
     const stored = () => db.query('SELECT provider, credential FROM agent_account ORDER BY provider')
+
+    it('reads pre-upgrade rows, upgrades during rotation, and rejects swapped IDs while retaining the rollback format', async () => {
+      const binding = JSON.stringify([org, 'ana', 'openai'])
+      const old = new SealingKeys(key, 'KEYS').seal(JSON.stringify({ key: 'sk-before' }), binding)
+      const [{ id }] = await db.query(
+        `INSERT INTO agent_account(org_id,user_id,provider,credential,status) VALUES ($1,'ana','openai',$2,'connected') RETURNING id`,
+        [org, old],
+      )
+      expect((await service.credential(ana, 'openai')).token).toBe('sk-before')
+      await using(next, key).reseal()
+      const readAsPreviousRelease = async () =>
+        JSON.parse(new SealingKeys(next, 'KEYS').unseal((await stored())[0].credential, binding))
+      expect(await readAsPreviousRelease()).toMatchObject({ key: 'sk-before', accountId: id, scope: 'personal' })
+      openai.valid.add('sk-after')
+      await using(next).connectKey(ana, 'openai', 'sk-after')
+      expect(await readAsPreviousRelease()).toMatchObject({ key: 'sk-after', accountId: id })
+      await db.query('UPDATE agent_account SET id=gen_random_uuid()')
+      await expect(using(next).credential(ana, 'openai')).rejects.toBeInstanceOf(AccountNotConnected)
+    })
 
     it('keeps every account while the key changes, and then needs the old key no more', async () => {
       await signIn()
@@ -912,11 +995,12 @@ describe('which accounts are offered', () => {
       google: 'unavailable',
       'muse-plan': 'unavailable',
       copilot: 'unavailable',
+      'grok-build': 'unavailable',
     })
   })
 
-  it('lets a person sign in to Claude inside the Box once the operator allows it', async () => {
-    expect((await offered({ types: ['claude'] } as never)).claude).toBe('in_box')
+  it.each(['claude', 'google', 'muse-plan'])('offers %s in the Box once the operator allows it', async (type) => {
+    expect((await offered({ types: [type] } as never))[type]).toBe('in_box')
   })
 
   it('sends a ChatGPT token to OpenAI only, and a key to the server the operator chose', () => {

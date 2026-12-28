@@ -1,0 +1,489 @@
+// Copyright 2026 BoxLite AI
+// SPDX-License-Identifier: AGPL-3.0
+
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common'
+import { Cron, CronExpression } from '@nestjs/schedule'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { DataSource, type EntityManager } from 'typeorm'
+import type { OrganizationAuthContext } from '../common/interfaces/auth-context.interface'
+import { SealingKeys } from '../common/utils/sealed'
+import { TypedConfigService } from '../config/typed-config.service'
+import {
+  AccountNotConnected,
+  type AgentAccount,
+  type Credential,
+  type KeyAccount,
+  type Person,
+  type Provider,
+} from './agent-accounts.service'
+import { checkedFields, keyModels } from './key-provider.client'
+import {
+  agentModels,
+  type Fields,
+  isKeyProvider,
+  type KeyCredential,
+  keyProvider,
+  openCodeProvider,
+  wireFormat,
+} from './key-providers'
+import { CredentialRefused, OPENAI_API, OpenAiClient } from './openai.client'
+
+type Scope = 'organization' | 'personal'
+type Usage = { limit?: number; remaining?: number; reset_at?: string }
+type Status = 'active' | 'quota' | 'expired'
+type KeyInput = {
+  id?: string
+  provider: string
+  scope: Scope
+  label: string
+  key: string
+  fields?: Fields
+  allowed_models?: string[]
+  is_default?: boolean
+}
+type Selection = {
+  agent: string
+  account: Provider
+  model: string
+  credential_id: string
+  fallback_ids?: string[] | null
+}
+type Identity = { id: string; org_id: string; user_id: string | null; provider: KeyAccount }
+type IdentityWithSecret = Identity & { credential: string }
+type Row = IdentityWithSecret & {
+  label: string
+  connected_at: Date
+  expired: boolean
+  models: string[]
+  allowed_models: string[] | null
+  is_default: boolean
+  usage?: Usage
+}
+export type NamedGrant = Person & {
+  boxId: string
+  provider: KeyAccount
+  credential: Credential
+  agent: string
+  model: string
+  id: string
+  hash: string
+  index: number
+  generation: number
+  quotaVersion: number
+}
+const binding = (row: Identity) => JSON.stringify(['agent_key', row.org_id, row.user_id, row.provider, row.id])
+const scope = (row: Identity): Scope => (row.user_id === null ? 'organization' : 'personal')
+const sharedPlan = (row: Identity) => row.provider === 'opencode-go' && row.user_id === null
+const rawModel = (agent: string, model: string) => (agent === 'opencode' ? model.slice(model.indexOf('/') + 1) : model)
+
+/** The picker and launcher must agree even when only one Foundry deployment has a different format. */
+function route(agent: string, provider: KeyAccount, model: string, fields: Fields = {}) {
+  const format = wireFormat(agent, provider, rawModel(agent, model), fields)
+  return JSON.stringify([agent, provider, model, fields.address, fields.resource, fields.region, format])
+}
+
+// The Box has no Dashboard session. Authorize its launcher against the current membership on every request.
+const maySpend = `NOT (o.suspended AND (o."suspendedUntil" IS NULL OR o."suspendedUntil" > now()))
+  AND (u.role = 'owner' OR EXISTS (
+    SELECT 1 FROM organization_role_assignment a JOIN organization_role r ON r.id = a."roleId"
+    WHERE a."organizationId" = u."organizationId" AND a."userId" = u."userId" AND 'write:boxes' = ANY(r.permissions)))`
+
+@Injectable()
+export class AgentKeysService {
+  private readonly logger = new Logger(AgentKeysService.name)
+  constructor(
+    private readonly db: DataSource,
+    private readonly config: TypedConfigService,
+    private readonly openai: OpenAiClient,
+  ) {}
+
+  async list(who: OrganizationAuthContext) {
+    const keys: Row[] = await this.db.query(
+      `SELECT k.*, (SELECT usage FROM agent_key_grant g WHERE g.org_id = k.org_id AND g.user_id = $2
+        AND g.key_ids[g.position+1] = k.id AND g.usage IS NOT NULL ORDER BY g.reported_at DESC LIMIT 1) AS usage
+       FROM agent_key k WHERE org_id = $1 AND (user_id = $2 OR user_id IS NULL)
+       ORDER BY user_id NULLS LAST, is_default DESC, label`,
+      [who.organizationId, who.userId],
+    )
+    const groups = new Map<string, { id: string; alternatives: Record<string, string[]> }[]>()
+    const items = keys
+      .filter((row) => !sharedPlan(row))
+      .map((row) => {
+        const value = this.open(row)
+        const status: AgentAccount['status'] = !this.enabled(row.provider)
+          ? 'unavailable'
+          : row.expired || !value
+            ? 'expired'
+            : 'connected'
+        const models = status === 'connected' && value ? this.models(row, value.fields) : {}
+        const alternatives: Record<string, string[]> = {}
+        if (value && status === 'connected' && row.provider !== 'opencode-go') {
+          for (const [agent, names] of Object.entries(models)) {
+            for (const model of new Set(names)) {
+              const group = route(agent, row.provider, model, value.fields)
+              const peers = groups.get(group) ?? []
+              const choice = `${agent}/${model}`
+              if (peers.length) alternatives[choice] = peers.map((peer) => peer.id)
+              for (const peer of peers) {
+                peer.alternatives[choice] ??= []
+                peer.alternatives[choice].push(row.id)
+              }
+              peers.push({ id: row.id, alternatives })
+              groups.set(group, peers)
+            }
+          }
+        }
+        return {
+          id: row.id,
+          provider: row.provider,
+          label: row.label,
+          scope: scope(row),
+          is_default: row.is_default,
+          status,
+          connected_at: row.connected_at.toISOString(),
+          ...(row.allowed_models && { allowed_models: row.allowed_models }),
+          ...(row.usage && { usage: row.usage }),
+          models,
+          fallback_ids_by_model: alternatives,
+        }
+      })
+    return { items, can_manage: !who.apiKey && who.organizationUser?.role === 'owner' }
+  }
+
+  /** Check ownership before a provider call and again under lock before saving its result. */
+  async create(who: OrganizationAuthContext, input: KeyInput) {
+    const { provider, label, allowed_models: allowed } = input
+    if (provider !== 'openai' && !isKeyProvider(provider)) throw new BadRequestException('Choose an API key provider.')
+    if (provider === 'opencode-go' && input.scope === 'organization')
+      throw new BadRequestException('OpenCode Go requires a personal key.')
+    if (!this.enabled(provider)) throw new ConflictException('This provider is unavailable.')
+    const org = who.organizationId
+    const owner = input.scope === 'organization' ? null : who.userId
+    await this.manage(who, owner)
+    // PostgreSQL returns lower-case UUIDs when we open the sealed value.
+    const identity: Identity = {
+      id: input.id?.toLowerCase() ?? randomUUID(),
+      org_id: org.toLowerCase(),
+      user_id: owner,
+      provider,
+    }
+    const descriptor = keyProvider(provider)
+    if (!descriptor && Object.keys(input.fields ?? {}).length)
+      throw new BadRequestException('OpenAI does not take additional fields.')
+    const fields = descriptor && checkedFields(descriptor, input.fields)
+    const value = { key: input.key, fields }
+    const previous = input.id && (await this.find(who, input.id))
+    if (previous) {
+      const old = this.open(previous)
+      if (
+        owner !== previous.user_id ||
+        previous.provider !== provider ||
+        previous.label !== label ||
+        !old ||
+        JSON.stringify(old.fields) !== JSON.stringify(fields) ||
+        JSON.stringify(previous.allowed_models) !== JSON.stringify(allowed ?? null)
+      )
+        throw new ConflictException('To change the endpoint, name or model policy, remove this key first.')
+    }
+    const models = await this.catalog(provider, value)
+    if (allowed && (!allowed.length || allowed.some((model) => !models.includes(model))))
+      throw new BadRequestException('Choose models offered by this key.')
+    const sealed = this.keys().seal(JSON.stringify(value), binding(identity))
+    await this.db.transaction(async (tx) => {
+      await this.manage(who, owner, tx)
+      if (input.is_default)
+        await tx.query(
+          'UPDATE agent_key SET is_default=false WHERE org_id=$1 AND user_id IS NOT DISTINCT FROM $2 AND provider=$3 AND is_default',
+          [org, owner, provider],
+        )
+      if (previous) {
+        const [updated] = await tx.query(
+          `UPDATE agent_key SET credential=$2, models=$3, expired=false, connected_at=now(),
+          is_default=COALESCE($4,is_default) WHERE id=$1 AND credential=$5 RETURNING id`,
+          [previous.id, sealed, models, input.is_default, previous.credential],
+        )
+        if (!updated.length) throw new ConflictException('This key changed. Connect it again.')
+        await this.reconnected(tx, previous.id)
+      } else {
+        const added = await tx.query(
+          `INSERT INTO agent_key (id,org_id,user_id,provider,label,credential,models,allowed_models,is_default)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING RETURNING id`,
+          [identity.id, org, owner, provider, label, sealed, models, allowed, input.is_default ?? false],
+        )
+        if (!added.length) throw new ConflictException('A key already uses this name or default. Check your keys.')
+      }
+    })
+    return { id: identity.id }
+  }
+
+  async test(who: OrganizationAuthContext, id: string) {
+    const row = await this.find(who, id)
+    if (sharedPlan(row)) throw new AccountNotConnected()
+    await this.manage(who, row.user_id)
+    const value = this.open(row)
+    if (!value || !this.enabled(row.provider)) throw new AccountNotConnected()
+    const models = await this.catalog(row.provider, value, row)
+    await this.db.transaction(async (tx) => {
+      await this.manage(who, row.user_id, tx)
+      const [updated] = await tx.query(
+        'UPDATE agent_key SET expired=false, models=$3 WHERE id=$1 AND credential=$2 RETURNING id',
+        [id, row.credential, models],
+      )
+      if (!updated.length) throw new ConflictException('This key changed. Test it again.')
+      await this.reconnected(tx, id)
+    })
+  }
+
+  async remove(who: OrganizationAuthContext, id: string) {
+    await this.db.transaction(async (tx) => {
+      const row = await this.find(who, id, tx)
+      await this.manage(who, row.user_id, tx)
+      // Revoking any approved step ends the entire grant. Never silently pick a different payer.
+      await tx.query('DELETE FROM agent_key_grant WHERE org_id=$1 AND $2=ANY(key_ids)', [who.organizationId, id])
+      await tx.query('DELETE FROM agent_key WHERE id=$1', [id])
+    })
+  }
+
+  async get(who: Person & Pick<OrganizationAuthContext, 'apiKey'>, boxId: string) {
+    if (who.apiKey) throw new ForbiddenException('Sign in to the Dashboard to see the paying account.')
+    const [row] = await this.db.query(
+      `SELECT k.*, g.position, g.status, g.usage FROM agent_key_grant g JOIN agent_key k ON k.id=g.key_ids[g.position+1]
+       WHERE g.org_id=$1 AND g.user_id=$2 AND g.box_id=$3`,
+      [who.organizationId, who.userId, boxId],
+    )
+    if (!row || sharedPlan(row)) return null
+    return {
+      label: row.label,
+      scope: scope(row),
+      switched: row.position > 0,
+      status: !this.enabled(row.provider) ? 'revoked' : row.expired ? 'expired' : row.status,
+      ...(row.usage && { usage: row.usage, reset_at: row.usage.reset_at }),
+    }
+  }
+
+  async prepare(who: Person, input: Selection): Promise<Credential> {
+    return (await this.select(who, input)).credential
+  }
+
+  async issue(who: Person, boxId: string, input: Selection): Promise<string> {
+    const key = `bkn_${randomBytes(32).toString('base64url')}`
+    const hash = createHash('sha256').update(key).digest('hex')
+    await this.db.transaction(async (tx) => {
+      const { ids, model } = await this.select(who, input, tx)
+      const rows = await tx.query(
+        `INSERT INTO agent_key_grant (box_id,org_id,user_id,key_hash,agent,model,key_ids)
+         SELECT id,$2,$3,$4,$5,$6,$7 FROM box WHERE id=$1 AND "organizationId"=$2 AND state='started'
+           AND "desiredState" <> 'destroyed' FOR SHARE RETURNING box_id`,
+        [boxId, who.organizationId, who.userId, hash, input.agent, model, ids],
+      )
+      if (!rows.length) throw new ConflictException('The Box is unavailable.')
+    })
+    return key
+  }
+
+  async resolve(hash: string): Promise<NamedGrant | undefined> {
+    return this.lookup(hash, 0)
+  }
+
+  private async lookup(hash: string, offset: 0 | 1): Promise<NamedGrant | undefined> {
+    const [row] = await this.db.query(
+      `SELECT k.*,g.box_id,g.user_id AS actor,g.agent,g.model,g.position,g.generation,g.quota_version FROM agent_key_grant g
+       JOIN agent_key k ON k.id=g.key_ids[g.position+1+$2] AND k.org_id=g.org_id AND (k.user_id=g.user_id OR k.user_id IS NULL)
+       JOIN organization_user u ON u."organizationId"=g.org_id AND u."userId"=g.user_id
+       JOIN organization o ON o.id=g.org_id
+       JOIN box b ON b.id=g.box_id AND b."organizationId"=g.org_id AND b.state='started' AND b."desiredState"<>'destroyed'
+       WHERE g.key_hash=$1 AND g.status<>'expired' AND NOT k.expired AND ${maySpend}`,
+      [hash, offset],
+    )
+    if (!row || sharedPlan(row) || !this.enabled(row.provider)) return
+    const value = this.open(row)
+    const model = row.agent === 'opencode' ? `${openCodeProvider(row.provider)}/${row.model}` : row.model
+    if (!value || !this.models(row, value.fields)[row.agent]?.includes(model)) return
+    return {
+      boxId: row.box_id,
+      organizationId: row.org_id,
+      userId: row.actor,
+      provider: row.provider,
+      credential: this.credential(row.provider, value),
+      agent: row.agent,
+      model: row.model,
+      id: row.id,
+      hash,
+      index: row.position,
+      generation: row.generation,
+      quotaVersion: row.quota_version,
+    }
+  }
+
+  async report(grant: NamedGrant, status: Status, usage?: Usage): Promise<void> {
+    // Only a request dispatched after the last refusal can clear it. An earlier success
+    // arriving late must preserve both the pending switch and the reported reset time.
+    await this.db.query(
+      `UPDATE agent_key_grant SET status=$4, usage=$5, reported_at=now(),
+         quota_version=quota_version + CASE WHEN $4='quota' THEN 1 ELSE 0 END
+       WHERE key_hash=$1 AND generation=$2 AND key_ids[position+1]=$3 AND status<>'expired'
+         AND ($4<>'active' OR quota_version=$6)`,
+      [grant.hash, grant.generation, grant.id, status, usage, grant.quotaVersion],
+    )
+  }
+
+  /** Only the credential generation that saw a quota refusal can switch the payer. */
+  async advance(grant: NamedGrant): Promise<NamedGrant | undefined> {
+    const [active, candidate] = await Promise.all([this.resolve(grant.hash), this.lookup(grant.hash, 1)])
+    if (active?.generation === grant.generation && candidate?.generation === grant.generation) {
+      await this.db.query(
+        `UPDATE agent_key_grant SET position=position+1,generation=generation+1,status='active',usage=NULL,reported_at=NULL
+         WHERE key_hash=$1 AND generation=$2 AND key_ids[position+1]=$3 AND key_ids[position+2]=$4 AND status='quota'
+           AND (SELECT count(*) FROM agent_key WHERE id IN ($3,$4) AND NOT expired)=2`,
+        [grant.hash, grant.generation, grant.id, candidate.id],
+      )
+    }
+    // The winner and a concurrent loser must both re-authorize, and neither may skip a payer.
+    const next = await this.resolve(grant.hash)
+    return next?.generation === grant.generation + 1 && next.index === grant.index + 1 ? next : undefined
+  }
+
+  @Cron(CronExpression.EVERY_HOUR, { name: 'agent-keys-reseal', waitForCompletion: true })
+  async reseal() {
+    if (!this.config.get('agentAccounts.encryptionKeys')) return
+    const keys = this.keys()
+    const rows: IdentityWithSecret[] = await this.db.query(
+      'SELECT id,org_id,user_id,provider,credential FROM agent_key WHERE NOT starts_with(credential,$1)',
+      [keys.prefix],
+    )
+    let rotated = 0
+    let unreadable = 0
+    for (const row of rows) {
+      const value = this.open(row)
+      if (!value) {
+        unreadable++
+        continue
+      }
+      const [, count] = await this.db.query('UPDATE agent_key SET credential=$3 WHERE id=$1 AND credential=$2', [
+        row.id,
+        row.credential,
+        keys.seal(JSON.stringify(value), binding(row)),
+      ])
+      rotated += count
+    }
+    if (rows.length)
+      this.logger.log(`Sealed ${rotated} named agent keys with the first key. Unreadable keys: ${unreadable}.`)
+  }
+
+  private async select(who: Person, input: Selection, tx?: EntityManager) {
+    const { agent, account, credential_id } = input
+    const ids = [credential_id, ...(input.fallback_ids ?? [])]
+    if (
+      !this.enabled(account) ||
+      account === 'chatgpt' ||
+      ids.length > 5 ||
+      new Set(ids).size !== ids.length ||
+      (account === 'opencode-go' && ids.length > 1)
+    )
+      throw new ConflictException('Choose compatible API keys without duplicates.')
+    const rows: Row[] = await (tx ?? this.db).query(
+      `SELECT k.* FROM agent_key k JOIN organization o ON o.id=k.org_id
+       JOIN organization_user u ON u."organizationId"=k.org_id AND u."userId"=$2
+       WHERE k.org_id=$1 AND (k.user_id=$2 OR k.user_id IS NULL) AND k.id=ANY($3::uuid[])
+       AND k.provider=$4 AND NOT k.expired AND ${maySpend}
+       ORDER BY array_position($3::uuid[],k.id) FOR SHARE OF k,u`,
+      [who.organizationId, who.userId, ids, account],
+    )
+    if (rows.length !== ids.length || rows.some(sharedPlan)) throw new AccountNotConnected()
+    const model = rawModel(agent, input.model)
+    const values = rows.map((row) => {
+      const value = this.open(row)
+      if (!value || !this.models(row, value.fields)[agent]?.includes(input.model))
+        throw new ConflictException('This agent or model is unavailable for a selected key.')
+      return value
+    })
+    const target = route(agent, account, input.model, values[0].fields)
+    if (values.some(({ fields }) => route(agent, account, input.model, fields) !== target))
+      throw new ConflictException('Fallback keys must use the same endpoint and request format.')
+    return { ids, model, credential: this.credential(account, values[0]) }
+  }
+
+  private async find(who: Person, id: string, tx?: EntityManager): Promise<Row> {
+    const [row] = await (tx ?? this.db).query(
+      'SELECT * FROM agent_key WHERE org_id=$1 AND id=$2 AND (user_id=$3 OR user_id IS NULL) FOR UPDATE',
+      [who.organizationId, id, who.userId],
+    )
+    if (!row) throw new NotFoundException('No such key.')
+    return row
+  }
+
+  private async manage(who: OrganizationAuthContext, owner: string | null, tx?: EntityManager) {
+    if (who.apiKey) throw new ForbiddenException('Sign in to the Dashboard to manage keys.')
+    const [member] = await (tx ?? this.db).query(
+      `SELECT u.role FROM organization_user u JOIN organization o ON o.id=u."organizationId"
+       WHERE u."organizationId"=$1 AND u."userId"=$2 AND ${maySpend} FOR SHARE OF u`,
+      [who.organizationId, who.userId],
+    )
+    if (!member || (owner === null && member.role !== 'owner'))
+      throw new ForbiddenException('Only the organization owner can manage shared keys.')
+  }
+
+  private async reconnected(tx: EntityManager, id: string) {
+    await tx.query(
+      `UPDATE agent_key_grant SET generation=generation+1,status='active',usage=NULL,reported_at=NULL WHERE key_ids[position+1]=$1`,
+      [id],
+    )
+  }
+
+  private enabled(provider: string) {
+    return (
+      !!this.config.get('agentAccounts.encryptionKeys') &&
+      (provider === 'openai' ||
+        (isKeyProvider(provider) && !!this.config.get('agentAccounts.types')?.includes(provider)))
+    )
+  }
+
+  private models(row: Row, fields?: Fields) {
+    const offered = row.allowed_models ? row.allowed_models.filter((model) => row.models.includes(model)) : row.models
+    return agentModels(row.provider, offered, fields, this.config.get('agentAccounts.pairs'))
+  }
+
+  private credential(provider: KeyAccount, value: KeyCredential): Credential {
+    return {
+      api: provider === 'openai' ? (this.config.get('agentAccounts.openaiApiUrl') ?? OPENAI_API) : '',
+      token: value.key,
+      fields: value.fields,
+    }
+  }
+
+  private async catalog(provider: KeyAccount, value: KeyCredential, existing?: Row) {
+    const type = keyProvider(provider)
+    try {
+      return type
+        ? await keyModels(type, value)
+        : await this.openai.models(this.credential(provider, value).api, value.key)
+    } catch (error) {
+      if (!(error instanceof CredentialRefused)) throw error
+      if (existing)
+        await this.db.query('UPDATE agent_key SET expired=true WHERE id=$1 AND credential=$2', [
+          existing.id,
+          existing.credential,
+        ])
+      throw new BadRequestException('The provider refused this key.')
+    }
+  }
+
+  private keys() {
+    return new SealingKeys(this.config.get('agentAccounts.encryptionKeys'), 'AGENT_ACCOUNT_ENCRYPTION_KEYS')
+  }
+
+  private open(row: IdentityWithSecret): KeyCredential | undefined {
+    try {
+      return JSON.parse(this.keys().unseal(row.credential, binding(row)))
+    } catch {
+      return undefined
+    }
+  }
+}
