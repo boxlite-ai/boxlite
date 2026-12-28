@@ -204,16 +204,36 @@ to the ELF guest kernel in `VMM_KERNEL`, and the Redis endpoint in
 QCOW2 overlay and the native shim opens it through the VMM block backend.
 Runner accounts for the reserved disk size, including while stopped.
 
-To run the same mock API against a real shim, use a Linux x86_64 test
-host with `/dev/kvm`, the runtime paths above, access to `alpine:latest`
-and a writable cgroup v2 hierarchy. Set `RUNNER_CGROUP_PARENT` to the
-absolute BoxLite cgroup parent used by Runtime. The test uses a temporary
-home and checks the QCOW2 v3 header after Stop and directory removal after
-Destroy. The API and Redis remain local test doubles.
+#### Runner on Linux KVM
+
+Use a Linux x86_64 host with read/write access to `/dev/kvm`, a working
+jailer, host `e2fsprogs`, access to `alpine:latest` and writable cgroup v2.
+Build [the native runtime](../ci/README.md#native-verification-without-a-private-publisher)
+in a fresh checkout. Set `RUNNER_CGROUP_PARENT` to the absolute directory
+Runtime uses for Box cgroups. For a non-root systemd user with delegation:
 
 ```sh
-make cp-test CRATE=cp-runner CP_TEST_ARGS='--lib next::tests::api::api_mock_tcp_native_shim_qcow2 -- --ignored --exact'
+make cp-native-runtime
+export RUNNER_CGROUP_PARENT="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/boxlite"
+make cp-runner-kvm
 ```
+
+For root, use `/sys/fs/cgroup/boxlite`. To reuse a prepared runtime, set
+`BOXLITE_RUNTIME_DIR` and `VMM_KERNEL` to matching artifacts. The test
+stages the shim, guest and guest tools alongside host `mke2fs` and `debugfs`
+in a temporary directory. Installing the host tools on `PATH` alone does
+not put them in Runtime's binary search path. Check this separately when
+preparing a Runner image.
+
+The mock API sends Create, Stop, Start and Destroy over TCP. Runner uses
+the real SQLite journal, LocalRuntime and native shim. The first guest saves
+its Linux boot ID to disk. Stop retains a QCOW2 v3 disk. After Start the same
+Box must read the saved ID and report a different current boot ID. Destroy
+removes the instance directory and returns allocation to zero. All four
+capacity changes and operation results must be confirmed. Redis stays
+simulated. The dedicated command fails if the host test is skipped or missing.
+
+#### Launcher configuration
 
 The launcher must verify the data volume is mounted and writable before
 starting Runner. Pass a private JSON file matching `Config` in `src/main.rs`:

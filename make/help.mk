@@ -15,6 +15,7 @@ help:
 	@echo "    make clean:dist     - Clean only SDK distribution artifacts"
 	@echo ""
 	@echo "  New control plane:"
+	@echo "    make cp-runner-kvm          - Verify Runner boot, disk persistence and cleanup on Linux KVM"
 	@echo "    make cp-scaler-ha-test      - Lease and PostgreSQL handoff with fake Compute"
 	@echo "    make cp-scaler-policy-test  - Scaling decisions and isolated Envoy integration"
 	@echo "    make cp-ultra-test          - Local ultra release, policy and mock service checks"

@@ -1,0 +1,48 @@
+"""Stage the native Runner runtime and require a real guest lifecycle on KVM."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[3]
+TEST = "next::tests::api::api_mock_tcp_native_shim_qcow2"
+
+
+def stage_runtime(dest):
+    source = Path(os.environ.get("BOXLITE_RUNTIME_DIR", ROOT / "target/cp-native-runtime"))
+    for name in ("boxlite-shim", "boxlite-guest", "guest-mke2fs", "guest-resize2fs",
+                 "mke2fs", "debugfs"):
+        binary = source / name
+        # Native releases carry the guest tools. Host disk preparation also
+        # needs e2fsprogs in the Runtime search path, even on a fresh host.
+        if name in ("mke2fs", "debugfs") and not binary.exists():
+            binary = Path(shutil.which(name) or f"/usr/sbin/{name}")
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            sys.exit(f"Missing executable for Runner KVM: {binary}")
+        (dest / name).symlink_to(binary.resolve())
+
+
+def main():
+    if os.environ.get("BOXLITE_DEPS_STUB"):
+        sys.exit("Unset BOXLITE_DEPS_STUB for Runner KVM")
+    groups = Path(os.environ.get("RUNNER_CGROUP_PARENT", ""))
+    parent = groups if groups.exists() else groups.parent
+    if not groups.is_absolute() or not (parent / "cgroup.controllers").is_file() or not os.access(parent, os.W_OK):
+        sys.exit("Set RUNNER_CGROUP_PARENT to Runtime's absolute BoxLite cgroup v2 directory")
+    with tempfile.TemporaryDirectory() as runtime:
+        stage_runtime(Path(runtime))
+        args = f"--lib {TEST} -- --ignored --exact --nocapture --format pretty"
+        result = subprocess.run(
+            ["make", "cp-test", "CRATE=cp-runner", f"CP_TEST_ARGS={args}",
+             f"BOXLITE_RUNTIME_DIR={runtime}"], cwd=ROOT,
+            stdout=subprocess.PIPE, text=True,
+        )
+        print(result.stdout, end="")
+        if result.returncode or "test result: ok. 1 passed; 0 failed; 0 ignored;" not in result.stdout:
+            sys.exit(f"Runner KVM requires one passing test: {TEST}")
+
+
+if __name__ == "__main__":
+    main()

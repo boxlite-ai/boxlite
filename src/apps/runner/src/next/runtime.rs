@@ -207,7 +207,7 @@ impl LocalRuntime {
             .map_err(|_| RuntimeError::Unknown)
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(super) fn test_engine(&self) -> &BoxliteRuntime {
         &self.engine
     }

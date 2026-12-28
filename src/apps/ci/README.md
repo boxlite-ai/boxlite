@@ -228,3 +228,7 @@ and starts a Box, executes `pwd` under `/tmp`, verifies its output and
 stops the Box. Inspect `target/vmm-matrix/` for the selected test and
 runtime artifacts. This checks the real Runtime separately from simulated
 Runner protocol tests.
+
+Use [Runner on Linux KVM](../runner/README.md#runner-on-linux-kvm) to
+exercise dispatch through the native shim. `make cp-runner-kvm` checks
+guest command execution and disk persistence across Stop and Start.
