@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: AGPL-3.0
  */
 
-import { ResourceLoadingState } from '@/components/ResourceLayout'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { ArrowUpRight, Plus, Trash2 } from '@/components/ui/icon'
 import { actorName, appStatusOf, capitalize, relTime, VISIBILITY_LABEL } from '@/lib/apps/format'
@@ -23,22 +22,12 @@ const GRID = 'grid grid-cols-1 gap-4 lg:grid-cols-2 2xl:grid-cols-3'
 
 export function AppCards({
   apps,
-  filter,
-  loading,
-  error,
-  onRetry,
   onRowClick,
   onDelete,
   onCreate,
   cannotCreate,
 }: {
   apps: AppSummary[]
-  /** Set when the list is filtered: an empty result then means "no match", not "no apps". */
-  filter?: string
-  loading: boolean
-  /** The control plane's message when the list could not be read. */
-  error: string | null
-  onRetry: () => void
   onRowClick: (app: AppSummary) => void
   onDelete?: (app: AppSummary) => void
   onCreate?: () => void
@@ -47,25 +36,7 @@ export function AppCards({
   const openApp = useOpenApp()
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {loading ? (
-        <ResourceLoadingState title="Loading apps…" />
-      ) : error && apps.length === 0 ? (
-        <div className="flex flex-col items-center justify-center gap-3 px-6 py-20 text-center font-sans">
-          <div className="text-body font-semibold text-foreground">The apps could not be loaded</div>
-          <div className="max-w-md text-meta text-muted-foreground">{error}</div>
-          <button
-            type="button"
-            onClick={onRetry}
-            className="mt-2 rounded-control border border-border px-[13px] py-[6px] text-meta transition-colors hover:border-brand"
-          >
-            Retry
-          </button>
-        </div>
-      ) : apps.length === 0 && filter ? (
-        <div className="px-6 py-14 text-center font-sans text-meta text-muted-foreground">
-          No app matches &ldquo;{filter}&rdquo;.
-        </div>
-      ) : apps.length === 0 ? (
+      {apps.length === 0 ? (
         <section className="flex flex-1 flex-col items-center justify-center gap-4 px-6 py-6 text-center">
           <AppHostingIllustration className="max-h-52 max-w-md" />
           <div className="space-y-3">
@@ -182,7 +153,7 @@ export function AppCards({
           })}
         </div>
       )}
-      {!loading && apps.length > 0 && (
+      {apps.length > 0 && (
         <div className="resource-footer mt-auto">
           Showing {apps.length} {apps.length === 1 ? 'app' : 'apps'}
         </div>
