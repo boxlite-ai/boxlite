@@ -1,0 +1,38 @@
+namespace examples.rest_copy_files
+
+pub fn main() -> u8 fails { boxlite.Error, std.sys.IoError, std.Malformed } {
+    provide { boxlite.Native, std.sys.Host } {
+        let .Some(url) = std.sys.Env.var("BOXLITE_REST_URL") else {
+            std.sys.Stdio.eprintln("Set BOXLITE_REST_URL to your BoxLite server")
+            return 2
+        }
+        let remote = boxlite.RestOptions { url, api_key: std.sys.Env.var("BOXLITE_REST_API_KEY") }
+        let dir = std.r#test.TempDir.with_prefix("boxlite-rest-copy-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let app = dir.join("myapp")?
+        let motd = dir.join("motd.txt")?
+        let config = "{\"port\": 8080, \"debug\": true}\n"
+        std.sys.Fs.make_dir_all(app)?
+        std.sys.write_text(dir.join("myapp/hello.txt")?, "Hello from the host!\n")?
+        std.sys.write_text(dir.join("myapp/config.json")?, config)?
+        std.sys.write_text(motd, "Welcome to BoxLite!\n")?
+
+        let b = boxlite.SimpleBox.create("alpine:3.19", .Rest(remote))?
+        defer boxlite.SimpleBox.close(move b)?
+        b.copy_in(app, "/opt/app")?
+        b.copy_in(motd, "/etc")?
+        let result = b.exec("cat", ["/opt/app/hello.txt", "/opt/app/config.json", "/etc/motd.txt"])?
+        if result.exit_code != 0 || result.stdout != "Hello from the host!\n${config}Welcome to BoxLite!\n" {
+            std.sys.Stdio.eprintln("Unexpected contents after REST upload")
+            return 1
+        }
+        let downloaded = dir.join("downloaded.json")?
+        b.copy_out("/opt/app/config.json", downloaded)?
+        if std.sys.Fs.read_text(downloaded)? != config {
+            std.sys.Stdio.eprintln("Unexpected configuration after REST download")
+            return 1
+        }
+        std.sys.Stdio.write_out(result.stdout)?
+        0
+    }
+}

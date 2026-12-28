@@ -28,7 +28,10 @@ run_example() {
 
 run_example run_simplebox
 run_example set_cmd_and_user
+run_example copy_files
+run_example run_codebox
 
+: >"$root/server.log"
 BOXLITE_HOME="$root/server" "$1" serve --host 127.0.0.1 --port 0 >"$root/server.log" 2>&1 &
 server=$!
 for ((attempt = 0; attempt < 150; attempt++)); do
@@ -45,3 +48,4 @@ if [[ -z ${BOXLITE_REST_URL:-} ]]; then
 fi
 run_example run_commands
 run_example configure_boxes
+run_example rest_copy_files

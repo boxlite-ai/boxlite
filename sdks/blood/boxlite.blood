@@ -96,6 +96,8 @@ pub extern service Native {
     priv fn image(s: Session) -> Option<std.ffi.CStr> = "blood_boxlite_image"
     priv fn status(s: Session) -> Option<std.ffi.CStr> = "blood_boxlite_status"
     priv fn metrics(s: Session, mut metrics: BoxMetrics) -> i32 = "blood_boxlite_metrics"
+    priv fn copy_in(s: Session, host: std.ffi.CStr, guest: std.ffi.CStr) -> i32 = "blood_boxlite_copy_in"
+    priv fn copy_out(s: Session, guest: std.ffi.CStr, host: std.ffi.CStr) -> i32 = "blood_boxlite_copy_out"
     priv fn exec(s: Session, command: std.ffi.CStr, args: [u64], cwd: Option<std.ffi.CStr>,
         user: Option<std.ffi.CStr>, env: [u64], timeout: f64,
         limit: u64, mut info: Output) -> i32 = "blood_boxlite_exec"
@@ -216,6 +218,26 @@ pub fn SimpleBox.metrics(mut b: SimpleBox) -> BoxMetrics needs { Native } fails 
     let metrics = BoxMetrics {}
     check(b.session, Native.metrics(b.session, mut metrics), "metrics")?
     metrics
+}
+
+/// Copy a host file or directory into the guest root filesystem.
+pub fn SimpleBox.copy_in(mut b: SimpleBox, host_src: str, guest_dst: str) needs { Native } fails { Error } {
+    defer Native.clear(b.session)
+    provide { std.mem.Arena } {
+        let src = input(host_src, "host_src")?
+        let dst = input(guest_dst, "guest_dst")?
+        check(b.session, Native.copy_in(b.session, src, dst), "copy in")?
+    }
+}
+
+/// Copy a guest file or directory to the host.
+pub fn SimpleBox.copy_out(mut b: SimpleBox, guest_src: str, host_dst: str) needs { Native } fails { Error } {
+    defer Native.clear(b.session)
+    provide { std.mem.Arena } {
+        let src = input(guest_src, "guest_src")?
+        let dst = input(host_dst, "host_dst")?
+        check(b.session, Native.copy_out(b.session, src, dst), "copy out")?
+    }
 }
 
 /// Execute argv directly. A nonzero guest exit is a successful SDK call.

@@ -290,6 +290,20 @@ int blood_boxlite_output(Session *s, uint8_t *out, size_t n, uint8_t *err,
   return Ok;
 }
 
+int blood_boxlite_copy_in(Session *s, const char *host, const char *guest) {
+  if (s->stalled)
+    return InvalidState;
+  return wait_for(
+      s, boxlite_copy_into(s->box, host, guest, completed, s, &s->immediate));
+}
+
+int blood_boxlite_copy_out(Session *s, const char *guest, const char *host) {
+  if (s->stalled)
+    return InvalidState;
+  return wait_for(
+      s, boxlite_copy_out(s->box, guest, host, completed, s, &s->immediate));
+}
+
 int blood_boxlite_start(Session *s) {
   if (s->stalled)
     return InvalidState;

@@ -36,12 +36,16 @@ static void late_completion(bool dispatch) {
   assert(blood_boxlite_info(s, &resources) == InvalidState);
   assert(blood_boxlite_metrics(s, &metrics) == InvalidState);
   assert(blood_boxlite_start(s) == InvalidState);
+  assert(blood_boxlite_copy_in(s, "local", "/workspace/file") == InvalidState);
+  assert(blood_boxlite_copy_out(s, "/workspace/file", "local") == InvalidState);
   assert(blood_boxlite_stop(s) == InvalidState);
 
   if (dispatch) {
     // The callback can still use its context right up to runtime destruction.
     assert(boxlite_runtime_drain(s->runtime, 1000, &s->immediate) == 1);
     assert(s->done && s->stalled);
+    assert(blood_boxlite_copy_out(s, "/workspace/file", "local") ==
+           InvalidState);
     assert(blood_boxlite_stop(s) == InvalidState);
   }
   blood_boxlite_free(s);

@@ -1,4 +1,5 @@
 Package {
     name: "examples"
+    caps: [.Fs, .Env, .Stdio]
     deps: [Dep { name: "boxlite", allow_ffi: true }]
 }

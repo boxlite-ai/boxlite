@@ -1,0 +1,38 @@
+namespace examples.copy_files
+
+pub fn main() -> u8 fails { boxlite.Error, std.sys.IoError, std.Malformed } {
+    provide { boxlite.Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("boxlite-copy-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let app = dir.join("app")?
+        let source = dir.join("app/hello.txt")?
+        let greeting = "Hello from the host!\n"
+        std.sys.Fs.make_dir_all(dir.join("app/scripts")?)?
+        std.sys.Fs.make_dir_all(dir.join("app/libs")?)?
+        std.sys.write_text(source, greeting)?
+
+        let b = boxlite.SimpleBox.create("alpine:3.19")?
+        defer boxlite.SimpleBox.close(move b)?
+        b.copy_in(app, "/workspace")?
+        b.copy_in(source, "/workspace/renamed.txt")?
+        b.copy_in(source, "/workspace/scripts/")?
+        b.copy_in(source, "/workspace/libs")?
+
+        let files = ["/workspace/hello.txt", "/workspace/renamed.txt",
+            "/workspace/scripts/hello.txt", "/workspace/libs/hello.txt"]
+        let result = b.exec("cat", files)?
+        if result.exit_code != 0 || result.stdout != std.text.repeat(greeting, files.len()) {
+            std.sys.Stdio.eprintln("The guest could not read all four copies")
+            return 1
+        }
+
+        b.copy_out("/workspace", dir.path())?
+        let returned = std.sys.Fs.read_text(dir.join("workspace/renamed.txt")?)?
+        if returned != greeting {
+            std.sys.Stdio.eprintln("The downloaded file differs from the original")
+            return 1
+        }
+        std.sys.Stdio.write_out("Downloaded workspace/renamed.txt\n$returned")?
+        0
+    }
+}

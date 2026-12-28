@@ -1,0 +1,102 @@
+namespace consumer
+
+// examples/python/02_features/copy_files.py and sdks/go/copy_integration_test.go
+@tag("vm")
+test "copy nests a directory in an existing destination and preserves guest changes" {
+    provide { boxlite.Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("boxlite-tree-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let tree = dir.join("input tree")?
+        std.sys.Fs.make_dir_all(std.path.join(tree, "nested"))?
+        std.sys.write_text(std.path.join(tree, "hello.txt"), "from host\n")?
+        std.sys.write_text(std.path.join(tree, "nested/two words.txt"), "nested\n")?
+
+        let b = boxlite.SimpleBox.create("alpine:3.19")?
+        defer boxlite.SimpleBox.close(move b)?
+        let ready = b.exec("mkdir", ["-p", "/workspace"])?
+        assert ready.exit_code == 0
+        b.copy_in(tree, "/workspace")?
+        let renamed = b.exec("mv", ["/workspace/input tree/hello.txt", "/workspace/input tree/guest.txt"])?
+        assert renamed.exit_code == 0
+
+        let output = dir.join("output")?
+        b.copy_out("/workspace/input tree", output)?
+        assert std.sys.Fs.read_text(std.path.join(output, "guest.txt"))? == "from host\n"
+        assert std.sys.Fs.read_text(std.path.join(output, "nested/two words.txt"))? == "nested\n"
+        assert !std.sys.Fs.exists(std.path.join(output, "hello.txt"))?
+
+        let contents = dir.join("contents")?
+        std.sys.Fs.make_dir_all(contents)?
+        b.copy_out("/workspace/input tree/.", contents)?
+        assert std.sys.Fs.read_text(std.path.join(contents, "guest.txt"))? == "from host\n"
+        assert !std.sys.Fs.exists(std.path.join(contents, "input tree"))?
+    }
+}
+
+@tag("vm")
+test "file copy rejects malformed paths and round-trips binary bytes under new names" {
+    provide { boxlite.Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("boxlite-file-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let source = dir.join("input file.bin")?
+        let output = dir.join("returned file.bin")?
+        let bytes: Vec<u8> = [65, 0, 66, 255, 10]
+        std.sys.Fs.write(source, bytes)?
+        let b = boxlite.SimpleBox.create("alpine:3.19")?
+        defer boxlite.SimpleBox.close(move b)?
+        let guest = "/workspace/renamed file.bin"
+        for bad in ["", "$source\x00tail"] {
+            assert (try b.copy_in(bad, guest)) is .Err(.InvalidInput(_))
+        }
+        for bad in ["", "$guest\x00tail"] {
+            assert (try b.copy_in(source, bad)) is .Err(.InvalidInput(_))
+            assert (try b.copy_out(bad, output)) is .Err(.InvalidInput(_))
+        }
+        b.copy_in(source, guest)?
+        let size = b.exec("stat", ["-c", "%s", guest.clone()])?
+        assert size.exit_code == 0 && size.stdout == "5\n"
+        for bad in ["", "$output\x00tail"] {
+            assert (try b.copy_out(guest, bad)) is .Err(.InvalidInput(_))
+        }
+        assert !std.sys.Fs.exists(output)?
+        b.copy_out(guest, output)?
+        let returned = std.sys.Fs.read(output)?
+        assert std.bytes.eq(returned, bytes)
+    }
+}
+
+// src/boxlite/tests/copy.rs checks the mount name because staging paths may also contain /tmp.
+@tag("vm")
+test "copy recovers after missing sources and tmpfs refusals in both directions" {
+    provide { boxlite.Native, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("boxlite-copy-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let source = dir.join("source.txt")?
+        let output = dir.join("returned.txt")?
+        let b = boxlite.SimpleBox.create("alpine:3.19")?
+        defer boxlite.SimpleBox.close(move b)?
+        b.start()?
+        let guest = "/workspace/recovered.txt"
+        assert (try b.copy_in(source, guest)) is .Err(.Native { code: 2, .. })
+        assert (try b.copy_out(guest, output)) is .Err(.Native { .. })
+        std.sys.write_text(source, "recovered\n")?
+        let .Err(.Native { message: upload, .. }) = try b.copy_in(source, "/tmp/input.txt") else {
+            assert false
+            return
+        }
+        assert upload.contains("'/tmp' mount")
+        let absent = b.exec("test", ["-e", "/tmp/input.txt"])?
+        assert absent.exit_code == 1
+        let created = b.exec("touch", ["/tmp/output.txt"])?
+        assert created.exit_code == 0
+        let .Err(.Native { message: download, .. }) = try b.copy_out("/tmp/output.txt", output) else {
+            assert false
+            return
+        }
+        assert download.contains("'/tmp' mount")
+        assert !std.sys.Fs.exists(output)?
+        b.copy_in(source, guest)?
+        b.copy_out(guest, output)?
+        assert std.sys.Fs.read_text(output)? == "recovered\n"
+    }
+}

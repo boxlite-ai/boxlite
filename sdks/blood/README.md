@@ -2,7 +2,7 @@
 
 ## TL;DR
 
-Use the experimental `boxlite` package to run synchronous commands in one ephemeral Box, locally or through REST.
+Use the experimental `boxlite` package to run synchronous commands and transfer files in one ephemeral Box, locally or through REST.
 
 ## Run a local Box
 
@@ -128,6 +128,21 @@ Each command can also override individual environment variables. Keys must be no
 
 `b.info()?` reads the Box ID, image, status, CPUs and memory limit. `b.metrics()?` reads command and error counts, CPU usage and memory usage in bytes. Both return independent snapshots that remain usable after close.
 
+## Copy files
+
+Pass the source path first. For example, with a host script at `source` and a new local destination at `destination`, this round trip renames the file in the guest.
+
+```blood
+b.copy_in(source, "/workspace/renamed.py")?
+b.copy_out("/workspace/renamed.py", destination)?
+```
+
+Both methods use the [native copy defaults](../c/src/copy.rs). A new directory destination receives the source directory's contents. An existing directory receives the source under its original name.
+
+Use a path on the guest root filesystem such as `/workspace`. The guest mounts `/tmp` separately, so both directions reject it. Empty paths and embedded NUL fail in Blood before submission.
+
+Keep host files alive until the call returns. If completion stalls, the destination may be partial and can still change. Close the Box before cleaning up host paths and verify the destination before retrying.
+
 ## Use REST
 
 Pass a trusted HTTPS endpoint and a key from your application's configuration.
@@ -145,6 +160,8 @@ let b = boxlite.SimpleBox.create("alpine:3.19", .Rest(remote))?
 Omit `api_key` for an unauthenticated server and `path_prefix` for standard routes.
 The example uses `/v1/region/team/boxes` and checks `/v1/config` for synchronous execution support.
 Authenticated native failures retain their error code and omit server diagnostics that could echo credentials.
+
+This also hides recovery IDs embedded in server error messages. A server might create a Box without confirming the requested CPU allocation or launch a command asynchronously despite a synchronous request. Check the server's Boxes and executions before retrying either operation.
 
 ## Cleanup and errors
 
@@ -177,3 +194,5 @@ make test:unit:blood
 make test:integration:blood
 make test:examples:blood
 ```
+
+Run `make test:network:blood` separately to install `six` inside a Python guest and import it in a second process. This test requires guest internet access. To check the C callback lifetime with AddressSanitizer, run `make test:unit:blood BLOOD_TEST_CFLAGS=-fsanitize=address`.

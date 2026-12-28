@@ -6,6 +6,7 @@ Package {
         symbols: [
             "blood_boxlite_new", "blood_boxlite_setup", "blood_boxlite_create", "blood_boxlite_id",
             "blood_boxlite_info", "blood_boxlite_image", "blood_boxlite_status", "blood_boxlite_metrics",
+            "blood_boxlite_copy_in", "blood_boxlite_copy_out",
             "blood_boxlite_exec", "blood_boxlite_output", "blood_boxlite_message",
             "blood_boxlite_clear", "blood_boxlite_start", "blood_boxlite_stop", "blood_boxlite_free"
         ]

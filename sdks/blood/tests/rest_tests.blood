@@ -68,6 +68,10 @@ test "REST refuses invalid process strings before create or exec" {
         let remote = RestOptions { url: fixture_url("validation") }
         let b = SimpleBox.create("alpine:3.19", .Rest(remote))?
         defer SimpleBox.close(move b)?
+        assert (try b.copy_in("", "/workspace/test")) is .Err(.InvalidInput(_))
+        assert (try b.copy_in("local", "/workspace/a\0b")) is .Err(.InvalidInput(_))
+        assert (try b.copy_out("/workspace/a\0b", "local")) is .Err(.InvalidInput(_))
+        assert (try b.copy_out("/workspace/test", "")) is .Err(.InvalidInput(_))
         for process in [
             ProcessOptions { env: [("", "value")] },
             ProcessOptions { env: [("K=V", "value")] },
