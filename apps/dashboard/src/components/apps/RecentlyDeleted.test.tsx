@@ -7,6 +7,7 @@ import { queryKeys } from '@/hooks/queries/queryKeys'
 import type { DeletedApp } from '@/lib/apps/types'
 import { OrganizationRolePermissionsEnum } from '@boxlite-ai/api-client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import userEvent from '@testing-library/user-event'
 import axios, { type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -151,6 +152,23 @@ describe('Recently deleted Apps permanent deletion', () => {
     expect(document.querySelector('section[aria-label="Recently deleted"]')).toBeNull()
     expect(requests.filter(({ method }) => method === 'get')).toHaveLength(2)
     expect(toast.success).toHaveBeenCalledWith('starter permanently deleted')
+  })
+
+  it('allows Enter to delete only after the focused field contains the exact App name', async () => {
+    const user = userEvent.setup()
+    render()
+    await settled()
+    await openDelete()
+    expect(document.activeElement).toBe(document.querySelector('[role="dialog"] input'))
+
+    await act(async () => user.keyboard('star{Enter}'))
+    expect(writes()).toHaveLength(0)
+    expect(confirmButton().disabled).toBe(true)
+
+    await act(async () => user.keyboard('ter{Enter}'))
+    await settled()
+    expect(writes().map(({ method, url }) => [method, url])).toEqual([['delete', '/v1/org-a/apps/deleted/starter']])
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
   })
 
   it('cancels without a request and clears the typed name when the confirmation opens again', async () => {

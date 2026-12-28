@@ -302,6 +302,25 @@ describe('cloud App URL availability', () => {
     expect(toggle.contains(screen.getByRole('button', { name: 'Restart' }))).toBe(false)
   })
 
+  it('shows the health warning and recent errors for an unhealthy service on load', async () => {
+    app.services = [
+      {
+        name: 'web',
+        command: ['node', 'server.js'],
+        exposed: true,
+        state: 'running',
+        health: 'unhealthy',
+        restarts: 1,
+        recentErrors: ['GET /health returned 503'],
+      },
+    ]
+    render('/dashboard/apps/demo?tab=deployments&section=services')
+    await settled()
+    expect(screen.getByText('Failing health check').getAttribute('data-field')).toBe('Health')
+    expect(screen.getByRole('button', { name: 'web', expanded: true })).toBeTruthy()
+    expect(screen.getByText('GET /health returned 503')).toBeTruthy()
+  })
+
   it.each(['failed', 'running'] as const)('labels the compact fields for a %s deployment step', async (status) => {
     const failed = status === 'failed'
     const startedAt = app.createdAt
@@ -318,6 +337,7 @@ describe('cloud App URL availability', () => {
       rollbackTo: null,
       changeSet: { infrastructure: [], configuration: [], code: null },
       timeline: [
+        { name: 'install', status: 'skipped', ms: null, detail: null, startedAt: null, finishedAt: null },
         { name: 'build', status, ms: failed ? 1200 : null, detail: failed ? 'Exit 1' : null, startedAt, finishedAt },
       ],
       log: [],
@@ -330,6 +350,12 @@ describe('cloud App URL availability', () => {
     const duration = row.querySelector('[data-field="Duration"]')?.textContent
     expect(duration).toEqual(failed ? '1.2 s' : expect.stringMatching(/^\d/))
     expect(row.querySelector('[data-field="Detail"]')?.textContent).toBe(failed ? 'Exit 1' : undefined)
+    const skipped = screen.getByTestId('step-install')
+    expect(within(skipped).getByText('Skipped')).toBeTruthy()
+    const start = skipped.querySelector('[data-field="Started"]')
+    expect(start?.textContent).toBe('—')
+    expect(start?.hasAttribute('title')).toBe(false)
+    expect(skipped.querySelector('[data-field="Duration"]')?.textContent).toBe('—')
   })
 
   it('opens the first Applet form without creating anything until submission', async () => {
