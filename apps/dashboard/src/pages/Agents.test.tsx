@@ -1855,6 +1855,24 @@ it('keeps the picked model when its message was refused, and forgets it when the
   await until(() => expect(sent).toEqual([{ text: 'Go on' }]))
 })
 
+it('still sends a picked model after a refused message whose follow-up read failed too', async () => {
+  const sent = serveModels()
+  await open(AGENT)
+  await pick('Model: big', 'small')
+  server.use(
+    http.post(url('/boxes/b/agents/a/turns'), () => new HttpResponse(null, { status: 400 }), { once: true }),
+    http.get(url('/boxes/b/agents/a/models'), () => new HttpResponse(null, { status: 503 })),
+  )
+  await type('Message', 'Go on')
+  await click('Send')
+  await until(() => expect(document.querySelector('[role="alert"]')).toBeTruthy())
+  await until(() => expect(button('Model: small')).toHaveProperty('disabled', false))
+  await pick('Model: small', 'big')
+  await pick('Model: big', 'small')
+  await click('Send')
+  await until(() => expect(sent).toEqual([{ text: 'Go on', options: { model: 'openai/small' } }]))
+})
+
 it('cannot change the model while the agent works, and says why', async () => {
   const sent = serveModels({ status: 'running' })
   await open(AGENT)

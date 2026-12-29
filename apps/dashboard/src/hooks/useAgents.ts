@@ -123,11 +123,13 @@ export function useAgentModels({ box_id, agent_id, box_state }: ListedAgent) {
     // A read that began before would bring back the old model.
     await cache.cancelQueries({ queryKey })
     choose(undefined)
-    cache.setQueryData<AgentModels>(queryKey, (held) => held && { ...held, current: choice })
+    const held = cache.getQueryData<AgentModels>(queryKey)
+    cache.setQueryData(queryKey, held && { ...held, current: choice })
     try {
       await send(choice)
     } catch (error) {
       choose(choice)
+      cache.setQueryData(queryKey, held)
       throw error
     } finally {
       // The agent fills in what the choice left open. It can also have changed its model before it failed.
