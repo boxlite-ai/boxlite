@@ -7,6 +7,7 @@ mod inventory;
 pub(crate) mod lifecycle;
 pub(crate) mod operation;
 pub(crate) mod quota;
+pub(crate) mod replay;
 pub(crate) mod runner;
 pub(crate) mod usage;
 

@@ -112,6 +112,214 @@ fn client(addr: SocketAddr, tls: MutualTls, target: &str) -> DispatchClient<Runn
 }
 
 #[tokio::test]
+async fn exec_reuses_one_authenticated_connection_and_discards_interrupted_frames() -> io::Result<()>
+{
+    use cp_contracts::dispatch::{
+        Command, CommandOutput, ExecRequest, ExecResponse, runner_request, runner_response,
+    };
+    use tokio::time::Instant;
+    let ca = Authority::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let opened = sessions.clone();
+    let cfg = Config {
+        frame_bytes: 1024,
+        ..Default::default()
+    };
+    let server = Server::dispatch_on(
+        LOCAL,
+        cfg.clone(),
+        Some(ca.issue(RUNNER, 60)),
+        move |peer| {
+            if peer != Some(API) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            opened.fetch_add(1, Ordering::SeqCst);
+            let seen = seen.clone();
+            Ok(move |request: RunnerRequest| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let Some(runner_request::Msg::Exec(r)) = request.msg else {
+                        return Ok(RunnerResponse::default());
+                    };
+                    if r.request_id == "blocked" {
+                        std::future::pending::<()>().await;
+                    }
+                    let size = r.command.unwrap().max_output_bytes as usize;
+                    let reply = ExecResponse {
+                        request_id: r.request_id,
+                        output: Some(CommandOutput {
+                            stdout: "o".repeat(size),
+                            stderr: "e".repeat(size),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    Ok(RunnerResponse {
+                        msg: Some(runner_response::Msg::Exec(Box::new(reply))),
+                    })
+                }
+            })
+        },
+    )
+    .await?;
+    let connect = |peer| {
+        DispatchClient::<RunnerRequest>::authenticated(
+            server.addr(),
+            cfg.clone(),
+            ca.issue(peer, 60),
+            RUNNER.into(),
+        )
+    };
+    let client = connect(API)?;
+    let request = |id: &str, size| ExecRequest {
+        request_id: id.into(),
+        command: Some(Command {
+            max_output_bytes: size,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let by = || Instant::now() + Duration::from_secs(8);
+    let mut link = client.connect_exec().await?;
+    for size in [10 << 20, 1024] {
+        let response = link.execute(request("ok", size), by(), by()).await?;
+        let output = response.output.unwrap();
+        assert_eq!(output.stdout.len(), size as usize);
+        assert_eq!(output.stderr.len(), size as usize);
+        assert!(link.valid());
+    }
+    assert_eq!(sessions.load(Ordering::SeqCst), 1);
+    // A separate control call must complete while the exec handler is blocked.
+    let blocked = timeout(
+        Duration::from_millis(500),
+        link.execute(request("blocked", 1024), by(), by()),
+    );
+    let (interrupted, control) = tokio::join!(blocked, client.call(RunnerRequest::default()));
+    control?;
+    assert!(interrupted.is_err());
+    assert!(!link.valid());
+    assert!(
+        link.execute(request("late", 1024), by(), by())
+            .await
+            .is_err()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    let mut fresh = client.connect_exec().await?;
+    assert!(
+        fresh
+            .execute(request(&"x".repeat(2048), 1024), by(), by())
+            .await
+            .is_err()
+    );
+    let mut expired = client.connect_exec().await?;
+    assert!(
+        expired
+            .execute(request("expired", 1024), Instant::now(), by())
+            .await
+            .is_err()
+    );
+    if let Ok(mut invalid) = connect("api.other.internal")?.connect_exec().await {
+        assert!(
+            invalid
+                .execute(request("denied", 1024), by(), by())
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    server.shutdown().await
+}
+
+#[tokio::test]
+async fn stalled_exec_writes_expire_in_both_directions() -> io::Result<()> {
+    use cp_contracts::dispatch::{
+        Command, CommandOutput, Dispatch, ExecRequest, ExecResponse, runner_request,
+        runner_response,
+    };
+    use tokio::time::Instant;
+    let request = |max_output_bytes| ExecRequest {
+        command: Some(Command {
+            max_output_bytes,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let cfg = Config {
+        connections: 2,
+        ..Default::default()
+    };
+    // A large in-flight frame makes the write wait on the peer's receive window.
+    let sink = tokio::net::TcpSocket::new_v4()?;
+    sink.set_recv_buffer_size(8192)?;
+    sink.bind(LOCAL)?;
+    let sink = sink.listen(1)?;
+    let client = DispatchClient::<RunnerRequest>::new(sink.local_addr()?, cfg.clone())?;
+    let mut link = client.connect_exec().await?;
+    let (mut peer, _) = sink.accept().await?;
+    let mut large = request(1024);
+    large.request_id = "x".repeat(6 << 20);
+    let by = Instant::now() + Duration::from_millis(500);
+    let result = link.execute(large, by, by + Duration::from_secs(5)).await;
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert!(!link.valid());
+    drop(link);
+    let mut partial = Vec::new();
+    timeout(Duration::from_secs(3), peer.read_to_end(&mut partial)).await??;
+    assert!(!partial.is_empty() && partial.len() < 6 << 20);
+
+    // One execution slot is available. A stalled response must release it
+    // even when the caller keeps the first socket open.
+    let server = Server::dispatch(LOCAL, cfg.clone(), || {
+        |r: RunnerRequest| async move {
+            let Some(runner_request::Msg::Exec(r)) = r.msg else {
+                return Ok(RunnerResponse::default());
+            };
+            let size = r.command.unwrap().max_output_bytes as usize;
+            let reply = ExecResponse {
+                output: Some(CommandOutput {
+                    stdout: "o".repeat(size),
+                    stderr: "e".repeat(size),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            Ok(RunnerResponse {
+                msg: Some(runner_response::Msg::Exec(Box::new(reply))),
+            })
+        }
+    })
+    .await?;
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_recv_buffer_size(8192)?;
+    let mut stalled = socket.connect(server.addr()).await?;
+    let mut context = tarpc::context::current();
+    context.deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let frame = RunnerRequest::encode(tarpc::ClientMessage::Request(tarpc::Request {
+        context,
+        id: 1,
+        message: RunnerRequest {
+            msg: Some(runner_request::Msg::Exec(Box::new(request(10 << 20)))),
+        },
+    }))?;
+    stalled.write_u32(frame.len() as u32).await?;
+    stalled.write_all(&frame).await?;
+    let length = timeout(Duration::from_secs(2), stalled.read_u32()).await??;
+    assert!(length >= 20 << 20);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let fresh = DispatchClient::<RunnerRequest>::new(server.addr(), cfg)?;
+    let mut link = fresh.connect_exec().await?;
+    let by = Instant::now() + Duration::from_secs(2);
+    let out = link.execute(request(1024), by, by).await?.output.unwrap();
+    assert_eq!(out.stdout.len(), 1024);
+    partial.clear();
+    timeout(Duration::from_secs(3), stalled.read_to_end(&mut partial)).await??;
+    assert!(partial.len() < length as usize);
+    server.shutdown().await
+}
+
+#[tokio::test]
 async fn only_the_expected_peer_can_dispatch_and_reuse_or_reconnect() {
     let ca = Authority::new();
     let sessions = Arc::new(AtomicUsize::new(0));

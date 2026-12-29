@@ -152,6 +152,20 @@ impl OutputManager {
         }
     }
 
+    pub(super) async fn expire(&self) {
+        self.shutdown_drains().await;
+        let mut state = self.inner.lock().await;
+        state.stdout.finished = true;
+        state.stderr.finished = true;
+        state.entries.clear();
+        state.failure = Some(ReaderFailure {
+            sequence: state.next_sequence,
+            message: "sync output deadline".into(),
+        });
+        drop(state);
+        self.updated.send_replace(());
+    }
+
     // `tonic::Status` is the guest's gRPC error type and is wide enough to trip
     // `result_large_err`; these control-plane methods fail rarely, so boxing
     // every `Err` costs more than it saves.

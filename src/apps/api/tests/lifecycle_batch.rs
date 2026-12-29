@@ -98,6 +98,17 @@ async fn one_transaction_for_backlog_and_readback_only_for_conflicts() {
         Writer::new(
             db.clone(),
             BatchPolicy {
+                max_rows: u16::MAX as usize / 18 + 1,
+                ..Default::default()
+            },
+            4096
+        )
+        .is_err()
+    );
+    assert!(
+        Writer::new(
+            db.clone(),
+            BatchPolicy {
                 max_rows: 0,
                 ..Default::default()
             },

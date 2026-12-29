@@ -48,6 +48,7 @@ pub(super) fn child_exit(error: RunError, mut report: File) -> ! {
 
 pub(super) enum ReportError {
     TimedOut(RunError),
+    Setup(RunError),
     Other(RunError),
 }
 
@@ -58,7 +59,7 @@ impl ReportError {
 
     pub(super) fn into_run_error(self) -> RunError {
         match self {
-            Self::TimedOut(error) | Self::Other(error) => error,
+            Self::TimedOut(error) | Self::Setup(error) | Self::Other(error) => error,
         }
     }
 }
@@ -88,7 +89,7 @@ pub(super) fn read_report_with_timeout(
     loop {
         loop {
             match read.read(&mut buf) {
-                Ok(0) => return parse_report(&bytes, stage).map_err(ReportError::Other),
+                Ok(0) => return parse_report(&bytes, stage),
                 Ok(n) => {
                     let remaining_cap = MAX_REPORT_BYTES.saturating_sub(bytes.len());
                     if n > remaining_cap {
@@ -140,24 +141,36 @@ fn timeout_error(stage: &str, timeout: Duration) -> RunError {
     RunError::Failed(format!("{stage} timed out after {duration}"))
 }
 
-fn parse_report(bytes: &[u8], stage: &str) -> Result<(), RunError> {
+fn parse_report(bytes: &[u8], stage: &str) -> Result<(), ReportError> {
     // Writing EXEC_ACK immediately before the single execve syscall means that,
     // with CLONE_PARENT and async REAPER reaping, a fatal signal in the narrow
     // window at execve entry cannot be distinguished from an instant exit after
     // execve without intrusive ptrace(PTRACE_O_TRACEEXEC).
     match bytes {
-        [] => Err(RunError::Failed(format!("{stage} exited before exec"))),
+        [] => Err(ReportError::Setup(RunError::Failed(format!(
+            "{stage} exited before exec"
+        )))),
         [EXEC_ACK] => Ok(()),
         _ => {
             let payload = bytes.strip_prefix(&[EXEC_ACK]).unwrap_or(bytes);
             match serde_json::from_slice(payload) {
                 Ok(super::super::zygote::BuildResult::Rejected { message, exit_code }) => {
-                    Err(RunError::Rejected(CommandRejection { message, exit_code }))
+                    Err(ReportError::Other(RunError::Rejected(CommandRejection {
+                        message,
+                        exit_code,
+                    })))
                 }
                 Ok(super::super::zygote::BuildResult::Failed { error }) => {
-                    Err(RunError::Failed(error))
+                    let failure = RunError::Failed(error);
+                    if bytes.starts_with(&[EXEC_ACK]) {
+                        Err(ReportError::Other(failure))
+                    } else {
+                        Err(ReportError::Setup(failure))
+                    }
                 }
-                _ => Err(RunError::Failed("invalid child status message".into())),
+                _ => Err(ReportError::Other(RunError::Failed(
+                    "invalid child status message".into(),
+                ))),
             }
         }
     }

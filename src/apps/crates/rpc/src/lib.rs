@@ -1,7 +1,7 @@
 //! Bounded, multiplexed tarpc connections. Callers own write reconciliation.
 mod connection;
 mod dispatch;
-pub use dispatch::DispatchClient;
+pub use dispatch::{DispatchClient, ExecLink};
 mod operations;
 mod server;
 pub mod tls;

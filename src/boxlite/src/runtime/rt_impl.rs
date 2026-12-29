@@ -851,6 +851,30 @@ impl RuntimeImpl {
         Ok(())
     }
 
+    /// Resolve a reserved ID only. Never fall through to a namesake or prefix.
+    pub(super) async fn instance(self: &Arc<Self>, id: &BoxID) -> BoxliteResult<Option<LiteBox>> {
+        loop {
+            let epoch = {
+                let sync = self.sync_state.read().unwrap();
+                if let Some(bx) = sync.active_boxes_by_id.get(id).and_then(|w| w.upgrade()) {
+                    return litebox_from_impl(bx).map(Some);
+                }
+                sync.removal_epoch
+            };
+            let (runtime, id) = (self.clone(), id.clone());
+            let Some((config, state)) =
+                tokio::task::spawn_blocking(move || runtime.box_manager.box_by_id(&id))
+                    .await
+                    .map_err(|e| BoxliteError::Internal(e.to_string()))??
+            else {
+                return Ok(None);
+            };
+            if let Some((bx, _)) = self.try_get_or_create_box_impl_if_epoch(config, state, epoch) {
+                return litebox_from_impl(bx).map(Some);
+            }
+        }
+    }
+
     /// Get a handle to an existing box by ID or name.
     ///
     /// Returns a LiteBox handle that can be used to operate on the box.
@@ -2986,6 +3010,29 @@ mod tests {
             .box_manager
             .add_box(&config, &BoxState::new())
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn runner_exec_instance_does_not_fall_back_to_a_matching_name() {
+        let (runtime, _dir) = create_test_runtime();
+        let missing = BoxID::parse("c4abcdefghij").unwrap();
+        let (named, _) = runtime
+            .get_or_create(BoxOptions::default(), Some(missing.to_string()))
+            .await
+            .unwrap();
+        assert_ne!(named.id(), &missing);
+        assert!(runtime.instance(&missing).await.unwrap().is_none());
+        let actual = named.id().clone();
+        assert_eq!(
+            runtime.instance(&actual).await.unwrap().unwrap().id(),
+            &actual
+        );
+        drop(named);
+        assert!(runtime.instance(&missing).await.unwrap().is_none());
+        assert_eq!(
+            runtime.instance(&actual).await.unwrap().unwrap().id(),
+            &actual
+        );
     }
 
     #[tokio::test]

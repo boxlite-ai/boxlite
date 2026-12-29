@@ -83,6 +83,63 @@ name alone cannot authorize a start. Older unfinished Creates without an
 ID remain pending for verification. Cloud Creates require the jailer;
 disabling it in the runtime spec produces `INVALID_INPUT`.
 
+### Synchronous execution
+
+Runner advertises `sync-exec-v1` in `supported_wire_formats`. The
+[API](../api/README.md#synchronous-execution) sends one command at a time
+on each dedicated execution connection over the existing private listener.
+Only execution replies have a 24 MiB frame limit. The default request and
+lifecycle reply limit stays 8 MiB.
+
+[Admission](src/next/exec.rs) checks the Runner process, organisation, Box,
+instance, owner version, Box version and run epoch. An execution uses the
+current versions and creates no lifecycle or capacity event. Runner allows
+up to 64 commands per host and eight active users per Box for this path.
+Output reservations can reduce these limits.
+
+For example, Stop and Start may reuse the instance ID while advancing
+`run_epoch` from 1 to 2. A request for run 1 fails even if its socket path
+exists again. [Runtime](../../boxlite/src/litebox/runner_exec.rs) checks
+the launch and connects under the lifecycle lock. It verifies guest support
+on that connection. A broken connection cannot redial for the same command.
+
+Once Runner accepts responsibility, disconnecting the RPC only stops the
+waiter. The [guest worker](../../guest/src/service/exec/sync.rs) owns
+process creation, timeout and output cleanup. Manual Stop can interrupt a
+command. Automatic Stop checks activity and, after recovery or an uncertain
+exit, requires the guest to confirm that no command or launch is outstanding.
+An unreachable guest can therefore delay automatic Stop.
+
+#### Local VM execution tests
+
+On Apple Silicon with hardware virtualisation, access to `alpine:latest`
+and a configured build environment, run from the repository root:
+
+```sh
+make guest PROFILE=debug
+make runtime:debug
+export BOXLITE_RUNTIME_DIR="$PWD/target/debug/runtime"
+make cp-test CRATE=cp-runner CP_TEST_ARGS='--lib local_vm_sync_exec -- --ignored --nocapture'
+```
+
+For the [cross-service example](../tests/examples/vm_exec.rs), start Docker
+Compose and supply a private IPv4 address on the host. Replace `en0` with
+the active interface. Use an unused local project directory and run
+`cp-local-down` even if the example fails.
+
+```sh
+make cp-local-up CP_GROUP=autoscaler
+python3 -B src/apps/local/with_endpoints.py make cp-run CRATE=cp-integration-tests \
+  CP_RUN_ARGS="--example vm_exec -- $(ipconfig getifaddr en0)"
+make cp-local-down
+```
+
+This group supplies PostgreSQL and Valkey through Envoy. The example uses
+test identities and a local Runtime adapter. It sends a keyed HTTPS request
+twice through the API and private mTLS Runner connection, then uses the Rust
+REST SDK to check that `/runs` contains one line before and after restart.
+For the production Linux Runtime and cgroups, use [Runner on Linux KVM](#runner-on-linux-kvm).
+
 ### Nested KVM
 
 On Linux x86_64, include `"nested-virtualization"` in the Runner's
@@ -302,12 +359,14 @@ in a temporary directory. Installing the host tools on `PATH` alone does
 not put them in Runtime's binary search path. Check this separately when
 preparing a Runner image.
 
-The mock API sends Create, Stop, Start and Destroy over TCP. Runner uses
+The mock API sends Create, exec, Stop, Start and Destroy over TCP. Runner uses
 the real SQLite journal, LocalRuntime and native shim. The first guest saves
 its Linux boot ID to disk. Stop retains a QCOW2 v3 disk. After Start the same
 Box must read the saved ID and report a different current boot ID. Destroy
 removes the instance directory and returns allocation to zero. All four
-capacity changes and operation results must be confirmed. Redis stays
+capacity changes and operation results must be confirmed. The
+[exec checks](src/next/tests/api/exec.rs) cover stdin EOF, separate streams,
+truncation, timeout and rejection of a stale run after restart. Redis stays
 simulated. The dedicated command fails if the host test is skipped or missing.
 
 For [nested KVM](#nested-kvm), run `make cp-runner-nested-kvm` with the same

@@ -2,7 +2,7 @@ use super::{ApiError, BAD_REQUEST};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-pub(super) fn operation_id(
+pub(crate) fn operation_id(
     who: &crate::Identity,
     name: &str,
     key: Option<&str>,
@@ -68,6 +68,10 @@ fn stable(value: &Value, output: &mut String) -> Result<(), ApiError> {
 }
 
 pub(super) fn fingerprint(query: &str, body: &Value) -> Result<String, ApiError> {
+    hash(None, query, body)
+}
+
+pub(crate) fn hash(box_id: Option<&str>, query: &str, body: &Value) -> Result<String, ApiError> {
     let mut params = Map::new();
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
         let next = Value::String(value.into_owned());
@@ -78,7 +82,12 @@ pub(super) fn fingerprint(query: &str, body: &Value) -> Result<String, ApiError>
             _ => *existing = Value::Array(vec![existing.take(), next]),
         }
     }
-    let mut text = String::from("[\"POST\",{},");
+    let mut text = String::from("[\"POST\",{");
+    if let Some(id) = box_id {
+        text.push_str("\"boxId\":");
+        text.push_str(&serde_json::to_string(id).map_err(|_| BAD_REQUEST)?);
+    }
+    text.push_str("},");
     stable(&Value::Object(params), &mut text)?;
     text.push(',');
     stable(body, &mut text)?;

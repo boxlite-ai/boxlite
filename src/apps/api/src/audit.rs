@@ -20,6 +20,13 @@ pub struct RequestAudit {
     pub org_id: Option<String>,
     pub operation_id: Option<String>,
     pub box_id: Option<String>,
+    pub execution: Option<ExecutionAudit>,
+}
+
+pub struct ExecutionAudit {
+    pub(crate) stage: &'static str,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) bytes: usize,
 }
 
 impl RequestAudit {
@@ -30,6 +37,7 @@ impl RequestAudit {
             org_id: None,
             operation_id: None,
             box_id: None,
+            execution: None,
         }
     }
 
@@ -41,12 +49,18 @@ impl RequestAudit {
             400..=499 => "rejected",
             _ => "accepted",
         };
-        json!({
+        let mut fields = json!({
             "kind":"request_audit", "event_id":self.id.to_string(),
             "occurred_at_ms":timestamp_ms,
             "action":self.action, "http_status":status, "outcome":outcome,
             "org_id":self.org_id, "operation_id":self.operation_id, "box_id":self.box_id,
-        })
+        });
+        if let Some(exec) = &self.execution {
+            fields["exec_stage"] = exec.stage.into();
+            fields["elapsed_ms"] = exec.elapsed_ms.into();
+            fields["output_bytes"] = exec.bytes.into();
+        }
+        fields
     }
 
     fn line(&self, status: u16) -> String {

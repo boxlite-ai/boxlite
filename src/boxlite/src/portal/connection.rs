@@ -24,7 +24,39 @@ const MAX_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
 #[derive(Clone)]
 pub struct Connection {
     transport: BoxTransport,
-    channel: Arc<Mutex<Option<Channel>>>,
+    channel: Arc<Mutex<Channels>>,
+}
+
+#[derive(Default)]
+struct Channels {
+    general: Option<Channel>,
+    pinned: Option<Arc<Pinned>>,
+}
+
+pub(crate) struct Pinned {
+    pub channel: Channel,
+    supported: tokio::sync::OnceCell<bool>,
+    pub broken: std::sync::atomic::AtomicBool,
+}
+
+impl Pinned {
+    pub async fn verify(&self) -> BoxliteResult<()> {
+        let supported = self
+            .supported
+            .get_or_try_init(|| async {
+                boxlite_shared::GuestClient::new(self.channel.clone())
+                    .ping(boxlite_shared::PingRequest {})
+                    .await
+                    .map(|reply| reply.into_inner().bounded_sync_exec)
+            })
+            .await?;
+        if !supported {
+            return Err(BoxliteError::Unsupported(
+                "guest lacks bounded sync exec".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Connection {
@@ -32,25 +64,64 @@ impl Connection {
     pub fn new(transport: BoxTransport) -> Self {
         Self {
             transport,
-            channel: Arc::new(Mutex::new(None)),
+            channel: Arc::default(),
         }
     }
 
     /// Get or establish the channel.
     pub async fn channel(&self) -> BoxliteResult<Channel> {
         let mut guard = self.channel.lock().await;
-        if let Some(ref channel) = *guard {
+        if let Some(ref channel) = guard.general {
             return Ok(channel.clone());
         }
         let channel = connect_transport(&self.transport).await?;
-        *guard = Some(channel.clone());
+        guard.general = Some(channel.clone());
         Ok(channel)
     }
 
     /// Drop any cached channel so the next request establishes a fresh connection.
     pub async fn reset(&self) {
         let mut guard = self.channel.lock().await;
-        *guard = None;
+        *guard = Channels::default();
+    }
+
+    /// Called under lifecycle admission. Tonic may reconnect after a reset:
+    /// every connector clone shares exactly one already-connected stream.
+    pub(crate) async fn pinned(&self) -> BoxliteResult<Arc<Pinned>> {
+        let mut channels = self.channel.lock().await;
+        if let Some(link) = &channels.pinned
+            && !link.broken.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(link.clone());
+        }
+        let BoxTransport::Unix { socket_path } = &self.transport else {
+            return Err(BoxliteError::Unsupported(
+                "local guest socket required".into(),
+            ));
+        };
+        let stream = UnixStream::connect(socket_path)
+            .await
+            .map_err(|e| BoxliteError::Portal(e.to_string()))?;
+        let stream =
+            NoSigpipeUnixStream::new(stream).map_err(|e| BoxliteError::Portal(e.to_string()))?;
+        let once = Arc::new(std::sync::Mutex::new(Some(stream)));
+        let channel = Endpoint::try_from("http://[::]:50051")?.connect_with_connector_lazy(
+            service_fn(move |_: Uri| {
+                let stream = once.lock().unwrap().take();
+                async move {
+                    stream
+                        .map(TokioIo::new)
+                        .ok_or_else(|| io::Error::from(ErrorKind::NotConnected))
+                }
+            }),
+        );
+        let link = Arc::new(Pinned {
+            channel,
+            supported: Default::default(),
+            broken: false.into(),
+        });
+        channels.pinned = Some(link.clone());
+        Ok(link)
     }
 }
 

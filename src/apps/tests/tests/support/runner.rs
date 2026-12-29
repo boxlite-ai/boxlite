@@ -24,11 +24,45 @@ struct MockInstance {
     state: Arc<AtomicU8>,
     epoch: Arc<AtomicU64>,
     starts: Arc<AtomicUsize>,
+    executions: Arc<AtomicUsize>,
     blocked: watch::Receiver<bool>,
     lose_stop_observation: Arc<AtomicBool>,
 }
 
 impl Instance for MockInstance {
+    fn exec(
+        &self,
+        epoch: u64,
+        _: boxlite_rest::BoxCommand,
+        limit: usize,
+        _: tokio::time::Instant,
+    ) -> BoxFuture<'_, boxlite_rest::litebox::RunExecution> {
+        Box::pin(async move {
+            assert_eq!(self.epoch.load(Ordering::Acquire), epoch);
+            assert_eq!(self.state.load(Ordering::Acquire), 1);
+            let index = self.executions.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut blocked = self.blocked.clone();
+            blocked.wait_for(|b| !*b).await.unwrap();
+            boxlite_rest::litebox::RunExecution {
+                submitted: true,
+                id: Some(format!("exec-{index}")),
+                timed_out: false,
+                result: Ok(boxlite_rest::SyncExecResult {
+                    exit_code: 7,
+                    stdout: if limit > 1 << 20 {
+                        "a".repeat(limit)
+                    } else {
+                        format!("{epoch}:{index}")
+                    },
+                    stderr: "diagnostic\n\"\\\0".into(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    error_message: None,
+                }),
+            }
+        })
+    }
+
     fn id(&self) -> String {
         self.id.clone()
     }
@@ -101,6 +135,7 @@ pub struct MockRuntime {
     pub miss_handle_once: AtomicBool,
     pub lose_stop_observation: Arc<AtomicBool>,
     pub starts: Arc<AtomicUsize>,
+    pub executions: Arc<AtomicUsize>,
 }
 
 impl MockRuntime {
@@ -109,6 +144,8 @@ impl MockRuntime {
         let (blocked, gate) = watch::channel(false);
         let starts = Arc::new(AtomicUsize::new(0));
         let count = starts.clone();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let executed = executions.clone();
         let lose_stop_observation = Arc::new(AtomicBool::new(false));
         let loss = lose_stop_observation.clone();
         tokio::spawn(async move {
@@ -124,6 +161,7 @@ impl MockRuntime {
                                 state: Arc::new(AtomicU8::new(0)),
                                 epoch: Arc::new(AtomicU64::new(0)),
                                 starts: count.clone(),
+                                executions: executed.clone(),
                                 blocked: gate.clone(),
                                 lose_stop_observation: loss.clone(),
                             })
@@ -139,6 +177,7 @@ impl MockRuntime {
             tx,
             blocked,
             starts,
+            executions,
             reject: AtomicBool::new(false),
             fail_remove_once: AtomicBool::new(false),
             miss_handle_once: AtomicBool::new(false),

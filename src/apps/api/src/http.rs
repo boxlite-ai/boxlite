@@ -1,4 +1,5 @@
-mod replay;
+pub(crate) mod exec;
+pub(crate) mod replay;
 mod server;
 
 use bytes::Bytes;
@@ -175,7 +176,8 @@ pub(crate) async fn route<B: Backend>(
             };
             let result = state.backend.lifecycle(who, id.to_string(), change).await?;
             if action == Action::Delete {
-                let mut response = http::Response::new(Full::<Bytes>::default());
+                let mut response =
+                    http::Response::new(http_body_util::Either::Left(Full::<Bytes>::default()));
                 *response.status_mut() = http::StatusCode::NO_CONTENT;
                 return Ok(response);
             }
@@ -191,8 +193,10 @@ pub(crate) async fn route<B: Backend>(
                 .upgrades
                 .try_acquire_owned()
                 .map_err(|_| ApiError::new(429, "attach_limit"))?;
-            let response = create_response_with_body(&request, Full::<Bytes>::default)
-                .map_err(|_| BAD_REQUEST)?;
+            let response = create_response_with_body(&request, || {
+                http_body_util::Either::Left(Full::<Bytes>::default())
+            })
+            .map_err(|_| BAD_REQUEST)?;
             let mut upstream = state
                 .backend
                 .attach(who, id.to_string(), exec.to_string())

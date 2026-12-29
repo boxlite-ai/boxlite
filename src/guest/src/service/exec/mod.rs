@@ -24,6 +24,7 @@ mod output;
 pub(crate) mod process_instance;
 pub(in crate::service) mod registry;
 pub(in crate::service) mod state;
+mod sync;
 mod timeout;
 pub(crate) mod tty;
 
@@ -222,7 +223,11 @@ impl Execution for GuestServer {
         &self,
         request: Request<ExecRequest>,
     ) -> Result<Response<Self::ExecStreamStream>, Status> {
-        let started = start_execution(self, request.into_inner(), None).await;
+        let req = request.into_inner();
+        if let Some(budget) = req.sync_start_ms {
+            return sync::stream(self, req, budget).await;
+        }
+        let started = start_execution(self, req, None).await;
         if started.error.is_some() {
             return Ok(Response::new(Box::pin(futures::stream::iter([Ok(
                 exec_stream_frame(ExecStreamEvent::Started(started)),
@@ -242,9 +247,7 @@ impl Execution for GuestServer {
         &self,
         _request: Request<boxlite_shared::ListExecutionsRequest>,
     ) -> Result<Response<boxlite_shared::ListExecutionsResponse>, Status> {
-        Ok(Response::new(boxlite_shared::ListExecutionsResponse {
-            executions: self.registry.list_executions().await,
-        }))
+        Ok(Response::new(self.registry.snapshot().await))
     }
 
     type AttachStream = Pin<Box<dyn Stream<Item = Result<ExecOutput, Status>> + Send + 'static>>;
@@ -973,6 +976,7 @@ mod container_id_path_tests {
 
         let make_req = |id: &str| ExecRequest {
             execution_id: Some(id.to_string()),
+            sync_start_ms: None,
             program: "boxlite-internal:ssh".to_string(),
             args: Vec::new(),
             env: HashMap::from([("BOXLITE_EXECUTOR".to_string(), "container=c1".to_string())]),
@@ -1012,6 +1016,7 @@ mod container_id_path_tests {
         let server = GuestServer::new(GuestLayout::new());
         let req = ExecRequest {
             execution_id: None,
+            sync_start_ms: None,
             program: "sh".to_string(),
             args: Vec::new(),
             env: HashMap::from([("BOXLITE_EXECUTOR".to_string(), "guest".to_string())]),
@@ -1038,6 +1043,7 @@ mod container_id_path_tests {
         let server = GuestServer::new(GuestLayout::new());
         let req = ExecRequest {
             execution_id: None,
+            sync_start_ms: None,
             program: "pol55-missing-program".to_string(),
             args: Vec::new(),
             env: HashMap::from([("BOXLITE_EXECUTOR".to_string(), "guest".to_string())]),
@@ -1079,6 +1085,7 @@ mod container_id_path_tests {
         let server = GuestServer::new(GuestLayout::new());
         let req = ExecRequest {
             execution_id: None,
+            sync_start_ms: None,
             program: "pol55-missing-tty-program".to_string(),
             args: Vec::new(),
             env: HashMap::from([("BOXLITE_EXECUTOR".to_string(), "guest".to_string())]),

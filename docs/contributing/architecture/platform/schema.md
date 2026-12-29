@@ -486,6 +486,15 @@ before relying on this protection; remove new writers before dropping the column
 
 ## Fleet
 
+### `box_lifecycle` on the Rust backend
+
+The [Box name migration](../../../../src/apps/migrations/0005_box_names.sql)
+backfills `name` from the stored Create response. Create writes this nullable
+column alongside the response. The partial index covers names by organization
+and region, excluding deletion requests and destroyed Boxes. Names can repeat.
+[Box GET and exec](../../../../src/apps/api/src/store/lifecycle/access.rs)
+prefer an exact ID and reject ambiguous names.
+
 ### `box`
 
 The microVM, and the busiest table in the schema. The id is a 12-character

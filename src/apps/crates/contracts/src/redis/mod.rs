@@ -55,6 +55,7 @@ pub enum Key<'a> {
     Plans,
     Entitlements(&'a str),
     Credential(&'a str),
+    Execution(&'a str),
     BoxLimits(&'a str),
 }
 fn part(s: &str) -> Result<&str> {
@@ -79,6 +80,7 @@ impl Key<'_> {
     /// Unresolved operations, quota counters and ledger never expire automatically.
     pub fn ttl_ms(self, resolved: bool) -> Option<u64> {
         match self {
+            Self::Execution(_) => Some(86_400_000),
             Self::Operation(..) if resolved => Some(86_400_000),
             Self::Plans | Self::Entitlements(_) | Self::Credential(_) | Self::BoxLimits(_) => {
                 Some(30_000)
@@ -109,6 +111,7 @@ impl Key<'_> {
             Plans => "commerce:plans".into(),
             Entitlements(o) => format!("commerce:entitlements:{}", part(o)?),
             Credential(digest) => format!("access:key:{}", part(digest)?),
+            Execution(digest) => format!("exec:{}", part(digest)?),
             BoxLimits(org) => format!("access:limits:{}", part(org)?),
         };
         Ok(format!("bl:v1:{}:{suffix}", part(env)?))

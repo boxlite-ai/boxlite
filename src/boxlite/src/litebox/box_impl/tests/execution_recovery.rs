@@ -32,6 +32,7 @@ impl ExecutionService for ExitRecoveryGuest {
         _: Request<ListExecutionsRequest>,
     ) -> Result<Response<ListExecutionsResponse>, Status> {
         Ok(Response::new(ListExecutionsResponse {
+            sync_busy: false,
             executions: vec![
                 GuestExecutionInfo {
                     execution_id: self.main_id.clone(),

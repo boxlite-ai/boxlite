@@ -72,6 +72,7 @@ pub(super) struct Spawned {
 
 pub(super) enum RunError {
     Failed(String),
+    ChildFailure { pid: i32, may_have_run: bool },
     Rejected(CommandRejection),
 }
 
@@ -84,6 +85,9 @@ impl From<io::Error> for RunError {
 impl From<RunError> for BuildResult {
     fn from(error: RunError) -> Self {
         match error {
+            RunError::ChildFailure { pid, may_have_run } => {
+                Self::ChildFailure { pid, may_have_run }
+            }
             RunError::Failed(error) => Self::Failed { error },
             RunError::Rejected(CommandRejection { message, exit_code }) => {
                 Self::Rejected { message, exit_code }
@@ -162,6 +166,14 @@ impl RunnerRegistry {
         fds: Vec<OwnedFd>,
     ) -> Result<Spawned, RunError> {
         self.drain_stale_cgroups();
+        if let Some(until) = spec.sync_until {
+            if super::zygote::monotonic_ms() >= until {
+                return Err(RunError::Failed("sync start expired".into()));
+            }
+            if self.status(&spec.container_id) == super::zygote::Status::Created {
+                self.start(&spec.container_id)?;
+            }
+        }
         self.spawn_tenant(spec, fds)
     }
 

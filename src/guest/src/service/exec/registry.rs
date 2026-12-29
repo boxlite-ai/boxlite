@@ -190,19 +190,32 @@ fn enforce_tombstone_limits(inner: &mut RegistryInner) {
 #[derive(Clone)]
 pub(crate) struct ExecutionRegistry {
     inner: Arc<Mutex<RegistryInner>>,
+    sync: Arc<tokio::sync::Semaphore>,
 }
+
+const SYNC_SLOTS: usize = 32;
 
 impl ExecutionRegistry {
     /// Create new registry.
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(RegistryInner::default())),
+            sync: Arc::new(tokio::sync::Semaphore::new(SYNC_SLOTS)),
         }
+    }
+
+    pub(super) fn sync_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.sync.clone().try_acquire_owned().ok()
+    }
+
+    #[cfg(test)]
+    async fn list_executions(&self) -> Vec<boxlite_shared::ExecutionInfo> {
+        self.snapshot().await.executions
     }
 
     /// A readonly live snapshot. No per-session lock or await is taken while
     /// holding the registry lock, including the exit-to-retention race window.
-    pub(crate) async fn list_executions(&self) -> Vec<boxlite_shared::ExecutionInfo> {
+    pub(super) async fn snapshot(&self) -> boxlite_shared::ListExecutionsResponse {
         let inner = self.inner.lock().await;
         let mut executions: Vec<_> = inner
             .entries
@@ -214,7 +227,10 @@ impl ExecutionRegistry {
             .collect();
         executions
             .sort_by(|a, b| (a.started_at, &a.execution_id).cmp(&(b.started_at, &b.execution_id)));
-        executions
+        boxlite_shared::ListExecutionsResponse {
+            executions,
+            sync_busy: self.sync.available_permits() < SYNC_SLOTS,
+        }
     }
 
     /// Check if execution exists.

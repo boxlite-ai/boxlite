@@ -2,6 +2,7 @@
 //! point until its API, benchmark and mixed-version peers migrate together.
 mod capacity;
 mod delivery;
+mod exec;
 mod heartbeat;
 mod recovery;
 mod rpc;
@@ -128,6 +129,8 @@ struct State {
     sample: Arc<dyn SampleSource>,
     measurements: heartbeat::Measurements,
     activity: Activity,
+    executions: Semaphore,
+    output: Semaphore,
     scheduler: scheduler::Scheduler,
     capacity: capacity::Capacity,
     ready: AtomicBool,

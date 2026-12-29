@@ -43,6 +43,10 @@ struct Peer {
     fail_after_spawn: AtomicBool,
     panic_after_start: AtomicBool,
     starts: AtomicUsize,
+    exec_started: AtomicUsize,
+    exec_resume: Notify,
+    exec_done: AtomicBool,
+    guest_idle: AtomicBool,
     removes: AtomicUsize,
     block: AtomicBool,
     release: Notify,
@@ -62,6 +66,40 @@ struct Vm {
 }
 type VmResult<'a, T> = BoxFuture<'a, Result<T, RuntimeError>>;
 impl Instance for Arc<Vm> {
+    fn idle(&self, epoch: u64) -> VmResult<'_, bool> {
+        Box::pin(async move {
+            assert_eq!(self.epoch.load(Ordering::SeqCst), epoch);
+            Ok(self
+                .peer
+                .upgrade()
+                .unwrap()
+                .guest_idle
+                .load(Ordering::SeqCst))
+        })
+    }
+    fn exec(
+        &self,
+        epoch: u64,
+        _: boxlite::BoxCommand,
+        _: usize,
+        _: tokio::time::Instant,
+    ) -> BoxFuture<'_, boxlite::litebox::RunExecution> {
+        Box::pin(async move {
+            let p = self.peer.upgrade().unwrap();
+            assert_eq!(self.epoch.load(Ordering::SeqCst), epoch);
+            p.exec_started.fetch_add(1, Ordering::SeqCst);
+            if p.block.load(Ordering::SeqCst) {
+                p.exec_resume.notified().await;
+                p.exec_done.store(true, Ordering::SeqCst);
+            }
+            boxlite::litebox::RunExecution {
+                submitted: false,
+                id: None,
+                timed_out: false,
+                result: Err(boxlite::BoxliteError::Unsupported("test VM".into())),
+            }
+        })
+    }
     fn id(&self) -> String {
         self.id.clone()
     }
@@ -1351,7 +1389,10 @@ async fn replay_journal_from_another_process() {
     assert_eq!(r.progress().boot_seq, 2);
     let registration = p.registrations.lock().unwrap()[0].clone();
     assert_eq!(registration.boot_seq, 2);
-    assert_eq!(registration.supported_wire_formats, ["prost-v1"]);
+    assert_eq!(
+        registration.supported_wire_formats,
+        ["prost-v1", EXEC_FORMAT]
+    );
     assert_eq!(
         registration.image_digest,
         cfg(&dir).registration.image_digest

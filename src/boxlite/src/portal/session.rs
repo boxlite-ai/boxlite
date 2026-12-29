@@ -17,6 +17,10 @@ pub struct GuestSession {
 }
 
 impl GuestSession {
+    pub(crate) async fn pinned(&self) -> BoxliteResult<std::sync::Arc<super::connection::Pinned>> {
+        self.connection.pinned().await
+    }
+
     /// Create a session (connects lazily on first use).
     pub fn new(transport: BoxTransport) -> Self {
         Self {

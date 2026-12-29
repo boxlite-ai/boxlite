@@ -166,6 +166,7 @@ impl boxlite_shared::Guest for BootstrapRegressionGuest {
             version: "0.14.0".to_string(),
             safe_managed_volume_sub_path: true,
             records_boot_mounts: true,
+            bounded_sync_exec: false,
         }))
     }
 

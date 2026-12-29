@@ -69,7 +69,7 @@ impl Runner {
         r.boot_seq = stats.boot_seq;
         r.binary_digest =
             tokio::task::spawn_blocking(crate::registration::executable_digest).await??;
-        r.supported_wire_formats = vec!["prost-v1".into()];
+        r.supported_wire_formats = vec!["prost-v1".into(), EXEC_FORMAT.into()];
         r.recovered = false;
         r.event_seq = stats.event_seq;
         r.acked_seq = stats.acked_seq;
@@ -118,6 +118,8 @@ impl Runner {
             region: response.region_id,
             scheduler: scheduler::Scheduler::new(&cfg),
             activity: Activity::default(),
+            executions: Semaphore::new(64),
+            output: Semaphore::new(512 << 20),
             capacity: Default::default(),
             ready: false.into(),
             recovering: false.into(),
@@ -383,6 +385,7 @@ impl State {
                     Ok(Observation::Running(_)) if w.before == "STARTED" => {
                         if startup {
                             self.activity.running(w);
+                            self.activity.require_probe(&w.item.box_id, w.epoch);
                         }
                         continue;
                     }
@@ -413,6 +416,9 @@ impl State {
             {
                 if let Some(work) = running {
                     self.activity.running(&work);
+                    // Reconciliation can discover a live VM after startup,
+                    // when this process has never owned its guest commands.
+                    self.activity.require_probe(&box_id, epoch);
                 } else if pending {
                     self.activity.suspend(&box_id, epoch);
                 } else {

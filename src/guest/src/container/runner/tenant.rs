@@ -33,8 +33,16 @@ impl RunnerRegistry {
                 .map_err(|e| RunError::Failed(e.to_string()))?;
         }
         let stdio = Stdio::new(fds, request.pty_config)?;
+        let expired = || {
+            request
+                .sync_until
+                .is_some_and(|until| super::super::zygote::monotonic_ms() >= until)
+        };
         let spec = request.process;
         let (exec_notify_pipe, mut notify) = process::pipe()?;
+        if expired() {
+            return Err(RunError::Failed("sync start expired".into()));
+        }
         let (pid, pidfd) = self
             .clone_support
             .spawn(
@@ -92,6 +100,9 @@ impl RunnerRegistry {
                         Ok(command) => command,
                         Err(error) => process::child_exit(error, notify),
                     };
+                    if expired() {
+                        process::child_exit(RunError::Failed("sync start expired".into()), notify);
+                    }
                     if notify.write_all(&[process::EXEC_ACK]).is_err() {
                         unsafe { nix::libc::_exit(1) };
                     }
@@ -99,11 +110,30 @@ impl RunnerRegistry {
                 },
             )
             .map_err(|e| io::Error::other(format!("clone tenant: {e}")))?;
-        if let Err(error) = process::read_report_detailed(exec_notify_pipe, "tenant exec") {
+        let report = match request.sync_until {
+            Some(until) => {
+                let left = until.saturating_sub(super::super::zygote::monotonic_ms());
+                process::read_report_with_timeout(
+                    exec_notify_pipe,
+                    "tenant exec",
+                    std::time::Duration::from_millis(left).min(process::LAUNCH_TIMEOUT),
+                )
+            }
+            None => process::read_report_detailed(exec_notify_pipe, "tenant exec"),
+        };
+        if let Err(error) = report {
             if let Some(ref pidfd) = pidfd {
                 let _ = process::signal_pidfd(pidfd, Signal::SIGKILL);
-            } else if error.is_timeout() {
+            } else if error.is_timeout() && request.sync_until.is_none() {
                 let _ = nix::sys::signal::kill(pid, Signal::SIGKILL);
+            }
+            if request.sync_until.is_some()
+                && !matches!(error, process::ReportError::Other(RunError::Rejected(_)))
+            {
+                return Err(RunError::ChildFailure {
+                    pid: pid.as_raw(),
+                    may_have_run: !matches!(error, process::ReportError::Setup(_)),
+                });
             }
             return Err(error.into_run_error());
         }

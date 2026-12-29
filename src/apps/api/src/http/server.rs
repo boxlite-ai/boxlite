@@ -106,6 +106,9 @@ impl HttpServer {
             backend,
             limits: limits.clone(),
             slots: Arc::new(Semaphore::new(limits.requests)),
+            exec_slots: Arc::new(Semaphore::new(
+                (limits.requests.min(limits.connections) / 2).max(1),
+            )),
             stop: stop.clone(),
             tunnels: TaskTracker::new(),
             upgrades: Arc::new(Semaphore::new(limits.requests)),
@@ -216,7 +219,20 @@ async fn http<B: Backend>(
     builder
         .timer(TokioTimer::new())
         .header_read_timeout(state.limits.timeout);
-    let service = service_fn(move |request| serve(state.clone(), request));
+    let write = Arc::new(super::exec::WriteState::default());
+    let stream = super::exec::Socket(stream, write.clone());
+    let lease = write.clone();
+    let service = service_fn(move |request| {
+        let state = state.clone();
+        let lease = lease.clone();
+        async move {
+            let mut response = serve(state, request).await?;
+            if let http_body_util::Either::Right(body) = response.body_mut() {
+                body.arm(lease);
+            }
+            Ok::<_, std::convert::Infallible>(response)
+        }
+    });
     let conn = builder
         .serve_connection(TokioIo::new(stream), service)
         .with_upgrades();
@@ -226,6 +242,12 @@ async fn http<B: Backend>(
             conn.as_mut().graceful_shutdown();
             let _ = conn.await;
         },
-        _ = &mut conn => {},
+        _ = std::future::poll_fn(|cx| {
+            if conn.as_mut().poll(cx).is_ready() || write.expired(cx) {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        }) => {},
     }
 }

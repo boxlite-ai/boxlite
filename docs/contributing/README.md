@@ -36,6 +36,10 @@ How to build, test, and change the code.
 
 Dated root-cause analyses and design studies, newest first.
 
+### December 2026
+
+- 2026-12-28 · [Million-box `exec` design](investigations/2026-12-28-million-boxes-exec.md): Compares HTTP and WebSocket execution and describes synchronous commands through the Rust API and Runner.
+
 ### November 11–23, 2026
 
 - 2026-11-23 · [Memory and VMState checkpoint API](investigations/2026-11-23-checkpoint-memory-vmstate-api.md): Defines full checkpoint options, capability checks, and the implementation order across the runtime, REST API, CLI, and SDKs.

@@ -187,6 +187,7 @@ impl Session {
         let size = s.cfg.rpc.frame_bytes;
         let process = self.runner.process_id();
         match msg.ok_or(invalid("unknown runner method"))? {
+            Request::Exec(r) => Ok(Reply::Exec(Box::new(s.exec(*r).await))),
             Request::Submit(r) => {
                 let mut response = SubmitResponse {
                     runner_process_id: process.into(),

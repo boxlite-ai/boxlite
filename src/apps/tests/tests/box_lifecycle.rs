@@ -4,6 +4,8 @@ mod cleanup;
 mod commerce;
 #[path = "box_lifecycle/control.rs"]
 mod control;
+#[path = "box_lifecycle/exec.rs"]
+mod exec;
 #[path = "box_lifecycle/expiry.rs"]
 mod expiry;
 #[path = "box_lifecycle/ingress.rs"]
@@ -594,7 +596,10 @@ async fn registration_and_capacity_reports_are_fenced_and_ordered() -> Test {
     assert_eq!(reg["image_digest"], registration.image_digest);
     assert_eq!(reg["binary_digest"], registration.binary_digest);
     assert_eq!(reg["boot_seq"], "1");
-    assert_eq!(reg["supported_wire_formats"], r#"["prost-v1"]"#);
+    assert_eq!(
+        reg["supported_wire_formats"],
+        r#"["prost-v1","sync-exec-v1"]"#
+    );
     let ledger = rig.ledger().await?;
     assert_eq!(ledger["runner_id"], registration.runner_id);
     assert_eq!(ledger["runner_process_id"], registration.runner_process_id);
@@ -772,6 +777,19 @@ async fn failed_creation_replays_failure_after_the_release_is_accounted() -> Tes
             .fetch_one(rig.db.pool())
             .await?;
     assert_eq!(saved, "FAILED");
+    let id: String =
+        sqlx::query_scalar("SELECT box_id FROM box_lifecycle WHERE org_id=$1::text::uuid")
+            .bind(&rig.inventory.org)
+            .fetch_one(rig.db.pool())
+            .await?;
+    let rejected = response(
+        rig.post(&format!("/{id}/exec"))
+            .json(&json!({"sync":true,"command":"pwd"})),
+        503,
+    )
+    .await?;
+    assert_eq!(rejected["code"], "engine_unavailable");
+    assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 0);
     let ledger = rig.ledger().await?;
     assert_eq!(ledger["applied_through"], "2");
     assert_eq!(ledger["allocated_disk_bytes"], "0");

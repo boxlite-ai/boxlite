@@ -142,6 +142,15 @@ async fn a_stopped_box_keeps_the_grant_until_confirmed_delete() -> Test {
     };
     let first = response(request(&key), 201).await?;
     let id = first["box_id"].as_str().unwrap();
+    let command = json!({"command":"pwd","sync":true});
+    let path = format!("/{id}/exec");
+    response(
+        rig.post(&path)
+            .header("Idempotency-Key", &key)
+            .json(&command),
+        200,
+    )
+    .await?;
     check_counts(&rig, "03", 1, 0).await?;
     response(rig.post(&format!("/{id}/stop")), 200).await?;
     check_counts(&rig, "03", 1, 0).await?;
@@ -357,6 +366,15 @@ async fn negative_balance_blocks_new_compute_but_preserves_replay_stop_and_delet
     )
     .await?;
     let id = first["box_id"].as_str().unwrap();
+    let command = json!({"command":"pwd","sync":true});
+    let path = format!("/{id}/exec");
+    response(
+        rig.post(&path)
+            .header("Idempotency-Key", &key)
+            .json(&command),
+        200,
+    )
+    .await?;
     let set = |negative| {
         sqlx::query(
         "UPDATE commerce_task SET generation=generation+1, negative_orgs=CASE WHEN $1
@@ -367,6 +385,13 @@ async fn negative_balance_blocks_new_compute_but_preserves_replay_stop_and_delet
     let (peer, http) = rig.peer(rig.cfg.clone()).await?;
     let url = format!("http://{}/v1/boxes", http.addr());
     let post = |path: &str| rig.client.post(format!("{url}{path}")).bearer_auth("owner");
+    for req in [post(&path), post(&path).header("Idempotency-Key", &key)] {
+        assert_eq!(
+            response(req.json(&command), 403).await?["code"],
+            "insufficient_balance"
+        );
+    }
+    assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 1);
     let compact = rig
         .client
         .post(&url)

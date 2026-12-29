@@ -18,6 +18,7 @@ mod cleanup;
 pub(crate) use cleanup::{CleanupProgress, VerifiedRemoval};
 mod creation;
 pub(crate) use creation::Creation;
+pub(crate) mod access;
 mod observation;
 #[cfg(test)]
 mod tests;

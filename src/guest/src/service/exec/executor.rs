@@ -501,6 +501,7 @@ mod tests {
     fn request(program: &str) -> boxlite_shared::ExecRequest {
         boxlite_shared::ExecRequest {
             execution_id: None,
+            sync_start_ms: None,
             program: program.to_string(),
             args: Vec::new(),
             env: std::collections::HashMap::new(),

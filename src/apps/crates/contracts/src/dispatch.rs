@@ -1,6 +1,8 @@
 //! Typed Runner dispatch and reporting protocol. Separate from the prototype wire format.
 use prost::Message;
+mod exec;
 mod frame;
+pub use exec::*;
 pub use frame::Dispatch;
 
 #[derive(Clone, Copy, PartialEq, Eq, Message)]
@@ -627,7 +629,7 @@ pub struct PollRunnerResponse {
 
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct RunnerRequest {
-    #[prost(oneof = "runner_request::Msg", tags = "1, 2, 3, 4, 5, 6, 7")]
+    #[prost(oneof = "runner_request::Msg", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub msg: Option<runner_request::Msg>,
 }
 
@@ -648,12 +650,14 @@ pub mod runner_request {
         ListInstances(super::ListInstancesRequest),
         #[prost(message, tag = "7")]
         ListUnconfirmedResults(super::ListUnconfirmedResultsRequest),
+        #[prost(message, tag = "8")]
+        Exec(Box<super::ExecRequest>),
     }
 }
 
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct RunnerResponse {
-    #[prost(oneof = "runner_response::Msg", tags = "1, 2, 3, 4, 5, 6, 7, 15")]
+    #[prost(oneof = "runner_response::Msg", tags = "1, 2, 3, 4, 5, 6, 7, 8, 15")]
     pub msg: Option<runner_response::Msg>,
 }
 
@@ -676,6 +680,8 @@ pub mod runner_response {
         ListInstances(super::ListInstancesResponse),
         #[prost(message, tag = "7")]
         ListUnconfirmedResults(super::EncodedResultPage),
+        #[prost(message, tag = "8")]
+        Exec(Box<super::ExecResponse>),
         #[prost(string, tag = "15")]
         Error(String),
     }

@@ -1,0 +1,26 @@
+%% 读者看完这张图应理解旧 SDK 何时需要第二次访问 API。
+%%{init: {"sequence":{"mirrorActors":false,"actorMargin":92,"width":132,"messageMargin":24,"diagramMarginX":18,"diagramMarginY":14,"useMaxWidth":false}}}%%
+sequenceDiagram
+    participant S as RestBox
+    participant A as apps/api
+    participant R as apps/runner
+    participant B as BoxImpl
+    alt 显式 sync=true
+        S->>A: POST /exec
+        A->>R: 核验后转发
+        R->>B: exec_sync
+        B-->>R: 输出和退出码
+        R-->>A: 200 · 结果
+        A-->>S: 200 · 结果
+    else 默认调用
+        S->>A: POST /exec
+        A->>R: 核验后转发
+        R->>B: exec
+        B-->>R: Execution
+        R-->>A: 201 · execution_id
+        A-->>S: 201 · execution_id
+        S->>A: GET /…/attach · 升级
+        A->>R: 再核验，代理升级
+        R-->>A: WebSocket · 输出和退出码
+        A-->>S: 转发给客户端
+    end

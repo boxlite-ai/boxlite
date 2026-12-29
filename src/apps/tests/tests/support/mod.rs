@@ -3,13 +3,15 @@
 pub(crate) mod recorder;
 mod runner;
 use cp_api::commerce::{Commerce, PerBoxLimits};
-use cp_api::{Access, Action, ApiError, Boxes, HttpServer, Identity, Settings, VerifiedRunner};
+use cp_api::{
+    Access, Action, ApiError, Boxes, HttpServer, Identity, RunnerLinks, Settings, VerifiedRunner,
+};
 use cp_contracts::{
     dispatch::{ControlPlaneRequest, ControlState, RegisterRunnerRequest, Resources},
     redis::{Fields, Key},
 };
 use cp_database::Database;
-use cp_rpc::{DispatchClient, Server};
+use cp_rpc::{DispatchClient, Server, tls::MutualTls};
 use cp_runner::next::{BacklogLimit, HeartbeatSink, InstanceRuntime, RedisHeartbeat, Runner};
 use cp_valkey::Valkey;
 use redis::AsyncCommands;
@@ -218,6 +220,7 @@ impl Rig {
             self.sink.clone(),
             &self.cfg,
             Self::REGISTRATION,
+            None,
         )
         .await?;
         self.runner.recover().await?;
@@ -232,6 +235,18 @@ impl<R: InstanceRuntime + 'static> Rig<R> {
         environment: String,
         org: String,
         sink: impl FnOnce(RedisHeartbeat) -> Arc<dyn HeartbeatSink>,
+        open: impl FnOnce(&cp_runner::next::Settings) -> F,
+    ) -> Test<Self> {
+        Self::with_runtime_on(physical, timeouts, environment, org, sink, None, open).await
+    }
+
+    pub async fn with_runtime_on<F: Future<Output = io::Result<Arc<R>>>>(
+        physical: Resources,
+        timeouts: Timeouts,
+        environment: String,
+        org: String,
+        sink: impl FnOnce(RedisHeartbeat) -> Arc<dyn HeartbeatSink>,
+        private_ip: Option<Ipv4Addr>,
         open: impl FnOnce(&cp_runner::next::Settings) -> F,
     ) -> Test<Self> {
         let db = Database::connect(
@@ -252,8 +267,6 @@ impl<R: InstanceRuntime + 'static> Rig<R> {
             .arg(pool.fields()?)
             .query_async::<()>(&mut redis)
             .await?;
-        let (server, ready) = runner_endpoint().await?;
-        let addr = server.addr();
         // The test inventory and the Runner share a process. Pin its startup
         // digest even if a concurrent build replaces the executable on disk.
         let mut executable = Default::default();
@@ -270,14 +283,32 @@ impl<R: InstanceRuntime + 'static> Rig<R> {
                 ..Default::default()
             },
         };
+        let id = verified.runner_id(&environment);
+        let (server, ready, links, runner_tls) = if let Some(ip) = private_ip {
+            if !ip.is_private() {
+                return Err("expected a private IPv4 address on this host".into());
+            }
+            let name = format!("api.{environment}.internal");
+            let (api, runner) = credentials(&name, &format!("{id}.runner.{environment}.internal"))?;
+            let (server, ready) =
+                bound_runner((ip, 0).into(), Some(runner.clone()), Some(name)).await?;
+            let links = RunnerLinks::Private {
+                tls: api,
+                runner_port: server.addr().port().try_into()?,
+            };
+            (server, ready, links, Some(runner))
+        } else {
+            let (server, ready) = runner_endpoint().await?;
+            (server, ready, RunnerLinks::Loopback, None)
+        };
         let inventory = Arc::new(Inventory {
             org,
             other: Uuid::new_v4().to_string(),
             runner: RegisterRunnerRequest {
-                runner_id: verified.runner_id(&environment),
+                runner_id: id,
                 disk_identity: Uuid::new_v4().to_string(),
                 identity_proof: Uuid::new_v4().as_bytes().to_vec(),
-                rpc_addr: addr.to_string(),
+                rpc_addr: server.addr().to_string(),
                 physical: Some(physical),
                 image_digest: format!("sha256:{}", "b".repeat(64)),
                 capabilities: vec!["image".into()],
@@ -288,6 +319,7 @@ impl<R: InstanceRuntime + 'static> Rig<R> {
             verified,
         });
         let cfg = Settings {
+            links,
             environment,
             ledger_epoch: 12,
             operation_timeout: timeouts.operation,
@@ -358,6 +390,7 @@ impl<R: InstanceRuntime + 'static> Rig<R> {
             sink.clone(),
             &cfg,
             timeouts.registration,
+            runner_tls,
         )
         .await?;
         ready
@@ -492,7 +525,10 @@ impl<R: InstanceRuntime + 'static> Rig<R> {
             event_seq: stats.event_seq,
             acked_seq: stats.acked_seq,
             binary_digest: self.inventory.verified.binary_digest.clone(),
-            supported_wire_formats: vec!["prost-v1".into()],
+            supported_wire_formats: vec![
+                "prost-v1".into(),
+                cp_contracts::dispatch::EXEC_FORMAT.into(),
+            ],
             ..self.inventory.runner.clone()
         }
     }
@@ -530,24 +566,53 @@ impl<R: InstanceRuntime + 'static> Rig<R> {
     }
 }
 
+fn credentials(api: &str, runner: &str) -> Test<(MutualTls, MutualTls)> {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+    let mut root = CertificateParams::default();
+    root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let signer = KeyPair::generate()?;
+    let ca = root.self_signed(&signer)?;
+    let issue = |name: &str| -> Test<MutualTls> {
+        let dir = tempfile::tempdir()?;
+        let key = KeyPair::generate()?;
+        let cert = CertificateParams::new(vec![name.to_string()])?.signed_by(&key, &ca, &signer)?;
+        std::fs::write(dir.path().join("rpc-ca.crt"), ca.pem())?;
+        std::fs::write(dir.path().join("rpc.crt"), cert.pem())?;
+        std::fs::write(dir.path().join("rpc.key"), key.serialize_pem())?;
+        Ok(MutualTls::load(dir.path(), name)?)
+    };
+    Ok((issue(api)?, issue(runner)?))
+}
+
 // Bind before advertising the endpoint. Give each socket its own session
 // once the real Runner has registered.
 async fn runner_endpoint() -> Test<(Server, tokio::sync::oneshot::Sender<Runner>)> {
+    bound_runner(LOCAL, None, None).await
+}
+
+async fn bound_runner(
+    addr: SocketAddr,
+    tls: Option<MutualTls>,
+    expected: Option<String>,
+) -> Test<(Server, tokio::sync::oneshot::Sender<Runner>)> {
     use futures::FutureExt;
     let (ready, pending) = tokio::sync::oneshot::channel::<Runner>();
     let pending = pending.shared();
-    let server = Server::dispatch(LOCAL, Default::default(), move || {
+    let server = Server::dispatch_on(addr, Default::default(), tls, move |peer| {
+        if peer != expected.as_deref() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let session = pending
             .clone()
             .map(|r| r.map(|runner| runner.session()))
             .shared();
-        move |request| {
+        Ok(move |request| {
             let session = session.clone();
             async move {
                 let session = session.await.map_err(|_| io::ErrorKind::NotConnected)?;
                 Ok(session.call(request).await)
             }
-        }
+        })
     })
     .await?;
     Ok((server, ready))
@@ -560,14 +625,21 @@ async fn register(
     sink: Arc<dyn HeartbeatSink>,
     cfg: &Settings,
     timeout: Duration,
+    tls: Option<MutualTls>,
 ) -> Test<Runner> {
+    let reports = match tls {
+        Some(tls) => DispatchClient::<ControlPlaneRequest>::authenticated(
+            control.addr(),
+            cfg.rpc.clone(),
+            tls,
+            format!("api.{}.internal", cfg.environment),
+        )?,
+        None => DispatchClient::new(control.addr(), cfg.rpc.clone())?,
+    };
     let register = Runner::register(
         settings.clone(),
         runtime,
-        Arc::new(DispatchClient::<ControlPlaneRequest>::new(
-            control.addr(),
-            cfg.rpc.clone(),
-        )?),
+        Arc::new(reports),
         sink,
         // TODO(api-runner-kvm): use LinuxSampler for the test data volume and cgroup.
         Arc::new(Sample(settings.registration.physical.unwrap())),

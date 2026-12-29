@@ -99,6 +99,65 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
         );
     }
     Accounts::authorize(&reader, Action::Get)?;
+    let store = crate::store::lifecycle::LifecycleStore::new(db.clone(), "local".into(), 8)?;
+    let credential = |key: &str| {
+        crate::BoxCredential::ApiKeyDigest(format!("{:x}", Sha256::digest(key.as_bytes())))
+    };
+    let access = |key: &str, prefix: Option<Uuid>, write| {
+        store.authorize(credential(key), prefix, "missing", write)
+    };
+    assert_eq!(access("mutate", None, true).await?.who.org_id, org);
+    assert_eq!(access("read", None, false).await?.who.org_id, org);
+    for (key, status) in [
+        ("read", 403),
+        ("unknown-member", 403),
+        ("paused", 403),
+        ("expired", 401),
+    ] {
+        assert_eq!(access(key, None, true).await.err().unwrap().status, status);
+    }
+    let other_org = Uuid::new_v4();
+    sqlx::query("INSERT INTO organization (id,suspended) VALUES ($1::text::uuid,false)")
+        .bind(other_org.to_string())
+        .execute(db.pool())
+        .await?;
+    assert_eq!(
+        access("mutate", Some(other_org), true)
+            .await
+            .err()
+            .unwrap()
+            .status,
+        403
+    );
+    sqlx::query("UPDATE \"user\" SET role='admin' WHERE id='outsider'")
+        .execute(db.pool())
+        .await?;
+    assert_eq!(
+        access("unknown-member", Some(other_org), true)
+            .await?
+            .who
+            .org_id,
+        other_org.to_string()
+    );
+    assert_eq!(
+        access("unknown-member", Some(Uuid::parse_str(&suspended)?), true)
+            .await
+            .err()
+            .unwrap()
+            .status,
+        403
+    );
+    sqlx::query("UPDATE \"user\" SET role='user' WHERE id='outsider'")
+        .execute(db.pool())
+        .await?;
+    assert_eq!(
+        access("unknown-member", Some(other_org), true)
+            .await
+            .err()
+            .unwrap()
+            .status,
+        403
+    );
     Accounts::authorize(&remover, Action::Delete)?;
     assert_eq!(
         Accounts::authorize(&owner, Action::Delete)
@@ -122,6 +181,11 @@ async fn key_scope_expiry_and_organization_are_checked_against_the_primary() -> 
     };
     assert!(other.authenticate("mutate").await.is_err());
     assert!(accounts.authenticate("mutate").await?.permissions.write);
+    assert_eq!(
+        access("mutate", None, true).await.err().unwrap().status,
+        403
+    );
+    store.close().await;
     sleep(Duration::from_millis(ttl as u64 + 25)).await;
     assert_eq!(
         accounts.authenticate("short").await.unwrap_err().status,

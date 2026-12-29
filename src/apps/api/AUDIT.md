@@ -23,6 +23,11 @@ own event ID. The allowlist contains the action, outcome, HTTP status, timestamp
 and available organization, operation and Box identifiers. Tokens, headers,
 command arguments and raw request and response bodies are excluded.
 
+Synchronous exec records `exec_stage`, `elapsed_ms` and `output_bytes`.
+The byte count covers the returned stdout and stderr before JSON escaping,
+including on replay. Elapsed time ends when the API prepares the response.
+The event cannot confirm that the client received every byte.
+
 An accepted request does not establish a final execution outcome. Timeouts and
 server errors are recorded as unknown. Verified execution follow-ups still need
 reconciliation under the same operation ID.

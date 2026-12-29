@@ -170,6 +170,14 @@ The [removal-release notes](../../../../apps/api/README.md#retired-cloud-operati
 
 ## Control-plane API
 
+### Synchronous execution on the Rust backend
+
+`GET /v1/config` advertises `sync_exec_enabled`. Send `POST /v1/boxes/{id}/exec`
+with `{"sync":true,"command":"pwd"}` to collect the exit code and both output
+streams in one response. Omitting `sync` or setting it to `false` returns 501.
+See [synchronous execution](../../../../src/apps/api/README.md#synchronous-execution)
+for name lookup, permissions, limits and retries.
+
 ### Cloud Apps
 
 The [hosted Apps OpenAPI document](../../../../openapi/apps.openapi.yaml) describes the

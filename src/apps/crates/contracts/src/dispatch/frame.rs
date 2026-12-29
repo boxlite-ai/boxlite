@@ -19,6 +19,7 @@ impl RequestName for RunnerRequest {
             Some(CloseAttempt(_)) => "CloseAttempt",
             Some(ListInstances(_)) => "ListInstances",
             Some(ListUnconfirmedResults(_)) => "ListUnconfirmedResults",
+            Some(Exec(_)) => "Exec",
             None => "Unknown",
         }
     }
@@ -38,6 +39,8 @@ impl RequestName for ControlPlaneRequest {
 /// Each connection has one fixed direction. Reject frames containing both
 /// directions, including cancellations carrying an embedded request.
 pub trait Dispatch: RequestName + Send + Unpin + Sized + 'static {
+    fn exec_limit(&self) -> Option<u32>;
+    fn exec_reply(reply: &Self::Reply) -> bool;
     type Reply: Send + Unpin + 'static;
     fn wrap(self) -> WireRequest;
     fn extract(frame: WireRequest) -> io::Result<Self>;
@@ -152,8 +155,14 @@ impl From<tarpc::trace::Context> for Trace {
     }
 }
 macro_rules! direction {
-    ($req:ty,$resp:ty,$field:ident,$other:ident) => {
+    ($req:ty,$resp:ty,$field:ident,$other:ident,$limit:expr,$large:expr) => {
         impl Dispatch for $req {
+            fn exec_limit(&self) -> Option<u32> {
+                ($limit)(self)
+            }
+            fn exec_reply(reply: &Self::Reply) -> bool {
+                ($large)(reply)
+            }
             type Reply = $resp;
             fn wrap(self) -> WireRequest {
                 WireRequest {
@@ -176,10 +185,23 @@ macro_rules! direction {
         }
     };
 }
-direction!(RunnerRequest, RunnerResponse, runner, control_plane);
+direction!(
+    RunnerRequest,
+    RunnerResponse,
+    runner,
+    control_plane,
+    |req: &RunnerRequest| match &req.msg {
+        Some(runner_request::Msg::Exec(r)) =>
+            Some(r.command.as_ref().map_or(0, |c| c.max_output_bytes)),
+        _ => None,
+    },
+    |r: &RunnerResponse| matches!(r.msg, Some(runner_response::Msg::Exec(_)))
+);
 direction!(
     ControlPlaneRequest,
     ControlPlaneResponse,
     control_plane,
-    runner
+    runner,
+    |_| None,
+    |_| false
 );

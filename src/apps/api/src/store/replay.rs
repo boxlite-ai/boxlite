@@ -1,0 +1,277 @@
+use super::*;
+use crate::ApiError;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use cp_contracts::dispatch::CommandOutput;
+use tokio::sync::oneshot;
+
+const STORAGE: ApiError = ApiError::new(503, "idempotency_storage_unavailable");
+const CORRUPT: ApiError = ApiError::new(503, "idempotency_outcome_unknown");
+const MAX_BODY: usize = 783_360;
+
+#[derive(Clone)]
+pub(crate) struct Claim {
+    cache: Cache,
+    key: String,
+    token: String,
+}
+
+pub(crate) enum Decision {
+    Submit(Claim),
+    Replay(Bytes, usize),
+}
+
+impl Claim {
+    pub async fn acquire(
+        cache: Cache,
+        digest: &str,
+        hash: String,
+        target: String,
+    ) -> ResultOf<Decision> {
+        let claim = Self {
+            key: cache.key(Key::Execution(digest))?,
+            cache,
+            token: uuid::Uuid::new_v4().to_string(),
+        };
+        let (tx, rx) = oneshot::channel();
+        let (accept, ack) = oneshot::channel();
+        let owned = claim.clone();
+        // Cancellation can race a write on another Valkey connection. Only
+        // the task observing a confirmed write may compensate that write.
+        tokio::spawn(async move {
+            let result = claim.run("claim", &hash, &target).await;
+            if let Ok(kind @ ("new" | "retry")) = result.as_deref() {
+                let _ = tx.send(Ok(None));
+                if ack.await.is_err() {
+                    claim
+                        .update(
+                            if kind == "new" {
+                                "release"
+                            } else {
+                                "retryable"
+                            },
+                            "",
+                        )
+                        .await;
+                }
+            } else {
+                let _ = tx.send(result.and_then(|reply| decode(&reply)).map(Some));
+            }
+        });
+        match rx.await.map_err(|_| STORAGE)?? {
+            Some((body, bytes)) => Ok(Decision::Replay(body, bytes)),
+            None => {
+                accept.send(()).map_err(|_| STORAGE)?;
+                Ok(Decision::Submit(owned))
+            }
+        }
+    }
+
+    async fn run(&self, action: &str, data: &str, target: &str) -> ResultOf<String> {
+        self.cache
+            .eval(
+                include_str!("replay.lua"),
+                std::slice::from_ref(&self.key),
+                &[action, &self.token, data, target],
+            )
+            .await
+            .map_err(|_| STORAGE)
+    }
+
+    pub async fn update(&self, action: &str, value: &str) {
+        if !matches!(self.run(action, value, "").await.as_deref(), Ok("ok")) {
+            tracing::warn!(action, "exec replay update unconfirmed");
+        }
+    }
+
+    pub async fn heartbeat(&self) {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            self.update("heartbeat", "").await;
+        }
+    }
+
+    pub async fn complete(&self, output: &CommandOutput) {
+        if let Some(response) = capture(output) {
+            self.update("complete", &response).await;
+        } else {
+            self.update("unknown", "").await;
+        }
+    }
+}
+
+fn capture(output: &CommandOutput) -> Option<String> {
+    if output.stdout.len() + output.stderr.len() > MAX_BODY {
+        return None;
+    }
+    struct Buffer(Vec<u8>);
+    impl std::io::Write for Buffer {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if self.0.len() + data.len() > MAX_BODY {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            self.0.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut buf = Buffer(Vec::new());
+    serde_json::to_writer(&mut buf, output).ok()?;
+    let record = serde_json::json!({"status":200,"contentType":"application/json","body":STANDARD.encode(buf.0)}).to_string();
+    (record.len() <= 1 << 20).then_some(record)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Record<'a> {
+    status: u16,
+    content_type: &'a str,
+    body: &'a str,
+}
+
+fn decode(reply: &str) -> ResultOf<(Bytes, usize)> {
+    Err(match reply {
+        "mismatch" => ApiError::new(409, "idempotency_request_mismatch"),
+        "busy" => ApiError::new(409, "idempotency_in_progress"),
+        "changed" => lifecycle::access::STATE,
+        "gone" => crate::NOT_FOUND,
+        "unknown" => ApiError::new(422, "idempotency_outcome_unknown"),
+        record if record.starts_with('{') && record.len() <= 1 << 20 => {
+            let value: Record<'_> = serde_json::from_str(record).map_err(|_| CORRUPT)?;
+            if value.status != 200 || value.content_type != "application/json" {
+                return Err(CORRUPT);
+            }
+            let bytes = STANDARD.decode(value.body).map_err(|_| CORRUPT)?;
+            if bytes.len() > MAX_BODY {
+                return Err(CORRUPT);
+            }
+            // Validate the cached payload before returning it as a successful
+            // command. Keep its original JSON spelling on the wire.
+            let out: CommandOutput = serde_json::from_slice(&bytes).map_err(|_| CORRUPT)?;
+            return Ok((bytes.into(), out.stdout.len() + out.stderr.len()));
+        }
+        _ => CORRUPT,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn exec_capture_counts_the_encoded_body_and_rejects_corruption() {
+        let mut out = CommandOutput {
+            stdout: "a\0".into(),
+            stderr: "é\n".into(),
+            exit_code: -15,
+            ..Default::default()
+        };
+        let len = serde_json::to_vec(&out).unwrap().len();
+        out.stdout.push_str(&"x".repeat(MAX_BODY - len));
+        let record = capture(&out).unwrap();
+        let (bytes, count) = decode(&record).unwrap();
+        assert_eq!(bytes.len(), MAX_BODY);
+        assert_eq!(count, out.stdout.len() + out.stderr.len());
+        assert_eq!(
+            serde_json::from_slice::<CommandOutput>(&bytes).unwrap(),
+            out
+        );
+        out.stdout.push('x');
+        assert!(capture(&out).is_none());
+        for bad in ["", "null", "{}", r#"{"exit_code":0,"stdout":3}"#] {
+            let value = serde_json::json!({"status":200,"contentType":"application/json","body":STANDARD.encode(bad)});
+            let err = decode(&value.to_string()).unwrap_err();
+            assert_eq!((err.status, err.code), (503, "idempotency_outcome_unknown"));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Envoy"]
+    async fn exec_claim_cancellation_expiry_and_late_completion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use uuid::Uuid;
+        let url = std::env::var("CP_VALKEY_URL")?;
+        assert_eq!(url::Url::parse(&url)?.host_str(), Some("127.0.0.1"));
+        let db = Arc::new(Valkey::connect(&url, &Default::default()).await?);
+        let cache = Cache::new(
+            db.clone(),
+            Uuid::new_v4().simple().to_string(),
+            "local".into(),
+            1,
+        )?;
+        let acquire = || Claim::acquire(cache.clone(), "test", "input".into(), "box".into());
+        let Decision::Submit(first) = acquire().await? else {
+            panic!()
+        };
+        let ttl = || async { cache.read::<i64>(redis::cmd("PTTL").arg(&first.key)).await };
+        assert!((86_390_000..=86_400_000).contains(&ttl().await?));
+        let edit = |script| cache.eval::<i64>(script, std::slice::from_ref(&first.key), &[]);
+        edit("return redis.call('PEXPIRE',KEYS[1],60000)").await?;
+        first.update("retryable", "").await;
+
+        // The independent claim task hasn't polled yet. It must observe its
+        // write before compensating for the abandoned receiver.
+        let mut cancelled = Box::pin(acquire());
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        drop(cancelled);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let fields = cache
+                    .read::<Vec<String>>(
+                        redis::cmd("HMGET")
+                            .arg(&first.key)
+                            .arg("state")
+                            .arg("owner"),
+                    )
+                    .await
+                    .unwrap();
+                if fields[0] == "retryable" && fields[1] != first.token {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let Decision::Submit(second) = acquire().await? else {
+            panic!()
+        };
+        assert_eq!(first.run("release", "", "").await?, "lost");
+        assert_eq!(first.run("complete", "wrong", "").await?, "lost");
+        assert_eq!(
+            acquire().await.err().unwrap().code,
+            "idempotency_in_progress"
+        );
+        edit("return redis.call('HSET',KEYS[1],'heartbeat',0)").await?;
+        assert_eq!(acquire().await.err().unwrap().status, 422);
+        second
+            .complete(&CommandOutput {
+                stdout: "late".into(),
+                ..Default::default()
+            })
+            .await;
+        let Decision::Replay(body, 4) = acquire().await? else {
+            panic!()
+        };
+        assert_eq!(
+            serde_json::from_slice::<CommandOutput>(&body)?.stdout,
+            "late"
+        );
+        assert!((1..=60000).contains(&ttl().await?));
+        edit("return redis.call('HSET',KEYS[1],'response','new')").await?;
+        assert_eq!(acquire().await.err().unwrap().status, 503);
+        edit("return redis.call('PEXPIRE',KEYS[1],0)").await?;
+        let Decision::Submit(new) = acquire().await? else {
+            panic!()
+        };
+        assert_ne!(new.token, second.token);
+        new.update("release", "").await;
+        db.close().await?;
+        Ok(())
+    }
+}

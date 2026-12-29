@@ -119,9 +119,9 @@ impl std::fmt::Debug for Writer {
 }
 
 impl Writer {
-    /// Build one queue per dispatcher group. Each row binds at most seventeen PG parameters.
+    /// Build one queue per dispatcher group. Each row binds at most eighteen PG parameters.
     pub fn new(db: Database, policy: BatchPolicy, bound: usize) -> Result<Self, ApiError> {
-        if !(1..=u16::MAX as usize / 17).contains(&policy.max_rows)
+        if !(1..=u16::MAX as usize / 18).contains(&policy.max_rows)
             || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&bound)
         {
             return Err(ApiError::new(500, "invalid_commit_limits"));
@@ -303,7 +303,7 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
     let mut insert=QueryBuilder::<Postgres>::new("INSERT INTO box_lifecycle
         (box_id,org_id,operation_id,request_hash,attempt_no,creation_result_id,creation_result_hash,
          creation_response,region_id,runner_id,owner_version,box_version,run_epoch,instance_id,state,
-         created_at,updated_at,usage_start_ms,usage_epoch,spec_cpu_milli,spec_mem_mib,spec_disk_bytes) ");
+         created_at,updated_at,name,usage_start_ms,usage_epoch,spec_cpu_milli,spec_mem_mib,spec_disk_bytes) ");
     insert.push_values(rows, |mut values, row| {
         let r = &row.binding;
         values
@@ -325,7 +325,8 @@ async fn write(db: &Database, rows: &[&Creation]) -> Result<Vec<Outcome>, Failur
             .push_bind(&row.instance_id)
             .push_bind(&row.state)
             .push("statement_timestamp()")
-            .push("statement_timestamp()");
+            .push("statement_timestamp()")
+            .push_bind(row.response["name"].as_str());
         if let Some([cpu, mem, disk]) = row.allocation {
             values
                 .push("floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint")

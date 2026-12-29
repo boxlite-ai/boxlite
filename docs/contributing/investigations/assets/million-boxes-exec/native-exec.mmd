@@ -1,0 +1,22 @@
+%% 读者看完这张图应理解一条短命令如何经过一次公开请求到达原机。
+%%{init: {"sequence":{"mirrorActors":false,"actorMargin":72,"width":134,"messageMargin":25,"diagramMarginX":20,"diagramMarginY":14,"useMaxWidth":false}}}%%
+sequenceDiagram
+    participant S as RestBox
+    participant A as Boxes
+    participant R as next::Runner
+    participant B as BoxImpl
+    participant G as GuestServer
+    S->>A: POST /exec · sync=true
+    A->>A: 主库核准访问和归属
+    A->>A: RunnerStore 解析原机
+    A->>R: 复用私网 mTLS 连接
+    R->>R: 核对代次，登记活动
+    R->>B: 只用本次运行的实例
+    B->>G: ExecStream
+    G-->>B: Started · execution_id
+    B->>G: 关闭标准输入
+    G-->>B: 输出和退出状态
+    B-->>R: 分路收集完毕
+    R->>R: 释放活动守卫
+    R-->>A: 一次返回小结果
+    A-->>S: 200 · JSON
