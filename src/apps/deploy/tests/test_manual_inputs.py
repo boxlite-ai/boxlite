@@ -54,6 +54,8 @@ class ManualInputs(NativeInputs, TestCase):
 
     def test_only_approved_elf_bytes_reach_manual_publisher(self):
         self.assertEqual(self.scan.call_count, 10)
+        services = state.read(self.root / "services/public/services.json")
+        self.assertEqual(services["files"]["api"], {"sha256": candidate.digest(self.api)})
         manual.fetch(self.sha, self.output)
         pins = state.read(self.output / "pins.json")
         self.spec["programs"] = pins["programs"]

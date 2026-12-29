@@ -1,5 +1,6 @@
 config:
   cp:environment: ultra
   cp:region: us-east5
-  cp:shards: 1
+  cp:engineVersion: VALKEY_9_1
+  cp:shards: 2
   cp:replicas: 1

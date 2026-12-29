@@ -26,6 +26,13 @@ def head():
     return candidate.match("[0-9a-f]{40}", privacy.git("rev-parse", "HEAD").decode().strip())
 
 
+def inventory(kind, sha, hashes):
+    # Identify service values explicitly as checksums. Keep the native runtime format.
+    if kind == "services":
+        hashes = {name: {"sha256": checksum} for name, checksum in hashes.items()}
+    return dict(commit=sha, files=hashes)
+
+
 def export(kind, sha, source, output):
     # Copy only the exact ELF files. No logs, disks, configuration or credentials.
     output.mkdir(mode=0o700)
@@ -37,7 +44,7 @@ def export(kind, sha, source, output):
         shutil.copyfile(src, dest)
         privacy.artifact(dest)
         hashes[key] = candidate.digest(dest)
-    record = dict(commit=sha, files=hashes)
+    record = inventory(kind, sha, hashes)
     if kind == "runtime" and state.read(source / "runtime.json") != record:
         raise ValueError("runtime build inventory changed")
     path = output / (kind + ".json")
@@ -80,7 +87,7 @@ def unpack(archive, digest, output, kind, sha):
         native_image.check_elf(path)
         pins[key] = candidate.digest(path)
         path.chmod(0o700)
-    if len(set(pins.values())) != len(pins) or state.read(output / (kind + ".json")) != dict(commit=sha, files=pins):
+    if len(set(pins.values())) != len(pins) or state.read(output / (kind + ".json")) != inventory(kind, sha, pins):
         raise ValueError("unexpected commit or program digest")
     return pins
 

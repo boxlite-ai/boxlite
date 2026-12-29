@@ -105,6 +105,12 @@ class Infra(TestCase):
         self.assertEqual(records["module"], module)
         gcp.compute.Instance.assert_not_called()
         prefix = "ultra" if env == "ultra" else "cp-" + env
+        if module == "valkey":
+            instance = gcp.memorystore.Instance.call_args.kwargs
+            self.assertEqual(instance["engine_version"], "VALKEY_9_1" if env == "ultra" else "VALKEY_7_2")
+            self.assertEqual(instance["shard_count"], {"ultra": 2, "dev": 3, "stage": 3, "prod": 6}[env])
+            self.assertEqual(instance["replica_count"], 1)
+            self.assertEqual(instance["node_type"], "STANDARD_SMALL")
         if env == "ultra":
             gcp.billing.Budget.assert_not_called()
             gcp.projects.IAMMember.assert_not_called()
