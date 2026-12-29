@@ -1434,6 +1434,19 @@ async fn app_snapshot_fast_create_e2e() {
         !pr_rw_logs.contains("App-level snapshot restore failed; falling back to cold boot"),
         "writable PostRestore failure must NOT trigger cold-boot fallback for box {pr_rw_id}:\n{pr_rw_logs}"
     );
+    let pr_rw_box_dir = home.path.join("boxes").join(&pr_rw_id);
+    let pr_rw_disk = pr_rw_box_dir.join("disks").join("disk.qcow2");
+    let pr_rw_pid = pr_rw_box_dir.join("shim.pid");
+    assert!(
+        !pr_rw_disk.exists(),
+        "failed writable PostRestore must remove COW disk {} before remove()",
+        pr_rw_disk.display()
+    );
+    assert!(
+        !pr_rw_pid.exists(),
+        "failed writable PostRestore must remove shim.pid {} before remove()",
+        pr_rw_pid.display()
+    );
     println!("[app_snapshot_e2e] STAGE 8B POST_RESTORE_RW_FAIL_CLOSED ok err={pr_rw_err}");
     snap_runtime
         .remove(&pr_rw_id, true)
