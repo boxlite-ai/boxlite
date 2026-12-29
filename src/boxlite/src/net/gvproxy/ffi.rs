@@ -21,15 +21,7 @@ use libgvproxy_sys::{
 /// Instance ID (handle) or error
 pub fn create_instance(config: &GvproxyConfig) -> BoxliteResult<i64> {
     // Serialize full config to JSON
-    let mut wire = serde_json::to_value(config)?;
-    if let Ok(raw) = std::env::var(super::link::SHIM_LINK) {
-        let launch: serde_json::Value = serde_json::from_str(&raw)?;
-        for key in ["cloud_scope", "ipv6_link"] {
-            if let Some(value) = launch.get(key) {
-                wire[key] = value.clone();
-            }
-        }
-    }
+    let wire = config.wire(std::env::var(super::link::SHIM_LINK).ok().as_deref())?;
     let json = serde_json::to_string(&wire)
         .map_err(|e| BoxliteError::Network(format!("Failed to serialize config: {}", e)))?;
 

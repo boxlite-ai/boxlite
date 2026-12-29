@@ -15,6 +15,7 @@ import "C"
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -178,6 +179,7 @@ type DNSZone struct {
 // GvproxyConfig is the bridge startup wire object. Network settings mirror
 // Rust's GvproxyConfig.
 type GvproxyConfig struct {
+	shared           *sharedLink
 	SocketPath       string      `json:"socket_path"`
 	Subnet           string      `json:"subnet"`
 	GatewayIP        string      `json:"gateway_ip"`
@@ -201,9 +203,8 @@ type GvproxyConfig struct {
 	CAKeyPEM         string          `json:"ca_key_pem,omitempty"`
 	OutboundUDP      string          `json:"outbound_udp,omitempty"`
 	RecoveryGate     *recoveryGateID `json:"recovery_gate,omitempty"`
-	// ControlSocketPath, when set, binds gvproxy's ServicesMux (dynamic port
-	// forwarding / DNS / DHCP leases / stats / cam) to a host unix socket the
-	// boxlite core dials. Empty => the services API is not exposed.
+	// ControlSocketPath binds the embedded network's services to a host
+	// Unix socket. Shared networks expose their services through the manager.
 	ControlSocketPath string `json:"control_socket_path,omitempty"`
 
 	// RateLimit, when set, shapes the guest link in both directions. Absent or
@@ -211,19 +212,21 @@ type GvproxyConfig struct {
 	RateLimit *RateLimitConfig `json:"rate_limit,omitempty"`
 }
 
+// The manager supplies lifecycle callbacks. Startup publishes the network's
+// services before activate can admit the guest.
+type sharedLink struct {
+	activate func() bool
+	release  func()
+	ctx      context.Context
+	services http.Handler
+}
+
 // GvproxyInstance tracks a running gvisor-tap-vsock instance
 type GvproxyInstance struct {
-	ID            int64
-	SocketPath    string
-	Config        *types.Configuration
-	Cancel        context.CancelFunc
-	managedDone   <-chan struct{}                // Closed when managed shutdown has joined its work
-	conn          net.Conn                       // For macOS UnixDgram (VFKit)
-	listener      net.Listener                   // For Linux UnixStream (Qemu)
-	vn            *virtualnetwork.VirtualNetwork // Virtual network for stats collection
-	vnMu          sync.RWMutex                   // Protects vn field
-	ca            *BoxCA                         // Per-box MITM CA (nil if no secrets)
-	secretMatcher *SecretHostMatcher             // Hostname→secrets lookup (nil if no secrets)
+	cancel  context.CancelFunc
+	stopped chan struct{}
+	err     error
+	vn      *virtualnetwork.VirtualNetwork
 }
 
 // buildDNSZones converts the zones the caller configures (the
@@ -379,11 +382,6 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 		return -1, fmt.Errorf("socket_path is required in GvproxyConfig")
 	}
 
-	// Remove stale socket from a previous crash (safe: path is unique per box)
-	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
-		logrus.WithFields(logrus.Fields{"error": err, "path": socketPath}).Warn("Failed to remove existing socket")
-	}
-
 	// Create gvisor-tap-vsock configuration from provided config
 	tapConfig := buildTapConfig(config, protocol)
 	if managed != nil {
@@ -398,7 +396,8 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 
 	// Platform-specific socket creation
 	var conn net.Conn
-	var listener net.Listener
+	var listener *net.UnixListener
+	var dataName *socketName
 	var err error
 
 	if protocol == types.VfkitProtocol {
@@ -409,10 +408,14 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 			logrus.WithFields(logrus.Fields{"error": err, "path": socketPath}).Error("Failed to create Unix datagram socket")
 			return -1, fmt.Errorf("failed to create Unix datagram socket %q: %w", socketPath, err)
 		}
-		logrus.WithField("path", socketPath).Info("Created UnixDgram socket for VFKit protocol")
+		dataName, err = boundName(socketPath)
+		if err != nil {
+			conn.Close()
+			return -1, err
+		}
 	} else {
 		// Linux: Use UnixStream with Qemu protocol (SOCK_STREAM)
-		listener, err = net.Listen("unix", socketPath)
+		listener, dataName, err = bindStream(socketPath)
 		if err != nil {
 			logrus.WithFields(logrus.Fields{"error": err, "path": socketPath}).Error("Failed to create Unix stream socket")
 			return -1, fmt.Errorf("failed to create Unix stream socket %q: %w", socketPath, err)
@@ -428,53 +431,38 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 		} else if listener != nil {
 			_ = listener.Close()
 		}
-		_ = os.Remove(socketPath)
 	}
 	wrapLink := func(raw net.Conn, prefix int) net.Conn {
 		if prepareGuestSocket != nil {
 			raw = prepareGuestSocket(raw)
 		}
+		if config.shared != nil {
+			return wrapSharedConn(raw, prefix, config.RateLimit, config.shared.release)
+		}
 		return wrapGuestConn(raw, prefix, config.RateLimit, managed != nil)
 	}
 
-	instance := &GvproxyInstance{
-		ID:         id,
-		SocketPath: socketPath,
-		Config:     tapConfig,
-		Cancel:     cancel,
-		conn:       conn,
-		listener:   listener,
-	}
+	instance := &GvproxyInstance{cancel: cancel, stopped: make(chan struct{})}
+	work := &networkWork{ctx: ctx}
+	var ca *BoxCA
+	var secrets *SecretHostMatcher
 
 	// Parse MITM CA from config (generated by Rust) when secrets are configured
 	if config.CACertPEM != "" && config.CAKeyPEM != "" {
-		ca, err := NewBoxCAFromPEM([]byte(config.CACertPEM), []byte(config.CAKeyPEM))
+		ca, err = NewBoxCAFromPEM([]byte(config.CACertPEM), []byte(config.CAKeyPEM))
 		if err != nil {
 			logrus.WithError(err).Error("MITM: failed to parse CA from config")
 			cancel()
 			closeGuestSocket()
-			return -1, fmt.Errorf("MITM: failed to parse CA from config: %w", err)
+			return -1, errors.Join(fmt.Errorf("MITM: failed to parse CA from config: %w", err), dataName.unlink())
 		}
-		instance.ca = ca
-		instance.secretMatcher = NewSecretHostMatcher(config.Secrets)
+		secrets = NewSecretHostMatcher(config.Secrets)
 		logrus.WithField("num_secrets", len(config.Secrets)).Info("MITM: loaded CA from Rust config")
 	}
 
-	instancesMu.Lock()
-	instances[id] = instance
-	instancesMu.Unlock()
-
-	// initErr keeps gvproxy_create synchronous until the virtual network and
-	// optional ServicesMux control socket are ready, and surfaces startup
-	// failures to the FFI caller.
 	initErr := make(chan error, 1)
-	stopped := make(chan struct{})
-	if managed != nil {
-		instance.managedDone = stopped
-	}
 
-	// Start runtime metrics monitoring goroutine
-	go func() {
+	work.workers.Go(func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 
@@ -497,42 +485,48 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 				}).Info("gvproxy runtime metrics")
 			}
 		}
-	}()
+	})
 
-	// Start virtual network in goroutine
 	go func() {
-		defer close(stopped)
+		defer close(instance.stopped)
 		var vn *virtualnetwork.VirtualNetwork
 		var policy *outboundPolicyController
 		var gateway *gatewayDNS
 		var controlListener net.Listener
+		var controlName *socketName
 		var controlServer *http.Server
 		var guestDone chan struct{}
 		defer func() {
+			work.stop()
+			cancel()
+			if policy != nil {
+				policy.flows.stop()
+			}
 			if gateway != nil {
 				policy.stopManagedNetwork()
 			}
-			if controlListener != nil {
-				// Interrupt partial bodies before joining admitted PUT handlers.
-				_ = controlServer.Close()
+			if controlServer != nil {
+				// Interrupt partial bodies before joining the handlers.
+				instance.err = controlServer.Close()
 				_ = controlListener.Close()
-				_ = os.Remove(config.ControlSocketPath)
 			}
 			closeGuestSocket()
+			if guestDone != nil {
+				<-guestDone
+			}
 			if gateway != nil {
-				if guestDone != nil {
-					<-guestDone
-				}
 				policy.waitManagedNetwork(gateway)
 			}
-			if managed != nil && vn != nil {
-				if networkStack, err := stackOf(vn); err == nil {
-					networkStack.Close()
-					networkStack.Wait()
-				}
+			work.workers.Wait()
+			if vn != nil {
+				instance.err = errors.Join(instance.err, vn.Close())
 			}
+			if policy != nil {
+				policy.flows.workers.Wait()
+			}
+			instance.err = errors.Join(instance.err, controlName.unlink(), dataName.unlink())
 		}()
-		vn, egress, err := openNetwork(ctx, config, tapConfig, egressTransport{})
+		vn, egress, err := openNetwork(ctx, config, tapConfig, egressTransport{ctx: ctx})
 		if err != nil {
 			logrus.WithFields(logrus.Fields{"error": err, "id": id}).Error("Failed to create virtual network")
 			initErr <- err
@@ -544,7 +538,7 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 			mode = "disabled"
 		}
 		initial := outboundPolicy{Mode: mode, AllowNet: config.AllowNet, DenyNet: config.DenyNet, UDP: config.OutboundUDP}
-		policy, err = newOutboundPolicyController(vn, tapConfig, config.GuestIP, instance.ca, instance.secretMatcher, initial, egress)
+		policy, err = newOutboundPolicyController(vn, tapConfig, config.GuestIP, ca, secrets, initial, egress)
 		if err != nil {
 			initErr <- fmt.Errorf("initialize outbound policy: %w", err)
 			return
@@ -564,45 +558,40 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 		}
 
 		// Store VirtualNetwork reference for stats collection
-		instance.vnMu.Lock()
 		instance.vn = vn
-		instance.vnMu.Unlock()
 
-		// Bind gvproxy's ServicesMux (via controlMux, which replaces /tunnel) to
-		// a host unix socket so the boxlite core can drive dynamic port
-		// forwarding / DNS / leases on the running box.
-		// ServicesMux (not Mux) excludes the raw L2 /connect, so the VM's NIC
-		// can never be attached through this socket.
-		if config.ControlSocketPath != "" {
-			// Remove a stale socket from a previous crash (path is unique per box).
-			if rmErr := os.Remove(config.ControlSocketPath); rmErr != nil && !os.IsNotExist(rmErr) {
-				logrus.WithFields(logrus.Fields{"error": rmErr, "path": config.ControlSocketPath}).Warn("Failed to remove existing services socket")
+		// ServicesMux excludes raw L2 /connect. Only the guest socket can
+		// attach the VM's NIC, regardless of which listener serves control.
+		if config.shared != nil || config.ControlSocketPath != "" {
+			mux := http.NewServeMux()
+			mux.Handle("/", controlMux(vn.ServicesMux(), vn.DialContextTCP))
+			mux.Handle("/network/outbound", policy)
+			mux.Handle("/network/guest-link", egress.link)
+			if gateway != nil {
+				mux.Handle(outboundRecoveryGatePath, policy)
 			}
-			l, lErr := net.Listen("unix", config.ControlSocketPath)
-			if lErr != nil {
-				logrus.WithFields(logrus.Fields{"error": lErr, "path": config.ControlSocketPath}).Error("Failed to bind gvproxy services socket")
-				initErr <- fmt.Errorf("failed to bind gvproxy services socket %q: %w", config.ControlSocketPath, lErr)
-				return
+			services := work.handler(mux)
+			if link := config.shared; link != nil {
+				link.ctx, link.services = ctx, services
 			} else {
-				controlListener = l
-				logrus.WithField("path", config.ControlSocketPath).Info("Serving gvproxy ServicesMux")
-				mux := http.NewServeMux()
-				mux.Handle("/", controlMux(vn.ServicesMux(), vn.DialContextTCP))
-				mux.Handle("/network/outbound", policy)
-				mux.Handle("/network/guest-link", egress.link)
-				if gateway != nil {
-					mux.Handle(outboundRecoveryGatePath, policy)
+				l, name, lErr := bindStream(config.ControlSocketPath)
+				if lErr != nil {
+					logrus.WithFields(logrus.Fields{"error": lErr, "path": config.ControlSocketPath}).Error("Failed to bind gvproxy services socket")
+					initErr <- fmt.Errorf("failed to bind gvproxy services socket %q: %w", config.ControlSocketPath, lErr)
+					return
 				}
+				controlListener, controlName = l, name
+				logrus.WithField("path", config.ControlSocketPath).Info("Serving gvproxy ServicesMux")
 				controlServer = &http.Server{
-					Handler:           mux,
+					Handler:           services,
 					ReadHeaderTimeout: 5 * time.Second,
 					BaseContext:       func(net.Listener) context.Context { return ctx },
 				}
-				go func() {
+				work.workers.Go(func() {
 					if sErr := controlServer.Serve(l); sErr != nil && ctx.Err() == nil {
 						logrus.WithError(sErr).Error("gvproxy services HTTP server exited")
 					}
-				}()
+				})
 			}
 		}
 		initErr <- nil
@@ -656,6 +645,13 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 
 				// Close listener after first connection (one VM per gvproxy instance)
 				listener.Close()
+				if link := config.shared; link != nil {
+					if !link.activate() {
+						acceptedConn.Close()
+						return
+					}
+					defer link.release()
+				}
 
 				// Handle the Qemu protocol
 				if err := serveGuestLink(ctx, wrapLink(acceptedConn, 4), vn.AcceptQemu); err != nil {
@@ -677,13 +673,12 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 	// shipping a broken socket downstream.
 	if err := <-initErr; err != nil {
 		logrus.WithFields(logrus.Fields{"error": err, "id": id}).Error("gvproxy init failed; tearing down instance")
-		cancel()
-		<-stopped
-		instancesMu.Lock()
-		delete(instances, id)
-		instancesMu.Unlock()
-		return -1, err
+		<-instance.stopped
+		return -1, errors.Join(err, instance.err)
 	}
+	instancesMu.Lock()
+	instances[id] = instance
+	instancesMu.Unlock()
 
 	logrus.Info("Created gvproxy instance", "id", id, "socket", socketPath, "protocol", protocol)
 	return id, nil
@@ -703,7 +698,12 @@ func wrapGuestConn(conn net.Conn, prefixLen int, config *RateLimitConfig, manage
 func serveGuestLink(ctx context.Context, conn net.Conn, accept func(context.Context, net.Conn) error) error {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	defer conn.Close()
+	defer func() {
+		_ = conn.Close()
+		if shaped, ok := conn.(*shapedConn); ok {
+			shaped.waitWriters()
+		}
+	}()
 	return accept(ctx, conn)
 }
 
@@ -721,24 +721,23 @@ func gvproxy_destroy(id C.longlong) C.int {
 }
 
 func destroyGvproxy(id int64) bool {
-	instancesMu.Lock()
-	instance, ok := instances[id]
-	if ok {
-		delete(instances, id)
-	}
-	instancesMu.Unlock()
-
-	if !ok {
+	instancesMu.RLock()
+	instance := instances[id]
+	instancesMu.RUnlock()
+	if instance == nil {
 		return false
 	}
-
-	// Cancel context to stop goroutines
-	instance.Cancel()
-	if instance.managedDone != nil {
-		<-instance.managedDone
+	// Cancellation is idempotent. All callers that observed this instance
+	// share its worker's completion without holding the registry lock.
+	instance.cancel()
+	<-instance.stopped
+	instancesMu.Lock()
+	delete(instances, id)
+	instancesMu.Unlock()
+	if instance.err != nil {
+		logrus.WithError(instance.err).Error("gvproxy shutdown failed")
+		return false
 	}
-
-	logrus.Info("Destroyed gvproxy instance", "id", id)
 	return true
 }
 
@@ -753,18 +752,8 @@ func gvproxy_get_stats(id C.longlong) *C.char {
 		return nil
 	}
 
-	// Validate Early: Check vn initialized
-	// (instance.vn might not be set yet if called too early)
-	instance.vnMu.RLock()
-	vn := instance.vn
-	instance.vnMu.RUnlock()
-
-	if vn == nil {
-		return nil
-	}
-
 	// Single Responsibility: Delegate to stats.go for collection
-	stats := collectNetworkStats(vn)
+	stats := collectNetworkStats(instance.vn)
 	if stats == "" {
 		return nil
 	}
@@ -789,8 +778,4 @@ func gvproxy_get_version() *C.char {
 	}
 
 	return C.CString("unknown")
-}
-
-func main() {
-	// CGO library, no main needed
 }

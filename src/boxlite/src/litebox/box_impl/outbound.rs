@@ -96,8 +96,12 @@ impl BoxImpl {
         }
         let backend = self.outbound_backend(&effective)?;
         if matches!(origin, HandleOrigin::Recovered(..)) {
+            #[cfg(target_os = "linux")]
+            if self.runtime.shared_gvproxy {
+                backend.attach_shared_network().await?;
+            }
             crate::net::gvproxy::link::verify_recovered(
-                &self.layout.net_backend_socket_path(),
+                &self.runtime.network_socket_path(&self.layout),
                 &id,
                 policy.mode == NetworkMode::Disabled,
             )
@@ -128,6 +132,10 @@ impl BoxImpl {
             if let Some(barrier) = pause {
                 barrier.wait().await;
                 barrier.wait().await;
+            }
+            #[cfg(target_os = "linux")]
+            if ownership.1.shared_gvproxy {
+                backend.attach_shared_network().await?;
             }
             let (result, policy, _ownership) = tokio::task::spawn_blocking(move || {
                 let result = store.persist_outbound(&id, &policy, &current, control.as_deref());

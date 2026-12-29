@@ -19,7 +19,7 @@ type nativeUDPForwarder struct {
 	ctx context.Context
 }
 
-func (f *nativeUDPForwarder) forward(s *stack.Stack, id stack.TransportEndpointID, pkt *stack.PacketBuffer, target egressTarget, dial connectFunc) {
+func (f *nativeUDPForwarder) forward(s *stack.Stack, id stack.TransportEndpointID, pkt *stack.PacketBuffer, target egressTarget, workers *sync.WaitGroup, dial connectFunc) {
 	if f.ctx.Err() != nil {
 		return
 	}
@@ -30,7 +30,7 @@ func (f *nativeUDPForwarder) forward(s *stack.Stack, id stack.TransportEndpointI
 			return
 		}
 		guest := gonet.NewUDPConn(&queue, endpoint)
-		go f.serve(guest, target, dial)
+		workers.Go(func() { f.serve(guest, target, dial) })
 	}).HandlePacket(id, pkt)
 	// The pinned forwarder retains the request separately from the endpoint.
 	pkt.DecRef()

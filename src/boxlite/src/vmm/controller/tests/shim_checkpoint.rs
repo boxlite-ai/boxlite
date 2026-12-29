@@ -112,6 +112,170 @@ fn collect_extra_ro_paths_skips_cold_boot_and_deduplicates() {
     assert_eq!(collect_extra_ro_paths(&dup_spec), vec![rootfs_path]);
 }
 
+#[cfg(target_os = "linux")]
+fn shared_spec(home: &Path) -> InstanceSpec {
+    let mut spec = make_test_spec(None, "rootfs".into());
+    spec.disable_network = false;
+    spec.home_dir = home.to_owned();
+    spec.network_backend_endpoint = Some(crate::net::NetworkBackendEndpoint::UnixSocket {
+        path: home
+            .join("gvproxy")
+            .join(&spec.box_id)
+            .join("data/net.sock"),
+        connection_type: crate::net::ConnectionType::UnixStream,
+        mac_address: crate::net::constants::GUEST_MAC,
+    });
+    spec
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_shim_preserves_only_data_endpoint_on_boot_and_restore() {
+    let mut spec = shared_spec(Path::new("/tmp/home"));
+    let data = spec
+        .home_dir
+        .join("gvproxy")
+        .join(&spec.box_id)
+        .join("data");
+    let id = BoxID::parse(&spec.box_id).unwrap();
+    for files in [None, Some(CheckpointFiles::in_dir("/tmp/checkpoint"))] {
+        spec.checkpoint_restore = files.clone();
+        let config = build_serializable_config(
+            VmmKind::Native,
+            &id,
+            &spec.security,
+            &spec,
+            spec.guest_entrypoint.clone(),
+        );
+        let decoded: InstanceSpec =
+            serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+        decoded.validate_shim_network(true).unwrap();
+        assert!(decoded.validate_shim_network(false).is_err());
+        assert!(decoded.network_backend_spec.is_none());
+        assert_eq!(decoded.checkpoint_restore, files);
+        let mut expected = vec![data.clone()];
+        if let Some(files) = files {
+            expected.extend([files.state_path, files.memory_path, "rootfs".into()]);
+        }
+        assert_eq!(collect_extra_ro_paths(&decoded), expected);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_shim_rejects_missing_conflicting_and_foreign_endpoints() {
+    let mut spec = shared_spec(Path::new("/tmp/home"));
+    spec.disable_network = true;
+    assert!(spec.validate_shim_network(true).is_err());
+    spec.disable_network = false;
+    spec.network_backend_spec =
+        Some(serde_json::from_str(r#"{"socket_path":"net.sock"}"#).unwrap());
+    assert!(spec.validate_shim_network(true).is_err());
+    spec.network_backend_spec = None;
+    spec.home_dir = "/tmp/other".into();
+    assert!(spec.validate_shim_network(true).is_err());
+    spec.home_dir = "/tmp/home".into();
+    let Some(crate::net::NetworkBackendEndpoint::UnixSocket {
+        connection_type, ..
+    }) = &mut spec.network_backend_endpoint
+    else {
+        unreachable!()
+    };
+    *connection_type = crate::net::ConnectionType::UnixDgram;
+    assert!(spec.validate_shim_network(true).is_err());
+    spec.network_backend_endpoint = None;
+    assert!(spec.validate_shim_network(true).is_err());
+    spec.validate_shim_network(false).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires BOXLITE_RUNTIME_DIR pointing to both Linux shims from make shim"]
+async fn packaged_shims_reject_each_others_network_inputs() {
+    async fn launch(name: &str, spec: &InstanceSpec) -> String {
+        use tokio::io::AsyncWriteExt;
+        let mut child = tokio::process::Command::new(crate::util::find_binary(name).unwrap())
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(spec).unwrap())
+            .await
+            .unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.code(), Some(1));
+        let exit = crate::vmm::ExitInfo::from_file(&spec.exit_file).unwrap();
+        std::fs::remove_file(&spec.exit_file).unwrap();
+        exit.error_message().unwrap().to_owned()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = shared_spec(dir.path());
+    spec.exit_file = dir.path().join("exit");
+    // This unregistered engine stops after network validation, before any VM or device access.
+    spec.engine = VmmKind::Firecracker;
+    spec.security.jailer_enabled = false;
+    for (expected, wrong) in [
+        ("boxlite-shim-shared", "boxlite-shim"),
+        ("boxlite-shim", "boxlite-shim-shared"),
+    ] {
+        assert!(launch(expected, &spec).await.contains("engine Firecracker"));
+        assert!(launch(wrong, &spec).await.contains("network endpoint"));
+        spec.network_backend_endpoint = None;
+        spec.disable_network = true;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_shim_requires_matching_binary_and_private_network_mounts() {
+    use crate::runtime::layout::FsLayoutConfig;
+    use crate::runtime::options::{BoxOptions, MountSpec, VolumeSpec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let mut spec = shared_spec(&home);
+    let embedded = home.join("boxlite-shim");
+    let shared = home.join("boxlite-shim-shared");
+    std::fs::write(&embedded, "embedded").unwrap();
+    let mut controller = ShimController::new(
+        embedded.clone(),
+        spec.engine,
+        BoxID::parse(&spec.box_id).unwrap(),
+        BoxOptions::default(),
+        BoxFilesystemLayout::new(home.clone(), FsLayoutConfig::without_bind_mount(), false),
+    )
+    .unwrap();
+    assert!(controller.launch_binary(&spec).is_err());
+    std::fs::write(&shared, "shared").unwrap();
+    assert_eq!(controller.launch_binary(&spec).unwrap(), shared);
+    let alias = home.join("alias");
+    std::os::unix::fs::symlink(&home, &alias).unwrap();
+    controller
+        .options
+        .volumes
+        .push(VolumeSpec::bind_mount(alias.to_str().unwrap(), "/volume"));
+    assert!(controller.launch_binary(&spec).is_err());
+    controller.options.volumes.clear();
+    let control = home.join("gvproxy/control");
+    std::fs::create_dir_all(&control).unwrap();
+    controller
+        .options
+        .mounts
+        .push(MountSpec::bind_mount(control.to_str().unwrap(), "/control"));
+    assert!(controller.launch_binary(&spec).is_err());
+    spec.network_backend_endpoint = None;
+    spec.disable_network = true;
+    assert_eq!(controller.launch_binary(&spec).unwrap(), embedded);
+}
+
 #[tokio::test]
 async fn shim_controller_start_rejects_checkpoint_restore_fail_closed() {
     use crate::runtime::layout::{BoxFilesystemLayout, FsLayoutConfig};

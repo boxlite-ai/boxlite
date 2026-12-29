@@ -1237,6 +1237,10 @@ impl BoxImpl {
                         .stop_by_signal_with_guard(remaining, make_stop_guard())
                         .await?;
                 }
+                #[cfg(target_os = "linux")]
+                if let Some(network) = &live.network {
+                    network.release_shared_network().await;
+                }
                 stopped_by_handler = true;
             }
         } else if let Some(process) = non_running_shim {

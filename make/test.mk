@@ -23,7 +23,7 @@ PHONY_TARGETS += _guest-boot-probe
 PHONY_TARGETS += test\:apps\:infra\:mdeploy test\:apps\:infra\:mstage
 PHONY_TARGETS += test\:integration\:c\:agents
 PHONY_TARGETS += test\:integration\:agent-sdk-parity
-PHONY_TARGETS += test\:integration\:lifecycle-race
+PHONY_TARGETS += test\:integration\:lifecycle-race test\:integration\:shared-gvproxy
 
 # Mirrors GitHub Actions strategy.fail-fast. Default false: aggregator
 # targets run every sub-suite even if an earlier one fails, then exit
@@ -562,6 +562,15 @@ test\:integration\:rust: $(if $(SETUP_DONE),,runtime\:debug test\:warm-cache\:ru
 		cargo test -p boxlite --features krun,gvproxy,native --test '*' --no-fail-fast -- --test-threads=1 --nocapture \
 			$(CARGOTEST_FILTER); \
 	fi
+
+test\:integration\:shared-gvproxy: $(if $(SETUP_DONE),,runtime\:debug)
+	@test -n "$$BOXLITE_REPRO_ROOTFS" -a -d "$$BOXLITE_REPRO_ROOTFS" || { \
+		echo "Set BOXLITE_REPRO_ROOTFS to a local OCI image directory" >&2; exit 1; }
+	@test -z "$$BOXLITE_DEPS_STUB" || { echo "Real VM tests cannot use dependency stubs" >&2; exit 1; }
+	@BOXLITE_RUNTIME_DIR="$${BOXLITE_RUNTIME_DIR:-$(CURDIR)/target/debug/runtime}" \
+		BOXLITE_GVPROXY_MODE="$${BOXLITE_GVPROXY_MODE:-shared}" \
+		cargo test -p boxlite --no-default-features --features native --test shared_gvproxy \
+		-- --ignored --test-threads=1 --nocapture
 
 # Explicit opt-in: these ignored tests must execute, not merely match FILTER.
 test\:integration\:lifecycle-race: $(if $(SETUP_DONE),,runtime\:debug)

@@ -442,6 +442,22 @@ pub trait NetworkBackend: Send + Sync + std::fmt::Debug {
     /// backend-specific material (e.g. gvproxy's MITM CA).
     fn spec(&self) -> NetworkBackendSpec;
 
+    /// Bind control operations to the network reserved for this launch.
+    #[cfg(target_os = "linux")]
+    fn pin_shared_network(&self, _handle: String, _pid: i32) -> BoxliteResult<()> {
+        Ok(())
+    }
+
+    /// Recover the network identity of an already running VM.
+    #[cfg(target_os = "linux")]
+    async fn attach_shared_network(&self) -> BoxliteResult<()> {
+        Ok(())
+    }
+
+    /// Release the pinned network after the VM has stopped.
+    #[cfg(target_os = "linux")]
+    async fn release_shared_network(&self) {}
+
     /// Add a forward and return the concrete binding held by the backend.
     ///
     /// For TCP and UDP, `local` is an IP socket address and may contain port

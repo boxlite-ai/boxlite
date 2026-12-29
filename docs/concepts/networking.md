@@ -4,6 +4,8 @@
 
 BoxLite provides isolated networking with optional outbound secret header injection.
 
+## Details
+
 BoxLite supports pluggable network backends for Box connectivity. During network
 setup, the guest leaves the virtual network device's MTU unchanged instead of
 forcing it to 1500 bytes. The guest and its containers use the MTU already set
@@ -18,7 +20,7 @@ User-mode networking based on gVisor's network stack.
 ```text
 Box                    gvproxy                  Internet
 ┌──────┐              ┌───────┐              ┌──────────┐
-│ eth0 │◄────vsock───▶│       │◄────TCP/UDP─▶│          │
+│ eth0 │◄──Unix sock─▶│       │◄────TCP/UDP─▶│          │
 └──────┘              │ NAT   │              │ External │
                       │ DHCP  │              │ Services │
                       │ DNS   │              └──────────┘
@@ -32,6 +34,79 @@ Box                    gvproxy                  Internet
 - Local one-shot service tunnels
 - Built-in DHCP and DNS
 - Network metrics (bytes sent/received)
+
+### Network lifetime
+
+Each Box has its own routing, DNS, policy and host port bindings. When gvproxy
+releases a network, it stops accepting connections, closes its sockets and
+waits for that network's workers.
+
+```text
+Stop B       close listeners and connections ──► join workers ──► release names
+Restart B    ◄────────── ports and paths still in use ─────────► bind again
+Box A        ────────────────── existing connections continue ──────────────►
+```
+
+A restart can reuse its ports once cleanup
+finishes. A socket replaced by another listener stays in place and causes
+the next bind to fail.
+
+### Shared gvproxy on Linux
+
+By default each networked Box runs gvproxy inside its shim. To share one
+process across mutually trusted Boxes, stop all Boxes in the home, then set
+the mode before opening the local runtime.
+
+```sh
+export BOXLITE_GVPROXY_MODE=shared
+```
+
+The first networked Box starts gvproxy under bubblewrap. Linux needs user
+namespaces and the packaged `boxlite-gvproxy` and `boxlite-shim-shared`
+executables. Host limits apply to the process outside individual Box quotas.
+
+A Box with networking disabled skips gvproxy. A Box that only denies
+outbound access still gets a network.
+
+Under the home's private `gvproxy/` directory, the runtime uses one
+`manager.sock` for network lifecycle requests, port forwarding, DNS, stats
+and service tunnels. Each Box keeps its own guest data socket.
+
+```text
+                         One shared gvproxy
+Runtime ── HTTP ──► manager.sock ──┬──► network A
+                                  └──► network B
+Shim A ◄──────────► A/data/net.sock ◄──► network A
+Shim B ◄──────────► B/data/net.sock ◄──► network B
+```
+
+The runtime sends lifecycle requests to `POST /manage`. For service requests
+it sends the Box ID and a handle that identifies the current run. After a
+restart, gvproxy rejects requests carrying the previous handle.
+
+Each shim can see only its own `data/` directory in this tree.
+Embedded mode keeps a separate `gvproxy-ctl.sock` beside each `net.sock`.
+
+Closing a CLI or SDK client leaves detached Boxes connected. When B's guest
+stream closes, gvproxy releases B's network. A can keep using its existing
+connections.
+
+The process exits after the last network finishes cleanup.
+If an immediate restart reports a busy network, retry after cleanup.
+If an unexpected socket occupies a name,
+check its owner before removing it.
+
+The home remembers shared mode through its private `gvproxy/` directory.
+To switch back, stop all Boxes, wait for gvproxy to exit and set
+`BOXLITE_GVPROXY_MODE=embedded` before reopening the runtime. macOS keeps
+using the embedded datagram backend.
+
+Shared mode does not support packet capture or automatic reconnection. A
+gvproxy crash affects all attached Boxes.
+
+A NIC reset can disconnect a VM
+that is still running. Stop the affected VM before restarting it and verify
+that any detached descendants have exited before reusing its data path.
 
 ### Secret injection certificates
 

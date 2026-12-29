@@ -50,6 +50,20 @@ type guestDialer func(dstIP string, port uint16) (net.Conn, error)
 // tests get a real net.Conn instead of hand-built frames.
 func startGuestStack(t *testing.T, tap *guestTap, cfg GvproxyConfig) guestDialer {
 	t.Helper()
+	s := attachGuestStack(t, tap, cfg)
+	return func(dstIP string, port uint16) (net.Conn, error) {
+		dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer dialCancel()
+		return gonet.DialContextTCP(dialCtx, s, tcpip.FullAddress{
+			NIC:  1,
+			Addr: tcpip.AddrFromSlice(net.ParseIP(dstIP).To4()),
+			Port: port,
+		}, ipv4.ProtocolNumber)
+	}
+}
+
+func attachGuestStack(t *testing.T, tap *guestTap, cfg GvproxyConfig) *stack.Stack {
+	t.Helper()
 
 	guestMAC, err := net.ParseMAC(cfg.GuestMac)
 	if err != nil {
@@ -116,15 +130,7 @@ func startGuestStack(t *testing.T, tap *guestTap, cfg GvproxyConfig) guestDialer
 		}
 	}()
 
-	return func(dstIP string, port uint16) (net.Conn, error) {
-		dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer dialCancel()
-		return gonet.DialContextTCP(dialCtx, s, tcpip.FullAddress{
-			NIC:  nicID,
-			Addr: tcpip.AddrFromSlice(net.ParseIP(dstIP).To4()),
-			Port: port,
-		}, ipv4.ProtocolNumber)
-	}
+	return s
 }
 
 func emptyIPv4Subnet() tcpip.Subnet {

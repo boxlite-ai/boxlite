@@ -114,8 +114,7 @@ clean_dist() {
 
 clean_runtime() {
     print_section "Cleaning runtime artifacts..."
-    rm -rf target/release/boxlite-shim \
-           target/debug/boxlite-shim
+    rm -f target/{release,debug}/{boxlite-shim,boxlite-shim-shared,boxlite-gvproxy}
     if [ -z "${KEEP_GUEST_BIN:-}" ]; then
         rm -rf target/$GUEST_TARGET/release/boxlite-guest \
                target/$GUEST_TARGET/debug/boxlite-guest

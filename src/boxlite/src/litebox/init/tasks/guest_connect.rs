@@ -54,7 +54,7 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
                 }
             };
             let restore_socket = (ctx.checkpoint_restore && ctx.network_backend.is_some())
-                .then(|| layout.net_backend_socket_path());
+                .then(|| ctx.runtime.network_socket_path(layout));
             let exit_file = layout.exit_file_path();
             let console_log = layout.console_output_path();
             let stderr_file = layout.stderr_file_path();

@@ -117,11 +117,46 @@ on builder load. Recheck those skips when the version changes.
 |--------------------|------------------------------------------|
 | `make setup`       | Install platform-specific dependencies   |
 | `make guest`       | Build guest binary + filesystem tools    |
-| `make shim`        | Build boxlite-shim binary                |
+| `make shim`        | Build the host shim and Linux networking binaries |
+| `make gvproxy`     | Build only the Linux network manager     |
 | `make runtime`     | Build complete BoxLite runtime           |
 | `make dev:python`  | Local Python SDK development             |
 | `make dist:python` | Build portable Python wheels             |
 | `make clean`       | Clean build artifacts                    |
+
+## Linux network binaries
+
+`make runtime` and `make runtime:debug` package three host executables together.
+Keep them in the same directory when overriding `BOXLITE_RUNTIME_DIR`.
+
+| Executable | Use |
+|---|---|
+| `boxlite-shim` | Default VM runner, including Boxes with networking disabled |
+| `boxlite-shim-shared` | VM runner for networked Boxes using `BOXLITE_GVPROXY_MODE=shared` |
+| `boxlite-gvproxy` | Standalone network manager for shared mode |
+
+The Linux build compiles the same shim twice. Separate Cargo invocations keep
+the embedded Go archive out of the shared shim. Both variants use the same
+guest boot assets.
+
+The manager and embedded archive use the same patched Go dependencies.
+To rebuild the manager alone, run `make gvproxy PROFILE=debug`
+for `target/debug/boxlite-gvproxy` or `make gvproxy` for the release build.
+
+On a Linux KVM host with bubblewrap, use a local OCI image directory containing
+`/bin/sh`, `/bin/sleep`, `mkfifo` and `nc`. The tests keep a TCP connection open
+to one Box while a second reuses its host port.
+
+A fresh client reconnects to a detached Box and changes its outbound policy.
+In shared mode the tests
+also inspect each shim's read-only data mount and check that only networked
+Boxes use the manager.
+
+```sh
+export BOXLITE_REPRO_ROOTFS=/path/to/oci-layout
+make test:integration:shared-gvproxy
+BOXLITE_GVPROXY_MODE=embedded make test:integration:shared-gvproxy
+```
 
 ## Release build profile
 
@@ -192,7 +227,8 @@ scripts/
 ├── build/              # Build scripts
 │   ├── build-guest.sh         # Guest binary (cross-compile)
 │   ├── build-guest-deps.sh    # Static guest e2fsprogs tools
-│   ├── build-shim.sh          # Shim binary
+│   ├── build-shim.sh          # Host shim variants
+│   ├── build-gvproxy.sh       # Linux network manager
 │   └── build-runtime.sh
 ├── package/            # Packaging scripts
 └── common.sh           # Shared utilities

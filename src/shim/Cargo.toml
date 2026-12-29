@@ -11,8 +11,12 @@ description = "BoxLite VM subprocess shim"
 name = "boxlite-shim"
 path = "src/main.rs"
 
+[features]
+default = ["embedded-gvproxy"]
+embedded-gvproxy = ["boxlite/gvproxy"]
+
 [dependencies]
-boxlite = { path = "../boxlite", default-features = false, features = ["gvproxy", "krun", "native"] }
+boxlite = { path = "../boxlite", default-features = false, features = ["krun", "native"] }
 boxlite-shared.workspace = true
 chrono = "0.4"
 libc = "0.2"

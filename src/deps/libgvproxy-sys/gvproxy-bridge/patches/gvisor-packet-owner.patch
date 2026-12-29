@@ -56,3 +56,73 @@
 +}
 +
  // Close implements net.PacketConn.Close.
+--- a/pkg/tcpip/stack/stack.go
++++ b/pkg/tcpip/stack/stack.go
+@@ -1895,6 +1895,7 @@
+ //
+ // Endpoints created or modified during this call may not get closed.
+ func (s *Stack) Close() {
++	s.tables.stopReaper()
+ 	for _, e := range s.RegisteredEndpoints() {
+ 		e.Abort()
+ 	}
+--- a/pkg/tcpip/stack/iptables.go
++++ b/pkg/tcpip/stack/iptables.go
+@@ -19,6 +19,7 @@
+ 	"fmt"
+ 	"math/rand"
+ 	"reflect"
++	"sync"
+ 	"time"
+
+ 	"gvisor.dev/gvisor/pkg/tcpip"
+@@ -617,13 +618,46 @@
+ 	it.startReaper(reaperDelay)
+ }
+
++// A stopped time.AfterFunc can remain on a timer heap. Detach its reference
++// to the network even if the callback is already queued.
++type conntrackReaper struct {
++	tcpip.Timer
++	mu    sync.Mutex
++	table *ConnTrack
++}
++
++func (r *conntrackReaper) Stop() bool {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.table = nil
++	return r.Timer.Stop()
++}
++
+ // startReaper periodically reaps timed out connections.
+ func (it *IPTables) startReaper(interval time.Duration) {
+ 	bucket := 0
+-	it.reaper = it.connections.clock.AfterFunc(interval, func() {
+-		bucket, interval = it.connections.reapUnused(bucket, interval)
+-		it.reaper.Reset(interval)
++	r := &conntrackReaper{table: &it.connections}
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.Timer = it.connections.clock.AfterFunc(interval, func() {
++		r.mu.Lock()
++		defer r.mu.Unlock()
++		if r.table != nil {
++			bucket, interval = r.table.reapUnused(bucket, interval)
++			r.Timer.Reset(interval)
++		}
+ 	})
++	it.reaper = r
++}
++
++// Stop and Reset must serialize, including when a callback is already queued.
++func (it *IPTables) stopReaper() {
++	it.mu.Lock()
++	defer it.mu.Unlock()
++	if it.reaper != nil {
++		it.reaper.Stop()
++		it.reaper = nil
++	}
+ }
+
+ // Preconditions:

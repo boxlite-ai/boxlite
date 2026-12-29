@@ -373,9 +373,9 @@ pub struct InstanceSpec {
     /// up the network backend (gvproxy) from this spec, ensuring networking
     /// survives detach operations.
     pub network_backend_spec: Option<crate::net::NetworkBackendSpec>,
-    /// Network backend endpoint (socket path) - populated by shim after creating gvproxy.
-    /// This is not serialized; it's set in-process by the shim before calling the engine.
-    #[serde(skip)]
+    /// Runtime supplies the data endpoint for shared networking. The standard
+    /// shim derives its endpoint locally from `network_backend_spec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_backend_endpoint: Option<crate::net::NetworkBackendEndpoint>,
     /// When true, disable libkrun's automatic TSI fallback.
     /// This ensures NetworkSpec::Disabled leaves the guest with no network interface at all.
@@ -393,6 +393,32 @@ pub struct InstanceSpec {
     /// Optional dual-file checkpoint paths to restore from instead of cold booting.
     #[serde(default)]
     pub checkpoint_restore: Option<CheckpointFiles>,
+}
+
+impl InstanceSpec {
+    /// Validate the network inputs before staging the shim and again after
+    /// decoding its stdin. A mismatched executable must fail before VM boot.
+    #[doc(hidden)]
+    pub fn validate_shim_network(&self, shared: bool) -> BoxliteResult<()> {
+        match (&self.network_backend_endpoint, shared) {
+            (None, false) => Ok(()),
+            (Some(endpoint), true)
+                if cfg!(target_os = "linux")
+                    && !self.disable_network
+                    && self.network_backend_spec.is_none()
+                    && crate::net::gvproxy::is_shared_endpoint(
+                        endpoint,
+                        &self.home_dir,
+                        &self.box_id,
+                    ) =>
+            {
+                Ok(())
+            }
+            _ => Err(BoxliteError::Network(
+                "missing, invalid or conflicting network endpoint for shim".into(),
+            )),
+        }
+    }
 }
 
 /// Entrypoint configuration that the guest should run.

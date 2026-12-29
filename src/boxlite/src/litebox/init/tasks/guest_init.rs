@@ -197,7 +197,7 @@ async fn prepare_bootstrap(ctx: &InitCtx) -> BoxliteResult<GuestBootstrapConfig>
         .layout
         .as_ref()
         .filter(|_| ctx.network_backend.is_some())
-        .map(|layout| layout.net_backend_socket_path());
+        .map(|layout| ctx.runtime.network_socket_path(layout));
     let box_id = ctx.config.id.clone();
     let mut bootstrap = GuestBootstrapConfig {
         link: None,

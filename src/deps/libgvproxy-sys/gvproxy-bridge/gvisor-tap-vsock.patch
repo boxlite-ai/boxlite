@@ -1,5 +1,4 @@
 diff --git a/pkg/services/dns/dns.go b/pkg/services/dns/dns.go
-index 92b00da..4ba38be 100644
 --- a/pkg/services/dns/dns.go
 +++ b/pkg/services/dns/dns.go
 @@ -6,2 +6,1 @@ import (
@@ -131,7 +130,14 @@ index 92b00da..4ba38be 100644
 +		}
 
  		resolver := net.Resolver{
-@@ -118,4 +130,33 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
+@@ -99,5 +111,5 @@
+ 		switch q.Qtype {
+ 		case dns.TypeA:
+-			ips, err := resolver.LookupIPAddr(context.TODO(), q.Name)
++			ips, err := resolver.LookupIPAddr(h.ctx, q.Name)
+ 			if err != nil {
+ 				m.Rcode = dns.RcodeNameError
+@@ -118,6 +130,35 @@
  				})
  			}
 +		case dns.TypeAAAA:
@@ -164,8 +170,39 @@ index 92b00da..4ba38be 100644
 +				}
 +			}
  		case dns.TypeCNAME:
- 			cname, err := resolver.LookupCNAME(context.TODO(), q.Name)
-@@ -214,5 +255,9 @@ type Server struct {
+-			cname, err := resolver.LookupCNAME(context.TODO(), q.Name)
++			cname, err := resolver.LookupCNAME(h.ctx, q.Name)
+ 			if err != nil {
+ 				m.Rcode = dns.RcodeNameError
+@@ -134,5 +175,5 @@
+ 			})
+ 		case dns.TypeMX:
+-			records, err := resolver.LookupMX(context.TODO(), q.Name)
++			records, err := resolver.LookupMX(h.ctx, q.Name)
+ 			if err != nil {
+ 				m.Rcode = dns.RcodeNameError
+@@ -152,5 +193,5 @@
+ 			}
+ 		case dns.TypeNS:
+-			records, err := resolver.LookupNS(context.TODO(), q.Name)
++			records, err := resolver.LookupNS(h.ctx, q.Name)
+ 			if err != nil {
+ 				m.Rcode = dns.RcodeNameError
+@@ -169,5 +210,5 @@
+ 			}
+ 		case dns.TypeSRV:
+-			_, records, err := resolver.LookupSRV(context.TODO(), "", "", q.Name)
++			_, records, err := resolver.LookupSRV(h.ctx, "", "", q.Name)
+ 			if err != nil {
+ 				m.Rcode = dns.RcodeNameError
+@@ -189,5 +230,5 @@
+ 			}
+ 		case dns.TypeTXT:
+-			records, err := resolver.LookupTXT(context.TODO(), q.Name)
++			records, err := resolver.LookupTXT(h.ctx, q.Name)
+ 			if err != nil {
+ 				m.Rcode = dns.RcodeNameError
+@@ -214,5 +255,9 @@
 
  func New(udpConn net.PacketConn, tcpLn net.Listener, zones []types.Zone) (*Server, error) {
 -	handler := &dnsHandler{zones: zones}
@@ -188,16 +225,22 @@ index 3735945..203be6b 100644
  		h.Op() == header.ARPReply {
  		ip := tcpip.AddrFromSlice(h.ProtocolAddressSender()).String()
 diff --git a/pkg/tap/switch.go b/pkg/tap/switch.go
-index 3b02fd7..8f5a9d3 100644
 --- a/pkg/tap/switch.go
 +++ b/pkg/tap/switch.go
-@@ -10,4 +10,5 @@ import (
+@@ -10,4 +10,5 @@
  	"sync/atomic"
  	"syscall"
 +	"time"
 
  	"github.com/containers/gvisor-tap-vsock/pkg/types"
-@@ -46,7 +47,22 @@ type Switch struct {
+@@ -42,15 +43,36 @@
+ 	conns      map[int]protocolConn
+ 	connLock   sync.Mutex
++	ctx        context.Context
++	cancel     context.CancelFunc
++	peers      sync.WaitGroup
+
+ 	cam     map[tcpip.LinkAddress]int
  	camLock sync.RWMutex
 
 -	writeLock sync.Mutex
@@ -221,9 +264,32 @@ index 3b02fd7..8f5a9d3 100644
 +	solicitedNode tcpip.Address
  }
 
-@@ -74,4 +90,21 @@ func (e *Switch) Connect(ep VirtualDevice) {
+ func NewSwitch(debug bool, mtu int) *Switch {
++	ctx, cancel := context.WithCancel(context.Background())
+ 	return &Switch{
++		ctx:                 ctx,
++		cancel:              cancel,
+ 		debug:               debug,
+ 		maxTransmissionUnit: mtu,
+@@ -58,4 +80,13 @@
+ 		cam:                 make(map[tcpip.LinkAddress]int),
+ 	}
++}
++
++// A blocked writer can hold connLock. Interrupt sockets first, then let
++// connect finish registering any peer admitted before cancellation.
++func (e *Switch) Close() {
++	e.cancel()
++	e.connLock.Lock()
++	e.connLock.Unlock()
++	e.peers.Wait()
  }
 
+@@ -72,4 +103,21 @@
+ func (e *Switch) Connect(ep VirtualDevice) {
+ 	e.gateway = ep
++}
++
 +// ConfigureIPv6 sets the link addresses and admission policy before accepting peers.
 +func (e *Switch) ConfigureIPv6(addresses []tcpip.AddressWithPrefix, link *types.IPv6Link) {
 +	for _, address := range addresses {
@@ -239,20 +305,31 @@ index 3b02fd7..8f5a9d3 100644
 +		e.ipv6GuestLocal = header.LinkLocalAddr(e.ipv6GuestMAC)
 +		e.allowIPv6Data = link.AllowData
 +	}
-+}
-+
- func (e *Switch) DeliverNetworkPacket(_ tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
- 	if err := e.tx(pkt); err != nil {
-@@ -106,4 +139,8 @@ func (e *Switch) connect(conn protocolConn) (int, bool) {
+ }
+
+@@ -87,7 +135,8 @@
+ 		log.Error("connection failed")
+ 		return conn.Close()
+-
+-	}
+-
++	}
++	defer e.peers.Done()
++	stop := context.AfterFunc(e.ctx, func() { _ = rawConn.Close() })
++	defer stop()
+ 	defer func() {
+ 		e.connLock.Lock()
+@@ -106,4 +155,9 @@
  	defer e.connLock.Unlock()
 
-+	if e.ipv6Guest.Len() != 0 && len(e.conns) != 0 {
++	if e.ctx.Err() != nil || (e.ipv6Guest.Len() != 0 && len(e.conns) != 0) {
 +		return 0, true
 +	}
 +
++	e.peers.Add(1)
  	id := e.nextConnID
  	e.nextConnID++
-@@ -118,14 +155,14 @@ func (e *Switch) tx(pkt *stack.PacketBuffer) error {
+@@ -118,14 +172,14 @@ func (e *Switch) tx(pkt *stack.PacketBuffer) error {
 
  func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
 -	e.writeLock.Lock()
@@ -274,7 +351,7 @@ index 3b02fd7..8f5a9d3 100644
 +	ipv6 := e.allowIPv6 != nil && eth.Type() == header.IPv6ProtocolNumber
 
  	size := pkt.Size()
-@@ -133,60 +170,138 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
+@@ -133,60 +187,138 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
  		return fmt.Errorf("packet size out of range")
  	}
 -	if dst == header.EthernetBroadcastAddress {
@@ -452,7 +529,7 @@ index 3b02fd7..8f5a9d3 100644
 +	return false, nil
  }
 
-@@ -259,4 +374,8 @@ loop:
+@@ -259,4 +391,8 @@ loop:
 
  func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
 +	if len(buf) < header.EthernetMinimumSize {
@@ -461,7 +538,7 @@ index 3b02fd7..8f5a9d3 100644
 +
  	if e.debug {
  		packet := gopacket.NewPacket(buf, layers.LayerTypeEthernet, gopacket.Default)
-@@ -265,8 +384,18 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
+@@ -265,8 +401,18 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
 
  	eth := header.Ethernet(buf)
 +	if eth.Type() == header.IPv6ProtocolNumber {
@@ -483,7 +560,7 @@ index 3b02fd7..8f5a9d3 100644
 +	e.learnSource(eth.SourceAddress(), id)
 
  	if eth.DestinationAddress() != e.gateway.LinkAddress() {
-@@ -280,11 +409,5 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
+@@ -280,11 +426,5 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
  	}
  	if eth.DestinationAddress() == e.gateway.LinkAddress() || eth.DestinationAddress() == header.EthernetBroadcastAddress {
 -		data := buffer.MakeWithData(buf)
@@ -496,7 +573,7 @@ index 3b02fd7..8f5a9d3 100644
 +		e.deliver(eth.Type(), buf)
  	}
 
-@@ -292,4 +415,122 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
+@@ -292,4 +432,122 @@ func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
  }
 
 +func (e *Switch) learnSource(source tcpip.LinkAddress, id int) {
@@ -665,37 +742,77 @@ index 8535a94..350e0d9 100644
  	// Built-in DNS records that will be served by the DNS server embedded in the gateway
  	DNS []Zone
 diff --git a/pkg/virtualnetwork/services.go b/pkg/virtualnetwork/services.go
-index 6c4155e..a2d5676 100644
 --- a/pkg/virtualnetwork/services.go
 +++ b/pkg/virtualnetwork/services.go
-@@ -2,4 +2,5 @@ package virtualnetwork
+@@ -2,4 +2,5 @@
 
  import (
 +	"context"
  	"net"
  	"net/http"
-@@ -21,5 +22,5 @@ import (
+@@ -10,16 +11,26 @@
+ 	"github.com/containers/gvisor-tap-vsock/pkg/services/dns"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
+-	"github.com/containers/gvisor-tap-vsock/pkg/tap"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
++	"github.com/insomniacslk/dhcp/dhcpv4"
+ 	log "github.com/sirupsen/logrus"
+ 	"gvisor.dev/gvisor/pkg/tcpip"
+ 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+ 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+-	"gvisor.dev/gvisor/pkg/tcpip/stack"
+ 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+ 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
  )
 
 -func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap.IPPool) (http.Handler, error) {
-+func addServices(ctx context.Context, configuration *types.Configuration, s *stack.Stack, ipPool *tap.IPPool, resolver dns.Resolver) (http.Handler, error) {
++func (n *VirtualNetwork) serve(ctx context.Context, serve func() error) {
++	n.workers.Add(1)
++	go func() {
++		defer n.workers.Done()
++		if err := serve(); err != nil && ctx.Err() == nil {
++			log.Error(err)
++		}
++	}()
++}
++
++func (n *VirtualNetwork) addServices(ctx context.Context, resolver dns.Resolver) (http.Handler, error) {
++	configuration, s := n.configuration, n.stack
  	var natLock sync.Mutex
  	translation := parseNATTable(configuration)
-@@ -30,5 +31,5 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
+@@ -27,18 +38,18 @@
+ 	tcpForwarder := forwarder.TCP(s, translation, &natLock, configuration.Ec2MetadataAccess)
+ 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpForwarder.HandlePacket)
+-	udpForwarder := forwarder.UDP(s, translation, &natLock)
++	udpForwarder := forwarder.UDPWithWorkers(s, translation, &natLock, &n.workers)
  	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
 
 -	dnsMux, err := dnsServer(configuration, s)
-+	dnsMux, err := dnsServer(ctx, configuration, s, resolver)
++	dnsMux, err := n.dnsServer(ctx, resolver)
  	if err != nil {
  		return nil, err
-@@ -59,5 +60,5 @@ func parseNATTable(configuration *types.Configuration) map[tcpip.Address]tcpip.A
+ 	}
+
+-	dhcpMux, err := dhcpServer(configuration, s, ipPool)
++	dhcpMux, err := n.dhcpServer(ctx)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+
+-	forwarderMux, err := forwardHostVM(configuration, s)
++	forwarderMux, err := n.forwardHostVM()
+ 	if err != nil {
+ 		return nil, err
+@@ -59,5 +70,6 @@
  }
 
 -func dnsServer(configuration *types.Configuration, s *stack.Stack) (http.Handler, error) {
-+func dnsServer(ctx context.Context, configuration *types.Configuration, s *stack.Stack, resolver dns.Resolver) (http.Handler, error) {
++func (n *VirtualNetwork) dnsServer(ctx context.Context, resolver dns.Resolver) (http.Handler, error) {
++	configuration, s := n.configuration, n.stack
  	udpConn, err := gonet.DialUDP(s, &tcpip.FullAddress{
  		NIC:  1,
-@@ -76,10 +77,22 @@
+@@ -75,39 +87,62 @@
+ 	}, ipv4.ProtocolNumber)
  	if err != nil {
 +		_ = udpConn.Close()
  		return nil, err
@@ -707,31 +824,97 @@ index 6c4155e..a2d5676 100644
 +		allowAAAA = configuration.IPv6Link.AllowData
 +	}
 +	server, err := dns.NewWithResolver(ctx, udpConn, tcpLn, configuration.DNS, resolver, allowAAAA)
- 	if err != nil {
++	if err != nil {
 +		_ = udpConn.Close()
 +		_ = tcpLn.Close()
- 		return nil, err
- 	}
++		return nil, err
++	}
 +	if managed := configuration.ManagedDNS; managed != nil {
 +		managed.UDP, managed.TCP = udpConn, tcpLn
 +		managed.LocalAnswer = server.LocalAnswer
 +		return http.MaxBytesHandler(server.Mux(), 64<<10), nil
 +	}
++
++	n.closers = append(n.closers, udpConn, tcpLn)
++	n.serve(ctx, server.Serve)
++	n.serve(ctx, server.ServeTCP)
++	return server.Mux(), nil
++}
++
++func (n *VirtualNetwork) dhcpServer(ctx context.Context) (http.Handler, error) {
++	server, err := dhcp.New(n.configuration, n.stack, n.ipPool)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-
+-	go func() {
+-		if err := server.Serve(); err != nil {
+-			log.Error(err)
++	n.closers = append(n.closers, server.Underlying)
++	// server4 dispatches each reply asynchronously. Reject late callbacks
++	// and drain admitted replies before the serving worker exits.
++	var replies sync.RWMutex
++	var stopped bool
++	reply := server.Underlying.Handler
++	server.Underlying.Handler = func(c net.PacketConn, peer net.Addr, msg *dhcpv4.DHCPv4) {
++		replies.RLock()
++		defer replies.RUnlock()
++		if !stopped && ctx.Err() == nil {
++			reply(c, peer, msg)
+ 		}
+-	}()
+-	go func() {
+-		if err := server.ServeTCP(); err != nil {
+-			log.Error(err)
+-		}
+-	}()
++	}
++	n.serve(ctx, func() error {
++		err := server.Serve()
++		replies.Lock()
++		stopped = true
++		replies.Unlock()
++		return err
++	})
+ 	return server.Mux(), nil
+ }
 
- 	go func() {
+-func dhcpServer(configuration *types.Configuration, s *stack.Stack, ipPool *tap.IPPool) (http.Handler, error) {
+-	server, err := dhcp.New(configuration, s, ipPool)
+-	if err != nil {
+-		return nil, err
+-	}
+-	go func() {
+-		log.Error(server.Serve())
+-	}()
+-	return server.Mux(), nil
+-}
+-
+-func forwardHostVM(configuration *types.Configuration, s *stack.Stack) (http.Handler, error) {
+-	fw := forwarder.NewPortsForwarder(s)
+-	for local, remote := range configuration.Forwards {
++func (n *VirtualNetwork) forwardHostVM() (http.Handler, error) {
++	fw := forwarder.NewPortsForwarder(n.stack)
++	n.closers = append(n.closers, fw)
++	for local, remote := range n.configuration.Forwards {
+ 		if strings.HasPrefix(local, "udp:") {
+ 			if err := fw.Expose(types.UDP, strings.TrimPrefix(local, "udp:"), remote); err != nil {
 diff --git a/pkg/virtualnetwork/virtualnetwork.go b/pkg/virtualnetwork/virtualnetwork.go
-index 5d35445..efdb9a3 100644
 --- a/pkg/virtualnetwork/virtualnetwork.go
 +++ b/pkg/virtualnetwork/virtualnetwork.go
-@@ -2,4 +2,5 @@ package virtualnetwork
+@@ -2,16 +2,23 @@
 
  import (
 +	"context"
++	stderrors "errors"
++	"io"
  	"math"
  	"net"
-@@ -7,11 +8,14 @@ import (
+ 	"net/http"
  	"os"
-
+-
++	"sync"
++
 +	"github.com/containers/gvisor-tap-vsock/pkg/services/dns"
  	"github.com/containers/gvisor-tap-vsock/pkg/tap"
  	"github.com/containers/gvisor-tap-vsock/pkg/types"
@@ -744,7 +927,37 @@ index 5d35445..efdb9a3 100644
 +	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
  	"gvisor.dev/gvisor/pkg/tcpip/stack"
  	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
-@@ -29,4 +33,15 @@ type VirtualNetwork struct {
+@@ -26,7 +33,45 @@
+ 	servicesMux   http.Handler
+ 	ipPool        *tap.IPPool
++	cancel        context.CancelFunc
++	closers       []io.Closer
++	workers       sync.WaitGroup
++	capture       *os.File
++	closeOnce     sync.Once
++	closeErr      error
++}
++
++// Close stops admission before draining services. Stack.Close interrupts
++// accepted DNS sessions, which outlive their listener. Wait detaches the NIC.
++func (n *VirtualNetwork) Close() error {
++	n.closeOnce.Do(func() {
++		n.cancel()
++		n.networkSwitch.Close()
++		for _, c := range n.closers {
++			n.closeErr = stderrors.Join(n.closeErr, c.Close())
++		}
++		if n.stack != nil {
++			n.stack.Close()
++			n.workers.Wait()
++			n.stack.Wait()
++		}
++		if n.capture != nil {
++			n.closeErr = stderrors.Join(n.closeErr, n.capture.Close())
++		}
++	})
++	return n.closeErr
+ }
 
  func New(configuration *types.Configuration) (*VirtualNetwork, error) {
 +	return newNetwork(context.Background(), configuration, nil)
@@ -757,38 +970,66 @@ index 5d35445..efdb9a3 100644
 +	return newNetwork(ctx, configuration, resolver)
 +}
 +
-+func newNetwork(ctx context.Context, configuration *types.Configuration, resolver dns.Resolver) (*VirtualNetwork, error) {
++func newNetwork(ctx context.Context, configuration *types.Configuration, resolver dns.Resolver) (_ *VirtualNetwork, err error) {
  	_, subnet, err := net.ParseCIDR(configuration.Subnet)
  	if err != nil {
-@@ -51,4 +66,13 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
+@@ -50,8 +95,24 @@
+ 		return nil, errors.Wrap(err, "cannot create tap endpoint")
  	}
- 	networkSwitch := tap.NewSwitch(configuration.Debug, mtu)
-+	networkSwitch.Enabled = configuration.Enabled
-+	networkSwitch.CheckNative = configuration.CheckNative
 +	ipv6Addresses, err := configuredIPv6Addresses(configuration, tapEndpoint.LinkAddress())
 +	if err != nil {
 +		return nil, err
 +	}
+ 	networkSwitch := tap.NewSwitch(configuration.Debug, mtu)
++	networkSwitch.Enabled = configuration.Enabled
++	networkSwitch.CheckNative = configuration.CheckNative
 +	if configuration.IPv6Link != nil {
 +		networkSwitch.ConfigureIPv6(ipv6Addresses, configuration.IPv6Link)
 +	}
  	tapEndpoint.Connect(networkSwitch)
  	networkSwitch.Connect(tapEndpoint)
-@@ -68,10 +92,11 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
+
++	ctx, cancel := context.WithCancel(ctx)
++	n := &VirtualNetwork{configuration: configuration, networkSwitch: networkSwitch, ipPool: ipPool, cancel: cancel}
++	defer func() {
++		if err != nil {
++			err = stderrors.Join(err, n.Close())
++		}
++	}()
+ 	if configuration.CaptureFile != "" {
+ 		_ = os.Remove(configuration.CaptureFile)
+@@ -60,4 +121,5 @@
+ 			return nil, errors.Wrap(err, "cannot create capture file")
+ 		}
++		n.capture = fd
+ 		endpoint, err = sniffer.NewWithWriter(tapEndpoint, fd, math.MaxUint32)
+ 		if err != nil {
+@@ -68,21 +130,14 @@
  	}
 
 -	stack, err := createStack(configuration, endpoint)
-+	stack, err := createStack(configuration, endpoint, ipv6Addresses)
++	n.stack, err = createStack(configuration, endpoint, ipv6Addresses)
  	if err != nil {
  		return nil, errors.Wrap(err, "cannot create network stack")
  	}
 
 -	mux, err := addServices(configuration, stack, ipPool)
-+	mux, err := addServices(ctx, configuration, stack, ipPool, resolver)
++	n.servicesMux, err = n.addServices(ctx, resolver)
  	if err != nil {
-+		stack.Close()
  		return nil, errors.Wrap(err, "cannot add network services")
-@@ -101,6 +126,36 @@ func (n *VirtualNetwork) BytesReceived() uint64 {
+ 	}
+-
+-	return &VirtualNetwork{
+-		configuration: configuration,
+-		stack:         stack,
+-		networkSwitch: networkSwitch,
+-		servicesMux:   mux,
+-		ipPool:        ipPool,
+-	}, nil
++	return n, nil
+ }
+
+@@ -101,6 +156,36 @@
  }
 
 -func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint) (*stack.Stack, error) {
@@ -823,11 +1064,11 @@ index 5d35445..efdb9a3 100644
 +	}, nil
 +}
 +
-+func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint, ipv6Addresses []tcpip.AddressWithPrefix) (*stack.Stack, error) {
++func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint, ipv6Addresses []tcpip.AddressWithPrefix) (_ *stack.Stack, err error) {
 +	options := stack.Options{
  		NetworkProtocols: []stack.NetworkProtocolFactory{
  			ipv4.NewProtocol,
-@@ -112,5 +167,10 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
+@@ -112,5 +197,15 @@
  			icmp.NewProtocol4,
  		},
 -	})
@@ -837,16 +1078,21 @@ index 5d35445..efdb9a3 100644
 +		options.TransportProtocols = append(options.TransportProtocols, icmp.NewProtocol6)
 +	}
 +	s := stack.New(options)
++	defer func() {
++		if err != nil {
++			s.Destroy()
++		}
++	}()
 
  	if err := s.CreateNIC(1, endpoint); err != nil {
-@@ -137,5 +197,5 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
+@@ -137,5 +232,5 @@
  		return nil, errors.Wrap(err, "cannot parse subnet")
  	}
 -	s.SetRouteTable([]tcpip.Route{
 +	routes := []tcpip.Route{
  		{
  			Destination: subnet,
-@@ -143,5 +203,16 @@ func createStack(configuration *types.Configuration, endpoint stack.LinkEndpoint
+@@ -143,5 +238,14 @@
  			NIC:         1,
  		},
 -	})
@@ -855,8 +1101,6 @@ index 5d35445..efdb9a3 100644
 +		if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
 +			Protocol: ipv6.ProtocolNumber, AddressWithPrefix: address,
 +		}, stack.AddressProperties{}); err != nil {
-+			s.Close()
-+			s.Wait()
 +			return nil, errors.New(err.String())
 +		}
 +		routes = append(routes, tcpip.Route{Destination: address.Subnet(), NIC: 1})
@@ -864,11 +1108,22 @@ index 5d35445..efdb9a3 100644
 +	s.SetRouteTable(routes)
 
  	return s, nil
-
 diff --git a/pkg/services/forwarder/udp_proxy.go b/pkg/services/forwarder/udp_proxy.go
 --- a/pkg/services/forwarder/udp_proxy.go
 +++ b/pkg/services/forwarder/udp_proxy.go
-@@ -91,10 +91,7 @@
+@@ -56,4 +56,5 @@
+ 	connTrackTable connTrackMap
+ 	connTrackLock  sync.Mutex
++	replies        sync.WaitGroup
+ }
+
+@@ -68,4 +69,5 @@
+
+ func (proxy *UDPProxy) replyLoop(proxyConn net.Conn, clientAddr net.Addr, clientKey *connTrackKey) {
++	defer proxy.replies.Done()
+ 	defer func() {
+ 		proxy.connTrackLock.Lock()
+@@ -91,10 +93,7 @@
  			return
  		}
 -		for i := 0; i != read; {
@@ -882,7 +1137,20 @@ diff --git a/pkg/services/forwarder/udp_proxy.go b/pkg/services/forwarder/udp_pr
 +			return
  		}
  	}
-@@ -130,12 +127,7 @@
+@@ -118,4 +117,8 @@
+ 		fromKey := newConnTrackKey(from.(*net.UDPAddr))
+ 		proxy.connTrackLock.Lock()
++		if proxy.connTrackTable == nil {
++			proxy.connTrackLock.Unlock()
++			return
++		}
+ 		proxyConn, hit := proxy.connTrackTable[*fromKey]
+ 		if !hit {
+@@ -127,15 +130,11 @@
+ 			}
+ 			proxy.connTrackTable[*fromKey] = proxyConn
++			proxy.replies.Add(1)
+ 			go proxy.replyLoop(proxyConn, from, fromKey)
  		}
  		proxy.connTrackLock.Unlock()
 -		for i := 0; i != read; {
@@ -898,3 +1166,410 @@ diff --git a/pkg/services/forwarder/udp_proxy.go b/pkg/services/forwarder/udp_pr
 +			log.Errorf("Can't proxy a datagram to udp: %s\n", err)
  		}
  	}
+@@ -144,11 +143,14 @@
+ // Close stops forwarding the traffic.
+ func (proxy *UDPProxy) Close() error {
+-	proxy.listener.Close()
++	err := proxy.listener.Close()
+ 	proxy.connTrackLock.Lock()
+-	defer proxy.connTrackLock.Unlock()
+-	for _, conn := range proxy.connTrackTable {
++	conns := proxy.connTrackTable
++	proxy.connTrackTable = nil
++	proxy.connTrackLock.Unlock()
++	for _, conn := range conns {
+ 		conn.Close()
+ 	}
+-	return nil
++	proxy.replies.Wait()
++	return err
+ }
+
+diff --git a/pkg/services/forwarder/ports.go b/pkg/services/forwarder/ports.go
+--- a/pkg/services/forwarder/ports.go
++++ b/pkg/services/forwarder/ports.go
+@@ -19,5 +19,4 @@
+ 	"github.com/containers/gvisor-tap-vsock/pkg/tcpproxy"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+-	log "github.com/sirupsen/logrus"
+ 	"gvisor.dev/gvisor/pkg/tcpip"
+ 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+@@ -43,5 +42,19 @@
+
+ type gonetDialer struct {
+-	stack *stack.Stack
++	stack  *stack.Stack
++	mu     sync.Mutex
++	closed bool
++	raw    net.Conn
++}
++
++// SSH handshakes can outlive the dial context. Interrupt the transport
++// during shutdown, including a reconnect that finishes after cancellation.
++func (d *gonetDialer) close() {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	d.closed = true
++	if d.raw != nil {
++		d.raw.Close()
++	}
+ }
+
+@@ -52,5 +65,40 @@
+ 	}
+
+-	return gonet.DialContextTCP(ctx, d.stack, address, ipv4.ProtocolNumber)
++	c, err := gonet.DialContextTCP(ctx, d.stack, address, ipv4.ProtocolNumber)
++	if err != nil {
++		return nil, err
++	}
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	if d.closed {
++		c.Close()
++		return nil, net.ErrClosed
++	}
++	if d.raw != nil {
++		d.raw.Close()
++	}
++	d.raw = c
++	return c, nil
++}
++
++type unixForward struct {
++	*net.UnixListener
++	path  string
++	owner os.FileInfo
++}
++
++func (u *unixForward) Close() (err error) {
++	defer func() { err = errors.Join(err, u.UnixListener.Close()) }()
++	current, statErr := os.Lstat(u.path)
++	if os.IsNotExist(statErr) {
++		return err
++	}
++	if statErr != nil {
++		return errors.Join(err, statErr)
++	}
++	if current.Mode()&os.ModeSocket == 0 || !os.SameFile(u.owner, current) {
++		return errors.Join(err, fmt.Errorf("forward socket changed: %s", u.path))
++	}
++	return errors.Join(err, os.Remove(u.path))
+ }
+
+@@ -68,7 +116,22 @@
+ }
+
++func (f *PortsForwarder) Close() error {
++	f.proxiesLock.Lock()
++	proxies := f.proxies
++	f.proxies = nil
++	f.proxiesLock.Unlock()
++	var err error
++	for _, p := range proxies {
++		err = errors.Join(err, p.underlying.Close())
++	}
++	return err
++}
++
+ func (f *PortsForwarder) Expose(protocol types.TransportProtocol, local, remote string) error {
+ 	f.proxiesLock.Lock()
+ 	defer f.proxiesLock.Unlock()
++	if f.proxies == nil {
++		return net.ErrClosed
++	}
+ 	if _, ok := f.proxies[key(protocol, local)]; ok {
+ 		return errors.New("proxy already running")
+@@ -90,4 +153,5 @@
+
+ 		var cleanup func()
++		var sshTransport *gonetDialer
+
+ 		// dialFn is set based on the protocol provided by remoteURI.Scheme
+@@ -117,4 +181,5 @@
+
+ 			// captured and used by dialFn
++			sshTransport = &gonetDialer{stack: f.stack}
+ 			var sshForward *sshclient.SSHForward
+ 			var connLock sync.Mutex
+@@ -125,5 +190,5 @@
+
+ 				if sshForward == nil {
+-					client, err := sshclient.CreateSSHForwardPassphrase(ctx, &url.URL{}, remoteURI, sshkeypath, passphrase, &gonetDialer{f.stack})
++					client, err := sshclient.CreateSSHForwardPassphrase(ctx, &url.URL{}, remoteURI, sshkeypath, passphrase, sshTransport)
+ 					if err != nil {
+ 						return nil, err
+@@ -161,9 +226,15 @@
+ 		case types.UNIX:
+ 			p.ListenFunc = func(_, socketPath string) (net.Listener, error) {
+-				// remove existing socket file
+-				if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
++				l, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: socketPath})
++				if err != nil {
+ 					return nil, err
+ 				}
+-				return net.Listen("unix", socketPath) // override tcp to use unix socket
++				l.SetUnlinkOnClose(false)
++				owner, err := os.Lstat(socketPath)
++				if err != nil {
++					l.Close()
++					return nil, err
++				}
++				return &unixForward{UnixListener: l, path: socketPath, owner: owner}, nil
+ 			}
+ 		case types.NPIPE:
+@@ -183,9 +254,4 @@
+ 			return err
+ 		}
+-		go func() {
+-			if err := p.Wait(); err != nil {
+-				log.Error(err)
+-			}
+-		}()
+ 		f.proxies[key(protocol, local)] = proxy{
+ 			Protocol: string(protocol),
+@@ -193,8 +259,12 @@
+ 			Remote:   remote,
+ 			underlying: CloseWrapper(func() error {
++				if sshTransport != nil {
++					sshTransport.close()
++				}
++				err := p.Close()
+ 				if cleanup != nil {
+ 					cleanup()
+ 				}
+-				return p.Close()
++				return err
+ 			}),
+ 		}
+@@ -219,10 +289,18 @@
+ 			return err
+ 		}
+-		go p.Run()
++		done := make(chan struct{})
++		go func() {
++			defer close(done)
++			p.Run()
++		}()
+ 		f.proxies[key(protocol, local)] = proxy{
+-			Protocol:   "udp",
+-			Local:      local,
+-			Remote:     remote,
+-			underlying: p,
++			Protocol: "udp",
++			Local:    local,
++			Remote:   remote,
++			underlying: CloseWrapper(func() error {
++				err := p.Close()
++				<-done
++				return err
++			}),
+ 		}
+ 	case types.TCP:
+@@ -242,9 +320,4 @@
+ 			return err
+ 		}
+-		go func() {
+-			if err := p.Wait(); err != nil {
+-				log.Error(err)
+-			}
+-		}()
+ 		f.proxies[key(protocol, local)] = proxy{
+ 			Protocol:   "tcp",
+@@ -278,9 +351,9 @@
+ 	mux.HandleFunc("/all", func(w http.ResponseWriter, _ *http.Request) {
+ 		f.proxiesLock.Lock()
+-		defer f.proxiesLock.Unlock()
+ 		ret := make([]proxy, 0)
+ 		for _, proxy := range f.proxies {
+ 			ret = append(ret, proxy)
+ 		}
++		f.proxiesLock.Unlock()
+ 		sort.Slice(ret, func(i, j int) bool {
+ 			if ret[i].Local == ret[j].Local {
+@@ -385,7 +458,11 @@
+ 	}
+
++	ip := net.ParseIP(split[0]).To4()
++	if ip == nil {
++		return address, errors.New("invalid remote IPv4 address")
++	}
+ 	address = tcpip.FullAddress{
+ 		NIC:  nicID,
+-		Addr: tcpip.AddrFrom4Slice(net.ParseIP(split[0]).To4()),
++		Addr: tcpip.AddrFrom4Slice(ip),
+ 		Port: uint16(port),
+ 	}
+diff --git a/pkg/services/forwarder/udp.go b/pkg/services/forwarder/udp.go
+--- a/pkg/services/forwarder/udp.go
++++ b/pkg/services/forwarder/udp.go
+@@ -16,4 +16,10 @@
+
+ func UDP(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex) *udp.Forwarder {
++	return UDPWithWorkers(s, nat, natLock, new(sync.WaitGroup))
++}
++
++// UDPWithWorkers registers flows during HandlePacket. Stop ingress and close
++// the stack before waiting so blocked endpoint reads can return.
++func UDPWithWorkers(s *stack.Stack, nat map[tcpip.Address]tcpip.Address, natLock *sync.Mutex, workers *sync.WaitGroup) *udp.Forwarder {
+ 	return udp.NewForwarder(s, func(r *udp.ForwarderRequest) {
+ 		localAddress := r.ID().LocalAddress
+@@ -44,11 +50,9 @@
+ 			return net.Dial("udp", fmt.Sprintf("%s:%d", localAddress, r.ID().LocalPort))
+ 		})
++		workers.Add(1)
+ 		go func() {
++			defer workers.Done()
++			defer p.Close()
+ 			p.Run()
+-
+-			// note that at this point packets that are sent to the current forwarder session
+-			// will be dropped. We will start processing the packets again when we get a new
+-			// forwarder request.
+-			ep.Close()
+ 		}()
+ 	})
+diff --git a/pkg/tcpproxy/tcpproxy.go b/pkg/tcpproxy/tcpproxy.go
+--- a/pkg/tcpproxy/tcpproxy.go
++++ b/pkg/tcpproxy/tcpproxy.go
+@@ -63,4 +63,5 @@
+ 	"log"
+ 	"net"
++	"sync"
+ 	"time"
+ )
+@@ -77,4 +78,7 @@
+ 	donec chan struct{} // closed before err
+ 	err   error         // any error from listening
++	ctx   context.Context
++	stop  context.CancelFunc
++	group sync.WaitGroup
+
+ 	// ListenFunc optionally specifies an alternate listen
+@@ -163,10 +167,15 @@
+ }
+
+-// Close closes all the proxy's self-opened listeners.
++// Close also interrupts guest dials and both directions of accepted streams.
+ func (p *Proxy) Close() error {
++	if p.stop != nil {
++		p.stop()
++	}
++	var err error
+ 	for _, c := range p.lns {
+-		c.Close()
+-	}
+-	return nil
++		err = errors.Join(err, c.Close())
++	}
++	p.group.Wait()
++	return err
+ }
+
+@@ -182,4 +191,5 @@
+ 	}
+ 	p.donec = make(chan struct{})
++	p.ctx, p.stop = context.WithCancel(context.Background())
+ 	errc := make(chan error, len(p.configs))
+ 	p.lns = make([]net.Listener, 0, len(p.configs))
+@@ -191,6 +201,8 @@
+ 		}
+ 		p.lns = append(p.lns, ln)
++		p.group.Add(1)
+ 		go p.serveListener(errc, ln, config.routes)
+ 	}
++	p.group.Add(1)
+ 	go p.awaitFirstError(errc)
+ 	return nil
+@@ -198,9 +210,15 @@
+
+ func (p *Proxy) awaitFirstError(errc <-chan error) {
+-	p.err = <-errc
++	defer p.group.Done()
++	select {
++	case p.err = <-errc:
++	case <-p.ctx.Done():
++		p.err = net.ErrClosed
++	}
+ 	close(p.donec)
+ }
+
+ func (p *Proxy) serveListener(ret chan<- error, ln net.Listener, routes []route) {
++	defer p.group.Done()
+ 	for {
+ 		c, err := ln.Accept()
+@@ -209,5 +227,9 @@
+ 			return
+ 		}
+-		go p.serveConn(c, routes)
++		p.group.Add(1)
++		go func() {
++			defer p.group.Done()
++			p.serveConn(c, routes)
++		}()
+ 	}
+ }
+@@ -227,5 +249,9 @@
+ 				}
+ 			}
+-			target.HandleConn(c)
++			if dp, ok := target.(*DialProxy); ok {
++				dp.HandleConnContext(p.ctx, c)
++			} else {
++				target.HandleConn(c)
++			}
+ 			return true
+ 		}
+@@ -338,9 +364,12 @@
+ }
+
+-func goCloseConn(c net.Conn) { go c.Close() }
+-
+ // HandleConn implements the Target interface.
+ func (dp *DialProxy) HandleConn(src net.Conn) {
+-	ctx := context.Background()
++	dp.HandleConnContext(context.Background(), src)
++}
++
++// HandleConnContext keeps cancellation active after the dial timeout ends.
++func (dp *DialProxy) HandleConnContext(parent context.Context, src net.Conn) {
++	ctx := parent
+ 	var cancel context.CancelFunc
+ 	if dp.DialTimeout >= 0 {
+@@ -352,14 +381,16 @@
+ 	}
+ 	if err != nil {
++		if parent.Err() != nil && dp.OnDialError == nil {
++			src.Close()
++			return
++		}
+ 		dp.onDialError()(src, err)
+ 		return
+ 	}
+-	defer goCloseConn(dst)
+-
+ 	if err = dp.sendProxyHeader(dst, src); err != nil {
++		dst.Close()
+ 		dp.onDialError()(src, err)
+ 		return
+ 	}
+-	defer goCloseConn(src)
+
+ 	if ka := dp.keepAlivePeriod(); ka > 0 {
+@@ -381,5 +412,15 @@
+ 	go proxyCopy(errc, src, dst)
+ 	go proxyCopy(errc, dst, src)
+-	<-errc
++	remaining := 2
++	select {
++	case <-errc:
++		remaining--
++	case <-parent.Done():
++	}
++	src.Close()
++	dst.Close()
++	for range remaining {
++		<-errc
++	}
+ }
+

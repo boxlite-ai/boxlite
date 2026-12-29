@@ -28,7 +28,9 @@ fn control_peer(
         rate_limit: Default::default(),
     };
     let backend = GvproxyBackend::from_config(&config);
-    let listener = tokio::net::UnixListener::bind(&backend.control_socket_path).unwrap();
+    let listener =
+        tokio::net::UnixListener::bind(super::super::control_socket_path(&config.socket_path))
+            .unwrap();
     let response = format!(
         "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
         body.len()
