@@ -52,7 +52,7 @@ impl RunnerLogConfig {
         if !self.bytes_burst.is_finite() || self.bytes_burst < 1.0 {
             self.bytes_burst = DEFAULT_BYTES_BURST;
         }
-        if self.max_line_bytes == 0 {
+        if self.max_line_bytes == 0 || self.max_line_bytes > DEFAULT_MAX_LINE_BYTES {
             self.max_line_bytes = DEFAULT_MAX_LINE_BYTES;
         }
         if self.batch_flush_ms == 0 {
@@ -105,6 +105,7 @@ struct StreamKey {
     stream: StreamKind,
 }
 
+#[derive(Debug)]
 struct TokenBucket {
     rate: f64,
     burst: f64,
@@ -137,12 +138,14 @@ impl TokenBucket {
     }
 }
 
+#[derive(Debug)]
 struct StreamState {
     utf8_pending: [u8; 4],
     utf8_len: usize,
     line_buf: String,
     dropping_overlong: bool,
     rate_limited: bool,
+    next_offset: Option<u64>,
     last_activity: Instant,
 }
 
@@ -154,6 +157,7 @@ impl StreamState {
             line_buf: String::new(),
             dropping_overlong: false,
             rate_limited: false,
+            next_offset: None,
             last_activity: now,
         }
     }
@@ -165,6 +169,7 @@ impl StreamState {
     }
 }
 
+#[derive(Debug)]
 pub struct LogProcessor {
     cfg: RunnerLogConfig,
     limiter: TokenBucket,
@@ -210,6 +215,7 @@ impl LogProcessor {
                         stream: StreamKind::Stdout,
                     },
                     &chunk.data,
+                    chunk.offset,
                     chunk.total_bytes.is_some(),
                     now,
                     now_ms,
@@ -221,6 +227,7 @@ impl LogProcessor {
                         stream: StreamKind::Stderr,
                     },
                     &chunk.data,
+                    chunk.offset,
                     chunk.total_bytes.is_some(),
                     now,
                     now_ms,
@@ -243,7 +250,18 @@ impl LogProcessor {
         }
     }
 
-    fn handle_chunk(&mut self, key: StreamKey, data: &[u8], eof: bool, now: Instant, now_ms: i64) {
+    fn handle_chunk(
+        &mut self,
+        key: StreamKey,
+        data: &[u8],
+        offset: Option<u64>,
+        eof: bool,
+        now: Instant,
+        now_ms: i64,
+    ) {
+        if eof && data.is_empty() && !self.streams.contains_key(&key) {
+            return;
+        }
         if !self.streams.contains_key(&key)
             && self.streams.len() >= MAX_STREAM_STATES
             && let Some(evict_key) = self
@@ -262,6 +280,16 @@ impl LogProcessor {
         state.last_activity = now;
 
         if !data.is_empty() {
+            if let Some(off) = offset {
+                if let Some(expected) = state.next_offset
+                    && off > expected
+                {
+                    state.clear_partial();
+                }
+                state.next_offset = Some(off.saturating_add(data.len() as u64));
+            } else if let Some(expected) = state.next_offset {
+                state.next_offset = Some(expected.saturating_add(data.len() as u64));
+            }
             if !self.limiter.take(data.len() as f64, now) {
                 state.clear_partial();
                 state.rate_limited = true;
@@ -466,18 +494,28 @@ mod tests {
     use super::*;
     use boxlite_shared::{ExecOutput, Stdout};
 
-    fn stdout_ev(exec_id: &str, main: bool, data: &[u8], eof: bool) -> LogEvent {
+    fn stdout_ev_at(
+        exec_id: &str,
+        main: bool,
+        data: &[u8],
+        offset: Option<u64>,
+        eof: bool,
+    ) -> LogEvent {
         LogEvent {
             execution_id: exec_id.into(),
             main,
             event: Some(LogRecord::Output(ExecOutput {
                 event: Some(LogOutput::Stdout(Stdout {
                     data: data.to_vec(),
-                    offset: Some(0),
+                    offset,
                     total_bytes: eof.then_some(data.len() as u64),
                 })),
             })),
         }
+    }
+
+    fn stdout_ev(exec_id: &str, main: bool, data: &[u8], eof: bool) -> LogEvent {
+        stdout_ev_at(exec_id, main, data, Some(0), eof)
     }
 
     #[test]
@@ -580,5 +618,107 @@ mod tests {
         assert_eq!(b2.entries.len(), MAX_BATCH_RECORDS);
         assert_eq!(b3.entries.len(), 5);
         assert!(p.take_batch().is_none());
+    }
+
+    #[test]
+    fn offset_gap_discards_incomplete_line_instead_of_splicing_fragments() {
+        let t0 = Instant::now();
+        let mut p = LogProcessor::new(
+            RunnerLogConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            t0,
+        );
+        // Offset 0..5 retains partial "auth=".
+        p.handle_item(
+            Ok(stdout_ev_at("m", true, b"auth=", Some(0), false)),
+            t0,
+            1000,
+        );
+        // Host queue drops bytes 5..22 ("denied\nunrelated="); next frame starts at 22.
+        p.handle_item(
+            Ok(stdout_ev_at("m", true, b"ok\n", Some(22), false)),
+            t0,
+            1001,
+        );
+
+        let batch = p.take_batch().unwrap();
+        assert_eq!(batch.entries.len(), 1);
+        assert_eq!(batch.entries[0].body, "ok");
+    }
+
+    #[test]
+    fn max_line_bytes_is_clamped_to_collector_limit() {
+        let t0 = Instant::now();
+        let mut p = LogProcessor::new(
+            RunnerLogConfig {
+                enabled: true,
+                max_line_bytes: 65_536,
+                ..Default::default()
+            },
+            t0,
+        );
+        let mut payload = vec![b'a'; 40_000];
+        payload.push(b'\n');
+        p.handle_item(
+            Ok(stdout_ev_at("m", true, &payload, Some(0), false)),
+            t0,
+            1000,
+        );
+
+        let batch = p.take_batch().unwrap();
+        assert_eq!(batch.entries.len(), 1);
+        assert_eq!(
+            batch.entries[0].body.len(),
+            DEFAULT_MAX_LINE_BYTES + TRUNCATED_SUFFIX.len()
+        );
+        assert!(batch.entries[0].body.ends_with(TRUNCATED_SUFFIX));
+    }
+
+    #[test]
+    fn unknown_empty_eof_does_not_evict_active_stream_at_capacity() {
+        let t0 = Instant::now();
+        let mut p = LogProcessor::new(
+            RunnerLogConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            t0,
+        );
+        for i in 0..MAX_STREAM_STATES {
+            let ts = t0 + Duration::from_millis(i as u64);
+            p.handle_item(
+                Ok(stdout_ev_at(
+                    &format!("e-{i}"),
+                    false,
+                    b"prefix",
+                    Some(0),
+                    false,
+                )),
+                ts,
+                1000 + i as i64,
+            );
+        }
+        // Empty EOF for a previously unseen execution must not evict e-0.
+        let t_eof = t0 + Duration::from_millis(500);
+        p.handle_item(
+            Ok(stdout_ev_at("unseen", false, b"", None, true)),
+            t_eof,
+            1500,
+        );
+        assert!(
+            p.take_batch().is_none(),
+            "no active stream should be flushed"
+        );
+
+        p.handle_item(
+            Ok(stdout_ev_at("e-0", false, b"-suffix\n", Some(6), false)),
+            t_eof + Duration::from_millis(1),
+            1501,
+        );
+        let batch = p.take_batch().unwrap();
+        assert_eq!(batch.entries.len(), 1);
+        assert_eq!(batch.entries[0].body, "prefix-suffix");
     }
 }

@@ -33,7 +33,13 @@ func TestPulledImageIsReadAfterTheBoxStarts(t *testing.T) {
 	if create == nil || positionOfSelfCall(create, "createWithMounts") == token.NoPos {
 		t.Fatal("Client.Create must delegate to the checked creation path")
 	}
-	for _, method := range []string{"createWithMounts", "Start"} {
+	for _, wrapper := range []string{"Start", "StartWithRuntimeLogs"} {
+		fn := findMethod(parsed, "Client", wrapper)
+		if fn == nil || positionOfSelfCall(fn, "start") == token.NoPos {
+			t.Fatalf("Client.%s must delegate to the checked start path", wrapper)
+		}
+	}
+	for _, method := range []string{"createWithMounts", "start"} {
 		fn := findMethod(parsed, "Client", method)
 		if fn == nil {
 			t.Fatalf("Client.%s not found in client.go; update this guard if it was renamed", method)

@@ -33,6 +33,14 @@ pub struct RunnerRuntimeLogsReader {
     pending_next: Option<AbortHandle>,
 }
 
+impl std::fmt::Debug for RunnerRuntimeLogsReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunnerRuntimeLogsReader")
+            .field("has_pending_next", &self.pending_next.is_some())
+            .finish()
+    }
+}
+
 impl Drop for RunnerRuntimeLogsReader {
     fn drop(&mut self) {
         if let Some(pending) = self.pending_next.take() {

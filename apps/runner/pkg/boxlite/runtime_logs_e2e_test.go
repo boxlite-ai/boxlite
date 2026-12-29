@@ -110,13 +110,18 @@ func newE2EBoxLogsHandler(t testing.TB, apiURL, chURL, user, pass string) http.H
 	})
 }
 
-func queryClickHouseRows(t testing.TB, chURL, user, pass, orgID, boxID string) []map[string]any {
+func queryClickHouseRows(ctx context.Context, t testing.TB, chURL, user, pass, orgID, boxID string) []map[string]any {
 	t.Helper()
+	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	q := url.QueryEscape(fmt.Sprintf(
 		`SELECT source, stream, execution_id, body FROM otel.box_log WHERE organization_id = '%s' AND box_id = '%s' ORDER BY timestamp FORMAT JSONEachRow`,
 		orgID, boxID,
 	))
-	req, _ := http.NewRequest(http.MethodGet, chURL+"/?query="+q, nil)
+	req, err := http.NewRequestWithContext(queryCtx, http.MethodGet, chURL+"/?query="+q, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	req.Header.Set("X-ClickHouse-User", user)
 	req.Header.Set("X-ClickHouse-Key", pass)
 	resp, err := http.DefaultClient.Do(req)
@@ -124,7 +129,10 @@ func queryClickHouseRows(t testing.TB, chURL, user, pass, orgID, boxID string) [
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("ClickHouse query failed (%d): %s", resp.StatusCode, string(raw))
 	}
@@ -216,7 +224,7 @@ func TestRuntimeLogsEndToEndRealBoxToClickHouse(t *testing.T) {
 
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		rows := queryClickHouseRows(t, chURL, chUser, chPass, orgID, boxID)
+		rows := queryClickHouseRows(ctx, t, chURL, chUser, chPass, orgID, boxID)
 		for _, r := range rows {
 			if r["body"] == "main-hello" && r["source"] == "main" {
 				return

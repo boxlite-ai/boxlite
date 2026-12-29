@@ -60,6 +60,8 @@ type Client struct {
 	pendingImageReports map[string]PulledImage
 	runtimeLogs         *runtimelogs.Manager
 	pendingRuntimeLogs  map[string]bool
+	runtimeLogsLocks    map[string]*sync.Mutex
+	armRuntimeLogsSeam  func(ctx context.Context, boxId string, enabled bool, bx *boxlite.Box) bool
 	awsRegion           string
 	awsEndpointUrl      string
 	awsAccessKeyId      string
@@ -478,6 +480,7 @@ func NewClient(ctx context.Context, config ClientConfig) (*Client, error) {
 		pendingImageReports: make(map[string]PulledImage),
 		runtimeLogs:         config.RuntimeLogs,
 		pendingRuntimeLogs:  make(map[string]bool),
+		runtimeLogsLocks:    make(map[string]*sync.Mutex),
 		awsRegion:           config.AWSRegion,
 		awsEndpointUrl:      config.AWSEndpointUrl,
 		awsAccessKeyId:      config.AWSAccessKeyId,
@@ -1020,15 +1023,7 @@ func (c *Client) start(ctx context.Context, boxId string, authToken *string, met
 		return "", err
 	}
 
-	c.mu.Lock()
-	runtimeLogsEnabled := c.pendingRuntimeLogs[boxId]
-	delete(c.pendingRuntimeLogs, boxId)
-	c.mu.Unlock()
-	if runtimeLogsOverride != nil {
-		runtimeLogsEnabled = *runtimeLogsOverride
-	}
-
-	armedLogs := c.armRuntimeLogsBeforeBoot(ctx, boxId, runtimeLogsEnabled, bx)
+	armedLogs := c.armPendingRuntimeLogs(ctx, boxId, runtimeLogsOverride, bx)
 	if err := bx.Start(ctx); err != nil {
 		if armedLogs {
 			c.runtimeLogs.DetachBox(boxId)
@@ -1065,7 +1060,45 @@ func (a *runnerLogsReaderAdapter) NextBatch(ctx context.Context) ([]runtimelogs.
 
 func (a *runnerLogsReaderAdapter) Close() error { return a.inner.Close() }
 
+func (c *Client) lockRuntimeLogsBox(boxId string) func() {
+	c.mu.Lock()
+	if c.runtimeLogsLocks == nil {
+		c.runtimeLogsLocks = make(map[string]*sync.Mutex)
+	}
+	mu := c.runtimeLogsLocks[boxId]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		c.runtimeLogsLocks[boxId] = mu
+	}
+	c.mu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+// armPendingRuntimeLogs serializes pending flag consumption and pre-boot
+// configuration per box so a concurrent implicit boot (e.g. Exec/Copy) cannot
+// observe the cleared flag and boot the VM before configuration completes.
+func (c *Client) armPendingRuntimeLogs(ctx context.Context, boxId string, override *bool, bx *boxlite.Box) bool {
+	unlock := c.lockRuntimeLogsBox(boxId)
+	defer unlock()
+
+	c.mu.Lock()
+	enabled := c.pendingRuntimeLogs[boxId]
+	delete(c.pendingRuntimeLogs, boxId)
+	c.mu.Unlock()
+	if override != nil {
+		enabled = *override
+	}
+	if !enabled {
+		return false
+	}
+	return c.armRuntimeLogsBeforeBoot(ctx, boxId, true, bx)
+}
+
 func (c *Client) armRuntimeLogsBeforeBoot(ctx context.Context, boxId string, enabled bool, bx *boxlite.Box) bool {
+	if c.armRuntimeLogsSeam != nil {
+		return c.armRuntimeLogsSeam(ctx, boxId, enabled, bx)
+	}
 	if c.runtimeLogs == nil || !c.runtimeLogs.Enabled() || !enabled {
 		return false
 	}
@@ -1414,15 +1447,7 @@ func (c *Client) getOrFetchBox(ctx context.Context, boxId string) (*boxlite.Box,
 		return nil, err
 	}
 	// Arm any pending runtime-logs flag before an implicit boot (e.g. Exec/Copy after SkipStart).
-	c.mu.Lock()
-	pending := c.pendingRuntimeLogs[boxId]
-	if pending {
-		delete(c.pendingRuntimeLogs, boxId)
-	}
-	c.mu.Unlock()
-	if pending {
-		c.armRuntimeLogsBeforeBoot(ctx, boxId, true, bx)
-	}
+	c.armPendingRuntimeLogs(ctx, boxId, nil, bx)
 	return bx, nil
 }
 
@@ -1484,6 +1509,7 @@ func (c *Client) forgetBox(boxId string) {
 	delete(c.boxes, boxId)
 	delete(c.pendingImageReports, boxId)
 	delete(c.pendingRuntimeLogs, boxId)
+	delete(c.runtimeLogsLocks, boxId)
 	c.mu.Unlock()
 
 	if c.runtimeLogs != nil {
