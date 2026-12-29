@@ -491,6 +491,7 @@ pub struct RuntimeImpl {
         std::sync::Mutex<HashMap<String, (PathBuf, Vec<crate::BaseDiskID>)>>,
     box_storage_cleanup_lock: std::sync::Mutex<()>,
     pending_cleanup_retry_active: AtomicBool,
+    pending_cleanup_retry_workers: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
 
     /// Abstract factory for boxes' network control backends (the one place a
     /// concrete backend is chosen). Boxes create their backend through this, so
@@ -793,6 +794,7 @@ impl RuntimeImpl {
             pending_box_storage_cleanup: std::sync::Mutex::new(HashMap::new()),
             box_storage_cleanup_lock: std::sync::Mutex::new(()),
             pending_cleanup_retry_active: AtomicBool::new(false),
+            pending_cleanup_retry_workers: std::sync::Mutex::new(Vec::new()),
             network_factory: crate::net::default_factory(),
             _runtime_lock: Arc::new(runtime_lock),
             shutdown_token: CancellationToken::new(),
@@ -1405,6 +1407,79 @@ impl RuntimeImpl {
         self.pending_rollbacks.wait_sync(timeout)
     }
 
+    async fn wait_pending_cleanup_retry_async(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), ()> {
+        loop {
+            let has_running_worker = {
+                let mut workers = self
+                    .pending_cleanup_retry_workers
+                    .lock()
+                    .expect("pending cleanup retry worker lock poisoned");
+                workers.retain(|worker| !worker.is_finished());
+                !workers.is_empty()
+            };
+            if !has_running_worker {
+                return Ok(());
+            }
+
+            let pause = tokio::time::sleep(std::time::Duration::from_millis(10));
+            if let Some(deadline) = deadline {
+                tokio::time::timeout_at(deadline, pause)
+                    .await
+                    .map_err(|_| ())?;
+            } else {
+                pause.await;
+            }
+        }
+    }
+
+    fn wait_pending_cleanup_retry_sync(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let has_running_worker = {
+                let mut workers = self
+                    .pending_cleanup_retry_workers
+                    .lock()
+                    .expect("pending cleanup retry worker lock poisoned");
+                workers.retain(|worker| !worker.is_finished());
+                !workers.is_empty()
+            };
+            if !has_running_worker {
+                return true;
+            }
+
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            std::thread::sleep(
+                std::time::Duration::from_millis(10).min(deadline.saturating_duration_since(now)),
+            );
+        }
+    }
+
+    fn wait_pending_shutdown_work_sync(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let rollbacks_done = self.wait_pending_rollbacks_sync(
+            deadline.saturating_duration_since(std::time::Instant::now()),
+        );
+        if !rollbacks_done {
+            tracing::warn!("Pending rollbacks timed out during sync shutdown");
+        }
+        let cleanup_done = self.wait_pending_cleanup_retry_sync(
+            deadline.saturating_duration_since(std::time::Instant::now()),
+        );
+        if !cleanup_done {
+            tracing::warn!("Pending box storage cleanup timed out during sync shutdown");
+        }
+        if !rollbacks_done || !cleanup_done {
+            self.sync_cleanup_pending.store(true, Ordering::Release);
+        }
+        rollbacks_done && cleanup_done
+    }
+
     #[cfg(test)]
     pub(crate) fn pending_rollbacks_weak(&self) -> Weak<RollbackTracker> {
         Arc::downgrade(&self.pending_rollbacks)
@@ -1437,11 +1512,24 @@ impl RuntimeImpl {
 
         // Even if already cancelled, wait for any in-flight rollbacks within the deadline.
         if self.shutdown_token.is_cancelled() {
-            return if self.wait_pending_rollbacks_async(deadline).await.is_err() {
+            let rollbacks_pending = self.wait_pending_rollbacks_async(deadline).await.is_err();
+            let cleanup_pending = self
+                .wait_pending_cleanup_retry_async(deadline)
+                .await
+                .is_err();
+            return if rollbacks_pending || cleanup_pending {
                 self.sync_cleanup_pending.store(true, Ordering::Release);
-                Err(BoxliteError::Internal(
-                    "Shutdown completed with errors: pending rollbacks: timeout".to_string(),
-                ))
+                let mut pending = Vec::new();
+                if rollbacks_pending {
+                    pending.push("pending rollbacks");
+                }
+                if cleanup_pending {
+                    pending.push("pending box storage cleanup");
+                }
+                Err(BoxliteError::Internal(format!(
+                    "Shutdown completed with errors: {}: timeout",
+                    pending.join(", ")
+                )))
             } else {
                 Ok(())
             };
@@ -1560,6 +1648,15 @@ impl RuntimeImpl {
             tracing::warn!("Pending rollbacks timed out during shutdown");
             errors.push("pending rollbacks: timeout".to_string());
         }
+        if self
+            .wait_pending_cleanup_retry_async(deadline)
+            .await
+            .is_err()
+        {
+            self.sync_cleanup_pending.store(true, Ordering::Release);
+            tracing::warn!("Pending box storage cleanup timed out during shutdown");
+            errors.push("pending box storage cleanup: timeout".to_string());
+        }
 
         if errors.is_empty() {
             if !db_paused_sweep_failed && !active_boxes.is_empty() && !has_db_only_running {
@@ -1591,10 +1688,8 @@ impl RuntimeImpl {
     pub(crate) fn shutdown_sync_inner(&self, wait_rollbacks: bool) {
         if self.shutdown_token.is_cancelled() && !self.sync_cleanup_pending.load(Ordering::Acquire)
         {
-            if wait_rollbacks
-                && !self.wait_pending_rollbacks_sync(std::time::Duration::from_secs(5))
-            {
-                tracing::warn!("Pending rollbacks timed out during sync shutdown");
+            if wait_rollbacks {
+                self.wait_pending_shutdown_work_sync(std::time::Duration::from_secs(5));
             }
             return;
         }
@@ -1607,6 +1702,9 @@ impl RuntimeImpl {
             Err(e) => {
                 self.sync_cleanup_pending.store(true, Ordering::Release);
                 eprintln!("[boxlite] Failed to query boxes during sync shutdown: {e}");
+                if wait_rollbacks {
+                    self.wait_pending_shutdown_work_sync(std::time::Duration::from_secs(5));
+                }
                 return;
             }
         };
@@ -1841,9 +1939,8 @@ impl RuntimeImpl {
             let _ = std::fs::remove_file(box_layout.pid_file_path());
         }
 
-        if wait_rollbacks && !self.wait_pending_rollbacks_sync(std::time::Duration::from_secs(5)) {
-            self.sync_cleanup_pending.store(true, Ordering::Release);
-            tracing::warn!("Pending rollbacks timed out during sync shutdown");
+        if wait_rollbacks {
+            self.wait_pending_shutdown_work_sync(std::time::Duration::from_secs(5));
         }
     }
 
@@ -2278,6 +2375,14 @@ impl RuntimeImpl {
     }
 
     fn schedule_pending_box_storage_retry(self: &Arc<Self>) {
+        let mut workers = self
+            .pending_cleanup_retry_workers
+            .lock()
+            .expect("pending cleanup retry worker lock poisoned");
+        workers.retain(|worker| !worker.is_finished());
+        if self.shutdown_token.is_cancelled() {
+            return;
+        }
         if self
             .pending_cleanup_retry_active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2403,10 +2508,13 @@ impl RuntimeImpl {
                 }
                 break;
             });
-        if let Err(error) = spawn {
-            self.pending_cleanup_retry_active
-                .store(false, Ordering::Release);
-            tracing::warn!(%error, "Could not start pending box storage cleanup retry worker");
+        match spawn {
+            Ok(worker) => workers.push(worker),
+            Err(error) => {
+                self.pending_cleanup_retry_active
+                    .store(false, Ordering::Release);
+                tracing::warn!(%error, "Could not start pending box storage cleanup retry worker");
+            }
         }
     }
 
@@ -2427,10 +2535,11 @@ impl RuntimeImpl {
             }
         };
         if !home_exists {
-            let mut made_progress = self
-                .snapshot_mgr
-                .remove_all_for_box(removed, home, &Default::default())
-                .made_progress;
+            let snapshot_result =
+                self.snapshot_mgr
+                    .remove_all_for_box(removed, home, &Default::default());
+            let mut made_progress = snapshot_result.made_progress;
+            let retain = snapshot_result.retain_box_home;
             match self
                 .base_disk_mgr
                 .dependencies()
@@ -2438,7 +2547,11 @@ impl RuntimeImpl {
             {
                 Ok(deleted) => {
                     made_progress |= deleted > 0;
-                    self.finish_box_storage_cleanup(removed);
+                    if retain {
+                        self.defer_box_storage_cleanup(removed, home, affected);
+                    } else {
+                        self.finish_box_storage_cleanup(removed);
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(box_id = %removed, %error, "Could not clear removed box backing edges");
@@ -2464,22 +2577,44 @@ impl RuntimeImpl {
         let container = home
             .join("disks")
             .join(crate::disk::constants::filenames::CONTAINER_DISK);
-        if let Ok(path) = container.canonicalize() {
-            if paths.contains(&path) {
+        let dependencies = self.base_disk_mgr.dependencies();
+        let (container_path, container_exists) = match container.canonicalize() {
+            Ok(path) => (path, true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match dependencies.normalized_path(&container) {
+                    Ok(path) => (path, false),
+                    Err(error) => {
+                        tracing::warn!(box_id = %removed, %error, "Cannot resolve removed container disk path");
+                        self.defer_box_storage_cleanup(removed, home, affected);
+                        return false;
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(box_id = %removed, %error, "Cannot inspect removed container disk");
                 self.defer_box_storage_cleanup(removed, home, affected);
                 return false;
             }
-            if let Err(error) = std::fs::remove_file(&container) {
-                tracing::warn!(box_id = %removed, %error, "Keeping box directory after disk removal failed");
-                self.defer_box_storage_cleanup(removed, home, affected);
-                return false;
+        };
+        if paths.contains(&container_path) {
+            self.defer_box_storage_cleanup(removed, home, affected);
+            return false;
+        }
+        if container_exists {
+            match std::fs::remove_file(&container) {
+                Ok(()) => made_progress = true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::warn!(box_id = %removed, %error, "Keeping box directory after disk removal failed");
+                    self.defer_box_storage_cleanup(removed, home, affected);
+                    return false;
+                }
             }
-            made_progress = true;
-            if let Err(error) = self.base_disk_mgr.dependencies().remove_child(&container) {
-                tracing::warn!(box_id = %removed, %error, "Could not clear removed container backing edge");
-                self.defer_box_storage_cleanup(removed, home, affected);
-                return made_progress;
-            }
+        }
+        if let Err(error) = dependencies.remove_child(&container) {
+            tracing::warn!(box_id = %removed, %error, "Could not clear removed container backing edge");
+            self.defer_box_storage_cleanup(removed, home, affected);
+            return made_progress;
         }
         for base_id in affected {
             made_progress |= self.base_disk_mgr.try_gc_base(base_id, &boxes_dir);

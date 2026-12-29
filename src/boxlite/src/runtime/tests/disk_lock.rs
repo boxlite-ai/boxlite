@@ -87,6 +87,213 @@ async fn disk_lock_create_provision_stop_shutdown_and_restart_pair_lifetimes() {
 }
 
 #[tokio::test]
+async fn shutdown_waits_for_pending_box_storage_cleanup_worker() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    runtime
+        .pending_cleanup_retry_workers
+        .lock()
+        .unwrap()
+        .push(worker);
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap();
+
+    let runtime_for_shutdown = Arc::clone(&runtime);
+    let shutdown = tokio::spawn(async move { runtime_for_shutdown.shutdown(None).await });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "shutdown returned before cleanup worker"
+    );
+
+    release_tx.send(()).unwrap();
+    shutdown.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_sync_waits_for_cleanup_worker_when_box_query_fails() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let db = rusqlite::Connection::open(runtime.layout.db_dir().join("boxlite.db")).unwrap();
+    db.execute_batch("DROP TABLE box_config;").unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    runtime
+        .pending_cleanup_retry_workers
+        .lock()
+        .unwrap()
+        .push(worker);
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap();
+
+    let runtime_for_shutdown = Arc::clone(&runtime);
+    let shutdown = tokio::task::spawn_blocking(move || runtime_for_shutdown.shutdown_sync());
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "sync shutdown returned before cleanup worker"
+    );
+
+    release_tx.send(()).unwrap();
+    shutdown.await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_box_home_keeps_cleanup_pending_when_snapshot_delete_fails() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let box_id = BoxIDMint::mint().to_string();
+    let box_home = runtime.layout.boxes_dir().join(&box_id);
+    let snapshot = crate::litebox::snapshot_mgr::SnapshotInfo {
+        id: "snapshot-row".to_owned(),
+        box_id: box_id.clone(),
+        name: "snapshot".to_owned(),
+        created_at: 1,
+        disk_info: crate::disk::DiskInfo {
+            base_path: box_home
+                .join("snapshots/snapshot/disk.qcow2")
+                .to_string_lossy()
+                .into_owned(),
+            container_disk_bytes: 0,
+            size_bytes: 0,
+        },
+    };
+    runtime.snapshot_mgr.store().save(&snapshot).unwrap();
+    let db = rusqlite::Connection::open(runtime.layout.db_dir().join("boxlite.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_snapshot_delete BEFORE DELETE ON snapshot
+         BEGIN SELECT RAISE(ABORT, 'injected snapshot delete failure'); END;",
+    )
+    .unwrap();
+
+    runtime.cleanup_box_storage_exclusive(&box_id, &box_home, &[]);
+    assert!(
+        runtime
+            .pending_box_storage_cleanup
+            .lock()
+            .unwrap()
+            .contains_key(&box_id)
+    );
+    assert!(
+        runtime
+            .snapshot_mgr
+            .get(&box_id, "snapshot")
+            .unwrap()
+            .is_some()
+    );
+
+    db.execute_batch("DROP TRIGGER reject_snapshot_delete;")
+        .unwrap();
+    runtime.cleanup_box_storage_exclusive(&box_id, &box_home, &[]);
+    assert!(
+        !runtime
+            .pending_box_storage_cleanup
+            .lock()
+            .unwrap()
+            .contains_key(&box_id)
+    );
+    assert!(
+        runtime
+            .snapshot_mgr
+            .get(&box_id, "snapshot")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn retry_clears_container_edge_after_file_was_removed() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let box_id = BoxIDMint::mint().to_string();
+    let box_home = runtime.layout.boxes_dir().join(&box_id);
+    let container = box_home.join("disks/disk.qcow2");
+    let snapshot = box_home.join("snapshots/retained/disk.qcow2");
+    let consumer = runtime.layout.boxes_dir().join("external/disks/disk.qcow2");
+    std::fs::create_dir_all(container.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(consumer.parent().unwrap()).unwrap();
+    std::fs::write(&container, b"container").unwrap();
+    std::fs::write(&snapshot, b"snapshot").unwrap();
+    std::fs::write(&consumer, b"consumer").unwrap();
+
+    let dependencies = runtime.base_disk_mgr.dependencies();
+    let container_intent = dependencies
+        .begin(&container, &runtime.layout.bases_dir().join("base.qcow2"))
+        .unwrap();
+    dependencies.commit(container_intent).unwrap();
+    let consumer_intent = dependencies.begin(&consumer, &snapshot).unwrap();
+    dependencies.commit(consumer_intent).unwrap();
+
+    let db = rusqlite::Connection::open(runtime.layout.db_dir().join("boxlite.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_container_edge_delete BEFORE DELETE ON backing_dependency
+         WHEN OLD.child_path LIKE '%/disks/disk.qcow2'
+         BEGIN SELECT RAISE(ABORT, 'injected edge delete failure'); END;",
+    )
+    .unwrap();
+    runtime.cleanup_box_storage_exclusive(&box_id, &box_home, &[]);
+    assert!(!container.exists());
+    assert!(
+        dependencies
+            .backing_for_child(&container)
+            .unwrap()
+            .is_some()
+    );
+
+    db.execute_batch("DROP TRIGGER reject_container_edge_delete;")
+        .unwrap();
+    runtime.cleanup_box_storage_exclusive(&box_id, &box_home, &[]);
+    assert!(
+        dependencies
+            .backing_for_child(&container)
+            .unwrap()
+            .is_none(),
+        "retry must remove the edge for the already absent container"
+    );
+}
+
+#[tokio::test]
+async fn missing_container_edge_is_kept_while_external_dependency_remains() {
+    let home = TempDir::new_in("/tmp").unwrap();
+    let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();
+    let box_id = BoxIDMint::mint().to_string();
+    let box_home = runtime.layout.boxes_dir().join(&box_id);
+    let container = box_home.join("disks/disk.qcow2");
+    let consumer = runtime.layout.boxes_dir().join("external/disk.qcow2");
+    let base = runtime.layout.bases_dir().join("base.qcow2");
+    std::fs::create_dir_all(container.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(consumer.parent().unwrap()).unwrap();
+
+    let dependencies = runtime.base_disk_mgr.dependencies();
+    let container_intent = dependencies.begin(&container, &base).unwrap();
+    dependencies.commit(container_intent).unwrap();
+    let consumer_intent = dependencies.begin(&consumer, &container).unwrap();
+    dependencies.commit(consumer_intent).unwrap();
+
+    runtime.cleanup_box_storage_exclusive(&box_id, &box_home, &[]);
+    assert!(
+        dependencies
+            .backing_for_child(&container)
+            .unwrap()
+            .is_some(),
+        "cleanup must preserve the chain while an external child references the missing container"
+    );
+}
+
+#[tokio::test]
 async fn disk_lock_db_insert_failure_rolls_back_create_and_provision() {
     let home = TempDir::new_in("/tmp").unwrap();
     let runtime = RuntimeImpl::new_for_test(options(&home)).unwrap();

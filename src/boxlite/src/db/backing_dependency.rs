@@ -222,6 +222,12 @@ impl BackingDependencyStore {
         Ok(backing.map(PathBuf::from))
     }
 
+    /// Resolve a path to the same key used by the dependency index, including
+    /// paths whose final file has already been removed.
+    pub(crate) fn normalized_path(&self, path: &Path) -> BoxliteResult<PathBuf> {
+        Ok(PathBuf::from(stored_path(path)?))
+    }
+
     pub(crate) fn referenced_paths(&self) -> BoxliteResult<HashSet<PathBuf>> {
         let conn = self.db.conn();
         ensure_initialized(&conn)?;
