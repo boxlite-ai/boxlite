@@ -55,7 +55,7 @@ impl PipelineTask<InitCtx> for GuestConnectTask {
             // Self-heal: the macOS /tmp cleaner can reap the binding symlink
             // of a box idle for days; re-ensuring here (cheap, idempotent)
             // covers reattach, where FilesystemTask::prepare never runs.
-            boot_span!("guest.prepare_socket").in_scope(|| layout.sockets().ensure())?;
+            layout.sockets().ensure()?;
             // Reattach has no listener: the guest already signaled at boot.
             let ready_listener = if ctx.skip_guest_wait {
                 None
@@ -123,9 +123,7 @@ pub(super) fn bind_ready_listener(ready_transport: &BoxTransport) -> BoxliteResu
         }
     };
 
-    match boot_span!("guest.remove_stale_socket")
-        .in_scope(|| std::fs::remove_file(ready_socket_path))
-    {
+    match std::fs::remove_file(ready_socket_path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
@@ -137,15 +135,13 @@ pub(super) fn bind_ready_listener(ready_transport: &BoxTransport) -> BoxliteResu
         }
     }
 
-    let listener = boot_span!("guest.listen")
-        .in_scope(|| UnixListener::bind(ready_socket_path))
-        .map_err(|e| {
-            BoxliteError::Engine(format!(
-                "Failed to bind ready socket {}: {}",
-                ready_socket_path.display(),
-                e
-            ))
-        })?;
+    let listener = UnixListener::bind(ready_socket_path).map_err(|e| {
+        BoxliteError::Engine(format!(
+            "Failed to bind ready socket {}: {}",
+            ready_socket_path.display(),
+            e
+        ))
+    })?;
 
     tracing::debug!(
         socket = %ready_socket_path.display(),
@@ -187,7 +183,7 @@ async fn wait_for_guest_ready(
                     "Ready socket accept failed: {}", e
                 ))),
                 Err(_) => {
-                    let _diagnostics = boot_span!("guest.ready_timeout_diagnostics").entered();
+                    let _diagnostics = boot_span!("guest.diagnose_timeout").entered();
                     // Collect cheap diagnostics so the user/operator can tell
                     // *which* failure class hit (vs. the previous generic
                     // "Common causes:" list). Order: do not change semantics,
@@ -276,7 +272,6 @@ async fn wait_for_guest_ready(
 /// longer than `max_bytes`. Used only for human diagnostic strings — not for
 /// machine parsing — so silently returns `None` on any IO error.
 fn read_tail(path: &Path, max_bytes: u64) -> Option<String> {
-    let _read = boot_span!("guest.read_console").entered();
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();

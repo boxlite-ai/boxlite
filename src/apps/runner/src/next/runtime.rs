@@ -128,7 +128,9 @@ impl Instance for LiteBox {
     }
     fn info(&self) -> Response<'_, Observation> {
         Box::pin(async {
-            let (info, marker) = self.local_launch_info()?;
+            let (info, marker) =
+                tracing::debug_span!(target: "boxlite.boot", "runner.read_box_state")
+                    .in_scope(|| self.local_launch_info())?;
             if info.status == BoxStatus::Failed
                 && info.pid.is_none()
                 && matches!(marker, Some(boxlite::litebox::RunnerLaunch::NotSpawned(_)))
@@ -430,11 +432,11 @@ impl InstanceRuntime for LocalRuntime {
         Box::pin(async move {
             let empty = self
                 .read_processes(&id)
-                .instrument(tracing::debug_span!(target: "boxlite.boot", "runner.cgroup.read"))
+                .instrument(tracing::debug_span!(target: "boxlite.boot", "runner.check_cgroup"))
                 .await?;
             let directory_gone = self
                 .directory_absent(&id)
-                .instrument(tracing::debug_span!(target: "boxlite.boot", "runner.directory.check"))
+                .instrument(tracing::debug_span!(target: "boxlite.boot", "runner.check_box_dir"))
                 .await?;
             Ok(Evidence {
                 empty,
@@ -470,7 +472,7 @@ impl State {
         let mut never_spawned = false;
         match self
             .timed(self.runtime.get(id.into(), false))
-            .instrument(tracing::debug_span!(target: "boxlite.boot", "runner.lookup"))
+            .instrument(tracing::debug_span!(target: "boxlite.boot", "runner.lookup_box"))
             .await
         {
             Ok(bx) => {
@@ -495,7 +497,7 @@ impl State {
                 }
                 match self
                     .timed(self.runtime.remove(id.into()))
-                    .instrument(tracing::debug_span!(target: "boxlite.boot", "runner.remove"))
+                    .instrument(tracing::debug_span!(target: "boxlite.boot", "runner.remove_box"))
                     .await
                 {
                     Ok(()) | Err(RuntimeError::Missing) => break,
@@ -511,7 +513,7 @@ impl State {
                     .runtime
                     .directory_gone(id.into())
                     .instrument(
-                        tracing::debug_span!(target: "boxlite.boot", "runner.directory.check"),
+                        tracing::debug_span!(target: "boxlite.boot", "runner.check_box_dir"),
                     )
                     .await
                 {
@@ -633,7 +635,7 @@ impl State {
             let existing = if recover {
                 match self
                     .timed(self.runtime.get(w.id.clone(), false))
-                    .instrument(tracing::info_span!(target: "cp.operation", "runner.lookup"))
+                    .instrument(tracing::info_span!(target: "cp.operation", "runner.lookup_box"))
                     .await
                 {
                     Ok(bx) => Some(bx),
@@ -647,7 +649,9 @@ impl State {
                 self.scheduler
                     .starts
                     .acquire()
-                    .instrument(tracing::info_span!(target: "cp.operation", "runner.wait_start"))
+                    .instrument(
+                        tracing::info_span!(target: "cp.operation", "runner.wait_boot_slot"),
+                    )
                     .await
                     .ok()?,
             );
@@ -656,7 +660,9 @@ impl State {
             } else {
                 match self
                     .timed(self.runtime.create(w.id.clone(), i.box_id.clone(), opts))
-                    .instrument(tracing::info_span!(target: "cp.operation", "runner.create"))
+                    .instrument(
+                        tracing::info_span!(target: "cp.operation", "inventory.get_or_create"),
+                    )
                     .await
                 {
                     Ok((bx, true)) if bx.id() == w.id => bx,
@@ -670,11 +676,7 @@ impl State {
                         w.id = bx.id();
                         drop(permit);
                         if matches!(
-                            self.timed(bx.info())
-                                .instrument(
-                                    tracing::info_span!(target: "cp.operation", "runner.observe")
-                                )
-                                .await,
+                            self.timed(bx.info()).await,
                             Ok(Observation::Stopped | Observation::Configured)
                         ) && !self
                             .db
@@ -734,22 +736,20 @@ impl State {
                 self.scheduler
                     .starts
                     .acquire()
-                    .instrument(tracing::info_span!(target: "cp.operation", "runner.wait_start"))
+                    .instrument(
+                        tracing::info_span!(target: "cp.operation", "runner.wait_boot_slot"),
+                    )
                     .await
                     .ok()?,
             );
         }
         let started = self
             .timed(bx.start(w.epoch))
-            .instrument(tracing::info_span!(target: "cp.operation", "runner.start"))
+            .instrument(tracing::info_span!(target: "cp.operation", "runner.boot_box"))
             .await;
         drop(permit);
         if started.is_ok() {
-            let digest = match self
-                .timed(bx.info())
-                .instrument(tracing::info_span!(target: "cp.operation", "runner.observe"))
-                .await
-            {
+            let digest = match self.timed(bx.info()).await {
                 Ok(Observation::Running(d)) => d,
                 _ => String::new(),
             };

@@ -751,7 +751,6 @@ impl Jailer<PlatformSandbox> {
 
 impl<S: Sandbox> Jailer<S> {
     fn prepare_sockets(&self) -> BoxliteResult<()> {
-        let _sockets = boot_span!("jail.prepare_sockets").entered();
         // Prepare socket paths before command() builds the sandbox policy, so
         // failures stop the spawn instead of dropping AF_UNIX grants.
         std::fs::create_dir_all(self.layout.sockets_dir()).map_err(|e| {

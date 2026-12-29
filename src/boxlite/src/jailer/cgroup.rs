@@ -240,8 +240,7 @@ pub(crate) async fn setup_cgroup_for_sandbox_async(
     config: &CgroupConfig,
 ) -> Result<PathBuf, CgroupSetupError> {
     use tracing::Instrument;
-    let (boxlite_cgroup, box_cgroup) =
-        boot_span!("cgroup.prepare").in_scope(|| prepare_cgroup_setup(box_id))?;
+    let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
     let mut generation = Some(
         boot_span!("cgroup.delegate")
             .in_scope(|| ensure_delegation_for_setup(&DELEGATION, &boxlite_cgroup, &box_cgroup))?,
@@ -764,30 +763,27 @@ fn apply_limits<E>(
 ) -> Result<(), E> {
     // Memory limit
     if let Some(memory_max) = config.memory_max {
-        boot_span!("cgroup.memory_max")
-            .in_scope(|| write("memory.max", &memory_max.to_string()))?;
+        write("memory.max", &memory_max.to_string())?;
     }
 
     // Memory high (throttle threshold)
     if let Some(memory_high) = config.memory_high {
-        boot_span!("cgroup.memory_high")
-            .in_scope(|| write("memory.high", &memory_high.to_string()))?;
+        write("memory.high", &memory_high.to_string())?;
     }
 
     // CPU weight
     if let Some(cpu_weight) = config.cpu_weight {
-        boot_span!("cgroup.cpu_weight")
-            .in_scope(|| write("cpu.weight", &cpu_weight.to_string()))?;
+        write("cpu.weight", &cpu_weight.to_string())?;
     }
 
     // CPU max (quota period)
     if let Some((quota, period)) = config.cpu_max {
-        boot_span!("cgroup.cpu_max").in_scope(|| write("cpu.max", &format!("{quota} {period}")))?;
+        write("cpu.max", &format!("{quota} {period}"))?;
     }
 
     // Pids max
     if let Some(pids_max) = config.pids_max {
-        boot_span!("cgroup.pids_max").in_scope(|| write("pids.max", &pids_max.to_string()))?;
+        write("pids.max", &pids_max.to_string())?;
     }
 
     Ok(())

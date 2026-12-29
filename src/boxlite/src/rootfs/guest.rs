@@ -339,7 +339,8 @@ impl GuestRootfsManager {
     }
 
     fn get_or_create_minimal_at(&self, paths: &[PathBuf; 3]) -> BoxliteResult<GuestRootfs> {
-        let key = boot_span!("guest_disk.version").in_scope(|| Self::minimal_version_key(paths))?;
+        let key =
+            boot_span!("guest_disk.cache_key").in_scope(|| Self::minimal_version_key(paths))?;
         if let Some(disk) = self.find(&key) {
             tracing::debug!(version_key = %key, "get_or_create_minimal: cache hit");
             return Self::disk_to_guest_rootfs(disk, Vec::new());
@@ -347,9 +348,9 @@ impl GuestRootfsManager {
 
         tracing::info!(version_key = %key, "get_or_create_minimal: cache miss — building");
         let [guest, mke2fs, resize2fs] = paths;
-        let guest =
-            boot_span!("guest_disk.binary").in_scope(|| GuestBinary::resolve_at(guest.clone()))?;
-        let artifacts = boot_span!("guest_disk.tools")
+        let guest = boot_span!("guest_disk.find_binary")
+            .in_scope(|| GuestBinary::resolve_at(guest.clone()))?;
+        let artifacts = boot_span!("guest_disk.find_tools")
             .in_scope(|| GuestArtifacts::resolve_at(&guest, mke2fs.clone(), resize2fs.clone()))?;
         tracing::debug!(
             artifact_id = artifacts.id(),
@@ -377,7 +378,7 @@ impl GuestRootfsManager {
         })?;
 
         let tree_root = temp.path().join("rootfs");
-        boot_span!("guest_disk.stage").in_scope(|| stage_tree(&tree_root, artifacts))?;
+        boot_span!("guest_disk.stage_files").in_scope(|| stage_tree(&tree_root, artifacts))?;
         // Don't publish a disk under a key for files replaced during staging.
         if Self::minimal_version_key(paths)? != key {
             return Err(BoxliteError::Storage(

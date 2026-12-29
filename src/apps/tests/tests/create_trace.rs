@@ -109,11 +109,19 @@ async fn create_trace_crosses_native_dispatch() -> Test {
     };
     let root = find("cp-api", "api.create");
     assert_eq!(root["parentSpanId"], &sampled[36..52]);
+    for name in ["api.schedule", "api.runner_rpc", "api.commit_result"] {
+        assert_eq!(find("cp-api", name)["parentSpanId"], root["spanId"]);
+    }
+    let rpc = find("cp-api", "api.runner_rpc");
     for name in ["runner.admission", "runner.execute"] {
-        assert_eq!(find("cp-runner", name)["parentSpanId"], root["spanId"]);
+        assert_eq!(find("cp-runner", name)["parentSpanId"], rpc["spanId"]);
     }
     assert_eq!(
-        find("cp-runner", "runner.start")["parentSpanId"],
+        find("cp-runner", "inventory.get_or_create")["parentSpanId"],
+        find("cp-runner", "runner.execute")["spanId"]
+    );
+    assert_eq!(
+        find("cp-runner", "runner.boot_box")["parentSpanId"],
         find("cp-runner", "runner.execute")["spanId"]
     );
     assert!(!serde_json::to_string(&*batches)?.contains("private-invalid"));

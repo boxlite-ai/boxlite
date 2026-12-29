@@ -102,7 +102,7 @@ impl BwrapSandbox {
     }
 
     pub(crate) async fn setup_async(&self, ctx: &SandboxContext<'_>) -> BoxliteResult<()> {
-        boot_span!("jail.check_userns").in_scope(|| self.preflight_userns())?;
+        self.preflight_userns()?;
         let cgroup_config = cgroup::CgroupConfig::from(ctx.resource_limits);
         Self::handle_cgroup_setup_result(
             ctx.id,

@@ -420,11 +420,11 @@ impl<'a> ShimSpawner<'a> {
         jail: &crate::jailer::Jailer<crate::jailer::PlatformSandbox>,
     ) -> BoxliteResult<(ChildGuard, Option<ChildStdinHandle>)> {
         #[cfg(target_os = "linux")]
-        boot_span!("vmm.cpu_quota").in_scope(|| self.apply_cpu_quota())?;
+        self.apply_cpu_quota()?;
 
         // 4. Build isolated command / Linux no-fork spawn — no CLI args, config sent via stdin pipe
         let no_args: &[String] = &[];
-        let stderr_file = boot_span!("vmm.open_stderr").in_scope(|| self.create_stderr_file())?;
+        let stderr_file = self.create_stderr_file()?;
 
         // Both launch paths cross this point once, after jail preparation.
         // No child may be created if the journal commit fails.
@@ -512,10 +512,9 @@ impl<'a> ShimSpawner<'a> {
         config_json: &str,
         detach: bool,
     ) -> BoxliteResult<SpawnedShim> {
-        use tracing::Instrument;
-        let (jail, keepalive, child_setup) =
-            boot_span!("vmm.build_jail").in_scope(|| self.build_jail_and_watchdog(detach))?;
+        let (jail, keepalive, child_setup) = self.build_jail_and_watchdog(detach)?;
 
+        use tracing::Instrument;
         jail.prepare_async()
             .instrument(boot_span!("vmm.prepare_jail"))
             .await?;
@@ -535,9 +534,7 @@ impl<'a> ShimSpawner<'a> {
             return Ok(None);
         };
         self.configure_env(&mut plan.cmd);
-        match boot_span!("vmm.spawn_no_fork")
-            .in_scope(|| super::linux_spawn::spawn_no_fork(&plan, stderr_file))?
-        {
+        match super::linux_spawn::spawn_no_fork(&plan, stderr_file)? {
             super::linux_spawn::NoForkOutcome::Spawned { pid, stdin_write } => Ok(Some((
                 ChildGuard::new(SpawnedChild::from_pid(pid)),
                 Some(ChildStdinHandle::File(stdin_write)),
@@ -556,7 +553,9 @@ impl<'a> ShimSpawner<'a> {
         mut stdin: impl std::io::Write,
         config_json: &str,
     ) -> BoxliteResult<()> {
-        if let Err(e) = stdin.write_all(config_json.as_bytes()) {
+        if let Err(e) =
+            boot_span!("vmm.write_config").in_scope(|| stdin.write_all(config_json.as_bytes()))
+        {
             drop(stdin);
             let diagnostic = self.diagnose_stdin_failure(guard, &e);
             return Err(self.log_and_wrap_stdin_error(diagnostic, &e));
@@ -570,9 +569,7 @@ impl<'a> ShimSpawner<'a> {
         mut stdin: impl std::io::Write,
         config_json: &str,
     ) -> BoxliteResult<()> {
-        if let Err(e) =
-            boot_span!("vmm.write_config").in_scope(|| stdin.write_all(config_json.as_bytes()))
-        {
+        if let Err(e) = stdin.write_all(config_json.as_bytes()) {
             drop(stdin);
             let status = guard
                 .try_wait_briefly_async(STDIN_FAILURE_WAIT_TIMEOUT)
@@ -671,17 +668,15 @@ impl<'a> ShimSpawner<'a> {
         cmd.stdout(Stdio::null());
         cmd.stderr(Stdio::from(stderr_file));
 
-        let mut child = boot_span!("vmm.spawn_command")
-            .in_scope(|| cmd.spawn())
-            .map_err(|e| {
-                let err_msg = format!(
-                    "Failed to spawn VM subprocess at {}: {}",
-                    self.binary_path.display(),
-                    e
-                );
-                tracing::error!("{}", err_msg);
-                BoxliteError::Engine(err_msg)
-            })?;
+        let mut child = cmd.spawn().map_err(|e| {
+            let err_msg = format!(
+                "Failed to spawn VM subprocess at {}: {}",
+                self.binary_path.display(),
+                e
+            );
+            tracing::error!("{}", err_msg);
+            BoxliteError::Engine(err_msg)
+        })?;
 
         let stdin = child.stdin.take().map(ChildStdinHandle::Std);
         Ok((ChildGuard::new(SpawnedChild::Std(child)), stdin))

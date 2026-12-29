@@ -233,7 +233,7 @@ async fn diagnostic_inside_native_span_has_correlated_ids() {
         .with(exporter.logs.clone().with_filter(runner))
         .with(traces.layer());
     let ids = tracing::subscriber::with_default(subscriber, || {
-        let span = tracing::info_span!(target:"cp.operation","runner.start");
+        let span = tracing::info_span!(target:"cp.operation","runner.boot_box");
         let ids = span.context().span().span_context().clone();
         span.in_scope(|| tracing::warn!(error = "private-detail", "runner maintenance failed"));
         ids

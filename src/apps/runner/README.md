@@ -38,23 +38,28 @@ guarantee that every record reached the storage backend.
 `runner.journal.lookup` includes the wait for the shared SQLite batch. Each
 item sees that wait under its own `runner.admission`. `runner.journal.accept`
 and `runner.journal.complete` include queue time through transaction completion.
-`runner.wait_start` measures contention for a startup slot. `runner.create`
-covers inventory lookup, lock allocation and persistence.
+`runner.wait_boot_slot` measures contention for a startup slot. On Create,
+`inventory.get_or_create` looks up a Box by name and, for a new Box, allocates
+locks and persists its `Configured` state. VM launch happens later.
 
-Under `runner.start`, follow the slowest of `box.boot_assets`,
+Create and Start share `runner.boot_box`. Follow the slowest of `box.boot_assets`,
 `box.container_rootfs` and `box.guest_rootfs`. They run concurrently.
 Registry requests, layer verification and extraction, ext4 preparation
 and QCOW2 creation have separate spans. Only the worker that builds a
 shared disk records the build; other callers can see `container_disk.wait_build`.
 
-`vmm.start` measures host launch through shim identity verification, including
-staging, jail setup, the spawn journal, process creation and the configuration
-pipe. The shim runs in another process. `guest.wait_ready` measures the
+`box.vmm_spawn` covers configuration, network and volume setup, binding
+the ready socket and launching the shim. Within it, `vmm.launch_shim`
+measures host launch through shim identity verification, including staging,
+jail setup, the spawn journal, process creation and the configuration pipe.
+The shim runs in another process. `guest.wait_ready` measures the
 remaining wait for its guest's ready signal. `guest.connect` and
 `guest.bootstrap` then show channel setup and initialization. Port publication
-runs alongside guest initialization. Follow `box.persist_running` and
-`runner.observe` to the terminal journal write, or `runner.cleanup` for
-a failed start. Boot spans use fixed names and omit arguments and error text.
+runs alongside guest initialization. After `box.persist_running`, the local
+Runtime reads Box state under a read lock and checks the active shim against
+its PID file (`runner.read_box_state`). `runner.journal.complete` saves the
+result. For a failed Create, look for `runner.cleanup`. Boot spans use fixed
+names and omit arguments and error text.
 
 Run the self-contained tests from the repository root:
 

@@ -102,9 +102,18 @@ the [request audit](AUDIT.md). For sampled requests, filter `cp-api` and
 version 00 `traceparent` supplies the trace ID and sampling bit. A missing,
 malformed or repeated header starts a fresh trace with 1% sampling.
 
-`api.create` covers HTTP admission through response preparation. Each
-dispatch carries this span as the direct parent of [Runner admission and
-execution](../runner/README.md#reading-a-create-trace).
+`api.create` covers HTTP admission through response preparation. Compare
+its three sequential stages on a successful dispatch:
+
+| Span | Time included |
+| --- | --- |
+| `api.schedule` | Select a Runner, check quota, wait for capacity and save the reservation |
+| `api.runner_rpc` | Submit through the shared session and poll for the result, including [Runner admission and execution](../runner/README.md#reading-a-create-trace) |
+| `api.commit_result` | Reconcile capacity, commit the creation in PostgreSQL and save the reply in Redis |
+
+The remaining time includes authentication and HTTP body processing.
+Runner spans are children of `api.runner_rpc`; adding them to the RPC
+duration would count that time twice. Replays can skip dispatch entirely.
 
 For a short local session without ClickHouse, start the loopback receiver
 from the repository root with a new file name:
@@ -123,8 +132,14 @@ id=$(openssl rand -hex 16)
 printf 'traceparent: 00-%s-%s-01\n' "$id" "$(openssl rand -hex 8)"
 ```
 
-After the exporters flush, inspect the timings with
-`jq -s --arg id "$id" 'map(select(.traceId == $id)) | sort_by(.startTimeUnixNano)' target/create.jsonl`.
+After the exporters flush, list the API timings in milliseconds:
+
+```sh
+jq -sr --arg id "$id" 'map(select(.traceId == $id and .service == "cp-api"))
+  | sort_by(.startTimeUnixNano)[] | [.name, .durationMs] | @tsv' target/create.jsonl
+```
+
+If the RPC dominates, repeat with `cp-runner` to inspect startup.
 Stop the receiver with Ctrl-C. The file has no rotation.
 
 ### Synchronous execution

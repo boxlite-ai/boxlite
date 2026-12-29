@@ -185,9 +185,9 @@ async fn native_batch_and_restart_keep_independent_trace_parents() {
         });
         assert_eq!(execution["parentSpanId"], parent);
         for phase in [
-            "runner.wait_start",
-            "runner.create",
-            "runner.start",
+            "runner.wait_boot_slot",
+            "inventory.get_or_create",
+            "runner.boot_box",
             "runner.journal.complete",
         ] {
             assert_eq!(find(phase)["parentSpanId"], execution["spanId"]);
@@ -195,13 +195,11 @@ async fn native_batch_and_restart_keep_independent_trace_parents() {
         if n == 5 {
             assert_eq!(find("runner.cleanup")["parentSpanId"], execution["spanId"]);
             assert_eq!(
-                find("runner.remove")["parentSpanId"],
+                find("runner.remove_box")["parentSpanId"],
                 find("runner.cleanup")["spanId"]
             );
-            assert!(!group.iter().any(|s| s["name"] == "runner.observe"));
-        } else {
-            assert_eq!(find("runner.observe")["parentSpanId"], execution["spanId"]);
         }
+        assert!(!group.iter().any(|s| s["name"] == "runner.read_box_state"));
     }
 }
 

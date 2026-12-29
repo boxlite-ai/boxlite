@@ -271,6 +271,22 @@ impl Span {
         &self.point.as_ref().expect("active span").trace.id
     }
 
+    pub fn child(&self, name: &'static str) -> Option<Self> {
+        let parent = self.point.as_ref()?;
+        let telemetry = self.telemetry.as_ref()?;
+        parent.trace.sampled.then(|| {
+            Self::new(
+                Some(telemetry),
+                Signal::Span(name),
+                Trace {
+                    id: parent.trace.id.clone(),
+                    parent: Some(parent.id.clone()),
+                    sampled: true,
+                },
+            )
+        })
+    }
+
     fn new(telemetry: Option<&Telemetry>, signal: Signal, trace: Trace) -> Self {
         let start = SystemTime::now()
             .duration_since(UNIX_EPOCH)

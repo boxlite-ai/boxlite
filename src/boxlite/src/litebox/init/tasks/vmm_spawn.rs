@@ -156,12 +156,6 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
 }
 
 /// Build VMM config from prepared rootfs outputs.
-#[tracing::instrument(
-    target = "boxlite.boot",
-    level = "debug",
-    name = "vmm.configure",
-    skip_all
-)]
 async fn build_config(
     box_id: &BoxID,
     inputs: &VmmSpawnInputs,
@@ -197,7 +191,7 @@ async fn build_config(
 
     // Prepare container directories (image/, rw/, rootfs/)
     let container_layout = layout.shared_layout().container(container_id.as_str());
-    boot_span!("volume.prepare_directories").in_scope(|| container_layout.prepare())?;
+    boot_span!("volume.prepare_dirs").in_scope(|| container_layout.prepare())?;
 
     // Create GuestVolumeManager and configure volumes
     let mut volume_mgr = GuestVolumeManager::new();
@@ -326,7 +320,7 @@ async fn build_config(
     // threaded on to LiveState (via the init ctx) for runtime control.
     warn_unpublished_exposed_ports(container_image_config, options);
     warn_cpus_beyond_guest_kernel(options);
-    let network_backend = boot_span!("vmm.network")
+    let network_backend = boot_span!("vmm.setup_network")
         .in_scope(|| build_network_backend(options, layout, runtime, outbound_policy.as_ref()))?;
     let network_backend_spec = network_backend.as_ref().map(|backend| backend.spec());
 
@@ -584,7 +578,7 @@ async fn spawn_vm(
     }
 
     let mut controller = ShimController::new(
-        boot_span!("vmm.find_shim").in_scope(|| find_binary("boxlite-shim"))?,
+        find_binary("boxlite-shim")?,
         inputs.engine_kind,
         box_id.clone(),
         inputs.options.clone(),

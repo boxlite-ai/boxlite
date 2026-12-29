@@ -34,7 +34,7 @@ impl PipelineTask<InitCtx> for FilesystemTask {
             .box_layout(box_id.as_str(), isolate_mounts)
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
-        boot_span!("box.prepare_directories")
+        boot_span!("box.prepare_dirs")
             .in_scope(|| layout.prepare())
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 

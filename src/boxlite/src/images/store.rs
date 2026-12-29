@@ -1273,7 +1273,7 @@ impl ImageStore {
     ) -> Result<ImageManifest, RegistryPullError> {
         let client = self
             .client_for(reference)
-            .instrument(boot_span!("registry.client"))
+            .instrument(boot_span!("registry.get_client"))
             .await?;
         let auth = registry_auth_for(reference.registry(), &self.image_registries);
 
@@ -1290,7 +1290,7 @@ impl ImageStore {
         // Step 1: Pull manifest (no lock needed)
         let (manifest, manifest_digest_str) = client
             .pull_manifest(reference, &auth)
-            .instrument(boot_span!("registry.manifest"))
+            .instrument(boot_span!("registry.get_manifest"))
             .await
             .map_err(|e| RegistryPullError::from_registry("manifest", e))?;
 
@@ -1310,12 +1310,12 @@ impl ImageStore {
         // Step 4: Download layers (no lock during download, atomic file writes)
         let verified_evict_gen = self
             .download_layers(&client, reference, &image_manifest.layers)
-            .instrument(boot_span!("image.layers"))
+            .instrument(boot_span!("image.download_layers"))
             .await?;
 
         // Step 5: Download config (no lock during download)
         self.download_config(&client, reference, &image_manifest.config_digest)
-            .instrument(boot_span!("image.config"))
+            .instrument(boot_span!("image.download_config"))
             .await?;
 
         // Step 5b: Verify and parse once, for both DiffID verification and startup.
@@ -1334,7 +1334,7 @@ impl ImageStore {
         // Step 6: Index it under the ref it was pulled by and the digest it resolved to
         if let Some(config) = self
             .record_in_index(reference, &image_manifest, verified_evict_gen)
-            .instrument(boot_span!("image.index"))
+            .instrument(boot_span!("image.update_index"))
             .await?
         {
             image_manifest.verified_config = Some(config);
@@ -1620,7 +1620,7 @@ impl ImageStore {
                 &platform_reference,
                 &registry_auth_for(reference.registry(), &self.image_registries),
             )
-            .instrument(boot_span!("registry.platform_manifest"))
+            .instrument(boot_span!("registry.get_platform_manifest"))
             .await
             .map_err(|e| RegistryPullError::from_registry("platform manifest", e))?;
 
@@ -1816,7 +1816,7 @@ impl ImageStore {
     #[tracing::instrument(
         target = "boxlite.boot",
         level = "debug",
-        name = "image.layer",
+        name = "image.download_layer",
         skip_all
     )]
     async fn download_layer(
@@ -1869,7 +1869,7 @@ impl ImageStore {
                     },
                     staged.file(),
                 )
-                .instrument(boot_span!("registry.layer"))
+                .instrument(boot_span!("registry.get_layer"))
                 .await
             {
                 Ok(_) => match staged
@@ -1950,7 +1950,7 @@ impl ImageStore {
                 },
                 staged.file(),
             )
-            .instrument(boot_span!("registry.config"))
+            .instrument(boot_span!("registry.get_config"))
             .await
         {
             staged

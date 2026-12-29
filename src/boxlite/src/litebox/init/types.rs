@@ -105,7 +105,6 @@ pub fn resolve_user_volumes(
     let mut resolved = Vec::with_capacity(volumes.len() + mounts.len());
 
     for (i, vol) in volumes.iter().enumerate() {
-        let _source = boot_span!("volume.inspect_source").entered();
         if let Some(selector) = &vol.managed_volume
             && !vol.has_cloud_compat_marker()
         {
@@ -174,14 +173,12 @@ pub fn resolve_user_volumes(
             };
             (host_path.clone(), kind, !vol.read_only, metadata)
         } else {
-            let resolved_path = boot_span!("volume.canonicalize")
-                .in_scope(|| host_path.canonicalize())
-                .map_err(|e| {
-                    BoxliteError::Config(format!(
-                        "Failed to resolve volume path '{}': {}",
-                        vol.host_path, e
-                    ))
-                })?;
+            let resolved_path = host_path.canonicalize().map_err(|e| {
+                BoxliteError::Config(format!(
+                    "Failed to resolve volume path '{}': {}",
+                    vol.host_path, e
+                ))
+            })?;
 
             // A directory is shared as-is; a single file keeps its own path here and
             // is staged into a dedicated share dir later (see vmm_spawn), so virtio-fs
@@ -199,15 +196,13 @@ pub fn resolve_user_volumes(
                     )));
                 }
             };
-            let owner_metadata = boot_span!("volume.owner")
-                .in_scope(|| std::fs::metadata(&source_path))
-                .map_err(|e| {
-                    BoxliteError::Config(format!(
-                        "Failed to stat volume path '{}': {}",
-                        source_path.display(),
-                        e
-                    ))
-                })?;
+            let owner_metadata = std::fs::metadata(&source_path).map_err(|e| {
+                BoxliteError::Config(format!(
+                    "Failed to stat volume path '{}': {}",
+                    source_path.display(),
+                    e
+                ))
+            })?;
             (source_path, kind, false, owner_metadata)
         };
 
@@ -242,7 +237,6 @@ pub fn resolve_user_volumes(
     }
 
     for (i, mount) in mounts.iter().enumerate() {
-        let _source = boot_span!("volume.inspect_mount").entered();
         let source = mount.source.as_deref().ok_or_else(|| {
             BoxliteError::InvalidArgument(format!("mount to {:?} has no source", mount.target))
         })?;

@@ -248,7 +248,7 @@ impl ImageDiskManager {
         digest: &str,
     ) -> BoxliteResult<Arc<ImageDiskInfo>> {
         // All work happens in a temp directory (staged)
-        let temp = boot_span!("container_disk.stage")
+        let temp = boot_span!("container_disk.temp_dir")
             .in_scope(|| tempfile::tempdir_in(&self.temp_dir))
             .map_err(|e| {
                 BoxliteError::Storage(format!(
@@ -262,7 +262,7 @@ impl ImageDiskManager {
         let merged_path = temp.path().join("merged");
         let prepared = RootfsBuilder::new()
             .prepare(merged_path, image)
-            .instrument(boot_span!("image.merge"))
+            .instrument(boot_span!("image.merge_layers"))
             .await?;
 
         // Create ext4 from merged directory (blocking I/O)

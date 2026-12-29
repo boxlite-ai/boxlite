@@ -60,7 +60,7 @@ impl BoxImpl {
         let guard = OwnedLockGuard::new_async(locker)
             .instrument(boot_span!("box.wait_lock"))
             .await;
-        boot_span!("box.refresh").in_scope(|| self.refresh_state())?;
+        boot_span!("box.refresh_state").in_scope(|| self.refresh_state())?;
         Ok(guard)
     }
 

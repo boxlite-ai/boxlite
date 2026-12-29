@@ -49,6 +49,17 @@ pub(crate) struct State<B> {
     pub upgrades: Arc<Semaphore>,
 }
 
+tokio::task_local! {
+    static CREATE: Option<Span>;
+}
+
+pub(crate) fn create_stage(name: &'static str) -> Option<Span> {
+    CREATE
+        .try_with(|root| root.as_ref()?.child(name))
+        .ok()
+        .flatten()
+}
+
 // Set the parent before admission so rejected requests also have a trace ID.
 // The existing Create dispatch path carries this header to the Runner.
 fn create_span<T>(request: &mut Request<T>, telemetry: Option<&Telemetry>) -> Option<Span> {
@@ -93,17 +104,20 @@ pub(crate) async fn serve<B: Backend>(
                     && matches!(request.uri().path(), "/healthz" | "/readyz");
                 let mut audit = RequestAudit::new();
                 let native = state.backend.native();
-                let span = native.and_then(|_| create_span(&mut request, state.telemetry.as_ref()));
+                let mut span =
+                    native.and_then(|_| create_span(&mut request, state.telemetry.as_ref()));
                 let target = native.and_then(|_| exec::target(&request));
                 let mut output = if let (Some(boxes), Some(target)) = (native, target) {
                     exec::serve(boxes, &state, request, target, &mut audit).await
                 } else if let Ok(_permit) = state.slots.clone().try_acquire_owned() {
-                    match timeout(
+                    let work = timeout(
                         state.limits.timeout,
                         dispatch(state.clone(), request, &mut audit),
-                    )
-                    .await
-                    {
+                    );
+                    let mut scoped = std::pin::pin!(CREATE.scope(span, work));
+                    let response = scoped.as_mut().await;
+                    span = scoped.take_value().flatten();
+                    match response {
                         Ok(Ok(response)) => response,
                         Ok(Err(err)) => error(err),
                         Err(_) => error(ApiError::new(504, "deadline_exceeded")),
