@@ -24,10 +24,12 @@ describe('generated JobsApi pagination', () => {
       const cursor = '00000000-0000-4000-8000-000000000099'
       await jobs.listJobs(2, 10, JobStatus.IN_PROGRESS, 20, options)
       await jobs.listJobs(2, 10, JobStatus.IN_PROGRESS, 20, cursor, options)
+      await jobs.listJobs(2, 10, JobStatus.IN_PROGRESS, 20, cursor, 'box-resize', options)
       const page = { page: '2', limit: '10', status: 'IN_PROGRESS', offset: '20' }
       expect(requests).toEqual([
         ['GET', '/jobs', page, 'options'],
         ['GET', '/jobs', { ...page, afterId: cursor }, 'options'],
+        ['GET', '/jobs', { ...page, afterId: cursor, capabilities: 'box-resize' }, 'options'],
       ])
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()))

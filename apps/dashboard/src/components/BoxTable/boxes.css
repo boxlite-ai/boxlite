@@ -523,6 +523,10 @@
 .box-workspace:has(.box-split.flex-col) {
   overflow-y: auto;
 }
+/* A modal leaves the inspector's live counter exposed, but locks the list behind it. */
+.box-workspace:has(> .box-toolbar[data-aria-hidden]) {
+  overflow-y: hidden;
+}
 .box-workspace > .resource-content:has(.box-split.flex-col),
 .box-split.flex-col,
 .box-split.flex-col .box-collection {

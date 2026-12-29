@@ -6,6 +6,7 @@
 import { Button } from '@/components/ui/button'
 import { StatCard } from '@/components/ascii'
 import { AppCards } from '@/components/apps/AppCards'
+import { useMenuReturnFocus } from '@/components/apps/confirm'
 import { CreateAppDialog } from '@/components/apps/CreateAppDialog'
 import { RecentlyDeleted } from '@/components/apps/RecentlyDeleted'
 import { OrganizationScope } from '@/components/apps/OrganizationScope'
@@ -61,6 +62,7 @@ const Apps: React.FC = () => {
       ? `${selectedOrganization.name} is suspended: ${selectedOrganization.suspensionReason}`
       : null
   const [toDelete, setToDelete] = useState<AppSummary | null>(null)
+  const menuFocus = useMenuReturnFocus()
 
   const visible = useMemo(() => {
     const needle = filter.trim().toLowerCase()
@@ -126,7 +128,14 @@ const Apps: React.FC = () => {
         <AppCards
           apps={visible}
           onRowClick={(app) => navigate(generatePath(RoutePath.APP_DETAILS, { appId: app.id }))}
-          onDelete={canDelete ? setToDelete : undefined}
+          onDelete={
+            canDelete
+              ? (app) => {
+                  menuFocus.remember()
+                  setToDelete(app)
+                }
+              : undefined
+          }
           onCreate={cannotCreate ? undefined : () => setCreateOpen(true)}
           cannotCreate={cannotCreate}
         />
@@ -144,7 +153,7 @@ const Apps: React.FC = () => {
       />
 
       <AlertDialog open={!!toDelete} onOpenChange={(open) => !open && setToDelete(null)}>
-        <AlertDialogContent className="font-sans">
+        <AlertDialogContent className="font-sans" onCloseAutoFocus={menuFocus.restore}>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete {toDelete?.name}?</AlertDialogTitle>
             <AlertDialogDescription asChild className="text-body">
@@ -154,7 +163,7 @@ const Apps: React.FC = () => {
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              variant="destructive"
               onClick={async () => {
                 const target = toDelete
                 setToDelete(null)

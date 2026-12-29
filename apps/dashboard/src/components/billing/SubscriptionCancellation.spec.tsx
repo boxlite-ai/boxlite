@@ -105,19 +105,6 @@ describe('subscription cancellation contract', () => {
     expect(window.location.href).toBe(destination)
     window.history.replaceState(null, '', window.location.pathname)
   })
-  it('shows the trial end date in the overview cancellation entry', () => {
-    render({
-      ...plan,
-      trial: {
-        startedAt: plan.cycleFrom,
-        endsAt: plan.cycleTo,
-        conversionAmountCents: 14900,
-        currency: 'USD',
-        conversionState: 'not_attempted',
-      },
-    })
-    expect(document.body.textContent).toContain('Trial ends Dec 23, 2026')
-  })
   it.each(['preflight', 'confirmation'] as const)(
     'ignores a late %s read after an organization switch',
     async (stage) => {

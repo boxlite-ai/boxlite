@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import { keepPreviousData, QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { getByRole } from '@testing-library/dom'
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
@@ -25,6 +26,7 @@ const api = vi.hoisted(() => ({
 }))
 const viewer = vi.hoisted(() => ({ id: 'alpha', role: 'owner', status: 'ready' }))
 vi.mock('@/hooks/useApi', () => ({ useApi: () => ({ billingApi: api }) }))
+vi.mock('@/hooks/use-mobile', () => ({ useIsMobile: () => true }))
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ billingApiUrl: '/billing' }) }))
 vi.mock('@/hooks/useSelectedOrganization', () => ({
   useSelectedOrganization: () => ({
@@ -75,7 +77,7 @@ describe('Billing funding', () => {
     viewer.role = 'owner'
     viewer.status = 'ready'
     vi.resetAllMocks()
-    api.getOrganizationWallet.mockResolvedValue({ ongoingBalanceCents: 1000, balanceCents: 1000 })
+    api.getOrganizationWallet.mockResolvedValue({ ongoingBalanceCents: 1000, balanceCents: 1000, creditDetails: [] })
     api.getOrganizationBillingPortalUrl.mockResolvedValue(null)
     api.listInvoices.mockResolvedValue({ items: [] })
     api.listWalletTransactions.mockResolvedValue({ items: [] })
@@ -113,17 +115,11 @@ describe('Billing funding', () => {
     if (state === 'loading') expect(document.body.textContent).toContain('Loading billing')
   })
 
-  it('shows the owner’s settlement window and opens Wallet from the summary', async () => {
+  it('opens Wallet from Overview without displaying or requesting settled costs', async () => {
     await render(<Billing />)
     await waitForText('Pay as you go')
-    await waitForText('$7.00')
-    expect(document.body.textContent).toContain('Last 30 days')
-    expect(api.getUsageFundingSeries).toHaveBeenCalledExactlyOnceWith(
-      'alpha',
-      'day',
-      expect.any(Date),
-      expect.any(Date),
-    )
+    expect(document.body.textContent).not.toContain('Settled cost')
+    expect(api.getUsageFundingSeries).not.toHaveBeenCalled()
     await act(async () => control(button('View wallet')).click())
     await waitForText('Add funds')
   })
@@ -198,19 +194,62 @@ describe('Billing funding', () => {
     expect(button('$25')?.getAttribute('aria-pressed')).toBe('true')
   })
 
-  it('does not ask for an immediate top-up while free credits remain', async () => {
-    api.getOrganizationWallet.mockResolvedValue({
-      ongoingBalanceCents: 0,
-      balanceCents: 0,
-      creditGrantedCents: 10000,
-      creditRemainingCents: 6000,
-    })
+  it('keeps subscription dates and actions with the plan as renewal changes', async () => {
+    const plan = {
+      planId: 'pro',
+      planName: 'Pro',
+      status: 'active',
+      cycleTo: new Date(2027, 0, 12),
+      quotaRemainingCents: 0,
+    }
+    api.getOrganizationPlan.mockResolvedValue(plan)
     await render(<Billing />)
-    await waitForText('Free credits left')
-    expect(document.body.textContent).not.toContain('Wallet empty')
+    await waitForText('Renews Jan 12, 2027')
+    const actions = () => control(button('View plans')?.parentElement)
+    expect(actions().contains(control(button('Cancel subscription')))).toBe(true)
+    await act(async () => {
+      client.setQueryData(queryKeys.organization.plan(viewer.id), { ...plan, cancelAtPeriodEnd: true })
+    })
+    await waitForText('Your subscription ends Jan 12, 2027')
+    expect(actions().contains(control(button('Keep Pro')))).toBe(true)
+    expect(button('Cancel subscription')).toBeUndefined()
+    expect(document.body.textContent).not.toContain('Renews')
+    await act(async () => control(button('View plans')).click())
+    await waitForText('No plans are available right now.')
   })
 
-  it('keeps used and remaining credits distinct when moving from Overview to Wallet', async () => {
+  it('shows compact grant details on mobile without requiring a subscription', async () => {
+    api.getOrganizationWallet.mockResolvedValue({
+      ongoingBalanceCents: 5900,
+      balanceCents: 6000,
+      creditDetails: [
+        {
+          type: 'granted',
+          includeCreditCents: 10000,
+          remainingCreditCents: 6000,
+          consumedCreditCents: 4000,
+          grantedAt: new Date(2026, 11, 1).getTime() / 1000,
+          expiresAt: new Date(2026, 11, 31).getTime() / 1000,
+        },
+      ],
+    })
+    await render(<Billing />)
+    await waitForText('Granted Credits$60.00')
+    const table = getByRole<HTMLTableElement>(document.body, 'table', { name: 'Credit detail' })
+    expect(table.rows[0].cells[1].textContent).toBe('Credits')
+    expect([...table.rows[1].cells].map((cell) => cell.textContent)).toEqual([
+      '1',
+      '$100.00',
+      'Granted',
+      '40%',
+      '2026-12-01',
+      '2026-12-31',
+    ])
+    expect(document.body.textContent).not.toContain('Wallet empty')
+    expect(document.body.textContent).toContain('Credits used$40.00 / $100.00')
+  })
+
+  it('keeps used and remaining promotional credits distinct in Wallet', async () => {
     api.getOrganizationWallet.mockResolvedValue({
       ongoingBalanceCents: 0,
       balanceCents: 0,
@@ -218,8 +257,8 @@ describe('Billing funding', () => {
       creditRemainingCents: 6000,
     })
     await render(<Billing />)
-    await waitForText('Free credits left')
-    expect(document.body.textContent).toContain('Credits used$40.00 / $100.00')
+    await waitForText('View wallet')
+    expect(document.body.textContent).not.toContain('Wallet empty')
     await act(async () =>
       control(document.querySelector<HTMLButtonElement>('[data-console-action="view_billing_wallet"]')).focus(),
     )
@@ -256,6 +295,13 @@ describe('Billing funding', () => {
   it.each(['day', 'hour'])('isolates %s totals during a switch and late resolution', async (period) => {
     await render(<CostOverTime />)
     await waitForText('$7.00')
+    expect(document.body.textContent).toContain('Last 30 days')
+    expect(api.getUsageFundingSeries).toHaveBeenCalledExactlyOnceWith(
+      'alpha',
+      'day',
+      expect.any(Date),
+      expect.any(Date),
+    )
     if (period === 'hour') {
       await act(async () => control(button('List')).click())
       await waitForText('$1.720')

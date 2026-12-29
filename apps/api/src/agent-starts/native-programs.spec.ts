@@ -37,8 +37,10 @@ if [ "\${1:-}" = exec ]; then
   printf '%s\\0' "$(cat "$3")"
 fi
 if [ ! -f "$HOME/quit" ]; then
-  mkdir -p "$HOME/.claude/projects/-workspace"
-  : > "$HOME/.claude/projects/-workspace/conversation.jsonl"
+  for name in .claude/projects/-workspace/conversation .local/share/muse/sessions/2026/12/28/id/session; do
+    mkdir -p "$HOME/\${name%/*}"
+    : > "$HOME/$name.jsonl"
+  done
 fi
 `,
       { mode: 0o755 },
@@ -119,13 +121,16 @@ fi
     expect(existsSync(join(home, 'injected'))).toBe(false)
   })
 
-  it('gives Claude the task again when the user left before it was saved', async () => {
-    save(await prepareNative({ agent: 'claude', cwd: '/workspace', task: 'Fix it' }, jest.fn()))
+  it.each([
+    ['claude', ['--continue']],
+    ['muse', ['resume', '--last']],
+  ] as const)('gives %s the task again when the user left before it was saved', async (agent, resume) => {
+    save(await prepareNative({ agent, cwd: '/workspace', task: 'Fix it' }, jest.fn()))
     writeFileSync(join(home, 'quit'), '')
     expect(run()).toEqual(['--', 'Fix it'])
     rmSync(join(home, 'quit'))
     expect(run()).toEqual(['--', 'Fix it'])
-    expect(run()).toEqual(['--continue'])
+    expect(run()).toEqual(resume)
   })
 
   it.each([
@@ -175,7 +180,7 @@ fi
     async (agent) => {
       save(await prepareNative({ agent, cwd: '/workspace', task: 'login' }, jest.fn()))
       const login = agent === 'gemini' ? ['login', '--no-browser'] : []
-      expect(run()).toEqual([...login, agent === 'gemini' ? '--prompt-interactive' : '--', 'login'])
+      expect(run()).toEqual([...login, agent === 'gemini' ? '--prompt-interactive' : '--', ' login'])
       expect(run()).toEqual([...login, ...(agent === 'muse' ? ['resume', '--last'] : ['--continue'])])
     },
   )

@@ -5,6 +5,7 @@
  */
 
 import { Injectable, Logger, Optional } from '@nestjs/common'
+import { EventEmitter2 } from '@nestjs/event-emitter'
 import { PlatformReason } from '../../common/context/platform-reason.enum'
 import { EntityManager, In } from 'typeorm'
 import { hasExtendedOutbound } from '../utils/extended-outbound'
@@ -33,6 +34,10 @@ import { pullFailureOf } from '../../image/utils/pull-failure.util'
 import { boxImageIsOrgOwned } from '../utils/image-ownership.util'
 import { CheckpointJobReceiver, isCheckpointJobType } from './checkpoint-job-receiver.service'
 import { WithInstrumentation } from '../../common/decorators/otel.decorator'
+import { BoxEvents } from '../constants/box-events.constants'
+import { BoxResourcesUpdatedEvent } from '../events/box-resources-updated.event'
+import { BoxVolume } from '../dto/box.dto'
+import { resizeResult, resourceChanges } from '../utils/runner-box-operations'
 
 /**
  * Service for handling entity state updates based on job completion (v2 runners only).
@@ -51,6 +56,7 @@ export class JobStateHandlerService {
     @Optional() private readonly imageResolver?: ImageResolverService,
     @Optional() private readonly creationCompensation?: BoxCreationCompensationService,
     @Optional() private readonly curatedImagePins?: CuratedImagePinService,
+    @Optional() private readonly eventEmitter?: EventEmitter2,
   ) {}
 
   private async startupFailure(
@@ -567,5 +573,62 @@ export class JobStateHandlerService {
       this.logger.error(`Error handling DESTROY_BOX job completion for box ${boxId}:`, error)
       return false
     }
+  }
+
+  // The job row is locked by the caller. Only the first terminal transition owns
+  // pending, and the caller publishes the resource change after commit.
+  async settleBoxOperation(manager: EntityManager, job: Job): Promise<(() => void) | undefined> {
+    const box = await manager.findOne(Box, {
+      where: { id: job.resourceId, runnerId: job.runnerId, pending: true },
+      lock: { mode: 'pessimistic_write' },
+      loadEagerRelations: false,
+    })
+    if (!box) return
+
+    if (job.type === JobType.RESIZE_BOX) {
+      // A failed resize may already have applied memory or CPU changes.
+      const metadata = job.getResultMetadata()
+      const result = resizeResult(metadata)
+      const changes: Partial<Pick<Box, 'cpu' | 'memoryMib' | 'mem' | 'disk'>> = result
+        ? resourceChanges(box, { cpu: result.cpus, memoryMib: result.memory_mib, disk: result.disk_size_gb })
+        : {}
+      await manager.update(Box, box.id, { ...changes, pending: false })
+      if (Object.keys(changes).length === 0) return
+
+      Object.assign(box, changes, { pending: false })
+      const effective = metadata?.effective_at
+      const event = new BoxResourcesUpdatedEvent(box, typeof effective === 'string' ? new Date(effective) : undefined)
+      return () => {
+        try {
+          this.eventEmitter?.emit(BoxEvents.RESOURCES_UPDATED, event)
+        } catch (error) {
+          // A listener failure cannot roll back the commit or strand the batch's waiters.
+          this.logger.error(`Error publishing resource changes for box ${box.id}:`, error)
+        }
+      }
+    }
+
+    const volumes = job.status === JobStatus.COMPLETED ? this.updatedVolumes(box, job) : undefined
+    await manager.update(Box, box.id, { pending: false, ...(volumes && { volumes }) })
+  }
+
+  private updatedVolumes(box: Box, job: Job): BoxVolume[] | undefined {
+    const payload = job.getPayload<BoxVolume>()
+    if (!payload?.mountPath) return
+    const remaining = (box.volumes ?? []).filter((v) => v.mountPath !== payload.mountPath)
+    if (job.type === JobType.UNMOUNT_VOLUME) return remaining
+    if (!payload.volumeId) return
+
+    const entry: BoxVolume = {
+      volumeId: payload.volumeId,
+      mountPath: payload.mountPath,
+      ...(payload.subpath ? { subpath: payload.subpath } : {}),
+      ...(payload.readOnly !== undefined ? { readOnly: payload.readOnly } : {}),
+      ...(payload.filestore?.instance
+        ? { filestore: { instance: payload.filestore.instance } as BoxVolume['filestore'] }
+        : {}),
+    }
+    remaining.push(entry)
+    return remaining
   }
 }

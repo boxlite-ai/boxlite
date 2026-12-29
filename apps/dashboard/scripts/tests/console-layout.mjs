@@ -1,5 +1,6 @@
 /* Copyright 2026 BoxLite AI · SPDX-License-Identifier: AGPL-3.0 */
 import assert from 'node:assert/strict'
+import { checkDetails } from './console-details.mjs'
 
 // A document can fit while a row's commands are still an entire screen away.
 const lists = [
@@ -14,7 +15,7 @@ const lists = [
   ['boxes/mock-box-running/audit', 'tbody tr'],
   ['billing?tab=wallet', '[aria-label="Billing history"] .resource-list-row'],
   ['apps/demo-shop?tab=deployments', 'button[aria-label^="Deployment #"]'],
-  ['apps/demo-shop?tab=logs', 'button[aria-pressed]'],
+  ['apps/demo-shop?tab=logs', 'button:has-text("Storefront ready")'],
   ['apps/demo-shop?tab=variables', '.resource-list-row'],
 ]
 
@@ -110,6 +111,7 @@ export async function checkConsoleLayout(browser, fleetUrl) {
       await control.focus()
       if (unfocused.equals(await control.screenshot())) failures.push(route + ' clips the keyboard focus indicator')
     }
+    await checkDetails(page, fleetUrl, failures)
     assert.deepEqual(failures, [])
   } finally {
     await page.close()

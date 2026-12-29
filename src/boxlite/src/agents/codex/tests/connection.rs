@@ -117,7 +117,7 @@ impl BoxBackend for Guest {
             None,
         ))
     }
-    async fn start(&self) -> BoxliteResult<()> {
+    async fn start(&self, _: Option<crate::litebox::state::BootLimits>) -> BoxliteResult<()> {
         unreachable!()
     }
     async fn stop(&self) -> BoxliteResult<()> {

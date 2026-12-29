@@ -177,12 +177,11 @@ for (const model of ['DrainBoxDto', 'DrainStatusDto', 'UpdateDrainDto']) {
   }
 }
 
-// listJobs previously took Axios options in position five. Accept either those
-// options or the new cursor there, across all four generated call surfaces.
+// Keep Axios options valid in both previous positions, before and after the cursor.
 const jobsPath = `${srcDir}/api/jobs-api.ts`
 if (existsSync(jobsPath)) {
   const jobs = readFileSync(jobsPath, 'utf8')
-  const signature = 'offset?: number, afterId?: string, options'
+  const signature = 'offset?: number, afterId?: string, capabilities?: string, options'
   const entry = /(listJobs: async \([^\n]+\): Promise<RequestArgs> => \{\n)/g
   if (jobs.split(signature).length !== 5 || [...jobs.matchAll(entry)].length !== 1) {
     throw new Error(`Unexpected listJobs signatures in ${jobsPath}; check positional compatibility`)
@@ -190,14 +189,21 @@ if (existsSync(jobsPath)) {
   writeFileSync(
     jobsPath,
     jobs
-      .replaceAll(signature, 'offset?: number, afterId?: string | RawAxiosRequestConfig, options')
+      .replaceAll(
+        signature,
+        'offset?: number, afterId?: string | RawAxiosRequestConfig, capabilities?: string | RawAxiosRequestConfig, options',
+      )
       .replaceAll(
         '@param {string} [afterId]',
         '@param {string | RawAxiosRequestConfig} [afterId] Legacy Axios options, or:',
       )
       .replace(
         entry,
-        `$1            if (typeof afterId === 'object' && afterId !== null) {
+        `$1            if (typeof capabilities === 'object' && capabilities !== null) {
+                options = capabilities;
+                capabilities = undefined;
+            }
+            if (typeof afterId === 'object' && afterId !== null) {
                 options = afterId;
                 afterId = undefined;
             }

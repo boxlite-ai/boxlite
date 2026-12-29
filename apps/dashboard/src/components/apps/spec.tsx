@@ -92,7 +92,9 @@ export function SpecRow({ label, children, title }: { label: string; children: R
       title={title}
     >
       <span className="whitespace-nowrap text-muted-foreground">{label}</span>
-      <span className="min-w-0 max-w-[66%] truncate font-mono text-right text-foreground">{children}</span>
+      <span className="min-w-0 max-w-[66%] font-mono text-right text-foreground [overflow-wrap:anywhere]">
+        {children}
+      </span>
     </div>
   )
 }

@@ -872,16 +872,30 @@ refetch this list.
 
 ## Billing plans
 
-Billing names the selected organization above its four tabs. Overview puts the
-current plan, remaining quota and wallet balance together. If a plan includes
-$100 and usage consumes $25, the owner sees $75 remaining and a meter filled
-to 25%. **View wallet** opens funding controls. **View plans** opens the public
-comparison, which members can also use.
+Billing names the selected organization above its four tabs. Overview waits
+for the subscription and wallet before showing the owner's figures.
+The first row, **Subscribed Plan**, shows the renewal, trial end or scheduled
+change below the plan name. **View plans** opens the public comparison.
+Owners can cancel or keep a subscription beside that button.
 
-Overview waits for the subscription and wallet before identifying the funding
-source. An unlimited allowance reads **Unlimited**. With no subscription,
-owners see either a credit grant or pay-as-you-go usage. Overview and Wallet
-both show how much of a grant has been used and how much remains.
+The second row shows **Credit Balance** and a **View wallet** button for funding
+controls. The total uses `balanceCents` from `GET /organization/:id/wallet`.
+It includes active plan credit and reflects any debt. Unsettled usage affects
+the Wallet tab's available balance (`ongoingBalanceCents`) until settlement.
+
+The third row groups active `creditDetails` by source. **Plan Included Credits**,
+**Granted Credits** and **Purchased Credits** each show the remaining amount and
+how much of the original amount has been used. Two grants of $30 and $50 with
+$20 and $40 remaining show $60 left and $20 used out of $80. Exhausted and
+expired entries drop out of these figures. An unlimited plan reads **Unlimited**.
+
+**Credit detail** lists each active entry in wallet order. The two grants
+above appear on separate rows with their original amounts ($30 and $50) and
+usage (33.33% and 20%). Dates use the browser's local time. **Never** means
+the entry has no expiration date. Below 768 px, **Credits** labels the original
+amount, **Usage** shows only the percentage and dates use `2026-12-31` format.
+Scroll the table horizontally to see both dates. Tablets and larger screens
+show **Credits received**, a segmented usage bar and dates like **Dec 31, 2026**.
 
 See [subscription plans](docs/subscription-cards/README.md) for source facts,
 frontend presentation, catalogue-price checks and the local mock preview.
@@ -1541,7 +1555,7 @@ tab, or a URL with another `preview` value, to switch fixtures.
 
 ## Billing usage and cost
 
-Owners see **Settled cost** on Overview and Usage. Opening Overview requests
+Owners can open **Usage** to see **Settled cost**. Opening this tab requests
 the daily series for the last 30 days. Focus the chart and use the left and
 right arrow keys to inspect a day. **List** requests the last 24 hours and
 shows each hour's quota and wallet amounts. The total follows the selected
@@ -2034,7 +2048,7 @@ Other resource rows start at 48px. API keys, Volumes and Domains group names wit
 The Members table gives owners separate columns for invitation sender and expiry.
 
 Checkpoints, Images, registries, Volumes, CI, Audit, API Keys and Wallet history adapt to the width available beside the sidebar.
-Applet deployments, users and variables follow the same layout.
+Applet deployments, deployment steps, services, users and variables follow the same layout.
 
 Below 980px, each record groups its identity, labeled fields and actions. Fields use two columns from 560px and a single column below that.
 
@@ -2042,6 +2056,31 @@ Use `record-head` on a grid header or `record-table` on a native table with colu
 Place the identity first inside `record-row`. Label secondary cells with `data-field` and group commands in `record-actions`.
 
 Keep one copy of each control so keyboard focus survives resizing.
+
+In **CI → GitHub connections**, expand an account to see its installed repositories. Long names wrap beside the visibility label.
+On compact screens, let both the spanning row and its cell fill the list so **Install app for repos** and the paging controls stay visible.
+
+In **Applet → Logs**, select a message to see its details. Long tokens wrap on screen.
+**Copy** keeps the timestamp, source and original message, including whitespace.
+
+In **Applet → Deployments → Services**, press Enter or Space on a service name to show its process details.
+**Restart** is a separate action for users with write access.
+
+When a link opens an Applet section, keep its selected tab in view as the strip resizes.
+Leave space for the keyboard focus ring inside each scrollable tab.
+On narrow screens, Billing hides decorative tab icons so the labels and focus rings fit even with increased letter spacing.
+
+Use arrow keys to move through an open action menu and Escape to return to its trigger.
+While a modal menu or dialog hides the workspace, its background controls must also be unavailable to keyboard focus.
+Canceling an Applet deletion returns focus to the menu button.
+
+Applet menus and confirmations wrap long names and public URLs. On short screens the warning can scroll between the title
+and the actions, keeping **Cancel** in reach. To enable **Delete environment**, type the exact name shown in the heading.
+
+The SQL console wraps long identifiers in errors and preserves line breaks in the query editor.
+
+In local previews, the Applet view uses the requested `env` for the confirmation name.
+The preview shares sample data across environments.
 
 API Keys names the selected key in both the revoke button and the confirmation.
 Choose **Cancel** to return to the filtered inventory without revoking the key.

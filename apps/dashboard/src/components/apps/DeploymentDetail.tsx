@@ -53,7 +53,7 @@ function StepRow({ step }: { step: TimelineStep }) {
   return (
     <div
       className={cn(
-        `grid ${STEP_GRID} min-h-[40px] items-center border-b border-border/60 px-4 font-sans text-body`,
+        `record-row grid ${STEP_GRID} min-h-[40px] items-center border-b border-border/60 px-4 font-sans text-body`,
         running && 'bg-warning/[0.04]',
       )}
       data-testid={`step-${step.name}`}
@@ -66,14 +66,15 @@ function StepRow({ step }: { step: TimelineStep }) {
       ) : (
         <StatusBadge label={state.label} color={state.color} caps />
       )}
-      <span className="tabular-nums text-muted-foreground" title={step.startedAt ?? undefined}>
+      <span data-field="Started" className="tabular-nums text-muted-foreground" title={step.startedAt ?? undefined}>
         {step.startedAt ? new Date(step.startedAt).toLocaleTimeString('en-US', { hour12: false }) : '—'}
       </span>
-      <span className="tabular-nums text-muted-foreground">
+      <span data-field="Duration" className="tabular-nums text-muted-foreground">
         {running ? (elapsed ?? '…') : step.ms !== null ? formatDuration(step.ms) : '—'}
       </span>
       <span
-        className={cn('truncate', step.status === 'failed' ? 'text-destructive' : 'text-muted-foreground')}
+        data-field={step.detail ? 'Detail' : undefined}
+        className={cn('truncate', step.status === 'failed' ? 'text-destructive-foreground' : 'text-muted-foreground')}
         title={step.detail ?? undefined}
       >
         {step.detail ?? ''}
@@ -312,13 +313,15 @@ export function DeploymentDetail({
             Queued: it starts when the deployment before it finishes.
           </p>
         ) : (
-          <div className="overflow-x-auto">
-            <div className="min-w-[760px]">
-              <GridHeader grid={STEP_GRID} columns={['Step', 'Status', 'Started', 'Duration', 'Detail']} />
-              {detail.timeline.map((step) => (
-                <StepRow key={step.name} step={step} />
-              ))}
-            </div>
+          <div>
+            <GridHeader
+              className="record-head"
+              grid={STEP_GRID}
+              columns={['Step', 'Status', 'Started', 'Duration', 'Detail']}
+            />
+            {detail.timeline.map((step) => (
+              <StepRow key={step.name} step={step} />
+            ))}
           </div>
         )}
       </section>

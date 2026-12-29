@@ -489,7 +489,7 @@ function VersionRow({ image, version }: { image: ImageDetail; version: ImageVers
           <DialogTrigger asChild>
             <button
               type="button"
-              aria-label={`View version ${version.digest}`}
+              aria-label={`View version ${shortDigest(version.digest)}`}
               title={version.digest}
               className="min-w-0 truncate text-left font-mono text-meta text-foreground underline-offset-4 hover:underline"
             >

@@ -1,0 +1,42 @@
+/*
+ * Copyright 2026 BoxLite AI
+ * SPDX-License-Identifier: AGPL-3.0
+ */
+
+import { ApiProperty, ApiPropertyOptional, ApiSchema } from '@nestjs/swagger'
+import { IsInt, IsOptional, Max, Min } from 'class-validator'
+import { CpuAllocation } from '../../box/utils/cpu-allocation'
+
+@ApiSchema({ name: 'ResizeBoxRequest' })
+export class ResizeBoxDto {
+  @IsOptional()
+  @CpuAllocation()
+  @ApiPropertyOptional({ description: 'Target CPU cores (fractional allowed)', example: 4 })
+  cpus?: number
+
+  @IsOptional()
+  @IsInt()
+  @Min(128)
+  @Max(2147483647)
+  @ApiPropertyOptional({ type: 'integer', description: 'Target memory in MiB', example: 2048 })
+  memory_mib?: number
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(2147483647)
+  @ApiPropertyOptional({ type: 'integer', description: 'Target root disk size in GiB (grow only)', example: 20 })
+  disk_size_gb?: number
+}
+
+@ApiSchema({ name: 'BoxResourcesResponse' })
+export class BoxResourcesResponseDto {
+  @ApiProperty({ type: 'integer', description: 'Current root disk capacity in GiB', example: 20 })
+  disk_size_gb: number
+
+  @ApiPropertyOptional({ description: 'Current allocated CPU cores', example: 4 })
+  cpus?: number
+
+  @ApiPropertyOptional({ type: 'integer', description: 'Current allocated memory in MiB', example: 2048 })
+  memory_mib?: number
+}

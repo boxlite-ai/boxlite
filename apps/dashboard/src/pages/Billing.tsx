@@ -143,7 +143,7 @@ function Billing() {
               <TabsList
                 variant="underline"
                 aria-label="Billing views"
-                className="min-w-0 flex-1 gap-3 sm:gap-6 max-[380px]:[&_.tab-icon]:hidden"
+                className="min-w-0 flex-1 gap-3 sm:gap-6 max-[420px]:[&_.tab-icon]:hidden"
               >
                 <TabsTrigger data-console-action="view_billing_overview" value="overview">
                   <TabIcon name="overview" />

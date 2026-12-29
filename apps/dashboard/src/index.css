@@ -850,6 +850,7 @@ body {
 @container records (width < 980px) {
   .record-table,
   .record-table tbody,
+  .record-table tbody tr:has(> td[colspan]),
   .record-table tr:not(.record-row) > td[colspan] {
     @apply block w-full min-w-0;
   }

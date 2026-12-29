@@ -15,6 +15,7 @@ import { BoxSecretBindingsController } from './controllers/box-secret-bindings.c
 import { BoxController } from './controllers/box.controller'
 import { FeatureUsageController } from './controllers/feature-usage.controller'
 import { BoxService } from './services/box.service'
+import { BoxRuntimeOperationsService } from './services/box-runtime-operations.service'
 import { SecretServerClient } from './services/secret-server-client'
 import { BoxExitCodeService } from './services/box-exit-code.service'
 import { TypeOrmModule } from '@nestjs/typeorm'
@@ -146,6 +147,7 @@ import { BoxCreationCompensationService } from './services/box-creation-compensa
     CheckpointRecoverService,
     CheckpointJobReceiver,
     BoxService,
+    BoxRuntimeOperationsService,
     BoxManager,
     BoxWarmPoolService,
     RunnerService,
@@ -213,6 +215,7 @@ import { BoxCreationCompensationService } from './services/box-creation-compensa
     CheckpointService,
     CheckpointRecoverService,
     BoxService,
+    BoxRuntimeOperationsService,
     TunnelService,
     DomainService,
     AttachTicketService,
