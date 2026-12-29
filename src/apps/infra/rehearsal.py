@@ -12,7 +12,7 @@ enabled = ContextVar("ultra_rehearsal", default=False)
 # The first choice is the initial shape. A plan can only alternate between
 # these values. Neither storage replacement nor machine replacement is allowed.
 SHAPES = {
-    "gke": {"nodeLimit": (3, 2)},
+    "gke": {"nodeLimit": (4, 3)},
     "alloydb": {"cpus": (2, 4), "readNodes": (1, 2)},
     "valkey": {"shards": (1, 2), "replicas": (1, 2)},
     "observability": {"cpu": ("1", "1100m"), "memory": ("2Gi", "2304Mi")},

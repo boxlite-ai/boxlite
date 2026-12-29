@@ -23,11 +23,17 @@ class ManagementHost(unittest.TestCase):
         network = "https://compute.googleapis.com/compute/v1/projects/example-ultra/global/networks/ultra"
         subnet = network.replace("global/networks", "regions/us-east5/subnetworks")
         self.nic = dict(networkIP="10.110.0.12", subnetwork=subnet)
-        self.machine = dict(id="10", description=m.description, machineType="zones/test/machineTypes/e2-small",
+        link = network.replace("global/networks/ultra", "zones/us-east5-a/")
+        self.work = dict(id="12", name=host.WORK, sizeGb="80", type=link + "diskTypes/pd-balanced",
+                         users=[link + "instances/" + host.HOST])
+        self.machine = dict(id="10", description=m.description, machineType="zones/test/machineTypes/e2-standard-2",
                             networkInterfaces=[self.nic], serviceAccounts=[dict(email=m.identity)],
-                            disks=[dict(boot=True, source="zone/disks/ultra-management", autoDelete=False)],
+                            disks=[dict(boot=True, source=link + "disks/" + host.HOST, autoDelete=False),
+                                   dict(boot=False, source=link + "disks/" + host.WORK, autoDelete=False,
+                                        type="PERSISTENT", deviceName=host.WORK, mode="READ_WRITE")],
                             metadata=dict(items=[dict(key=k, value="TRUE") for k in ("enable-oslogin",
                                                                                       "block-project-ssh-keys")]))
+        self.machine["metadata"]["items"].append(dict(key="cp-pack-generation", value=m.generation))
         self.responses = {
             "networks": dict(id="1", name="ultra", description=m.description, selfLink=network),
             "subnets": dict(id="2", network=network, selfLink=subnet, privateIpGoogleAccess=True,
@@ -43,6 +49,10 @@ class ManagementHost(unittest.TestCase):
         }
 
     def service(self, *args):
+        if args[:4] == ("compute", "disks", "describe", host.WORK):
+            return self.work
+        if args[:3] == ("compute", "instances", "delete"):
+            self.work["users"] = []
         if "describe" in args:
             return self.responses[args[args.index("describe") - 1]]
 
@@ -69,7 +79,9 @@ class ManagementHost(unittest.TestCase):
         tunnel.assert_called_once_with("42", self.vm.zone, self.machine, "user:operator@example.invalid")
         commands = [call.args for call in self.calls.call_args_list]
         create, = [c for c in commands if c[:3] == ("compute", "instances", "create")]
-        for opt in ("--subnet=ultra", "--no-address", "--machine-type=e2-small", "--boot-disk-size=20GB",
+        for opt in ("--subnet=ultra", "--no-address", "--machine-type=e2-standard-2", "--boot-disk-size=20GB",
+                    "--create-disk=name=ultra-management-work,device-name=ultra-management-work,"
+                    "size=80GB,type=pd-balanced,auto-delete=no",
                     "--service-account=" + self.vm.identity, "--no-boot-disk-auto-delete"):
             self.assertIn(opt, create)
         rule, = [c for c in commands if c[:3] == ("compute", "firewall-rules", "create")]
@@ -77,6 +89,55 @@ class ManagementHost(unittest.TestCase):
         self.assertIn("--allow=tcp:22", rule)
         self.assertFalse(any(c[0] == "projects" and c[1] != "describe" for c in commands))
         self.assertNotIn("operator@", self.vm.receipt.read_text())
+
+    def test_legacy_receipt_only_recognizes_original_single_disk(self):
+        self.create()
+        self.vm.data.pop("machine_type")
+        self.vm.data.pop("work_disk")
+        self.vm.save()
+        legacy = host.Host(self.vm.project, self.vm.zone, self.vm.generation, self.vm.receipt)
+        legacy.check_network()
+        self.machine["machineType"] = "zones/test/machineTypes/e2-small"
+        with self.assertRaises(ValueError):
+            legacy.verify()
+        self.machine["disks"].pop()
+        self.machine["metadata"]["items"].pop()
+        self.mac_owner()
+        legacy.delete(None, before_handoff=True)
+        self.assertEqual([c.args[3] for c in self.calls.call_args_list if "delete" in c.args],
+                         [host.HOST, host.HOST, host.RULE])
+
+    def test_work_disk_mismatch_or_unknown_deletion_stops_cleanup(self):
+        self.create()
+        self.mac_owner()
+        for patch_data in ({"id": "999"}, {"sizeGb": "90"}, {"sourceImageId": "9"}, {"users": []}):
+            with patch.dict(self.work, patch_data), self.assertRaises(ValueError):
+                self.vm.delete(None, before_handoff=True)
+        with patch.dict(self.machine["disks"][1], autoDelete=True), self.assertRaises(ValueError):
+            self.vm.delete(None, before_handoff=True)
+        self.assertFalse(any("delete" in c.args for c in self.calls.call_args_list))
+        self.calls.side_effect = lambda *a: self.service(*a) if a[:4] != (
+            "compute", "disks", "delete", host.WORK) else self.fail_unknown()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.vm.delete(None, before_handoff=True)
+        with self.assertRaises(ValueError):
+            self.vm.delete(None, before_handoff=True)
+        self.assertEqual([c.args[3] for c in self.calls.call_args_list if "delete" in c.args],
+                         [host.HOST, host.WORK])
+        self.assertEqual(self.vm.data["deleting"], "work_disk")
+
+    def test_replaced_work_disk_after_detach_is_retained(self):
+        self.create()
+        self.mac_owner()
+        def changed_after_detach(*args):
+            result = self.service(*args)
+            if args[:3] == ("compute", "instances", "delete"):
+                self.work["id"] = "13"
+            return result
+        self.calls.side_effect = changed_after_detach
+        with self.assertRaises(ValueError):
+            self.vm.delete(None, before_handoff=True)
+        self.assertEqual([c.args[1] for c in self.calls.call_args_list if "delete" in c.args], ["instances"])
 
     def test_iap_cas_is_instance_and_ssh_scoped(self):
         opener = Mock()
@@ -163,7 +224,7 @@ class ManagementHost(unittest.TestCase):
         m.delete(doc)
         m.remove_identity()
         self.assertEqual([c.args[1] for c in self.calls.call_args_list if "delete" in c.args],
-                         ["instances", "disks", "firewall-rules", "service-accounts"])
+                         ["instances", "disks", "disks", "firewall-rules", "service-accounts"])
         with self.assertRaises(ValueError):
             m.delete(doc)
 

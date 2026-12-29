@@ -11,6 +11,7 @@ from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
 from infra import isolation
+from jobs import components
 from kubernetes import manifests
 from release import candidate, dispatch, engine, private_link, runner_clients
 from release.discovery import Blocked
@@ -102,6 +103,55 @@ class ManagedRelease(TestCase):
         for port in (None, 0, 8080, 8443, 65536, True):
             with self.subTest(port=port), self.assertRaisesRegex(ValueError, "private dispatch port"):
                 manifests.resources(req, self.data, {"gke": dict(gke, native_dispatch_port=port)})
+
+    def test_native_api_hpa_on_first_deploy_upgrade_and_rollback(self):
+        stacks = {"gke": dict(namespace="ultra", project=self.project, region="us-east5",
+                              native_dispatch_port=50052)}
+        req = dict(component="api", environment="ultra", action="deploy")
+        for action, options in (("preview", {}), ("deploy", {"bootstrap": True}),
+                                ("deploy", {}), ("rollback", {})):
+            docs = manifests.resources(dict(req, action=action, options=options), self.data, stacks)
+            self.assertNotIn("replicas", docs[-1]["spec"])
+            [policy] = [r["spec"] for r in docs if r["kind"] == "HorizontalPodAutoscaler"]
+            self.assertEqual(policy["scaleTargetRef"], dict(apiVersion="apps/v1", kind="Deployment", name="api"))
+            self.assertEqual((policy["minReplicas"], policy["maxReplicas"]), (3, 4))
+            self.assertEqual(policy["metrics"][0]["resource"], {
+                "name": "cpu", "target": {"type": "Utilization", "averageUtilization": 80}})
+        fixed = manifests.resources(dict(req, options={"replicas": 3}), self.data, stacks)
+        self.assertEqual(fixed[-1]["spec"]["replicas"], 3)
+        self.assertNotIn("HorizontalPodAutoscaler", [o["kind"] for o in fixed])
+        custom = manifests.resources(dict(req, options={"hpa": {"min": 4, "max": 6}}), self.data, stacks)
+        self.assertEqual(custom[-2]["spec"]["minReplicas"], 4)
+        self.assertEqual(custom[-2]["spec"]["maxReplicas"], 6)
+
+    def test_native_api_waits_for_active_hpa_and_ready_replicas(self):
+        req = dict(component="api", environment="ultra", action="deploy", options={})
+        gke = dict(namespace="ultra", project=self.project, region="us-east5", native_dispatch_port=50052)
+        docs = manifests.resources(req, self.data, {"gke": gke})
+        hpa, dep = docs[-2:]
+        for obj in (dep, hpa):
+            obj["metadata"].update(uid="uid", generation=1, resourceVersion="1")
+        cluster = MagicMock(ns="ultra", env="ultra")
+        cluster.get.return_value = dep
+        policy = deepcopy(hpa["spec"])
+
+        def observe(count, active=True, ready=True):
+            dep["spec"]["replicas"] = count
+            dep["status"] = dict(observedGeneration=1, replicas=count, readyReplicas=count if ready else 0,
+                                 updatedReplicas=count, availableReplicas=count if ready else 0)
+            hpa["status"] = dict(observedGeneration=1, conditions=[
+                dict(type="ScalingActive", status=str(active))])
+            cluster.kube.return_value = json.dumps(dict(items=[hpa]))
+
+        observe(1)
+        steps = iter([(3, False), (3, True, False), (4, True)])
+        with patch.object(components.time, "sleep", side_effect=lambda _: observe(*next(steps))) as sleep:
+            self.assertIs(components.wait_api_hpa(cluster, policy), dep)
+            self.assertEqual(sleep.call_count, 3)
+        hpa["spec"]["maxReplicas"] = 5
+        observe(4)
+        with self.assertRaisesRegex(RuntimeError, "HPA policy mismatch"):
+            components.wait_api_hpa(cluster, policy)
 
     def test_native_ca_and_direct_execution(self):
         req = dict(component="autoscaler", environment="ultra", action="deploy", options={})

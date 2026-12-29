@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 from ci import candidate as builder
-from release import candidate, images, native_image, state
+from release import candidate, disk_pack, images, native_image, state
 
 VERSION = r"manual-v[0-9]+(?:\.[0-9]+){2}(?:-rc\.[1-9][0-9]*)?"
 TOOLS = ("docker", "gcloud", "guestfish", "tar", "mkfs.ext4", "dumpe2fs", "e2fsck")
@@ -16,11 +16,11 @@ TOOLS = ("docker", "gcloud", "guestfish", "tar", "mkfs.ext4", "dumpe2fs", "e2fsc
 
 def pins(args):
     if (args.env != "ultra" or args.managed_ultra or args.local_ultra or args.region
-            or os.getenv("GITHUB_ACTIONS") or os.getenv("CP_MANAGEMENT_SHA256")
+            or os.getenv("GITHUB_ACTIONS") or (args.verb != "pack" and os.getenv("CP_MANAGEMENT_SHA256"))
             or os.getenv("CP_OPS_ISOLATED") != "1"):
         raise ValueError("use a verified standalone cpctrl bundle with --env ultra")
     required = ["CP_OPS_SHA256", "CP_OPS_COMMIT", "CP_ULTRA_RELEASE_BUCKET", "CP_ULTRA_REGISTRY"]
-    if args.verb == "publish":
+    if args.verb in ("pack", "publish"):
         required.extend(("CP_BASE_RAW", "CP_NATIVE_RUNTIME_DIR"))
     missing = [key for key in required if not os.getenv(key)]
     if not candidate.ULTRA_PROJECT:
@@ -114,12 +114,15 @@ def prepare(args, sha, registry, stage):
     return spec, programs, evidence
 
 
-def builder_ready():
-    if platform.system() != "Linux" or platform.machine() != "x86_64":
+def builder_ready(*, pack=False, packed=False):
+    if not packed and (platform.system() != "Linux" or platform.machine() != "x86_64"):
         raise ValueError("live publication requires a Linux x86_64 builder")
-    missing = [tool for tool in TOOLS if not shutil.which(tool)]
+    tools = TOOLS[2:] if pack else TOOLS[:2] if packed else TOOLS
+    missing = [tool for tool in tools if not shutil.which(tool)]
     if missing:
         raise ValueError("missing build tools " + ", ".join(missing))
+    if pack:
+        return
     images.execute("docker", "buildx", "version")
     images.execute("docker", "info")
 
@@ -130,6 +133,13 @@ def run(args):
         candidate.match(candidate.HASH, args.sha256)
         check_destination(bucket, registry)
         return readback(tag, sha, bucket, registry, args.sha256)
+    if args.verb == "pack":
+        builder_ready(pack=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            spec, programs, _ = prepare(args, sha, registry, Path(tmp))
+            return disk_pack.assemble(programs["runner"], args.output_dir, spec, tag, sha)
+    if (args.packed_dir is None) != (args.pack_sha256 is None):
+        raise ValueError("supply both packed directory and independent pack digest")
     if not (args.check_only or args.preflight or args.output_dir):
         raise ValueError("a new --output-dir is required for publication receipts")
     with tempfile.TemporaryDirectory() as tmp:
@@ -137,9 +147,11 @@ def run(args):
         configs, migrations = candidate.snapshots()
         if not migrations or not (candidate.APPS / "Cargo.lock").is_file():
             raise ValueError("incomplete control-plane snapshots")
+        packed = (disk_pack.verify(args.packed_dir, args.pack_sha256, Path(tmp), spec, tag, sha)
+                  if args.packed_dir else None)
         if args.check_only:
             return dict(status="VERIFIED", tag=tag, sha=sha, published=False, scope="offline-inputs")
-        builder_ready()
+        builder_ready(packed=packed is not None)
         check_destination(bucket, registry)
         if spec.get("data_image"):
             check_disk(spec["data_image"])
@@ -149,7 +161,7 @@ def run(args):
         folder.mkdir(mode=0o700, exist_ok=False)
         try:
             checksum = builder.publish(tag, sha, spec, {}, programs, folder, configs, migrations,
-                                       evidence, reserved=True)
+                                       evidence, reserved=True, runner_builder=packed)
             return readback(tag, sha, bucket, registry, checksum)
         except (ValueError, RuntimeError, OSError, LookupError, TypeError, AttributeError, subprocess.SubprocessError):
             return dict(status="UNKNOWN", tag=tag, sha=sha,

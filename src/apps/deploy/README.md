@@ -49,14 +49,15 @@ five `native` digests. Keep the approved `native.profile` including the
 trust pin. Supply `CP_RUNNER_TRUST_DIR` separately for first enrollment.
 The private spec, base image and trust files never go through Actions.
 Review the pins before continuing. The Mac can download and verify these
-inputs. Disk assembly and publication still require the private Linux builder.
+inputs and publish them after offline disk assembly on Linux x86_64.
 
 ### Manual native publication for ultra
 
 Use this path when the private GitHub builder is unavailable. It requires no
-GitHub tag, GitHub environment, Actions dispatch or GitHub token. Run it from
-a verified checkout on a trusted Linux x86_64 build host. Keep the small
-management VM for deployment. Publishing never provisions the environment,
+GitHub tag, GitHub environment, Actions dispatch or GitHub token. Use a
+verified checkout on a trusted Linux x86_64 builder, or assemble disks on
+the dedicated work disk of the [management VM](management/README.md)
+and publish from the Mac. Publishing never provisions the environment,
 changes the stable pointer or starts a rollout.
 
 Use the same [candidate specification](#candidate) and
@@ -91,10 +92,16 @@ cli=(target/cp-ops/cpctrl --env ultra --output json release)
 publish=(publish --version "${VERSION:?}" --spec "${SPEC:?}"
          --api "${API_BIN:?}" --runner "${RUNNER_BIN:?}" --autoscaler "${SCALER_BIN:?}")
 "${cli[@]}" "${publish[@]}" --check-only
+# When publishing from the Mac, first complete the offline management
+# job and uncomment this line with its directory and independent receipt.
+# publish+=(--packed-dir "${PACKED:?}" --pack-sha256 "${PACK_SHA256:?}")
 "${cli[@]}" "${publish[@]}" --preflight
 ```
 
-The second command checks Linux tools, Docker, the target project and bucket,
+With a packed directory the publisher verifies the receipt, original inputs
+and private copies of both archives (system only if reusing a data image)
+before reserving the tag. Keep the original base disk and runtime available.
+The preflight checks local tools, Docker, the target project and bucket,
 the Docker repository and the optional existing data disk. It makes read-only
 requests and cannot guarantee write permissions. Only the following command
 writes to GCP. Set `RECEIPT` to a new private directory outside the checkout
@@ -205,7 +212,7 @@ leader and Runner pool. For a subset, repeat `--check`, for example
 readiness. Each result reports start offset and duration in microseconds.
 
 In an initialized mock generation, `cpctrl env test ultra --plan-sizing step`
-prepares separate plans for the GKE node cap (3 to 2), ClickHouse CPU
+prepares separate plans for the regional GKE node cap (4 to 3, minimum 3), ClickHouse CPU
 (1 to 1.1), AlloyDB read nodes (1 to 2) and Valkey replicas (1 to 2).
 Review each plan ID and digest. Apply changes individually under the
 normal release lock. After verifying changes, prepare the reverse plans
@@ -283,6 +290,9 @@ Check the returned plan, digest, identities, targets, cost limit, request ID
 and release ID. A plan expires after 30 minutes. A rollback is a new request.
 For an interrupted Runner rollout specify the original release ID. After a
 finalized upgrade, deploy the previous verified version in a new rollout.
+The native ultra API defaults to a CPU HPA with 3–4 replicas and an 80%
+utilization target. Deploy and rollback omit the fixed replica count while
+the HPA owns scaling. Explicit replica or HPA options override the default.
 For an isolated mock API use `--replicas 1`. For service releases provide
 `--tag` and `--sha256`, and for Runner provide `--previous-tag` and
 `--previous-sha256`. A smoke specification contains the two candidate fields,

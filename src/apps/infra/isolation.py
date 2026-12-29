@@ -151,6 +151,10 @@ def check_step(step):
                 owned = metadata.get("name") == ENV
             elif kind.endswith(":PersistentVolume"):
                 owned = metadata.get("name") == "ultra-telemetry"
+                if urn == "urn:pulumi:ultra::cp-observability::kubernetes:core/v1:PersistentVolume::hyperdx-mongo":
+                    claim = values.get("spec", {}).get("claimRef", {})
+                    owned = (metadata.get("name") == "ultra-hyperdx-mongo"
+                             and claim.get("namespace") == ENV and claim.get("name") == "hyperdx-mongo")
             else:
                 owned = metadata.get("namespace") == ENV
             if not owned:

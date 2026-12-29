@@ -2,6 +2,7 @@
 mod native;
 #[cfg(test)]
 mod native_tests;
+mod otlp;
 use cp_runner::next::{
     BacklogLimit, HostInfo, InstanceRuntime, LinuxSampler, LocalRuntime, RedisHeartbeat, Runner,
     Settings,
@@ -51,7 +52,7 @@ fn required(name: &str) -> io::Result<String> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("missing {name}")))
 }
 
-fn init_logging() {
+fn init_logging(logs: Option<otlp::Logs>) {
     use tracing_subscriber::{filter::Targets, prelude::*};
     let runner = Targets::new().with_target("cp_runner", tracing::Level::INFO);
     tracing_subscriber::registry()
@@ -59,14 +60,27 @@ fn init_logging() {
             tracing_subscriber::fmt::layer()
                 .with_writer(io::stdout)
                 .with_ansi(false)
-                .with_filter(runner),
+                .with_filter(runner.clone()),
         )
+        .with(logs.map(|layer| layer.with_filter(runner)))
         .init();
 }
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    init_logging();
+    let exporter = std::env::var("CP_OTLP_URL")
+        .ok()
+        .map(|url| otlp::Export::start(&url))
+        .transpose()?;
+    init_logging(exporter.as_ref().map(|e| e.logs.clone()));
+    let result = run(exporter.as_ref().map(|e| e.rpc.clone())).await;
+    if let Some(exporter) = exporter {
+        exporter.shutdown().await;
+    }
+    result
+}
+
+async fn run(telemetry: Option<cp_common::telemetry::Telemetry>) -> io::Result<()> {
     let config = std::env::args_os().nth(1).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "usage: cp-runner CONFIG.json")
     })?;
@@ -128,11 +142,10 @@ async fn main() -> io::Result<()> {
         tls.clone(),
         format!("api.{}.internal", settings.environment),
     )?;
-    let api = Arc::new(native::NativeControl::new(
-        transport,
-        &settings.environment,
-        native::IDENTITY.into(),
-    )?);
+    let mut control =
+        native::NativeControl::new(transport, &settings.environment, native::IDENTITY.into())?;
+    control.telemetry = telemetry;
+    let api = Arc::new(control);
     let heartbeat = Arc::new(RedisHeartbeat::connect(&required("RUNNER_REDIS_URL")?).await?);
     let sampler = Arc::new(LinuxSampler::new(
         c.data_dir.clone(),
@@ -178,7 +191,7 @@ async fn main() -> io::Result<()> {
 fn runner_logs_go_to_stdout() {
     const CHILD: &str = "CP_RUNNER_LOG_TEST";
     if std::env::var_os(CHILD).is_some() {
-        init_logging();
+        init_logging(None);
         tracing::warn!(target: "cp_runner::next::recovery", "test recovery warning");
         tracing::info!(target: "unrelated", "unrelated event");
         return;

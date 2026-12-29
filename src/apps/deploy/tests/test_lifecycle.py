@@ -245,7 +245,7 @@ class Lifecycle(TestCase):
                     self.assertEqual(doc["request"]["component"], name)
                     self.assertEqual(fixture.plan.digest(doc), plan["digest"])
                     if name == "gke":
-                        self.assertEqual(doc["request"]["options"], {"node_limit": 2 if direction == "step" else 3})
+                        self.assertEqual(doc["request"]["options"], {"node_limit": 3 if direction == "step" else 4})
         self.assertFalse(rehearsal.enabled.get())
         self.assertEqual(self.writes, before)
 
@@ -309,7 +309,7 @@ class Lifecycle(TestCase):
 
     def test_rehearsal_reads_quoted_integers_from_pulumi_checkpoints(self):
         for module, key, option, old, new in (
-            ("gke", "nodeLimit", "node_limit", 3, 2),
+            ("gke", "nodeLimit", "node_limit", 4, 3),
             ("alloydb", "readNodes", "read_nodes", 1, 2),
             ("valkey", "replicas", "replicas", 1, 2),
         ):
@@ -320,6 +320,15 @@ class Lifecycle(TestCase):
                 rehearsal.sized(module, config.replace(f'"{old}"', '"99"'), {option: new})
 
     def test_rehearsal_capacity_changes_are_bounded_and_temporary_until_confirmed(self):
+        gke = rehearsal.initial("gke", (run.ROOT / "gke/Pulumi.ultra.yaml").read_text())
+        self.assertIn("cp:nodeMinimum: 3\n", gke)
+        self.assertIn("cp:nodeLimit: 4\n", gke)
+        reduced = rehearsal.sized("gke", gke, {"node_limit": 3})
+        self.assertIn("cp:nodeMinimum: 3\n", reduced)
+        self.assertEqual(rehearsal.sized("gke", reduced, {"node_limit": 4}), gke)
+        for limit in (2, 5):
+            with self.assertRaisesRegex(ValueError, "outside reviewed"):
+                rehearsal.sized("gke", gke, {"node_limit": limit})
         path = run.ROOT / "alloydb/Pulumi.ultra.yaml"
         original = path.read_text()
         self.run_env("create", "--module", "alloydb")

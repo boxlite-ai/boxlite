@@ -134,3 +134,87 @@ async fn registration_retry_rejects_invalid_metadata_before_submitting() {
     }
     listener.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn native_logs_are_batched_redacted_and_flushed() {
+    use tracing_subscriber::prelude::*;
+    let mut server = recorder::Server::start(|_| recorder::reply(200, "{}")).await;
+    let exporter = super::otlp::Export::start(&server.url).unwrap();
+    let subscriber = tracing_subscriber::registry().with(exporter.logs.clone());
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::warn!(error = "private-detail", "runner maintenance failed");
+        tracing::info!("user-provided-data");
+        tracing::error!(box_id = "sensitive-id", "executor panicked");
+    });
+    exporter.shutdown().await;
+    let (_, request) = server.next().await;
+    assert_eq!(request.uri().path(), "/v1/logs");
+    let body = std::str::from_utf8(request.body()).unwrap();
+    for private in ["private-detail", "user-provided-data", "sensitive-id"] {
+        assert!(!body.contains(private));
+    }
+    let data: serde_json::Value = serde_json::from_str(body).unwrap();
+    let resource = &data["resourceLogs"][0];
+    assert_eq!(
+        resource["resource"]["attributes"][0]["value"]["stringValue"],
+        "cp-runner"
+    );
+    let logs = resource["scopeLogs"][0]["logRecords"].as_array().unwrap();
+    assert_eq!(logs.len(), 2);
+    assert_eq!(logs[0]["severityNumber"], 13);
+    assert_eq!(logs[1]["severityNumber"], 17);
+    assert_eq!(logs[1]["body"]["stringValue"], "executor panicked");
+}
+
+#[tokio::test]
+async fn registration_exports_rpc_telemetry_without_identity_and_survives_collector_loss() {
+    use cp_common::telemetry::{Service, Telemetry};
+    use std::time::Duration;
+    let listener = Server::dispatch(([127, 0, 0, 1], 0).into(), Default::default(), || {
+        |_: ControlPlaneRequest| async {
+            Ok(ControlPlaneResponse {
+                msg: Some(Reply::RegisterRunner(RegisterRunnerResponse::default())),
+            })
+        }
+    })
+    .await
+    .unwrap();
+    let collector = recorder::Server::start(|_| recorder::reply(200, "{}")).await;
+    let url = collector.url.clone();
+    let mut collector = Some(collector);
+    for online in [true, false] {
+        let (telemetry, worker) = Telemetry::init(Service::Runner, &url, 1000, 4).unwrap();
+        let transport = DispatchClient::new(listener.addr(), Default::default()).unwrap();
+        let mut client =
+            super::native::NativeControl::new(transport, "ultra", String::new()).unwrap();
+        client.telemetry = Some(telemetry.clone());
+        let request = RegisterRunnerRequest {
+            identity_proof: b"private-evidence".to_vec(),
+            ..Default::default()
+        };
+        client.register(request).await.unwrap();
+        worker.shutdown(Duration::from_secs(3)).await.unwrap();
+        if !online {
+            assert_eq!(telemetry.stats().failed_exports, 3);
+            break;
+        }
+        let mut signals = std::collections::BTreeSet::new();
+        let mut server = collector.take().unwrap();
+        for _ in 0..3 {
+            let (_, req) = server.next().await;
+            signals.insert(req.uri().path().to_string());
+            let body = std::str::from_utf8(req.body()).unwrap();
+            assert!(body.contains("cp-runner") && body.contains("cp.rpc.duration"));
+            assert!(!body.contains("private-evidence"));
+        }
+        assert_eq!(
+            signals,
+            ["/v1/logs", "/v1/metrics", "/v1/traces"]
+                .map(String::from)
+                .into()
+        );
+        drop(server);
+        tokio::task::yield_now().await;
+    }
+    listener.shutdown().await.unwrap();
+}

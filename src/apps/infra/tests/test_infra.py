@@ -72,6 +72,30 @@ class Infra(TestCase):
                 with self.subTest(port=port), self.assertRaisesRegex(ValueError, "dispatch listener"):
                     self.check_stack("ultra", "gke", dispatch=port)
 
+    def test_native_hyperdx_has_persistent_private_mongo(self):
+        with patch.dict(os.environ, dict(environment("ultra"), CP_RELEASE_BUCKET="ultra-artifacts")):
+            self.check_stack("ultra", "observability")
+        with patch.dict(os.environ, dict(environment("ultra"), CP_RELEASE_BUCKET="other-artifacts")):
+            with self.assertRaisesRegex(ValueError, "ultra release bucket"):
+                self.check_stack("ultra", "observability")
+
+    def test_metadata_volume_only_belongs_to_the_ultra_observability_claim(self):
+        urn = "urn:pulumi:ultra::cp-observability::kubernetes:core/v1:PersistentVolume::hyperdx-mongo"
+
+        def volume(name, namespace):
+            return {"metadata": {"name": "ultra-hyperdx-mongo"},
+                    "spec": {"claimRef": {"name": name, "namespace": namespace}}}
+
+        native = volume("hyperdx-mongo", "ultra")
+        isolation.check_step(dict(urn=urn, newState=dict(inputs=native)))
+        for key, inputs in ((urn, volume("hyperdx-mongo", "cp-dev")),
+                            (urn, volume("other", "ultra")),
+                            (urn, dict(native, metadata={"name": "ultra-telemetry"})),
+                            (urn.replace("cp-observability", "cp-gke"), native),
+                            (urn.replace("::hyperdx-mongo", "::foreign"), native)):
+            with self.subTest(urn=key, values=inputs), self.assertRaises(ValueError):
+                isolation.check_step(dict(urn=key, oldState=dict(inputs=inputs)))
+
     def test_private_issuer_requires_native_and_never_exposes_admin(self):
         with patch.dict(os.environ, environment("ultra")):
             with self.assertRaisesRegex(ValueError, "native dispatch"):
@@ -89,7 +113,7 @@ class Infra(TestCase):
         p.get_project.return_value = "cp-" + module
         settings = p.Config.return_value
         settings.require.side_effect = values.__getitem__
-        settings.get_bool.side_effect = lambda key: issuer if key == "runnerIssuer" else None
+        settings.get_bool.side_effect = lambda key: issuer if key == "runnerIssuer" else values.get(key) == "true"
         settings.get_int.side_effect = lambda key: dispatch if key == "nativeDispatchPort" else None
         settings.require_int.side_effect = lambda key: int(values[key])
         settings.require_bool.side_effect = lambda key: values[key] == "true"
@@ -125,13 +149,21 @@ class Infra(TestCase):
             self.assertEqual(gcp.compute.Network.call_args.kwargs["name"], prefix)
             self.assertEqual(gcp.compute.Subnetwork.call_args_list[0].kwargs["name"], prefix)
         if module == "gke":
+            pool = gcp.container.NodePool.call_args.kwargs
+            self.assertEqual(pool["autoscaling"], {
+                "total_min_node_count": 3 if env == "ultra" else 2,
+                "total_max_node_count": {"ultra": 4, "dev": 8, "stage": 15, "prod": 40}[env],
+            })
+            self.assertNotIn("node_count", pool)
             services = {call.args[0]: call.kwargs for call in k.core.v1.Service.call_args_list}
             ports = [{"name": "api", "port": 8443, "targetPort": 8443}]
             if dispatch is not None:
                 ports.append({"name": "dispatch", "port": dispatch, "targetPort": dispatch})
                 self.assertEqual(records["native_dispatch_port"], dispatch)
+                self.assertIs(records["mock_commerce"], True)
             else:
                 self.assertNotIn("native_dispatch_port", records)
+                self.assertNotIn("mock_commerce", records)
             self.assertEqual(services["api"]["spec"]["ports"], ports)
             self.assertEqual(services["api"]["metadata"]["annotations"]["networking.gke.io/load-balancer-type"],
                              "Internal")
@@ -188,12 +220,56 @@ class Infra(TestCase):
         if module == "observability":
             self.assertEqual(records["otlp"], f"http://otel.{env}.internal:4318")
             self.assertNotIn("password", records)
-            ingress = k.networking.v1.NetworkPolicy.call_args.kwargs["spec"]["ingress"]
+
+            def by_name(resource):
+                return {c.args[0]: c.kwargs for c in resource.call_args_list}
+
+            rules = by_name(k.networking.v1.NetworkPolicy)
+            ingress = rules["telemetry"]["spec"]["ingress"]
             self.assertEqual([(rule["from"][0]["podSelector"]["matchLabels"]["app"],
                                rule["ports"][0]["port"]) for rule in ingress],
                              [("otel-collector", 9000), ("hyperdx", 8123)])
-            self.assertEqual(k.core.v1.PersistentVolume.call_args.kwargs["spec"]
-                             ["persistentVolumeReclaimPolicy"], "Retain")
+            volumes = by_name(k.core.v1.PersistentVolume)
+            self.assertEqual(volumes["telemetry"]["spec"]["persistentVolumeReclaimPolicy"], "Retain")
+            native = env == "ultra" and os.environ["CP_RELEASE_BUCKET"] == "ultra-artifacts"
+            db = "hyperdx-mongo"
+            for resource in (k.apps.v1.StatefulSet, k.core.v1.Service, k.core.v1.Secret, k.core.v1.ConfigMap,
+                             k.networking.v1.NetworkPolicy, k.core.v1.PersistentVolume,
+                             k.core.v1.PersistentVolumeClaim, gcp.compute.Disk):
+                self.assertEqual(db in by_name(resource), native)
+            self.assertEqual("hyperdx" in by_name(k.core.v1.Secret), native)
+            if native:
+                disk = by_name(gcp.compute.Disk)[db]
+                self.assertEqual((disk["name"], disk["size"], disk["type"], disk["zone"]),
+                                 ("ultra-hyperdx-mongo", 10, "pd-balanced", "us-east5-a"))
+                self.assertEqual(volumes[db]["spec"]["persistentVolumeReclaimPolicy"], "Retain")
+                self.assertEqual(volumes[db]["spec"]["claimRef"], {"name": db, "namespace": "ultra"})
+                self.assertEqual(by_name(k.core.v1.Service)[db]["spec"]["clusterIP"], "None")
+                self.assertEqual(rules[db]["spec"]["egress"], [])
+                [allow] = rules[db]["spec"]["ingress"]
+                self.assertEqual(allow["ports"], [{"protocol": "TCP", "port": 27017}])
+                self.assertEqual(allow["from"], [{"podSelector": {"matchLabels": {
+                    "app": "hyperdx", "boxlite-channel": "release", "boxlite-pool": "next",
+                    "boxlite-stage": "ultra"}}}])
+                mongo = by_name(k.apps.v1.StatefulSet)[db]["spec"]
+                self.assertEqual(mongo["replicas"], 1)
+                self.assertEqual(mongo["selector"], rules[db]["spec"]["podSelector"])
+                pod = mongo["template"]["spec"]
+                self.assertFalse(pod["automountServiceAccountToken"])
+                self.assertTrue(pod["securityContext"]["runAsNonRoot"])
+                [container] = pod["containers"]
+                self.assertRegex(container["image"], r"^docker[.]io/library/mongo@sha256:[0-9a-f]{64}$")
+                self.assertEqual(container["resources"]["requests"], {"cpu": "250m", "memory": "512Mi"})
+                self.assertIn("--auth", container["args"])
+                self.assertIn("h.auth(", container["readinessProbe"]["exec"]["command"][-1])
+                self.assertIn("persistentVolumeClaim", pod["volumes"][0])
+                secrets = by_name(k.core.v1.Secret)
+                self.assertTrue(secrets[db]["immutable"])
+                app = secrets["hyperdx"]
+                self.assertEqual(app["metadata"], {"name": "cp-hyperdx", "namespace": "ultra"})
+                self.assertEqual(set(app["string_data"]), {"MONGO_URI", "EXPRESS_SESSION_SECRET",
+                                                           "TOKEN_ENCRYPTION_KEY"})
+                self.assertNotIn("MONGO_URI", records)
 
     @patch("infra.run.cli")
     def test_single_project_plan_then_apply(self, cli):

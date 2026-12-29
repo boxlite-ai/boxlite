@@ -77,7 +77,7 @@ def resources(request, manifest, stacks):
     labels = {"app": component, "boxlite-pool": "next"}
     if env == "ultra":
         labels["boxlite-stage"] = env
-        if component in {"api", "autoscaler"}:
+        if component in {"api", "autoscaler"} or (component == "hyperdx" and not mock):
             labels["boxlite-channel"] = "mock" if mock else "release"
     account = "autoscaler-next" if component == "autoscaler" else component
     docs = []
@@ -151,6 +151,8 @@ def resources(request, manifest, stacks):
                     container["ports"].append({"name": "dispatch", "containerPort": dispatch})
                     container["env"].append({"name": "CP_NATIVE_DISPATCH_PORT", "value": str(dispatch)})
             policy = opts.get("hpa")
+            if env == "ultra" and not mock and "replicas" not in opts and "hpa" not in opts:
+                policy = {"min": 3, "max": 4}
             if policy is not None:
                 low, high = replicas(policy["min"]), replicas(policy["max"])
                 if high < low:
@@ -217,9 +219,25 @@ def resources(request, manifest, stacks):
             ready = live = {"httpGet": {"port": 13133, "path": "/"}}
         else:
             count = 1
-            name = config("settings.json", raw.decode())
-            container["envFrom"] = [{"secretRef": {"name": "cp-hyperdx"}}]
             values = json.loads(raw)
+            native = env == "ultra" and not mock
+            if native:
+                pod["automountServiceAccountToken"] = False
+                container["env"].extend(secret(key, "cp-hyperdx", key) for key in
+                                        ("MONGO_URI", "EXPRESS_SESSION_SECRET", "TOKEN_ENCRYPTION_KEY"))
+                metrics = {"name": "Control plane metrics", "connection": "BoxLite", "kind": "metric",
+                           "from": {"databaseName": "otel", "tableName": ""},
+                           "timestampValueExpression": "TimeUnix",
+                           "resourceAttributesExpression": "ResourceAttributes",
+                           "logSourceId": "Control plane logs",
+                           "metricTables": {kind: "otel_metrics_" + kind.replace(" ", "_") for kind in
+                                            ("gauge", "histogram", "sum", "summary", "exponential histogram")}}
+                for source in values["DEFAULT_SOURCES"]:
+                    source["metricSourceId"] = metrics["name"]
+                values["DEFAULT_SOURCES"].append(metrics)
+            else:
+                container["envFrom"] = [{"secretRef": {"name": "cp-hyperdx"}}]
+            name = config("settings.json", json.dumps(values) if native else raw.decode())
             values["DEFAULT_SOURCES"] = json.dumps(values["DEFAULT_SOURCES"])
             # Kubernetes expands references to earlier entries inside "value".
             # The generated credentials use only alphanumeric characters.
@@ -235,6 +253,15 @@ const [db] = JSON.parse(process.env.DEFAULT_CONNECTIONS);
 const headers = {"X-ClickHouse-User": db.username, "X-ClickHouse-Key": db.password};
 const checks = [fetch("http://127.0.0.1:8080/"),
     fetch(db.host, {method: "POST", headers, body: "SELECT 1 FROM otel.otel_logs LIMIT 1"})];
+"""
+            if native:
+                query += 'checks.push(fetch("http://127.0.0.1:8000/health"));'
+                query += """
+const metrics = JSON.parse(process.env.DEFAULT_SOURCES).find(s => s.kind === "metric");
+const names = Object.values(metrics.metricTables).map(name => "'" + name + "'").join(",");
+checks.push(fetch(db.host, {method: "POST", headers, body:
+  "SELECT count() FROM system.tables WHERE database='otel' AND name IN (" + names + ")"})
+  .then(async r => ({ok: r.ok && Number(await r.text()) === 5})));
 """
             if mock:
                 from infra import rehearsal
@@ -284,6 +311,9 @@ Promise.all(checks)
         pod["volumes"].append({"name": "ca", "secret": {"secretName": "ultra-api-ca"}})
         container["volumeMounts"].append({"name": "ca", "mountPath": "/etc/boxlite/ultra", "readOnly": True})
         container["env"].append({"name": "CP_API_CA_FILE", "value": "/etc/boxlite/ultra/ca.crt"})
+    if component == "api" and not mock and stacks["gke"].get("mock_commerce") is True:
+        from commerce.workload import attach
+        docs.append(attach(pod, container, image))
     if mock and component == "api":
         if count != 1 or opts.get("hpa"):
             raise ValueError("mock API uses one replica, set replicas to 1")

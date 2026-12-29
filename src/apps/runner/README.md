@@ -8,6 +8,18 @@ uses this implementation. The protocol lives in `cp_contracts::dispatch`.
 Use a separate listener and data directory for it. A prototype registration
 uses field 13 for a different value.
 
+Set `CP_OTLP_URL` to the Collector's OTLP/HTTP base URL to enable direct
+export. Without it the native binary keeps stdout logging only. With it,
+stdout remains active and a bounded background task sends a fixed set of
+diagnostics without tenant fields, error details or identity proofs. The
+shared telemetry client reports outbound registration, capacity and image
+digest RPC timings and outcomes, with 1% trace sampling. These calls start
+independent traces without an incoming `traceparent`. Guest workloads are
+outside this instrumentation. Do not forward the same journal to the Collector.
+
+Collector outages and full queues can lose records. They never block dispatch.
+Shutdown allows three seconds to flush and reports incomplete exports to stderr.
+
 Run the self-contained tests from the repository root:
 
 ```sh

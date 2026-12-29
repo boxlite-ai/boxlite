@@ -14,6 +14,9 @@ import uuid
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 HOST = "ultra-management"
+WORK = HOST + "-work"
+SHARED = "e2-standard-2"
+LEGACY = "e2-small"
 RULE = HOST + "-iap"
 REGION = "us-east5"
 IAP = "35.235.240.0/20"
@@ -142,17 +145,20 @@ class Host:
                  "--allow=tcp:22", "--source-ranges=" + IAP, "--target-service-accounts=" + self.identity,
                  "--description=" + self.description)
         firewall = self.rule()
-        self.save(firewall=firewall["id"], vm="pending")
-        self.run("compute", "instances", "create", HOST, "--zone=" + self.zone, "--machine-type=e2-small",
+        self.save(firewall=firewall["id"], vm="pending", machine_type=SHARED, work_disk="pending")
+        self.run("compute", "instances", "create", HOST, "--zone=" + self.zone, "--machine-type=" + SHARED,
                  "--boot-disk-size=20GB", "--boot-disk-type=pd-balanced", "--no-boot-disk-auto-delete",
+                 f"--create-disk=name={WORK},device-name={WORK},size=80GB,type=pd-balanced,auto-delete=no",
                  "--no-address", "--subnet=ultra", "--image=" + image, "--image-project=ubuntu-os-cloud",
                  "--service-account=" + self.identity, "--scopes=cloud-platform", "--shielded-secure-boot",
                  "--shielded-vtpm", "--shielded-integrity-monitoring", "--description=" + self.description,
                  "--labels=boxlite-stage=ultra,boxlite-role=management",
-                 "--metadata=enable-oslogin=TRUE,block-project-ssh-keys=TRUE")
+                 "--metadata=enable-oslogin=TRUE,block-project-ssh-keys=TRUE,cp-pack-generation=" + self.generation)
         vm = self.machine()
         disk = self.disk()
-        self.save(vm=vm["id"], disk=disk["id"])
+        work = self.work_disk(attached=True)
+        require(work["id"] != disk["id"])
+        self.save(vm=vm["id"], disk=disk["id"], work_disk=work["id"])
 
     def rule(self):
         f = self.run("compute", "firewall-rules", "describe", RULE)
@@ -166,13 +172,36 @@ class Host:
         require(d["sourceImageId"] == self.data["image"] and int(d["sizeGb"]) == 20)
         return d
 
+    def work_disk(self, *, attached):
+        disk = self.run("compute", "disks", "describe", WORK, "--zone=" + self.zone)
+        suffix = f"/projects/{self.project}/zones/{self.zone}"
+        require(disk["name"] == WORK and disk["id"].isdigit() and int(disk["sizeGb"]) == 80
+                and disk["type"].endswith(suffix + "/diskTypes/pd-balanced")
+                and not any(disk.get(key) for key in ("sourceImageId", "sourceSnapshotId", "sourceDiskId")))
+        users = disk.get("users", [])
+        if attached:
+            require(len(users) == 1 and users[0].endswith(suffix + "/instances/" + HOST))
+        else:
+            require(not users)
+        return disk
+
     def machine(self):
         vm = self.run("compute", "instances", "describe", HOST, "--zone=" + self.zone)
         nic, = vm["networkInterfaces"]
-        disk, = vm["disks"]
+        disk, = [d for d in vm["disks"] if d["boot"]]
         attributes = {item["key"]: item["value"] for item in vm["metadata"]["items"]}
+        machine_type = self.data.get("machine_type", LEGACY)
+        if machine_type == SHARED:
+            work, = [d for d in vm["disks"] if not d["boot"]]
+            prefix = f"/projects/{self.project}/zones/{self.zone}/disks/"
+            require(disk["source"].endswith(prefix + HOST) and work["source"].endswith(prefix + WORK)
+                    and work["deviceName"] == WORK and work["mode"] == "READ_WRITE"
+                    and work["type"] == "PERSISTENT" and not work["autoDelete"]
+                    and attributes.get("cp-pack-generation") == self.generation)
+        else:
+            require(machine_type == LEGACY and len(vm["disks"]) == 1 and "work_disk" not in self.data)
         require(vm["description"] == self.description and vm["id"].isdigit()
-                and vm["machineType"].endswith("/machineTypes/e2-small")
+                and vm["machineType"].endswith("/machineTypes/" + machine_type)
                 and [s["email"] for s in vm["serviceAccounts"]] == [self.identity]
                 and nic["subnetwork"] == self.subnet["selfLink"] and not nic.get("accessConfigs")
                 and not nic.get("ipv6AccessConfigs") and not vm.get("canIpForward")
@@ -186,6 +215,8 @@ class Host:
         vm = self.machine()
         require(self.data["vm"] == vm["id"] and self.data["disk"] == self.disk()["id"]
                 and self.data["firewall"] == self.rule()["id"])
+        if self.data.get("machine_type") == SHARED:
+            require(self.data["work_disk"] == self.work_disk(attached=True)["id"])
         return vm
 
     def operator(self, email):
@@ -242,6 +273,10 @@ class Host:
         self.run("compute", "instances", "delete", HOST, "--zone=" + self.zone, "--keep-disks=all")
         disk = self.disk()
         require(not disk.get("users") and disk["id"] == self.data["disk"])
+        if self.data.get("machine_type") == SHARED:
+            require(self.data["work_disk"] == self.work_disk(attached=False)["id"])
+            self.save(deleting="work_disk")
+            self.run("compute", "disks", "delete", WORK, "--zone=" + self.zone)
         self.save(deleting="disk")
         self.run("compute", "disks", "delete", HOST, "--zone=" + self.zone)
         require(self.rule()["id"] == self.data["firewall"])
@@ -272,8 +307,10 @@ def main():
     require(str(uuid.UUID(args.generation)) == args.generation)
     path = root / (args.generation + ".json")
     if not args.apply:
-        Host(os.environ["CP_ULTRA_PROJECT"], args.zone, args.generation, path)
-        print("Preview only. No cloud access.", args.phase, HOST, args.zone, "e2-small, 20GB, private, IAP SSH")
+        target = Host(os.environ["CP_ULTRA_PROJECT"], args.zone, args.generation, path)
+        shared = "vm" not in target.data or target.data.get("machine_type") == SHARED
+        shape = SHARED + ", 20GB boot + 80GB work" if shared else LEGACY + ", 20GB boot"
+        print("Preview only. No cloud access.", args.phase, HOST, args.zone, shape, "private, IAP SSH")
         return
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(root.resolve() == root and root.stat().st_uid == os.getuid() and not root.stat().st_mode & 0o077)

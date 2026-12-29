@@ -88,12 +88,16 @@ def parser():
     approval.add_argument("--expires", type=int, required=True)
     releases = commands.add_parser("release").add_subparsers(dest="verb", required=True)
     releases.add_parser("inspect").add_argument("release_id")
+    pack = releases.add_parser("pack", allow_abbrev=False, help="assemble native disks offline on Linux")
     publish = releases.add_parser("publish", allow_abbrev=False, help="publish prebuilt native ultra artifacts")
-    publish.add_argument("--version", required=True, help="unused manual-vMAJOR.MINOR.PATCH version")
-    publish.add_argument("--spec", type=Path, required=True)
-    for component in ("api", "runner", "autoscaler"):
-        publish.add_argument("--" + component, type=Path, required=True)
-    publish.add_argument("--output-dir", type=Path, help="new private receipt directory for a live publication")
+    for task in (pack, publish):
+        task.add_argument("--version", required=True, help="unused manual-vMAJOR.MINOR.PATCH version")
+        task.add_argument("--spec", type=Path, required=True)
+        for component in ("api", "runner", "autoscaler"):
+            task.add_argument("--" + component, type=Path, required=True)
+        task.add_argument("--output-dir", type=Path, required=task is pack, help="new private output directory")
+    publish.add_argument("--packed-dir", type=Path, help="verified offline pack from the ultra management VM")
+    publish.add_argument("--pack-sha256", help="independent SHA-256 returned by the authenticated pack job")
     checks = publish.add_mutually_exclusive_group()
     checks.add_argument("--check-only", action="store_true", help="validate pinned files offline without uploads")
     checks.add_argument("--preflight", action="store_true", help="also check Linux tools and read cloud destinations")
@@ -197,7 +201,7 @@ def invoke(args):
                                        passphrase_file=Path(os.environ["CP_CERT_PASSPHRASE_FILE"]))
         if not args.managed_ultra:
             return engine.certificates(args.env, args.verb, args.directory, pin=args.trust_pub_sha256)
-    if args.command == "release" and args.verb in ("publish", "verify"):
+    if args.command == "release" and args.verb in ("pack", "publish", "verify"):
         from cpctrl import publisher
         return publisher.run(args)
     if args.managed_ultra:

@@ -144,6 +144,24 @@ class Cluster:
                 raise ValueError("wrong image ID, readiness or minimum capacity")
 
 
+def wait_api_hpa(cluster, desired):
+    # A new Deployment can finish its first rollout at one replica before the
+    # HPA observes it. Wait for the requested bounds and all serving replicas.
+    from jobs import k8s_ops
+
+    deadline = time.monotonic() + 240
+    while time.monotonic() < deadline:
+        state, deployment, _, hpa = k8s_ops._read(cluster, "api")
+        if hpa and any(hpa["spec"].get(key) != desired[key] for key in
+                       ("scaleTargetRef", "minReplicas", "maxReplicas", "metrics")):
+            raise RuntimeError("API HPA policy mismatch")
+        if (hpa and state["hpa"]["active"] and state["ready"]
+                and desired["minReplicas"] <= state["replicas"] <= desired["maxReplicas"]):
+            return deployment
+        time.sleep(3)
+    raise TimeoutError("API autoscaling or replicas not ready")
+
+
 def deploy(request, manifest, stacks, cluster):
     docs = manifests.resources(request, manifest, stacks)
     if request["action"] == "preview":
@@ -175,7 +193,9 @@ def deploy(request, manifest, stacks, cluster):
     for obj in docs:
         cluster.apply(obj)
     cluster.kube("rollout", "status", "deployment/" + name, "--timeout=600s", timeout=620)
-    actual = cluster.get("Deployment", name)
+    hpa = next((obj for obj in docs if obj["kind"] == "HorizontalPodAutoscaler"), None)
+    actual = (wait_api_hpa(cluster, hpa["spec"]) if hpa and request["environment"] == "ultra"
+              else cluster.get("Deployment", name))
     image = actual["spec"]["template"]["spec"]["containers"][0]["image"]
     if image != manifest["images"][component] or not actual["status"].get("availableReplicas"):
         raise RuntimeError("deployment readback mismatch")

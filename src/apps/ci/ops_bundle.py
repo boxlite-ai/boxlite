@@ -21,7 +21,8 @@ LAUNCHER = b'#!/bin/sh\nexec python3 -IB src/apps/ci/ops_bundle.py run "$@"\n'
 PATTERNS = (
     "ci/candidate.py", "Cargo.lock", "runner/src/next/store/schema.sql", "deploy/runner-image/Dockerfile",
     "ci/ops_bundle.py", "deploy/cpctrl/*.py", "deploy/jobs/*.py", "deploy/release/*.py",
-    "deploy/kubernetes/*.py", "deploy/certificates/*.py", "deploy/envoy/config.json", "deploy/observability/collector.yaml",
+    "deploy/kubernetes/*.py", "deploy/certificates/*.py", "deploy/commerce/*.py",
+    "deploy/envoy/config.json", "deploy/observability/collector.yaml",
     "deploy/observability/hyperdx.json", "infra/*.py", "infra/*/*.py", "infra/*/Pulumi*.yaml",
     "infra/requirements.txt", "migrations/*.sql",
     "deploy/runner-image/runner-next.service", "deploy/runner-image/runner-metadata",

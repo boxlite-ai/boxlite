@@ -1,5 +1,6 @@
 //! The launch proof is for the first registration only. Retrying registration
 //! preserves the journal position and process identity supplied by Runner.
+use cp_common::telemetry::{Outcome, Stage, Telemetry};
 use cp_rpc::DispatchClient;
 use cp_runner::next::{ControlPlane, protocol::*};
 use futures::future::BoxFuture;
@@ -12,6 +13,7 @@ pub const IDENTITY: &str =
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity";
 
 pub struct NativeControl {
+    pub telemetry: Option<Telemetry>,
     transport: DispatchClient<ControlPlaneRequest>,
     metadata: reqwest::Client,
     url: String,
@@ -35,11 +37,31 @@ impl NativeControl {
             .build()
             .map_err(|_| unavailable())?;
         Ok(Self {
+            telemetry: None,
             transport,
             metadata,
             url,
             audience: format!("https://api.{environment}.internal/runner"),
             first: AtomicBool::new(true),
+        })
+    }
+
+    fn report<'a, T: Send + 'a>(
+        &'a self,
+        call: BoxFuture<'a, io::Result<T>>,
+    ) -> BoxFuture<'a, io::Result<T>> {
+        let Some(telemetry) = &self.telemetry else {
+            return call;
+        };
+        Box::pin(async move {
+            let span = telemetry.start(Stage::Rpc, None);
+            let result = call.await;
+            span.finish(match &result {
+                Ok(_) => Outcome::Ok,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => Outcome::Timeout,
+                Err(_) => Outcome::Error,
+            });
+            result
         })
     }
 
@@ -93,7 +115,7 @@ impl ControlPlane for NativeControl {
             if !self.first.swap(false, Ordering::Relaxed) {
                 r.identity_proof = self.proof().await?;
             }
-            self.transport.register(r).await
+            self.report(self.transport.register(r)).await
         })
     }
 
@@ -101,13 +123,13 @@ impl ControlPlane for NativeControl {
         &self,
         r: ReportCapacityEventsRequest,
     ) -> BoxFuture<'_, io::Result<ReportCapacityEventsResponse>> {
-        self.transport.capacity(r)
+        self.report(self.transport.capacity(r))
     }
 
     fn digest(
         &self,
         r: ReportImageDigestRequest,
     ) -> BoxFuture<'_, io::Result<ReportImageDigestResponse>> {
-        self.transport.digest(r)
+        self.report(self.transport.digest(r))
     }
 }

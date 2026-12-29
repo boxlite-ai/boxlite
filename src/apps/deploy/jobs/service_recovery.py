@@ -110,7 +110,9 @@ def _workload(req, client, facts, cluster):
             or current["generation"] != obj["metadata"]["generation"]
             or (facts["replicas"] is None) != bool(current["hpa"])):
         return {"status": "UNKNOWN"}
-    if not current["ready"] or (current["hpa"] and not current["hpa"]["active"]):
+    policy = current["hpa"]
+    if not current["ready"] or (policy and (
+            not policy["active"] or not policy["min"] <= current["replicas"] <= policy["max"])):
         return dict(status="ACCEPTED", workload=current)
     result = dict(status="VERIFIED", workload=current)
     if component in ("api", "autoscaler"):

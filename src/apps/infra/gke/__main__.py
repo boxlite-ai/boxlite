@@ -9,6 +9,10 @@ from infra.shared import (
 )
 
 net = prerequisite("network")
+minimum = cfg.require_int("nodeMinimum") if shared_project else 2
+limit = cfg.require_int("nodeLimit")
+if not 1 <= minimum <= limit:
+    raise ValueError("invalid regional GKE node range")
 if shared_project:
     # The management runner may attach this identity but cannot grant roles.
     node_email = f"{namespace}-nodes@{project}.iam.gserviceaccount.com"
@@ -32,7 +36,7 @@ cluster = gcp.container.Cluster(
 node_type = cfg.get("machineType") if shared_project else None
 pool = gcp.container.NodePool(
     "nodes", name=namespace, location=region, cluster=cluster.name,
-    autoscaling={"total_min_node_count": 2, "total_max_node_count": cfg.require_int("nodeLimit")},
+    autoscaling={"total_min_node_count": minimum, "total_max_node_count": limit},
     node_config={"machine_type": node_type or "e2-standard-4", "service_account": node_email,
                  "workload_metadata_config": {"mode": "GKE_METADATA"},
                  "oauth_scopes": ["https://www.googleapis.com/auth/cloud-platform"]},
@@ -74,6 +78,8 @@ envoy = endpoint(provider, net, "envoy", "envoy", 6379, "redis", dependencies=[n
 publish(cluster=cluster.name, namespace=namespace, api=api, envoy=envoy, **credentials)
 if dispatch is not None:
     pulumi.export("native_dispatch_port", dispatch)
+    if cfg.get_bool("mockCommerce"):
+        pulumi.export("mock_commerce", True)
 
 issuer_ingress = []
 if shared_project and cfg.get_bool("runnerIssuer") is True:

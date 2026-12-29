@@ -74,9 +74,10 @@ class Manual(NativeInputs, TestCase):
             return
         if args[1:4] == ("compute", "images", "create"):
             self.writes.append("image")
-            return SimpleNamespace(stdout="11")
+            return SimpleNamespace(stdout="12" if args[4].startswith("ultra-runner-data-") else "11")
         if args[1:4] == ("compute", "images", "describe"):
-            return SimpleNamespace(stdout=("12" if args[4] == "ultra-data" else "11") + "\tREADY")
+            data = args[4] == "ultra-data" or args[4].startswith("ultra-runner-data-")
+            return SimpleNamespace(stdout=("12" if data else "11") + "\tREADY")
         if args[1:3] == ("projects", "describe"):
             return SimpleNamespace(stdout="123")
         if args[1:4] == ("storage", "buckets", "describe"):
@@ -129,6 +130,42 @@ class Manual(NativeInputs, TestCase):
         self.timeout = "build-claim.json"
         self.publish(5)
         self.assertEqual(self.writes, ["build-claim.json"])
+
+    def test_offline_management_pack_then_workstation_publish(self):
+        for reuse in (True, False):
+            if not reuse:
+                del self.spec["data_image"]
+            self.objects.clear()
+            self.writes.clear()
+            folder = self.root / f"pack-{reuse}"
+            with patch.dict(os.environ, CP_MANAGEMENT_SHA256="d"*64), patch.object(
+                    images, "prepare_data_disk", side_effect=lambda path: path.write_bytes(b"data")):
+                result = self.invoke(["pack", *self.inputs[1:], "--output-dir", str(folder)])
+                self.assertFalse(result["published"])
+                self.invoke(self.inputs + ["--check-only"], 3)
+            self.assertFalse(self.writes)
+            self.assertEqual(result["sha256"], candidate.digest(folder / "pack.json"))
+            expected = {"system.tar.gz", "pack.json"}
+            if not reuse:
+                expected.add("data.tar.gz")
+            self.assertEqual({p.name for p in folder.iterdir()}, expected)
+            args = [*self.inputs, "--packed-dir", str(folder)]
+            self.invoke(args + ["--check-only"], 3)
+            self.invoke(args + ["--pack-sha256", "0"*64, "--check-only"], 3)
+            args += ["--pack-sha256", result["sha256"]]
+            extra = ["--output-dir", str(self.root / f"published-{reuse}")]
+            self.invoke([*args, "--version", "manual-v1.2.4", *extra], 3)
+            disk = folder / "system.tar.gz"
+            original = disk.read_bytes()
+            disk.write_bytes(original + b"changed")
+            self.invoke(args + extra, 3)
+            self.assertFalse(self.writes)
+            disk.write_bytes(original)
+            self.assertFalse(self.invoke(args + ["--check-only"])["published"])
+            with patch.object(images, "build", side_effect=AssertionError("unexpected workstation build")):
+                self.assertTrue(self.invoke(args + extra)["published"])
+            self.assertEqual(self.writes[0], "build-claim.json")
+            self.assertEqual(self.writes.count("image"), 1 if reuse else 2)
 
     def test_readback_rejects_another_disk_or_container_without_resubmitting(self):
         result = self.publish()

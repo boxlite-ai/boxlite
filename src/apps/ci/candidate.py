@@ -199,7 +199,9 @@ def build(args):
     print(json.dumps(dict(tag=tag, sha=sha, sha256=checksum, rebuilt=sorted(targets))))
 
 
-def publish(tag, sha, spec, previous, programs, folder, configs, migrations, evidence, *, reserved):
+def publish(tag, sha, spec, previous, programs, folder, configs, migrations, evidence, *, reserved,
+            runner_builder=None):
+    runner_builder = runner_builder or images.build
     if reserved:
         # Create-only claim before any image push. Never clear it on timeout.
         claim = folder / "build-claim.json"
@@ -208,7 +210,7 @@ def publish(tag, sha, spec, previous, programs, folder, configs, migrations, evi
     image_tag = tag if tag.startswith("manual-v") else sha
     refs = {k: images.oci(v, k, spec["registry"], image_tag)
             for k, v in programs.items() if k != "runner"}
-    package = images.build(programs["runner"], folder, spec, tag, sha) if "runner" in programs else None
+    package = runner_builder(programs["runner"], folder, spec, tag, sha) if "runner" in programs else None
     raw, checksum = compose(tag, sha, spec, previous, refs, package, configs, migrations, evidence)
     manifest = folder / "release-candidate.json"
     manifest.write_bytes(raw)

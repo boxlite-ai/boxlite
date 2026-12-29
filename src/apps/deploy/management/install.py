@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -IB
 """Install and launch a digest-bound Linux management release without Git or Rust."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import platform
 import pwd
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -18,6 +20,8 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 ROOT = Path("/opt/boxlite-management")
 STATE = Path("/var/lib/boxlite-management")
 LAUNCH = Path("/usr/local/bin/cpctrl")
+PACK = Path("/usr/local/bin/cp-pack-job")
+LOCK = STATE / "pack.lock"
 CONFIG = Path("/etc/boxlite-management.json")
 BASE = "/usr/sbin:/usr/bin:/sbin:/bin"
 ALLOWED = {"CP_API_CA_FILE", "CP_API_URL", "CP_ENVOY_URL", "CP_API_TOKEN", "CP_SCALER_READ_TOKEN",
@@ -136,8 +140,11 @@ def install():
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--pulumi-sha256", required=True)
     parser.add_argument("--bucket", required=True)
+    parser.add_argument("--pack-sha256", help="Install the checked sibling pack.py on a shared host")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
+    if args.pack_sha256:
+        pack = checked(Path(__file__).with_name("pack.py").read_bytes(), args.pack_sha256)
     require(re.fullmatch("ultra-(?!mock-)[a-z0-9-]{1,56}[a-z0-9]", args.bucket)
             and re.fullmatch("[a-f0-9]{64}", args.pulumi_sha256))
     if not args.apply:
@@ -169,6 +176,10 @@ def install():
                 shutil.chown(STATE / name, user="cpctrl", group="cpctrl")
         account = pwd.getpwnam("cpctrl")
         require(STATE.resolve() == STATE and STATE.stat().st_uid == 0 and not STATE.stat().st_mode & 0o022)
+        if args.pack_sha256:
+            LOCK.touch(mode=0o644)
+            (root / "pack.py").write_bytes(pack)
+            runpy.run_path(str(root / "pack.py"))["tools"](invoke)
         env = environment(root, pins, scope)
         for name in ("gcp", "random", "kubernetes"):
             invoke(root / "pulumi/pulumi", "plugin", "install", "resource", name, "v" + deps["pulumi-" + name],
@@ -182,18 +193,43 @@ def install():
         link = LAUNCH.with_suffix(".next")
         link.symlink_to(root / "cpctrl")
         link.replace(LAUNCH)
+        if args.pack_sha256:
+            link = PACK.with_suffix(".next")
+            link.symlink_to(root / "cpctrl")
+            link.replace(PACK)
     except Exception:
         shutil.rmtree(root)
         raise
     print("Verified management installation")
 
 
-def launch():
+def host_lock(exclusive):
+    fd = os.open(LOCK, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        require(info.st_uid == 0 and not info.st_mode & 0o022)
+        fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        # Preserve the lock until the verified launcher and its operation exit.
+        os.set_inheritable(fd, True)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def launch(*, packing=False):
     os.umask(0o077)
-    require(os.getuid() == pwd.getpwnam("cpctrl").pw_uid)
+    require(os.getuid() == (0 if packing else pwd.getpwnam("cpctrl").pw_uid))
+    if packing or LOCK.exists():
+        host_lock(packing)
     root = LAUNCH.resolve().parent
     pins = json.loads((root / "pins.json").read_bytes())
     require(root.parent == ROOT and root.name == pins["CP_MANAGEMENT_SHA256"])
+    if packing:
+        require(PACK.resolve() == LAUNCH.resolve())
+        os.environ.clear()
+        os.environ.update(PATH=BASE, HOME="/root", LANG="C.UTF-8")
+        return runpy.run_path(str(root / "pack.py"))["run"](root, pins, context(), metadata)
     env = environment(root, pins, context())
     if CONFIG.exists():
         info = CONFIG.lstat()
@@ -209,6 +245,8 @@ if __name__ == "__main__":
     try:
         if Path(__file__) == LAUNCH:
             launch()
+        elif Path(__file__) == PACK:
+            launch(packing=True)
         else:
             os.umask(0o022)
             install()

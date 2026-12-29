@@ -1,4 +1,6 @@
 config:
   cp:environment: ultra
   cp:region: us-east5
-  cp:nodeLimit: 3
+  cp:nodeMinimum: 3
+  cp:nodeLimit: 4
+  cp:mockCommerce: true

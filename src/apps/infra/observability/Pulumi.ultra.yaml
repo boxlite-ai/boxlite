@@ -3,3 +3,4 @@ config:
   cp:region: us-east5
   cp:storageGiB: 100
   cp:retentionDays: 7
+  cp:mongoImage: docker.io/library/mongo@sha256:1330e3debc7dd71e268736767218376a66726de6bd8a0c401eaf15291204b181

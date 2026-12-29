@@ -93,7 +93,12 @@ def publish_disk(raw, project, name, prefix):
     name = match(r"[a-z][a-z0-9-]{1,61}[a-z0-9]", name)
     archive = raw.parent / (name + ".tar.gz")
     execute("tar", "-Sczf", archive, "-C", raw.parent, "disk.raw")
-    uri = f"{prefix}/{archive.name}"
+    return import_disk(archive, project, name, prefix)
+
+
+def import_disk(archive, project, name, prefix):
+    match(r"[a-z][a-z0-9-]{1,61}[a-z0-9]", name)
+    uri = f"{prefix}/{name}.tar.gz"
     upload(archive, uri)
     image = execute("gcloud", "compute", "images", "create", name, "--project", project,
                     "--source-uri", uri, "--format=value(id)", stdout=subprocess.PIPE)
@@ -126,7 +131,7 @@ sync
 """)
 
 
-def build(binary, folder, spec, tag, sha):
+def build(binary, folder, spec, tag, sha, *, offline=False):
     project = match("[a-z0-9-]+", spec["image_project"])
     prefix = "gs://" + match("[a-z0-9.-]+", spec["bucket"]) + "/releases/" + tag
     mock = "mock_tag" in spec
@@ -158,13 +163,21 @@ def build(binary, folder, spec, tag, sha):
         binary_digest = verify(archive, raw.parent / "verified")
         if not mock:
             extra["image_digest"] = "sha256:" + digest(raw)
-        system = publish_disk(raw, project, disk_prefix + "runner-next-" + suffix, prefix)
+        if offline:
+            execute("tar", "-Sczf", folder / "system.tar.gz", "-C", raw.parent, "disk.raw")
+        else:
+            system = publish_disk(raw, project, disk_prefix + "runner-next-" + suffix, prefix)
     data = spec.get("data_image")
     if not data:
         with tempfile.TemporaryDirectory(dir=folder) as work:
             raw = Path(work) / "disk.raw"
             prepare_data_disk(raw)
-            data = publish_disk(raw, project, disk_prefix + "runner-data-" + suffix, prefix)
+            if offline:
+                execute("tar", "-Sczf", folder / "data.tar.gz", "-C", raw.parent, "disk.raw")
+            else:
+                data = publish_disk(raw, project, disk_prefix + "runner-data-" + suffix, prefix)
+    if offline:
+        return extra
     package_uri = prefix + "/" + archive.name
     upload(archive, package_uri)
     return dict(pool="next", package_uri=package_uri, package_sha256=digest(archive),

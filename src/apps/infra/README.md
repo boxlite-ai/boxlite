@@ -21,6 +21,9 @@ cpctrl --env ultra --region us-east5 plan valkey scale --replicas 2
 cpctrl --env ultra --region us-east5 plan clickhouse resize --cpu 2 --memory 4Gi
 ```
 
+The ultra GKE pool uses 3–4 nodes across the entire region. The lower
+bound is `nodeMinimum`. A resize changes only the upper bound, `nodeLimit`.
+
 Size changes must already appear in the reviewed `Pulumi.ultra.yaml` for
 that module. This keeps the next deployment from silently undoing a change.
 The tool checks both the committed declaration and the actual Pulumi diff.

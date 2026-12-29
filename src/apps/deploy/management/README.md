@@ -1,8 +1,10 @@
 # Private ultra management VM
 
-This procedure uses one Ubuntu 24.04 x86_64 machine with an attached
-`ultra-management` service account. The VM has a 20 GB boot disk, no
-public address and no Rust toolchain. It is outside the six Pulumi stacks.
+This procedure uses one Ubuntu 24.04 x86_64 `e2-standard-2` with an attached
+`ultra-management` service account, a 20 GB boot disk and an 80 GB work disk.
+It has no public address or Rust toolchain and lives outside the six Pulumi stacks.
+Existing `e2-small` hosts with a single boot disk remain valid for deployment
+and cleanup under their original receipts. They cannot run the pack job.
 The original workstation owns the network until the VM returns a teardown
 receipt. Keep the original workstation's private state and credentials
 there throughout the operation.
@@ -77,12 +79,13 @@ The example uses a freshly downloaded directory called `cp-management`.
 
 ```bash
 gcloud compute scp --project="$CP_ULTRA_PROJECT" --zone="$ZONE" --tunnel-through-iap \
-  --recurse cp-management src/apps/deploy/management/install.py ultra-management:~/
+  --recurse cp-management src/apps/deploy/management/{install,pack}.py ultra-management:~/
 gcloud compute ssh ultra-management --project="$CP_ULTRA_PROJECT" --zone="$ZONE" --tunnel-through-iap
 ```
 
-On the VM, verify the installer's SHA-256 against your trusted checkout.
-Set the four variables below within the private session. Use the full
+On the VM, verify both scripts against your trusted checkout. Set
+`PACK_SCRIPT_SHA256` to the independently verified digest of `pack.py`.
+Omit `--pack-sha256` on legacy hosts. Use the full
 commit SHA. Allow outbound HTTPS to Ubuntu, the Google Cloud SDK repository,
 PyPI and Pulumi's CLI and provider downloads. The installer runs after
 `cloud-init`, installs the signed packages and exact SDK versions, and
@@ -93,6 +96,7 @@ tools while a generation is active.
 cloud-init status --wait
 sudo /usr/bin/python3 -IB install.py --source "$HOME/cp-management" \
   --commit "$COMMIT" --sha256 "$CP_MANAGEMENT_SHA256" \
+  --pack-sha256 "$PACK_SCRIPT_SHA256" \
   --pulumi-sha256 "$PULUMI_SHA256" --bucket "$CP_RELEASE_BUCKET" --apply
 sudo -n -u cpctrl -H /usr/local/bin/cpctrl --help
 ```
@@ -104,6 +108,53 @@ The optional `/etc/boxlite-management.json` accepts only a JSON mapping
 of the names in `install.py`'s `ALLOWED` to strings, including independent
 read, operations and release tokens. Provide only the required values.
 No personal cloud credentials belong on the machine.
+
+## Offline disk assembly
+
+Use the same tested commit for the installed bundle and Linux programs.
+The Mac retains upload credentials. The VM runs only `cpctrl release pack`
+as the separate `cppack` user inside an isolated network namespace. The job
+has no access to the metadata service, managed configuration or deployment
+state. It uses guestfish with software emulation. A host lock excludes
+concurrent deployment while each packing operation runs.
+
+After approval, run the following on the Mac. Use a fresh private directory
+for `INPUT`. Place the clean raw disk at `base.raw`, the reviewed manual
+release spec at `spec.json`, the verified programs under `services/`, the
+five runtime files and inventory under `runtime/`, and **only** the five
+public trust files under `trust/`. The release bucket must match the one
+selected at installation. Do not send credential files or private keys.
+
+```bash
+set -euo pipefail
+umask 077
+manager verify --apply
+VM_ID=$(jq -er '.vm | select(test("^[0-9]+$"))' "$HOME/.boxlite-cpctrl/management/$GENERATION.json")
+JOB_UUID=$(uuidgen | tr '[:upper:]' '[:lower:]')
+pack_remote() {
+    gcloud compute ssh ultra-management --project="$CP_ULTRA_PROJECT" --zone="$ZONE" \
+      --tunnel-through-iap --command="sudo -n /usr/local/bin/cp-pack-job $GENERATION $VM_ID $*" -- -T
+}
+# Only after verifying the new 80 GB work disk. This initializes its ext4 filesystem.
+pack_remote prepare
+printf '%s\n' "$TAG" > "$INPUT/version.txt"
+COPYFILE_DISABLE=1 tar -czf - -C "$INPUT" version.txt spec.json base.raw \
+  services/{cp-api,cp-runner,autoscaler-next} \
+  runtime/{runtime.json,boxlite-shim,boxlite-guest,vmlinux,guest-mke2fs,guest-resize2fs} \
+  trust/{trust.json,trust.pub,trust.sig,rpc-ca.crt,https-ca.crt} | pack_remote upload "$JOB_UUID"
+pack_remote run "$JOB_UUID" > "$PRIVATE/$JOB_UUID.json"
+PACK_SHA256=$(jq -er '.sha256 | select(test("^[a-f0-9]{64}$"))' "$PRIVATE/$JOB_UUID.json")
+PACKED="$PRIVATE/$JOB_UUID"
+mkdir -m 700 "$PACKED"
+pack_remote download "$JOB_UUID" | tar -xf - -C "$PACKED"
+test "$(shasum -a 256 "$PACKED/pack.json" | cut -d' ' -f1)" = "$PACK_SHA256"
+```
+
+Pass `--packed-dir "$PACKED" --pack-sha256 "$PACK_SHA256"` to the Mac
+publisher with the original inputs. Verify the publication before running
+`pack_remote clean "$JOB_UUID"`. Never rerun a job with the same UUID after
+an interrupted upload or failed assembly. A completed job permits another
+download. Inspect the existing receipt before retrying an unknown cloud write.
 
 ## Transfer and return the network
 
@@ -124,8 +175,8 @@ remote_cpctrl 'env create ultra --jobs 2'
 ```
 
 After **explicit teardown approval** and removal of all Runner VMs, save
-the audit evidence and backup any required data before deleting the boot
-disk. The command checks the retained handoff against the original network
+the audit evidence and back up any required data before deleting the boot
+and work disks. The command checks both numeric disk IDs and the retained handoff against the original network
 owner's receipt. Remove delegation if previously granted. Deleting the
 instance and dedicated identity also retires their resource-scoped grants.
 Verify no residual grants, instances, disks or firewall rules remain.
@@ -145,8 +196,9 @@ Push builds of the development branch run the control-plane checks first.
 The management job has read-only repository access and needs no cloud
 credentials. For manual integration, use the
 [standalone publisher](../README.md#manual-native-publication-for-ultra)
-on a separate build host and pass the verified version and checksum to the
-management host. The following GitHub settings apply only to automated builds.
+on the Mac with [offline disk assembly](#offline-disk-assembly) or a
+dedicated Linux publisher, then pass the verified version and checksum to
+the management host. The following GitHub settings apply only to automated builds.
 
 Use the [protected ultra tag workflow](../../ci/README.md#native-ultra-tag-builds)
 to build a native candidate from the tested branch tip. The workflow fixes

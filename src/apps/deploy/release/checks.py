@@ -57,7 +57,7 @@ def probe(name, client):
 
 
 SIZING = {
-    "gke": ("resize", {"node_limit": (3, 2)}),
+    "gke": ("resize", {"node_limit": rehearsal.SHAPES["gke"]["nodeLimit"]}),
     "clickhouse": ("resize", {"cpu": ("1", "1100m"), "memory": ("2Gi", "2Gi")}),
     "alloydb": ("scale", {"read_nodes": (1, 2)}),
     "valkey": ("scale", {"replicas": (1, 2)}),
