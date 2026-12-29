@@ -118,6 +118,11 @@ jobs:
     outputs:
       run-ci: &run-ci ${{ github.event_name != 'merge_group' || steps.queue.outputs.run-queue-ci != 'false' }}
       is-release: ${{ steps.queue.outputs.is-release }}
+      # A release PR, in its own runs and in the queue, keeps macOS work on Apple Silicon.
+      release-pr: >-
+        ${{ steps.queue.outputs.is-release == 'true' ||
+            (github.event_name == 'pull_request' &&
+             startsWith(github.event.pull_request.title, 'chore(release): bump version to ')) }}
       linux-platforms: ${{ steps.native.outputs.linux-platforms }}
       linux-x64: ${{ steps.native.outputs.linux-x64-gnu }}
       linux-arm64: ${{ steps.native.outputs.linux-arm64-gnu }}
@@ -788,10 +793,10 @@ jobs:
       matrix:
         platform: ${{ fromJSON(needs.changes.outputs.darwin-arm64) }}
     permissions: *coverage-permissions
-    # Apple Silicon runs every pass for the queued release run. Otherwise it
-    # runs the hypervisor and VMM pass, and rust-macos-x86_64 runs the rest.
+    # Apple Silicon runs every pass for a release PR. Otherwise it runs the
+    # hypervisor and VMM pass, and rust-macos-x86_64 runs the rest.
     env:
-      RUST_UNIT_PASSES: ${{ needs.changes.outputs.is-release == 'true' && 'all' || 'vmm' }}
+      RUST_UNIT_PASSES: ${{ needs.changes.outputs.release-pr == 'true' && 'all' || 'vmm' }}
     steps: *rust-test-steps
 
   # No unit test here boots a VM, so the passes that do not need the arm64
@@ -801,7 +806,7 @@ jobs:
     name: Rust Tests (macOS x86_64 host)
     needs: changes
     if: >-
-      ${{ needs.changes.outputs.is-release != 'true' && github.event_name != 'merge_group' &&
+      ${{ needs.changes.outputs.release-pr != 'true' && github.event_name != 'merge_group' &&
           needs.changes.outputs.rust == 'true' }}
     runs-on: macos-15-intel
     strategy:
@@ -902,9 +907,7 @@ jobs:
     name: Python Tests (${{ matrix.platform.target }} / Python ${{ matrix.python-version }})
     needs: changes
     if: ${{ needs.changes.outputs.python == 'true' }}
-    # The SDK unit tests build no native code, so their macOS rows use the
-    # x86_64 runner. The queued release run keeps them on Apple Silicon.
-    runs-on: &sdk-runner ${{ matrix.platform.os == 'macos-15' && needs.changes.outputs.is-release != 'true' && 'macos-15-intel' || vars.BOXLITE_CI_DISABLE != 'true' && matrix.platform.os == 'ubuntu-latest' && 'boxlite' || matrix.platform.os }}
+    runs-on: &sdk-runner ${{ vars.BOXLITE_CI_DISABLE != 'true' && matrix.platform.os == 'ubuntu-latest' && 'boxlite' || matrix.platform.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -1186,8 +1189,7 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             profile: debug
-          # The guest is cross-built and never run on the host, so any Mac CPU works.
-          - os: macos-15-intel
+          - os: macos-15
             target: aarch64-unknown-linux-musl
             profile: release
     permissions:

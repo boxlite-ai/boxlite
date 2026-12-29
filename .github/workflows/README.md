@@ -334,20 +334,16 @@ If release PR A enters the queue before ordinary PR B, only A requests macOS, ev
 
 ### macOS runner architecture
 
-macOS on Apple Silicon is the only supported Mac platform. Jobs that never execute arm64 product code still run on the x86_64 `macos-15-intel` runner, so Apple Silicon runners serve the jobs that need them.
+macOS on Apple Silicon is the only supported Mac platform. Clippy and most Rust test passes never execute arm64 product code, so they run on the x86_64 `macos-15-intel` runner.
 
 | macOS job | Runner | Why |
 | --- | --- | --- |
-| Python and Node unit tests | `macos-15-intel` | They build no native code. |
 | Clippy | `macos-15-intel` | It lints `aarch64-apple-darwin` and `aarch64-unknown-linux-musl` by name and runs nothing. |
-| Guest artifacts | `macos-15-intel` | It cross-builds the Linux arm64 guest and only inspects the files. |
 | Rust tests, all passes but `vmm` | `macos-15-intel` | No unit test boots a VM. |
 | Rust tests, `vmm` pass | `macos-15` | It tests the arm64 Hypervisor.framework backend. |
-| Go tests and release builds | `macos-15` | They build or load the real arm64 runtime. |
+| Everything else | `macos-15` | It builds or loads arm64 code, or costs too little to move. |
 
-Check names keep the `darwin-arm64` platform id on both runners.
-
-The queued release run is the exception. There the Python, Node and Rust jobs all use `macos-15`, and `rust-macos` runs every pass. The lint workflow has no release classification, so Clippy always uses the x86_64 runner.
+A release PR is the exception. Its pull-request runs and its queue run keep Clippy on `macos-15`, and `rust-macos` runs every pass there. Test and Lint detect it by the `chore(release): bump version to ` title prefix or the queue classification.
 
 `RUST_UNIT_PASSES` selects the passes of `make coverage` and `make coverage:lcov`. It takes `all`, the default, or a list from `core shared vmm rest runtime cli bindings guest`. For example, `make coverage:lcov RUST_UNIT_PASSES=vmm` runs only the hypervisor and VMM tests.
 

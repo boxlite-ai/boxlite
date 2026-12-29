@@ -240,7 +240,7 @@ test('release Rust runs on macOS even without a Rust path change', () => {
   assert.equal(evaluate(jobs['go-linux-arm64'].if, ctx), true)
 })
 
-test('Rust macOS passes split by CPU except in the queued release run', () => {
+test('Rust macOS passes split by CPU except for a release PR', () => {
   const jobs = workflow().jobs
   const arm64 = jobs['rust-macos'], x86 = jobs['rust-macos-x86_64']
   const passes = (ctx: any) => evaluate(arm64.env.RUST_UNIT_PASSES, ctx)
@@ -251,10 +251,14 @@ test('Rust macOS passes split by CPU except in the queued release run', () => {
   assert.equal(passes(pr), 'vmm')
   const release = context('merge_group', false, false)
   release.needs.changes.outputs['is-release'] = 'true'
+  release.needs.changes.outputs['release-pr'] = 'true'
   release.needs.changes.outputs.rust = 'true'
   assert.equal(evaluate(arm64.if, release), true)
   assert.equal(evaluate(x86.if, release), false)
   assert.equal(passes(release), 'all')
+  pr.needs.changes.outputs['release-pr'] = 'true'
+  assert.equal(evaluate(x86.if, pr), false)
+  assert.equal(passes(pr), 'all')
   assert.equal(x86['runs-on'], 'macos-15-intel')
   assert.equal(x86.env.BOXLITE_NO_VM_BACKEND, '1')
   assert.deepEqual(x86.steps, arm64.steps)

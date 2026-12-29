@@ -38,8 +38,8 @@ function assertRunner(
   }
 }
 
-// macOS legs that never execute arm64 product code run on the x86_64 runner.
-const X86_64_MAC_JOBS = new Set(['lint.yml/clippy', 'test.yml/python', 'test.yml/node'])
+// macOS legs that only check code run on the x86_64 runner.
+const X86_64_MAC_JOBS = new Set(['lint.yml/clippy'])
 
 for (const [name, job, linuxRunner] of [
   ['lint.yml', 'clippy', 'boxlite-4vcpu-16gbmem-64gbdisk'],
@@ -58,7 +58,7 @@ for (const [name, job, linuxRunner] of [
   test(`${name}/${job} switches only Linux x64 to hosted Ubuntu`, () => {
     const { platforms } = JSON.parse(readFileSync(join(REPO_ROOT, '.github/ci-config.json'), 'utf8'))
     const selection = workflow(name).jobs[job]['runs-on']
-    const needs = { changes: { outputs: { 'is-release': 'false' } } }
+    const needs = { changes: { outputs: { 'release-pr': 'false' } } }
     for (const { os, target } of platforms) {
       const moved = target === 'darwin-arm64' && X86_64_MAC_JOBS.has(`${name}/${job}`)
       const expected = target === 'linux-x64-gnu' ? linuxRunner : moved ? 'macos-15-intel' : os
@@ -67,18 +67,29 @@ for (const [name, job, linuxRunner] of [
   })
 }
 
-test('the queued release run keeps the SDK unit tests on Apple Silicon', () => {
-  const needs = { changes: { outputs: { 'is-release': 'true' } } }
-  for (const job of ['python', 'node']) {
-    const selection = workflow('test.yml').jobs[job]['runs-on']
-    assertRunner(selection, 'macos-15', { matrix: { platform: { os: 'macos-15' } }, needs })
-  }
+test('a release PR keeps macOS Clippy on Apple Silicon', () => {
+  const needs = { changes: { outputs: { 'release-pr': 'true' } } }
+  const selection = workflow('lint.yml').jobs.clippy['runs-on']
+  assertRunner(selection, 'macos-15', { matrix: { os: 'macos-15' }, needs })
 })
 
-test('the macOS guest artifacts row cross-builds on the x86_64 runner', () => {
-  const rows = workflow('test.yml').jobs.guest_artifacts.strategy.matrix.include
-  const mac = rows.filter((row: any) => row.os.startsWith('macos'))
-  assert.deepEqual(mac, [{ os: 'macos-15-intel', target: 'aarch64-unknown-linux-musl', profile: 'release' }])
+test('Test and Lint classify a release PR in its own runs and in the queue', () => {
+  const title = 'chore(release): bump version to 1.2.3'
+  const classify = (file: string, github: any, queue = {}) => {
+    const expression = workflow(file).jobs.changes.outputs['release-pr'].replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+    const ast = new Parser(new Lexer(expression).lex().tokens, ['github', 'steps'], [
+      { name: 'startsWith', minArgs: 2, maxArgs: 2 },
+    ]).parse()
+    const inputs = JSON.parse(JSON.stringify({ github, steps: { queue: { outputs: queue } } }), data.reviver)
+    return new Evaluator(ast, inputs).evaluate().coerceString()
+  }
+  for (const file of ['test.yml', 'lint.yml']) {
+    assert.equal(classify(file, { event_name: 'pull_request', event: { pull_request: { title } } }), 'true', file)
+    assert.equal(classify(file, { event_name: 'pull_request', event: { pull_request: { title: 'fix: x' } } }), 'false', file)
+    assert.equal(classify(file, { event_name: 'merge_group', event: {} }, { 'is-release': 'true' }), 'true', file)
+    assert.equal(classify(file, { event_name: 'merge_group', event: {} }, { 'is-release': 'false' }), 'false', file)
+    assert.equal(classify(file, { event_name: 'push', event: {} }), 'false', file)
+  }
 })
 
 for (const [name, job, runner] of [
