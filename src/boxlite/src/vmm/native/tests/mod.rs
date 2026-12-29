@@ -544,12 +544,14 @@ fn build_restore_config_has_no_thp_field_and_sets_rebind_fs_roots() {
         rebind_fs_roots,
         vsock,
         network,
+        nested_virtualization,
     } = restored;
     assert_eq!(disks.len(), 1);
     assert!(filesystem.is_some());
     assert!(rebind_fs_roots);
     assert!(vsock.is_some());
     assert!(network.is_none());
+    assert!(!nested_virtualization);
     assert!(NativeVmmInstance::create(shared_spec).is_ok());
 
     // Any non-empty fs_shares set enables rebinding (including a non-SHARED

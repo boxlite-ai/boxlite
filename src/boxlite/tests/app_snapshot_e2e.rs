@@ -3,10 +3,14 @@
 //! multi-instance isolation, smaps/THP verification, and corrupt-template
 //! fallback on Linux x86_64 KVM.
 //!
-//! Run on Linux x86_64 with `/dev/kvm`, `VMM_KERNEL`, and a `boxlite-shim` built
-//! with `--features native`:
+//! Run on Linux x86_64 with `/dev/kvm`, optional `VMM_KERNEL`, and a
+//! `boxlite-shim` built with `--features native`:
 //! ```sh
-//! cargo test -p boxlite --features native --test app_snapshot_e2e -- --ignored --test-threads=1 --nocapture
+//! # Ordinary KVM host (does not require nested KVM):
+//! cargo test -p boxlite --features native --test app_snapshot_e2e app_snapshot_fast_create_e2e -- --ignored --test-threads=1 --nocapture
+//!
+//! # Nested KVM host (also requires kvm_intel/kvm_amd nested=Y/1, cgroup v2, and user namespaces):
+//! cargo test -p boxlite --features native --test app_snapshot_e2e app_snapshot_nested_virtualization_e2e -- --ignored --test-threads=1 --nocapture
 //! ```
 #![cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
 
@@ -1505,7 +1509,7 @@ async fn app_snapshot_nested_virtualization_e2e() {
 
     let kernel_path = std::env::var_os("VMM_KERNEL").map(PathBuf::from);
     let kernel_ref = kernel_path.as_deref();
-    let home = PerTestBoxHome::new("app-snap-nested-e2e");
+    let home = PerTestBoxHome::isolated();
     let nested_marker = "nested-warmed-v1";
 
     let nested_cfg = AppSnapshotConfig {
@@ -1589,8 +1593,7 @@ async fn app_snapshot_nested_virtualization_e2e() {
         &home,
         nested_box.id().as_str(),
         "nested-hit",
-        &read_meta_artifact_path(&template_dir, "memory"),
-        true,
+        &template_dir,
     );
     println!(
         "[app_snapshot_e2e] NESTED WARM HIT ok flag={} create={}ms start={}ms exec={}ms total={}ms",

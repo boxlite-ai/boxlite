@@ -410,17 +410,20 @@ where
             let guard = BuilderBoxCleanupGuard::new(Arc::clone(&rt), bx.id().clone());
             (bx, guard)
         });
-        // If the receiver was already dropped (caller cancelled), drop `result`
-        // (so `BuilderBoxCleanupGuard::drop` registers its follow-up rollback)
-        // before dropping `rollback`, keeping the pending-rollback count non-zero.
-        if let Err(unsent) = tx.send(result) {
+        // Transfer `(result, rollback)` together so dropping a cancelled receiver
+        // drops `result` (`BuilderBoxCleanupGuard::drop` registers its follow-up
+        // rollback) before releasing `rollback`, keeping the pending-rollback
+        // count non-zero across the handoff window.
+        if let Err((unsent, rollback)) = tx.send((result, rollback)) {
             drop(unsent);
+            drop(rollback);
         }
-        drop(rollback);
     });
-    rx.await.map_err(|_| {
+    let (result, rollback) = rx.await.map_err(|_| {
         BoxliteError::Internal("app snapshot builder box creation task exited unexpectedly".into())
-    })?
+    })?;
+    drop(rollback);
+    result
 }
 
 /// Run a builder lifecycle step inside an independent task that keeps ownership
