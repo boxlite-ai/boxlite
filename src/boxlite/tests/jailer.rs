@@ -1,10 +1,13 @@
 //! Integration tests for jailer enforcement.
 //!
 //! Verifies:
-//! 1. Jailer is enabled by default on macOS (disabled by default on Linux)
+//! 1. Jailer is enabled by default on macOS and Linux
 //! 2. Boxes start and execute correctly with jailer enabled (regression guard)
 //! 3. Explicitly disabling the jailer still works
 //! 4. On Linux: bwrap creates isolated mount/user namespaces
+//! 5. On Linux: native Landlock jailer (`BOXLITE_LINUX_SANDBOX=native`) enforces
+//!    fail-closed backend selection, seccomp, cap-drop, `PR_SET_DUMPABLE(0)`,
+//!    networking, volume mounts, and detach lifecycle
 
 mod common;
 
@@ -208,9 +211,53 @@ fn standard_mode_enables_jailer() {
 // INTEGRATION TESTS: Jailer enabled regression guard
 // ============================================================================
 
+#[cfg(target_os = "linux")]
+static LINUX_SANDBOX_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(target_os = "linux")]
+async fn lock_linux_sandbox_env() -> tokio::sync::MutexGuard<'static, ()> {
+    LINUX_SANDBOX_ENV_LOCK.lock().await
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxSandboxEnvGuard {
+    prev: Option<std::ffi::OsString>,
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxSandboxEnvGuard {
+    async fn set(value: &str) -> Self {
+        let guard = LINUX_SANDBOX_ENV_LOCK.lock().await;
+        let prev = std::env::var_os("BOXLITE_LINUX_SANDBOX");
+        // SAFETY: Serialized across all tests in this binary via LINUX_SANDBOX_ENV_LOCK.
+        unsafe { std::env::set_var("BOXLITE_LINUX_SANDBOX", value) };
+        Self {
+            prev,
+            _guard: guard,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxSandboxEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restores prior value while holding LINUX_SANDBOX_ENV_LOCK.
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var("BOXLITE_LINUX_SANDBOX", v),
+                None => std::env::remove_var("BOXLITE_LINUX_SANDBOX"),
+            }
+        }
+    }
+}
+
 /// Box with jailer enabled starts and executes commands successfully.
 #[tokio::test]
 async fn jailer_enabled_box_starts_and_executes() {
+    #[cfg(target_os = "linux")]
+    let _env_guard = lock_linux_sandbox_env().await;
+
     let jh = JailerHome::new();
     let t = BoxTestBase::with_home(jh.home, jailer_enabled_options()).await;
     t.bx.start().await.unwrap();
@@ -224,6 +271,9 @@ async fn jailer_enabled_box_starts_and_executes() {
 
 #[tokio::test]
 async fn jailer_shares_single_staged_shim_across_boxes() {
+    #[cfg(target_os = "linux")]
+    let _env_guard = lock_linux_sandbox_env().await;
+
     let t = BoxTestBase::with_home(JailerHome::new().home, jailer_enabled_options()).await;
     let second = t
         .runtime
@@ -291,6 +341,9 @@ async fn jailer_shares_single_staged_shim_across_boxes() {
 /// because that is the only combination config validation still accepts.
 #[tokio::test]
 async fn host_network_grants_off_box_starts_and_executes() {
+    #[cfg(target_os = "linux")]
+    let _env_guard = lock_linux_sandbox_env().await;
+
     let jh = JailerHome::new();
     let mut advanced = AdvancedBoxOptions::default();
     advanced.security = SecurityOptions {
@@ -316,6 +369,9 @@ async fn host_network_grants_off_box_starts_and_executes() {
 /// Box with jailer explicitly disabled still works (development mode).
 #[tokio::test]
 async fn jailer_disabled_box_starts_and_executes() {
+    #[cfg(target_os = "linux")]
+    let _env_guard = lock_linux_sandbox_env().await;
+
     let jh = JailerHome::new();
     let t = BoxTestBase::with_home(jh.home, jailer_disabled_options()).await;
     t.bx.start().await.unwrap();
@@ -464,6 +520,8 @@ fn isolated_descendant(root: u32, host: &std::path::Path) -> Option<u32> {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn jailer_creates_isolated_mount_namespace() {
+    let _env_guard = LinuxSandboxEnvGuard::set("bwrap").await;
+
     let jh = JailerHome::new();
     let t = BoxTestBase::with_home(jh.home, jailer_enabled_options()).await;
     t.bx.start().await.unwrap();
@@ -499,4 +557,397 @@ async fn jailer_creates_isolated_mount_namespace() {
          namespace than the test, but recorded pid {recorded_pid} and all of its \
          descendants share the test namespace {self_mnt_ns:?} (bwrap isolation inactive)"
     );
+}
+
+// ============================================================================
+// LINUX-ONLY: Native Landlock jailer integration tests
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+mod native_linux_jailer_tests {
+    use super::*;
+    use boxlite::BoxCommand;
+    use boxlite::runtime::options::{PortProtocol, PortSpec, VolumeSpec};
+    use std::io::ErrorKind;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const ZERO_CAPS: &str = "0000000000000000";
+    const CAP_SETPCAP_BIT: u64 = 1u64 << 8;
+
+    fn native_options(network_enabled: bool) -> BoxOptions {
+        let mut advanced = AdvancedBoxOptions::default();
+        advanced.security = SecurityOptions {
+            jailer_enabled: true,
+            seccomp_enabled: true,
+            network_enabled,
+            ..SecurityOptions::default()
+        };
+        let network = if network_enabled {
+            NetworkSpec::Enabled {
+                allow_net: Vec::new(),
+            }
+        } else {
+            NetworkSpec::Disabled
+        };
+        BoxOptions {
+            advanced,
+            network,
+            ..common::alpine_opts()
+        }
+    }
+
+    fn read_shim_pid(home_dir: &std::path::Path, box_id: &str) -> u32 {
+        let pid_file = home_dir.join("boxes").join(box_id).join("shim.pid");
+        boxlite::util::PidFileReader::at(&pid_file)
+            .read()
+            .map(|r| r.pid)
+            .expect("Should read shim PID file")
+    }
+
+    fn parse_status_field<'a>(status: &'a str, key: &str) -> &'a str {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(key).map(str::trim))
+            .unwrap_or_else(|| panic!("missing {key} in /proc status:\n{status}"))
+    }
+
+    fn parse_seccomp_filters(status: &str) -> u32 {
+        status
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Seccomp_filters:")
+                    .map(|val| val.trim().parse::<u32>().expect("parse Seccomp_filters"))
+            })
+            .unwrap_or(0)
+    }
+
+    fn parent_seccomp_filters() -> u32 {
+        let self_status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+        parse_seccomp_filters(&self_status)
+    }
+
+    async fn assert_native_start_fails_closed(options: BoxOptions) {
+        let jh = JailerHome::new();
+        let t = BoxTestBase::with_home(jh.home, options).await;
+        let err =
+            t.bx.start()
+                .await
+                .expect_err("BOXLITE_LINUX_SANDBOX=native must fail closed when ABI < 6");
+        let msg = err.to_string();
+        assert!(
+            msg.to_lowercase().contains("landlock") || msg.to_lowercase().contains("abi"),
+            "expected Landlock ABI error on unsupported host, got: {msg}"
+        );
+    }
+
+    fn assert_all_threads_tsync_seccomp(pid: u32, parent_filters: u32) {
+        let task_dir = format!("/proc/{pid}/task");
+        let entries = fs::read_dir(&task_dir).expect("read shim /proc/<pid>/task");
+        let mut checked_threads = 0usize;
+        for entry in entries {
+            let entry = entry.expect("read /proc/<pid>/task entry");
+            let tid = entry.file_name().to_string_lossy().into_owned();
+            let status_path = entry.path().join("status");
+            let status = match fs::read_to_string(&status_path) {
+                Ok(s) => s,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => panic!("read {status_path:?}: {err}"),
+            };
+            assert_eq!(
+                parse_status_field(&status, "Seccomp:"),
+                "2",
+                "thread {tid} of shim {pid} must run in SECCOMP_MODE_FILTER"
+            );
+            let filters = parse_seccomp_filters(&status);
+            assert!(
+                filters > parent_filters,
+                "thread {tid} of shim {pid} must inherit newly installed TSYNC filter \
+                 (thread_filters={filters}, parent_filters={parent_filters})"
+            );
+            checked_threads += 1;
+        }
+        assert!(
+            checked_threads > 1,
+            "expected multi-threaded shim (gvproxy/logging/VMM) to prove TSYNC, saw {checked_threads}"
+        );
+    }
+
+    fn assert_native_shim_isolation(pid: u32, parent_filters: u32, check_dumpable: bool) {
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+            .expect("read shim /proc/<pid>/comm")
+            .trim()
+            .to_owned();
+        assert_ne!(
+            comm, "bwrap",
+            "native backend must spawn shim directly instead of bwrap (pid={pid})"
+        );
+        assert!(
+            matches!(comm.as_str(), "boxlite-shim" | "libkrun VM"),
+            "unexpected native shim comm={comm:?} (pid={pid})"
+        );
+
+        let status = fs::read_to_string(format!("/proc/{pid}/status"))
+            .expect("read shim /proc/<pid>/status");
+        assert_eq!(parse_status_field(&status, "NoNewPrivs:"), "1");
+        assert_eq!(parse_status_field(&status, "Seccomp:"), "2");
+        let filters = parse_seccomp_filters(&status);
+        assert!(
+            filters > parent_filters,
+            "expected shim Seccomp_filters ({filters}) > parent Seccomp_filters ({parent_filters})"
+        );
+
+        assert_eq!(parse_status_field(&status, "CapEff:"), ZERO_CAPS);
+        assert_eq!(parse_status_field(&status, "CapPrm:"), ZERO_CAPS);
+        assert_eq!(parse_status_field(&status, "CapInh:"), ZERO_CAPS);
+        assert_eq!(parse_status_field(&status, "CapAmb:"), ZERO_CAPS);
+
+        let self_status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+        let self_cap_eff = u64::from_str_radix(parse_status_field(&self_status, "CapEff:"), 16)
+            .expect("parse self CapEff");
+        if (self_cap_eff & CAP_SETPCAP_BIT) != 0 {
+            assert_eq!(
+                parse_status_field(&status, "CapBnd:"),
+                ZERO_CAPS,
+                "CapBnd must be cleared when parent holds CAP_SETPCAP"
+            );
+        }
+
+        if check_dumpable {
+            let environ_path = format!("/proc/{pid}/environ");
+            let meta = fs::metadata(&environ_path).expect("stat shim /proc/<pid>/environ");
+            assert_eq!(
+                meta.uid(),
+                0,
+                "PR_SET_DUMPABLE(0) must mark /proc/<pid>/environ owned by uid 0"
+            );
+            assert_eq!(
+                meta.gid(),
+                0,
+                "PR_SET_DUMPABLE(0) must mark /proc/<pid>/environ owned by gid 0"
+            );
+            // SAFETY: geteuid takes no arguments and has no preconditions.
+            if unsafe { libc::geteuid() } != 0 {
+                let err = fs::File::open(&environ_path)
+                    .expect_err("non-root must not read /proc/<pid>/environ when dumpable=0");
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied,
+                    "expected EACCES reading /proc/<pid>/environ, got {err}"
+                );
+            }
+        }
+    }
+
+    async fn read_tcp_line_with_retry(port: u16, expected: &str, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let last_err = match tokio::time::timeout(Duration::from_secs(2), async {
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await?;
+                Ok::<_, std::io::Error>(String::from_utf8_lossy(&buf).trim().to_string())
+            })
+            .await
+            {
+                Ok(Ok(reply)) if reply == expected => return reply,
+                Ok(Ok(reply)) => format!("unexpected reply: {reply:?}"),
+                Ok(Err(err)) => err.to_string(),
+                Err(_) => "timed out reading TCP reply".to_string(),
+            };
+            assert!(
+                Instant::now() < deadline,
+                "TCP forward on 127.0.0.1:{port} did not return {expected:?}: {last_err}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_native_linux_jailer_invalid_backend_fails_closed() {
+        let _env_guard = LinuxSandboxEnvGuard::set("invalid_backend").await;
+
+        let jh = JailerHome::new();
+        let t = BoxTestBase::with_home(jh.home, native_options(false)).await;
+        let err =
+            t.bx.start()
+                .await
+                .expect_err("invalid BOXLITE_LINUX_SANDBOX must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("BOXLITE_LINUX_SANDBOX") || msg.contains("invalid_backend"),
+            "unexpected error for invalid backend: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_native_linux_jailer_net_on_seccomp_caps_and_dumpable() {
+        let _env_guard = LinuxSandboxEnvGuard::set("native").await;
+        if !boxlite::jailer::landlock::is_native_landlock_supported() {
+            assert_native_start_fails_closed(native_options(true)).await;
+            return;
+        }
+        let parent_filters = parent_seccomp_filters();
+
+        // Local host TCP echo server reachable from the guest via gvproxy gateway
+        // (192.168.127.254), avoiding any external internet dependency.
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral host listener");
+        let host_port = listener.local_addr().expect("listener local addr").port();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(reader);
+                    if reader.read_line(&mut line).await.is_ok() {
+                        let reply = format!("host-ack:{}\n", line.trim());
+                        let _ = writer.write_all(reply.as_bytes()).await;
+                        let _ = writer.flush().await;
+                        let _ = writer.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let mut options = native_options(true);
+        options.ports = vec![PortSpec {
+            host_port: None,
+            guest_port: 18080,
+            protocol: PortProtocol::Tcp,
+            host_ip: Some("127.0.0.1".to_string()),
+        }];
+
+        let jh = JailerHome::new();
+        let t = BoxTestBase::with_home(jh.home, options).await;
+        t.bx.start().await.unwrap();
+
+        let _keepalive = t.bx.exec(BoxCommand::new("sleep").arg("30")).await.unwrap();
+        let pid = read_shim_pid(t.home_dir(), t.bx.id().as_str());
+        assert_native_shim_isolation(pid, parent_filters, true);
+        assert_all_threads_tsync_seccomp(pid, parent_filters);
+
+        let ifconfig = t.exec_stdout("ip", &["link", "show", "eth0"]).await;
+        assert!(
+            ifconfig.contains("eth0"),
+            "expected guest eth0 interface, got: {ifconfig}"
+        );
+
+        let _ = t
+            .exec_stdout(
+                "sh",
+                &[
+                    "-c",
+                    "sh -c 'while true; do (printf \"guest-ok:native\\n\"; sleep 0.2) | nc -l -p 18080 >/dev/null 2>&1; done' </dev/null >/dev/null 2>&1 &",
+                ],
+            )
+            .await;
+
+        let info = t.bx.info().await.expect("get box info");
+        let ports = info
+            .network
+            .as_ref()
+            .and_then(|n| n.published_ports.as_deref())
+            .expect("published_ports must be present");
+        assert_eq!(ports.len(), 1, "expected 1 published port, got {ports:?}");
+        let published_port = ports[0].host_port;
+
+        assert_eq!(
+            read_tcp_line_with_retry(published_port, "guest-ok:native", Duration::from_secs(10))
+                .await,
+            "guest-ok:native"
+        );
+
+        let guest_to_host = t
+            .exec_stdout(
+                "sh",
+                &[
+                    "-c",
+                    &format!(
+                        "(printf 'hello-native\\n'; sleep 0.5) | nc -w 5 192.168.127.254 {host_port}"
+                    ),
+                ],
+            )
+            .await;
+        assert!(
+            guest_to_host.contains("host-ack:hello-native"),
+            "expected guest->host echo via gvproxy, got: {guest_to_host:?}"
+        );
+
+        drop(_keepalive);
+        echo_task.abort();
+        t.bx.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_native_linux_jailer_net_off_and_volume_mount() {
+        let _env_guard = LinuxSandboxEnvGuard::set("native").await;
+        if !boxlite::jailer::landlock::is_native_landlock_supported() {
+            assert_native_start_fails_closed(native_options(false)).await;
+            return;
+        }
+        let parent_filters = parent_seccomp_filters();
+
+        let jh = JailerHome::new();
+        let vol_dir = jh.home.path.join("vol");
+        fs::create_dir_all(&vol_dir).expect("create test volume dir");
+        fs::write(vol_dir.join("seed.txt"), b"from-host").expect("write seed file");
+
+        let mut options = native_options(false);
+        options.volumes = vec![VolumeSpec::bind_mount(
+            vol_dir.to_str().expect("volume path UTF-8"),
+            "/mnt/data",
+        )];
+
+        let t = BoxTestBase::with_home(jh.home, options).await;
+        t.bx.start().await.unwrap();
+
+        let _keepalive = t.bx.exec(BoxCommand::new("sleep").arg("30")).await.unwrap();
+        let pid = read_shim_pid(t.home_dir(), t.bx.id().as_str());
+        assert_native_shim_isolation(pid, parent_filters, false);
+
+        let seed = t.exec_stdout("cat", &["/mnt/data/seed.txt"]).await;
+        assert_eq!(seed.trim(), "from-host");
+
+        let _ = t
+            .exec_stdout("sh", &["-c", "printf 'from-guest' > /mnt/data/written.txt"])
+            .await;
+        let host_read = fs::read_to_string(vol_dir.join("written.txt"))
+            .expect("host should read file written by guest");
+        assert_eq!(host_read, "from-guest");
+
+        drop(_keepalive);
+        t.bx.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_native_linux_jailer_detach_starts_and_stops() {
+        let _env_guard = LinuxSandboxEnvGuard::set("native").await;
+
+        let mut options = native_options(false);
+        options.detach = true;
+
+        if !boxlite::jailer::landlock::is_native_landlock_supported() {
+            assert_native_start_fails_closed(options).await;
+            return;
+        }
+        let parent_filters = parent_seccomp_filters();
+
+        let jh = JailerHome::new();
+        let t = BoxTestBase::with_home(jh.home, options).await;
+        t.bx.start().await.unwrap();
+
+        let out = t.exec_stdout("echo", &["native-detach-ok"]).await;
+        assert!(out.contains("native-detach-ok"));
+
+        let pid = read_shim_pid(t.home_dir(), t.bx.id().as_str());
+        assert_native_shim_isolation(pid, parent_filters, true);
+
+        t.bx.stop().await.unwrap();
+    }
 }

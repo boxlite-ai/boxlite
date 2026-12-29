@@ -452,9 +452,16 @@ impl<'a> ShimSpawner<'a> {
             return Ok(spawned);
         }
 
+        #[cfg(target_os = "linux")]
+        let skip_host_env =
+            jail.is_native_landlock() && self.options.advanced.security.jailer_enabled;
+        #[cfg(not(target_os = "linux"))]
+        let skip_host_env = false;
+
         self.spawn_command_child(
             jail.try_command_with_cgroup(self.binary_path, no_args, require_cgroup)?,
             stderr_file,
+            skip_host_env,
         )
     }
 
@@ -598,7 +605,9 @@ impl<'a> ShimSpawner<'a> {
         else {
             return Ok(None);
         };
-        self.configure_env(&mut plan.cmd);
+        if !plan.native_landlock {
+            self.configure_env(&mut plan.cmd);
+        }
         match super::linux_spawn::spawn_no_fork(&plan, stderr_file)? {
             super::linux_spawn::NoForkOutcome::Spawned { pid, stdin_write } => Ok(Some((
                 ChildGuard::new(SpawnedChild::from_pid(pid)),
@@ -722,8 +731,11 @@ impl<'a> ShimSpawner<'a> {
         &self,
         mut cmd: std::process::Command,
         stderr_file: std::fs::File,
+        skip_host_env: bool,
     ) -> BoxliteResult<(ChildGuard, Option<ChildStdinHandle>)> {
-        self.configure_env(&mut cmd);
+        if !skip_host_env {
+            self.configure_env(&mut cmd);
+        }
 
         // stdin=piped: config JSON is sent via stdin to avoid /proc/cmdline exposure
         // (config contains CA private keys and secret values)

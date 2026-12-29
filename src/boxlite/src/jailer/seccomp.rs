@@ -12,17 +12,22 @@
 //! - JSON filter definitions in `resources/seccomp/*.json`
 //! - Build-time compilation to BPF bytecode (via build.rs)
 //! - Runtime deserialization and application
-//! - Thread-specific filters: vmm, vcpu, api
+//! - Thread-specific filters: `vmm`, `vmm_net`, `vcpu`, `api`
 //!
 //! ## Filter Application
 //!
-//! The VMM filter is applied with TSYNC (thread synchronization) to ensure
-//! all threads — including Go runtime threads from gvproxy — share the same
-//! filter. New threads created after application inherit it automatically.
+//! The selected VMM filter is applied with TSYNC (thread synchronization)
+//! after optional in-process `gvproxy` setup and before `vmm::create_engine()`.
+//! `gvproxy` links Go via `-buildmode=c-archive`, whose `.init_array`
+//! constructors start Go runtime threads before Rust `main()`, and shim logging
+//! starts a background writer thread before filter installation. TSYNC ensures
+//! every existing thread receives the filter, and new threads inherit it.
 //!
-//! - VMM filter: Core VMM + libkrun + Go runtime syscalls (~106 entries)
-//! - vCPU filter: Compiled; vCPU threads inherit from main thread
-//! - API filter: Not used in BoxLite (reserved for compatibility)
+//! - `vmm`: No-network VMM filter (`socket` restricted to `AF_UNIX`)
+//! - `vmm_net`: Network-enabled VMM + in-process Go `gvproxy` filter
+//!   (`socket` restricted to `AF_UNIX`, `AF_INET`, `AF_INET6`, `AF_NETLINK`)
+//! - `vcpu`: Compiled; vCPU threads inherit the installed main-thread filter
+//! - `api`: Reserved for compatibility (not separately installed in BoxLite)
 //!
 //! ## TODO: Tighten filters
 //!
@@ -69,11 +74,13 @@ pub type BpfThreadMap = HashMap<String, Arc<BpfProgram>>;
 /// Thread categories for seccomp filter application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SeccompRole {
-    /// VMM (Virtual Machine Monitor) — main shim thread
+    /// VMM (Virtual Machine Monitor) — no-network shim filter (`AF_UNIX` only).
     Vmm,
-    /// vCPU — virtual CPU threads created by libkrun
+    /// VMM with in-process Go `gvproxy` network backend.
+    VmmNet,
+    /// vCPU — virtual CPU threads created by libkrun.
     Vcpu,
-    /// API — not used in BoxLite (reserved for compatibility)
+    /// API — not used in BoxLite (reserved for compatibility).
     Api,
 }
 
@@ -82,6 +89,7 @@ impl SeccompRole {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Vmm => "vmm",
+            Self::VmmNet => "vmm_net",
             Self::Vcpu => "vcpu",
             Self::Api => "api",
         }
@@ -100,6 +108,7 @@ pub type DeserializationError = bincode::error::DecodeError;
 pub fn get_empty_filters() -> BpfThreadMap {
     let mut map = BpfThreadMap::new();
     map.insert("vmm".to_string(), Arc::new(vec![]));
+    map.insert("vmm_net".to_string(), Arc::new(vec![]));
     map.insert("api".to_string(), Arc::new(vec![]));
     map.insert("vcpu".to_string(), Arc::new(vec![]));
     map
@@ -234,26 +243,40 @@ fn install_filter(
 // VMM filter application (Linux only)
 // ============================================================================
 
-/// Apply VMM seccomp filter to all threads (TSYNC).
-///
-/// The VMM filter covers both libkrun and Go runtime (gvproxy) syscalls.
-/// TSYNC ensures all existing threads receive the filter; new threads
-/// created after this call inherit it automatically via clone().
+/// Apply the no-network VMM seccomp filter (`SeccompRole::Vmm`) to all threads (TSYNC).
 #[cfg(target_os = "linux")]
 pub fn apply_vmm_filter(box_id: &str) -> crate::BoxliteResult<()> {
+    apply_vmm_filter_for_role(box_id, SeccompRole::Vmm)
+}
+
+/// Apply the selected VMM seccomp filter role to all threads via `TSYNC`.
+///
+/// Uses `PR_SET_NO_NEW_PRIVS(1)` followed by
+/// `SYS_seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog)`.
+/// `TSYNC` is mandatory because Go `c-archive` `.init_array` constructors
+/// (for in-process `gvproxy`) and the shim's logging writer thread start
+/// before this call; threads spawned afterwards inherit the filter automatically.
+#[cfg(target_os = "linux")]
+pub fn apply_vmm_filter_for_role(box_id: &str, role: SeccompRole) -> crate::BoxliteResult<()> {
     use crate::jailer::error::{IsolationError, JailerError};
 
     let filters = load_filters(box_id)?;
 
-    let vmm_filter = get_filter(&filters, SeccompRole::Vmm).ok_or_else(|| {
-        tracing::error!(box_id = %box_id, "VMM filter not found in compiled filters");
-        BoxliteError::from(JailerError::Isolation(IsolationError::Seccomp(
-            "Missing vmm filter".to_string(),
-        )))
+    let vmm_filter = get_filter(&filters, role).ok_or_else(|| {
+        tracing::error!(
+            box_id = %box_id,
+            role = role.as_str(),
+            "Seccomp filter role not found in compiled filters"
+        );
+        BoxliteError::from(JailerError::Isolation(IsolationError::Seccomp(format!(
+            "Missing {} filter",
+            role.as_str()
+        ))))
     })?;
 
     tracing::debug!(
         box_id = %box_id,
+        role = role.as_str(),
         bpf_instructions = vmm_filter.len(),
         "Applying VMM seccomp filter to all threads (TSYNC)"
     );
@@ -261,6 +284,7 @@ pub fn apply_vmm_filter(box_id: &str) -> crate::BoxliteResult<()> {
     apply_filter_all_threads(vmm_filter).map_err(|e| {
         tracing::error!(
             box_id = %box_id,
+            role = role.as_str(),
             error = %e,
             "Failed to apply VMM seccomp filter (TSYNC)"
         );
@@ -271,6 +295,7 @@ pub fn apply_vmm_filter(box_id: &str) -> crate::BoxliteResult<()> {
 
     tracing::info!(
         box_id = %box_id,
+        role = role.as_str(),
         vmm_filter_instructions = vmm_filter.len(),
         "VMM seccomp filter applied to all threads (TSYNC)"
     );
@@ -284,6 +309,22 @@ pub fn apply_vmm_filter(box_id: &str) -> crate::BoxliteResult<()> {
     }
 
     Ok(())
+}
+
+/// Non-Linux stub keeping signatures aligned without silently succeeding.
+#[cfg(not(target_os = "linux"))]
+pub fn apply_vmm_filter(_box_id: &str) -> crate::BoxliteResult<()> {
+    Err(BoxliteError::Unsupported(
+        "seccomp is only supported on Linux".to_string(),
+    ))
+}
+
+/// Non-Linux stub keeping signatures aligned without silently succeeding.
+#[cfg(not(target_os = "linux"))]
+pub fn apply_vmm_filter_for_role(_box_id: &str, _role: SeccompRole) -> crate::BoxliteResult<()> {
+    Err(BoxliteError::Unsupported(
+        "seccomp is only supported on Linux".to_string(),
+    ))
 }
 
 /// Load pre-compiled BPF filters from embedded binary.
@@ -401,8 +442,9 @@ mod tests {
     #[test]
     fn test_get_empty_filters() {
         let filters = get_empty_filters();
-        assert_eq!(filters.len(), 3);
+        assert_eq!(filters.len(), 4);
         assert!(filters.get("vmm").unwrap().is_empty());
+        assert!(filters.get("vmm_net").unwrap().is_empty());
         assert!(filters.get("vcpu").unwrap().is_empty());
         assert!(filters.get("api").unwrap().is_empty());
     }
@@ -410,6 +452,7 @@ mod tests {
     #[test]
     fn test_seccomp_role() {
         assert_eq!(SeccompRole::Vmm.as_str(), "vmm");
+        assert_eq!(SeccompRole::VmmNet.as_str(), "vmm_net");
         assert_eq!(SeccompRole::Vcpu.as_str(), "vcpu");
         assert_eq!(SeccompRole::Api.as_str(), "api");
     }
@@ -418,10 +461,13 @@ mod tests {
     fn test_get_filter() {
         let mut map = BpfThreadMap::new();
         map.insert("vmm".to_string(), Arc::new(vec![1, 2, 3]));
+        map.insert("vmm_net".to_string(), Arc::new(vec![6, 7, 8, 9]));
         map.insert("vcpu".to_string(), Arc::new(vec![4, 5]));
 
         assert!(get_filter(&map, SeccompRole::Vmm).is_some());
         assert_eq!(get_filter(&map, SeccompRole::Vmm).unwrap().len(), 3);
+        assert!(get_filter(&map, SeccompRole::VmmNet).is_some());
+        assert_eq!(get_filter(&map, SeccompRole::VmmNet).unwrap().len(), 4);
         assert!(get_filter(&map, SeccompRole::Vcpu).is_some());
         assert!(get_filter(&map, SeccompRole::Api).is_none());
     }
@@ -454,6 +500,7 @@ mod tests {
 
         // Verify expected thread categories
         assert!(filters.contains_key("vmm"), "Missing vmm filter");
+        assert!(filters.contains_key("vmm_net"), "Missing vmm_net filter");
         assert!(filters.contains_key("vcpu"), "Missing vcpu filter");
         assert!(filters.contains_key("api"), "Missing api filter");
 
@@ -461,6 +508,10 @@ mod tests {
         assert!(
             !filters.get("vmm").unwrap().is_empty(),
             "vmm filter is empty"
+        );
+        assert!(
+            !filters.get("vmm_net").unwrap().is_empty(),
+            "vmm_net filter is empty"
         );
         assert!(
             !filters.get("vcpu").unwrap().is_empty(),

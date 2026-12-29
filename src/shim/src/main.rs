@@ -71,6 +71,20 @@ fn init_logging(box_dir: &Path) -> tracing_appender::non_blocking::WorkerGuard {
 }
 
 fn main() -> BoxliteResult<()> {
+    // Prevent ptrace attach and core dumps before reading secrets/CA keys from stdin.
+    // Must run at shim entry because execve() resets dumpable to 1 in the kernel.
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: prctl(PR_SET_DUMPABLE, 0, ...) takes only scalar arguments.
+        let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(BoxliteError::Engine(format!(
+                "Failed to disable core dumps and ptrace (PR_SET_DUMPABLE=0): {err}"
+            )));
+        }
+    }
+
     let t0 = (std::env::var_os("BOXLITE_SHIM_TIMING").as_deref()
         == Some(std::ffi::OsStr::new("1")))
     .then(Instant::now);
@@ -110,6 +124,19 @@ fn main() -> BoxliteResult<()> {
         .to_path_buf();
     let _log_guard = init_logging(&box_dir);
     timing("logging initialized");
+
+    // Restore dumpable only when the jailer is explicitly disabled for debugging.
+    #[cfg(target_os = "linux")]
+    if !config.security.jailer_enabled {
+        // SAFETY: prctl(PR_SET_DUMPABLE, 1, ...) takes only scalar arguments.
+        let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) };
+        if rc != 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "Failed to restore PR_SET_DUMPABLE=1 with jailer disabled"
+            );
+        }
+    }
 
     // Install crash capture (panic hook, signal handlers).
     // Note: stderr is already redirected to file by parent process (spawn.rs).
@@ -171,30 +198,33 @@ fn run_shim(
         Box::leak(Box::new(gvproxy));
     }
 
-    // Apply VMM seccomp filter with TSYNC (covers all threads including gvproxy)
+    // Apply VMM seccomp filter with TSYNC after gvproxy initialization and
+    // before creating the VMM engine. TSYNC covers threads already running at
+    // this point (including Go runtime threads started via c-archive
+    // `.init_array` constructors and the background logging thread).
     #[cfg(target_os = "linux")]
     {
-        use boxlite::jailer::seccomp;
+        use boxlite::jailer::seccomp::{self, SeccompRole};
 
-        if config.security.jailer_enabled
-            && config.security.seccomp_enabled
-            && config.network_backend_spec.is_none()
-        {
+        if config.security.jailer_enabled && config.security.seccomp_enabled {
+            let role = if config.network_backend_spec.is_some() {
+                SeccompRole::VmmNet
+            } else {
+                SeccompRole::Vmm
+            };
+
             tracing::info!(
                 box_id = %config.box_id,
+                role = role.as_str(),
                 "Applying VMM seccomp filter (TSYNC)"
             );
 
-            seccomp::apply_vmm_filter(&config.box_id)?;
+            seccomp::apply_vmm_filter_for_role(&config.box_id, role)?;
 
             tracing::info!(
                 box_id = %config.box_id,
+                role = role.as_str(),
                 "Seccomp isolation complete"
-            );
-        } else if config.security.jailer_enabled && config.security.seccomp_enabled {
-            tracing::warn!(
-                box_id = %config.box_id,
-                "Seccomp disabled for network-enabled VM; gvproxy runs in-process and is not covered by the VMM syscall profile"
             );
         } else if config.security.jailer_enabled {
             tracing::warn!(

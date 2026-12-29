@@ -3,7 +3,9 @@
 
 #![cfg(target_os = "linux")]
 
-use boxlite::jailer::seccomp::{SeccompRole, apply_filter, deserialize_binary, get_filter};
+use boxlite::jailer::seccomp::{
+    BPF_MAX_LEN, SeccompRole, apply_filter, deserialize_binary, get_filter,
+};
 
 const PROFILE_NAMES: [&str; 4] = [
     "aarch64-unknown-linux-gnu.json",
@@ -129,11 +131,17 @@ fn test_vmm_filter_allows_virtio_fs_syscalls() {
     // seccomp-filtered VMM process, whatever wrapper the libc offers.
     for &(name, number) in probed {
         // An allowed syscall answers an errno for this descriptor used as
-        // every argument; a trapped one never returns.
+        // every argument; a trapped one never returns. `fcntl` enforces a
+        // command allowlist on arg1, so pass a valid command (`F_GETFD`)
+        // instead of the arbitrary test descriptor number.
         survives_the_filter(vmm_filter, name, || {
             // SAFETY: the call only touches a descriptor owned by the test.
             unsafe {
-                libc::syscall(number, fd, fd, fd, fd, fd, fd);
+                if number == libc::SYS_fcntl {
+                    libc::syscall(libc::SYS_fcntl, fd, libc::F_GETFD, 0);
+                } else {
+                    libc::syscall(number, fd, fd, fd, fd, fd, fd);
+                }
             }
         });
     }
@@ -347,5 +355,441 @@ fn test_linux_vmm_profiles_allow_virtio_fs_syscalls() {
                 syscall
             );
         }
+    }
+}
+
+fn load_profile(profile_name: &str) -> serde_json::Value {
+    use std::path::Path;
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("resources/seccomp")
+        .join(profile_name);
+    serde_json::from_str(
+        &std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display())),
+    )
+    .unwrap_or_else(|error| panic!("failed to parse {}: {error}", path.display()))
+}
+
+fn socket_domain_rules(section: &serde_json::Value, profile_name: &str, role: &str) -> Vec<u64> {
+    let mut domains = Vec::new();
+    for rule in section["filter"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{profile_name}/{role}: filter must be an array"))
+        .iter()
+        .filter(|rule| rule["syscall"] == "socket")
+    {
+        let args = rule["args"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{profile_name}/{role}: socket must restrict arg0"));
+        assert_eq!(
+            args.len(),
+            1,
+            "{profile_name}/{role}: socket rule must match only domain arg0: {rule}"
+        );
+        let cond = &args[0];
+        assert_eq!(cond["index"], 0, "{profile_name}/{role}: socket index 0");
+        assert_eq!(cond["type"], "dword", "{profile_name}/{role}: socket dword");
+        assert_eq!(
+            cond["op"], "eq",
+            "{profile_name}/{role}: socket must use eq, not catch-all: {cond}"
+        );
+        domains.push(
+            cond["val"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{profile_name}/{role}: socket val must be integer")),
+        );
+    }
+    domains.sort_unstable();
+    domains
+}
+
+#[test]
+fn test_all_profiles_define_vmm_and_vmm_net_policies() {
+    const HIGH_RISK_SYSCALLS: &[&str] = &[
+        "ptrace",
+        "mount",
+        "umount2",
+        "pivot_root",
+        "kexec_load",
+        "kexec_file_load",
+        "init_module",
+        "finit_module",
+        "delete_module",
+        "bpf",
+        "unshare",
+        "setns",
+        "personality",
+        "reboot",
+        "seccomp",
+        "perf_event_open",
+        "userfaultfd",
+        "process_vm_readv",
+        "process_vm_writev",
+        "execve",
+        "execveat",
+        "io_uring_setup",
+        "io_uring_register",
+        "io_uring_enter",
+    ];
+    const ALLOWED_PRCTL_OPS: &[u64] = &[3, 15, 16, 29, 30, 39, 0x5356_4d41];
+    const VMM_NET_REQUIRED: &[&str] = &["splice", "sendmmsg", "recvmmsg", "getrlimit", "ppoll"];
+    const X86_ONLY_SYSCALLS: &[&str] = &["open", "stat", "poll", "dup2", "time", "arch_prctl"];
+
+    for profile_name in PROFILE_NAMES {
+        let profile = load_profile(profile_name);
+        if profile_name == "x86_64-unknown-linux-musl.json" {
+            assert!(
+                profile.get("gvproxy").is_none(),
+                "{profile_name}: dead gvproxy section must be removed"
+            );
+        }
+
+        for role in ["vmm", "vmm_net"] {
+            let section = profile
+                .get(role)
+                .unwrap_or_else(|| panic!("{profile_name}: missing {role} section"));
+            assert_eq!(
+                section["default_action"], "trap",
+                "{profile_name}/{role}: default_action must be trap"
+            );
+            assert_eq!(
+                section["filter_action"], "allow",
+                "{profile_name}/{role}: filter_action must be allow"
+            );
+
+            let rules = section["filter"].as_array().expect("filter is an array");
+            let allowed: Vec<&str> = rules
+                .iter()
+                .filter_map(|entry| entry["syscall"].as_str())
+                .collect();
+
+            for forbidden in HIGH_RISK_SYSCALLS {
+                assert!(
+                    !allowed.contains(forbidden),
+                    "{profile_name}/{role}: must not allow high-risk syscall {forbidden}"
+                );
+            }
+
+            // prctl must be restricted to the safe arg0 allowlist (blocking PR_SET_DUMPABLE=4).
+            let prctl_rules: Vec<_> = rules.iter().filter(|r| r["syscall"] == "prctl").collect();
+            assert!(
+                !prctl_rules.is_empty(),
+                "{profile_name}/{role}: missing prctl rules"
+            );
+            let mut prctl_ops = Vec::new();
+            for rule in prctl_rules {
+                let args = rule["args"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{profile_name}/{role}: prctl must restrict arg0"));
+                assert_eq!(
+                    args.len(),
+                    1,
+                    "{profile_name}/{role}: prctl rule must match arg0: {rule}"
+                );
+                let cond = &args[0];
+                assert_eq!(cond["index"], 0);
+                assert_eq!(cond["type"], "dword");
+                assert_eq!(cond["op"], "eq");
+                let op = cond["val"].as_u64().expect("prctl val must be integer");
+                assert_ne!(
+                    op, 4,
+                    "{profile_name}/{role}: prctl must not allow PR_SET_DUMPABLE (4)"
+                );
+                prctl_ops.push(op);
+            }
+            prctl_ops.sort_unstable();
+            assert_eq!(
+                prctl_ops, ALLOWED_PRCTL_OPS,
+                "{profile_name}/{role}: prctl allowlist mismatch"
+            );
+
+            if profile_name.contains("musl") {
+                let mut tkill_sigs = Vec::new();
+                for rule in rules.iter().filter(|r| r["syscall"] == "tkill") {
+                    let args = rule["args"].as_array().unwrap_or_else(|| {
+                        panic!("{profile_name}/{role}: tkill must restrict arg1")
+                    });
+                    for cond in args {
+                        if cond["index"] == 1 && cond["op"] == "eq" {
+                            tkill_sigs.push(cond["val"].as_u64().expect("tkill sig integer"));
+                        }
+                    }
+                }
+                for required_sig in [6u64, 15, 31, 35] {
+                    assert!(
+                        tkill_sigs.contains(&required_sig),
+                        "{profile_name}/{role}: musl tkill must allow signal {required_sig}"
+                    );
+                }
+            }
+
+            // No profile may contain tautological `ge 0` catch-all conditions.
+            for rule in rules {
+                if let Some(args) = rule["args"].as_array() {
+                    for cond in args {
+                        assert!(
+                            !(cond["op"] == "ge" && cond["val"] == 0),
+                            "{profile_name}/{role}: must not contain tautological ge 0 rule: {rule}"
+                        );
+                    }
+                }
+            }
+
+            // accept4 must match only the explicit safe flag combinations.
+            let mut accept4_flags = Vec::new();
+            for rule in rules.iter().filter(|r| r["syscall"] == "accept4") {
+                let args = rule["args"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{profile_name}/{role}: accept4 must restrict arg3"));
+                assert_eq!(args.len(), 1, "{profile_name}/{role}: accept4 rule: {rule}");
+                let cond = &args[0];
+                assert_eq!(cond["index"], 3);
+                assert_eq!(cond["type"], "dword");
+                assert_eq!(cond["op"], "eq");
+                accept4_flags.push(cond["val"].as_u64().expect("accept4 val integer"));
+            }
+            accept4_flags.sort_unstable();
+            assert_eq!(
+                accept4_flags,
+                vec![0, 2048, 524288, 526336],
+                "{profile_name}/{role}: accept4 flag allowlist mismatch"
+            );
+
+            // fcntl must match only the explicit safe command allowlist.
+            const ALLOWED_FCNTL_CMDS: &[u64] =
+                &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 36, 37, 38, 1030, 1033, 1034];
+            let mut fcntl_cmds = Vec::new();
+            for rule in rules.iter().filter(|r| r["syscall"] == "fcntl") {
+                let args = rule["args"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{profile_name}/{role}: fcntl must restrict arg1"));
+                assert_eq!(args.len(), 1, "{profile_name}/{role}: fcntl rule: {rule}");
+                let cond = &args[0];
+                assert_eq!(cond["index"], 1);
+                assert_eq!(cond["type"], "dword");
+                assert_eq!(cond["op"], "eq");
+                fcntl_cmds.push(cond["val"].as_u64().expect("fcntl val integer"));
+            }
+            fcntl_cmds.sort_unstable();
+            assert_eq!(
+                fcntl_cmds, ALLOWED_FCNTL_CMDS,
+                "{profile_name}/{role}: fcntl command allowlist mismatch"
+            );
+
+            // ioctl/mmap/futex/rt_sigaction must be consistently allowed (no partial Firecracker remnants).
+            for sc in ["ioctl", "mmap", "futex", "rt_sigaction"] {
+                let matched: Vec<_> = rules.iter().filter(|r| r["syscall"] == sc).collect();
+                assert_eq!(
+                    matched.len(),
+                    1,
+                    "{profile_name}/{role}: {sc} must have one explicit rule"
+                );
+                assert!(
+                    matched[0].get("args").is_none(),
+                    "{profile_name}/{role}: {sc} must not keep partial arg remnants: {}",
+                    matched[0]
+                );
+            }
+
+            if profile_name.starts_with("aarch64") {
+                assert!(
+                    !allowed.contains(&"syncfs"),
+                    "{profile_name}/{role}: aarch64 must not allow syncfs"
+                );
+                assert!(
+                    !allowed.contains(&"accept"),
+                    "{profile_name}/{role}: aarch64 must use accept4, not accept"
+                );
+                for x86_only in X86_ONLY_SYSCALLS {
+                    assert!(
+                        !allowed.contains(x86_only),
+                        "{profile_name}/{role}: aarch64 must not contain x86 syscall {x86_only}"
+                    );
+                }
+            }
+        }
+
+        let vmm_domains = socket_domain_rules(&profile["vmm"], profile_name, "vmm");
+        assert_eq!(
+            vmm_domains,
+            vec![1],
+            "{profile_name}/vmm: socket must be restricted to AF_UNIX (1)"
+        );
+
+        let vmm_net_domains = socket_domain_rules(&profile["vmm_net"], profile_name, "vmm_net");
+        assert_eq!(
+            vmm_net_domains,
+            vec![1, 2, 10, 16],
+            "{profile_name}/vmm_net: socket must allow only AF_UNIX|AF_INET|AF_INET6|AF_NETLINK"
+        );
+        assert!(
+            !vmm_net_domains.contains(&17),
+            "{profile_name}/vmm_net: must reject AF_PACKET (17)"
+        );
+
+        let vmm_net_allowed: Vec<&str> = profile["vmm_net"]["filter"]
+            .as_array()
+            .expect("vmm_net filter is an array")
+            .iter()
+            .filter_map(|entry| entry["syscall"].as_str())
+            .collect();
+        for required in VMM_NET_REQUIRED {
+            assert!(
+                vmm_net_allowed.contains(required),
+                "{profile_name}/vmm_net: must allow {required}"
+            );
+        }
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn test_embedded_filters_enforce_socket_domains_and_size_limit() {
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/seccomp_filter.bpf"));
+    let filters = deserialize_binary(&bytes[..]).expect("deserialize embedded filter");
+    let vmm_filter = get_filter(&filters, SeccompRole::Vmm).expect("vmm filter present");
+    let vmm_net_filter = get_filter(&filters, SeccompRole::VmmNet).expect("vmm_net filter present");
+
+    assert!(
+        !vmm_filter.is_empty() && vmm_filter.len() < BPF_MAX_LEN,
+        "vmm BPF length {} out of bounds",
+        vmm_filter.len()
+    );
+    assert!(
+        !vmm_net_filter.is_empty() && vmm_net_filter.len() < BPF_MAX_LEN,
+        "vmm_net BPF length {} out of bounds",
+        vmm_net_filter.len()
+    );
+
+    // No-network vmm allows AF_UNIX and traps INET/INET6/NETLINK/PACKET.
+    survives_the_filter(vmm_filter, "vmm socket(AF_UNIX)", || unsafe {
+        let fd = libc::syscall(
+            libc::SYS_socket,
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+        );
+        if fd >= 0 {
+            libc::close(fd as libc::c_int);
+        }
+    });
+    for (name, domain) in [
+        ("AF_INET", libc::AF_INET),
+        ("AF_INET6", libc::AF_INET6),
+        ("AF_NETLINK", libc::AF_NETLINK),
+        ("AF_PACKET", libc::AF_PACKET),
+    ] {
+        let status = filter_status(vmm_filter, || unsafe {
+            libc::syscall(libc::SYS_socket, domain, libc::SOCK_DGRAM, 0);
+        });
+        assert!(
+            libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+            "vmm socket({name}) must trap: status {status}"
+        );
+    }
+
+    // Network-enabled vmm_net allows AF_UNIX/AF_INET/AF_INET6/AF_NETLINK and traps AF_PACKET/AF_ALG.
+    for (name, domain, sock_type) in [
+        (
+            "AF_UNIX",
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+        ),
+        (
+            "AF_INET",
+            libc::AF_INET,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+        ),
+        (
+            "AF_INET6",
+            libc::AF_INET6,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+        ),
+        (
+            "AF_NETLINK",
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+        ),
+    ] {
+        survives_the_filter(vmm_net_filter, name, || unsafe {
+            let fd = libc::syscall(libc::SYS_socket, domain, sock_type, 0);
+            if fd >= 0 {
+                libc::close(fd as libc::c_int);
+            }
+        });
+    }
+    for (name, domain) in [("AF_PACKET", libc::AF_PACKET), ("AF_ALG", libc::AF_ALG)] {
+        let status = filter_status(vmm_net_filter, || unsafe {
+            libc::syscall(libc::SYS_socket, domain, libc::SOCK_RAW, 0);
+        });
+        assert!(
+            libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+            "vmm_net socket({name}) must trap: status {status}"
+        );
+    }
+}
+
+#[test]
+fn test_all_profiles_compile_with_seccompiler_within_bpf_limit() {
+    use std::io::Cursor;
+    use std::path::Path;
+
+    for profile_name in PROFILE_NAMES {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/seccomp")
+            .join(profile_name);
+        let json_bytes = std::fs::read(&path)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+        let arch_str = if profile_name.starts_with("x86_64") {
+            "x86_64"
+        } else {
+            "aarch64"
+        };
+        let arch = seccompiler::TargetArch::try_from(arch_str)
+            .unwrap_or_else(|error| panic!("unsupported arch {arch_str}: {error:?}"));
+        let compiled = seccompiler::compile_from_json(Cursor::new(json_bytes), arch)
+            .unwrap_or_else(|error| panic!("failed to compile {}: {error}", path.display()));
+
+        for role in ["vmm", "vmm_net", "api", "vcpu"] {
+            let filter = compiled
+                .get(role)
+                .unwrap_or_else(|| panic!("{profile_name}: missing compiled role {role}"));
+            assert!(
+                !filter.is_empty() && filter.len() < BPF_MAX_LEN,
+                "{profile_name}/{role}: BPF length {} out of bounds (max {BPF_MAX_LEN})",
+                filter.len()
+            );
+        }
+        assert!(
+            !compiled.contains_key("gvproxy"),
+            "{profile_name}: dead gvproxy role must not be compiled"
+        );
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn test_embedded_filters_trap_pr_set_dumpable() {
+    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/seccomp_filter.bpf"));
+    let filters = deserialize_binary(&bytes[..]).expect("deserialize embedded filter");
+
+    for role in [SeccompRole::Vmm, SeccompRole::VmmNet] {
+        let filter = get_filter(&filters, role)
+            .unwrap_or_else(|| panic!("missing {} filter", role.as_str()));
+        let status = filter_status(filter, || unsafe {
+            libc::syscall(libc::SYS_prctl, libc::PR_SET_DUMPABLE, 1, 0, 0, 0);
+        });
+        assert!(
+            libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+            "{} must trap prctl(PR_SET_DUMPABLE, 1): status {status}",
+            role.as_str()
+        );
     }
 }

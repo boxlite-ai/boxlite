@@ -1,16 +1,20 @@
-//! CompositeSandbox — chains multiple sandboxes for layered isolation.
+//! CompositeSandbox — platform sandbox wrapper and generic sandbox chain.
 //!
-//! Each child sandbox's [`apply()`](super::Sandbox::apply) is called in order
-//! on the same `Command`. Typical composition on Linux:
+//! On Linux, [`CompositeSandbox::try_platform_new`] wraps a single peer backend
+//! selected by `BOXLITE_LINUX_SANDBOX`:
 //!
-//! 1. [`BwrapSandbox`](super::BwrapSandbox) — replaces command with bwrap wrapper
-//! 2. [`LandlockSandbox`](super::LandlockSandbox) — adds Landlock pre_exec hook
+//! - [`BwrapSandbox`](super::BwrapSandbox) (default) — bubblewrap namespaces
+//! - [`LandlockSandbox`](super::LandlockSandbox) — native Landlock ABI v6 +
+//!   seccomp + explicit capability drop + cgroup v2
 //!
-//! Multiple `pre_exec` hooks are safe — `Command` stores them in a `Vec`,
-//! executed in registration order.
+//! These two Linux backends are mutually exclusive peers (not chained). Generic
+//! callers and unit tests may still pass multiple sandboxes to
+//! [`CompositeSandbox::new`].
 
+#[cfg(target_os = "linux")]
+use super::{LINUX_SANDBOX_ENV, LinuxSandboxMode, resolve_linux_sandbox_mode};
 use super::{Sandbox, SandboxContext};
-use boxlite_shared::errors::BoxliteResult;
+use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use std::process::Command;
 
 /// Sandbox that chains multiple sandbox implementations.
@@ -22,7 +26,7 @@ pub struct CompositeSandbox {
     sandboxes: Vec<Box<dyn Sandbox>>,
     name: &'static str,
     #[cfg(target_os = "linux")]
-    bwrap_only: bool,
+    mode: Option<LinuxSandboxMode>,
 }
 
 impl std::fmt::Debug for CompositeSandbox {
@@ -51,7 +55,7 @@ impl CompositeSandbox {
             sandboxes,
             name,
             #[cfg(target_os = "linux")]
-            bwrap_only: false,
+            mode: None,
         }
     }
 }
@@ -61,7 +65,25 @@ impl Sandbox for CompositeSandbox {
         self.sandboxes.first().is_some_and(|s| s.is_available())
     }
 
+    fn validate_composition(&self) -> BoxliteResult<()> {
+        for s in &self.sandboxes {
+            s.validate_composition()?;
+        }
+        #[cfg(target_os = "linux")]
+        if self.mode.is_none()
+            && self.sandboxes.len() > 1
+            && self.sandboxes.iter().any(|s| s.contains_native_landlock())
+        {
+            return Err(BoxliteError::Config(
+                "LandlockSandbox cannot be combined with other sandboxes in CompositeSandbox"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn setup(&self, ctx: &SandboxContext) -> BoxliteResult<()> {
+        self.validate_composition()?;
         for s in &self.sandboxes {
             s.setup(ctx)?;
         }
@@ -69,6 +91,20 @@ impl Sandbox for CompositeSandbox {
     }
 
     fn apply(&self, ctx: &SandboxContext, cmd: &mut Command) {
+        if let Err(err) = self.validate_composition() {
+            tracing::error!(
+                sandbox = self.name,
+                error = %err,
+                "Invalid sandbox composition; failing closed in pre_exec"
+            );
+            cmd.env_clear();
+            use std::os::unix::process::CommandExt;
+            // SAFETY: Immediately returns a raw errno without touching libc state.
+            unsafe {
+                cmd.pre_exec(|| Err(std::io::Error::from_raw_os_error(libc::EIO)));
+            }
+            return;
+        }
         for child in &self.sandboxes {
             if child.is_available() {
                 child.apply(ctx, cmd);
@@ -82,15 +118,26 @@ impl Sandbox for CompositeSandbox {
         cmd: &mut Command,
         require_cgroup: bool,
     ) -> BoxliteResult<()> {
+        self.validate_composition()?;
+        #[cfg(target_os = "linux")]
+        if let Some(mode) = self.mode {
+            if !self.is_available() {
+                return Err(BoxliteError::Unsupported(match mode {
+                    LinuxSandboxMode::Bwrap => "bwrap sandbox is not available on this host".into(),
+                    LinuxSandboxMode::NativeLandlock => {
+                        crate::jailer::landlock::native_landlock_unavailable_reason()
+                    }
+                }));
+            }
+            return self.sandboxes[0].try_apply(ctx, cmd, require_cgroup);
+        }
         if !require_cgroup {
-            self.apply(ctx, cmd);
+            for child in &self.sandboxes {
+                child.try_apply(ctx, cmd, false)?;
+            }
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
-        if self.bwrap_only && self.is_available() {
-            return self.sandboxes[0].try_apply(ctx, cmd, true);
-        }
-        Err(boxlite_shared::errors::BoxliteError::Unsupported(
+        Err(BoxliteError::Unsupported(
             crate::jailer::JAILED_RESTORE_UNSUPPORTED.into(),
         ))
     }
@@ -98,39 +145,77 @@ impl Sandbox for CompositeSandbox {
     fn name(&self) -> &'static str {
         self.name
     }
+
+    #[cfg(target_os = "linux")]
+    fn is_native_landlock(&self) -> bool {
+        self.mode == Some(LinuxSandboxMode::NativeLandlock)
+            || (self.mode.is_none()
+                && self.sandboxes.len() == 1
+                && self.sandboxes[0].is_native_landlock())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn contains_native_landlock(&self) -> bool {
+        self.mode == Some(LinuxSandboxMode::NativeLandlock)
+            || (self.mode.is_none() && self.sandboxes.iter().any(|s| s.contains_native_landlock()))
+    }
 }
 
 // ============================================================================
 // Platform-specific constructors
 // ============================================================================
 
-// On Linux, PlatformSandbox = CompositeSandbox. The builder calls PlatformSandbox::new(),
-// so we provide a no-arg constructor that assembles the default Linux sandbox stack.
 #[cfg(target_os = "linux")]
 impl CompositeSandbox {
-    /// Create the default Linux sandbox: bwrap (namespaces).
+    /// Construct the Linux platform sandbox selected by `BOXLITE_LINUX_SANDBOX`.
     ///
-    /// This is called by [`JailerBuilder::build()`] via the `PlatformSandbox::new()` alias.
+    /// Fails closed on invalid environment values, explicit `native`/`landlock`
+    /// requests on kernels below Landlock ABI v6, or `auto` when neither native
+    /// Landlock nor bwrap is available.
+    pub fn try_platform_new() -> Result<Self, crate::jailer::JailerError> {
+        let mode = resolve_linux_sandbox_mode(
+            std::env::var_os(LINUX_SANDBOX_ENV).as_deref(),
+            crate::jailer::landlock::is_native_landlock_supported,
+            crate::jailer::bwrap::is_available,
+            crate::jailer::landlock::native_landlock_unavailable_reason,
+        )?;
+        Ok(Self::with_linux_mode(mode))
+    }
+
+    /// Non-fallible platform constructor alias.
     ///
-    /// [`LandlockSandbox`](super::LandlockSandbox) is intentionally **not** in
-    /// the stack. A host-side filesystem Landlock domain blocks every mount
-    /// syscall (EPERM), so it cannot be applied in a `pre_exec` hook that runs
-    /// before bwrap performs its mounts — it would EPERM bwrap's own `mount()`
-    /// and the box would never start. Filesystem isolation is left to bwrap.
-    /// `LandlockSandbox` and the ruleset builder are kept for a future
-    /// post-mount path (the LD_PRELOAD approach in #842).
+    /// Prefer [`try_platform_new`](Self::try_platform_new) in fallible builders so
+    /// invalid configuration or unsupported kernels return structured errors.
     pub fn platform_new() -> Self {
-        let mut composite = Self::new(vec![Box::new(super::BwrapSandbox::new())]);
-        composite.bwrap_only = true;
+        Self::try_platform_new()
+            .unwrap_or_else(|err| panic!("failed to initialize Linux platform sandbox: {err}"))
+    }
+
+    /// Construct a Linux platform sandbox for a specific backend mode without
+    /// reading process environment variables (used by tests and `try_platform_new`).
+    pub(crate) fn with_linux_mode(mode: LinuxSandboxMode) -> Self {
+        let sandbox: Box<dyn Sandbox> = match mode {
+            LinuxSandboxMode::Bwrap => Box::new(super::BwrapSandbox::new()),
+            LinuxSandboxMode::NativeLandlock => Box::new(super::LandlockSandbox::new()),
+        };
+        let mut composite = Self::new(vec![sandbox]);
+        composite.mode = Some(mode);
         composite
     }
 
     pub(crate) fn is_bwrap_only(&self) -> bool {
-        self.bwrap_only
+        self.mode == Some(LinuxSandboxMode::Bwrap)
+    }
+
+    pub(crate) fn is_native_landlock(&self) -> bool {
+        self.mode == Some(LinuxSandboxMode::NativeLandlock)
+            || (self.mode.is_none()
+                && self.sandboxes.len() == 1
+                && self.sandboxes[0].is_native_landlock())
     }
 
     pub(crate) fn wrap_bwrap_command(&self, ctx: &SandboxContext, cmd: &mut Command) {
-        if !self.bwrap_only || !self.is_available() {
+        if self.mode != Some(LinuxSandboxMode::Bwrap) || !self.is_available() {
             return;
         }
         super::BwrapSandbox::new().wrap_command(ctx, cmd);
@@ -141,17 +226,26 @@ impl CompositeSandbox {
         ctx: &SandboxContext<'_>,
         require_cgroup: bool,
     ) -> BoxliteResult<()> {
-        if self.bwrap_only {
-            return super::BwrapSandbox::new()
-                .setup_async(ctx, require_cgroup)
-                .await;
+        match self.mode {
+            Some(LinuxSandboxMode::Bwrap) => {
+                super::BwrapSandbox::new()
+                    .setup_async(ctx, require_cgroup)
+                    .await
+            }
+            Some(LinuxSandboxMode::NativeLandlock) => {
+                super::LandlockSandbox::new()
+                    .setup_async(ctx, require_cgroup)
+                    .await
+            }
+            None => {
+                if require_cgroup {
+                    return Err(BoxliteError::Unsupported(
+                        crate::jailer::JAILED_RESTORE_UNSUPPORTED.into(),
+                    ));
+                }
+                self.setup(ctx)
+            }
         }
-        if require_cgroup {
-            return Err(boxlite_shared::errors::BoxliteError::Unsupported(
-                crate::jailer::JAILED_RESTORE_UNSUPPORTED.into(),
-            ));
-        }
-        self.setup(ctx)
     }
 }
 
@@ -332,5 +426,151 @@ mod tests {
         let mut cmd = Command::new("/bin/echo");
         composite.apply(&ctx, &mut cmd);
         // Should not panic
+    }
+
+    #[test]
+    fn test_resolve_linux_sandbox_mode_all_branches() {
+        use crate::jailer::sandbox::{LinuxSandboxMode, resolve_linux_sandbox_mode};
+        use crate::jailer::{ConfigError, IsolationError, JailerError};
+        use std::ffi::OsStr;
+
+        let reason = || "kernel supports Landlock ABI v5; missing Scope (v6)".to_string();
+
+        // Unset/empty default must never probe Landlock or bwrap.
+        for val in [None, Some(OsStr::new(""))] {
+            let mut landlock_probed = false;
+            let mut bwrap_probed = false;
+            let mode = resolve_linux_sandbox_mode(
+                val,
+                || {
+                    landlock_probed = true;
+                    true
+                },
+                || {
+                    bwrap_probed = true;
+                    true
+                },
+                reason,
+            )
+            .unwrap();
+            assert_eq!(mode, LinuxSandboxMode::Bwrap);
+            assert!(!landlock_probed, "default path must not probe Landlock");
+            assert!(!bwrap_probed, "default path must not probe bwrap");
+        }
+
+        // Explicit "bwrap" never probes Landlock and fails closed when bwrap is unavailable.
+        let mut landlock_probed = false;
+        assert_eq!(
+            resolve_linux_sandbox_mode(
+                Some(OsStr::new("bwrap")),
+                || {
+                    landlock_probed = true;
+                    true
+                },
+                || true,
+                reason,
+            )
+            .unwrap(),
+            LinuxSandboxMode::Bwrap
+        );
+        assert!(!landlock_probed, "explicit bwrap must not probe Landlock");
+        let bwrap_err =
+            resolve_linux_sandbox_mode(Some(OsStr::new("bwrap")), || true, || false, reason)
+                .expect_err("explicit bwrap must fail closed when bubblewrap is unavailable");
+        assert!(matches!(
+            bwrap_err,
+            JailerError::Config(ConfigError::InvalidConfig(_))
+        ));
+
+        for explicit in ["native", "landlock"] {
+            assert_eq!(
+                resolve_linux_sandbox_mode(Some(OsStr::new(explicit)), || true, || false, reason)
+                    .unwrap(),
+                LinuxSandboxMode::NativeLandlock
+            );
+            let err =
+                resolve_linux_sandbox_mode(Some(OsStr::new(explicit)), || false, || true, reason)
+                    .expect_err("explicit native/landlock must fail closed below ABI v6");
+            assert!(
+                matches!(err, JailerError::Isolation(IsolationError::Landlock(_))),
+                "unexpected error for {explicit}: {err:?}"
+            );
+            assert!(err.to_string().contains("ABI v5"));
+        }
+
+        assert_eq!(
+            resolve_linux_sandbox_mode(Some(OsStr::new("auto")), || true, || false, reason)
+                .unwrap(),
+            LinuxSandboxMode::NativeLandlock
+        );
+        assert_eq!(
+            resolve_linux_sandbox_mode(Some(OsStr::new("auto")), || false, || true, reason)
+                .unwrap(),
+            LinuxSandboxMode::Bwrap
+        );
+        let auto_err =
+            resolve_linux_sandbox_mode(Some(OsStr::new("auto")), || false, || false, reason)
+                .expect_err("auto must fail closed when neither Landlock nor bwrap is available");
+        assert!(matches!(
+            auto_err,
+            JailerError::Isolation(IsolationError::Landlock(_))
+        ));
+        assert!(auto_err.to_string().contains("bwrap is also unavailable"));
+
+        let invalid =
+            resolve_linux_sandbox_mode(Some(OsStr::new("invalid-mode")), || true, || true, reason)
+                .expect_err("invalid BOXLITE_LINUX_SANDBOX must fail closed");
+        assert!(matches!(
+            invalid,
+            JailerError::Config(ConfigError::InvalidConfig(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = OsStr::from_bytes(b"\xff\xfe");
+            let err = resolve_linux_sandbox_mode(Some(non_utf8), || true, || true, reason)
+                .expect_err("non-UTF-8 BOXLITE_LINUX_SANDBOX must fail closed");
+            assert!(matches!(
+                err,
+                JailerError::Config(ConfigError::InvalidConfig(_))
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_composite_with_linux_mode() {
+        use crate::jailer::sandbox::LinuxSandboxMode;
+
+        let bwrap = CompositeSandbox::with_linux_mode(LinuxSandboxMode::Bwrap);
+        assert!(bwrap.is_bwrap_only());
+        assert!(!bwrap.is_native_landlock());
+        assert_eq!(bwrap.name(), "bwrap");
+
+        let native = CompositeSandbox::with_linux_mode(LinuxSandboxMode::NativeLandlock);
+        assert!(!native.is_bwrap_only());
+        assert!(native.is_native_landlock());
+        assert_eq!(native.name(), "landlock");
+
+        let wrapped_native = CompositeSandbox::new(vec![Box::new(
+            crate::jailer::sandbox::LandlockSandbox::new(),
+        )]);
+        assert!(wrapped_native.is_native_landlock());
+
+        let mixed = CompositeSandbox::new(vec![
+            Box::new(crate::jailer::sandbox::LandlockSandbox::new()),
+            Box::new(NoopSandbox::new()),
+        ]);
+        assert!(
+            !mixed.is_native_landlock(),
+            "multi-element composite must not collapse to native Landlock fast path"
+        );
+        let ctx = test_ctx();
+        let mut cmd = Command::new("/bin/true");
+        let err = mixed
+            .try_apply(&ctx, &mut cmd, false)
+            .expect_err("multi-element composite containing LandlockSandbox must fail closed");
+        assert!(matches!(err, BoxliteError::Config(_)));
     }
 }

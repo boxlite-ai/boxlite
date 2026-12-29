@@ -117,38 +117,195 @@ others continue to provide protection.
 
 #### Linux Implementation
 
-| Mechanism | Purpose |
-|-----------|---------|
-| Namespaces | Isolate mount, PID, network, IPC, UTS |
-| Chroot/pivot_root | Restrict filesystem view |
-| Seccomp | Whitelist allowed syscalls |
-| Privilege dropping | Run as unprivileged uid/gid |
-| cgroups v2 | Limit CPU, memory, PIDs |
+BoxLite supports two peer Linux sandbox backends behind `CompositeSandbox`,
+selected by `BOXLITE_LINUX_SANDBOX`:
 
-Linux seccomp profiles are allowlists, so any syscall used by the VMM must be
-listed explicitly. The x86_64 profiles allow every syscall the virtio-fs
-passthrough issues for guest requests, from `renameat2`, `mknodat` and `syncfs`
-to `utimensat`, `fchownat` and `fallocate`; trapping one of them kills the VMM.
-ACCESS uses `faccessat2` with `AT_EACCESS` and only read, write and execute mode
-bits. `tests/seccomp_virtio_fs.rs` checks successful access and rejected arguments
-under the x86_64 filter, alongside the other syscall admission probes. The ARM64
-probe covers `renameat2` and `mknodat`; ARM64 hardware coverage is unverified.
-ARM64 profiles omit `syncfs`: native virtio-fs is x86_64-only, and libkrun does
-not dispatch SYNCFS.
+| Value | Backend | Behavior on ABI < v6 / invalid input |
+|-------|---------|--------------------------------------|
+| Unset, empty, or `bwrap` | `BwrapSandbox` (default) | Bubblewrap namespace wrapper + cgroup v2 (does not probe Landlock) |
+| `native` or `landlock` | `LandlockSandbox` | Fails closed with `IsolationError::Landlock` |
+| `auto` | `LandlockSandbox` if ABI ≥ v6 | Logs warning and falls back to `BwrapSandbox` when available; fails closed with `IsolationError::Landlock` if neither is available |
+| Any other / non-UTF-8 | Fail closed | Returns `ConfigError::InvalidConfig` |
+
+Both backends share cgroup v2 setup and `pre_exec` helpers in `cgroup.rs` with
+zero cross-dependency. When `jailer_enabled` is `true`, `JailerBuilder::build()`
+calls `PlatformSandbox::try_platform_new()?` so configuration and ABI gate
+errors surface immediately during jailer construction.
+
+| Mechanism | `bwrap` backend | Native `LandlockSandbox` backend |
+|-----------|-----------------|----------------------------------|
+| Filesystem isolation | Mount namespace (implicit via bind mounts) + `pivot_root` | Host FS view restricted by Landlock ABI v6 allowlist + `PathKind` (no `pivot_root`) |
+| Process / IPC / UTS isolation | `--unshare-user`, `--unshare-pid`, `--unshare-ipc`, `--unshare-uts` | ABI v6 `Scope` (`SIGNAL` + `ABSTRACT_UNIX_SOCKET`); optional `CLONE_NEWIPC \| CLONE_NEWUTS` |
+| Network isolation | Host network ns (does not pass `--unshare-net`) + seccomp `socket()` restriction | ABI v4 `AccessNet` (TCP denied when `!security.network_enabled`) + seccomp `socket()` restriction |
+| Seccomp | `SeccompRole::Vmm` / `VmmNet` with `TSYNC` | `SeccompRole::Vmm` / `VmmNet` with `TSYNC` |
+| Capabilities & UID model | Host UID/GID; `PR_SET_NO_NEW_PRIVS` | Host UID/GID (no `setuid(65534)`); explicit cap-drop + `PR_SET_NO_NEW_PRIVS(1)` |
+| Dumpability | `PR_SET_DUMPABLE(0)` at shim entry | `PR_SET_DUMPABLE(0)` at shim entry |
+| Resource limits | cgroups v2 + rlimits | cgroups v2 + rlimits |
+
+##### Native Landlock ABI v6 baseline, allowlist, and kernel boundaries
+
+The native backend requires **Landlock ABI v6** (`MIN_NATIVE_LANDLOCK_ABI = 6`,
+Linux 6.12+) enforced with `CompatLevel::HardRequirement` (no silent
+`BestEffort` downgrade). `detect_landlock_abi()` probes and caches the kernel
+ABI version with `OnceLock`.
+
+- **No wholesale `/proc`, `/etc`, `/dev`, or `/tmp`**: only explicit entries are
+  granted:
+  - Read-only system dirs: `/usr`, `/lib`, `/lib64`, `/bin`, `/sbin`,
+    `/etc/ld.so.conf.d`.
+  - Read-only system files: `/etc/ld.so.cache`, `/etc/ld.so.conf`,
+    `/etc/localtime`.
+  - Minimal read-only procfs/sysfs entries: `/proc/cpuinfo`, `/proc/stat`,
+    `/proc/meminfo`, `/proc/version`, `/proc/filesystems`,
+    `/proc/sys/net/core/somaxconn`, `/proc/sys/vm/overcommit_memory`,
+    `/proc/sys/kernel/osrelease`, `/sys/devices/system/cpu`,
+    `/sys/devices/system/node`.
+  - Optional THP sysfs file (`/sys/kernel/mm/transparent_hugepage/enabled`,
+    `ReadFile`): granted only when host THP is enabled and `KRUN_USE_THP` or
+    `BOXLITE_VMM_USE_THP` is set.
+  - Core required RW directories (`logs_dir`, `sockets_dir`, `tmp_dir`) fail
+    closed if missing, symlinked, or unreadable; canonicalized shim binary paths
+    are added read-only.
+- **`PathKind` least-privilege rights**:
+  - Writable directories strip `AccessFs::IoctlDev | MakeChar | MakeBlock`.
+  - Regular files receive `ReadFile | WriteFile | Truncate` (RW) or
+    `ReadFile | Execute` (RO).
+  - Basic devices (`/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/random`)
+    receive `ReadFile | WriteFile` (no `IoctlDev`).
+  - Only the explicit device allowlist (`/dev/kvm`, plus `/dev/net/tun` when
+    `security.network_enabled`) receives `ReadFile | WriteFile | IoctlDev`;
+    general `PathAccess` entries never receive `IoctlDev` for arbitrary device
+    nodes.
+- **Network and Scope (`security.network_enabled` vs `network_backend_spec`)**:
+  - `security.network_enabled` controls Landlock `AccessNet` and network host
+    files: when `false`, `AccessNet::from_all(ABI::V6)` denies all TCP `bind`
+    and `connect`; when `true`, `AccessNet` is omitted so `gvproxy` can dial
+    outbound endpoints and bind dynamic forwarding ports, and `/dev/net/tun`
+    plus `/etc/{hosts,nsswitch.conf,resolv.conf}` are granted.
+  - When `/etc/resolv.conf` resolves to a file whose canonical parent matches an
+    explicit trusted resolver directory (`/run/systemd/resolve`,
+    `/var/run/systemd/resolve`, `/run/NetworkManager`,
+    `/var/run/NetworkManager`, `/run/resolvconf`, `/var/run/resolvconf`,
+    `/run/connman`, `/var/run/connman`), that parent directory receives
+    `AccessFs::ReadFile` to survive atomic file replacement; otherwise only the
+    canonical target file receives `ReadFile`.
+  - `network_backend_spec` independently selects the seccomp role
+    (`SeccompRole::Vmm` when `None`, `SeccompRole::VmmNet` when `Some`). With
+    `NetworkSpec::Disabled` and `security.network_enabled = true`, Landlock
+    omits `AccessNet` and grants `/dev/net/tun` + resolver files, while seccomp
+    remains `SeccompRole::Vmm` (`socket(AF_UNIX)` only).
+  - `Scope::from_all(ABI::V6)` is always enforced to isolate `SIGNAL` and
+    `ABSTRACT_UNIX_SOCKET` across sandbox domains without requiring a PID
+    namespace.
+- **Known Landlock ABI v6 kernel limits (vs `bwrap`)**:
+  - The native backend keeps the host filesystem view and host UID/GID ownership
+    model (no mount namespace and no `pivot_root`).
+  - Landlock ABI v6 restricts open/read/write/exec/truncate/create/unlink/rename/`ioctl_dev`,
+    TCP (when `!security.network_enabled`), abstract Unix sockets, and
+    cross-domain signals.
+  - It does **not** block same-UID path-based metadata calls (such as `chmod`,
+    `chown`, `utimensat`, or `setxattr`) on host files, and
+    `Scope::AbstractUnixSocket` restricts abstract Unix sockets only — **not**
+    pathname Unix socket `connect()`.
+  - Multi-tenant workloads requiring strong filesystem view hiding or pathname
+    Unix socket isolation should use the default `bwrap` backend.
+
+##### Explicit capability dropping and dumpability
+
+BoxLite does not call `setuid(65534)` or change the shim's UID/GID; the shim
+retains the host launcher's UID/GID ownership model. Instead, both `clone3` and
+`pre_exec` paths call `common::caps::drop_all_capabilities_raw()` using direct
+inline-assembly syscalls (zero libc, TLS, or GOT access):
+
+1. `SYS_capget` (V3) checks whether `CAP_SETPCAP` is effective.
+2. `PR_CAPBSET_DROP` drops bounding caps `0..=63` (stops on `-EINVAL`, or on
+   `-EPERM` only when the caller lacked `CAP_SETPCAP`).
+3. `PR_CAP_AMBIENT_CLEAR_ALL` clears ambient capabilities (tolerates only
+   `-EINVAL`).
+4. `SYS_capset` (V3) zeroes effective, permitted, and inheritable sets.
+5. `PR_SET_NO_NEW_PRIVS(1)` irreversibly blocks regaining privileges via
+   `setuid` binaries or file capabilities.
+
+As root (holding `CAP_SETPCAP`), all five sets (`CapEff`, `CapPrm`, `CapInh`,
+`CapAmb`, `CapBnd`) are zeroed. As non-root without `CAP_SETPCAP`, `CapBnd`
+cannot be dropped (`EPERM`), while `CapEff`, `CapPrm`, `CapInh`, and `CapAmb`
+are zeroed and `NoNewPrivs = 1` irreversibly blocks privilege gain.
+
+`boxlite-shim` also calls `prctl(PR_SET_DUMPABLE, 0, ...)` at `main()` entry
+before reading configuration JSON (secrets and CA keys) from `stdin`, because
+`execve()` resets `dumpable` to `1` in the kernel. It restores `dumpable = 1`
+only when `security.jailer_enabled` is `false`.
+
+##### Seccomp filtering (including `net-on`)
+
+Linux seccomp profiles are allowlists defined across all four targets
+(`x86_64`/`aarch64`, `gnu` and `musl`) and compiled to BPF bytecode at build
+time. `boxlite-shim` installs the filter with `SECCOMP_FILTER_FLAG_TSYNC` after
+optional `gvproxy` setup and before `vmm::create_engine()`, ensuring Go runtime
+threads (started via `c-archive` `.init_array`) and the background logging
+thread all receive the filter:
+
+- `SeccompRole::Vmm` (`network_backend_spec` is `None`): restricts `socket()` to
+  `AF_UNIX`.
+- `SeccompRole::VmmNet` (`network_backend_spec` is `Some`, in-process Go
+  `gvproxy`): restricts `socket()` to `AF_UNIX`, `AF_INET`, `AF_INET6`, and
+  `AF_NETLINK`, and allows `splice`, `sendmmsg`, `recvmmsg`, and `getrlimit`
+  (plus `ppoll` on `x86_64`, where `aarch64` already allows `ppoll` in `vmm`).
+- All `vmm` and `vmm_net` profiles exclude `io_uring_setup`, `io_uring_register`,
+  and `io_uring_enter` so `io_uring` cannot bypass `socket()` or Landlock v4 TCP
+  restrictions.
+- `prctl` is restricted to a minimal safe `arg0` allowlist that excludes
+  `PR_SET_DUMPABLE`, locking startup `dumpable = 0`.
+- All four targets (`x86_64`/`aarch64`, `gnu` and `musl`) remove tautological
+  `ge 0` catch-all rules, enforce explicit allowlists on `accept4`, `fcntl`,
+  and `prctl`, and allow `ioctl`, `mmap`, `futex`, and `rt_sigaction` as
+  single explicit unconstrained entries (device `ioctl` is constrained on the
+  native backend by Landlock ABI v5+ `IoctlDev` to `/dev/kvm` and optional
+  `/dev/net/tun`).
+- `musl` profiles allow `SIGTERM (15)` and `SIGSYS (31)` in `tkill` to support
+  `raise()`.
+- `SIGSYS` uses `sigaction(SA_SIGINFO | SA_ONSTACK | SA_RESETHAND)` in
+  `crash_capture.rs`, logs `si_syscall` and `si_arch` in an async-signal-safe
+  path when `si_code == SYS_SECCOMP`, unblocks `SIGSYS`, and re-raises under
+  `SIG_DFL` without falling back to the allocating crash handler.
+
+The x86_64 profiles allow every syscall the virtio-fs passthrough issues for
+guest requests, from `renameat2`, `mknodat` and `syncfs` to `utimensat`,
+`fchownat` and `fallocate`; trapping one of them kills the VMM. ACCESS uses
+`faccessat2` with `AT_EACCESS` and only read, write and execute mode bits.
+`tests/seccomp_virtio_fs.rs` checks successful access and rejected arguments
+under the x86_64 filter, alongside `vmm`/`vmm_net` socket-domain probes and
+profile invariants across all four targets. ARM64 profiles omit `syncfs` (native
+virtio-fs is x86_64-only, and libkrun does not dispatch SYNCFS); ARM64 hardware
+coverage is unverified.
 
 ##### No-fork Linux spawn and atomic cgroup placement
 
-On Linux (`x86_64` and `aarch64`) with a Bubblewrap-only sandbox (or
-unsandboxed direct spawn), `ShimSpawner` spawns via raw
+On Linux (`x86_64` and `aarch64`) with either `BwrapSandbox` or
+`LandlockSandbox` (or unsandboxed direct spawn), `ShimSpawner` spawns via raw
 `clone3(CLONE_VM | CLONE_VFORK | CLONE_INTO_CGROUP)` on a 64 KiB heap-allocated
 child stack and raw syscalls (`src/boxlite/src/vmm/controller/linux_spawn.rs`),
 avoiding `fork()` page-table duplication, `mmap_lock` contention, and TLB
 shootdowns under concurrent box startup. The spawn path introduces no symbols
 newer than `GLIBC_2.28` (matching the `manylinux_2_28` distribution floor, with
-zero `posix_spawn`, `close_range`, or `clone3` libc symbol dependencies). Inside
-`linux_spawn::child_entry`, the child calls `close_extra_fds()` before
-`write_pid_file()` so inherited parent file descriptors are released before
-opening the PID file under high concurrency or tight `RLIMIT_NOFILE` limits.
+zero `posix_spawn`, `close_range`, or `clone3` libc symbol dependencies).
+
+In native Landlock mode, `clone3` additionally requests
+`CLONE_NEWIPC | CLONE_NEWUTS` (on `EPERM`, only those namespace flags are
+stripped and retried with a warning; only when `!require_cgroup` may a
+subsequent cgroup-join failure degrade without `CLONE_INTO_CGROUP`, whereas
+`require_cgroup = true` always fails closed), runs with a clean minimal `envp`
+(`clear_env`), always calls `setsid()` regardless of `detach`, sets
+`PR_SET_PDEATHSIG(SIGKILL)` with a `getppid()` race check when `!detach`,
+anchors cwd with `chdir("/")`, drops all capabilities via
+`drop_all_capabilities_raw()`, and enforces the pre-built Landlock ABI v6
+ruleset fd via inline-assembly `restrict_self_raw()` before `execve()`. Extra
+inherited FDs are closed with `close_extra_fds()` (preserving the Landlock fd
+until `restrict_self_raw()`). The `Command::spawn()` fallback in
+`pre_exec.rs` applies the same isolation steps and calls
+`CLOSE_RANGE_CLOEXEC` (`set_cloexec_fds_from(3)`) before `dup2`-ing preserved
+FDs from pre-duplicated high-FD copies so Rust's internal exec-error pipe stays
+open until `execve()` to report isolation failures synchronously.
 
 Kernel and cgroup behavior by case:
 
@@ -264,27 +421,34 @@ that limit.
 
 On Linux, the no-fork `clone3` path performs `rlimit` enforcement (`prlimit64`),
 `shim.pid` creation, collision-safe low-FD remapping, extra-FD cleanup,
-session/process-group setup (`setsid` when detached, `setpgid` when attached),
-and `SIGPIPE` reset before `execve` without mutating the parent process.
+session/process-group setup (native Landlock always calls `setsid()`; `bwrap`
+and unsandboxed modes call `setsid()` when detached and `setpgid` when
+attached), and `SIGPIPE` reset before `execve` without mutating the parent
+process.
 
 ## Platform Comparison
 
-| Feature | Linux | macOS |
-|---------|-------|-------|
+| Feature | Linux (`bwrap` / native Landlock) | macOS |
+|---------|-----------------------------------|-------|
 | Hardware virtualization | KVM | Hypervisor.framework |
-| Syscall filtering | Seccomp (BPF) | Sandbox (SBPL) |
-| Filesystem isolation | pivot_root + namespaces | Sandbox file rules |
-| Network isolation | Network namespace | Sandbox network rules |
-| Privilege dropping | setuid/setgid | Not supported |
+| Syscall filtering | Seccomp BPF (`vmm`/`vmm_net` with `TSYNC`) | Sandbox (SBPL) |
+| Filesystem isolation | `pivot_root` + mount ns (`bwrap`) or host FS view + Landlock ABI v6 allowlist (native) | Sandbox file rules |
+| Network isolation | Host network ns (no `--unshare-net`) + seccomp `socket()` (`bwrap`); Landlock v4 TCP + seccomp `socket()` (native) | Sandbox network rules |
+| Cross-process scope | PID/IPC/UTS namespaces (`bwrap`) or Landlock v6 `Scope` + optional IPC/UTS ns (native) | Seatbelt rules |
+| Capabilities & UID model | Host UID/GID; explicit cap-drop + `PR_SET_NO_NEW_PRIVS(1)` + `PR_SET_DUMPABLE(0)` (native) | Not supported |
 | cgroups | v2 | Not available |
 | Resource limits | rlimits + cgroups | rlimits only |
 
 ### Security Implications
 
-**Linux**: Full defense-in-depth with multiple independent layers.
+**Linux**: Defense-in-depth with multiple independent layers. Neither backend
+changes the shim UID/GID via `setuid(65534)`; the native backend pairs host UID
+ownership with zeroed capabilities, `PR_SET_NO_NEW_PRIVS(1)`,
+`PR_SET_DUMPABLE(0)`, Landlock ABI v6 (`AccessFs`/`AccessNet`/`Scope`), and
+`TSYNC` seccomp.
 
 **macOS**: Relies primarily on sandbox-exec. Limitations:
-- No privilege dropping (sandbox runs as current user)
+- No capability dropping (sandbox runs as current user)
 - No network namespace (sandbox rules less granular)
 - No cgroups (rlimits only resource control)
 - Hypervisor.framework may be less hardened than KVM
@@ -335,9 +499,11 @@ and `SIGPIPE` reset before `execve` without mutating the parent process.
 **Attack**: Shim attempts to gain root privileges.
 
 **Mitigations**:
-1. Seccomp blocks setuid/setgid syscalls
-2. Privilege already dropped to unprivileged user
-3. Capabilities dropped (Linux)
+1. `PR_SET_NO_NEW_PRIVS(1)` blocks regaining privileges via `setuid` or file caps
+2. Explicit capability drop (`drop_all_capabilities_raw`) clears effective,
+   permitted, inheritable, ambient, and (when `CAP_SETPCAP` is effective)
+   bounding capabilities on the native Linux path
+3. Seccomp blocks privileged syscalls (Linux)
 4. Sandbox blocks privileged operations (macOS)
 
 ### Filesystem Escape
@@ -345,10 +511,14 @@ and `SIGPIPE` reset before `execve` without mutating the parent process.
 **Attack**: Access files outside allowed paths.
 
 **Mitigations**:
-1. pivot_root changes filesystem root (Linux)
+1. `pivot_root` changes filesystem root (`bwrap` backend) or Landlock ABI v6
+   allowlist restricts open/read/write/exec/truncate/create/unlink/rename/`ioctl_dev`
+   on the host FS view (native backend; note same-UID metadata ops such as
+   `chmod`/`chown`/`utimensat`/`setxattr` are not blocked by Landlock ABI v6)
 2. Sandbox enforces path whitelist (macOS)
 3. Only explicit volume and bind-mount paths accessible
-4. Symlink attacks prevented by canonicalization
+4. Symlink attacks prevented by canonicalization and `O_NOFOLLOW` on required
+   writable directories
 
 ## Security Properties
 
@@ -359,7 +529,7 @@ and `SIGPIPE` reset before `execve` without mutating the parent process.
 | Guest isolation | Guests cannot access each other | Separate VMs, separate jails |
 | Host protection | Guest cannot directly access host | Virtualization + sandbox |
 | Resource fairness | One guest cannot starve others | cgroups, rlimits |
-| Minimal privileges | Shim runs with minimal capabilities | Privilege dropping |
+| Minimal privileges | Shim runs with minimal capabilities | Explicit cap-drop + `PR_SET_NO_NEW_PRIVS(1)` (Linux) |
 
 ### Best-Effort Properties
 

@@ -1,6 +1,7 @@
 //! Cross-platform jailer utilities.
 //!
 //! These modules provide:
+//! - [`caps`]: Linux raw capability dropping (zero libc/TLS/GOT)
 //! - [`fd`]: File descriptor cleanup (async-signal-safe for pre_exec)
 //! - [`rlimit`]: Resource limit management (async-signal-safe for pre_exec)
 //!
@@ -9,6 +10,8 @@
 //! in `util/pid_file.rs`). Environment sanitization is handled by
 //! bwrap/sandbox-exec at spawn time.
 
+#[cfg(target_os = "linux")]
+pub mod caps;
 pub mod fd;
 pub mod rlimit;
 

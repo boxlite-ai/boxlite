@@ -17,7 +17,8 @@
 //!     │   delegates to S, adds pre_exec hook
 //!     │
 //!     └── Sandbox (trait — internal, platform-specific wrapping)
-//!         ├── BwrapSandbox       (Linux — bubblewrap)
+//!         ├── BwrapSandbox       (Linux — bubblewrap namespaces, default)
+//!         ├── LandlockSandbox    (Linux — native Landlock ABI v6 + cap-drop)
 //!         ├── SeatbeltSandbox    (macOS — sandbox-exec)
 //!         └── NoopSandbox        (unsupported / jailer disabled)
 //! ```
@@ -25,11 +26,13 @@
 //! # Security Layers
 //!
 //! ## Linux
-//! 1. **Namespace isolation** - Mount, PID, network namespaces
-//! 2. **Chroot/pivot_root** - Filesystem isolation
-//! 3. **Seccomp filtering** - Syscall whitelist
-//! 4. **Privilege dropping** - Run as unprivileged user
-//! 5. **Resource limits** - cgroups v2, rlimits
+//! Selected via `BOXLITE_LINUX_SANDBOX=bwrap|native|landlock|auto` (default `bwrap`):
+//! 1. **bwrap backend** - user/mount/pid/ipc/uts namespaces (no `--unshare-net`),
+//!    minimal rootfs binds, seccomp, cgroups v2, rlimits
+//! 2. **native Landlock backend** - Landlock ABI v6 (`HardRequirement`), seccomp
+//!    (`TSYNC` for `net-on`), explicit capability drop (zeroed caps + `NNP=1`,
+//!    host UID/GID ownership model without `setuid(65534)`), `PR_SET_DUMPABLE(0)`,
+//!    optional IPC/UTS unshare, `setsid`, `PR_SET_PDEATHSIG(SIGKILL)`, cgroups v2, rlimits
 //!
 //! ## macOS
 //! 1. **Sandbox (Seatbelt)** - sandbox-exec with SBPL profile
@@ -56,7 +59,7 @@
 // Core modules
 mod builder;
 mod command;
-mod common;
+pub(crate) mod common;
 mod error;
 mod pre_exec;
 pub(crate) mod sandbox;
@@ -718,6 +721,7 @@ impl<S: Sandbox> Jail for Jailer<S> {
         if !self.security.jailer_enabled {
             return Ok(());
         }
+        self.sandbox.validate_composition()?;
 
         self.prepare_sockets()?;
 
@@ -766,7 +770,47 @@ impl<S: Sandbox> Jailer<S> {
         args: &[String],
         require_cgroup: bool,
     ) -> BoxliteResult<Command> {
-        let (ctx, mut cmd) = self.prepare_base_command(binary, args)?;
+        if self.security.jailer_enabled {
+            self.sandbox.validate_composition()?;
+        }
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let (mut ctx, mut cmd) = self.prepare_base_command(binary, args)?;
+
+        #[cfg(target_os = "linux")]
+        if self.security.jailer_enabled && self.sandbox.is_native_landlock() {
+            if !self.sandbox.is_available() {
+                return Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                    landlock::native_landlock_unavailable_reason(),
+                ));
+            }
+            tracing::info!(
+                sandbox = self.sandbox.name(),
+                "Applying native Landlock sandbox isolation"
+            );
+            let ruleset_fd = self.prepare_native_landlock(&mut ctx, &mut cmd, binary)?;
+            cgroup::apply_cgroup_pre_exec(
+                cgroup::build_cgroup_procs_path(&self.box_id),
+                &self.box_id,
+                &mut cmd,
+                require_cgroup,
+            )?;
+            let resource_limits = self.security.resource_limits.clone();
+            let pid_writer = self.pid_file_writer();
+            pre_exec::add_native_pre_exec_hook(
+                &mut cmd,
+                resource_limits,
+                pid_writer,
+                self.preserved_fds.clone(),
+                self.detach,
+                ruleset_fd,
+            )
+            .map_err(|e| {
+                boxlite_shared::errors::BoxliteError::Engine(format!(
+                    "failed to configure native pre_exec hook: {e}"
+                ))
+            })?;
+            return Ok(cmd);
+        }
 
         if self.security.jailer_enabled && self.sandbox.is_available() {
             tracing::info!(sandbox = self.sandbox.name(), "Applying sandbox isolation");
@@ -918,11 +962,11 @@ impl<S: Sandbox> Jailer<S> {
 
 /// Inputs for the Linux no-fork `clone3` spawn path.
 ///
-/// `cmd` carries the program, argv, working directory, and incremental env
-/// overrides (`Command::env` / `Command::env_remove`) applied on top of the
-/// current process environment. `cmd.env_clear()` is not supported because
-/// `std::process::Command` does not expose whether the environment was cleared
-/// (matching current `Jailer` / `BwrapSandbox` behavior).
+/// `cmd` carries the program, argv, working directory, and environment
+/// overrides. When `clear_env` is `true` (native Landlock mode), `spawn_no_fork`
+/// starts from an empty environment and passes only entries explicitly set on
+/// `cmd`; otherwise it overlays incremental `Command::env` / `env_remove`
+/// changes onto the parent process environment.
 #[cfg(any(test, target_os = "linux"))]
 fn resolve_spawn_cgroup_dir(
     box_id: &str,
@@ -952,6 +996,82 @@ fn resolve_spawn_cgroup_dir(
 }
 
 #[cfg(target_os = "linux")]
+const HOST_THP_ENABLED_PATH: &str = "/sys/kernel/mm/transparent_hugepage/enabled";
+
+/// Parse `/sys/kernel/mm/transparent_hugepage/enabled` and return `true` only
+/// when the single active bracketed mode is `[always]` or `[madvise]`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn is_host_thp_enabled_content(content: &str) -> bool {
+    let mut active = None;
+    for token in content.split_whitespace() {
+        if let Some(mode) = token.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if active.is_some() {
+                return false;
+            }
+            active = Some(mode);
+        }
+    }
+    matches!(active, Some("always" | "madvise"))
+}
+
+/// Gate `KRUN_USE_THP=1` / `BOXLITE_VMM_USE_THP=1` and read-only THP sysfs access
+/// on host THP availability, reading sysfs only when at least one flag is `"1"`.
+///
+/// Returns `(forward_krun_thp, forward_vmm_thp, allow_thp_sysfs)`.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn resolve_native_thp_flags(
+    krun_use_thp: Option<&OsStr>,
+    vmm_use_thp: Option<&OsStr>,
+    read_host_thp: impl FnOnce() -> Option<String>,
+) -> (bool, bool, bool) {
+    let want_krun = krun_use_thp == Some(OsStr::new("1"));
+    let want_vmm = vmm_use_thp == Some(OsStr::new("1"));
+    if !want_krun && !want_vmm {
+        return (false, false, false);
+    }
+    let host_enabled = read_host_thp().is_some_and(|c| is_host_thp_enabled_content(&c));
+    if !host_enabled {
+        return (false, false, false);
+    }
+    (want_krun, want_vmm, true)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_host_thp_flags() -> (bool, bool, bool) {
+    resolve_native_thp_flags(
+        std::env::var_os("KRUN_USE_THP").as_deref(),
+        std::env::var_os("BOXLITE_VMM_USE_THP").as_deref(),
+        || std::fs::read_to_string(HOST_THP_ENABLED_PATH).ok(),
+    )
+}
+
+/// Build the minimal `LD_LIBRARY_PATH` for the native Linux jailer from the
+/// effective (staged or fallback) and original shim directories.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn resolve_native_ld_library_path(
+    original_binary: &Path,
+    effective_binary: &Path,
+) -> String {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_parent = |bin: &Path| {
+        if let Some(parent) = bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let dir = parent
+                .canonicalize()
+                .unwrap_or_else(|_| parent.to_path_buf());
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    };
+    push_parent(effective_binary);
+    push_parent(original_binary);
+    dirs.into_iter()
+        .map(|d| d.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) struct LinuxSpawnPlan {
     pub cmd: Command,
     pub resource_limits: ResourceLimits,
@@ -960,6 +1080,124 @@ pub(crate) struct LinuxSpawnPlan {
     pub detach: bool,
     pub cgroup_dir: Option<PathBuf>,
     pub require_cgroup: bool,
+    pub native_landlock: bool,
+    pub landlock_ruleset_fd: Option<std::os::fd::OwnedFd>,
+    pub clear_env: bool,
+    pub chdir_root: bool,
+    pub set_pdeathsig: bool,
+    pub new_session: bool,
+    pub unshare_ipc_uts: bool,
+    pub drop_caps: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl<S: Sandbox> Jailer<S> {
+    pub(crate) fn is_native_landlock(&self) -> bool {
+        self.sandbox.is_native_landlock()
+    }
+
+    fn configure_native_env(
+        &self,
+        cmd: &mut Command,
+        ld_library_path: &str,
+        forward_krun_thp: bool,
+        forward_vmm_thp: bool,
+    ) {
+        let tmp_dir = self.layout.tmp_dir();
+        let host_rust_log = std::env::var("RUST_LOG").ok();
+        let host_rust_backtrace = std::env::var("RUST_BACKTRACE").ok();
+        let host_shim_timing = std::env::var_os("BOXLITE_SHIM_TIMING");
+        let shim_link_key = crate::net::gvproxy::link::SHIM_LINK;
+
+        cmd.env_clear();
+        cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+        cmd.env("HOME", "/root");
+        if !ld_library_path.is_empty() {
+            cmd.env("LD_LIBRARY_PATH", ld_library_path);
+        }
+        cmd.env("BOXLITE_BOX_ID", &self.box_id);
+        cmd.env("TMPDIR", &tmp_dir);
+        cmd.env("TMP", &tmp_dir);
+        cmd.env("TEMP", &tmp_dir);
+        if let Some(launch) = &self.network_launch {
+            cmd.env(shim_link_key, launch);
+        }
+        if let Some(rust_log) = host_rust_log {
+            cmd.env("RUST_LOG", rust_log);
+        }
+        if let Some(rust_backtrace) = host_rust_backtrace {
+            cmd.env("RUST_BACKTRACE", rust_backtrace);
+        }
+        if forward_krun_thp {
+            cmd.env("KRUN_USE_THP", "1");
+        }
+        if forward_vmm_thp {
+            cmd.env("BOXLITE_VMM_USE_THP", "1");
+        }
+        if host_shim_timing.as_deref() == Some(OsStr::new("1")) {
+            cmd.env("BOXLITE_SHIM_TIMING", "1");
+        }
+        for key in &self.security.env_allowlist {
+            if matches!(
+                key.as_str(),
+                "PATH"
+                    | "HOME"
+                    | "LD_LIBRARY_PATH"
+                    | "BOXLITE_BOX_ID"
+                    | "TMPDIR"
+                    | "TMP"
+                    | "TEMP"
+                    | "KRUN_USE_THP"
+                    | "BOXLITE_VMM_USE_THP"
+                    | "BOXLITE_SHIM_TIMING"
+                    | "RUST_LOG"
+                    | "RUST_BACKTRACE"
+            ) || key == shim_link_key
+            {
+                continue;
+            }
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+    }
+
+    fn prepare_native_landlock(
+        &self,
+        ctx: &mut SandboxContext<'_>,
+        cmd: &mut Command,
+        binary: &Path,
+    ) -> BoxliteResult<std::os::fd::OwnedFd> {
+        let effective_binary = PathBuf::from(cmd.get_program());
+        for candidate in [binary, effective_binary.as_path()] {
+            if let Ok(canonical) = candidate.canonicalize()
+                && !ctx.paths.iter().any(|pa| pa.path == canonical)
+            {
+                ctx.paths.push(PathAccess {
+                    path: canonical,
+                    writable: false,
+                });
+            }
+        }
+
+        let ld_library_path = resolve_native_ld_library_path(binary, &effective_binary);
+        let (forward_krun_thp, forward_vmm_thp, allow_thp_sysfs) = resolve_host_thp_flags();
+        self.configure_native_env(cmd, &ld_library_path, forward_krun_thp, forward_vmm_thp);
+
+        let required_rw_paths = vec![
+            self.layout.logs_dir(),
+            self.layout.sockets_dir(),
+            self.layout.tmp_dir(),
+        ];
+        landlock::build_landlock_ruleset_fd_with_context(
+            &ctx.paths,
+            &required_rw_paths,
+            Some(&ctx.unix_sockets),
+            ctx.network_enabled,
+            allow_thp_sysfs,
+        )
+        .map_err(boxlite_shared::errors::BoxliteError::from)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -968,6 +1206,7 @@ impl Jailer<PlatformSandbox> {
         if !self.security.jailer_enabled {
             return Ok(());
         }
+        self.sandbox.validate_composition()?;
         if require_cgroup && !self.sandbox.is_available() {
             return Err(boxlite_shared::errors::BoxliteError::Unsupported(
                 "jailed checkpoint restore requires an available Linux sandbox".into(),
@@ -985,12 +1224,75 @@ impl Jailer<PlatformSandbox> {
         args: &[String],
         require_cgroup: bool,
     ) -> BoxliteResult<Option<LinuxSpawnPlan>> {
+        if self.security.jailer_enabled {
+            self.sandbox.validate_composition()?;
+        }
+        if self.sandbox.is_native_landlock() {
+            let (mut ctx, mut cmd) = self.prepare_base_command(binary, args)?;
+            if !self.security.jailer_enabled {
+                tracing::info!("Jailer disabled, running shim without sandbox isolation");
+                return Ok(Some(LinuxSpawnPlan {
+                    cmd,
+                    resource_limits: self.security.resource_limits.clone(),
+                    pid_file_path: self.layout.pid_file_path(),
+                    preserved_fds: self.preserved_fds.clone(),
+                    detach: self.detach,
+                    cgroup_dir: None,
+                    require_cgroup: false,
+                    native_landlock: false,
+                    landlock_ruleset_fd: None,
+                    clear_env: false,
+                    chdir_root: false,
+                    set_pdeathsig: false,
+                    new_session: false,
+                    unshare_ipc_uts: false,
+                    drop_caps: false,
+                }));
+            }
+            if !self.sandbox.is_available() {
+                return Err(boxlite_shared::errors::BoxliteError::Unsupported(
+                    landlock::native_landlock_unavailable_reason(),
+                ));
+            }
+            tracing::info!(
+                sandbox = self.sandbox.name(),
+                "Applying native Landlock sandbox isolation"
+            );
+            let ruleset_fd = self.prepare_native_landlock(&mut ctx, &mut cmd, binary)?;
+            let candidate_cgroup =
+                cgroup::is_cgroup_v2_available().then(|| cgroup::cgroup_path(&self.box_id));
+            let cgroup_dir = resolve_spawn_cgroup_dir(
+                &self.box_id,
+                true,
+                true,
+                candidate_cgroup,
+                require_cgroup,
+            )?;
+            return Ok(Some(LinuxSpawnPlan {
+                cmd,
+                resource_limits: self.security.resource_limits.clone(),
+                pid_file_path: self.layout.pid_file_path(),
+                preserved_fds: self.preserved_fds.clone(),
+                detach: self.detach,
+                cgroup_dir,
+                require_cgroup,
+                native_landlock: true,
+                landlock_ruleset_fd: Some(ruleset_fd),
+                clear_env: true,
+                chdir_root: true,
+                set_pdeathsig: !self.detach,
+                new_session: true,
+                unshare_ipc_uts: true,
+                drop_caps: true,
+            }));
+        }
+
         if !self.sandbox.is_bwrap_only() {
             return Ok(None);
         }
 
         let (ctx, mut cmd) = self.prepare_base_command(binary, args)?;
-        let sandbox_available = self.sandbox.is_available();
+        let sandbox_available = self.security.jailer_enabled && self.sandbox.is_available();
         let candidate_cgroup = if self.security.jailer_enabled && sandbox_available {
             tracing::info!(sandbox = self.sandbox.name(), "Applying sandbox isolation");
             self.sandbox.wrap_bwrap_command(&ctx, &mut cmd);
@@ -1017,6 +1319,14 @@ impl Jailer<PlatformSandbox> {
             detach: self.detach,
             cgroup_dir,
             require_cgroup,
+            native_landlock: false,
+            landlock_ruleset_fd: None,
+            clear_env: false,
+            chdir_root: false,
+            set_pdeathsig: false,
+            new_session: false,
+            unshare_ipc_uts: false,
+            drop_caps: false,
         }))
     }
 }
@@ -2687,5 +2997,204 @@ mod tests {
             ro_paths.iter().all(|path| !path.starts_with(&gen_b_dir)),
             "template B artifacts must NOT be exposed to template A: {ro_paths:?}"
         );
+    }
+
+    #[test]
+    fn test_resolve_native_thp_flags_double_gating() {
+        let mut read_called = false;
+        assert_eq!(
+            resolve_native_thp_flags(None, None, || {
+                read_called = true;
+                Some("always [madvise] never".into())
+            }),
+            (false, false, false)
+        );
+        assert!(
+            !read_called,
+            "sysfs must not be read when THP not requested"
+        );
+
+        assert_eq!(
+            resolve_native_thp_flags(Some(OsStr::new("1")), None, || {
+                Some("[always] madvise never".into())
+            }),
+            (true, false, true)
+        );
+        assert_eq!(
+            resolve_native_thp_flags(None, Some(OsStr::new("1")), || {
+                Some("always [madvise] never".into())
+            }),
+            (false, true, true)
+        );
+        assert_eq!(
+            resolve_native_thp_flags(Some(OsStr::new("1")), Some(OsStr::new("1")), || {
+                Some("always [madvise] never".into())
+            }),
+            (true, true, true)
+        );
+        assert_eq!(
+            resolve_native_thp_flags(Some(OsStr::new("1")), Some(OsStr::new("1")), || {
+                Some("always madvise [never]".into())
+            }),
+            (false, false, false)
+        );
+        assert_eq!(
+            resolve_native_thp_flags(Some(OsStr::new("1")), None, || None),
+            (false, false, false)
+        );
+        assert!(!is_host_thp_enabled_content("[always] [madvise] never"));
+    }
+
+    #[test]
+    fn test_resolve_native_ld_library_path_dedups_and_orders_effective_first() {
+        let root = tempdir().unwrap();
+        let staged_dir = root.path().join("shims/deadbeef");
+        let orig_dir = root.path().join("target/debug");
+        std::fs::create_dir_all(&staged_dir).unwrap();
+        std::fs::create_dir_all(&orig_dir).unwrap();
+        let staged_bin = staged_dir.join("boxlite-shim");
+        let orig_bin = orig_dir.join("boxlite-shim");
+
+        assert_eq!(
+            resolve_native_ld_library_path(&staged_bin, &staged_bin),
+            staged_dir.canonicalize().unwrap().to_string_lossy()
+        );
+        let expected = format!(
+            "{}:{}",
+            staged_dir.canonicalize().unwrap().to_string_lossy(),
+            orig_dir.canonicalize().unwrap().to_string_lossy()
+        );
+        assert_eq!(
+            resolve_native_ld_library_path(&orig_bin, &staged_bin),
+            expected
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_native_linux_spawn_plan_minimizes_env_and_sets_security_flags() {
+        if !landlock::is_native_landlock_supported() {
+            eprintln!(
+                "skipping test_native_linux_spawn_plan_minimizes_env_and_sets_security_flags: {}",
+                landlock::native_landlock_unavailable_reason()
+            );
+            return;
+        }
+        use std::collections::HashMap;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().unwrap();
+        let layout = test_layout(root.path().join("box"));
+        layout.prepare().unwrap();
+        let shim_dir = root.path().join("shims/0123456789abcdef");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let shim_bin = shim_dir.join("boxlite-shim");
+        std::fs::write(&shim_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&shim_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut sec = SecurityOptions::enabled();
+        sec.env_allowlist.push("HOME".into());
+        let jailer = JailerBuilder::new()
+            .with_box_id("native-env-test")
+            .with_layout(layout.clone())
+            .with_security(sec)
+            .with_detach(false)
+            .build_with(CompositeSandbox::with_linux_mode(
+                sandbox::LinuxSandboxMode::NativeLandlock,
+            ))
+            .unwrap();
+
+        let plan = jailer
+            .build_linux_spawn_plan(&shim_bin, &[], false)
+            .unwrap()
+            .expect("native Landlock must produce a LinuxSpawnPlan");
+
+        assert!(plan.native_landlock);
+        assert!(plan.landlock_ruleset_fd.is_some());
+        assert!(plan.clear_env);
+        assert!(plan.chdir_root);
+        assert!(plan.set_pdeathsig);
+        assert!(plan.new_session);
+        assert!(plan.unshare_ipc_uts);
+        assert!(plan.drop_caps);
+
+        let envs: HashMap<String, String> = plan
+            .cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(envs.get("HOME").map(String::as_str), Some("/root"));
+        assert_eq!(
+            envs.get("PATH").map(String::as_str),
+            Some("/usr/bin:/bin:/usr/sbin:/sbin")
+        );
+        assert_eq!(
+            envs.get("TMPDIR").map(String::as_str),
+            Some(layout.tmp_dir().to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            envs.get("LD_LIBRARY_PATH").map(String::as_str),
+            Some(shim_dir.canonicalize().unwrap().to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            envs.get("BOXLITE_BOX_ID").map(String::as_str),
+            Some("native-env-test")
+        );
+        assert!(!envs.contains_key("USER"));
+        assert!(!envs.contains_key("SHELL"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_invalid_landlock_compositions_fail_closed_in_both_orders() {
+        let root = tempdir().unwrap();
+        let layout = test_layout(root.path().join("box"));
+        layout.prepare().unwrap();
+        let cases = [
+            CompositeSandbox::new(vec![
+                Box::new(sandbox::LandlockSandbox::new()),
+                Box::new(NoopSandbox::new()),
+            ]),
+            CompositeSandbox::new(vec![
+                Box::new(NoopSandbox::new()),
+                Box::new(sandbox::LandlockSandbox::new()),
+            ]),
+            CompositeSandbox::new(vec![Box::new(CompositeSandbox::new(vec![
+                Box::new(NoopSandbox::new()),
+                Box::new(sandbox::LandlockSandbox::new()),
+            ]))]),
+            CompositeSandbox::new(vec![
+                Box::new(NoopSandbox::new()),
+                Box::new(CompositeSandbox::new(vec![Box::new(
+                    sandbox::LandlockSandbox::new(),
+                )])),
+            ]),
+        ];
+        for (idx, comp) in cases.into_iter().enumerate() {
+            let jailer = JailerBuilder::new()
+                .with_box_id(format!("bad-comp-{idx}"))
+                .with_layout(layout.clone())
+                .build_with(comp)
+                .unwrap();
+            let err = jailer
+                .try_command(Path::new("/bin/true"), &[])
+                .expect_err("mixed LandlockSandbox composition must fail closed before fallback");
+            assert!(
+                matches!(err, boxlite_shared::errors::BoxliteError::Config(_)),
+                "case {idx}: unexpected error {err:?}"
+            );
+            let prep_err = jailer
+                .prepare()
+                .expect_err("prepare() must reject mixed LandlockSandbox composition");
+            assert!(
+                matches!(prep_err, boxlite_shared::errors::BoxliteError::Config(_)),
+                "case {idx}: unexpected prepare error {prep_err:?}"
+            );
+        }
     }
 }

@@ -13,11 +13,42 @@ Provides OS-level isolation on top of hardware virtualization.
 **Security layers:**
 
 **Linux:**
-- Namespace isolation (mount, PID, network)
-- Chroot/pivot_root for filesystem isolation
-- Seccomp BPF for syscall filtering
-- Privilege dropping (unprivileged user)
-- cgroups v2 for resource limits
+Two peer backends behind `CompositeSandbox`, selected via
+`BOXLITE_LINUX_SANDBOX=bwrap|native|landlock|auto` (default: `bwrap`; `native`
+and `landlock` fail closed below Landlock ABI v6; `auto` warns and falls back
+to `bwrap` when available, or fails closed if neither is available; invalid
+values fail closed):
+
+- **Filesystem & scope:** Bubblewrap namespaces + `pivot_root` (`bwrap`), or
+  strict Landlock ABI v6 minimal allowlist + `Scope` (`SIGNAL`,
+  `ABSTRACT_UNIX_SOCKET`) over the host filesystem view with
+  `CompatLevel::HardRequirement` (`native`, no `pivot_root`).
+- **Syscall filtering:** Seccomp BPF allowlists applied with
+  `SECCOMP_FILTER_FLAG_TSYNC` when `network_backend_spec` is `None`
+  (`SeccompRole::Vmm`) or `Some` (`SeccompRole::VmmNet`, covering in-process Go
+  `gvproxy` threads). All profiles exclude `io_uring_setup`/`register`/`enter`.
+- **Capabilities & dumpability:** Host UID/GID ownership model (no
+  `setuid(65534)`). On the native backend, root zeroes all five capability sets
+  (`CapEff`/`CapPrm`/`CapInh`/`CapAmb`/`CapBnd`); non-root (without
+  `CAP_SETPCAP`) zeroes `CapEff`/`CapPrm`/`CapInh`/`CapAmb` and locks
+  `PR_SET_NO_NEW_PRIVS(1)`. Both backends call `PR_SET_DUMPABLE(0)` at
+  `boxlite-shim` entry before reading stdin secrets.
+- **Resource limits:** cgroups v2 and rlimits (atomic `CLONE_INTO_CGROUP` when
+  supported).
+
+| Isolation layer | Linux (`bwrap`, default) | Linux (`native` Landlock) |
+| --- | --- | --- |
+| Filesystem | Mount ns (implicit) + `pivot_root` | Host FS view + Landlock ABI v6 allowlist + `PathKind` (RW dirs strip `IoctlDev`/`MakeChar`/`MakeBlock`) |
+| Process / IPC / UTS | `--unshare-user`, `--unshare-pid`, `--unshare-ipc`, `--unshare-uts` | ABI v6 `Scope` (`SIGNAL`, `ABSTRACT_UNIX_SOCKET`); optional `CLONE_NEWIPC \| CLONE_NEWUTS` |
+| Network | Host network ns (no `--unshare-net`) + seccomp `socket()` | ABI v4 `AccessNet` (TCP denied when `!security.network_enabled`) + seccomp `socket()` |
+| Seccomp | `vmm` / `vmm_net` with `TSYNC` | `vmm` / `vmm_net` with `TSYNC` |
+| Capabilities / dumpable | Host UID/GID + `PR_SET_DUMPABLE(0)` | Host UID/GID + cap-drop (5 sets as root; 4 sets + `NNP=1` non-root) + `PR_SET_DUMPABLE(0)` |
+
+Native Landlock ABI v6 does not hide the host filesystem tree, does not block
+same-UID path-based metadata calls (`chmod`, `chown`, `utimensat`, `setxattr`),
+and `Scope::AbstractUnixSocket` does not restrict pathname Unix socket
+`connect()`. Use the default `bwrap` backend for multi-tenant workloads that
+require strong filesystem view hiding or pathname Unix socket isolation.
 
 **macOS:**
 - sandbox-exec (Seatbelt) for kernel-enforced sandboxing

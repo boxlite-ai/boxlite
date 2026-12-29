@@ -1041,9 +1041,120 @@ pub fn build_cgroup_procs_path(box_id: &str) -> Option<std::ffi::CString> {
     std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()
 }
 
+/// Handle the result of sandbox cgroup setup, shared by bwrap and native Landlock backends.
+///
+/// Replacement failures always fail closed so a leftover cgroup with a stale
+/// `kill_seq` is never reused. Host-level unavailability degrades best-effort
+/// unless `require_cgroup` is set (e.g. jailed checkpoint restore).
+pub(crate) fn handle_cgroup_setup_result(
+    box_id: &str,
+    result: Result<PathBuf, CgroupSetupError>,
+    require_cgroup: bool,
+) -> BoxliteResult<()> {
+    match result {
+        Ok(path) => {
+            tracing::info!(id = %box_id, path = %path.display(), "Cgroup created");
+        }
+        Err(CgroupSetupError::ReplaceFailed(detail)) => {
+            let diagnostic = crate::util::HostDiagnostic::new(
+                "Failed to prepare box cgroup: previous box environment could not be reset",
+                format!("box_id={box_id}: {detail}"),
+            );
+            tracing::error!(id = %box_id, error = %detail, "{}", diagnostic.operator());
+            return Err(BoxliteError::Engine(diagnostic.into_client()));
+        }
+        Err(CgroupSetupError::Unavailable(e)) if require_cgroup => {
+            tracing::error!(
+                id = %box_id,
+                error = %e,
+                "Cgroup setup failed for jailed checkpoint restore"
+            );
+            return Err(BoxliteError::Engine(format!(
+                "jailed checkpoint restore requires cgroup v2 setup for box {box_id}: {e}"
+            )));
+        }
+        Err(CgroupSetupError::Unavailable(e)) => {
+            tracing::warn!(id = %box_id, error = %e,
+                "Cgroup setup failed (continuing without cgroup limits)");
+        }
+    }
+    Ok(())
+}
+
+/// Register a `pre_exec` hook that writes the child PID into `cgroup.procs`.
+///
+/// Shared by bwrap and native Landlock backends on the `Command::spawn()` path.
+/// Fails closed when `require_cgroup` is true and the path is missing or the
+/// write returns an error.
+pub(crate) fn apply_cgroup_pre_exec(
+    cgroup_procs: Option<std::ffi::CString>,
+    box_id: &str,
+    cmd: &mut std::process::Command,
+    require_cgroup: bool,
+) -> BoxliteResult<()> {
+    let Some(cgroup_procs) = cgroup_procs else {
+        if require_cgroup {
+            return Err(BoxliteError::Engine(format!(
+                "jailed checkpoint restore requires cgroup.procs path for box {box_id}"
+            )));
+        }
+        return Ok(());
+    };
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.pre_exec(move || match add_self_to_cgroup_raw(&cgroup_procs) {
+            Ok(()) => Ok(()),
+            Err(errno) if require_cgroup => Err(io::Error::from_raw_os_error(errno)),
+            Err(_) => Ok(()),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handle_cgroup_setup_result_fails_closed_when_cgroup_required() {
+        let err = || {
+            Err(CgroupSetupError::Unavailable(JailerError::Cgroup(
+                "delegation unavailable".into(),
+            )))
+        };
+        handle_cgroup_setup_result("box-cold", err(), false).unwrap();
+        let failed = handle_cgroup_setup_result("box-restore", err(), true)
+            .expect_err("jailed restore must not degrade when cgroup setup is unavailable");
+        assert!(matches!(failed, BoxliteError::Engine(_)));
+        assert!(failed.to_string().contains("box-restore"));
+    }
+
+    #[test]
+    fn apply_cgroup_pre_exec_fails_closed_when_cgroup_required() {
+        use std::ffi::CString;
+        use std::process::Command;
+
+        let mut cold_cmd = Command::new("/bin/true");
+        apply_cgroup_pre_exec(None, "box-cold", &mut cold_cmd, false).unwrap();
+
+        let mut restore_cmd = Command::new("/bin/true");
+        let err = apply_cgroup_pre_exec(None, "box-restore", &mut restore_cmd, true)
+            .expect_err("jailed restore must reject missing cgroup.procs path");
+        assert!(matches!(err, BoxliteError::Engine(_)));
+        assert!(err.to_string().contains("box-restore"));
+
+        let missing = CString::new("/nonexistent-boxlite-cgroup/cgroup.procs").unwrap();
+        let mut cold_missing = Command::new("/bin/true");
+        apply_cgroup_pre_exec(Some(missing.clone()), "box-cold", &mut cold_missing, false).unwrap();
+        assert!(cold_missing.status().unwrap().success());
+
+        let mut restore_missing = Command::new("/bin/true");
+        apply_cgroup_pre_exec(Some(missing), "box-restore", &mut restore_missing, true).unwrap();
+        assert!(
+            restore_missing.status().is_err(),
+            "jailed restore pre_exec must fail when cgroup.procs write fails"
+        );
+    }
 
     #[test]
     fn fractional_cpus_quota_respects_precision_and_legacy_budget() {

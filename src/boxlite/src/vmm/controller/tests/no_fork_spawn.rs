@@ -436,6 +436,14 @@ fn cpu_quota_fallback_never_reports_a_successful_join() {
             detach: true,
             cgroup_dir: Some(root.path().join(id)),
             require_cgroup: false,
+            native_landlock: false,
+            landlock_ruleset_fd: None,
+            clear_env: false,
+            chdir_root: false,
+            set_pdeathsig: false,
+            new_session: false,
+            unshare_ipc_uts: false,
+            drop_caps: false,
         };
         let (result, log) = capture_spawn_log(|| spawn_no_fork(&plan, &stderr));
         let NoForkOutcome::Spawned { pid, stdin_write } = result.unwrap() else {
@@ -476,6 +484,14 @@ fn require_cgroup_fails_closed_on_missing_or_invalid_cgroup() {
             detach: true,
             cgroup_dir,
             require_cgroup: true,
+            native_landlock: false,
+            landlock_ruleset_fd: None,
+            clear_env: false,
+            chdir_root: false,
+            set_pdeathsig: false,
+            new_session: false,
+            unshare_ipc_uts: false,
+            drop_caps: false,
         };
         let (result, log) = capture_spawn_log(|| spawn_no_fork(&plan, &stderr));
         assert!(
@@ -544,6 +560,14 @@ fn low_fd_collision_safe_remapping() {
                 detach: true,
                 cgroup_dir: None,
                 require_cgroup: false,
+                native_landlock: false,
+                landlock_ruleset_fd: None,
+                clear_env: false,
+                chdir_root: false,
+                set_pdeathsig: false,
+                new_session: false,
+                unshare_ipc_uts: false,
+                drop_caps: false,
             };
 
             let outcome = match spawn_no_fork(&plan, &stderr_file) {
@@ -671,6 +695,14 @@ fn relative_program_path_and_current_dir() {
         detach: true,
         cgroup_dir: None,
         require_cgroup: false,
+        native_landlock: false,
+        landlock_ruleset_fd: None,
+        clear_env: false,
+        chdir_root: false,
+        set_pdeathsig: false,
+        new_session: false,
+        unshare_ipc_uts: false,
+        drop_caps: false,
     };
 
     let NoForkOutcome::Spawned {
@@ -1146,6 +1178,14 @@ fn cgroup_pids_max_not_bypassed_on_eagain() {
         detach: true,
         cgroup_dir: Some(cgroup_dir.clone()),
         require_cgroup: false,
+        native_landlock: false,
+        landlock_ruleset_fd: None,
+        clear_env: false,
+        chdir_root: false,
+        set_pdeathsig: false,
+        new_session: false,
+        unshare_ipc_uts: false,
+        drop_caps: false,
     };
 
     let res = spawn_no_fork(&plan, &stderr_file);
@@ -1313,4 +1353,416 @@ fn cgroup_cancelled_spawn_async_stops_before_removal() {
             "cancelled spawn_async must not recreate sockets dir after removal"
         );
     });
+}
+
+#[test]
+fn native_landlock_clone3_enforces_isolation_and_hygiene() {
+    use crate::jailer::CompositeSandbox;
+    use crate::jailer::sandbox::LinuxSandboxMode;
+
+    if !ensure_clone3_fast_path_or_skip("native_landlock_clone3_enforces_isolation_and_hygiene") {
+        return;
+    }
+    if !crate::jailer::landlock::is_native_landlock_supported() {
+        eprintln!(
+            "skipping native_landlock_clone3_enforces_isolation_and_hygiene: {}",
+            crate::jailer::landlock::native_landlock_unavailable_reason()
+        );
+        return;
+    }
+
+    let box_id = BoxIDMint::mint();
+    let env = TestEnv::new(box_id.as_str());
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    fs::write(outside.path(), b"secret-outside-box").unwrap();
+
+    // Create a host-side NON-O_CLOEXEC sentinel pipe that must be closed in the child.
+    let (sentinel_r, sentinel_w) = pipe_no_cloexec();
+    let sentinel_r_fd = sentinel_r.as_raw_fd();
+    let sentinel_w_fd = sentinel_w.as_raw_fd();
+    assert!(sentinel_r_fd >= 4 && sentinel_w_fd >= 4);
+
+    // Sync pipe preserved onto fd 3 to verify preserved-FD inheritance alongside
+    // stdin_write (fd 0). The child replaces itself with `exec cat` (no shell
+    // redirections) so dash cannot leave saved descriptors on fd 10/11 while the
+    // parent inspects /proc/<pid>/*.
+    let (sync_r, sync_w) = pipe_no_cloexec();
+    let expected_fd3_target =
+        fs::read_link(format!("/proc/self/fd/{}", sync_r.as_raw_fd())).unwrap();
+    let out_file = env.layout.logs_dir().join("native_probe.txt");
+
+    let sh_bin = if Path::new("/bin/sh").exists() {
+        "/bin/sh"
+    } else {
+        "/usr/bin/sh"
+    };
+    let args = vec![
+        "-c".to_string(),
+        format!(
+            "cwd=$(pwd)\n\
+             if cat '{}' >/dev/null 2>&1; then outside=allowed; else outside=denied; fi\n\
+             printf 'cwd=%s\\npath=%s\\nhome=%s\\ntmpdir=%s\\nld=%s\\nuser=%s\\noutside=%s\\n' \
+               \"$cwd\" \"$PATH\" \"$HOME\" \"$TMPDIR\" \"$LD_LIBRARY_PATH\" \"${{USER:-}}\" \"$outside\" > '{}'\n\
+             exec cat\n",
+            outside.path().display(),
+            out_file.display(),
+        ),
+    ];
+    let jailer = JailerBuilder::new()
+        .with_box_id(box_id.as_str())
+        .with_layout(env.layout.clone())
+        .with_preserved_fd(sync_r.as_raw_fd(), 3)
+        .with_detach(false)
+        .build_with(CompositeSandbox::with_linux_mode(
+            LinuxSandboxMode::NativeLandlock,
+        ))
+        .unwrap();
+    let plan = jailer
+        .build_linux_spawn_plan(Path::new(sh_bin), &args, false)
+        .unwrap()
+        .expect("native Landlock must produce LinuxSpawnPlan");
+    assert!(plan.native_landlock);
+    assert!(plan.landlock_ruleset_fd.is_some());
+    assert!(plan.clear_env);
+    assert!(plan.chdir_root);
+    assert!(plan.set_pdeathsig);
+    assert!(plan.new_session);
+    assert!(plan.unshare_ipc_uts);
+    assert!(plan.drop_caps);
+
+    let stderr_file = File::create(env.layout.stderr_file_path()).unwrap();
+    let NoForkOutcome::Spawned { pid, stdin_write } =
+        spawn_no_fork(&plan, &stderr_file).expect("native Landlock clone3 spawn must succeed")
+    else {
+        panic!("expected NoForkOutcome::Spawned on Linux 5.7+");
+    };
+    drop(plan);
+    drop(sync_r);
+
+    let report = wait_for_file(&out_file, Duration::from_secs(5));
+    let comm_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        if comm.trim() == "cat" {
+            break;
+        }
+        assert!(
+            Instant::now() < comm_deadline,
+            "timed out waiting for exec cat in child {pid}; last comm={comm:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let status_text = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let stat_text = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let fd_entries: Vec<i32> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+        .collect();
+    let actual_fd3_target = fs::read_link(format!("/proc/{pid}/fd/3")).ok();
+
+    // Release `exec cat` waiting on stdin (fd 0).
+    drop(stdin_write);
+    drop(sync_w);
+    drop(sentinel_r);
+    drop(sentinel_w);
+    let exit_status = waitpid_exit(pid);
+    assert!(
+        libc::WIFEXITED(exit_status) && libc::WEXITSTATUS(exit_status) == 0,
+        "native Landlock child failed: status={exit_status}, stderr={}",
+        fs::read_to_string(env.layout.stderr_file_path()).unwrap_or_default()
+    );
+
+    // 1. Verify NoNewPrivs == 1 and CapEff == 0.
+    let nnp = status_text
+        .lines()
+        .find_map(|l| l.strip_prefix("NoNewPrivs:"))
+        .map(str::trim)
+        .expect("NoNewPrivs in /proc/<pid>/status");
+    assert_eq!(nnp, "1", "NoNewPrivs must be 1");
+    let cap_eff = status_text
+        .lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))
+        .map(str::trim)
+        .expect("CapEff in /proc/<pid>/status");
+    assert_eq!(cap_eff, "0000000000000000", "CapEff must be zeroed");
+
+    // 2. Verify setsid(): child is session leader (sid == pid) and pgroup leader (pgid == pid).
+    let (parsed_pid, pgid, sid) = parse_stat_pgid_sid(&stat_text);
+    assert_eq!(parsed_pid, pid);
+    assert_eq!(sid, pid as i32, "native child must run in its own session");
+    assert_eq!(pgid, pid as i32, "native child must be pgroup leader");
+
+    // 3. Verify extra non-CLOEXEC host FDs are closed and watchdog fd 3 is preserved.
+    assert!(
+        !fd_entries.contains(&sentinel_r_fd) && !fd_entries.contains(&sentinel_w_fd),
+        "non-CLOEXEC sentinel pipe ({sentinel_r_fd}, {sentinel_w_fd}) leaked into native child: {fd_entries:?}"
+    );
+    assert!(
+        fd_entries.contains(&3),
+        "watchdog fd 3 must be preserved in native child: {fd_entries:?}"
+    );
+    assert_eq!(
+        actual_fd3_target.as_deref(),
+        Some(expected_fd3_target.as_path()),
+        "fd 3 in native child must refer to the watchdog pipe"
+    );
+    assert!(
+        fd_entries.iter().all(|&fd| fd <= 3),
+        "unexpected high fds open in native child: {fd_entries:?}"
+    );
+
+    // 4. Verify chdir("/"), minimal env, and Landlock blocking outside-box read.
+    let mut kv = std::collections::HashMap::new();
+    for line in report.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            kv.insert(k, v);
+        }
+    }
+    assert_eq!(kv.get("cwd").copied(), Some("/"));
+    assert_eq!(
+        kv.get("path").copied(),
+        Some("/usr/bin:/bin:/usr/sbin:/sbin")
+    );
+    assert_eq!(kv.get("home").copied(), Some("/root"));
+    assert_eq!(kv.get("user").copied(), Some(""));
+    assert_eq!(
+        kv.get("tmpdir").copied(),
+        Some(env.layout.tmp_dir().to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        kv.get("outside").copied(),
+        Some("denied"),
+        "Landlock must block reading files outside the allowlist"
+    );
+}
+
+#[test]
+fn native_landlock_command_pre_exec_enforces_isolation_and_reports_exec_error() {
+    use crate::jailer::CompositeSandbox;
+    use crate::jailer::sandbox::LinuxSandboxMode;
+
+    if !crate::jailer::landlock::is_native_landlock_supported() {
+        eprintln!(
+            "skipping native_landlock_command_pre_exec_enforces_isolation_and_reports_exec_error: {}",
+            crate::jailer::landlock::native_landlock_unavailable_reason()
+        );
+        return;
+    }
+
+    let ensure_fd_at_least = |fd: OwnedFd, min_fd: RawFd| -> OwnedFd {
+        if fd.as_raw_fd() >= min_fd {
+            fd
+        } else {
+            let duped = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, min_fd) };
+            assert!(
+                duped >= min_fd,
+                "fcntl(F_DUPFD_CLOEXEC, {min_fd}) failed: {}",
+                std::io::Error::last_os_error()
+            );
+            unsafe { OwnedFd::from_raw_fd(duped) }
+        }
+    };
+
+    // (a) Exec-error channel must remain open through pre_exec so spawn() returns Err synchronously,
+    //     even when preserving target fd 3, a higher target fd 7, and a target slot already
+    //     occupied by an unrelated parent FIFO (must return NotFound, never ResourceBusy).
+    let err_env = TestEnv::new("native-pre-exec-err");
+    let (err_wd_r, err_wd_w) = pipe_no_cloexec();
+    let (err_hi_r, err_hi_w) = pipe_no_cloexec();
+    let (err_occ_r_raw, err_occ_w) = pipe_no_cloexec();
+    let err_occ_r = ensure_fd_at_least(err_occ_r_raw, 8);
+    let err_occ_fd = err_occ_r.as_raw_fd();
+    assert_ne!(err_wd_r.as_raw_fd(), err_occ_fd);
+    let err_jailer = JailerBuilder::new()
+        .with_box_id(err_env.box_id.as_str())
+        .with_layout(err_env.layout.clone())
+        .with_preserved_fd(err_wd_r.as_raw_fd(), 3)
+        .with_preserved_fd(err_hi_r.as_raw_fd(), 7)
+        .with_preserved_fd(err_wd_r.as_raw_fd(), err_occ_fd)
+        .with_detach(false)
+        .build_with(CompositeSandbox::with_linux_mode(
+            LinuxSandboxMode::NativeLandlock,
+        ))
+        .unwrap();
+    // Place `missing_bin` in a dedicated read-only directory disjoint from
+    // writable box directories (logs/sockets/tmp) so B3 overlap checks allow
+    // building the command and execve reports ENOENT synchronously.
+    let missing_dir = err_env._home.path().join("ro-bin");
+    fs::create_dir_all(&missing_dir).unwrap();
+    let missing_bin = missing_dir.join("nonexistent-shim-bin");
+    let mut err_cmd = err_jailer
+        .try_command_with_cgroup(&missing_bin, &[], false)
+        .expect("try_command_with_cgroup must build command");
+    let spawn_err = err_cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect_err("Command::spawn() must synchronously report exec failure via error pipe");
+    assert_eq!(spawn_err.kind(), std::io::ErrorKind::NotFound);
+    drop((err_wd_r, err_wd_w, err_hi_r, err_hi_w, err_occ_r, err_occ_w));
+
+    // (a2) If a `source == target` FD is closed between `try_command_with_cgroup`
+    //      and `spawn()` and its slot is reused by Rust's exec-error channel,
+    //      spawn() must still fail synchronously (NotFound or ResourceBusy).
+    let (reused_r_raw, reused_w) = pipe_no_cloexec();
+    let reused_r = ensure_fd_at_least(reused_r_raw, 4);
+    let reused_fd = reused_r.as_raw_fd();
+    let reuse_jailer = JailerBuilder::new()
+        .with_box_id(err_env.box_id.as_str())
+        .with_layout(err_env.layout.clone())
+        .with_preserved_fd(reused_fd, reused_fd)
+        .with_detach(false)
+        .build_with(CompositeSandbox::with_linux_mode(
+            LinuxSandboxMode::NativeLandlock,
+        ))
+        .unwrap();
+    let mut reuse_cmd = reuse_jailer
+        .try_command_with_cgroup(&missing_bin, &[], false)
+        .expect("try_command_with_cgroup must build command");
+    drop(reused_r);
+    let reuse_err = reuse_cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect_err("spawn() must fail synchronously even when orig_source is dropped early");
+    assert!(
+        matches!(
+            reuse_err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ResourceBusy
+        ),
+        "unexpected error kind for early-dropped source==target fd: {reuse_err:?}"
+    );
+    drop(reused_w);
+
+    // (b) Full isolation + non-O_CLOEXEC sentinel closed + fd 3 preserved + source==target preserved.
+    let box_id = BoxIDMint::mint();
+    let env = TestEnv::new(box_id.as_str());
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    fs::write(outside.path(), b"secret-outside-box").unwrap();
+
+    let (sentinel_r, sentinel_w) = pipe_no_cloexec();
+    let sentinel_r_fd = sentinel_r.as_raw_fd();
+    let sentinel_w_fd = sentinel_w.as_raw_fd();
+    let (wd_r, wd_w) = pipe_no_cloexec();
+    let expected_fd3_target = fs::read_link(format!("/proc/self/fd/{}", wd_r.as_raw_fd())).unwrap();
+    let (same_r_raw, same_w) = pipe_no_cloexec();
+    let same_r = ensure_fd_at_least(same_r_raw, 4);
+    let same_fd = same_r.as_raw_fd();
+    let expected_same_target = fs::read_link(format!("/proc/self/fd/{same_fd}")).unwrap();
+    let (occ_r_raw, occ_w) = pipe_no_cloexec();
+    let occ_r = ensure_fd_at_least(occ_r_raw, same_fd + 1);
+    let occ_fd = occ_r.as_raw_fd();
+    assert_ne!(wd_r.as_raw_fd(), occ_fd);
+
+    let out_file = env.layout.logs_dir().join("native_pre_exec_probe.txt");
+    let sh_bin = if Path::new("/bin/sh").exists() {
+        "/bin/sh"
+    } else {
+        "/usr/bin/sh"
+    };
+    let args = vec![
+        "-c".to_string(),
+        format!(
+            "cwd=$(pwd)\n\
+             if cat '{}' >/dev/null 2>&1; then outside=allowed; else outside=denied; fi\n\
+             printf 'cwd=%s\\noutside=%s\\n' \"$cwd\" \"$outside\" > '{}'\n\
+             exec cat\n",
+            outside.path().display(),
+            out_file.display(),
+        ),
+    ];
+
+    let jailer = JailerBuilder::new()
+        .with_box_id(box_id.as_str())
+        .with_layout(env.layout.clone())
+        .with_preserved_fd(wd_r.as_raw_fd(), 3)
+        .with_preserved_fd(same_fd, same_fd)
+        .with_preserved_fd(wd_r.as_raw_fd(), occ_fd)
+        .with_detach(false)
+        .build_with(CompositeSandbox::with_linux_mode(
+            LinuxSandboxMode::NativeLandlock,
+        ))
+        .unwrap();
+    let mut cmd = jailer
+        .try_command_with_cgroup(Path::new(sh_bin), &args, false)
+        .expect("try_command_with_cgroup must succeed");
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("native Landlock Command::spawn() must succeed");
+    let pid = child.id();
+
+    let report = wait_for_file(&out_file, Duration::from_secs(5));
+    let comm_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        if comm.trim() == "cat" {
+            break;
+        }
+        assert!(
+            Instant::now() < comm_deadline,
+            "timed out waiting for exec cat in child {pid}; last comm={comm:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let status_text = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let stat_text = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let fd_entries: Vec<i32> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+        .collect();
+    let actual_fd3_target = fs::read_link(format!("/proc/{pid}/fd/3")).ok();
+    let actual_same_target = fs::read_link(format!("/proc/{pid}/fd/{same_fd}")).ok();
+    let actual_occ_target = fs::read_link(format!("/proc/{pid}/fd/{occ_fd}")).ok();
+
+    drop(child.stdin.take());
+    drop((
+        wd_r, wd_w, same_r, same_w, occ_r, occ_w, sentinel_r, sentinel_w,
+    ));
+    assert!(child.wait().unwrap().success());
+
+    let nnp = status_text
+        .lines()
+        .find_map(|l| l.strip_prefix("NoNewPrivs:"))
+        .map(str::trim)
+        .expect("NoNewPrivs in /proc/<pid>/status");
+    assert_eq!(nnp, "1");
+    let cap_eff = status_text
+        .lines()
+        .find_map(|l| l.strip_prefix("CapEff:"))
+        .map(str::trim)
+        .expect("CapEff in /proc/<pid>/status");
+    assert_eq!(cap_eff, "0000000000000000");
+
+    let (parsed_pid, pgid, sid) = parse_stat_pgid_sid(&stat_text);
+    assert_eq!(parsed_pid, pid);
+    assert_eq!(sid, pid as i32);
+    assert_eq!(pgid, pid as i32);
+
+    assert!(
+        !fd_entries.contains(&sentinel_r_fd) && !fd_entries.contains(&sentinel_w_fd),
+        "non-CLOEXEC sentinel pipe ({sentinel_r_fd}, {sentinel_w_fd}) leaked: {fd_entries:?}"
+    );
+    assert_eq!(
+        actual_fd3_target.as_deref(),
+        Some(expected_fd3_target.as_path())
+    );
+    assert_eq!(
+        actual_same_target.as_deref(),
+        Some(expected_same_target.as_path()),
+        "source == target preserved fd {same_fd} must survive CLOSE_RANGE_CLOEXEC"
+    );
+    assert_eq!(
+        actual_occ_target.as_deref(),
+        Some(expected_fd3_target.as_path()),
+        "pre-existing parent FIFO target fd {occ_fd} must be safely replaced by watchdog pipe"
+    );
+    assert!(
+        report.contains("cwd=/") && report.contains("outside=denied"),
+        "unexpected probe report: {report:?}"
+    );
 }

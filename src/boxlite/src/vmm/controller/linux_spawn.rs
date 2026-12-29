@@ -60,11 +60,11 @@ mod arch {
     use libc::{
         AT_FDCWD, EACCES, EINTR, EINVAL, EIO, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR,
         F_DUPFD_CLOEXEC, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_PATH, O_RDONLY, O_TRUNC, O_WRONLY,
-        RLIM_INFINITY, RLIMIT_AS, RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_NOFILE, SIG_DFL, SIG_IGN,
-        SIG_SETMASK, SIGCHLD, SIGKILL, SIGPIPE, SIGSTOP, SYS_chdir, SYS_close, SYS_dup3,
-        SYS_execve, SYS_exit, SYS_fcntl, SYS_getdents64, SYS_getpid, SYS_openat, SYS_pipe2,
-        SYS_prlimit64, SYS_read, SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_setpgid, SYS_setsid,
-        SYS_write, c_long,
+        PR_SET_PDEATHSIG, RLIM_INFINITY, RLIMIT_AS, RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_NOFILE,
+        SIG_DFL, SIG_IGN, SIG_SETMASK, SIGCHLD, SIGKILL, SIGPIPE, SIGSTOP, SYS_chdir, SYS_close,
+        SYS_dup3, SYS_execve, SYS_exit, SYS_fcntl, SYS_getdents64, SYS_getpid, SYS_getppid,
+        SYS_openat, SYS_pipe2, SYS_prctl, SYS_prlimit64, SYS_read, SYS_rt_sigaction,
+        SYS_rt_sigprocmask, SYS_setpgid, SYS_setsid, SYS_write, c_long,
     };
     use std::collections::BTreeMap;
     use std::ffi::{CString, OsStr, OsString, c_char};
@@ -79,6 +79,8 @@ mod arch {
 
     const CLONE_VM: u64 = 0x0000_0100;
     const CLONE_VFORK: u64 = 0x0000_4000;
+    const CLONE_NEWUTS: u64 = 0x0400_0000;
+    const CLONE_NEWIPC: u64 = 0x0800_0000;
     const CLONE_INTO_CGROUP: u64 = 0x0002_0000_0000;
 
     const STAGE_PID_FILE: u32 = 1;
@@ -88,7 +90,11 @@ mod arch {
     const STAGE_CHDIR: u32 = 5;
     const STAGE_SIGNAL: u32 = 6;
     const STAGE_EXECVE: u32 = 7;
-    const STAGE_NAMES: [&str; 8] = [
+    const STAGE_PDEATHSIG: u32 = 8;
+    const STAGE_DROP_CAPS: u32 = 9;
+    const STAGE_LANDLOCK: u32 = 10;
+    const STAGE_CLOSE_FDS: u32 = 11;
+    const STAGE_NAMES: [&str; 12] = [
         "unknown",
         "pid_file",
         "dup3",
@@ -97,6 +103,10 @@ mod arch {
         "chdir",
         "signal",
         "execve",
+        "prctl(PR_SET_PDEATHSIG)",
+        "drop_caps",
+        "landlock_restrict_self",
+        "close_extra_fds",
     ];
 
     /// Linux kernel `struct sigaction` layout for `rt_sigaction` on both
@@ -144,6 +154,12 @@ mod arch {
         has_fd_gap: bool,
         limits: *const ResourceLimits,
         detach: bool,
+        new_session: bool,
+        set_pdeathsig: bool,
+        parent_pid: i32,
+        chdir_root: bool,
+        drop_caps: bool,
+        landlock_fd: i32,
         old_sigmask: u64,
         err_stage: AtomicU32,
         err_errno: AtomicI32,
@@ -290,7 +306,11 @@ mod arch {
         plan: &LinuxSpawnPlan,
         stderr_file: &File,
     ) -> BoxliteResult<NoForkOutcome> {
-        let mut env_map: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+        let mut env_map: BTreeMap<OsString, OsString> = if plan.clear_env {
+            BTreeMap::new()
+        } else {
+            std::env::vars_os().collect()
+        };
         for (k, v) in plan.cmd.get_envs() {
             if let Some(val) = v {
                 env_map.insert(k.into(), val.into());
@@ -419,6 +439,18 @@ mod arch {
             None => None,
         };
 
+        let landlock_fd_owned = match plan.landlock_ruleset_fd.as_ref() {
+            Some(fd) => Some(dup_above(fd.as_raw_fd(), floor)?),
+            None if plan.native_landlock => {
+                return Err(BoxliteError::Engine(
+                    "native Landlock spawn requires landlock_ruleset_fd in LinuxSpawnPlan".into(),
+                ));
+            }
+            None => None,
+        };
+        let landlock_fd = landlock_fd_owned.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        let parent_pid = unsafe { sc1(SYS_getpid, 0) as i32 };
+
         let mut stack = Vec::<u128>::with_capacity(4096);
         let (all, mut old) = (!0u64, 0u64);
         sys_res(unsafe { sigmask(&all, &mut old) }, "rt_sigprocmask")?;
@@ -438,9 +470,20 @@ mod arch {
             has_fd_gap,
             limits: &plan.resource_limits,
             detach: plan.detach,
+            new_session: plan.new_session,
+            set_pdeathsig: plan.set_pdeathsig,
+            parent_pid,
+            chdir_root: plan.chdir_root,
+            drop_caps: plan.drop_caps,
+            landlock_fd,
             old_sigmask: sigmask.0,
             err_stage: AtomicU32::new(0),
             err_errno: AtomicI32::new(0),
+        };
+        let ns_flags = if plan.unshare_ipc_uts {
+            CLONE_NEWIPC | CLONE_NEWUTS
+        } else {
+            0
         };
         let cg_flag = if cg_fd.is_some() {
             CLONE_INTO_CGROUP
@@ -448,19 +491,27 @@ mod arch {
             0
         };
         let mut args = CloneArgs {
-            flags: CLONE_VM | CLONE_VFORK | cg_flag,
+            flags: CLONE_VM | CLONE_VFORK | cg_flag | ns_flags,
             exit_signal: SIGCHLD as u64,
             stack: stack.as_mut_ptr() as u64,
             stack_size: 4096 * 16,
             cgroup: cg_fd.as_ref().map_or(0, |f| f.as_raw_fd() as u64),
             ..Default::default()
         };
+        let mut ns_retry_errno = None;
         let mut cgroup_retry_errno = None;
         let mut ret = unsafe { clone3_trampoline(&args, child_entry, &ctx) };
+        if ret < 0 && ns_flags != 0 && (-ret) as i32 == libc::EPERM {
+            let e = (-ret) as i32;
+            // Strip only IPC/UTS namespace flags; never drop CLONE_INTO_CGROUP here.
+            args.flags &= !ns_flags;
+            ns_retry_errno = Some(e);
+            ret = unsafe { clone3_trampoline(&args, child_entry, &ctx) };
+        }
         if ret < 0 && cg_fd.is_some() {
             let e = (-ret) as i32;
             if super::should_retry_without_cgroup(e, plan.require_cgroup) {
-                args.flags = CLONE_VM | CLONE_VFORK;
+                args.flags &= !CLONE_INTO_CGROUP;
                 args.cgroup = 0;
                 ret = unsafe { clone3_trampoline(&args, child_entry, &ctx) };
                 if ret >= 0 {
@@ -468,7 +519,25 @@ mod arch {
                 }
             }
         }
-        drop((sigmask, stdin_r, devnull, stderr_src, tmp_fds, cg_fd, stack));
+        drop((
+            sigmask,
+            stdin_r,
+            devnull,
+            stderr_src,
+            tmp_fds,
+            cg_fd,
+            landlock_fd_owned,
+            stack,
+        ));
+        if ret >= 0
+            && let Some(e) = ns_retry_errno
+        {
+            tracing::warn!(
+                box_id,
+                errno = e,
+                "clone3(CLONE_NEWIPC | CLONE_NEWUTS) returned EPERM; retried without IPC/UTS namespaces"
+            );
+        }
         if let Some(e) = cgroup_retry_errno {
             tracing::warn!(
                 box_id,
@@ -510,13 +579,17 @@ mod arch {
         })
     }
 
-    unsafe fn fail_child(ctx: &ChildCtx, stage: u32, errno: i32) -> ! {
+    unsafe fn fail_child_with_code(ctx: &ChildCtx, stage: u32, errno: i32, code: usize) -> ! {
         ctx.err_errno.store(errno, Ordering::Relaxed);
         ctx.err_stage.store(stage, Ordering::Release);
-        unsafe { sc1(SYS_exit, 127) };
+        unsafe { sc1(SYS_exit, code) };
         loop {
             core::hint::spin_loop();
         }
+    }
+
+    unsafe fn fail_child(ctx: &ChildCtx, stage: u32, errno: i32) -> ! {
+        unsafe { fail_child_with_code(ctx, stage, errno, 127) }
     }
 
     unsafe fn write_pid_file(path: *const c_char) -> Result<(), i32> {
@@ -570,7 +643,7 @@ mod arch {
             .any(|&(_, d)| d == fd)
     }
 
-    unsafe fn close_extra_fds(ctx: &ChildCtx) {
+    unsafe fn close_extra_fds(ctx: &ChildCtx) -> Result<(), i32> {
         unsafe {
             let mut cr_res = 0isize;
             if ctx.has_fd_gap {
@@ -589,15 +662,34 @@ mod arch {
                 }
             }
             if cr_res >= 0 {
-                cr_res = sc3(
-                    SYS_CLOSE_RANGE,
-                    ctx.first_close as usize,
-                    u32::MAX as usize,
-                    0,
-                );
+                if ctx.landlock_fd >= ctx.first_close {
+                    if ctx.landlock_fd > ctx.first_close {
+                        cr_res = sc3(
+                            SYS_CLOSE_RANGE,
+                            ctx.first_close as usize,
+                            (ctx.landlock_fd - 1) as usize,
+                            0,
+                        );
+                    }
+                    if cr_res >= 0 && ctx.landlock_fd < i32::MAX {
+                        cr_res = sc3(
+                            SYS_CLOSE_RANGE,
+                            (ctx.landlock_fd + 1) as usize,
+                            u32::MAX as usize,
+                            0,
+                        );
+                    }
+                } else {
+                    cr_res = sc3(
+                        SYS_CLOSE_RANGE,
+                        ctx.first_close as usize,
+                        u32::MAX as usize,
+                        0,
+                    );
+                }
             }
             if cr_res >= 0 {
-                return;
+                return Ok(());
             }
             // `dup3` already installed FD 0, and `stdin_read >= first_close` never overlaps
             // 0..=2 or preserved targets. Closing it when `close_range` fails frees an FD
@@ -614,6 +706,7 @@ mod arch {
             if dfd >= 0 {
                 let mut buf = [0u8; 2048];
                 let mut scan_ok = true;
+                let mut close_err = 0i32;
                 'scan: loop {
                     let n = sc3(
                         SYS_getdents64,
@@ -645,17 +738,31 @@ mod arch {
                             .parse::<i32>()
                             && fd >= start_fd
                             && fd != dfd
+                            && fd != ctx.landlock_fd
                             && (!ctx.has_fd_gap || !is_preserved_fd(ctx, fd))
                         {
-                            sc1(SYS_close, fd as usize);
+                            let r = sc1(SYS_close, fd as usize);
+                            if r < 0 && r != -(libc::EBADF as isize) {
+                                close_err = (-r) as i32;
+                                scan_ok = false;
+                                break 'scan;
+                            }
                         }
                         off += rl;
                     }
                 }
                 sc1(SYS_close, dfd as usize);
                 if scan_ok {
-                    return;
+                    return Ok(());
                 }
+                if (ctx.drop_caps || ctx.landlock_fd >= 0) && close_err != 0 {
+                    return Err(close_err);
+                }
+            }
+            // In native Landlock mode, fail closed instead of falling back to a
+            // bounded brute-force scan that could leave fds >= 65536 open.
+            if ctx.drop_caps || ctx.landlock_fd >= 0 {
+                return Err(if cr_res < 0 { (-cr_res) as i32 } else { EIO });
             }
             let mut cur = [0u64; 2];
             #[allow(clippy::unnecessary_cast)]
@@ -665,10 +772,11 @@ mod arch {
                 65536i32.max(start_fd)
             };
             for fd in start_fd..max_fd {
-                if !ctx.has_fd_gap || !is_preserved_fd(ctx, fd) {
+                if fd != ctx.landlock_fd && (!ctx.has_fd_gap || !is_preserved_fd(ctx, fd)) {
                     sc1(SYS_close, fd as usize);
                 }
             }
+            Ok(())
         }
     }
 
@@ -688,7 +796,9 @@ mod arch {
                     fail_child(ctx, STAGE_DUP3, (-r) as i32);
                 }
             }
-            close_extra_fds(ctx);
+            if let Err(e) = close_extra_fds(ctx) {
+                fail_child_with_code(ctx, STAGE_CLOSE_FDS, e, 126);
+            }
             if let Err(e) = write_pid_file(ctx.pid_file_path) {
                 fail_child(ctx, STAGE_PID_FILE, e);
             }
@@ -717,7 +827,7 @@ mod arch {
                     }
                 }
             }
-            let pg = if ctx.detach {
+            let pg = if ctx.new_session || ctx.detach {
                 sc1(SYS_setsid, 0)
             } else {
                 sc3(SYS_setpgid, 0, 0, 0)
@@ -725,7 +835,27 @@ mod arch {
             if pg < 0 {
                 fail_child(ctx, STAGE_PGROUP, (-pg) as i32);
             }
-            if !ctx.current_dir.is_null() {
+            if ctx.set_pdeathsig {
+                let r = sc(
+                    SYS_prctl,
+                    [PR_SET_PDEATHSIG as usize, SIGKILL as usize, 0, 0, 0, 0],
+                );
+                if r < 0 {
+                    fail_child(ctx, STAGE_PDEATHSIG, (-r) as i32);
+                }
+                if sc1(SYS_getppid, 0) as i32 != ctx.parent_pid {
+                    sc1(SYS_exit, 137);
+                    loop {
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+            if ctx.chdir_root {
+                let r = sc1(SYS_chdir, c"/".as_ptr() as usize);
+                if r < 0 {
+                    fail_child(ctx, STAGE_CHDIR, (-r) as i32);
+                }
+            } else if !ctx.current_dir.is_null() {
                 let r = sc1(SYS_chdir, ctx.current_dir as usize);
                 if r < 0 {
                     fail_child(ctx, STAGE_CHDIR, (-r) as i32);
@@ -756,6 +886,16 @@ mod arch {
             let sm = sigmask(&ctx.old_sigmask, null_mut());
             if sm < 0 {
                 fail_child(ctx, STAGE_SIGNAL, (-sm) as i32);
+            }
+            if ctx.drop_caps
+                && let Err(e) = crate::jailer::common::caps::drop_all_capabilities_raw()
+            {
+                fail_child_with_code(ctx, STAGE_DROP_CAPS, e, 126);
+            }
+            if ctx.landlock_fd >= 0
+                && let Err(e) = crate::jailer::landlock::restrict_self_raw(ctx.landlock_fd)
+            {
+                fail_child_with_code(ctx, STAGE_LANDLOCK, e, 126);
             }
             let (mut i, mut first_eacces, mut last_err) = (0usize, 0i32, ENOENT);
             while !(*ctx.candidates.add(i)).is_null() {
@@ -847,6 +987,14 @@ mod tests {
             detach: false,
             cgroup_dir: None,
             require_cgroup: false,
+            native_landlock: false,
+            landlock_ruleset_fd: None,
+            clear_env: false,
+            chdir_root: false,
+            set_pdeathsig: false,
+            new_session: false,
+            unshare_ipc_uts: false,
+            drop_caps: false,
         };
 
         // Lower soft RLIMIT_NOFILE in this isolated subprocess so we can fill the FD table

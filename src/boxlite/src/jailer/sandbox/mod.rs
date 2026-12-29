@@ -16,16 +16,15 @@
 //! | [`CompositeSandbox`] | any | chains multiple sandboxes |
 //! | [`NoopSandbox`] | any | passthrough (no isolation) |
 //!
-//! # Composition
+//! # Peer Backends on Linux
 //!
-//! Sandboxes compose naturally via [`CompositeSandbox`]:
-//! ```ignore
-//! let sandbox = CompositeSandbox::new(vec![
-//!     Box::new(BwrapSandbox::new()),
-//!     Box::new(LandlockSandbox::new()),
-//! ]);
-//! ```
-//! Each child's `apply()` is called in order on the same `Command`.
+//! Linux selects a single backend via `BOXLITE_LINUX_SANDBOX` (default `bwrap`):
+//! - [`BwrapSandbox`]: bubblewrap namespace wrapper (user/mount/pid/ipc/uts).
+//! - [`LandlockSandbox`]: native Linux jailer (Landlock ABI v6 + seccomp +
+//!   explicit capability drop + cgroup v2) without bwrap or mount namespaces.
+//!
+//! [`CompositeSandbox`] wraps the selected peer backend on Linux (and supports
+//! composing generic sandboxes in unit tests).
 
 #[cfg(target_os = "linux")]
 mod bwrap;
@@ -98,6 +97,124 @@ pub trait Sandbox: Send + Sync {
 
     /// Name for logging.
     fn name(&self) -> &'static str;
+
+    /// Whether this sandbox runs the native Linux Landlock jailer (no bwrap).
+    #[cfg(target_os = "linux")]
+    fn is_native_landlock(&self) -> bool {
+        false
+    }
+
+    /// Whether this sandbox or any nested child uses the native Linux Landlock jailer.
+    #[cfg(target_os = "linux")]
+    fn contains_native_landlock(&self) -> bool {
+        self.is_native_landlock()
+    }
+
+    /// Reject invalid sandbox compositions before any availability check or fallback.
+    fn validate_composition(&self) -> BoxliteResult<()> {
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Linux Sandbox Mode Selection
+// ============================================================================
+
+/// Environment variable selecting the Linux sandbox backend.
+#[cfg(any(test, target_os = "linux"))]
+pub const LINUX_SANDBOX_ENV: &str = "BOXLITE_LINUX_SANDBOX";
+
+/// Linux sandbox backend mode.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxSandboxMode {
+    /// Bubblewrap namespace wrapper (default).
+    Bwrap,
+    /// Native Linux jailer: Landlock ABI v6 + seccomp + cap-drop + lightweight spawn.
+    NativeLandlock,
+}
+
+/// Resolve the Linux sandbox backend from `BOXLITE_LINUX_SANDBOX`.
+///
+/// Probing closures are called lazily so unset/default selection never probes
+/// Landlock ABI or `bwrap` availability:
+/// - Unset / empty: [`LinuxSandboxMode::Bwrap`] without probing.
+/// - `"bwrap"`: [`LinuxSandboxMode::Bwrap`]; fails closed with
+///   [`crate::jailer::ConfigError::InvalidConfig`] when `bwrap_available()` is false.
+/// - `"native"` / `"landlock"`: [`LinuxSandboxMode::NativeLandlock`]; fails
+///   closed with [`crate::jailer::IsolationError::Landlock`] when the kernel
+///   does not meet ABI v6.
+/// - `"auto"`: [`LinuxSandboxMode::NativeLandlock`] when ABI v6 is available;
+///   otherwise falls back to [`LinuxSandboxMode::Bwrap`] with a warning if
+///   `bwrap_available()` is true, or fails closed if neither backend is usable.
+/// - Any other value (including non-UTF-8): fails closed with
+///   [`crate::jailer::ConfigError::InvalidConfig`].
+#[cfg(any(test, target_os = "linux"))]
+pub fn resolve_linux_sandbox_mode(
+    env_val: Option<&std::ffi::OsStr>,
+    native_landlock_supported: impl FnOnce() -> bool,
+    bwrap_available: impl FnOnce() -> bool,
+    unavailable_reason: impl FnOnce() -> String,
+) -> Result<LinuxSandboxMode, crate::jailer::JailerError> {
+    let Some(raw) = env_val else {
+        return Ok(LinuxSandboxMode::Bwrap);
+    };
+    if raw.is_empty() {
+        return Ok(LinuxSandboxMode::Bwrap);
+    }
+    let Some(mode) = raw.to_str() else {
+        return Err(crate::jailer::JailerError::Config(
+            crate::jailer::ConfigError::InvalidConfig(format!(
+                "invalid {LINUX_SANDBOX_ENV}={raw:?}; expected 'bwrap', 'native', 'landlock', or 'auto'"
+            )),
+        ));
+    };
+    match mode {
+        "bwrap" => {
+            if bwrap_available() {
+                Ok(LinuxSandboxMode::Bwrap)
+            } else {
+                Err(crate::jailer::JailerError::Config(
+                    crate::jailer::ConfigError::InvalidConfig(
+                        "BOXLITE_LINUX_SANDBOX=bwrap requested, but bubblewrap is unavailable"
+                            .into(),
+                    ),
+                ))
+            }
+        }
+        "native" | "landlock" => {
+            if native_landlock_supported() {
+                Ok(LinuxSandboxMode::NativeLandlock)
+            } else {
+                Err(crate::jailer::JailerError::Isolation(
+                    crate::jailer::IsolationError::Landlock(unavailable_reason()),
+                ))
+            }
+        }
+        "auto" => {
+            if native_landlock_supported() {
+                Ok(LinuxSandboxMode::NativeLandlock)
+            } else if bwrap_available() {
+                tracing::warn!(
+                    reason = %unavailable_reason(),
+                    "BOXLITE_LINUX_SANDBOX=auto falling back to bwrap because native Landlock requirements are not met"
+                );
+                Ok(LinuxSandboxMode::Bwrap)
+            } else {
+                Err(crate::jailer::JailerError::Isolation(
+                    crate::jailer::IsolationError::Landlock(format!(
+                        "BOXLITE_LINUX_SANDBOX=auto failed: {}; bwrap is also unavailable",
+                        unavailable_reason()
+                    )),
+                ))
+            }
+        }
+        other => Err(crate::jailer::JailerError::Config(
+            crate::jailer::ConfigError::InvalidConfig(format!(
+                "invalid {LINUX_SANDBOX_ENV}={other:?}; expected 'bwrap', 'native', 'landlock', or 'auto'"
+            )),
+        )),
+    }
 }
 
 // ============================================================================
@@ -183,7 +300,9 @@ impl SandboxContext<'_> {
 
 /// The sandbox for the current platform.
 ///
-/// On Linux: [`CompositeSandbox`] combining bwrap (namespaces) + Landlock (filesystem ACL).
+/// On Linux: [`CompositeSandbox`] wrapping one mutually exclusive peer backend
+/// selected via `BOXLITE_LINUX_SANDBOX`: [`BwrapSandbox`] (default) or native
+/// [`LandlockSandbox`].
 /// On macOS: [`SeatbeltSandbox`] (sandbox-exec).
 /// On other: [`NoopSandbox`] (passthrough).
 #[cfg(target_os = "linux")]
