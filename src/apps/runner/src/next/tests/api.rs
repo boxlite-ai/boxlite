@@ -733,13 +733,13 @@ async fn api_mock_tcp_native_shim_qcow2() {
         ("vmm.journal_spawn", "vmm.launch_shim"),
         ("vmm.spawn_process", "vmm.launch_shim"),
         ("vmm.write_config", "vmm.launch_shim"),
-        ("runner.read_box_state", "runner.execute"),
+        ("runner.read_box_state", "runner.operation"),
         ("guest.wait_ready", "box.guest_connect"),
         ("guest.connect", "box.guest_init"),
         ("guest.bootstrap", "box.guest_init"),
         ("box.publish_ports", "runner.boot_box"),
         ("box.persist_running", "runner.boot_box"),
-        ("runner.journal.complete", "runner.execute"),
+        ("runner.journal.complete", "runner.operation"),
     ] {
         assert_eq!(
             find(child)["parentSpanId"],

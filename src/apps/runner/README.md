@@ -35,8 +35,10 @@ guarantee that every record reached the storage backend.
 
 ### Reading a Create trace
 
-`runner.journal.lookup` includes the wait for the shared SQLite batch. Each
-item sees that wait under its own `runner.admission`. `runner.journal.accept`
+The API checks user permissions. `runner.op_permission` measures the Runner's
+decision to accept a request, including duplicate and capacity checks.
+`runner.operation` covers an accepted operation through result persistence.
+`runner.journal.lookup` includes the wait for the shared SQLite batch. `runner.journal.accept`
 and `runner.journal.complete` include queue time through transaction completion.
 `runner.wait_boot_slot` measures contention for a startup slot. On Create,
 `inventory.get_or_create` looks up a Box by name and, for a new Box, allocates

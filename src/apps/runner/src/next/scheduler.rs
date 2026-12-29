@@ -78,7 +78,7 @@ impl State {
     ) -> io::Result<()> {
         if self.stop.is_cancelled() {
             for i in items {
-                trace::operation(&i, "runner.admission").record("outcome", "Rejected");
+                trace::operation(&i, "runner.op_permission").record("outcome", "Rejected");
                 slots.send(i.reject(Reject::NotAdmitting), i.kind());
             }
             return Ok(());
@@ -86,7 +86,7 @@ impl State {
         // One SQLite batch, but each caller waits under its own trace parent.
         let admissions: Vec<_> = items
             .iter()
-            .map(|item| trace::operation(item, "runner.admission"))
+            .map(|item| trace::operation(item, "runner.op_permission"))
             .collect();
         let lookups: Vec<_> = admissions.iter().filter(|span| !span.is_disabled()).map(|span| {
             tracing::info_span!(target: "cp.operation", parent: span, "runner.journal.lookup")
@@ -328,7 +328,7 @@ impl State {
         let stage = if recover {
             "runner.recovery"
         } else {
-            "runner.execute"
+            "runner.operation"
         };
         let span = trace::operation(&w.item, stage);
         self.perform_traced(w, recover, dest).instrument(span).await

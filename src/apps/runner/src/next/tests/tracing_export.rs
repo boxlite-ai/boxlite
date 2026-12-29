@@ -162,15 +162,15 @@ async fn native_batch_and_restart_keep_independent_trace_parents() {
         };
         let parent = format!("{n:016x}");
         if n != 3 {
-            assert_eq!(find("runner.admission")["parentSpanId"], parent);
+            assert_eq!(find("runner.op_permission")["parentSpanId"], parent);
             assert_eq!(
                 find("runner.journal.lookup")["parentSpanId"],
-                find("runner.admission")["spanId"]
+                find("runner.op_permission")["spanId"]
             );
             if n != 4 {
                 assert_eq!(
                     find("runner.journal.accept")["parentSpanId"],
-                    find("runner.admission")["spanId"]
+                    find("runner.op_permission")["spanId"]
                 );
             }
         }
@@ -181,7 +181,7 @@ async fn native_batch_and_restart_keep_independent_trace_parents() {
         let execution = find(if n == 3 {
             "runner.recovery"
         } else {
-            "runner.execute"
+            "runner.operation"
         });
         assert_eq!(execution["parentSpanId"], parent);
         for phase in [
@@ -218,12 +218,12 @@ async fn invalid_parent_and_unavailable_collector_do_not_block_execution() {
         .unwrap();
     let mut item = traced("invalid", 5);
     item.traceparent = "invalid-header".into();
-    let span = trace::operation(&item, "runner.admission");
+    let span = trace::operation(&item, "runner.op_permission");
     assert!(span.context().span().span_context().is_valid());
     drop(span);
     let mut unsampled = traced("not-sampled", 6);
     unsampled.traceparent.replace_range(53.., "00");
-    let span = trace::operation(&unsampled, "runner.admission");
+    let span = trace::operation(&unsampled, "runner.op_permission");
     assert_eq!(
         span.context().span().span_context().trace_id().to_string(),
         format!("{:032x}", 6)
