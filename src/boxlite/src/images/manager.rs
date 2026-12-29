@@ -289,6 +289,12 @@ impl ImageManager {
     ///
     /// # Returns
     /// `ImageObject` with access to layers and config
+    #[tracing::instrument(
+        target = "boxlite.boot",
+        level = "debug",
+        name = "image.local_bundle",
+        skip_all
+    )]
     pub async fn load_from_local(
         &self,
         path: std::path::PathBuf,

@@ -112,7 +112,13 @@ impl GuestInterface {
 
     async fn bootstrap_info(&mut self) -> BoxliteResult<&BootstrapInfo> {
         if self.bootstrap_info.is_none() {
-            let response = self.client.ping(PingRequest {}).await?.into_inner();
+            use tracing::Instrument;
+            let response = self
+                .client
+                .ping(PingRequest {})
+                .instrument(boot_span!("guest.ping"))
+                .await?
+                .into_inner();
             self.bootstrap_info = Some(BootstrapInfo {
                 version: response.version,
                 safe_managed_volume_sub_path: response.safe_managed_volume_sub_path,
@@ -157,7 +163,13 @@ impl GuestInterface {
         {
             Some(records) => records,
             None => {
-                let response = self.client.ping(PingRequest {}).await?.into_inner();
+                use tracing::Instrument;
+                let response = self
+                    .client
+                    .ping(PingRequest {})
+                    .instrument(boot_span!("guest.ping"))
+                    .await?
+                    .into_inner();
                 let records = response.records_boot_mounts;
                 self.bootstrap_info = Some(BootstrapInfo {
                     version: response.version,

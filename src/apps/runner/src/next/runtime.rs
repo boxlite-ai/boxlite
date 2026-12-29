@@ -428,8 +428,14 @@ impl InstanceRuntime for LocalRuntime {
     }
     fn evidence(&self, id: String) -> Response<'_, Evidence> {
         Box::pin(async move {
-            let empty = self.read_processes(&id).await?;
-            let directory_gone = self.directory_absent(&id).await?;
+            let empty = self
+                .read_processes(&id)
+                .instrument(tracing::debug_span!(target: "boxlite.boot", "runner.cgroup.read"))
+                .await?;
+            let directory_gone = self
+                .directory_absent(&id)
+                .instrument(tracing::debug_span!(target: "boxlite.boot", "runner.directory.check"))
+                .await?;
             Ok(Evidence {
                 empty,
                 directory_gone,
@@ -462,12 +468,20 @@ impl State {
         }
         let mut remove = true;
         let mut never_spawned = false;
-        match self.timed(self.runtime.get(id.into(), false)).await {
+        match self
+            .timed(self.runtime.get(id.into(), false))
+            .instrument(tracing::debug_span!(target: "boxlite.boot", "runner.lookup"))
+            .await
+        {
             Ok(bx) => {
                 // A first launch can fail before the jailer creates its cgroup.
                 // Never extend this exception to a restart or a missing handle.
                 never_spawned = matches!(
-                    self.timed(bx.launch_info(1)).await,
+                    self.timed(bx.launch_info(1))
+                        .instrument(
+                            tracing::debug_span!(target: "boxlite.boot", "runner.launch_info")
+                        )
+                        .await,
                     Ok(Launch::NotSpawned | Launch::Unattempted)
                 );
             }
@@ -479,7 +493,11 @@ impl State {
                 if delay > 0 {
                     tokio::time::sleep(Duration::from_secs(delay)).await;
                 }
-                match self.timed(self.runtime.remove(id.into())).await {
+                match self
+                    .timed(self.runtime.remove(id.into()))
+                    .instrument(tracing::debug_span!(target: "boxlite.boot", "runner.remove"))
+                    .await
+                {
                     Ok(()) | Err(RuntimeError::Missing) => break,
                     Err(RuntimeError::Busy) if delay < 4 => continue,
                     Err(RuntimeError::Busy) => return Finish::Uncertain("REMOVE_BUSY"),
@@ -489,7 +507,14 @@ impl State {
         }
         let check = async {
             if never_spawned {
-                return match self.runtime.directory_gone(id.into()).await {
+                return match self
+                    .runtime
+                    .directory_gone(id.into())
+                    .instrument(
+                        tracing::debug_span!(target: "boxlite.boot", "runner.directory.check"),
+                    )
+                    .await
+                {
                     Ok(true) => Finish::Removed,
                     Ok(false) => Finish::DiskLeft,
                     Err(_) => Finish::Uncertain("REMOVE_FAILED"),
@@ -606,7 +631,11 @@ impl State {
             opts.auto_delete = Some(0);
             opts.auto_resume = Some(false);
             let existing = if recover {
-                match self.timed(self.runtime.get(w.id.clone(), false)).await {
+                match self
+                    .timed(self.runtime.get(w.id.clone(), false))
+                    .instrument(tracing::info_span!(target: "cp.operation", "runner.lookup"))
+                    .await
+                {
                     Ok(bx) => Some(bx),
                     Err(RuntimeError::Missing) => None,
                     _ => return None,
@@ -641,7 +670,11 @@ impl State {
                         w.id = bx.id();
                         drop(permit);
                         if matches!(
-                            self.timed(bx.info()).await,
+                            self.timed(bx.info())
+                                .instrument(
+                                    tracing::info_span!(target: "cp.operation", "runner.observe")
+                                )
+                                .await,
                             Ok(Observation::Stopped | Observation::Configured)
                         ) && !self
                             .db
@@ -649,6 +682,9 @@ impl State {
                                 let id = w.id.clone();
                                 move |tx| tx.bound(&id)
                             })
+                            .instrument(
+                                tracing::info_span!(target: "cp.operation", "runner.journal.bound"),
+                            )
                             .await
                             .ok()?
                         {
@@ -668,7 +704,11 @@ impl State {
             }
         };
         if recover {
-            match self.timed(bx.launch_info(w.epoch)).await {
+            match self
+                .timed(bx.launch_info(w.epoch))
+                .instrument(tracing::info_span!(target: "cp.operation", "runner.launch_info"))
+                .await
+            {
                 // The independent exit observation releases compute after
                 // recording a successful start, even if the run already ended.
                 Ok(Launch::Started(digest) | Launch::Exited(digest)) => {
@@ -705,7 +745,11 @@ impl State {
             .await;
         drop(permit);
         if started.is_ok() {
-            let digest = match self.timed(bx.info()).await {
+            let digest = match self
+                .timed(bx.info())
+                .instrument(tracing::info_span!(target: "cp.operation", "runner.observe"))
+                .await
+            {
                 Ok(Observation::Running(d)) => d,
                 _ => String::new(),
             };
@@ -724,7 +768,12 @@ impl State {
         )
     }
     async fn cleanup_create(&self, id: &str, code: &'static str) -> Finish {
-        if matches!(self.destroy(id).await, Finish::Removed) {
+        if matches!(
+            self.destroy(id)
+                .instrument(tracing::info_span!(target: "cp.operation", "runner.cleanup"))
+                .await,
+            Finish::Removed
+        ) {
             Finish::Failed(code)
         } else {
             Finish::Uncertain(code)

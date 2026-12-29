@@ -22,14 +22,39 @@ For submitted operations, the native scheduler uses `tracing` and
 its own W3C `traceparent`, including the upstream sampling decision. The
 admission and execution spans share the dispatch parent. Wait, create and
 start spans belong to execution or to recovery after a restart. A duplicate
-records admission only. Missing or invalid parents use local 1% root sampling.
+records admission and its journal lookup. Missing or invalid parents use local 1% root sampling.
 To correlate a whole request, the API must supply the dispatch context per
-item. The bridge exports only the `cp.operation` span target. Diagnostics
+item. The bridge exports `cp.operation` spans and their `boxlite.boot`
+descendants. Background pulls have no operation parent and produce no boot
+spans. Diagnostics
 inside an active span include its trace and span IDs.
 
 Collector outages and full queues can lose records. They never block dispatch.
 Shutdown requests a three-second flush. A successful shutdown does not
 guarantee that every record reached the storage backend.
+
+### Reading a Create trace
+
+`runner.journal.lookup` includes the wait for the shared SQLite batch. Each
+item sees that wait under its own `runner.admission`. `runner.journal.accept`
+and `runner.journal.complete` include queue time through transaction completion.
+`runner.wait_start` measures contention for a startup slot. `runner.create`
+covers inventory lookup, lock allocation and persistence.
+
+Under `runner.start`, follow the slowest of `box.boot_assets`,
+`box.container_rootfs` and `box.guest_rootfs`. They run concurrently.
+Registry requests, layer verification and extraction, ext4 preparation
+and QCOW2 creation have separate spans. Only the worker that builds a
+shared disk records the build; other callers can see `container_disk.wait_build`.
+
+`vmm.start` measures host launch through shim identity verification, including
+staging, jail setup, the spawn journal, process creation and the configuration
+pipe. The shim runs in another process. `guest.wait_ready` measures the
+remaining wait for its guest's ready signal. `guest.connect` and
+`guest.bootstrap` then show channel setup and initialization. Port publication
+runs alongside guest initialization. Follow `box.persist_running` and
+`runner.observe` to the terminal journal write, or `runner.cleanup` for
+a failed start. Boot spans use fixed names and omit arguments and error text.
 
 Run the self-contained tests from the repository root:
 
@@ -386,6 +411,8 @@ capacity changes and operation results must be confirmed. The
 [exec checks](src/next/tests/api/exec.rs) cover stdin EOF, separate streams,
 truncation, timeout and rejection of a stale run after restart. Redis stays
 simulated. The dedicated command fails if the host test is skipped or missing.
+It also captures OTLP from a sampled Create and checks parent IDs across
+worker threads and startup ordering through journal completion.
 
 For [nested KVM](#nested-kvm), run `make cp-runner-nested-kvm` with the same
 artifacts, nested KVM enabled and a C compiler with static libc. This test

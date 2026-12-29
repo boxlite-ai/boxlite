@@ -582,7 +582,8 @@ pub(crate) async fn stage_shim_async(shim_path: &Path, cache_dir: &Path) -> Boxl
     stage_shim_async_with(shim_path, cache_dir, &LIFECYCLE_LOCK, |shim, cache| {
         let (shim, cache) = (shim.to_path_buf(), cache.to_path_buf());
         async move {
-            tokio::task::spawn_blocking(move || stage_shim(&shim, &cache))
+            let cold = boot_span!("vmm.install_shim");
+            tokio::task::spawn_blocking(move || cold.in_scope(|| stage_shim(&shim, &cache)))
                 .await
                 .map_err(|e| BoxliteError::Engine(format!("Failed to join shim staging: {e}")))?
         }
@@ -596,10 +597,13 @@ async fn stage_shim_async_with<Fut: std::future::Future<Output = BoxliteResult<P
     lock: &RwLock<()>,
     cold: impl FnOnce(&Path, &Path) -> Fut,
 ) -> BoxliteResult<PathBuf> {
-    let Ok(sources) = resolve_shim_sources(shim_path) else {
+    let Ok(sources) = boot_span!("vmm.resolve_shim").in_scope(|| resolve_shim_sources(shim_path))
+    else {
         return cold(shim_path, cache_dir).await;
     };
-    if let Some(path) = try_stage_shim_cached_from_sources(&sources, cache_dir, lock) {
+    if let Some(path) = boot_span!("vmm.lookup_shim")
+        .in_scope(|| try_stage_shim_cached_from_sources(&sources, cache_dir, lock))
+    {
         return Ok(path);
     }
 
@@ -621,7 +625,9 @@ async fn stage_shim_async_with<Fut: std::future::Future<Output = BoxliteResult<P
 
     let res = flight
         .get_or_init(|| async {
-            let outcome = match try_stage_shim_cached_from_sources(&sources, cache_dir, lock) {
+            let outcome = match boot_span!("vmm.lookup_shim")
+                .in_scope(|| try_stage_shim_cached_from_sources(&sources, cache_dir, lock))
+            {
                 Some(path) => Ok(path),
                 None => cold(shim_path, cache_dir)
                     .await

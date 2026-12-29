@@ -15,7 +15,11 @@ use opentelemetry_sdk::{
 use std::{io, time::Duration};
 use tracing::{Span, Subscriber};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
-use tracing_subscriber::{Layer, filter::filter_fn, registry::LookupSpan};
+use tracing_subscriber::{
+    Layer,
+    filter::{FilterExt, dynamic_filter_fn, filter_fn},
+    registry::LookupSpan,
+};
 
 pub struct Traces(SdkTracerProvider);
 
@@ -88,13 +92,23 @@ impl Traces {
     where
         S: Subscriber + for<'a> LookupSpan<'a>,
     {
+        // Reject unrelated callsites statically. Background image work shares
+        // Runtime code with Create and must not start independent traces.
+        let targets =
+            filter_fn(|m| m.is_span() && matches!(m.target(), "cp.operation" | "boxlite.boot"));
+        let active = dynamic_filter_fn(|m, ctx| {
+            m.target() == "cp.operation"
+                || ctx.lookup_current().is_some_and(|parent| {
+                    matches!(parent.metadata().target(), "cp.operation" | "boxlite.boot")
+                })
+        });
         tracing_opentelemetry::layer()
             .with_tracer(self.0.tracer("cp.runner"))
             .with_location(false)
             .with_threads(false)
             .with_target(false)
             .with_tracked_inactivity(false)
-            .with_filter(filter_fn(|m| m.is_span() && m.target() == "cp.operation"))
+            .with_filter(targets.and(active))
     }
 
     pub async fn shutdown(self) {

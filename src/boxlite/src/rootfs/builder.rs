@@ -106,6 +106,7 @@ impl RootfsBuilder {
         // IMPORTANT: Whiteouts are processed INLINE during copy (not as separate phase)
         // When copying a layer, .wh.* files delete corresponding files from destination
         for (idx, layer_dir) in extracted_layers.iter().enumerate() {
+            let _merge = boot_span!("image.merge_layer").entered();
             if idx == 0 {
                 // First layer: copy to dest
                 tracing::debug!(
@@ -187,13 +188,14 @@ impl RootfsBuilder {
                 layer_tarballs.len(),
                 tarball.display()
             );
-            extractor.extract_tarball(tarball)?;
+            boot_span!("image.extract_tarball").in_scope(|| extractor.extract_tarball(tarball))?;
         }
-        extractor.finalize()?;
+        boot_span!("image.finalize_layers").in_scope(|| extractor.finalize())?;
 
         // Fix permissions (runs after extractor.finalize so the xattr
         // sync at operations.rs:236 sees the finalized on-disk modes).
-        crate::rootfs::operations::fix_rootfs_permissions(dest)?;
+        boot_span!("image.fix_permissions")
+            .in_scope(|| crate::rootfs::operations::fix_rootfs_permissions(dest))?;
 
         tracing::info!("✅ Rootfs prepared using extraction-based mount");
         Ok(PreparedRootfs { path: dest.clone() })

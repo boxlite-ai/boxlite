@@ -54,9 +54,13 @@ impl BoxImpl {
         let lock_id = self.state.read().lock_id.ok_or_else(|| {
             BoxliteError::Internal(format!("box {} is missing lock_id", self.id()))
         })?;
-        let locker = self.runtime.lock_manager.retrieve(lock_id)?;
-        let guard = OwnedLockGuard::new_async(locker).await;
-        self.refresh_state()?;
+        use tracing::Instrument;
+        let locker = boot_span!("box.lookup_lock")
+            .in_scope(|| self.runtime.lock_manager.retrieve(lock_id))?;
+        let guard = OwnedLockGuard::new_async(locker)
+            .instrument(boot_span!("box.wait_lock"))
+            .await;
+        boot_span!("box.refresh").in_scope(|| self.refresh_state())?;
         Ok(guard)
     }
 

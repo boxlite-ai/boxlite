@@ -97,6 +97,12 @@ impl VmmSpawnInputs {
 
 #[async_trait]
 impl PipelineTask<InitCtx> for VmmSpawnTask {
+    #[tracing::instrument(
+        target = "boxlite.boot",
+        level = "debug",
+        name = "box.vmm_spawn",
+        skip_all
+    )]
     async fn run(self: Box<Self>, ctx: InitCtx) -> BoxliteResult<()> {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
@@ -118,7 +124,8 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
                 .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
 
         // The guest sends Ready once, so listen before it can start.
-        let ready_listener = bind_ready_listener(&instance_spec.ready_transport)
+        let ready_listener = boot_span!("guest.bind_ready")
+            .in_scope(|| bind_ready_listener(&instance_spec.ready_transport))
             .inspect_err(|e| log_task_error(&box_id, task_name, e))?;
         let ca_cert_pem = instance_spec
             .network_backend_spec
@@ -149,6 +156,12 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
 }
 
 /// Build VMM config from prepared rootfs outputs.
+#[tracing::instrument(
+    target = "boxlite.boot",
+    level = "debug",
+    name = "vmm.configure",
+    skip_all
+)]
 async fn build_config(
     box_id: &BoxID,
     inputs: &VmmSpawnInputs,
@@ -184,7 +197,7 @@ async fn build_config(
 
     // Prepare container directories (image/, rw/, rootfs/)
     let container_layout = layout.shared_layout().container(container_id.as_str());
-    container_layout.prepare()?;
+    boot_span!("volume.prepare_directories").in_scope(|| container_layout.prepare())?;
 
     // Create GuestVolumeManager and configure volumes
     let mut volume_mgr = GuestVolumeManager::new();
@@ -227,7 +240,8 @@ async fn build_config(
             }
             _ => None,
         });
-        crate::volumes::clear_shared_staging(&layout.mounts_dir(), files)?;
+        boot_span!("volume.clear_staging")
+            .in_scope(|| crate::volumes::clear_shared_staging(&layout.mounts_dir(), files))?;
     }
     let mut volume_access = Vec::new();
     let mut container_mgr = ContainerVolumeManager::new(&mut volume_mgr);
@@ -243,7 +257,9 @@ async fn build_config(
             ),
             ResolvedShareKind::SingleFile { file_name } => {
                 let staging_dir = layout.single_file_dir(&vol.tag, aggregate);
-                stage_single_file(&staging_dir, &vol.host_path, file_name, vol.read_only)?;
+                boot_span!("volume.stage_file").in_scope(|| {
+                    stage_single_file(&staging_dir, &vol.host_path, file_name, vol.read_only)
+                })?;
                 (
                     staging_dir,
                     crate::volumes::ContainerMountPayload::SingleFile {
@@ -310,8 +326,8 @@ async fn build_config(
     // threaded on to LiveState (via the init ctx) for runtime control.
     warn_unpublished_exposed_ports(container_image_config, options);
     warn_cpus_beyond_guest_kernel(options);
-    let network_backend =
-        build_network_backend(options, layout, runtime, outbound_policy.as_ref())?;
+    let network_backend = boot_span!("vmm.network")
+        .in_scope(|| build_network_backend(options, layout, runtime, outbound_policy.as_ref()))?;
     let network_backend_spec = network_backend.as_ref().map(|backend| backend.spec());
 
     // Assemble VMM instance spec
@@ -379,18 +395,22 @@ async fn prepare_volumes(
     // file where a declared directory used to be, or fail without naming the
     // target. Both read the host filesystem, and the resolution takes
     // filesystem locks, so keep them off Tokio's async worker threads.
+    let span = boot_span!("volume.prepare");
     tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
         if let Some(declared) = &declared {
-            declared.check_sources()?;
+            boot_span!("volume.check_sources").in_scope(|| declared.check_sources())?;
         }
         let volumes = if volume_options.volumes.is_empty() && volume_options.mounts.is_empty() {
             Vec::new()
         } else {
-            resolve_user_volumes(
-                &volume_options.volumes,
-                &volume_options.mounts,
-                &local_volume_store,
-            )?
+            boot_span!("volume.resolve").in_scope(|| {
+                resolve_user_volumes(
+                    &volume_options.volumes,
+                    &volume_options.mounts,
+                    &local_volume_store,
+                )
+            })?
         };
         Ok::<_, BoxliteError>((declared, volumes))
     })
@@ -564,7 +584,7 @@ async fn spawn_vm(
     }
 
     let mut controller = ShimController::new(
-        find_binary("boxlite-shim")?,
+        boot_span!("vmm.find_shim").in_scope(|| find_binary("boxlite-shim"))?,
         inputs.engine_kind,
         box_id.clone(),
         inputs.options.clone(),

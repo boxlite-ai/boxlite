@@ -394,7 +394,9 @@ fn collect_extra_ro_paths(config: &InstanceSpec) -> Vec<PathBuf> {
 
 impl VmHandle {
     /// A successful spawn does not imply guest readiness.
+    #[tracing::instrument(target = "boxlite.boot", level = "debug", name = "vmm.start", skip_all)]
     pub async fn start(ctx: &ShimController, spec: InstanceSpec) -> VmmResult<Self> {
+        use tracing::Instrument;
         if spec.box_id != ctx.box_id.as_str() || spec.engine != ctx.engine_type {
             return Err(BoxliteError::InvalidArgument("invalid instance identity".into()).into());
         }
@@ -407,13 +409,19 @@ impl VmHandle {
             engine: spec.engine,
             process: PidRecord {
                 pid,
-                start_time: crate::util::process_start_time(pid),
+                start_time: boot_span!("vmm.process_start_time")
+                    .in_scope(|| crate::util::process_start_time(pid)),
             },
         };
-        if let Err(error) = identity.verify_strict() {
-            let exited = !crate::util::is_process_alive(pid);
-            tokio::task::spawn_blocking(move || handler.stop()).await??;
+        if let Err(error) = boot_span!("vmm.verify_identity").in_scope(|| identity.verify_strict())
+        {
+            let exited =
+                !boot_span!("vmm.check_alive").in_scope(|| crate::util::is_process_alive(pid));
+            tokio::task::spawn_blocking(move || handler.stop())
+                .instrument(boot_span!("vmm.stop_failed"))
+                .await??;
             if exited {
+                let _report = boot_span!("vmm.read_crash").entered();
                 let report = crate::litebox::CrashReport::from_exit_file(
                     &ctx.layout.exit_file_path(),
                     &ctx.layout.console_output_path(),
@@ -439,6 +447,7 @@ impl VmmController for ShimController {
 
 impl ShimController {
     async fn spawn(&self, config: &InstanceSpec) -> BoxliteResult<ShimHandler> {
+        use tracing::Instrument;
         if config.checkpoint_restore.is_some() {
             self.engine_type
                 .validate_memory_checkpoint("restore", config.nested_virtualization)?;
@@ -477,10 +486,10 @@ impl ShimController {
         // Clean up stale socket file if it exists (defense in depth)
         // Only relevant for Unix sockets
         if let boxlite_shared::BoxTransport::Unix { socket_path } = &config.transport
-            && socket_path.exists()
+            && boot_span!("vmm.check_socket").in_scope(|| socket_path.exists())
         {
             tracing::warn!("Removing stale Unix socket: {}", socket_path.display());
-            let _ = std::fs::remove_file(socket_path);
+            let _ = boot_span!("vmm.remove_socket").in_scope(|| std::fs::remove_file(socket_path));
         }
 
         // Spawn Box subprocess with piped stdio
@@ -501,6 +510,7 @@ impl ShimController {
         // blocking-pool thread and cancelled starts cannot spawn orphaned shims.
         let staged_shim = if self.options.advanced.security.jailer_enabled {
             match crate::jailer::shim_cache::stage_shim_async(&self.binary_path, &shim_cache_dir)
+                .instrument(boot_span!("vmm.stage_shim"))
                 .await
             {
                 Ok(staged) => crate::jailer::StagedShim::Staged(staged),

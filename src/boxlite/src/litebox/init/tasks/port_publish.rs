@@ -200,7 +200,12 @@ impl<'a> PortPublisher<'a> {
     /// be idempotent: a mapping the backend already serves is claimed, never
     /// duplicated.
     async fn reconcile(mut self) -> BoxliteResult<Vec<PublishedPort>> {
-        let active = self.backend.list_forwards().await?;
+        use tracing::Instrument;
+        let active = self
+            .backend
+            .list_forwards()
+            .instrument(boot_span!("port.list"))
+            .await?;
         self.assign(AdoptableForwards::new(&active)).await
     }
 
@@ -244,6 +249,7 @@ impl<'a> PortPublisher<'a> {
             return Ok(local);
         }
 
+        use tracing::Instrument;
         let forward = self
             .backend
             .expose(
@@ -251,6 +257,7 @@ impl<'a> PortPublisher<'a> {
                 &mapping.remote.to_string(),
                 mapping.transport,
             )
+            .instrument(boot_span!("port.expose"))
             .await?;
         self.published.push(forward.clone());
         forward.local.parse::<SocketAddr>().map_err(|error| {
@@ -273,7 +280,13 @@ impl<'a> PortPublisher<'a> {
                 );
                 continue;
             };
-            if let Err(error) = self.backend.unexpose(&forward.local, protocol).await {
+            use tracing::Instrument;
+            if let Err(error) = self
+                .backend
+                .unexpose(&forward.local, protocol)
+                .instrument(boot_span!("port.rollback"))
+                .await
+            {
                 tracing::warn!(
                     local = %forward.local,
                     %error,
@@ -383,7 +396,8 @@ impl PublicationMode {
             return Ok(None);
         }
 
-        let lifecycle = PidFileReader::at(pid_path).read_shim()?;
+        let lifecycle =
+            boot_span!("port.read_shim").in_scope(|| PidFileReader::at(pid_path).read_shim())?;
         let published = match self {
             Self::FreshStart => {
                 Some(PortPublishTask::publish(backend, requested, lifecycle).await?)
@@ -424,6 +438,12 @@ impl PublicationMode {
 
 #[async_trait]
 impl PipelineTask<InitCtx> for PortPublishTask {
+    #[tracing::instrument(
+        target = "boxlite.boot",
+        level = "debug",
+        name = "box.publish_ports",
+        skip_all
+    )]
     async fn run(self: Box<Self>, ctx: InitCtx) -> BoxliteResult<()> {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;

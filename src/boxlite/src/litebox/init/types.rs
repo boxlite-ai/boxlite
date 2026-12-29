@@ -96,7 +96,8 @@ pub fn resolve_user_volumes(
         mounts: mounts.to_vec(),
         ..Default::default()
     };
-    let managed = store.resolve_for_boot(&options)?;
+    let managed =
+        boot_span!("volume.resolve_managed").in_scope(|| store.resolve_for_boot(&options))?;
     let mut managed_by_id: std::collections::HashMap<_, _> = managed
         .into_iter()
         .map(|mount| (mount.volume_id.clone(), mount))
@@ -104,6 +105,7 @@ pub fn resolve_user_volumes(
     let mut resolved = Vec::with_capacity(volumes.len() + mounts.len());
 
     for (i, vol) in volumes.iter().enumerate() {
+        let _source = boot_span!("volume.inspect_source").entered();
         if let Some(selector) = &vol.managed_volume
             && !vol.has_cloud_compat_marker()
         {
@@ -172,12 +174,14 @@ pub fn resolve_user_volumes(
             };
             (host_path.clone(), kind, !vol.read_only, metadata)
         } else {
-            let resolved_path = host_path.canonicalize().map_err(|e| {
-                BoxliteError::Config(format!(
-                    "Failed to resolve volume path '{}': {}",
-                    vol.host_path, e
-                ))
-            })?;
+            let resolved_path = boot_span!("volume.canonicalize")
+                .in_scope(|| host_path.canonicalize())
+                .map_err(|e| {
+                    BoxliteError::Config(format!(
+                        "Failed to resolve volume path '{}': {}",
+                        vol.host_path, e
+                    ))
+                })?;
 
             // A directory is shared as-is; a single file keeps its own path here and
             // is staged into a dedicated share dir later (see vmm_spawn), so virtio-fs
@@ -195,13 +199,15 @@ pub fn resolve_user_volumes(
                     )));
                 }
             };
-            let owner_metadata = std::fs::metadata(&source_path).map_err(|e| {
-                BoxliteError::Config(format!(
-                    "Failed to stat volume path '{}': {}",
-                    source_path.display(),
-                    e
-                ))
-            })?;
+            let owner_metadata = boot_span!("volume.owner")
+                .in_scope(|| std::fs::metadata(&source_path))
+                .map_err(|e| {
+                    BoxliteError::Config(format!(
+                        "Failed to stat volume path '{}': {}",
+                        source_path.display(),
+                        e
+                    ))
+                })?;
             (source_path, kind, false, owner_metadata)
         };
 
@@ -236,6 +242,7 @@ pub fn resolve_user_volumes(
     }
 
     for (i, mount) in mounts.iter().enumerate() {
+        let _source = boot_span!("volume.inspect_mount").entered();
         let source = mount.source.as_deref().ok_or_else(|| {
             BoxliteError::InvalidArgument(format!("mount to {:?} has no source", mount.target))
         })?;
@@ -504,7 +511,7 @@ impl Drop for CleanupGuard {
 
         // Stop the VM this start created
         if let Some(vm) = &self.vm
-            && let Err(e) = vm.rollback_start()
+            && let Err(e) = boot_span!("vmm.rollback").in_scope(|| vm.rollback_start())
         {
             tracing::warn!("Failed to stop VM during cleanup: {}", e);
         }
@@ -524,7 +531,9 @@ impl Drop for CleanupGuard {
         //    artifacts are torn down. Deletion is user-initiated."
         // Replaces the previous unconditional remove_box() which silently
         // orphaned on-disk state and lost the user's sandbox.
-        let synced_failed_state = match self.runtime.box_manager.update_box(&self.box_id) {
+        let synced_failed_state = match boot_span!("box.reload_failed")
+            .in_scope(|| self.runtime.box_manager.update_box(&self.box_id))
+        {
             Ok(mut state) => {
                 if let Some(epoch) = self.runner_epoch {
                     use crate::litebox::RunnerLaunch;
@@ -539,7 +548,9 @@ impl Drop for CleanupGuard {
                 }
                 state.mark_failed(reason);
                 state.record_resolved_image(self.resolved_image.take());
-                match self.runtime.box_manager.save_box(&self.box_id, &state) {
+                match boot_span!("box.persist_failed")
+                    .in_scope(|| self.runtime.box_manager.save_box(&self.box_id, &state))
+                {
                     Ok(()) => Some(state),
                     Err(e) => {
                         tracing::warn!(

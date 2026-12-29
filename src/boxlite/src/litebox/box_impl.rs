@@ -506,48 +506,52 @@ impl BoxImpl {
         #[cfg(test)]
         let background_start_finished = Arc::clone(&self.background_start_finished);
 
-        tokio::spawn(async move {
-            match Self::ensure_container_started_owned(
-                container_start,
-                guest_session,
-                container_id,
-                shutdown_token,
-            )
-            .await
-            {
-                Ok(true) => {
-                    for listener in &event_listeners {
-                        listener.on_box_started(&box_id);
+        use tracing::Instrument;
+        tokio::spawn(
+            async move {
+                match Self::ensure_container_started_owned(
+                    container_start,
+                    guest_session,
+                    container_id,
+                    shutdown_token,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        for listener in &event_listeners {
+                            listener.on_box_started(&box_id);
+                        }
+                        tracing::info!(
+                            box_id = %box_id,
+                            elapsed_ms = t0.elapsed().as_millis() as u64,
+                            "Box started"
+                        );
                     }
-                    tracing::info!(
-                        box_id = %box_id,
-                        elapsed_ms = t0.elapsed().as_millis() as u64,
-                        "Box started"
-                    );
+                    Ok(false) => {}
+                    Err(BoxliteError::Stopped(_)) => {
+                        tracing::debug!(
+                            box_id = %box_id,
+                            "Container start cancelled because the box is stopping"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            box_id = %box_id,
+                            error = %error,
+                            "Container start failed in background"
+                        );
+                    }
                 }
-                Ok(false) => {}
-                Err(BoxliteError::Stopped(_)) => {
-                    tracing::debug!(
-                        box_id = %box_id,
-                        "Container start cancelled because the box is stopping"
-                    );
-                }
-                Err(error) => {
-                    tracing::error!(
-                        box_id = %box_id,
-                        error = %error,
-                        "Container start failed in background"
-                    );
-                }
-            }
 
-            let _ = started_tx.send(());
-            #[cfg(test)]
-            {
-                background_starts_finished.fetch_add(1, Ordering::SeqCst);
-                background_start_finished.notify_waiters();
+                let _ = started_tx.send(());
+                #[cfg(test)]
+                {
+                    background_starts_finished.fetch_add(1, Ordering::SeqCst);
+                    background_start_finished.notify_waiters();
+                }
             }
-        });
+            .instrument(boot_span!("container.background_start")),
+        );
         Ok(false)
     }
 
@@ -1629,10 +1633,13 @@ impl BoxImpl {
         let mut started_here = false;
         {
             let start = container_start.get_or_try_init(|| async {
+                use tracing::Instrument;
                 guest_session
                     .container()
+                    .instrument(boot_span!("container.connect"))
                     .await?
                     .start(&container_id)
+                    .instrument(boot_span!("container.start"))
                     .await?;
                 started_here = true;
                 Ok::<(), BoxliteError>(())
@@ -1715,7 +1722,8 @@ impl BoxImpl {
         // New and restarted VMs remain guarded until DB persistence succeeds.
         // Running adoption disarms cleanup before reconnecting to the live VM.
         let mut state = state;
-        let persisted = self.runtime.box_manager.update_box(self.id())?;
+        let persisted = boot_span!("box.load_launch_state")
+            .in_scope(|| self.runtime.box_manager.update_box(self.id()))?;
         if epoch.is_some()
             && (persisted.runner_launch != state.runner_launch
                 || persisted.pid.is_some()
@@ -1786,7 +1794,7 @@ impl BoxImpl {
                 )));
             }
 
-            let record = built.vm().checked_record()?;
+            let record = boot_span!("box.verify_pid").in_scope(|| built.vm().checked_record())?;
             let pid = record.pid;
 
             // Invariant: `state` stays scoped inside this closure so the write
@@ -1834,6 +1842,7 @@ impl BoxImpl {
             // Save to DB (cache for queries and recovery). A new VM of an engine
             // that persists mounts writes the mounts its start confirmed in the
             // same transaction; every other start only saves the state.
+            let save = boot_span!("box.persist_running").entered();
             if adopting_running
                 || !VmHandle::engine_capabilities(self.config.engine_kind).persisted_mounts
             {
@@ -1851,6 +1860,7 @@ impl BoxImpl {
                     },
                 )?;
             }
+            drop(save);
             *state = next_state;
 
             // Arm the watcher under the *same* lock that publishes Running+pid.
@@ -1868,9 +1878,11 @@ impl BoxImpl {
                 .map(|options| {
                     super::watcher::HealthProbe::new(self.config.transport(), options.clone())
                 });
-            self.runtime
-                .watchers
-                .arm(self, &state, health, Some(record))?;
+            boot_span!("box.arm_watcher").in_scope(|| {
+                self.runtime
+                    .watchers
+                    .arm(self, &state, health, Some(record))
+            })?;
 
             tracing::debug!(
                 box_id = %self.config.id,

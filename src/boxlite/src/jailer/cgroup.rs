@@ -239,14 +239,18 @@ pub(crate) async fn setup_cgroup_for_sandbox_async(
     box_id: &str,
     config: &CgroupConfig,
 ) -> Result<PathBuf, CgroupSetupError> {
-    let (boxlite_cgroup, box_cgroup) = prepare_cgroup_setup(box_id)?;
-    let mut generation = Some(ensure_delegation_for_setup(
-        &DELEGATION,
-        &boxlite_cgroup,
-        &box_cgroup,
-    )?);
-    recreate_box_cgroup_async(&DELEGATION, &boxlite_cgroup, &box_cgroup, &mut generation).await?;
-    finish_cgroup_setup(box_id, &boxlite_cgroup, &box_cgroup, generation, config)
+    use tracing::Instrument;
+    let (boxlite_cgroup, box_cgroup) =
+        boot_span!("cgroup.prepare").in_scope(|| prepare_cgroup_setup(box_id))?;
+    let mut generation = Some(
+        boot_span!("cgroup.delegate")
+            .in_scope(|| ensure_delegation_for_setup(&DELEGATION, &boxlite_cgroup, &box_cgroup))?,
+    );
+    recreate_box_cgroup_async(&DELEGATION, &boxlite_cgroup, &box_cgroup, &mut generation)
+        .instrument(boot_span!("cgroup.create"))
+        .await?;
+    boot_span!("cgroup.apply_limits")
+        .in_scope(|| finish_cgroup_setup(box_id, &boxlite_cgroup, &box_cgroup, generation, config))
 }
 
 fn prepare_cgroup_setup(box_id: &str) -> Result<(PathBuf, PathBuf), CgroupSetupError> {
@@ -760,27 +764,30 @@ fn apply_limits<E>(
 ) -> Result<(), E> {
     // Memory limit
     if let Some(memory_max) = config.memory_max {
-        write("memory.max", &memory_max.to_string())?;
+        boot_span!("cgroup.memory_max")
+            .in_scope(|| write("memory.max", &memory_max.to_string()))?;
     }
 
     // Memory high (throttle threshold)
     if let Some(memory_high) = config.memory_high {
-        write("memory.high", &memory_high.to_string())?;
+        boot_span!("cgroup.memory_high")
+            .in_scope(|| write("memory.high", &memory_high.to_string()))?;
     }
 
     // CPU weight
     if let Some(cpu_weight) = config.cpu_weight {
-        write("cpu.weight", &cpu_weight.to_string())?;
+        boot_span!("cgroup.cpu_weight")
+            .in_scope(|| write("cpu.weight", &cpu_weight.to_string()))?;
     }
 
     // CPU max (quota period)
     if let Some((quota, period)) = config.cpu_max {
-        write("cpu.max", &format!("{quota} {period}"))?;
+        boot_span!("cgroup.cpu_max").in_scope(|| write("cpu.max", &format!("{quota} {period}")))?;
     }
 
     // Pids max
     if let Some(pids_max) = config.pids_max {
-        write("pids.max", &pids_max.to_string())?;
+        boot_span!("cgroup.pids_max").in_scope(|| write("pids.max", &pids_max.to_string()))?;
     }
 
     Ok(())

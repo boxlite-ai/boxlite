@@ -21,6 +21,12 @@ pub struct ContainerRootfsTask;
 
 #[async_trait]
 impl PipelineTask<InitCtx> for ContainerRootfsTask {
+    #[tracing::instrument(
+        target = "boxlite.boot",
+        level = "debug",
+        name = "box.container_rootfs",
+        skip_all
+    )]
     async fn run(self: Box<Self>, ctx: InitCtx) -> BoxliteResult<()> {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
@@ -117,7 +123,7 @@ async fn run_container_rootfs(
             "Restart mode: reusing existing container rootfs disk"
         );
 
-        if !disk_path.exists() {
+        if !boot_span!("container_disk.lookup").in_scope(|| disk_path.exists()) {
             return Err(BoxliteError::Storage(format!(
                 "Cannot restart: container rootfs disk not found at {}",
                 disk_path.display()
@@ -215,7 +221,7 @@ async fn run_container_rootfs(
     );
 
     let layout_clone = layout.clone();
-    let span = tracing::Span::current();
+    let span = boot_span!("container_disk.create_cow").or_current();
     let disk = tokio::task::spawn_blocking(move || {
         span.in_scope(|| create_cow_disk(&rootfs_result, &layout_clone, disk_size_gb))
     })
@@ -321,6 +327,12 @@ fn apply_user_overrides(
 ///
 /// A restart never comes here: it reads the build its disk was made from, see
 /// [`image_for_restart`].
+#[tracing::instrument(
+    target = "boxlite.boot",
+    level = "debug",
+    name = "image.resolve",
+    skip_all
+)]
 async fn image_for_new_disk(
     images: &ImageManager,
     image_ref: &str,
@@ -344,6 +356,12 @@ async fn image_for_new_disk(
 /// ref, which for a box made here names the build this host first cached, the
 /// one that release built its disk from. So does a box whose recorded build
 /// cannot be read.
+#[tracing::instrument(
+    target = "boxlite.boot",
+    level = "debug",
+    name = "image.resolve_restart",
+    skip_all
+)]
 async fn image_for_restart(
     images: &ImageManager,
     image_ref: &str,
@@ -457,6 +475,12 @@ async fn prepare_overlayfs_layers(
 ///
 /// Delegates to ImageDiskManager which handles caching, layer merging,
 /// and ext4 creation with staged atomic install.
+#[tracing::instrument(
+    target = "boxlite.boot",
+    level = "debug",
+    name = "container_disk.base",
+    skip_all
+)]
 async fn prepare_disk_rootfs(
     image_disk_mgr: &ImageDiskManager,
     image: &crate::images::ImageObject,

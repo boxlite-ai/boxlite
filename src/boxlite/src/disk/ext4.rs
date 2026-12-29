@@ -379,7 +379,10 @@ pub fn create_ext4_from_dir(
         widened: Vec::new(),
     };
     let scan = if unsafe { libc::geteuid() } != 0 {
-        Some(scan_source_tree(source, &mut source_modes.widened)?)
+        Some(
+            boot_span!("ext4.scan")
+                .in_scope(|| scan_source_tree(source, &mut source_modes.widened))?,
+        )
     } else {
         None
     };
@@ -391,13 +394,13 @@ pub fn create_ext4_from_dir(
     // under-sizing the image for `mke2fs`.
     let size_bytes = match &scan {
         Some(scan) => disk_size_with_overhead(scan.dir_size(), reserve_bytes),
-        None => calculate_disk_size(source, reserve_bytes),
+        None => boot_span!("ext4.size").in_scope(|| calculate_disk_size(source, reserve_bytes)),
     };
 
     // With -b 4096, mke2fs expects size in 4KB blocks
     let size_blocks = size_bytes / 4096;
 
-    let mke2fs = get_mke2fs_path();
+    let mke2fs = boot_span!("ext4.find_mke2fs").in_scope(get_mke2fs_path);
 
     // Use mke2fs with -d to populate from directory
     // https://man7.org/linux/man-pages/man8/mke2fs.8.html
@@ -405,6 +408,7 @@ pub fn create_ext4_from_dir(
     // -d dir: populate from directory
     // -m 0: no reserved blocks (default 5% is wasted for containers)
     // -E root_owner=0:0: set root ownership (important for containers)
+    let mkfs = boot_span!("ext4.mke2fs").entered();
     let output = Command::new(&mke2fs)
         .args([
             "-t",
@@ -431,6 +435,7 @@ pub fn create_ext4_from_dir(
             ))
         })?;
 
+    drop(mkfs);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(BoxliteError::Storage(format!(
@@ -443,7 +448,8 @@ pub fn create_ext4_from_dir(
     // Apply the ownership and modes gathered by the scan. Rootless only: as root
     // `mke2fs -d` already wrote real ownership and nothing was widened.
     if let Some(scan) = &scan {
-        normalize_inodes_with_debugfs(output_path, scan, &source_modes.widened)?;
+        boot_span!("ext4.debugfs")
+            .in_scope(|| normalize_inodes_with_debugfs(output_path, scan, &source_modes.widened))?;
     }
 
     let disk = Disk::new(output_path.to_path_buf(), DiskFormat::Ext4, false);

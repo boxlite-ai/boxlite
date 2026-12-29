@@ -17,6 +17,12 @@ pub struct GuestRootfsTask;
 
 #[async_trait]
 impl PipelineTask<InitCtx> for GuestRootfsTask {
+    #[tracing::instrument(
+        target = "boxlite.boot",
+        level = "debug",
+        name = "box.guest_rootfs",
+        skip_all
+    )]
     async fn run(self: Box<Self>, ctx: InitCtx) -> BoxliteResult<()> {
         let task_name = self.name();
         let box_id = task_start(&ctx, task_name).await;
@@ -58,7 +64,7 @@ async fn run_guest_rootfs(
             tracing::info!("Initializing minimal guest rootfs (first time only)");
 
             let runtime = runtime.clone();
-            let span = tracing::Span::current();
+            let span = boot_span!("guest_disk.prepare").or_current();
             let guest_rootfs = tokio::task::spawn_blocking(move || {
                 span.in_scope(|| runtime.guest_rootfs_mgr.get_or_create_minimal())
             })
@@ -75,7 +81,8 @@ async fn run_guest_rootfs(
 
     // The guest rootfs is now read-only (attached directly, no per-box COW
     // overlay). Remove any overlay left over from an older release.
-    remove_legacy_guest_rootfs_overlay(layout)?;
+    boot_span!("guest_disk.remove_overlay")
+        .in_scope(|| remove_legacy_guest_rootfs_overlay(layout))?;
 
     // No per-box COW disk anymore.
     Ok(None)
