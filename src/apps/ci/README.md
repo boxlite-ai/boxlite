@@ -39,38 +39,18 @@ still starts and checks each service before running tests.
 
 ## Commit privacy
 
-For `milion-boxes` pull requests, GitHub chooses the author of each temporary
-merge. Only that author email is exempt from the GitHub noreply rule.
+The `milion-boxes` checks accept ordinary Git email addresses for authors,
+committers and co-authors. Published commits expose the addresses recorded
+by Git. Choose your preferred address before committing.
 
-The checkout must match the event SHA on `refs/pull/<number>/merge` and
-have two parents. Its first parent must equal or descend from the event's
-immediate base. The scan starts at that original base even if the branch advances.
+CI and the [optional hooks](../deploy/README.md#read-only-mac-rehearsal)
+check commit identities, messages and patches for private project IDs and
+Google service accounts. Gitleaks scans messages, changes and build artifacts.
 
-In a [native stack](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/optimizing-ci-for-stacked-pull-requests),
-an upper checkout can include lower temporary merges. For example, at
-position two the scan runs from the lower PR tip L through the checkout M2.
-
-```text
-M2 ── second parent ──▶ U  upper PR tip
- │ first parent
- ▼
-M1 ── second parent ──▶ L  immediate PR base
- │ first parent
- ▼
- B                         stack base
-```
-
-The check reads the PR number, tips and stack position from `GITHUB_EVENT_PATH`.
-It requires a chain of exactly that many two-parent merges ending at B.
-M2 and M1 must have U and L as their respective second parents.
-
-Each deeper tip must be an ancestor of the tip above it. Commits reachable
-from U, L or B cannot qualify as temporary parents. Missing or inconsistent
-evidence grants no inner exception.
-
-Committers, names, messages, patches and secrets stay in scope on every
-merge. Pushes and manual runs require noreply addresses throughout.
-Run `make cp-release-test` to exercise these checks with local Git histories.
+For pull requests, the event base must be reachable from the merge's first
+parent. The scan covers every commit from that base through the checkout,
+including temporary merges in stacked pull requests. Run `make cp-release-test`
+to exercise these checks with local Git histories.
 
 ## Next-pool tests
 

@@ -9,8 +9,6 @@ import sys
 import tempfile
 
 BRANCH = "refs/heads/milion-boxes"
-NOREPLY = re.compile(rb"(?i)(?:[a-z0-9+_.\[\]-]+@users\.noreply\.github\.com|noreply@github\.com)")
-MAIL = re.compile(rb"(?i)[\w.+\[\]-]+@[\w.-]+\.[a-z]{2,}")
 ACCOUNT = re.compile(rb"(?i)[\w.-]+@(?!example-)[a-z][\w-]{5,29}\.iam\.gserviceaccount\.com")
 
 
@@ -24,23 +22,12 @@ def private_values():
     path = Path.home() / ".boxlite-cpctrl/operator.json"
     if path.exists():
         values.append(json.loads(path.read_bytes())["project"])
-    result = subprocess.run(["git", "config", "--global", "--get", "user.email"], capture_output=True)
-    if result.returncode == 0 and not NOREPLY.fullmatch(result.stdout.strip()):
-        values.append(result.stdout.decode().strip())
     return [v.lower().encode() for v in values if v and not v.startswith("example-")]
 
 
 def inspect(data):
     if ACCOUNT.search(data) or any(v in data.lower() for v in private_values()):
         raise ValueError("private project or account")
-
-
-def metadata(author, committer, message, *, synthetic_merge=False):
-    if not synthetic_merge and not NOREPLY.fullmatch(author):
-        raise ValueError("use GitHub noreply addresses")
-    if not all(NOREPLY.fullmatch(x) for x in [committer, *MAIL.findall(message)]):
-        raise ValueError("use GitHub noreply addresses")
-    inspect(message)
 
 
 def scan(*args, data=None):
@@ -58,9 +45,9 @@ def patch(data):
 
 
 def staged(message):
-    identities = [re.search(rb"<([^<>]+)> \d+ [+-]\d+", git("var", f"GIT_{role}_IDENT")).group(1)
-                  for role in ("AUTHOR", "COMMITTER")]
-    metadata(*identities, message)
+    for role in ("AUTHOR", "COMMITTER"):
+        inspect(git("var", f"GIT_{role}_IDENT"))
+    inspect(message)
     scan("stdin", data=message)
     patch(git("diff", "--cached", "--no-ext-diff", "--no-textconv", "-U0"))
     scan("git", "--staged")
@@ -70,60 +57,19 @@ def is_commit_id(value):
     return isinstance(value, str) and value != "0" * 40 and re.fullmatch("[0-9a-f]{40}", value) is not None
 
 
-def inner_merges(base, head):
-    """Identify temporary first parents of a GitHub stack's checked-out merge."""
-    path = os.getenv("GITHUB_EVENT_PATH")
-    if not path:
-        return set()
-    pr = json.loads(Path(path).read_bytes())["pull_request"]
-    stack = pr.get("stack")
-    if not stack or stack["position"] == 1:
-        return set()
-    position, size = stack["position"], stack["size"]
-    root, tip = stack["base"]["sha"], pr["head"]["sha"]
-    if (type(position) is not int or type(size) is not int or not 2 <= position <= size
-            or type(pr["number"]) is not int
-            or os.environ["GITHUB_REF"] != f"refs/pull/{pr['number']}/merge"
-            or f"refs/heads/{stack['base']['ref']}" != BRANCH or pr["base"]["sha"] != base
-            or not is_commit_id(root) or not is_commit_id(tip) or tip == base):
-        return set()
-
-    # Follow first parents from the checkout, excluding every commit reachable
-    # from a real branch. A contributor can create a merge with the same parents.
-    rows = git("rev-list", "--first-parent", "--parents", f"--max-count={position}",
-               head, "--not", root, base, tip).decode().splitlines()
-    chain = [row.split() for row in rows]
-    if len(chain) != position or any(len(row) != 3 for row in chain):
-        return set()
-    merges, first_parents, tips = zip(*chain)
-    if merges[0] != head or tips[:2] != (tip, base) or first_parents != merges[1:] + (root,):
-        return set()
-    # Below the immediate base, each proposed tip must be in the next one's history.
-    for upper, lower in zip(tips[1:], tips[2:]):
-        if git("merge-base", upper, lower).decode().strip() != lower:
-            return set()
-    return set(merges[1:])
-
-
 def history(base, head, *, pr_merge=None):
     if not all(is_commit_id(x) for x in (base, head)):
         raise ValueError("invalid commit range")
     # GitHub may refresh the merge ref after the event's base SHA was recorded.
     # Validate the base side of the merge, but scan from the original base.
     git("merge-base", "--is-ancestor", base, head + "^1" if head == pr_merge else head)
-    inner = inner_merges(base, head) if head == pr_merge else set()
     revs = base + ".." + head
     messages = []
     for commit in git("rev-list", revs).splitlines():
-        fields = git("show", "-s", "--format=%P%x00%ae%x00%ce%x00%B", commit)
-        parent_ids, author, committer, message = fields.split(b"\0", 3)
-        parents = parent_ids.split()
-        # GitHub chooses the author on refs/pull/<number>/merge.
-        current = commit.decode()
-        synthetic = current in inner or (
-            current == head == pr_merge and len(parents) == 2 and parents[1] != base.encode())
-        metadata(author, committer, message, synthetic_merge=synthetic)
-        inspect(git("show", "-s", "--format=%an%n%cn", commit))
+        fields = git("show", "-s", "--format=%an <%ae>%n%cn <%ce>%x00%B", commit)
+        identities, message = fields.split(b"\0", 1)
+        inspect(identities)
+        inspect(message)
         messages.append(message)
         patch(git("show", "-m", "--format=", "--no-ext-diff", "--no-textconv", "-U0", commit))
     if messages:
@@ -196,4 +142,4 @@ if __name__ == "__main__":
         main(sys.argv[1:])
     except Exception as error:
         reason = "scan failed or findings detected" if isinstance(error, subprocess.SubprocessError) else type(error).__name__
-        sys.exit(f"Privacy gate blocked ({reason}). Check noreply identities, scope and local Gitleaks results.")
+        sys.exit(f"Privacy gate blocked ({reason}). Check the commit range, private projects, service accounts and Gitleaks results.")
