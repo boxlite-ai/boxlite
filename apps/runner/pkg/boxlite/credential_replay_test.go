@@ -62,6 +62,7 @@ func TestCredentialReplayVolumeRecordOnLookupError(t *testing.T) {
 			}
 			defer runtime.Close()
 			client := &Client{runtime: runtime, homeDir: t.TempDir(), logger: slog.New(slog.NewTextHandler(io.Discard, nil)), volumeMutexes: make(map[string]*sync.Mutex)}
+			client.testCheckStart = func() error { return nil }
 			outbound, skipStart := false, true
 			_, _, err = client.Create(t.Context(), dto.CreateBoxDTO{Id: boxID, Image: "alpine:latest", RequireExisting: true, OutboundEnabled: &outbound, SkipStart: &skipStart, Volumes: []dto.VolumeDTO{{VolumeId: boxID, MountPath: "/data"}}})
 			if err == nil || errors.Unwrap(err) == nil || sdk.IsNotFound(err) != (status == http.StatusNotFound) {
@@ -117,6 +118,7 @@ func TestCredentialReplayRequireExisting(t *testing.T) {
 			}
 			defer runtime.Close()
 			client := &Client{runtime: runtime, homeDir: t.TempDir(), logger: slog.New(slog.NewTextHandler(io.Discard, nil)), boxes: make(map[string]*sdk.Box)}
+			client.testCheckStart = func() error { return nil }
 			defer func() {
 				for _, box := range client.boxes {
 					_ = box.Close()

@@ -265,51 +265,49 @@ impl BoxImpl {
         if options.include_memory {
             return self.export_full_checkpoint(dest).await;
         }
-        self.export_disk(dest, false).await
+        self.export_disk(dest, None).await
     }
 
     pub(super) async fn export_disk(
         &self,
         dest: &std::path::Path,
-        migration: bool,
+        migration: Option<&str>,
     ) -> BoxliteResult<crate::runtime::options::BoxArchive> {
         let t0 = Instant::now();
         self.with_disk_admission(async {
-            if migration {
-                self.ensure_disk_mutable()?;
-                if self.info().status != BoxStatus::Stopped {
-                    return Err(BoxliteError::InvalidState(
-                        "migration requires a stopped box".into(),
-                    ));
+            let flatten = |disks: Option<super::checkpoint::LaunchDisks>| {
+                let layout = self.layout.clone();
+                let runtime_layout = self.runtime.layout.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        do_export_flatten(&layout, &runtime_layout, disks)
+                    })
+                    .await
+                    .map_err(|e| {
+                        BoxliteError::Internal(format!("Export flatten task panicked: {e}"))
+                    })?
                 }
-            }
-            let box_home = self.config.box_home.clone();
-            let runtime_layout = self.runtime.layout.clone();
-            let restart = if migration {
-                self.migration_restart().await?
-            } else {
-                None
             };
-
-            // Phase 1: Flatten disks inside quiesce bracket (VM paused only for this).
-            // Flatten reads live qcow2 chains and must see consistent disk state.
-            let flatten_result = self
-                .with_quiesce_async(async {
-                    let bh = box_home.clone();
-                    let rl = runtime_layout.clone();
-                    tokio::task::spawn_blocking(move || do_export_flatten(&bh, &rl))
-                        .await
-                        .map_err(|e| {
-                            BoxliteError::Internal(format!("Export flatten task panicked: {}", e))
-                        })?
+            let (flatten_result, restart) = if let Some(key) = migration {
+                let expected = self.state.read().status;
+                self.with_operation(async {
+                    let (disks, restart) = self.migration_capture(key, expected).await?;
+                    let captured = flatten(disks).await?;
+                    // No boot can enter between reading the disk and recording
+                    // the transfer. Compression and upload need no lifecycle lock.
+                    self.hold_migration(key)?;
+                    Ok((captured, restart))
                 })
-                .await?;
+                .await?
+            } else {
+                (self.with_quiesce_async(flatten(None)).await?, None)
+            };
 
             // Phase 2: Checksum + manifest + archive run with VM resumed.
             // These only read static temp files, no disk consistency needed.
             let config_name = self.config.name.clone();
             let mut config_options = self.options_for_copy().await?;
-            if migration {
+            if migration.is_some() {
                 // The target rebuilds these from its own authorization. Never
                 // serialize even a temporary copy of the source credentials.
                 config_options.secrets.clear();
@@ -432,14 +430,14 @@ struct FlattenResult {
 /// Phase 1: Flatten qcow2 disk chains into standalone images.
 /// Runs inside the quiesce bracket — this is the only part that needs disk consistency.
 fn do_export_flatten(
-    box_home: &std::path::Path,
+    layout: &crate::runtime::layout::BoxFilesystemLayout,
     runtime_layout: &crate::runtime::layout::FilesystemLayout,
+    disks: Option<super::checkpoint::LaunchDisks>,
 ) -> BoxliteResult<FlattenResult> {
     use crate::disk::Qcow2Helper;
     use crate::disk::constants::filenames as disk_filenames;
 
-    let disks_dir = box_home.join("disks");
-    let container_disk = disks_dir.join(disk_filenames::CONTAINER_DISK);
+    let container_disk = layout.disk_path();
 
     if !container_disk.exists() {
         return Err(BoxliteError::Storage(format!(
@@ -453,7 +451,11 @@ fn do_export_flatten(
 
     let t_flatten = Instant::now();
     let flat_container = temp_dir.path().join(disk_filenames::CONTAINER_DISK);
-    Qcow2Helper::flatten(&container_disk, &flat_container)?;
+    if let Some(disks) = disks {
+        disks.flatten_source(layout, &flat_container)?;
+    } else {
+        Qcow2Helper::flatten(&container_disk, &flat_container)?;
+    }
 
     let flatten_ms = t_flatten.elapsed().as_millis() as u64;
 

@@ -63,6 +63,13 @@ pub struct BoxStore {
     state_reads: Arc<AtomicUsize>,
 }
 
+struct SyncFullGuard<'a>(parking_lot::MutexGuard<'a, rusqlite::Connection>);
+impl Drop for SyncFullGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.execute_batch("PRAGMA synchronous=NORMAL;");
+    }
+}
+
 impl BoxStore {
     /// Create a new BoxStore from a Database.
     pub fn new(db: Database) -> Self {
@@ -189,6 +196,29 @@ impl BoxStore {
         Self::write_state(&self.db.conn(), box_id, state, None)
     }
 
+    /// The lifecycle owner sets the restriction before releasing a captured
+    /// disk. An older state snapshot must neither clear it nor resurrect it.
+    pub(crate) fn change_migration_source(
+        &self,
+        box_id: &str,
+        expected: Option<&str>,
+        next: Option<&str>,
+    ) -> BoxliteResult<()> {
+        let guard = SyncFullGuard(self.db.conn());
+        db_err!(guard.0.execute_batch("PRAGMA synchronous=FULL;"))?;
+        let changed = db_err!(guard.0.execute(
+            "UPDATE box_state SET json = json_set(json, '$.migration_source', ?3)
+             WHERE id = ?1 AND json_extract(json, '$.migration_source') IS ?2",
+            params![box_id, expected, next],
+        ))?;
+        if changed != 1 {
+            return Err(BoxliteError::InvalidState(
+                "migration source changed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The exit watcher retries after releasing lifecycle admission. A busy
     /// writer must therefore yield here without holding the SDK connection.
     pub(crate) fn try_write_exit(
@@ -212,13 +242,6 @@ impl BoxStore {
     /// on drop) and runs inside an `IMMEDIATE` transaction so power loss cannot
     /// roll back consumption and concurrent starts cannot consume twice.
     pub fn consume_memory_restore(&self, box_id: &str, shim_pid: u32) -> BoxliteResult<BoxState> {
-        struct SyncFullGuard<'a>(parking_lot::MutexGuard<'a, rusqlite::Connection>);
-        impl Drop for SyncFullGuard<'_> {
-            fn drop(&mut self) {
-                let _ = self.0.execute_batch("PRAGMA synchronous=NORMAL;");
-            }
-        }
-
         let mut guard = SyncFullGuard(self.db.conn());
         db_err!(guard.0.execute_batch("PRAGMA synchronous=FULL;"))?;
 
@@ -279,6 +302,7 @@ impl BoxStore {
                  '$.outbound_policy', json_extract(json, '$.outbound_policy'), \
                  '$.disk_size_gb', json_extract(json, '$.disk_size_gb'), \
                  '$.memory_mib', json_extract(json, '$.memory_mib'), \
+                 '$.migration_source', json_extract(json, '$.migration_source'), \
                  '$.memory_resize', json_extract(json, '$.memory_resize'), \
                  '$.cpu_allocation', json_extract(json, '$.cpu_allocation'), \
                  '$.mounts', coalesce(json(?5), json(coalesce(json_extract(json, '$.mounts'), '{}')))) \

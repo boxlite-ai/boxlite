@@ -87,7 +87,8 @@ func (c *Client) MigrationSource(ctx context.Context, id string, bindings *check
 	return source, err
 }
 
-func (c *Client) ExportMigration(ctx context.Context, id, dir string, bindings *checkpoint.MigrationBindings) (checkpoint.CaptureResult, error) {
+func (c *Client) ExportMigration(ctx context.Context, ref checkpoint.Reference, dir string, bindings *checkpoint.MigrationBindings) (checkpoint.CaptureResult, error) {
+	id := ref.SourceBoxID
 	lease, err := c.lockCheckpointTarget(ctx, id)
 	if err != nil {
 		return checkpoint.CaptureResult{}, err
@@ -98,28 +99,64 @@ func (c *Client) ExportMigration(ctx context.Context, id, dir string, bindings *
 	if err != nil {
 		return checkpoint.CaptureResult{}, err
 	}
-	if info.State != boxlite.StateStopped {
-		return checkpoint.CaptureResult{}, fmt.Errorf("migration source must be stopped")
+	if info.State != boxlite.StateStopped && info.State != boxlite.StateFailed {
+		return checkpoint.CaptureResult{}, fmt.Errorf("migration source must be stopped (got %s)", info.State)
 	}
 	bx, err := c.runtime.Get(ctx, info.ID)
 	if err != nil {
-		return checkpoint.CaptureResult{}, err
+		return checkpoint.CaptureResult{}, fmt.Errorf("open migration source %s: %w", info.State, err)
 	}
 	defer bx.Close()
 	source, err := c.inspectMigration(ctx, info, bx, bindings)
 	if err != nil {
-		return checkpoint.CaptureResult{}, err
+		return checkpoint.CaptureResult{}, fmt.Errorf("migration source %s: %w", info.State, err)
 	}
-	path, err := bx.RunnerExport(ctx, dir)
+	path, err := bx.RunnerExport(ctx, dir, ref.MigrationKey())
 	if err != nil {
-		return checkpoint.CaptureResult{}, err
+		return checkpoint.CaptureResult{}, fmt.Errorf("migration source %s: %w", info.State, err)
 	}
 	current, err := c.nativeBoxInfo(ctx, id)
-	if err != nil || current.ID != info.ID || current.State != boxlite.StateStopped {
-		return checkpoint.CaptureResult{}, fmt.Errorf("migration source changed during capture")
+	if err != nil {
+		return checkpoint.CaptureResult{}, fmt.Errorf("recheck migration source %s: %w", info.State, err)
+	}
+	if current.ID != info.ID || current.State != info.State {
+		return checkpoint.CaptureResult{}, fmt.Errorf("migration source changed during capture (got %s)", current.State)
 	}
 	return checkpoint.CaptureResult{ArchivePath: path, SourceNativeID: info.ID, PinnedImage: source.PinnedImage,
 		RequiresImage: source.RequiresImage, RequiresAgents: source.AgentMounts == "required"}, nil
+}
+
+// The source restriction cannot be released until the archive has been
+// retired. Upload checks retirement under the same lock that records it.
+func (c *Client) CheckMigrationSource(ctx context.Context, archive checkpoint.Artifact) error {
+	bx, err := c.publishedBox(ctx, archive.SourceBoxID)
+	if err != nil {
+		return err
+	}
+	defer bx.Close()
+	if bx.ID() != archive.SourceNativeID {
+		return fmt.Errorf("migration source was replaced")
+	}
+	return bx.RunnerCheckMigration(ctx, archive.MigrationKey())
+}
+
+// A failed export may leave a protected source before it writes a receipt.
+// The native operation key prevents a late rollback releasing another export.
+func (c *Client) ReleaseMigrationSource(ctx context.Context, ref checkpoint.Reference) error {
+	lease, err := c.checkpointOperations().Lock(ctx, ref.SourceBoxID)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+	bx, err := c.publishedBox(ctx, ref.SourceBoxID)
+	if boxlite.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer bx.Close()
+	return bx.RunnerReleaseMigration(context.WithoutCancel(ctx), ref.MigrationKey())
 }
 
 func (c *Client) ExportCheckpoint(ctx context.Context, boxId, destDir, kind string) (checkpoint.CaptureResult, error) {

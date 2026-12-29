@@ -1649,9 +1649,31 @@ The eventual drain stop rechecks the native disk ID, pin, mounts and target
 check expiry. Stopped Boxes go directly to export.
 
 When the [API reports an error](../../docs/contributing/architecture/platform/api.md#moving-a-box-in-error),
-the Runner checks native state under the lifecycle guard. A receipt requires
-the same stopped native ID before and after capture. A missing disk blocks
-the move, and a running guest stays up.
+the Runner checks the same native ID before and after capture. Drain
+reports the native state and the blocking condition separately from the
+API diagnosis. A missing disk blocks the move. A live guest stays up.
+
+- Accept `Stopped` or an offline `Failed` Box with no recorded PID or pending
+  memory restore. For `Failed`, require an absent `shim.pid` and an empty
+  jailed cgroup where available.
+- A failed Box needs an initialized root filesystem. Reject an explicit
+  incomplete marker. If the marker is absent, check the recorded start
+  time or resolved image.
+- If all three are absent, match the local image cache to the direct
+  ext4 backing and compare the original overlay byte for byte with a
+  temporary empty overlay of the expected capacity. Keep the source
+  if the evidence differs. Never replace its disk to make it portable.
+
+The runtime refreshes local state before reading the disk. It saves the
+migration and export job IDs in that native Box's state before releasing
+lifecycle admission. This blocks both delayed starts and implicit boots,
+including after a Runner restart. Upload checks the same IDs even when
+reusing an archive.
+
+Rollback releases only the matching source after retiring the export.
+After handoff, the source stays offline until the Runner verifies shutdown
+again and removes that native ID. Retry interrupted cleanup on a Runner
+that enforces this restriction. Public checkpoints keep their state rules.
 
 | Source evidence | Runner action |
 | --- | --- |

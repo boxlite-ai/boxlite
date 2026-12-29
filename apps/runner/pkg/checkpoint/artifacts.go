@@ -40,6 +40,12 @@ type Reference struct {
 	Kind         string `json:"kind,omitempty"`
 }
 
+// MigrationKey ties the persisted native source to one export of this operation.
+// Artifacts validates both canonical UUIDs before any export or retirement.
+func (r Reference) MigrationKey() string {
+	return r.CheckpointID + ":" + r.ExportJobID
+}
+
 func (r Reference) NormalizedKind() string {
 	if r.Kind == "" {
 		return KindDisk

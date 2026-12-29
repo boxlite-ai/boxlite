@@ -98,8 +98,12 @@ func (a *BoxliteAdapter) MigrationSource(ctx context.Context, id string, binding
 	return a.client.MigrationSource(ctx, id, bindings)
 }
 
-func (a *BoxliteAdapter) ExportMigration(ctx context.Context, id, dir string, bindings *checkpoint.MigrationBindings) (checkpoint.CaptureResult, error) {
-	return a.client.ExportMigration(ctx, id, dir, bindings)
+func (a *BoxliteAdapter) ExportMigration(ctx context.Context, ref checkpoint.Reference, dir string, bindings *checkpoint.MigrationBindings) (checkpoint.CaptureResult, error) {
+	return a.client.ExportMigration(ctx, ref, dir, bindings)
+}
+
+func (a *BoxliteAdapter) CheckMigrationSource(ctx context.Context, archive checkpoint.Artifact) error {
+	return a.client.CheckMigrationSource(ctx, archive)
 }
 
 func (a *BoxliteAdapter) CheckMigrationTarget(ctx context.Context, agents bool, pin string, bindings *checkpoint.MigrationBindings) error {
@@ -109,8 +113,13 @@ func (a *BoxliteAdapter) CheckMigrationTarget(ctx context.Context, agents bool, 
 func (a *BoxliteAdapter) CancelMigration(ctx context.Context, req checkpoint.RestoreRequest) error {
 	return a.client.CancelMigration(ctx, req)
 }
-func (a *BoxliteAdapter) DiscardMigrationSource(ctx context.Context, target, nativeID string) error {
-	return a.client.DiscardMigrationSource(ctx, target, nativeID)
+
+func (a *BoxliteAdapter) ReleaseMigrationSource(ctx context.Context, ref checkpoint.Reference) error {
+	return a.client.ReleaseMigrationSource(ctx, ref)
+}
+
+func (a *BoxliteAdapter) DiscardMigrationSource(ctx context.Context, ref checkpoint.Reference, nativeID string) error {
+	return a.client.DiscardMigrationSource(ctx, ref, nativeID)
 }
 
 func (a *BoxliteAdapter) Resize(ctx context.Context, boxId string, opts boxlite.ResizeOptions) (boxlite.BoxResources, error) {

@@ -115,11 +115,30 @@ impl LiteBox {
         Ok(fields)
     }
 
-    /// Export only portable disk state for the Runner that owns this Box.
+    /// Keep the source offline for this Runner transfer, independently of its archive.
     #[cfg(feature = "runner-internal")]
     #[doc(hidden)]
-    pub async fn runner_export(&self, dest: &std::path::Path) -> BoxliteResult<BoxArchive> {
-        self.migration_box()?.export_disk(dest, true).await
+    pub async fn runner_export(&self, dest: &Path, key: &str) -> BoxliteResult<BoxArchive> {
+        self.migration_box()?.export_disk(dest, Some(key)).await
+    }
+
+    /// An empty key checks start admission. A transfer key checks capture ownership.
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub async fn runner_check_migration(&self, key: &str) -> BoxliteResult<()> {
+        self.migration_box()?.check_migration(key).await
+    }
+
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub async fn runner_release_migration(&self, key: &str) -> BoxliteResult<()> {
+        self.migration_box()?.release_migration(key).await
+    }
+
+    #[cfg(feature = "runner-internal")]
+    #[doc(hidden)]
+    pub async fn runner_remove_migration(&self, key: &str) -> BoxliteResult<()> {
+        self.migration_box()?.remove_migration(key).await
     }
 
     /// Check host-only restore provenance against this exact native identity.

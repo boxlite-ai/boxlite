@@ -39,6 +39,8 @@ func checkpointRESTClient(t *testing.T, handler http.HandlerFunc) *Client {
 		t.Fatal(err)
 	}
 	client := &Client{runtime: runtime, homeDir: t.TempDir(), logger: slog.New(slog.NewTextHandler(io.Discard, nil)), boxes: make(map[string]*sdk.Box)}
+	// REST fixtures implement the public lifecycle but cannot hold a local disk.
+	client.testCheckStart = func() error { return nil }
 	t.Cleanup(func() { _ = client.Close() })
 	return client
 }
@@ -302,6 +304,26 @@ func checkpointWireBox(id, name, state, image string) string {
 	return fmt.Sprintf(`{"box_id":%q,"name":%q,"status":%q,"image":%q,"cpus":1,"memory_mib":128,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`, id, name, state, image)
 }
 
+func TestMigrationReportsBlockedNativeState(t *testing.T) {
+	for _, state := range []string{"running", "paused", "configured", "stopping", "unknown"} {
+		t.Run(state, func(t *testing.T) {
+			client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/boxes/source" {
+					t.Errorf("unexpected request for blocked source: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, checkpointWireBox("native", "source", state, "app"))
+			})
+			result, err := client.ExportMigration(t.Context(), checkpoint.Reference{SourceBoxID: "source"}, t.TempDir(), nil)
+			if err == nil || !strings.Contains(err.Error(), state) || result.ArchivePath != "" || result.SourceNativeID != "" {
+				t.Fatalf("expected refusal naming %s, got %+v, %v", state, result, err)
+			}
+		})
+	}
+}
+
 func TestMigrationPrefersTheBuildRecordedForTheDisk(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("d", 64)
 	info := &sdk.BoxInfo{Image: "registry:5000/app:latest", ResolvedImage: &sdk.ResolvedImage{ManifestDigest: digest}}
@@ -350,7 +372,16 @@ func TestMigrationRejectsTagWithoutCachedBuild(t *testing.T) {
 	}
 }
 
-func TestMigrationDiscardWaitsForPhysicalCleanup(t *testing.T) {
+func removeMigrationCandidate(ctx context.Context, client *Client, target, id string) error {
+	lease, err := client.checkpointOperations().Lock(ctx, target)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+	return client.cleanupMigrationDisk(ctx, lease, target, id, nil)
+}
+
+func TestMigrationDiskWaitsForPhysicalCleanup(t *testing.T) {
 	const captured = "old-native"
 	var removed atomic.Bool
 	client := checkpointRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -375,7 +406,7 @@ func TestMigrationDiscardWaitsForPhysicalCleanup(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(disks, "disk.qcow2"), []byte("old disk"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	discard := func() error { return client.DiscardMigrationSource(t.Context(), "target", captured) }
+	discard := func() error { return removeMigrationCandidate(t.Context(), client, "target", captured) }
 	if os.Geteuid() != 0 {
 		if err := os.Chmod(disks, 0500); err != nil {
 			t.Fatal(err)
@@ -399,7 +430,7 @@ func TestMigrationDiscardWaitsForPhysicalCleanup(t *testing.T) {
 	}
 }
 
-func TestMigrationDiscardStopsAtAnUnverifiedDisk(t *testing.T) {
+func TestMigrationCleanupStopsAtAnUnverifiedDisk(t *testing.T) {
 	const id = "captured"
 	for _, failure := range []string{"delete", "unreadable directory", "still registered"} {
 		t.Run(failure, func(t *testing.T) {
@@ -435,7 +466,7 @@ func TestMigrationDiscardStopsAtAnUnverifiedDisk(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			err := client.DiscardMigrationSource(t.Context(), "target", id)
+			err := removeMigrationCandidate(t.Context(), client, "target", id)
 			if err == nil || deletes.Load() != 1 {
 				t.Fatalf("unverified cleanup: deletes=%d err=%v", deletes.Load(), err)
 			}
@@ -472,7 +503,7 @@ func TestMigrationDiscardPreservesLiveDisksAndReplacementMounts(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := client.DiscardMigrationSource(t.Context(), "target", "captured"); (err != nil) != (state == "running") {
+			if err := client.DiscardMigrationSource(t.Context(), checkpoint.Reference{SourceBoxID: "target"}, "captured"); (err != nil) != (state == "running") {
 				t.Fatalf("discard: %v", err)
 			}
 			record, err := client.readBoxVolumeMountRecord("target")
@@ -494,7 +525,7 @@ func TestMigrationDiscardNeverDeletesAReusedName(t *testing.T) {
 		}
 		_, _ = io.WriteString(w, checkpointWireBox("new-native", "old-native", "stopped", "app"))
 	})
-	if err := client.DiscardMigrationSource(t.Context(), "target", "old-native"); err != nil || removed.Load() {
+	if err := client.DiscardMigrationSource(t.Context(), checkpoint.Reference{SourceBoxID: "target"}, "old-native"); err != nil || removed.Load() {
 		t.Fatalf("discard affected another disk with the captured ID as its name: removed=%t err=%v", removed.Load(), err)
 	}
 }
@@ -551,25 +582,25 @@ func TestMigrationCleanupRemovesOnlyTheIdentifiedDisk(t *testing.T) {
 	if err := client.CancelMigration(ctx, req); err != nil || removed.Load() != 1 {
 		t.Fatalf("candidate cleanup: removed=%d, err=%v", removed.Load(), err)
 	}
-	if err := client.DiscardMigrationSource(ctx, target, "absent"); err != nil {
+	if err := client.DiscardMigrationSource(ctx, req.Archive.Reference, "absent"); err != nil {
 		t.Fatalf("repeated discard: %v", err)
 	}
-	if err := client.DiscardMigrationSource(ctx, target, "unavailable"); err == nil {
+	if err := client.DiscardMigrationSource(ctx, req.Archive.Reference, "unavailable"); err == nil {
 		t.Fatal("lookup failure was treated as absence")
 	}
 	req.Sequence = 0
 	if err := client.CancelMigration(ctx, req); err == nil || removed.Load() != 1 {
 		t.Fatalf("invalid cancellation: removed=%d, err=%v", removed.Load(), err)
 	}
-	if err := client.DiscardMigrationSource(ctx, target, target); err != nil || removed.Load() != 2 {
-		t.Fatalf("source cleanup: removed=%d, err=%v", removed.Load(), err)
+	if err := client.DiscardMigrationSource(ctx, req.Archive.Reference, target); err == nil || removed.Load() != 1 {
+		t.Fatalf("discard accepted a source without native protection: removed=%d, err=%v", removed.Load(), err)
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	if err := client.CancelMigration(cancelled, req); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled rollback: %v", err)
 	}
-	if err := client.DiscardMigrationSource(cancelled, target, "candidate"); !errors.Is(err, context.Canceled) {
+	if err := client.DiscardMigrationSource(cancelled, req.Archive.Reference, "candidate"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled discard: %v", err)
 	}
 }

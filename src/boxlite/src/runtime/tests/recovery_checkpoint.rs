@@ -5,6 +5,138 @@ use super::tests::{
 use super::*;
 use crate::litebox::archive::{GUEST_ROOTFS_FILENAME, MEMORY_FILENAME, STATE_FILENAME};
 
+#[cfg(feature = "runner-internal")]
+mod migration_source {
+    use super::*;
+
+    const KEY: &str = "05e0a7ab-e4d9-418b-aac4-6e3fdc094301:2fec95fb-a213-4d35-bbc6-329846811488";
+
+    #[tokio::test]
+    async fn archive_failure_keeps_the_source_offline_without_a_receipt() {
+        let (runtime, home) = create_test_runtime();
+        let bx = runtime.create(BoxOptions::default(), None).await.unwrap();
+        let id = bx.id().clone();
+        drop(bx);
+        let mut state = runtime.box_manager.update_box(&id).unwrap();
+        state.status = BoxStatus::Stopped;
+        runtime.box_manager.save_box(&id, &state).unwrap();
+        let layout = runtime.layout.box_layout(id.as_str(), false).unwrap();
+        crate::disk::Qcow2Helper::create_disk(&layout.disk_path(), true).unwrap();
+        let bx = runtime.get(id.as_str()).await.unwrap().unwrap();
+        let destination = home.path().join("blocker");
+        std::fs::write(&destination, b"not a directory").unwrap();
+        assert!(
+            bx.runner_export(&destination.join("archive"), KEY)
+                .await
+                .is_err()
+        );
+        drop(bx);
+        drop(runtime);
+        let runtime = RuntimeImpl::new_for_test(BoxliteOptions {
+            home_dir: home.path().into(),
+            image_registries: vec![],
+            ..Default::default()
+        })
+        .unwrap();
+        let bx = runtime.get(id.as_str()).await.unwrap().unwrap();
+        bx.runner_check_migration(KEY).await.unwrap();
+        assert!(bx.runner_check_migration("").await.is_err());
+        bx.runner_release_migration(KEY).await.unwrap();
+        bx.runner_check_migration("").await.unwrap();
+        assert!(layout.disk_path().is_file());
+    }
+
+    #[tokio::test]
+    async fn failed_disk_needs_evidence_of_initialization_and_shutdown() {
+        let (runtime, _home) = create_test_runtime();
+        for (case, expected) in [
+            ("initialized", None),
+            ("started", None),
+            ("resolved", None),
+            ("incomplete", Some("initializ")),
+            ("unknown", Some("initializ")),
+            ("recorded pid", Some("PID")),
+            ("pending", Some("memory")),
+            ("unsafe path", Some("disk")),
+            ("missing", Some("disk")),
+            ("shim", Some("shim")),
+        ] {
+            let bx = runtime.create(BoxOptions::default(), None).await.unwrap();
+            let id = bx.id().clone();
+            drop(bx);
+            let layout = runtime.layout.box_layout(id.as_str(), false).unwrap();
+            let mut state = runtime.box_manager.update_box(&id).unwrap();
+            state.status = BoxStatus::Failed;
+            state.rootfs_initialized = Some(true);
+            if case != "missing" {
+                crate::disk::Qcow2Helper::create_disk(&layout.disk_path(), true).unwrap();
+            }
+            match case {
+                "started" | "incomplete" => {
+                    state.started_at = Some(chrono::Utc::now());
+                    state.rootfs_initialized = (case == "incomplete").then_some(false);
+                }
+                "resolved" => {
+                    state.rootfs_initialized = None;
+                    state.resolved_image = Some(crate::images::ResolvedImage {
+                        manifest_digest: format!("sha256:{}", "a".repeat(64)),
+                        total_layer_size: 1,
+                    });
+                }
+                "unknown" => state.rootfs_initialized = None,
+                "recorded pid" => state.pid = Some(999_999),
+                "pending" => state.pending_memory_restore = true,
+                "unsafe path" => {
+                    let other = layout.root().join("other");
+                    std::fs::rename(layout.disk_path(), &other).unwrap();
+                    std::os::unix::fs::symlink(other, layout.disk_path()).unwrap();
+                }
+                "shim" => std::fs::write(layout.pid_file_path(), "incomplete").unwrap(),
+                _ => {}
+            }
+            runtime.box_manager.save_box(&id, &state).unwrap();
+            let bx = runtime.get(id.as_str()).await.unwrap().unwrap();
+            let dest = tempfile::tempdir().unwrap();
+            let result = bx.runner_export(dest.path(), KEY).await;
+            if let Some(reason) = expected {
+                let message = result.unwrap_err().to_string();
+                assert!(
+                    message.contains("failed") && message.contains(reason),
+                    "{case}: {message}"
+                );
+                assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
+            } else {
+                assert!(result.unwrap().path().is_file(), "{case}");
+                runtime.box_manager.save_box(&id, &state).unwrap();
+                bx.runner_check_migration(KEY).await.unwrap();
+                bx.runner_release_migration(KEY).await.unwrap();
+                bx.runner_check_migration("").await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_stopped_handle_cannot_capture_a_different_lifecycle() {
+        let (runtime, _home) = create_test_runtime();
+        let bx = runtime.create(BoxOptions::default(), None).await.unwrap();
+        let id = bx.id().clone();
+        drop(bx);
+        let mut state = runtime.box_manager.update_box(&id).unwrap();
+        state.status = BoxStatus::Stopped;
+        runtime.box_manager.save_box(&id, &state).unwrap();
+        let bx = runtime.get(id.as_str()).await.unwrap().unwrap();
+        let layout = runtime.layout.box_layout(id.as_str(), false).unwrap();
+        crate::disk::Qcow2Helper::create_disk(&layout.disk_path(), true).unwrap();
+        state.status = BoxStatus::Failed;
+        state.rootfs_initialized = Some(true);
+        runtime.box_manager.save_box(&id, &state).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let err = bx.runner_export(dest.path(), KEY).await.unwrap_err();
+        assert!(err.to_string().contains("failed"), "{err}");
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
+    }
+}
+
 fn write_staged_checkpoint_files(checkpoint_dir: &std::path::Path) {
     std::fs::create_dir_all(checkpoint_dir).unwrap();
     std::fs::write(checkpoint_dir.join(STATE_FILENAME), b"state-bytes").unwrap();

@@ -2690,6 +2690,10 @@ impl RuntimeImpl {
         // - Only Running boxes must have a directory
         let mut boxes_to_remove = Vec::new();
         for (config, state) in &persisted {
+            // A transfer owns its source until rollback or confirmed handoff.
+            if state.migration_source.is_some() {
+                continue;
+            }
             let shim_state =
                 PidFileReader::at(config.box_home.join("shim.pid")).inspect_for_pid(state.pid);
             if !matches!(shim_state, crate::util::PausedShimState::Exited) {
@@ -2782,11 +2786,13 @@ impl RuntimeImpl {
                     let name_str = name.to_string_lossy();
                     let box_state = persisted_by_id.get(name_str.as_ref()).copied();
                     if box_state.is_some_and(|state| {
-                        state.pending_memory_restore || state.status == BoxStatus::Paused
+                        state.migration_source.is_some()
+                            || state.pending_memory_restore
+                            || state.status == BoxStatus::Paused
                     }) {
                         tracing::warn!(
                             path = %path.display(),
-                            "Skipping pending snapshot recovery for box with pending/paused checkpoint state"
+                            "Skipping pending snapshot recovery for a protected disk"
                         );
                         continue;
                     }
@@ -2842,6 +2848,10 @@ impl RuntimeImpl {
 
         let mut watchers = Vec::new();
         for (config, state) in persisted {
+            // Preserve shutdown evidence, including an unreadable shim record.
+            if state.migration_source.is_some() {
+                continue;
+            }
             if let Some(watcher) = self.recover_single_box(config, state)? {
                 watchers.push(watcher);
             }

@@ -1750,6 +1750,7 @@ impl BoxImpl {
         start_container: bool,
         op_lock: OwnedLockGuard,
     ) -> BoxliteResult<(&LiveState, bool, Option<OwnedLockGuard>)> {
+        self.ensure_start_allowed()?;
         if self.live.initialized() && self.state.read().status != BoxStatus::Running {
             return Err(BoxliteError::Stopped(format!(
                 "Box {} is no longer running and this handle is spent — it still holds the \

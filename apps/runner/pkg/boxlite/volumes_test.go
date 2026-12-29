@@ -87,7 +87,7 @@ func mountEnv(cmd *exec.Cmd) []string {
 
 func testClient(t *testing.T) *Client {
 	t.Helper()
-	return &Client{logger: slog.New(slog.NewTextHandler(os.Stderr, nil))}
+	return &Client{logger: slog.New(slog.NewTextHandler(os.Stderr, nil)), testCheckStart: func() error { return nil }}
 }
 
 // The production shape: no AWS_* is injected on a runner host, so mount-s3

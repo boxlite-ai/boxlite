@@ -97,25 +97,35 @@ pub unsafe extern "C" fn boxlite_box_export_with_options(
     user_data: *mut c_void,
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
-    unsafe { export_box(handle, dest, options, false, cb, user_data, out_error) }
+    unsafe { export_box(handle, dest, options, None, cb, user_data, out_error) }
 }
 
 /// # Safety
 /// The handle, path and callback follow the same rules as boxlite_box_export.
+/// The transfer key must be a readable NUL-terminated string during submission.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn boxlite_internal_runner_export(
+pub unsafe extern "C" fn boxlite_internal_runner_capture(
     handle: *mut CBoxHandle,
     dest: *const c_char,
+    key: *const c_char,
     cb: CBoxExportCb,
     user_data: *mut c_void,
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
+    let key = match unsafe { parse_required_string(key, "migration key") } {
+        Ok(key) => key,
+        Err(error) => {
+            let code = error_to_code(&error);
+            unsafe { write_error(out_error, error) };
+            return code;
+        }
+    };
     unsafe {
         export_box(
             handle,
             dest,
             std::ptr::null(),
-            true,
+            Some(key),
             cb,
             user_data,
             out_error,
@@ -158,7 +168,7 @@ unsafe fn export_box(
     handle: *mut BoxHandle,
     dest: *const c_char,
     options: *const CExportOptions,
-    migration: bool,
+    migration: Option<String>,
     cb: CBoxExportCb,
     user_data: *mut c_void,
     out_error: *mut FFIError,
@@ -185,8 +195,8 @@ unsafe fn export_box(
         let user_data = user_data as usize;
 
         handle_ref.tokio_rt.spawn(async move {
-            let result = if migration {
-                lite.runner_export(&dest).await
+            let result = if let Some(key) = migration {
+                lite.runner_export(&dest, &key).await
             } else {
                 lite.export(ExportOptions { include_memory }, &dest).await
             }

@@ -1917,10 +1917,12 @@ that X should start. Neither the error nor `recoverable` proves X stopped.
    and earlier migrations to settle. Only admitted tenant Boxes requesting
    `started` or `stopped` can enter capture. Deletion and warm pool cleanup
    follow their own paths.
-2. A verifies the same stopped native ID before and after export.
+2. A checks the same native ID before and after export. It accepts a
+   stopped Box or a [verified offline failure](../../../../apps/runner/README.md#same-box-migration).
    A live guest stays up. If A is unreachable or the disk is missing
    or unreadable, repair the source without substituting a blank disk.
 3. A failed capture keeps X on A and the reason visible after cleanup.
+   The source stays offline until rollback retires the matching export.
    A fresh attempt can run five minutes after failure. An unsupported mount
    still needs correction.
 4. The API checks X's owner, database timestamp, idle state and export

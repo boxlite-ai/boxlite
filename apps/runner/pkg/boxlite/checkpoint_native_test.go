@@ -880,6 +880,11 @@ func (r interruptedKeylessRecovery) Import(ctx context.Context, archive *checkpo
 	return "", fmt.Errorf("lost keyless import result")
 }
 
+func migrationRef(id string) checkpoint.Reference {
+	op := uuid.NewString()
+	return checkpoint.Reference{CheckpointID: op, ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://test-bucket/migrations/" + op + "/archive.boxlite"}
+}
+
 func TestMigrationNativeReclaimRequiresConfirmedAbsence(t *testing.T) {
 	ctx := t.Context()
 	c := migrationRunner(t)
@@ -895,13 +900,13 @@ func TestMigrationNativeReclaimRequiresConfirmedAbsence(t *testing.T) {
 	if err := c.reclaimMigrationDirectory(ctx, id); err == nil || !strings.Contains(err.Error(), "still exists") {
 		t.Fatalf("reclaimed a registered native disk: %v", err)
 	}
-	if err := c.DiscardMigrationSource(ctx, target, "../"+id); err == nil {
+	if err := c.DiscardMigrationSource(ctx, migrationRef(target), "../"+id); err == nil {
 		t.Error("discard accepted a non-local native ID")
 	}
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.DiscardMigrationSource(ctx, target, id); err == nil {
+	if err := c.DiscardMigrationSource(ctx, migrationRef(target), id); err == nil {
 		t.Error("discard succeeded while the runtime was unavailable")
 	}
 	if err := c.reclaimMigrationDirectory(ctx, id); err == nil {
@@ -928,7 +933,7 @@ func TestMigrationDiscardWithKeylessRecovery(t *testing.T) {
 	capture := func() checkpoint.Artifact {
 		ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: target, ArcPath: "gs://test-bucket/migrations/" + uuid.NewString() + "/archive.boxlite"}
 		archive, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
-			return a.ExportMigration(ctx, target, dir, nil)
+			return a.ExportMigration(ctx, ref, dir, nil)
 		})
 		if err != nil || archive.SourceNativeID != native {
 			t.Fatalf("expected original disk: %+v %v", archive, err)
@@ -953,13 +958,16 @@ func TestMigrationDiscardWithKeylessRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := a.ReleaseMigrationSource(ctx, request.Archive.Reference); err != nil {
+		t.Fatal(err)
+	}
 	migration := capture()
 	for range 2 {
 		id, err := artifacts.RetireMigration(ctx, migration.Reference, store, true)
 		if err != nil || id != native {
 			t.Fatalf("discard identity: %q %v", id, err)
 		}
-		if err := a.DiscardMigrationSource(ctx, target, id); err != nil {
+		if err := a.DiscardMigrationSource(ctx, migration.Reference, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -993,7 +1001,7 @@ func TestMigrationNativeDiskAcrossIndependentRunners(t *testing.T) {
 	artifacts := checkpoint.Artifacts{Root: filepath.Join(a.homeDir, "work", "checkpoints")}
 	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: publicID, ArcPath: "gs://test-bucket/migrations/" + uuid.NewString() + "/archive.boxlite"}
 	archive, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
-		return a.ExportMigration(ctx, publicID, dir, nil)
+		return a.ExportMigration(ctx, ref, dir, nil)
 	})
 	if err != nil || archive.SourceNativeID != native {
 		t.Fatalf("capture: %+v %v", archive, err)
@@ -1050,7 +1058,7 @@ func TestMigrationNativeDiskAcrossIndependentRunners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.DiscardMigrationSource(ctx, publicID, sourceID); err != nil {
+	if err := a.DiscardMigrationSource(ctx, ref, sourceID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.runtime.GetInfo(ctx, native); !sdk.IsNotFound(err) {
@@ -1162,7 +1170,11 @@ func migrationRunner(t *testing.T) *Client {
 	if volumeMountBasePathOverride == "" {
 		useVolumeMountBasePath(t, t.TempDir())
 	}
-	home := t.TempDir()
+	return openMigrationRunner(t, t.TempDir())
+}
+
+func openMigrationRunner(t *testing.T, home string) *Client {
+	t.Helper()
 	opts := []sdk.RuntimeOption{sdk.WithHomeDir(home)}
 	if host := os.Getenv("BOXLITE_TEST_REGISTRY"); host != "" {
 		opts = append(opts, sdk.WithImageRegistry(sdk.ImageRegistry{Host: host, Transport: sdk.RegistryTransportHTTP, Search: true}))
@@ -1398,7 +1410,11 @@ func TestMigrationAgentBinding(t *testing.T) {
 				if scenario == "rollback" {
 					err = c.CancelMigration(ctx, req)
 				} else {
-					err = c.DiscardMigrationSource(ctx, id, result.NativeID)
+					ref := migrationRef(id)
+					if _, err := c.ExportMigration(ctx, ref, t.TempDir(), nil); err != nil {
+						t.Fatal(err)
+					}
+					err = c.DiscardMigrationSource(ctx, ref, result.NativeID)
 				}
 				if err != nil {
 					t.Fatal(err)
@@ -1482,7 +1498,7 @@ func TestDrainPreflightSourceMounts(t *testing.T) {
 	if err := bx.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.ExportMigration(ctx, id, t.TempDir(), nil); err == nil || !strings.Contains(err.Error(), "mount") {
+	if _, err := c.ExportMigration(ctx, migrationRef(id), t.TempDir(), nil); err == nil || !strings.Contains(err.Error(), "mount") {
 		t.Fatalf("unsupported stopped source allowed to export: %v", err)
 	}
 }
@@ -1573,6 +1589,75 @@ func TestCheckpointNativePlatformEnvironment(t *testing.T) {
 // the image defaults to start it. Neither destination trusts the source's
 // HTTP registry and each opens an empty image store.
 func TestMigrationOfflineRestart(t *testing.T) {
+	testMigrationOfflineRestart(t, false)
+}
+
+func TestMigrationFailedSource(t *testing.T) {
+	testMigrationOfflineRestart(t, true)
+}
+
+func TestMigrationSourceRestartProtection(t *testing.T) {
+	if os.Getenv("BOXLITE_TEST_MIGRATION_VM") != "1" || os.Getenv("BOXLITE_TEST_REGISTRY") == "" {
+		t.Skip("requires the migration VM and local registry")
+	}
+	ctx, id := t.Context(), uuid.NewString()
+	a := migrationRunner(t)
+	bx, err := a.runtime.Create(ctx, migrationGuestImage(), sdk.WithName(id), sdk.WithAutoRemove(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = bx.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = bx.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	bx.Close()
+	ref := migrationRef(id)
+	if _, err := a.ExportMigration(ctx, ref, t.TempDir(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a = openMigrationRunner(t, a.homeDir)
+	bx, err = a.runtime.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bx.Close()
+	if _, err := bx.Exec(ctx, "touch", "/after-export"); err == nil || !strings.Contains(err.Error(), "migration") {
+		t.Errorf("implicit boot was not blocked by the migration: %v", err)
+	}
+	if err := bx.Start(ctx); err == nil || !strings.Contains(err.Error(), "migration") {
+		t.Errorf("delayed start was not blocked by the migration: %v", err)
+	}
+	stale := ref
+	stale.ExportJobID = uuid.NewString()
+	if err := a.ReleaseMigrationSource(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := bx.RunnerCheckMigration(ctx, ref.MigrationKey()); err != nil {
+		t.Fatalf("stale rollback cleared current restriction: %v", err)
+	}
+	for range 2 {
+		if err := a.ReleaseMigrationSource(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := bx.Start(ctx); err != nil {
+		t.Fatalf("matching rollback did not restore start: %v", err)
+	}
+	if result, err := bx.Exec(ctx, "test", "!", "-e", "/after-export"); err != nil || result.ExitCode != 0 {
+		t.Fatalf("source changed while held offline: %+v, %v", result, err)
+	}
+	if err := bx.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testMigrationOfflineRestart(t *testing.T, failed bool) {
+	t.Helper()
 	if os.Getenv("BOXLITE_TEST_MIGRATION_VM") != "1" || os.Getenv("BOXLITE_TEST_REGISTRY") == "" {
 		t.Skip("requires the migration VM and local registry")
 	}
@@ -1593,8 +1678,46 @@ func TestMigrationOfflineRestart(t *testing.T) {
 	if err != nil || before.ExitCode != 0 || !strings.HasSuffix(before.Stdout, "|kept") {
 		t.Fatalf("source: %+v, %v", before, err)
 	}
+	if failed {
+		result, err := a.ExportMigration(ctx, migrationRef(id), t.TempDir(), nil)
+		if err == nil || !strings.Contains(err.Error(), "running") || result.ArchivePath != "" {
+			t.Errorf("expected refusal identifying a live source, got %+v, %v", result, err)
+		}
+	}
 	if err := bx.Stop(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if failed {
+		native := bx.ID()
+		bx.Close()
+		if err := a.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Exercise the runtime's crash recovery with an actual guest disk.
+		home := filepath.Join(a.homeDir, "boxes", native)
+		exit := []byte(`{"type":"signal","exit_code":134,"signal":"SIGABRT"}`)
+		if err := os.WriteFile(filepath.Join(home, "exit"), exit, 0600); err != nil {
+			t.Fatal(err)
+		}
+		a = openMigrationRunner(t, a.homeDir)
+		info, err := a.nativeBoxInfo(ctx, id)
+		if err != nil || info.ID != native || info.State != sdk.StateFailed || info.PID != 0 {
+			t.Fatalf("expected failed source with no PID: %+v, %v", info, err)
+		}
+		if _, err := a.ExportCheckpoint(ctx, id, t.TempDir(), checkpoint.KindDisk); err == nil {
+			t.Fatal("public checkpoint accepted a failed source")
+		}
+		pid := filepath.Join(home, "shim.pid")
+		if err := os.WriteFile(pid, []byte("incomplete"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		result, err := a.ExportMigration(ctx, migrationRef(id), t.TempDir(), nil)
+		if err == nil || !strings.Contains(err.Error(), "failed") || !strings.Contains(err.Error(), "shim") || result.ArchivePath != "" {
+			t.Errorf("expected unverified shim on failed source, got %+v, %v", result, err)
+		}
+		if err := os.Remove(pid); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	t.Setenv("BOXLITE_TEST_REGISTRY", "")
@@ -1602,7 +1725,7 @@ func TestMigrationOfflineRestart(t *testing.T) {
 		ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://test-bucket/migrations/" + uuid.NewString() + "/archive.boxlite"}
 		artifacts := checkpoint.Artifacts{Root: t.TempDir()}
 		record, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
-			return a.ExportMigration(ctx, id, dir, nil)
+			return a.ExportMigration(ctx, ref, dir, nil)
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1619,6 +1742,41 @@ func TestMigrationOfflineRestart(t *testing.T) {
 		result, err := b.RestoreCheckpoint(ctx, req, uuid.NewString(), checkpoint.Artifacts{Root: t.TempDir()}, store)
 		if err != nil {
 			t.Fatalf("offline migration %d failed: %v", hop, err)
+		}
+		if failed && hop == 0 {
+			info, err := b.nativeBoxInfo(ctx, id)
+			if err != nil || info.ID != result.NativeID || info.State != sdk.StateStopped || info.PID != 0 {
+				t.Fatalf("expected inactive import: %+v, %v", info, err)
+			}
+			pid := filepath.Join(a.homeDir, "boxes", record.SourceNativeID, "shim.pid")
+			if err := os.WriteFile(pid, []byte("incomplete"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.Close(); err != nil {
+				t.Fatal(err)
+			}
+			a = openMigrationRunner(t, a.homeDir)
+			if err := a.DiscardMigrationSource(ctx, ref, record.SourceNativeID); err == nil || !strings.Contains(err.Error(), "shim") {
+				t.Fatalf("discard ignored an uncertain shutdown: %v", err)
+			}
+			if err := os.Remove(pid); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				native, err := artifacts.RetireMigration(ctx, ref, store, true)
+				if err != nil || native != record.SourceNativeID {
+					t.Fatalf("source identity: %q, %v", native, err)
+				}
+				if err := a.DiscardMigrationSource(ctx, ref, native); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := a.runtime.GetInfo(ctx, record.SourceNativeID); !sdk.IsNotFound(err) || store.data != nil {
+				t.Fatalf("source or archive survived cleanup: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(a.homeDir, "boxes", record.SourceNativeID)); !os.IsNotExist(err) {
+				t.Fatalf("source directory survived cleanup: %v", err)
+			}
 		}
 		dest, err := b.runtime.Get(ctx, result.NativeID)
 		if err != nil {
@@ -1691,7 +1849,7 @@ func TestMigrationPinnedIndex(t *testing.T) {
 			t.Fatal(err)
 		}
 		source.Close()
-		capture, err := tc.runner.ExportMigration(ctx, id, t.TempDir(), nil)
+		capture, err := tc.runner.ExportMigration(ctx, migrationRef(id), t.TempDir(), nil)
 		if err != nil || capture.PinnedImage != pin || capture.RequiresImage {
 			t.Errorf("source dropped the verified defaults for %s: pin=%q requiresImage=%v err=%v", tc.ref, capture.PinnedImage, capture.RequiresImage, err)
 		}
@@ -1747,7 +1905,7 @@ func TestMigrationRequiresOriginalDisk(t *testing.T) {
 	id := uuid.NewString()
 	assertBlocked := func() {
 		t.Helper()
-		result, err := source.ExportMigration(ctx, id, t.TempDir(), nil)
+		result, err := source.ExportMigration(ctx, migrationRef(id), t.TempDir(), nil)
 		if err == nil || result.ArchivePath != "" || result.SourceNativeID != "" {
 			t.Fatalf("missing source produced a capture: %+v, %v", result, err)
 		}
@@ -1771,7 +1929,7 @@ func TestMigrationRequiresOriginalDisk(t *testing.T) {
 	if err := os.Rename(disk+".offline", disk); err != nil {
 		t.Fatal(err)
 	}
-	result, err := source.ExportMigration(ctx, id, t.TempDir(), nil)
+	result, err := source.ExportMigration(ctx, migrationRef(id), t.TempDir(), nil)
 	if err != nil || result.SourceNativeID != native || result.ArchivePath == "" {
 		t.Fatalf("could not retry with the original disk: %+v, %v", result, err)
 	}
@@ -1803,7 +1961,7 @@ func TestMigrationNativeDiskExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer bx.Close()
-	exported, err := bx.RunnerExport(ctx, t.TempDir())
+	exported, err := bx.RunnerExport(ctx, t.TempDir(), migrationRef(bx.ID()).MigrationKey())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1840,7 +1998,7 @@ func TestMigrationProtectsNativeSecret(t *testing.T) {
 	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://fixture/migrations/" + uuid.NewString() + "/archive.boxlite"}
 	artifacts := checkpoint.Artifacts{Root: filepath.Join(a.homeDir, "work", "checkpoints")}
 	archive, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
-		capture, err := a.ExportMigration(ctx, id, dir, bindings)
+		capture, err := a.ExportMigration(ctx, ref, dir, bindings)
 		if err == nil && bytes.Contains(migrationManifest(t, capture.ArchivePath), []byte(secret.Value)) {
 			t.Fatal("native secret reached the migration archive")
 		}
@@ -2226,7 +2384,7 @@ func drainVolumeRoundTrip(t *testing.T, backend string) {
 	}
 	assertMigrationBindingChecks(t, a, fields, bindings)
 	record, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
-		capture, err := a.ExportMigration(ctx, id, dir, bindings)
+		capture, err := a.ExportMigration(ctx, ref, dir, bindings)
 		if err == nil && bytes.Contains(migrationManifest(t, capture.ArchivePath), []byte(base)) {
 			t.Error("source mount root leaked into the archive")
 		}
@@ -2377,7 +2535,7 @@ func drainGuestFileRoundTrip(t *testing.T, layout string) {
 	if mounts != "required" {
 		t.Errorf("missing agent requirement: %q %v", mounts, err)
 	}
-	if result, err := a.ExportMigration(ctx, id, t.TempDir(), nil); err == nil || result.ArchivePath != "" {
+	if result, err := a.ExportMigration(ctx, migrationRef(id), t.TempDir(), nil); err == nil || result.ArchivePath != "" {
 		t.Fatalf("exported a running source: %+v, %v", result, err)
 	}
 	if info, err := bx.Info(ctx); err != nil || info.State != sdk.StateRunning {
@@ -2393,7 +2551,7 @@ func drainGuestFileRoundTrip(t *testing.T, layout string) {
 	ref := checkpoint.Reference{CheckpointID: uuid.NewString(), ExportJobID: uuid.NewString(), SourceBoxID: id, ArcPath: "gs://local-fixture/migrations/" + uuid.NewString() + "/archive.boxlite"}
 	artifacts := checkpoint.Artifacts{Root: filepath.Join(a.homeDir, "work", "checkpoints")}
 	rec, err := artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
-		return a.ExportMigration(ctx, id, dir, nil)
+		return a.ExportMigration(ctx, ref, dir, nil)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2417,7 +2575,7 @@ func drainGuestFileRoundTrip(t *testing.T, layout string) {
 		t.Fatal(err)
 	}
 	defer imported.Close()
-	if _, err := legacy.ExportMigration(ctx, id, t.TempDir(), nil); !errors.Is(err, checkpoint.ErrImageDigest) {
+	if _, err := legacy.ExportMigration(ctx, migrationRef(id), t.TempDir(), nil); !errors.Is(err, checkpoint.ErrImageDigest) {
 		t.Fatalf("tag-only disk without local restart configuration: %v", err)
 	}
 	if err := imported.Start(ctx); err != nil {
@@ -2443,7 +2601,7 @@ func drainGuestFileRoundTrip(t *testing.T, layout string) {
 	}
 	artifacts = checkpoint.Artifacts{Root: filepath.Join(legacy.homeDir, "work", "checkpoints")}
 	rec, err = artifacts.Export(ctx, ref, func(ctx context.Context, dir string) (checkpoint.CaptureResult, error) {
-		return legacy.ExportMigration(ctx, id, dir, nil)
+		return legacy.ExportMigration(ctx, ref, dir, nil)
 	})
 	if err != nil || rec.SourceNativeID != imported.ID() || rec.PinnedImage != verified {
 		t.Fatalf("stopped source lost its cached restart image: %+v %v", rec, err)
@@ -2486,7 +2644,7 @@ func drainGuestFileRoundTrip(t *testing.T, layout string) {
 	if err := dest.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if again, err := b.ExportMigration(ctx, id, t.TempDir(), nil); err != nil || again.PinnedImage != rec.PinnedImage {
+	if again, err := b.ExportMigration(ctx, migrationRef(id), t.TempDir(), nil); err != nil || again.PinnedImage != rec.PinnedImage {
 		t.Fatalf("second migration lost the image pin: %+v %v", again, err)
 	}
 }
