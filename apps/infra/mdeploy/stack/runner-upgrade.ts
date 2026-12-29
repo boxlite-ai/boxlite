@@ -718,7 +718,9 @@ export const unitEnvironmentBlock = ({
   const expected = [
     `'BOXLITE_API_URL=${runnerApiUrl(apiUrl)}'`,
     ...(otlpUrl ? [`'OTEL_EXPORTER_OTLP_ENDPOINT=${otlpUrl}'`] : []),
-    ...(boxMetricsEnabled && otlpUrl ? [`'BOX_METRICS_ENDPOINT=${otlpUrl}'`] : []),
+    ...(boxMetricsEnabled && otlpUrl
+      ? [`'BOX_METRICS_ENDPOINT=${otlpUrl}'`, `'BOXLITE_RUNTIME_LOGS_COLLECTOR_URL=${otlpUrl}'`]
+      : []),
     ...(secretServerUrl && !enrollment ? [`'SECRET_SERVER_URL=${secretServerUrl}'`] : []),
     ...(volumeBackend ? [`'VOLUME_STORAGE_BACKEND=${volumeBackend}'`] : []),
     ...(registryProxyHost ? [`'REGISTRY_PROXY_HOST=${registryProxyHost}'`] : []),
@@ -726,7 +728,9 @@ export const unitEnvironmentBlock = ({
     ...(dataDiskIdentity ? [`'GCP_PROJECT_ID=${dataDiskIdentity.project}'`, `'GCP_ZONE=${dataDiskIdentity.zone}'`] : []),
   ].join(' ')
   const absent =
-    boxMetricsEnabled === false || (boxMetricsEnabled && !otlpUrl) ? ["'BOX_METRICS_ENDPOINT'"] : []
+    boxMetricsEnabled === false || (boxMetricsEnabled && !otlpUrl)
+      ? ["'BOX_METRICS_ENDPOINT'", "'BOXLITE_RUNTIME_LOGS_COLLECTOR_URL'"]
+      : []
   /*
    * Prefixed names, because this block is concatenated after the binary half,
    * whose own `EXPECTED` holds the manifest digest — two meanings under one

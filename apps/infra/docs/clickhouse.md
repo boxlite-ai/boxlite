@@ -161,12 +161,16 @@ Box runtime logs (`main` and non-TTY `exec` / SSH command output) are stored in
   `ORDER BY (organization_id, box_id, timestamp)`, `TTL toDateTime(timestamp) + INTERVAL 3 DAY DELETE`,
   `ttl_only_drop_parts = 1`).
 - **Collector processor**: `apps/otel-collector/config.yaml` attaches the `boxlogs`
-  processor to the standard OTLP/HTTP (`4318`) `logs` pipeline. Requests without
-  `X-BoxLite-Logs: v1` pass straight through to `boxlite_exporter`. Runner runtime-log
-  batches are verified in bulk via `POST /api/runners/me/box-log-owners` (forwarding
-  the Runner bearer token), filtered to owned boxes in allowlisted organizations,
-  written synchronously via `async_insert=1&wait_for_async_insert=1` to `otel.box_log`,
-  and terminated before customer telemetry fan-out.
+  processor to the standard OTLP/HTTP (`4318`) `logs` pipeline. ClickHouse-enabled
+  stacks explicitly set `BOXLITE_RUNTIME_LOGS_COLLECTOR_URL` on the Runner to the
+  trusted internal Collector base URL (never falling back to
+  `OTEL_EXPORTER_OTLP_ENDPOINT`, because the Runner sends its bearer credential).
+  Requests without `X-BoxLite-Logs: v1` pass straight through to `boxlite_exporter`.
+  Runner runtime-log batches (capped at 128 distinct boxes, 256 records, and 256 KiB)
+  are verified in bulk via `POST /api/runners/me/box-log-owners` (forwarding the
+  Runner bearer token), filtered to owned boxes in allowlisted organizations, written
+  synchronously via `async_insert=1&wait_for_async_insert=1` to `otel.box_log`, and
+  terminated before customer telemetry fan-out.
 - **Organization allowlist**: `organization.runtime_logs_enabled` defaults to `false`
   and is managed exclusively by platform admins via
   `GET/PUT /api/admin/organizations/{organizationId}/runtime-logs`. Enabled organizations

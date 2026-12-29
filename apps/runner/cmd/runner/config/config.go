@@ -28,7 +28,7 @@ type Config struct {
 	BoxMetricsEndpoint                 string        `envconfig:"BOX_METRICS_ENDPOINT" validate:"omitempty,http_url"`
 	OtelEndpoint                       string        `envconfig:"OTEL_EXPORTER_OTLP_ENDPOINT"`
 	OtelHeaders                        string        `envconfig:"OTEL_EXPORTER_OTLP_HEADERS"`
-	RuntimeLogsCollectorUrl            string        `envconfig:"BOXLITE_RUNTIME_LOGS_COLLECTOR_URL"`
+	RuntimeLogsCollectorUrl            string        `envconfig:"BOXLITE_RUNTIME_LOGS_COLLECTOR_URL" validate:"omitempty,http_url"`
 	RuntimeLogsBytesPerSec             float64       `envconfig:"BOXLITE_RUNTIME_LOGS_BYTES_PER_SEC" default:"131072"`
 	RuntimeLogsBytesBurst              float64       `envconfig:"BOXLITE_RUNTIME_LOGS_BYTES_BURST" default:"524288"`
 	RuntimeLogsMaxLineBytes            int           `envconfig:"BOXLITE_RUNTIME_LOGS_MAX_LINE_BYTES" default:"32768"`

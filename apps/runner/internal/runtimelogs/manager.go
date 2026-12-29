@@ -20,6 +20,7 @@ const (
 	defaultFlushInterval   = 200 * time.Millisecond
 	defaultMaxBatchRecords = 256
 	defaultMaxBatchBytes   = 256 * 1024
+	defaultMaxBatchBoxes   = 128 // matches Collector and API box-log-owners cap
 	defaultHTTPTimeout     = 15 * time.Second
 	maxSendAttempts        = 3
 )
@@ -310,10 +311,18 @@ func (m *Manager) takeBatch() []Record {
 	}
 	n := 0
 	bytesTaken := 0
+	seenBoxes := make(map[string]struct{}, min(len(m.queue), defaultMaxBatchBoxes))
 	for n < len(m.queue) && n < defaultMaxBatchRecords {
-		cost := m.queue[n].approxBytes()
+		rec := m.queue[n]
+		cost := rec.approxBytes()
 		if n > 0 && bytesTaken+cost > defaultMaxBatchBytes {
 			break
+		}
+		if _, ok := seenBoxes[rec.BoxID]; !ok {
+			if len(seenBoxes) >= defaultMaxBatchBoxes {
+				break
+			}
+			seenBoxes[rec.BoxID] = struct{}{}
 		}
 		bytesTaken += cost
 		n++

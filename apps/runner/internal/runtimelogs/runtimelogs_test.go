@@ -6,6 +6,7 @@ package runtimelogs
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -165,5 +166,50 @@ func TestManagerShutdownDrainsAfterParentContextCanceled(t *testing.T) {
 	}
 	if mgr.QueuedBytes() != 0 {
 		t.Fatalf("expected queue drained, got %d bytes", mgr.QueuedBytes())
+	}
+}
+
+func TestManagerTakeBatchCapsDistinctBoxesAt128(t *testing.T) {
+	var mu sync.Mutex
+	var batchBoxCounts []int
+
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			dec, err := zstd.NewReader(r.Body)
+			if err != nil {
+				return &http.Response{StatusCode: http.StatusBadRequest, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+			}
+			raw, _ := io.ReadAll(dec)
+			dec.Close()
+
+			var req otlpExportLogsRequest
+			if err := json.Unmarshal(raw, &req); err != nil {
+				return &http.Response{StatusCode: http.StatusBadRequest, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+			}
+			if len(req.ResourceLogs) > 128 {
+				return &http.Response{StatusCode: http.StatusBadRequest, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+			}
+			mu.Lock()
+			batchBoxCounts = append(batchBoxCounts, len(req.ResourceLogs))
+			mu.Unlock()
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}, nil
+		}),
+	}
+
+	mgr := NewManager(context.Background(), ManagerConfig{
+		CollectorEndpoint: "http://collector.test:4318",
+		FlushInterval:     time.Hour,
+		HTTPClient:        httpClient,
+	})
+	for i := 0; i < 150; i++ {
+		mgr.Enqueue(fmt.Sprintf("box-%03d", i), []Entry{{TimestampMS: int64(1000 + i), Source: "main", Stream: "stdout", Body: "hi"}})
+	}
+
+	mgr.Shutdown(5 * time.Second)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batchBoxCounts) != 2 || batchBoxCounts[0] != 128 || batchBoxCounts[1] != 22 {
+		t.Fatalf("expected batches of [128 22] distinct boxes, got %v", batchBoxCounts)
 	}
 }

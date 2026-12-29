@@ -652,6 +652,7 @@ test('each consumer is told the endpoint under the name it actually reads', () =
   deployStack({ providers, config, inputs: inputs() })
 
   assert.equal(read(seen.runners.request.environment.BOX_METRICS_ENDPOINT), 'http://collector:4318')
+  assert.equal(read(seen.runners.request.environment.BOXLITE_RUNTIME_LOGS_COLLECTOR_URL), 'http://collector:4318')
   assert.equal(read(seen.collector.request.environment.BOXLITE_API_URL), 'https://api.dev.boxlite.ai/api')
   assert.equal(read(seen.collector.request.environment.CLICKHOUSE_ENDPOINT), 'http://10.0.0.9:8123')
   assert.equal(seen.collector.request.environment.CLICKHOUSE_URL, undefined, 'the collector reads no such name')

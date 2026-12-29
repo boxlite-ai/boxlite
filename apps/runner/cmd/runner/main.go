@@ -108,14 +108,10 @@ func run() int {
 		defer telemetry.ShutdownTracer(logger, tp)
 	}
 
-	runtimeLogsEndpoint := cfg.RuntimeLogsCollectorUrl
-	if runtimeLogsEndpoint == "" {
-		runtimeLogsEndpoint = cfg.OtelEndpoint
-	}
 	var runtimeLogsManager *runtimelogs.Manager
-	if runtimeLogsEndpoint != "" {
+	if cfg.RuntimeLogsCollectorUrl != "" {
 		runtimeLogsManager = runtimelogs.NewManager(ctx, runtimelogs.ManagerConfig{
-			CollectorEndpoint: runtimeLogsEndpoint,
+			CollectorEndpoint: cfg.RuntimeLogsCollectorUrl,
 			RunnerToken:       cfg.ApiToken,
 			MaxQueueBytes:     cfg.RuntimeLogsQueueMaxBytes,
 			RateLimit: runtimelogs.RateLimitConfig{
