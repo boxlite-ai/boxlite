@@ -27,6 +27,9 @@ enum MountOp {
     Remove(String),
     List,
     Export,
+    CheckMigration(String),
+    ReleaseMigration(String),
+    RemoveMigration(String),
     Get(String),
     Resize(boxlite::ResizeOptions),
 }
@@ -88,6 +91,17 @@ unsafe fn schedule(
             MountOp::Remove(target) => mount.remove(target).await.and_then(json),
             MountOp::List => mount.list().await.and_then(json),
             MountOp::Export => handle_box.runner_migration_source().await.and_then(json),
+            MountOp::CheckMigration(key) => {
+                handle_box.runner_check_migration(&key).await.and_then(json)
+            }
+            MountOp::ReleaseMigration(key) => handle_box
+                .runner_release_migration(&key)
+                .await
+                .and_then(json),
+            MountOp::RemoveMigration(key) => handle_box
+                .runner_remove_migration(&key)
+                .await
+                .and_then(json),
             MountOp::Get(target) => mount.get(target).await.and_then(json),
             MountOp::Resize(options) => handle_box.resize(options).await.and_then(|res| {
                 #[derive(serde::Serialize)]
@@ -296,6 +310,33 @@ pub unsafe extern "C" fn boxlite_internal_runner_migration_source(
     out_error: *mut CBoxliteError,
 ) -> BoxliteErrorCode {
     unsafe { schedule(handle, Ok(MountOp::Export), cb, user_data, out_error) }
+}
+
+/// # Safety
+/// The same borrowing rules as boxlite_internal_runner_migration_source apply.
+/// The action and key must be readable NUL-terminated strings during submission.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn boxlite_internal_runner_migration_guard(
+    handle: *mut CBoxHandle,
+    action: *const c_char,
+    key: *const c_char,
+    cb: CBoxMountCb,
+    user_data: *mut c_void,
+    out_error: *mut CBoxliteError,
+) -> BoxliteErrorCode {
+    let op = unsafe { parse_required_string(action, "migration action") }.and_then(|action| {
+        let key = unsafe { parse_required_string(key, "migration key") }?;
+        match action.as_str() {
+            "start" if key.is_empty() => Ok(MountOp::CheckMigration(key)),
+            "check" if !key.is_empty() => Ok(MountOp::CheckMigration(key)),
+            "release" if !key.is_empty() => Ok(MountOp::ReleaseMigration(key)),
+            "remove" if !key.is_empty() => Ok(MountOp::RemoveMigration(key)),
+            _ => Err(BoxliteError::InvalidArgument(
+                "invalid migration action or key".into(),
+            )),
+        }
+    });
+    unsafe { schedule(handle, op, cb, user_data, out_error) }
 }
 
 /// Read the mount at target as JSON. An absent target returns JSON null.

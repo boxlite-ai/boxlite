@@ -1272,7 +1272,8 @@ describeIfDatabase('BoxMigrationManager import submission (integration, single-c
   )
 
   it.each([
-    'migration source must be stopped',
+    'migration source must be stopped (got running)',
+    'migration source failed: unverified shim record',
     'source disk could not be read',
     'migration source changed during capture',
     'Invalid migration export receipt',

@@ -140,6 +140,7 @@ func TestCheckpointCreateCancellationReleasesLeaseDuringVolumePreparation(t *tes
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("CHECKPOINT_PROBE_SIGNAL", signal)
 	client := &Client{homeDir: t.TempDir(), logger: slog.Default(), volumeMutexes: make(map[string]*sync.Mutex)}
+	client.testCheckStart = func() error { return nil }
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)

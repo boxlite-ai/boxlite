@@ -390,6 +390,13 @@ impl LaunchDisks {
         Self::open_inner(layout, bases, Some(root), None)
     }
 
+    pub(super) fn open_for_migration(
+        layout: &BoxFilesystemLayout,
+        bases: &Path,
+    ) -> BoxliteResult<Self> {
+        Self::open_inner(layout, bases, None, None)
+    }
+
     fn open_inner(
         layout: &BoxFilesystemLayout,
         bases: &Path,
@@ -490,6 +497,29 @@ impl LaunchDisks {
                 Ok((m.len(), m.modified()?))
             })
             .collect()
+    }
+
+    pub(super) fn image_overlay(
+        &self,
+        layout: &BoxFilesystemLayout,
+    ) -> BoxliteResult<(File, PathBuf, File)> {
+        self.verify_disk_identities(layout)?;
+        let [(path, base)] = self.bases.as_slice() else {
+            return Err(BoxliteError::InvalidState(
+                "expected a direct image backing".into(),
+            ));
+        };
+        Ok((self.vda.try_clone()?, path.clone(), base.try_clone()?))
+    }
+
+    pub(super) fn flatten_source(
+        &self,
+        layout: &BoxFilesystemLayout,
+        dest: &Path,
+    ) -> BoxliteResult<()> {
+        self.verify_disk_identities(layout)?;
+        Qcow2Helper::flatten_pinned(&layout.disk_path(), &self.bases, dest)?;
+        self.verify_disk_identities(layout)
     }
 
     fn verify_disk_identities(&self, layout: &BoxFilesystemLayout) -> BoxliteResult<()> {

@@ -313,6 +313,21 @@ impl ImageDiskManager {
         Ok(self.cache_entry(digest, target, metadata, canonical_path))
     }
 
+    /// Older disks predate the guest headroom suffix. Accept that exact name
+    /// only when inspecting an existing backing, never for new image builds.
+    pub(crate) fn matches_image_disk(
+        &self,
+        image: &ImageObject,
+        path: &Path,
+    ) -> BoxliteResult<bool> {
+        let digest = image.compute_image_digest();
+        let original = format!("{}.ext4", digest.replace(':', "-"));
+        let cache = self.cache_dir.canonicalize()?;
+        Ok(path.parent() == Some(cache.as_path())
+            && (path.file_name() == self.disk_path(&digest).file_name()
+                || path == cache.join(original)))
+    }
+
     /// Compute the cache path for a given image digest.
     ///
     /// Includes `reserve_bytes` — see the field doc for why that's safe.

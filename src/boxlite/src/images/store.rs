@@ -561,7 +561,7 @@ impl ImageStore {
     pub(super) async fn cached_restart(
         &self,
         image_ref: &str,
-    ) -> BoxliteResult<Option<(String, Arc<ImageConfiguration>)>> {
+    ) -> BoxliteResult<Option<(String, ImageManifest)>> {
         let Some(reference) = super::ReferenceIter::new(image_ref, &self.registries)
             .map_err(|e| BoxliteError::Storage(format!("invalid image reference: {e}")))?
             .next()
@@ -576,7 +576,8 @@ impl ImageStore {
                     Some(digest) => super::pinned_ref(image_ref, digest),
                     None => digest_key(&reference, &m),
                 };
-                Some((pin, m.verified_config?))
+                m.verified_config.as_ref()?;
+                Some((pin, m))
             }))
     }
 
@@ -3438,10 +3439,21 @@ pub(super) mod tests {
         manifest_digest: &str,
         layer_bytes: &[u8],
     ) -> ImageManifest {
-        use sha2::{Digest, Sha256};
-
         let config_bytes =
             br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#;
+        seed_cached_build_with_config(store, image_ref, manifest_digest, layer_bytes, config_bytes)
+            .await
+    }
+
+    pub(crate) async fn seed_cached_build_with_config(
+        store: &ImageStore,
+        image_ref: &str,
+        manifest_digest: &str,
+        layer_bytes: &[u8],
+        config_bytes: &[u8],
+    ) -> ImageManifest {
+        use sha2::{Digest, Sha256};
+
         let config_digest = format!("sha256:{}", hex::encode(Sha256::digest(config_bytes)));
         let layer_digest = format!("sha256:{}", hex::encode(Sha256::digest(layer_bytes)));
         let layer_size = layer_bytes.len() as i64;

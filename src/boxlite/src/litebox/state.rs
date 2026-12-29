@@ -392,6 +392,9 @@ pub struct BoxState {
     /// flag existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rootfs_initialized: Option<bool>,
+    /// Source-only restriction owned by the migration and its export job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) migration_source: Option<String>,
 }
 
 /// Health status of a box.
@@ -555,6 +558,7 @@ impl BoxState {
             pending_memory_restore_guest_rootfs: None,
             pending_app_restore: false,
             rootfs_initialized: Some(false),
+            migration_source: None,
         }
     }
 

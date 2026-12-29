@@ -28,6 +28,23 @@ pub(crate) mod test_support {
     pub(crate) async fn seed_cached_build(images: &ImageManager, image_ref: &str, digest: &str) {
         super::store::tests::seed_cached_build(images.store(), image_ref, digest).await;
     }
+
+    #[cfg(feature = "runner-internal")]
+    pub(crate) async fn seed_cached_restart(
+        images: &ImageManager,
+        image_ref: &str,
+        digest: &str,
+        config: &[u8],
+    ) {
+        super::store::tests::seed_cached_build_with_config(
+            images.store(),
+            image_ref,
+            digest,
+            b"",
+            config,
+        )
+        .await;
+    }
 }
 
 use oci_client::Reference;

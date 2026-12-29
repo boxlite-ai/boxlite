@@ -41,6 +41,14 @@ func (c *Client) nativeBoxInfo(ctx context.Context, target string) (*sdk.BoxInfo
 	return info, err
 }
 
+func (c *Client) publishedBox(ctx context.Context, target string) (*sdk.Box, error) {
+	id, err := c.nativeBoxID(target)
+	if err != nil {
+		return nil, err
+	}
+	return c.getResolvedBox(ctx, target, id)
+}
+
 // The runtime also accepts names. A published ID must match exactly.
 func (c *Client) getResolvedBox(ctx context.Context, target, id string) (*sdk.Box, error) {
 	if id == "" {

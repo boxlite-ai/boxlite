@@ -74,7 +74,7 @@ func (c *Client) CancelMigration(ctx context.Context, req checkpoint.RestoreRequ
 	if err != nil || id == "" {
 		return err
 	}
-	if err := c.cleanupMigrationDisk(ctx, lease, req.Target, id); err != nil {
+	if err := c.cleanupMigrationDisk(ctx, lease, req.Target, id, nil); err != nil {
 		return err
 	}
 	return lease.FinishMigrationRollback(req)
@@ -110,16 +110,16 @@ func (c *Client) reclaimMigrationDirectory(ctx context.Context, id string) error
 	return nil
 }
 
-func (c *Client) DiscardMigrationSource(ctx context.Context, target, nativeID string) error {
-	lease, err := c.checkpointOperations().Lock(ctx, target)
+func (c *Client) DiscardMigrationSource(ctx context.Context, ref checkpoint.Reference, nativeID string) error {
+	lease, err := c.checkpointOperations().Lock(ctx, ref.SourceBoxID)
 	if err != nil {
 		return err
 	}
 	defer lease.Close()
-	return c.cleanupMigrationDisk(ctx, lease, target, nativeID)
+	return c.cleanupMigrationDisk(ctx, lease, ref.SourceBoxID, nativeID, &ref)
 }
 
-func (c *Client) cleanupMigrationDisk(ctx context.Context, lease *checkpoint.TargetLease, target, nativeID string) error {
+func (c *Client) cleanupMigrationDisk(ctx context.Context, lease *checkpoint.TargetLease, target, nativeID string, source *checkpoint.Reference) error {
 	if _, err := validutil.SafePathElement(target); err != nil {
 		return err
 	}
@@ -138,14 +138,15 @@ func (c *Client) cleanupMigrationDisk(ctx context.Context, lease *checkpoint.Tar
 	}
 	ownsRecord := mapped == id
 	if err == nil && info.ID == id {
-		if info.State != boxlite.StateStopped || info.PID != 0 {
-			return fmt.Errorf("migration disk %s is not stopped", id)
+		failedSource := source != nil && info.State == boxlite.StateFailed
+		if info.PID != 0 || (info.State != boxlite.StateStopped && !failedSource) {
+			return fmt.Errorf("migration disk %s is not stopped (got %s)", id, info.State)
 		}
 		ownsRecord = ownsRecord || (mapped == target && info.Name == target)
 		ctx = context.WithoutCancel(ctx)
-		backend := nativeCheckpointRecovery{client: c, target: target}
+		backend := nativeCheckpointRecovery{client: c, target: target, source: source}
 		if err := backend.Remove(ctx, id); err != nil && !boxlite.IsNotFound(err) {
-			return err
+			return fmt.Errorf("remove migration disk %s (%s): %w", id, info.State, err)
 		}
 	} else if mapped == target && !ownsRecord {
 		// A retry may find that removal committed before reference cleanup.
@@ -188,6 +189,7 @@ type nativeCheckpointRecovery struct {
 	bindings       *checkpoint.MigrationBindings
 	secrets        []dto.SecretDTO
 	restoreKey     string
+	source         *checkpoint.Reference
 }
 
 func (n nativeCheckpointRecovery) Lookup(ctx context.Context, target, key string) (*checkpoint.NativeBox, error) {
@@ -292,7 +294,7 @@ func (n nativeCheckpointRecovery) Remove(ctx context.Context, nativeID string) e
 		n.client.cancelFileUploadsLocked(n.target)
 	}
 	n.client.mu.Unlock()
-	if err := n.client.runtime.Remove(ctx, nativeID); err != nil {
+	if err := n.removeDisk(ctx, nativeID); err != nil {
 		return err
 	}
 	n.client.mu.Lock()
@@ -302,6 +304,21 @@ func (n nativeCheckpointRecovery) Remove(ctx context.Context, nativeID string) e
 	delete(n.client.pendingImageReports, n.target)
 	n.client.mu.Unlock()
 	return nil
+}
+
+func (n nativeCheckpointRecovery) removeDisk(ctx context.Context, nativeID string) error {
+	if n.source == nil {
+		return n.client.runtime.Remove(ctx, nativeID)
+	}
+	bx, err := n.client.runtime.Get(ctx, nativeID)
+	if err != nil {
+		return err
+	}
+	defer bx.Close()
+	if bx.ID() != nativeID {
+		return fmt.Errorf("migration source %s was replaced", nativeID)
+	}
+	return bx.RunnerRemoveMigration(ctx, n.source.MigrationKey())
 }
 
 func (n nativeCheckpointRecovery) Import(ctx context.Context, archive *checkpoint.DownloadedArchive, env map[string]string, name string) (string, error) {
