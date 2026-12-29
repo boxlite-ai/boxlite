@@ -135,6 +135,17 @@ The command timeout starts at the Runner. From receipt of the headers, the
 RPC deadline is the command timeout plus 15 seconds. The HTTP write deadline
 allows another 10 seconds.
 
+Each API process has a [dedicated exec pool](src/app/boxes/exec.rs). Its
+[RPC connection limit](../crates/rpc/src/lib.rs) defaults to 2,500 across
+all Runners, counting connections being opened, in use and idle. Lifecycle
+sessions have a separate budget. Each connection carries one command at a
+time so an interrupted reply only closes that command's connection.
+
+The API reuses up to four idle connections per Runner route for up to
+120 seconds. When the pool is full, a new route can replace an idle
+connection. The API still limits execution to 256 concurrent requests
+and reserves output space from a 512 MiB budget.
+
 | Input | Behaviour |
 | --- | --- |
 | `command`, `args`, `env` | Run the executable directly with stdin closed. Supply `sh` and `["-c", "..."]` for shell syntax. A `null` argument or environment value becomes an empty string. |

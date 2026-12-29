@@ -27,12 +27,20 @@ const GATEWAY_TIMEOUT: ApiError = ApiError::new(504, "timeout");
 const UNSUPPORTED: ApiError = ApiError::new(501, "unsupported");
 
 type Route = (String, String, SocketAddr, u64, u64);
-type Idle = HashMap<Route, Vec<(Instant, ExecLink, OwnedSemaphorePermit)>>;
+type Idle = HashMap<Route, Vec<(Instant, Connection)>>;
+
+// Reserve before dialing and keep the permit through checkout and idle time.
+// A cancelled call drops its socket before the permit becomes available again.
+struct Connection {
+    link: ExecLink,
+    permit: OwnedSemaphorePermit,
+}
+
 pub(super) struct Connections {
     idle: Arc<Mutex<Idle>>,
     bytes: Arc<Semaphore>,
     slots: Arc<Semaphore>,
-    idle_slots: Arc<Semaphore>,
+    sockets: Arc<Semaphore>,
 }
 
 impl Connections {
@@ -47,7 +55,7 @@ impl Connections {
                     _ = tokio::time::sleep(lifetime) => {}
                 }
                 pool.lock().unwrap().retain(|_, links| {
-                    links.retain(|(at, link, _)| at.elapsed() < lifetime && link.valid());
+                    links.retain(|(at, conn)| at.elapsed() < lifetime && conn.link.valid());
                     !links.is_empty()
                 });
             }
@@ -56,7 +64,59 @@ impl Connections {
             idle,
             bytes: Arc::new(Semaphore::new(512 << 20)),
             slots: Arc::new(Semaphore::new((cfg.rpc.connections / 4).clamp(1, 256))),
-            idle_slots: Arc::new(Semaphore::new(cfg.rpc.connections / 4)),
+            sockets: Arc::new(Semaphore::new(cfg.rpc.connections)),
+        }
+    }
+
+    async fn checkout(&self, cfg: &Settings, host: &Host) -> Result<(Route, Connection), Failure> {
+        let route = (
+            host.id.clone(),
+            host.process.clone(),
+            host.addr,
+            host.position.stream_epoch,
+            host.position.ledger_epoch,
+        );
+        let permit = {
+            let mut pool = self.idle.lock().unwrap();
+            if let Some(links) = pool.get_mut(&route) {
+                while let Some((at, conn)) = links.pop() {
+                    if at.elapsed() < cfg.rpc.idle && conn.link.valid() {
+                        return Ok((route, conn));
+                    }
+                }
+                pool.remove(&route);
+            }
+            match self.sockets.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                // Idle sockets for other Runners must not block a new route.
+                Err(_) => {
+                    let (key, links) = pool.iter_mut().find(|(_, v)| !v.is_empty()).ok_or(BUSY)?;
+                    let (_, old) = links.pop().unwrap();
+                    if links.is_empty() {
+                        let key = key.clone();
+                        pool.remove(&key);
+                    }
+                    drop(pool);
+                    drop(old.link);
+                    old.permit
+                }
+            }
+        };
+        let link = cfg
+            .links
+            .client(&cfg.environment, host, cfg.rpc.clone())
+            .map_err(|_| UPSTREAM)?
+            .connect_exec()
+            .await
+            .map_err(|e| Failure::transport(e.kind()))?;
+        Ok((route, Connection { link, permit }))
+    }
+
+    fn recycle(&self, route: Route, conn: Connection) {
+        let mut pool = self.idle.lock().unwrap();
+        let links = pool.entry(route).or_default();
+        if links.len() < 4 {
+            links.push((Instant::now(), conn));
         }
     }
 }
@@ -529,19 +589,13 @@ impl Core {
                 .saturating_duration_since(Instant::now())
                 .as_millis() as u64;
         let epoch = request.run_epoch;
-        let route = (
-            host.id.clone(),
-            host.process.clone(),
-            host.addr,
-            host.position.stream_epoch,
-            host.position.ledger_epoch,
-        );
-        let mut link = timeout_at(send_by, self.exec_link(&host, &route))
+        let (route, mut conn) = timeout_at(send_by, self.exec.checkout(&self.cfg, &host))
             .await
             .map_err(|_| Failure::transport(io::ErrorKind::TimedOut))??;
         self.balance(&request.org_id, send_by).await?;
         *stage = "dispatch";
-        let reply = link
+        let reply = conn
+            .link
             .execute(request, send_by, until)
             .await
             .map_err(|e| Failure::transport(e.kind()))?;
@@ -551,15 +605,7 @@ impl Core {
         {
             return Err(Failure::runner(LOST, "Bad Gateway"));
         }
-        {
-            let mut pool = self.exec.idle.lock().unwrap();
-            if let Ok(permit) = self.exec.idle_slots.clone().try_acquire_owned() {
-                let links = pool.entry(route).or_default();
-                if links.len() < 4 {
-                    links.push((Instant::now(), link, permit));
-                }
-            }
-        }
+        self.exec.recycle(route, conn);
         *stage = match reply.stage() {
             ExecStage::Rejected => "rejected",
             ExecStage::Unknown => "unknown",
@@ -577,29 +623,78 @@ impl Core {
         }
         Err(Failure::from_runner(&reply.error, user.as_deref()))
     }
-
-    async fn exec_link(&self, host: &Host, key: &Route) -> Result<ExecLink, Failure> {
-        if let Some(links) = self.exec.idle.lock().unwrap().get_mut(key) {
-            while let Some((at, link, _)) = links.pop() {
-                if link.valid() && at.elapsed() < self.cfg.rpc.idle {
-                    return Ok(link);
-                }
-            }
-        }
-        self.cfg
-            .links
-            .client(&self.cfg.environment, host, self.cfg.rpc.clone())
-            .map_err(|_| UPSTREAM)?
-            .connect_exec()
-            .await
-            .map_err(|e| Failure::transport(e.kind()))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use tokio::{io::AsyncReadExt, net::TcpListener};
+
+    fn host(addr: SocketAddr) -> Host {
+        Host {
+            id: "runner".into(),
+            process: "original".into(),
+            addr,
+            position: Default::default(),
+            control: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_pool_replaces_only_idle_connections_at_the_rpc_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut runner = host(listener.local_addr().unwrap());
+        let mut cfg = Settings::default();
+        cfg.rpc.connections = 2;
+        let stop = CancellationToken::new();
+        let pool = Connections::new(&cfg, &TaskTracker::new(), stop.clone());
+
+        let (route, first) = pool.checkout(&cfg, &runner).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let (_, busy) = pool.checkout(&cfg, &runner).await.unwrap();
+        pool.recycle(route, first);
+        assert_eq!(pool.sockets.available_permits(), 0);
+
+        // A replacement process at the same address cannot use the old socket.
+        runner.process = "replacement".into();
+        let (_, replacement) = pool.checkout(&cfg, &runner).await.unwrap();
+        let eof = tokio::time::timeout(Duration::from_secs(1), peer.read_u8()).await;
+        assert_eq!(
+            eof.unwrap().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let full = pool.checkout(&cfg, &runner).await.err().unwrap();
+        assert_eq!((full.status, full.code), (429, "resource_exhausted"));
+        drop(busy);
+        drop(replacement);
+        assert_eq!(pool.sockets.available_permits(), 2);
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn exec_pool_returns_capacity_on_failed_connect_and_excess_idle_links() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runner = host(listener.local_addr().unwrap());
+        let cfg = Settings::default();
+        let stop = CancellationToken::new();
+        let pool = Connections::new(&cfg, &TaskTracker::new(), stop.clone());
+        let mut connections = Vec::new();
+        for _ in 0..5 {
+            connections.push(pool.checkout(&cfg, &runner).await.unwrap());
+        }
+        assert_eq!(pool.sockets.available_permits(), cfg.rpc.connections - 5);
+        for (route, conn) in connections {
+            pool.recycle(route, conn);
+        }
+        assert_eq!(pool.sockets.available_permits(), cfg.rpc.connections - 4);
+
+        let unavailable = host("127.0.0.1:0".parse().unwrap());
+        let failed = pool.checkout(&cfg, &unavailable).await.err().unwrap();
+        assert_eq!(failed.status, 502);
+        assert_eq!(pool.sockets.available_permits(), cfg.rpc.connections - 4);
+        stop.cancel();
+    }
 
     #[test]
     fn sync_exec_inherits_the_box_directory_and_user_for_empty_strings() {

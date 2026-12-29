@@ -185,6 +185,51 @@ async fn sync_exec_runner_connection_failure_uses_the_gateway_response() -> Test
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn sync_exec_reuses_the_only_connection_in_a_one_slot_pool() -> Test {
+    use cp_contracts::dispatch::{RunnerRequest, runner_request::Msg};
+    use std::sync::{Arc, Once, atomic::AtomicUsize};
+
+    let (mut rig, id) = setup().await?;
+    let listener = rig.server.take().unwrap();
+    let addr = listener.addr();
+    listener.shutdown().await?;
+    let runner = rig.runner.clone();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let count = connections.clone();
+    rig.server = Some(
+        cp_rpc::Server::dispatch(addr, rig.cfg.rpc.clone(), move || {
+            let session = runner.session();
+            let first = Arc::new(Once::new());
+            let count = count.clone();
+            move |request: RunnerRequest| {
+                if matches!(request.msg, Some(Msg::Exec(_))) {
+                    first.call_once(|| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    });
+                }
+                let session = session.clone();
+                async move { Ok(session.call(request).await) }
+            }
+        })
+        .await?,
+    );
+    let mut cfg = rig.cfg.clone();
+    cfg.rpc.connections = 1;
+    let (api, http) = rig.peer(cfg).await?;
+    let url = format!("http://{}/v1/boxes/{id}/exec", http.addr());
+    for _ in 0..2 {
+        let req = rig.client.post(&url).bearer_auth("owner");
+        response(req.json(&json!({"sync":true,"command":"pwd"})), 200).await?;
+    }
+    assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 2);
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    http.shutdown().await?;
+    api.shutdown().await;
+    rig.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn sync_exec_preserves_success_diagnostics_across_chunks_and_replay() -> Test {
     let (rig, id) = setup().await?;
     let diagnostic = "é\n\0".repeat(17_000);

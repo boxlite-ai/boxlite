@@ -198,6 +198,7 @@ impl Boxes {
             || cfg.required_capabilities.iter().any(String::is_empty)
             || cfg.operation_timeout.as_secs() > 86400
             || cfg.execution_reserve.as_millis() == 0
+            || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&cfg.rpc.connections)
             || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&cfg.rpc.pending_items)
         {
             return Err(INVALID);
