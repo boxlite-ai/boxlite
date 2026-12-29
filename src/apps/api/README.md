@@ -110,13 +110,21 @@ the launch. GET reads the last committed state and can lag this report.
 
 | Request | Recovery |
 | --- | --- |
-| Start while the primary still says running | Check the Box's compute balance before returning success. If released, verify the exit and start the retained instance on its original Runner. Conflicting inventory returns 503 before dispatch. |
+| New Start while the primary still says running | Check one inventory entry on the original Runner against the launch and allocation. A confirmed live run returns 200 without rewriting the lifecycle row. A confirmed exit and release let Start launch the next run. |
 | [Stop](src/store/terminal.lua) during verification | Accept a prior release only for the same owner, launch and run. |
 | Forced Delete | Wait for disk release even if compute was already returned. |
-| Start or Stop fails with an uncertain instance state | Preserve the 502 for replay. After result confirmation, keep checking that attempt until the Runner and ledger agree on the live state. |
+| Start or Stop fails with an uncertain instance state | Preserve the 502 for replay. Another API can resume the pending check after result confirmation. The Box keeps its quota until deletion succeeds. |
 
-Ordinary Create, Stop and Start of a stopped Box do not query the inventory.
-The API releases its database connection before the Runner call.
+An unreported exit or conflicting evidence returns `503 scheduler_unavailable`
+before dispatch. Retry with the same idempotency key after the reports agree.
+A concurrent operation can still return 409.
+
+For a live Box the API reads replay and ownership together. It releases the
+connection for one `ListInstances` call with a Box cursor and a limit of one.
+The second read verifies the owner, version and last attempt together.
+
+Replays, ordinary Create and Stop, and Start of a stopped Box skip this
+check. Only Create checks spare capacity.
 
 ### Recover a failed forced Delete
 

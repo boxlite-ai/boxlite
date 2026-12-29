@@ -1002,7 +1002,7 @@ async fn failed_startup_resolves_early_stop_and_releases_the_target() -> Test {
 
 // Let the real Runner discover a guest-initiated exit. Only the maintenance
 // timer advances, so neither journal nor ledger is manufactured by the test.
-async fn guest_exit(rig: &Rig, id: &str, seq: u64) -> Test {
+async fn journal_exit(rig: &Rig, id: &str, seq: u64) -> Test {
     use cp_runner::next::InstanceRuntime;
     rig.wait_until(|| {
         let p = rig.runner.progress();
@@ -1019,14 +1019,21 @@ async fn guest_exit(rig: &Rig, id: &str, seq: u64) -> Test {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(61)).await;
     tokio::time::resume();
+    rig.wait_until(|| rig.runner.progress().event_seq == seq)
+        .await?;
+    let local: (String, i64) = rig.sqlite()?.query_row(
+        "SELECT state,allocated_cpu_milli FROM instance WHERE box_id=?",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(local, ("EXITED".into(), 0));
+    Ok(())
+}
+
+async fn guest_exit(rig: &Rig, id: &str, seq: u64) -> Test {
+    journal_exit(rig, id, seq).await?;
     rig.wait_until(|| rig.runner.progress().acked_seq == seq)
         .await?;
-    let state: String =
-        rig.sqlite()?
-            .query_row("SELECT state FROM instance WHERE box_id=?", [id], |row| {
-                row.get(0)
-            })?;
-    assert_eq!(state, "EXITED");
     assert_eq!(rig.ledger().await?["allocated_cpu_milli"], "0");
     assert_eq!(rig.ledger().await?["allocated_mem_mib"], "0");
     Ok(())

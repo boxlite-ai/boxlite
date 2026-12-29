@@ -1,4 +1,4 @@
-//! Inventory is read on an independent exit or a failed state transition.
+//! Check a retained run before reporting it live or settling a state change.
 //! Neither capacity admission nor confirmation waits for an inventory sweep.
 use super::boxes::Core;
 use crate::{
@@ -9,19 +9,18 @@ use std::sync::Arc;
 use tokio::{sync::mpsc, task::JoinSet};
 
 impl Core {
-    /// The primary may still say "running" when the journal already records
-    /// an exit. Only a would-be no-op Start needs this extra read.
+    /// The primary and ledger can both lag a journaled exit. Check the
+    /// original Runner before saving a successful no-op Start for replay.
     pub(super) async fn start_owner(&self, op: &Operation, owner: Owner) -> ResultOf<Owner> {
-        if owner.pending.is_some()
-            || owner.state != "STARTED"
-            || self.has_compute(op, &owner).await?
-        {
+        if owner.pending.is_some() || owner.state != "STARTED" {
             return Ok(owner);
         }
         let run = Run::current(&op.org, &op.box_id, &owner);
         let host = self.runners.host(run.runner).await?;
-        if let Err(e) = self.observe(&run, &host, None).await {
-            tracing::debug!(code = e.code, "checking whether a peer settled the exit");
+        match self.verify_start(&run, &host, &owner).await {
+            Ok(true) => return Ok(owner),
+            Ok(false) => {}
+            Err(e) => tracing::debug!(code = e.code, "checking whether a peer settled the exit"),
         }
 
         // A peer may have recorded the exit and claimed the next Start.
@@ -32,21 +31,41 @@ impl Core {
             .read(&op.org, &op.box_id)
             .await?
             .ok_or(crate::NOT_FOUND)?;
-        if current.pending.is_none()
-            && current.state == "STARTED"
-            && (current.epoch == owner.epoch || !self.has_compute(op, &current).await?)
+        if current.pending.is_some() {
+            return Ok(current);
+        }
+        if current.creation != owner.creation
+            || current.runner != owner.runner
+            || current.instance != owner.instance
+            || current.owner != owner.owner
+            || current.version != owner.version
+            || current.epoch != owner.epoch
+            || current.state != "STOPPED"
         {
             return Err(UNAVAILABLE);
         }
         Ok(current)
     }
 
-    async fn has_compute(&self, op: &Operation, owner: &Owner) -> ResultOf<bool> {
-        let run = Run::current(&op.org, &op.box_id, owner);
-        self.capacity
-            .running(&run, owner.amount, None)
-            .await
-            .map_err(|_| UNAVAILABLE)
+    /// The initial lookup already selected the target. Read the primary
+    /// again after the RPC to verify both the owner and the last attempt.
+    async fn verify_start(&self, run: &Run<'_>, host: &Host, owner: &Owner) -> ResultOf<bool> {
+        let entry = self.client.instance(host, run.id).await?.ok_or(UNKNOWN)?;
+        let balance = self.capacity.balance(run, owner.amount, host).await?;
+        let Some(current) = self.lifecycle.observation(run, host, None).await? else {
+            return Ok(false);
+        };
+        if !current.matches_owner(owner) {
+            return Err(UNKNOWN);
+        }
+        let state = current.status(run, &entry, balance)?;
+        if state == "STARTED" {
+            return Ok(true);
+        }
+        self.lifecycle
+            .record_observation(run, &current, state)
+            .await?;
+        Ok(false)
     }
 
     pub(crate) async fn check_failed_change(&self, op: &Operation) -> ResultOf<()> {
@@ -77,8 +96,8 @@ impl Core {
             return Ok(());
         };
         let entry = self.client.instance(host, run.id).await?.ok_or(UNKNOWN)?;
-        let running = self.capacity.running(run, old.amount, Some(host)).await?;
-        let state = old.status(run, &entry, running)?;
+        let balance = self.capacity.balance(run, old.amount, host).await?;
+        let state = old.status(run, &entry, balance)?;
         self.lifecycle.record_observation(run, &old, state).await
     }
 

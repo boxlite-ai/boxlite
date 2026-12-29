@@ -84,7 +84,7 @@ pub(super) fn keys(rig: &Rig, bucket: &str) -> impl Iterator<Item = String> {
         })
 }
 
-async fn check_counts(rig: &Rig, bucket: &str, used: u64, held: u64) -> Test {
+pub(super) async fn check_counts(rig: &Rig, bucket: &str, used: u64, held: u64) -> Test {
     let counts = rig.fields(Key::Quota(bucket, &rig.inventory.org)).await?;
     assert_eq!(counts["used"], used.to_string());
     assert_eq!(counts["held"], held.to_string());
