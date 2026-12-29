@@ -43,15 +43,21 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+from functools import partial
+import json
+import os
 from pathlib import Path
 import sys
 import time
 import urllib.error
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 
-from e2e_auth import auth_context, request_json  # noqa: E402
+from e2e_auth import auth_context, request_json as _request_json  # noqa: E402
+
+# Never forward the sweep credential to a redirect target.
+request_json = partial(_request_json, follow_redirects=False)
 
 
 DEFAULT_IDLE_MINUTES = 24 * 60
@@ -99,7 +105,7 @@ def _list_boxes() -> list[dict]:
 
 
 def _delete(box_id: str) -> tuple[int, dict | None]:
-    return request_json("DELETE", auth_context().v1(f"boxes/{box_id}"))
+    return request_json("DELETE", auth_context().v1(f"boxes/{quote(box_id, safe='')}"))
 
 
 def _is_gone(box_id: str) -> bool:
@@ -114,7 +120,7 @@ def _is_gone(box_id: str) -> bool:
     that happens.
     """
     try:
-        status, _ = request_json("GET", auth_context().v1(f"boxes/{box_id}"))
+        status, _ = request_json("GET", auth_context().v1(f"boxes/{quote(box_id, safe='')}"))
     except urllib.error.URLError:
         return False
     return status == 404
@@ -188,15 +194,24 @@ def sweep(idle_minutes: int, apply: bool, name_prefix: str | None) -> int:
         return 0
 
     failures = 0
-    deleted: list[str] = []
+    # A failed destroy can disappear from inventory. Remember IDs across passes
+    # for GET verification only. DELETE still requires a fresh stale-box match.
+    journal = Path(os.environ["BOXLITE_SWEEP_IDS"]) if os.environ.get("BOXLITE_SWEEP_IDS") else None
+    tracked: set[str] = set()
+    if journal and journal.exists():
+        tracked.update(json.loads(line) for line in journal.read_text().splitlines())
     for box, _ in stale:
         box_id = str(box.get("box_id"))
+        if journal and box_id not in tracked:
+            with journal.open("a") as output:
+                print(json.dumps(box_id), file=output)
+            tracked.add(box_id)
         status, body = _delete(box_id)
         # 404 means someone (or auto-delete) got there first — the desired end
         # state either way.
         if status in (200, 202, 204, 404):
             print(f"  delete accepted for {box_id} (HTTP {status})")
-            deleted.append(box_id)
+            tracked.add(box_id)
             continue
         failures += 1
         print(f"  FAILED to delete {box_id}: HTTP {status}: {body}")
@@ -204,15 +219,17 @@ def sweep(idle_minutes: int, apply: bool, name_prefix: str | None) -> int:
     # 204 only means the destroy was enqueued. Quota is freed when the runner
     # has actually torn the box down, so the sweep is not done until the
     # control plane stops serving it.
-    pending = _wait_until_gone(deleted)
+    pending = _wait_until_gone(sorted(tracked))
     if pending:
         print(
-            f"{len(pending)} box(es) still present after {DELETE_SETTLE_SECONDS}s: "
+            f"{len(pending)} box deletion(s) unconfirmed after {DELETE_SETTLE_SECONDS}s: "
             f"{pending} — their disk may still count against the org quota"
         )
     if failures or pending:
         return 1
-    print(f"{len(deleted)} box(es) gone")
+    if journal:
+        journal.unlink(missing_ok=True)
+    print(f"{len(tracked)} box(es) gone")
     return 0
 
 

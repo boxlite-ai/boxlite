@@ -26,6 +26,7 @@ export function summarize(times) {
 async function call(method, path, { body, signal } = {}) {
   const response = await fetch(process.env.BOXLITE_API_URL.replace(/\/+$/, '') + path, {
     method,
+    redirect: 'error',
     signal,
     headers: {
       Authorization: `Bearer ${process.env.BOXLITE_API_KEY}`,
@@ -54,23 +55,27 @@ async function runNode(box) {
 async function timeBox(boxesPath, createLimit) {
   const started = performance.now()
   let box
+  let id
   try {
     const root = await boxesPath()
     // The prefix is how sweep.py finds a box that outlived its run.
     const body = { ...BOX, name: `perf-cloud-${randomUUID()}` }
     const { data } = await call('POST', root, { body, signal: createLimit })
-    box = `${root}/${encodeURIComponent(data.box_id)}`
+    id = data.box_id
+    box = `${root}/${encodeURIComponent(id)}`
     await runNode(box)
     return { ttiMs: performance.now() - started }
   } catch (error) {
     // fetch hides a network failure's reason in its cause.
     return { error: [error.message, error.cause?.code].filter(Boolean).join(': ') }
   } finally {
-    // The workflow's last sweep removes a box this could not.
-    if (box)
+    if (box) {
+      // Record the ID outside the timed interval, before DELETE can hide it from inventory.
+      if (process.env.BOXLITE_SWEEP_IDS) appendFileSync(process.env.BOXLITE_SWEEP_IDS, JSON.stringify(id) + '\n')
       await call('DELETE', `${box}?force=true`, { signal: AbortSignal.timeout(LIMITS.destroy) }).catch((error) =>
         console.warn(`Could not delete a box: ${error.message}`),
       )
+    }
   }
 }
 

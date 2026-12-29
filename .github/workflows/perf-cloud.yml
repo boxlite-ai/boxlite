@@ -61,12 +61,20 @@ jobs:
           persist-credentials: false
 
       - name: Probe API health
-        run: curl -fsS --retry 6 --retry-delay 5 --retry-all-errors --max-time 10 -o /dev/null "$API_URL/health"
+        id: health
+        run: |
+          PYTHONPATH=apps/e2e python3 - <<'PY'
+          import os
+          from configure_cloud_profiles import validate_api_url
+          validate_api_url(os.environ["API_URL"])
+          PY
+          curl -fsS --proto '=https' --retry 6 --retry-delay 5 --retry-all-errors --max-time 10 -o /dev/null "$API_URL/health"
 
       # A killed job leaves its boxes for this step. One minute is safe because
       # the concurrency group allows no other benchmark run.
       - name: Remove boxes an earlier run left
         env: &sweep-env
+          BOXLITE_SWEEP_IDS: &sweep-ids ${{ runner.temp }}/perf-cloud-ids.jsonl
           BOXLITE_E2E_API_URL: ${{ env.API_URL }}
           # Only the selected stage's key reaches the run.
           BOXLITE_E2E_API_KEY: &stage-key >-
@@ -86,6 +94,7 @@ jobs:
       - name: Run the TTI case
         id: benchmark
         env:
+          BOXLITE_SWEEP_IDS: *sweep-ids
           BOXLITE_API_URL: ${{ env.API_URL }}
           BOXLITE_API_KEY: *stage-key
           DEPLOYED_SHA: ${{ inputs.deployed_sha }}
@@ -103,7 +112,7 @@ jobs:
       # Each wait lets the newest one pass the sweep's one-minute threshold. The
       # second clean pass removes a box that was missing or too new in the first.
       - name: Remove boxes this run left
-        if: always() && steps.benchmark.outcome != 'skipped'
+        if: always() && steps.health.outcome == 'success' && steps.benchmark.outcome != 'skipped'
         env: *sweep-env
         run: |
           clean=0

@@ -1094,19 +1094,31 @@ Each run gets only the key and URL of its stage, under the names cloud E2E uses:
 A missing key stops the run before it creates a box. The key's organization must
 allow 100 more boxes. Runs queue with cloud E2E for the same stage.
 
+The workflow checks the selected API URL before any step receives the key.
+Use an HTTPS base URL without credentials, query or fragment. The benchmark
+and cleanup requests reject redirects.
+
 A `prod` run is a deliberate exception to the rule that prod gets one box at a time
 and no sweep. Its burst competes with customers for capacity.
 Prefer a prod key from an organization that holds only benchmark boxes, because the sweep
 deletes every box there whose name starts with `perf-cloud-`.
 
-Boxes are named `perf-cloud-<uuid>`. The workflow sweeps that prefix before each run,
+Boxes are named `perf-cloud-<uuid>`. The workflow sweeps that prefix before each run
 and afterwards until two passes in a row succeed, with four attempts at most.
 
-**A leftover box keeps running and may cost money**, because these boxes have no idle
-shutdown. The next run on that stage removes it.
+The benchmark and sweeps record IDs before requesting deletion. A failed destroy
+can vanish from the list, so each sweep checks outstanding IDs directly until
+the API returns HTTP 404. Only a fresh inventory match authorizes a delete.
 
-If the last step failed or the job was killed, do not wait for a next run. Check that no
-benchmark is active, then remove them by hand:
+**A leftover box may keep running and incur charges.** The ID file lasts only
+for the job.
+
+If cleanup fails, check the unconfirmed IDs in the log directly
+with `GET /v1/<prefix>/boxes/<id>` using the same organization. Escalate persistent
+errors with the IDs. An empty list alone cannot confirm deletion.
+
+If a job was interrupted, check that no benchmark is active, then sweep visible
+boxes with the same prefix.
 
 ```bash
 BOXLITE_E2E_API_URL=<selected-api-url> BOXLITE_E2E_API_KEY=<selected-api-key> \
