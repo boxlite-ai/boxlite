@@ -5,6 +5,38 @@ use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use serde_json::json;
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
 
+#[tokio::test]
+async fn only_an_absent_issuer_setting_disables_enrollment() -> Result<()> {
+    if std::env::var_os("CP_TEST_ISSUER_CHILD").is_some() {
+        let mut cfg: Config = serde_json::from_str(include_str!("../../tests/fixtures/gcp.json"))?;
+        cfg.environment = "ultra".into();
+        let result = timeout(Duration::from_millis(50), serve(&cfg, "")).await;
+        if std::env::var_os("CP_RUNNER_ISSUER").is_none() {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result?.unwrap_err().to_string(), "invalid issuer mode");
+        }
+        return Ok(());
+    }
+
+    // Isolate the process environment from concurrent startup tests.
+    for value in [None, Some(""), Some("0"), Some("true"), Some("01")] {
+        let mut child = Command::new(std::env::current_exe()?);
+        child.env_clear().env("CP_TEST_ISSUER_CHILD", "1").args([
+            "--exact",
+            "certificate::tests::only_an_absent_issuer_setting_disables_enrollment",
+        ]);
+        if let Some(value) = value {
+            child.env("CP_RUNNER_ISSUER", value);
+        }
+        let output = child.output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed")
+        );
+    }
+    Ok(())
+}
+
 fn pool() -> Pool {
     Pool {
         env: "ultra".into(),

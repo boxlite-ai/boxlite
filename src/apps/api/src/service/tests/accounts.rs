@@ -3,6 +3,7 @@ use crate::recorder::{Server, reply};
 use cp_contracts::{
     redis::{Fields, HashRecord, Key},
     scheduling::{CreateOperation, operation_id},
+    types::Resources,
 };
 use cp_valkey::Effect;
 use reqwest::RequestBuilder;
@@ -150,20 +151,31 @@ fn credential_key(env: &str, bearer: &str) -> Test<String> {
     Ok(Key::Credential(&digest).name(env)?)
 }
 
-async fn deadline(cache: &Valkey, key: &str) -> Test<u64> {
+struct Deadline {
+    embedded: u64,
+    physical: u64,
+}
+
+async fn deadline(cache: &Valkey, key: &str) -> Test<Deadline> {
     let bytes: Vec<u8> = read(cache, redis::cmd("GET").arg(key)).await?;
     let expiry = serde_json::from_slice::<Value>(&bytes)?["expires"]
         .as_u64()
         .unwrap();
     assert!((1..=30_000).contains(&expiry.saturating_sub(crate::now())));
     let (now, remaining) = cache_time_and_ttl(cache, key).await?;
-    assert!(now < expiry && (1..=30_000).contains(&remaining));
-    Ok(expiry)
+    assert!((1..=30_000).contains(&remaining));
+    // The API stores an absolute deadline but sends a relative PX duration
+    // to the shard. Keep the two wall clocks independent.
+    Ok(Deadline {
+        embedded: expiry,
+        physical: now + remaining as u64,
+    })
 }
 
-async fn check_expired(cache: &Valkey, key: &str, expiry: u64) -> Test {
+async fn check_expired(cache: &Valkey, key: &str, expiry: Deadline) -> Test {
     let (now, remaining) = cache_time_and_ttl(cache, key).await?;
-    assert!(now >= expiry);
+    assert!(crate::now() >= expiry.embedded);
+    assert!(now >= expiry.physical);
     assert_eq!(remaining, -2);
     Ok(())
 }
@@ -208,7 +220,12 @@ impl Queue {
         .await
     }
 
-    async fn check_waiter(&self, cache: &Valkey, request: RequestBuilder, pod: &str) -> Test {
+    async fn check_waiter(
+        &self,
+        cache: &Valkey,
+        request: RequestBuilder,
+        pod: &str,
+    ) -> Test<Resources> {
         let grant = redis::cmd("HSET")
             .arg(&self.limit)
             .arg("limit_version")
@@ -237,7 +254,7 @@ impl Queue {
             assert_eq!(self.count(cache).await?, 1);
             let held: u64 = read(cache, redis::cmd("HGET").arg(&self.quota).arg("held")).await?;
             assert_eq!(held, 0);
-            Test::Ok(())
+            Test::Ok(op.requested)
         };
         // With no Runner, queue expiry must release just this Pod's waiter.
         let (response, observed) = tokio::join!(
@@ -245,7 +262,7 @@ impl Queue {
             timeout(Wait::from_secs(3), observe)
         );
         response?;
-        observed??;
+        let requested = observed??;
         assert_eq!(self.count(cache).await?, 0);
         let depth: u64 = read(cache, redis::cmd("ZCARD").arg(&self.index)).await?;
         assert_eq!(depth, 0);
@@ -253,7 +270,7 @@ impl Queue {
         let ended = CreateOperation::read(&row)?;
         assert_eq!(ended.phase, "done");
         assert!(ended.pod_uid.is_none() && ended.quota_hold_id.is_none());
-        Ok(())
+        Ok(requested)
     }
 }
 
@@ -474,13 +491,13 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     let url = format!("{api}/boxes/000000000001");
     let config = |key: &str| http.get(format!("{api}/config")).bearer_auth(key);
     let create_id = Uuid::new_v4().to_string();
-    let build_create = |key: &str, id: &str, cpus: u32, memory: u32, disk: u32| {
+    let build_create = |key: &str, id: &str, cpus: f64, memory: u32, disk: u64| {
         http.post(format!("{api}/boxes"))
             .bearer_auth(key)
             .header("Idempotency-Key", id)
             .json(&json!({"image":"alpine","cpus":cpus,"memory_mib":memory,"disk_size_gb":disk}))
     };
-    let create = |key: &str| build_create(key, &create_id, 2, 6144, 12);
+    let create = |key: &str| build_create(key, &create_id, 2.0, 6144, 12);
     let stop_id = Uuid::new_v4().to_string();
     let stop = |key: &str| {
         http.post(format!("{url}/stop"))
@@ -537,16 +554,18 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
         assert_eq!(request.uri().path(), expected);
         assert_eq!(id, connection);
     }
-    // Cross one configured limit at a time. The others are exactly at the boundary.
-    for (memory, disk) in [(6145, 12), (6144, 13)] {
+    // Cross one limit by a single millicore, MiB or GiB.
+    for (cpus, memory, disk) in [(1.001, 6144, 12), (1.0, 6145, 12), (1.0, 6144, 13)] {
         let id = Uuid::new_v4().to_string();
-        let request = build_create(writer, &id, 1, memory, disk);
+        let request = build_create(writer, &id, cpus, memory, disk);
         expect_error(request, 429, "resource_exhausted").await?;
         Queue::new(&namespace, org, "member", &id, &pod)?
             .check_absent(&clients.cache)
             .await?;
+        assert_eq!(calls.hold.load(Ordering::Relaxed), 0);
+        assert_eq!(calls.submit.load(Ordering::Relaxed), 0);
     }
-    let request = build_create("unverified", &create_id, 1, 1024, 10);
+    let request = build_create("unverified", &create_id, 1.0, 1024, 10);
     expect_error(request, 503, "commerce_unavailable").await?;
     assert_eq!(
         commerce.next().await.1.uri().path(),
@@ -597,7 +616,7 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     .fetch_one(db)
     .await?;
     let short_expiry = deadline(&clients.cache, &short).await?;
-    assert_eq!(short_expiry, u64::try_from(primary_expiry)?);
+    assert_eq!(short_expiry.embedded, u64::try_from(primary_expiry)?);
     let short_ttl = ttl(&clients.cache, &short).await?;
     assert!((1..=3000).contains(&short_ttl));
     let expires = Instant::now() + Wait::from_millis(short_ttl as u64 + 25);
@@ -605,14 +624,23 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     sleep(Wait::from_secs(1)).await;
     assert_eq!(config("reader").send().await?.status(), 200);
     assert_eq!(config("short").send().await?.status(), 200);
-    assert_eq!(deadline(&clients.cache, &short).await?, short_expiry);
+    assert_eq!(
+        deadline(&clients.cache, &short).await?.embedded,
+        short_expiry.embedded
+    );
     assert!((1..short_ttl).contains(&ttl(&clients.cache, &short).await?));
     expect_error(create(writer), 429, "resource_exhausted").await?;
     queue.check_absent(&clients.cache).await?;
     let key_left = ttl(&clients.cache, &credential).await?;
     let limit_left = ttl(&clients.cache, &limits).await?;
-    assert_eq!(deadline(&clients.cache, &credential).await?, reader_expiry);
-    assert_eq!(deadline(&clients.cache, &limits).await?, limit_expiry);
+    assert_eq!(
+        deadline(&clients.cache, &credential).await?.embedded,
+        reader_expiry.embedded
+    );
+    assert_eq!(
+        deadline(&clients.cache, &limits).await?.embedded,
+        limit_expiry.embedded
+    );
     assert!((1..key_ttl).contains(&key_left));
     assert!((1..limit_ttl).contains(&limit_left));
     sleep_until(expires).await;
@@ -620,8 +648,32 @@ async fn https_checks_account_scope_and_shares_process_clients() -> Test {
     expect_error(config("short"), 401, "unauthorized").await?;
     assert_eq!(ttl(&clients.cache, &short).await?, -2);
     let (now, remaining) = cache_time_and_ttl(&clients.cache, &delayed).await?;
-    assert!(now >= delayed_expiry && remaining > 0);
+    assert!(crate::now() >= delayed_expiry.embedded);
+    assert!(now >= delayed_expiry.physical && remaining > 0);
     expect_error(config("delayed"), 401, "unauthorized").await?;
+
+    // Exercise the cached one-CPU policy while the primary already allows two.
+    for (cpus, milli, memory, disk) in [
+        (0.999, 999, 1024, 10),
+        (1.0, 1000, 1024, 10),
+        (0.5, 500, 6143, 10),
+        (0.5, 500, 6144, 10),
+        (0.5, 500, 1024, 11),
+        (0.5, 500, 1024, 12),
+    ] {
+        let id = Uuid::new_v4().to_string();
+        let request = build_create(writer, &id, cpus, memory, disk);
+        let queued = Queue::new(&namespace, org, "member", &id, &pod)?
+            .check_waiter(&clients.cache, request, &pod)
+            .await?;
+        assert_eq!(queued.cpu_milli, milli);
+        assert_eq!(queued.memory_mib, u64::from(memory));
+        assert_eq!(queued.disk_bytes, disk << 30);
+        assert_eq!(
+            deadline(&clients.cache, &limits).await?.embedded,
+            limit_expiry.embedded
+        );
+    }
 
     // Each request must reach the scheduler and record its own lifecycle intent.
     // There is no Runner to start a Box or accept a Stop or Delete.

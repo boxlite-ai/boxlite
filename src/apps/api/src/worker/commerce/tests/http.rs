@@ -43,16 +43,13 @@ async fn complete_http_body_then_lost_reply_is_retried_with_the_original_key() -
     let (send, seen) = tokio::join!(sender.deliver(), timeout(Duration::from_secs(3), receive));
     let first = seen??;
     assert!(send?);
-    let events = |body: &Value| {
-        let mut events = body["events"].as_array().unwrap().clone();
-        events.sort_by_key(|event| event["startAt"].as_str().unwrap().to_owned());
-        events
-    };
-    let first = events(&first);
-    assert_eq!(first.len(), 3);
+    // Keep the original body intact for the retry comparison.
+    let mut periods = first["events"].as_array().unwrap().clone();
+    periods.sort_by_key(|event| event["startAt"].as_str().unwrap().to_owned());
+    assert_eq!(periods.len(), 3);
     let mut unique = std::collections::HashSet::new();
     let mut previous = None;
-    for (i, event) in first.iter().enumerate() {
+    for (i, event) in periods.iter().enumerate() {
         assert!(unique.insert(event["eventKey"].as_str().unwrap()));
         assert_eq!(event["boxId"], "000000000001");
         assert_eq!(event["cpu"], if i == 1 { "0" } else { "1.125" });
@@ -74,7 +71,7 @@ async fn complete_http_body_then_lost_reply_is_retried_with_the_original_key() -
     let peer = f.worker(&server.url)?;
     assert!(peer.deliver().await?);
     let (_, request) = server.next().await;
-    assert_eq!(events(&serde_json::from_slice(request.body())?), first);
+    assert_eq!(serde_json::from_slice::<Value>(request.body())?, first);
     let rows: Vec<(i64, i64, bool, bool)> = sqlx::query_as(
         "SELECT start_ms,end_ms,delivered_at IS NOT NULL,available_at IS NULL
          FROM usage_outbox ORDER BY start_ms",
@@ -82,7 +79,7 @@ async fn complete_http_body_then_lost_reply_is_retried_with_the_original_key() -
     .fetch_all(f.db.pool())
     .await?;
     assert_eq!(rows.len(), 3);
-    for (event, (start, end, delivered, cleared)) in first.iter().zip(rows) {
+    for (event, (start, end, delivered, cleared)) in periods.iter().zip(rows) {
         assert!(delivered && cleared);
         for (field, expected) in [("startAt", start), ("endAt", end)] {
             let time = chrono::DateTime::parse_from_rfc3339(event[field].as_str().unwrap())?;

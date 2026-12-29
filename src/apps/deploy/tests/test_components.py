@@ -189,6 +189,34 @@ class Configuration(TestCase):
                     components.run(request("migrate"), dict(data, migrations=files), self.stacks)
                 apply.assert_not_called()
 
+    def test_native_migrations_include_certificate_schema_in_both_issuer_configurations(self):
+        data = candidate()
+        migrations = data["migrations"]
+        cert = "0005_runner_certificate.sql"
+        missing = migrations.copy()
+        del missing[cert]
+        expected = migrate.script(data, "ultra", "us-east5")
+        inputs = stacks("ultra")
+        for stack in inputs.values():
+            stack["project"] = "example-ultra"
+        inputs["gke"].update(namespace="ultra", cluster="ultra", native_dispatch_port=50052)
+        req = dict(request("migrate"), environment="ultra")
+        for enabled in (False, True):
+            if enabled:
+                inputs["gke"]["runner_issuer"] = "https://autoscaler.ultra.internal:8443"
+            with self.subTest(issuer=enabled), patch.object(migrate, "apply") as apply:
+                docs = manifests.resources(dict(req, component="autoscaler"), data, inputs)
+                [scaler] = docs[-1]["spec"]["template"]["spec"]["containers"]
+                self.assertEqual([v["value"] for v in scaler["env"] if v["name"] == "CP_RUNNER_ISSUER"],
+                                 ["1"] if enabled else [])
+                for files, reason in [(missing, "unexpected migration file set"),
+                                      (migrations | {cert: "0" * 64}, "migration digest mismatch")]:
+                    with self.assertRaisesRegex(ValueError, reason):
+                        components.run(req, dict(data, migrations=files), inputs)
+                apply.assert_not_called()
+                components.run(req, data, inputs)
+                apply.assert_called_once_with(expected, inputs["alloydb"], migrations)
+
 
 class Services(TestCase):
     def test_hpa_and_fixed_replicas_are_mutually_exclusive(self):

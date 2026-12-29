@@ -20,6 +20,27 @@ PHASES = ("bootstrap", "bound", "updated", "trial")
 DIFF = ("missingSlices", "extraSlices", "duplicateSlices", "invalidIndexes")
 COMMON = "batch phase ac object layer owner status reason sources next".split()
 SENTINEL = "unregisteredSentinel"
+RESPONSIBLE = {
+    "AC1": "平台", "AC2": "平台", "AC3": "运维", "AC4": "API 与平台",
+    "AC5": "账号与 API", "AC6": "账号与 API", "AC7": "账号与 API",
+    "AC8": "API 与权益方", "AC9": "API 与权益方", "AC10": "平台证书方",
+    "AC11": "Runner 与平台", "AC12": "API 与 Runner", "AC13": "控制面",
+    "AC14": "Autoscaler", "AC15": "API 与 Autoscaler", "AC16": "API",
+    "AC17": "账号、API、Runner 与权益方", "AC18": "运维与业务审批人",
+}
+SLICE_RESPONSIBLE = {"approved": "控制面", "compiled": "控制面", "immutable": "发布与平台",
+                     "active": "发布与平台", "mounted": "平台", "loaded": "Autoscaler"}
+OUTCOMES = {
+    ("已通过", "留存"): {"INPUT_VALID", "SCOPE_MATCH", "MATCH", "SLICES_MATCH"},
+    ("缺少供应", "核对供应"): {"MISMATCH"},
+    ("需真实环境核实", "补证"): {"UNVERIFIED"},
+    ("需真实环境核实", "另行核实"): {"OUT_OF_SCOPE", "NOT_DUE"},
+    ("缺少供应", "核对来源映射"): {"API_BINDING_MISSING", "API_BINDING_DUPLICATE",
+                             "API_BINDING_MISMATCH", "API_ENVFROM_FORBIDDEN"},
+    ("需真实环境核实", "补齐该对象证明"): {"API_BINDINGS_UNKNOWN", "API_BINDINGS_PARTIAL",
+                                   "SLICES_UNKNOWN", "SLICES_PARTIAL"},
+    ("缺少供应", "核对该配置"): {"SLICES_INCOMPLETE", "SLICES_DUPLICATE", "SLICES_EXTRA", "SLICES_INVALID"},
+}
 
 
 def pod(component, issuer=False):
@@ -59,25 +80,41 @@ def binding(obj, container):
 def scaler_projection(checks, spec, issuer):
     [container] = spec["containers"]
     env = container["env"]
-    configs = [e for e in env if e["name"] in ("CP_RELEASE_CHANNEL", "CP_API_CA_FILE", "CP_RUNNER_ISSUER")]
-    expected = [dict(name="CP_RELEASE_CHANNEL", value="release"),
-                dict(name="CP_API_CA_FILE", value="/etc/boxlite/ultra/ca.crt")]
+
+    def matches(name, **source):
+        return [e for e in env if e["name"] == name] == [dict(name=name, **source)]
+
+    identity = (spec["serviceAccountName"] == "autoscaler-next"
+                and matches("CP_ENV", value="ultra")
+                and matches("CP_ULTRA_PROJECT", value=stacks()["gke"]["project"])
+                and matches("POD_UID", valueFrom=dict(fieldRef=dict(fieldPath="metadata.uid")))
+                and matches("CP_WORKLOAD_ACCOUNT", valueFrom=dict(fieldRef=dict(fieldPath="spec.serviceAccountName"))))
+    config = (matches("CP_RELEASE_CHANNEL", value="release")
+              and matches("CP_API_CA_FILE", value="/etc/boxlite/ultra/ca.crt")
+              and matches("CP_SCALER_CONFIG", value="/etc/boxlite/pool.json")
+              and matches("CP_SCALER_PEERS", value="autoscaler-peers.ultra.svc")
+              and matches("OTEL_EXPORTER_OTLP_ENDPOINT", value="http://otel-collector.ultra.svc:4318"))
+    flags = [e for e in env if e["name"] == "CP_RUNNER_ISSUER"]
+    expected_flags = [dict(name="CP_RUNNER_ISSUER", value="1")] if issuer else []
     ports = [dict(containerPort=8081)]
     volumes = [dict(name="config", configMap=dict(name="ultra-pool")),
                dict(name="api-ca", secret=dict(secretName="ultra-api-ca", items=[dict(key="ca.crt", path="ca.crt")]))]
     mounts = [dict(name="config", mountPath="/etc/boxlite", readOnly=True),
               dict(name="api-ca", mountPath="/etc/boxlite/ultra", readOnly=True)]
     if issuer:
-        expected.append(dict(name="CP_RUNNER_ISSUER", value="1"))
         ports.append(dict(name="issuer", containerPort=8443))
         for name, source, files in [("issuer", "ultra-runner-issuer", ("issuer.crt", "issuer.key", "rpc-ca.crt")),
                                     ("issuer-tls", "ultra-autoscaler-tls", ("tls.crt", "tls.key"))]:
             volumes.append(dict(name=name, secret=dict(secretName=source, defaultMode=0o440,
                                                        items=[dict(key=f, path=f) for f in files])))
             mounts.append(dict(name=name, mountPath=f"/etc/boxlite/{name}", readOnly=True))
-    row(checks, "identity")["same"] = spec["serviceAccountName"] == "autoscaler-next"
-    row(checks, "config")["same"] = configs == expected
-    row(checks, "role")["same"] = container["envFrom"] == [{"secretRef": {"name": "ultra-autoscaler"}}]
+    row(checks, "identity")["same"] = identity
+    row(checks, "config")["same"] = config and flags == expected_flags
+    row(checks, "cache")["same"] = matches("CP_VALKEY_URL", value="redis://envoy.ultra.svc:6379")
+    secret_keys = {"CP_DATABASE_URL", "CP_API_TOKEN", "CP_SCALER_READ_TOKEN",
+                   "CP_SCALER_OPS_TOKEN", "CP_SCALER_RELEASE_TOKEN"}
+    row(checks, "role")["same"] = (container["envFrom"] == [{"secretRef": {"name": "ultra-autoscaler"}}]
+                                    and not any(e["name"] in secret_keys for e in env))
     row(checks, "ports")["same"] = container["ports"] == ports
     row(checks, "tls")["valid"] = spec["volumes"] == volumes
     row(checks, "mount")["valid"] = container["volumeMounts"] == mounts
@@ -196,6 +233,21 @@ def encode(root):
 
 
 class Readiness(TestCase):
+    def assert_outcome(self, result):
+        ac, obj, reason = result["ac"], result["object"], result["reason"]
+        name, _, key = obj.partition(".")
+        owner = RESPONSIBLE[ac]
+        if ac == "AC4" and name in ("S1", "S2", "S3", "scalers"):
+            owner = "Autoscaler 与平台"
+        if ac == "AC14" and (reason.startswith("SLICES_") or result["sources"] == [key]):
+            owner = SLICE_RESPONSIBLE[key]
+        self.assertEqual(result["owner"], owner, (ac, obj, reason))
+        outcome = next(pair for pair, reasons in OUTCOMES.items() if reason in reasons)
+        if key == "loaded" and reason.startswith("SLICES_") and reason != "SLICES_MATCH":
+            action = "补齐该副本的完整加载证据" if reason in ("SLICES_PARTIAL", "SLICES_UNKNOWN") else "核对该副本的生效配置"
+            outcome = outcome[0], action
+        self.assertEqual((result["status"], result["next"]), outcome, (ac, obj, reason))
+
     def check(self, root, expected):
         stream = root if hasattr(root, "read") else io.BytesIO(root if isinstance(root, bytes) else encode(root))
         output = io.BytesIO()
@@ -220,7 +272,7 @@ class Readiness(TestCase):
             extra = {"AC4": ["key", "index"], "AC14": list(DIFF)}.get(r["ac"], [])
             self.assertEqual(list(r), COMMON + extra)
             self.assertEqual(r["sources"], sorted(set(r["sources"])))
-            self.assertTrue(r["owner"] and r["next"])
+            self.assert_outcome(r)
             if r["ac"] == "AC14":
                 computed = r["reason"] in {"SLICES_MATCH", "SLICES_INCOMPLETE", "SLICES_INVALID",
                                            "SLICES_DUPLICATE", "SLICES_EXTRA"}
@@ -249,9 +301,12 @@ class Readiness(TestCase):
         self.assertTrue(all(r["sources"] == ["A"] for r in rows if r["layer"] == "实地"))
         self.assertEqual(self.find(rows, "network", "SCOPE_MATCH")["sources"], ["A", "O"])
         self.assertEqual(sum(r["reason"] == "NOT_DUE" for r in rows), 16)
-        for mapped, code in [(True, 0), (False, 1), (None, 1), (SENTINEL, 2)]:
+        for mapped, code, reason in [(True, 0, "SCOPE_MATCH"), (False, 1, "MISMATCH"),
+                                     (None, 1, "UNVERIFIED"), (SENTINEL, 2, "INPUT_INVALID")]:
             root["evidence"][1]["mapped"] = mapped
             expected = self.check(root, code)
+            obj = "input" if code == 2 else "network"
+            self.assertEqual([r["reason"] for r in expected if r["object"] == obj], [reason])
             proc = subprocess.run(["make", "--no-print-directory", "cp-pool-readiness"],
                                   cwd=Path(__file__).resolve().parents[4], input=encode(root),
                                   capture_output=True, timeout=15)
@@ -529,11 +584,23 @@ class Readiness(TestCase):
             for i in (0, 1):
                 spec = pod("autoscaler", issuer)
                 [container] = spec["containers"]
-                channel = next(entry for entry in container["env"] if entry["name"] == "CP_RELEASE_CHANNEL")
-                errors = [("config", channel, "value", "mock"),
+                env = {e["name"]: e for e in container["env"]}
+                errors = [("identity", spec, "serviceAccountName", "api"),
+                          ("identity", env["CP_ENV"], "value", "stage"),
+                          ("identity", env["CP_ULTRA_PROJECT"], "value", SENTINEL),
+                          ("cache", env["CP_VALKEY_URL"], "value", SENTINEL),
+                          ("config", env["CP_RELEASE_CHANNEL"], "value", "mock"),
                           ("role", container["envFrom"][0]["secretRef"], "name", "ultra-api"),
                           ("tls", spec["volumes"][1]["secret"], "secretName", "OTHER"),
                           ("ports", container["ports"][-1], "containerPort", 8080)]
+                for field in ("POD_UID", "CP_WORKLOAD_ACCOUNT"):
+                    errors.append(("identity", env[field]["valueFrom"]["fieldRef"], "fieldPath", "metadata.name"))
+                for field in ("CP_SCALER_CONFIG", "CP_SCALER_PEERS", "CP_API_CA_FILE", "OTEL_EXPORTER_OTLP_ENDPOINT"):
+                    errors.append(("config", env[field], "value", SENTINEL))
+                without_flag = [e for e in container["env"] if e["name"] != "CP_RUNNER_ISSUER"]
+                errors.append(("config", container, "env", without_flag + [dict(name="CP_RUNNER_ISSUER", value="0")]))
+                override = dict(name="CP_SCALER_READ_TOKEN", value=SENTINEL)
+                errors.append(("role", container, "env", container["env"] + [override]))
                 for volume in spec["volumes"][2:]:
                     errors.append(("tls", volume["secret"], "defaultMode", 0o444))
                     for item in volume["secret"]["items"]:
@@ -548,6 +615,12 @@ class Readiness(TestCase):
                     records = self.check(root, 1)
                     self.find(records, f"S{i+1}.{key}", "MISMATCH")
                     self.find(records, f"S{2-i}.{key}", "MATCH")
+                root = deepcopy(base)
+                row(root["scalers"][i]["rows"], "role")["valid"] = None
+                records = self.check(root, 1)
+                self.find(records, f"S{i+1}.role", "UNVERIFIED")
+                self.find(records, f"S{2-i}.role", "MATCH")
+                self.find(records, f"S{i+1}.identity", "MATCH")
             for key, field in [("config", "same"), ("mount", "present"), ("tls", "valid"), ("role", "valid"),
                                ("primary", "valid"), ("ports", "same"), ("loaded", "same"), ("observe", "valid")]:
                 root = deepcopy(base)
@@ -610,6 +683,13 @@ class Readiness(TestCase):
             check("tls", projected(changed), 1)
         base["api"]["bindings"][1] = binding("P1", dict(container, envFrom=[]))
         self.find(self.check(base, 1), "P1", "API_ENVFROM_FORBIDDEN")
+        base["api"]["bindings"][1] = binding("P1", container)
+        for supplied, reason in [(None, "UNVERIFIED"), (False, "MISMATCH")]:
+            row(base["api"]["rows"], "config")["present"] = supplied
+            records = self.check(base, 1)
+            self.find(records, "template", "MATCH")
+            self.find(records, "P1", "MATCH")
+            self.find(records, "P1.config", reason)
 
     def test_configuration_and_organization_grants_are_independent(self):
         base = request("trial", machines=["M1"])
@@ -627,7 +707,20 @@ class Readiness(TestCase):
             self.find(self.check(dict(base, queues=base["queues"][:-count]), 1), "Q2.15", "UNVERIFIED")
         root = deepcopy(base)
         root["queues"][0]["version"] = "V2"
-        self.find(self.check(root, 1), "Q1.00", "MISMATCH")
+        records = self.check(root, 1)
+        self.find(records, "Q1.00", "MISMATCH")
+        self.find(records, "Q1.00", "UNVERIFIED")
+        for index in (0, len(base["queues"])):
+            mixed = deepcopy(base)
+            mixed["queues"].insert(index, root["queues"][0])
+            for receipt, expected in [(True, ["MISMATCH"]), (False, ["MISMATCH"]),
+                                      (None, ["MISMATCH", "UNVERIFIED"])]:
+                approved = next(q for q in mixed["queues"] if q["version"] == "V1" and q["shard"] == "00")
+                approved["receipt"] = receipt
+                records = self.check(mixed, 1)
+                self.assertEqual([r["reason"] for r in records if r["object"] == "Q1.00"], expected)
+                self.find(records, "Q1.01", "MATCH")
+                self.find(records, "Q2.00", "MATCH")
         root["queues"][0]["shard"] = "16"
         self.check(root, 2)
         self.check(dict(base, queues=base["queues"] * 2), 2)
@@ -678,6 +771,16 @@ class Readiness(TestCase):
         positions = [("Pool", key, root["pool"][key]) for key in ("approved", "compiled", "immutable", "active")]
         positions += [(s["object"], key, s[key]) for s in root["scalers"] for key in ("mounted", "loaded")]
         for obj, link, item in positions:
+            evidence = proof(root, obj, link)
+            for mapped in (None, False):
+                evidence["mapped"] = mapped
+                records = self.check(root, 1)
+                self.assertEqual(sum(r["reason"] == "SLICES_MATCH" for r in records), 7)
+                unknown = self.find(records, f"{obj}.{link}", "SLICES_UNKNOWN")
+                self.assertEqual([unknown[k] for k in DIFF], [None]*4)
+                if mapped is False:
+                    self.find(records, f"{obj}.{link}", "MISMATCH")
+            evidence["mapped"] = True
             item["slices"] = only_seven
             records = self.check(root, 1)
             self.assertEqual(sum(r["reason"] == "SLICES_MATCH" for r in records), 7)
@@ -705,6 +808,15 @@ class Readiness(TestCase):
         result = self.check(root, 1)
         for link in ("mounted", "loaded"):
             self.find(result, "S2." + link, "SLICES_UNKNOWN")
+
+        root = request()
+        root["expected"]["scalers"][1] = "S3"
+        result = self.check(root, 1)
+        self.find(result, "scalers", "MISMATCH")
+        self.assertFalse(any(r["object"].startswith("S2.") for r in result))
+        for link in ("mounted", "loaded"):
+            self.find(result, "S1." + link, "SLICES_MATCH")
+            self.find(result, "S3." + link, "SLICES_UNKNOWN")
 
     def test_same_version_conflict_is_independent_of_slice_coverage(self):
         deploy = json.loads(EXAMPLE.read_bytes())["stages"]["ultra"]["deploy"]
@@ -734,6 +846,11 @@ class Readiness(TestCase):
                 obj[key]["slices"].reverse()
         self.check(base, 0)
         item = base["scalers"][1]["loaded"]
+        item["slices"] = SHARDS + ["16"]
+        records = self.check(base, 1)
+        extra = self.find(records, "S2.loaded", "SLICES_EXTRA")
+        self.assertEqual([extra[k] for k in DIFF], [[], ["16"], [], []])
+        self.assertEqual([r for r in records if r["ac"] == "AC14" and r["object"] == "S2.loaded"], [extra])
         item["slices"] = []
         self.assertEqual(self.find(self.check(base, 1), "S2.loaded", "SLICES_INCOMPLETE")["missingSlices"], SHARDS)
         item["slices"] = SHARDS.copy()
@@ -746,7 +863,8 @@ class Readiness(TestCase):
         for reason in ("INCOMPLETE", "DUPLICATE", "INVALID", "EXTRA"):
             bad = self.find(records, "S2.loaded", "SLICES_" + reason)
             self.assertEqual([bad[k] for k in DIFF], [["13"], ["16"], ["07"], list(range(17, 26))])
-        for invalid in ["07", {}, [1], [False], [None], [{}], [[]], ["é"*64 + "x"]]:
+        for invalid in ["07", {}, [1], [False], [None], [{}], [[]], ["é"*64 + "x"],
+                        ["00", 1, "02"], SHARDS + [False], ["07", None]]:
             item["slices"] = invalid
             self.check(base, 2)
         item["coverage"] = "unknown"

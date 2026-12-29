@@ -739,6 +739,11 @@ and `null` for unknown checks.
 Keep the approved inventory independent of the observations. For full
 input shapes, see the [synthetic examples](tests/test_readiness.py).
 
+Supply one queue record per organisation and slice at that organisation's
+approved version. A second version for the same slice causes a `MISMATCH`
+even when the approved record is complete. If the approved record or its
+evidence is missing, the report also marks the slice `UNVERIFIED`.
+
 Allow memory for the expanded report as well as the input. A small
 inventory with many missing observations can generate one result for
 every required check on each missing object.

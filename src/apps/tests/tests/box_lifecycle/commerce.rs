@@ -100,7 +100,7 @@ async fn two_apis_contend_for_the_last_organization_grant() -> Test {
     let (at_delete, pending) = tokio::sync::oneshot::channel();
     let (resume, ready) = tokio::sync::oneshot::channel();
     let mut gate = Some((at_delete, ready));
-    let task = tokio::spawn(queue::intercept_writes(listener, async move |op: Value| {
+    let intercept = queue::intercept_writes(listener, async move |op: Value| {
         // The primary has saved the intent, but the Runner cannot act yet.
         if op["action"] == "Delete"
             && op["phase"] == "Dispatched"
@@ -110,13 +110,40 @@ async fn two_apis_contend_for_the_last_organization_grant() -> Test {
             ready.await?;
         }
         Ok(true)
-    }));
-    let (cache, other, http) = queue::api_via(&rig, &proxy).await?;
-    plan(&rig, "10", 1).await?;
-    let mut ids = keys(&rig, "10");
+    });
+    let exercise = async {
+        let (cache, other, http) = queue::api_via(&rig, &proxy).await?;
+        let peer = format!("http://{}/v1/boxes", http.addr());
+        let result = contend_and_delete(&rig, peer, pending, resume).await;
+        http.shutdown().await?;
+        other.shutdown().await;
+        result?;
+        Test::Ok(cache)
+    };
+    // Drive the proxy through HTTP shutdown. Drop it before closing the cache
+    // so the expected client EOF cannot mask an earlier forwarding error.
+    let cache = tokio::select! {
+        biased;
+        result = intercept => {
+            result?;
+            return Err("cache proxy closed early".into());
+        }
+        result = tokio::time::timeout(Duration::from_secs(30), exercise) => result??,
+    };
+    cache.close().await?;
+    rig.shutdown().await
+}
+
+async fn contend_and_delete(
+    rig: &Rig,
+    peer: String,
+    pending: tokio::sync::oneshot::Receiver<()>,
+    resume: tokio::sync::oneshot::Sender<()>,
+) -> Test {
+    plan(rig, "10", 1).await?;
+    let mut ids = keys(rig, "10");
     let (left, right) = (ids.next().unwrap(), ids.next().unwrap());
     drop(ids);
-    let peer = format!("http://{}/v1/boxes", http.addr());
     let request = |url: &str, key: &str| {
         rig.client
             .post(url)
@@ -137,7 +164,7 @@ async fn two_apis_contend_for_the_last_organization_grant() -> Test {
     assert_eq!(denied.status(), 429);
     assert_eq!(denied.json::<Value>().await?["code"], "resource_exhausted");
     let denied_id = operation_id(&rig.inventory.org, "owner", Some(&denied_key))?;
-    queue::assert_no_submission(&rig, &denied_id)?;
+    queue::assert_no_submission(rig, &denied_id)?;
     assert!(
         rig.fields(Key::Operation("10", &denied_id))
             .await?
@@ -153,7 +180,7 @@ async fn two_apis_contend_for_the_last_organization_grant() -> Test {
     .await?;
     assert_eq!(count, 1);
     assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 1);
-    check_counts(&rig, "10", 1, 0).await?;
+    check_counts(rig, "10", 1, 0).await?;
     let replay = || request(&replay_url, &key);
     assert_eq!(response(replay(), 201).await?, first);
     let change = |url: &str, action: &str, key: &str| {
@@ -166,7 +193,7 @@ async fn two_apis_contend_for_the_last_organization_grant() -> Test {
     let start_key = Uuid::new_v4().to_string();
     let stopped = response(change(&rig.url(), "stop", &stop_key), 200).await?;
     assert_eq!(stopped["status"], "stopped");
-    check_counts(&rig, "10", 1, 0).await?;
+    check_counts(rig, "10", 1, 0).await?;
     let started = response(change(&rig.url(), "start", &start_key), 200).await?;
     assert_eq!(started["status"], "running");
     assert_eq!(
@@ -177,7 +204,7 @@ async fn two_apis_contend_for_the_last_organization_grant() -> Test {
         response(change(&peer, "start", &start_key), 200).await?,
         started
     );
-    check_counts(&rig, "10", 1, 0).await?;
+    check_counts(rig, "10", 1, 0).await?;
     let delete_key = Uuid::new_v4().to_string();
     let delete = |url: &str| {
         rig.client
@@ -187,35 +214,32 @@ async fn two_apis_contend_for_the_last_organization_grant() -> Test {
     };
     let quota = Key::Quota("10", &rig.inventory.org);
     let revision = rig.fields(quota).await?["revision"].parse::<u64>()?;
-    let deleting = tokio::spawn(response(delete(&peer), 204));
-    tokio::time::timeout(Duration::from_secs(3), pending).await??;
-    let intent: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT FROM box_lifecycle_intent WHERE box_id=$1
-         AND desired_state='DESTROYED' AND terminal IS NULL)",
-    )
-    .bind(id)
-    .fetch_one(rig.db.pool())
-    .await?;
-    assert!(intent);
-    assert_eq!(rig.record(id).await?.0, "STARTED");
-    check_counts(&rig, "10", 1, 0).await?;
-    resume.send(()).unwrap();
-    deleting.await??;
+    let before_dispatch = async {
+        tokio::time::timeout(Duration::from_secs(3), pending).await??;
+        let intent: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM box_lifecycle_intent WHERE box_id=$1
+             AND desired_state='DESTROYED' AND terminal IS NULL)",
+        )
+        .bind(id)
+        .fetch_one(rig.db.pool())
+        .await?;
+        assert!(intent);
+        assert_eq!(rig.record(id).await?.0, "STARTED");
+        check_counts(rig, "10", 1, 0).await?;
+        resume.send(()).unwrap();
+        Test::Ok(())
+    };
+    tokio::try_join!(response(delete(&peer), 204), before_dispatch)?;
     assert_eq!(rig.record(id).await?.0, "DESTROYED");
-    check_counts(&rig, "10", 0, 0).await?;
+    check_counts(rig, "10", 0, 0).await?;
     let refunded = rig.fields(quota).await?;
     assert_eq!(refunded["revision"], (revision + 1).to_string());
     response(delete(&rig.url()), 204).await?;
     assert_eq!(rig.fields(quota).await?, refunded);
     assert_eq!(response(replay(), 201).await?, first);
-    check_counts(&rig, "10", 0, 0).await?;
+    check_counts(rig, "10", 0, 0).await?;
     assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 2);
-    rig.assert_lifecycle_settled(id).await?;
-    http.shutdown().await?;
-    other.shutdown().await;
-    cache.close().await?;
-    task.abort();
-    rig.shutdown().await
+    rig.assert_lifecycle_settled(id).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

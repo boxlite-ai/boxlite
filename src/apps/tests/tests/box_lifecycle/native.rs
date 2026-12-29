@@ -336,7 +336,8 @@ async fn api_waiter(slice: &str, departure: Departure) -> Test {
         Departure::Cancellation => (429, 1),
         Departure::Expiry => (503, 1),
     };
-    let waiting = tokio::spawn(response(request().json(&spec), status));
+    let mut waiting = tokio::task::JoinSet::new();
+    waiting.spawn(response(request().json(&spec), status));
     let mut db = rig.redis.clone();
     wait_for_queued(&rig, &limit).await?;
     let record = rig.fields(Key::Operation(slice, &id)).await?;
@@ -350,7 +351,10 @@ async fn api_waiter(slice: &str, departure: Departure) -> Test {
         "idempotency_request_mismatch"
     );
     assert_eq!(rig.fields(Key::Operation(slice, &id)).await?, record);
-    assert!(!waiting.is_finished());
+    if let Some(result) = waiting.try_join_next() {
+        result??;
+        return Err("Create finished before its queue sample".into());
+    }
     let pods = [rig.pod_uid.to_string()];
     assert_eq!(record["pod"], pods[0]);
     let queue = Key::Queue(slice, &pods[0]).name(&rig.cfg.environment)?;
@@ -392,6 +396,7 @@ async fn api_waiter(slice: &str, departure: Departure) -> Test {
     assert_eq!(live.resources.disk_bytes, 10 << 30);
     assert_eq!(demand(item.deadline_ms - 1, &reading).count, 1);
     assert_eq!(demand(item.deadline_ms, &reading).count, 0);
+    assert_eq!(rig.fields(Key::Operation(slice, &id)).await?, record);
 
     match departure {
         Departure::Promotion => invalid_queue_samples(&rig, &item.operation).await?,
@@ -409,7 +414,9 @@ async fn api_waiter(slice: &str, departure: Departure) -> Test {
         let box_id = first["box_id"].as_str().unwrap();
         response(rig.post(&format!("/{box_id}/stop")), 200).await?;
     }
-    let reply = waiting.await??;
+    let reply = tokio::time::timeout(Duration::from_secs(12), waiting.join_next())
+        .await?
+        .expect("one waiting Create")??;
     let replay = response(request().json(&spec), status).await?;
     match departure {
         Departure::Promotion => {
@@ -488,12 +495,41 @@ async fn invalid_queue_samples(rig: &Rig, op: &cp_contracts::scheduling::CreateO
     let slices = queue_slices();
     let source = source(rig);
     let mut db = rig.redis.clone();
-    if slice == "13" {
-        interrupted_queue_sample(rig, slice, &pods).await?;
-        let retry = source.sample(&pods, &slices, now()).await?;
-        assert_eq!(retry.waiting.len(), 1);
-        assert_eq!(&retry.waiting[0].operation, op);
-    }
+    interrupted_queue_sample(rig, slice, &pods).await?;
+    let at = now();
+    let retry = source.sample(&pods, &slices, at).await?;
+    assert_eq!(retry.waiting.len(), 1);
+    assert_eq!(&retry.waiting[0].operation, op);
+    assert!(op.waiting(&pods[0], at));
+    let demand = |region, grants| effective(at, region, &retry.waiting, grants);
+    assert_eq!(demand(&rig.cfg.region, &retry.grants).unwrap().count, 1);
+    let excluded =
+        demand("us-west1", &retry.grants).expect("complete sample outside allowed region");
+    assert_eq!(excluded.count, 0);
+    assert_eq!(excluded.resources, Default::default());
+    let mut inconsistent = retry.grants.clone();
+    assert_eq!(inconsistent[0].queued_count, 1);
+    inconsistent[0].queued_count = 0;
+    assert!(demand(&rig.cfg.region, &inconsistent).is_none());
+
+    // Move the reader's clock across the entitlement boundary while the same
+    // indexed Create is still live on both sides of it.
+    let entitlement = Key::Entitlements(&op.org_id).name(&rig.cfg.environment)?;
+    let expires: u64 = db.hget(&entitlement, "expires_at_ms").await?;
+    let boundary = op.deadline_ms.unwrap() - 1;
+    assert!(at < boundary && boundary < expires && op.waiting(&pods[0], boundary));
+    db.hset::<_, _, _, ()>(&entitlement, "expires_at_ms", boundary)
+        .await?;
+    let before = source.sample(&pods, &slices, boundary - 1).await?;
+    let expired = source.sample(&pods, &slices, boundary).await;
+    db.hset::<_, _, _, ()>(&entitlement, "expires_at_ms", expires)
+        .await?;
+    assert_eq!(before.waiting, retry.waiting);
+    assert_eq!(before.grants, retry.grants);
+    assert_eq!(
+        expired.err().expect("expired entitlement").to_string(),
+        "expired or inconsistent quota"
+    );
     // An unverified slice cannot establish demand, even with a valid waiter.
     let quota = Key::Quota(slice, &op.org_id).name(&rig.cfg.environment)?;
     let version: u64 = db.hget(&quota, "quota_version").await?;
@@ -517,6 +553,10 @@ async fn invalid_queue_samples(rig: &Rig, op: &cp_contracts::scheduling::CreateO
             .is_err()
     );
     db.zrem::<_, _, ()>(&extra, id).await?;
+    let recovered = source.sample(&pods, &slices, now()).await?;
+    assert_eq!(recovered.waiting, retry.waiting);
+    assert_eq!(recovered.grants, retry.grants);
+    assert!(op.waiting(&pods[0], now()));
     Ok(())
 }
 
@@ -524,34 +564,37 @@ async fn interrupted_queue_sample(rig: &Rig, slice: &str, pods: &[String]) -> Te
     let listener = tokio::net::TcpListener::bind(support::LOCAL).await?;
     let url = format!("redis://{}", listener.local_addr()?);
     let queue = Key::Queue(slice, &pods[0]).name(&rig.cfg.environment)?;
-    let (hit, interrupted) = tokio::sync::oneshot::channel();
-    let mut hit = Some(hit);
-    let proxy = tokio::spawn(queue::intercept_commands(
+    let proxy = queue::intercept_commands(
         listener,
         async move |args: &[Vec<u8>]| {
             // Disconnect after the reader counted the live waiter, before it reads the page.
             if args.len() >= 2 && args[0] == b"ZRANGE" && args[1] == queue.as_bytes() {
-                hit.take().unwrap().send(()).unwrap();
                 return Err("interrupted queue read".into());
             }
             Ok(())
         },
         async |_| Ok(true),
-    ));
-    let cache = cp_valkey::Valkey::connect(&url, &Default::default()).await?;
-    let reader = Source {
-        cache: &cache,
-        ..source(rig)
+    );
+    let read = async {
+        let cache = cp_valkey::Valkey::connect(&url, &Default::default()).await?;
+        let reader = Source {
+            cache: &cache,
+            ..source(rig)
+        };
+        let result = reader.sample(pods, &queue_slices(), now()).await;
+        cache.close().await?;
+        assert!(matches!(
+            result.err().as_deref().and_then(|e| e.downcast_ref()),
+            Some(cp_valkey::Error::RetryRead(_))
+        ));
+        Test::Ok(())
     };
-    let result = reader.sample(pods, &queue_slices(), now()).await;
-    tokio::time::timeout(Duration::from_secs(1), interrupted).await??;
-    assert!(matches!(
-        result.err().as_deref().and_then(|e| e.downcast_ref()),
-        Some(cp_valkey::Error::RetryRead(_))
-    ));
-    assert!(proxy.await?.is_err());
-    cache.close().await?;
-    Ok(())
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let (fault, result) = tokio::join!(proxy, read);
+        assert_eq!(fault.unwrap_err().to_string(), "interrupted queue read");
+        result
+    })
+    .await?
 }
 
 pub(super) async fn assert_expired_waiter(rig: &Rig, id: &str, pod: &str, deadline: u64) -> Test {

@@ -260,9 +260,15 @@ mod tests {
                 revision: 1,
             });
             assert!(!snapshot.has_inflight());
-            assert_eq!(snapshot.manual(kind, 49), Some(100));
-            assert_eq!(snapshot.manual(kind, 50), None);
-            assert!(!snapshot.plans.is_empty());
+            assert_eq!(snapshot.plans.len(), 1);
+            // A manual target can expire while the open plan remains in the snapshot.
+            for (now, target) in [(49, Some(100)), (50, None)] {
+                assert_eq!(snapshot.manual(kind, now), target);
+                assert!(decide("set-stable", &cmd, &snapshot, Some(&i), now).is_err());
+                let empty = decide("set-stable", &cmd, &state, Some(&i), now)?;
+                assert_eq!(empty.control.stable_candidate_tag, cmd.tag);
+                assert_eq!(empty.control.stable_manifest_sha256, cmd.sha256);
+            }
         }
         i.instances = 1;
         assert!(decide("set-stable", &cmd, &state, Some(&i), 0).is_err());

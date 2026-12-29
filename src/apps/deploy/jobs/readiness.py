@@ -236,13 +236,12 @@ class Report:
             for shard in schema.SHARDS:
                 target = f"{obj}.{shard}"
                 row = queues.get((obj, version, shard))
-                if (obj, shard) in wrong:
-                    self.emit(13, target, "MISMATCH")
                 if row is None:
-                    self.emit(13, target, "UNVERIFIED")
-                    continue
-                sources, checks = self.evidence(obj, row["approved"], row["observed"])
-                checks.extend(row[field] for field in schema.QUEUE_CHECKS)
+                    sources, checks = [], [None]
+                else:
+                    sources, checks = self.evidence(obj, row["approved"], row["observed"])
+                    checks.extend(row[field] for field in schema.QUEUE_CHECKS)
+                checks.append((obj, shard) not in wrong)
                 self.compare(13, target, sources, checks)
 
     def objects(self):
