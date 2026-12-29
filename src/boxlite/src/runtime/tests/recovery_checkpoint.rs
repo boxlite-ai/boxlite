@@ -357,6 +357,303 @@ fn recovery_skips_orphan_directory_with_live_shim_and_blocks_pending_snapshot() 
     );
 }
 
+#[test]
+fn pending_snapshot_recovery_rebuilds_the_moved_disk_backing_edge() {
+    let (runtime, _temp) = create_test_runtime();
+    let config = test_box_config_in_layout(false, &runtime);
+    let state = BoxState::new();
+    let layout = runtime
+        .layout
+        .box_layout(config.id.as_str(), false)
+        .unwrap();
+    std::fs::create_dir_all(layout.disks_dir()).unwrap();
+    let container_disk = layout
+        .disks_dir()
+        .join(crate::disk::constants::filenames::CONTAINER_DISK);
+    let snapshot_dir = layout.root().join("snapshots/pending");
+    std::fs::create_dir_all(&snapshot_dir).unwrap();
+
+    let base = runtime.layout.bases_dir().join("snapshot-parent.qcow2");
+    let base_disk = crate::disk::Qcow2Helper::create_disk(&base, true).unwrap();
+    let virtual_size = base_disk.virtual_size();
+    base_disk.leak();
+    let snapshot_disk = snapshot_dir.join(crate::disk::constants::filenames::CONTAINER_DISK);
+    crate::disk::Qcow2Helper::create_cow_child_disk(
+        &base,
+        crate::disk::BackingFormat::Qcow2,
+        &snapshot_disk,
+        virtual_size,
+    )
+    .unwrap()
+    .leak();
+    std::fs::write(
+        layout.root().join(".snapshot_pending"),
+        serde_json::json!({
+            "snapshot_dir": snapshot_dir,
+            "container_disk": container_disk,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    runtime
+        .base_disk_mgr
+        .initialize_backing_dependencies(&runtime.layout.boxes_dir())
+        .unwrap();
+    runtime
+        .recover_pending_snapshots(&[(config, state)])
+        .unwrap();
+
+    assert_eq!(
+        runtime
+            .base_disk_mgr
+            .dependencies()
+            .backing_for_child(&container_disk)
+            .unwrap(),
+        Some(base.canonicalize().unwrap())
+    );
+}
+
+#[test]
+fn pending_snapshot_recovery_keeps_a_disk_used_by_an_external_clone() {
+    let (runtime, _temp) = create_test_runtime();
+    let config = test_box_config_in_layout(false, &runtime);
+    let state = BoxState::new();
+    let layout = runtime
+        .layout
+        .box_layout(config.id.as_str(), false)
+        .unwrap();
+    std::fs::create_dir_all(layout.disks_dir()).unwrap();
+    let container_disk = layout
+        .disks_dir()
+        .join(crate::disk::constants::filenames::CONTAINER_DISK);
+    let snapshot_dir = layout.root().join("snapshots/pending");
+    std::fs::create_dir_all(&snapshot_dir).unwrap();
+    let snapshot_disk = snapshot_dir.join(crate::disk::constants::filenames::CONTAINER_DISK);
+    let snapshot_base = crate::disk::Qcow2Helper::create_disk(&snapshot_disk, true).unwrap();
+    let virtual_size = snapshot_base.virtual_size();
+    snapshot_base.leak();
+
+    let clone_base = runtime.layout.bases_dir().join("external-clone-base.qcow2");
+    crate::disk::Qcow2Helper::create_cow_child_disk(
+        &snapshot_disk,
+        crate::disk::BackingFormat::Qcow2,
+        &clone_base,
+        virtual_size,
+    )
+    .unwrap()
+    .leak();
+    runtime
+        .base_disk_mgr
+        .dependencies()
+        .reconcile_child_from_disk(&clone_base)
+        .unwrap();
+    std::fs::write(
+        layout.root().join(".snapshot_pending"),
+        serde_json::json!({
+            "snapshot_dir": snapshot_dir,
+            "container_disk": container_disk,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    runtime
+        .base_disk_mgr
+        .initialize_backing_dependencies(&runtime.layout.boxes_dir())
+        .unwrap();
+    assert!(
+        runtime
+            .base_disk_mgr
+            .dependencies()
+            .has_dependents(&snapshot_disk)
+            .unwrap()
+    );
+    assert!(!container_disk.exists());
+    let box_id = config.id.as_str().to_owned();
+    let persisted = vec![(config.clone(), state.clone())];
+    runtime.recover_pending_snapshots(&persisted).unwrap();
+
+    assert!(!container_disk.exists());
+    assert!(snapshot_disk.exists());
+    assert!(layout.root().join(".snapshot_pending").exists());
+    assert!(
+        runtime
+            .base_disk_mgr
+            .dependencies()
+            .has_dependents(&snapshot_disk)
+            .unwrap()
+    );
+    assert!(
+        runtime
+            .snapshot_mgr
+            .get(&box_id, "pending")
+            .unwrap()
+            .is_some(),
+        "a snapshot kept for an external clone must have recoverable API metadata"
+    );
+
+    std::fs::remove_file(&clone_base).unwrap();
+    runtime
+        .base_disk_mgr
+        .dependencies()
+        .remove_child(&clone_base)
+        .unwrap();
+    runtime.recover_pending_snapshots(&persisted).unwrap();
+
+    assert!(container_disk.exists());
+    assert!(!snapshot_disk.exists());
+    assert!(!layout.root().join(".snapshot_pending").exists());
+    assert!(
+        runtime
+            .snapshot_mgr
+            .get(&box_id, "pending")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn pending_snapshot_recovery_keeps_external_dependency_after_source_restore() {
+    let (runtime, _temp) = create_test_runtime();
+    let config = test_box_config_in_layout(false, &runtime);
+    let state = BoxState::new();
+    let layout = runtime
+        .layout
+        .box_layout(config.id.as_str(), false)
+        .unwrap();
+    let disks_dir = layout.disks_dir();
+    let snapshot_dir = layout.root().join("snapshots/pending");
+    std::fs::create_dir_all(&disks_dir).unwrap();
+    std::fs::create_dir_all(&snapshot_dir).unwrap();
+
+    let snapshot_disk = snapshot_dir.join(crate::disk::constants::filenames::CONTAINER_DISK);
+    let snapshot = crate::disk::Qcow2Helper::create_disk(&snapshot_disk, true).unwrap();
+    let virtual_size = snapshot.virtual_size();
+    snapshot.leak();
+    let other_base = runtime.layout.bases_dir().join("other-base.qcow2");
+    crate::disk::Qcow2Helper::create_disk(&other_base, true)
+        .unwrap()
+        .leak();
+    let container_disk = disks_dir.join(crate::disk::constants::filenames::CONTAINER_DISK);
+    crate::disk::Qcow2Helper::create_cow_child_disk(
+        &other_base,
+        crate::disk::BackingFormat::Qcow2,
+        &container_disk,
+        virtual_size,
+    )
+    .unwrap()
+    .leak();
+    let external_clone = runtime.layout.bases_dir().join("external-clone-base.qcow2");
+    crate::disk::Qcow2Helper::create_cow_child_disk(
+        &snapshot_disk,
+        crate::disk::BackingFormat::Qcow2,
+        &external_clone,
+        virtual_size,
+    )
+    .unwrap()
+    .leak();
+    runtime
+        .base_disk_mgr
+        .dependencies()
+        .reconcile_child_from_disk(&external_clone)
+        .unwrap();
+
+    std::fs::write(
+        layout.root().join(".snapshot_pending"),
+        serde_json::json!({
+            "snapshot_dir": snapshot_dir,
+            "container_disk": container_disk,
+            "source_dev": 0,
+            "source_ino": 0,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    runtime
+        .base_disk_mgr
+        .initialize_backing_dependencies(&runtime.layout.boxes_dir())
+        .unwrap();
+    assert!(
+        runtime
+            .base_disk_mgr
+            .dependencies()
+            .has_dependents(&snapshot_disk)
+            .unwrap()
+    );
+
+    let box_id = config.id.as_str().to_owned();
+    runtime
+        .recover_pending_snapshots(&[(config, state)])
+        .unwrap();
+
+    assert!(container_disk.exists());
+    assert!(snapshot_disk.exists());
+    assert!(
+        runtime
+            .base_disk_mgr
+            .dependencies()
+            .has_dependents(&snapshot_disk)
+            .unwrap()
+    );
+    assert!(!layout.root().join(".snapshot_pending").exists());
+    assert!(
+        runtime
+            .snapshot_mgr
+            .get(&box_id, "pending")
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn recovery_clears_marker_for_deleted_snapshot_without_invalidating_index() {
+    let (runtime, _temp) = create_test_runtime();
+    let config = test_box_config_in_layout(false, &runtime);
+    let state = BoxState::new();
+    let layout = runtime
+        .layout
+        .box_layout(config.id.as_str(), false)
+        .unwrap();
+    let disks_dir = layout.disks_dir();
+    std::fs::create_dir_all(&disks_dir).unwrap();
+    let container_disk = disks_dir.join(crate::disk::constants::filenames::CONTAINER_DISK);
+    crate::disk::Qcow2Helper::create_disk(&container_disk, true)
+        .unwrap()
+        .leak();
+    let marker = layout.root().join(".snapshot_pending");
+    std::fs::write(
+        &marker,
+        serde_json::json!({
+            "snapshot_dir": layout.root().join("snapshots/deleted"),
+            "container_disk": container_disk,
+            "source_dev": 0,
+            "source_ino": 0,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    runtime
+        .base_disk_mgr
+        .initialize_backing_dependencies(&runtime.layout.boxes_dir())
+        .unwrap();
+
+    runtime
+        .recover_pending_snapshots(&[(config, state)])
+        .unwrap();
+
+    assert!(container_disk.exists());
+    assert!(!marker.exists());
+    assert_eq!(
+        runtime
+            .base_disk_mgr
+            .dependencies()
+            .backing_for_child(&container_disk)
+            .unwrap(),
+        None
+    );
+}
+
 #[tokio::test]
 async fn ensure_disk_mutable_blocks_pending_paused_and_uncommitted_live_shim() {
     let (runtime, _temp) = create_test_runtime();
@@ -718,7 +1015,7 @@ fn shutdown_sync_refuses_to_signal_unverified_checkpoint_and_paused_boxes() {
 }
 
 #[test]
-fn recovery_phase1_and_phase15_protect_unverified_live_pid_with_dead_shim_pid() {
+fn recovery_skips_pending_snapshot_for_unverified_live_pid_with_dead_shim_pid() {
     let (runtime, _temp) = create_test_runtime();
     let (pid_a, child_a) = spawn_dummy_process();
     let _child_a = ChildGuard(child_a);
@@ -741,7 +1038,7 @@ fn recovery_phase1_and_phase15_protect_unverified_live_pid_with_dead_shim_pid() 
         .add_box(&auto_rm_cfg, &auto_rm_state)
         .unwrap();
 
-    // Phase 1.5: no checkpoint/ and non-Paused status, DB PID A is alive,
+    // No checkpoint and non-Paused status, DB PID A is alive,
     // shim.pid points to dead PID B, .snapshot_pending marker present.
     let snap_cfg = test_box_config_in_layout(false, &runtime);
     let snap_layout = runtime
@@ -778,7 +1075,7 @@ fn recovery_phase1_and_phase15_protect_unverified_live_pid_with_dead_shim_pid() 
     );
     assert!(
         marker.exists(),
-        "Phase 1.5 must not run recover_pending_snapshot with unverified live DB PID"
+        "pending snapshot recovery must skip unverified live DB PID"
     );
     assert!(crate::util::is_process_alive(pid_a));
 }

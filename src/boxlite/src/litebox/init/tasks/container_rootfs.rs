@@ -235,6 +235,7 @@ async fn run_container_rootfs(
 
     let resolved_image = resolved_image_of(rootfs_spec, reuse_rootfs, &image);
     let layout_clone = layout.clone();
+    let dependencies = runtime.base_disk_mgr.dependencies().clone();
     let span = tracing::Span::current();
     // Hold `InitCtx` across staged COW disk creation and atomic publish so
     // direct cancellation cannot release `op_lock` before the blocking write
@@ -244,8 +245,9 @@ async fn run_container_rootfs(
     let ctx_guard = std::sync::Arc::clone(ctx);
     let resolved_for_guard = resolved_image.clone();
     let disk = tokio::task::spawn_blocking(move || {
-        let staged =
-            span.in_scope(|| stage_cow_disk(&rootfs_result, &layout_clone, disk_size_gb))?;
+        let staged = span.in_scope(|| {
+            stage_cow_disk_tracked(&rootfs_result, &layout_clone, disk_size_gb, &dependencies)
+        })?;
         let disk = staged.publish()?;
         {
             let mut guard_ctx = ctx_guard.blocking_lock();
@@ -282,28 +284,50 @@ struct StagedCowDisk {
     cow_disk_path: std::path::PathBuf,
     base_disk_path: std::path::PathBuf,
     target_disk_size: u64,
+    dependencies: Option<crate::db::BackingDependencyStore>,
+    backing_intent: Option<crate::db::BackingIntent>,
 }
 
 impl StagedCowDisk {
+    fn cancel_intent_after_temp_cleanup(&self) {
+        let (Some(dependencies), Some(intent)) = (&self.dependencies, self.backing_intent) else {
+            return;
+        };
+        let temp_path = self.temp_disk.path();
+        match std::fs::remove_file(temp_path) {
+            Ok(()) => {
+                let _ = dependencies.cancel(intent);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let _ = dependencies.cancel(intent);
+            }
+            Err(error) => tracing::warn!(
+                path = %temp_path.display(),
+                %error,
+                "Keeping rootfs backing intent after failed disk cleanup"
+            ),
+        }
+    }
+
     fn publish(self) -> BoxliteResult<Disk> {
         let temp_path = self.temp_disk.path().to_path_buf();
-        std::fs::File::open(&temp_path)
-            .and_then(|file| file.sync_all())
-            .map_err(|e| {
-                BoxliteError::Storage(format!(
-                    "Failed to sync staged COW disk {}: {}",
-                    temp_path.display(),
-                    e
-                ))
-            })?;
-        std::fs::rename(&temp_path, &self.cow_disk_path).map_err(|e| {
-            BoxliteError::Storage(format!(
+        if let Err(error) = std::fs::File::open(&temp_path).and_then(|file| file.sync_all()) {
+            self.cancel_intent_after_temp_cleanup();
+            return Err(BoxliteError::Storage(format!(
+                "Failed to sync staged COW disk {}: {}",
+                temp_path.display(),
+                error
+            )));
+        }
+        if let Err(error) = std::fs::rename(&temp_path, &self.cow_disk_path) {
+            self.cancel_intent_after_temp_cleanup();
+            return Err(BoxliteError::Storage(format!(
                 "Failed to replace COW disk {} from {}: {}",
                 self.cow_disk_path.display(),
                 temp_path.display(),
-                e
-            ))
-        })?;
+                error
+            )));
+        }
 
         // Keep the COW disk across box restarts; delete it only when the box is removed.
         let _ = self.temp_disk.leak(); // Already moved to cow_disk_path
@@ -317,6 +341,9 @@ impl StagedCowDisk {
                         e
                     ))
                 })?;
+        }
+        if let (Some(dependencies), Some(intent)) = (&self.dependencies, self.backing_intent) {
+            dependencies.commit(intent)?;
         }
         let disk = Disk::new(self.cow_disk_path.clone(), DiskFormat::Qcow2, true); // persistent=true
 
@@ -338,10 +365,29 @@ impl StagedCowDisk {
 /// * `layout` - Box filesystem layout for disk paths
 /// * `disk_size_gb` - Optional user-specified disk size in GB. If set, the COW disk
 ///   will have this virtual size (or the base disk size, whichever is larger).
+#[cfg(test)]
 fn stage_cow_disk(
     rootfs_result: &ContainerRootfsPrepResult,
     layout: &crate::runtime::layout::BoxFilesystemLayout,
     disk_size_gb: Option<u64>,
+) -> BoxliteResult<StagedCowDisk> {
+    stage_cow_disk_impl(rootfs_result, layout, disk_size_gb, None)
+}
+
+fn stage_cow_disk_tracked(
+    rootfs_result: &ContainerRootfsPrepResult,
+    layout: &crate::runtime::layout::BoxFilesystemLayout,
+    disk_size_gb: Option<u64>,
+    dependencies: &crate::db::BackingDependencyStore,
+) -> BoxliteResult<StagedCowDisk> {
+    stage_cow_disk_impl(rootfs_result, layout, disk_size_gb, Some(dependencies))
+}
+
+fn stage_cow_disk_impl(
+    rootfs_result: &ContainerRootfsPrepResult,
+    layout: &crate::runtime::layout::BoxFilesystemLayout,
+    disk_size_gb: Option<u64>,
+    dependencies: Option<&crate::db::BackingDependencyStore>,
 ) -> BoxliteResult<StagedCowDisk> {
     match rootfs_result {
         ContainerRootfsPrepResult::DiskImage {
@@ -358,21 +404,49 @@ fn stage_cow_disk(
 
             let cow_disk_path = layout.disk_path();
             let temp_path = temp_cow_disk_path(&cow_disk_path)?;
-            let temp_disk = Qcow2Helper::create_cow_child_disk_unsynced(
+            let backing_intent = dependencies
+                .map(|dependencies| dependencies.begin(&cow_disk_path, base_disk_path))
+                .transpose()?;
+            let temp_disk = match Qcow2Helper::create_cow_child_disk_unsynced(
                 base_disk_path,
                 BackingFormat::Raw,
                 &temp_path,
                 target_disk_size,
-            )
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(&temp_path);
-            })?;
+            ) {
+                Ok(disk) => disk,
+                Err(error) => {
+                    let removed = match std::fs::remove_file(&temp_path) {
+                        Ok(()) => true,
+                        Err(cleanup_error)
+                            if cleanup_error.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            true
+                        }
+                        Err(cleanup_error) => {
+                            tracing::warn!(
+                                path = %temp_path.display(),
+                                %cleanup_error,
+                                "Keeping rootfs backing intent after failed disk cleanup"
+                            );
+                            false
+                        }
+                    };
+                    if removed
+                        && let (Some(dependencies), Some(intent)) = (dependencies, backing_intent)
+                    {
+                        let _ = dependencies.cancel(intent);
+                    }
+                    return Err(error);
+                }
+            };
 
             Ok(StagedCowDisk {
                 temp_disk,
                 cow_disk_path,
                 base_disk_path: base_disk_path.clone(),
                 target_disk_size,
+                dependencies: dependencies.cloned(),
+                backing_intent,
             })
         }
         ContainerRootfsPrepResult::Layers { .. } => Err(BoxliteError::Internal(
