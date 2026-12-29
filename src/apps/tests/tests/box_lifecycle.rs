@@ -4,6 +4,8 @@ mod cleanup;
 mod commerce;
 #[path = "box_lifecycle/control.rs"]
 mod control;
+#[path = "box_lifecycle/exec.rs"]
+mod exec;
 #[path = "box_lifecycle/expiry.rs"]
 mod expiry;
 #[path = "box_lifecycle/ingress.rs"]
@@ -772,6 +774,28 @@ async fn failed_creation_replays_failure_after_the_release_is_accounted() -> Tes
             .fetch_one(rig.db.pool())
             .await?;
     assert_eq!(saved, "FAILED");
+    let id: String =
+        sqlx::query_scalar("SELECT box_id FROM box_lifecycle WHERE org_id=$1::text::uuid")
+            .bind(&rig.inventory.org)
+            .fetch_one(rig.db.pool())
+            .await?;
+    let rejected = response(
+        rig.post(&format!("/{id}/exec"))
+            .json(&json!({"sync":true,"command":"pwd"})),
+        503,
+    )
+    .await?;
+    assert_eq!(rejected["code"], "engine_unavailable");
+    assert_eq!(rejected["boxId"], id);
+    assert_eq!(rejected["recoverable"], false);
+    assert!(
+        rejected["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Box state transition failed: ")
+    );
+    assert!(rejected.get("progress").is_none() && rejected.get("jobStatus").is_none());
+    assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 0);
     let ledger = rig.ledger().await?;
     assert_eq!(ledger["applied_through"], "2");
     assert_eq!(ledger["allocated_disk_bytes"], "0");

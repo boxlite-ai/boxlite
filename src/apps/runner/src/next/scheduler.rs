@@ -330,7 +330,8 @@ impl State {
         let finish = if !recover
             && w.item.auto_stop
             && w.before == "STARTED"
-            && !self.activity.try_stop(&w.item.box_id, w.epoch, now())
+            && (!self.activity.try_stop(&w.item.box_id, w.epoch, now())
+                || !self.confirm_idle(&w).await)
         {
             Some(Finish::Failed("NOT_IDLE"))
         } else {

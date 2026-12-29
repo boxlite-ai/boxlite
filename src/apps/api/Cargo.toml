@@ -36,6 +36,8 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 bytes.workspace = true
+flate2 = "1"
+percent-encoding = "2"
 base64.workspace = true
 url.workspace = true
 

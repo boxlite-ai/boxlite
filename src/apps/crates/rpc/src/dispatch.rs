@@ -4,6 +4,10 @@ use super::{
     transport,
 };
 use cp_contracts::dispatch::Dispatch;
+use cp_contracts::dispatch::{
+    ExecRequest, ExecResponse, RunnerRequest, RunnerResponse, runner_request, runner_response,
+};
+use futures::{SinkExt, StreamExt};
 use std::{io, net::SocketAddr, time::Duration};
 use tarpc::{client, context};
 use tokio::{
@@ -13,6 +17,91 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_util::codec::Framed;
+
+/// Only idle links can be checked out. Cancellation drops the in-flight
+/// connection, so neither a partial frame nor a late reply can be reused.
+pub struct ExecLink {
+    wire: Framed<
+        Box<dyn tls::Stream>,
+        transport::Codec<tarpc::Response<RunnerResponse>, tarpc::ClientMessage<RunnerRequest>>,
+    >,
+    end: Option<Instant>,
+    usable: bool,
+}
+
+impl DispatchClient<RunnerRequest> {
+    pub async fn connect_exec(&self) -> io::Result<ExecLink> {
+        let tcp = TcpStream::connect(self.addr).await?;
+        tcp.set_nodelay(true)?;
+        let link = match &self.target {
+            Some((tls, name)) => tls.connect(tcp, name).await?,
+            None => tcp.into(),
+        };
+        let wire = Framed::new(link.stream, transport::exec_client(self.cfg.frame_bytes));
+        Ok(ExecLink {
+            wire,
+            end: link.end,
+            usable: true,
+        })
+    }
+}
+
+impl ExecLink {
+    pub fn valid(&self) -> bool {
+        self.usable && self.end.is_none_or(|end| end > Instant::now())
+    }
+
+    pub async fn execute(
+        &mut self,
+        request: ExecRequest,
+        send_by: Instant,
+        until: Instant,
+    ) -> io::Result<ExecResponse> {
+        use tokio::time::timeout_at;
+        if !self.valid() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        // A cancelled send or receive may leave a partial frame behind.
+        self.usable = false;
+        let mut context = context::current();
+        let until = self.end.map_or(until, |end| end.min(until));
+        context.deadline = until.into_std();
+        let message = RunnerRequest {
+            msg: Some(runner_request::Msg::Exec(Box::new(request))),
+        };
+        if Instant::now() >= send_by.min(until) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        timeout_at(
+            send_by.min(until),
+            self.wire
+                .send(tarpc::ClientMessage::Request(tarpc::Request {
+                    context,
+                    id: 1,
+                    message,
+                })),
+        )
+        .await??;
+        let frame = timeout_at(until, self.wire.next())
+            .await?
+            .ok_or(io::ErrorKind::UnexpectedEof)??;
+        if frame.request_id == 1
+            && let Ok(RunnerResponse {
+                msg: Some(runner_response::Msg::Exec(reply)),
+            }) = frame.message
+        {
+            self.usable = self.wire.read_buffer().is_empty() && Instant::now() < until;
+            if !self.usable {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if self.wire.read_buffer().capacity() > 65536 {
+                *self.wire.read_buffer_mut() = Default::default();
+            }
+            return Ok(*reply);
+        }
+        Err(io::ErrorKind::InvalidData.into())
+    }
+}
 
 type Link<D> = (client::Channel<D, <D as Dispatch>::Reply>, JoinHandle<()>);
 struct Socket<D: Dispatch> {

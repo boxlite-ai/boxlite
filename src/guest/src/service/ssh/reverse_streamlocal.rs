@@ -755,6 +755,7 @@ fn helper_execution_launch(
     HelperExecutionLaunch {
         request: ExecRequest {
             execution_id: None,
+            sync_start_ms: None,
             program,
             args,
             env: super::bridge::session_exec_env(HashMap::new(), container_id),

@@ -13,7 +13,7 @@ pub(super) use queries::Observed;
 use rusqlite::{Connection, OptionalExtension, Result, params};
 use tokio::sync::{mpsc, oneshot, watch};
 
-const INITIAL_OWNER_VERSION: u64 = 1;
+pub(super) const INITIAL_OWNER_VERSION: u64 = 1;
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Stats {

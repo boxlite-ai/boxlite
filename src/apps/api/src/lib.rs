@@ -12,8 +12,8 @@ mod store;
 mod worker;
 
 pub use app::boxes::{
-    Access, Boxes, DrainChange, Overcommit, RetirementChecks, RetirementReceipt, RunnerLinks,
-    Settings, VerifiedRunner,
+    Access, BoxCredential, Boxes, DrainChange, Overcommit, RetirementChecks, RetirementReceipt,
+    RunnerLinks, Settings, VerifiedRunner,
 };
 pub use http::HttpServer;
 use serde_json::Value;
@@ -111,6 +111,11 @@ impl std::error::Error for ApiError {}
 pub trait Backend: Clone + Send + Sync + 'static {
     const SYNC_EXEC: bool;
 
+    /// The native backend authorizes a command and its target in one snapshot.
+    fn native(&self) -> Option<&Boxes> {
+        None
+    }
+
     fn authenticate(
         &self,
         token: String,
@@ -122,10 +127,12 @@ pub trait Backend: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Value, ApiError>> + Send;
     fn exec(
         &self,
-        who: Identity,
-        box_id: String,
-        request: Exec,
-    ) -> impl Future<Output = Result<Value, ApiError>> + Send;
+        _who: Identity,
+        _box_id: String,
+        _request: Exec,
+    ) -> impl Future<Output = Result<Value, ApiError>> + Send {
+        async { Err(ApiError::new(501, "unsupported")) }
+    }
     fn lifecycle(
         &self,
         who: Identity,

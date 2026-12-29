@@ -241,13 +241,13 @@ impl Tx<'_> {
              coalesce(i.allocated_cpu_milli,c.residual_cpu_milli),coalesce(i.allocated_mem_mib,c.residual_mem_mib),
              coalesce(i.allocated_disk_bytes,c.residual_disk_bytes),coalesce(i.auto_stop_idle_ms,0),
              CASE WHEN i.state='CLEANING' OR (i.instance_id IS NULL AND c.reason='START_FAILED'
-                  AND c.residual_disk_bytes>0) THEN 'DESTROY' ELSE c.reason END,o.hold_id
+                  AND c.residual_disk_bytes>0) THEN 'DESTROY' ELSE c.reason END,o.hold_id,o.owner_version,o.box_version
              FROM cleanup_intent c JOIN operation o USING(org_id,operation_id) LEFT JOIN instance i ON i.instance_id=c.instance_id
              WHERE c.state!='DONE' AND c.rowid=(SELECT min(x.rowid) FROM cleanup_intent x WHERE x.instance_id=c.instance_id AND x.state!='DONE')
              AND NOT EXISTS(SELECT 1 FROM operation a WHERE a.box_id=c.box_id AND accepted_attempt_no IS NOT NULL AND outcome IS NULL)"
         } else {
             "SELECT i.org_id,o.operation_id,o.accepted_attempt_no,i.box_id,i.instance_id,i.run_epoch,i.state,
-             i.allocated_cpu_milli,i.allocated_mem_mib,i.allocated_disk_bytes,i.auto_stop_idle_ms,'',o.hold_id
+             i.allocated_cpu_milli,i.allocated_mem_mib,i.allocated_disk_bytes,i.auto_stop_idle_ms,'',o.hold_id,i.owner_version,i.box_version
              FROM instance i JOIN operation o ON o.instance_id=i.instance_id AND i.run_epoch=o.run_epoch AND o.kind IN ('START','CREATE') AND o.box_id=i.box_id
              AND (o.kind='START' OR o.outcome='SUCCEEDED')
              WHERE NOT EXISTS(SELECT 1 FROM operation a WHERE a.box_id=i.box_id AND accepted_attempt_no IS NOT NULL AND outcome IS NULL)
@@ -265,6 +265,8 @@ impl Tx<'_> {
                             attempt_no: r.get(2)?,
                             box_id: r.get(3)?,
                             hold_id: r.get(12)?,
+                            owner_version: r.get(13)?,
+                            box_version: r.get(14)?,
                             ..Default::default()
                         },
                         id: r.get(4)?,

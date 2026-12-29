@@ -23,8 +23,35 @@ pub(crate) struct Zygote {
     sock: Mutex<OwnedFd>,
 }
 
+/// Only a verified Runner launch may release a pending init gate. The
+/// guest and its zygote share CLOCK_MONOTONIC, even across fork.
+pub(crate) struct SyncStart {
+    pub until: u64,
+    pub cancelled: tokio_util::sync::CancellationToken,
+    pub progress: Mutex<Progress>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Progress {
+    BeforeSpawn,
+    Submitted,
+    Child { pid: Pid, may_have_run: bool },
+}
+
+pub(crate) fn monotonic_ms() -> u64 {
+    let mut ts = nix::libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { nix::libc::clock_gettime(nix::libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return u64::MAX;
+    }
+    ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub(super) struct BuildSpec {
+    pub sync_until: Option<u64>,
     pub container_id: String,
     pub process: ProcessSpec,
     pub ssh_workload: Option<crate::service::ssh::SshWorkload>,
@@ -41,6 +68,7 @@ pub(super) struct InitBuildSpec {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub(super) enum BuildResult {
     Spawned { pid: i32 },
+    ChildFailure { pid: i32, may_have_run: bool },
     Failed { error: String },
     Rejected { message: String, exit_code: i32 },
 }
@@ -123,9 +151,39 @@ impl Zygote {
         recv_packet(sock.as_raw_fd(), expect_fds)
     }
 
-    pub(super) fn build(&self, spec: BuildSpec, fds: &[RawFd]) -> Result<Spawned, SpawnFailure> {
+    pub(super) fn build(
+        &self,
+        spec: BuildSpec,
+        fds: &[RawFd],
+        start: Option<&SyncStart>,
+    ) -> Result<Spawned, SpawnFailure> {
         let pty = spec.pty_config.is_some();
-        let (response, fds) = self.exchange(Request::Build(spec), fds, usize::from(pty))?;
+        let (response, fds) = if let Some(start) = start {
+            let sock = self.sock.lock().unwrap();
+            if start.cancelled.is_cancelled() || monotonic_ms() >= start.until {
+                return Err(internal("sync start expired").into());
+            }
+            send_packet(sock.as_raw_fd(), &Request::Build(spec), fds)?;
+            *start.progress.lock().unwrap() = Progress::Submitted;
+            let reply = recv_packet(sock.as_raw_fd(), 0)?;
+            *start.progress.lock().unwrap() = match &reply.0 {
+                Response::Build(BuildResult::ChildFailure { pid, may_have_run }) => {
+                    Progress::Child {
+                        pid: Pid::from_raw(*pid),
+                        may_have_run: *may_have_run,
+                    }
+                }
+                Response::Build(BuildResult::Spawned { pid }) => Progress::Child {
+                    pid: Pid::from_raw(*pid),
+                    may_have_run: true,
+                },
+                Response::Build(_) => Progress::BeforeSpawn,
+                _ => Progress::Submitted,
+            };
+            reply
+        } else {
+            self.exchange(Request::Build(spec), fds, usize::from(pty))?
+        };
         match response {
             Response::Build(result) => build_result(result, fds, pty),
             other => Err(protocol(other).into()),
@@ -189,6 +247,7 @@ fn protocol(response: Response) -> BoxliteError {
 
 fn build_failure(result: BuildResult) -> SpawnFailure {
     match result {
+        BuildResult::ChildFailure { .. } => internal("tenant start failed").into(),
         BuildResult::Failed { error } => BoxliteError::Internal(error).into(),
         BuildResult::Rejected { message, exit_code } => {
             SpawnFailure::Rejected(CommandRejection { message, exit_code })
@@ -240,6 +299,7 @@ fn serve(sock: OwnedFd, mut registry: RunnerRegistry) {
                 let result = build(registry.build_init(spec, fds));
                 // The guest console marker proves that init ran through the zygote.
                 match &result {
+                    BuildResult::ChildFailure { .. } => unreachable!("tenant-only result"),
                     BuildResult::Spawned { pid } => {
                         eprintln!("[zygote] init build: container_id={id} pid={pid}");
                     }
@@ -342,6 +402,7 @@ mod tests {
         .unwrap();
         let (read, _) = nix::unistd::pipe().unwrap();
         let spec = BuildSpec {
+            sync_until: None,
             container_id: "test".into(),
             process: ProcessSpec {
                 env: HashMap::from([("PATH".into(), "/bin".into())]),

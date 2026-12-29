@@ -157,9 +157,9 @@ establish live ownership, permission to impersonate providers or capacity.
 Never use this preview to authorize a deployment.
 
 The optional worktree hooks require a dedicated hooks directory inside the Git
-worktree metadata. They preserve pre-commit, check proposed commit identities,
-messages and staged patches, and rescan outgoing commits before a fast-forward
-push. A CI check runs after publication and cannot retract a public commit.
+worktree metadata. They preserve pre-commit, run the [privacy checks](../ci/README.md#commit-privacy)
+on each proposed commit and rescan outgoing commits before a fast-forward push.
+A CI check runs after publication and cannot retract a public commit.
 
 ### Personal IAM for one disposable ultra generation
 

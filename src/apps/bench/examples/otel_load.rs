@@ -151,6 +151,7 @@ async fn main() -> Test<()> {
                         org_id: Some(prefix.clone()),
                         operation_id: Some(format!("{prefix}{issued:016x}")),
                         box_id: Some(format!("test-{issued:08}")),
+                        execution: None,
                     },
                     201,
                 );

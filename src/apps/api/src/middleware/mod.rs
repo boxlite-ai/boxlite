@@ -9,15 +9,20 @@ use tokio::{sync::Semaphore, time::timeout};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower::{ServiceBuilder, ServiceExt, service_fn};
 
-use crate::{ApiError, Backend, Limits, http::route};
+use crate::{
+    ApiError, Backend, Limits,
+    http::{exec, route},
+};
 
-pub(crate) type Output = Response<Full<Bytes>>;
+pub(crate) type Output = Response<http_body_util::Either<Full<Bytes>, exec::Body>>;
 
 pub(crate) fn json_response(status: u16, body: Value) -> Output {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body.to_string())))
+        .body(http_body_util::Either::Left(Full::new(Bytes::from(
+            body.to_string(),
+        ))))
         .expect("valid JSON response metadata")
 }
 
@@ -36,6 +41,7 @@ pub(crate) struct State<B> {
     pub audit: Audit,
     pub limits: Limits,
     pub slots: Arc<Semaphore>,
+    pub exec_slots: Arc<Semaphore>,
     pub stop: CancellationToken,
     pub tunnels: TaskTracker,
     pub upgrades: Arc<Semaphore>,
@@ -51,7 +57,11 @@ pub(crate) async fn serve<B: Backend>(
             let probe =
                 request.method() == "GET" && matches!(request.uri().path(), "/healthz" | "/readyz");
             let mut audit = RequestAudit::new();
-            let mut output = if let Ok(_permit) = state.slots.clone().try_acquire_owned() {
+            let native = state.backend.native();
+            let target = native.and_then(|_| exec::target(&request));
+            let mut output = if let (Some(boxes), Some(target)) = (native, target) {
+                exec::serve(boxes, &state, request, target, &mut audit).await
+            } else if let Ok(_permit) = state.slots.clone().try_acquire_owned() {
                 match timeout(
                     state.limits.timeout,
                     dispatch(state.clone(), request, &mut audit),
@@ -67,7 +77,9 @@ pub(crate) async fn serve<B: Backend>(
             };
             let id = HeaderValue::from_str(&audit.id.to_string()).expect("UUID header");
             output.headers_mut().insert("x-request-id", id);
-            if !probe {
+            if let http_body_util::Either::Right(body) = output.body_mut() {
+                body.audit_on_write(state.audit, audit);
+            } else if !probe {
                 state.audit.record(audit, output.status().as_u16());
             }
             Ok(output)
@@ -86,6 +98,19 @@ async fn dispatch<B: Backend>(
     }
     if request.method() == "GET" && matches!(request.uri().path(), "/healthz" | "/readyz") {
         return Ok(json_response(200, json!({"ready":true})));
+    }
+    if request.method() == "GET"
+        && matches!(request.uri().path(), "/v1/config" | "/api/v1/config")
+        && state.backend.native().is_some()
+    {
+        audit.action = "config";
+        return Ok(json_response(
+            200,
+            json!({"capabilities":{
+                "sync_exec_enabled":true,"exec_user_enabled":true,
+                "idempotency_operations":["createBox","startExecution"],"idempotency_key_lifetime":"PT24H"
+            }}),
+        ));
     }
     let mut headers = request.headers().get_all(AUTHORIZATION).iter();
     let token = headers

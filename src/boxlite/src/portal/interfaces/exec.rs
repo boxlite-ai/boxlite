@@ -412,6 +412,7 @@ impl ExecProtocol {
 
         ExecRequest {
             execution_id: None,
+            sync_start_ms: None,
             program: command.command.clone(),
             args: command.args.clone(),
             env: command

@@ -109,6 +109,11 @@ impl Trace {
     }
 }
 
+/// Only a validated W3C header can contribute an identifier to audit logs.
+pub fn trace_id(traceparent: &str) -> Option<String> {
+    Trace::extract(traceparent).map(|trace| trace.id)
+}
+
 #[derive(Debug)]
 struct Point {
     trace: Trace,

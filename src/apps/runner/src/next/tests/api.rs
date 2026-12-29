@@ -3,6 +3,7 @@
 use super::*;
 use cp_rpc::DispatchClient;
 
+mod exec;
 mod scenarios;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -289,6 +290,9 @@ impl ApiMock {
         assert!(!first.instance_id.is_empty());
         self.check_inventory(&first, Some(InstanceState::Started), all)
             .await;
+        if probe == Probe::Disk {
+            self.exec_checks(&first, engine.is_some()).await;
+        }
         let first_boot = match engine {
             Some(engine) => guest_boot(engine, &first, None, probe).await,
             None => None,
@@ -329,6 +333,10 @@ impl ApiMock {
             assert_eq!(result.instance_id, first.instance_id);
             assert_eq!(result.run_epoch, if kind == Kind::Stop { 1 } else { 2 });
             self.check_inventory(&result, state, allocated).await;
+            if probe == Probe::Disk {
+                self.stale_exec(&first, &result, kind, engine.is_some())
+                    .await;
+            }
             if let Some(engine) = engine {
                 let path = home.join("boxes").join(&first.instance_id);
                 if kind == Kind::Stop {

@@ -24,6 +24,7 @@ run the separate [HTTP lifecycle on Linux KVM](../tests/README.md#http-lifecycle
 | --- | --- | --- |
 | `POST /v1/boxes` | 201 | Place, launch and persist an image-based Box |
 | `GET /v1/boxes/{id}` | 200 | Read the current committed state in the caller's organisation |
+| `POST /v1/boxes/{id}/exec` | 200 | [Run a command](#synchronous-execution) with `"sync":true` |
 | `POST /v1/boxes/{id}/stop` | 200 | Release CPU and memory and retain the disk |
 | `POST /v1/boxes/{id}/start` | 200 | Reuse the instance and advance its run epoch |
 | `DELETE /v1/boxes/{id}` | 204 | Destroy the instance. A running Box requires `?force=true` |
@@ -40,8 +41,7 @@ The [image mapper](src/app/spec.rs) rejects host paths, mounts, secrets,
 guest privilege and unsupported network options.
 
 [Commerce admission](COMMERCE.md#admission)
-checks the effective per-Box limits and organisation grant. Execution and
-attachment are outside this backend.
+checks the effective per-Box limits and organisation grant.
 
 For keyed writes, reuse the same UUID in `Idempotency-Key` and the same
 payload on retry. A successful Create replays the original 201 and body
@@ -93,6 +93,135 @@ The [intent](src/store/lifecycle.rs) records whether the creation row was
 absent at admission. An early Stop or forced Delete still blocks a delayed
 success after version 2 commits, even after reply loss or cache expiry.
 A later Stop keeps the original 201.
+
+### Synchronous execution
+
+Apply [the Box name migration](../migrations/0005_box_names.sql) before
+serving traffic. `GET /v1/config` is public and advertises `sync_exec_enabled`
+and `exec_user_enabled` to SDKs. The API sends each command directly to
+the [assigned Runner](../runner/README.md#synchronous-execution).
+
+For a running Alpine Box, set `API` to the HTTPS origin, `KEY` to an API key
+with `write:boxes` and `BOX` to its ID:
+
+```sh
+curl -sS "$API/v1/boxes/$BOX/exec" \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"command":"pwd","working_dir":"/tmp","sync":true}'
+```
+
+```json
+{"exit_code":0,"stdout":"/tmp\n","stderr":"","stdout_truncated":false,"stderr_truncated":false}
+```
+
+Box GET and exec accept an optional `/api` before `/v1` and `default` or
+an authorised organisation UUID before `/boxes`. Exact IDs take precedence
+over names. For GET or command dispatch, a name like `build.test` must
+identify exactly one Box. GET reports the actual `auto_stop` in seconds,
+including zero.
+
+The API checks the key, membership, access and current assignment in one
+primary database query. System administrators can select another active
+organisation. A pending deletion blocks GET and command dispatch. To run a
+command, the API checks the committed allocation for this run and the
+organisation's balance. It consumes no additional Box grant. A stopped Box
+requires `auto_resume`; otherwise exec returns 409. After Start the API
+checks access and the new run again.
+
+The Runner must accept the command within five seconds of the API receiving
+the headers. Reading the body, authorising the caller and waking the Box
+share that time. A slow wake can start the Box without running the command.
+The command timeout starts at the Runner. From receipt of the headers, the
+RPC deadline is the command timeout plus 15 seconds. The HTTP write deadline
+allows another 10 seconds.
+
+Each API process has a [dedicated exec pool](src/app/boxes/exec.rs). Its
+[RPC connection limit](../crates/rpc/src/lib.rs) defaults to 2,500 across
+all Runners, counting connections being opened, in use and idle. Lifecycle
+sessions have a separate budget. Each connection carries one command at a
+time so an interrupted reply only closes that command's connection.
+
+The API reuses up to four idle connections per Runner route for up to
+120 seconds. When the pool is full, a new route can replace an idle
+connection. The API still limits execution to 256 concurrent requests
+and reserves output space from a 512 MiB budget.
+
+| Input | Behaviour |
+| --- | --- |
+| `command`, `args`, `env` | Run the executable directly with stdin closed. Supply `sh` and `["-c", "..."]` for shell syntax. A `null` argument or environment value becomes an empty string. |
+| `working_dir`, `user` | Empty strings inherit the Box defaults. An unknown user or group returns 400. |
+| `env.BOXLITE_EXECUTOR` | Ignored for dispatch. Even an invalid selector runs in this Box's container. Its original value still affects the request fingerprint. |
+| `timeout_seconds` | 0.1–300 seconds, default 30. A command timeout returns 408. Side effects may have occurred. |
+| `max_output_bytes` | 1,024–10,485,760 bytes per stream, default 1,048,576. Check each truncation flag. |
+| Omitted, `null` or false `sync` | 501 `unsupported` before wake or execution. No attach or asynchronous handle. |
+| `tty:true` or non-null `stdin` (including `""`) | 400 `invalid_argument` on a synchronous command. Optional fields set to `null` use their defaults. |
+
+HTTP 200 includes nonzero exits, signals (negative numbers) and shell-style
+126/127 results. The API sends one JSON object, which can span HTTP chunks.
+The optional `error_message` is part of the result and shares its memory
+budget. The API streams it in chunks like stdout and stderr.
+A partial reply, 502 or 504 can leave the outcome unknown. Never automatically
+repeat a command after losing the response.
+
+Command validation and Runner errors return `error`, `message` and `code`.
+Field type errors identify the field and expected type without quoting
+arguments or environment values. An empty environment name or a name
+containing `=` retains the guest's 500 `internal` spawn error. The API
+rejects it before dispatch. A NUL in a name or value returns 400.
+API errors also include `path`, `statusCode`
+and a UTC `timestamp`. A pending transition returns 409 `invalid_state` with
+the resolved `boxId`. A failed creation or wake adds `recoverable` when the
+failure is known. Use `code` to distinguish failures; the API withholds
+internal paths, credentials and raw guest errors.
+An instance lookup deadline returns 504 `timeout`; a command timeout returns
+408 `timeout`. A connection failure returns 502 `upstream_unavailable`.
+Only 503 responses for `upstream_unavailable`, `engine_unavailable`,
+`database_error` and `idempotency_storage_unavailable` include `Retry-After: 5`.
+This header describes the outage and cannot establish whether the command ran.
+
+For replay, send a UUID in `Idempotency-Key` **on the first request**.
+The [replay store](src/store/replay.lua) retains the original target and
+fingerprint for 24 hours from registration. Reuse the same caller,
+organisation, path identifier, query and JSON. A changed input returns
+409. Each retry must pass authentication, write permission and balance
+checks again.
+
+For a stored 200 response the API returns the original bytes without waking
+a Box or running the command again. This works during and after deletion,
+even if several Boxes share the name or another Box has taken it. If the
+API rejected an earlier attempt before dispatch and marked it `retryable`,
+the path must still resolve to the original Box to run the command.
+
+Only complete 200 replies up to 783,360 encoded JSON bytes can be replayed.
+Larger results still reach the first caller if they fit the
+Runner's output budget and RPC frame limit. An expired heartbeat cannot
+transfer execution rights. An unknown result returns 422, or 503 for a
+platform failure or corrupt record. For example, after a 501 the same key
+and input return 503 `idempotency_outcome_unknown` without `Retry-After`
+or a second dispatch. A lost or expired record ends this protection.
+
+Set `maxmemory-policy` to `noeviction` on all replay storage nodes.
+On each keyed request the existing claim script checks `INFO memory` on
+the primary serving that key. This adds work on that node without another
+network round trip. If the policy differs or cannot be read, the API
+returns 503 `idempotency_storage_unavailable` before wake or dispatch.
+Unkeyed requests skip replay storage. The check cannot recover records
+lost during failover or a policy change.
+
+[Memorystore for Valkey](https://docs.cloud.google.com/memorystore/docs/valkey/supported-instance-configurations)
+defaults to `volatile-lru`. The [instance definition](../infra/valkey/__main__.py)
+leaves this setting to the service. With that default, keyed exec requests
+return 503. A policy change on a shared instance affects every writer.
+
+The [request audit](AUDIT.md) includes the execution stage, elapsed time,
+output byte count, response write result and any error code.
+A valid `traceparent` supplies the trace ID for
+the audit and follows a wake and execution to the Runner. The operation ID
+for a keyed request is a digest. The audit excludes the key, command, arguments,
+environment, output and diagnostic text.
+
+See the [cross-service tests](../tests/tests/box_lifecycle/exec.rs) and
+[real VM commands](../runner/README.md#local-vm-execution-tests).
 
 ### Recover a guest exit or a failed Start or Stop
 
@@ -211,11 +340,12 @@ flowchart LR
 
 The API hashes the bearer with SHA-256. The primary must confirm an
 unexpired key, membership and an active organisation. Members may read
-their organisation's Boxes. Create, Start and Stop require `write:boxes`.
+their organisation's Boxes. Create, Start, Stop and exec require `write:boxes`.
 Delete requires `delete:boxes`. Administrators retain both permissions.
 Credential and per-Box limit entries live for at most 30 seconds. A key's
 expiry shortens that interval. Revocation and limit changes can take one
-cache lifetime to take effect. An unavailable primary on a miss fails closed.
+cache lifetime to take effect on cached routes. Box GET and exec check the
+primary directly. An unavailable primary on a miss fails closed.
 
 At registration the API matches the certificate identity to the Runner ID
 and [verifies the signed GCE identity](src/service/gce.rs). It checks the

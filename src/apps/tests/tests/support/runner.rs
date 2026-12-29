@@ -24,11 +24,56 @@ struct MockInstance {
     state: Arc<AtomicU8>,
     epoch: Arc<AtomicU64>,
     starts: Arc<AtomicUsize>,
+    fail_start_once: Arc<AtomicBool>,
+    executions: Arc<AtomicUsize>,
+    exec_failure: Arc<std::sync::Mutex<Option<boxlite_rest::BoxliteError>>>,
+    exec_diagnostic: Arc<std::sync::Mutex<Option<String>>>,
     blocked: watch::Receiver<bool>,
     lose_stop_observation: Arc<AtomicBool>,
 }
 
 impl Instance for MockInstance {
+    fn exec(
+        &self,
+        epoch: u64,
+        _: boxlite_rest::BoxCommand,
+        limit: usize,
+        _: tokio::time::Instant,
+    ) -> BoxFuture<'_, boxlite_rest::litebox::RunExecution> {
+        Box::pin(async move {
+            assert_eq!(self.epoch.load(Ordering::Acquire), epoch);
+            assert_eq!(self.state.load(Ordering::Acquire), 1);
+            let index = self.executions.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut blocked = self.blocked.clone();
+            blocked.wait_for(|b| !*b).await.unwrap();
+            if let Some(error) = self.exec_failure.lock().unwrap().take() {
+                return boxlite_rest::litebox::RunExecution {
+                    submitted: false,
+                    id: None,
+                    timed_out: false,
+                    result: Err(error),
+                };
+            }
+            boxlite_rest::litebox::RunExecution {
+                submitted: true,
+                id: Some(format!("exec-{index}")),
+                timed_out: false,
+                result: Ok(boxlite_rest::SyncExecResult {
+                    exit_code: 7,
+                    stdout: if limit > 1 << 20 {
+                        "a".repeat(limit)
+                    } else {
+                        format!("{epoch}:{index}")
+                    },
+                    stderr: "diagnostic\n\"\\\0".into(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    error_message: self.exec_diagnostic.lock().unwrap().take(),
+                }),
+            }
+        })
+    }
+
     fn id(&self) -> String {
         self.id.clone()
     }
@@ -63,6 +108,9 @@ impl Instance for MockInstance {
     fn start(&self, epoch: u64) -> Reply<'_, ()> {
         Box::pin(async move {
             self.starts.fetch_add(1, Ordering::Relaxed);
+            if self.fail_start_once.swap(false, Ordering::Relaxed) {
+                return Err(RuntimeError::InvalidInput);
+            }
             let mut blocked = self.blocked.clone();
             blocked
                 .wait_for(|b| !*b)
@@ -99,8 +147,13 @@ pub struct MockRuntime {
     pub reject: AtomicBool,
     pub fail_remove_once: AtomicBool,
     pub miss_handle_once: AtomicBool,
+    pub stall_handle_once: AtomicBool,
+    pub fail_start_once: Arc<AtomicBool>,
     pub lose_stop_observation: Arc<AtomicBool>,
     pub starts: Arc<AtomicUsize>,
+    pub executions: Arc<AtomicUsize>,
+    pub exec_failure: Arc<std::sync::Mutex<Option<boxlite_rest::BoxliteError>>>,
+    pub exec_diagnostic: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl MockRuntime {
@@ -109,6 +162,14 @@ impl MockRuntime {
         let (blocked, gate) = watch::channel(false);
         let starts = Arc::new(AtomicUsize::new(0));
         let count = starts.clone();
+        let fail_start_once = Arc::new(AtomicBool::new(false));
+        let fail_start = fail_start_once.clone();
+        let executions = Arc::new(AtomicUsize::new(0));
+        let executed = executions.clone();
+        let exec_failure = Arc::new(std::sync::Mutex::new(None));
+        let failure = exec_failure.clone();
+        let exec_diagnostic = Arc::new(std::sync::Mutex::new(None));
+        let diagnostic = exec_diagnostic.clone();
         let lose_stop_observation = Arc::new(AtomicBool::new(false));
         let loss = lose_stop_observation.clone();
         tokio::spawn(async move {
@@ -124,6 +185,10 @@ impl MockRuntime {
                                 state: Arc::new(AtomicU8::new(0)),
                                 epoch: Arc::new(AtomicU64::new(0)),
                                 starts: count.clone(),
+                                fail_start_once: fail_start.clone(),
+                                executions: executed.clone(),
+                                exec_failure: failure.clone(),
+                                exec_diagnostic: diagnostic.clone(),
                                 blocked: gate.clone(),
                                 lose_stop_observation: loss.clone(),
                             })
@@ -139,9 +204,14 @@ impl MockRuntime {
             tx,
             blocked,
             starts,
+            executions,
+            exec_failure,
+            exec_diagnostic,
             reject: AtomicBool::new(false),
             fail_remove_once: AtomicBool::new(false),
             miss_handle_once: AtomicBool::new(false),
+            stall_handle_once: AtomicBool::new(false),
+            fail_start_once,
             lose_stop_observation,
         })
     }
@@ -193,6 +263,9 @@ impl InstanceRuntime for MockRuntime {
         Box::pin(async move {
             if !by_name && self.miss_handle_once.swap(false, Ordering::Relaxed) {
                 return Err(RuntimeError::Missing);
+            }
+            if !by_name && self.stall_handle_once.swap(false, Ordering::Relaxed) {
+                return std::future::pending().await;
             }
             let key = if by_name { self.mint_id(&id) } else { id };
             let guest = self

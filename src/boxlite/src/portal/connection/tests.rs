@@ -246,7 +246,7 @@ async fn connection_reset_clears_cached_channel_and_reconnects() {
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
     conn.reset().await;
-    assert!(conn.channel.lock().await.is_none());
+    assert!(conn.channel.lock().await.general.is_none());
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
     let ch2 = conn.channel().await.unwrap();
@@ -257,6 +257,42 @@ async fn connection_reset_clears_cached_channel_and_reconnects() {
     assert_eq!(accepts.load(Ordering::SeqCst), 2);
 
     let _ = stop.send(());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn runner_exec_channels_cannot_reconnect_to_a_new_guest_at_the_same_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("guest.sock");
+    let (first, shutdown, server) = spawn_counting_ssh_server(&path);
+    let connection = Connection::new(BoxTransport::unix(path.clone()));
+    let pinned = connection.pinned().await.unwrap();
+    let old = pinned.channel.clone();
+    let call = |channel| async move {
+        SshClient::new(channel)
+            .control(SshControlRequest::default())
+            .await
+    };
+    call(old.clone()).await.unwrap();
+    assert!(Arc::ptr_eq(&pinned, &connection.pinned().await.unwrap()));
+    assert_eq!(first.load(Ordering::SeqCst), 1);
+    shutdown.send(()).unwrap();
+    server.await.unwrap();
+    let (second, shutdown, server) = spawn_counting_ssh_server(&path);
+    connection.reset().await;
+    for channel in [old, pinned.channel.clone()] {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), call(channel))
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+    assert_eq!(second.load(Ordering::SeqCst), 0);
+    let fresh = connection.pinned().await.unwrap();
+    call(fresh.channel.clone()).await.unwrap();
+    assert_eq!(second.load(Ordering::SeqCst), 1);
+    shutdown.send(()).unwrap();
     server.await.unwrap();
 }
 

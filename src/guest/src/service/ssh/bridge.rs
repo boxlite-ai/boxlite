@@ -144,6 +144,7 @@ impl ChannelBridge {
                     timeout_ms: 0,
                     tty: launch.tty,
                     user: launch.user,
+                    sync_start_ms: None,
                 },
                 launch.workload,
             ),

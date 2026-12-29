@@ -78,6 +78,10 @@ fn command(name: &str, args: impl redis::ToRedisArgs) -> Cmd {
 }
 
 struct Run {
+    org: String,
+    owner: u64,
+    version: u64,
+    probe: bool,
     instance: String,
     epoch: u64,
     idle: u64,
@@ -135,15 +139,36 @@ impl Drop for Access<'_> {
 }
 impl Activity {
     pub fn enter(&self, id: &str, instance: &str, epoch: u64) -> Option<Access<'_>> {
+        self.acquire(id, instance, epoch, None).ok()
+    }
+    pub(super) fn command(&self, r: &ExecRequest) -> Result<Access<'_>, &'static str> {
+        self.acquire(&r.box_id, &r.instance_id, r.run_epoch, Some(r))
+    }
+    fn acquire(
+        &self,
+        id: &str,
+        instance: &str,
+        epoch: u64,
+        target: Option<&ExecRequest>,
+    ) -> Result<Access<'_>, &'static str> {
         let mut index = self.0.lock().unwrap();
-        let r = index.active.get_mut(id)?;
-        if r.blocked || r.instance != instance || r.epoch != epoch {
-            return None;
+        let r = index.active.get_mut(id).ok_or("invalid_state")?;
+        if r.blocked
+            || r.instance != instance
+            || r.epoch != epoch
+            || target.is_some_and(|t| {
+                t.org_id != r.org || r.version != t.box_version || r.owner != t.owner_version
+            })
+        {
+            return Err("invalid_state");
+        }
+        if target.is_some() && r.users >= 8 {
+            return Err("resource_exhausted");
         }
         r.users += 1;
         r.last = now();
         index.refresh(id);
-        Some(Access {
+        Ok(Access {
             activity: self,
             id: id.into(),
             epoch,
@@ -153,7 +178,24 @@ impl Activity {
     pub(super) fn running(&self, w: &Work) {
         let id = &w.item.box_id;
         let mut index = self.0.lock().unwrap();
+        if let Some(old) = index
+            .active
+            .get(id)
+            .filter(|r| r.epoch != w.epoch || r.instance != w.id)
+        {
+            let epoch = old.epoch;
+            index.active.remove(id);
+            index.dirty.insert(format!("{id}:{epoch}"), None);
+        }
         let r = index.active.entry(id.clone()).or_insert_with(|| Run {
+            org: w.item.org_id.clone(),
+            owner: if w.item.kind() == Kind::Create {
+                store::INITIAL_OWNER_VERSION
+            } else {
+                w.item.owner_version
+            },
+            version: w.item.box_version,
+            probe: false,
             instance: w.id.clone(),
             epoch: w.epoch,
             idle: w.idle_ms,
@@ -162,8 +204,29 @@ impl Activity {
             users: 0,
             reconnect: 0,
         });
+        r.version = w.item.box_version;
         r.blocked = false;
         index.refresh(id);
+    }
+    pub(super) fn require_probe(&self, id: &str, epoch: u64) {
+        if let Some(r) = self
+            .0
+            .lock()
+            .unwrap()
+            .active
+            .get_mut(id)
+            .filter(|r| r.epoch == epoch)
+        {
+            r.probe = true;
+        }
+    }
+    pub(super) fn needs_probe(&self, id: &str, epoch: u64) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .active
+            .get(id)
+            .is_some_and(|r| r.epoch == epoch && r.probe)
     }
     pub(super) fn end(&self, id: &str, epoch: u64) {
         let mut index = self.0.lock().unwrap();

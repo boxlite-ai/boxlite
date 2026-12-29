@@ -137,7 +137,11 @@ message ExecutionInfo {
 }
 
 message ListExecutionsRequest {}
-message ListExecutionsResponse { repeated ExecutionInfo executions = 1; }
+message ListExecutionsResponse {
+  repeated ExecutionInfo executions = 1;
+  // Includes pending creates and children whose exit has not been observed.
+  bool sync_busy = 2;
+}
 
 // File transfer between host and container rootfs
 service Files {
@@ -652,6 +656,9 @@ message ExecRequest {
   uint64 timeout_ms = 6;
   optional TtyConfig tty = 7;  // If set, use PTY instead of pipes
   optional string user = 8;    // User override (format: <name|uid>[:<group|gid>])
+  // ExecStream only. Set after verifying a committed Runner launch. The
+  // guest may finish that launch's Created gate once, before this budget expires.
+  optional uint64 sync_start_ms = 9;
 }
 
 // TTY configuration for interactive sessions

@@ -1,7 +1,7 @@
 use super::spec::Spec;
 use crate::{
-    Action, ApiError, Backend, CONFLICT, Create, Exec, INVALID, Identity, Lifecycle, NOT_FOUND,
-    ResultOf, UNAVAILABLE, UNKNOWN,
+    Action, ApiError, Backend, CONFLICT, Create, INVALID, Identity, Lifecycle, NOT_FOUND, ResultOf,
+    UNAVAILABLE, UNKNOWN,
     commerce::{Commerce, PerBoxLimits},
     now,
     runner::RunnerClient,
@@ -33,10 +33,16 @@ use tokio_util::{
 };
 use uuid::Uuid;
 
+pub(crate) mod exec;
 mod links;
 mod retirement;
 pub use links::RunnerLinks;
 pub use retirement::{RetirementChecks, RetirementReceipt};
+
+pub enum BoxCredential {
+    ApiKeyDigest(String),
+    Verified(Identity),
+}
 
 /// Cloud identity and current plan decision established by the API's verifier.
 /// The disk reference identifies the attachment. It must not contain credentials.
@@ -77,9 +83,16 @@ impl VerifiedRunner {
 /// The embedding API supplies its credential verifier and provisioning inventory.
 /// Trust must bind the proof to this runner ID, address, capabilities, physical
 /// limits and disk. A caller-provided address alone never grants access.
+// async-trait emits #[must_use] on the boxed futures it generates.
+#[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait Access: Send + Sync + 'static {
     async fn authenticate(&self, bearer: &str) -> ResultOf<Identity>;
+    async fn box_credential(&self, bearer: &str, write: bool) -> ResultOf<BoxCredential> {
+        let who = self.authenticate(bearer).await?;
+        self.authorize(&who, if write { Action::Start } else { Action::Get })?;
+        Ok(BoxCredential::Verified(who))
+    }
     fn authorize(&self, who: &Identity, action: Action) -> ResultOf<()>;
     /// Verified administrator overrides from this organization's record.
     async fn box_limits(&self, org_id: &str) -> ResultOf<PerBoxLimits>;
@@ -163,6 +176,7 @@ pub(crate) struct Core {
     pub lifecycle: LifecycleStore,
 
     pub client: RunnerClient,
+    exec: exec::Connections,
     stop: CancellationToken,
     tasks: TaskTracker,
 }
@@ -184,6 +198,7 @@ impl Boxes {
             || cfg.required_capabilities.iter().any(String::is_empty)
             || cfg.operation_timeout.as_secs() > 86400
             || cfg.execution_reserve.as_millis() == 0
+            || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&cfg.rpc.connections)
             || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&cfg.rpc.pending_items)
         {
             return Err(INVALID);
@@ -229,6 +244,7 @@ impl Boxes {
         let core = Arc::new(Core {
             scheduler: Scheduler::new(runners.clone(), ops.clone(), &tasks, stop.clone()),
             client: RunnerClient::new(&cfg, &tasks, stop.clone()),
+            exec: exec::Connections::new(&cfg, &tasks, stop.clone()),
             cfg,
             pod: pod_uid.to_string(),
             access,
@@ -474,7 +490,11 @@ impl Core {
 }
 
 impl Backend for Boxes {
-    const SYNC_EXEC: bool = false;
+    const SYNC_EXEC: bool = true;
+
+    fn native(&self) -> Option<&Boxes> {
+        Some(self)
+    }
 
     async fn authenticate(&self, token: String) -> ResultOf<Identity> {
         let mut who = self.core.access.authenticate(&token).await?;
@@ -516,9 +536,5 @@ impl Backend for Boxes {
             id,
         )?;
         self.core.change(op, req).await
-    }
-
-    async fn exec(&self, _: Identity, _: String, _: Exec) -> ResultOf<Value> {
-        Err(ApiError::new(501, "exec_unavailable"))
     }
 }

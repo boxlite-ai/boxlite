@@ -9,7 +9,7 @@ service-to-service imports out of production code.
 | [clickhouse](tests/clickhouse.rs) | Disposable tables from the pinned exporter schema, trace filters and metric units |
 | [collector](tests/collector.rs) | OTLP export, log and span correlation, gauges and redaction |
 | [box_lifecycle](tests/box_lifecycle.rs) | Rust SDK and HTTP through the typed Runner, host ledger, SQLite admission and PostgreSQL. Includes lost poll and commit replies |
-| [api_runner_kvm](tests/api_runner_kvm.rs) | HTTP lifecycle through Runner, native KVM boots and QCOW2 persistence. Run separately with `make cp-api-runner-kvm` |
+| [api_runner_kvm](tests/api_runner_kvm.rs) | HTTP lifecycle and synchronous exec through Runner, native KVM boots and QCOW2 persistence. Run separately with `make cp-api-runner-kvm` |
 | [sdk_runner_flow](tests/sdk_runner_flow.rs) | REST SDK, API admission, RPC, simulated Runner, PostgreSQL commit and correlated telemetry |
 
 Run `make cp-test CRATE=cp-integration-tests` from the repository root for
@@ -83,11 +83,17 @@ systemd-run --user --scope make cp-api-runner-kvm
 Use the same scope for `make cp-runner-kvm` over SSH. Without migration
 rights that separate test can pass while a detached shim stays alive.
 
-The test creates an Alpine Box over HTTP and saves its Linux boot ID inside
-the guest. Both boots must populate the instance cgroup.
-After Stop, the instance cgroup must be empty, CPU and memory
-released, and the QCOW2 v3 disk retained. Start must reuse the instance:
-the saved ID must survive while the current boot ID changes.
+The test creates an Alpine Box over HTTP. A direct guest probe reads the
+Linux boot ID independently of the [synchronous exec API](../api/README.md#synchronous-execution).
+Two `POST /v1/boxes/{id}/exec` requests with the same key must return
+identical bytes, separate stdout and stderr, and exit code 7. A fresh
+command checks that the Box appended its boot ID to disk exactly once.
+A command with a 300 ms timeout must return HTTP 408.
+
+After Stop, a fresh exec must return 409 and leave the instance cgroup
+empty. Stop releases CPU and memory and retains the QCOW2 v3 disk. Start
+must reuse the instance. Another exec must read the single saved line
+and the new kernel's boot ID. Both boots must populate the instance cgroup.
 
 Forced Delete must empty the cgroup, remove the instance directory and
 leave no allocated resources or unconfirmed results. A subsequent GET

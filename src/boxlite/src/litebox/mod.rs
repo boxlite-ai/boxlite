@@ -10,6 +10,8 @@ pub(crate) mod config;
 pub mod copy;
 mod crash_report;
 mod exec;
+mod runner_exec;
+pub use runner_exec::RunExecution;
 mod executions;
 mod init;
 pub(crate) mod local_snapshot;

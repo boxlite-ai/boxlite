@@ -669,30 +669,14 @@ impl BoxImpl {
             _ => command,
         };
 
-        for listener in &self.event_listeners {
-            listener.on_exec_started(&self.config.id, &command.command, &command.args);
-        }
+        self.notify_exec_started(&command.command, &command.args);
 
         let mut exec_interface = live.guest_session.execution().await?;
         let result = exec_interface
             .exec(command, self.exec_shutdown_token.clone())
             .await;
 
-        // Instrument metrics
-        live.metrics.increment_commands_executed();
-        self.runtime
-            .runtime_metrics
-            .total_commands
-            .fetch_add(1, Ordering::Relaxed);
-
-        if result.is_err() {
-            live.metrics.increment_exec_errors();
-            self.runtime
-                .runtime_metrics
-                .total_exec_errors
-                .fetch_add(1, Ordering::Relaxed);
-        }
-
+        self.record_exec_start(result.is_err());
         let components = result?;
         Ok(Execution::new(
             components.execution_id,
@@ -703,6 +687,30 @@ impl BoxImpl {
             Some(ExecStderr::new(components.stderr_rx)),
         )
         .with_output_drops(components.output_drops))
+    }
+
+    pub(super) fn notify_exec_started(&self, command: &str, args: &[String]) {
+        for listener in &self.event_listeners {
+            listener.on_exec_started(&self.config.id, command, args);
+        }
+    }
+
+    /// Count the guest's start acknowledgement separately from the process exit.
+    pub(super) fn record_exec_start(&self, failed: bool) {
+        let live = self.live.get().expect("exec submitted on a live guest");
+        live.metrics.increment_commands_executed();
+        self.runtime
+            .runtime_metrics
+            .total_commands
+            .fetch_add(1, Ordering::Relaxed);
+
+        if failed {
+            live.metrics.increment_exec_errors();
+            self.runtime
+                .runtime_metrics
+                .total_exec_errors
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// The guest writes init's exit code before powering the VM off. Recover

@@ -36,9 +36,30 @@ pub enum RuntimeError {
     Missing,
     InvalidInput,
     Unknown,
+    /// An execution lookup keeps its SDK error class without forwarding diagnostics.
+    Exec(&'static str),
 }
 type Response<'a, T> = BoxFuture<'a, Result<T, RuntimeError>>;
 pub trait Instance: Send + Sync {
+    fn exec(
+        &self,
+        _epoch: u64,
+        _command: boxlite::BoxCommand,
+        _limit: usize,
+        _until: tokio::time::Instant,
+    ) -> BoxFuture<'_, boxlite::litebox::RunExecution> {
+        Box::pin(async {
+            boxlite::litebox::RunExecution {
+                submitted: false,
+                id: None,
+                timed_out: false,
+                result: Err(BoxliteError::Unsupported("sync exec".into())),
+            }
+        })
+    }
+    fn idle(&self, _epoch: u64) -> Response<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
     fn id(&self) -> String;
     fn info(&self) -> Response<'_, Observation>;
     fn launch_info(&self, epoch: u64) -> Response<'_, Launch>;
@@ -46,6 +67,9 @@ pub trait Instance: Send + Sync {
     fn stop(&self) -> Response<'_, ()>;
 }
 pub trait InstanceRuntime: Send + Sync {
+    fn instance(&self, id: String) -> Response<'_, Box<dyn Instance>> {
+        self.get(id, false)
+    }
     fn mint_id(&self, _name: &str) -> String {
         boxlite::BoxIDMint::mint().to_string()
     }
@@ -81,6 +105,18 @@ impl From<BoxliteError> for RuntimeError {
     }
 }
 impl Instance for LiteBox {
+    fn exec(
+        &self,
+        epoch: u64,
+        command: boxlite::BoxCommand,
+        limit: usize,
+        until: tokio::time::Instant,
+    ) -> BoxFuture<'_, boxlite::litebox::RunExecution> {
+        Box::pin(self.exec_for_epoch(epoch, command, limit, until))
+    }
+    fn idle(&self, epoch: u64) -> Response<'_, bool> {
+        Box::pin(async move { Ok(self.idle_for_epoch(epoch).await?) })
+    }
     fn id(&self) -> String {
         LiteBox::id(self).to_string()
     }
@@ -306,6 +342,21 @@ impl LocalRuntime {
     }
 }
 impl InstanceRuntime for LocalRuntime {
+    fn instance(&self, id: String) -> Response<'_, Box<dyn Instance>> {
+        Box::pin(async move {
+            let id = boxlite::BoxID::parse(&id).ok_or(RuntimeError::InvalidInput)?;
+            let bx = self
+                .inventory
+                .instance(&id)
+                .await
+                .map_err(|error| match error {
+                    BoxliteError::NotFound(_) => RuntimeError::Missing,
+                    _ => RuntimeError::Exec(error.http().2),
+                })?
+                .ok_or(RuntimeError::Missing)?;
+            Ok(Box::new(bx) as Box<dyn Instance>)
+        })
+    }
     fn create(
         &self,
         id: String,

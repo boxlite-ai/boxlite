@@ -244,7 +244,7 @@ impl Operation {
 #[derive(Clone)]
 pub(crate) struct OperationStore {
     cache: Cache,
-    quota: std::sync::Arc<Quota>,
+    pub(crate) quota: std::sync::Arc<Quota>,
 }
 
 enum Write {

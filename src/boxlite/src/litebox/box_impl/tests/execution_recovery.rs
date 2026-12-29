@@ -17,14 +17,48 @@ impl ExecutionService for ExitRecoveryGuest {
         panic!("recovering an execution must not start a command");
     }
 
-    type ExecStreamStream =
-        futures::stream::Empty<Result<boxlite_shared::ExecStreamResponse, Status>>;
+    type ExecStreamStream = futures::stream::Iter<
+        std::vec::IntoIter<Result<boxlite_shared::ExecStreamResponse, Status>>,
+    >;
 
     async fn exec_stream(
         &self,
-        _: Request<ExecRequest>,
+        req: Request<ExecRequest>,
     ) -> Result<Response<Self::ExecStreamStream>, Status> {
-        panic!("recovering an execution must not start a command");
+        use boxlite_shared::{ExecStreamResponse, exec_stream_response::Event};
+        let req = req.into_inner();
+        assert!(req.sync_start_ms.is_some());
+        assert_eq!(req.program, "run");
+        assert_eq!(req.workdir, "/workspace");
+        assert_eq!(
+            req.env["BOXLITE_EXECUTOR"],
+            format!("container={}", self.main_id)
+        );
+        if req.args == ["reject"] {
+            return Err(Status::invalid_argument("invalid request"));
+        }
+        let frame = |event| Ok(ExecStreamResponse { event: Some(event) });
+        if req.args == ["user"] {
+            return Ok(Response::new(futures::stream::iter(vec![frame(
+                Event::Started(ExecResponse {
+                    error: Some(boxlite_shared::ExecError {
+                        reason: "invalid_argument".into(),
+                        detail: "User 'nobody' not found in /rootfs/etc/passwd".into(),
+                    }),
+                    ..Default::default()
+                }),
+            )])));
+        }
+        Ok(Response::new(futures::stream::iter(vec![
+            frame(Event::Started(ExecResponse {
+                execution_id: "child".into(),
+                ..Default::default()
+            })),
+            frame(Event::Exit(WaitResponse {
+                exit_code: 7,
+                ..Default::default()
+            })),
+        ])))
     }
 
     async fn list_executions(
@@ -32,6 +66,7 @@ impl ExecutionService for ExitRecoveryGuest {
         _: Request<ListExecutionsRequest>,
     ) -> Result<Response<ListExecutionsResponse>, Status> {
         Ok(Response::new(ListExecutionsResponse {
+            sync_busy: false,
             executions: vec![
                 GuestExecutionInfo {
                     execution_id: self.main_id.clone(),
@@ -86,6 +121,105 @@ impl ExecutionService for ExitRecoveryGuest {
     ) -> Result<Response<ResizeTtyResponse>, Status> {
         panic!("recovering an execution must not resize it");
     }
+}
+
+fn journaled_box(inner: &Arc<BoxImpl>) -> crate::LiteBox {
+    {
+        let mut state = inner.state.write();
+        state.pid = Some(inner.live.get().unwrap().vm.pid());
+        state.runner_launch = Some(crate::litebox::RunnerLaunch::Started(2));
+        inner
+            .runtime
+            .box_manager
+            .save_box(inner.id(), &state)
+            .unwrap();
+    }
+    crate::LiteBox::new(
+        inner.clone(),
+        inner.clone(),
+        Arc::new(crate::litebox::LocalSnapshotBackend::new(inner.clone())),
+    )
+}
+
+#[tokio::test]
+async fn runner_exec_reports_runtime_shutdown_before_submission() {
+    let fixture = running_box_for_start_test(Arc::new(StartGate::default())).await;
+    let bx = journaled_box(&fixture.box_impl);
+    fixture.box_impl.runtime.shutdown_token.cancel();
+    let run = bx
+        .exec_for_epoch(
+            2,
+            BoxCommand::new("pwd"),
+            1024,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+    assert!(!run.submitted && !run.timed_out);
+    assert_eq!(run.result.unwrap_err().http().2, "upstream_unavailable");
+}
+
+#[tokio::test]
+async fn runner_exec_counts_start_attempts_without_probing_or_restarting() {
+    struct Starts(AtomicUsize);
+    impl EventListener for Starts {
+        fn on_exec_started(&self, _: &BoxID, command: &str, args: &[String]) {
+            assert_eq!(command, "run");
+            assert_eq!(args.len(), 1);
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let dir = TempDir::new_in("/tmp").unwrap();
+    let socket = dir.path().join("guest.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let incoming = futures::stream::unfold(listener, |listener| async move {
+        Some((listener.accept().await.map(|(socket, _)| socket), listener))
+    });
+    let gate = Arc::new(StartGate::default());
+    let mut fixture = running_box_for_start_test_with_live(gate.clone(), |live| {
+        live.guest_session = GuestSession::new(BoxTransport::unix(socket));
+    })
+    .await;
+    let inner = Arc::get_mut(&mut fixture.box_impl).unwrap();
+    inner.config.options.working_dir = Some("/workspace".into());
+    let starts = Arc::new(Starts(AtomicUsize::new(0)));
+    inner.event_listeners.push(starts.clone());
+    let main_id = inner.container_id().to_owned();
+    fixture.server.abort();
+    fixture.server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(ExecutionServer::new(ExitRecoveryGuest { main_id }))
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+    let inner = &fixture.box_impl;
+    let bx = journaled_box(inner);
+    let run = |epoch, arg: &str| {
+        bx.exec_for_epoch(
+            epoch,
+            BoxCommand::new("run")
+                .arg(arg)
+                .env("BOXLITE_EXECUTOR", "guest"),
+            1024,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+    };
+    let live = inner.live.get().unwrap();
+    assert!(!run(1, "stale").await.submitted);
+    assert_eq!(run(2, "ok").await.result.unwrap().exit_code, 7);
+    assert!(matches!(
+        run(2, "reject").await.result,
+        Err(BoxliteError::InvalidArgument(_))
+    ));
+    assert_eq!(starts.0.load(Ordering::Relaxed), 2);
+    assert_eq!(live.metrics.commands_executed.load(Ordering::Relaxed), 2);
+    assert_eq!(live.metrics.exec_errors.load(Ordering::Relaxed), 1);
+    let runtime = &inner.runtime.runtime_metrics;
+    assert_eq!(runtime.total_commands.load(Ordering::Relaxed), 2);
+    assert_eq!(runtime.total_exec_errors.load(Ordering::Relaxed), 1);
+    assert!(matches!(run(2, "user").await.result,
+        Err(BoxliteError::InvalidArgument(message)) if message.contains("User 'nobody' not found")));
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

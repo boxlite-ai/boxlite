@@ -162,6 +162,10 @@ async fn https_or_rpc_expiry_withdraws_readiness_and_requires_new_files_on_resta
         let probe = format!("http://{}", servers.probe_addr());
         let client = ca.http(servers.https_addr())?;
         let url = format!("https://{API}:{}/v1/config", servers.https_addr().port());
+        let exec = format!(
+            "https://{API}:{}/v1/boxes/demo/exec",
+            servers.https_addr().port()
+        );
         let (finished, gate) = tokio::sync::oneshot::channel();
         let (exiting, drain) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(servers.run(async move {
@@ -183,8 +187,21 @@ async fn https_or_rpc_expiry_withdraws_readiness_and_requires_new_files_on_resta
                 .unwrap()
                 .extract_error()?;
         }
-        // A real TLS connection can reach the HTTP authentication boundary.
-        assert_eq!(client.get(&url).send().await?.status(), 401);
+        let config = client
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<serde_json::Value>()
+            .await?;
+        assert_eq!(config["capabilities"]["sync_exec_enabled"], true);
+        let denied = client
+            .post(exec)
+            .json(&serde_json::json!({"command":"pwd","sync":true}))
+            .send()
+            .await?;
+        assert_eq!(denied.status(), 401);
+        assert_eq!(denied.headers()["www-authenticate"], "Bearer");
         if index != 0 {
             timeout(Wait::from_secs(2), async {
                 while get("/ready").await?.status() != 200 {

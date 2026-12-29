@@ -64,7 +64,10 @@ impl ExecutionService for MockExecService {
             Some(f) => f().await,
             None => Vec::new(),
         };
-        Ok(Response::new(ListExecutionsResponse { executions }))
+        Ok(Response::new(ListExecutionsResponse {
+            executions,
+            sync_busy: false,
+        }))
     }
 
     type AttachStream =

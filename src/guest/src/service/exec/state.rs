@@ -351,6 +351,18 @@ impl ExecutionState {
         }
     }
 
+    pub(super) async fn expire_output(&self) {
+        let (output, forwarder) = {
+            let mut inner = self.inner.lock().await;
+            (inner.output.clone(), inner.output_task.take())
+        };
+        if let Some(task) = forwarder {
+            task.abort();
+            let _ = task.await;
+        }
+        output.expire().await;
+    }
+
     pub(crate) async fn abort_unpublished(&self) {
         let _ = self
             .signal_owned_process_if_current(nix::sys::signal::Signal::SIGKILL)

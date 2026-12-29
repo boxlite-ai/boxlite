@@ -109,6 +109,12 @@ impl DeferredSweep {
 pub struct LocalInventory(Arc<RuntimeImpl>);
 
 impl LocalInventory {
+    /// Resolve a journaled instance without interpreting an absent ID as a name or prefix.
+    pub async fn instance(&self, id: &crate::BoxID) -> BoxliteResult<Option<LiteBox>> {
+        Self::validate(id)?;
+        self.0.instance(id).await
+    }
+
     fn validate(id: &crate::BoxID) -> BoxliteResult<()> {
         if id.as_str().len() != crate::BoxIDMint::MINT_LENGTH
             || !id.as_str().bytes().all(|b| b.is_ascii_alphanumeric())

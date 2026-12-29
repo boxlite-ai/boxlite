@@ -35,6 +35,7 @@ use std::path::PathBuf;
 /// # }
 /// ```
 pub struct ContainerCommand {
+    sync_start: Option<std::sync::Arc<zygote::SyncStart>>,
     // Container context (provided by Container::cmd())
     id: String,
 
@@ -72,6 +73,10 @@ pub struct ContainerCommand {
 }
 
 impl ContainerCommand {
+    pub(crate) fn for_sync(mut self, start: std::sync::Arc<zygote::SyncStart>) -> Self {
+        self.sync_start = Some(start);
+        self
+    }
     /// Create new command builder
     ///
     /// This is public within the crate for use by Container::exec().
@@ -84,6 +89,7 @@ impl ContainerCommand {
         capabilities: CapabilitySet,
     ) -> Self {
         Self {
+            sync_start: None,
             program: None,
             args: Vec::new(),
             env,
@@ -285,6 +291,7 @@ impl ContainerCommand {
         tracing::debug!(container_id = %self.id, "spawning with pipes");
 
         let pipes = Some((stdin_read, stdout_write, stderr_write));
+        let sync = self.sync_start.is_some();
         let pid = self.build_and_spawn(pipes).await?.pid;
 
         tracing::debug!(pid = pid.as_raw(), "spawned with pipes");
@@ -292,7 +299,9 @@ impl ContainerCommand {
         match ExecHandle::new(pid, stdin_write, stdout_read, Some(stderr_read)) {
             Ok(handle) => Ok(handle),
             Err(error) => {
-                terminate_process(pid);
+                if !sync {
+                    terminate_process(pid);
+                }
                 Err(error.into())
             }
         }
@@ -361,21 +370,17 @@ impl ContainerCommand {
 
         let (uid, gid) = self.resolve_exec_user()?;
 
-        tracing::debug!(
-            container_id = %self.id,
-            program = %program,
-            args = ?container_args,
-            "sending build to zygote"
-        );
-
         let build_start = std::time::Instant::now();
-        tracing::info!(
-            container_id = %self.id,
-            program = %program,
-            "exec: build starting"
-        );
+        if self.sync_start.is_none() {
+            tracing::debug!(
+                container_id = %self.id, program = %program, args = ?container_args,
+                "sending build to zygote"
+            );
+            tracing::info!(container_id = %self.id, program = %program, "exec: build starting");
+        }
 
         let spec = BuildSpec {
+            sync_until: self.sync_start.as_ref().map(|s| s.until),
             container_id: self.id.clone(),
             ssh_workload,
             pty_config: self.pty_config.clone(),
@@ -392,14 +397,16 @@ impl ContainerCommand {
         // Blocking IPC to zygote — use spawn_blocking to not block tokio.
         // pipes must live until sendmsg duplicates them via SCM_RIGHTS,
         // then drop to close the parent's copies (so pipe readers see EOF).
+        let sync_start = self.sync_start.clone();
         let spawned = tokio::task::spawn_blocking(move || {
             let raw_fds = pipes
                 .as_ref()
                 .map(|(a, b, c)| [a.as_raw_fd(), b.as_raw_fd(), c.as_raw_fd()]);
-            let result = zygote::ZYGOTE
-                .get()
-                .expect("zygote not started")
-                .build(spec, raw_fds.as_ref().map_or(&[], |fds| &fds[..]));
+            let result = zygote::ZYGOTE.get().expect("zygote not started").build(
+                spec,
+                raw_fds.as_ref().map_or(&[], |fds| &fds[..]),
+                sync_start.as_deref(),
+            );
             // Close parent's copies AFTER build() — zygote has its own via SCM_RIGHTS.
             // Without this, pipe readers in the parent never see EOF.
             drop(pipes);
@@ -408,13 +415,13 @@ impl ContainerCommand {
         .await
         .map_err(|e| BoxliteError::Internal(format!("build join error: {e}")))?
         .map_err(|e| {
-            tracing::error!(
-                container_id = %self.id,
-                program = %program,
-                args = ?container_args,
-                error = ?e,
-                "zygote build failed"
-            );
+            if self.sync_start.is_none() {
+                tracing::error!(
+                    container_id = %self.id, program = %program,
+                    args = ?container_args, error = ?e,
+                    "zygote build failed"
+                );
+            }
             e
         })?;
 

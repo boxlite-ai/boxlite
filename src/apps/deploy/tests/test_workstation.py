@@ -169,13 +169,7 @@ class Mac(TestCase):
 
 
 class Privacy(TestCase):
-    def test_email_trailers_and_service_accounts(self):
-        bot = b"automation@users.noreply.github.com"
-        user = EMAIL.encode()
-        privacy.metadata(bot, bot, b"test")
-        for fields in ((bot, user, b""), (user, bot, b""), (bot, bot, b"Co-authored-by: <"+user+b">")):
-            with self.assertRaises(ValueError):
-                privacy.metadata(*fields)
+    def test_service_accounts_and_private_project_values(self):
         with self.assertRaises(ValueError):
             privacy.inspect(b"worker@" + b"private-test.iam.gserviceaccount.com")
         with patch.object(privacy, "private_values", return_value=[b"restricted"]):

@@ -1,8 +1,10 @@
 use std::{future::Future, io, net::SocketAddr, sync::Arc};
 
 use cp_contracts::rpc::{Call, Reply};
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt, stream::Peekable};
+use tarpc::ClientMessage;
 use tarpc::server::{self, BaseChannel, Channel};
+use tokio::time::{Duration, Instant, timeout, timeout_at};
 use tokio::{
     net::TcpListener,
     task::{JoinHandle, JoinSet},
@@ -47,6 +49,7 @@ impl Server {
             None,
             move |_| Ok(session()),
             transport::server,
+            |_| None,
         )
         .await
     }
@@ -79,7 +82,15 @@ impl Server {
         if tls.is_none() {
             tls::require_loopback(addr)?;
         }
-        Self::listen(addr, config, tls, session, transport::dispatch_server::<D>).await
+        Self::listen(
+            addr,
+            config,
+            tls,
+            session,
+            transport::dispatch_server::<D>,
+            D::exec_limit,
+        )
+        .await
     }
 
     async fn listen<D, R, F, Fut>(
@@ -88,6 +99,7 @@ impl Server {
         tls: Option<MutualTls>,
         session: impl Fn(Option<&str>) -> io::Result<F> + Send + Sync + 'static,
         codec: fn(usize) -> transport::Codec<tarpc::ClientMessage<D>, tarpc::Response<R>>,
+        exec_limit: fn(&D) -> Option<u32>,
     ) -> io::Result<Self>
     where
         D: tarpc::RequestName + Send + Unpin + 'static,
@@ -104,6 +116,8 @@ impl Server {
         let task = tokio::spawn(async move {
             let _stopped = cancel.clone().drop_guard();
             let mut sessions = JoinSet::new();
+            let output = Arc::new(tokio::sync::Semaphore::new(512 << 20));
+            let exec = Arc::new(tokio::sync::Semaphore::new((config.connections / 2).max(1)));
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
@@ -113,23 +127,18 @@ impl Server {
                         stream.set_nodelay(true)?;
                         let session = session.clone();
                         let tls = tls.clone();
+                        let output = output.clone();
+                        let exec = exec.clone();
                         sessions.spawn(async move {
                             let Ok((link, peer)) =
                                 tls::Connection::accept(stream, tls, config.timeout).await
                             else { return };
                             let Ok(handler) = session(peer.as_deref()) else { return };
-                            let framed = Framed::new(link.stream, codec(config.frame_bytes));
-                            let channel = BaseChannel::with_defaults(framed)
-                                .max_concurrent_requests(config.in_flight);
-                            let service = server::serve(move |_, request| {
-                                let response = handler(request);
-                                async move {
-                                    response.await.map_err(|err| {
-                                        tarpc::ServerError::new(err.kind(), "RPC failed".to_owned())
-                                    })
-                                }
-                            });
-                            tls::until_expiry(link.end, run(channel.execute(service))).await;
+                            let wire = Framed::new(link.stream, codec(config.frame_bytes)).peekable();
+                            tls::until_expiry(link.end, serve_session(
+                                wire, handler, exec_limit, &exec, &output, config.in_flight,
+                                config.idle + config.timeout,
+                            )).await;
                         });
                     }
                 }
@@ -152,6 +161,86 @@ impl Server {
         self.stop.cancel();
         (&mut self.task).await?
     }
+}
+
+type Wire<D, R> =
+    Peekable<Framed<Box<dyn tls::Stream>, transport::Codec<ClientMessage<D>, tarpc::Response<R>>>>;
+
+async fn serve_session<D, R, F, Fut>(
+    mut wire: Wire<D, R>,
+    handler: F,
+    exec_limit: fn(&D) -> Option<u32>,
+    exec: &tokio::sync::Semaphore,
+    output: &tokio::sync::Semaphore,
+    in_flight: usize,
+    idle: Duration,
+) where
+    D: tarpc::RequestName + Send + Unpin + 'static,
+    R: Send + Unpin + 'static,
+    F: Fn(D) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = io::Result<R>> + Send + 'static,
+{
+    if matches!(std::pin::Pin::new(&mut wire).peek().await,
+        Some(Ok(ClientMessage::Request(r))) if exec_limit(&r.message).is_some())
+    {
+        let Ok(_session) = exec.try_acquire() else {
+            return;
+        };
+        // Exactly one outstanding command per connection. Disconnect or an
+        // unexpected frame cancels the waiter. Never replay a partial frame.
+        while let Ok(Some(Ok(ClientMessage::Request(r)))) = timeout(idle, wire.next()).await {
+            let Some(limit) = exec_limit(&r.message) else {
+                return;
+            };
+            let bytes = limit.min(10 << 20) * 6 + (256 << 10);
+            let end = Instant::from_std(r.context.deadline)
+                .min(Instant::now() + Duration::from_secs(315));
+            let send = async {
+                let _budget = output.acquire_many(bytes).await.ok()?;
+                let reply = tokio::select! {
+                    biased;
+                    _ = wire.next() => return None,
+                    result = handler(r.message) => result.ok()?,
+                };
+                if Instant::now() >= end {
+                    return None;
+                }
+                wire.send(tarpc::Response {
+                    request_id: r.id,
+                    message: Ok(reply),
+                })
+                .await
+                .ok()?;
+                // Release a large buffer before returning the byte reservation.
+                let framed = wire.get_mut();
+                if framed.write_buffer().capacity() > 65536 {
+                    *framed.write_buffer_mut() = Default::default();
+                }
+                Some(())
+            };
+            if !matches!(timeout_at(end, send).await, Ok(Some(()))) {
+                return;
+            }
+        }
+        return;
+    }
+    let channel = BaseChannel::with_defaults(wire).max_concurrent_requests(in_flight);
+    let service = server::serve(move |_, request| {
+        let mixed = exec_limit(&request).is_some();
+        let handler = handler.clone();
+        async move {
+            if mixed {
+                return Err(tarpc::ServerError::new(
+                    io::ErrorKind::InvalidInput,
+                    "separate exec connection required".into(),
+                ));
+            }
+            handler(request)
+                .await
+                .map_err(|err| tarpc::ServerError::new(err.kind(), "RPC failed".to_owned()))
+        }
+    });
+    run(channel.execute(service)).await;
 }
 
 impl Drop for Server {
