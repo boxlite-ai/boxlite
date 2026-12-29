@@ -264,7 +264,8 @@ async fn main() -> Result<()> {
     if token.is_empty() || token.bytes().any(|c| !c.is_ascii_graphic()) {
         return Err("invalid short-lived token".into());
     }
-    let cloud = Cloud::new(config.clone(), Arc::new(move || Ok(token.clone())))?;
+    let cloud =
+        Cloud::new(config.clone(), Arc::new(move || Ok(token.clone())))?.with_read_retries();
     match (cmd.as_str(), params) {
         ("capacity", []) => emit(capacity(&cloud, &cloud.inventory().await?).await?),
         ("inventory", []) => emit(cloud.inventory().await?),

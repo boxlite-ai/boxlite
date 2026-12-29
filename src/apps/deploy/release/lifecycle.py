@@ -196,7 +196,9 @@ def connect(ctx):
     cloud.check_network(record["id"], record["network"])
     # Never execute kubectl against the user's existing kubeconfig, even if
     # a context with the expected name already exists on the laptop.
-    config = run.ROOT / "ultra.json"
+    managed = isolation.managed()
+    # management.session creates a private temporary directory per invocation.
+    config = (Path(os.environ["CLOUDSDK_CONFIG"]) if managed else run.ROOT) / "ultra.json"
     os.environ["KUBECONFIG"] = str(config)
     if "gke" in record["stacks"]:
         gke = run.read("ultra", "gke")
@@ -226,9 +228,11 @@ def connect(ctx):
                 "apiVersion": "client.authentication.k8s.io/v1beta1",
                 "command": "gke-gcloud-auth-plugin", "env": plugin_env}}}],
         }))
-    for module, entry in record["stacks"].items():
-        if inventory(module) != entry["inventory"]:
+    def check_owner(module):
+        if inventory(module) != record["stacks"][module]["inventory"]:
             raise ValueError("stack ownership changed")
+
+    run.stack_reads(record["stacks"], check_owner)
 
 
 def cli(module, *args):

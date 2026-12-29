@@ -9,6 +9,30 @@ mod native;
 mod sparse;
 mod ultra;
 
+#[tokio::test]
+async fn workstation_retries_only_transient_gets() {
+    use cp_common::error::{Error, Kind};
+    for (method, kind, count) in [
+        (Method::GET, Kind::RetryableRead, 2),
+        (Method::GET, Kind::Permanent, 1),
+        (Method::POST, Kind::RetryableRead, 1),
+        (Method::DELETE, Kind::RetryableRead, 1),
+    ] {
+        let mut c = cloud().with_read_retries();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let n = calls.clone();
+        c.transport.mock = Some(Arc::new(move |_, _, _, _| {
+            if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(Error::new(kind, "transient transport").into());
+            }
+            Ok(b"{}".to_vec())
+        }));
+        let result = c.compute(method, "/test", &[], None).await;
+        assert_eq!(result.is_ok(), count == 2);
+        assert_eq!(calls.load(Ordering::SeqCst), count);
+    }
+}
+
 const TAG: &str = "v1.0.0";
 const SHA: &str = include_str!("../../tests/fixtures/release-candidate.sha256");
 const MANIFEST: &[u8] = include_bytes!("../../tests/fixtures/release-candidate.json");

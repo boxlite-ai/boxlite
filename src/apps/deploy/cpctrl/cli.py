@@ -90,13 +90,25 @@ def parser():
     releases.add_parser("inspect").add_argument("release_id")
     pack = releases.add_parser("pack", allow_abbrev=False, help="assemble native disks offline on Linux")
     publish = releases.add_parser("publish", allow_abbrev=False, help="publish prebuilt native ultra artifacts")
+    api = releases.add_parser("publish-api", allow_abbrev=False, help="build only API against a pinned native release")
+    api.add_argument("--version", required=True)
+    api.add_argument("--base-version", required=True)
+    api.add_argument("--base-sha256", required=True)
+    api.add_argument("--spec", type=Path, required=True)
+    api.add_argument("--api", type=Path, required=True)
+    api.add_argument("--output-dir", type=Path)
+    api.add_argument("--preflight", action="store_true", help="check inputs and read the base without publishing")
+    api.add_argument("--base-data-location", choices=["us"], help="explicitly pin a legacy US data image")
     for task in (pack, publish):
         task.add_argument("--version", required=True, help="unused manual-vMAJOR.MINOR.PATCH version")
         task.add_argument("--spec", type=Path, required=True)
         for component in ("api", "runner", "autoscaler"):
             task.add_argument("--" + component, type=Path, required=True)
         task.add_argument("--output-dir", type=Path, required=task is pack, help="new private output directory")
-    publish.add_argument("--packed-dir", type=Path, help="verified offline pack from the ultra management VM")
+    source = publish.add_mutually_exclusive_group()
+    source.add_argument("--packed-dir", type=Path, help="verified offline pack from the ultra management VM")
+    source.add_argument("--pack-job", help="transfer this verified management job directly to the private bucket")
+    publish.add_argument("--management-generation", help="verified management generation for --pack-job")
     publish.add_argument("--pack-sha256", help="independent SHA-256 returned by the authenticated pack job")
     checks = publish.add_mutually_exclusive_group()
     checks.add_argument("--check-only", action="store_true", help="validate pinned files offline without uploads")
@@ -201,7 +213,7 @@ def invoke(args):
                                        passphrase_file=Path(os.environ["CP_CERT_PASSPHRASE_FILE"]))
         if not args.managed_ultra:
             return engine.certificates(args.env, args.verb, args.directory, pin=args.trust_pub_sha256)
-    if args.command == "release" and args.verb in ("pack", "publish", "verify"):
+    if args.command == "release" and args.verb in ("pack", "publish", "publish-api", "verify"):
         from cpctrl import publisher
         return publisher.run(args)
     if args.managed_ultra:

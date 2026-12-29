@@ -108,6 +108,17 @@ def perform(request, work, client):
     path, manifest = candidate.download(request["tag"], request["sha256"], work / "candidate" / request["tag"],
                                         environment=request["environment"])
     candidate.validate(manifest)
+    evidence = manifest["evidence"]
+    if isinstance(evidence, dict) and "api_base" in evidence:
+        if (component != "api" or request["environment"] != "ultra"
+                or request["options"].get("bootstrap")):
+            raise ValueError("API-only candidate requires an existing ultra pool")
+        base = evidence["api_base"]
+        status = client.scaler("status")
+        if (status["stable_candidate_tag"], status["stable_manifest_sha256"]) != (base["tag"], base["sha256"]):
+            raise ValueError("API base differs from stable Runner release")
+        _, previous = candidate.download(base["tag"], base["sha256"], work / "base", environment="ultra")
+        candidate.check_api_base(manifest, previous)
     if isolation.managed() and (request["options"].get("bootstrap") or request["action"] == "bind"):
         verify_initial_images(client, manifest["runner_next"])
     if component == "runner":

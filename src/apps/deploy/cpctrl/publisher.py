@@ -59,26 +59,41 @@ def check_destination(bucket, registry):
         raise ValueError("expected an ultra Docker repository")
 
 
-def check_disk(image, registry, *, system=False):
+def check_disk(image, registry, *, system=False, location=None):
     name = image["path"].split("/")[-1]
     raw = images.execute("gcloud", "compute", "images", "describe", name,
                          "--project", candidate.ULTRA_PROJECT, "--format=json", stdout=subprocess.PIPE)
     image_import.check_image(json.loads(raw.stdout), candidate.ULTRA_PROJECT, name, image["id"],
-                             image_import.location(registry), system)
+                             location or image_import.location(registry), system)
 
 
-def readback(tag, sha, bucket, registry, checksum):
+def verified_manifest(tag, bucket, registry, checksum, *, legacy=None, full=False):
     # Always fetch into an empty directory. A receipt is never proof of a completed upload.
     with tempfile.TemporaryDirectory() as tmp:
         _, manifest = candidate.download(tag, checksum, tmp, environment="ultra", bucket=bucket)
         candidate.validate(manifest)
         runner = manifest["runner_next"]
         evidence = manifest["evidence"]
-        if (manifest["sha"] != sha or "native_sha256" not in runner
-                or evidence["source"] != "cpctrl" or evidence["commit"] != sha
-                or "sha256:" + evidence["programs"]["runner"] != runner["binary_digest"]
-                or runner["package_uri"] != f"gs://{bucket}/releases/{tag}/runner-next.tar.gz"):
+        if ("native_sha256" not in runner or evidence["source"] != "cpctrl"
+                or evidence["commit"] != manifest["sha"] or set(evidence["programs"]) != set(builder.PROGRAMS)
+                or "sha256:" + evidence["programs"]["runner"] != runner["binary_digest"]):
             raise ValueError("manual candidate identity mismatch")
+        for digest in evidence["programs"].values():
+            candidate.match(candidate.HASH, digest)
+        origin = tag
+        if "api_base" in evidence:
+            if full:
+                raise ValueError("use the original full native release as base")
+            base = evidence["api_base"]
+            origin = candidate.match(VERSION, base["tag"])
+            legacy = base["data_location"]
+            _, previous = candidate.download(origin, candidate.match(candidate.HASH, base["sha256"]),
+                                             Path(tmp) / "base", environment="ultra", bucket=bucket)
+            candidate.check_api_base(manifest, previous)
+        if legacy is not None and (legacy != "us" or image_import.location(registry) != "us-east5"):
+            raise ValueError("unexpected base data image location")
+        if runner["package_uri"] != f"gs://{bucket}/releases/{origin}/runner-next.tar.gz":
+            raise ValueError("unexpected Runner package location")
         for key in ("api", "autoscaler"):
             ref = manifest["images"][key]
             if not ref.startswith(f"{registry}/{key}@sha256:"):
@@ -86,14 +101,60 @@ def readback(tag, sha, bucket, registry, checksum):
             digest = cloud_value("artifacts", "docker", "images", "describe", ref, field="image_summary.digest")
             if digest != ref.split("@")[1]:
                 raise ValueError("container digest mismatch")
-        for key in ("system_image", "data_image"):
-            check_disk(runner[key], registry, system=key == "system_image")
+        check_disk(runner["system_image"], registry, system=True)
+        check_disk(runner["data_image"], registry, location=legacy)
         archive = Path(tmp) / "runner-next.tar.gz"
         images.execute("gcloud", "storage", "cp", runner["package_uri"], archive)
         if (candidate.digest(archive) != runner["package_sha256"]
                 or images.archive_digest(archive) != runner["binary_digest"]):
             raise ValueError("Runner package or binary digest mismatch")
+    return manifest
+
+
+def readback(tag, sha, bucket, registry, checksum):
+    manifest = verified_manifest(tag, bucket, registry, checksum)
+    if manifest["sha"] != sha:
+        raise ValueError("manual candidate identity mismatch")
     return dict(status="VERIFIED", tag=tag, sha=sha, sha256=checksum, published=True)
+
+
+def publish_api(args, tag, sha, bucket, registry):
+    """Only the API binary changes. Reuse immutable artifacts, never credentials."""
+    base = candidate.match(VERSION, candidate.match(candidate.TAG, args.base_version))
+    pin = candidate.match(candidate.HASH, args.base_sha256)
+    if base == tag or not (args.preflight or args.output_dir):
+        raise ValueError("a new version and private output directory are required")
+    spec = state.read(args.spec)
+    builder.native_inputs(spec, "manual-api")
+    if spec["registry"] != registry or set(spec["programs"]) not in ({"api"}, set(builder.PROGRAMS)):
+        raise ValueError("unexpected API source or registry")
+    with tempfile.TemporaryDirectory() as tmp:
+        api = builder.binary("api", sha, spec, stage=Path(tmp), prebuilt=args.api)
+        builder_ready(packed=True)
+        check_destination(bucket, registry)
+        previous = verified_manifest(base, bucket, registry, pin, legacy=args.base_data_location, full=True)
+        configs, migrations = candidate.snapshots()
+        if (not builder.reusable_runner(previous, spec) or previous["configs"] != configs
+                or previous["migrations"] != migrations or previous["compatibility"] != spec["compatibility"]
+                or previous["runner"] != spec["runner"] or previous["dependencies"] != {
+                    "runtime": spec["runtime"], "cargo_lock": candidate.digest(builder.APPS / "Cargo.lock")}
+                or any(previous["images"][k] != v for k, v in spec["upstream_images"].items())):
+            raise ValueError("dependencies changed, use a full release")
+        programs = dict(previous["evidence"]["programs"], api=candidate.digest(api))
+        if len(set(programs.values())) != len(programs) or any(
+                value["sha256"] != programs[k] for k, value in spec["programs"].items()):
+            raise ValueError("program pins do not match API-only scope")
+        evidence = dict(source="cpctrl", commit=sha, tool=os.environ["CP_OPS_SHA256"], programs=programs,
+                        api_base=dict(tag=base, sha256=pin, data_location=args.base_data_location))
+        if args.preflight:
+            return dict(status="VERIFIED", tag=tag, sha=sha, published=False, scope="api-only")
+        args.output_dir.mkdir(mode=0o700, exist_ok=False)
+        try:
+            checksum = builder.publish(tag, sha, spec, previous, {"api": api}, args.output_dir,
+                                       configs, migrations, evidence, reserved=True)
+            return readback(tag, sha, bucket, registry, checksum)
+        except (ValueError, RuntimeError, OSError, LookupError, TypeError, AttributeError, subprocess.SubprocessError):
+            return dict(status="UNKNOWN", tag=tag, sha=sha, reason="inspect receipts before retrying with a new version")
 
 
 def prepare(args, sha, registry, stage):
@@ -130,6 +191,8 @@ def builder_ready(*, pack=False, packed=False):
 
 def run(args):
     tag, sha, bucket, registry = pins(args)
+    if args.verb == "publish-api":
+        return publish_api(args, tag, sha, bucket, registry)
     if args.verb == "verify":
         candidate.match(candidate.HASH, args.sha256)
         check_destination(bucket, registry)
@@ -139,8 +202,12 @@ def run(args):
         with tempfile.TemporaryDirectory() as tmp:
             spec, programs, _ = prepare(args, sha, registry, Path(tmp))
             return disk_pack.assemble(programs["runner"], args.output_dir, spec, tag, sha)
-    if (args.packed_dir is None) != (args.pack_sha256 is None):
-        raise ValueError("supply both packed directory and independent pack digest")
+    direct = getattr(args, "pack_job", None)
+    generation = getattr(args, "management_generation", None)
+    if ((direct is None) != (generation is None)
+            or (direct is not None and (args.check_only or args.packed_dir is not None))
+            or (direct is None and args.packed_dir is None) != (args.pack_sha256 is None)):
+        raise ValueError("supply a pack source and independent digest, use preflight for remote jobs")
     if not (args.check_only or args.preflight or args.output_dir):
         raise ValueError("a new --output-dir is required for publication receipts")
     with tempfile.TemporaryDirectory() as tmp:
@@ -148,8 +215,12 @@ def run(args):
         configs, migrations = candidate.snapshots()
         if not migrations or not (candidate.APPS / "Cargo.lock").is_file():
             raise ValueError("incomplete control-plane snapshots")
-        packed = (disk_pack.verify(args.packed_dir, args.pack_sha256, Path(tmp), spec, tag, sha)
-                  if args.packed_dir else None)
+        remote = None
+        if direct is not None:
+            from release.direct_pack import ManagementJob
+            remote = ManagementJob(generation, direct, candidate.ULTRA_PROJECT, bucket, tag)
+        packed = (disk_pack.verify(args.packed_dir, args.pack_sha256, Path(tmp), spec, tag, sha, remote=remote)
+                  if args.pack_sha256 is not None else None)
         if args.check_only:
             return dict(status="VERIFIED", tag=tag, sha=sha, published=False, scope="offline-inputs")
         builder_ready(packed=packed is not None)

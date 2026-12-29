@@ -1,4 +1,5 @@
 """Run system image assembly with a file-backed guestfish double, without cloud credentials."""
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -67,6 +68,10 @@ class NativeImage(TestCase):
         return dict(path=f"projects/{project}/global/images/{name}", id="11")
 
     def guestfish(self, *args, cwd, input=None, **kwargs):
+        if kwargs.get("session"):
+            def run(commands):
+                return NativeImage.guestfish(self, *args, "-a", "disk.raw", "-i", cwd=cwd, input=commands).stdout
+            return nullcontext(run)
         self.assertEqual(args[:5], ("guestfish", args[1], "-a", "disk.raw", "-i"))
         if input is None:
             self.assertEqual(args[5], "download")
@@ -82,7 +87,8 @@ class NativeImage(TestCase):
             elif op == "chmod":
                 self.modes[dest] = int(params[0], 8)
             elif op == "lstatns":
-                output.extend([f"st_mode: {0o100000 | self.modes[dest]}", "st_uid: 0", "st_gid: 0"])
+                kind = getattr(self, "special", {}).get(dest, 0o100000)
+                output.extend([f"st_mode: {kind | self.modes[dest]}", "st_uid: 0", "st_gid: 0"])
             elif op == "mountpoints":
                 output.extend(["/dev/sda1: /", "/dev/sda15: /boot/efi", "/dev/sda16: /boot"])
             elif op == "part-get-parttype":
@@ -95,16 +101,26 @@ class NativeImage(TestCase):
             elif op == "glob-expand":
                 output.append("/boot/vmlinuz-6.8-test")
             elif op == "download":
+                self.assertNotIn(params[0], getattr(self, "special", {}))
                 host = {"host.dep": DRIVER + ":", "host.alias": "alias pci:v00001AE0d00000042sv* gve",
                         "host.config": "CONFIG_KVM=y\nCONFIG_KVM_INTEL=m\nCONFIG_BLK_DEV_NVME=m\nCONFIG_GVE=y"}
-                (Path(cwd) / dest).write_text(host[dest])
-            elif op == "e2fsck":
+                if dest == "verified":
+                    (Path(cwd) / dest).write_bytes(self.disk[params[0]])
+                else:
+                    (Path(cwd) / dest).write_text(host[dest])
+            elif op == "debug":
                 self.assertEqual(args[1], "--ro")
-                self.assertEqual(params[1:], ["forceall:true", "forceno:true"])
+                self.assertRegex(instruction, r'^debug sh "e2fsck -fn /dev/sda(1|16) && echo FSCK_CLEAN"$')
+                output.extend(["checked", "FSCK_CLEAN"])
             elif op == "exists":
                 output.append(str(dest in self.disk).lower())
+            elif op == "is-symlink":
+                output.append("false")
+            elif op == "is-file":
+                output.append(str(dest in self.disk or dest.startswith(("/boot/", "/lib/modules/"))).lower())
             elif op == "checksum":
                 self.assertEqual(args[1], "--ro")
+                self.assertNotIn(dest, getattr(self, "special", {}))
                 output.append(sha(self.disk[dest]) if dest != self.corrupt else "0" * 64)
             elif op == "sync":
                 (Path(cwd) / "disk.raw").write_bytes(b"".join(self.disk.values()))
@@ -119,6 +135,8 @@ class NativeImage(TestCase):
 
     def test_installed_bytes_match_native_boot_contract_and_online_archive(self):
         artifact = self.build()
+        self.assertEqual([call.args for call in self.execute.call_args_list],
+                         [("guestfish", "--rw"), ("guestfish", "--ro")])
         raw = self.disk["/opt/boxlite/native.json"]
         self.assertEqual(sha(raw), artifact["native_sha256"])
         self.assertEqual("sha256:" + self.system_hash, artifact["image_digest"])
@@ -158,6 +176,14 @@ class NativeImage(TestCase):
         self.execute.assert_not_called()
         self.publish.assert_not_called()
 
+    def test_binary_symlink_rejected_before_hashing_target(self):
+        path = self.binary.rename(self.root / "target")
+        self.binary.symlink_to(path)
+        with patch.object(images, "digest", side_effect=AssertionError("read unverified input")):
+            with self.assertRaisesRegex(ValueError, "regular"):
+                self.build()
+        self.execute.assert_not_called()
+
     def test_private_build_changes_invalidate_reuse_without_publishing_profile(self):
         artifact = self.build()
         self.assertFalse(builder.reusable_runner(dict(runner_next={}), self.spec))
@@ -183,6 +209,14 @@ class NativeImage(TestCase):
             self.build("v2")
         self.upload.assert_not_called()
         self.publish.assert_not_called()
+
+    def test_special_installed_runner_never_reaches_checksum_or_download(self):
+        for mode in (0o010000, 0o120000):
+            self.special = {"/opt/boxlite/bin/runner-next": mode}
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "type"):
+                self.build(f"v{mode}")
+        self.publish.assert_not_called()
+        self.upload.assert_not_called()
 
     def test_refuse_cloned_credentials_before_publication(self):
         for index, name in enumerate(("rpc.key", "rpc.crt", "rpc-ca.crt", "rpc-issue.json")):

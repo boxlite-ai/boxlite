@@ -33,29 +33,39 @@ def assemble(binary, folder, spec, tag, sha):
     return dict(status="VERIFIED", tag=tag, sha=sha, sha256=candidate.digest(receipt), published=False)
 
 
-def verify(directory, pin, stage, spec, tag, sha):
+def verify(directory, pin, stage, spec, tag, sha, *, remote=None):
     """Return a publication callback over private copies verified before the claim."""
     names = _files(spec)
-    if (directory.is_symlink() or not directory.is_dir()
-            or {p.name for p in directory.iterdir()} != {*names, "pack.json"}):
-        raise ValueError("unexpected pack directory")
-    for name in ("pack.json", *names):
-        source = directory / name
-        if source.is_symlink() or not source.is_file() or not source.stat().st_size:
-            raise ValueError("expected regular pack input")
-    path = directory / "pack.json"
-    if path.stat().st_size > 16384:
+    if remote is not None:
+        if directory is not None or names != ("system.tar.gz",):
+            raise ValueError("direct transfer requires a pinned existing data image")
+        raw = remote.receipt()
+    else:
+        if (directory.is_symlink() or not directory.is_dir()
+                or {p.name for p in directory.iterdir()} != {*names, "pack.json"}):
+            raise ValueError("unexpected pack directory")
+        for name in ("pack.json", *names):
+            source = directory / name
+            if source.is_symlink() or not source.is_file() or not source.stat().st_size:
+                raise ValueError("expected regular pack input")
+        path = directory / "pack.json"
+        if path.stat().st_size > 16384:
+            raise ValueError("oversized pack receipt")
+        raw = path.read_bytes()
+    if len(raw) > 16384:
         raise ValueError("oversized pack receipt")
-    raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != candidate.match(candidate.HASH, pin):
         raise ValueError("pack receipt digest mismatch")
-    record = json.loads(raw)
+    record = json.loads(raw, object_pairs_hook=candidate.distinct)
     expected = _identity(spec, tag, sha)
     if (set(record) != {*expected, "files", "image_digest"} or not expected.items() <= record.items()
             or set(record["files"]) != set(names)):
         raise ValueError("pack source mismatch")
     image_digest = candidate.match("sha256:" + candidate.HASH, record["image_digest"])
     for name in names:
+        candidate.match(candidate.HASH, record["files"][name])
+        if remote is not None:
+            continue
         target = Path(shutil.copyfile(directory / name, stage / name))
         if candidate.digest(target) != record["files"][name]:
             raise ValueError("packed disk digest mismatch")
@@ -68,7 +78,15 @@ def verify(directory, pin, stage, spec, tag, sha):
         suffix = hashlib.sha256(key).hexdigest()[:20]
         project = spec["image_project"]
         options = dict(region=expected["storage_region"], folder=folder)
-        system = images.import_disk(stage / names[0], project, "ultra-runner-next-" + suffix, prefix, **options)
+        name = "ultra-runner-next-" + suffix
+        if remote is None:
+            system = images.import_disk(stage / names[0], project, name, prefix, **options)
+        else:
+            uri = prefix + "/" + name + ".tar.gz"
+            checksum = record["files"][names[0]]
+            system = image_import.import_verified(
+                project, name, uri, options["region"], folder, images.execute, checksum,
+                lambda: remote.transfer(uri, raw, checksum))
         data = spec.get("data_image") or images.import_disk(
             stage / names[1], project, "ultra-runner-data-" + suffix, prefix, **options)
         archive = folder / "runner-next.tar.gz"

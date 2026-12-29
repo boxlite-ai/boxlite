@@ -64,6 +64,7 @@ pub(super) struct Transport {
     clients: [Client; 6],
     metadata: Option<Arc<Metadata>>,
     pub(super) mac_delivery: bool,
+    pub(super) retry_reads: bool,
     #[cfg(test)]
     pub(super) mock: Option<Arc<Responder>>,
 }
@@ -85,6 +86,7 @@ impl Transport {
             ],
             metadata: None,
             mac_delivery: false,
+            retry_reads: false,
             #[cfg(test)]
             mock: None,
         })
@@ -96,6 +98,7 @@ impl Transport {
             clients: std::array::from_fn(|_| client.clone()),
             metadata: None,
             mac_delivery: false,
+            retry_reads: false,
             #[cfg(test)]
             mock: None,
         })
@@ -124,6 +127,30 @@ impl Transport {
     }
 
     pub(super) async fn bytes(
+        &self,
+        service: Service,
+        method: Method,
+        path: &[&str],
+        params: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<Vec<u8>> {
+        if self.retry_reads && method == Method::GET && body.is_none() {
+            for delay in [250, 750, 1500] {
+                match self.once(service, Method::GET, path, params, None).await {
+                    Err(e)
+                        if e.downcast_ref::<Error>()
+                            .is_some_and(|e| e.kind() == Kind::RetryableRead) =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    result => return result,
+                }
+            }
+        }
+        self.once(service, method, path, params, body).await
+    }
+
+    async fn once(
         &self,
         service: Service,
         method: Method,

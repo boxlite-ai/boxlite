@@ -207,6 +207,12 @@ pub struct Cloud {
 }
 
 impl Cloud {
+    /// Workstation probes make many reads across a WAN before one fenced submission.
+    pub fn with_read_retries(mut self) -> Self {
+        self.transport.retry_reads = true;
+        self
+    }
+
     pub fn new(config: Config, auth: cp_http::Credentials) -> Result<Self> {
         config.validate()?;
         Ok(Self {

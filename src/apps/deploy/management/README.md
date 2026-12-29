@@ -146,7 +146,7 @@ for the outcome. An attempt alone does not prove success.
 ## Offline disk assembly
 
 Use the same tested commit for the installed bundle and Linux programs.
-The Mac retains upload credentials. The VM runs only `cpctrl release pack`
+The Mac retains the operator credentials. The VM runs `cpctrl release pack`
 as the separate `cppack` user inside an isolated network namespace. The job
 has no access to the metadata service, managed configuration or deployment
 state. It uses guestfish with software emulation. A host lock excludes
@@ -159,6 +159,12 @@ five runtime files and inventory under `runtime/`, and **only** the five
 public trust files under `trust/`. The release bucket must match the one
 selected at installation. Do not send credential files or private keys.
 
+The work disk keeps the clean Runner host base keyed by `base_raw_sha256`.
+Keep the original on the Mac for publisher verification. On a cache hit,
+send only the release inputs. The builder verifies the cached bytes and
+installs into a separate copy. A new base digest requires a full upload.
+This cache contains no guest Box images or per-host credentials.
+
 ```bash
 set -euo pipefail
 umask 077
@@ -169,15 +175,46 @@ pack_remote() {
     gcloud compute ssh ultra-management --project="$CP_ULTRA_PROJECT" --zone="$ZONE" \
       --tunnel-through-iap --command="sudo -n /usr/local/bin/cp-pack-job $GENERATION $VM_ID $*" -- -T
 }
-# Only after verifying the new 80 GB work disk. This initializes its ext4 filesystem.
-pack_remote prepare
+# First use only, after separately verifying the new 80 GB work disk.
+# pack_remote prepare initializes its ext4 filesystem.
 printf '%s\n' "$TAG" > "$INPUT/version.txt"
-COPYFILE_DISABLE=1 tar -czf - -C "$INPUT" version.txt spec.json base.raw \
+BASE_SHA=$(jq -er '.base_raw_sha256 | select(test("^[a-f0-9]{64}$"))' "$INPUT/spec.json")
+HIT=$(pack_remote cached "$BASE_SHA" | jq -er '.cached | select(type == "boolean") | tostring')
+PACK_INPUTS=(version.txt spec.json)
+if [[ "$HIT" == false ]]; then
+    test "$(shasum -a 256 "$INPUT/base.raw" | cut -d' ' -f1)" = "$BASE_SHA"
+    PACK_INPUTS+=(base.raw)
+fi
+COPYFILE_DISABLE=1 tar -czf - -C "$INPUT" "${PACK_INPUTS[@]}" \
   services/{cp-api,cp-runner,autoscaler-next} \
   runtime/{runtime.json,boxlite-shim,boxlite-guest,vmlinux,guest-mke2fs,guest-resize2fs} \
   trust/{trust.json,trust.pub,trust.sig,rpc-ca.crt,https-ca.crt} | pack_remote upload "$JOB_UUID"
 pack_remote run "$JOB_UUID" > "$PRIVATE/$JOB_UUID.json"
 PACK_SHA256=$(jq -er '.sha256 | select(test("^[a-f0-9]{64}$"))' "$PRIVATE/$JOB_UUID.json")
+```
+
+### Direct transfer for a release reusing a verified data image
+
+Use `--pack-job "$JOB_UUID" --management-generation "$GENERATION"
+--pack-sha256 "$PACK_SHA256"` with `cpctrl --env ultra release publish`
+on the Mac. Run with `--preflight` first. The original host key must already
+be trusted. Preflight reads the small assembly receipt over IAP and checks
+the commit, inputs and digest. The live invocation reserves a fresh version
+and opens one create-only session for the specific system archive.
+
+After assembly a separate transfer runs as `cpctrl` and receives the session
+over SSH stdin. It checks the local archive, uploads once, and uses the
+release identity's existing bucket read access to hash the exact generation.
+The Mac checks the returned job, generation and digests before submitting the
+image import. Keep session URLs out of logs. If a reply is lost, inspect the
+original private receipts and object before taking further action.
+
+### Workstation transfer
+
+For a new data disk or a host without direct transfer, download the pack
+before starting a publication.
+
+```bash
 PACKED="$PRIVATE/$JOB_UUID"
 mkdir -m 700 "$PACKED"
 pack_remote download "$JOB_UUID" | tar -xf - -C "$PACKED"
@@ -189,6 +226,8 @@ publisher with the original inputs. Verify the publication before running
 `pack_remote clean "$JOB_UUID"`. Never rerun a job with the same UUID after
 an interrupted upload or failed assembly. A completed job permits another
 download. Inspect the existing receipt before retrying an unknown cloud write.
+Cleaning a job preserves verified bases on the private work disk. If the
+cache probe fails, stop and check the installed packer and work disk.
 
 ## Transfer and return the network
 
