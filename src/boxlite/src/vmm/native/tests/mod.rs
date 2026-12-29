@@ -363,6 +363,18 @@ fn checkpoint_restore_allows_missing_kernel_and_keeps_engine_guards() {
         "Linux x86_64 native build enables checkpoint restore"
     );
 
+    let mut nested_spec = test_box.spec(None);
+    nested_spec.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir("/tmp/checkpoint"));
+    nested_spec.nested_virtualization = true;
+    assert!(unsupported_requests(&nested_spec).is_empty());
+    assert!(
+        Native::new(VmmConfig::default())
+            .unwrap()
+            .create(nested_spec)
+            .is_ok(),
+        "Linux x86_64 native build enables nested checkpoint restore"
+    );
+
     let mut guarded = test_box.spec(None);
     guarded.checkpoint_restore = Some(crate::vmm::CheckpointFiles::in_dir("/tmp/checkpoint"));
     guarded.nested_virtualization = true;
@@ -380,11 +392,7 @@ fn checkpoint_restore_allows_missing_kernel_and_keeps_engine_guards() {
     });
     assert_eq!(
         unsupported_requests(&guarded),
-        [
-            "checkpoint restore with nested virtualization",
-            "a virtio-fs root",
-            "datagram network backends",
-        ]
+        ["a virtio-fs root", "datagram network backends"]
     );
 }
 
@@ -402,6 +410,10 @@ fn build_restore_config_rebinds_non_empty_fs_shares_and_maps_devices() {
     // (a) Pure private SHARED share enables rebinding and maps all devices.
     let restored = build_restore_config(&spec).unwrap();
     assert!(restored.rebind_fs_roots);
+    assert!(!restored.nested_virtualization);
+    spec.nested_virtualization = true;
+    assert!(build_restore_config(&spec).unwrap().nested_virtualization);
+    spec.nested_virtualization = false;
     assert_eq!(
         restored.disks,
         [boxlite_vmm::DiskConfig {
@@ -1181,11 +1193,7 @@ fn native_control_maps_vm_status_and_control_errors() {
     assert_eq!(map_vm_status(NativeStatus::Stopping), VmStatus::Stopping);
     assert_eq!(map_vm_status(NativeStatus::Exited), VmStatus::Exited);
 
-    for reason in [
-        ControlReason::Unsupported,
-        ControlReason::UnsupportedDevice,
-        ControlReason::NestedVirtualization,
-    ] {
+    for reason in [ControlReason::Unsupported, ControlReason::UnsupportedDevice] {
         assert!(matches!(
             map_control_error(Error::Control {
                 operation: "request_pause",

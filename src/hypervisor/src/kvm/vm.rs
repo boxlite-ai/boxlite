@@ -111,6 +111,7 @@ pub struct PreparedKvm {
     cpuid: Vec<crate::X86CpuidEntry>,
     page_size: usize,
     memory_slots: usize,
+    nested_state_size: std::result::Result<usize, CachedIoError>,
 }
 
 impl PreparedKvm {
@@ -154,18 +155,30 @@ impl PreparedKvm {
             return Err(io::Error::other("cannot determine the host page size"));
         }
         let memory_slots = kvm.get_nr_memslots();
+        let nested_state_size =
+            super::nested::nested_state_size(&kvm).map_err(CachedIoError::from_io);
         Ok(Self {
             kvm,
             kick_signal,
             cpuid,
             page_size: page_size as usize,
             memory_slots,
+            nested_state_size,
         })
     }
 
     /// KVM-supported guest CPUID before the VMM applies guest topology/policy.
     pub fn supported_cpuid(&self) -> &[crate::X86CpuidEntry] {
         &self.cpuid
+    }
+
+    /// Maximum `kvm_nested_state` buffer size reported by `KVM_CAP_NESTED_STATE`,
+    /// or `0` when the host does not advertise nested state support.
+    pub fn nested_state_size(&self) -> io::Result<usize> {
+        self.nested_state_size
+            .as_ref()
+            .copied()
+            .map_err(CachedIoError::to_io)
     }
 
     /// Slots left after registering the supplied page-aligned RAM regions.
@@ -185,6 +198,7 @@ impl PreparedKvm {
             cpuid,
             page_size,
             memory_slots,
+            nested_state_size,
         } = self;
         let fd = kvm.create_vm().map_err(io::Error::from)?;
         // Intel KVM reserves three pages below 4 GiB for real-mode emulation.
@@ -201,7 +215,11 @@ impl PreparedKvm {
             .map(|list| build_snapshot_msr_indices(&list))
             .map_err(CachedIoError::from_io);
         let fd = Arc::new(fd);
-        let vcpu_snapshot = Arc::new(VcpuSnapshotShared::new(Arc::clone(&fd), msr_indices));
+        let vcpu_snapshot = Arc::new(VcpuSnapshotShared::new(
+            Arc::clone(&fd),
+            msr_indices,
+            nested_state_size,
+        ));
         Ok(KvmVm {
             fd,
             slots: Mutex::new(MemorySlots::new(memory_slots, page_size)),
@@ -341,6 +359,12 @@ impl KvmVm {
     /// KVM-supported guest CPUID before the VMM applies guest topology/policy.
     pub fn supported_cpuid(&self) -> &[crate::X86CpuidEntry] {
         &self.cpuid
+    }
+
+    /// Maximum `kvm_nested_state` buffer size reported by `KVM_CAP_NESTED_STATE`,
+    /// or `0` when the host does not advertise nested state support.
+    pub fn nested_state_size(&self) -> io::Result<usize> {
+        self.vcpu_snapshot.nested_state_size()
     }
 
     /// Creates a vCPU on the thread that will run it, in KVM's reset state.
@@ -708,11 +732,13 @@ pub(super) mod tests {
         let mut vm = KvmVm::new().unwrap();
         // SAFETY: RAM outlives the VM and its vCPU.
         unsafe { vm.map_memory(&ram.region()) }.unwrap();
+        let nested_state_size = vm.nested_state_size().map_err(CachedIoError::from_io);
         vm.vcpu_snapshot = Arc::new(VcpuSnapshotShared::new(
             Arc::clone(&vm.fd),
             Err(CachedIoError::from_io(io::Error::from_raw_os_error(
                 libc::EPERM,
             ))),
+            nested_state_size,
         ));
         let mut cpu = vm.create_vcpu(0).unwrap();
         cpu.set_cpu_features(&snapshot_cpuid(&vm), &[]).unwrap();

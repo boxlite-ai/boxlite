@@ -1794,6 +1794,7 @@ fn run_blk_snapshot_e2e(format: crate::DiskFormat, initially_paused: bool) {
             }],
             filesystem: None,
             rebind_fs_roots: false,
+            nested_virtualization: false,
         },
         Box::new(restored_log.clone()),
     )
@@ -1884,6 +1885,7 @@ fn kvm_linux_virtio_console_pause_export_resume_and_import() {
             rebind_fs_roots: false,
             network: None,
             vsock: None,
+            nested_virtualization: false,
         },
         Box::new(restored_log.clone()),
     )
@@ -1989,6 +1991,7 @@ fn kvm_linux_virtio_net_pause_export_resume_and_import() {
                 path: restored_path,
                 mac: NET_E2E_MAC,
             }),
+            nested_virtualization: false,
         },
         Box::new(restored_log.clone()),
     )
@@ -2065,6 +2068,7 @@ fn kvm_linux_virtio_net_restore_refuses_the_source_gvproxy_path() {
                 rebind_fs_roots: false,
                 vsock: None,
                 network: Some(network),
+                nested_virtualization: false,
             },
             Box::new(restored_log),
         );
@@ -2190,6 +2194,7 @@ fn kvm_linux_vsock_pause_export_resume_and_import() {
                 rebind_fs_roots: false,
                 network: None,
                 vsock: Some(vsock.clone()),
+                nested_virtualization: false,
             },
             Box::new(SerialSink::default()),
         )
@@ -2238,6 +2243,7 @@ fn kvm_linux_vsock_pause_export_resume_and_import() {
             rebind_fs_roots: false,
             network: None,
             vsock: Some(vsock),
+            nested_virtualization: false,
         },
         Box::new(restored_log.clone()),
     )
@@ -2593,6 +2599,7 @@ fn run_fs_snapshot_e2e(rebind_fs_roots: bool) {
             rebind_fs_roots,
             network: None,
             vsock: None,
+            nested_virtualization: false,
         },
         Box::new(restored_log.clone()),
     )
@@ -3031,6 +3038,7 @@ fn kvm_linux_virtio_blk_inflight_stress_pause_export_resume_and_import() {
             }],
             filesystem: None,
             rebind_fs_roots: false,
+            nested_virtualization: false,
         },
         Box::new(restored_log.clone()),
     )
@@ -3850,7 +3858,9 @@ fn restore_and_resize_memory(max_vcpus: u8) {
 fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
     use boxlite_hypervisor::kvm_cpuid_entry2;
 
-    use crate::snapshot::restore::{from_header_with_devices, validate_kvm_restore_caps};
+    use crate::snapshot::restore::{
+        HostRestoreCaps, from_header_with_devices, validate_kvm_restore_caps,
+    };
 
     const KVM_CPUID_FLAG_SIGNIFCANT_INDEX: u32 = 1 << 0;
 
@@ -3986,8 +3996,18 @@ fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
             ram_loaded.store(true, Ordering::SeqCst);
             Ok((GuestRam::new(ranges)?, None))
         },
-        |ranges, hotplug, vcpus| {
-            validate_kvm_restore_caps(ranges, hotplug, vcpus, &host_supported, 16)?;
+        |ranges, hotplug, vcpus, nesting| {
+            validate_kvm_restore_caps(
+                ranges,
+                hotplug,
+                vcpus,
+                nesting,
+                HostRestoreCaps {
+                    supported_cpuid: &host_supported,
+                    nested_state_size: Ok(0),
+                    available_slots: 16,
+                },
+            )?;
             Ok(|| Ok(MockVm::new()))
         },
         None,
@@ -4071,8 +4091,18 @@ fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
             &mut reader,
             None,
             |_, _, _, _| panic!("load_ram ran after CPU compatibility failure"),
-            |ranges, hotplug, vcpus| {
-                validate_kvm_restore_caps(ranges, hotplug, vcpus, &host_supported, 16)?;
+            |ranges, hotplug, vcpus, nesting| {
+                validate_kvm_restore_caps(
+                    ranges,
+                    hotplug,
+                    vcpus,
+                    nesting,
+                    HostRestoreCaps {
+                        supported_cpuid: &host_supported,
+                        nested_state_size: Ok(0),
+                        available_slots: 16,
+                    },
+                )?;
                 Ok(|| Ok(MockVm::new()))
             },
             None,
@@ -4089,4 +4119,296 @@ fn restore_validates_all_vcpu_cpuid_and_xsave_before_loading_ram() {
             "expected vCPU 1 {expected} ({kind:?}), got {err:?}"
         );
     }
+}
+
+#[test]
+fn restore_config_rejects_nested_virtualization_mismatches() {
+    use boxlite_hypervisor::{
+        NESTED_STATE_FORMAT_VMX, NESTED_STATE_HEADER_BYTES, X86NestedState, kvm_cpuid_entry2,
+    };
+
+    use crate::{RestoreConfig, lifecycle::Nesting, snapshot::restore::from_header_with_devices};
+
+    let encode = |m: &MachineState| {
+        let mut bytes = Vec::new();
+        super::image::write_to(
+            &mut bytes,
+            &mut Vec::new(),
+            m.vcpus.len() as u32,
+            m.version(),
+            &m.encode().unwrap(),
+            &ram(),
+            None,
+        )
+        .unwrap();
+        bytes
+    };
+
+    let non_nested_bytes = encode(&machine(1));
+    let mut raw = vec![0u8; NESTED_STATE_HEADER_BYTES];
+    raw[2..4].copy_from_slice(&NESTED_STATE_FORMAT_VMX.to_le_bytes());
+    raw[4..8].copy_from_slice(&(NESTED_STATE_HEADER_BYTES as u32).to_le_bytes());
+    raw[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut nested = machine(1);
+    nested.vcpus[0].state.cpuid = vec![kvm_cpuid_entry2 {
+        function: 1,
+        ecx: 1 << 5,
+        ..Default::default()
+    }];
+    nested.vcpus[0].state.nested_state = Some(X86NestedState::from_bytes(raw).unwrap());
+    let nested_bytes = encode(&nested);
+
+    // nested=false restoring a nested snapshot fails with Unsupported before prepare.
+    let cfg_false = RestoreConfig::default();
+    let mut reader = nested_bytes.as_slice();
+    let header = Header::read(&mut reader).unwrap();
+    let err = from_header_with_devices::<MockVm, fn() -> boxlite_hypervisor::Result<MockVm>>(
+        header,
+        &mut reader,
+        None,
+        |_, _, _, _| panic!("load_ram reached"),
+        |_, _, _, _| panic!("prepare reached"),
+        Some((&cfg_false, Box::new(io::sink()))),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::Unsupported));
+
+    // nested=true restoring a non-nested snapshot fails with InvalidInput before prepare.
+    let cfg_true = RestoreConfig {
+        nested_virtualization: true,
+        ..RestoreConfig::default()
+    };
+    let mut reader = non_nested_bytes.as_slice();
+    let header = Header::read(&mut reader).unwrap();
+    let err = from_header_with_devices::<MockVm, fn() -> boxlite_hypervisor::Result<MockVm>>(
+        header,
+        &mut reader,
+        None,
+        |_, _, _, _| panic!("load_ram reached"),
+        |_, _, _, _| panic!("prepare reached"),
+        Some((&cfg_true, Box::new(io::sink()))),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Snapshot(e) if e.kind() == io::ErrorKind::InvalidInput));
+
+    // nested=true restoring a nested snapshot passes policy validation and forwards Nesting::Vmx.
+    let mut reader = nested_bytes.as_slice();
+    let header = Header::read(&mut reader).unwrap();
+    let observed_nesting = Mutex::new(None);
+    let err = from_header_with_devices::<MockVm, fn() -> boxlite_hypervisor::Result<MockVm>>(
+        header,
+        &mut reader,
+        None,
+        |_, _, _, _| panic!("load_ram reached after prepare sentinel"),
+        |_, _, _, nesting| {
+            *observed_nesting.lock().unwrap() = Some(nesting);
+            Err(Error::Snapshot(io::Error::other("reached prepare")))
+        },
+        Some((&cfg_true, Box::new(io::sink()))),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Snapshot(e) if e.to_string() == "reached prepare"));
+    assert_eq!(*observed_nesting.lock().unwrap(), Some(Nesting::Vmx));
+}
+
+#[test]
+fn validate_kvm_restore_caps_enforces_host_nested_limits_and_mode() {
+    use boxlite_hypervisor::{
+        NESTED_STATE_FLAG_GUEST_MODE, NESTED_STATE_FORMAT_VMX, NESTED_STATE_HEADER_BYTES,
+        NESTED_STATE_VMCS_BYTES, X86NestedState, kvm_cpuid_entry2,
+    };
+
+    use crate::{
+        lifecycle::Nesting,
+        snapshot::restore::{HostRestoreCaps, validate_kvm_restore_caps_with},
+    };
+
+    let word =
+        |name: &[u8; 12], at: usize| u32::from_le_bytes(name[at..at + 4].try_into().unwrap());
+    let intel = b"GenuineIntel";
+    let host_supported = vec![
+        X86CpuidEntry {
+            leaf: 0,
+            subleaf: 0,
+            subleaf_required: false,
+            eax: 0x20,
+            ebx: word(intel, 0),
+            ecx: word(intel, 8),
+            edx: word(intel, 4),
+        },
+        X86CpuidEntry {
+            leaf: 1,
+            subleaf: 0,
+            subleaf_required: false,
+            eax: 0,
+            ebx: 0,
+            ecx: 1 << 5,
+            edx: 0,
+        },
+        X86CpuidEntry {
+            leaf: 0xd,
+            subleaf: 0,
+            subleaf_required: true,
+            eax: 0,
+            ebx: 0,
+            ecx: 4096,
+            edx: 0,
+        },
+        X86CpuidEntry {
+            leaf: 0x8000_0008,
+            subleaf: 0,
+            subleaf_required: false,
+            eax: 0x3030,
+            ebx: 0,
+            ecx: 0,
+            edx: 0,
+        },
+    ];
+
+    let guest_len = NESTED_STATE_HEADER_BYTES + NESTED_STATE_VMCS_BYTES;
+    let mut raw = vec![0u8; guest_len];
+    raw[0..2].copy_from_slice(&NESTED_STATE_FLAG_GUEST_MODE.to_le_bytes());
+    raw[2..4].copy_from_slice(&NESTED_STATE_FORMAT_VMX.to_le_bytes());
+    raw[4..8].copy_from_slice(&(guest_len as u32).to_le_bytes());
+    let mut m = machine(1);
+    m.vcpus[0].state.cpuid = vec![
+        kvm_cpuid_entry2 {
+            function: 0,
+            eax: 0x20,
+            ebx: word(intel, 0),
+            ecx: word(intel, 8),
+            edx: word(intel, 4),
+            ..Default::default()
+        },
+        kvm_cpuid_entry2 {
+            function: 1,
+            ecx: 1 << 5,
+            ..Default::default()
+        },
+    ];
+    m.vcpus[0].state.xsave = vec![0; 1024];
+    m.vcpus[0].state.nested_state = Some(X86NestedState::from_bytes(raw).unwrap());
+    let ranges = [(GuestAddress(0), 4096)];
+
+    let run = |cap: io::Result<usize>, probe: io::Result<Nesting>| {
+        validate_kvm_restore_caps_with(
+            &ranges,
+            None,
+            &m.vcpus,
+            Nesting::Vmx,
+            HostRestoreCaps {
+                supported_cpuid: &host_supported,
+                nested_state_size: cap,
+                available_slots: 16,
+            },
+            |_| probe,
+        )
+    };
+
+    for (cap, probe) in [
+        (Ok(0), Ok(Nesting::Vmx)),
+        (Ok(NESTED_STATE_HEADER_BYTES - 1), Ok(Nesting::Vmx)),
+        (Ok(guest_len - 1), Ok(Nesting::Vmx)),
+        (
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            Ok(Nesting::Vmx),
+        ),
+        (
+            Ok(guest_len),
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "KVM nesting is disabled",
+            )),
+        ),
+        (Ok(guest_len), Ok(Nesting::Svm)),
+    ] {
+        let err = run(cap, probe).unwrap_err();
+        assert!(
+            matches!(err, Error::Snapshot(ref e) if e.kind() == io::ErrorKind::Unsupported),
+            "{err:?}"
+        );
+    }
+
+    run(Ok(guest_len), Ok(Nesting::Vmx)).unwrap();
+}
+
+#[test]
+#[ignore = "requires Linux x86_64 with /dev/kvm and nested=1"]
+fn nested_kvm_export_restore_and_reexport() {
+    use crate::{
+        cpu_features::{check_nested_virtualization, vcpu_cpuid},
+        lifecycle::Nesting,
+        snapshot::state::VcpuRecord,
+    };
+
+    let prepared = KvmVm::prepare().unwrap();
+    let nesting = check_nested_virtualization(prepared.supported_cpuid()).unwrap();
+    assert!(matches!(nesting, Nesting::Vmx | Nesting::Svm));
+    let host_cpuid = prepared.supported_cpuid().to_vec();
+    let kvm_vm = KvmVm::from_prepared(prepared).unwrap();
+    let mut vcpu = kvm_vm.create_vcpu(0).unwrap();
+    let cpuid = vcpu_cpuid(&host_cpuid, 0, 1, nesting);
+    vcpu.set_cpu_features(&cpuid, &crate::cpu_features::BOOT_MSRS)
+        .unwrap();
+    let ram = GuestRam::new(&[(GuestAddress(0), 1 << 20)]).unwrap();
+    let boot = crate::flat_guest::load(ram.boot_memory(), &[0xeb, 0xfe]);
+    vcpu.set_boot_registers(&boot).unwrap();
+    let platform = kvm_vm.save_state().unwrap();
+    let vcpu_state = vcpu.save_state().unwrap();
+    assert!(vcpu_state.nested_state.is_some());
+    drop(vcpu);
+    drop(kvm_vm);
+
+    let initial = MachineState {
+        vcpus: vec![VcpuRecord {
+            id: 0,
+            state: vcpu_state,
+        }],
+        platform,
+        devices: vec![],
+        hotplug: None,
+        granted: 1,
+    };
+    assert_eq!(initial.version(), super::image::VERSION_V5);
+    assert_eq!(initial.nesting(), nesting);
+
+    let dir = tempfile::tempdir().unwrap();
+    let first = SnapshotFiles::new(dir.path(), "first");
+    let second = SnapshotFiles::new(dir.path(), "second");
+    let mut state_file = File::create(&first.state).unwrap();
+    let mut mem_file = File::create(&first.memory).unwrap();
+    super::image::write_to_file(
+        &mut state_file,
+        &mut mem_file,
+        1,
+        initial.version(),
+        &initial.encode().unwrap(),
+        &ram,
+        None,
+    )
+    .unwrap();
+    drop((state_file, mem_file));
+
+    let mut restored = Vm::from_state_device_less(&first.state, &first.memory).unwrap();
+    assert_eq!(restored.lifecycle().nesting, nesting);
+    drive(&mut restored, true, |control, _| {
+        control.wait_paused(WAIT).unwrap();
+        control.export(&second.state, &second.memory).unwrap();
+    });
+    drop(restored);
+
+    let mut reader = File::open(&second.state).unwrap();
+    let header = Header::read(&mut reader).unwrap();
+    assert_eq!(header.version, super::image::VERSION_V5);
+    let reexported = header.read_machine(&mut reader).unwrap();
+    assert_eq!(reexported.nesting(), nesting);
+    assert!(reexported.vcpus[0].state.nested_state.is_some());
+
+    let mut restored_again = Vm::from_state_device_less(&second.state, &second.memory).unwrap();
+    assert_eq!(restored_again.lifecycle().nesting, nesting);
+    drive(&mut restored_again, true, |control, _| {
+        control.wait_paused(WAIT).unwrap();
+        control.resume().unwrap();
+        assert_eq!(control.status(), VmStatus::Running);
+    });
 }

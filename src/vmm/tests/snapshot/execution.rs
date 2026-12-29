@@ -46,6 +46,7 @@ fn cpu(id: u32) -> X86VcpuState {
         mp_state: Default::default(),
         lapic: Default::default(),
         tsc_khz: 1000,
+        nested_state: None,
     };
     state.regs.rax = u64::from(id);
     state
@@ -1565,4 +1566,150 @@ fn device_pause_failure_rolls_back_workers_and_terminates_wait_paused() {
         })
     ));
     assert_eq!(events.lock().unwrap().as_slice(), ["bus_pause"]);
+}
+
+#[test]
+fn restored_nested_vm_rebuilds_lifecycle_nesting_and_allows_reexport() {
+    use boxlite_hypervisor::{
+        NESTED_STATE_FORMAT_VMX, NESTED_STATE_HEADER_BYTES, X86NestedState, kvm_cpuid_entry2,
+    };
+
+    use crate::{lifecycle::Nesting, snapshot::state::VcpuRecord};
+
+    struct RestoreAndSaveBackend {
+        inner: MockVm,
+        nested: X86NestedState,
+    }
+    struct RestoreAndSaveCpu {
+        inner: MockVcpu,
+        id: u32,
+        nested: X86NestedState,
+    }
+    impl boxlite_hypervisor::Vm for RestoreAndSaveBackend {
+        type Vcpu = RestoreAndSaveCpu;
+        unsafe fn map_memory(&self, region: &MemoryRegion) -> boxlite_hypervisor::Result<()> {
+            // SAFETY: forwards to MockVm.
+            unsafe { self.inner.map_memory(region) }
+        }
+        fn unmap_memory(&self, region: &MemoryRegion) -> boxlite_hypervisor::Result<()> {
+            self.inner.unmap_memory(region)
+        }
+        fn set_irq_line(&self, line: u32, level: bool) -> boxlite_hypervisor::Result<()> {
+            self.inner.set_irq_line(line, level)
+        }
+        fn create_vcpu(&self, id: u32) -> boxlite_hypervisor::Result<RestoreAndSaveCpu> {
+            Ok(RestoreAndSaveCpu {
+                inner: self.inner.create_vcpu(id)?,
+                id,
+                nested: self.nested.clone(),
+            })
+        }
+    }
+    impl X86Vm for RestoreAndSaveBackend {
+        fn supported_cpuid(&self) -> &[boxlite_hypervisor::X86CpuidEntry] {
+            &[]
+        }
+        fn save_state(&self) -> boxlite_hypervisor::Result<X86VmState> {
+            Ok(platform())
+        }
+        fn restore_before_vcpus(&self, _: &X86VmState) -> boxlite_hypervisor::Result<()> {
+            Ok(())
+        }
+        fn restore_after_vcpus(&self, _: &X86VmState) -> boxlite_hypervisor::Result<()> {
+            Ok(())
+        }
+    }
+    impl Vcpu for RestoreAndSaveCpu {
+        type Handle = MockHandle;
+        fn run(&mut self) -> boxlite_hypervisor::Result<VcpuExit<'_>> {
+            self.inner.run()
+        }
+        fn complete_pending_io(&mut self) -> boxlite_hypervisor::Result<IoCompletion<'_>> {
+            self.inner.complete_pending_io()
+        }
+        fn notify_guest_stopped(&mut self) -> boxlite_hypervisor::Result<()> {
+            Ok(())
+        }
+        fn handle(&self) -> MockHandle {
+            self.inner.handle()
+        }
+    }
+    impl X86Vcpu for RestoreAndSaveCpu {
+        fn detach(self) -> boxlite_hypervisor::VcpuDetach<Self> {
+            panic!("unexpected detach")
+        }
+        fn set_cpu_features(
+            &mut self,
+            _: &[boxlite_hypervisor::X86CpuidEntry],
+            _: &[boxlite_hypervisor::X86Msr],
+        ) -> boxlite_hypervisor::Result<()> {
+            panic!("unexpected boot cpu features")
+        }
+        fn set_boot_registers(&mut self, _: &X86BootRegisters) -> boxlite_hypervisor::Result<()> {
+            panic!("unexpected boot registers")
+        }
+        fn restore_state(&mut self, state: &X86VcpuState) -> boxlite_hypervisor::Result<()> {
+            assert_eq!(state.nested_state.as_ref(), Some(&self.nested));
+            Ok(())
+        }
+        fn save_state(&mut self) -> boxlite_hypervisor::Result<X86VcpuState> {
+            let mut state = cpu(self.id);
+            state.cpuid.push(kvm_cpuid_entry2 {
+                function: 1,
+                ecx: 1 << 5,
+                ..Default::default()
+            });
+            state.nested_state = Some(self.nested.clone());
+            Ok(state)
+        }
+    }
+
+    let mut raw = vec![0u8; NESTED_STATE_HEADER_BYTES];
+    raw[2..4].copy_from_slice(&NESTED_STATE_FORMAT_VMX.to_le_bytes());
+    raw[4..8].copy_from_slice(&(NESTED_STATE_HEADER_BYTES as u32).to_le_bytes());
+    raw[8..16].copy_from_slice(&0x2000u64.to_le_bytes());
+    let nested = X86NestedState::from_bytes(raw).unwrap();
+
+    let mut vcpu_state = cpu(0);
+    vcpu_state.cpuid.push(kvm_cpuid_entry2 {
+        function: 1,
+        ecx: 1 << 5,
+        ..Default::default()
+    });
+    vcpu_state.nested_state = Some(nested.clone());
+    let machine = MachineState {
+        vcpus: vec![VcpuRecord {
+            id: 0,
+            state: vcpu_state,
+        }],
+        platform: platform(),
+        devices: vec![],
+        hotplug: None,
+        granted: 1,
+    };
+
+    let ram = crate::memory::GuestRam::new(&[(GuestAddress(0), 4096)]).unwrap();
+    let backend = RestoreAndSaveBackend {
+        inner: MockVm::new(),
+        nested: nested.clone(),
+    };
+    let vm = Vm::with_restored_ram(ram, machine, || Ok(backend)).unwrap();
+    assert_eq!(vm.lifecycle().nesting, Nesting::Vmx);
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("reexport.state");
+    let memory_path = dir.path().join("reexport.memory");
+    with_paused(vm, |control, lifecycle, _| {
+        assert_eq!(lifecycle.nesting, Nesting::Vmx);
+        control.export(&state_path, &memory_path).unwrap();
+    });
+
+    let memory = fs::read(&memory_path).unwrap();
+    let (header, reexported) = decode(&fs::read(&state_path).unwrap(), &memory);
+    assert_eq!(header.version, super::image::VERSION_V5);
+    assert_eq!(reexported.nesting(), Nesting::Vmx);
+    assert_eq!(
+        reexported.vcpus[0].state.nested_state.as_ref(),
+        Some(&nested)
+    );
 }

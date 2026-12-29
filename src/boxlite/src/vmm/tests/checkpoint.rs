@@ -24,19 +24,10 @@ fn vmm_kind_memory_checkpoint_gating_and_engine_id() {
         assert_eq!(kind.memory_checkpoint_platform(), expected_platform);
         for action in ["export", "restore", "unknown"] {
             for nested in [false, true] {
-                if enabled && action != "unknown" && !nested {
+                if enabled && action != "unknown" {
                     assert_eq!(
                         kind.validate_memory_checkpoint(action, nested).unwrap(),
                         "linux-x86_64-kvm"
-                    );
-                } else if enabled && action != "unknown" && nested {
-                    assert!(
-                        matches!(
-                            kind.validate_memory_checkpoint(action, nested),
-                            Err(BoxliteError::Unsupported(ref msg))
-                                if msg.contains("nested virtualization")
-                        ),
-                        "expected nested virtualization rejection for {kind:?} action={action}"
                     );
                 } else {
                     assert!(
