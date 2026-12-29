@@ -60,6 +60,29 @@ name alone cannot authorize a start. Older unfinished Creates without an
 ID remain pending for verification. Cloud Creates require the jailer;
 disabling it in the runtime spec produces `INVALID_INPUT`.
 
+### Nested KVM
+
+On Linux x86_64, include `"nested-virtualization"` in the Runner's
+`capabilities` to authorize nested KVM. Each Box must also request
+`"advanced": {"nested_virtualization": true}` in its `runtime_spec`.
+An ordinary Box on that Runner still has no guest `/dev/kvm`.
+The host heartbeat field `nested_virtualization_enabled` grants no access.
+
+Include `"nested-virtualization"` in `required_caps` for early rejection
+with `CapabilityMissing` on an unauthorized Runner. Even if omitted, Runtime
+rejects the nested Create (`CREATE_FAILED`) and Runner releases the reservation.
+Runtime also checks persisted options against the current grants on Start.
+After a Runner restart without the grant, Stop can still reconnect to a
+running Box and preserve its disk. A subsequent Start fails until the grant
+is restored. If recovery rejects a Create before its first launch, Runner
+can release the reservation without a cgroup only when launch evidence
+proves no process was spawned and the instance directory is gone.
+
+The [host and guest kernel requirements](../../../docs/guides/nested-virtualization.md#supported-hosts)
+apply on every nested boot. A failed hardware check fails the launch.
+Nested Boxes support cold restarts from disk. Full memory checkpoints
+cannot preserve nested CPU state.
+
 ### Write and retry rules
 
 Runner commits an operation before calling Runtime. Create, Start, Stop
@@ -263,6 +286,15 @@ Box must read the saved ID and report a different current boot ID. Destroy
 removes the instance directory and returns allocation to zero. All four
 capacity changes and operation results must be confirmed. Redis stays
 simulated. The dedicated command fails if the host test is skipped or missing.
+
+For [nested KVM](#nested-kvm), run `make cp-runner-nested-kvm` with the same
+artifacts, nested KVM enabled and a C compiler with static libc. This test
+builds a local OCI image and needs no registry. It checks rejection without
+permission and verifies that an ordinary guest lacks VMX, SVM and `/dev/kvm`.
+An opted-in guest must execute `KVM_RUN` and boot a two-vCPU Linux child
+both after Create and after Stop and Start.
+The test also reopens the same journal and Runtime without the grant to
+check Stop, denied restart and cleanup of an interrupted Create.
 
 #### Launcher configuration
 

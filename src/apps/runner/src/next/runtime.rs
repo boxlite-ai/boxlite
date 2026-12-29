@@ -16,6 +16,7 @@ pub enum Observation {
 }
 /// Evidence about one requested epoch, including a start followed by exit.
 pub enum Launch {
+    /// For epoch one, only a configured, never-launched reservation qualifies.
     Unattempted,
     Started(String),
     Exited(String),
@@ -117,6 +118,17 @@ fn launch(
     let Some(mark) = marker else {
         return Launch::Unknown;
     };
+    if epoch == 1 && mark.epoch() == 0 {
+        return if mark == Mark::NotSpawned(0)
+            && info.status == BoxStatus::Configured
+            && info.pid.is_none()
+            && info.started_at.is_none()
+        {
+            Launch::Unattempted
+        } else {
+            Launch::Unknown
+        };
+    }
     if mark.epoch() < epoch
         && !matches!(mark, Mark::Spawning(_))
         && info.pid.is_none()
@@ -178,6 +190,13 @@ pub struct LocalRuntime {
     cgroups: PathBuf,
     kernel: PathBuf,
 }
+
+fn allows_nested_virtualization(capabilities: &[String]) -> bool {
+    capabilities
+        .iter()
+        .any(|cap| cap == ExperimentalFeature::NestedVirtualization.token())
+}
+
 fn native_options(mut options: BoxOptions, kernel: &std::path::Path) -> BoxOptions {
     native_vmm::configure(&mut options);
     custom_kernel::configure(
@@ -217,6 +236,31 @@ impl LocalRuntime {
         cgroups: PathBuf,
         kernel: PathBuf,
     ) -> io::Result<Self> {
+        Self::open_native(options, cgroups, kernel, false).await
+    }
+
+    /// Snapshot the Runner's grants before registration takes ownership of its settings.
+    /// Runtime checks both submitted and persisted Box options against these grants.
+    pub fn open_for_runner(
+        settings: &Settings,
+        home_dir: PathBuf,
+        cgroups: PathBuf,
+        kernel: PathBuf,
+    ) -> impl Future<Output = io::Result<Self>> + use<> {
+        let nested = allows_nested_virtualization(&settings.registration.capabilities);
+        let options = BoxliteOptions {
+            home_dir,
+            ..Default::default()
+        };
+        Self::open_native(options, cgroups, kernel, nested)
+    }
+
+    async fn open_native(
+        options: BoxliteOptions,
+        cgroups: PathBuf,
+        kernel: PathBuf,
+        nested: bool,
+    ) -> io::Result<Self> {
         if !cgroups.is_absolute()
             || !kernel.is_absolute()
             || !tokio::fs::metadata(&kernel).await?.is_file()
@@ -229,10 +273,13 @@ impl LocalRuntime {
         loop {
             let opts = options.clone();
             match tokio::task::spawn_blocking(move || {
-                RuntimeBuilder::new(opts)
+                let mut builder = RuntimeBuilder::new(opts)
                     .enable(ExperimentalFeature::NativeVmm)
-                    .enable(ExperimentalFeature::CustomKernel)
-                    .build_with_deferred_sweep()
+                    .enable(ExperimentalFeature::CustomKernel);
+                if nested {
+                    builder = builder.enable(ExperimentalFeature::NestedVirtualization);
+                }
+                builder.build_with_deferred_sweep()
             })
             .await?
             {
@@ -367,8 +414,10 @@ impl State {
             Ok(bx) => {
                 // A first launch can fail before the jailer creates its cgroup.
                 // Never extend this exception to a restart or a missing handle.
-                never_spawned =
-                    matches!(self.timed(bx.launch_info(1)).await, Ok(Launch::NotSpawned));
+                never_spawned = matches!(
+                    self.timed(bx.launch_info(1)).await,
+                    Ok(Launch::NotSpawned | Launch::Unattempted)
+                );
             }
             Err(RuntimeError::Missing) => remove = false,
             _ => return Finish::Uncertain("REMOVE_FAILED"),
@@ -617,6 +666,15 @@ impl State {
 mod tests {
     use super::*;
 
+    #[test]
+    fn nested_virtualization_requires_an_exact_runner_grant() {
+        assert!(!allows_nested_virtualization(&[]));
+        let mut caps = vec!["kvm".into(), "nested-virtualization-extra".into()];
+        assert!(!allows_nested_virtualization(&caps));
+        caps.push("nested-virtualization".into());
+        assert!(allows_nested_virtualization(&caps));
+    }
+
     // macOS can exercise the host-side metadata path without starting a VM.
     // Native VM boot requires a Linux KVM host and a real guest kernel.
     #[cfg(target_os = "macos")]
@@ -685,7 +743,21 @@ mod tests {
         assert!(matches!(bx.launch_info(1).await, Ok(Launch::Unattempted)));
         use boxlite::litebox::RunnerLaunch as Mark;
         let mut info = rt.engine.get_info(&id).await.unwrap().unwrap();
+        for marker in [Mark::Started(0), Mark::Failed(0), Mark::Spawning(0)] {
+            assert!(matches!(
+                launch(info.clone(), Some(marker), 1),
+                Launch::Unknown
+            ));
+        }
+        let first = |info| launch(info, Some(Mark::NotSpawned(0)), 1);
+        info.pid = Some(12);
+        assert!(matches!(first(info.clone()), Launch::Unknown));
+        info.pid = None;
+        info.started_at = Some(std::time::SystemTime::now().into());
+        assert!(matches!(first(info.clone()), Launch::Unknown));
+        info.started_at = None;
         info.status = BoxStatus::Stopped;
+        assert!(matches!(first(info.clone()), Launch::Unknown));
         info.started_at = Some(std::time::SystemTime::now().into());
         assert!(matches!(launch(info.clone(), None, 2), Launch::Unknown));
         assert!(matches!(

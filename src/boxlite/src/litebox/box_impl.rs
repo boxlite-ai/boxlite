@@ -55,6 +55,13 @@ use operations::{StopCommit, StopReason};
 /// Shared reference to BoxImpl.
 pub type SharedBoxImpl = Arc<BoxImpl>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitPurpose {
+    Start,
+    Attach,
+    Stop,
+}
+
 /// Guest memory capture for a full checkpoint export. No engine provides it.
 const MEMORY_CHECKPOINT_UNSUPPORTED: &str =
     "full memory checkpoint capture is not supported by this VMM backend";
@@ -469,7 +476,7 @@ impl BoxImpl {
         // A fresh default-command boot can start init inside Bootstrap. User
         // commands and containers already created by attach use Container.Start.
         let (live, started_here) = self
-            .ensure_booted_with_start_locked(true, Some(&admission), epoch)
+            .ensure_booted_with_start_locked(InitPurpose::Start, Some(&admission), epoch)
             .await?;
         if started_here || self.is_started() {
             return Ok(started_here);
@@ -903,7 +910,9 @@ impl BoxImpl {
         }
         self.live
             .get_or_try_init(|| async {
-                let (live, _) = self.init_live_state(None, false, None).await?;
+                let (live, _) = self
+                    .init_live_state(None, InitPurpose::Attach, None)
+                    .await?;
                 Ok(live)
             })
             .await
@@ -1011,7 +1020,7 @@ impl BoxImpl {
             // attached while its recorded PID is alive is left untouched:
             // committing `Stopped` would misreport a process this host cannot
             // identify, and the caller keeps a retryable error.
-            let live = match self.ensure_booted_locked(false, None).await {
+            let live = match self.ensure_booted_locked(InitPurpose::Stop, None).await {
                 Ok(live) => Some(live),
                 Err(_) if !run.is_some_and(|run| crate::util::is_process_alive(run.pid)) => None,
                 Err(error) => {
@@ -1457,7 +1466,8 @@ impl BoxImpl {
         let live = {
             let admission = self.enter_implicit_boot(check_exec_token).await?;
             self.ensure_usable_without_rerunning_main("use")?;
-            self.ensure_booted_locked(true, Some(&admission)).await?
+            self.ensure_booted_locked(InitPurpose::Start, Some(&admission))
+                .await?
         };
         self.ensure_container_started(live).await?;
         Ok(live)
@@ -1477,7 +1487,8 @@ impl BoxImpl {
     /// longer Running means the VM behind it is dead.
     async fn ensure_booted(&self) -> BoxliteResult<&LiveState> {
         let admission = self.enter_implicit_boot(true).await?;
-        self.ensure_booted_locked(false, Some(&admission)).await
+        self.ensure_booted_locked(InitPurpose::Attach, Some(&admission))
+            .await
     }
 
     async fn enter_implicit_boot(
@@ -1496,11 +1507,11 @@ impl BoxImpl {
     /// Caller owns lifecycle admission, including when stop attaches for teardown.
     async fn ensure_booted_locked(
         &self,
-        start_container: bool,
+        purpose: InitPurpose,
         admission: Option<&Arc<OwnedLockGuard>>,
     ) -> BoxliteResult<&LiveState> {
         let (live, _) = self
-            .ensure_booted_with_start_locked(start_container, admission, None)
+            .ensure_booted_with_start_locked(purpose, admission, None)
             .await?;
         Ok(live)
     }
@@ -1508,7 +1519,7 @@ impl BoxImpl {
     /// Only the caller that initializes the cell can claim a Bootstrap start.
     async fn ensure_booted_with_start_locked(
         &self,
-        start_container: bool,
+        purpose: InitPurpose,
         admission: Option<&Arc<OwnedLockGuard>>,
         epoch: Option<u64>,
     ) -> BoxliteResult<(&LiveState, bool)> {
@@ -1526,9 +1537,8 @@ impl BoxImpl {
         let live = self
             .live
             .get_or_try_init(|| async {
-                let (live, container_started) = self
-                    .init_live_state(admission, start_container, epoch)
-                    .await?;
+                let (live, container_started) =
+                    self.init_live_state(admission, purpose, epoch).await?;
                 started_here = container_started;
                 Ok::<_, BoxliteError>(live)
             })
@@ -1674,7 +1684,7 @@ impl BoxImpl {
     async fn init_live_state(
         &self,
         admission: Option<&Arc<OwnedLockGuard>>,
-        start_container: bool,
+        purpose: InitPurpose,
         epoch: Option<u64>,
     ) -> BoxliteResult<(LiveState, bool)> {
         use super::BoxBuilder;
@@ -1710,6 +1720,12 @@ impl BoxImpl {
         state.outbound_policy = persisted.outbound_policy;
         let mut config = self.config.clone();
         config.options.disk_size_gb = persisted.disk_size_gb.or(config.options.disk_size_gb);
+        // A Runner must still be able to stop a detached VM after revocation.
+        // Only the identity-checked attach plan uses this copy. A later Start
+        // validates the original, persisted request against current grants.
+        if purpose == InitPurpose::Stop && adopting_running && state.runner_launch.is_some() {
+            config.options.advanced.nested_virtualization = false;
+        }
         let mut builder = BoxBuilder::new(
             Arc::clone(&self.runtime),
             config,
@@ -1717,7 +1733,7 @@ impl BoxImpl {
             Some(Arc::clone(&self.state)),
         )?;
         builder.runner_epoch = epoch;
-        let auto_start = start_container && !self.has_user_main_command();
+        let auto_start = purpose == InitPurpose::Start && !self.has_user_main_command();
         let built = builder
             .build(
                 auto_start,
@@ -2009,7 +2025,7 @@ impl BoxImpl {
     /// Best-effort guest filesystem quiesce (FIFREEZE) with timeout.
     /// Returns true if quiesce succeeded.
     async fn guest_quiesce(&self) -> bool {
-        let Ok(live) = self.ensure_booted_locked(false, None).await else {
+        let Ok(live) = self.ensure_booted_locked(InitPurpose::Attach, None).await else {
             tracing::warn!("Cannot quiesce: LiveState not available");
             return false;
         };
@@ -2043,7 +2059,7 @@ impl BoxImpl {
 
     /// Best-effort guest filesystem thaw (FITHAW) with timeout.
     async fn guest_thaw(&self) {
-        let Ok(live) = self.ensure_booted_locked(false, None).await else {
+        let Ok(live) = self.ensure_booted_locked(InitPurpose::Attach, None).await else {
             tracing::warn!("Cannot thaw: LiveState not available");
             return;
         };

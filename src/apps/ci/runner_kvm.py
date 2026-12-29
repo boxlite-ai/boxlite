@@ -1,4 +1,5 @@
 """Stage the native Runner runtime and require a real guest lifecycle on KVM."""
+import argparse
 import os
 from pathlib import Path
 import shutil
@@ -7,7 +8,6 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
-TEST = "next::tests::api::api_mock_tcp_native_shim_qcow2"
 
 
 def stage_runtime(dest):
@@ -25,6 +25,10 @@ def stage_runtime(dest):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--nested", action="store_true")
+    suffix = "nested_kvm" if parser.parse_args().nested else "native_shim_qcow2"
+    test = f"next::tests::api::api_mock_tcp_{suffix}"
     if os.environ.get("BOXLITE_DEPS_STUB"):
         sys.exit("Unset BOXLITE_DEPS_STUB for Runner KVM")
     groups = Path(os.environ.get("RUNNER_CGROUP_PARENT", ""))
@@ -33,7 +37,7 @@ def main():
         sys.exit("Set RUNNER_CGROUP_PARENT to Runtime's absolute BoxLite cgroup v2 directory")
     with tempfile.TemporaryDirectory() as runtime:
         stage_runtime(Path(runtime))
-        args = f"--lib {TEST} -- --ignored --exact --nocapture --format pretty"
+        args = f"--lib {test} -- --ignored --exact --nocapture --format pretty"
         result = subprocess.run(
             ["make", "cp-test", "CRATE=cp-runner", f"CP_TEST_ARGS={args}",
              f"BOXLITE_RUNTIME_DIR={runtime}"], cwd=ROOT,
@@ -41,7 +45,7 @@ def main():
         )
         print(result.stdout, end="")
         if result.returncode or "test result: ok. 1 passed; 0 failed; 0 ignored;" not in result.stdout:
-            sys.exit(f"Runner KVM requires one passing test: {TEST}")
+            sys.exit(f"Runner KVM requires one passing test: {test}")
 
 
 if __name__ == "__main__":

@@ -5,11 +5,38 @@ use cp_rpc::DispatchClient;
 
 mod scenarios;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Probe {
+    Disk,
+    Denied,
+    Ordinary,
+    Nested,
+}
+
+fn lifecycle_create(name: &str, probe: Probe) -> (OperationSubmission, boxlite::BoxOptions) {
+    let mut op = create(name);
+    op.reserved.as_mut().unwrap().disk_bytes = 10 << 30;
+    let Some(Payload::Create(input)) = &mut op.payload else {
+        unreachable!()
+    };
+    let mut spec: boxlite::BoxOptions = serde_json::from_slice(&input.runtime_spec).unwrap();
+    spec.disk_size_gb = Some(10);
+    if probe != Probe::Disk {
+        use boxlite::runtime::options::{NetworkSpec, RootfsSpec};
+        spec.rootfs = RootfsSpec::RootfsPath(std::env::var("NESTED_BUNDLE").unwrap());
+        spec.network = NetworkSpec::Disabled;
+        spec.advanced.nested_virtualization = probe != Probe::Ordinary;
+    }
+    input.runtime_spec = serde_json::to_vec(&spec).unwrap();
+    (op, spec)
+}
+
 async fn guest_boot(
     engine: &boxlite::BoxliteRuntime,
     result: &ExecutionResult,
     first_boot: Option<uuid::Uuid>,
-) -> uuid::Uuid {
+    probe: Probe,
+) -> Option<uuid::Uuid> {
     let bx = engine.get(&result.instance_id).await.unwrap().unwrap();
     let (info, launch) = bx.local_launch_info().unwrap();
     assert_eq!(info.id.as_str(), result.instance_id);
@@ -18,6 +45,30 @@ async fn guest_boot(
         launch,
         Some(boxlite::litebox::RunnerLaunch::Started(result.run_epoch))
     );
+
+    if probe != Probe::Disk {
+        let mode = if probe == Probe::Nested { "on" } else { "off" };
+        let output = bx
+            .exec_sync(boxlite::BoxCommand::new("/probe").args([mode]))
+            .await
+            .unwrap();
+        println!("{probe:?} epoch {}: {}", result.run_epoch, output.stdout);
+        assert_eq!(output.exit_code, 0, "{output:?}");
+        if probe == Probe::Nested {
+            assert!(output.stdout.contains("KVM_RUN exit=5"), "{output:?}");
+            let child = bx
+                .exec_sync(boxlite::BoxCommand::new("/child"))
+                .await
+                .unwrap();
+            assert_eq!(child.exit_code, 0, "{child:?}");
+            assert!(
+                child.stdout.contains("BOXLITE_L2_LINUX_READY cpus=2"),
+                "{child:?}"
+            );
+            println!("{}", child.stdout);
+        }
+        return None;
+    }
 
     // Only the first guest writes the marker. The second must read it from disk.
     let script = if first_boot.is_none() {
@@ -47,7 +98,7 @@ async fn guest_boot(
         "Guest epoch {}: saved={saved}, current={current}",
         result.run_epoch
     );
-    current
+    Some(current)
 }
 
 struct ApiMock {
@@ -100,13 +151,16 @@ impl ApiMock {
         assert_eq!(reply.outcomes, [SubmitOutcome::Queued as i32]);
     }
 
-    async fn execute(&self, op: OperationSubmission, expected: Resources) -> ExecutionResult {
+    async fn submit_and_wait(
+        &self,
+        op: &OperationSubmission,
+        seq: u64,
+    ) -> (ExecutionResult, Option<CapacityEvent>) {
         self.queue(op.clone()).await;
-        let seq = self.peer.ack.load(Ordering::SeqCst) + 1;
         let occupy = matches!(op.kind(), Kind::Create | Kind::Start);
         let mut accepted = false;
         let mut event = None;
-        let result = loop {
+        loop {
             let page = self.poll(None).await;
             for receipt in page.receipts {
                 assert_eq!(receipt.operation_id, op.operation_id);
@@ -126,11 +180,17 @@ impl ApiMock {
                 assert!(accepted);
                 assert_eq!(result.operation_id, op.operation_id);
                 assert_eq!(result.runner_process_id, self.process());
-                assert_eq!(result.outcome(), ExecutionOutcome::Succeeded, "{result:?}");
-                assert_eq!(result.released, (!occupy).then_some(expected));
-                break result;
+                return (result, event);
             }
-        };
+        }
+    }
+
+    async fn execute(&self, op: OperationSubmission, expected: Resources) -> ExecutionResult {
+        let seq = self.peer.ack.load(Ordering::SeqCst) + 1;
+        let occupy = matches!(op.kind(), Kind::Create | Kind::Start);
+        let (result, event) = self.submit_and_wait(&op, seq).await;
+        assert_eq!(result.outcome(), ExecutionOutcome::Succeeded, "{result:?}");
+        assert_eq!(result.released, (!occupy).then_some(expected));
         // A quick restart can land inside the attach cooldown. In that
         // case the API receives the event on the reporting connection.
         let event = match event {
@@ -171,25 +231,8 @@ impl ApiMock {
         } else {
             self.peer.ack.store(seq, Ordering::SeqCst);
         }
-        self.poll(Some(CapacityPosition {
-            ledger_epoch: REGISTERED_LEDGER,
-            stream_epoch: event.stream_epoch,
-            acked_seq: seq,
-        }))
-        .await;
-        let A::ConfirmResult(ack) = self
-            .rpc(Q::ConfirmResult(ConfirmResultRequest {
-                runner_process_id: self.process(),
-                org_id: result.org_id.clone(),
-                operation_id: result.operation_id.clone(),
-                result_version: result.result_version,
-                attempt_no: result.attempt_no,
-            }))
-            .await
-        else {
-            panic!("expected result confirmation")
-        };
-        assert_eq!(ack.outcome(), ConfirmOutcome::Confirmed);
+        self.ack(seq).await;
+        self.confirm_result(&result).await;
         result
     }
 
@@ -219,24 +262,35 @@ impl ApiMock {
         }
     }
 
-    async fn lifecycle(&self, home: &std::path::Path, engine: Option<&boxlite::BoxliteRuntime>) {
-        let mut op = create("lifecycle");
-        let mut all = op.reserved.unwrap();
-        all.disk_bytes = 10 << 30;
-        op.reserved = Some(all);
-        let Some(Payload::Create(input)) = &mut op.payload else {
-            unreachable!()
-        };
-        let mut spec: boxlite::BoxOptions = serde_json::from_slice(&input.runtime_spec).unwrap();
-        spec.disk_size_gb = Some(10);
-        input.runtime_spec = serde_json::to_vec(&spec).unwrap();
+    async fn lifecycle(
+        &self,
+        home: &std::path::Path,
+        engine: Option<&boxlite::BoxliteRuntime>,
+        probe: Probe,
+    ) {
+        let (op, _) = lifecycle_create("lifecycle", probe);
+        let all = op.reserved.unwrap();
+        if probe == Probe::Denied {
+            // Omit required_caps so the request reaches Runtime's own policy check.
+            let (result, _) = self.submit_and_wait(&op, 1).await;
+            assert_eq!(result.outcome(), ExecutionOutcome::Failed, "{result:?}");
+            assert_eq!(result.error_code, "CREATE_FAILED");
+            assert_eq!(result.released, Some(all));
+            self.check_inventory(&result, None, Resources::default())
+                .await;
+            assert!(engine.unwrap().get("lifecycle").await.unwrap().is_none());
+            self.ack(2).await;
+            self.confirm_result(&result).await;
+            println!("Unauthorized nested Create rejected; reservation released");
+            return;
+        }
         let first = self.execute(op, all).await;
         assert_eq!(first.run_epoch, 1);
         assert!(!first.instance_id.is_empty());
         self.check_inventory(&first, Some(InstanceState::Started), all)
             .await;
         let first_boot = match engine {
-            Some(engine) => Some(guest_boot(engine, &first, None).await),
+            Some(engine) => guest_boot(engine, &first, None, probe).await,
             None => None,
         };
         let compute = Resources {
@@ -289,7 +343,7 @@ impl ApiMock {
                     file.read_exact(&mut header).await.unwrap();
                     assert_eq!(&header, b"QFI\xfb\x00\x00\x00\x03");
                 } else if kind == Kind::Start {
-                    guest_boot(engine, &result, first_boot).await;
+                    guest_boot(engine, &result, first_boot, probe).await;
                 } else if kind == Kind::Destroy {
                     assert!(!tokio::fs::try_exists(path).await.unwrap());
                 }
@@ -309,27 +363,37 @@ impl ApiMock {
     }
 }
 
-async fn exercise(dir: &TempDir, peer: Arc<Peer>, native: Option<(PathBuf, PathBuf)>) {
+async fn exercise(
+    dir: &TempDir,
+    peer: Arc<Peer>,
+    native: Option<(PathBuf, PathBuf)>,
+    probe: Probe,
+) {
     let api = serve_api(peer.clone()).await;
     let client = DispatchClient::new(api.addr(), Default::default()).unwrap();
     let mut config = cfg(dir);
+    if probe != Probe::Disk {
+        config.host.nested_virtualization_enabled = true;
+        config.registration.capabilities = vec!["kvm".into(), "nested-virtualization-extra".into()];
+        if probe != Probe::Denied {
+            config
+                .registration
+                .capabilities
+                .push("nested-virtualization".into());
+        }
+    }
     config.report_interval = Duration::from_millis(100);
     let home = dir.path().join("runtime");
+    let native = native.map(|(groups, kernel)| {
+        LocalRuntime::open_for_runner(&config, home.clone(), groups, kernel)
+    });
     let real = native.is_some();
     let mut engine = None;
     let runtime = async {
         let rt: Arc<dyn InstanceRuntime> = match native {
             None => Arc::new(Runtime(peer.clone())),
-            Some((groups, kernel)) => {
-                let local = LocalRuntime::open(
-                    boxlite::BoxliteOptions {
-                        home_dir: home.clone(),
-                        ..Default::default()
-                    },
-                    groups,
-                    kernel,
-                )
-                .await?;
+            Some(local) => {
+                let local = local.await?;
                 engine = Some(local.test_engine().clone());
                 Arc::new(local)
             }
@@ -357,7 +421,7 @@ async fn exercise(dir: &TempDir, peer: Arc<Peer>, native: Option<(PathBuf, PathB
     use futures::FutureExt;
     let limit = Duration::from_secs(if real { 600 } else { 10 });
     let result = std::panic::AssertUnwindSafe(async {
-        timeout(limit, mock.lifecycle(&home, engine.as_ref()))
+        timeout(limit, mock.lifecycle(&home, engine.as_ref(), probe))
             .await
             .expect("lifecycle timed out");
     })
@@ -380,9 +444,10 @@ async fn exercise(dir: &TempDir, peer: Arc<Peer>, native: Option<(PathBuf, PathB
         std::panic::resume_unwind(cause);
     }
     let stats = runner.progress();
+    let events = if probe == Probe::Denied { 2 } else { 4 };
     assert_eq!(
         (stats.event_seq, stats.acked_seq, stats.pending_results),
-        (4, 4, 0)
+        (events, events, 0)
     );
     assert_eq!(stats.allocated, Resources::default());
     balanced(&runner);
@@ -613,7 +678,7 @@ async fn reconnect_finds_unconfirmed_work_without_resubmitting() {
 #[tokio::test]
 async fn api_mock_tcp_create_stop_start_destroy() {
     let peer = Arc::new(Peer::default());
-    exercise(&TempDir::new().unwrap(), peer.clone(), None).await;
+    exercise(&TempDir::new().unwrap(), peer.clone(), None, Probe::Disk).await;
     assert_eq!(peer.starts.load(Ordering::SeqCst), 2);
     assert_eq!(peer.removes.load(Ordering::SeqCst), 1);
     assert!(peer.instances.lock().unwrap().is_empty());
@@ -622,6 +687,19 @@ async fn api_mock_tcp_create_stop_start_destroy() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Linux x86_64, KVM, native boxlite-shim, VMM_KERNEL and writable cgroup v2"]
 async fn api_mock_tcp_native_shim_qcow2() {
+    exercise_native(Probe::Disk).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Linux x86_64 nested KVM; run make cp-runner-nested-kvm"]
+async fn api_mock_tcp_nested_kvm() {
+    scenarios::revocation().await;
+    for probe in [Probe::Denied, Probe::Ordinary, Probe::Nested] {
+        exercise_native(probe).await;
+    }
+}
+
+async fn exercise_native(probe: Probe) {
     let kernel = std::env::var_os("VMM_KERNEL").expect("set VMM_KERNEL");
     let groups = std::env::var_os("RUNNER_CGROUP_PARENT").expect("set RUNNER_CGROUP_PARENT");
     let dir = TempDir::new().unwrap();
@@ -629,6 +707,7 @@ async fn api_mock_tcp_native_shim_qcow2() {
         &dir,
         Arc::new(Peer::default()),
         Some((groups.into(), kernel.into())),
+        probe,
     )
     .await;
 }

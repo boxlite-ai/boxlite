@@ -1104,11 +1104,13 @@ test\:apps\:cloud-app-supervisor:
 	@$(MAKE) -C apps/cloud-app-supervisor test
 
 # Exercise nested KVM in a local Native box without downloading an OCI image.
-PHONY_TARGETS += test\:integration\:vmm\:nested
-test\:integration\:vmm\:nested: _ensure-kvm _ensure-vmm-kernel $(if $(SETUP_DONE),,runtime\:debug)
+PHONY_TARGETS += test\:integration\:vmm\:nested _vmm-nested-bundle
+_vmm-nested-bundle: _ensure-kvm _ensure-vmm-kernel
 	@mkdir -p target/vmm/nested
 	$(CC) -static -O2 -o target/vmm/nested/probe src/boxlite/tests/native_nested/probe.c src/boxlite/src/kvm_smoke.c
 	RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static" cargo build -p boxlite-vmm --example nested_linux --target x86_64-unknown-linux-gnu
-	python3 src/boxlite/tests/native_nested/bundle.py target/vmm/nested/probe target/vmm/nested/image target/x86_64-unknown-linux-gnu/debug/examples/nested_linux "$(VMM_KERNEL)"
+	python3 src/boxlite/tests/native_nested/bundle.py target/vmm/nested/probe target/vmm/nested/image "$(or $(CARGO_TARGET_DIR),target)/x86_64-unknown-linux-gnu/debug/examples/nested_linux" "$(VMM_KERNEL)"
+
+test\:integration\:vmm\:nested: _vmm-nested-bundle $(if $(SETUP_DONE),,runtime\:debug)
 	@cargo test -p boxlite --features native --test native_nested --no-run
 	NESTED_BUNDLE="$(CURDIR)/target/vmm/nested/image" timeout 180s cargo test -p boxlite --features native --test native_nested -- --ignored --test-threads=1 --nocapture
