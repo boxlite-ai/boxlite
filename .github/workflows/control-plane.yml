@@ -118,6 +118,56 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  manual-inputs:
+    if: >-
+      github.repository == 'boxlite-ai/boxlite' && github.ref == 'refs/heads/milion-boxes' &&
+      github.event_name == 'push' && contains(github.event.head_commit.message, '[cp-manual]')
+    name: manual-${{ matrix.kind }}
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [services, runtime]
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-go
+        if: matrix.kind == 'runtime'
+        with:
+          cache: 'false'
+      - name: Build public service programs and check startup
+        if: matrix.kind == 'services'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler e2fsprogs
+          make cp-native-linux-test
+      - name: Build public Native Runtime
+        if: matrix.kind == 'runtime'
+        run: |
+          make setup:submodules setup:build
+          sudo apt-get install -y bc bison flex libelf-dev gcc-x86-64-linux-gnu binutils-x86-64-linux-gnu gperf
+          make cp-native-runtime
+      - name: Stage only the checked Linux executables and public inventory
+        env:
+          CP_BUILDER_CONTEXT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$RUNNER_TEMP/scanner.tgz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/scanner.tgz" | sha256sum --check
+          tar xzf "$RUNNER_TEMP/scanner.tgz" -C "$RUNNER_TEMP" gitleaks
+          PATH="$RUNNER_TEMP:$PATH" make cp-manual-${{ matrix.kind }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cp-manual-${{ matrix.kind }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: target/cp-manual-${{ matrix.kind }}/
+          if-no-files-found: error
+          retention-days: 3
+
   native-services:
     if: github.repository == 'boxlite-ai/boxlite' && github.ref == 'refs/heads/milion-boxes' && github.event_name == 'push'
     runs-on: ubuntu-24.04

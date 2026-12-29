@@ -26,6 +26,10 @@ cp-privacy-artifact:
 cp-ops-install-local: cp-ops-verify
 	python3 -IB src/apps/ci/install_local.py
 
+.PHONY: cp-manual-services cp-manual-runtime cp-manual-fetch
+cp-manual-services cp-manual-runtime cp-manual-fetch:
+	python3 -IB src/apps/ci/manual_inputs.py $(patsubst cp-manual-%,%,$@)
+
 .PHONY: cp-native-disk-test cp-native-linux-test cp-native-runtime
 cp-native-disk-test:
 	PYTHONPATH=src/apps/deploy python3 -B src/apps/ci/native_release.py disk

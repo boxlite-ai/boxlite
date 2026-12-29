@@ -17,6 +17,40 @@ current checkout on every invocation. Keep the checkout, launcher, interpreter
 and PATH read-only to operators. Run from the root with `target/cp-ops` and the
 matching `cp-scaler` on PATH. Keep the approved checkout for recovery.
 
+### Optional public Linux inputs for manual publication
+
+Include `[cp-manual]` in the reviewed commit message on a push to
+`milion-boxes` that triggers Control plane CI. The two opt-in hosted jobs
+build and scan only three service executables, five runtime ELFs and their
+public inventories. Artifacts are public for three days. The jobs have no
+cloud identity. Never include private inputs in this checkout. Ordinary
+validation jobs continue to discard their binaries.
+
+After branch CI succeeds, use a trusted checkout of that exact commit and
+a new absolute directory outside Git. Fetch with GitHub CLI read access.
+The downloader checks the repository, branch, commit, run, successful jobs,
+attempt, artifact digests, exact file lists, architecture and file hashes.
+It writes the directory only after both archives pass. Use a fresh directory
+for a new attempt. A partial rerun cannot mix files from different attempts.
+
+```bash
+set -euo pipefail
+umask 077
+export CP_MANUAL_DIR="${PRIVATE:?}/linux-$(git rev-parse HEAD)"
+make cp-manual-fetch
+export CP_NATIVE_RUNTIME_DIR="$CP_MANUAL_DIR/runtime"
+API_BIN="$CP_MANUAL_DIR/services/cp-api"
+RUNNER_BIN="$CP_MANUAL_DIR/services/cp-runner"
+SCALER_BIN="$CP_MANUAL_DIR/services/autoscaler-next"
+```
+
+Use `pins.json` from that directory for the private spec's `programs` and
+five `native` digests. Keep the approved `native.profile` including the
+trust pin. Supply `CP_RUNNER_TRUST_DIR` separately for first enrollment.
+The private spec, base image and trust files never go through Actions.
+Review the pins before continuing. The Mac can download and verify these
+inputs. Disk assembly and publication still require the private Linux builder.
+
 ### Manual native publication for ultra
 
 Use this path when the private GitHub builder is unavailable. It requires no
