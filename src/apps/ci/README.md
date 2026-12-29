@@ -17,6 +17,26 @@ to `src/apps/crates/contracts` and rejects any missing or changed samples.
 On the first run without a prior release, `make cp-compat` tests the current fixture suite.
 The existing API client drift workflow continues to check external schemas.
 
+## Parallel checks
+
+After `privacy` passes, GitHub Actions runs four jobs in parallel:
+
+| Job | Checks |
+| --- | --- |
+| `workspace` | CI-1, CI-2, CI-3 fixtures, CI-4, release tests and scanned integration logs |
+| `peers` | CI-3 rolling upgrades with separate historical and current builds |
+| `pulumi` | All stacks against the offline monitor |
+| `scaling` | Lease failover on kind and scaling policy with OR-Tools |
+
+The required `check` job fails if any prerequisite fails, is cancelled or is skipped.
+Measure elapsed time from workflow creation to `check` completion. Sum job durations
+separately to measure runner use. The three Rust jobs report compiler cache statistics
+and can build without a warm cache.
+
+During CI-1, `make cp-local-pull` fetches missing images for CI-4. If the pull fails,
+Compose retries missing images at startup. The [local suite](../local/README.md)
+still starts and checks each service before running tests.
+
 ## Commit privacy
 
 For `milion-boxes` pull requests, GitHub chooses the author of each temporary

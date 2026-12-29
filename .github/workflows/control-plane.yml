@@ -40,18 +40,19 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
+  privacy:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      CARGO_INCREMENTAL: '0'
+    timeout-minutes: 15
+    env: &base
       CP_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
     steps:
-      - uses: actions/checkout@v5
+      - &checkout
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Install pinned privacy scanner
+      - &scanner
+        name: Install pinned privacy scanner
         run: |
           curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$RUNNER_TEMP/scanner.tgz"
           echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/scanner.tgz" | sha256sum --check
@@ -67,10 +68,29 @@ jobs:
           python3 -IB src/apps/ci/privacy.py ci
       - name: Scan the cpctrl distribution
         run: make cp-ops-bundle cp-privacy-artifact
-      - name: Prepare the Rust toolchain and local dependencies
+
+  workspace:
+    needs: privacy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env: *base
+    steps:
+      - *checkout
+      - *scanner
+      - &rust
+        uses: ./.github/actions/setup-rust
+        with:
+          components: clippy, rustfmt
+          cache: 'false'
+        # Keep the workspace's own debug profile, diagnostics and warning policy.
+        env:
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+          CARGO_TERM_COLOR: never
+          RUSTFLAGS: ''
+      - uses: ./.github/actions/sccache
+      - &dependencies
+        name: Prepare local dependencies
         run: |
-          rustup show active-toolchain
-          rustup component add clippy rustfmt
           docker compose version
           sudo apt-get update
           # The existing REST SDK depends on boxlite-shared's generated guest protocol.
@@ -78,6 +98,9 @@ jobs:
       - name: CI-1 Build and test control-plane members
         run: |
           make cp-fmt CP_FMT_ARGS=--check
+          make cp-local-pull &
+          pull=$!
+          trap 'wait "$pull" || echo "::warning::Image prefetch failed; Compose will fetch missing images during startup"' EXIT
           make cp-build cp-lint cp-test
           make cp-native-deploy-test
           make cp-load-test
@@ -85,26 +108,11 @@ jobs:
       - name: CI-2 Check dependency boundaries and isolated library builds
         run: make cp-deps
       - name: CI-3 Check contract compatibility and historical fixtures
-        run: make cp-compat cp-peers
+        run: make cp-compat
       - name: CI-4 Exercise isolated local services
         run: make cp-local-check
       - name: Test next-pool releases with local substitutes
         run: make cp-release-test cp-ultra-artifacts
-      - name: Validate all Pulumi stacks with an offline mock monitor
-        run: |
-          python3 -m venv "$RUNNER_TEMP/cp-infra"
-          source "$RUNNER_TEMP/cp-infra/bin/activate"
-          python3 -m pip install -r src/apps/infra/requirements.txt
-          CP_ULTRA_PROJECT=example-ultra PYTHONPATH=src/apps python3 -B src/apps/infra/tests/sdk.py
-      - name: Test real Lease failover and scaling policy
-        run: |
-          go install sigs.k8s.io/kind@v0.30.0
-          go_root=$(go env GOPATH)
-          export PATH="$go_root/bin:$PATH"
-          python3 -m venv "$RUNNER_TEMP/cp-policy"
-          source "$RUNNER_TEMP/cp-policy/bin/activate"
-          python3 -m pip install ortools==9.14.6206
-          make cp-scaler-ha-test cp-scaler-policy-test
       - name: Inspect integration evidence before uploading
         id: evidence
         if: always() && hashFiles('target/cp-local/*/tests.log') != ''
@@ -117,6 +125,62 @@ jobs:
           path: target/cp-local/*/tests.log
           if-no-files-found: ignore
           retention-days: 7
+
+  peers:
+    needs: privacy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *rust
+      - uses: ./.github/actions/sccache
+      - *dependencies
+      - name: CI-3 Verify rolling upgrades in both directions
+        run: make cp-peers
+
+  pulumi:
+    needs: privacy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - name: Validate all Pulumi stacks with an offline mock monitor
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cp-infra"
+          source "$RUNNER_TEMP/cp-infra/bin/activate"
+          python3 -m pip install -r src/apps/infra/requirements.txt
+          CP_ULTRA_PROJECT=example-ultra PYTHONPATH=src/apps python3 -B src/apps/infra/tests/sdk.py
+
+  scaling:
+    needs: privacy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *rust
+      - uses: ./.github/actions/sccache
+      - *dependencies
+      - name: Test real Lease failover and scaling policy
+        run: |
+          go install sigs.k8s.io/kind@v0.30.0
+          go_root=$(go env GOPATH)
+          export PATH="$go_root/bin:$PATH"
+          python3 -m venv "$RUNNER_TEMP/cp-policy"
+          source "$RUNNER_TEMP/cp-policy/bin/activate"
+          python3 -m pip install ortools==9.14.6206
+          make cp-scaler-ha-test cp-scaler-policy-test
+
+  check:
+    needs: [privacy, workspace, peers, pulumi, scaling]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every control-plane check to pass
+        env:
+          RESULTS: ${{ join(needs.*.result, ',') }}
+        run: |
+          [[ "$RESULTS" =~ ^success(,success)*$ ]]
 
   manual-inputs:
     if: >-

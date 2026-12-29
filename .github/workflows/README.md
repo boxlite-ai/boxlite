@@ -452,8 +452,8 @@ Run them with `make test:apps:mdeploy`; workflow lint alone does not exercise lo
 | `build-staged-runner` | 1 | mdeploy-all Runner preparation |
 | `mdeploy` | 2 | mdeploy-all release apply and commit deploy |
 | `ci-config` | 3 | config, lint, test |
-| `setup-rust` | 14 | api-client-drift, build-c, build-node, build-runtime, build-wheels, codeql, lint ×2, mbuild-release, test ×5 |
-| `sccache` | 7 | build-c, build-node, build-runtime, build-wheels, lint, test ×2 |
+| `setup-rust` | 18 | api-client-drift, build-c, build-node, build-runtime, build-wheels, codeql, control-plane ×3, lint ×2, mbuild-release, test ×6 |
+| `sccache` | 11 | build-c, build-node, build-runtime, build-wheels, control-plane ×3, lint, test ×3 |
 | `build-guest` | 4 | build-c, build-node, build-runtime, build-wheels |
 | `release-candidate` | 5 | e2e-cloud and the release attachment, npm, PyPI and finalization jobs |
 | `run-in-manylinux` | 3 | build-c, build-node, build-runtime |
