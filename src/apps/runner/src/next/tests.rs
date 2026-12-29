@@ -208,8 +208,12 @@ impl InstanceRuntime for Runtime {
     }
 }
 impl HeartbeatSink for Peer {
-    fn send(&self, p: redis::Pipeline) -> BoxFuture<'_, io::Result<()>> {
+    fn send(&self, commands: Vec<redis::Cmd>) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
+            let mut p = redis::Pipeline::with_capacity(commands.len());
+            for command in commands {
+                p.add_command(command);
+            }
             self.beats
                 .lock()
                 .unwrap()

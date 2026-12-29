@@ -5,6 +5,8 @@ use cp_contracts::redis::{
     native::{RunnerSnapshot, SAMPLE_TTL_MS},
 };
 use cp_contracts::types::Resources as Usage;
+use cp_valkey::{Config, Effect, Valkey};
+use redis::Cmd;
 pub use sample::{HostSample, LinuxSampler, Load, SampleSource};
 use std::collections::BTreeMap;
 
@@ -25,19 +27,54 @@ pub struct HostInfo {
 }
 
 pub trait HeartbeatSink: Send + Sync {
-    fn send(&self, commands: redis::Pipeline) -> BoxFuture<'_, io::Result<()>>;
+    fn send(&self, commands: Vec<Cmd>) -> BoxFuture<'_, io::Result<()>>;
 }
-pub struct RedisHeartbeat(pub redis::aio::ConnectionManager);
+
+const IDLE_CHANGES: usize = 256;
+// The first publication can also clear the index, write the snapshot and clear its drain reason.
+const SNAPSHOT_COMMANDS: usize = 3;
+
+#[derive(Debug)]
+pub struct RedisHeartbeat(Valkey);
+
+impl RedisHeartbeat {
+    pub async fn connect(url: &str) -> io::Result<Self> {
+        let config = Config {
+            max_commands: IDLE_CHANGES + SNAPSHOT_COMMANDS,
+            ..Config::default()
+        };
+        Valkey::connect(url, &config)
+            .await
+            .map(Self)
+            .map_err(io::Error::other)
+    }
+}
+
 impl HeartbeatSink for RedisHeartbeat {
-    fn send(&self, commands: redis::Pipeline) -> BoxFuture<'_, io::Result<()>> {
-        let mut conn = self.0.clone();
+    fn send(&self, commands: Vec<Cmd>) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
-            commands
-                .query_async::<()>(&mut conn)
+            let count = commands.len();
+            let replies = self
+                .0
+                .pipeline(commands, Effect::Write)
                 .await
-                .map_err(io::Error::other)
+                .map_err(io::Error::other)?;
+            if replies.len() != count {
+                return Err(invalid("incomplete heartbeat pipeline"));
+            }
+            // A later HSET can succeed even when an idle deadline write failed.
+            for reply in replies {
+                reply.extract_error().map_err(io::Error::other)?;
+            }
+            Ok(())
         })
     }
+}
+
+fn command(name: &str, args: impl redis::ToRedisArgs) -> Cmd {
+    let mut cmd = redis::cmd(name);
+    cmd.arg(args);
+    cmd
 }
 
 struct Run {
@@ -437,30 +474,27 @@ impl State {
             .unwrap()
             .dirty
             .iter()
-            .take(256)
+            .take(IDLE_CHANGES)
             .map(|(k, v)| (k.clone(), *v))
             .collect();
-        let mut pipe = redis::pipe();
+        let mut commands = Vec::with_capacity(changes.len() + SNAPSHOT_COMMANDS);
         if first {
-            pipe.cmd("DEL").arg(&index).ignore();
+            commands.push(command("DEL", &index));
         }
         for (member, deadline) in &changes {
-            match deadline {
+            commands.push(match deadline {
                 Some(at) if *at <= cp_contracts::types::MAX_LUA => {
-                    pipe.cmd("ZADD").arg(&index).arg(at).arg(member).ignore()
+                    command("ZADD", (&index, at, member))
                 }
                 Some(_) => return Err(invalid("idle deadline out of range")),
-                None => pipe.cmd("ZREM").arg(&index).arg(member).ignore(),
-            };
+                None => command("ZREM", (&index, member)),
+            });
         }
-        pipe.cmd("HSET").arg(&snapshot).arg(&fields).ignore();
+        commands.push(command("HSET", (&snapshot, &fields)));
         if !fields.contains_key("draining_reason") {
-            pipe.cmd("HDEL")
-                .arg(&snapshot)
-                .arg("draining_reason")
-                .ignore();
+            commands.push(command("HDEL", (&snapshot, "draining_reason")));
         }
-        tokio::time::timeout(self.cfg.rpc.timeout, self.heartbeat.send(pipe)).await??;
+        tokio::time::timeout(self.cfg.rpc.timeout, self.heartbeat.send(commands)).await??;
         // TODO(auto-stop): on failover, republish current deadlines in batches
         // without resetting idle time. A successful ZADD can be lost, and a
         // continuously idle Box may never dirty its entry again.

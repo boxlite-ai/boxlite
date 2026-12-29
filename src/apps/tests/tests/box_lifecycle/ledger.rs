@@ -12,7 +12,7 @@ use std::{
 struct Heartbeats(RedisHeartbeat, Arc<AtomicBool>);
 
 impl HeartbeatSink for Heartbeats {
-    fn send(&self, commands: redis::Pipeline) -> BoxFuture<'_, io::Result<()>> {
+    fn send(&self, commands: Vec<redis::Cmd>) -> BoxFuture<'_, io::Result<()>> {
         if self.1.load(Ordering::Acquire) {
             Box::pin(async { Ok(()) })
         } else {
@@ -32,7 +32,7 @@ pub(super) async fn controlled() -> Test<Rig> {
         Duration::from_secs(5),
         Uuid::new_v4().simple().to_string(),
         Uuid::new_v4().to_string(),
-        |conn| Arc::new(Heartbeats(RedisHeartbeat(conn), paused.clone())),
+        |heartbeat| Arc::new(Heartbeats(heartbeat, paused.clone())),
     )
     .await?;
     paused.store(true, Ordering::Release);
