@@ -7,12 +7,17 @@ use std::{
     io::{self, Read},
 };
 
-use boxlite_hypervisor::{X86IrqchipState, X86VcpuState, X86VmState};
+use boxlite_hypervisor::{
+    NESTED_STATE_FLAG_GUEST_MODE, NESTED_STATE_FORMAT_SVM, NESTED_STATE_FORMAT_VMX,
+    NESTED_STATE_HEADER_BYTES, NESTED_STATE_VMCS_BYTES, X86IrqchipState, X86NestedState,
+    X86VcpuState, X86VmState, kvm_cpuid_entry2,
+};
 use vm_memory::{Bytes, GuestAddress};
 
 use super::{image, state};
 use crate::{
     Error, Vm, VmStatus,
+    lifecycle::Nesting,
     memory::{GuestRam, MMIO_HOLE_START, X86_LAYOUT},
     mock_vm::{Call, MockVm},
     snapshot::{
@@ -46,6 +51,7 @@ fn machine(count: u8) -> MachineState {
                     mp_state: Default::default(),
                     lapic: Default::default(),
                     tsc_khz: 1000,
+                    nested_state: None,
                 };
                 let mut record = VcpuRecord { id, state };
                 record.state.regs.rax = u64::from(id) + 10;
@@ -188,7 +194,7 @@ fn malformed_headers_and_machine_records_fail_before_host_preparation() {
     for (offset, value) in [
         (0, 0),   // magic
         (8, 1),   // legacy v1 version rejected
-        (8, 5),   // unknown future version
+        (8, 6),   // unknown future version
         (12, 0),  // zero vCPUs
         (12, 65), // too many vCPUs
         (12, 1),  // count disagrees with Postcard
@@ -800,4 +806,347 @@ fn from_file_with_len_maps_boot_prefix_private_and_enforces_exact_length() {
             .unwrap(),
         0xc3
     );
+}
+
+fn make_nested_state(format: u16, len: usize, guest_mode: bool) -> X86NestedState {
+    let mut bytes = vec![0u8; len];
+    let flags = if guest_mode {
+        NESTED_STATE_FLAG_GUEST_MODE
+    } else {
+        0
+    };
+    bytes[0..2].copy_from_slice(&flags.to_le_bytes());
+    bytes[2..4].copy_from_slice(&format.to_le_bytes());
+    bytes[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    if format == NESTED_STATE_FORMAT_VMX {
+        // Non-INVALID_GPA vmxon_pa represents an active L1 VMXON region.
+        bytes[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    }
+    X86NestedState::from_bytes(bytes).unwrap()
+}
+
+fn nested_cpuid(function: u32, ecx: u32) -> Vec<kvm_cpuid_entry2> {
+    vec![kvm_cpuid_entry2 {
+        function,
+        ecx,
+        ..Default::default()
+    }]
+}
+
+fn nested_machine(
+    count: u8,
+    granted: u8,
+    format: u16,
+    len: usize,
+    guest_mode: bool,
+) -> MachineState {
+    let (function, ecx) = if format == NESTED_STATE_FORMAT_SVM {
+        (0x8000_0001, 1 << 2)
+    } else {
+        (1, 1 << 5)
+    };
+    let mut m = machine(count);
+    m.granted = granted;
+    for cpu in &mut m.vcpus {
+        cpu.state.cpuid = nested_cpuid(function, ecx);
+        cpu.state.nested_state = Some(make_nested_state(format, len, guest_mode));
+    }
+    m
+}
+
+#[test]
+fn v5_round_trips_vmx_and_svm_with_full_partial_grant_and_hotplug() {
+    use crate::{
+        bus::{DeviceSnapshot, NamedDeviceSnapshot},
+        hotplug::HotplugSnapshot,
+    };
+
+    let guest_len = NESTED_STATE_HEADER_BYTES + NESTED_STATE_VMCS_BYTES;
+    let cases = [
+        (
+            1,
+            1,
+            NESTED_STATE_FORMAT_VMX,
+            NESTED_STATE_HEADER_BYTES,
+            false,
+            false,
+        ),
+        (2, 2, NESTED_STATE_FORMAT_VMX, guest_len, true, false),
+        (
+            4,
+            2,
+            NESTED_STATE_FORMAT_VMX,
+            NESTED_STATE_HEADER_BYTES,
+            false,
+            false,
+        ),
+        (
+            2,
+            1,
+            NESTED_STATE_FORMAT_SVM,
+            NESTED_STATE_HEADER_BYTES,
+            false,
+            true,
+        ),
+    ];
+
+    for (count, granted, format, len, guest_mode, with_hotplug) in cases {
+        let mut source = nested_machine(count, granted, format, len, guest_mode);
+        if with_hotplug {
+            source.devices.push(NamedDeviceSnapshot {
+                name: "virtio-mem".into(),
+                state: DeviceSnapshot {
+                    format: 1,
+                    version: 1,
+                    payload: vec![],
+                },
+            });
+            source.hotplug = Some(HotplugSnapshot {
+                base: 1 << 32,
+                requested: 0,
+                slot_bitmaps: vec![0b1],
+            });
+        }
+        assert_eq!(source.version(), image::VERSION_V5);
+        let expected_nesting = if format == NESTED_STATE_FORMAT_SVM {
+            Nesting::Svm
+        } else {
+            Nesting::Vmx
+        };
+        assert_eq!(source.nesting(), expected_nesting);
+        let payload = source.encode().unwrap();
+        let (state, _) = framed_snapshot(u32::from(count), image::VERSION_V5, &payload);
+        let mut reader = state.as_slice();
+        let header = image::Header::read(&mut reader).unwrap();
+        assert_eq!(header.version, image::VERSION_V5);
+        let restored = header.read_machine(&mut reader).unwrap();
+        assert_eq!(restored.granted, granted);
+        assert_eq!(restored.nesting(), expected_nesting);
+        assert_eq!(restored.hotplug.is_some(), with_hotplug);
+        assert_eq!(restored.vcpus.len(), usize::from(count));
+        for (idx, record) in restored.vcpus.iter().enumerate() {
+            assert_eq!(record.state.regs.rax, idx as u64 + 10);
+            let nested = record.state.nested_state.as_ref().unwrap();
+            assert_eq!(nested.format(), format);
+            assert_eq!(nested.as_bytes().len(), len);
+        }
+    }
+}
+
+#[test]
+fn v2_v3_v4_keep_12_field_prefix_and_reject_nested_cpuid() {
+    use crate::{
+        bus::{DeviceSnapshot, NamedDeviceSnapshot},
+        hotplug::HotplugSnapshot,
+    };
+
+    let mut m = machine(2);
+    let v2 = m.encode().unwrap();
+    assert_eq!(m.version(), image::VERSION_V2);
+    // 12-field core prefix must match `VcpuRecord` serialization directly.
+    let v2_direct = postcard::to_allocvec(&(&m.vcpus, &m.platform, &m.devices)).unwrap();
+    assert_eq!(v2, v2_direct);
+    let decoded_v2 = MachineState::decode(&v2, 2, image::VERSION_V2).unwrap();
+    assert_eq!(decoded_v2.nesting(), Nesting::Disabled);
+    assert!(
+        decoded_v2
+            .vcpus
+            .iter()
+            .all(|r| r.state.nested_state.is_none())
+    );
+
+    m.devices.push(NamedDeviceSnapshot {
+        name: "virtio-mem".into(),
+        state: DeviceSnapshot {
+            format: 1,
+            version: 1,
+            payload: vec![],
+        },
+    });
+    m.hotplug = Some(HotplugSnapshot {
+        base: 1 << 32,
+        requested: 0,
+        slot_bitmaps: vec![0b1],
+    });
+    let v3 = m.encode().unwrap();
+    assert_eq!(m.version(), image::VERSION_V3);
+    assert_eq!(
+        v3,
+        postcard::to_allocvec(&(&m.vcpus, &m.platform, &m.devices, &m.hotplug)).unwrap()
+    );
+    assert_eq!(
+        MachineState::decode(&v3, 2, image::VERSION_V3)
+            .unwrap()
+            .nesting(),
+        Nesting::Disabled
+    );
+
+    m.granted = 1;
+    let v4 = m.encode().unwrap();
+    assert_eq!(m.version(), image::VERSION_V4);
+    assert_eq!(
+        v4,
+        postcard::to_allocvec(&(&m.vcpus, &m.platform, &m.devices, &m.hotplug, m.granted)).unwrap()
+    );
+    assert_eq!(
+        MachineState::decode(&v4, 2, image::VERSION_V4)
+            .unwrap()
+            .nesting(),
+        Nesting::Disabled
+    );
+
+    // V3 (full grant + hotplug) and V4 (partial grant + hotplug) without
+    // nested_state reject CPUID advertising VMX or SVM.
+    for (version, granted) in [(image::VERSION_V3, 2u8), (image::VERSION_V4, 1u8)] {
+        for (function, ecx) in [(1, 1 << 5), (0x8000_0001, 1 << 2)] {
+            let mut src = machine(2);
+            src.devices = m.devices.clone();
+            src.hotplug = m.hotplug.clone();
+            src.granted = granted;
+            src.vcpus[1].state.cpuid = nested_cpuid(function, ecx);
+            assert_eq!(src.version(), version);
+            let encoded = src.encode().unwrap();
+            let (framed, _) = framed_snapshot(2, version, &encoded);
+            let err = reject_before_host_prepare(framed.as_slice());
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(
+                err.to_string(),
+                "snapshot lacks nested CPU state; cold boot from disk instead"
+            );
+        }
+    }
+}
+
+#[test]
+fn v5_encode_rejects_mixed_nested_state_presence() {
+    let mut mixed = nested_machine(
+        2,
+        2,
+        NESTED_STATE_FORMAT_VMX,
+        NESTED_STATE_HEADER_BYTES,
+        false,
+    );
+    mixed.vcpus[1].state.nested_state = None;
+    let err = mixed.encode().unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Snapshot(e)
+            if e.kind() == io::ErrorKind::InvalidData
+                && e.to_string().contains("mixed nested_state")
+    ));
+}
+
+#[test]
+fn v5_decode_rejects_malformed_nested_state_matrix() {
+    let reject = |payload: &[u8]| {
+        let (state, _) = framed_snapshot(2, image::VERSION_V5, payload);
+        let err = reject_before_host_prepare(state.as_slice());
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        err.to_string()
+    };
+
+    let base_vmx = nested_machine(
+        2,
+        2,
+        NESTED_STATE_FORMAT_VMX,
+        NESTED_STATE_HEADER_BYTES,
+        false,
+    );
+    let base = (&base_vmx.vcpus, &base_vmx.platform, &base_vmx.devices);
+    let vmx_state = make_nested_state(NESTED_STATE_FORMAT_VMX, NESTED_STATE_HEADER_BYTES, false);
+    let svm_state = make_nested_state(NESTED_STATE_FORMAT_SVM, NESTED_STATE_HEADER_BYTES, false);
+
+    // Missing nested_states tail after granted.
+    let missing_nested = postcard::to_allocvec(&(base, &base_vmx.hotplug, 2u8)).unwrap();
+    reject(&missing_nested);
+
+    // Wrong nested_states count (1 != 2) and excessive length prefix (usize::MAX).
+    let short_nested =
+        postcard::to_allocvec(&(base, &base_vmx.hotplug, 2u8, vec![&vmx_state])).unwrap();
+    assert!(reject(&short_nested).contains("nested state count"));
+
+    let mut huge_len = postcard::to_allocvec(&(base, &base_vmx.hotplug, 2u8)).unwrap();
+    huge_len.extend_from_slice(&postcard::to_allocvec(&usize::MAX).unwrap());
+    assert!(reject(&huge_len).contains("nested state count"));
+
+    // Trailing bytes after nested_states.
+    let mut trailing = base_vmx.encode().unwrap();
+    trailing.push(0);
+    assert!(reject(&trailing).contains("trailing bytes"));
+
+    // Invalid grant (0 and > count).
+    for bad_grant in [0u8, 3u8] {
+        let bad = postcard::to_allocvec(&(
+            base,
+            &base_vmx.hotplug,
+            bad_grant,
+            vec![&vmx_state, &vmx_state],
+        ))
+        .unwrap();
+        assert!(reject(&bad).contains("vCPU grant"));
+    }
+
+    // Non-nested CPUID carrying nested_state.
+    let mut non_nested = machine(2);
+    for cpu in &mut non_nested.vcpus {
+        cpu.state.nested_state = Some(vmx_state.clone());
+    }
+    assert!(reject(&non_nested.encode().unwrap()).contains("without VMX/SVM CPUID"));
+
+    // CPUID advertising both VMX and SVM.
+    let mut both = base_vmx.clone_without_panic();
+    both.vcpus[0].state.cpuid.push(kvm_cpuid_entry2 {
+        function: 0x8000_0001,
+        ecx: 1 << 2,
+        ..Default::default()
+    });
+    assert!(reject(&both.encode().unwrap()).contains("both VMX and SVM"));
+
+    // Format mismatch: VMX CPUID with SVM nested_state, and SVM CPUID with VMX nested_state.
+    let mut vmx_with_svm = nested_machine(
+        2,
+        2,
+        NESTED_STATE_FORMAT_VMX,
+        NESTED_STATE_HEADER_BYTES,
+        false,
+    );
+    for cpu in &mut vmx_with_svm.vcpus {
+        cpu.state.nested_state = Some(svm_state.clone());
+    }
+    assert!(reject(&vmx_with_svm.encode().unwrap()).contains("does not match VMX CPUID"));
+
+    let mut svm_with_vmx = nested_machine(
+        2,
+        2,
+        NESTED_STATE_FORMAT_SVM,
+        NESTED_STATE_HEADER_BYTES,
+        false,
+    );
+    for cpu in &mut svm_with_vmx.vcpus {
+        cpu.state.nested_state = Some(vmx_state.clone());
+    }
+    assert!(reject(&svm_with_vmx.encode().unwrap()).contains("does not match SVM CPUID"));
+
+    // Cross-vCPU nesting mismatch (vCPU 0 VMX, vCPU 1 SVM).
+    let mut mismatch = nested_machine(
+        2,
+        2,
+        NESTED_STATE_FORMAT_VMX,
+        NESTED_STATE_HEADER_BYTES,
+        false,
+    );
+    mismatch.vcpus[1].state.cpuid = nested_cpuid(0x8000_0001, 1 << 2);
+    mismatch.vcpus[1].state.nested_state = Some(svm_state);
+    assert!(reject(&mismatch.encode().unwrap()).contains("modes do not match"));
+}
+
+trait CloneMachine {
+    fn clone_without_panic(&self) -> MachineState;
+}
+
+impl CloneMachine for MachineState {
+    fn clone_without_panic(&self) -> MachineState {
+        let bytes = self.encode().unwrap();
+        MachineState::decode(&bytes, self.vcpus.len() as u32, self.version()).unwrap()
+    }
 }
