@@ -10,7 +10,10 @@ use redis::AsyncCommands;
 use sha2::{Digest, Sha256};
 use std::{
     io,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize},
+    },
     time::Instant,
 };
 use tokio::{
@@ -99,14 +102,23 @@ async fn primary(rig: &Rig) -> Test<Database> {
     Ok(db)
 }
 
-async fn queries(db: &Database) -> Test<i64> {
-    Ok(sqlx::query_scalar(
-        "SELECT coalesce(sum(generic_plans + custom_plans), 0)::bigint
-         FROM pg_prepared_statements WHERE (statement LIKE '%FROM api_key%'
-          OR statement LIKE '%WITH principal%') AND statement NOT LIKE '%pg_prepared_statements%'",
+// A Box GET always queries the primary. Distinguish a key lookup from
+// a Box-only read made with the identity supplied by the cache.
+async fn lookup_counts(db: &Database) -> Test<(i64, i64)> {
+    Ok(sqlx::query_as(
+        "SELECT coalesce(sum(calls) FILTER (WHERE statement LIKE '%FROM api_key%'), 0)::bigint,
+                coalesce(sum(calls) FILTER (WHERE statement LIKE '%WITH principal%'), 0)::bigint
+         FROM (SELECT statement, generic_plans + custom_plans AS calls
+               FROM pg_prepared_statements WHERE statement NOT LIKE '%pg_prepared_statements%'
+                 AND statement NOT LIKE 'DELETE %') plans",
     )
     .fetch_one(db.pool())
     .await?)
+}
+
+async fn queries(db: &Database) -> Test<i64> {
+    let (with_key, box_only) = lookup_counts(db).await?;
+    Ok(with_key + box_only)
 }
 
 async fn peer(
@@ -190,13 +202,110 @@ async fn native_exec_on_two_apis_counts_queries_and_executions() -> Test {
     rig.shutdown().await
 }
 
-// Withhold the credential GET from Envoy until the other three commands
-// have arrived. Four dependent round trips cannot pass this check, even
-// if TCP fragments one pipeline or the scheduler uses the same client.
+const HIT: [&str; 4] = ["GET:key", "HMGET:box", "HMGET:reg", "HMGET:ledger"];
+const FULL_LEASE: [&str; 3] = ["HGETALL:reg", "HGETALL:heartbeat", "HGETALL:ledger"];
+
+struct Wire {
+    rig: Rig,
+    id: String,
+    db: Database,
+    api: Boxes,
+    http: HttpServer,
+    cache: Arc<Valkey>,
+    hold: Arc<AtomicUsize>,
+    log: Arc<Mutex<Vec<String>>>,
+    task: tokio::task::JoinHandle<Test>,
+}
+
+impl Wire {
+    async fn start() -> Test<Self> {
+        // Keep the heartbeat fixed during the measurement.
+        let rig = ledger::controlled().await?;
+        let create = response(rig.post("").json(&json!({"image":"alpine"})), 201).await?;
+        let id = create["box_id"].as_str().unwrap().to_owned();
+        // Any API can confirm Create after the 201. Finish that lookup and
+        // the capacity report before starting the measured API.
+        rig.wait_until(|| {
+            let progress = rig.runner.progress();
+            progress.pending_results == 0 && progress.acked_seq == 1
+        })
+        .await?;
+        let db = primary(&rig).await?;
+        let env = &rig.cfg.environment;
+        let runner = &rig.inventory.runner.runner_id;
+        // Keep the new API's scheduler from probing these same records when
+        // a test deletes one. Exec resolves the assigned Runner by ID.
+        let directory = Key::Directory(&rig.cfg.region).name(env)?;
+        let removed: u64 = rig.redis.clone().srem(directory, runner).await?;
+        assert_eq!(removed, 1);
+        let keys = [
+            credential(&rig, KEY),
+            route(&rig, &id),
+            Key::Registration(runner).name(env)?,
+            Key::Ledger(runner).name(env)?,
+            Key::Snapshot(runner).name(env)?,
+            credential(&rig, "native-peer"),
+        ];
+        let listener = TcpListener::bind(support::LOCAL).await?;
+        let url = format!("redis://{}", listener.local_addr()?);
+        let hold = Arc::new(AtomicUsize::default());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let task = tokio::spawn(check_wire(listener, keys, hold.clone(), log.clone()));
+        let cache = Arc::new(Valkey::connect(&url, &Default::default()).await?);
+        let (api, http) = peer(&rig, &db, cache.clone(), "local").await?;
+        Ok(Self {
+            rig,
+            id,
+            db,
+            api,
+            http,
+            cache,
+            hold,
+            log,
+            task,
+        })
+    }
+
+    fn command(&self, key: &str) -> reqwest::RequestBuilder {
+        command(&self.rig, &self.http, &self.id, key)
+    }
+
+    async fn batch(&self, key: &str, reads: usize) -> Test<Vec<String>> {
+        self.hold.store(reads, Ordering::SeqCst);
+        response(self.command(key), 200).await?;
+        Ok(self.take())
+    }
+
+    async fn warm(&self) -> Test {
+        for _ in 0..2 {
+            response(self.command(KEY), 200).await?;
+        }
+        self.take();
+        assert_eq!(self.batch(KEY, HIT.len()).await?, HIT);
+        Ok(())
+    }
+
+    fn take(&self) -> Vec<String> {
+        assert_eq!(self.hold.load(Ordering::SeqCst), 0);
+        std::mem::take(&mut *self.log.lock().unwrap())
+    }
+
+    async fn shutdown(self) -> Test {
+        self.http.shutdown().await?;
+        self.api.shutdown().await;
+        self.cache.close().await?;
+        self.task.abort();
+        self.db.close().await?;
+        self.rig.shutdown().await
+    }
+}
+
+// Withhold the credential GET from Envoy until the expected batch arrives.
+// Dependent reads cannot pass this check even if TCP fragments a pipeline.
 async fn check_wire(
     listener: TcpListener,
-    keys: [String; 5],
-    hold: Arc<AtomicBool>,
+    keys: [String; 6],
+    hold: Arc<AtomicUsize>,
     log: Arc<Mutex<Vec<String>>>,
 ) -> Test {
     let url = url::Url::parse(&std::env::var("CP_VALKEY_URL")?)?;
@@ -209,7 +318,7 @@ async fn check_wire(
     let (mut replies, mut commands) = envoy.split();
     let mut decoder = Default::default();
     let mut packet = Vec::new();
-    let mut remaining = 0;
+    let mut expected = 0..0;
     let forward = async {
         loop {
             let frame = match redis::parse_redis_value_async(&mut decoder, &mut requests).await {
@@ -223,25 +332,17 @@ async fn check_wire(
             let key = keys
                 .iter()
                 .position(|k| Some(k.as_bytes()) == args.get(arg).map(Vec::as_slice));
-            if let Some(index) = key
-                && matches!(op, "GET" | "HMGET" | "HGETALL" | "EVAL" | "SET" | "HSET")
-            {
-                let label = ["key", "box", "reg", "ledger", "heartbeat"][index];
+            if let Some(index) = key {
+                let label = ["key", "box", "reg", "ledger", "heartbeat", "peer"][index];
                 log.lock().unwrap().push(format!("{op}:{label}"));
-                if index == 0 && op == "GET" && hold.swap(false, Ordering::SeqCst) {
-                    remaining = 4;
-                }
             }
-            if remaining > 0 {
-                let index = 4 - remaining;
-                assert_eq!(
-                    (op, key),
-                    (if index == 0 { "GET" } else { "HMGET" }, Some(index))
-                );
-                remaining -= 1;
+            if let Some(index) = expected.next() {
+                assert_eq!((op, key), ("HMGET", Some(index)));
+            } else if op == "GET" && matches!(key, Some(0 | 5)) {
+                expected = 1..hold.swap(0, Ordering::SeqCst);
             }
             packet.extend(redis::cmd(op).arg(&args[1..]).get_packed_command());
-            if remaining == 0 {
+            if expected.is_empty() {
                 commands.write_all(&packet).await?;
                 packet.clear();
             }
@@ -256,52 +357,30 @@ async fn check_wire(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn one_read_pipeline_and_lease_fallback_on_the_wire() -> Test {
-    // Keep the heartbeat fixed while counting, so periodic scheduler
-    // refreshes cannot look like request-time lease renewal.
-    let rig = ledger::controlled().await?;
-    let create = response(rig.post("").json(&json!({"image":"alpine"})), 201).await?;
-    let id = create["box_id"].as_str().unwrap().to_owned();
-    let db = primary(&rig).await?;
-    let env = &rig.cfg.environment;
-    let runner = &rig.inventory.runner.runner_id;
-    let reg = Key::Registration(runner).name(env)?;
-    let keys = [
-        credential(&rig, KEY),
-        route(&rig, &id),
-        reg.clone(),
-        Key::Ledger(runner).name(env)?,
-        Key::Snapshot(runner).name(env)?,
-    ];
-    let listener = TcpListener::bind(support::LOCAL).await?;
-    let url = format!("redis://{}", listener.local_addr()?);
-    let hold = Arc::new(AtomicBool::default());
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let task = tokio::spawn(check_wire(listener, keys, hold.clone(), log.clone()));
-    let cache = Arc::new(Valkey::connect(&url, &Default::default()).await?);
-    let (api, http) = peer(&rig, &db, cache.clone(), "local").await?;
-    rig.wait_until(|| api.config_version().is_some()).await?;
-    let call = || command(&rig, &http, &id, KEY);
-    let take = || std::mem::take(&mut *log.lock().unwrap());
+    let wire = Wire::start().await?;
+    let rig = &wire.rig;
+    let db = &wire.db;
+    let reg = Key::Registration(&rig.inventory.runner.runner_id).name(&rig.cfg.environment)?;
+    let call = || wire.command(KEY);
     let mut redis = rig.redis.clone();
-    redis.del::<_, ()>(&route(&rig, &id)).await?;
+    redis.del::<_, ()>(route(rig, &wire.id)).await?;
     response(call(), 200).await?;
-    eprintln!("cold: {:?}", take());
-    assert_eq!(queries(&db).await?, 1);
+    assert_eq!(
+        wire.take(),
+        [&["GET:key", "EVAL:key"][..], &FULL_LEASE].concat()
+    );
+    assert_eq!(queries(db).await?, 1);
     // No organisation was known when the first query started, so it
     // could not have observed the version of this route.
     response(call(), 200).await?;
-    eprintln!("route miss: {:?}", take());
-    assert_eq!(queries(&db).await?, 2);
-    let expected = ["GET:key", "HMGET:box", "HMGET:reg", "HMGET:ledger"];
+    assert_eq!(wire.take(), [HIT.as_slice(), &["EVAL:box"]].concat());
+    assert_eq!(queries(db).await?, 2);
     for n in 1..=500 {
-        hold.store(true, Ordering::SeqCst);
-        response(call(), 200).await?;
-        assert!(!hold.load(Ordering::SeqCst));
-        assert_eq!(take(), expected, "hit {n}");
+        assert_eq!(wire.batch(KEY, HIT.len()).await?, HIT, "hit {n}");
         assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 2 + n);
     }
-    eprintln!("500 hits: {expected:?} in one batch each; full lease reads=0");
-    assert_eq!(queries(&db).await?, 2);
+    eprintln!("500 hits: {HIT:?} in one batch each; full lease reads=0");
+    assert_eq!(queries(db).await?, 2);
     // Bring the route inside the five-second acceptance window. Without
     // a new heartbeat even the original host lookup cannot extend it.
     let until = std::time::SystemTime::now()
@@ -312,10 +391,10 @@ async fn one_read_pipeline_and_lease_fallback_on_the_wire() -> Test {
         .await?;
     let failed = response(call(), 503).await?;
     assert_eq!(failed["code"], "upstream_unavailable");
-    let fallback = take();
+    let fallback = wire.take();
     eprintln!("short lease: {fallback:?}");
-    assert!(fallback.iter().any(|s| s == "HGETALL:heartbeat"));
-    assert_eq!(queries(&db).await?, 2);
+    assert_eq!(fallback, [HIT.as_slice(), &FULL_LEASE].concat());
+    assert_eq!(queries(db).await?, 2);
     assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 502);
     // The same unexpired heartbeat is new to a registration whose
     // last_heartbeat lags the published sequence.
@@ -324,24 +403,159 @@ async fn one_read_pipeline_and_lease_fallback_on_the_wire() -> Test {
         .hset::<_, _, _, ()>(&reg, "last_heartbeat", seq - 1)
         .await?;
     response(call(), 200).await?;
-    let renewed = take();
+    let renewed = wire.take();
     eprintln!("renewal: {renewed:?}");
-    assert!(renewed.iter().any(|s| s == "HGETALL:heartbeat"));
-    assert!(renewed.iter().any(|s| s == "EVAL:reg"));
+    assert_eq!(
+        renewed,
+        [HIT.as_slice(), &FULL_LEASE, &["EVAL:reg"]].concat()
+    );
     assert_eq!(redis.hget::<_, _, u64>(&reg, "last_heartbeat").await?, seq);
-    assert_eq!(queries(&db).await?, 2);
+    assert_eq!(queries(db).await?, 2);
     assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 503);
     // The primary can authorise the caller, but local hints cannot
     // replace the live Runner registration and ledger.
-    cache.close().await?;
+    wire.cache.close().await?;
     assert_eq!(response(call(), 503).await?["code"], "upstream_unavailable");
-    assert_eq!(queries(&db).await?, 3);
+    assert_eq!(queries(db).await?, 3);
     assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 503);
-    http.shutdown().await?;
-    api.shutdown().await;
-    task.abort();
-    db.close().await?;
-    rig.shutdown().await
+    wire.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn exec_refills_only_missing_records_then_hits_without_a_primary_read() -> Test {
+    let wire = Wire::start().await?;
+    wire.warm().await?;
+    let rig = &wire.rig;
+    let key = credential(rig, KEY);
+    let route = route(rig, &wire.id);
+    let mut redis = rig.redis.clone();
+    for (evict, fills) in [
+        (vec![&key], vec!["EVAL:key"]),
+        (vec![&route], vec!["EVAL:box"]),
+        (vec![&key, &route], vec!["EVAL:box", "EVAL:key"]),
+    ] {
+        for name in evict {
+            assert_eq!(redis.del::<_, u64>(name).await?, 1);
+        }
+        let (with_key, box_only) = lookup_counts(&wire.db).await?;
+        let ran = rig.runtime.executions.load(Ordering::SeqCst);
+        let mut trace = wire.batch(KEY, HIT.len()).await?;
+        assert_eq!(&trace[..HIT.len()], HIT);
+        // Credential and route writes may complete in either order.
+        trace[HIT.len()..].sort();
+        assert_eq!(&trace[HIT.len()..], fills);
+        assert_eq!(lookup_counts(&wire.db).await?, (with_key + 1, box_only));
+        assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), ran + 1);
+
+        assert_eq!(wire.batch(KEY, HIT.len()).await?, HIT);
+        assert_eq!(lookup_counts(&wire.db).await?, (with_key + 1, box_only));
+        assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), ran + 2);
+    }
+    wire.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn shared_hits_learn_organisation_and_runner_hints_independently() -> Test {
+    let wire = Wire::start().await?;
+    let rig = &wire.rig;
+    let (other, remote) = peer(rig, &wire.db, rig.cache.clone(), "local").await?;
+    let get = |http: &HttpServer, key| {
+        rig.client
+            .get(format!("http://{}/v1/boxes/{}", http.addr(), wire.id))
+            .bearer_auth(key)
+    };
+    for key in [KEY, "native-peer"] {
+        response(get(&remote, key), 200).await?;
+    }
+    assert_eq!(lookup_counts(&wire.db).await?, (2, 0));
+    response(command(rig, &remote, &wire.id, KEY), 200).await?;
+    let (with_key, box_only) = lookup_counts(&wire.db).await?;
+
+    // A GET with a shared credential loads the Box and remembers just
+    // the organisation. The next exec can batch the first two reads.
+    response(get(&wire.http, KEY), 200).await?;
+    assert_eq!(wire.take(), ["GET:key"]);
+    assert_eq!(lookup_counts(&wire.db).await?, (with_key, box_only + 1));
+    assert_eq!(wire.batch(KEY, 2).await?, [&HIT[..2], &FULL_LEASE].concat());
+    assert_eq!(wire.batch(KEY, HIT.len()).await?, HIT);
+
+    // The Runner hint exists, but the second credential's organisation
+    // is unknown to this API until the shared credential returns.
+    response(wire.command("native-peer"), 200).await?;
+    assert_eq!(
+        wire.take(),
+        [&["GET:peer", "HMGET:box"][..], &FULL_LEASE].concat()
+    );
+    assert_eq!(
+        wire.batch("native-peer", HIT.len()).await?,
+        [&["GET:peer"][..], &HIT[1..]].concat()
+    );
+    assert_eq!(lookup_counts(&wire.db).await?, (with_key, box_only + 1));
+    assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), 5);
+    remote.shutdown().await?;
+    other.shutdown().await;
+    wire.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Envoy"]
+async fn missing_runner_records_require_a_full_lookup_before_dispatch() -> Test {
+    let wire = Wire::start().await?;
+    wire.warm().await?;
+    let rig = &wire.rig;
+    let runner = &rig.inventory.runner.runner_id;
+    let mut redis = rig.redis.clone();
+    let before = queries(&wire.db).await?;
+    let fallback = [HIT.as_slice(), &FULL_LEASE].concat();
+    for key in [
+        Key::Registration(runner),
+        Key::Ledger(runner),
+        Key::Snapshot(runner),
+    ] {
+        let name = key.name(&rig.cfg.environment)?;
+        let saved = rig.fields(key).await?;
+        assert_eq!(redis.del::<_, u64>(&name).await?, 1);
+        if key == Key::Snapshot(runner) {
+            // A valid lease needs no heartbeat. Reset the registration to
+            // require renewal from the missing sample on the next request.
+            let ran = rig.runtime.executions.load(Ordering::SeqCst);
+            assert_eq!(wire.batch(KEY, HIT.len()).await?, HIT);
+            assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), ran + 1);
+            let reg = Key::Registration(runner).name(&rig.cfg.environment)?;
+            let seq = saved["heartbeat_seq"].parse::<u64>()?;
+            redis
+                .hset_multiple::<_, _, _, ()>(
+                    &reg,
+                    &[("route_until_ms", 0), ("last_heartbeat", seq - 1)],
+                )
+                .await?;
+        }
+        let ran = rig.runtime.executions.load(Ordering::SeqCst);
+        assert_eq!(
+            response(wire.command(KEY), 503).await?["code"],
+            "upstream_unavailable"
+        );
+        assert_eq!(wire.take(), fallback, "{key:?}");
+        assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), ran);
+
+        redis::cmd("HSET")
+            .arg(&name)
+            .arg(&saved)
+            .query_async::<()>(&mut redis)
+            .await?;
+        let restored = wire.batch(KEY, HIT.len()).await?;
+        assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), ran + 1);
+        // Either API can renew the lease once the heartbeat is back.
+        if key != Key::Snapshot(runner) {
+            assert_eq!(restored, HIT);
+        }
+        assert_eq!(wire.batch(KEY, HIT.len()).await?, HIT);
+        assert_eq!(rig.runtime.executions.load(Ordering::SeqCst), ran + 2);
+        assert_eq!(queries(&wire.db).await?, before);
+    }
+    wire.shutdown().await
 }
 
 struct Held {
