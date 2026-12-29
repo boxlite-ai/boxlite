@@ -246,7 +246,9 @@ describeIfDatabase('JobService.updateRunnerJobStatus (integration, real Postgres
     })
     await expect(controller.getJob(runner, job.id, capable)).resolves.toMatchObject({ id: job.id })
     for (const missing of ['checkpoint-migration-v2', 'extended-outbound']) {
-      await expect(controller.listJobs(runner, { ...query, capabilities: missing })).resolves.toMatchObject({ total: 0 })
+      await expect(controller.listJobs(runner, { ...query, capabilities: missing })).resolves.toMatchObject({
+        total: 0,
+      })
       await expect(controller.getJob(runner, job.id, missing)).rejects.toThrow(/not found/)
     }
   })
