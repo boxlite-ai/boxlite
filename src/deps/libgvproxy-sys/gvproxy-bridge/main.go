@@ -179,6 +179,7 @@ type DNSZone struct {
 // GvproxyConfig is the bridge startup wire object. Network settings mirror
 // Rust's GvproxyConfig.
 type GvproxyConfig struct {
+	shared           *sharedLink
 	SocketPath       string      `json:"socket_path"`
 	Subnet           string      `json:"subnet"`
 	GatewayIP        string      `json:"gateway_ip"`
@@ -210,6 +211,27 @@ type GvproxyConfig struct {
 	// RateLimit, when set, shapes the guest link in both directions. Absent or
 	// zero-sized in a direction means that direction is unlimited. See shaper.go.
 	RateLimit *RateLimitConfig `json:"rate_limit,omitempty"`
+}
+
+// Only the manager supplies lifecycle callbacks. They must not block
+// the guest reader or wait for the network worker.
+type sharedLink struct {
+	handle   string
+	activate func() bool
+	release  func()
+}
+
+func (link *sharedLink) protect(next http.Handler) http.Handler {
+	if link == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-BoxLite-Handle") != link.handle {
+			http.Error(w, "stale network handle", http.StatusConflict)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // GvproxyInstance tracks a running gvisor-tap-vsock instance
@@ -427,6 +449,9 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 		if prepareGuestSocket != nil {
 			raw = prepareGuestSocket(raw)
 		}
+		if config.shared != nil {
+			return wrapSharedConn(raw, prefix, config.RateLimit, config.shared.release)
+		}
 		return wrapGuestConn(raw, prefix, config.RateLimit, managed != nil)
 	}
 
@@ -570,7 +595,7 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 					mux.Handle(outboundRecoveryGatePath, policy)
 				}
 				controlServer = &http.Server{
-					Handler:           work.handler(mux),
+					Handler:           work.handler(config.shared.protect(mux)),
 					ReadHeaderTimeout: 5 * time.Second,
 					BaseContext:       func(net.Listener) context.Context { return ctx },
 				}
@@ -632,6 +657,13 @@ func startGvproxyOnTransport(config GvproxyConfig, managed *managedNetworkStartu
 
 				// Close listener after first connection (one VM per gvproxy instance)
 				listener.Close()
+				if link := config.shared; link != nil {
+					if !link.activate() {
+						acceptedConn.Close()
+						return
+					}
+					defer link.release()
+				}
 
 				// Handle the Qemu protocol
 				if err := serveGuestLink(ctx, wrapLink(acceptedConn, 4), vn.AcceptQemu); err != nil {
@@ -758,8 +790,4 @@ func gvproxy_get_version() *C.char {
 	}
 
 	return C.CString("unknown")
-}
-
-func main() {
-	// CGO library, no main needed
 }

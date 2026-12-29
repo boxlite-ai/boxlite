@@ -79,6 +79,63 @@ class PackageRuntimeTest(unittest.TestCase):
             self.assertNotIn("boxlite-runtime/guest-initramfs.cpio", archive.getnames())
             self.assertNotIn("boxlite-runtime/guest-vmlinux", archive.getnames())
 
+    @unittest.skipUnless(os.uname().sysname == "Linux", "Linux host binaries")
+    def test_linux_runtime_keeps_separate_shims_and_manager(self):
+        for name in ("build-runtime.sh", "build-shim.sh", "build-gvproxy.sh"):
+            shutil.copyfile(ROOT / "scripts/build" / name, self.scripts / name)
+        for name in ("common.sh", "colors.sh", "util.sh"):
+            shutil.copyfile(ROOT / "scripts" / name, self.scripts.parent / name)
+
+        # Stand in for the compilers and guest build. Run the real host build,
+        # runtime assembly, stable link publication and archive scripts.
+        cargo = self.workspace / "cargo"
+        cargo.rename(self.workspace / "cargo-runtime")
+        cargo.write_text(
+            '#!/bin/bash\nset -eu\n'
+            'if [[ " $* " != *" -p boxlite-shim "* ]]; then exec cargo-runtime "$@"; fi\n'
+            'dir="target/$(uname -m)-unknown-linux-gnu/release"\nmkdir -p "$dir"\n'
+            'if [[ " $* " == *" --no-default-features "* ]]; then mode=shared; else mode=embedded; fi\n'
+            'printf %s "$mode" > "$dir/$mode"\nchmod +x "$dir/$mode"\n'
+            'ln -f "$dir/$mode" "$dir/boxlite-shim"\n'
+        )
+        cargo.chmod(0o755)
+        bridge = self.workspace / "src/deps/libgvproxy-sys/gvproxy-bridge"
+        bridge.mkdir(parents=True)
+        (bridge / "go-with-gvproxy-patch.sh").write_text(
+            'set -eu\n[[ $1 == build ]]\nwhile [[ $1 != -o ]]; do shift; done\n'
+            'printf manager > "$2"\nchmod +x "$2"\n'
+        )
+        for name in ("build-guest.sh", "build-guest-deps.sh"):
+            (self.scripts / name).write_text(
+                'set -eu\ncd "$PROJECT_ROOT"\nmkdir -p "target/$GUEST_TARGET/release"\n'
+                'for name in boxlite-guest mke2fs resize2fs; do\n'
+                '  cp "$PROJECT_ROOT/cargo" "target/$GUEST_TARGET/release/$name"\n'
+                'done\n'
+            )
+        kernel = self.workspace / "kernel"
+        kernel.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\x3e" + bytes(45))
+        self.env.update(VMM_KERNEL=str(kernel), SKIP_SHIM_BUILD="0", SKIP_GUEST_BUILD="0")
+        build = ["bash", str(self.scripts / "build-runtime.sh")]
+        # Cargo hard-links unchanged outputs. Publish twice to cover incremental builds.
+        for _ in range(2):
+            result = subprocess.run(build, env=self.env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = self.package()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        profile = self.workspace / "target/release"
+        with tarfile.open(self.archive) as archive:
+            for binary, expected in (("boxlite-shim", b"embedded"),
+                                     ("boxlite-shim-shared", b"shared"),
+                                     ("boxlite-gvproxy", b"manager")):
+                self.assertEqual((profile / "runtime" / binary).read_bytes(), expected)
+                self.assertEqual(archive.extractfile(f"boxlite-runtime/{binary}").read(), expected)
+
+        self.env["SKIP_SHIM_BUILD"] = "1"
+        (profile / "boxlite-shim-shared").unlink()
+        result = subprocess.run(build, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("boxlite-shim-shared", result.stdout)
+
     def test_local_archive_uses_cargo_without_tomllib(self):
         (self.workspace / "Cargo.toml").write_text("[workspace.package]\nversion = '0.16.3'\n")
         (self.workspace / "tomllib.py").write_text('raise ModuleNotFoundError("no tomllib on this interpreter")\n')

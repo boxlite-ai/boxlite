@@ -8,10 +8,8 @@
 //!
 //! ## Network Backend
 //!
-//! The shim stands up the network backend (gvproxy) from the network provisioning
-//! spec (`network_backend_spec`) if present.
-//! This ensures networking survives detach operations - the gvproxy lives in the
-//! shim subprocess, not the main boxlite process.
+//! The standard shim hosts gvproxy for the VM lifetime. The Linux shared
+//! shim connects the VM to a per-Box data socket provisioned by Runtime.
 
 mod builtin_assets;
 mod crash_capture;
@@ -37,8 +35,6 @@ use boxlite_shared::errors::{BoxliteError, BoxliteResult};
 use crash_capture::CrashCapture;
 #[allow(unused_imports)]
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
-
-use boxlite::net::gvproxy::GvproxyInstance;
 
 // No CLI args — all config (including engine type) is read from stdin pipe.
 // This avoids /proc/<pid>/cmdline exposure of secrets and CA keys.
@@ -155,12 +151,10 @@ fn run_shim(mut config: InstanceSpec, timing: impl Fn(&str)) -> BoxliteResult<()
     // Network backend (gvproxy) + Seccomp
     // =========================================================================
 
-    // Stand up the network backend (gvproxy) from the provisioning spec if present.
-    // gvproxy provides virtio-net (eth0) to the guest - required even without port mappings.
-    // The gvproxy instance is leaked intentionally - it must live for the entire
-    // duration of the VM. When the shim process exits, OS cleans up all resources.
+    config.validate_shim_network(cfg!(not(feature = "embedded-gvproxy")))?;
+    #[cfg(feature = "embedded-gvproxy")]
     if let Some(ref spec) = config.network_backend_spec {
-        let (gvproxy, endpoint) = GvproxyInstance::from_config(spec)?;
+        let (gvproxy, endpoint) = boxlite::net::gvproxy::GvproxyInstance::from_config(spec)?;
         config.network_backend_endpoint = Some(endpoint);
         timing("gvproxy created");
 
@@ -168,7 +162,7 @@ fn run_shim(mut config: InstanceSpec, timing: impl Fn(&str)) -> BoxliteResult<()
         Box::leak(Box::new(gvproxy));
     }
 
-    // Apply VMM seccomp filter with TSYNC (covers all threads including gvproxy)
+    // Shared networking needs only the VMM's existing Unix socket access.
     #[cfg(target_os = "linux")]
     {
         use boxlite::jailer::seccomp;

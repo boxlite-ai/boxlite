@@ -52,7 +52,7 @@ static BWRAP_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
 /// 2. Bundled bwrap (from bubblewrap-sys) - fallback for SDK distribution
 ///
 /// Returns `None` if neither is available.
-fn get_bwrap_path() -> Option<&'static PathBuf> {
+pub(crate) fn get_bwrap_path() -> Option<&'static PathBuf> {
     BWRAP_PATH
         .get_or_init(|| {
             // 1. Try system bwrap first (allows user override)

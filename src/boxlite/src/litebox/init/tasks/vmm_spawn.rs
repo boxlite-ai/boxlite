@@ -193,6 +193,17 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
             None
         };
 
+        #[cfg(target_os = "linux")]
+        let (instance_spec, reservation) = if inputs.runtime.shared_gvproxy
+            && let Some(backend) = network_backend.as_deref()
+        {
+            let mut spec = instance_spec;
+            let guard = crate::net::gvproxy::shared::provision(&mut spec, backend).await?;
+            (spec, Some(guard))
+        } else {
+            (instance_spec, None)
+        };
+
         if let Some(network) = &instance_spec.network_backend_spec {
             crate::net::gvproxy::prepare_embedded(&network.socket_path).await?;
         }
@@ -230,6 +241,10 @@ impl PipelineTask<InitCtx> for VmmSpawnTask {
         };
         let pid = vm.pid();
         ctx.guard.set_vm(vm);
+        #[cfg(target_os = "linux")]
+        if let Some(reservation) = reservation {
+            reservation.wait_for_guest().await?;
+        }
         ctx.ready_listener = ready_listener;
         if let Some(disks) = disks {
             ctx.guard.checkpoint_disks = disks.bind(&inputs.layout, pid).ok();
@@ -708,7 +723,7 @@ pub(in crate::litebox) fn build_network_backend(
     let config = NetworkBackendConfig {
         outbound_disabled: outbound_policy
             .is_some_and(|policy| policy.mode == crate::runtime::options::NetworkMode::Disabled),
-        socket_path: layout.net_backend_socket_path(),
+        socket_path: runtime.network_socket_path(layout),
         allow_net: outbound_policy.map_or(allow_net, |policy| policy.allow_net.clone()),
         secrets: options.secrets.clone(),
         ca_dir: layout.ca_dir(),

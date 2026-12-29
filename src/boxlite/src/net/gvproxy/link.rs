@@ -1,6 +1,6 @@
 //! Host-owned settings cross only the shim boundary, never the container environment.
 
-use super::GvproxyBackend;
+use super::services::ControlOwner;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use boxlite_shared::{BoxliteError, BoxliteResult, GuestIpv6};
 use hyper::Method;
@@ -115,6 +115,7 @@ struct Status {
 
 pub(crate) struct PendingLink {
     socket: PathBuf,
+    owner: ControlOwner,
     launch: Launch,
 }
 
@@ -123,6 +124,7 @@ impl PendingLink {
     pub(crate) fn for_test(socket: PathBuf) -> Self {
         Self {
             socket,
+            owner: ControlOwner::default(),
             launch: Launch {
                 challenge: "a".repeat(32),
                 plan: Plan {
@@ -146,15 +148,17 @@ impl PendingLink {
 
     pub(crate) async fn confirm(self) -> BoxliteResult<()> {
         let body = serde_json::to_string(&self.launch)?;
-        let (status, _) = GvproxyBackend::exchange(
-            &self.socket,
-            4096,
-            Method::POST,
-            PATH,
-            Some(body),
-            &mut false,
-        )
-        .await?;
+        let (status, _) = self
+            .owner
+            .exchange(
+                &self.socket,
+                4096,
+                Method::POST,
+                PATH,
+                Some(body),
+                &mut false,
+            )
+            .await?;
         if status != 204 {
             return Err(BoxliteError::Network(
                 "gvproxy rejected Guest IPv6 confirmation".into(),
@@ -212,15 +216,21 @@ async fn read_link(
     purpose: LinkUse,
 ) -> BoxliteResult<Option<PendingLink>> {
     let socket = super::control_socket_path(data_socket);
-    let (status, body) =
-        GvproxyBackend::exchange(&socket, 4096, Method::GET, PATH, None, &mut false).await?;
+    let owner = ControlOwner::default();
+    let (status, body) = owner
+        .exchange(&socket, 4096, Method::GET, PATH, None, &mut false)
+        .await?;
     if status != 200 {
         return Err(BoxliteError::Network(
             "missing managed or dual-stack link".into(),
         ));
     }
     let launch = validate_link(&body, box_id, expected, purpose)?;
-    Ok(launch.map(|launch| PendingLink { socket, launch }))
+    Ok(launch.map(|launch| PendingLink {
+        socket,
+        owner,
+        launch,
+    }))
 }
 
 fn validate_link(
@@ -273,6 +283,48 @@ fn validate_link(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shared_ipv6_confirmation_rejects_replacement_before_post() {
+        use crate::net::gvproxy::services::shared_test::{FIRST, NEXT, manager};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let (data, manager) = manager(&home, &[FIRST, FIRST, NEXT]);
+        let ctl = super::super::control_socket_path(&data);
+        let listener = tokio::net::UnixListener::bind(&ctl).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut headers).await.unwrap(), 0);
+            }
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains(&format!("x-boxlite-handle: {FIRST}"))
+            );
+            let launch = PendingLink::for_test(ctl).launch;
+            let body = json!({"launch":launch, "confirmed":false}).to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            let (mut replacement, _) = listener.accept().await.unwrap();
+            assert_eq!(replacement.read(&mut [0u8; 1]).await.unwrap(), 0);
+        });
+        let pending = read_link(&data, "box1", None, LinkUse::Launch)
+            .await
+            .unwrap()
+            .unwrap();
+        let err = pending.confirm().await.unwrap_err();
+        assert!(err.to_string().contains("network changed"), "{err}");
+        manager.await.unwrap();
+        server.await.unwrap();
+    }
 
     #[test]
     fn recovered_ipv4_shim_survives_host_ipv6_opt_in() {

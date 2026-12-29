@@ -1,7 +1,7 @@
 //! ShimController and ShimHandler - Universal process management for all Box engines.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -620,7 +620,10 @@ fn build_serializable_config(
         ready_transport: config.ready_transport.clone(),
         guest_rootfs: config.guest_rootfs.clone(),
         network_backend_spec: config.network_backend_spec.clone(),
-        network_backend_endpoint: None,
+        network_backend_endpoint: config
+            .network_backend_endpoint
+            .clone()
+            .filter(|_| config.network_backend_spec.is_none()),
         disable_network: config.disable_network,
         home_dir: config.home_dir.clone(),
         console_output: config.console_output.clone(),
@@ -632,6 +635,13 @@ fn build_serializable_config(
 
 fn collect_extra_ro_paths(config: &InstanceSpec) -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    // Only the validated per-Box data directory belongs in the shim sandbox.
+    if let Some(crate::net::NetworkBackendEndpoint::UnixSocket { path, .. }) =
+        &config.network_backend_endpoint
+        && let Some(data_dir) = path.parent()
+    {
+        paths.push(data_dir.to_owned());
+    }
     if let Some(ref files) = config.checkpoint_restore {
         for path in [&files.state_path, &files.memory_path] {
             if !paths.contains(path) {
@@ -709,6 +719,61 @@ impl VmmController for ShimController {
 }
 
 impl ShimController {
+    fn launch_binary(&self, config: &InstanceSpec) -> BoxliteResult<PathBuf> {
+        if config.network_backend_endpoint.is_none() {
+            return Ok(self.binary_path.clone());
+        }
+        config.validate_shim_network(true)?;
+        if self.box_id.as_str() != config.box_id {
+            return Err(BoxliteError::InvalidArgument("wrong network owner".into()));
+        }
+        self.check_network_mounts(config)?;
+
+        // Pin both executables to the same runtime, including custom runtime
+        // directories. Never fall back to the embedded shim for this launch.
+        let binary = self.binary_path.with_file_name("boxlite-shim-shared");
+        if !binary.is_file() {
+            return Err(BoxliteError::Engine(format!(
+                "Shared network shim not found: {}",
+                binary.display()
+            )));
+        }
+        Ok(binary)
+    }
+
+    fn check_network_mounts(&self, config: &InstanceSpec) -> BoxliteResult<()> {
+        use crate::runtime::options::MountType;
+
+        let private = config.home_dir.join("gvproxy");
+        let check = |path: &Path| {
+            if path.starts_with(&private) || private.starts_with(path) {
+                return Err(BoxliteError::InvalidArgument(
+                    "host mount overlaps the shared gvproxy directory".into(),
+                ));
+            }
+            Ok(())
+        };
+        for volume in &self.options.volumes {
+            if volume.has_cloud_compat_marker() {
+                // Cloud roots have already passed a bounded no-symlink probe.
+                check(Path::new(&volume.host_path))?;
+            } else if volume.managed_volume.is_none() {
+                check(&Path::new(&volume.host_path).canonicalize()?)?;
+            }
+        }
+        for mount in &self.options.mounts {
+            if mount.mount_type == MountType::Bind
+                && let Some(source) = &mount.source
+            {
+                check(&Path::new(source).canonicalize()?)?;
+            }
+        }
+        for access in &config.volume_access {
+            check(&access.path)?;
+        }
+        Ok(())
+    }
+
     async fn spawn(&self, config: &InstanceSpec) -> BoxliteResult<ShimHandler> {
         self.spawn_inner(config, None).await
     }
@@ -735,6 +800,7 @@ impl ShimController {
             ));
         }
 
+        let binary_path = self.launch_binary(config)?;
         tracing::debug!(
             "Preparing config: entrypoint.executable={}, entrypoint.args={:?}",
             config.guest_entrypoint.executable,
@@ -780,7 +846,7 @@ impl ShimController {
             transport = ?config.transport,
             "Starting Box subprocess"
         );
-        tracing::debug!(binary = %self.binary_path.display(), "Box runner binary");
+        tracing::debug!(binary = %binary_path.display(), "Box runner binary");
         emit_redacted_box_config_trace(self.engine_type, self.box_id.as_str(), &config_json);
 
         // Measure subprocess spawn time
@@ -791,9 +857,7 @@ impl ShimController {
         // caller thread so Linux `--die-with-parent` isn't tied to a transient
         // blocking-pool thread and cancelled starts cannot spawn orphaned shims.
         let staged_shim = if self.options.advanced.security.jailer_enabled {
-            match crate::jailer::shim_cache::stage_shim_async(&self.binary_path, &shim_cache_dir)
-                .await
-            {
+            match crate::jailer::shim_cache::stage_shim_async(&binary_path, &shim_cache_dir).await {
                 Ok(staged) => crate::jailer::StagedShim::Staged(staged),
                 Err(err @ BoxliteError::Engine(_)) => return Err(err),
                 Err(err) => {
@@ -805,7 +869,7 @@ impl ShimController {
             crate::jailer::StagedShim::Unstaged
         };
         let spawner = ShimSpawner::new(
-            &self.binary_path,
+            &binary_path,
             &self.layout,
             self.box_id.as_str(),
             &self.options,

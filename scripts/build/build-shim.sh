@@ -1,5 +1,5 @@
 #!/bin/bash
-# Universal script to build boxlite-shim binary on macOS or Linux
+# Build the standard shim and, on Linux, the shared-network shim and gvproxy.
 #
 # Usage:
 #   ./build-shim.sh [--profile PROFILE]
@@ -78,8 +78,17 @@ build_shim_binary() {
         local target="${arch}-unknown-linux-gnu"
         export RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static -C link-arg=-Wl,-z,stack-size=2097152 -C link-arg=-Wl,--allow-multiple-definition"
         echo "🎯 Static glibc binary (crt-static + relocation-model=static)"
+        # Separate invocations prevent Cargo feature unification from linking
+        # the Go archive into the shared shim. Leave the default build last so
+        # the target-triple fallback in boxlite/build.rs finds the standard shim.
+        local built="$PROJECT_ROOT/target/$target/$PROFILE/boxlite-shim"
+        mkdir -p "$PROJECT_ROOT/target/$PROFILE"
+        cargo build $build_flag -p boxlite-shim --target "$target" --no-default-features
+        install -m 0755 "$built" "$SHIM_BINARY_PATH-shared"
         cargo build $build_flag -p boxlite-shim --target "$target"
-        cp "$PROJECT_ROOT/target/$target/$PROFILE/boxlite-shim" "$SHIM_BINARY_PATH"
+        install -m 0755 "$built" "$SHIM_BINARY_PATH"
+
+        bash "$SCRIPT_BUILD_DIR/build-gvproxy.sh" "$PROFILE"
     else
         cargo build $build_flag -p boxlite-shim
     fi

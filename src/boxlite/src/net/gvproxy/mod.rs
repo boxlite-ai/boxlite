@@ -38,6 +38,8 @@ mod logging;
 mod services;
 mod sockets;
 pub(crate) use sockets::prepare_embedded;
+#[cfg(target_os = "linux")]
+pub(crate) mod shared;
 mod stats;
 
 // Re-export public API
@@ -57,13 +59,30 @@ use std::path::{Path, PathBuf};
 /// budget is unaffected. See [`crate::net::socket_path`].
 const CONTROL_SOCK: &str = "gvproxy-ctl.sock";
 
-/// gvproxy's control socket path, derived as a sibling of the data socket.
-///
-/// Deriving it here keeps this gvproxy-only detail out of the neutral
-/// socket/layout/backend-config types: both the shim (which binds it) and the
-/// core client (which dials it) compute it from the one `net.sock` path they
-/// already share — mirroring how libkrun derives `net.sock-krun.sock`.
+/// A shared shim may only connect to its own guest data endpoint.
+pub fn is_shared_endpoint(
+    endpoint: &super::NetworkBackendEndpoint,
+    home: &std::path::Path,
+    box_id: &str,
+) -> bool {
+    let super::NetworkBackendEndpoint::UnixSocket {
+        path,
+        connection_type,
+        mac_address,
+    } = endpoint;
+    home.is_absolute()
+        && crate::runtime::id::BoxID::parse(box_id).is_some()
+        && matches!(connection_type, super::ConnectionType::UnixStream)
+        && *mac_address == super::constants::GUEST_MAC
+        && *path == home.join("gvproxy").join(box_id).join("data/net.sock")
+}
+
+/// Embedded sockets are siblings. The shared shim sees only the data directory.
 pub(crate) fn control_socket_path(data_socket: &Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Some(path) = shared::control_path(data_socket) {
+        return path;
+    }
     data_socket.with_file_name(CONTROL_SOCK)
 }
 

@@ -274,6 +274,37 @@ fn boxlite_internal_dns_zone() -> DnsZone {
 }
 
 impl GvproxyConfig {
+    #[cfg(any(target_os = "linux", feature = "gvproxy"))]
+    pub(super) fn wire(
+        &self,
+        link: Option<&str>,
+    ) -> boxlite_shared::BoxliteResult<serde_json::Value> {
+        let mut wire = serde_json::to_value(self)?;
+        if let Some(raw) = link {
+            let launch: serde_json::Value = serde_json::from_str(raw)?;
+            for key in ["cloud_scope", "ipv6_link"] {
+                if let Some(value) = launch.get(key) {
+                    wire[key] = value.clone();
+                }
+            }
+        }
+        Ok(wire)
+    }
+
+    #[cfg(any(target_os = "linux", feature = "gvproxy"))]
+    pub(super) fn from_spec(spec: &super::super::NetworkBackendSpec) -> Self {
+        let mut config = Self::new(spec.socket_path.clone())
+            .with_control_socket_path(super::control_socket_path(&spec.socket_path))
+            .with_allow_net(spec.allow_net.clone())
+            .with_secrets(spec.secrets.iter().map(Into::into).collect())
+            .with_rate_limit(spec.rate_limit);
+        config.outbound_disabled = spec.outbound_disabled;
+        if let (Some(cert), Some(key)) = (&spec.ca_cert_pem, &spec.ca_key_pem) {
+            config = config.with_ca(cert.clone(), key.clone());
+        }
+        config
+    }
+
     /// Create a new configuration with the given socket path.
     ///
     /// Uses default values for all other network settings.

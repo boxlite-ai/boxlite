@@ -13,6 +13,7 @@
 #
 # The runtime directory will contain:
 #   - boxlite-shim      VM subprocess runner (statically links libkrun + libgvproxy)
+#   - boxlite-shim-shared and boxlite-gvproxy (Linux only)
 #   - boxlite-guest     Guest agent (Linux binary)
 #   - guest-mke2fs      Guest e2fsprogs tool (static musl, embedded under a distinct name)
 #   - guest-resize2fs      Guest e2fsprogs tool (static musl, embedded under a distinct name)
@@ -39,6 +40,7 @@ Options:
 
 The runtime directory will contain:
   - boxlite-shim      VM subprocess runner (statically links libkrun + libgvproxy)
+  - boxlite-shim-shared and boxlite-gvproxy (Linux only)
   - boxlite-guest     Guest agent (Linux binary)
   - guest-mke2fs      Guest e2fsprogs tool (static musl, embedded under a distinct name)
   - guest-resize2fs      Guest e2fsprogs tool (static musl, embedded under a distinct name)
@@ -101,31 +103,22 @@ build_shim() {
     echo ""
     print_section "Building boxlite-shim binary..."
 
-    local shim_path="$PROJECT_ROOT/target/$PROFILE/boxlite-shim"
-
-    # Skip build if SKIP_SHIM_BUILD=1 and binary exists
-    # Used in CI when shim is pre-built on Ubuntu host
-    if [ "${SKIP_SHIM_BUILD:-0}" = "1" ]; then
-        if [ -f "$shim_path" ] && [ -x "$shim_path" ]; then
-            SHIM_BINARY="$shim_path"
-            print_success "Using pre-built: $shim_path (SKIP_SHIM_BUILD=1)"
-            return 0
-        else
-            print_error "SKIP_SHIM_BUILD=1 but shim binary not found at $shim_path"
+    HOST_BINARIES=(boxlite-shim)
+    if [ "$OS" = "linux" ]; then
+        HOST_BINARIES+=(boxlite-shim-shared boxlite-gvproxy)
+    fi
+    if [ "${SKIP_SHIM_BUILD:-0}" != "1" ]; then
+        bash "$SCRIPT_BUILD_DIR/build-shim.sh" --profile "$PROFILE"
+    fi
+    local binary path
+    for binary in "${HOST_BINARIES[@]}"; do
+        path="$PROJECT_ROOT/target/$PROFILE/$binary"
+        if [ ! -f "$path" ] || [ ! -s "$path" ] || [ ! -x "$path" ]; then
+            print_error "Missing or invalid runtime executable: $path"
             exit 1
         fi
-    fi
-
-    # Always build to ensure freshness (Cargo handles incremental compilation)
-    bash "$SCRIPT_BUILD_DIR/build-shim.sh" --profile "$PROFILE"
-
-    if [ -f "$shim_path" ]; then
-        SHIM_BINARY="$shim_path"
-        print_success "Built: $shim_path"
-    else
-        print_error "Failed to build boxlite-shim"
-        exit 1
-    fi
+        print_success "Using: $path"
+    done
 }
 
 # Build boxlite-guest binary
@@ -424,9 +417,10 @@ assemble_runtime() {
     # Remove standalone boot asset files so incremental builds keep runtime clean.
     rm -f "$RUNTIME_LIBS_DIR/guest-vmlinux" "$RUNTIME_LIBS_DIR/guest-initramfs.cpio"
 
-    print_step "Copying boxlite-shim... "
-    cp "$SHIM_BINARY" "$RUNTIME_LIBS_DIR/"
-    echo "✓"
+    local binary
+    for binary in "${HOST_BINARIES[@]}"; do
+        cp "$PROJECT_ROOT/target/$PROFILE/$binary" "$RUNTIME_LIBS_DIR/"
+    done
 
     print_step "Copying boxlite-guest... "
     cp "$GUEST_BINARY" "$RUNTIME_LIBS_DIR/"
@@ -476,7 +470,10 @@ publish_stable_runtime() {
         ln -sfn "$rel" "$stable_dir/$link_name"
     }
 
-    relative_link "$SHIM_BINARY" "boxlite-shim"
+    local binary
+    for binary in "${HOST_BINARIES[@]}"; do
+        relative_link "$PROJECT_ROOT/target/$PROFILE/$binary" "$binary"
+    done
     relative_link "$GUEST_BINARY" "boxlite-guest"
     relative_link "$PROJECT_ROOT/target/$GUEST_TARGET/$PROFILE/mke2fs" "guest-mke2fs"
     relative_link "$PROJECT_ROOT/target/$GUEST_TARGET/$PROFILE/resize2fs" "guest-resize2fs"
@@ -486,7 +483,7 @@ publish_stable_runtime() {
         [ -e "$file" ] || continue
         filename=$(basename "$file")
         case "$filename" in
-            boxlite-shim|boxlite-guest|guest-mke2fs|guest-resize2fs|*.tar.gz|*.tgz)
+            boxlite-shim|boxlite-shim-shared|boxlite-gvproxy|boxlite-guest|guest-mke2fs|guest-resize2fs|*.tar.gz|*.tgz)
                 continue
                 ;;
         esac
@@ -495,9 +492,9 @@ publish_stable_runtime() {
 
     # assemble_runtime signs the OUT_DIR copy; the stable link points at cargo's
     # boxlite-shim, which needs the same entitlements on macOS.
-    if [ "$OS" = "macos" ] && [ -f "$SHIM_BINARY" ]; then
+    if [ "$OS" = "macos" ]; then
         print_section "Signing cargo boxlite-shim..."
-        "$SCRIPT_BUILD_DIR/sign.sh" "$SHIM_BINARY"
+        "$SCRIPT_BUILD_DIR/sign.sh" "$PROJECT_ROOT/target/$PROFILE/boxlite-shim"
     fi
 
     print_success "Stable runtime: $stable_dir"

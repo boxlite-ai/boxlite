@@ -461,6 +461,8 @@ pub struct RuntimeImpl {
     /// concrete backend is chosen). Boxes create their backend through this, so
     /// no call site names a concrete backend — see [`crate::net::NetworkBackendFactory`].
     pub(crate) network_factory: Arc<dyn crate::net::NetworkBackendFactory>,
+    #[cfg(target_os = "linux")]
+    pub(crate) shared_gvproxy: bool,
 
     /// Runtime filesystem lock (held for lifetime and shared with detached stop
     /// workers). Prevents multiple runtimes from using the same BOXLITE_HOME
@@ -536,6 +538,21 @@ pub(crate) struct CloneDependency {
 }
 
 impl RuntimeImpl {
+    pub(crate) fn network_socket_path(&self, layout: &BoxFilesystemLayout) -> std::path::PathBuf {
+        #[cfg(target_os = "linux")]
+        if self.shared_gvproxy
+            && let Some(id) = layout.root().file_name()
+        {
+            return self
+                .layout
+                .home_dir()
+                .join("gvproxy")
+                .join(id)
+                .join("data/net.sock");
+        }
+        layout.net_backend_socket_path()
+    }
+
     fn cleanup_handle(
         &self,
         config: &BoxConfig,
@@ -695,6 +712,17 @@ impl RuntimeImpl {
         let snapshot_mgr = crate::litebox::snapshot_mgr::SnapshotManager::new(snapshot_store);
         let box_store = BoxStore::new(db);
         let box_manager = BoxManager::new(box_store);
+        #[cfg(target_os = "linux")]
+        let shared_gvproxy = crate::net::gvproxy::shared::select_mode(
+            layout.home_dir(),
+            std::env::var_os("BOXLITE_GVPROXY_MODE").as_deref(),
+            || {
+                Ok(box_manager
+                    .all_boxes(true)?
+                    .iter()
+                    .any(|(_, state)| state.status.is_active() || state.pid.is_some()))
+            },
+        )?;
         let local_volume_store =
             crate::volumes::LocalVolumeStore::new(layout.volumes_dir(), box_manager.clone())
                 .map_err(|error| {
@@ -755,6 +783,8 @@ impl RuntimeImpl {
             disk_lock_manager,
             sync_cleanup_pending: AtomicBool::new(false),
             network_factory: crate::net::default_factory(),
+            #[cfg(target_os = "linux")]
+            shared_gvproxy,
             _runtime_lock: Arc::new(runtime_lock),
             shutdown_token: CancellationToken::new(),
             pending_rollbacks: Arc::new(RollbackTracker::new()),
@@ -2650,7 +2680,12 @@ impl RuntimeImpl {
         use crate::util::PidFileReader;
 
         // Check for system reboot and reset active boxes
-        self.box_manager.check_and_handle_reboot()?;
+        if self.box_manager.check_and_handle_reboot()? {
+            #[cfg(target_os = "linux")]
+            if self.shared_gvproxy {
+                crate::net::gvproxy::shared::after_reboot(self.layout.home_dir())?;
+            }
+        }
 
         // Clear all locks before recovery - safe because we hold the runtime lock.
         // This ensures a clean slate for lock allocation during recovery.

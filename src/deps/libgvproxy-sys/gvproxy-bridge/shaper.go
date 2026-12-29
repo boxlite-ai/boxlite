@@ -402,9 +402,10 @@ type shapedConn struct {
 	writers sync.WaitGroup
 	net.Conn
 
-	// Nil in an unlimited direction; that side then passes through untouched.
+	// Shared links use the same delivery queue even without a token bucket.
 	txTokenBucket *tokenBucket // guest -> internet, charged in Read
 	rxTokenBucket *tokenBucket // internet -> guest, charged in pace
+	release       func()       // shared stream failed during delivery
 
 	// Tracks frame boundaries on the read side so TX is charged for frame bytes
 	// only, not the length prefix. Its state is advanced by Read alone, and
@@ -433,11 +434,7 @@ type shapedConn struct {
 	stats     shaperStats
 }
 
-// wrapConn is the single place a connection becomes shaped; main.go and the test
-// harness both go through it so the two cannot drift.
-//
-// An unlimited configuration returns the connection untouched, so a box with no
-// limit pays nothing, not even an interface indirection.
+// An unlimited embedded link bypasses shaping entirely.
 func wrapConn(conn net.Conn, prefixLen int, cfg *RateLimitConfig) net.Conn {
 	if cfg.unlimited() {
 		return conn
@@ -457,19 +454,37 @@ func newShapedConn(conn net.Conn, prefixLen int, cfg *RateLimitConfig, now func(
 	}
 	if !cfg.RX.unlimited() {
 		c.rxTokenBucket = newTokenBucket(cfg.RX, now)
-		queueBytes, queueFrames := queueBounds(cfg.RX)
-		c.maxQueueBytes = queueBytes
-		c.queue = make(chan queuedFrame, queueFrames)
-		c.writers.Go(func() { c.pace(c.queue) })
-		// Only a managed native route needs a second pacer. Both share one
-		// frame and byte budget, token bucket and physical writer.
-		c.nativeQueue = sync.OnceValue(func() chan queuedFrame {
-			q := make(chan queuedFrame, queueFrames)
-			c.writers.Go(func() { c.pace(q) })
-			return q
-		})
+		c.startQueue(cfg.RX)
 	}
 	return c
+}
+
+// A stalled shared guest must not hold the switch locks needed to observe
+// disconnect. The queue bounds apply even when delivery runs at line rate.
+func wrapSharedConn(conn net.Conn, prefixLen int, cfg *RateLimitConfig, release func()) net.Conn {
+	if cfg == nil {
+		cfg = &RateLimitConfig{}
+	}
+	c := newShapedConn(conn, prefixLen, cfg, nil)
+	c.release = release
+	if c.queue == nil {
+		c.startQueue(nil)
+	}
+	return c
+}
+
+func (c *shapedConn) startQueue(cfg *TokenBucketConfig) {
+	queueBytes, queueFrames := queueBounds(cfg)
+	c.maxQueueBytes = queueBytes
+	c.queue = make(chan queuedFrame, queueFrames)
+	c.writers.Go(func() { c.pace(c.queue) })
+	// A native route gets a separate worker, sharing the frame and byte
+	// budget, token bucket and physical writer.
+	c.nativeQueue = sync.OnceValue(func() chan queuedFrame {
+		q := make(chan queuedFrame, queueFrames)
+		c.writers.Go(func() { c.pace(q) })
+		return q
+	})
 }
 
 // queueBounds sizes the RX queue from the configured rate: one hundred
@@ -487,12 +502,9 @@ func newShapedConn(conn net.Conn, prefixLen int, cfg *RateLimitConfig, now func(
 // management (CoDel) is the principled fix for the latency half and is out of
 // scope here.
 func queueBounds(cfg *TokenBucketConfig) (queueBytes int64, queueFrames int) {
-	queueBytes = cfg.bytesPerSec() / 10
-	if min := int64(2 * maxFrameBytes); queueBytes < min {
-		queueBytes = min
-	}
-	if max := int64(4 << 20); queueBytes > max {
-		queueBytes = max
+	queueBytes = 4 << 20
+	if !cfg.unlimited() {
+		queueBytes = min(queueBytes, max(2*maxFrameBytes, cfg.bytesPerSec()/10))
 	}
 	queueFrames = int(queueBytes / 1514)
 	if queueFrames < 16 {
@@ -585,6 +597,14 @@ func (c *shapedConn) waitForTX() error {
 		}
 		if wait <= 0 {
 			return nil
+		}
+		if c.release != nil {
+			// A peer can half-close with data still buffered. A long
+			// token wait would otherwise hide EOF until the next read.
+			if sharedHangup(c.Conn) {
+				return io.EOF
+			}
+			wait = min(wait, 100*time.Millisecond)
 		}
 		timer.Reset(wait)
 		select {
@@ -700,7 +720,8 @@ func (c *shapedConn) Write(p []byte) (int, error) {
 	return c.WriteChecked(p, nil, nil)
 }
 
-func (c *shapedConn) Paced() bool { return c.rxTokenBucket != nil }
+// The switch delegates its final admission and route checks to queued writers.
+func (c *shapedConn) Paced() bool { return c.queue != nil }
 
 // WriteChecked preserves admission through pacing and zero-byte retries.
 func (c *shapedConn) WriteChecked(p []byte, admit func() bool, probe func(context.Context) bool) (int, error) {
@@ -715,7 +736,7 @@ func (c *shapedConn) WriteGuestFrame(p []byte, owner tcpip.PacketOwner) (int, er
 }
 func (c *shapedConn) WriteOwned(p []byte, owner tcpip.PacketOwner, admit func() bool, probe func(context.Context) bool) (int, error) {
 	generation, _ := owner.(*udpLinkGeneration)
-	if c.rxTokenBucket == nil {
+	if c.queue == nil {
 		n, err := c.deliverFrame(queuedFrame{data: p, generation: generation})
 		if errors.Is(err, errSealedUDPFrame) {
 			return len(p), nil
@@ -766,10 +787,10 @@ func (c *shapedConn) dequeue(frame []byte) {
 
 // pace drains the RX queue at the configured rate.
 func (c *shapedConn) pace(queue <-chan queuedFrame) {
+	defer c.drain(queue)
 	for {
 		select {
 		case <-c.stop:
-			c.drain(queue)
 			return
 		case queued := <-queue:
 			frame := queued.data
@@ -781,11 +802,14 @@ func (c *shapedConn) pace(queue <-chan queuedFrame) {
 			if charge > int64(c.framer.prefixLen) {
 				charge -= int64(c.framer.prefixLen)
 			}
-			if d := c.rxTokenBucket.reserve(charge); d > 0 {
+			var d time.Duration
+			if c.rxTokenBucket != nil {
+				d = c.rxTokenBucket.reserve(charge)
+			}
+			if d > 0 {
 				c.stats.rxThrottledEvents.Add(1)
 				c.stats.rxThrottledNs.Add(int64(d))
 				if !c.sleep(d) {
-					c.drain(queue)
 					return
 				}
 			}
@@ -852,7 +876,10 @@ func (c *shapedConn) writeFrame(frame queuedFrame, charge int64) bool {
 			// returns Switch.Accept and lets the library run its own deferred
 			// disconnect. Reaching into the switch from here is neither possible
 			// (disconnect is unexported) nor desirable.
-			_ = c.Conn.Close()
+			_ = c.Close()
+			if c.release != nil {
+				c.release()
+			}
 			return false
 		}
 		c.stats.rxDeliveredBytes.Add(charge)

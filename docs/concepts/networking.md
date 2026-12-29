@@ -51,6 +51,51 @@ A restart can reuse its ports once cleanup
 finishes. A socket replaced by another listener stays in place and causes
 the next bind to fail.
 
+### Shared gvproxy on Linux
+
+By default each networked Box runs gvproxy inside its shim. To share one
+process across mutually trusted Boxes, stop all Boxes in the home, then set
+the mode before opening the local runtime.
+
+```sh
+export BOXLITE_GVPROXY_MODE=shared
+```
+
+The first networked Box starts gvproxy under bubblewrap. Linux needs user
+namespaces and the packaged `boxlite-gvproxy` and `boxlite-shim-shared`
+executables. Host limits apply to the process outside individual Box quotas.
+
+A Box with networking
+disabled skips gvproxy. A Box that only denies outbound access still gets a
+network.
+
+```text
+Box A ── Unix stream ──► network A ─┐
+                                    ├── one gvproxy per user and BoxLite home
+Box B ── Unix stream ──► network B ─┘
+```
+
+Closing a CLI or SDK client leaves detached Boxes connected. When B's guest
+stream closes, gvproxy releases B's network. A can keep using its existing
+connections.
+
+The process exits after the last network finishes cleanup.
+If an immediate restart reports a busy network, retry after cleanup.
+If an unexpected socket occupies a name,
+check its owner before removing it.
+
+The home remembers shared mode through its private `gvproxy/` directory.
+To switch back, stop all Boxes, wait for gvproxy to exit and set
+`BOXLITE_GVPROXY_MODE=embedded` before reopening the runtime. macOS keeps
+using the embedded datagram backend.
+
+Shared mode does not support packet capture or automatic reconnection. A
+gvproxy crash affects all attached Boxes.
+
+A NIC reset can disconnect a VM
+that is still running. Stop the affected VM before restarting it and verify
+that any detached descendants have exited before reusing its data path.
+
 ### Secret injection certificates
 
 Each box uses a persisted, ten-year MITM CA whose private key stays on the host.

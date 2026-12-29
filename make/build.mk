@@ -13,7 +13,7 @@ generate\:runner-client: _ensure-apps-deps
 	@cd apps && yarn openapi-generator-cli generate --git-repo-id=boxlite --git-user-id=boxlite-ai -i runner/pkg/api/docs/swagger.json -g typescript-axios --additional-properties=supportsES6=true,typescriptThreePlus=true,withSeparateModelsAndApi=true,apiPackage=api,modelPackage=models,useTags=true,enumPropertyNaming=UPPERCASE --type-mappings=DateTime=Date -o libs/runner-api-client/src
 	@cd apps && node hack/ts-client/type-request-function.mjs libs/runner-api-client/src
 
-PHONY_TARGETS += guest shim runtime vmm vmm\:boot vmm\:boot\:host cli cli\:release skillbox-image build\:apps build\:apps\:api build\:apps\:dashboard build\:apps\:ci-listener
+PHONY_TARGETS += guest shim gvproxy runtime vmm vmm\:boot vmm\:boot\:host cli cli\:release skillbox-image build\:apps build\:apps\:api build\:apps\:dashboard build\:apps\:ci-listener
 
 vmm:
 	@cargo build -p boxlite-hypervisor -p boxlite-vmm
@@ -45,6 +45,10 @@ guest:
 
 shim:
 	@bash $(SCRIPT_DIR)/build/build-shim.sh
+
+gvproxy: export _BOXLITE_PROFILE_ARG := $(value PROFILE)
+gvproxy:
+	@bash "$(SCRIPT_DIR)/build/build-gvproxy.sh" "$${_BOXLITE_PROFILE_ARG:-release}"
 
 runtime:
 	@bash $(SCRIPT_DIR)/build/build-runtime.sh --profile release

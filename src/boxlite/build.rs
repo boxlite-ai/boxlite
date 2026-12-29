@@ -972,6 +972,18 @@ impl EmbeddedManifest {
             "boxlite-shim",
             Self::find_prebuilt_shim(&target_dir, &profile).as_deref(),
         );
+        if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+            for name in ["boxlite-shim-shared", "boxlite-gvproxy"] {
+                let source = target_dir.join(&profile).join(name);
+                if source.is_file() {
+                    self.copy_prebuilt_binary(name, Some(&source));
+                } else {
+                    // A subsequent make runtime may publish these after the first build.
+                    println!("cargo:rerun-if-changed={}", source.display());
+                    remove_file_if_exists(&self.runtime_dir.join(name));
+                }
+            }
+        }
         // Lock a single guest architecture for boxlite-guest and its e2fsprogs
         // tools so binaries from different architectures are never mixed.
         // Guest e2fsprogs tools are embedded under distinct names so they never

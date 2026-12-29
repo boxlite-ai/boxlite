@@ -86,22 +86,7 @@ impl GvproxyInstance {
     pub fn from_config(
         spec: &super::super::NetworkBackendSpec,
     ) -> BoxliteResult<(Self, super::super::NetworkBackendEndpoint)> {
-        let secrets = spec.secrets.iter().map(Into::into).collect();
-
-        // Derive gvproxy's control socket as a sibling of the data socket, so the
-        // path is never plumbed through neutral config/layout/socket types.
-        let control_socket_path = super::control_socket_path(&spec.socket_path);
-        let mut config = crate::net::gvproxy::config::GvproxyConfig::new(spec.socket_path.clone())
-            .with_control_socket_path(control_socket_path)
-            .with_allow_net(spec.allow_net.clone())
-            .with_secrets(secrets)
-            .with_rate_limit(spec.rate_limit);
-        config.outbound_disabled = spec.outbound_disabled;
-
-        if let (Some(cert), Some(key)) = (spec.ca_cert_pem.as_deref(), spec.ca_key_pem.as_deref()) {
-            config = config.with_ca(cert.to_string(), key.to_string());
-        }
-
+        let config = super::GvproxyConfig::from_spec(spec);
         let instance = Self::new(config)?;
 
         let connection_type = if cfg!(target_os = "macos") {

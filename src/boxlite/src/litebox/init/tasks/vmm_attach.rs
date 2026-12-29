@@ -121,7 +121,7 @@ impl PipelineTask<InitCtx> for VmmAttachTask {
                 outbound_disabled: outbound_policy.as_ref().is_some_and(|policy| {
                     policy.mode == crate::runtime::options::NetworkMode::Disabled
                 }),
-                socket_path: layout.net_backend_socket_path(),
+                socket_path: runtime.network_socket_path(&layout),
                 allow_net: outbound_policy
                     .as_ref()
                     .map_or(allow_net, |policy| policy.allow_net.clone()),
@@ -136,6 +136,15 @@ impl PipelineTask<InitCtx> for VmmAttachTask {
         ctx.guard.set_layout(layout.clone());
         ctx.layout = Some(layout);
         ctx.guard.set_vm(vm);
+        #[cfg(target_os = "linux")]
+        if runtime.shared_gvproxy
+            && let Some(network) = &network_backend
+        {
+            // Network loss must leave VM stop available.
+            if let Err(error) = network.attach_shared_network().await {
+                tracing::warn!(%box_id, %error, "Shared network unavailable on attach");
+            }
+        }
         ctx.network_backend = network_backend;
 
         tracing::info!(
