@@ -1,12 +1,18 @@
 import { ExecutionContext, INestApplication, UnauthorizedException } from '@nestjs/common'
+import { Reflector } from '@nestjs/core'
 import { Test } from '@nestjs/testing'
+import { readFileSync } from 'node:fs'
 import { AddressInfo } from 'node:net'
+import { join } from 'node:path'
 import { CombinedAuthGuard } from '../../auth/combined-auth.guard'
 import { RunnerAuthGuard } from '../../auth/runner-auth.guard'
 import { ClickHouseService } from '../../clickhouse/clickhouse.service'
 import { AuthenticatedRateLimitGuard } from '../../common/guards/authenticated-rate-limit.guard'
 import { OrganizationResourceActionGuard } from '../../organization/guards/organization-resource-action.guard'
+import { OrganizationMemberRole } from '../../organization/enums/organization-member-role.enum'
 import { OrganizationService } from '../../organization/services/organization.service'
+import { OrganizationUserService } from '../../organization/services/organization-user.service'
+import { SystemRole } from '../../user/enums/system-role.enum'
 import { BoxRepository } from '../repositories/box.repository'
 import { BoxService } from '../services/box.service'
 import { BoxLogController } from './box-log.controller'
@@ -184,7 +190,7 @@ describe('BoxLogController', () => {
       })
     })
 
-    it('rejects invalid time ranges, source, stream, executionId, and limit', async () => {
+    it('rejects invalid time ranges, source, stream, executionId, limit, empty strings, and duplicate array params', async () => {
       const now = Date.now()
       expect((await getLogs(boxA, `from=${now}&to=${now - 1}`)).status).toBe(400)
       expect((await getLogs(boxA, `from=${now - 4 * 86_400_000}&to=${now}`)).status).toBe(400)
@@ -193,7 +199,111 @@ describe('BoxLogController', () => {
       expect((await getLogs(boxA, `from=${now - 1000}&to=${now}&executionId=${'x'.repeat(129)}`)).status).toBe(400)
       expect((await getLogs(boxA, `from=${now - 1000}&to=${now}&limit=501`)).status).toBe(400)
       expect((await getLogs(boxA, `from=${now - 1000}&to=${now}&limit=0`)).status).toBe(400)
+      expect((await getLogs(boxA, 'from=')).status).toBe(400)
+      expect((await getLogs(boxA, 'to=')).status).toBe(400)
+      expect((await getLogs(boxA, 'limit=')).status).toBe(400)
+      expect((await getLogs(boxA, `from=${now - 1000}&from=${now - 500}&to=${now}`)).status).toBe(400)
+      expect((await getLogs(boxA, 'source=main&source=exec')).status).toBe(400)
+      expect((await getLogs(boxA, 'stream=stdout&stream=stderr')).status).toBe(400)
+      expect((await getLogs(boxA, 'executionId=a&executionId=b')).status).toBe(400)
+      expect((await getLogs(boxA, 'limit=10&limit=20')).status).toBe(400)
       expect(clickhouse.query).not.toHaveBeenCalled()
+    })
+
+    it('matches all SQL bind parameters and columns with the ClickHouse box_log DDL', () => {
+      const sql = readFileSync(join(__dirname, '../../assets/box-runtime-logs.sql'), 'utf8')
+      const ddl = readFileSync(join(__dirname, '../../../../infra/clickhouse/box-log.sql'), 'utf8')
+      for (const param of [
+        '{org:String}',
+        '{box:String}',
+        '{from_ms:Int64}',
+        '{to_ms:Int64}',
+        '{source:String}',
+        '{stream:String}',
+        '{execution_id:String}',
+        '{fetch_limit:UInt16}',
+      ]) {
+        expect(sql).toContain(param)
+      }
+      for (const col of ['organization_id', 'box_id', 'timestamp', 'source', 'stream', 'execution_id', 'body']) {
+        expect(sql).toContain(col)
+        expect(ddl).toContain(col)
+      }
+    })
+
+    it('enforces real OrganizationResourceActionGuard membership and blocks runner credentials', async () => {
+      const realGuardOrgService = {
+        findOne: jest.fn(async (id: string) => (id === 'org-enabled' ? { id: 'org-enabled', suspended: false } : null)),
+        assertOrganizationIsNotSuspended: jest.fn(),
+        findRuntimeLogsEnabledIds: orgService.findRuntimeLogsEnabledIds,
+      }
+      const realGuardOrgUserService = {
+        findOneCached: jest.fn(async (orgId: string, userId: string) =>
+          orgId === 'org-enabled' && userId === 'member-1'
+            ? { organizationId: orgId, userId, role: OrganizationMemberRole.MEMBER, assignedRoles: [] }
+            : null,
+        ),
+      }
+      const guardModule = await Test.createTestingModule({
+        controllers: [BoxLogController],
+        providers: [
+          Reflector,
+          OrganizationResourceActionGuard,
+          {
+            provide: 'default_IORedisModuleConnectionToken',
+            useValue: { get: jest.fn(async () => null), set: jest.fn(async () => 'OK'), eval: jest.fn(async () => 1) },
+          },
+          { provide: BoxRepository, useValue: boxRepo },
+          { provide: BoxService, useValue: boxService },
+          { provide: OrganizationService, useValue: realGuardOrgService },
+          { provide: OrganizationUserService, useValue: realGuardOrgUserService },
+          { provide: ClickHouseService, useValue: clickhouse },
+        ],
+      })
+        .overrideGuard(CombinedAuthGuard)
+        .useValue({
+          canActivate(ctx: ExecutionContext) {
+            const req = ctx.switchToHttp().getRequest()
+            const kind = req.headers['x-test-actor']
+            const orgId = req.headers['x-boxlite-organization-id']
+            if (kind === 'member') {
+              req.user = { userId: 'member-1', role: SystemRole.USER, organizationId: orgId }
+            } else if (kind === 'outsider') {
+              req.user = { userId: 'outsider-1', role: SystemRole.USER, organizationId: orgId }
+            } else if (kind === 'runner') {
+              req.user = { runnerId: 'runner-1', role: SystemRole.RUNNER }
+            } else {
+              throw new UnauthorizedException()
+            }
+            return true
+          },
+        })
+        .overrideGuard(RunnerAuthGuard)
+        .useValue({ canActivate: () => true })
+        .overrideGuard(AuthenticatedRateLimitGuard)
+        .useValue({ canActivate: () => true })
+        .compile()
+
+      const guardApp = guardModule.createNestApplication()
+      guardApp.setGlobalPrefix('api')
+      await guardApp.listen(0)
+      const guardUrl = `http://127.0.0.1:${(guardApp.getHttpServer().address() as AddressInfo).port}/api`
+      try {
+        const call = (actor: string, orgHeader?: string) =>
+          fetch(`${guardUrl}/box/${boxA}/logs`, {
+            headers: {
+              'x-test-actor': actor,
+              ...(orgHeader ? { 'x-boxlite-organization-id': orgHeader } : {}),
+            },
+          })
+
+        expect((await call('member', 'org-enabled')).status).toBe(200)
+        expect((await call('outsider', 'org-enabled')).status).toBe(403)
+        expect((await call('runner', 'org-enabled')).status).toBe(403)
+        expect(clickhouse.query).toHaveBeenCalledTimes(1)
+      } finally {
+        await guardApp.close()
+      }
     })
 
     it('fails closed when unauthenticated, ClickHouse disabled, org not allowlisted, or box belongs to another org', async () => {

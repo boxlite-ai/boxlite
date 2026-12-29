@@ -4,7 +4,7 @@
 //! lines on `\n` with UTF-8 preservation and 32 KiB truncation, and batches
 //! entries to keep CGO handoff low-frequency.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use boxlite::BoxliteResult;
@@ -169,7 +169,7 @@ pub struct LogProcessor {
     cfg: RunnerLogConfig,
     limiter: TokenBucket,
     streams: HashMap<StreamKey, StreamState>,
-    out_entries: Vec<RunnerLogEntry>,
+    out_entries: VecDeque<RunnerLogEntry>,
     out_bytes: usize,
     batch_started: Option<Instant>,
 }
@@ -182,7 +182,7 @@ impl LogProcessor {
             cfg,
             limiter,
             streams: HashMap::new(),
-            out_entries: Vec::new(),
+            out_entries: VecDeque::new(),
             out_bytes: 0,
             batch_started: None,
         }
@@ -403,7 +403,7 @@ impl LogProcessor {
             self.batch_started = Some(now);
         }
         self.out_bytes += entry.approx_bytes();
-        self.out_entries.push(entry);
+        self.out_entries.push_back(entry);
     }
 
     /// Flush all remaining stream buffers at end-of-stream.
@@ -431,11 +431,26 @@ impl LogProcessor {
         if self.out_entries.is_empty() {
             return None;
         }
-        self.out_bytes = 0;
-        self.batch_started = None;
-        Some(RunnerLogBatch {
-            entries: std::mem::take(&mut self.out_entries),
-        })
+        let mut entries = Vec::with_capacity(self.out_entries.len().min(MAX_BATCH_RECORDS));
+        let mut taken_bytes = 0usize;
+        while let Some(front) = self.out_entries.front() {
+            let cost = front.approx_bytes();
+            if !entries.is_empty()
+                && (entries.len() >= MAX_BATCH_RECORDS || taken_bytes + cost > MAX_BATCH_BYTES)
+            {
+                break;
+            }
+            if let Some(entry) = self.out_entries.pop_front() {
+                taken_bytes += cost;
+                entries.push(entry);
+            }
+        }
+        self.out_bytes = self.out_bytes.saturating_sub(taken_bytes);
+        if self.out_entries.is_empty() {
+            self.out_bytes = 0;
+            self.batch_started = None;
+        }
+        Some(RunnerLogBatch { entries })
     }
 }
 
@@ -543,5 +558,27 @@ mod tests {
         assert_eq!(entries[1].source, "main");
         assert_eq!(entries[1].stream, "stdout");
         assert_eq!(entries[2].body, "recovered");
+    }
+
+    #[test]
+    fn take_batch_caps_newline_dense_bursts_to_max_batch_records() {
+        let t0 = Instant::now();
+        let mut p = LogProcessor::new(
+            RunnerLogConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            t0,
+        );
+        let payload = vec![b'\n'; MAX_BATCH_RECORDS * 2 + 5];
+        p.handle_item(Ok(stdout_ev("m", true, &payload, false)), t0, 1000);
+
+        let b1 = p.take_batch().unwrap();
+        let b2 = p.take_batch().unwrap();
+        let b3 = p.take_batch().unwrap();
+        assert_eq!(b1.entries.len(), MAX_BATCH_RECORDS);
+        assert_eq!(b2.entries.len(), MAX_BATCH_RECORDS);
+        assert_eq!(b3.entries.len(), 5);
+        assert!(p.take_batch().is_none());
     }
 }

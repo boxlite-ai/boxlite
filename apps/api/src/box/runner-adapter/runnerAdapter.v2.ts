@@ -10,7 +10,14 @@ import { TypedConfigService } from '../../config/typed-config.service'
 import { SecretCredentialService } from '../services/secret-credential.service'
 import { InjectRepository } from '@nestjs/typeorm'
 import { Repository, IsNull, EntityManager } from 'typeorm'
-import { RunnerAdapter, RunnerCreateOptions, RunnerInfo, RunnerBoxInfo, StartBoxResponse } from './runnerAdapter'
+import {
+  BootLimits,
+  RunnerAdapter,
+  RunnerCreateOptions,
+  RunnerInfo,
+  RunnerBoxInfo,
+  StartBoxResponse,
+} from './runnerAdapter'
 import { Runner } from '../entities/runner.entity'
 import { Box } from '../entities/box.entity'
 import { memoryGiBOf } from '../utils/memory-allocation'
@@ -484,6 +491,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     {
       nestedVirtualization,
       nativeVmm,
+      bootLimits,
       fenceCommittedSnapshot = false,
       runtimeLogsEnabled = false,
     }: RunnerCreateOptions = {},
@@ -517,6 +525,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       image,
       osUser: box.osUser,
       cpuQuota: box.cpu,
+      bootLimits,
       gpuQuota: box.gpu,
       memoryQuota: memoryGiBOf(box),
       storageQuota: box.disk,
@@ -578,6 +587,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
     authToken: string,
     metadata: Record<string, string>,
     boxSnapshot: Box,
+    bootLimits?: BootLimits,
     runtimeLogsEnabled = false,
   ): Promise<StartBoxResponse | undefined> {
     await this.jobService.createJob(
@@ -589,6 +599,7 @@ export class RunnerAdapterV2 implements RunnerAdapter {
       {
         authToken,
         metadata,
+        bootLimits,
         ...outboundJobFields(boxSnapshot),
         ...(runtimeLogsEnabled ? { runtimeLogsEnabled: true } : {}),
       },

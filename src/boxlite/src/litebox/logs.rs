@@ -4,6 +4,7 @@ use crate::portal::GuestSession;
 use boxlite_shared::{BoxliteError, BoxliteResult, ExecutionClient, LogRequest};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
@@ -17,6 +18,10 @@ pub use boxlite_shared::{
 const HOST_QUEUE_CAPACITY: usize = 64;
 /// Hard cap even when all buffered frames are terminal/control events.
 const HOST_QUEUE_HARD_LIMIT: usize = 256;
+/// Upper bound on a single gRPC log frame decoded from an untrusted guest (normal reads are 1 KiB).
+const HOST_MAX_FRAME_BYTES: usize = 64 * 1024;
+/// Upper bound on total buffered bytes in the host queue across all frames.
+const HOST_QUEUE_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Outbound client stream holds at most two protocol messages: open and final ACK.
 const LOG_REQUEST_CHANNEL_CAPACITY: usize = 2;
 /// Bounded setup budget so an unresponsive or older guest cannot stall boot.
@@ -26,10 +31,11 @@ const DRAIN_ACK_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct QueueState {
     items: VecDeque<BoxliteResult<LogEvent>>,
+    buffered_bytes: usize,
     dropped_control_frames: u64,
     receiver_closed: bool,
     sender_closed: bool,
-    clean_close: bool,
+    closed_explicitly: bool,
 }
 
 struct QueueInner {
@@ -43,6 +49,17 @@ pub struct RuntimeLogs {
     inner: Arc<QueueInner>,
 }
 
+impl fmt::Debug for RuntimeLogs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = self.inner.state.lock();
+        f.debug_struct("RuntimeLogs")
+            .field("buffered_frames", &state.items.len())
+            .field("buffered_bytes", &state.buffered_bytes)
+            .field("sender_closed", &state.sender_closed)
+            .finish()
+    }
+}
+
 pub(crate) struct LogSender {
     inner: Arc<QueueInner>,
 }
@@ -51,10 +68,11 @@ pub(crate) fn channel() -> (LogSender, RuntimeLogs) {
     let inner = Arc::new(QueueInner {
         state: Mutex::new(QueueState {
             items: VecDeque::with_capacity(HOST_QUEUE_CAPACITY),
+            buffered_bytes: 0,
             dropped_control_frames: 0,
             receiver_closed: false,
             sender_closed: false,
-            clean_close: false,
+            closed_explicitly: false,
         }),
         item_ready: Notify::new(),
         receiver_gone: Notify::new(),
@@ -80,6 +98,7 @@ impl RuntimeLogs {
                     ))));
                 }
                 if let Some(item) = state.items.pop_front() {
+                    state.buffered_bytes = state.buffered_bytes.saturating_sub(item_bytes(&item));
                     return Some(item);
                 }
                 if state.sender_closed {
@@ -96,6 +115,7 @@ impl Drop for RuntimeLogs {
         let mut state = self.inner.state.lock();
         state.receiver_closed = true;
         state.items.clear();
+        state.buffered_bytes = 0;
         drop(state);
         self.inner.receiver_gone.notify_one();
     }
@@ -115,37 +135,83 @@ impl LogSender {
         }
     }
 
-    pub(crate) fn mark_clean_close(&self) {
-        self.inner.state.lock().clean_close = true;
+    /// Close cleanly after the guest finishes draining (or on explicit disarm).
+    pub(crate) fn finish(self) {
+        let mut state = self.inner.state.lock();
+        state.closed_explicitly = true;
+        state.sender_closed = true;
+        drop(state);
+        self.inner.item_ready.notify_one();
     }
 
-    /// Enqueue without blocking gRPC reads, dropping the oldest data frame when full.
-    /// If non-data control frames exceed the hard cap, evict the oldest non-error frame
-    /// and record the loss so the next `recv()` surfaces an incomplete-collection error.
-    fn push(&self, item: BoxliteResult<LogEvent>) -> bool {
+    /// Record a terminal error and close atomically so `Drop` never emits a duplicate error.
+    pub(crate) fn fail(self, error: BoxliteError) {
+        let mut state = self.inner.state.lock();
+        if !state.receiver_closed {
+            state.items.push_back(Err(error));
+        }
+        state.closed_explicitly = true;
+        state.sender_closed = true;
+        drop(state);
+        self.inner.item_ready.notify_one();
+    }
+
+    /// Enqueue a validated guest frame without blocking gRPC reads, dropping the oldest data
+    /// frame when full. If non-data control frames exceed the hard cap or byte budget, evict
+    /// the oldest buffered frame and record the loss so the next `recv()` surfaces an error.
+    pub(crate) fn push(&self, frame: LogEvent) -> bool {
+        let item = Ok(frame);
+        let incoming_bytes = item_bytes(&item);
         let mut state = self.inner.state.lock();
         if state.receiver_closed {
             return false;
         }
-        if state.items.len() >= HOST_QUEUE_CAPACITY {
+
+        // First evict oldest droppable data frames to make room under soft count and byte caps.
+        while state.items.len() >= HOST_QUEUE_CAPACITY
+            || state.buffered_bytes.saturating_add(incoming_bytes) > HOST_QUEUE_MAX_BYTES
+        {
             if let Some(idx) = state.items.iter().position(is_droppable_data) {
-                state.items.remove(idx);
-            } else if is_droppable_data(&item) {
+                if let Some(removed) = state.items.remove(idx) {
+                    state.buffered_bytes =
+                        state.buffered_bytes.saturating_sub(item_bytes(&removed));
+                }
+            } else {
+                break;
+            }
+        }
+
+        if state.items.len() >= HOST_QUEUE_CAPACITY
+            || state.buffered_bytes.saturating_add(incoming_bytes) > HOST_QUEUE_MAX_BYTES
+        {
+            if is_droppable_data(&item) {
                 return true;
-            } else if state.items.len() >= HOST_QUEUE_HARD_LIMIT {
+            }
+            while state.items.len() >= HOST_QUEUE_HARD_LIMIT
+                || state.buffered_bytes.saturating_add(incoming_bytes) > HOST_QUEUE_MAX_BYTES
+            {
                 if let Some(idx) = state.items.iter().position(Result::is_ok) {
-                    state.items.remove(idx);
+                    if let Some(removed) = state.items.remove(idx) {
+                        state.buffered_bytes =
+                            state.buffered_bytes.saturating_sub(item_bytes(&removed));
+                    }
                     state.dropped_control_frames = state.dropped_control_frames.saturating_add(1);
-                } else if item.is_ok() {
+                } else {
                     state.dropped_control_frames = state.dropped_control_frames.saturating_add(1);
                     drop(state);
                     self.inner.item_ready.notify_one();
                     return true;
-                } else {
-                    return true;
                 }
             }
+            if incoming_bytes > HOST_QUEUE_MAX_BYTES {
+                state.dropped_control_frames = state.dropped_control_frames.saturating_add(1);
+                drop(state);
+                self.inner.item_ready.notify_one();
+                return true;
+            }
         }
+
+        state.buffered_bytes = state.buffered_bytes.saturating_add(incoming_bytes);
         state.items.push_back(item);
         drop(state);
         self.inner.item_ready.notify_one();
@@ -156,7 +222,7 @@ impl LogSender {
 impl Drop for LogSender {
     fn drop(&mut self) {
         let mut state = self.inner.state.lock();
-        if !state.receiver_closed && !state.clean_close && !state.items.iter().any(Result::is_err) {
+        if !state.receiver_closed && !state.closed_explicitly {
             state.items.push_back(Err(BoxliteError::Internal(
                 "runtime log collection ended before drain".into(),
             )));
@@ -165,6 +231,44 @@ impl Drop for LogSender {
         drop(state);
         self.inner.item_ready.notify_one();
     }
+}
+
+fn validate_frame(frame: &LogEvent) -> Result<(), &'static str> {
+    match &frame.event {
+        Some(LogRecord::Output(output)) => match &output.event {
+            Some(LogOutput::Stdout(s)) => {
+                if s.total_bytes.is_some() && !s.data.is_empty() {
+                    return Err("stdout end frame carried non-empty data");
+                }
+                Ok(())
+            }
+            Some(LogOutput::Stderr(s)) => {
+                if s.total_bytes.is_some() && !s.data.is_empty() {
+                    return Err("stderr end frame carried non-empty data");
+                }
+                Ok(())
+            }
+            None => Err("output frame missing event payload"),
+        },
+        Some(LogRecord::Exit(_)) | Some(LogRecord::Skipped(_)) => Ok(()),
+        Some(LogRecord::Drained(_)) => Err("unexpected non-terminal drained frame"),
+        None => Err("log frame missing event payload"),
+    }
+}
+
+fn item_bytes(item: &BoxliteResult<LogEvent>) -> usize {
+    let Ok(frame) = item else {
+        return 0;
+    };
+    let payload = match &frame.event {
+        Some(LogRecord::Output(output)) => match &output.event {
+            Some(LogOutput::Stdout(s)) => s.data.len(),
+            Some(LogOutput::Stderr(s)) => s.data.len(),
+            _ => 0,
+        },
+        _ => 0,
+    };
+    frame.execution_id.len().saturating_add(payload)
 }
 
 fn is_droppable_data(item: &BoxliteResult<LogEvent>) -> bool {
@@ -206,9 +310,14 @@ impl LiteBox {
                 let mut pending = local.pending_logs.lock();
                 if !runtime_logs_enabled {
                     if let Some(sender) = pending.take() {
-                        sender.mark_clean_close();
+                        sender.finish();
                     }
                     return Ok(None);
+                }
+                if local.is_pending_memory_restore() {
+                    return Err(BoxliteError::Unsupported(
+                        "runtime logs are not supported for memory checkpoint restore".into(),
+                    ));
                 }
                 if pending.as_ref().is_some_and(|sender| !sender.is_closed()) {
                     return Err(BoxliteError::InvalidState(
@@ -228,7 +337,8 @@ impl LiteBox {
 pub(crate) async fn subscribe(session: &GuestSession, tx: LogSender) {
     let (requests, rx) = mpsc::channel(LOG_REQUEST_CHANNEL_CAPACITY);
     let open = async {
-        let mut client = ExecutionClient::new(session.log_channel().await?);
+        let mut client = ExecutionClient::new(session.log_channel().await?)
+            .max_decoding_message_size(HOST_MAX_FRAME_BYTES);
         requests
             .try_send(LogRequest { acknowledge: false })
             .expect("empty request stream");
@@ -254,7 +364,7 @@ pub(crate) async fn subscribe(session: &GuestSession, tx: LogSender) {
     let mut stream = match result {
         Ok(stream) => stream,
         Err(error) => {
-            let _ = tx.push(Err(error));
+            tx.fail(error);
             return;
         }
     };
@@ -269,21 +379,28 @@ pub(crate) async fn subscribe(session: &GuestSession, tx: LogSender) {
                     let _ = requests.send(LogRequest { acknowledge: true }).await;
                     // Keep the request stream alive until the peer consumes the ACK.
                     let _ = tokio::time::timeout(DRAIN_ACK_WAIT_TIMEOUT, stream.message()).await;
-                    tx.mark_clean_close();
+                    tx.finish();
                     return;
                 }
                 Ok(Some(frame)) => {
-                    if !tx.push(Ok(frame)) {
+                    if let Err(reason) = validate_frame(&frame) {
+                        tx.fail(BoxliteError::Internal(format!(
+                            "invalid runtime log frame from guest: {reason}"
+                        )));
+                        return;
+                    }
+                    if !tx.push(frame) {
                         return;
                     }
                 }
                 Ok(None) => {
-                    let error = BoxliteError::Internal("guest closed before log drain".into());
-                    let _ = tx.push(Err(error));
+                    tx.fail(BoxliteError::Internal(
+                        "guest closed before log drain".into(),
+                    ));
                     return;
                 }
                 Err(status) => {
-                    let _ = tx.push(Err(status.into()));
+                    tx.fail(status.into());
                     return;
                 }
             }

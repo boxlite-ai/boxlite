@@ -56,6 +56,30 @@ const runtimeLogsSql = readFileSync(
   'utf8',
 )
 
+function parseOptionalString(raw: unknown, label: string): string | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string') {
+    throw new BadRequestException(`Expected ${label} to be a single string`)
+  }
+  return raw
+}
+
+function parseOptionalEpochMs(raw: unknown, fallback: number): number {
+  if (raw === undefined) return fallback
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    throw new BadRequestException('Expected a range up to three days in epoch milliseconds')
+  }
+  return Number(raw)
+}
+
+function parseOptionalLimit(raw: unknown): number {
+  if (raw === undefined) return MAX_LIMIT
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    throw new BadRequestException(`Expected limit between 1 and ${MAX_LIMIT}`)
+  }
+  return Number(raw)
+}
+
 @ApiExcludeController()
 @Controller()
 export class BoxLogController {
@@ -107,16 +131,16 @@ export class BoxLogController {
   async logs(
     @AuthContext() caller: OrganizationAuthContext,
     @Param('boxIdOrName') name: string,
-    @Query('from') from?: string,
-    @Query('to') to?: string,
-    @Query('source') source?: string,
-    @Query('stream') stream?: string,
-    @Query('executionId') executionId?: string,
-    @Query('limit') limit?: string,
+    @Query('from') rawFrom?: unknown,
+    @Query('to') rawTo?: unknown,
+    @Query('source') rawSource?: unknown,
+    @Query('stream') rawStream?: unknown,
+    @Query('executionId') rawExecutionId?: unknown,
+    @Query('limit') rawLimit?: unknown,
   ) {
     const now = Date.now()
-    const end = to === undefined ? now : Number(to)
-    const start = from === undefined ? end - 3_600_000 : Number(from)
+    const end = parseOptionalEpochMs(rawTo, now)
+    const start = parseOptionalEpochMs(rawFrom, end - 3_600_000)
     if (
       !Number.isSafeInteger(start) ||
       !Number.isSafeInteger(end) ||
@@ -127,16 +151,19 @@ export class BoxLogController {
     ) {
       throw new BadRequestException('Expected a range up to three days in epoch milliseconds')
     }
+    const source = parseOptionalString(rawSource, 'source')
     if (source !== undefined && !VALID_SOURCES.has(source)) {
       throw new BadRequestException('Expected source to be main or exec')
     }
+    const stream = parseOptionalString(rawStream, 'stream')
     if (stream !== undefined && !VALID_STREAMS.has(stream)) {
       throw new BadRequestException('Expected stream to be stdout or stderr')
     }
+    const executionId = parseOptionalString(rawExecutionId, 'executionId')
     if (executionId !== undefined && executionId.length > 128) {
       throw new BadRequestException('Expected executionId up to 128 characters')
     }
-    const parsedLimit = limit === undefined ? MAX_LIMIT : Number(limit)
+    const parsedLimit = parseOptionalLimit(rawLimit)
     if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > MAX_LIMIT) {
       throw new BadRequestException(`Expected limit between 1 and ${MAX_LIMIT}`)
     }

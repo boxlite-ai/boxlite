@@ -63,15 +63,15 @@ type RunnerLogBatch struct {
 // RunnerLogsReader owns a private Rust runtime-logs consumer for one Box boot.
 // Callers must serialize NextBatch calls and always call Close when done.
 type RunnerLogsReader struct {
-	box    *Box
-	mu     sync.Mutex
-	reader *C.RunnerRuntimeLogsReader
-	closed bool
+	box      *Box
+	mu       sync.Mutex
+	reader   *C.RunnerRuntimeLogsReader
+	closed   bool
+	closedCh chan struct{}
 }
 
 // RunnerConfigureRuntimeLogs arms opt-in runtime log collection on a fresh local
-// handle before boot. Returns (nil, nil) when both MainEnabled and ExecEnabled
-// are false.
+// handle before boot. Returns (nil, nil) when cfg.Enabled is false.
 func (b *Box) RunnerConfigureRuntimeLogs(
 	ctx context.Context,
 	cfg RunnerRuntimeLogConfig,
@@ -134,8 +134,9 @@ func (b *Box) RunnerConfigureRuntimeLogs(
 			return nil, nil
 		}
 		return &RunnerLogsReader{
-			box:    b,
-			reader: completed.value,
+			box:      b,
+			reader:   completed.value,
+			closedCh: make(chan struct{}),
 		}, nil
 	case <-ctx.Done():
 		abandonOwnedResult(result, handle, dispose)
@@ -167,6 +168,7 @@ func (r *RunnerLogsReader) NextBatch(ctx context.Context) (*RunnerLogBatch, erro
 		return nil, io.EOF
 	}
 	readerPtr := r.reader
+	closedCh := r.closedCh
 	rt.ensureDrainRunning()
 	boxHandle, unlock, err := r.box.acquire()
 	if err != nil {
@@ -212,6 +214,9 @@ func (r *RunnerLogsReader) NextBatch(ctx context.Context) (*RunnerLogBatch, erro
 			return nil, &Error{Code: ErrInternal, Message: "invalid runtime log batch JSON"}
 		}
 		return &batch, nil
+	case <-closedCh:
+		abandonOwnedResult(result, handle, dispose)
+		return nil, io.EOF
 	case <-ctx.Done():
 		abandonOwnedResult(result, handle, dispose)
 		return nil, ctx.Err()
@@ -232,6 +237,9 @@ func (r *RunnerLogsReader) Close() error {
 		return nil
 	}
 	r.closed = true
+	if r.closedCh != nil {
+		close(r.closedCh)
+	}
 	ptr := r.reader
 	r.reader = nil
 	r.mu.Unlock()

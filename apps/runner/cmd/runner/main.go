@@ -109,7 +109,7 @@ func run() int {
 	}
 
 	var runtimeLogsManager *runtimelogs.Manager
-	if cfg.RuntimeLogsCollectorUrl != "" {
+	if cfg.RuntimeLogsCollectorUrl != "" && cfg.ApiToken != "" {
 		runtimeLogsManager = runtimelogs.NewManager(ctx, runtimelogs.ManagerConfig{
 			CollectorEndpoint: cfg.RuntimeLogsCollectorUrl,
 			RunnerToken:       cfg.ApiToken,

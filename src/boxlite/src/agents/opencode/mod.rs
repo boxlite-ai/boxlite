@@ -309,10 +309,21 @@ impl AgentBackend for Session {
         })
     }
 
-    /// OpenCode interrupts whichever execution is active in the session when
-    /// the request arrives. An idle session is a successful no-op.
-    async fn interrupt(&self, _turn_id: &str, options: &AgentControlOptions) -> BoxliteResult<()> {
+    /// Take back a turn that still waits, stop one that runs, and leave an
+    /// ended one alone. OpenCode's own interrupt names no turn: it stops
+    /// whatever the session runs when the request arrives, so a turn that
+    /// starts just before that can still be stopped instead.
+    async fn interrupt(&self, turn_id: &str, options: &AgentControlOptions) -> BoxliteResult<()> {
         check_control_options("turn.interrupt", options)?;
+        if !is_message_id(turn_id) {
+            return Err(self.missing_turn(turn_id));
+        }
+        if self.is_queued(turn_id).await? && self.cancel_queued(turn_id).await? {
+            return Ok(());
+        }
+        if !self.may_be_running(turn_id).await? {
+            return Ok(());
+        }
         self.server
             .client
             .post(&format!("/api/session/{}/interrupt", self.id), &json!({}))
@@ -371,15 +382,7 @@ impl AgentBackend for Session {
         if !is_message_id(turn_id) {
             return Err(self.missing_turn(turn_id));
         }
-        let inbox = self
-            .server
-            .client
-            .get(&format!("/api/session/{}/inbox", self.id))
-            .await?;
-        let queued = inbox["data"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["id"] == turn_id));
-        if queued {
+        if self.is_queued(turn_id).await? {
             return Ok(self.turn_state(turn_id, AgentTurnStatus::Queued, None));
         }
         let (input, later) = self.history_from(turn_id).await?;
@@ -508,6 +511,40 @@ impl Session {
         let inbox = self.inbox().await?;
         let ids = inbox.iter().filter_map(input_id);
         Ok(ids.map(str::to_owned).collect())
+    }
+
+    async fn is_queued(&self, turn_id: &str) -> BoxliteResult<bool> {
+        Ok(self
+            .inbox()
+            .await?
+            .iter()
+            .any(|entry| entry["id"] == turn_id))
+    }
+
+    /// Cancel a turn seen in the inbox. Returns `false` when it started first:
+    /// OpenCode reports success then too, but the turn is among the newest
+    /// messages of the history.
+    async fn cancel_queued(&self, turn_id: &str) -> BoxliteResult<bool> {
+        let path = format!("/api/session/{}/inbox/{turn_id}", self.id);
+        self.server.client.delete(&path).await?;
+        let newest = self.history_page(None).await?;
+        let mut newest = newest["data"].as_array().into_iter().flatten();
+        Ok(!newest.any(|message| input_id(message) == Some(turn_id)))
+    }
+
+    /// Whether the session can be running this turn. One that began before the
+    /// history read may be, unless the session was idle since.
+    async fn may_be_running(&self, turn_id: &str) -> BoxliteResult<bool> {
+        match self.history_from(turn_id).await {
+            Ok((_, later)) => Ok(observe(turn_id, &later).status == AgentTurnStatus::Running),
+            Err(missing @ BoxliteError::NotFound(_)) => {
+                match self.history_since_idle().await?.complete() {
+                    Some(_) => Err(missing),
+                    None => Ok(true),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// What waits for delivery, in the order OpenCode admitted it.

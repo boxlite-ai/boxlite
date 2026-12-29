@@ -412,7 +412,9 @@ function BoxDetailsPage({ page }: { page: BoxView }) {
           ) : page === 'metrics' ? (
             <BoxMetricsTab boxId={box.id} />
           ) : page === 'logs' ? (
-            <BoxLogsTab box={box} refreshSignal={refreshSignal} />
+            <div className="flex min-h-[420px] min-w-0 flex-1 flex-col">
+              <BoxLogsTab box={box} refreshSignal={refreshSignal} />
+            </div>
           ) : page === 'audit' ? (
             <AuditLogsView target={auditTarget} refreshSignal={refreshSignal} />
           ) : (

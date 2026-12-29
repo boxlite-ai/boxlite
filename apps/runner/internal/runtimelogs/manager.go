@@ -329,9 +329,12 @@ func (m *Manager) takeBatch() []Record {
 	}
 	batch := make([]Record, n)
 	copy(batch, m.queue[:n])
+	clear(m.queue[:n])
 	m.queue = m.queue[n:]
 	if len(m.queue) == 0 {
 		m.queue = nil
+	} else if cap(m.queue) > 2*len(m.queue) {
+		m.queue = append([]Record(nil), m.queue...)
 	}
 	m.queuedBytes = max(0, m.queuedBytes-bytesTaken)
 	m.inFlight++

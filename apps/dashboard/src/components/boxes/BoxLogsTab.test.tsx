@@ -113,6 +113,7 @@ describe('BoxLogsTab', () => {
         params: expect.objectContaining({ limit: 500 }),
       }),
     )
+    expect(container.textContent).toContain('10:00:01.123')
     expect(container.textContent).toContain('Listening on :3000')
     expect(container.textContent).toContain('exec · a4c7')
     expect(container.textContent).toContain('Lines: 2')
@@ -147,6 +148,48 @@ describe('BoxLogsTab', () => {
     )
   })
 
+  it('opens the detail sheet on Enter key, excludes rate-limited notices from stderr count, and issues one request on refresh', async () => {
+    mocks.get.mockResolvedValue({
+      data: {
+        items: [
+          ...SAMPLE_RESPONSE.items,
+          {
+            timestamp: '2026-12-28T10:00:09.000Z',
+            source: 'main',
+            stream: 'stderr',
+            executionId: '',
+            body: '[boxlite] logs rate-limited, some output dropped',
+          },
+        ],
+        hasMore: true,
+      },
+    })
+
+    await renderTab()
+
+    expect(mocks.get).toHaveBeenCalledTimes(1)
+    expect(container.textContent).toContain('Latest 3 lines')
+    expect(container.textContent).toContain('1 stderr')
+
+    const rows = container.querySelectorAll('tbody tr')
+    await act(async () => {
+      rows[2].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
+    await flush()
+
+    expect(document.body.textContent).toContain('Log entry')
+    expect(document.body.textContent).toContain('[boxlite] logs rate-limited, some output dropped')
+
+    const refreshBtn = container.querySelector('button[aria-label="Refresh logs"]') as HTMLButtonElement | null
+    expect(refreshBtn).not.toBeNull()
+    await act(async () => {
+      refreshBtn?.click()
+    })
+    await flush()
+
+    expect(mocks.get).toHaveBeenCalledTimes(2)
+  })
+
   it('shows the disabled state when the organization returns 403', async () => {
     const err = new AxiosError('Forbidden', 'ERR_BAD_REQUEST', undefined, undefined, {
       status: 403,
@@ -160,6 +203,23 @@ describe('BoxLogsTab', () => {
     await renderTab()
 
     expect(container.textContent).toContain('Runtime logs are not enabled')
+    expect(container.textContent).toContain('Contact BoxLite support')
+  })
+
+  it('shows the unavailable state without retry when the server returns 503', async () => {
+    const err = new AxiosError('Service Unavailable', 'ERR_BAD_RESPONSE', undefined, undefined, {
+      status: 503,
+      statusText: 'Service Unavailable',
+      headers: new AxiosHeaders(),
+      config: { headers: new AxiosHeaders() },
+      data: {},
+    })
+    mocks.get.mockRejectedValue(err)
+
+    await renderTab()
+
+    expect(container.textContent).toContain('Runtime logs are unavailable')
+    expect(container.textContent).not.toContain('Retry')
   })
 
   it('shows the empty state when no logs are returned', async () => {

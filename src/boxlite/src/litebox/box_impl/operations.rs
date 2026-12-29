@@ -59,7 +59,7 @@ impl BoxImpl {
     /// Acquire the box's exclusive lifecycle lock as an owned guard so it can be
     /// transferred into `CleanupGuard` / `CleanupPayload` and held until rollback
     /// finishes.
-    pub(super) async fn acquire_operation_lock(&self) -> BoxliteResult<OwnedLockGuard> {
+    pub(in crate::litebox) async fn acquire_operation_lock(&self) -> BoxliteResult<OwnedLockGuard> {
         let lock_id = self.state.read().lock_id.ok_or_else(|| {
             BoxliteError::Internal(format!("box {} is missing lock_id", self.id()))
         })?;
@@ -75,7 +75,10 @@ impl BoxImpl {
         self.refresh_cached_state(&current)
     }
 
-    pub(super) fn refresh_cached_state(&self, current: &BoxState) -> BoxliteResult<BoxState> {
+    pub(in crate::litebox) fn refresh_cached_state(
+        &self,
+        current: &BoxState,
+    ) -> BoxliteResult<BoxState> {
         let mut state = self.state.write();
         if self.live.initialized()
             && current.status == BoxStatus::Running

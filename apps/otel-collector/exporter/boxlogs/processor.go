@@ -33,8 +33,13 @@ const (
 	attrLogStream      = "box.log.stream"
 	attrLogExecutionID = "box.log.execution_id"
 
-	maxBoxesPerBatch   = 128
-	maxRecordsPerBatch = 2048
+	maxBoxesPerBatch     = 128
+	maxRecordsPerBatch   = 2048
+	maxExecutionIDBytes  = 128
+	maxBodyBytes         = 32*1024 + len("...[truncated]")
+	maxBatchPayloadBytes = 4 * 1024 * 1024
+	maxTimestampPast     = 3 * 24 * time.Hour
+	maxTimestampFuture   = 1 * time.Minute
 )
 
 var validSQLIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -106,7 +111,8 @@ func createWithClient(_ context.Context, set processor.Settings, raw component.C
 			return next.ConsumeLogs(ctx, ld)
 		}
 		auth := meta.Get("authorization")
-		if len(marker) != 1 || marker[0] != "v1" || len(auth) != 1 || !strings.HasPrefix(auth[0], "Bearer ") {
+		if len(marker) != 1 || marker[0] != "v1" || len(auth) != 1 ||
+			!strings.HasPrefix(auth[0], "Bearer ") || strings.TrimSpace(strings.TrimPrefix(auth[0], "Bearer ")) == "" {
 			logger.Warn("Rejected Box runtime logs batch with invalid Runner credentials")
 			return consumererror.NewPermanent(errors.New("invalid Runner credentials"))
 		}
@@ -158,45 +164,81 @@ func (h *handler) post(req *http.Request, dest any) error {
 
 func (h *handler) store(ctx context.Context, ld plog.Logs, auth string) error {
 	rls := ld.ResourceLogs()
-	if rls.Len() == 0 || rls.Len() > maxBoxesPerBatch {
+	totalRecords := ld.LogRecordCount()
+	if rls.Len() == 0 || rls.Len() > maxBoxesPerBatch || totalRecords == 0 || totalRecords > maxRecordsPerBatch {
 		return consumererror.NewPermanent(errors.New("invalid Box logs batch size"))
 	}
 
 	now := time.Now().UTC()
-	rows := make([]clickHouseRow, 0, ld.LogRecordCount())
+	minTS := now.Add(-maxTimestampPast)
+	maxTS := now.Add(maxTimestampFuture)
+	rows := make([]clickHouseRow, 0, totalRecords)
 	seenIDs := make(map[string]struct{}, rls.Len())
 	ids := make([]string, 0, rls.Len())
+	totalPayloadBytes := 0
+	droppedInvalid := 0
 
 	for i := 0; i < rls.Len(); i++ {
 		rl := rls.At(i)
 		idVal, ok := rl.Resource().Attributes().Get(attrBoxID)
+		if !ok {
+			droppedInvalid++
+			continue
+		}
 		boxID := idVal.AsString()
-		if !ok || boxID == "" || len(boxID) > 128 {
+		if boxID == "" || len(boxID) > 128 {
+			droppedInvalid++
 			continue
 		}
 		sls := rl.ScopeLogs()
 		for j := 0; j < sls.Len(); j++ {
 			recs := sls.At(j).LogRecords()
 			for k := 0; k < recs.Len(); k++ {
-				if len(rows) >= maxRecordsPerBatch {
-					return consumererror.NewPermanent(errors.New("Box logs batch exceeds max records"))
-				}
 				rec := recs.At(k)
 				ra := rec.Attributes()
-				srcVal, _ := ra.Get(attrLogSource)
+				srcVal, ok := ra.Get(attrLogSource)
+				if !ok {
+					droppedInvalid++
+					continue
+				}
 				source := srcVal.AsString()
 				if source != "main" && source != "exec" {
+					droppedInvalid++
 					continue
 				}
-				strVal, _ := ra.Get(attrLogStream)
+				strVal, ok := ra.Get(attrLogStream)
+				if !ok {
+					droppedInvalid++
+					continue
+				}
 				stream := strVal.AsString()
 				if stream != "stdout" && stream != "stderr" {
+					droppedInvalid++
 					continue
 				}
-				execVal, _ := ra.Get(attrLogExecutionID)
+				executionID := ""
+				if execVal, ok := ra.Get(attrLogExecutionID); ok {
+					executionID = execVal.AsString()
+				}
+				if len(executionID) > maxExecutionIDBytes {
+					droppedInvalid++
+					continue
+				}
+				bodyText := rec.Body().AsString()
+				if len(bodyText) > maxBodyBytes {
+					droppedInvalid++
+					continue
+				}
 				ts := rec.Timestamp().AsTime().UTC()
 				if rec.Timestamp() == 0 {
 					ts = now
+				} else if ts.Before(minTS) || ts.After(maxTS) {
+					droppedInvalid++
+					continue
+				}
+				totalPayloadBytes += len(boxID) + len(executionID) + len(bodyText)
+				if totalPayloadBytes > maxBatchPayloadBytes {
+					return consumererror.NewPermanent(errors.New("Box logs batch exceeds max payload bytes"))
 				}
 				if _, exists := seenIDs[boxID]; !exists {
 					seenIDs[boxID] = struct{}{}
@@ -207,11 +249,17 @@ func (h *handler) store(ctx context.Context, ld plog.Logs, auth string) error {
 					Timestamp:   ts.Format("2006-01-02 15:04:05.000"),
 					Source:      source,
 					Stream:      stream,
-					ExecutionID: execVal.AsString(),
-					Body:        rec.Body().AsString(),
+					ExecutionID: executionID,
+					Body:        bodyText,
 				})
 			}
 		}
+	}
+	if droppedInvalid > 0 {
+		h.logger.Warn("Dropped invalid Box runtime log records",
+			zap.Int("dropped", droppedInvalid),
+			zap.Int("accepted", len(rows)),
+		)
 	}
 	if len(rows) == 0 {
 		return consumererror.NewPermanent(errors.New("no valid Box log records in batch"))

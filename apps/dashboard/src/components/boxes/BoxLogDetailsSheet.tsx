@@ -43,7 +43,8 @@ export function BoxLogDetailsSheet({
   if (!log) return null
 
   const sourceLabel = log.source === 'main' ? 'Main process' : 'Exec command'
-  const isErr = log.stream === 'stderr'
+  const isNotice = log.body.startsWith('[boxlite] logs rate-limited')
+  const isErr = log.stream === 'stderr' && !isNotice
 
   return (
     <Sheet open onOpenChange={onOpenChange}>
@@ -102,7 +103,7 @@ export function BoxLogDetailsSheet({
               <pre
                 className={cn(
                   'overflow-x-auto whitespace-pre-wrap break-words rounded-control border border-border bg-secondary/40 p-3 font-mono text-meta leading-5',
-                  isErr ? 'text-destructive-foreground' : 'text-foreground',
+                  isErr ? 'text-destructive-foreground' : isNotice ? 'text-warning-foreground' : 'text-foreground',
                 )}
               >
                 {log.body}

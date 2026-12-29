@@ -119,6 +119,7 @@ import {
   PanelLeft as LucidePanelLeft,
   Pin as LucidePin,
   Pause as LucidePause,
+  Paperclip as LucidePaperclip,
   Pencil as LucidePencil,
   Play as LucidePlay,
   PlayIcon as LucidePlayIcon,
@@ -278,6 +279,7 @@ export const MoreVertical = thinIcon(LucideMoreVertical)
 export const PanelLeft = thinIcon(LucidePanelLeft)
 export const Pin = thinIcon(LucidePin)
 export const Pause = thinIcon(LucidePause)
+export const Paperclip = thinIcon(LucidePaperclip)
 export const Pencil = thinIcon(LucidePencil)
 export const Play = thinIcon(LucidePlay)
 export const PlayIcon = thinIcon(LucidePlayIcon)

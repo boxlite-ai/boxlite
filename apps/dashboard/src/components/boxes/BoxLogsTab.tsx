@@ -14,7 +14,7 @@ import { type BoxLogEntry, type BoxLogSource, type BoxLogStream, useBoxLogs } fr
 import { cn } from '@/lib/utils'
 import { type Box } from '@boxlite-ai/api-client'
 import { isAxiosError } from 'axios'
-import { format, subDays, subHours, subMinutes } from 'date-fns'
+import { subDays, subHours, subMinutes } from 'date-fns'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BoxLogDetailsSheet } from './BoxLogDetailsSheet'
 
@@ -34,12 +34,20 @@ const CHOICES = 'rounded-control border border-border bg-background p-0.5'
 const CHOICE =
   'h-7 min-w-9 rounded-inset px-2 font-semibold text-muted-foreground data-[state=on]:bg-selection data-[state=on]:text-primary focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
 
-function formatLineTime(timestamp: string, multiDay: boolean) {
-  try {
-    return format(new Date(timestamp), multiDay ? 'MM-dd HH:mm:ss.SSS' : 'HH:mm:ss.SSS')
-  } catch {
-    return timestamp
-  }
+function pad2(n: number) {
+  return String(n).padStart(2, '0')
+}
+
+function pad3(n: number) {
+  return String(n).padStart(3, '0')
+}
+
+function formatLineTimeUtc(timestamp: string, multiDay: boolean) {
+  const date = new Date(timestamp)
+  if (Number.isNaN(date.getTime())) return timestamp
+  const time = `${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())}:${pad2(date.getUTCSeconds())}.${pad3(date.getUTCMilliseconds())}`
+  if (!multiDay) return time
+  return `${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())} ${time}`
 }
 
 function shortExecLabel(executionId: string) {
@@ -47,8 +55,13 @@ function shortExecLabel(executionId: string) {
   return `exec · ${executionId.slice(-4)}`
 }
 
-function isRateLimitNotice(entry: BoxLogEntry) {
-  return entry.body.startsWith('[boxlite]') && entry.body.includes('rate limit')
+export function isRateLimitNotice(entry: BoxLogEntry) {
+  return entry.body.startsWith('[boxlite] logs rate-limited')
+}
+
+function nextRefreshDate(prev: Date) {
+  const now = Date.now()
+  return now > prev.getTime() ? new Date(now) : new Date(prev.getTime() + 1)
 }
 
 function LogsSkeleton() {
@@ -82,7 +95,7 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
 
   useEffect(() => {
     if (!refreshSignal) return
-    setNow(new Date())
+    setNow((prev) => nextRefreshDate(prev))
   }, [refreshSignal])
 
   const activePreset = PRESETS.find((p) => p.key === range) ?? PRESETS[1]
@@ -118,17 +131,18 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
     if (atBottom) {
       scrollToBottom()
     }
-  }, [allItems.length, atBottom, scrollToBottom])
+  }, [allItems, atBottom, scrollToBottom])
 
   useEffect(() => {
     const scroller = getScroller()
     if (!scroller) return
-    const onScroll = () => {
+    const syncBottom = () => {
       setAtBottom(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 36)
     }
-    scroller.addEventListener('scroll', onScroll, { passive: true })
-    return () => scroller.removeEventListener('scroll', onScroll)
-  }, [getScroller, allItems.length])
+    syncBottom()
+    scroller.addEventListener('scroll', syncBottom, { passive: true })
+    return () => scroller.removeEventListener('scroll', syncBottom)
+  }, [getScroller, allItems])
 
   const handleDownload = () => {
     const lines = allItems
@@ -142,13 +156,16 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
     const blob = new Blob([lines], { type: 'text/plain;charset=utf-8' })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
+    const safeName = (box.name || box.id).replace(/[^a-zA-Z0-9._-]+/g, '-')
     link.href = url
-    link.download = `${box.name || box.id}-${range}.log`
+    link.download = `${safeName}-${range}.log`
     link.click()
-    URL.revokeObjectURL(url)
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
-  const isDisabledByOrg = isError && isAxiosError(error) && error.response?.status === 403
+  const errorStatus = isError && isAxiosError(error) ? error.response?.status : undefined
+  const isDisabledByOrg = errorStatus === 403
+  const isUnavailable = errorStatus === 503
   const hasFilters = Boolean(executionId || source !== 'all' || stream !== 'all')
 
   return (
@@ -162,7 +179,7 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
           onValueChange={(v) => {
             if (v) {
               setRange(v as RangeKey)
-              setNow(new Date())
+              setNow((prev) => nextRefreshDate(prev))
             }
           }}
           spacing={0.5}
@@ -176,7 +193,13 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
           ))}
         </ToggleGroup>
 
-        <Select value={source} onValueChange={(v) => setSource(v as SourceFilter)}>
+        <Select
+          value={source}
+          onValueChange={(v) => {
+            setSource(v as SourceFilter)
+            setNow((prev) => nextRefreshDate(prev))
+          }}
+        >
           <SelectTrigger aria-label="Log source" className="h-9 w-[140px] rounded-control text-body">
             <SelectValue />
           </SelectTrigger>
@@ -187,7 +210,13 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
           </SelectContent>
         </Select>
 
-        <Select value={stream} onValueChange={(v) => setStream(v as StreamFilter)}>
+        <Select
+          value={stream}
+          onValueChange={(v) => {
+            setStream(v as StreamFilter)
+            setNow((prev) => nextRefreshDate(prev))
+          }}
+        >
           <SelectTrigger aria-label="Output stream" className="h-9 w-[124px] rounded-control text-body">
             <SelectValue />
           </SelectTrigger>
@@ -199,13 +228,16 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
         </Select>
 
         {executionId && (
-          <span className="inline-flex h-9 items-center gap-1.5 rounded-control border border-border bg-secondary px-2.5 font-mono text-meta text-foreground">
-            {executionId}
+          <span className="inline-flex h-9 items-center gap-1 rounded-control border border-border bg-secondary pl-2.5 pr-1 font-mono text-meta text-foreground">
+            <span>{executionId}</span>
             <button
               type="button"
-              onClick={() => setExecutionId('')}
+              onClick={() => {
+                setExecutionId('')
+                setNow((prev) => nextRefreshDate(prev))
+              }}
               aria-label="Clear execution filter"
-              className="text-muted-foreground hover:text-foreground"
+              className="inline-flex size-6 items-center justify-center rounded-inset text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [@media(pointer:coarse)]:size-8"
             >
               <X className="size-3.5" />
             </button>
@@ -229,10 +261,7 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
             variant="outline"
             size="icon"
             type="button"
-            onClick={() => {
-              setNow(new Date())
-              void refetch()
-            }}
+            onClick={() => setNow((prev) => nextRefreshDate(prev))}
             disabled={isFetching}
             aria-label="Refresh logs"
             title="Refresh logs"
@@ -257,8 +286,18 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
               </EmptyMedia>
               <EmptyTitle>Runtime logs are not enabled</EmptyTitle>
               <EmptyDescription>
-                Ask your organization administrator to enable runtime log collection for this organization.
+                Runtime log collection is not enabled for this organization. Contact BoxLite support to enable it.
               </EmptyDescription>
+            </EmptyHeader>
+          </Empty>
+        ) : isUnavailable ? (
+          <Empty role="status" className="flex-1 border-0">
+            <EmptyHeader>
+              <EmptyMedia variant="icon">
+                <FileText className="size-4" />
+              </EmptyMedia>
+              <EmptyTitle>Runtime logs are unavailable</EmptyTitle>
+              <EmptyDescription>Runtime log storage is not configured in this environment.</EmptyDescription>
             </EmptyHeader>
           </Empty>
         ) : isError ? (
@@ -287,7 +326,7 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
             </EmptyHeader>
           </Empty>
         ) : (
-          <Table className="table-fixed">
+          <Table className="min-w-[560px] table-fixed">
             <TableHeader className="sticky top-0 z-10 bg-background [&_th]:relative [&_th]:after:absolute [&_th]:after:inset-x-0 [&_th]:after:bottom-0 [&_th]:after:h-px [&_th]:after:bg-border">
               <TableRow className="border-b-0 hover:bg-background">
                 <TableHead className={multiDay ? 'w-[164px]' : 'w-[120px]'}>Time</TableHead>
@@ -304,15 +343,24 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
                 return (
                   <TableRow
                     key={`${entry.timestamp}-${index}`}
+                    tabIndex={0}
+                    role="button"
+                    aria-label={`Inspect log entry at ${formatLineTimeUtc(entry.timestamp, multiDay)} UTC`}
                     data-state={isSelected ? 'selected' : undefined}
                     onClick={() => setSelectedLog(entry)}
-                    className="cursor-pointer border-border/60"
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault()
+                        setSelectedLog(entry)
+                      }
+                    }}
+                    className="cursor-pointer border-border/60 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
                   >
                     <TableCell
                       className="py-2 font-mono text-meta tabular-nums text-muted-foreground"
                       title={entry.timestamp}
                     >
-                      {formatLineTime(entry.timestamp, multiDay)}
+                      {formatLineTimeUtc(entry.timestamp, multiDay)}
                     </TableCell>
                     <TableCell className="truncate py-2 font-mono text-meta">
                       {entry.source === 'exec' ? (
@@ -356,7 +404,7 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
       </div>
 
       {/* Footer matching AuditLogs */}
-      {!isDisabledByOrg && (
+      {!isDisabledByOrg && !isUnavailable && (
         <div className="flex flex-none flex-wrap items-center justify-between gap-2 text-meta text-muted-foreground">
           <div className="flex items-center gap-2 tabular-nums">
             <span>{data?.hasMore ? `Latest ${allItems.length} lines` : `Lines: ${allItems.length}`}</span>
@@ -376,7 +424,10 @@ export function BoxLogsTab({ box, refreshSignal }: { box: Box; refreshSignal?: n
         onOpenChange={(open) => {
           if (!open) setSelectedLog(null)
         }}
-        onFilterExecution={(execId) => setExecutionId(execId)}
+        onFilterExecution={(execId) => {
+          setExecutionId(execId)
+          setNow((prev) => nextRefreshDate(prev))
+        }}
       />
     </div>
   )

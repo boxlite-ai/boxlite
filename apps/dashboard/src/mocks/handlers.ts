@@ -284,8 +284,10 @@ export const handlers = [
     const sourceFilter = searchParams.get('source')
     const streamFilter = searchParams.get('stream')
     const execFilter = searchParams.get('executionId')
-    const fromMs = Number(searchParams.get('from'))
-    const toMs = Number(searchParams.get('to'))
+    const fromRaw = searchParams.get('from')
+    const toRaw = searchParams.get('to')
+    const fromMs = fromRaw ? Number(fromRaw) : NaN
+    const toMs = toRaw ? Number(toRaw) : NaN
     const ts = (offsetSec: number) => new Date(MOCK_LOGS_ANCHOR_MS - offsetSec * 1000).toISOString()
 
     const matches = (r: { timestamp: string; source: string; stream: string; executionId: string }) => {
@@ -526,7 +528,7 @@ export const handlers = [
         source: 'main',
         stream: 'stderr',
         executionId: '',
-        body: '[boxlite] rate limit exceeded (128 KiB/s); dropped 42,180 bytes of stdout/stderr output',
+        body: '[boxlite] logs rate-limited, some output dropped',
       },
       {
         timestamp: ts(12),

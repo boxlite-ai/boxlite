@@ -41,7 +41,7 @@ func makeMultiBoxLogs(entries ...struct {
 	body   string
 }) plog.Logs {
 	ld := plog.NewLogs()
-	ts := pcommon.NewTimestampFromTime(time.UnixMilli(1_700_000_000_000))
+	ts := pcommon.NewTimestampFromTime(time.Now().UTC())
 	for _, e := range entries {
 		rl := ld.ResourceLogs().AppendEmpty()
 		rl.Resource().Attributes().PutStr(attrBoxID, e.boxID)
@@ -208,6 +208,99 @@ func TestBoxLogsAuthErrorsAndRetryability(t *testing.T) {
 			}
 			if consumererror.IsPermanent(err) != tc.permanent {
 				t.Fatalf("expected permanent=%v, got err=%v", tc.permanent, err)
+			}
+		})
+	}
+}
+
+func TestBoxLogsRejectsOutOfWindowOversizedAndEmptyBearer(t *testing.T) {
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			t.Fatalf("unexpected upstream call for rejected batch")
+			return nil, nil
+		}),
+	}
+	cfg := defaultConfig().(*Config)
+	cfg.APIURL = "http://api.test"
+	cfg.Endpoint = "http://clickhouse.test"
+	next, _ := consumer.NewLogs(func(_ context.Context, _ plog.Logs) error { return nil })
+	proc, err := createWithClient(context.Background(), processor.Settings{}, cfg, next, httpClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty Bearer token must be permanently rejected before upstream calls.
+	validBatch := makeMultiBoxLogs(struct {
+		boxID  string
+		source string
+		stream string
+		body   string
+	}{"box-1", "main", "stdout", "ok"})
+	md := client.NewMetadata(map[string][]string{
+		HeaderMarker:    {"v1"},
+		"authorization": {"Bearer   "},
+	})
+	emptyBearerCtx := client.NewContext(context.Background(), client.Info{Metadata: md})
+	if err := proc.ConsumeLogs(emptyBearerCtx, validBatch); !consumererror.IsPermanent(err) {
+		t.Fatalf("expected permanent error for empty Bearer token, got %v", err)
+	}
+
+	// Oversized batch record count rejected before allocating rows.
+	oversizedCount := plog.NewLogs()
+	rl := oversizedCount.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr(attrBoxID, "box-1")
+	recs := rl.ScopeLogs().AppendEmpty().LogRecords()
+	nowTS := pcommon.NewTimestampFromTime(time.Now().UTC())
+	for i := 0; i < maxRecordsPerBatch+1; i++ {
+		lr := recs.AppendEmpty()
+		lr.SetTimestamp(nowTS)
+		lr.Body().SetStr("x")
+		lr.Attributes().PutStr(attrLogSource, "main")
+		lr.Attributes().PutStr(attrLogStream, "stdout")
+	}
+	if err := proc.ConsumeLogs(runnerCtx("tok"), oversizedCount); !consumererror.IsPermanent(err) {
+		t.Fatalf("expected permanent error for oversized record count, got %v", err)
+	}
+
+	// Out-of-window timestamps (past > 3d and future > 1m) are dropped.
+	for _, ts := range []time.Time{
+		time.Now().UTC().Add(-(maxTimestampPast + time.Hour)),
+		time.Now().UTC().Add(maxTimestampFuture + time.Minute),
+	} {
+		ld := plog.NewLogs()
+		r := ld.ResourceLogs().AppendEmpty()
+		r.Resource().Attributes().PutStr(attrBoxID, "box-1")
+		lr := r.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+		lr.Body().SetStr("stale")
+		lr.Attributes().PutStr(attrLogSource, "main")
+		lr.Attributes().PutStr(attrLogStream, "stdout")
+		if err := proc.ConsumeLogs(runnerCtx("tok"), ld); !consumererror.IsPermanent(err) {
+			t.Fatalf("expected permanent error when all records are out of window (%v), got %v", ts, err)
+		}
+	}
+
+	// Oversized body and execution_id are dropped.
+	for _, tc := range []struct {
+		name   string
+		execID string
+		body   string
+	}{
+		{"oversized_exec_id", strings.Repeat("a", maxExecutionIDBytes+1), "ok"},
+		{"oversized_body", "exec-1", strings.Repeat("b", maxBodyBytes+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ld := plog.NewLogs()
+			r := ld.ResourceLogs().AppendEmpty()
+			r.Resource().Attributes().PutStr(attrBoxID, "box-1")
+			lr := r.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			lr.SetTimestamp(nowTS)
+			lr.Body().SetStr(tc.body)
+			lr.Attributes().PutStr(attrLogSource, "main")
+			lr.Attributes().PutStr(attrLogStream, "stdout")
+			lr.Attributes().PutStr(attrLogExecutionID, tc.execID)
+			if err := proc.ConsumeLogs(runnerCtx("tok"), ld); !consumererror.IsPermanent(err) {
+				t.Fatalf("expected permanent error for %s, got %v", tc.name, err)
 			}
 		})
 	}

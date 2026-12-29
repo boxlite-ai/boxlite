@@ -1,14 +1,14 @@
-//! Runner-private runtime logs bridge over `LiteBox::configure_runtime_logs_sources`.
+//! Runner-private runtime logs bridge over `LiteBox::configure_runtime_logs`.
 //!
-//! Consumes PR1 `RuntimeLogs` directly on Tokio, runs pre-assembly rate limiting,
-//! line assembly, and gap detection in Rust, and exposes a low-frequency batched
-//! pull reader excluded from public `boxlite.h`.
+//! Consumes `RuntimeLogs` directly on Tokio, runs pre-assembly byte rate
+//! limiting, line assembly, and truncation in Rust, and exposes a low-frequency
+//! batched pull reader excluded from public `boxlite.h`.
 
 pub mod processor;
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use boxlite::litebox::logs::RuntimeLogs;
 use tokio::sync::{Mutex as TokioMutex, mpsc};
@@ -50,7 +50,7 @@ fn spawn_consumer(
     let (tx, rx) = mpsc::channel(BATCH_CHANNEL_CAPACITY);
     let consumer = tokio_rt.spawn(async move {
         let mut processor = LogProcessor::new(cfg, Instant::now());
-        let mut ticker = tokio::time::interval(Duration::from_millis(200));
+        let mut ticker = tokio::time::interval(processor.batch_flush_interval());
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut since_yield = 0usize;
 
@@ -63,11 +63,13 @@ fn spawn_consumer(
                     match item {
                         Some(ev) => {
                             processor.handle_item(ev, now, now_ms);
-                            if processor.should_flush_batch(now)
-                                && let Some(batch) = processor.take_batch()
-                                && tx.send(batch).await.is_err()
-                            {
-                                return;
+                            while processor.should_flush_batch(now) {
+                                let Some(batch) = processor.take_batch() else {
+                                    break;
+                                };
+                                if tx.send(batch).await.is_err() {
+                                    return;
+                                }
                             }
                             since_yield += 1;
                             if since_yield >= FRAMES_PER_YIELD {
@@ -77,8 +79,10 @@ fn spawn_consumer(
                         }
                         None => {
                             processor.finish(now, now_ms);
-                            if let Some(batch) = processor.take_batch() {
-                                let _ = tx.send(batch).await;
+                            while let Some(batch) = processor.take_batch() {
+                                if tx.send(batch).await.is_err() {
+                                    return;
+                                }
                             }
                             return;
                         }
@@ -86,11 +90,13 @@ fn spawn_consumer(
                 }
                 _ = ticker.tick() => {
                     let now = Instant::now();
-                    if processor.should_flush_batch(now)
-                        && let Some(batch) = processor.take_batch()
-                        && tx.send(batch).await.is_err()
-                    {
-                        return;
+                    while processor.should_flush_batch(now) {
+                        let Some(batch) = processor.take_batch() else {
+                            break;
+                        };
+                        if tx.send(batch).await.is_err() {
+                            return;
+                        }
                     }
                 }
             }
@@ -106,8 +112,8 @@ fn spawn_consumer(
 
 /// Arm runtime log collection before boot and return a private batched reader.
 ///
-/// If both `main_enabled` and `exec_enabled` are false, clears any pending
-/// subscription and delivers a null reader with no error.
+/// If `enabled` is false, clears any pending subscription and delivers a null
+/// reader with no error.
 ///
 /// # Safety
 /// `handle`, `config_json`, and `cb` must be valid for the call; callback owns
@@ -135,7 +141,7 @@ pub unsafe extern "C" fn boxlite_internal_runner_logs_configure(
                 unsafe {
                     write_error(
                         out_error,
-                        boxlite::BoxliteError::Internal("invalid UTF-8 log config".into()),
+                        boxlite::BoxliteError::InvalidArgument("invalid UTF-8 log config".into()),
                     )
                 };
                 return BoxliteErrorCode::InvalidArgument;
@@ -147,7 +153,9 @@ pub unsafe extern "C" fn boxlite_internal_runner_logs_configure(
                 unsafe {
                     write_error(
                         out_error,
-                        boxlite::BoxliteError::Internal(format!("invalid log config JSON: {err}")),
+                        boxlite::BoxliteError::InvalidArgument(format!(
+                            "invalid log config JSON: {err}"
+                        )),
                     )
                 };
                 return BoxliteErrorCode::InvalidArgument;
@@ -200,37 +208,38 @@ pub unsafe extern "C" fn boxlite_internal_runner_logs_next_batch(
     let rx = reader.rx.clone();
     let queue = handle.queue.clone();
     let ud = user_data as usize;
-    reader.pending_next = Some(
-        handle
-            .tokio_rt
-            .spawn(async move {
-                let batch_opt = rx.lock().await.recv().await;
-                let result = match batch_opt {
-                    None => Ok(None),
-                    Some(batch) => serde_json::to_string(&batch)
-                        .map_err(|_| {
-                            boxlite::BoxliteError::Internal("log batch serialization failed".into())
+    let next_handle = handle
+        .tokio_rt
+        .spawn(async move {
+            let batch_opt = rx.lock().await.recv().await;
+            let result = match batch_opt {
+                None => Ok(None),
+                Some(batch) => serde_json::to_string(&batch)
+                    .map_err(|_| {
+                        boxlite::BoxliteError::Internal("log batch serialization failed".into())
+                    })
+                    .and_then(|json| {
+                        CString::new(json).map(Some).map_err(|_| {
+                            boxlite::BoxliteError::Internal(
+                                "log batch contains interior NUL".into(),
+                            )
                         })
-                        .and_then(|json| {
-                            CString::new(json).map(Some).map_err(|_| {
-                                boxlite::BoxliteError::Internal(
-                                    "log batch contains interior NUL".into(),
-                                )
-                            })
-                        }),
-                };
-                push_event(
-                    &queue,
-                    RuntimeEvent::RunnerLogsBatch {
-                        cb,
-                        user_data: ud,
-                        result,
-                    },
-                )
-                .await;
-            })
-            .abort_handle(),
-    );
+                    }),
+            };
+            push_event(
+                &queue,
+                RuntimeEvent::RunnerLogsBatch {
+                    cb,
+                    user_data: ud,
+                    result,
+                },
+            )
+            .await;
+        })
+        .abort_handle();
+    if let Some(prev) = reader.pending_next.replace(next_handle) {
+        prev.abort();
+    }
     BoxliteErrorCode::Ok
 }
 

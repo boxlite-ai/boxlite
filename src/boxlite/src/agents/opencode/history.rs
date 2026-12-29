@@ -514,7 +514,7 @@ pub(super) struct BusyPeriod {
 
 impl BusyPeriod {
     /// The messages, unless the read stopped at its bound before their start.
-    fn complete(self) -> Option<Vec<Value>> {
+    pub(super) fn complete(self) -> Option<Vec<Value>> {
         self.is_complete.then_some(self.messages)
     }
 }
