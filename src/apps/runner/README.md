@@ -17,8 +17,19 @@ digest RPC timings and outcomes, with 1% trace sampling. These calls start
 independent traces without an incoming `traceparent`. Guest workloads are
 outside this instrumentation. Do not forward the same journal to the Collector.
 
+For submitted operations, the native scheduler uses `tracing` and
+`tracing-opentelemetry` with the OpenTelemetry Rust SDK. Each item inherits
+its own W3C `traceparent`, including the upstream sampling decision. The
+admission and execution spans share the dispatch parent. Wait, create and
+start spans belong to execution or to recovery after a restart. A duplicate
+records admission only. Missing or invalid parents use local 1% root sampling.
+To correlate a whole request, the API must supply the dispatch context per
+item. The bridge exports only the `cp.operation` span target. Diagnostics
+inside an active span include its trace and span IDs.
+
 Collector outages and full queues can lose records. They never block dispatch.
-Shutdown allows three seconds to flush and reports incomplete exports to stderr.
+Shutdown requests a three-second flush. A successful shutdown does not
+guarantee that every record reached the storage backend.
 
 Run the self-contained tests from the repository root:
 

@@ -1,5 +1,6 @@
 //! Mirror fixed native diagnostics without exporting error details or tenant fields.
 use cp_common::telemetry::{self, Exporter, Service, Telemetry};
+use opentelemetry::trace::{SpanContext, TraceContextExt};
 use serde_json::json;
 use std::{
     io,
@@ -20,6 +21,7 @@ struct Line {
     time: SystemTime,
     level: Level,
     text: String,
+    context: SpanContext,
 }
 
 #[derive(Clone)]
@@ -74,8 +76,14 @@ impl Export {
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_nanos();
-                        json!({"timeUnixNano": at.to_string(), "severityNumber": severity,
-                        "severityText": line.level.as_str(), "body": {"stringValue": line.text}})
+                        let mut record = json!({"timeUnixNano": at.to_string(), "severityNumber": severity,
+                        "severityText": line.level.as_str(), "body": {"stringValue": line.text}});
+                        if line.context.is_valid() {
+                            record["traceId"] = json!(line.context.trace_id().to_string());
+                            record["spanId"] = json!(line.context.span_id().to_string());
+                            record["flags"] = json!(u8::from(line.context.is_sampled()));
+                        }
+                        record
                     })
                     .collect();
                 let count = records.len();
@@ -162,6 +170,11 @@ impl<S: Subscriber> Layer<S> for Logs {
                 time: SystemTime::now(),
                 level: *event.metadata().level(),
                 text,
+                // A subscriber cannot re-enter tracing's dispatcher here.
+                context: opentelemetry::Context::current()
+                    .span()
+                    .span_context()
+                    .clone(),
             };
             if self.tx.try_send(line).is_err() {
                 self.lost.fetch_add(1, Ordering::Relaxed);

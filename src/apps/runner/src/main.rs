@@ -7,6 +7,7 @@ use cp_runner::next::{
     BacklogLimit, HostInfo, InstanceRuntime, LinuxSampler, LocalRuntime, RedisHeartbeat, Runner,
     Settings,
     protocol::{RegisterRunnerRequest, Resources},
+    trace::Traces,
 };
 use serde::Deserialize;
 use std::{io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
@@ -52,7 +53,7 @@ fn required(name: &str) -> io::Result<String> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("missing {name}")))
 }
 
-fn init_logging(logs: Option<otlp::Logs>) {
+fn init_logging(logs: Option<otlp::Logs>, traces: Option<&Traces>) {
     use tracing_subscriber::{filter::Targets, prelude::*};
     let runner = Targets::new().with_target("cp_runner", tracing::Level::INFO);
     tracing_subscriber::registry()
@@ -63,19 +64,19 @@ fn init_logging(logs: Option<otlp::Logs>) {
                 .with_filter(runner.clone()),
         )
         .with(logs.map(|layer| layer.with_filter(runner)))
+        .with(traces.map(Traces::layer))
         .init();
 }
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    let exporter = std::env::var("CP_OTLP_URL")
-        .ok()
-        .map(|url| otlp::Export::start(&url))
-        .transpose()?;
-    init_logging(exporter.as_ref().map(|e| e.logs.clone()));
+    let endpoint = std::env::var("CP_OTLP_URL").ok();
+    let exporter = endpoint.as_deref().map(otlp::Export::start).transpose()?;
+    let traces = endpoint.as_deref().map(Traces::start).transpose()?;
+    init_logging(exporter.as_ref().map(|e| e.logs.clone()), traces.as_ref());
     let result = run(exporter.as_ref().map(|e| e.rpc.clone())).await;
-    if let Some(exporter) = exporter {
-        exporter.shutdown().await;
+    if let (Some(exporter), Some(traces)) = (exporter, traces) {
+        tokio::join!(exporter.shutdown(), traces.shutdown());
     }
     result
 }
@@ -191,7 +192,7 @@ async fn run(telemetry: Option<cp_common::telemetry::Telemetry>) -> io::Result<(
 fn runner_logs_go_to_stdout() {
     const CHILD: &str = "CP_RUNNER_LOG_TEST";
     if std::env::var_os(CHILD).is_some() {
-        init_logging(None);
+        init_logging(None, None);
         tracing::warn!(target: "cp_runner::next::recovery", "test recovery warning");
         tracing::info!(target: "unrelated", "unrelated event");
         return;

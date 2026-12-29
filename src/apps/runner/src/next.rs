@@ -10,6 +10,7 @@ mod scheduler;
 mod store;
 #[cfg(test)]
 mod tests;
+pub mod trace;
 
 pub use cp_contracts::dispatch as protocol;
 use futures::future::BoxFuture;

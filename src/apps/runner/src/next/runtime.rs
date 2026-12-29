@@ -6,6 +6,7 @@ use boxlite::experimental::{
 };
 use boxlite::{BoxOptions, BoxStatus, BoxliteError, BoxliteOptions, BoxliteRuntime, LiteBox};
 use std::sync::Mutex;
+use tracing::Instrument;
 
 pub enum Observation {
     Configured,
@@ -562,12 +563,20 @@ impl State {
             } else {
                 None
             };
-            permit = Some(self.scheduler.starts.acquire().await.ok()?);
+            permit = Some(
+                self.scheduler
+                    .starts
+                    .acquire()
+                    .instrument(tracing::info_span!(target: "cp.operation", "runner.wait_start"))
+                    .await
+                    .ok()?,
+            );
             if let Some(bx) = existing {
                 bx
             } else {
                 match self
                     .timed(self.runtime.create(w.id.clone(), i.box_id.clone(), opts))
+                    .instrument(tracing::info_span!(target: "cp.operation", "runner.create"))
                     .await
                 {
                     Ok((bx, true)) if bx.id() == w.id => bx,
@@ -630,9 +639,19 @@ impl State {
             }
         }
         if permit.is_none() {
-            permit = Some(self.scheduler.starts.acquire().await.ok()?);
+            permit = Some(
+                self.scheduler
+                    .starts
+                    .acquire()
+                    .instrument(tracing::info_span!(target: "cp.operation", "runner.wait_start"))
+                    .await
+                    .ok()?,
+            );
         }
-        let started = self.timed(bx.start(w.epoch)).await;
+        let started = self
+            .timed(bx.start(w.epoch))
+            .instrument(tracing::info_span!(target: "cp.operation", "runner.start"))
+            .await;
         drop(permit);
         if started.is_ok() {
             let digest = match self.timed(bx.info()).await {

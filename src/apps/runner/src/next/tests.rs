@@ -11,6 +11,7 @@ mod api;
 mod contract;
 mod delivery_limits;
 mod recovery;
+mod tracing_export;
 
 const REGISTERED_LEDGER: u64 = 8;
 

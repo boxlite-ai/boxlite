@@ -3,6 +3,7 @@ use delivery::{Inbox, ReceiptSlots};
 use store::Decision;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
+use tracing::Instrument;
 
 pub(super) struct Scheduler {
     pub starts: Semaphore,
@@ -77,6 +78,7 @@ impl State {
     ) -> io::Result<()> {
         if self.stop.is_cancelled() {
             for i in items {
+                trace::operation(&i, "runner.admission").record("outcome", "Rejected");
                 slots.send(i.reject(Reject::NotAdmitting), i.kind());
             }
             return Ok(());
@@ -86,6 +88,7 @@ impl State {
         self.workers.spawn(async move {
             let Ok(rows) = lookup.await else {
                 for i in items {
+                    trace::operation(&i, "runner.admission").record("outcome", "Rejected");
                     slots.send(i.reject(Reject::NotAdmitting), i.kind());
                 }
                 return;
@@ -94,6 +97,8 @@ impl State {
             let mut operations = HashMap::new();
             for (i, reply) in rows {
                 if let Some(r) = reply {
+                    trace::operation(&i, "runner.admission")
+                        .record("outcome", tracing::field::debug(r.outcome()));
                     slots.send(r, i.kind());
                     continue;
                 }
@@ -106,6 +111,9 @@ impl State {
                     } else {
                         i.reject(Reject::InputConflict)
                     };
+                    drop(pending);
+                    trace::operation(&i, "runner.admission")
+                        .record("outcome", tracing::field::debug(reply.outcome()));
                     slots.send(reply, i.kind());
                     continue;
                 }
@@ -187,7 +195,11 @@ impl State {
 
     async fn schedule(self: &Arc<Self>, i: OperationSubmission, mut receipts: ReceiptSlots) {
         let kind = i.kind();
-        let mut reject = |why| receipts.send(i.reject(why), kind);
+        let admission = trace::operation(&i, "runner.admission");
+        let mut reject = |why| {
+            admission.record("outcome", "Rejected");
+            receipts.send(i.reject(why), kind)
+        };
         let launch = matches!(kind, Kind::Create | Kind::Start);
         let budget = if launch {
             Duration::from_millis(i.deadline_ms.saturating_sub(now())).min(self.cfg.wait_max)
@@ -234,8 +246,13 @@ impl State {
                     .await;
                 match decision {
                     Err(_) => return reject(Reject::NotAdmitting),
-                    Ok(Decision::Reply(reply)) => return receipts.send(reply, kind),
+                    Ok(Decision::Reply(reply)) => {
+                        admission.record("outcome", tracing::field::debug(reply.outcome()));
+                        return receipts.send(reply, kind);
+                    }
                     Ok(Decision::Accepted(work, receipt)) => {
+                        admission.record("outcome", "Accepted");
+                        drop(admission);
                         drop(slot);
                         self.scheduler.pending.lock().unwrap().remove(&key(&i));
                         if kind == Kind::Destroy || kind == Kind::Stop && !i.auto_stop {
@@ -291,7 +308,22 @@ impl State {
             }
         }
     }
-    pub async fn perform(self: &Arc<Self>, mut w: Work, recover: bool, dest: Weak<Inbox>) -> bool {
+    pub async fn perform(self: &Arc<Self>, w: Work, recover: bool, dest: Weak<Inbox>) -> bool {
+        let stage = if recover {
+            "runner.recovery"
+        } else {
+            "runner.execute"
+        };
+        let span = trace::operation(&w.item, stage);
+        self.perform_traced(w, recover, dest).instrument(span).await
+    }
+
+    async fn perform_traced(
+        self: &Arc<Self>,
+        mut w: Work,
+        recover: bool,
+        dest: Weak<Inbox>,
+    ) -> bool {
         let kind = w.item.kind();
         // Test idleness and close the access gate in the same critical
         // section, before queueing for a stop slot.
@@ -310,6 +342,7 @@ impl State {
             self.execute(&mut w, recover).await
         };
         let Some(finish) = finish else {
+            tracing::Span::current().record("outcome", "Unresolved");
             self.healthy.store(false, Ordering::Release);
             self.beat.notify_one();
             return false;
@@ -328,6 +361,8 @@ impl State {
                 .await
             {
                 Ok(Some(result)) => {
+                    tracing::Span::current()
+                        .record("outcome", tracing::field::debug(result.outcome()));
                     if matches!(finish, Finish::Running(_))
                         || kind == Kind::Stop && matches!(finish, Finish::Failed(_))
                     {

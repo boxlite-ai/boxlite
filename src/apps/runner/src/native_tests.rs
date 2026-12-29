@@ -218,3 +218,37 @@ async fn registration_exports_rpc_telemetry_without_identity_and_survives_collec
     }
     listener.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn diagnostic_inside_native_span_has_correlated_ids() {
+    use cp_runner::next::trace::Traces;
+    use opentelemetry::trace::TraceContextExt;
+    use tracing_opentelemetry::OpenTelemetrySpanExt;
+    use tracing_subscriber::{filter::Targets, prelude::*};
+    let mut server = recorder::Server::start(|_| recorder::reply(200, "{}")).await;
+    let traces = Traces::start(&server.url).unwrap();
+    let exporter = super::otlp::Export::start(&server.url).unwrap();
+    let runner = Targets::new().with_target("cp_runner", tracing::Level::INFO);
+    let subscriber = tracing_subscriber::registry()
+        .with(exporter.logs.clone().with_filter(runner))
+        .with(traces.layer());
+    let ids = tracing::subscriber::with_default(subscriber, || {
+        let span = tracing::info_span!(target:"cp.operation","runner.start");
+        let ids = span.context().span().span_context().clone();
+        span.in_scope(|| tracing::warn!(error = "private-detail", "runner maintenance failed"));
+        ids
+    });
+    assert!(ids.is_valid());
+    exporter.shutdown().await;
+    traces.shutdown().await;
+    let (_, mut req) = server.next().await;
+    if req.uri().path() == "/v1/traces" {
+        req = server.next().await.1;
+    }
+    assert_eq!(req.uri().path(), "/v1/logs");
+    let body: serde_json::Value = serde_json::from_slice(req.body()).unwrap();
+    let record = &body["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0];
+    assert_eq!(record["traceId"], ids.trace_id().to_string());
+    assert_eq!(record["spanId"], ids.span_id().to_string());
+    assert!(!record.to_string().contains("private-detail"));
+}
