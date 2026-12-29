@@ -127,7 +127,17 @@ async fn a_lost_version_race_replays_the_same_terminal_conflict() -> Test {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Envoy"]
 async fn a_fresh_start_checks_replay_and_owner_in_one_primary_read() -> Test {
-    let rig = Rig::start(HOST, WAIT).await?;
+    let mut rig = Rig::start(HOST, WAIT).await?;
+    let (hit, mut paused) = tokio::sync::mpsc::unbounded_channel();
+    observation::inspect_inventory(&mut rig, move |page| {
+        let (resume, ready) = oneshot::channel();
+        hit.send(resume).unwrap();
+        async move {
+            ready.await.unwrap();
+            page
+        }
+    })
+    .await?;
     let created = response(rig.post("").json(&json!({"image":"alpine"})), 201).await?;
     let id = created["box_id"].as_str().unwrap();
 
@@ -150,8 +160,24 @@ async fn a_fresh_start_checks_replay_and_owner_in_one_primary_read() -> Test {
     let start = rig
         .post(&format!("/{id}/start"))
         .header("Idempotency-Key", Uuid::new_v4().to_string());
-    assert_eq!(response(start, 200).await?["status"], "running");
-    assert_eq!(reads().await? - before, 1);
+    let mut reply = tokio::spawn(response(start, 200));
+    let resume = tokio::select! {
+        result = &mut reply => panic!("Start finished without checking the Runner: {result:?}"),
+        resume = timeout(WAIT, paused.recv()) => resume?.unwrap(),
+    };
+    let during = timeout(WAIT, reads()).await??;
+    assert_eq!(
+        during - before,
+        1,
+        "combine replay and owner before the RPC"
+    );
+    resume.send(()).unwrap();
+    assert_eq!(reply.await??["status"], "running");
+    assert_eq!(
+        reads().await? - during,
+        1,
+        "verify ownership once after the RPC"
+    );
     drop(held);
     assert_eq!(rig.runtime.starts.load(Ordering::Relaxed), 1);
     rig.shutdown().await

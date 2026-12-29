@@ -15,6 +15,11 @@ pub(crate) struct Run<'a> {
     pub epoch: u64,
 }
 
+pub(crate) struct RunBalance {
+    pub running: bool,
+    pub accepted_seq: u64,
+}
+
 impl<'a> Run<'a> {
     pub fn current(org: &'a str, id: &'a str, owner: &'a Owner) -> Self {
         Self {
@@ -102,17 +107,17 @@ impl CapacityStore {
 
     /// Check the exact retained disk and compute balance. A zero total on the
     /// host, or even on this Box without the matching launch, proves nothing.
-    pub async fn running(
+    pub async fn balance(
         &self,
         run: &Run<'_>,
         amount: Resources,
-        host: Option<&Host>,
-    ) -> ResultOf<bool> {
+        host: &Host,
+    ) -> ResultOf<RunBalance> {
         let db = &self.runners.cache;
         let ledger = db.key(Key::Ledger(run.runner))?;
         let key = format!("{ledger}:box:{}:{}", run.org, run.id);
-        let b: Fields = if let Some(host) = host {
-            db.eval(
+        let b: Fields = db
+            .eval(
                 "if redis.call('hget',KEYS[1],'runner_process_id')~=ARGV[1]
                  or redis.call('hget',KEYS[1],'stream_epoch')~=ARGV[2]
                  or redis.call('hget',KEYS[1],'ledger_epoch')~=ARGV[3] then return {} end
@@ -124,27 +129,29 @@ impl CapacityStore {
                     &host.position.ledger_epoch.to_string(),
                 ],
             )
-            .await?
-        } else {
-            db.read(redis::cmd("HGETALL").arg(key)).await?
-        };
+            .await?;
         let number = |field: &str| {
             b.get(field)
                 .and_then(|s| s.parse::<u64>().ok())
                 .ok_or(UNKNOWN)
         };
+        let accepted_seq = number("accepted_seq")?;
         if number("owner")? != run.owner
             || number("run")? != run.epoch
             || number("disk")? != amount.disk_bytes
-            || number("accepted_seq")? == 0
+            || accepted_seq == 0
         {
             return Err(UNKNOWN);
         }
         let launch = b.get("launch").filter(|l| !l.is_empty()).ok_or(UNKNOWN)?;
-        match (number("cpu")?, number("mem")?, b.get("released_launch")) {
-            (0, 0, Some(released)) if released == launch => Ok(false),
-            (cpu, mem, None) if cpu == amount.cpu_milli && mem == amount.memory_mib => Ok(true),
-            _ => Err(UNKNOWN),
-        }
+        let running = match (number("cpu")?, number("mem")?, b.get("released_launch")) {
+            (0, 0, Some(released)) if released == launch => false,
+            (cpu, mem, None) if cpu == amount.cpu_milli && mem == amount.memory_mib => true,
+            _ => return Err(UNKNOWN),
+        };
+        Ok(RunBalance {
+            running,
+            accepted_seq,
+        })
     }
 }

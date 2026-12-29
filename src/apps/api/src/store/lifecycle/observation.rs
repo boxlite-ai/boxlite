@@ -1,8 +1,11 @@
 //! A status observation can settle an outstanding run, never replace a
-//! command result. Read the primary before the RPC and check the same version
-//! again on write. No database connection is held during the network call.
+//! command result. Check the observed version again on write. No database
+//! connection is held during the network call.
 use super::*;
-use crate::store::{capacity::Run, runner::Host};
+use crate::store::{
+    capacity::{Run, RunBalance},
+    runner::Host,
+};
 use cp_contracts::dispatch::{InstanceEntry, InstanceState};
 
 pub(crate) struct Observed {
@@ -10,25 +13,43 @@ pub(crate) struct Observed {
     instance: String,
     version: i64,
     state: String,
+    last_was_stop: bool,
     operation: String,
     attempt: u32,
     pub amount: Resources,
 }
 
 impl Observed {
+    // The query already checked the Runner, owner version and run epoch.
+    pub fn matches_owner(&self, owner: &Owner) -> bool {
+        self.creation == owner.creation
+            && self.instance == owner.instance
+            && u64::try_from(self.version) == Ok(owner.version)
+            && self.amount == owner.amount
+            && self.state == owner.state
+    }
+
     pub fn status(
         &self,
         run: &Run<'_>,
         entry: &InstanceEntry,
-        running: bool,
+        balance: RunBalance,
     ) -> ResultOf<&'static str> {
         let resources = entry.allocated.ok_or(UNKNOWN)?;
+        // A Stop can fail and leave the guest running. It has no OCCUPY
+        // sequence of its own, while the ledger retains the launch's sequence.
+        let expected_seq = if self.last_was_stop {
+            0
+        } else {
+            balance.accepted_seq
+        };
         if entry.org_id != run.org
             || entry.box_id != run.id
             || entry.instance_id != self.instance
             || entry.run_epoch != run.epoch
             || entry.last_operation_id != self.operation
             || entry.last_attempt_no != self.attempt
+            || entry.accepted_seq != expected_seq
             || entry.cleanup_pending
             || resources.disk_bytes != self.amount.disk_bytes
             || entry.spec_cpu_milli != Some(self.amount.cpu_milli)
@@ -38,15 +59,15 @@ impl Observed {
         }
         match entry.state() {
             InstanceState::Started
-                if running
-                    && self.state == "PENDING_VERIFY"
+                if balance.running
+                    && matches!(self.state.as_str(), "PENDING_VERIFY" | "STARTED")
                     && resources.cpu_milli == self.amount.cpu_milli
                     && resources.mem_mib == self.amount.memory_mib =>
             {
                 Ok("STARTED")
             }
             InstanceState::Exited | InstanceState::Stopped
-                if !running && resources.cpu_milli == 0 && resources.mem_mib == 0 =>
+                if !balance.running && resources.cpu_milli == 0 && resources.mem_mib == 0 =>
             {
                 Ok("STOPPED")
             }
@@ -66,7 +87,7 @@ impl LifecycleStore {
     ) -> ResultOf<Option<Observed>> {
         let row=sqlx::query(
             "SELECT b.operation_id,b.instance_id,b.box_version,b.run_epoch,b.state,b.delete_requested,
-                    b.attempt_no,b.creation_response,i.operation_id AS latest,i.terminal,
+                    b.attempt_no,b.creation_response,i.operation_id AS latest,i.terminal,i.desired_state,
                     EXISTS(SELECT FROM box_lifecycle_intent n WHERE n.org_id=b.org_id
                         AND n.box_id=b.box_id AND n.target_version>b.box_version) AS pending
              FROM box_lifecycle b LEFT JOIN box_lifecycle_intent i
@@ -134,6 +155,7 @@ impl LifecycleStore {
             instance,
             version,
             state,
+            last_was_stop: row.get::<Option<&str>, _>("desired_state") == Some("STOPPED"),
             operation,
             attempt,
             amount: serde_json::from_value(proof["amount"].take()).map_err(|_| UNKNOWN)?,
@@ -146,6 +168,10 @@ impl LifecycleStore {
         old: &Observed,
         state: &str,
     ) -> ResultOf<()> {
+        // An unchanged live run cannot settle a pending exit check.
+        if old.state == state {
+            return Err(UNKNOWN);
+        }
         let recorded = sqlx::query_scalar::<_, bool>(concat!(
             include_str!("observe.sql"),
             include_str!("../usage/close.sql"),

@@ -16,7 +16,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 mod exits;
-pub(crate) use exits::Run;
+pub(crate) use exits::{Run, RunBalance};
 
 #[derive(Clone)]
 pub(crate) struct CapacityStore {
