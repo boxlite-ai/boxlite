@@ -559,8 +559,10 @@ async fn nested_virtualization_exports_and_restores_active_l2_guest() {
     // export timing until the captured VERSION_V5 state actually has GUEST_MODE=1.
     let mut captured = None;
     for delay_ms in [100_u64, 250, 500, 800, 1200] {
+        let marker_path = format!("/tmp/l2-ready-{delay_ms}.marker");
+        let marker_token = format!("BOXLITE_L2_LINUX_READY cpus=2 delay={delay_ms}");
         let mut child = source
-            .exec(BoxCommand::new("/child"))
+            .exec(BoxCommand::new("/child").args([&marker_path, &marker_token]))
             .await
             .expect("spawn /child in L1");
         let child_id = child.id().clone();
@@ -606,13 +608,13 @@ async fn nested_virtualization_exports_and_restores_active_l2_guest() {
             .iter()
             .any(|s| s.flags & NESTED_STATE_FLAG_GUEST_MODE != 0)
         {
-            captured = Some((archive, child_id));
+            captured = Some((archive, child_id, marker_path, marker_token));
             break;
         }
         std::fs::remove_dir_all(&attempt_dir).expect("remove non-GUEST_MODE attempt archive");
     }
 
-    let (archive, child_id) = captured
+    let (archive, child_id, captured_marker_path, captured_marker_token) = captured
         .expect("failed to capture a VERSION_V5 snapshot with NESTED_STATE_FLAG_GUEST_MODE");
 
     source
@@ -660,6 +662,18 @@ async fn nested_virtualization_exports_and_restores_active_l2_guest() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+
+    // Always verify the unique completion marker written after L2 exited with
+    // readiness, whether `get()` returned a live handle or already hit NotFound.
+    let marker = run(
+        &restored,
+        BoxCommand::new("/probe").args(["cat", &captured_marker_path]),
+    )
+    .await;
+    assert!(
+        marker.contains(&captured_marker_token),
+        "restored in-flight /child missing completion marker {captured_marker_token:?} at {captured_marker_path}: {marker}"
+    );
 
     assert_nested_linux_works(&restored).await;
 

@@ -27,6 +27,45 @@ int main(int argc, char **argv) {
         reboot(RB_AUTOBOOT);
         return 6;
     }
+    if (argc == 3 && !strcmp(argv[1], "cat")) {
+        int fd = open(argv[2], O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            perror(argv[2]);
+            return 1;
+        }
+        char buf[1024];
+        for (;;) {
+            ssize_t n = read(fd, buf, sizeof(buf));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                perror("read");
+                close(fd);
+                return 1;
+            }
+            if (n == 0) break;
+            ssize_t off = 0;
+            while (off < n) {
+                ssize_t w = write(STDOUT_FILENO, buf + off, (size_t)(n - off));
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    perror("write");
+                    close(fd);
+                    return 1;
+                }
+                if (w == 0) {
+                    fprintf(stderr, "write: unexpected zero-byte write\n");
+                    close(fd);
+                    return 1;
+                }
+                off += w;
+            }
+        }
+        if (close(fd) < 0) {
+            perror("close");
+            return 1;
+        }
+        return 0;
+    }
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "idle")) {
         sleep(120);
