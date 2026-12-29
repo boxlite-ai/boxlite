@@ -1560,8 +1560,9 @@ For a plan with $250 included and $62.50 spent, **Credit Remaining**
 shows $187.50 and **Credit used** shows $62.50. Unused credit expires at the
 end of each cycle. Unlimited plans show **Unlimited** and omit the credit meter.
 
-**Settled cost** shows credit consumed by source. **Chart** plots the last 30
-days. Plan uses the theme's primary color, matching the selected plan in
+**Credit cost** appears above **Usage & Cost** so owners see consumed credit
+before the per-Box estimates. **Chart** plots credit use by source for the last
+30 days. Plan uses the theme's primary color, matching the selected plan in
 Billing. Grant stays cyan and Purchase stays gray in both themes. Shading
 fades toward zero. Overlapping fills preserve each source's daily amount.
 Use the left and right arrow keys on the chart to inspect a day. **List** loads

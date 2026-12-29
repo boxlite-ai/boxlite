@@ -71,10 +71,10 @@ export function CostOverTime() {
   return (
     <section>
       <SectionTitle
-        title="Settled cost"
+        title="Credit cost"
         count={buckets.length > 0 && !active.isError ? `${formatAmount(total)} · ${period}` : period}
         right={
-          <div role="group" aria-label="Cost view" className={SEGMENTED_LIST}>
+          <div role="group" aria-label="Credit cost view" className={SEGMENTED_LIST}>
             {(['chart', 'list'] as const).map((mode) => (
               <button
                 key={mode}
@@ -129,7 +129,7 @@ export function CostOverTime() {
               config={chartConfig}
               className="aspect-auto h-[180px] w-full rounded-inset focus-within:ring-2 focus-within:ring-ring"
             >
-              <AreaChart data={buckets} accessibilityLayer title="Daily settled cost by credit source">
+              <AreaChart data={buckets} accessibilityLayer title="Daily credit cost by source">
                 <defs>
                   {sources.map((key) => (
                     <linearGradient key={key} id={`${gradientId}-${key}`} x1="0" y1="0" x2="0" y2="1">
@@ -190,11 +190,11 @@ export function CostOverTime() {
           <div
             className="max-h-60 overflow-auto rounded-surface focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             role="region"
-            aria-label="Hourly costs"
+            aria-label="Hourly credit costs"
             tabIndex={0}
           >
             <table className="w-full whitespace-nowrap text-right text-meta [&_tr>*]:px-1.5 sm:[&_tr>*]:px-4">
-              <caption className="sr-only">Hourly settled cost for the last 24 hours</caption>
+              <caption className="sr-only">Hourly credit cost for the last 24 hours</caption>
               <thead className="sticky top-0 bg-card text-muted-foreground">
                 <tr className="[&>th]:py-3 [&>th]:font-medium">
                   <th scope="col" className="text-left">

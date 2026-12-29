@@ -86,7 +86,7 @@ describe('CostOverTime', () => {
     act(() => root.render(<CostOverTime />))
     act(() => getByRole(document.body, 'button', { name: 'List' }).click())
     expect(document.body.textContent).toContain('$3.10 · Last 24 hours')
-    const table = getByRole<HTMLTableElement>(document.body, 'table', { name: /Hourly settled cost/ })
+    const table = getByRole<HTMLTableElement>(document.body, 'table', { name: /Hourly credit cost/ })
     expect([...table.rows[0].cells].map((cell) => cell.textContent)).toEqual([
       'Hour',
       'Plan',

@@ -33,8 +33,8 @@ const analyticsQuickRanges: QuickRangesConfig = {
 
 /**
  * The Usage tab, on the billing service's own numbers (Subscription.md v2):
- * the subscription's credit meter, list-price usage per Box from archived
- * usage periods, and settled credit by source — then the analytics-backed
+ * the subscription's credit meter, credit consumed by source, and list-price
+ * estimates per Box from archived usage periods — then the analytics-backed
  * resource sections when an analytics deployment exists.
  * Everything shown is served state; sections whose data has no API stay absent
  * rather than invented.
@@ -85,8 +85,8 @@ export function UsageSection({ isOwner }: { isOwner: boolean }) {
       {isOwner ? (
         <>
           <ThisCycleCard />
-          <UsageCostCard />
           <CostOverTime />
+          <UsageCostCard />
           <ConcurrencyTimeline />
         </>
       ) : (
