@@ -280,7 +280,8 @@ async fn a_switch_ends_at_the_deadline_when_every_read_is_slow() {
         admitted(),
         admitted(),
     ];
-    let (session, requests) = slow_session(script, "password", Duration::from_secs(25));
+    let password = uuid::Uuid::new_v4().to_string();
+    let (session, requests) = slow_session(script, &password, Duration::from_secs(25));
 
     let sent = session
         .send("hello", &asking(Some("fake/org/other"), None))
