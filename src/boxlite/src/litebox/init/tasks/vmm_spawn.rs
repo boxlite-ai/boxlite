@@ -587,14 +587,11 @@ async fn build_config(
         // Validate aggregate export keys and canonical host-root disjointness
         // before launching either a restored VM (which skips `GuestInitTask`)
         // or a cold-booted VM.
-        crate::volumes::validate_aggregate_exports(
+        validate_aggregate_exports_async(
             boxlite_shared::constants::mount_tags::AGGREGATE,
-            vmm_config
-                .fs_shares
-                .shares()
-                .iter()
-                .map(|share| (share.tag.as_str(), share.host_path.as_path())),
-        )?;
+            &vmm_config.fs_shares,
+        )
+        .await?;
     }
 
     // Guest entrypoint
@@ -1788,6 +1785,29 @@ async fn stop_and_fail_app_restore(
     .await
 }
 
+async fn validate_aggregate_exports_async(
+    device_tag: &'static str,
+    fs_shares: &crate::vmm::FsShares,
+) -> BoxliteResult<()> {
+    let shares: Vec<(String, std::path::PathBuf)> = fs_shares
+        .shares()
+        .iter()
+        .map(|share| (share.tag.clone(), share.host_path.clone()))
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        crate::volumes::validate_aggregate_exports(
+            device_tag,
+            shares
+                .iter()
+                .map(|(tag, host_path)| (tag.as_str(), host_path.as_path())),
+        )
+    })
+    .await
+    .map_err(|err| {
+        BoxliteError::Internal(format!("aggregate export validation task failed: {err}"))
+    })?
+}
+
 async fn try_restore_from_app_template(
     spawn: &AppSpawnContext<'_>,
     template_root: &std::path::Path,
@@ -1810,14 +1830,11 @@ async fn try_restore_from_app_template(
     let post_restore_env = build_post_restore_env(&spawn.inputs.options.env);
     // Reject overlapping or invalid aggregate export roots before creating the
     // COW disk or starting a restored VM (mirrors `GuestInitTask` on cold boot).
-    crate::volumes::validate_aggregate_exports(
+    validate_aggregate_exports_async(
         boxlite_shared::constants::mount_tags::AGGREGATE,
-        instance_spec
-            .fs_shares
-            .shares()
-            .iter()
-            .map(|share| (share.tag.as_str(), share.host_path.as_path())),
+        &instance_spec.fs_shares,
     )
+    .await
     .map_err(RestoreFailure::CanFallback)?;
 
     // Match the baseline `rebind_fs_roots` directory layout for the restored container.

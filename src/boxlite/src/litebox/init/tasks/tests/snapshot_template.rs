@@ -1969,10 +1969,13 @@ fn private_owner_and_mode_helpers_reject_wrong_uid_and_shared_modes() {
     assert!(is_private_owner_and_mode(1000, 1000, 0o700));
     assert!(is_private_file_owner_and_mode(1000, 1000, 0o400));
 
-    let err_uid =
+    let wrong_owner_err =
         validate_private_dir_owner_and_mode(dir, "snapshot template dir", 1001, 1000, 0o700)
             .expect_err("wrong uid must be rejected");
-    assert!(matches!(err_uid, BoxliteError::Config(_)), "{err_uid:?}");
+    assert!(
+        matches!(wrong_owner_err, BoxliteError::Config(_)),
+        "wrong owner must fail with Config error"
+    );
     assert!(!is_private_owner_and_mode(1001, 1000, 0o700));
     assert!(!is_private_file_owner_and_mode(1001, 1000, 0o400));
 

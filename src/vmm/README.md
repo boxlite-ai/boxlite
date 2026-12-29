@@ -1035,20 +1035,21 @@ because the VMM skips content hashing.
 Image I/O, host VM creation, RAM registration, and device restoration errors are
 returned by the constructor.
 
-`RestoreConfig.filesystem` supplies the same `FsConfig` tag, share names and
-read-only policy as boot. The builder opens share roots with the boot flags
-into `Fs::restoring`; restoration installs the FUSE session and both queues
-before activation. An inactive saved fs transport is refused.
+`RestoreConfig.filesystem` must match the saved `FsConfig` tag and retain every
+saved export's name and read-only policy. When `rebind_fs_roots` is `false`,
+exact export-count matching is enforced; when `rebind_fs_roots` is `true`,
+additional host export directories may be appended. The builder opens share
+roots with the boot flags into `Fs::restoring`; restoration installs the FUSE
+session and both queues before activation. An inactive saved fs transport is
+refused.
 `RestoreConfig.rebind_fs_roots` defaults to `false`; setting it to `true`
-requires every saved export to remain present with the same `read_only` flag,
 rebinds export roots and live children to the supplied directories' current
 host `(dev, ino)` identities while keeping guest inode numbers, skips
 source-box identity pre-population, syncs stale nodes that share a rebound
 live node's guest identity, degrades missing, `Invalid`, or symlink-escape
 children to `ESTALE`, and appends any additional directories (for example
 `uservol0..N`) as new exports allocated from the restored counters in ascending
-name order. When `rebind_fs_roots` is `false`, exact export-count matching is
-enforced. Serialized `.`/`..` path components are rejected by `state::decode`;
+name order. Serialized `.`/`..` path components are rejected by `state::decode`;
 direct `open_beneath` callers also reject them and degrade the node to `ESTALE`.
 
 During `vm.run()`, the driver calls `restore_before_vcpus` before starting

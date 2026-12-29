@@ -2649,6 +2649,13 @@ mod tests {
             crate::runtime::layout::FsLayoutConfig::without_bind_mount(),
             false,
         );
+        struct SocketSymlinkCleanup<'a>(&'a BoxFilesystemLayout);
+        impl Drop for SocketSymlinkCleanup<'_> {
+            fn drop(&mut self) {
+                self.0.sockets().remove();
+            }
+        }
+        let _socket_cleanup = SocketSymlinkCleanup(&box_layout);
         box_layout.prepare().unwrap();
         write_qcow2(&box_layout.disk_path(), &gen_a_root.to_string_lossy());
 

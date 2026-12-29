@@ -402,14 +402,19 @@ where
 {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let rt = Arc::clone(runtime);
+    let rollback = rt.begin_rollback();
     tokio::spawn(async move {
         let result = create_fut.await.map(|bx| {
             let guard = BuilderBoxCleanupGuard::new(Arc::clone(&rt), bx.id().clone());
             (bx, guard)
         });
-        // If the receiver was already dropped (caller cancelled), dropping `result`
-        // drops `BuilderBoxCleanupGuard`, triggering background force-removal.
-        let _ = tx.send(result);
+        // If the receiver was already dropped (caller cancelled), drop `result`
+        // (so `BuilderBoxCleanupGuard::drop` registers its follow-up rollback)
+        // before dropping `rollback`, keeping the pending-rollback count non-zero.
+        if let Err(unsent) = tx.send(result) {
+            drop(unsent);
+        }
+        drop(rollback);
     });
     rx.await.map_err(|_| {
         BoxliteError::Internal("app snapshot builder box creation task exited unexpectedly".into())
@@ -2169,5 +2174,58 @@ mod tests {
             .await
             .expect("drain completes after builder stop gate opens");
         assert!(rt.box_manager.box_by_id(&stop_box_id).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn drain_pending_rollbacks_waits_for_cancelled_builder_create() {
+        use std::time::Duration;
+
+        let (rt, _dir) = make_runtime(None, ExperimentalFeatures::default());
+        let create_rt = Arc::clone(&rt);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let created_id = Arc::new(std::sync::Mutex::new(None));
+        let created_id_task = Arc::clone(&created_id);
+
+        let mut create_fut = Box::pin(spawn_guarded_builder_create(&rt, async move {
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+            let bx = create_rt
+                .create_box_impl(BoxOptions {
+                    rootfs: RootfsSpec::Image("alpine:latest".into()),
+                    ..Default::default()
+                })
+                .await?;
+            *created_id_task.lock().unwrap() = Some(bx.id().clone());
+            Ok(bx)
+        }));
+
+        tokio::select! {
+            biased;
+            _ = &mut create_fut => panic!("builder create must wait on gate"),
+            res = started_rx => res.expect("create task must start"),
+        }
+        drop(create_fut);
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                crate::runtime::BoxliteRuntime::drain_pending_rollbacks(Some(5)),
+            )
+            .await
+            .is_err(),
+            "drain_pending_rollbacks must not return before cancelled builder create finishes cleanup"
+        );
+
+        let _ = release_tx.send(());
+        crate::runtime::BoxliteRuntime::drain_pending_rollbacks(Some(5))
+            .await
+            .expect("drain completes after builder create gate opens");
+        let box_id = created_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("builder create task must have created box before dropping guard");
+        assert!(rt.box_manager.box_by_id(&box_id).unwrap().is_none());
     }
 }
