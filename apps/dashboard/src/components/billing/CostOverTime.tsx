@@ -13,13 +13,23 @@ import { useOwnerUsageSeriesQuery } from '@/hooks/queries/billingQueries'
 import type { UsageFundingBucket } from '@/billing-api'
 import { formatAmount, formatMoney } from '@/lib/utils'
 import { subDays, subHours } from 'date-fns'
-import { useState } from 'react'
-import { CartesianGrid, Line, LineChart, XAxis, YAxis } from 'recharts'
+import { useId, useState } from 'react'
+import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from 'recharts'
+
+function creditSeries(label: string, color: string) {
+  function Swatch() {
+    return (
+      <span className="size-2.5 shrink-0 rounded-sm ring-1 ring-muted-foreground/50" style={{ background: color }} />
+    )
+  }
+
+  return { label, color, icon: Swatch }
+}
 
 const chartConfig = {
-  creditFromSubscription: { label: 'Plan', color: 'hsl(var(--brand))' },
-  creditFromGrant: { label: 'Grant', color: 'hsl(var(--success))' },
-  creditFromPurchase: { label: 'Purchase', color: 'hsl(var(--warning-foreground))' },
+  creditFromSubscription: creditSeries('Plan', '#98e2fc'),
+  creditFromGrant: creditSeries('Grant', '#8c919b'),
+  creditFromPurchase: creditSeries('Purchase', '#081725'),
 } satisfies ChartConfig
 
 const sources = Object.keys(chartConfig) as (keyof typeof chartConfig)[]
@@ -40,6 +50,7 @@ const hourlyAmount = (cents: number) => formatMoney(cents / 100, { minimumFracti
 
 /** Displays daily or hourly usage costs, with totals calculated for the active time window. */
 export function CostOverTime() {
+  const gradientId = useId()
   const [view, setView] = useState<'chart' | 'list'>('chart')
   // Pinned once per mount: a window recomputed every render would churn the
   // query key. The windows are the PRD's own — daily for the chart, the last
@@ -98,24 +109,35 @@ export function CostOverTime() {
         ) : view === 'chart' ? (
           <div className="px-[22px] py-5">
             <div className="mb-3 flex flex-wrap justify-between gap-x-3 gap-y-2 sm:justify-start sm:gap-x-6">
-              {sources.map((key) => (
-                <span
-                  key={key}
-                  className="grid grid-cols-[auto_1fr] items-center gap-x-1.5 gap-y-1 font-sans text-meta sm:flex"
-                >
-                  <span className="size-2.5 shrink-0 rounded-sm" style={{ background: chartConfig[key].color }} />
-                  <span className="text-muted-foreground">{chartConfig[key].label}</span>
-                  <span className="col-start-2 font-mono tabular-nums">
-                    {formatAmount(buckets.reduce((sum, bucket) => sum + bucket[key], 0))}
+              {sources.map((key) => {
+                const { icon: Swatch, label } = chartConfig[key]
+                return (
+                  <span
+                    key={key}
+                    className="grid grid-cols-[auto_1fr] items-center gap-x-1.5 gap-y-1 font-sans text-meta sm:flex"
+                  >
+                    <Swatch />
+                    <span className="text-muted-foreground">{label}</span>
+                    <span className="col-start-2 font-mono tabular-nums">
+                      {formatAmount(buckets.reduce((sum, bucket) => sum + bucket[key], 0))}
+                    </span>
                   </span>
-                </span>
-              ))}
+                )
+              })}
             </div>
             <ChartContainer
               config={chartConfig}
               className="aspect-auto h-[180px] w-full rounded-inset focus-within:ring-2 focus-within:ring-ring"
             >
-              <LineChart data={buckets} accessibilityLayer title="Daily settled cost by credit source">
+              <AreaChart data={buckets} accessibilityLayer title="Daily settled cost by credit source">
+                <defs>
+                  {sources.map((key) => (
+                    <linearGradient key={key} id={`${gradientId}-${key}`} x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor={chartConfig[key].color} stopOpacity={0.7} />
+                      <stop offset="95%" stopColor={chartConfig[key].color} stopOpacity={0.05} />
+                    </linearGradient>
+                  ))}
+                </defs>
                 <CartesianGrid vertical={false} strokeDasharray="3 3" />
                 <XAxis
                   dataKey={(bucket: UsageFundingBucket) => bucket.from.toISOString()}
@@ -149,17 +171,24 @@ export function CostOverTime() {
                   }
                 />
                 {sources.map((key) => (
-                  <Line
+                  <Area
                     key={key}
                     dataKey={key}
                     type="monotoneX"
-                    stroke={`var(--color-${key})`}
+                    stroke={chartConfig[key].color}
+                    fill={`url(#${gradientId}-${key})`}
+                    className={
+                      key === 'creditFromPurchase'
+                        ? 'dark:[&_.recharts-area-curve]:drop-shadow-[0_-1px_0_hsl(var(--muted-foreground)/0.8)]'
+                        : undefined
+                    }
                     strokeWidth={2}
                     dot={buckets.length === 1}
+                    activeDot={{ stroke: 'hsl(var(--muted-foreground))', strokeWidth: 1 }}
                     isAnimationActive={false}
                   />
                 ))}
-              </LineChart>
+              </AreaChart>
             </ChartContainer>
           </div>
         ) : (

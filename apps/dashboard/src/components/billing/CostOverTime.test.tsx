@@ -52,12 +52,28 @@ describe('CostOverTime', () => {
     document.body.innerHTML = ''
   })
 
-  it('plots three daily lines with period totals and formats zero credit in the keyboard tooltip', () => {
+  it('shades each daily curve with its own source color fading toward zero', () => {
+    act(() => root.render(<CostOverTime />))
+    const chart = getByRole(document.body, 'application')
+    const colors = ['#98e2fc', '#8c919b', '#081725']
+    const curves = chart.querySelectorAll('.recharts-area-curve')
+    expect(Array.from(curves, (curve) => curve.getAttribute('stroke'))).toEqual(colors)
+    const gradients = chart.querySelectorAll('linearGradient')
+    const fills = chart.querySelectorAll('.recharts-area-area')
+    colors.forEach((color, index) => {
+      expect(fills[index].getAttribute('fill')).toBe(`url(#${gradients[index].id})`)
+      const stops = gradients[index].querySelectorAll('stop')
+      expect(Array.from(stops, (stop) => stop.getAttribute('stop-color'))).toEqual([color, color])
+      const opacity = Array.from(stops, (stop) => Number(stop.getAttribute('stop-opacity')))
+      expect(opacity[0]).toBeGreaterThan(opacity[1])
+    })
+  })
+
+  it('shows period totals and formats zero credit in the keyboard tooltip', () => {
     act(() => root.render(<CostOverTime />))
     expect(document.body.textContent).toContain('$3.15 · Last 30 days')
     expect(document.body.textContent).toContain('Plan$1.05Grant$0.60Purchase$1.50')
     const chart = getByRole(document.body, 'application')
-    expect(chart.querySelectorAll('.recharts-line-curve')).toHaveLength(3)
     act(() => chart.focus())
     expect(document.body.textContent).toContain('Plan$0.05Grant$0.00Purchase$0.00')
     act(() => {
