@@ -16,6 +16,8 @@ pub(super) enum Service {
     Quotas,
     Monitoring,
     Storage,
+    ResourceManager,
+    Networking,
 }
 
 /// Workload Identity refresh is single-flight. No refresh task survives shutdown.
@@ -59,7 +61,7 @@ impl Metadata {
 
 #[derive(Clone)]
 pub(super) struct Transport {
-    clients: [Client; 4],
+    clients: [Client; 6],
     metadata: Option<Arc<Metadata>>,
     pub(super) mac_delivery: bool,
     #[cfg(test)]
@@ -78,6 +80,8 @@ impl Transport {
                 client("https://cloudquotas.googleapis.com")?,
                 client("https://monitoring.googleapis.com")?,
                 client("https://storage.googleapis.com")?,
+                client("https://cloudresourcemanager.googleapis.com")?,
+                client("https://servicenetworking.googleapis.com")?,
             ],
             metadata: None,
             mac_delivery: false,

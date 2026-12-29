@@ -66,6 +66,9 @@ def resources(request, manifest, stacks):
     env = request["environment"]
     ns = "ultra" if env == "ultra" else "cp-" + env
     mock = "mock_environment" in manifest
+    if "native_delivery" in opts and (mock or env != "ultra" or component != "autoscaler"
+                                      or opts["native_delivery"] != "mac"):
+        raise ValueError("native delivery requires the ultra Autoscaler")
     if mock and (env != "ultra" or manifest["mock_environment"] != env):
         raise ValueError("mock services are restricted to ultra")
     image = manifest["images"][component]
@@ -131,6 +134,8 @@ def resources(request, manifest, stacks):
         ready = {"httpGet": {"port": 8080, "path": "/ready"}}
         live = {"httpGet": {"port": 8080, "path": "/live"}}
         if component == "autoscaler":
+            if opts.get("native_delivery") == "mac":
+                container["env"].append(dict(name="CP_ULTRA_NATIVE_DELIVERY", value="mac"))
             resource("Service", "autoscaler-peers", spec=dict(service, clusterIP="None"))
             container["env"] += [
                 {"name": "CP_SCALER_CONFIG", "value": "/etc/boxlite/pool.json"},

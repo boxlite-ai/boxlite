@@ -8,6 +8,7 @@ import shutil
 import struct
 import subprocess
 
+from release import host_disk
 from release.candidate import APPS, HASH, digest, match
 
 SOURCE = APPS / "deploy/runner-image"
@@ -150,16 +151,21 @@ def install(work, raw, execute):
     commands = ["mkdir-p /var/lib/boxlite", "mkdir-p /etc/systemd/system/multi-user.target.wants"]
     for directory in sorted({Path(dest).parent for dest in files}):
         commands.append(f"mkdir-p {directory}")
+    modes = {}
     for dest, expected in files.items():
         filename = Path(dest).name
         if digest(work / filename) != expected:
             raise ValueError(f"Native Runner checksum mismatch for {filename}")
         public = dest.startswith("/opt/boxlite/trust/") or filename in ("native.json", "vmlinux", "runner-next.service")
         mode = "0644" if public else "0755"
+        modes[dest] = int(mode, 8)
         commands.extend([f"upload {filename} {dest}", f"chown 0 0 {dest}", f"chmod {mode} {dest}"])
     commands.extend([f"ln-sf {UNIT} /etc/systemd/system/multi-user.target.wants/runner-next.service",
                      "sync"])
     execute("guestfish", "--rw", "-a", "disk.raw", "-i", cwd=work, input="\n".join(commands) + "\n")
+    attrs = execute("guestfish", "--ro", "-a", "disk.raw", "-i", cwd=work,
+                    input="".join(f"lstatns {path}\n" for path in files), stdout=subprocess.PIPE)
+    host_disk.check_files(attrs.stdout, modes.values())
     # Per-host credentials must never be cloned into another Runner.
     absent = ["/etc/boxlite/tls/rpc.key", "/etc/boxlite/tls/rpc.crt", "/etc/boxlite/tls/rpc-ca.crt",
               "/etc/boxlite/tls/rpc-issue.json",

@@ -10,7 +10,7 @@ from release import candidate, iam_probe, state
 
 READ = ["compute.instances.list", "compute.instances.get", "compute.reservations.list",
         "compute.disks.list", "compute.disks.get", "compute.machineTypes.get", "compute.regions.get",
-        "compute.networks.get",
+        "compute.networks.get", "resourcemanager.projects.get", "servicenetworking.services.get",
         "compute.projects.get", "compute.zones.get", "compute.globalOperations.list", "compute.regionOperations.get",
         "compute.zoneOperations.get", "compute.zoneOperations.list", "compute.regionOperations.list",
         "monitoring.timeSeries.list", "cloudquotas.quotas.get"]
@@ -43,6 +43,8 @@ def requirements(cloud, runner, vm=None):
                      ["iam.serviceAccounts.actAs"]),
         "subnet": (base + "/regions/us-east5/subnetworks/ultra/testIamPermissions",
                    ["compute.subnetworks.get", "compute.subnetworks.use"]),
+        "peering_range": (base + "/global/addresses/ultra-services/testIamPermissions",
+                          ["compute.globalAddresses.get"]),
         "template": (base + f"/global/instanceTemplates/{template}/testIamPermissions",
                      ["compute.instanceTemplates.get", "compute.instanceTemplates.useReadOnly"]),
     }

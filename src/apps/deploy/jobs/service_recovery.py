@@ -98,13 +98,18 @@ def _workload(req, client, facts, cluster):
         docs = dispatch.perform(dict(req, action="preview"), Path(tmp), client)["resources"]
     if plan.digest(docs) != facts["desired_sha256"]:
         return {"status": "UNKNOWN"}
+    approved_hpa = None
     for doc in docs:
         kind, name = doc["kind"], doc["metadata"]["name"]
         obj = cluster.get(kind, name)
         prior = facts["before"][kind + "/" + name]
         if (not obj or (prior and prior["uid"] != obj["metadata"]["uid"]) or not _matches(obj, doc)):
             return {"status": "UNKNOWN"}
-    current, actual, _, _ = k8s_ops._read(cluster, component)
+        if kind == "HorizontalPodAutoscaler":
+            approved_hpa = (obj["metadata"]["uid"], doc["spec"])
+    current, actual, _, hpa = k8s_ops._read(cluster, component)
+    if approved_hpa != ((hpa["metadata"]["uid"], hpa["spec"]) if hpa else None):
+        return {"status": "UNKNOWN"}
     if (actual["metadata"].get("annotations", {}).get("boxlite.io/release-request") != req["request_id"]
             or current["image"] != facts["image"] or actual["metadata"]["uid"] != obj["metadata"]["uid"]
             or current["generation"] != obj["metadata"]["generation"]

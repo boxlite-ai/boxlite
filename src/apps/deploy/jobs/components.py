@@ -142,6 +142,10 @@ class Cluster:
             if (actual["id"] != image["id"] or actual["status"] != "READY"
                     or int(actual["diskSizeGb"]) > gcp["storage"][size]):
                 raise ValueError("wrong image ID, readiness or minimum capacity")
+            if self.env == "ultra" and "native_sha256" in runner:
+                from release import image_import
+                image_import.check_image(actual, project, name, image["id"], gcp["region"],
+                                         key == "system_image")
 
 
 def wait_api_hpa(cluster, desired):
@@ -152,14 +156,34 @@ def wait_api_hpa(cluster, desired):
     deadline = time.monotonic() + 240
     while time.monotonic() < deadline:
         state, deployment, _, hpa = k8s_ops._read(cluster, "api")
-        if hpa and any(hpa["spec"].get(key) != desired[key] for key in
-                       ("scaleTargetRef", "minReplicas", "maxReplicas", "metrics")):
+        if hpa and hpa["spec"] != desired:
             raise RuntimeError("API HPA policy mismatch")
         if (hpa and state["hpa"]["active"] and state["ready"]
                 and desired["minReplicas"] <= state["replicas"] <= desired["maxReplicas"]):
             return deployment
         time.sleep(3)
     raise TimeoutError("API autoscaling or replicas not ready")
+
+
+def check_delivery(settings, previous, options):
+    delegated = options.get("native_delivery") == "mac"
+    if previous:
+        container = previous["spec"]["template"]["spec"]["containers"][0]
+        if not delegated and any(row["name"] == "CP_ULTRA_NATIVE_DELIVERY"
+                                 for row in container.get("env", [])):
+            raise ValueError("cannot silently drop Native delivery delegation")
+    if not delegated:
+        return
+    cloud, pool = settings["gcp"], settings["pool"]
+    [area] = pool["regions"]
+    if (settings["mode"] not in ("observe", "scale_out")
+            or cloud["region"] != "us-east5" or cloud["bucket"].startswith("ultra-mock-")
+            or max(pool["max_instances"], area["max_instances"]) > 4
+            or area["machine_types"] != ["n4-standard-32"]
+            or cloud["storage"]["boot_gib"] != 100 or cloud["storage"]["data_gib"] != 640
+            or not cloud["machines"] or any(m["machine"] != "n4-standard-32"
+                or not 0 < m["cost"] <= 3_750_000 for m in cloud["machines"])):
+        raise ValueError("Native delivery outside the qualified pool")
 
 
 def deploy(request, manifest, stacks, cluster):
@@ -182,6 +206,8 @@ def deploy(request, manifest, stacks, cluster):
             raise ValueError("unexpected ultra pool")
         candidate.check_channel(manifest, "ultra", settings["gcp"]["bucket"])
         channel = dep["metadata"]["labels"]["boxlite-channel"]
+        if component == "autoscaler" and channel == "release":
+            check_delivery(settings, previous, request.get("options", {}))
         for doc in docs:
             existing = cluster.get(doc["kind"], doc["metadata"]["name"])
             if existing and existing["metadata"]["labels"].get("boxlite-channel") != channel:

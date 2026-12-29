@@ -432,13 +432,31 @@ def check_disk_tools():
         trusted(HOST_TOOLS / name, executable=True)
 
 
+def prepare_cgroup():
+    # systemd accounting can leave controllers disabled for a sibling of
+    # system.slice. Enable only the missing ones on this dedicated host.
+    required = {"cpu", "memory", "pids"}
+    reason = "writable BoxLite cgroup v2 required"
+    parent = CGROUP.parent
+    try:
+        available = (parent / "cgroup.controllers").read_text().split()
+        require(required.issubset(available), reason)
+        control = parent / "cgroup.subtree_control"
+        missing = required.difference(control.read_text().split())
+        if missing:
+            control.write_text(" ".join("+" + name for name in sorted(missing)))
+        CGROUP.mkdir(exist_ok=True)
+        require(not CGROUP.is_symlink() and os.access(CGROUP, os.W_OK) and
+                required.issubset((CGROUP / "cgroup.controllers").read_text().split()), reason)
+    except OSError as error:
+        raise ValueError(reason) from error
+
+
 def check_host():
     require(platform.system() == "Linux" and platform.machine() == "x86_64", "Linux x86_64 required")
     with open("/dev/kvm", "r+b", buffering=0) as kvm:
         require(fcntl.ioctl(kvm, 0xAE00) == 12, "KVM API unavailable")
-    CGROUP.mkdir(exist_ok=True)
-    require(os.access(CGROUP, os.W_OK) and {"cpu", "memory", "pids"}.issubset(
-        (CGROUP / "cgroup.controllers").read_text().split()), "writable BoxLite cgroup v2 required")
+    prepare_cgroup()
     for path in (CGROUP / "cpu.stat", CGROUP / "memory.current",
                  Path("/proc/pressure/cpu"), Path("/proc/pressure/memory")):
         require(path.read_text().strip(), "missing Runner sampling counters")

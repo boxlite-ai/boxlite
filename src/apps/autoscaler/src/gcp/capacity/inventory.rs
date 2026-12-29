@@ -1,4 +1,4 @@
-//! Project inventory for the bounded ultra rehearsal. No project-wide
+//! Project inventory for ultra pools. No project-wide
 //! credentials or inventory are persisted; only quota totals leave this module.
 use super::*;
 
@@ -120,7 +120,9 @@ impl Cloud {
             .aggregated("operations", "status != DONE")
             .await?
             .iter()
-            .any(|op| !self.config.is_mock_pool() || !endpoint_detach(&self.config.project, op))
+            .any(|op| {
+                self.config.environment != "ultra" || !endpoint_detach(&self.config.project, op)
+            })
         {
             return Err("project has unresolved compute operations".into());
         }
@@ -129,7 +131,7 @@ impl Cloud {
 
     pub(super) async fn live_inventory(&self) -> Result<Option<Inventory>> {
         let c = &self.config;
-        if !c.is_mock_pool() {
+        if c.environment != "ultra" {
             return Ok(None);
         }
         let ((), instances, reservations, disks) = tokio::try_join!(

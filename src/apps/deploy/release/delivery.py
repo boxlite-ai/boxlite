@@ -1,4 +1,4 @@
-"""Execute one durable ultra mock decision on its owning Mac, never retry POST."""
+"""Execute one durable ultra decision on its owning Mac, never retry POST."""
 import json
 import os
 import select
@@ -34,6 +34,7 @@ WHERE NOT pg_is_in_recovery() AND env='ultra' AND region_id='us-east5'
   AND p.request_spec->>'manifest_sha256'=c.stable_manifest_sha256
   AND p.request_spec->>'config_version'=p.config_version::text
   AND (p.status IN ('delivered','failed') OR NOT EXISTS (SELECT FROM scaling_plan s WHERE s.env=p.env AND s.pool_id=p.pool_id
+    AND (NOT (p.request_spec ? 'native') OR s.action NOT IN ('floor','takeover'))
     AND s.plan_id<>p.plan_id AND s.status NOT IN ('delivered','deleted','failed','cancelled','expired')));
 COMMIT;
 """
@@ -70,7 +71,7 @@ def intent(database, plan, request):
     return json.loads(raw, object_pairs_hook=candidate.distinct)
 
 
-def settings(cluster, runner):
+def settings(cluster, runner, *, native=False):
     resource = cluster.get("ConfigMap", regions.config_name("ultra"))
     doc = json.loads(resource["data"]["pool.json"], object_pairs_hook=candidate.distinct)
     regions.validate_scope(doc)
@@ -80,7 +81,9 @@ def settings(cluster, runner):
             or any(cloud[k] != runner[k] for k in ("bucket", "template", "template_version"))
             or cloud["bucket"] != os.environ["CP_RELEASE_BUCKET"]
             or cloud["config_version"] != pool["config_version"]
-            or doc["mode"] not in ("scale_out", "auto") or area["allow_scale_out"] is not True
+            or cloud["bucket"].startswith("ultra-mock-") == native
+            or doc["mode"] not in (("scale_out",) if native else ("scale_out", "auto"))
+            or area["allow_scale_out"] is not True
             or area["allow_create"] is not True or area["machine_types"] != ["n4-standard-32"]
             or max(pool["max_instances"], area["max_instances"]) > 4):
         raise ValueError("inactive or foreign pool")
@@ -92,10 +95,13 @@ def probe(directory, command, *args, authorize=None):
     if candidate.digest(binary) != os.environ["CP_LOCAL_PROBE_HASH"]:
         raise ValueError("unverified ultra adapter")
     env = dict(CP_ULTRA_PROJECT=isolation.PROJECT, CP_ULTRA_ACCESS_TOKEN=ReadOnly.token())
+    native = not state.read(directory / "config.json")["bucket"].startswith("ultra-mock-")
+    if native:
+        env["CP_ULTRA_NATIVE_DELIVERY"] = "mac"
     if command in {"submit", "label"}:
         env["CP_ULTRA_WRITE_REQUEST_ID"] = state.identifier(directory.name)
     argv = [binary, directory / "config.json", command, *args]
-    if command != "submit":
+    if command != "submit" and not (native and command == "label"):
         result = subprocess.run(argv, text=True, capture_output=True, check=True, timeout=90, env=env)
         return json.loads(result.stdout, object_pairs_hook=candidate.distinct)
     if authorize is None:
@@ -108,7 +114,7 @@ def probe(directory, command, *args, authorize=None):
             if not ready or child.stdout.readline() != f"ready {directory.name}\n":
                 raise ValueError("adapter not ready")
             authorize()
-            raw, _ = child.communicate(f"submit {directory.name}\n", timeout=90)
+            raw, _ = child.communicate(f"{command} {directory.name}\n", timeout=90)
             if child.returncode:
                 raise RuntimeError("unconfirmed submission")
             return json.loads(raw, object_pairs_hook=candidate.distinct)
@@ -117,11 +123,17 @@ def probe(directory, command, *args, authorize=None):
                 child.kill()
 
 
-def check_batch(batch, cloud, plan, request):
+def check_batch(batch, cloud, plan, request, *, native=False):
     expected = dict(project=isolation.PROJECT, pool_id=cloud["pool_id"], region=REGION,
                     plan_id=plan, request_id=request, count=1, config_version=cloud["config_version"])
     if any(batch[key] != value for key, value in expected.items()):
         raise ValueError("foreign batch")
+    if native:
+        from release import native_delivery
+        native_delivery.check(batch, cloud)
+        return
+    if not cloud["bucket"].startswith("ultra-mock-") or "native" in batch:
+        raise ValueError("mock delivery only")
     candidate.match(r"mock-[a-z0-9.-]+", batch["tag"])
     candidate.match(candidate.HASH, batch["manifest_sha256"])
     from infra import rehearsal
@@ -145,11 +157,12 @@ def rejected(directory):
             and state.read(proof)["batch"] == run.digest(batch))
 
 
-def dispatch(root, plan, request, observe, fence):
+def dispatch(root, plan, request, observe, fence, *, claim_native=None):
     observed, decision = observe()
-    cloud, _, _ = observed
+    cloud = observed[0]
     batch = decision["batch"]
-    check_batch(batch, cloud, plan, request)
+    native = claim_native is not None
+    check_batch(batch, cloud, plan, request, native=native)
     directory = root / request
     path = directory / "batch.json"
     receipt = directory / "receipt.json"
@@ -177,7 +190,8 @@ def dispatch(root, plan, request, observe, fence):
     if not claim.exists():
         if decision["phase"] != "submitting" or decision["fresh"] is not True:
             raise ValueError("no fresh submission authorization")
-        prepared = probe(directory, "prepare", batch["tag"], batch["manifest_sha256"], plan, request)
+        zones = [batch["candidate"]["zone"]] if native else []
+        prepared = probe(directory, "prepare", batch["tag"], batch["manifest_sha256"], plan, request, *zones)
         if run.digest(prepared) != run.digest(batch) or observe() != (observed, decision):
             raise ValueError("cloud, pool or decision changed")
         fence()
@@ -185,6 +199,8 @@ def dispatch(root, plan, request, observe, fence):
             if observe() != (observed, decision):
                 raise ValueError("controller authorization changed during preflight")
             fence()
+            if native:
+                claim_native(observed, decision)
             state.publish(claim, {"batch": run.digest(batch)})
 
         try:
@@ -219,13 +235,23 @@ def dispatch(root, plan, request, observe, fence):
         host = candidate.match(r"[1-9][0-9]*", vm["id"])
         if vm["plan_id"] != plan or vm["project"] != isolation.PROJECT or vm["status"] != "RUNNING":
             return dict(status="UNKNOWN")
+        if native and (vm["zone"] != batch["candidate"]["zone"]
+                       or vm["machine"] != batch["candidate"]["machine"]
+                       or vm["labels"].get("boxlite-channel") != "release"
+                       or vm["labels"].get("boxlite-host", host) != host):
+            return dict(status="UNKNOWN")
         if vm["labels"].get("boxlite-host") != host:
             current, decision_now = observe()
             if (decision["phase"] != "submitting" or decision_now["phase"] != "submitting"
                     or current != observed or decision_now["batch"] != batch):
                 return dict(status="UNKNOWN")
             fence()
-            updated = probe(directory, "label", path, host)
+            def authorize_label():
+                if observe() != (current, decision_now):
+                    raise ValueError("delivery changed before labeling")
+                fence()
+
+            updated = probe(directory, "label", path, host, authorize=authorize_label if native else None)
             if updated["id"] != host or updated["labels"].get("boxlite-host") != host:
                 return dict(status="UNKNOWN")
         evidence = dict(host=host, operation=report["receipt"])
@@ -259,6 +285,9 @@ def execute(ctx, plan, request, *, retire=False):
     with state.locked(ctx.directory) as check_lock:
         record = lifecycle.current(ctx)
         base = ctx.directory / record["id"]
+        if "delegated" in record and not retire and "rehearsal" not in record:
+            from release import native_delivery
+            return native_delivery.execute(ctx, record, plan, request, check_lock)
         if (not isolation.personal() or "rehearsal" not in record or not (base / "initialized").is_file()
                 or set(record["stacks"]) != set(run.DEPENDENCIES)
                 or any(v["phase"] != "ready" for v in record["stacks"].values())):

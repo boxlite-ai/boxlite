@@ -13,6 +13,7 @@ from unittest.mock import patch
 from ci import candidate as builder
 from certificates import material
 from release import candidate, images, native_image
+from release.host_disk import DRIVER, ESP
 
 
 def base_files():
@@ -52,6 +53,7 @@ class NativeImage(TestCase):
         private = candidate.ULTRA_PROJECT
         self.spec = dict(base_raw_sha256=candidate.digest(base), template_version="next-v1",
                          image_project=private, bucket="ultra-builds", native=native, runtime="v1",
+                         registry=f"us-east5-docker.pkg.dev/{private}/ultra-images",
                          data_image=dict(path=f"projects/{private}/global/images/ultra-data", id="12"))
         self.disk = base_files()
         self.modes = {}
@@ -60,7 +62,7 @@ class NativeImage(TestCase):
         self.upload = self.enterContext(patch.object(images, "upload"))
         self.publish = self.enterContext(patch.object(images, "publish_disk", side_effect=self.publish_disk))
 
-    def publish_disk(self, raw, project, name, prefix):
+    def publish_disk(self, raw, project, name, prefix, **options):
         self.system_hash = candidate.digest(raw)
         return dict(path=f"projects/{project}/global/images/{name}", id="11")
 
@@ -79,6 +81,26 @@ class NativeImage(TestCase):
                 self.disk[dest] = (Path(cwd) / params[0]).read_bytes()
             elif op == "chmod":
                 self.modes[dest] = int(params[0], 8)
+            elif op == "lstatns":
+                output.extend([f"st_mode: {0o100000 | self.modes[dest]}", "st_uid: 0", "st_gid: 0"])
+            elif op == "mountpoints":
+                output.extend(["/dev/sda1: /", "/dev/sda15: /boot/efi", "/dev/sda16: /boot"])
+            elif op == "part-get-parttype":
+                output.append("gpt")
+            elif op == "part-get-gpt-type":
+                self.assertEqual(params, ["/dev/sda", "15"])
+                output.append(ESP)
+            elif op == "file":
+                output.append("PE32+ executable (EFI application) x86-64")
+            elif op == "glob-expand":
+                output.append("/boot/vmlinuz-6.8-test")
+            elif op == "download":
+                host = {"host.dep": DRIVER + ":", "host.alias": "alias pci:v00001AE0d00000042sv* gve",
+                        "host.config": "CONFIG_KVM=y\nCONFIG_KVM_INTEL=m\nCONFIG_BLK_DEV_NVME=m\nCONFIG_GVE=y"}
+                (Path(cwd) / dest).write_text(host[dest])
+            elif op == "e2fsck":
+                self.assertEqual(args[1], "--ro")
+                self.assertEqual(params[1:], ["forceall:true", "forceno:true"])
             elif op == "exists":
                 output.append(str(dest in self.disk).lower())
             elif op == "checksum":
@@ -87,7 +109,7 @@ class NativeImage(TestCase):
             elif op == "sync":
                 (Path(cwd) / "disk.raw").write_bytes(b"".join(self.disk.values()))
             else:
-                self.assertIn(op, ("mkdir-p", "ln-sf", "chown"))
+                self.assertIn(op, ("mkdir-p", "ln-sf", "chown", "umount-all"))
         return SimpleNamespace(stdout="\n".join(output) + "\n")
 
     def build(self, tag="v1"):

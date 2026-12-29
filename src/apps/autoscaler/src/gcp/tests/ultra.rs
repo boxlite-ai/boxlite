@@ -314,6 +314,55 @@ async fn one_rehearsal_request_covers_each_approved_zone() {
 }
 
 #[tokio::test]
+async fn delegated_native_insert_requires_unique_qualified_capacity() {
+    let mut value = manifest();
+    value.as_object_mut().unwrap().remove("mock_environment");
+    value["tag"] = json!(TAG);
+    let runner = &mut value["runner_next"];
+    runner["package_uri"] = json!(format!(
+        "gs://ultra-releases/releases/{TAG}/runner-next.tar.gz"
+    ));
+    for kind in ["system", "data"] {
+        runner[format!("{kind}_image")]["path"] =
+            json!(format!("projects/example-ultra/global/images/ultra-{kind}"));
+    }
+    runner["native_sha256"] = json!("a".repeat(64));
+    runner["build_sha256"] = json!("b".repeat(64));
+    runner["image_digest"] = json!(format!("sha256:{}", "c".repeat(64)));
+    let (mut c, sha) = isolated(value);
+    c.config.bucket = "ultra-releases".into();
+    assert!(!c.config.native_delivery_shape());
+    c.config.machines.retain(|m| m.machine == "n4-standard-32");
+    c.config.validate().unwrap();
+    let release = c.prepare(TAG, &sha).await.unwrap();
+    let mut budget = cloud().capacity(NOW).await.unwrap();
+    let zone = "us-east5-a";
+    assert!(
+        release
+            .delegated_batch("p1", REQUEST, &budget, zone)
+            .is_err()
+    );
+    budget.candidates.retain(|m| m.machine == "n4-standard-32");
+    assert!(
+        release
+            .delegated_batch("p1", REQUEST, &budget, "us-east5-z")
+            .is_err()
+    );
+    let batch = release
+        .delegated_batch("p1", REQUEST, &budget, zone)
+        .unwrap();
+    batch.check_native(&c.config).unwrap();
+    assert_eq!(batch.body["count"], "1");
+    assert_eq!(batch.candidate.zone, zone);
+    budget.remaining.values_mut().for_each(|n| *n = 0);
+    assert!(
+        release
+            .delegated_batch("p1", REQUEST, &budget, zone)
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn delegated_controller_can_verify_but_never_mutate_cloud() {
     let (mut c, sha) = isolated(manifest());
     c.transport.mac_delivery = true;

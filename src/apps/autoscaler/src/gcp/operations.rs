@@ -26,6 +26,13 @@ pub struct Report {
     pub failures: Vec<Failure>,
 }
 
+impl Report {
+    /// Labels are not sufficient evidence that this insert created the VM.
+    pub fn confirmed_insert(&self, vm: &Vm) -> bool {
+        self.confirmed.get(&vm.name) == Some(&vm.id)
+    }
+}
+
 fn reason(op: &Value) -> Result<Failure> {
     let code = op["error"]["errors"][0]["code"]
         .as_str()

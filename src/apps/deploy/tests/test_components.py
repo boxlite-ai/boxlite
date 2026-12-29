@@ -112,6 +112,16 @@ class Configuration(TestCase):
             regions.rollout(self.stage["runnerRollout"])
         self.assertEqual(self.compile()["pool"]["config_version"], 1)
 
+    def test_version_mismatch_rejected_before_writing_snapshot_or_directory(self):
+        for invalid in (1, 3, True, "2"):
+            cache = Cache()
+            settings = self.compile(2)
+            settings["gcp"]["config_version"] = invalid
+            with self.assertRaises(ValueError):
+                regions.publish(settings, 1, cache)
+            self.assertFalse(cache.maps)
+            self.assertIsNone(cache.directory)
+
     def test_same_version_conflict_and_rollback_use_higher_number(self):
         cache = Cache()
         v1 = self.compile()

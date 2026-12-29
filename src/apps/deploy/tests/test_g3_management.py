@@ -27,6 +27,9 @@ class Management(TestCase):
         self.ip = "10.110.0.17"
         self.raw = Path.home().resolve() / "vm"
         self.raw.mkdir(mode=0o700)
+        self.uid = self.raw / "loginuid"
+        self.uid.write_text("107501")
+        self.enterContext(patch.object(management, "LOGIN_UID", self.uid))
         self.enterContext(patch.object(isolation, "MANAGEMENT_ROOT", self.raw))
         self.enterContext(patch.object(management.platform, "system", return_value="Linux"))
         self.enterContext(patch.object(management.platform, "machine", return_value="x86_64"))
@@ -194,6 +197,14 @@ class Management(TestCase):
             with self.assertRaises(ValueError):
                 lifecycle.managed_ticket(ctx, req)
 
+    def test_loginuid_ignores_caller_supplied_names_and_rejects_unknown_ids(self):
+        with patch.dict(os.environ, USER="other", SUDO_UID="10001", CP_OPS_ACTOR="spoof"):
+            self.assertEqual(management.login_uid(), 107501)
+            for value in ("0", "4294967295", "unset", "-1", "", str(os.getuid())):
+                self.uid.write_text(value)
+                with self.assertRaises(ValueError):
+                    management.login_uid()
+
     def test_engine_uses_gke_impersonation_and_holds_initial_candidate(self):
         from release import engine, targets
         self.attach()
@@ -220,8 +231,16 @@ class Management(TestCase):
                 patch.object(engine, "_route", return_value=("VERIFIED", {})) as route:
             plan = self.invoke("plan", "api", "deploy", *args)
             self.invoke("apply", plan["plan_id"], "--digest", "b"*64, "--reason", "bootstrap", code=3)
+            self.uid.write_text("107502")
+            self.invoke("apply", plan["plan_id"], "--digest", plan["digest"], "--reason", "bootstrap", code=3)
             route.assert_not_called()
+            self.uid.write_text("107501")
             self.invoke("apply", plan["plan_id"], "--digest", plan["digest"], "--reason", "bootstrap")
             route.assert_called_once()
+            [audit] = list((self.raw / "ultra").rglob("audit-*.json"))
+            event = state.read(audit)
+            self.assertEqual((event["operator_uid"], event["planned_by_uid"]), (107501, 107501))
+            self.assertEqual((event["component"], event["tag"], event["manifest_sha256"]),
+                             ("api", "native-one", "a"*64))
             self.invoke("plan", "runner", "bind", "--tag", "native-one", "--sha256", "c"*64, code=3)
             self.invoke("plan", "runner", "bind", "--tag", "native-one", "--sha256", "a"*64)

@@ -11,7 +11,7 @@ from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
 from infra import isolation
-from jobs import components
+from jobs import components, k8s_ops
 from kubernetes import manifests
 from release import candidate, dispatch, engine, private_link, runner_clients
 from release.discovery import Blocked
@@ -152,6 +152,64 @@ class ManagedRelease(TestCase):
         observe(4)
         with self.assertRaisesRegex(RuntimeError, "HPA policy mismatch"):
             components.wait_api_hpa(cluster, policy)
+
+    def test_gke_hpa_without_generations_requires_stable_identity_and_cpu_evidence(self):
+        req = dict(component="api", environment="ultra", action="deploy", options={})
+        gke = dict(namespace="ultra", project=self.project, region="us-east5", native_dispatch_port=50052)
+        hpa, dep = manifests.resources(req, self.data, {"gke": gke})[-2:]
+        dep["metadata"].update(uid="dep", generation=7, resourceVersion="1")
+        dep["spec"]["replicas"] = 3
+        dep["status"] = dict(observedGeneration=7, replicas=3, readyReplicas=3,
+                             updatedReplicas=3, availableReplicas=3)
+        hpa["metadata"].update(uid="hpa", resourceVersion="2")
+        cpu = dict(type="Resource", resource=dict(name="cpu", current=dict(averageUtilization=0)))
+        hpa["status"] = dict(currentReplicas=3, desiredReplicas=3, currentMetrics=[cpu],
+                             conditions=[dict(type=k, status="True") for k in ("ScalingActive", "AbleToScale")])
+        cluster = MagicMock(ns="ultra", env="ultra")
+        cluster.get.return_value = dep
+        def page(item):
+            return json.dumps(dict(items=[item]))
+
+        cluster.kube.return_value = page(hpa)
+        self.assertIs(components.wait_api_hpa(cluster, hpa["spec"]), dep)
+        self.assertEqual(cluster.kube.call_count, 2)
+        for change in (dict(observedGeneration=1), dict(observedGeneration=None),
+                       dict(currentMetrics=[]), dict(desiredReplicas=4), dict(currentReplicas=2),
+                       dict(conditions=hpa["status"]["conditions"][:1]),
+                       dict(currentMetrics=[dict(type="Resource", resource=dict(name="memory"))])):
+            with self.subTest(change=change):
+                bad = deepcopy(hpa)
+                bad["status"].update(change)
+                cluster.kube.return_value = page(bad)
+                self.assertFalse(k8s_ops._read(cluster, "api")[0]["hpa"]["active"])
+        for key, value in (("uid", "replacement"), ("generation", 8)):
+            bad = deepcopy(hpa)
+            bad["metadata"][key] = value
+            cluster.kube.side_effect = [page(hpa), page(bad)]
+            with self.assertRaisesRegex(ValueError, "changed during"):
+                k8s_ops._read(cluster, "api")
+        altered = deepcopy(hpa)
+        altered["spec"]["behavior"] = {"scaleUp": {"selectPolicy": "Disabled"}}
+        cluster.kube.side_effect = [page(altered)] * 2
+        with self.assertRaisesRegex(RuntimeError, "policy mismatch"):
+            components.wait_api_hpa(cluster, hpa["spec"])
+        dep["metadata"].pop("generation")
+        with self.assertRaisesRegex(ValueError, "generation"):
+            k8s_ops._read(cluster, "api")
+
+    def test_native_mac_delivery_is_explicit_and_separate_from_mock(self):
+        req = dict(component="autoscaler", environment="ultra", action="deploy",
+                   options=dict(native_delivery="mac"))
+        stacks = {"gke": dict(namespace="ultra", project=self.project)}
+        docs = manifests.resources(req, self.data, stacks)
+        entries = docs[-1]["spec"]["template"]["spec"]["containers"][0]["env"]
+        self.assertIn(dict(name="CP_ULTRA_NATIVE_DELIVERY", value="mac"), entries)
+        self.assertNotIn("CP_ULTRA_MAC_DELIVERY", {e["name"] for e in entries})
+        for other in (dict(component="api"), dict(environment="dev"), dict(options=dict(native_delivery=True))):
+            with self.assertRaises(ValueError):
+                manifests.resources({**req, **other}, self.data, stacks)
+        with self.assertRaises(ValueError):
+            manifests.resources(req, dict(self.data, mock_environment="ultra"), stacks)
 
     def test_native_ca_and_direct_execution(self):
         req = dict(component="autoscaler", environment="ultra", action="deploy", options={})

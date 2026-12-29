@@ -55,6 +55,14 @@ impl Validate for Settings {
         self.pool.validate().map_err(|_| bad())?;
         self.gcp.validate().map_err(|_| bad())?;
         let region = &self.pool.regions[0];
+        if std::env::var_os("CP_ULTRA_NATIVE_DELIVERY").is_some()
+            && (!self.gcp.native_delivery_shape()
+                || self.mode == "auto"
+                || self.pool.max_instances > 4
+                || region.max_instances > 4)
+        {
+            return Err(bad());
+        }
         if (self.test_scale_in && (self.gcp.environment != "ultra" || !self.gcp.is_mock_pool()))
             || self.gcp.region != region.region_id
             || self.pool.config_version != self.gcp.config_version

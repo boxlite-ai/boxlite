@@ -420,6 +420,35 @@ class NativeBoot(TestCase):
                 with self.assertRaisesRegex(ValueError, "cgroup v2"):
                     boot.check_host()
 
+    def test_first_boot_delegates_only_missing_controllers_and_rechecks(self):
+        group = self.work / "boxlite"
+        group.mkdir()
+        root = self.work / "cgroup.controllers"
+        delegated = self.work / "cgroup.subtree_control"
+        child = group / "cgroup.controllers"
+        root.write_text("cpu memory io pids")
+        delegated.write_text("memory io")
+        child.write_text("cpu memory pids")
+        with patch.object(boot, "CGROUP", group):
+            boot.prepare_cgroup()
+            self.assertEqual(delegated.read_text(), "+cpu +pids")
+            delegated.write_text("memory cpu pids io")
+            with patch.object(Path, "write_text", side_effect=AssertionError("redundant write")):
+                boot.prepare_cgroup()
+            for missing in ("cpu", "memory", "pids"):
+                reduced = " ".join(k for k in ("cpu", "memory", "pids") if k != missing)
+                root.write_text(reduced)
+                with self.assertRaisesRegex(ValueError, "cgroup v2"):
+                    boot.prepare_cgroup()
+                root.write_text("cpu memory pids")
+                delegated.write_text(reduced)
+                child.write_text(reduced)
+                with self.assertRaisesRegex(ValueError, "cgroup v2"):
+                    boot.prepare_cgroup()
+            with patch.object(Path, "write_text", side_effect=PermissionError()), \
+                 self.assertRaisesRegex(ValueError, "cgroup v2"):
+                boot.prepare_cgroup()
+
     def test_host_capacity_tracks_online_cores_memory_and_resized_filesystem(self):
         counters = {"/proc/stat": "cpu  1 2\ncpu0 1\ncpu2 2\nintr 3\n",
                     "/proc/meminfo": "MemTotal:       4194304 kB\nMemFree: 1 kB\n"}

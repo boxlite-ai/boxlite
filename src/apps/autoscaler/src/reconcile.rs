@@ -437,9 +437,10 @@ impl Controller {
             recovering,
             reclaimed,
             last_ready_ms,
-            single_step: rt.settings.gcp.is_mock_pool(),
+            single_step: rt.settings.gcp.is_mock_pool() || rt.cloud.mac_delivery(),
             unknown: state.plans.iter().any(|p| p.spec.action == "grow_disk")
-                || rt.settings.gcp.is_mock_pool() && state.has_inflight(),
+                || (rt.settings.gcp.is_mock_pool() || rt.cloud.mac_delivery())
+                    && state.has_inflight(),
             ..Limits::default()
         })
     }

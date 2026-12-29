@@ -135,6 +135,187 @@ fn rehearsal() -> Cloud {
     c
 }
 
+fn native_scan(change: fn(&str, &mut Value)) -> Cloud {
+    let mut c = rehearsal();
+    c.config.bucket = "ultra-releases".into();
+    c.config.validate().unwrap();
+    assert!(!c.config.is_mock_pool());
+    let original = c.transport.mock.take().unwrap();
+    c.transport.mock = Some(Arc::new(move |method, path, query, body| {
+        assert_eq!(method, Method::GET);
+        let link = format!("https://www.googleapis.com/compute/v1/{NETWORK}");
+        let mut response = match path {
+            "v1/projects/example-ultra" => json!({
+                "projectId":"example-ultra","lifecycleState":"ACTIVE","projectNumber":"12345"
+            }),
+            "v1/services/servicenetworking.googleapis.com/connections" => {
+                assert_eq!(query, [("network", NETWORK)]);
+                json!({"connections":[{
+                    "network":"projects/12345/global/networks/ultra",
+                    "service":"services/servicenetworking.googleapis.com",
+                    "peering":"servicenetworking-googleapis-com",
+                    "reservedPeeringRanges":["ultra-services"]
+                }]})
+            }
+            "compute/v1/projects/example-ultra/global/addresses/ultra-services" => json!({
+                "id":"456","name":"ultra-services","purpose":"VPC_PEERING","addressType":"INTERNAL",
+                "status":"IN_USE","network":link
+            }),
+            _ => serde_json::from_slice(&original(method, path, query, body)?)?,
+        };
+        if path == "compute/v1/projects/example-ultra" {
+            response["name"] = json!("example-ultra");
+            response["xpnProjectStatus"] = json!("UNSPECIFIED_XPN_PROJECT_STATUS");
+        } else if path.ends_with("/networks/ultra") {
+            response["selfLink"] = json!(link);
+            response["peerings"] = json!([{
+                "name":"servicenetworking-googleapis-com",
+                "network":"https://www.googleapis.com/compute/v1/projects/new-producer-id/global/networks/servicenetworking",
+                "state":"ACTIVE","stackType":"IPV4_ONLY","exchangeSubnetRoutes":true,
+                "importCustomRoutes":false,"exportCustomRoutes":false,
+                "importSubnetRoutesWithPublicIp":false,"exportSubnetRoutesWithPublicIp":false
+            }]);
+        } else if path.ends_with("/subnetworks/ultra") {
+            response["network"] = json!(link);
+        }
+        change(path, &mut response);
+        Ok(serde_json::to_vec(&response)?)
+    }));
+    c
+}
+
+#[tokio::test]
+async fn native_capacity_uses_the_verified_service_and_charges_the_full_shared_inventory() {
+    let b = native_scan(|_, _| {}).capacity(NOW).await.unwrap();
+    assert_eq!(b, rehearsal().capacity(NOW).await.unwrap());
+    let c = native_scan(|path, v| {
+        if path.ends_with("/aggregated/operations") {
+            let zone =
+                "https://www.googleapis.com/compute/v1/projects/example-ultra/zones/us-east5-a";
+            *v = json!({"items":{"zones/us-east5-a":{"operations":[{
+                "status":"RUNNING","operationType":"DetachNetworkEndpoints",
+                "zone":zone,"targetLink":format!("{zone}/networkEndpointGroups/test")
+            }]}}});
+        }
+    });
+    assert_eq!(c.capacity(NOW).await.unwrap(), b);
+}
+
+#[tokio::test]
+async fn native_capacity_rejects_invalid_consumer_peering_routes_range_and_inventory() {
+    for (suffix, pointer, bad) in [
+        (
+            "compute/v1/projects/example-ultra",
+            "/xpnProjectStatus",
+            json!("HOST"),
+        ),
+        (
+            "compute/v1/projects/example-ultra",
+            "/xpnProjectStatus",
+            Value::Null,
+        ),
+        ("v1/projects/example-ultra", "/projectId", json!("other")),
+        (
+            "v1/projects/example-ultra",
+            "/projectNumber",
+            json!("45678"),
+        ),
+        (
+            "connections",
+            "/connections/0/network",
+            json!("projects/12345/global/networks/other"),
+        ),
+        ("connections", "/connections/0/peering", json!("other")),
+        (
+            "connections",
+            "/connections/0/service",
+            json!("services/other"),
+        ),
+        (
+            "connections",
+            "/connections/0/reservedPeeringRanges",
+            json!(["ultra-services", "more"]),
+        ),
+        ("connections", "/connections", json!([])),
+        ("addresses/ultra-services", "/id", json!("0")),
+        (
+            "addresses/ultra-services",
+            "/network",
+            json!("projects/other/global/networks/ultra"),
+        ),
+        (
+            "addresses/ultra-services",
+            "/purpose",
+            json!("PRIVATE_SERVICE_CONNECT"),
+        ),
+        ("addresses/ultra-services", "/status", json!("RESERVING")),
+        (
+            "subnetworks/ultra",
+            "/network",
+            json!("projects/other/global/networks/ultra"),
+        ),
+        ("networks/ultra", "/peerings/0/network", json!(NETWORK)),
+        (
+            "networks/ultra",
+            "/peerings/0/exportCustomRoutes",
+            json!(true),
+        ),
+        (
+            "networks/ultra",
+            "/peerings/0/importCustomRoutes",
+            Value::Null,
+        ),
+        ("networks/ultra", "/peerings/0/state", json!("INACTIVE")),
+        ("aggregated/reservations", "/items", Value::Null),
+        (
+            "aggregated/operations",
+            "/items",
+            json!({"global":{"operations":[{"status":"PENDING","operationType":"bulkInsert"}]}}),
+        ),
+        ("timeSeries", "", json!({})),
+    ] {
+        let mut c = native_scan(|_, _| {});
+        let original = c.transport.mock.take().unwrap();
+        c.transport.mock = Some(Arc::new(move |method, path, query, body| {
+            let mut v: Value = serde_json::from_slice(&original(method, path, query, body)?)?;
+            if path.ends_with(suffix)
+                && let Some(field) = v.pointer_mut(pointer)
+            {
+                *field = bad.clone();
+            }
+            Ok(serde_json::to_vec(&v)?)
+        }));
+        assert!(c.capacity(NOW).await.is_err(), "{suffix} {pointer}");
+    }
+}
+
+#[tokio::test]
+async fn native_capacity_rejects_replaced_network_or_expired_sample() {
+    let mut c = native_scan(|_, _| {});
+    let original = c.transport.mock.take().unwrap();
+    let reads = AtomicUsize::new(0);
+    c.transport.mock = Some(Arc::new(move |method, path, query, body| {
+        let mut v: Value = serde_json::from_slice(&original(method, path, query, body)?)?;
+        if path.ends_with("/networks/ultra") && reads.fetch_add(1, Ordering::SeqCst) > 0 {
+            v["id"] = json!("5432");
+        }
+        Ok(serde_json::to_vec(&v)?)
+    }));
+    assert!(
+        c.capacity(NOW)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("network changed")
+    );
+    assert!(
+        native_scan(|_, _| {})
+            .capacity(NOW + 86_400_000)
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test]
 async fn sparse_allocations_use_the_larger_of_reported_and_live_project_usage() {
     let b = rehearsal().capacity(NOW).await.unwrap();

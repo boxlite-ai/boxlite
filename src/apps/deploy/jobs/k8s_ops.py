@@ -24,7 +24,7 @@ def _cluster(client):
     return components.Cluster(gke)
 
 
-def _identity(obj, component, cluster, name):
+def _identity(obj, component, cluster, name, *, hpa=False):
     meta = obj["metadata"]
     labels = meta["labels"]
     if (meta["name"] != name or meta["namespace"] != cluster.ns or meta.get("deletionTimestamp")
@@ -39,7 +39,10 @@ def _identity(obj, component, cluster, name):
             channel = "mock" if bucket.startswith("ultra-mock-") else "release"
             if labels["boxlite-channel"] != channel:
                 raise ValueError("wrong ultra channel")
-    return dict(uid=meta["uid"], generation=meta["generation"], name=name,
+    generation = meta.get("generation")
+    if not (hpa and "generation" not in meta) and (type(generation) is not int or generation < 1):
+        raise ValueError("invalid workload generation")
+    return dict(uid=meta["uid"], generation=generation, name=name,
                 operation=meta.get("annotations", {}).get(MARKER))
 
 
@@ -79,7 +82,46 @@ def _leader(cluster):
                 lease_uid=meta["uid"], transitions=spec["leaseTransitions"])
 
 
+def _active(hpa, replicas):
+    status = hpa.get("status", {})
+    conditions = status.get("conditions", [])
+    def healthy(name):
+        return [c.get("status") for c in conditions if c.get("type") == name] == ["True"]
+
+    if not healthy("ScalingActive"):
+        return False
+    if "generation" in hpa["metadata"]:
+        observed = status.get("observedGeneration")
+        return type(observed) is int and observed == hpa["metadata"]["generation"]
+    # Some GKE autoscaling/v2 objects omit both generation fields. Require a
+    # real CPU sample and convergence on the target Deployment instead.
+    if ("observedGeneration" in status or hpa.get("apiVersion") != "autoscaling/v2"
+            or not healthy("AbleToScale") or any(type(status.get(k)) is not int or status[k] != replicas
+                                                 for k in ("currentReplicas", "desiredReplicas"))):
+        return False
+    metrics = status.get("currentMetrics", [])
+    if len(metrics) != 1 or metrics[0].get("type") != "Resource":
+        return False
+    resource = metrics[0].get("resource", {})
+    value = resource.get("current", {}).get("averageUtilization")
+    return (resource.get("name") == "cpu" and type(value) is int and value >= 0
+            and hpa["spec"].get("minReplicas", 1) <= replicas <= hpa["spec"]["maxReplicas"])
+
+
 def _read(cluster, component):
+    first = _observe(cluster, component)
+    state = first[0]
+    if not state["hpa"] or state["hpa"]["generation"] is not None or not state["hpa"]["active"]:
+        return first
+    second = _observe(cluster, component)
+    # Resource versions and CPU readings may change. Identity, policy,
+    # rollout, operation marker and replica bounds must all remain stable.
+    if state != second[0]:
+        raise ValueError("workload changed during HPA verification")
+    return second
+
+
+def _observe(cluster, component):
     name = "autoscaler-next" if component == "autoscaler" else component
     dep = cluster.get("Deployment", name)
     if not dep:
@@ -113,14 +155,11 @@ def _read(cluster, component):
     if component == "api" and state["channel"] == "mock" and (hpa or count != 1):
         raise ValueError("mock API requires a single fixed replica")
     if hpa:
-        item = _identity(hpa, component, cluster, name)
-        hs = hpa.get("status", {})
+        item = _identity(hpa, component, cluster, name, hpa=True)
         policy = {k: v for k, v in hpa["spec"].items() if k not in ("minReplicas", "maxReplicas")}
         item["policy_sha256"] = manifests.digest(json.dumps(policy, sort_keys=True).encode())
         item.update(min=hpa["spec"].get("minReplicas", 1), max=hpa["spec"]["maxReplicas"],
-                    active=(hs.get("observedGeneration") == item["generation"] and any(
-                        c["type"] == "ScalingActive" and c["status"] == "True"
-                        for c in hs.get("conditions", []))))
+                    active=_active(hpa, count))
         state["hpa"] = item
     if component == "autoscaler":
         state["leader"] = _leader(cluster)

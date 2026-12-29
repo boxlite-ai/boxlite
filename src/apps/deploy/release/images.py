@@ -8,7 +8,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from release import native_image
+from release import host_disk, image_import, native_image
 from release.candidate import APPS, HASH, ULTRA_PROJECT, digest, match
 
 SOURCE = APPS / "deploy/runner-image"
@@ -89,16 +89,20 @@ def upload(path, uri):
     execute("gcloud", "storage", "cp", "--if-generation-match=0", path, uri)
 
 
-def publish_disk(raw, project, name, prefix):
+def publish_disk(raw, project, name, prefix, **options):
     name = match(r"[a-z][a-z0-9-]{1,61}[a-z0-9]", name)
     archive = raw.parent / (name + ".tar.gz")
     execute("tar", "-Sczf", archive, "-C", raw.parent, "disk.raw")
-    return import_disk(archive, project, name, prefix)
+    return import_disk(archive, project, name, prefix, **options)
 
 
-def import_disk(archive, project, name, prefix):
+def import_disk(archive, project, name, prefix, *, region=None, folder=None):
     match(r"[a-z][a-z0-9-]{1,61}[a-z0-9]", name)
     uri = f"{prefix}/{name}.tar.gz"
+    if name.startswith("ultra-runner-"):
+        if not region or not folder:
+            raise ValueError("missing ultra import scope")
+        return image_import.publish(archive, project, name, uri, region, folder, execute, upload)
     upload(archive, uri)
     image = execute("gcloud", "compute", "images", "create", name, "--project", project,
                     "--source-uri", uri, "--format=value(id)", stdout=subprocess.PIPE)
@@ -136,6 +140,9 @@ def build(binary, folder, spec, tag, sha, *, offline=False):
     prefix = "gs://" + match("[a-z0-9.-]+", spec["bucket"]) + "/releases/" + tag
     mock = "mock_tag" in spec
     disk_prefix = "ultra-mock-" if mock else "ultra-" if spec["bucket"].startswith("ultra-") else ""
+    options = {}
+    if disk_prefix == "ultra-":
+        options = dict(region=image_import.location(spec["registry"]), folder=folder)
     extra = {}
     if mock:
         suffix = digest(binary)[:20]
@@ -161,12 +168,14 @@ def build(binary, folder, spec, tag, sha, *, offline=False):
         execute("guestfish", "--ro", "-a", "disk.raw", "-i", "download",
                 "/opt/boxlite/bin/runner-next", "verified", cwd=work)
         binary_digest = verify(archive, raw.parent / "verified")
+        if options:
+            host_disk.verify(raw.parent, execute)
         if not mock:
             extra["image_digest"] = "sha256:" + digest(raw)
         if offline:
             execute("tar", "-Sczf", folder / "system.tar.gz", "-C", raw.parent, "disk.raw")
         else:
-            system = publish_disk(raw, project, disk_prefix + "runner-next-" + suffix, prefix)
+            system = publish_disk(raw, project, disk_prefix + "runner-next-" + suffix, prefix, **options)
     data = spec.get("data_image")
     if not data:
         with tempfile.TemporaryDirectory(dir=folder) as work:
@@ -175,7 +184,7 @@ def build(binary, folder, spec, tag, sha, *, offline=False):
             if offline:
                 execute("tar", "-Sczf", folder / "data.tar.gz", "-C", raw.parent, "disk.raw")
             else:
-                data = publish_disk(raw, project, disk_prefix + "runner-data-" + suffix, prefix)
+                data = publish_disk(raw, project, disk_prefix + "runner-data-" + suffix, prefix, **options)
     if offline:
         return extra
     package_uri = prefix + "/" + archive.name

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from ci import candidate as builder, ops_bundle
 from cpctrl import cli, publisher
-from release import candidate, images, native_image
+from release import candidate, images, native_image, runner_clients
 import test_native_image
 from test_native_preflight import NativeInputs
 
@@ -25,6 +25,8 @@ class Manual(NativeInputs, TestCase):
             os.environ.pop(key, None)
         self.enterContext(patch.object(publisher, "builder_ready"))
         self.enterContext(patch.object(images, "execute", side_effect=self.execute))
+        self.enterContext(patch.object(runner_clients, "access_token", return_value="fixture"))
+        self.enterContext(patch.object(runner_clients, "request", side_effect=self.gce))
         self.enterContext(patch.object(builder, "git", side_effect=AssertionError("manual path used Git")))
         self.disk, self.modes, self.objects, self.writes = test_native_image.base_files(), {}, {}, []
         self.corrupt = self.timeout = None
@@ -41,6 +43,24 @@ class Manual(NativeInputs, TestCase):
         files = {name: self.spec["native"][name] for name in native_image.INPUTS}
         self.inventory.write_text(json.dumps(dict(commit=self.args.sha, files=files)))
         self.enterContext(patch.object(subprocess, "run", side_effect=self.download))
+
+    def image(self, name):
+        system = name.startswith("ultra-runner-next-")
+        return dict(id="11" if system else "12", name=name, status="READY",
+                    selfLink=f"https://compute.googleapis.com/compute/v1/projects/example-ultra/global/images/{name}",
+                    storageLocations=["us-east5"],
+                    guestOsFeatures=[dict(type="UEFI_COMPATIBLE"), dict(type="GVNIC")] if system else [])
+
+    def gce(self, url, token, method="GET", **params):
+        if method == "POST":
+            body = params["body"]
+            image = self.image(body["name"])
+            self.assertEqual(body["storageLocations"], image["storageLocations"])
+            self.assertCountEqual(body.get("guestOsFeatures", []), image["guestOsFeatures"])
+            self.writes.append("image")
+            return dict(status="DONE", name="operation-1", targetLink=image["selfLink"], targetId=image["id"],
+                        operationType="insert", clientOperationId=params["requestId"])
+        return self.image(url.split("/")[-1])
 
     def download(self, cmd, **kwargs):
         self.assertEqual(cmd[:3], ["gcloud", "storage", "cp"])
@@ -70,14 +90,13 @@ class Manual(NativeInputs, TestCase):
                 if path.name == self.timeout:
                     raise TimeoutError("lost response")
             else:
-                Path(args[-1]).write_bytes(self.objects[args[-2]])
+                Path(args[-1]).write_bytes(self.objects[args[-2].split("#")[0]])
             return
-        if args[1:4] == ("compute", "images", "create"):
-            self.writes.append("image")
-            return SimpleNamespace(stdout="12" if args[4].startswith("ultra-runner-data-") else "11")
+        if args[1:4] == ("storage", "objects", "describe"):
+            return SimpleNamespace(stdout="17")
         if args[1:4] == ("compute", "images", "describe"):
-            data = args[4] == "ultra-data" or args[4].startswith("ultra-runner-data-")
-            return SimpleNamespace(stdout=("12" if data else "11") + "\tREADY")
+            self.assertEqual(args[-1], "--format=json")
+            return SimpleNamespace(stdout=json.dumps(self.image(args[4])))
         if args[1:3] == ("projects", "describe"):
             return SimpleNamespace(stdout="123")
         if args[1:4] == ("storage", "buckets", "describe"):
@@ -171,12 +190,17 @@ class Manual(NativeInputs, TestCase):
         result = self.publish()
         before = list(self.writes)
         verify = ["verify", "--version", self.version, "--sha256", result["sha256"]]
-        for field, changed in (("image_summary.digest", "sha256:" + "c"*64), ("id,status", "19 READY")):
-            actual = publisher.cloud_value
-            def substitute(*args, field):
-                return changed if field == selected else actual(*args, field=field)
-            selected = field
-            with self.subTest(field=field), patch.object(publisher, "cloud_value", side_effect=substitute):
+        actual = publisher.cloud_value
+
+        def substitute(*args, field):
+            return "sha256:" + "c"*64 if field == "image_summary.digest" else actual(*args, field=field)
+
+        with patch.object(publisher, "cloud_value", side_effect=substitute):
+            self.invoke(verify, 3)
+        describe = self.image
+        for field, value in (("id", "19"), ("status", "PENDING"), ("guestOsFeatures", [])):
+            with self.subTest(field=field), patch.object(
+                    self, "image", side_effect=lambda name: {**describe(name), field: value}):
                 self.invoke(verify, 3)
         self.assertEqual(self.writes, before)
 

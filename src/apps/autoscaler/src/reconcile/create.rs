@@ -78,7 +78,9 @@ impl Controller {
             obs.fresh()?;
             let plan_id = Uuid::new_v4().to_string();
             let request_id = Uuid::new_v4().to_string();
-            let b = if delegated {
+            let b = if delegated && !rt.settings.gcp.is_mock_pool() {
+                release.delegated_batch(&plan_id, &request_id, &budget, &c.zone)?
+            } else if delegated {
                 release.rehearsal_batch(&plan_id, &request_id, &budget)?
             } else {
                 release.batch(&plan_id, &request_id, c, count)?
@@ -210,7 +212,7 @@ impl Controller {
         if b.native.is_some() && b.pool_id.starts_with("ultra-") {
             let mut targets = std::collections::BTreeMap::new();
             for vm in &report.delivered {
-                if report.confirmed.get(&vm.name) == Some(&vm.id) {
+                if report.confirmed_insert(vm) {
                     targets.insert(
                         &vm.id,
                         json!([vm.name, vm.zone, vm.disks[0].name, vm.disks[1].name]),

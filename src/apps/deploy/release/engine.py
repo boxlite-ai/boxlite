@@ -334,6 +334,10 @@ def apply(ctx, plan_id, expected, reason, *, resume=False, constraints=None, dri
         event = dict(plan_id=plan_id, digest=checksum, request_id=req["request_id"],
                      release_id=req["release_id"], reason=reason, account=doc["scope"]["account"],
                      approver=claims["approver"], phase=phase, started=int(time.time()), **ctx.audit())
+        if event["entry"] == "managed-iam":
+            event.update(planned_by_uid=doc["created_by"].get("operator_uid"),
+                         component=req["component"], action=req["action"],
+                         tag=req.get("tag"), manifest_sha256=req.get("sha256"))
         if doc["scope"].get("tool") != ctx.tool and ctx.audit()["entry"] == "mac-iam":
             event["transfer"] = dict(source=doc["scope"]["tool"], destination=ctx.tool)
         if drill:

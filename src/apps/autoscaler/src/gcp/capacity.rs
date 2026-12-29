@@ -1,4 +1,5 @@
 mod inventory;
+mod network;
 mod sparse;
 
 use super::*;
@@ -6,8 +7,8 @@ use chrono::{DateTime, Utc};
 use cp_contracts::types::Resources;
 use futures_util::{StreamExt, TryStreamExt, stream};
 
-// A service producer has no VM interfaces in the consumer VPC. Only accept
-// the single private services connection used by the ultra database.
+// Legacy rehearsals have no access to the service producer API. Keep the
+// narrower historical allowlist for these pools only.
 pub(super) fn isolated_peerings(network: &Value) -> bool {
     let Some(peers) = network.get("peerings") else {
         return true;
@@ -23,19 +24,8 @@ pub(super) fn isolated_peerings(network: &Value) -> bool {
         .and_then(|s| s.strip_prefix("https://www.googleapis.com/compute/v1/projects/"))
         .and_then(|s| s.strip_prefix('x').or_else(|| s.strip_prefix('t')))
         .and_then(|s| s.strip_suffix("p-tp/global/networks/servicenetworking"));
-    peer["name"] == "servicenetworking-googleapis-com"
+    network::private_routes(peer)
         && tenant.is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        && peer["state"] == "ACTIVE"
-        && peer["stackType"] == "IPV4_ONLY"
-        && peer["exchangeSubnetRoutes"] == true
-        && [
-            "importCustomRoutes",
-            "exportCustomRoutes",
-            "importSubnetRoutesWithPublicIp",
-            "exportSubnetRoutesWithPublicIp",
-        ]
-        .iter()
-        .all(|key| peer[*key] == false)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -405,9 +395,7 @@ impl Cloud {
         )?;
         let (limit, used) = if let Some(snapshot) = &live {
             // A project scan cannot see all interfaces of a Shared VPC.
-            if project["xpnProjectStatus"] == "HOST" || !isolated_peerings(&network) {
-                return Err("ultra requires an isolated network".into());
-            }
+            self.verify_isolation(&project, &network, &subnet).await?;
             let fallback = sparse::vpc_limit(&infos, network_id)?;
             let limit = vpc_limit
                 .into_iter()

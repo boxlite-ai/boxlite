@@ -109,6 +109,40 @@ of the names in `install.py`'s `ALLOWED` to strings, including independent
 read, operations and release tokens. Provide only the required values.
 No personal cloud credentials belong on the machine.
 
+## Share the release launcher
+
+Each operator connects over IAP using their own OS Login account. Before
+granting access, record the association between the operator and their
+POSIX UID in a private access register. Grant only the approved operators
+permission to run the root-owned launcher as the `cpctrl` user. Keep the
+launcher, package, private configuration and sudo policy under administrator
+control. A shared login, a shell as `cpctrl` or an editable launcher would
+defeat attribution. Administrators with unrestricted sudo remain trusted.
+
+Run these checks in the SSH session. The UID printed by both commands
+must match and must identify the person who logged in.
+
+```bash
+id -u
+cat /proc/self/loginuid
+operate() { sudo -n -u cpctrl -H /usr/local/bin/cpctrl --output json "$@"; }
+operate operation get "$REQUEST_ID"
+```
+
+Use an existing request ID for the last command. The launcher reads the
+kernel audit UID after sudo. An unset, root or shared service login fails
+closed. Resolve missing audit login records with the host administrator.
+Changing shell variables cannot establish an operator identity.
+
+Everyone uses the same generation, environment lock and private state
+directory. The person who planned a release must apply it. If interrupted,
+check the original request before resuming. A second authorized operator
+can resume an existing intent with the original plan, digest and reason
+while it still owns the environment. Keep the request ID for handoff.
+The engine records the planner UID, executing UID, phase, component, action,
+tag and manifest digest in the private audit record. Check the final receipt
+for the outcome. An attempt alone does not prove success.
+
 ## Offline disk assembly
 
 Use the same tested commit for the installed bundle and Linux programs.
@@ -267,3 +301,45 @@ the pool in observe mode whenever shared-project isolation is uncertain.
 Neither this command nor the installer grants project-level permissions.
 Real retirement still requires the controller's complete API, heartbeat,
 ledger, stop ownership and VM evidence.
+
+### Delegate one Native Runner insert to the original Mac
+
+Use this path only for an initialized ultra generation whose network the
+original Mac delegated to this management VM. Keep the same verified
+`cpctrl.tar.gz` on both machines and the same private `CP_RELEASE_BUCKET`.
+Install the workstation IAM launcher with the reviewed `ultra_probe` build
+from that commit. The launcher pins the probe digest. Verify the management
+SSH host key separately before using strict host key checking over IAP.
+
+* The personal Google identity needs IAP, OS Login, the fixed management
+  launcher via sudo and approved GCE inventory, insert, Runner service
+  account attachment, artifact read and label permissions. No personal
+  access token is copied to the management VM or cluster.
+* The managed release identity needs the existing network, Stack and GKE
+  read path. Its database probe must read `pool_control` and `scaling_plan`
+  on the primary over TLS. The Autoscaler workload needs quota, inventory,
+  operation and artifact reads. It creates the plan and independently
+  verifies the insert, host registration and binary.
+* Deploy the Native Autoscaler with `{"native_delivery":"mac"}`. Verify
+  both replicas before activating `scale_out` with an approved regional
+  configuration. Keep `testScaleIn` off. Only qualified `n4-standard-32`
+  placements in us-east5 with 100/640 GiB Hyperdisks and a pool limit
+  of at most four are accepted. Observe mode cannot issue new inserts.
+
+On the original Mac, use both identifiers from one live Autoscaler create
+plan. The management host checks the current pool pointer, deployment,
+leader and generation while holding the environment lock.
+
+```sh
+cpctrl env deliver ultra --plan-id "$PLAN_ID" --request-id "$REQUEST_ID"
+```
+
+Retain both machines' private state. An interrupted request can only be
+reconciled with the same identifiers and OS Login identity. A durable
+management claim prevents resubmission even if the Mac loses its local
+receipt. If the claim itself was not acknowledged, stop and reconcile the
+cloud operation and controller state independently. Never clear either
+claim to retry. A verified delivery covers the VM, labels and both disk
+identities. Wait for controller confirmation of registration and
+readiness before using the capacity. The mock retirement command rejects
+Native hosts.

@@ -104,6 +104,19 @@ fn vm_prefix(environment: &str, plan: &str) -> String {
 }
 
 impl Config {
+    pub(crate) fn native_delivery_shape(&self) -> bool {
+        self.environment == "ultra"
+            && !self.is_mock_pool()
+            && self.region == "us-east5"
+            && self.storage.boot_gib == 100
+            && self.storage.data_gib == 640
+            && !self.machines.is_empty()
+            && self
+                .machines
+                .iter()
+                .all(|m| m.machine == "n4-standard-32" && m.cost <= 3_750_000)
+    }
+
     pub(crate) fn is_mock_pool(&self) -> bool {
         self.bucket.starts_with("ultra-mock-")
     }
@@ -205,6 +218,12 @@ impl Cloud {
     pub fn workload(config: Config) -> Result<Self> {
         config.validate()?;
         let mut transport = Transport::workload()?;
+        if let Some(mode) = std::env::var_os("CP_ULTRA_NATIVE_DELIVERY") {
+            if mode != "mac" || !config.native_delivery_shape() {
+                return Err("invalid native Mac delivery scope".into());
+            }
+            transport.mac_delivery = true;
+        }
         if let Some(mode) = std::env::var_os("CP_ULTRA_MAC_DELIVERY") {
             if mode != "1" || config.environment != "ultra" || !config.is_mock_pool() {
                 return Err("Mac delivery requires an ultra mock pool".into());

@@ -577,6 +577,7 @@ async fn enrollment_evidence_requires_a_matching_completed_insert() {
     let mut op = json!({"operationType":"insert","status":"RUNNING","operationGroupId":"111",
         "targetLink":v["selfLink"],"targetId":"1"});
     let report = |op: &Value| b.report(&inventory, receipt(), std::slice::from_ref(op));
+    assert!(!report(&op).unwrap().confirmed_insert(&inventory[0]));
     assert!(report(&op).unwrap().confirmed.is_empty());
     op["status"] = json!("DONE");
     assert!(
@@ -586,6 +587,7 @@ async fn enrollment_evidence_requires_a_matching_completed_insert() {
             .is_empty()
     );
     assert_eq!(report(&op).unwrap().confirmed[&inventory[0].name], "1");
+    assert!(report(&op).unwrap().confirmed_insert(&inventory[0]));
     op["targetLink"] = json!("projects/example-other/zones/us-east5-a/instances/next-p1-0001");
     assert!(report(&op).is_err());
     op["targetLink"] = v["selfLink"].clone();

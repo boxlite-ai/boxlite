@@ -372,6 +372,27 @@ fn properties(c: &Config, p: &Value, a: &Artifact) -> Result<Value> {
 }
 
 impl Release {
+    /// Preserve the solver's qualified zone and reserve just one personal-IAM
+    /// request. The external submitter independently rebuilds the same batch.
+    pub fn delegated_batch(
+        &self,
+        plan_id: &str,
+        request_id: &str,
+        budget: &Budget,
+        zone: &str,
+    ) -> Result<Batch> {
+        let mut matches = budget.candidates.iter().filter(|m| m.zone == zone);
+        let candidate = matches.next().ok_or("unqualified delegated zone")?;
+        if !self.config.native_delivery_shape()
+            || matches.next().is_some()
+            || budget.limit(candidate) == 0
+            || self.artifact.native(&self.config)?.is_none()
+        {
+            return Err("invalid or exhausted delegated capacity".into());
+        }
+        self.batch(plan_id, request_id, candidate, 1)
+    }
+
     pub fn binary_digest(&self) -> &str {
         &self.artifact.binary_digest
     }

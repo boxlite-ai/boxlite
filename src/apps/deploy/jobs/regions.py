@@ -131,6 +131,8 @@ def compile_pool(env, deploy, stacks, version):
 
 def validate_scope(settings):
     cloud = settings["gcp"]
+    if integer(cloud["config_version"], 1) != integer(settings["pool"]["config_version"], 1):
+        raise ValueError("pool and GCP configuration version mismatch")
     if cloud["environment"] != "ultra":
         if settings.get("test_scale_in") or cloud["bucket"].startswith("ultra-"):
             raise ValueError("ultra settings cannot be used in another environment")

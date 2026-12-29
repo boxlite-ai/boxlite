@@ -47,6 +47,10 @@ def validate(req):
     allowed = {"bootstrap"}
     if component in candidate.CONFIG:
         allowed.update(("cpu", "memory"))
+        if component == "autoscaler" and "native_delivery" in opts:
+            if opts["native_delivery"] != "mac":
+                raise ValueError("invalid native delivery mode")
+            allowed.add("native_delivery")
         if component in ("api", "envoy"):
             allowed.add("replicas")
         if component == "api":

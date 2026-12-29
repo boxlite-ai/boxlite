@@ -4,13 +4,13 @@ import json
 from pathlib import Path
 import shutil
 
-from release import candidate, images, native_image
+from release import candidate, images, native_image, image_import
 
 
 def _identity(spec, tag, sha):
     # The remote builder and publishing workstation must agree on private
     # settings and every file installed by their independent tool bundles.
-    return dict(format=1, tag=tag, commit=sha,
+    return dict(format=2, tag=tag, commit=sha, storage_region=image_import.location(spec["registry"]),
                 spec_sha256=hashlib.sha256(native_image.encode(spec)).hexdigest(),
                 **native_image.fingerprints(spec, native_image.manifest(spec)))
 
@@ -67,9 +67,10 @@ def verify(directory, pin, stage, spec, tag, sha):
         key = native_image.encode([tag, sha, candidate.digest(binary), expected["build_sha256"]])
         suffix = hashlib.sha256(key).hexdigest()[:20]
         project = spec["image_project"]
-        system = images.import_disk(stage / names[0], project, "ultra-runner-next-" + suffix, prefix)
+        options = dict(region=expected["storage_region"], folder=folder)
+        system = images.import_disk(stage / names[0], project, "ultra-runner-next-" + suffix, prefix, **options)
         data = spec.get("data_image") or images.import_disk(
-            stage / names[1], project, "ultra-runner-data-" + suffix, prefix)
+            stage / names[1], project, "ultra-runner-data-" + suffix, prefix, **options)
         archive = folder / "runner-next.tar.gz"
         images.package(binary, archive)
         uri = prefix + "/" + archive.name

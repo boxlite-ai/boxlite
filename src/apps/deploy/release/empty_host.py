@@ -53,7 +53,7 @@ def disk(client, host, batch, index, attached):
     return path
 
 
-def verify(client, host, batch, status):
+def verify(client, host, batch, status, *, channel="mock"):
     actual = client.discover()[host["id"]]
     require(actual == dict(host, status=status), "host or disks changed")
     path = f"compute/v1/projects/{client.project}/zones/{host['zone']}/instances/{name(host['name'])}"
@@ -63,7 +63,7 @@ def verify(client, host, batch, status):
     project = "projects/" + client.project
     require(vm["id"] == host["id"] and vm["status"] == status and not vm.get("deletionProtection")
             and vm["selfLink"].endswith("/" + path.removeprefix("compute/v1/"))
-            and vm["labels"]["boxlite-channel"] == host["channel"] == "mock"
+            and vm["labels"]["boxlite-channel"] == host["channel"] == channel and channel in {"mock", "release"}
             and host["labels"].items() <= vm["labels"].items()
             and vm["serviceAccounts"] == [{"email": f"ultra-runner@{client.project}.iam.gserviceaccount.com"}]
             and not nic.get("accessConfigs") and not nic.get("ipv6AccessConfigs")
@@ -78,14 +78,17 @@ def verify(client, host, batch, status):
     return path
 
 
-def snapshot(client, batch, key):
+def snapshot(client, batch, key, *, channel="mock"):
     host = client.discover()[key]
     require(client.env == "ultra" and client.project == isolation.PROJECT == host["project"]
             and client.region == "us-east5" and host["zone"] in {"us-east5-a", "us-east5-b", "us-east5-c"}
             and host["plan"] == batch["plan_id"] and host["id"] == key
             and re.fullmatch(r"ultra-next-" + re.escape(host["plan"]) + r"-[0-9]{4}", host["name"]),
             "unverified original VM")
-    verify(client, host, batch, "RUNNING")
+    if channel == "release":
+        require(host.get("native_sha256") == batch["native"]["runtime"]
+                and host["zone"] == batch["candidate"]["zone"], "wrong runtime or placement")
+    verify(client, host, batch, "RUNNING", channel=channel)
     return host
 
 

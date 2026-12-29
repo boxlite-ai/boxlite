@@ -44,7 +44,7 @@ pub(super) fn vpc_limit(infos: &[Value], network_id: u64) -> Result<Option<u64>>
 
 impl Cloud {
     pub(super) async fn quota_infos(&self, path: &str) -> Result<Vec<Value>> {
-        if !self.config.is_mock_pool() {
+        if self.config.environment != "ultra" {
             return self.transport.pages(Service::Quotas, path, &[]).await;
         }
         // A full list can require dozens of sequential pages. Query the

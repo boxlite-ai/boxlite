@@ -1,4 +1,5 @@
 """One-shot native publication on an operator's trusted Linux builder."""
+import json
 import os
 from pathlib import Path
 import platform
@@ -8,10 +9,10 @@ import subprocess
 import tempfile
 
 from ci import candidate as builder
-from release import candidate, disk_pack, images, native_image, state
+from release import candidate, disk_pack, image_import, images, native_image, state
 
 VERSION = r"manual-v[0-9]+(?:\.[0-9]+){2}(?:-rc\.[1-9][0-9]*)?"
-TOOLS = ("docker", "gcloud", "guestfish", "tar", "mkfs.ext4", "dumpe2fs", "e2fsck")
+TOOLS = ("docker", "gcloud", "guestfish", "tar", "mkfs.ext4", "dumpe2fs", "e2fsck", "modinfo")
 
 
 def pins(args):
@@ -58,12 +59,12 @@ def check_destination(bucket, registry):
         raise ValueError("expected an ultra Docker repository")
 
 
-def check_disk(image):
+def check_disk(image, registry, *, system=False):
     name = image["path"].split("/")[-1]
-    value = cloud_value("compute", "images", "describe", name, "--project", candidate.ULTRA_PROJECT,
-                        field="id,status")
-    if value.split() != [image["id"], "READY"]:
-        raise ValueError("disk image changed or not ready")
+    raw = images.execute("gcloud", "compute", "images", "describe", name,
+                         "--project", candidate.ULTRA_PROJECT, "--format=json", stdout=subprocess.PIPE)
+    image_import.check_image(json.loads(raw.stdout), candidate.ULTRA_PROJECT, name, image["id"],
+                             image_import.location(registry), system)
 
 
 def readback(tag, sha, bucket, registry, checksum):
@@ -86,7 +87,7 @@ def readback(tag, sha, bucket, registry, checksum):
             if digest != ref.split("@")[1]:
                 raise ValueError("container digest mismatch")
         for key in ("system_image", "data_image"):
-            check_disk(runner[key])
+            check_disk(runner[key], registry, system=key == "system_image")
         archive = Path(tmp) / "runner-next.tar.gz"
         images.execute("gcloud", "storage", "cp", runner["package_uri"], archive)
         if (candidate.digest(archive) != runner["package_sha256"]
@@ -154,7 +155,7 @@ def run(args):
         builder_ready(packed=packed is not None)
         check_destination(bucket, registry)
         if spec.get("data_image"):
-            check_disk(spec["data_image"])
+            check_disk(spec["data_image"], registry)
         if args.preflight:
             return dict(status="VERIFIED", tag=tag, sha=sha, published=False, scope="read-only-destinations")
         folder = args.output_dir

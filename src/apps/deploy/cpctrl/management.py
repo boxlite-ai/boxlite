@@ -1,6 +1,8 @@
 """One explicitly selected, private ultra GCE operator with an attached VM identity."""
 from contextlib import contextmanager
+from dataclasses import dataclass
 import os
+from pathlib import Path
 import platform
 import tempfile
 import uuid
@@ -47,9 +49,25 @@ def verify_host():
     return metadata("instance/id")
 
 
+LOGIN_UID = Path("/proc/self/loginuid")
+
+
+def login_uid():
+    # The Linux audit login UID survives sudo. Neither the shared cpctrl UID
+    # nor a username supplied by the caller identifies the SSH session.
+    raw = LOGIN_UID.read_text(encoding="ascii").strip()
+    if (not raw.isdecimal() or not 0 < int(raw) < 2**32 - 1
+            or int(raw) == os.getuid() or str(int(raw)) != raw):
+        raise ValueError("individual OS Login session required")
+    return int(raw)
+
+
+@dataclass(frozen=True)
 class Managed(plan.Context):
+    operator_uid: int
+
     def audit(self):
-        return dict(super().audit(), entry="managed-iam")
+        return dict(super().audit(), entry="managed-iam", operator_uid=self.operator_uid)
 
     def scope(self, req):
         record = lifecycle.current(self)
@@ -65,6 +83,8 @@ class Managed(plan.Context):
         from cpctrl.workstation import Operator
         if not isolation.managed() or self.scope(doc["request"]) != doc["scope"]:
             raise ValueError("management scope changed")
+        if phase == "apply" and doc["created_by"].get("operator_uid") != self.operator_uid:
+            raise ValueError("apply requires the operator who created the plan")
         return Operator.approve(self, doc, checksum, phase, reason)
 
 
@@ -74,6 +94,7 @@ def session(args):
         raise ValueError("ultra management scope required")
     args.env, args.region = "ultra", REGION
     instance = verify_host()
+    operator = login_uid()
     actor = "management-" + managed_network.fingerprint(instance)
     directory = private(isolation.MANAGEMENT_ROOT / "ultra")
     marker = directory / ".state-id"
@@ -88,7 +109,7 @@ def session(args):
                 package=candidate.match(candidate.HASH, os.environ["CP_MANAGEMENT_SHA256"]),
                 python=os.environ["CP_OPS_PYTHON"])
     ctx = Managed(directory, REGION, actor, str(uuid.uuid4()), None, tool,
-                  os.getenv("CP_OPS_COST_LIMIT_USD", "20"), mount)
+                  os.getenv("CP_OPS_COST_LIMIT_USD", "20"), mount, operator)
     component = getattr(args, "component", None)
     if args.command in ("apply", "resume"):
         if not args.digest or args.drill:
@@ -97,7 +118,8 @@ def session(args):
     if args.command == "operation":
         intent = state.read(ctx.directory / f"intent-{state.identifier(args.request_id)}.json")
         component = intent["request"]["component"]
-    infra = args.command in ("env", "preflight") or component in state.INFRA | {"clickhouse"}
+    infra = (args.command == "env" and getattr(args, "verb", None) != "deliver"
+             or args.command == "preflight" or component in state.INFRA | {"clickhouse"})
     before = os.environ.copy()
     token = isolation.management.set(actor)
     try:
@@ -121,6 +143,9 @@ def invoke(args):
     from cpctrl.cli import execute
     with session(args) as (ctx, instance):
         if args.command == "env":
+            if args.verb == "deliver":
+                from release import native_delivery
+                return native_delivery.witness(ctx, args.plan_id, args.request_id)
             if args.verb == "import-network":
                 return managed_network.attach(ctx, instance)
             if args.verb == "test":
